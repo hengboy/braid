@@ -1305,6 +1305,429 @@ while :; do sleep 1; done
     .expect("child should terminate and write the marker within 2s");
 }
 
+/// Writes an executable fake `opencode serve` that traps TERM/INT into `marker`, announces the mock
+/// server, and otherwise stays alive. Shared by the idle-reaper tests below.
+#[cfg(unix)]
+fn write_fake_managed_script(
+    dir: &Path,
+    name: &str,
+    password: &str,
+    url: &str,
+    marker: &Path,
+    spawn_log: Option<&Path>,
+) -> PathBuf {
+    let executable: PathBuf = dir.join(name);
+    let count_line = match spawn_log {
+        Some(log) => format!("printf 'spawn\\n' >> \"{}\"\n", log.display()),
+        None => String::new(),
+    };
+    let script = format!(
+        r#"#!/bin/sh
+trap 'printf x > "{marker}"; exit 0' TERM INT
+{count_line}printf 'server listening on {url}\n'
+printf 'server password {password}\n'
+while :; do sleep 1; done
+"#,
+        marker = marker.display(),
+        count_line = count_line,
+        url = url,
+        password = password,
+    );
+    std::fs::write(&executable, script).expect("write fake managed executable");
+    std::fs::set_permissions(&executable, std::fs::Permissions::from_mode(0o755))
+        .expect("make fake executable runnable");
+    executable
+}
+
+/// Waits, bounded by `2s`, until `marker` exists.
+#[cfg(unix)]
+async fn wait_for_marker(marker: &Path) {
+    tokio::time::timeout(Duration::from_secs(2), async {
+        while !marker.exists() {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .unwrap_or_else(|_| panic!("marker {} did not appear within 2s", marker.display()));
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn managed_server_is_reaped_after_idle_budget() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let server = start_mock(
+        "reap-pass",
+        vec![
+            json!({"type":"session.text.delta","data":{"sessionID":"session-1","assistantMessageID":"msg-1","ordinal":0,"delta":"done"}}).to_string(),
+            json!({"type":"session.execution.succeeded","data":{"sessionID":"session-1"}}).to_string(),
+        ],
+        "recovered final",
+    )
+    .await;
+    let marker = dir.path().join("reaped.marker");
+    let executable = write_fake_managed_script(
+        dir.path(),
+        "fake-opencode-reap.sh",
+        "reap-pass",
+        &server.url,
+        &marker,
+        None,
+    );
+
+    let adapter = OpenCodeAdapter::new()
+        .with_executable(executable)
+        .with_idle_reap_secs(Duration::from_millis(50));
+    let (tx, mut rx) = mpsc::channel(64);
+    adapter
+        .start_turn(ctx(dir.path(), None), tx)
+        .await
+        .expect("start managed turn");
+    let events = collect_to_completion(&mut rx).await;
+    assert!(
+        events
+            .iter()
+            .any(|event| matches!(event, NormalizedAgentEvent::TurnCompleted { .. })),
+        "managed turn did not complete: {events:?}"
+    );
+
+    assert!(
+        !marker.exists(),
+        "the shared child must still be alive right after the turn completes, before the idle budget elapses: {}",
+        marker.display()
+    );
+
+    // Sleep past the 50ms idle budget so both the finished turn and the last-used stamp are idle.
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    adapter.reap_idle_processes().await;
+    wait_for_marker(&marker).await;
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn active_turn_is_not_reaped() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    // A single non-terminal delta with no `__close__` leaves the stream open, so the turn stays
+    // active and its shared server must survive the reaper.
+    let server = start_mock(
+        "reap-pass",
+        vec![
+            json!({"type":"session.text.delta","data":{"sessionID":"session-1","assistantMessageID":"msg-1","ordinal":0,"delta":"still running"}}).to_string(),
+        ],
+        "recovered final",
+    )
+    .await;
+    let marker = dir.path().join("reaped.marker");
+    let executable = write_fake_managed_script(
+        dir.path(),
+        "fake-opencode-active.sh",
+        "reap-pass",
+        &server.url,
+        &marker,
+        None,
+    );
+
+    let adapter = OpenCodeAdapter::new()
+        .with_executable(executable)
+        .with_idle_reap_secs(Duration::from_millis(50));
+    let (tx, mut rx) = mpsc::channel(64);
+    let handle = adapter
+        .start_turn(ctx(dir.path(), None), tx)
+        .await
+        .expect("start active managed turn");
+    tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            match rx.recv().await {
+                Some(NormalizedAgentEvent::TextDelta { text }) if text == "still running" => break,
+                Some(_) => {}
+                None => panic!("stream closed before the live delta"),
+            }
+        }
+    })
+    .await
+    .expect("active turn should publish its delta");
+
+    // Enough idle time has elapsed that only the active turn can keep the server alive.
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    adapter.reap_idle_processes().await;
+    assert!(
+        !marker.exists(),
+        "a managed server with an active turn must never be reaped: {} appeared",
+        marker.display()
+    );
+
+    adapter
+        .cancel(&handle)
+        .await
+        .expect("cancel the active turn");
+    let session = handle
+        .provider_session_id
+        .clone()
+        .expect("active turn should carry a provider session");
+    adapter
+        .close_session(&session)
+        .await
+        .expect("close the managed session");
+    // The explicit close still terminates the shared child, proving cleanup works after cancel.
+    wait_for_marker(&marker).await;
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn turn_after_reap_respawns_managed_server() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let server = start_mock(
+        "reap-pass",
+        vec![
+            json!({"type":"session.text.delta","data":{"sessionID":"session-1","assistantMessageID":"msg-1","ordinal":0,"delta":"done"}}).to_string(),
+            json!({"type":"session.execution.succeeded","data":{"sessionID":"session-1"}}).to_string(),
+        ],
+        "recovered final",
+    )
+    .await;
+    let marker = dir.path().join("reaped.marker");
+    let spawn_log = dir.path().join("spawns.log");
+    let executable = write_fake_managed_script(
+        dir.path(),
+        "fake-opencode-respawn.sh",
+        "reap-pass",
+        &server.url,
+        &marker,
+        Some(&spawn_log),
+    );
+
+    let adapter = OpenCodeAdapter::new()
+        .with_executable(executable)
+        .with_idle_reap_secs(Duration::from_millis(50));
+
+    // First turn completes, then the idle reaper stops its managed server.
+    let (tx, mut rx) = mpsc::channel(64);
+    adapter
+        .start_turn(ctx(dir.path(), None), tx)
+        .await
+        .expect("start first managed turn");
+    let first = collect_to_completion(&mut rx).await;
+    assert!(
+        first
+            .iter()
+            .any(|event| matches!(event, NormalizedAgentEvent::TurnCompleted { .. })),
+        "first managed turn did not complete: {first:?}"
+    );
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    adapter.reap_idle_processes().await;
+    wait_for_marker(&marker).await;
+
+    // Second turn must start a fresh managed server from the same executable and still complete.
+    let (tx2, mut rx2) = mpsc::channel(64);
+    adapter
+        .start_turn(ctx(dir.path(), None), tx2)
+        .await
+        .expect("start second managed turn");
+    let second = collect_to_completion(&mut rx2).await;
+    assert!(
+        second
+            .iter()
+            .any(|event| matches!(event, NormalizedAgentEvent::TurnCompleted { .. })),
+        "second managed turn did not complete after a reap: {second:?}"
+    );
+
+    let spawn_count = std::fs::read_to_string(&spawn_log)
+        .map(|log| log.lines().filter(|line| *line == "spawn").count())
+        .unwrap_or(0);
+    assert!(
+        spawn_count >= 2,
+        "the managed executable should run again after a reap; spawn log {} contained {spawn_count} entries",
+        spawn_log.display()
+    );
+
+    // Cleanup: terminate the second managed child.
+    let _ = adapter.close_session("session-1").await;
+}
+
+/// Writes a fake `opencode serve` that sleeps before announcing, so a managed spawn still waits for
+/// its announcement while the reaper runs. Every TERM/INT appends one line to `kill_log`.
+#[cfg(unix)]
+fn write_slow_fake_managed_script(
+    dir: &Path,
+    name: &str,
+    password: &str,
+    url: &str,
+    kill_log: &Path,
+) -> PathBuf {
+    let executable: PathBuf = dir.join(name);
+    let script = format!(
+        r#"#!/bin/sh
+trap 'printf "killed\n" >> "{kill_log}"; exit 0' TERM INT
+sleep 0.3
+printf 'server listening on {url}\n'
+printf 'server password {password}\n'
+while :; do sleep 1; done
+"#,
+        kill_log = kill_log.display(),
+        url = url,
+        password = password,
+    );
+    std::fs::write(&executable, script).expect("write slow fake managed executable");
+    std::fs::set_permissions(&executable, std::fs::Permissions::from_mode(0o755))
+        .expect("make slow fake executable runnable");
+    executable
+}
+
+/// Counts how many times the slow fake server was terminated.
+#[cfg(unix)]
+fn kill_count(log: &Path) -> usize {
+    std::fs::read_to_string(log)
+        .map(|text| text.lines().filter(|line| *line == "killed").count())
+        .unwrap_or(0)
+}
+
+// F1: a reaper that reaches the managed lock while a turn is still spawning must not terminate the
+// newborn server once it finally acquires that lock.
+#[cfg(unix)]
+#[tokio::test]
+async fn reaper_does_not_kill_a_server_while_a_turn_is_starting() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let server = start_mock(
+        "reap-pass",
+        vec![
+            json!({"type":"session.text.delta","data":{"sessionID":"session-1","assistantMessageID":"msg-1","ordinal":0,"delta":"done"}}).to_string(),
+            json!({"type":"session.execution.succeeded","data":{"sessionID":"session-1"}}).to_string(),
+        ],
+        "recovered final",
+    )
+    .await;
+    let kill_log = dir.path().join("kills.log");
+    let executable = write_slow_fake_managed_script(
+        dir.path(),
+        "fake-opencode-slow.sh",
+        "reap-pass",
+        &server.url,
+        &kill_log,
+    );
+
+    let adapter = Arc::new(
+        OpenCodeAdapter::new()
+            .with_executable(executable)
+            .with_idle_reap_secs(Duration::from_millis(60)),
+    );
+
+    // First turn completes, then the idle reaper terminates its server: exactly one kill so far.
+    let (tx, mut rx) = mpsc::channel(64);
+    adapter
+        .start_turn(ctx(dir.path(), None), tx)
+        .await
+        .expect("start first managed turn");
+    let first = collect_to_completion(&mut rx).await;
+    assert!(
+        first
+            .iter()
+            .any(|event| matches!(event, NormalizedAgentEvent::TurnCompleted { .. })),
+        "first managed turn did not complete: {first:?}"
+    );
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    adapter.reap_idle_processes().await;
+    tokio::time::timeout(Duration::from_secs(2), async {
+        while kill_count(&kill_log) < 1 {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .expect("first server should be reaped");
+
+    // The second turn starts a slow-announcing server; the reaper runs while it is still spawning.
+    let cwd = dir.path().to_path_buf();
+    let adapter_for_turn = adapter.clone();
+    let turn2 = tokio::spawn(async move {
+        let (tx, mut rx) = mpsc::channel(64);
+        adapter_for_turn
+            .start_turn(ctx(&cwd, None), tx)
+            .await
+            .expect("start second managed turn");
+        collect_to_completion(&mut rx).await
+    });
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    adapter.reap_idle_processes().await;
+
+    let second = turn2.await.expect("second turn task should finish");
+    assert!(
+        second
+            .iter()
+            .any(|event| matches!(event, NormalizedAgentEvent::TurnCompleted { .. })),
+        "second managed turn did not complete: {second:?}"
+    );
+    assert_eq!(
+        kill_count(&kill_log),
+        1,
+        "the reaper killed the server of a turn that was still spawning"
+    );
+
+    let _ = adapter.close_session("session-1").await;
+}
+
+// F3: a fork that arrives after the managed server was reaped must lazily respawn it instead of
+// failing with "opencode server is not running".
+#[cfg(unix)]
+#[tokio::test]
+async fn fork_after_reap_respawns_managed_server() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let server = start_mock(
+        "reap-pass",
+        vec![
+            json!({"type":"session.text.delta","data":{"sessionID":"session-1","assistantMessageID":"msg-1","ordinal":0,"delta":"done"}}).to_string(),
+            json!({"type":"session.execution.succeeded","data":{"sessionID":"session-1"}}).to_string(),
+        ],
+        "recovered final",
+    )
+    .await;
+    let marker = dir.path().join("reaped.marker");
+    let spawn_log = dir.path().join("spawns.log");
+    let executable = write_fake_managed_script(
+        dir.path(),
+        "fake-opencode-fork.sh",
+        "reap-pass",
+        &server.url,
+        &marker,
+        Some(&spawn_log),
+    );
+
+    let adapter = OpenCodeAdapter::new()
+        .with_executable(executable)
+        .with_idle_reap_secs(Duration::from_millis(50));
+
+    let (tx, mut rx) = mpsc::channel(64);
+    adapter
+        .start_turn(ctx(dir.path(), None), tx)
+        .await
+        .expect("start first managed turn");
+    let first = collect_to_completion(&mut rx).await;
+    assert!(
+        first
+            .iter()
+            .any(|event| matches!(event, NormalizedAgentEvent::TurnCompleted { .. })),
+        "first managed turn did not complete: {first:?}"
+    );
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    adapter.reap_idle_processes().await;
+    wait_for_marker(&marker).await;
+
+    let forked = adapter
+        .fork_session("session-1")
+        .await
+        .expect("fork after reap should respawn the managed server");
+    assert_eq!(forked, "session-fork");
+
+    let spawn_count = std::fs::read_to_string(&spawn_log)
+        .map(|log| log.lines().filter(|line| *line == "spawn").count())
+        .unwrap_or(0);
+    assert!(
+        spawn_count >= 2,
+        "fork after a reap should respawn the managed executable; spawn log {} contained {spawn_count} entries",
+        spawn_log.display()
+    );
+
+    // Cleanup: terminate the respawned managed child.
+    let _ = adapter.close_session("session-1").await;
+}
+
 #[tokio::test]
 async fn sse_disconnect_reconciles_only_unstreamed_suffix_then_completes() {
     let dir = tempfile::tempdir().expect("tempdir");

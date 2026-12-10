@@ -37,6 +37,23 @@ fn parse_code(line: &str) -> Option<String> {
     (!rest.is_empty()).then(|| rest.to_string())
 }
 
+/// The PATH a spawned host resolves its providers on.
+///
+/// `braid serve` runs provider discovery at startup and the OpenCode adapter starts a real
+/// `opencode serve` child for it. These tests stop the host abruptly, so no `Drop` runs and that
+/// child would outlive the test. The system directories keep the developer's installed agent CLIs
+/// out of reach, so discovery finds nothing to spawn.
+fn isolated_path() -> Option<String> {
+    #[cfg(unix)]
+    {
+        Some("/usr/bin:/bin:/usr/sbin:/sbin".to_owned())
+    }
+    #[cfg(not(unix))]
+    {
+        None
+    }
+}
+
 /// Spawn a copied or canonical `braid` with an isolated HOME, draining stderr and forwarding
 /// stdout lines so the banner can be parsed while the pipe stays open.
 async fn spawn_serve_from(binary: &Path, home: &Path, args: &[&str]) -> (Child, String, String) {
@@ -48,6 +65,9 @@ async fn spawn_serve_from(binary: &Path, home: &Path, args: &[&str]) -> (Child, 
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .kill_on_drop(true);
+    if let Some(path) = isolated_path() {
+        command.env("PATH", path);
+    }
     let mut child = command.spawn().expect("spawn braid serve");
 
     let stderr = child.stderr.take().expect("stderr pipe");

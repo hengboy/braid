@@ -20,6 +20,23 @@ fn braid() -> Command {
     Command::new(env!("CARGO_BIN_EXE_braid"))
 }
 
+/// The PATH a spawned host resolves its providers on.
+///
+/// `braid serve` runs provider discovery at startup and the OpenCode adapter starts a real
+/// `opencode serve` child for it. The crash-recovery tests SIGKILL the host, so no `Drop` runs and
+/// that child would outlive the test. Pointing the host at the system directories keeps the
+/// developer's installed agent CLIs out of reach, so discovery finds nothing to spawn.
+fn isolated_path() -> Option<String> {
+    #[cfg(unix)]
+    {
+        Some("/usr/bin:/bin:/usr/sbin:/sbin".to_owned())
+    }
+    #[cfg(not(unix))]
+    {
+        None
+    }
+}
+
 /// Extract the actual listening address from the startup banner. A `:0` bind
 /// is replaced by the OS-chosen port in this line, so callers always dial the
 /// live listener rather than the requested wildcard port.
@@ -71,6 +88,9 @@ async fn spawn_serve_env(
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .kill_on_drop(true);
+    if let Some(path) = isolated_path() {
+        command.env("PATH", path);
+    }
     for (key, value) in extra_env {
         command.env(key, value);
     }
@@ -295,6 +315,9 @@ async fn logs_redact_tokens() {
     let nonce = "deadbeef".repeat(8);
 
     let mut command = braid();
+    if let Some(path) = isolated_path() {
+        command.env("PATH", path);
+    }
     command
         .env("HOME", home.path())
         .env("BRAID_AUTH_TOKEN", &nonce)
@@ -685,11 +708,7 @@ esac
     std::fs::set_permissions(&wrapper, std::fs::Permissions::from_mode(0o755))
         .expect("make codex wrapper executable");
 
-    let path = format!(
-        "{}:{}",
-        bin.path().display(),
-        std::env::var("PATH").unwrap_or_default()
-    );
+    let path = format!("{}:/usr/bin:/bin", bin.path().display());
     let (mut child, address, code) = spawn_serve_env(
         home.path(),
         &["--bind", "127.0.0.1:0", "--pair"],

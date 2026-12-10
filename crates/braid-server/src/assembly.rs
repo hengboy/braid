@@ -201,13 +201,18 @@ pub async fn build_providers(
                     watchdog.streaming,
                     watchdog.reasoning,
                     watchdog.tool_running,
-                ),
+                )
+                .with_idle_reap_secs(adapter_limits.idle_reap),
         ),
-        None => Arc::new(OpenCodeAdapter::new().with_watchdog_timeouts(
-            watchdog.streaming,
-            watchdog.reasoning,
-            watchdog.tool_running,
-        )),
+        None => Arc::new(
+            OpenCodeAdapter::new()
+                .with_watchdog_timeouts(
+                    watchdog.streaming,
+                    watchdog.reasoning,
+                    watchdog.tool_running,
+                )
+                .with_idle_reap_secs(adapter_limits.idle_reap),
+        ),
     }];
     for agent in &config.acp_agents {
         // The registry keys a provider by a `'static` id, so each configured

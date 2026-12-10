@@ -16,7 +16,7 @@
 use std::collections::{HashMap, VecDeque};
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use async_trait::async_trait;
 use braid_core::ports::{
@@ -379,6 +379,17 @@ impl TurnTable {
             .remove(turn_id)
     }
 
+    /// Whether every tracked turn has finished and exhausted its idle budget.
+    ///
+    /// An empty table is idle: no turn holds the shared server open, so the reaper may stop it.
+    fn all_idle(&self, idle: Duration) -> bool {
+        self.turns
+            .lock()
+            .unwrap_or_else(|poison| poison.into_inner())
+            .values()
+            .all(|runtime| runtime.monitor.idle_wait(idle) == Some(Duration::ZERO))
+    }
+
     /// Removes and returns the turns bound to one provider session.
     fn take_session(&self, session: &str) -> Vec<Arc<TurnRuntime>> {
         let mut turns = self
@@ -405,6 +416,10 @@ pub struct OpenCodeAdapter {
     managed: AsyncMutex<Option<Arc<ManagedServer>>>,
     watchdog: WatchdogTimeouts,
     turns: Arc<TurnTable>,
+    /// Idle budget after which a managed server with no active turn is reaped.
+    idle_reap: Duration,
+    /// Time a managed server was last spawned or reused, so a fresh sink is never reaped at once.
+    last_used: Mutex<Instant>,
 }
 
 impl Default for OpenCodeAdapter {
@@ -429,7 +444,15 @@ impl OpenCodeAdapter {
             managed: AsyncMutex::new(None),
             watchdog: WatchdogTimeouts::default(),
             turns: Arc::new(TurnTable::default()),
+            idle_reap: process::DEFAULT_IDLE_REAP,
+            last_used: Mutex::new(Instant::now()),
         }
+    }
+
+    /// Sets the idle budget after which a managed server with no active turn is terminated.
+    pub fn with_idle_reap_secs(mut self, timeout: Duration) -> Self {
+        self.idle_reap = timeout;
+        self
     }
 
     /// Overrides the per-turn silence budgets as `(streaming, reasoning, tool_running)`.
@@ -479,6 +502,10 @@ impl OpenCodeAdapter {
         }
         let mut managed = self.managed.lock().await;
         if let Some(server) = managed.as_ref() {
+            *self
+                .last_used
+                .lock()
+                .unwrap_or_else(|poison| poison.into_inner()) = Instant::now();
             return Ok(server.endpoint.clone());
         }
         let server = self.spawn_managed(&ctx.cwd, &ctx.env).await?;
@@ -502,6 +529,10 @@ impl OpenCodeAdapter {
         }
         let mut managed = self.managed.lock().await;
         if let Some(server) = managed.as_ref() {
+            *self
+                .last_used
+                .lock()
+                .unwrap_or_else(|poison| poison.into_inner()) = Instant::now();
             return Ok(server.endpoint.clone());
         }
         let cwd = std::env::temp_dir();
@@ -573,21 +604,6 @@ impl OpenCodeAdapter {
         }
     }
 
-    /// Resolves the endpoint of an already running server for calls without a turn context.
-    async fn active_endpoint(&self) -> Result<Arc<ServerEndpoint>, AdapterError> {
-        if let Some(url) = &self.attached_url {
-            return Ok(Arc::new(ServerEndpoint {
-                base_url: url.clone(),
-                password: self.password.clone(),
-            }));
-        }
-        let managed = self.managed.lock().await;
-        managed
-            .as_ref()
-            .map(|server| server.endpoint.clone())
-            .ok_or_else(|| AdapterError::Internal("opencode server is not running".to_owned()))
-    }
-
     /// Starts `opencode serve` in `cwd` and waits until it announces its URL and password.
     async fn spawn_managed(
         &self,
@@ -601,6 +617,12 @@ impl OpenCodeAdapter {
         let program = program.to_string_lossy().into_owned();
         let args: Vec<String> = MANAGED_ARGS.iter().map(|arg| (*arg).to_owned()).collect();
         let (process, io) = ManagedProcess::spawn(&program, &args, cwd, env)?;
+        // A freshly spawned server counts as just used before it announces, so a reaper that acquires
+        // the managed lock while this spawn is still waiting cannot terminate it.
+        *self
+            .last_used
+            .lock()
+            .unwrap_or_else(|poison| poison.into_inner()) = Instant::now();
         process::spawn_stderr_drain(io.stderr, "opencode", None);
         let mut stdout = io.stdout;
         let mut url = None;
@@ -648,6 +670,11 @@ impl OpenCodeAdapter {
                 "`opencode serve` did not announce its endpoint".to_owned(),
             ));
         };
+        // A freshly spawned server counts as just used, so the reaper gives it a full idle window.
+        *self
+            .last_used
+            .lock()
+            .unwrap_or_else(|poison| poison.into_inner()) = Instant::now();
         Ok(Arc::new(ManagedServer {
             endpoint: Arc::new(ServerEndpoint {
                 base_url,
@@ -980,6 +1007,12 @@ impl ProviderAdapter for OpenCodeAdapter {
     }
 
     async fn cancel(&self, handle: &TurnHandle) -> Result<(), AdapterError> {
+        // Keep the shared server alive until the interrupt below is posted: removing the runtime
+        // first empties the turn table, and the reaper must not terminate the server mid-interrupt.
+        *self
+            .last_used
+            .lock()
+            .unwrap_or_else(|poison| poison.into_inner()) = Instant::now();
         let Some(runtime) = self.turns.remove(&handle.turn_id) else {
             return Ok(());
         };
@@ -1135,7 +1168,9 @@ impl ProviderAdapter for OpenCodeAdapter {
     }
 
     async fn fork_session(&self, session_id: &str) -> Result<String, AdapterError> {
-        let endpoint = self.active_endpoint().await?;
+        // A fork may arrive after the managed server was reaped, so it uses the discovery path that
+        // lazily starts the child again instead of failing on a missing server.
+        let endpoint = self.discovery_endpoint().await?;
         let path = format!("/api/session/{session_id}/fork");
         let response = self
             .call(
@@ -1168,6 +1203,44 @@ impl ProviderAdapter for OpenCodeAdapter {
             server.process.terminate().await;
         }
         Ok(())
+    }
+
+    /// Terminates the shared managed server once no turn is active and the idle budget elapsed.
+    ///
+    /// An attached server belongs to the operator, so it is never reaped here. The shared server is
+    /// what leaks without this: `opencode serve` outlives its stdin, so only an explicit stop ends it.
+    /// The lock order is turns → last_used → managed, and no std mutex guard outlives an await.
+    async fn reap_idle_processes(&self) {
+        if self.attached_url.is_some() {
+            return;
+        }
+        if !self.turns.all_idle(self.idle_reap) {
+            return;
+        }
+        let idle_elapsed = self
+            .last_used
+            .lock()
+            .unwrap_or_else(|poison| poison.into_inner())
+            .elapsed()
+            >= self.idle_reap;
+        if !idle_elapsed {
+            return;
+        }
+        let mut managed = self.managed.lock().await;
+        // Re-check under the lock: a turn may have spawned a server and refreshed `last_used` after
+        // the unlocked check above but before this acquisition.
+        let idle_elapsed = self
+            .last_used
+            .lock()
+            .unwrap_or_else(|poison| poison.into_inner())
+            .elapsed()
+            >= self.idle_reap;
+        if !idle_elapsed {
+            return;
+        }
+        if let Some(server) = managed.take() {
+            server.process.terminate().await;
+        }
     }
 }
 
