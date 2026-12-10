@@ -1841,6 +1841,80 @@ describe("project groups, sections and row interactions", () => {
     );
   });
 
+  it("keeps a restart-interrupted card in the Working section with its own chip", async () => {
+    const { client } = createFakeClient();
+    client.store.setHostDescriptor(HOST_ID, descriptor());
+    client.http.listProjects.mockResolvedValue([project("proj-a", "Alpha")]);
+    seedRows(client, [
+      arranged({
+        thread_id: "stopped",
+        project_id: "proj-a",
+        title: "Stopped row",
+        status: "interrupted",
+        updated_at: BASE + 200,
+      }),
+      arranged({
+        thread_id: "idle",
+        project_id: "proj-a",
+        title: "Idle row",
+        updated_at: BASE + 100,
+      }),
+    ]);
+    renderApp(client);
+    await waitFor(() => {
+      expect(card("stopped")).not.toBeNull();
+      expect(card("idle")).not.toBeNull();
+    });
+
+    // The restart-interrupted row leaves its project group for Working, exactly
+    // like the in-flight row that survived in the reader's list before a restart.
+    expect(inRegion("Working", "stopped")).toBe(true);
+    expect(
+      listScroller().querySelector(
+        '#sidebar-threads-list [data-thread-id="stopped"]',
+      ),
+    ).toBeNull();
+    expect(
+      listScroller().querySelector(
+        '#sidebar-threads-list [data-thread-id="idle"]',
+      ),
+    ).not.toBeNull();
+
+    // The card names the restart instead of quietly looking like a finished run,
+    // and the chip replaces the redundant warning dot.
+    const chip = card("stopped").querySelector(
+      '[data-thread-run-state="interrupted"]',
+    );
+    expect(chip).not.toBeNull();
+    expect(chip).toHaveTextContent("Interrupted");
+    expect(chip?.getAttribute("title")).toBe("Host restarted during this run");
+    expect(card("stopped").querySelector("[data-status-signal]")).toBeNull();
+
+    // Sending the next message returns the conversation to the live section.
+    act(() => {
+      client.store.applyEvent(HOST_ID, {
+        seq: 770,
+        stream_id: "thread:stopped",
+        event: {
+          type: "thread_updated",
+          thread: arranged({
+            thread_id: "stopped",
+            project_id: "proj-a",
+            title: "Stopped row",
+            status: "working",
+            updated_at: BASE + 300,
+          }),
+        },
+      });
+    });
+    await waitFor(() =>
+      expect(
+        card("stopped").querySelector('[data-thread-run-state="interrupted"]'),
+      ).toBeNull(),
+    );
+    expect(inRegion("Working", "stopped")).toBe(true);
+  });
+
   it("keeps a Done mark across a remount until the row is opened", async () => {
     const { client } = createFakeClient();
     client.store.setHostDescriptor(HOST_ID, descriptor());

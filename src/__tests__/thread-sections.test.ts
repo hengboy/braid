@@ -107,6 +107,54 @@ describe("project-grouped thread sections", () => {
     expect(result.archived).toEqual([]);
   });
 
+  it("keeps a restart-interrupted conversation in the Working list beside live runs", () => {
+    const projects = [project("proj-a", "Alpha")];
+    const result = buildProjectGroups(
+      projects,
+      [
+        thread("run", "proj-a", { status: "working", updated_at: 500 }),
+        thread("stopped", "proj-a", {
+          status: "interrupted",
+          updated_at: 900,
+        }),
+        thread("ask", "proj-a", {
+          status: "waiting_approval",
+          updated_at: 700,
+        }),
+        thread("failed", "proj-a", { status: "error", updated_at: 300 }),
+        thread("idle", "proj-a", { updated_at: 100 }),
+      ],
+      { nowMs: NOW },
+    );
+
+    // A restart interruption and every in-flight status share the Working list,
+    // ordered by activity; only a failed run rejoins its project group.
+    expect(ids(result.working)).toEqual(["stopped", "ask", "run"]);
+    expect(ids(at(result.groups, 0).threads)).toEqual(["failed", "idle"]);
+    expect(at(result.groups, 0).statusDot).toBe("danger");
+  });
+
+  it("never moves a snoozed or archived restart-interrupted conversation into Working", () => {
+    const result = buildProjectGroups(
+      [project("proj-a", "Alpha")],
+      [
+        thread("snoozed", "proj-a", {
+          status: "interrupted",
+          snoozed_until: NOW + 60_000,
+        }),
+        thread("archived", "proj-a", {
+          status: "interrupted",
+          archived_at: 100,
+        }),
+      ],
+      { nowMs: NOW },
+    );
+
+    expect(result.working).toEqual([]);
+    expect(ids(result.snoozed)).toEqual(["snoozed"]);
+    expect(ids(result.archived)).toEqual(["archived"]);
+  });
+
   it("places pinned threads first inside each project group, followed by newest activity first", () => {
     const projects = [project("proj-a", "Alpha"), project("proj-b", "Beta")];
     const result = buildProjectGroups(

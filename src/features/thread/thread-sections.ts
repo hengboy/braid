@@ -14,7 +14,7 @@ export const ARCHIVED_PAGE_SIZE = 25;
 export type ProjectGroup = {
   projectId: string;
   name: string;
-  /** Every non-archived, non-snoozed, non-in-flight thread of the project, pinned then newest first. */
+  /** Every non-archived, non-snoozed, non-working thread of the project, pinned then newest first. */
   threads: Thread[];
   /** Number of listed rows, matching `threads.length`. */
   count: number;
@@ -24,7 +24,10 @@ export type ProjectGroup = {
 /** Project groups plus the global working, snoozed and archived lists. */
 export type ProjectGroups = {
   groups: ProjectGroup[];
-  /** In-flight conversations pulled out of their project group, newest first. */
+  /**
+   * Conversations that left their project group for the Working section, newest
+   * first: in-flight runs and restart-interrupted runs.
+   */
   working: Thread[];
   snoozed: Thread[];
   archived: Thread[];
@@ -39,6 +42,25 @@ const IN_FLIGHT_STATUSES: ReadonlySet<Thread["status"]> = new Set([
 /** Whether one thread status means a run is still in flight. */
 export function isRunInFlight(status: Thread["status"]): boolean {
   return IN_FLIGHT_STATUSES.has(status);
+}
+
+/**
+ * Whether the host restarted under this thread's run. Startup reconciliation is
+ * the only writer of a thread-level `interrupted` status, so such a row is a
+ * conversation whose work the host abandoned, never one the user cancelled.
+ */
+export function isRestartInterrupted(status: Thread["status"]): boolean {
+  return status === "interrupted";
+}
+
+/**
+ * Whether one thread keeps its card in the Working section. A run still in
+ * flight belongs there by definition, and a restart-interrupted run stays beside
+ * it so the work that was underway before a restart is still in the list the
+ * reader was watching instead of silently dropping into its project group.
+ */
+export function isWorkingSectionStatus(status: Thread["status"]): boolean {
+  return isRunInFlight(status) || isRestartInterrupted(status);
 }
 
 /**
@@ -264,9 +286,9 @@ function projectGroup(
 
 /**
  * Groups every visible project in display order, including projects with no
- * listed conversations. Archived rows win over a snooze; in-flight rows leave
- * their project for one global working list, snoozed rows join one global
- * snoozed list, and No Project sorts last.
+ * listed conversations. Archived rows win over a snooze; an in-flight row and a
+ * restart-interrupted row leave their project for one global working list,
+ * snoozed rows join one global snoozed list, and No Project sorts last.
  */
 export function buildProjectGroups(
   projects: Project[],
@@ -287,7 +309,7 @@ export function buildProjectGroups(
       snoozed.push(thread);
       continue;
     }
-    if (isRunInFlight(thread.status)) {
+    if (isWorkingSectionStatus(thread.status)) {
       working.push(thread);
       continue;
     }

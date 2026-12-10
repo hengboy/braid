@@ -157,8 +157,10 @@ function SectionHeader({ title, count, dot }: SectionHeaderProps) {
 /**
  * Sidebar thread list. Active conversations are grouped under collapsible
  * project headers (with No Project last only when non-empty) and ordered
- * pinned-then-newest-first within each group. In-flight conversations leave
- * their project for one Working section below the groups, newest first.
+ * pinned-then-newest-first within each group. In-flight conversations and the
+ * conversations a host restart interrupted leave their project for one Working
+ * section below the groups, newest first, so work interrupted by a restart stays
+ * in the list the reader was watching.
  * Grouped cards omit the redundant project label while cross-project Working and
  * Snoozed sections retain full three-row cards and Archived rows collapse to one
  * compact title-and-agent-mark row; every card's hover detail card shows its

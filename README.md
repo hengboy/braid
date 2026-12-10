@@ -572,7 +572,10 @@ Archived section above the footer.
   immediately above the footer action row, with its count on the left, its trailing chevron as the
   sidebar's only disclosure control, and its rows opening above the header inside a bounded scroll.
   Its rows keep unarchive, rename, copy, delete, selection, drag and single or batch context menus,
-  and the section still accepts archive drops.
+  and the section still accepts archive drops. Every in-flight run and every conversation a host
+  restart interrupted stays in the bottom `Working` section across the restart: the interrupted card
+  carries a muted `Interrupted` chip titled `Host restarted during this run`, keeps its place until
+  the next message starts a fresh run, and is never replayed automatically.
 - **Durable arrangement.** `thread_pin`, `thread_unpin`, `thread_snooze` and `thread_wake` write the
   nullable `pinned_at` and `snoozed_until` columns from migration `0006_thread_arrangement.sql`.
   A snooze must end strictly in the future and within ten years; pin and snooze reject an archived

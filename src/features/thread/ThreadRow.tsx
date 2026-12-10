@@ -5,6 +5,7 @@ import {
   ArrowLeftRight,
   Brain,
   Check,
+  CirclePause,
   Clock,
   GitBranch,
   GitFork,
@@ -56,29 +57,40 @@ const DOT_CLASS: Record<Exclude<StatusDot, "none">, string> = {
   accent: "bg-accent",
 };
 
-type RunState = "waiting_approval" | "done";
+type RunState = "waiting_approval" | "interrupted" | "done";
 
 const RUN_STATE_LABELS: Record<RunState, string> = {
   waiting_approval: "Waiting approval",
+  interrupted: "Interrupted",
   done: "Done",
 };
 
 /**
  * Compact run-state chip: an orange clock while the host waits for an approval
- * answer and a green check once a finished run has not been opened yet.
+ * answer, a muted pause mark for a run a host restart ended, and a green check
+ * once a finished run has not been opened yet.
  */
 function RunStateChip({ state }: { state: RunState }) {
   const done = state === "done";
-  const Icon = done ? Check : Clock;
+  const interrupted = state === "interrupted";
+  const Icon = done ? Check : interrupted ? CirclePause : Clock;
   return (
     <span
       data-thread-run-state={state}
-      title={done ? "Run finished" : "Waiting for approval"}
+      title={
+        done
+          ? "Run finished"
+          : interrupted
+            ? "Host restarted during this run"
+            : "Waiting for approval"
+      }
       className={cn(
         "inline-flex shrink-0 items-center gap-0.5 rounded-sm px-1 py-0.5 text-[10px] font-medium leading-none",
         done
           ? "bg-success-surface text-success"
-          : "bg-warning-surface text-warning",
+          : interrupted
+            ? "bg-surface-raised text-muted-foreground"
+            : "bg-warning-surface text-warning",
       )}
     >
       <Icon aria-hidden="true" className="size-3" />
@@ -261,9 +273,11 @@ export function ThreadRow({
   const runState: RunState | null =
     thread.status === "waiting_approval"
       ? "waiting_approval"
-      : done && thread.status === "idle"
-        ? "done"
-        : null;
+      : thread.status === "interrupted"
+        ? "interrupted"
+        : done && thread.status === "idle"
+          ? "done"
+          : null;
   const showStatusInPreview = thread.status !== "idle" || runState === "done";
 
   const beginRename = () => {
