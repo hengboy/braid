@@ -55,6 +55,37 @@ const DOT_CLASS: Record<Exclude<StatusDot, "none">, string> = {
   accent: "bg-accent",
 };
 
+type RunState = "waiting_approval" | "done";
+
+const RUN_STATE_LABELS: Record<RunState, string> = {
+  waiting_approval: "Waiting approval",
+  done: "Done",
+};
+
+/**
+ * Compact run-state chip: an orange clock while the host waits for an approval
+ * answer and a green check once a finished run has not been opened yet.
+ */
+function RunStateChip({ state }: { state: RunState }) {
+  const done = state === "done";
+  const Icon = done ? Check : Clock;
+  return (
+    <span
+      data-thread-run-state={state}
+      title={done ? "Run finished" : "Waiting for approval"}
+      className={cn(
+        "inline-flex shrink-0 items-center gap-0.5 rounded-sm px-1 py-0.5 text-[10px] font-medium leading-none",
+        done
+          ? "bg-success-surface text-success"
+          : "bg-warning-surface text-warning",
+      )}
+    >
+      <Icon aria-hidden="true" className="size-3" />
+      <span>{RUN_STATE_LABELS[state]}</span>
+    </span>
+  );
+}
+
 /**
  * Formats a thread's last activity as a compact age. A missing timestamp
  * renders nothing, a future or sub-minute one renders `now`, and anything older
@@ -120,6 +151,8 @@ export type ThreadRowProps = {
   /** Whether the sidebar classifies the row as snoozed right now. */
   snoozed?: boolean;
   statusDot?: StatusDot;
+  /** Whether the thread's finished run has not been opened yet. */
+  done?: boolean;
   /** A changing number asks the row to open its inline title editor. */
   renameRequest?: number;
   onSelect?: (threadId: string, projectId: string) => void;
@@ -162,6 +195,7 @@ export function ThreadRow({
   nowMs,
   snoozed: snoozedOverride,
   statusDot = "none",
+  done = false,
   renameRequest,
   onSelect,
   onRowClick,
@@ -219,7 +253,13 @@ export function ThreadRow({
   const effectiveReasoningEffort = reasoningEffortLabel?.trim() || null;
   const showHandoffMark =
     Boolean(handedOffFromProvider) && handedOffFromProvider !== thread.provider;
-  const showStatusInPreview = thread.status !== "idle";
+  const runState: RunState | null =
+    thread.status === "waiting_approval"
+      ? "waiting_approval"
+      : done && thread.status === "idle"
+        ? "done"
+        : null;
+  const showStatusInPreview = thread.status !== "idle" || runState === "done";
 
   const beginRename = () => {
     setDraft(title);
@@ -284,7 +324,6 @@ export function ThreadRow({
             <dt className="sr-only">Model</dt>
             <AgentLogo
               providerId={thread.provider}
-              monochrome
               className="size-3.5 shrink-0"
             />
             <dd className="min-w-0 truncate">{modelLabel}</dd>
@@ -331,7 +370,7 @@ export function ThreadRow({
               )}
             />
             <dd className="min-w-0 truncate">
-              {threadStatusLabel(thread.status)}
+              {runState === "done" ? "Done" : threadStatusLabel(thread.status)}
             </dd>
           </div>
         ) : null}
@@ -363,7 +402,8 @@ export function ThreadRow({
           Snoozed
         </span>
       ) : null}
-      {activity ? (
+      {runState === null ? null : <RunStateChip state={runState} />}
+      {runState === null && activity ? (
         <span
           className="shrink-0 text-[11px] leading-none tabular-nums text-muted-foreground/80"
           title={new Date(thread.updated_at).toLocaleString()}
@@ -395,19 +435,11 @@ export function ThreadRow({
         <Laptop aria-hidden="true" className="size-3 shrink-0 opacity-80" />
         <span className="min-w-0 truncate">{hostLabel}</span>
       </span>
-      <span className="flex shrink-0 items-center gap-1 text-muted-foreground/65">
+      <span className="flex shrink-0 items-center gap-1 text-foreground/70">
         {showHandoffMark && handedOffFromProvider ? (
-          <AgentLogo
-            providerId={handedOffFromProvider}
-            monochrome
-            className="size-3.5"
-          />
+          <AgentLogo providerId={handedOffFromProvider} className="size-3.5" />
         ) : null}
-        <AgentLogo
-          providerId={thread.provider}
-          monochrome
-          className="size-3.5"
-        />
+        <AgentLogo providerId={thread.provider} className="size-3.5" />
       </span>
     </div>
   );
@@ -489,7 +521,7 @@ export function ThreadRow({
           >
             {headerMetaRow}
             <div className="flex w-full items-center gap-1.5">
-              {statusDot === "none" ? null : (
+              {statusDot === "none" || runState !== null ? null : (
                 <span
                   aria-hidden="true"
                   data-status-signal={statusDot}

@@ -106,6 +106,7 @@ import type { ComposerDraft } from "../features/thread/Composer";
 import { resolveComposerDefaults } from "../features/thread/composerDefaults";
 import { ThreadSearchDialog } from "../features/thread/ThreadSearchDialog";
 import { ThreadWorkspace } from "../features/thread/ThreadWorkspace";
+import { useThreadCompletion } from "../features/thread/thread-completion";
 import { groupThreadsByProject } from "../features/thread/thread-sections";
 import { IssuesPanel, PullRequestsPanel, UsagePanel } from "../features/tools";
 import { describeError, failureOf } from "../lib/errors";
@@ -515,6 +516,10 @@ export function App({ client, manager }: AppProps) {
   const threads = (host?.threads ?? []).filter(
     (thread) => thread.archived_at === null || thread.archived_at === undefined,
   );
+  // A finished run stays "Done" on its card until the reader opens that
+  // conversation; the marks live in browser storage so a reload keeps them.
+  const { marksByHost, markSeen } = useThreadCompletion(state.hosts);
+  const doneThreadIds = new Set(Object.keys(marksByHost[client.hostId] ?? {}));
   /** Chosen project ids; an empty list keeps every project in view. */
   const [filterProjectIds, setFilterProjectIds] = useState<string[]>([]);
   const archivedRows = useMemo(
@@ -798,6 +803,7 @@ export function App({ client, manager }: AppProps) {
 
   /** Opens one thread row and leaves the empty home workspace. */
   const selectThread = (threadId: string, projectId: string) => {
+    markSeen(client.hostId, threadId);
     setAtHome(false);
     setToolPage(null);
     revealProject(projectId);
@@ -3111,6 +3117,7 @@ export function App({ client, manager }: AppProps) {
           noProjectProject={noProjectProject}
           archivedThreads={sidebarArchivedThreads}
           storedArchivedThreads={sidebarStoredArchivedThreads}
+          doneThreadIds={doneThreadIds}
           onArchiveThread={archiveThread}
           onUnarchiveThread={unarchiveThread}
           onRenameThread={renameThread}

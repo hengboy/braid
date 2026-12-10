@@ -1525,11 +1525,14 @@ describe("Braid workbench app flow", () => {
     const cards = sidebar.querySelectorAll("[data-thread-card]");
     expect([...cards].map((card) => card.getAttribute("aria-label"))).toEqual([
       "Alpha one",
-      "Alpha two",
       "Beta one",
+      "Alpha two",
     ]);
     expect(cards[0]).toHaveAttribute("data-project-id", "proj-1");
-    expect(cards[2]).toHaveAttribute("data-project-id", "proj-2");
+    expect(cards[1]).toHaveAttribute("data-project-id", "proj-2");
+    // The in-flight row leaves its project group for the bottom Working section.
+    expect(cards[2]).toHaveAttribute("data-project-id", "proj-1");
+    expect(cards[2]?.closest('[data-inbox-section="working"]')).not.toBeNull();
 
     await user.click(
       within(sidebar).getByRole("button", { name: "Project filter" }),
@@ -11304,7 +11307,7 @@ describe("home and thread shell", () => {
     const client = createFakeClient();
     client.store.setHostDescriptor(client.hostId, hostDescriptor());
     client.http.listProjects.mockResolvedValue([project()]);
-    client.http.listThreads.mockResolvedValue([thread()]);
+    client.http.listThreads.mockResolvedValue([thread({ status: "working" })]);
     client.http.listWorkspaces.mockResolvedValue([workspaceFixture()]);
     seedThread(
       client,

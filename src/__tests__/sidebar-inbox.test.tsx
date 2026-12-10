@@ -1521,11 +1521,15 @@ describe("project groups, sections and row interactions", () => {
     const activeIds = [
       ...list.querySelectorAll("#sidebar-threads-list [data-thread-card]"),
     ].map((row) => row.getAttribute("data-thread-id"));
-    expect(activeIds).toEqual(["a1", "a2", "b1", "s1"]);
+    expect(activeIds).toEqual(["a2", "b1", "s1"]);
     // Grouped active cards omit the redundant project header badge/label while
-    // keeping their host footer; cross-project Snoozed cards retain it.
-    expect(card("a1").querySelector("[data-project-badge]")).toBeNull();
-    expect(card("a1")).toHaveTextContent("Local Host");
+    // keeping their host footer; cross-project Working and Snoozed cards retain it.
+    expect(card("a2").querySelector("[data-project-badge]")).toBeNull();
+    expect(card("a2")).toHaveTextContent("Local Host");
+    expect(
+      card("a1").querySelector('[data-project-badge="proj-a"]'),
+    ).not.toBeNull();
+    expect(inRegion("Working", "a1")).toBe(true);
     expect(
       card("sz").querySelector('[data-project-badge="proj-a"]'),
     ).not.toBeNull();
@@ -1547,7 +1551,7 @@ describe("project groups, sections and row interactions", () => {
     ).toBe("span");
 
     // Old arrangement headings and controls are gone.
-    for (const old of ["Pinned", "Active", "Working"]) {
+    for (const old of ["Pinned", "Active"]) {
       expect(screen.queryByRole("region", { name: old })).toBeNull();
     }
     expect(screen.queryByRole("button", { name: "View options" })).toBeNull();
@@ -1763,6 +1767,179 @@ describe("project groups, sections and row interactions", () => {
     }
   });
 
+  it("moves in-flight cards into a bottom Working section and marks completed runs Done", async () => {
+    const user = userEvent.setup();
+    const { client } = createFakeClient();
+    client.store.setHostDescriptor(HOST_ID, descriptor());
+    client.http.listProjects.mockResolvedValue([project("proj-a", "Alpha")]);
+    seedRows(client, [
+      arranged({
+        thread_id: "run",
+        project_id: "proj-a",
+        title: "Working row",
+        status: "working",
+        updated_at: BASE + 300,
+      }),
+      arranged({
+        thread_id: "ask",
+        project_id: "proj-a",
+        title: "Approval row",
+        status: "waiting_approval",
+        updated_at: BASE + 200,
+      }),
+      arranged({
+        thread_id: "idle",
+        project_id: "proj-a",
+        title: "Idle row",
+        updated_at: BASE + 100,
+      }),
+    ]);
+    renderApp(client);
+    await waitFor(() => {
+      expect(card("run")).not.toBeNull();
+      expect(card("ask")).not.toBeNull();
+      expect(card("idle")).not.toBeNull();
+    });
+
+    const list = listScroller();
+    const working = section("Working");
+    expect(list.lastElementChild).toBe(working);
+    expect(working).toHaveAttribute("data-inbox-section", "working");
+    expect(
+      [...working.querySelectorAll("[data-thread-card]")].map((row) =>
+        row.getAttribute("data-thread-id"),
+      ),
+    ).toEqual(["run", "ask"]);
+    expect(
+      list.querySelector('#sidebar-threads-list [data-thread-id="run"]'),
+    ).toBeNull();
+    expect(
+      list.querySelector('#sidebar-threads-list [data-thread-id="idle"]'),
+    ).not.toBeNull();
+
+    // A plain working run carries no card chip; the Waiting approval card
+    // shows the orange icon-and-text chip instead of a duplicate status dot.
+    expect(card("run").querySelector("[data-thread-run-state]")).toBeNull();
+    const waitingChip = card("ask").querySelector(
+      '[data-thread-run-state="waiting_approval"]',
+    );
+    expect(waitingChip).not.toBeNull();
+    expect(waitingChip).toHaveTextContent("Waiting approval");
+    expect(waitingChip?.className).toContain("text-warning");
+    expect(card("ask").querySelector("[data-status-signal]")).toBeNull();
+
+    // A finished run leaves Working, rejoins its project group and shows Done.
+    act(() => {
+      client.store.applyEvent(HOST_ID, {
+        seq: 750,
+        stream_id: "thread:run",
+        event: {
+          type: "thread_updated",
+          thread: arranged({
+            thread_id: "run",
+            project_id: "proj-a",
+            title: "Working row",
+            status: "idle",
+            updated_at: BASE + 400,
+          }),
+        },
+      });
+    });
+    await waitFor(() => expect(inRegion("Working", "run")).toBe(false));
+    expect(inRegion("Working", "ask")).toBe(true);
+    expect(
+      list.querySelector('#sidebar-threads-list [data-thread-id="run"]'),
+    ).not.toBeNull();
+    const doneChip = card("run").querySelector(
+      '[data-thread-run-state="done"]',
+    );
+    expect(doneChip).not.toBeNull();
+    expect(doneChip).toHaveTextContent("Done");
+    expect(doneChip?.className).toContain("text-success");
+
+    // Opening the conversation clears the mark.
+    await user.click(card("run").querySelector("button") as HTMLElement);
+    await waitFor(() =>
+      expect(card("run").querySelector("[data-thread-run-state]")).toBeNull(),
+    );
+  });
+
+  it("keeps a Done mark across a remount until the row is opened", async () => {
+    const { client } = createFakeClient();
+    client.store.setHostDescriptor(HOST_ID, descriptor());
+    client.http.listProjects.mockResolvedValue([project("proj-a", "Alpha")]);
+    seedRows(client, [
+      arranged({
+        thread_id: "run",
+        project_id: "proj-a",
+        title: "Working row",
+        status: "working",
+      }),
+    ]);
+    const first = renderApp(client);
+    await waitFor(() => expect(card("run")).not.toBeNull());
+
+    act(() => {
+      client.store.applyEvent(HOST_ID, {
+        seq: 760,
+        stream_id: "thread:run",
+        event: {
+          type: "thread_updated",
+          thread: arranged({
+            thread_id: "run",
+            project_id: "proj-a",
+            title: "Working row",
+            status: "idle",
+            updated_at: BASE + 100,
+          }),
+        },
+      });
+    });
+    await waitFor(() =>
+      expect(
+        card("run").querySelector('[data-thread-run-state="done"]'),
+      ).not.toBeNull(),
+    );
+
+    first.unmount();
+    renderApp(client);
+    await waitFor(() => expect(card("run")).not.toBeNull());
+    expect(
+      card("run").querySelector('[data-thread-run-state="done"]'),
+    ).not.toBeNull();
+  });
+
+  it("keeps brand colors on the card agent marks", async () => {
+    const { client } = createFakeClient();
+    client.store.setHostDescriptor(HOST_ID, descriptor());
+    client.http.listProjects.mockResolvedValue([project("proj-a", "Alpha")]);
+    seedRows(client, [
+      arranged({
+        thread_id: "codex-run",
+        project_id: "proj-a",
+        provider: "codex",
+      }),
+      arranged({
+        thread_id: "claude-run",
+        project_id: "proj-a",
+        provider: "claude",
+      }),
+    ]);
+    renderApp(client);
+    await waitFor(() => expect(card("codex-run")).not.toBeNull());
+
+    const codexMark = card("codex-run").querySelector(
+      '[data-agent-logo="codex"]',
+    );
+    expect(codexMark?.querySelector("linearGradient")).not.toBeNull();
+    const claudePath = card("claude-run")
+      .querySelector('[data-agent-logo="claude"]')
+      ?.querySelector("path");
+    expect(claudePath?.getAttribute("fill")?.toUpperCase()).toContain(
+      "#D97757",
+    );
+  });
+
   it("shows empty conversation state under each empty project group", async () => {
     const { client } = createFakeClient();
     client.store.setHostDescriptor(HOST_ID, descriptor());
@@ -1951,7 +2128,9 @@ describe("project groups, sections and row interactions", () => {
     expect(
       header.querySelector('[data-project-badge="proj-tu"]'),
     ).toHaveTextContent("TU");
-    expect(row.querySelector('[data-project-badge="proj-tu"]')).toBeNull();
+    // An in-flight row sits in the cross-project Working section, so it keeps
+    // its own project badge.
+    expect(row.querySelector('[data-project-badge="proj-tu"]')).not.toBeNull();
     expect(row.querySelector("[data-thread-host]")).toHaveTextContent(
       "于起宇 的MacBook Pro",
     );

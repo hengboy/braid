@@ -14,19 +14,32 @@ export const ARCHIVED_PAGE_SIZE = 25;
 export type ProjectGroup = {
   projectId: string;
   name: string;
-  /** Every non-archived, non-snoozed thread of the project, pinned then newest first. */
+  /** Every non-archived, non-snoozed, non-in-flight thread of the project, pinned then newest first. */
   threads: Thread[];
   /** Number of listed rows, matching `threads.length`. */
   count: number;
   statusDot: StatusDot;
 };
 
-/** Project groups plus the global snoozed and archived lists. */
+/** Project groups plus the global working, snoozed and archived lists. */
 export type ProjectGroups = {
   groups: ProjectGroup[];
+  /** In-flight conversations pulled out of their project group, newest first. */
+  working: Thread[];
   snoozed: Thread[];
   archived: Thread[];
 };
+
+const IN_FLIGHT_STATUSES: ReadonlySet<Thread["status"]> = new Set([
+  "preparing",
+  "working",
+  "waiting_approval",
+]);
+
+/** Whether one thread status means a run is still in flight. */
+export function isRunInFlight(status: Thread["status"]): boolean {
+  return IN_FLIGHT_STATUSES.has(status);
+}
 
 function isSnoozed(thread: Thread, nowMs: number): boolean {
   return (
@@ -231,8 +244,9 @@ function projectGroup(
 
 /**
  * Groups every visible project in display order, including projects with no
- * listed conversations. Archived rows win over a snooze; snoozed rows leave
- * their project and join one global list, and No Project sorts last.
+ * listed conversations. Archived rows win over a snooze; in-flight rows leave
+ * their project for one global working list, snoozed rows join one global
+ * snoozed list, and No Project sorts last.
  */
 export function buildProjectGroups(
   projects: Project[],
@@ -240,6 +254,7 @@ export function buildProjectGroups(
   options: { nowMs: number },
 ): ProjectGroups {
   const byProject = new Map<string, Thread[]>();
+  const working: Thread[] = [];
   const snoozed: Thread[] = [];
   const archived: Thread[] = [];
 
@@ -250,6 +265,10 @@ export function buildProjectGroups(
     }
     if (isSnoozed(thread, options.nowMs)) {
       snoozed.push(thread);
+      continue;
+    }
+    if (isRunInFlight(thread.status)) {
+      working.push(thread);
       continue;
     }
     const rows = byProject.get(thread.project_id) ?? [];
@@ -280,6 +299,7 @@ export function buildProjectGroups(
 
   return {
     groups,
+    working: newestFirst(working),
     snoozed: newestFirst(snoozed),
     archived: newestFirst(archived),
   };
