@@ -10,7 +10,9 @@
     "suite.test.js",
     "suppressions.test.js",
     "inventory.test.js",
-    "escape.test.js"
+    "escape.test.js",
+    "duplicate-implementations.test.js",
+    "inline-host-descriptor.test.js"
   ],
   "required_checks": [
     {
@@ -90,6 +92,18 @@
       "kind": "rule",
       "tier": "fast",
       "module": "checks/rules/escape-dismissal.js"
+    },
+    {
+      "id": "duplicate-implementations",
+      "kind": "rule",
+      "tier": "fast",
+      "module": "checks/rules/duplicate-implementations.js"
+    },
+    {
+      "id": "inline-host-descriptor",
+      "kind": "rule",
+      "tier": "fast",
+      "module": "checks/rules/inline-host-descriptor.js"
     },
     {
       "id": "test-inventory-fast",

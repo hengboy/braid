@@ -594,7 +594,8 @@ Lint 抑制、忽略/跳过测试与 `biome.json` 排除项实行带过期日的
 固定 Rust 1.94 并带 `clippy` 与 `rustfmt`，使本地与 CI 的结论一致。钩子需要显式安装：`pre-commit`
 运行快速档，`commit-msg` 拒绝非中文提交标题，快速档的 `commit-message` 检查校验 CI 的推送或拉取请求范围；
 推送不再运行本地完整门禁，CI 仍是权威。快速档的 `notes-pairing` 检查拒绝不完整的笔记三件套或过期的双语配对哈希，快速档的 `escape-dismissal`
-规则拒绝自行处理 Escape 的全局 keydown 监听。门禁之前，`ci.yml` 会删除 runner 镜像中未使用的预装 SDK 并打印 `df -h /`，
+规则拒绝自行处理 Escape 的全局 keydown 监听。快速档的 `duplicate-implementations` 规则拒绝在两个产品文件中逐字重复的函数体，`inline-host-descriptor`
+把宿主能力夹具收敛到单一类型化工厂，使协议新增字段只需改一处。门禁之前，`ci.yml` 会删除 runner 镜像中未使用的预装 SDK 并打印 `df -h /`，
 让 Rust 套件在 `ubuntu-latest` 上保留磁盘余量。
 `checks/test-manifest.json` 固定 Rust、桌面、根 Vitest 与客户端运行时的最少测试数，以及 ignored 与
 pending 上限，因此新增套件必须在同一次改动中抬高下限。独立的

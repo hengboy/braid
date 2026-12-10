@@ -37,6 +37,7 @@ import { ThreadListColumn } from "../features/thread/ThreadListColumn";
 import { ThreadWorkspace } from "../features/thread/ThreadWorkspace";
 import { VirtualTimeline } from "../features/thread/VirtualTimeline";
 import { getPlatform, type TrayAction, type TrayMenuModel } from "../platform";
+import { defaultHostCapabilities, makeHostDescriptor } from "./host-fixtures";
 
 type AppProps = Parameters<typeof App>[0];
 type HostsModule = typeof import("../features/hosts");
@@ -813,32 +814,20 @@ function hostCapabilities(
   overrides: Partial<HostCapabilities> = {},
 ): HostCapabilities {
   return {
+    ...defaultHostCapabilities,
     supports_pty: true,
-    supports_steering: true,
-    supports_queued_messages: true,
     supports_paginated_diff: true,
-    supports_attachments: false,
-    max_attachment_bytes: 0,
-    supports_sdk_bridge: false,
-    supports_remote_fs: false,
-    supports_diagnostics: false,
-    supports_pr_sync: false,
-    supports_handoff: false,
-    supports_issue_sync: false,
     ...overrides,
   };
 }
 
 function limitedDescriptor(): HostDescriptor {
-  return {
+  return makeHostDescriptor({
     host_id: "remote-host",
     display_name: "Remote Host",
     kind: "remote_headless",
     os: "linux",
     arch: "x86_64",
-    server_version: "0.1.0",
-    protocol_version: 1,
-    min_compatible_protocol: 1,
     capabilities: hostCapabilities(),
     available_providers: [
       {
@@ -872,7 +861,7 @@ function limitedDescriptor(): HostDescriptor {
         ],
       },
     ],
-  };
+  });
 }
 
 const PERMISSION_MODE_NAMES = [

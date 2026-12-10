@@ -9,6 +9,7 @@ import type {
   RemoteHostSummary,
   ServerEvent,
 } from "@braid/protocol-ts";
+import { upsertById } from "./collections";
 import { type FetchLike, HttpClient } from "./http-client";
 import {
   type MakeSocket,
@@ -128,16 +129,6 @@ function failureMessage(cause: unknown): string {
   return typeof cause === "string" && cause.length > 0
     ? cause
     : "credential exchange failed";
-}
-
-function upsertById<T>(items: T[], item: T, id: (candidate: T) => string): T[] {
-  const index = items.findIndex((candidate) => id(candidate) === id(item));
-  if (index === -1) {
-    return [...items, item];
-  }
-  const next = items.slice();
-  next[index] = item;
-  return next;
 }
 
 /**

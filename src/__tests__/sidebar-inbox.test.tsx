@@ -27,6 +27,7 @@ import {
   ARCHIVED_INITIAL_COUNT,
   ARCHIVED_PAGE_SIZE,
 } from "../features/thread/thread-sections";
+import { makeHostDescriptor } from "./host-fixtures";
 
 const platformHarness = vi.hoisted(() => ({ mode: "web" as "tauri" | "web" }));
 
@@ -55,31 +56,7 @@ const HOST_ID = "local-host";
 const NO_PROJECT_ID = "no-project";
 
 function descriptor(): HostDescriptor {
-  return {
-    host_id: HOST_ID,
-    display_name: "Local Host",
-    kind: "local_embedded",
-    os: "darwin",
-    arch: "arm64",
-    server_version: "0.1.0",
-    protocol_version: 1,
-    min_compatible_protocol: 1,
-    available_providers: [],
-    capabilities: {
-      supports_pty: false,
-      supports_steering: true,
-      supports_queued_messages: true,
-      supports_paginated_diff: false,
-      supports_attachments: false,
-      max_attachment_bytes: 0,
-      supports_sdk_bridge: false,
-      supports_remote_fs: false,
-      supports_diagnostics: false,
-      supports_pr_sync: false,
-      supports_handoff: false,
-      supports_issue_sync: false,
-    },
-  };
+  return makeHostDescriptor({ host_id: HOST_ID });
 }
 
 function project(projectId: string, name: string): Project {

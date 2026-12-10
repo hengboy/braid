@@ -57,6 +57,7 @@ import { Composer, type ComposerProps } from "../features/thread/Composer";
 import { QueueBar } from "../features/thread/QueueBar";
 import { PullRequestBadges } from "../features/thread/ThreadWorkspace";
 import { VirtualTimeline } from "../features/thread/VirtualTimeline";
+import { makeHostDescriptor } from "./host-fixtures";
 
 /** Public-surface contract tests for REQ-010 / REQ-011 (AC-017..AC-020). */
 type AnyRecord = Record<string, unknown>;
@@ -187,31 +188,17 @@ function bareResult(method: string, command: AnyRecord): AnyRecord {
 }
 
 function descriptor(): HostDescriptor {
-  return {
+  return makeHostDescriptor({
     host_id: HOST,
     display_name: "Local",
-    kind: "local_embedded",
-    os: "darwin",
-    arch: "arm64",
     server_version: "1",
-    protocol_version: 1,
-    min_compatible_protocol: 1,
-    available_providers: [],
     capabilities: {
       supports_pty: true,
-      supports_steering: true,
-      supports_queued_messages: true,
       supports_paginated_diff: true,
       supports_attachments: true,
       max_attachment_bytes: 1_000_000,
-      supports_sdk_bridge: false,
-      supports_remote_fs: false,
-      supports_diagnostics: false,
-      supports_pr_sync: false,
-      supports_handoff: false,
-      supports_issue_sync: false,
     },
-  };
+  });
 }
 
 function projectFixture(overrides: Partial<Project> = {}): Project {

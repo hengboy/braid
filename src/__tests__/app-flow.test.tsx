@@ -58,6 +58,7 @@ import {
 import { App } from "../app/App";
 import { AppProviders } from "../app/providers";
 import { AgentLogo } from "../components/agentic/agent-logo";
+import { makeHostDescriptor } from "./host-fixtures";
 
 const platformHarness = vi.hoisted(() => ({
   mode: "web" as "tauri" | "web",
@@ -169,36 +170,15 @@ function hostDescriptor(): HostDescriptor {
   opencode.display_name = "opencode";
   const acp = providerSummary("acp-custom");
   acp.display_name = "My ACP Agent";
-  return {
+  return makeHostDescriptor({
     host_id: HOST_ID,
-    display_name: "Local Host",
-    kind: "local_embedded",
-    os: "darwin",
-    arch: "arm64",
-    server_version: "0.1.0",
-    protocol_version: 1,
-    min_compatible_protocol: 1,
     available_providers: [
       providerSummary("codex"),
       providerSummary("claude"),
       opencode,
       acp,
     ],
-    capabilities: {
-      supports_pty: false,
-      supports_steering: true,
-      supports_queued_messages: true,
-      supports_paginated_diff: false,
-      supports_attachments: false,
-      max_attachment_bytes: 0,
-      supports_sdk_bridge: false,
-      supports_remote_fs: false,
-      supports_diagnostics: false,
-      supports_pr_sync: false,
-      supports_handoff: false,
-      supports_issue_sync: false,
-    },
-  };
+  });
 }
 
 /**

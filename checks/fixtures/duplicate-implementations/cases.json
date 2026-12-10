@@ -1,0 +1,36 @@
+{
+  "cases": [
+    {
+      "name": "two server modules carry the same download hardening body",
+      "files": {
+        "crates/braid-server/src/api_attachments.rs": "fn harden(headers: &mut HeaderMap) {\n    headers.insert(header::X_CONTENT_TYPE_OPTIONS, HeaderValue::from_static(\"nosniff\"));\n    headers.insert(header::CONTENT_SECURITY_POLICY, HeaderValue::from_static(\"sandbox\"));\n    headers.insert(header::CONTENT_DISPOSITION, attachment_disposition(&filename));\n}\n",
+        "crates/braid-server/src/api_files.rs": "fn harden(headers: &mut HeaderMap) {\n    headers.insert(header::X_CONTENT_TYPE_OPTIONS, HeaderValue::from_static(\"nosniff\"));\n    headers.insert(header::CONTENT_SECURITY_POLICY, HeaderValue::from_static(\"sandbox\"));\n    headers.insert(header::CONTENT_DISPOSITION, attachment_disposition(&filename));\n}\n"
+      },
+      "expect": {
+        "exit": 1,
+        "findings": ["duplicate-implementation"]
+      }
+    },
+    {
+      "name": "two different bodies are independent implementations",
+      "files": {
+        "crates/braid-server/src/api_attachments.rs": "fn harden(headers: &mut HeaderMap) {\n    headers.insert(header::X_CONTENT_TYPE_OPTIONS, HeaderValue::from_static(\"nosniff\"));\n    headers.insert(header::CONTENT_SECURITY_POLICY, HeaderValue::from_static(\"sandbox\"));\n    headers.insert(header::CONTENT_DISPOSITION, attachment_disposition(&filename));\n}\n",
+        "crates/braid-server/src/api_files.rs": "fn harden(headers: &mut HeaderMap) {\n    headers.insert(header::X_CONTENT_TYPE_OPTIONS, HeaderValue::from_static(\"nosniff\"));\n    headers.insert(header::CONTENT_SECURITY_POLICY, HeaderValue::from_static(\"no-referrer\"));\n    headers.insert(header::CONTENT_DISPOSITION, attachment_disposition(&filename));\n}\n"
+      },
+      "expect": {
+        "exit": 0,
+        "findings": []
+      }
+    },
+    {
+      "name": "a helper repeated inside one file is not a second implementation",
+      "files": {
+        "crates/braid-server/src/api_files.rs": "fn harden(headers: &mut HeaderMap) {\n    headers.insert(header::X_CONTENT_TYPE_OPTIONS, HeaderValue::from_static(\"nosniff\"));\n    headers.insert(header::CONTENT_SECURITY_POLICY, HeaderValue::from_static(\"sandbox\"));\n    headers.insert(header::CONTENT_DISPOSITION, attachment_disposition(&filename));\n}\n\nfn harden_again(headers: &mut HeaderMap) {\n    headers.insert(header::X_CONTENT_TYPE_OPTIONS, HeaderValue::from_static(\"nosniff\"));\n    headers.insert(header::CONTENT_SECURITY_POLICY, HeaderValue::from_static(\"sandbox\"));\n    headers.insert(header::CONTENT_DISPOSITION, attachment_disposition(&filename));\n}\n"
+      },
+      "expect": {
+        "exit": 0,
+        "findings": []
+      }
+    }
+  ]
+}

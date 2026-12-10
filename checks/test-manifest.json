@@ -25,7 +25,9 @@
     "suite.test.js",
     "suppressions.test.js",
     "inventory.test.js",
-    "escape.test.js"
+    "escape.test.js",
+    "duplicate-implementations.test.js",
+    "inline-host-descriptor.test.js"
   ],
   "fixtures": {
     "arch-boundaries": {
@@ -48,7 +50,13 @@
     },
     "escape-dismissal": {
       "min_cases": 3
+    },
+    "duplicate-implementations": {
+      "min_cases": 3
+    },
+    "inline-host-descriptor": {
+      "min_cases": 3
     }
   },
-  "min_incidents": 4
+  "min_incidents": 6
 }

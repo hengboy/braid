@@ -149,6 +149,30 @@
       "review_by": "2027-12-09"
     },
     {
+      "id": "duplicate-implementations",
+      "kind": "rule",
+      "tier": "fast",
+      "module": "checks/rules/duplicate-implementations.js",
+      "max_blind_spots": 0,
+      "covers": "One implementation per concept across product modules",
+      "blind": "Cannot see a duplicate expressed with different identifiers, one split across non-function declarations, or the provider adapters that keep private per-provider session tables.",
+      "owner": "backend",
+      "invariant": "No function body of at least 180 characters appears verbatim in two different product files; a shared concept lives in the module that owns it and is imported elsewhere.",
+      "review_by": "2027-12-09"
+    },
+    {
+      "id": "inline-host-descriptor",
+      "kind": "rule",
+      "tier": "fast",
+      "module": "checks/rules/inline-host-descriptor.js",
+      "max_blind_spots": 0,
+      "covers": "Host descriptor fixtures compile through one typed factory",
+      "blind": "Cannot see a descriptor assembled outside src/__tests__ or one that omits the full capability marker.",
+      "owner": "frontend",
+      "invariant": "No root Vitest file outside src/__tests__/host-fixtures.ts declares a full HostCapabilities literal; tests pass only overrides to makeHostDescriptor.",
+      "review_by": "2027-12-09"
+    },
+    {
       "id": "test-inventory-fast",
       "kind": "command",
       "tier": "fast",

@@ -1,0 +1,10 @@
+{
+  "name": "a protocol capability addition had to be patched into every inline host descriptor fixture",
+  "check": "inline-host-descriptor",
+  "files": {
+    "src/__tests__/host.test.tsx": "import type { HostDescriptor } from \"@braid/protocol-ts\";\n\nfunction hostDescriptor(): HostDescriptor {\n  return {\n    host_id: \"local-host\",\n    display_name: \"Local Host\",\n    kind: \"local_embedded\",\n    os: \"darwin\",\n    arch: \"arm64\",\n    server_version: \"0.1.0\",\n    protocol_version: 1,\n    min_compatible_protocol: 1,\n    available_providers: [],\n    capabilities: {\n      supports_pty: false,\n      supports_steering: true,\n      supports_queued_messages: true,\n      supports_paginated_diff: false,\n      supports_attachments: false,\n      max_attachment_bytes: 0,\n      supports_sdk_bridge: false,\n      supports_remote_fs: false,\n      supports_diagnostics: false,\n      supports_pr_sync: false,\n      supports_handoff: false,\n      supports_issue_sync: false,\n    },\n  };\n}\n"
+  },
+  "expect": {
+    "findings": ["inline-host-descriptor"]
+  }
+}

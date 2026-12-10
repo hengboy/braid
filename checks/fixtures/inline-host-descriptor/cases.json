@@ -1,0 +1,34 @@
+{
+  "cases": [
+    {
+      "name": "a test spells out the full host capability block",
+      "files": {
+        "src/__tests__/host.test.tsx": "const descriptor = {\n  host_id: \"local-host\",\n  capabilities: {\n    supports_pty: false,\n    supports_steering: true,\n    supports_queued_messages: true,\n    supports_paginated_diff: false,\n    supports_attachments: false,\n    max_attachment_bytes: 0,\n    supports_sdk_bridge: false,\n    supports_remote_fs: false,\n    supports_diagnostics: false,\n    supports_pr_sync: false,\n    supports_handoff: false,\n    supports_issue_sync: false,\n  },\n};\n"
+      },
+      "expect": {
+        "exit": 1,
+        "findings": ["inline-host-descriptor"]
+      }
+    },
+    {
+      "name": "the shared fixture factory keeps a capability override clean",
+      "files": {
+        "src/__tests__/host.test.tsx": "const descriptor = makeHostDescriptor({\n  host_id: \"local-host\",\n  capabilities: { supports_pty: true, max_attachment_bytes: 4 },\n});\n"
+      },
+      "expect": {
+        "exit": 0,
+        "findings": []
+      }
+    },
+    {
+      "name": "a test mutating one capability is not a full literal",
+      "files": {
+        "src/__tests__/host.test.tsx": "descriptor.capabilities.supports_sdk_bridge = true;\ndescriptor.capabilities.max_attachment_bytes = 4;\n"
+      },
+      "expect": {
+        "exit": 0,
+        "findings": []
+      }
+    }
+  ]
+}

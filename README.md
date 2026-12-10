@@ -696,7 +696,9 @@ match. Hooks are opt-in: `pre-commit` runs the fast tier, `commit-msg` rejects a
 subject, and the fast `commit-message` check validates the CI push or pull-request range; a push
 runs no local full gate, and CI remains authoritative. The fast `notes-pairing` check rejects an
 incomplete note triplet or a stale bilingual-pair hash, and the fast `escape-dismissal` rule rejects a
-global keydown listener that handles Escape itself. Before the gate, `ci.yml` frees the runner image's unused
+global keydown listener that handles Escape itself. The fast `duplicate-implementations` rule rejects a
+function body that appears verbatim in two product files, and `inline-host-descriptor` keeps host
+capability fixtures in one typed factory so a protocol field is added once. Before the gate, `ci.yml` frees the runner image's unused
 preinstalled SDKs and prints `df -h /`, so the Rust suite keeps disk headroom on `ubuntu-latest`. `checks/test-manifest.json`
 pins the minimum Rust, desktop, root Vitest and client-runtime totals with ignored and pending
 ceilings, so a new suite raises the floor in the same change. The separate

@@ -9,6 +9,7 @@ import userEvent from "@testing-library/user-event";
 import { describe, expect, it, vi } from "vitest";
 import { filterAgentExtensions } from "@/features/thread/agentExtensions";
 import { Composer } from "@/features/thread/Composer";
+import { makeHostDescriptor } from "./host-fixtures";
 
 function providerSummary(
   providerId: string,
@@ -50,15 +51,10 @@ function providerSummary(
 }
 
 function descriptor(): HostDescriptor {
-  return {
+  return makeHostDescriptor({
     host_id: "host-1",
     display_name: "Local",
-    kind: "local_embedded",
-    os: "darwin",
-    arch: "arm64",
     server_version: "1",
-    protocol_version: 1,
-    min_compatible_protocol: 1,
     available_providers: [
       providerSummary("codex", "Codex", "codex-model-1", "Codex Model", true),
       providerSummary(
@@ -71,19 +67,11 @@ function descriptor(): HostDescriptor {
     ],
     capabilities: {
       supports_pty: true,
-      supports_steering: true,
-      supports_queued_messages: true,
       supports_paginated_diff: true,
       supports_attachments: true,
       max_attachment_bytes: 1_000_000,
-      supports_sdk_bridge: false,
-      supports_remote_fs: false,
-      supports_diagnostics: false,
-      supports_pr_sync: false,
-      supports_handoff: false,
-      supports_issue_sync: false,
     },
-  };
+  });
 }
 
 function threadFixture(overrides: Partial<Thread> = {}): Thread {

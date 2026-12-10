@@ -23,6 +23,7 @@ import type {
   Workspace,
 } from "@braid/protocol-ts";
 import { createStore, type StoreApi } from "zustand/vanilla";
+import { upsertById } from "./collections";
 import { isRecord } from "./record";
 
 /** Stable identifier of one connected host. */
@@ -630,16 +631,6 @@ function withoutHotSnapshot(host: HostState, threadId: string): HostState {
   const hotByThread = { ...host.hotByThread };
   delete hotByThread[threadId];
   return { ...host, hotByThread };
-}
-
-function upsertById<T>(items: T[], item: T, id: (candidate: T) => string): T[] {
-  const index = items.findIndex((candidate) => id(candidate) === id(item));
-  if (index === -1) {
-    return [...items, item];
-  }
-  const next = items.slice();
-  next[index] = item;
-  return next;
 }
 
 /**

@@ -64,8 +64,9 @@ fails the check and prints the blind-spot diagnostics alongside any findings.
 
 - `fast` — formatting, lint, types, registry/suite/unit-test self-checks,
   documentation surface check, commit-subject language, note-pair consistency,
-  native IPC contract rule, Escape-dismissal ownership, suppression budget
-  governance and static test inventory checks. It stays cheap enough for a pre-commit hook and the inner
+  native IPC contract rule, Escape-dismissal ownership, single-implementation
+  ownership, host-descriptor fixture ownership, suppression budget governance
+  and static test inventory checks. It stays cheap enough for a pre-commit hook and the inner
   loop.
 - `full` — fast tier plus Rust and frontend tests, Clippy, the production
   build, protocol drift, strict architecture boundaries and live test inventory
@@ -375,8 +376,46 @@ Its fixture is `checks/fixtures/escape-dismissal/cases.json` and the recorded
 escaped defect is
 `checks/incidents/2026-12-09-raw-escape-listener/case.json`.
 
-## Suppression governance rule
+## Duplicate implementation rule
 
+`duplicate-implementations` (`checks/rules/duplicate-implementations.js`) keeps
+one implementation per concept. It extracts Rust `fn` bodies and TypeScript
+`function` and arrow-function bodies from product source, blanks comments and
+string contents for brace matching, normalizes whitespace, and groups bodies of
+at least 180 characters. A body that appears verbatim in two different files is
+one finding; the message names both `path:line` locations and says to keep one
+implementation in the module that owns the concept and import it instead.
+
+Test helpers, `#[cfg(test)]` modules, generated declarations and the provider
+adapters are out of scope. The adapters keep parallel private per-provider
+session tables by design, so one provider's lifecycle cannot constrain another.
+The rule runs whole-repository, so a duplicate cannot hide in an unchanged file
+beside a changed copy.
+
+Its fixture is `checks/fixtures/duplicate-implementations/cases.json` and the
+recorded escaped defect is
+`checks/incidents/2026-12-09-duplicated-download-headers/case.json`.
+
+## Host descriptor fixture rule
+
+`inline-host-descriptor` (`checks/rules/inline-host-descriptor.js`) keeps host
+capability defaults in one typed place. A full `HostCapabilities` literal in a
+root Vitest file has to be edited again whenever the protocol adds a capability
+field; the previous `supports_issue_sync` addition had to patch several
+fixtures. `src/__tests__/host-fixtures.ts` exports `makeHostDescriptor` and a
+`defaultHostCapabilities` object with a `satisfies HostDescriptor["capabilities"]`
+clause, so a new protocol field becomes one compile error in one file.
+
+The rule scans `src/__tests__` for a `supports_sdk_bridge:` literal, which marks
+a full host capability block, and allows only the shared fixture module. Tests
+may still override individual capabilities by passing `capabilities` to
+`makeHostDescriptor`, or mutate one field on the returned descriptor.
+
+Its fixture is `checks/fixtures/inline-host-descriptor/cases.json` and the
+recorded escaped defect is
+`checks/incidents/2026-12-09-inline-host-descriptor-drift/case.json`.
+
+## Suppression governance rule
 `suppressions` (`checks/rules/suppressions.js`) audits lint suppressions,
 typechecker ignores, skipped or ignored tests and `biome.json` exclusion globs
 against the budgeted allowlist in `checks/suppressions.json`. It always runs

@@ -27,6 +27,7 @@ import userEvent from "@testing-library/user-event";
 import { beforeEach, describe, expect, it, type Mock, vi } from "vitest";
 import { App } from "../app/App";
 import { AppProviders } from "../app/providers";
+import { makeHostDescriptor } from "./host-fixtures";
 
 /**
  * The integration suite drives the ordinary workbench against the established app-level fake
@@ -105,31 +106,10 @@ function providerSummary(providerId: string): ProviderSummary {
 }
 
 function hostDescriptor(): HostDescriptor {
-  return {
+  return makeHostDescriptor({
     host_id: HOST_ID,
-    display_name: "Local Host",
-    kind: "local_embedded",
-    os: "darwin",
-    arch: "arm64",
-    server_version: "0.1.0",
-    protocol_version: 1,
-    min_compatible_protocol: 1,
     available_providers: [providerSummary("codex")],
-    capabilities: {
-      supports_pty: false,
-      supports_steering: true,
-      supports_queued_messages: true,
-      supports_paginated_diff: false,
-      supports_attachments: false,
-      max_attachment_bytes: 0,
-      supports_sdk_bridge: false,
-      supports_remote_fs: false,
-      supports_diagnostics: false,
-      supports_pr_sync: false,
-      supports_issue_sync: false,
-      supports_handoff: false,
-    },
-  };
+  });
 }
 
 function project(): Project {
