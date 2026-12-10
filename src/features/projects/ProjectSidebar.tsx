@@ -55,6 +55,8 @@ export type ProjectSidebarProps = {
   /** Archived threads across every project and the hidden scratch space. */
   archivedThreads?: Thread[];
   storedArchivedThreads?: Thread[];
+  /** Thread ids whose last run finished and whose card has not been opened. */
+  doneThreadIds?: ReadonlySet<string>;
   /** Flat thread list used when `threadsByProject` is not supplied. */
   threads?: Thread[];
   selectedProjectId: string | null;
@@ -107,6 +109,7 @@ export function ProjectSidebar({
   noProjectProject,
   archivedThreads,
   storedArchivedThreads,
+  doneThreadIds,
   selectedProjectId,
   selectedThreadId,
   onSelectThread,
@@ -314,6 +317,7 @@ export function ProjectSidebar({
         noProjectProject={noProjectProject}
         archivedThreads={archivedThreads}
         storedArchivedThreads={storedArchivedThreads}
+        doneThreadIds={doneThreadIds}
         onArchiveThread={onArchiveThread}
         onUnarchiveThread={onUnarchiveThread}
         onRenameThread={onRenameThread}

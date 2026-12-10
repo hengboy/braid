@@ -97,6 +97,8 @@ export type ThreadListColumnProps = {
   archivedThreads?: Thread[];
   /** Locally committed archived rows when the host has no archive route. */
   storedArchivedThreads?: Thread[];
+  /** Thread ids whose last run finished and whose card has not been opened. */
+  doneThreadIds?: ReadonlySet<string>;
   onPinThread?: (threadId: string) => void;
   onUnpinThread?: (threadId: string) => void;
   onSnoozeThreads?: (threadIds: string[], snoozedUntil: number) => void;
@@ -155,10 +157,12 @@ function SectionHeader({ title, count, dot }: SectionHeaderProps) {
 /**
  * Sidebar thread list. Active conversations are grouped under collapsible
  * project headers (with No Project last only when non-empty) and ordered
- * pinned-then-newest-first within each group. Grouped cards omit the redundant
- * project label while cross-project Snoozed and fixed Archived sections retain
- * full three-row cards; every card's hover detail card shows its branch and
- * separate Model and Reasoning effort rows.
+ * pinned-then-newest-first within each group. In-flight conversations leave
+ * their project for one Working section below the groups, newest first.
+ * Grouped cards omit the redundant project label while cross-project Working,
+ * Snoozed and fixed Archived sections retain full three-row cards; every card's
+ * hover detail card shows its branch and separate Model and Reasoning effort
+ * rows.
  */
 export function ThreadListColumn({
   projects = [],
@@ -184,6 +188,7 @@ export function ThreadListColumn({
   noProjectProject,
   archivedThreads,
   storedArchivedThreads,
+  doneThreadIds,
   onPinThread,
   onUnpinThread,
   onSnoozeThreads,
@@ -281,9 +286,14 @@ export function ThreadListColumn({
   );
 
   const allActiveThreads = useMemo(
-    () => projectGroups.groups.flatMap((group) => group.threads),
-    [projectGroups.groups],
+    () => [
+      ...projectGroups.groups.flatMap((group) => group.threads),
+      ...projectGroups.working,
+    ],
+    [projectGroups.groups, projectGroups.working],
   );
+
+  const workingThreads = projectGroups.working;
 
   const snoozedThreads = projectGroups.snoozed;
 
@@ -390,6 +400,7 @@ export function ThreadListColumn({
           thread.snoozed_until > snoozeNowMs
         }
         statusDot={statusDot(thread)}
+        done={doneThreadIds?.has(thread.thread_id) ?? false}
         renameRequest={
           renameRequest?.threadId === thread.thread_id
             ? renameRequest.nonce
@@ -699,6 +710,22 @@ export function ThreadListColumn({
             />
             {snoozedThreads.map((thread) =>
               renderThreadRow(thread, projectForThread(thread), snoozedThreads),
+            )}
+          </section>
+        )}
+        {workingThreads.length === 0 ? null : (
+          <section
+            aria-label="Working"
+            data-inbox-section="working"
+            className="flex flex-col gap-1.5"
+          >
+            <SectionHeader
+              title="Working"
+              count={workingThreads.length}
+              dot={highestPriorityDot(workingThreads)}
+            />
+            {workingThreads.map((thread) =>
+              renderThreadRow(thread, projectForThread(thread), workingThreads),
             )}
           </section>
         )}

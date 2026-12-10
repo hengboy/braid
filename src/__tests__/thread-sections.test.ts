@@ -16,8 +16,8 @@ import {
 /**
  * Public classification contract for the project-grouped sidebar. The module
  * must export `buildProjectGroups(projects, threads, { nowMs })`, returning one
- * group per visible project plus global `snoozed` and `archived` lists, and keep
- * the status-dot and Archived-pagination helpers.
+ * group per visible project plus global `working`, `snoozed` and `archived`
+ * lists, and keep the status-dot and Archived-pagination helpers.
  */
 const NOW = 2_000_000;
 
@@ -129,11 +129,11 @@ describe("project-grouped thread sections", () => {
       "pinned-new",
       "pinned-old",
       "newest",
-      "working",
       "older",
     ]);
-    expect(alpha.count).toBe(5);
-    expect(alpha.statusDot).toBe("accent");
+    expect(alpha.count).toBe(4);
+    expect(alpha.statusDot).toBe("none");
+    expect(ids(result.working)).toEqual(["working"]);
     expect(ids(at(result.groups, 1).threads)).toEqual(["beta"]);
     expect(at(result.groups, 1).count).toBe(1);
     expect(
@@ -246,6 +246,7 @@ describe("project-grouped thread sections", () => {
   it("handles a host with no projects and no threads", () => {
     const result = buildProjectGroups([], [], { nowMs: NOW });
     expect(result.groups).toEqual([]);
+    expect(result.working).toEqual([]);
     expect(result.snoozed).toEqual([]);
     expect(result.archived).toEqual([]);
   });
