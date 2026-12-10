@@ -674,33 +674,19 @@ describe("session detail integration", () => {
       "notes.txt",
     );
 
-    // A two-field question answers from the sticky panel above the composer.
+    // A two-field question answers from the sticky panel above the composer,
+    // one question at a time.
     const firstQuestion = await screen.findByText(
       "Which environment should deploy?",
     );
-    const secondQuestion = screen.getByText("Explain the rollout rationale");
-    const progress = screen
-      .getAllByText(/\d+\s*(?:of|\/)\s*2/i)
-      .at(0) as HTMLElement;
-    const panel = (() => {
-      let candidate: HTMLElement | null = firstQuestion as HTMLElement;
-      while (candidate) {
-        if (
-          candidate.contains(firstQuestion) &&
-          candidate.contains(secondQuestion) &&
-          candidate.contains(progress)
-        ) {
-          return candidate;
-        }
-        candidate = candidate.parentElement;
-      }
-      throw new Error("question panel container is missing");
-    })();
+    const panel = firstQuestion.closest("[data-questionnaire]") as HTMLElement;
+    expect(panel).not.toBeNull();
+    expect(screen.queryByText("Explain the rollout rationale")).toBeNull();
     expect(panel.textContent).toContain("Production");
     await user.click(within(panel).getByRole("button", { name: "Production" }));
-    const rationale = within(panel)
-      .getAllByRole("textbox")
-      .at(-1) as HTMLElement;
+    await user.click(within(panel).getByRole("button", { name: /next/i }));
+    await screen.findByText("Explain the rollout rationale");
+    const rationale = within(panel).getByRole("textbox");
     await user.type(rationale, "because it is safe");
     await user.click(within(panel).getByRole("button", { name: /submit/i }));
 

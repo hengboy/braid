@@ -1,6 +1,6 @@
 import type { Approval, ApprovalDecision } from "@braid/protocol-ts";
-import { Card, CardContent, CardHeader, CardTitle } from "../ui/card";
-import { QuestionnaireFields } from "./questionnaire-card";
+import { MessageCircleQuestion } from "lucide-react";
+import { QuestionnaireFields, readQuestionnaire } from "./questionnaire-card";
 
 export type PendingQuestionPanelProps = {
   approval: Approval;
@@ -14,27 +14,41 @@ export type PendingQuestionPanelProps = {
  * Sticky question surface above the composer. A pending `user_input_question`
  * renders here and nowhere else, so the answer stays reachable while the
  * reader scrolls the conversation. The panel owns no scroll container of its
- * own: the timeline remains the only primary scroller of the workspace.
+ * own: the timeline remains the only primary scroller of the workspace. It is
+ * worded as the agent talking to the reader, and it renders one question step
+ * at a time so a multi-question request never becomes a long form.
  */
 export function PendingQuestionPanel({
   approval,
   onRespond,
   error,
 }: PendingQuestionPanelProps) {
+  const { fields } = readQuestionnaire(approval);
   return (
-    <Card className="mb-2 border-warning/60 bg-warning-surface">
-      <CardHeader>
-        <CardTitle>Question from the agent</CardTitle>
-        <span className="text-xs text-muted-foreground">{approval.status}</span>
-      </CardHeader>
-      <CardContent className="flex flex-col gap-2">
-        {error ? (
-          <p role="alert" className="text-xs text-danger">
-            {error}
-          </p>
+    <section
+      aria-label="Question from the agent"
+      className="mb-2 flex flex-col gap-2 rounded-card border border-accent/35 bg-surface-raised p-3"
+    >
+      <div className="flex items-center gap-2">
+        <MessageCircleQuestion
+          aria-hidden="true"
+          className="size-4 shrink-0 text-accent"
+        />
+        <span className="text-xs font-medium text-foreground">
+          The agent has a question
+        </span>
+        {fields.length > 1 ? (
+          <span className="text-2xs text-muted-foreground">
+            Answer one question at a time
+          </span>
         ) : null}
-        <QuestionnaireFields approval={approval} onRespond={onRespond} />
-      </CardContent>
-    </Card>
+      </div>
+      {error ? (
+        <p role="alert" className="text-xs text-danger">
+          {error}
+        </p>
+      ) : null}
+      <QuestionnaireFields approval={approval} onRespond={onRespond} />
+    </section>
   );
 }

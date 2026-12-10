@@ -215,8 +215,9 @@ stays text. Code blocks share one on-demand highlighter with copy and wrap contr
 shared lightbox, and a user message above 800 characters collapses. An `http`/`https` image loads
 directly with `referrerPolicy="no-referrer"` under the desktop `img-src 'self' data: blob: https:`
 policy; Braid does not proxy it, so the remote origin still sees the reader's request without a
-referrer. A structured question answers every field in order, and a resolved question remains as a
-history row.
+referrer. A structured question answers one field at a time, each offered option on its own numbered row
+with a recommendation mark and a final custom-answer row, and a resolved question becomes the reader's
+own reply bubble in the conversation.
 
 A subagent is a parent-stream projection, not a child thread: its run summary rides the parent
 snapshot, its ordered items are read through `subagent_history`, its progress is a snapshot string
@@ -389,11 +390,11 @@ unsupported control is hidden or refused rather than offered as a no-op.
 An approval is persisted before it is announced, so a client that connects later still sees it. The
 decision travels back through the same command path, is committed, and only then wakes the blocked
 turn through the in-memory router; the first decision wins and later duplicates are inert.
-A structured question answers every field in order through `ApprovalDecision.answers`, with the
+A structured question answers one field at a time through `ApprovalDecision.answers`, with the
 legacy single `answer` kept for a one-field payload; the pending question lives in the sticky panel
 above the composer, while the approval inbox uses the same field editor and the resolution writes a
-history activity. A child approval carries `subagent_id` and appears only in its subagent pane, so
-the parent inline approval path never mixes two runs.
+reply activity that renders as the reader's own bubble. A child approval carries `subagent_id` and
+appears only in its subagent pane, so the parent inline approval path never mixes two runs.
 
 Cancellation and steering reuse that path. A stopping turn, a slash command and a provider switch
 can never merge into the running turn, so the dispatch policy queues them instead. Because the
