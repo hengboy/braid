@@ -2425,13 +2425,8 @@ describe("Braid workbench app flow", () => {
     });
     const breadcrumbProject = within(workspace).getAllByText("braid")[0]!;
     const breadcrumbTitle = within(workspace).getByText("Auth refactor");
-    const status = within(workspace).getByText("Idle");
     expect(
       breadcrumbProject.compareDocumentPosition(breadcrumbTitle) &
-        Node.DOCUMENT_POSITION_FOLLOWING,
-    ).toBeTruthy();
-    expect(
-      breadcrumbTitle.compareDocumentPosition(status) &
         Node.DOCUMENT_POSITION_FOLLOWING,
     ).toBeTruthy();
     expect(
@@ -3266,7 +3261,7 @@ describe("Braid workbench app flow", () => {
       screen.getByRole("button", { name: "Resume queue" }),
     ).toBeInTheDocument();
 
-    // Thread status now lives in the workspace top bar, not the sidebar card.
+    // Selecting a sidebar thread swaps the workspace to that thread.
     const sidebar = screen.getByRole("complementary", { name: /projects/i });
     await user.click(
       within(sidebar).getByRole("button", { name: "Stopped work" }),
@@ -3274,7 +3269,7 @@ describe("Braid workbench app flow", () => {
     expect(
       within(
         screen.getByRole("region", { name: /thread workspace/i }),
-      ).getByText("Interrupted"),
+      ).getByText("Turn interrupted"),
     ).toBeInTheDocument();
     await user.click(
       within(sidebar).getByRole("button", { name: "Auth work" }),
@@ -3282,7 +3277,7 @@ describe("Braid workbench app flow", () => {
     expect(
       within(
         screen.getByRole("region", { name: /thread workspace/i }),
-      ).getByText("Authentication required"),
+      ).getByText("Provider sign-in required"),
     ).toBeInTheDocument();
   });
 

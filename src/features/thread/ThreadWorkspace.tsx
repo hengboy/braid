@@ -33,7 +33,6 @@ import { Composer, type ComposerDraft, type ContextChip } from "./Composer";
 import { resolveComposerDefaults } from "./composerDefaults";
 import { QueueBar } from "./QueueBar";
 import { SubagentPanel } from "./SubagentPanel";
-import { type StatusDot, statusDot } from "./thread-sections";
 import { VirtualTimeline } from "./VirtualTimeline";
 
 export type ThreadWorkspaceProps = {
@@ -151,12 +150,6 @@ export type ThreadWorkspaceProps = {
   onComposerDefaultsChange?: (defaults: ComposerDefaultPreferences) => void;
 };
 
-const STATUS_DOT_CLASS: Record<Exclude<StatusDot, "none">, string> = {
-  danger: "bg-danger",
-  warning: "bg-warning",
-  accent: "bg-accent",
-};
-
 const THREAD_STATUS: Record<
   ThreadStatus,
   { label: string; tone: "neutral" | "info" | "success" | "warning" | "danger" }
@@ -171,7 +164,7 @@ const THREAD_STATUS: Record<
   unknown: { label: "Unknown", tone: "neutral" },
 };
 
-/** Thread status label shared by the thread column and the workspace header. */
+/** Thread status label used by status-driven surfaces such as previews. */
 export function ThreadStatusBadge({ status }: { status: ThreadStatus }) {
   const descriptor = THREAD_STATUS[status] ?? THREAD_STATUS.unknown;
   return <Badge tone={descriptor.tone}>{descriptor.label}</Badge>;
@@ -624,7 +617,6 @@ export function ThreadWorkspace({
     workspace?.kind === "worktree" && workspace.worktree_path
       ? checkoutName(workspace.worktree_path)
       : "";
-  const dot = statusDot(thread);
   // Only a provider that advertises session forking can fork this thread; an
   // absent bit from an older host keeps the action disabled.
   const forkSupported = Boolean(
@@ -709,22 +701,6 @@ export function ThreadWorkspace({
                 <h1 className="min-w-0 truncate text-sm font-semibold">
                   {thread.title.trim() || "New thread"}
                 </h1>
-                {dot === "none" ? (
-                  <span
-                    aria-hidden="true"
-                    data-testid="thread-status-dot"
-                    className="size-1.5 shrink-0"
-                  />
-                ) : (
-                  <span
-                    aria-hidden="true"
-                    data-testid="thread-status-dot"
-                    className={`size-1.5 shrink-0 rounded-full ${STATUS_DOT_CLASS[dot]}`}
-                  />
-                )}
-                <span className="shrink-0 text-xs text-muted-foreground">
-                  {THREAD_STATUS[thread.status]?.label ?? "Unknown"}
-                </span>
                 {!hiddenSpace && workspaceBranch ? (
                   <span
                     data-testid="thread-branch"
