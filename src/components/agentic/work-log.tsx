@@ -15,7 +15,7 @@ import {
   Wrench,
   X,
 } from "lucide-react";
-import { useState } from "react";
+import { useEffect, useState } from "react";
 import { cn } from "../../lib/utils";
 import { Button } from "../ui/button";
 import { BlobOutput } from "./blob-output";
@@ -38,6 +38,8 @@ export type WorkLogProps = {
   defaultExpanded?: boolean;
   /** Live active stream mode: keeps the running tool rows lightweight. */
   live?: boolean;
+  /** Current live activity (running tool name). */
+  liveActivity?: string | null;
 };
 
 /** Entries painted on the first page of an expanded work log. */
@@ -478,19 +480,32 @@ export function WorkLog({
   status,
   defaultExpanded = false,
   live = false,
+  liveActivity,
 }: WorkLogProps) {
   const [expanded, setExpanded] = useState(defaultExpanded);
   const [windowStart, setWindowStart] = useState<number | null>(null);
+  // The live fold owns the elapsed clock that used to sit in a status strip.
+  const [liveNow, setLiveNow] = useState(() => Date.now());
+
+  useEffect(() => {
+    if (!live) {
+      return;
+    }
+    setLiveNow(Date.now());
+    const timer = window.setInterval(() => setLiveNow(Date.now()), 1000);
+    return () => window.clearInterval(timer);
+  }, [live]);
 
   const trimmedReasoning = reasoning?.trim() || "";
   const hasReasoning = trimmedReasoning.length > 0;
 
-  if (tools.length === 0 && !hasReasoning) {
+  if (!live && tools.length === 0 && !hasReasoning) {
     return null;
   }
 
   const ordered = chronological(tools);
   const total = ordered.length;
+  const expandable = hasReasoning || total > 0;
   const initialStart = Math.max(0, total - PAGE_SIZE);
   const start =
     windowStart === null ? initialStart : Math.min(windowStart, initialStart);
@@ -499,10 +514,18 @@ export function WorkLog({
   const counts = collectCounts(tools);
   const parts = summaryParts(counts).join(" · ");
   const summaryText = naturalSummary(counts, hasReasoning);
-  const duration = elapsedDuration(tools, startedAt, finishedAt);
+  const duration = elapsedDuration(
+    tools,
+    startedAt,
+    finishedAt ?? (live ? liveNow : null),
+  );
   const isStopped = status === "cancelled" || status === "interrupted";
+  // A sub-second live span would flicker "Working for 0ms"; wait for a full tick.
+  const liveDuration = duration && !duration.endsWith("ms") ? duration : null;
   const foldTitle = live
-    ? summaryText || "Working"
+    ? liveDuration
+      ? `Working for ${liveDuration}`
+      : "Working"
     : isStopped
       ? duration
         ? `Stopped after ${duration}`
@@ -515,23 +538,37 @@ export function WorkLog({
 
   return (
     <div className="flex flex-col gap-1" data-work-fold>
-      <div className="border-b border-border/50 pb-1.5">
+      <div className="flex items-center gap-1.5 border-b border-border/50 pb-1.5">
         <button
           type="button"
           data-work-log-summary
-          aria-expanded={expanded}
+          aria-expanded={expandable ? expanded : undefined}
           aria-label={ariaLabel}
-          className="group/work-fold flex w-full items-center gap-1.5 rounded-md px-1 py-0.5 text-left text-sm leading-relaxed text-muted-foreground tabular-nums transition-colors hover:text-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-focus/70"
-          onClick={() => setExpanded((current) => !current)}
+          className="group/work-fold flex min-w-0 flex-1 items-center gap-1.5 rounded-md px-1 py-0.5 text-left text-sm leading-relaxed text-muted-foreground tabular-nums transition-colors hover:text-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-focus/70"
+          onClick={() => {
+            if (expandable) {
+              setExpanded((current) => !current);
+            }
+          }}
         >
           <span className="shrink-0 font-normal">{foldTitle}</span>
-          <ChevronRight
-            aria-hidden="true"
-            className={cn(
-              "size-3.5 shrink-0 text-muted-foreground/75 transition-transform group-hover/work-fold:text-foreground",
-              expanded && "rotate-90",
-            )}
-          />
+          {live && liveActivity ? (
+            <>
+              <span aria-hidden="true" className="shrink-0">
+                ·
+              </span>
+              <span className="min-w-0 truncate">{liveActivity}</span>
+            </>
+          ) : null}
+          {expandable ? (
+            <ChevronRight
+              aria-hidden="true"
+              className={cn(
+                "size-3.5 shrink-0 text-muted-foreground/75 transition-transform group-hover/work-fold:text-foreground",
+                expanded && "rotate-90",
+              )}
+            />
+          ) : null}
           {summaryText && !live ? (
             <span className="ml-auto min-w-0 truncate text-xs text-muted-foreground/70">
               {summaryText}
@@ -539,7 +576,7 @@ export function WorkLog({
           ) : null}
         </button>
       </div>
-      {expanded ? (
+      {expanded && expandable ? (
         <div className="flex flex-col gap-1 py-1">
           {hasReasoning ? (
             <ThoughtEntryRow reasoning={trimmedReasoning} />

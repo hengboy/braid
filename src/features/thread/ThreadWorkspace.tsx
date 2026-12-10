@@ -33,7 +33,6 @@ import { Composer, type ComposerDraft, type ContextChip } from "./Composer";
 import { resolveComposerDefaults } from "./composerDefaults";
 import { QueueBar } from "./QueueBar";
 import { SubagentPanel } from "./SubagentPanel";
-import { ThreadNow } from "./ThreadNow";
 import { type StatusDot, statusDot } from "./thread-sections";
 import { VirtualTimeline } from "./VirtualTimeline";
 
@@ -390,21 +389,6 @@ export function ThreadWorkspace({
     (approval) =>
       approval.kind === "user_input_question" && approval.status === "pending",
   );
-
-  /** Child runs blocked on an approval or input the operator must answer. */
-  const waitingSubagents = useMemo(() => {
-    const ids = new Set(
-      timelineApprovals
-        .filter(
-          (approval) => approval.subagent_id && approval.status === "pending",
-        )
-        .map((approval) => approval.subagent_id as string),
-    );
-    if (ids.size === 0) {
-      return [] as SubagentSummary[];
-    }
-    return subagents.filter((run) => ids.has(run.subagent_id));
-  }, [timelineApprovals, subagents]);
 
   /**
    * Sends one answer on the thread's command channel. A rejected answer stays
@@ -944,23 +928,6 @@ export function ThreadWorkspace({
 
         {openSubagentId ? null : (
           <div className="shrink-0 px-3 pt-2 pb-3 sm:px-4">
-            {running ? (
-              <ThreadNow
-                thread={thread}
-                activeTurn={activeTurn}
-                hot={hot}
-                queuedCount={queuedTurns.length}
-                pendingApprovals={
-                  parentApprovals.filter(
-                    (approval) => approval.status === "pending",
-                  ).length
-                }
-                waitingSubagents={waitingSubagents}
-                onOpenSubagent={setOpenSubagentId}
-                stopping={stoppingActiveTurn}
-                onCancel={cancelCommand}
-              />
-            ) : null}
             {pendingQuestions.map((approval) => (
               <PendingQuestionPanel
                 key={approval.approval_id}
@@ -988,6 +955,7 @@ export function ThreadWorkspace({
               running={running}
               onStop={activeTurn ? stopActiveTurn : undefined}
               stopping={stoppingActiveTurn}
+              onHoldQueue={activeTurn ? () => cancelCommand(true) : undefined}
               onSubmit={onComposerSubmit}
               workspace={workspace}
               hideContextBar={!isFreshThread}

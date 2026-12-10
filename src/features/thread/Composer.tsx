@@ -93,6 +93,8 @@ export type ComposerProps = {
   onStop?: () => void;
   /** Whether the active turn's stop is already in flight. */
   stopping?: boolean;
+  /** Keeps the queue after the in-flight stop. */
+  onHoldQueue?: () => void;
   onSubmit: (draft: ComposerDraft) => void | boolean | Promise<void | boolean>;
   /** Workspace of the thread; a cleaned workspace disables sending. */
   workspace?: Workspace | null;
@@ -412,6 +414,7 @@ export function Composer({
   running,
   onStop,
   stopping = false,
+  onHoldQueue,
   onSubmit,
   workspace,
   branchName,
@@ -473,7 +476,6 @@ export function Composer({
   >([]);
   // Caret position to restore after a selection rewrites the controlled value.
   const [pendingCaret, setPendingCaret] = useState<number | null>(null);
-  const [contextOpen, setContextOpen] = useState(false);
   const [modelOpen, setModelOpen] = useState(false);
   const [permissionsOpen, setPermissionsOpen] = useState(false);
   // The slot whose name and description the popover's detail block shows;
@@ -481,8 +483,6 @@ export function Composer({
   const [permissionDetailMode, setPermissionDetailMode] =
     useState<SupportedPermissionMode | null>(null);
   const [menu, setMenu] = useState<ContextMenu>(null);
-  const [pathInput, setPathInput] = useState("");
-  const [pathError, setPathError] = useState<string | null>(null);
   const [uploadError, setUploadError] = useState<string | null>(null);
   const [modelGroup, setModelGroup] = useState(thread.provider);
   // The model whose effort list the third column shows. Only a click (or a
@@ -506,7 +506,6 @@ export function Composer({
   const projectMenuRef = useRef<HTMLDivElement | null>(null);
   const branchMenuRef = useRef<HTMLDivElement | null>(null);
   const modelMenuRef = useRef<HTMLDivElement | null>(null);
-  const contextMenuRef = useRef<HTMLDivElement | null>(null);
   const permissionsMenuRef = useRef<HTMLDivElement | null>(null);
   const agentsRef = useRef<HTMLDivElement | null>(null);
   const modelsRef = useRef<HTMLDivElement | null>(null);
@@ -537,9 +536,6 @@ export function Composer({
       if (!modelMenuRef.current?.contains(target)) {
         setModelOpen(false);
         setEffortModel(null);
-      }
-      if (!contextMenuRef.current?.contains(target)) {
-        setContextOpen(false);
       }
       if (!permissionsMenuRef.current?.contains(target)) {
         setPermissionsOpen(false);
@@ -676,16 +672,6 @@ export function Composer({
     extensionActive,
     Math.max(visibleExtensions.length - 1, 0),
   );
-  // The first commit can only see the placeholder workspace; the context
-  // picker therefore appears from the next commit, by which point a loaded
-  // inactive workspace is already reflected as disabled.
-  const commits = useRef(0);
-  commits.current += 1;
-  const showContext =
-    workspace == null
-      ? contextChips.length > 0
-      : workspace.kind !== "unknown" || commits.current > 1;
-
   // A different agent loads a different catalog, and its invocation syntax
   // differs too, so the draft never keeps a selection across a switch.
   useEffect(() => {
@@ -928,38 +914,6 @@ export function Composer({
       .catch(() => {
         setUploadError("Could not upload the attachment.");
       });
-  };
-
-  const addContext = (chip: ContextChip) => {
-    const reference = `[${chip.label}](${chip.uri})`;
-    setText((current) =>
-      current.trim().length === 0
-        ? reference
-        : `${current.trimEnd()} ${reference}`,
-    );
-    setContextOpen(false);
-  };
-
-  /** Inserts a typed relative path, rejecting anything outside the checkout. */
-  const addManualPath = () => {
-    const value = pathInput.trim();
-    if (value.length === 0) {
-      setPathError("Enter a relative path.");
-      return;
-    }
-    if (value.startsWith("/") || /^[A-Za-z]:[\\/]/.test(value)) {
-      setPathError("Absolute paths are not allowed; enter a relative path.");
-      return;
-    }
-    if (value.split(/[\\/]/).includes("..")) {
-      setPathError(
-        "Paths containing '..' are not allowed; enter a relative path.",
-      );
-      return;
-    }
-    setPathError(null);
-    setPathInput("");
-    addContext({ label: value, uri: `braid-ctx://v1/file/${value}` });
   };
 
   /** Turns one menu row into a draft chip, removing the typed `/query`. */
@@ -1322,15 +1276,10 @@ export function Composer({
             return;
           }
           const menuWasOpen =
-            menu !== null ||
-            modelOpen ||
-            contextOpen ||
-            permissionsOpen ||
-            extensionOpen;
+            menu !== null || modelOpen || permissionsOpen || extensionOpen;
           setMenu(null);
           setModelOpen(false);
           setEffortModel(null);
-          setContextOpen(false);
           setPermissionsOpen(false);
           setExtensionOpen(false);
           // Consume the key only when a menu actually closed, so an Escape
@@ -1735,40 +1684,6 @@ export function Composer({
           </p>
         ) : null}
 
-        {selectedExtensions.length > 0 ? (
-          <div className="flex flex-wrap items-center gap-1.5">
-            {selectedExtensions.map((entry) => (
-              <span
-                key={`${entry.kind}:${entry.name}`}
-                className="inline-flex max-w-full items-center gap-1 rounded-md border border-border bg-surface-muted px-1.5 py-0.5 text-xs text-foreground"
-              >
-                {entry.kind === "command" ? (
-                  <SquareSlash
-                    aria-hidden="true"
-                    className="size-3 shrink-0 text-muted-foreground"
-                  />
-                ) : (
-                  <Sparkles
-                    aria-hidden="true"
-                    className="size-3 shrink-0 text-muted-foreground"
-                  />
-                )}
-                <span className="max-w-48 truncate" title={entry.name}>
-                  {entry.name}
-                </span>
-                <button
-                  type="button"
-                  aria-label={`Remove ${entry.name}`}
-                  className="rounded-sm text-muted-foreground hover:text-foreground focus-visible:outline-2 focus-visible:outline-offset-1 focus-visible:outline-focus"
-                  onClick={() => removeExtension(entry)}
-                >
-                  <X aria-hidden="true" className="size-3" />
-                </button>
-              </span>
-            ))}
-          </div>
-        ) : null}
-
         <div className="relative" ref={extensionMenuRef}>
           {extensionOpen && extensionsSupported ? (
             <div className="absolute bottom-full left-0 z-30 mb-1.5 max-h-72 w-full min-w-64 overflow-y-auto rounded-md border border-border-strong bg-surface-raised p-1 shadow-2xl">
@@ -1986,77 +1901,6 @@ export function Composer({
                   }}
                 />
               </>
-            ) : null}
-            {showContext ? (
-              <div className="relative" ref={contextMenuRef}>
-                <Button
-                  size="sm"
-                  variant="ghost"
-                  disabled={readOnly}
-                  aria-label="Add context"
-                  className="size-6 justify-center px-0"
-                  aria-haspopup="listbox"
-                  aria-expanded={contextOpen}
-                  onClick={() => setContextOpen((current) => !current)}
-                >
-                  <Plus aria-hidden="true" className="size-3.5" />
-                  <span className="sr-only">Add context</span>
-                </Button>
-                {contextOpen ? (
-                  <div className={CONTEXT_POPUP}>
-                    <div role="listbox" aria-label="Context references">
-                      {contextChips.map((chip) => (
-                        <div
-                          key={chip.uri}
-                          role="option"
-                          aria-selected={false}
-                          tabIndex={0}
-                          className={CONTEXT_OPTION}
-                          onClick={() => addContext(chip)}
-                          onKeyDown={(event) => {
-                            if (event.key === "Enter" || event.key === " ") {
-                              event.preventDefault();
-                              addContext(chip);
-                            }
-                          }}
-                        >
-                          {chip.label}
-                        </div>
-                      ))}
-                    </div>
-                    <div className="mt-1 flex items-center gap-1 border-t border-border pt-1">
-                      <input
-                        aria-label="Relative path"
-                        placeholder="src/file.ts"
-                        className={cn(
-                          "h-7 min-w-0 flex-1 rounded-sm border border-border bg-surface px-1 text-xs text-foreground",
-                          "focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-focus",
-                        )}
-                        value={pathInput}
-                        disabled={readOnly}
-                        onChange={(event) => {
-                          setPathInput(event.target.value);
-                          setPathError(null);
-                        }}
-                        onKeyDown={(event) => {
-                          if (event.key !== "Enter") {
-                            return;
-                          }
-                          // The picker lives inside the composer form, so a bare
-                          // Enter must add the path instead of sending a message.
-                          event.preventDefault();
-                          addManualPath();
-                        }}
-                      />
-                    </div>
-                    {pathError ? (
-                      <p role="alert" className="px-2 py-1 text-xs text-danger">
-                        {pathError}
-                      </p>
-                    ) : null}
-                  </div>
-                ) : null}
-              </div>
             ) : null}
           </div>
 
@@ -2299,6 +2143,17 @@ export function Composer({
           </div>
 
           <div className="ml-auto flex items-center gap-1">
+            {running && stopping && onHoldQueue ? (
+              <Button
+                type="button"
+                size="sm"
+                variant="ghost"
+                className="h-6 px-1.5 text-xs font-normal text-muted-foreground hover:text-foreground"
+                onClick={onHoldQueue}
+              >
+                Stop &amp; hold queue
+              </Button>
+            ) : null}
             <Button
               type={running ? "button" : "submit"}
               size="sm"
@@ -2306,7 +2161,12 @@ export function Composer({
                 running ? (stopping ? "Stopping" : "Stop") : submitLabel
               }
               disabled={readOnly || (running && (stopping || !onStop))}
-              className="size-8 shrink-0 rounded-full bg-foreground px-0 text-background hover:bg-foreground/90 active:bg-foreground/80"
+              className={cn(
+                "size-8 shrink-0 rounded-full px-0",
+                running
+                  ? "bg-danger text-white hover:bg-danger/90 active:bg-danger/80"
+                  : "bg-foreground text-background hover:bg-foreground/90 active:bg-foreground/80",
+              )}
               onClick={running ? () => onStop?.() : undefined}
             >
               {running ? (
