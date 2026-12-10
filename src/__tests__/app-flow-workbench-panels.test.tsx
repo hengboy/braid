@@ -2,7 +2,6 @@ import type {
   Activity,
   Project,
   Thread,
-  Workspace,
   WorktreeSetupAction,
   WorktreeSetupPayload,
 } from "@braid/protocol-ts";
@@ -203,8 +202,6 @@ describe("session boundary worktree setup and fork", () => {
     localStorage.clear();
   });
 
-  type User = ReturnType<typeof userEvent.setup>;
-
   function setupCommand(
     actionId: string,
     command: string,
@@ -259,87 +256,6 @@ describe("session boundary worktree setup and fork", () => {
       { title: "Worktree setup" },
       { turns: [persistedTurn({ assistant_message: "source ready" })] },
     );
-  }
-
-  function setForkSupport(client: FakeClient, supportsFork: boolean): void {
-    const descriptor = hostDescriptor();
-    const codex = descriptor.available_providers.find(
-      (provider) => provider.provider_id === "codex",
-    );
-    if (!codex) {
-      throw new Error("fixture codex provider missing");
-    }
-    codex.capabilities.supports_session_fork = supportsFork;
-    client.store.setHostDescriptor(client.hostId, descriptor);
-  }
-
-  function seedForkSource(
-    client: FakeClient,
-    overrides: {
-      status?: Thread["status"];
-      supportsFork?: boolean;
-      workspace?: Workspace;
-    } = {},
-  ): void {
-    setForkSupport(client, overrides.supportsFork ?? true);
-    client.http.listProjects.mockResolvedValue([project()]);
-    client.http.listThreads.mockResolvedValue([
-      thread({ title: "Auth refactor", status: overrides.status ?? "idle" }),
-    ]);
-    client.http.listWorkspaces.mockResolvedValue([
-      overrides.workspace ??
-        workspaceFixture({
-          kind: "main",
-          branch_name: "main",
-          worktree_path: "/work/braid",
-        }),
-    ]);
-    seedThread(
-      client,
-      { title: "Auth refactor", status: overrides.status ?? "idle" },
-      {
-        turns: [
-          persistedTurn({
-            turn_id: "turn-1",
-            assistant_message: "source done",
-          }),
-        ],
-      },
-    );
-  }
-
-  /** Clicks Fork conversation and confirms a dialog when one opens. */
-  async function requestFork(user: User): Promise<boolean> {
-    const action = screen.queryByRole("button", {
-      name: /fork conversation/i,
-    }) as HTMLButtonElement | null;
-    if (!action) {
-      return false;
-    }
-    if (action.disabled || action.getAttribute("aria-disabled") === "true") {
-      return false;
-    }
-    await user.click(action);
-    const dialog = screen.queryByRole("dialog");
-    if (dialog) {
-      const confirm = within(dialog).queryByRole("button", {
-        name: /^(confirm|create|fork|fork conversation|create fork)$/i,
-      });
-      if (confirm) {
-        await user.click(confirm);
-      }
-    }
-    return true;
-  }
-
-  function workspaceSurfaceText(): string {
-    const workspace = screen.getByRole("region", {
-      name: /thread workspace/i,
-    });
-    const titled = Array.from(workspace.querySelectorAll("[title]"))
-      .map((element) => element.getAttribute("title") ?? "")
-      .join(" ");
-    return `${workspace.textContent ?? ""} ${titled}`;
   }
 
   it("AC-025 worktree setup card shows branch, base, path and every action status, and opens the running action's PTY", async () => {
@@ -690,191 +606,61 @@ describe("session boundary worktree setup and fork", () => {
     }
   });
 
-  it("AC-028 fork conversation dispatches thread_fork, selects the fork, and the source divider reopens it", async () => {
+  it("AC-028 the source-side fork divider reopens the forked conversation", async () => {
     const user = userEvent.setup();
     const client = createFakeClient();
-    seedForkSource(client);
+    client.store.setHostDescriptor(client.hostId, hostDescriptor());
+    const source = thread({ thread_id: "thread-1", title: "Auth refactor" });
     const target = thread({
       thread_id: "thread-fork",
       title: "Auth refactor (fork)",
       updated_at: 11,
       forked_from_thread_id: "thread-1",
     });
-    const baseSubmit = client.submit.getMockImplementation();
-    if (!baseSubmit) {
-      throw new Error("fake submit implementation missing");
-    }
-    client.submit.mockImplementation(async (command: unknown) => {
-      const record = asRecord(command);
-      if (record?.method === "thread_fork") {
-        client.emit({
-          seq: 60,
-          stream_id: "thread:thread-fork",
-          event: { type: "thread_created", thread: target },
-        });
-        client.emit({
-          seq: 61,
-          stream_id: "thread:thread-1",
-          event: {
-            type: "activity",
-            activity: {
-              activity_id: "act-fork",
-              thread_id: "thread-1",
-              turn_id: null,
-              kind: "fork",
-              summary: "Conversation forked to Auth refactor (fork)",
-              payload: { target_thread_id: "thread-fork" },
-              created_at: 61,
-            },
-          },
-        });
-        return target;
-      }
-      return baseSubmit(command);
+    client.http.listProjects.mockResolvedValue([project()]);
+    client.http.listThreads.mockResolvedValue([source, target]);
+    client.http.listWorkspaces.mockResolvedValue([
+      workspaceFixture({
+        kind: "main",
+        branch_name: "main",
+        worktree_path: "/work/braid",
+      }),
+    ]);
+    seedThread(client, source, {
+      turns: [persistedTurn({ assistant_message: "source done" })],
     });
 
     renderApp(client);
     await openThread("Auth refactor");
     expect(await screen.findByText("source done")).toBeInTheDocument();
-    const forkAction = await screen.findByRole("button", {
-      name: /fork conversation/i,
-    });
-    await user.click(forkAction);
-    const dialog = screen.queryByRole("dialog");
-    if (dialog) {
-      const confirm = within(dialog).queryByRole("button", {
-        name: /^(confirm|create|fork|fork conversation|create fork)$/i,
-      });
-      if (confirm) {
-        await user.click(confirm);
-      }
-    }
 
-    await waitFor(() =>
-      expect(dispatched(client, "thread_fork")).toEqual([
-        expect.objectContaining({
-          method: "thread_fork",
+    client.emit({
+      seq: 60,
+      stream_id: "thread:thread-1",
+      event: {
+        type: "activity",
+        activity: {
+          activity_id: "act-fork",
           thread_id: "thread-1",
-        }),
-      ]),
-    );
-    const workspace = screen.getByRole("region", {
-      name: /thread workspace/i,
+          turn_id: null,
+          kind: "fork",
+          summary: "Conversation forked to Auth refactor (fork)",
+          payload: { target_thread_id: "thread-fork" },
+          created_at: 61,
+        },
+      },
     });
-    await waitFor(() =>
-      expect(
-        within(workspace).getAllByText("Auth refactor (fork)").length,
-      ).toBeGreaterThan(0),
-    );
 
-    const sidebar = screen.getByRole("complementary", {
-      name: /projects/i,
-    });
-    await user.click(within(sidebar).getByText("Auth refactor"));
-    await waitFor(() =>
-      expect(
-        within(workspace).getAllByText("Auth refactor").length,
-      ).toBeGreaterThan(0),
-    );
     const openFork = await screen.findByRole("button", {
       name: /open fork/i,
     });
     await user.click(openFork);
     await waitFor(() =>
       expect(
-        within(workspace).getAllByText("Auth refactor (fork)").length,
-      ).toBeGreaterThan(0),
+        screen.getByRole("heading", { name: "Auth refactor (fork)" }),
+      ).toBeInTheDocument(),
     );
   });
-
-  type ForkRefusalCase = {
-    label: string;
-    status: Thread["status"];
-    supportsFork: boolean;
-    workspace: Workspace;
-    reason: string;
-    pattern: RegExp;
-  };
-
-  const forkRefusalCases: ForkRefusalCase[] = [
-    {
-      label: "an isolated worktree",
-      status: "idle",
-      supportsFork: true,
-      workspace: workspaceFixture(),
-      reason:
-        "forks require a shared main workspace; an isolated worktree cannot be forked",
-      pattern: /shared main workspace|isolated worktree|cannot be forked/i,
-    },
-    {
-      label: "a running source",
-      status: "working",
-      supportsFork: true,
-      workspace: workspaceFixture({
-        kind: "main",
-        branch_name: "main",
-        worktree_path: "/work/braid",
-      }),
-      reason:
-        "a thread with a queued, running or approval-waiting turn cannot be forked",
-      pattern:
-        /queued|running|approval-waiting|active turn|finish.*turn|cannot be forked/i,
-    },
-    {
-      label: "a non-forkable provider",
-      status: "idle",
-      supportsFork: false,
-      workspace: workspaceFixture({
-        kind: "main",
-        branch_name: "main",
-        worktree_path: "/work/braid",
-      }),
-      reason: "provider `codex` does not support forking this conversation",
-      pattern: /does not support forking|unsupported|not support.*fork/i,
-    },
-  ];
-
-  it.each(forkRefusalCases)(
-    "AC-029 a fork refusal for $label surfaces the reason and creates nothing",
-    async (refusal) => {
-      const user = userEvent.setup();
-      const client = createFakeClient();
-      seedForkSource(client, {
-        status: refusal.status,
-        supportsFork: refusal.supportsFork,
-        workspace: refusal.workspace,
-      });
-      client.failMethod = "thread_fork";
-      client.failMessage = refusal.reason;
-      renderApp(client);
-      await openThread("Auth refactor");
-      expect(await screen.findByText("source done")).toBeInTheDocument();
-
-      const requested = await requestFork(user);
-      if (requested) {
-        const alert = await screen.findByRole("alert");
-        expect(alert).toHaveTextContent(refusal.pattern);
-      } else {
-        expect(
-          workspaceSurfaceText(),
-          "the unavailable fork action explains its canonical reason",
-        ).toMatch(refusal.pattern);
-      }
-
-      const sidebar = screen.getByRole("complementary", {
-        name: /projects/i,
-      });
-      expect(within(sidebar).queryByText(/\(fork\)/)).toBeNull();
-      const workspace = screen.getByRole("region", {
-        name: /thread workspace/i,
-      });
-      expect(workspace).not.toHaveTextContent(/\(fork\)/);
-      expect(
-        within(workspace).getAllByText("Auth refactor").length,
-        "the source thread stays selected",
-      ).toBeGreaterThan(0);
-    },
-  );
 });
 
 describe("home and thread shell", () => {
@@ -1031,9 +817,12 @@ describe("home and thread shell", () => {
     expect(
       within(workspace).getByRole("heading", { name: "Auth refactor" }),
     ).toBeInTheDocument();
-    expect(projectName.className).toMatch(
-      /min-\[\d+px\]|@min-\[[\d.]+px\]|container|sr-only/,
-    );
+    expect(projectName.className.split(/\s+/)).not.toContain("hidden");
+    expect(
+      within(workspace).queryByRole("button", { name: "Fork conversation" }),
+    ).toBeNull();
+    expect(within(workspace).queryByTestId("thread-branch")).toBeNull();
+    expect(within(workspace).queryByTestId("thread-worktree")).toBeNull();
 
     const reviews = within(workspace).getAllByRole("button", {
       name: "Review",
@@ -1043,13 +832,6 @@ describe("home and thread shell", () => {
     expect(
       within(workspace).getByRole("button", { name: "Rename thread" }),
     ).toBeInTheDocument();
-    const fork = within(workspace).getByRole("button", {
-      name: "Fork conversation",
-    });
-    expect(
-      (fork as HTMLButtonElement).disabled ||
-        fork.getAttribute("aria-disabled") === "true",
-    ).toBe(true);
     expect(
       within(workspace).getByRole("button", { name: "Stop" }),
     ).toBeInTheDocument();

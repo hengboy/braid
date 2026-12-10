@@ -21,7 +21,6 @@ import type {
   Project,
   PromoteToSteerResult,
   PtySessionInfo,
-  PullRequestRecord,
   QueueReorderResult,
   QuickActionRunResult,
   QuickActionsResponse,
@@ -55,7 +54,6 @@ import {
 } from "../features/review";
 import { Composer, type ComposerProps } from "../features/thread/Composer";
 import { QueueBar } from "../features/thread/QueueBar";
-import { PullRequestBadges } from "../features/thread/ThreadWorkspace";
 import { VirtualTimeline } from "../features/thread/VirtualTimeline";
 import { makeHostDescriptor } from "./host-fixtures";
 
@@ -3262,8 +3260,8 @@ describe("review drawer terminal, quick action and diff behavior", () => {
   });
 });
 
-/** Public behavior for linked Quick Actions, guarded queue edits and safe PR links. */
-describe("quick actions, queued edits, undo feedback and safe PR links", () => {
+/** Public behavior for linked Quick Actions, guarded queue edits and undo feedback. */
+describe("quick actions, queued edits and undo feedback", () => {
   beforeEach(() => {
     localStorage.clear();
   });
@@ -3275,23 +3273,6 @@ describe("quick actions, queued edits, undo feedback and safe PR links", () => {
       queue_position: 1,
       user_message: { text: "original queued text", attachments: [] },
     });
-
-  const unsafePr = (): PullRequestRecord => ({
-    number: 1,
-    title: "Unsafe PR",
-    state: "open",
-    head_branch: "feature",
-    base_branch: "main",
-    stack_order: 1,
-    url: "javascript:alert(1)",
-  });
-
-  const safePr = (): PullRequestRecord => ({
-    ...unsafePr(),
-    number: 2,
-    stack_order: 2,
-    url: "https://github.com/org/repo/pull/1",
-  });
 
   it("workspace switch drops stale quick actions before the new load settles", async () => {
     const client = createFakeClient();
@@ -3510,22 +3491,6 @@ describe("quick actions, queued edits, undo feedback and safe PR links", () => {
       ).not.toBeInTheDocument(),
     );
     expect(onCommand).toHaveBeenCalledTimes(1);
-  });
-
-  it("a javascript PR URL renders plain text without an anchor", () => {
-    const { container } = render(
-      <PullRequestBadges pullRequests={[unsafePr()]} onRefresh={() => {}} />,
-    );
-    expect(container.querySelector('a[href^="javascript:"]')).toBeNull();
-    expect(screen.queryByRole("link", { name: "#1 open" })).toBeNull();
-    expect(container).toHaveTextContent(/javascript:alert\(1\)|#1/);
-  });
-
-  it("an https PR URL renders an anchor with noopener noreferrer", () => {
-    render(<PullRequestBadges pullRequests={[safePr()]} />);
-    const link = screen.getByRole("link", { name: "#2 open" });
-    expect(link).toHaveAttribute("href", "https://github.com/org/repo/pull/1");
-    expect(link).toHaveAttribute("rel", "noopener noreferrer");
   });
 });
 

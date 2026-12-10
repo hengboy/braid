@@ -8,7 +8,6 @@ import {
   HttpError,
   NO_PROJECT_ID,
   projectKeys,
-  pullRequestKeys,
   threadKeys,
   workspaceKeys,
 } from "@braid/client-runtime";
@@ -40,7 +39,6 @@ import type {
   ProjectRepositoryResponse,
   ProviderSummary,
   PtySessionInfo,
-  PullRequestRecord,
   QuickActionsResponse,
   SubagentHistoryResult,
   SubagentItem,
@@ -189,10 +187,6 @@ export type AppHttp = {
   uploadAttachment?: (threadId: string, file: File) => Promise<AttachmentInfo>;
   getAttachment?: (attachmentId: string) => Promise<Blob>;
   listCheckpoints?: (threadId: string) => Promise<CheckpointRecord[]>;
-  /** Pull request stack the host discovered for one thread. */
-  listThreadPullRequests?: (threadId: string) => Promise<PullRequestRecord[]>;
-  /** Enqueues a host-side PR re-read; the answer is only an acknowledgment. */
-  syncThreadPullRequests?: (threadId: string) => Promise<void>;
   /** Generates a commit message from the project's current diff. */
   generateCommitMessage?: (
     projectId: string,
@@ -1197,7 +1191,6 @@ export function App({ client, manager }: AppProps) {
   const subagentCompletions: SubagentSummary[] = selectedThreadId
     ? (host?.subagentCompletionsByThread?.[selectedThreadId] ?? [])
     : [];
-  const pullRequestsByThread = host?.pullRequestsByThread ?? {};
   const activeTurn =
     turns.find((turn) => ACTIVE_STATUSES.has(turn.status)) ?? undefined;
   useTrayMenu({
@@ -1361,21 +1354,6 @@ export function App({ client, manager }: AppProps) {
     enabled: Boolean(selectedThreadId && client.http.listCheckpoints),
   });
 
-  // The PR stack is read for the selected thread so the badges survive a
-  // reload; live `pull_requests_updated` frames keep it current afterwards.
-  const pullRequestsQuery = useQuery({
-    queryKey: pullRequestKeys.list(client.hostId, selectedThreadId ?? "")
-      .queryKey,
-    queryFn: () =>
-      client.http.listThreadPullRequests?.(selectedThreadId ?? "") ??
-      Promise.resolve([] as PullRequestRecord[]),
-    enabled: Boolean(
-      selectedThreadId &&
-        client.http.listThreadPullRequests &&
-        descriptor?.capabilities.supports_pr_sync !== false,
-    ),
-  });
-
   // The changed files of the active Git checkout, read even while the review
   // drawer is closed so the composer's file-context count stays current.
   const diffContextQuery = useQuery({
@@ -1439,16 +1417,6 @@ export function App({ client, manager }: AppProps) {
       client.store.setThreads(client.hostId, NO_PROJECT_ID, rows);
     }
   }, [client, noProjectThreadsQuery.data]);
-
-  useEffect(() => {
-    if (selectedThreadId && pullRequestsQuery.data) {
-      client.store.setPullRequests(
-        client.hostId,
-        selectedThreadId,
-        pullRequestsQuery.data,
-      );
-    }
-  }, [client, selectedThreadId, pullRequestsQuery.data]);
 
   // A jump taken before the target host finished loading waits here: the host
   // switch, the target project and thread hydration all complete first, and
@@ -2025,23 +1993,6 @@ export function App({ client, manager }: AppProps) {
     void runCommand({ method: "thread_delete", thread_id: threadId });
   };
 
-  /** Enqueues a host-side PR re-read, then refetches the cached stack. */
-  const refreshPullRequests = (threadId: string) => {
-    const sync = client.http.syncThreadPullRequests;
-    if (!sync) {
-      return;
-    }
-    void sync(threadId)
-      .then(() =>
-        queryClient.invalidateQueries({
-          queryKey: pullRequestKeys.all(client.hostId, threadId),
-        }),
-      )
-      .catch(() => {
-        // A missing or unauthenticated `gh` degrades to an empty stack.
-      });
-  };
-
   /**
    * Asks the host that owns this client for a current provider catalog and
    * applies the answer to that issuing host, reading its descriptor again when
@@ -2180,53 +2131,6 @@ export function App({ client, manager }: AppProps) {
       }
     };
     return () => socket.close();
-  };
-
-  /**
-   * Forks the selected conversation into a new thread on the same shared
-   * workspace. The host is the authority on eligibility, so its refusal keeps
-   * the source selected and reports the canonical reason.
-   */
-  const forkThread = async () => {
-    if (!selectedThread) {
-      return;
-    }
-    const projectId = selectedThread.project_id;
-    const result = await runCommand({
-      method: "thread_fork",
-      thread_id: selectedThread.thread_id,
-    });
-    if (asRecord(result)?.ok === false) {
-      return;
-    }
-    const created = createdThreadFromCommand(result);
-    if (!created) {
-      return;
-    }
-    const current = client.store.getState().hosts[client.hostId]?.threads ?? [];
-    if (!current.some((thread) => thread.thread_id === created.thread_id)) {
-      client.store.setThreads(client.hostId, created.project_id, [
-        ...current,
-        created,
-      ]);
-    }
-    revealProject(created.project_id || projectId);
-    setNewThreadProjectId(created.project_id || projectId);
-    setExplicitProjectId(created.project_id || projectId);
-    setExplicitThreadId(created.thread_id);
-    // The fork commits a new thread row; a mutation refresh reconciles the
-    // merged row with the committed projection.
-    await Promise.all([
-      queryClient.invalidateQueries({
-        queryKey: threadKeys.all(client.hostId),
-      }),
-      queryClient.invalidateQueries({
-        queryKey: workspaceKeys.byProject(
-          client.hostId,
-          created.project_id || projectId,
-        ).queryKey,
-      }),
-    ]);
   };
 
   /** Selects the target named by a source-side fork divider. */
@@ -2809,15 +2713,12 @@ export function App({ client, manager }: AppProps) {
         onLoadSubagentHistory={loadSubagentHistory}
         onUploadAttachment={uploadAttachment}
         onGetAttachment={getAttachment}
-        pullRequestsByThread={pullRequestsByThread}
-        onRefreshPullRequests={refreshPullRequests}
         onRenameThread={renameThread}
         onOpenDiff={openDiff}
         onOpenTerminal={openTerminalSession}
         onCloseTerminal={closeTerminalSession}
         onWatchSetupTail={watchSetupTail}
         onOpenFork={openForkThread}
-        onForkThread={() => void forkThread()}
         reviewOpen={drawerOpen}
         onToggleReview={toggleDrawer}
         projectName={

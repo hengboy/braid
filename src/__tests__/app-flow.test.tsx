@@ -1545,10 +1545,10 @@ describe("Braid workbench app flow", () => {
     ).toHaveLength(0);
   });
 
-  it("populated thread header names its branch and isolated worktree", async () => {
-    const _user = userEvent.setup();
+  it("populated thread header keeps the project name left-aligned and drops branch, worktree and fork decoration", async () => {
     const client = createFakeClient();
     client.store.setHostDescriptor(client.hostId, hostDescriptor());
+    client.http.listProjects.mockResolvedValue([project()]);
     const populated = thread({ thread_id: "thread-1", title: "Busy" });
     seedThread(client, populated, { turns: [persistedTurn()] });
     client.http.listThreads.mockResolvedValue([populated]);
@@ -1563,12 +1563,24 @@ describe("Braid workbench app flow", () => {
     renderApp(client);
     await openThread("Busy");
 
-    expect(await screen.findByTestId("thread-branch")).toHaveTextContent(
-      "braid/isolated",
-    );
-    expect(screen.getByTestId("thread-worktree")).toHaveTextContent(
-      "braid-isolated-abcd1234",
-    );
+    expect(screen.queryByTestId("thread-branch")).toBeNull();
+    expect(screen.queryByTestId("thread-worktree")).toBeNull();
+    expect(
+      screen.queryByRole("button", { name: "Fork conversation" }),
+    ).toBeNull();
+    const workspace = screen.getByRole("region", {
+      name: /thread workspace/i,
+    });
+    const projectName = within(workspace).getByText("braid");
+    expect(projectName.className.split(/\s+/)).not.toContain("hidden");
+    const heading = within(workspace).getByRole("heading", { name: "Busy" });
+    expect(
+      projectName.compareDocumentPosition(heading) &
+        Node.DOCUMENT_POSITION_FOLLOWING,
+    ).toBeTruthy();
+    expect(
+      within(workspace).queryByText(/braid\/isolated|braid-isolated-abcd1234/),
+    ).toBeNull();
   });
 
   it("draft branch control names the target project's current main branch", async () => {
@@ -2519,13 +2531,9 @@ describe("Braid workbench app flow", () => {
     expect(auto).toHaveAttribute("aria-disabled", "true");
     auto.focus();
     expect(document.activeElement).toBe(auto);
-    expect(
-      screen.getByText(/does not support|not supported|unavailable/i),
-    ).toBeInTheDocument();
+    expect(screen.getByText(/does not offer Auto/i)).toBeInTheDocument();
     await user.hover(auto);
-    expect(
-      screen.getByText(/does not support|not supported|unavailable/i),
-    ).toBeInTheDocument();
+    expect(screen.getByText(/does not offer Auto/i)).toBeInTheDocument();
 
     await tryActivate(user, auto);
     expectSelectedMode("Supervised");

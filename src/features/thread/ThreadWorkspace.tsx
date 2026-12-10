@@ -11,8 +11,6 @@ import type {
   AttachmentInfo,
   HostDescriptor,
   Project,
-  PullRequestRecord,
-  PullRequestState,
   SubagentItem,
   SubagentSummary,
   Thread,
@@ -21,7 +19,7 @@ import type {
   TurnHotSnapshot,
   Workspace,
 } from "@braid/protocol-ts";
-import { Folder, GitBranch, GitFork, PanelRight, Pencil } from "lucide-react";
+import { Folder, PanelRight, Pencil } from "lucide-react";
 import {
   type ReactNode,
   useCallback,
@@ -35,7 +33,6 @@ import { PendingQuestionPanel } from "@/components/agentic/pending-question-pane
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import { Card, CardContent, CardHeader, CardTitle } from "@/components/ui/card";
-import { isHttpUrl } from "@/lib/url";
 import {
   Composer,
   type ComposerDraft,
@@ -136,10 +133,6 @@ export type ThreadWorkspaceProps = {
   onToggleFavoriteModel?: (providerId: string, modelId: string) => void;
   /** Asks the host for a current provider catalog when a picker opens. */
   onRefreshProviders?: () => void;
-  /** Known pull request stacks per thread id; absent or empty stays silent. */
-  pullRequestsByThread?: Record<string, PullRequestRecord[]>;
-  /** Requests a manual PR re-sync for the given thread. */
-  onRefreshPullRequests?: (threadId: string) => void;
   /** Renames the thread; the header edits the title inline when supplied. */
   onRenameThread?: (threadId: string, title: string) => void;
   /** Opens the review drawer focused on one changed file path. */
@@ -155,8 +148,6 @@ export type ThreadWorkspaceProps = {
   ) => () => void;
   /** Selects the target of a source-side fork divider. */
   onOpenFork?: (threadId: string) => void;
-  /** Forks the current conversation into a new thread on the same workspace. */
-  onForkThread?: () => void;
   /** Last-used composer posture stored in the device preferences. */
   composerDefaults?: ComposerDefaultPreferences;
   /** Records an explicit composer selection for the next fresh draft. */
@@ -181,87 +172,6 @@ const THREAD_STATUS: Record<
 export function ThreadStatusBadge({ status }: { status: ThreadStatus }) {
   const descriptor = THREAD_STATUS[status] ?? THREAD_STATUS.unknown;
   return <Badge tone={descriptor.tone}>{descriptor.label}</Badge>;
-}
-
-/** Final path segment of a checkout, used as the worktree's display name. */
-function checkoutName(path: string): string {
-  return (
-    path
-      .replace(/[\\/]+$/, "")
-      .split(/[\\/]/)
-      .filter(Boolean)
-      .pop() ?? ""
-  );
-}
-
-/** Badge tone for a pull request state. */
-function pullRequestTone(
-  state: PullRequestState,
-): "neutral" | "info" | "success" | "warning" | "danger" {
-  switch (state) {
-    case "open":
-    case "merged":
-      return "success";
-    case "draft":
-      return "info";
-    default:
-      return "neutral";
-  }
-}
-
-/**
- * Pull request stack of one thread. Every entry links to its host and reports
- * number, state and stack position. A caller that has no PR data passes
- * nothing, and the component then renders nothing at all instead of an empty
- * or error banner.
- */
-export function PullRequestBadges({
-  pullRequests,
-  onRefresh,
-}: {
-  pullRequests: PullRequestRecord[] | undefined;
-  onRefresh?: () => void;
-}) {
-  const entries = [...(pullRequests ?? [])].sort(
-    (left, right) => left.stack_order - right.stack_order,
-  );
-  if (entries.length === 0) {
-    return null;
-  }
-  return (
-    <span className="flex flex-wrap items-center gap-1">
-      {entries.map((pullRequest) => (
-        <span
-          key={pullRequest.number}
-          className="inline-flex items-center gap-1"
-        >
-          <Badge tone={pullRequestTone(pullRequest.state)}>
-            {isHttpUrl(pullRequest.url) ? (
-              <a
-                href={pullRequest.url}
-                target="_blank"
-                rel="noopener noreferrer"
-                title={pullRequest.title}
-                aria-label={`#${pullRequest.number} ${pullRequest.state}`}
-                className="underline-offset-2 hover:underline"
-              >
-                #{pullRequest.number}
-              </a>
-            ) : (
-              <span title={pullRequest.url}>#{pullRequest.number}</span>
-            )}
-            <span className="ml-1">{pullRequest.state}</span>
-          </Badge>
-          <Badge tone="neutral">Stack order {pullRequest.stack_order}</Badge>
-        </span>
-      ))}
-      {onRefresh ? (
-        <Button size="sm" variant="ghost" onClick={onRefresh}>
-          Refresh pull requests
-        </Button>
-      ) : null}
-    </span>
-  );
 }
 
 /**
@@ -317,15 +227,12 @@ export function ThreadWorkspace({
   favoriteModels,
   onToggleFavoriteModel,
   onRefreshProviders,
-  pullRequestsByThread,
-  onRefreshPullRequests,
   onRenameThread,
   onOpenDiff,
   onOpenTerminal,
   onCloseTerminal,
   onWatchSetupTail,
   onOpenFork,
-  onForkThread,
   composerDefaults,
   onComposerDefaultsChange,
 }: ThreadWorkspaceProps) {
@@ -639,20 +546,6 @@ export function ThreadWorkspace({
     (activities ?? []).length === 0;
   const cleaned = workspace?.status === "cleaned";
   const hiddenSpace = thread.project_id === NO_PROJECT_ID;
-  // A bound workspace names the checkout that carries this conversation: its
-  // branch always, and the managed worktree directory when isolation applies.
-  const workspaceBranch = workspace?.branch_name?.trim() ?? "";
-  const worktreeName =
-    workspace?.kind === "worktree" && workspace.worktree_path
-      ? checkoutName(workspace.worktree_path)
-      : "";
-  // Only a provider that advertises session forking can fork this thread; an
-  // absent bit from an older host keeps the action disabled.
-  const forkSupported = Boolean(
-    descriptor?.available_providers.find(
-      (provider) => provider.provider_id === thread.provider,
-    )?.capabilities.supports_session_fork,
-  );
   const selectedSubagent = openSubagentId
     ? subagents.find((run) => run.subagent_id === openSubagentId)
     : undefined;
@@ -712,45 +605,23 @@ export function ThreadWorkspace({
               <>
                 <Folder
                   aria-hidden="true"
-                  className="hidden size-3.5 shrink-0 text-muted-foreground min-[901px]:block"
+                  className="size-3.5 shrink-0 text-muted-foreground"
                 />
-                <span className="hidden max-w-40 truncate text-xs text-muted-foreground min-[901px]:block">
+                <span className="max-w-40 truncate text-xs text-muted-foreground">
                   {projectName}
                 </span>
                 <span
                   aria-hidden="true"
-                  className="hidden text-xs text-muted-foreground min-[901px]:inline"
+                  className="text-xs text-muted-foreground"
                 >
                   /
                 </span>
               </>
             ) : null}
             {titleDraft === null ? (
-              <>
-                <h1 className="min-w-0 truncate text-sm font-semibold">
-                  {thread.title.trim() || "New thread"}
-                </h1>
-                {!hiddenSpace && workspaceBranch ? (
-                  <span
-                    data-testid="thread-branch"
-                    title={workspaceBranch}
-                    className="inline-flex min-w-0 shrink-0 items-center gap-1 rounded border border-border px-1.5 py-0.5 font-mono text-[0.65rem] text-muted-foreground"
-                  >
-                    <GitBranch aria-hidden="true" className="size-3 shrink-0" />
-                    <span className="max-w-48 truncate">{workspaceBranch}</span>
-                  </span>
-                ) : null}
-                {worktreeName ? (
-                  <span
-                    data-testid="thread-worktree"
-                    title={workspace?.worktree_path}
-                    className="inline-flex min-w-0 shrink-0 items-center gap-1 rounded border border-border px-1.5 py-0.5 font-mono text-[0.65rem] text-muted-foreground"
-                  >
-                    <GitFork aria-hidden="true" className="size-3 shrink-0" />
-                    <span className="max-w-40 truncate">{worktreeName}</span>
-                  </span>
-                ) : null}
-              </>
+              <h1 className="min-w-0 truncate text-sm font-semibold">
+                {thread.title.trim() || "New thread"}
+              </h1>
             ) : (
               <form
                 className="flex min-w-0 items-center gap-1"
@@ -789,30 +660,6 @@ export function ThreadWorkspace({
             )}
           </div>
           <div className="ml-auto flex min-w-0 shrink-0 items-center gap-1 text-xs text-muted-foreground">
-            {hiddenSpace || !onForkThread ? null : (
-              <Button
-                size="sm"
-                variant="ghost"
-                aria-label="Fork conversation"
-                disabled={!forkSupported}
-                title={
-                  forkSupported
-                    ? undefined
-                    : `The ${thread.provider} provider does not support forking this conversation.`
-                }
-                onClick={onForkThread}
-              >
-                <GitFork aria-hidden="true" className="size-3.5" />
-                <span className="hidden min-[1200px]:inline">
-                  Fork conversation
-                </span>
-                {forkSupported ? null : (
-                  <span className="sr-only">
-                    unsupported: this provider does not support forking
-                  </span>
-                )}
-              </Button>
-            )}
             {hiddenSpace ? null : (
               <Button
                 size="sm"
@@ -836,19 +683,6 @@ export function ThreadWorkspace({
             ) : null}
           </div>
         </div>
-
-        {pullRequestsByThread?.[thread.thread_id]?.length ? (
-          <div className="px-4 pb-1">
-            <PullRequestBadges
-              pullRequests={pullRequestsByThread[thread.thread_id]}
-              onRefresh={
-                onRefreshPullRequests
-                  ? () => onRefreshPullRequests(thread.thread_id)
-                  : undefined
-              }
-            />
-          </div>
-        ) : null}
 
         {thread.status === "interrupted" ? (
           <Card className="mx-4 mt-2 border-warning/60 bg-warning-surface">

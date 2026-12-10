@@ -11,7 +11,6 @@ import type {
   HostCapabilities,
   HostDescriptor,
   Project,
-  PullRequestRecord,
   Thread,
   Turn,
   Workspace,
@@ -1233,34 +1232,9 @@ function phase3Workspace(): Workspace {
   };
 }
 
-function phase3PullRequests(): PullRequestRecord[] {
-  return [
-    {
-      number: 7,
-      title: "Stack top",
-      state: "open",
-      head_branch: "feat/b",
-      base_branch: "feat/a",
-      stack_order: 2,
-      url: "https://github.com/org/repo/pull/7",
-    },
-    {
-      number: 6,
-      title: "Stack base",
-      state: "open",
-      head_branch: "feat/a",
-      base_branch: "main",
-      stack_order: 1,
-      url: "https://github.com/org/repo/pull/6",
-    },
-  ];
-}
-
-describe("PR stack badges, handoff cards and commit-message gating", () => {
-  it("thread_list_and_workspace_show_pr_stack_badges_and_rename", () => {
+describe("thread workspace header and rename", () => {
+  it("thread_list_and_workspace_header_stay_lean_and_rename", () => {
     const thread = phase3Thread();
-    const pullRequestsByThread = { "thread-1": phase3PullRequests() };
-    const onRefreshPullRequests = vi.fn();
     const onRenameThread = vi.fn();
     type ListProps = {
       threads: Thread[];
@@ -1272,8 +1246,6 @@ describe("PR stack badges, handoff cards and commit-message gating", () => {
       onSelectProject?: (id: string) => void;
       onNewThread: (mode: string) => void;
       workspaces?: Workspace[];
-      pullRequestsByThread?: Record<string, PullRequestRecord[]>;
-      onRefreshPullRequests?: (id: string) => void;
     };
     type WorkspaceProps = {
       thread?: Thread;
@@ -1285,8 +1257,6 @@ describe("PR stack badges, handoff cards and commit-message gating", () => {
       onGetBlob: () => Promise<Blob>;
       reviewOpen: boolean;
       onToggleReview: () => void;
-      pullRequestsByThread?: Record<string, PullRequestRecord[]>;
-      onRefreshPullRequests?: (id: string) => void;
       onRenameThread?: (id: string, title: string) => void;
     };
     const List = ThreadListColumn as unknown as ComponentType<ListProps>;
@@ -1312,8 +1282,6 @@ describe("PR stack badges, handoff cards and commit-message gating", () => {
         onSelectProject={vi.fn()}
         onNewThread={vi.fn()}
         workspaces={[phase3Workspace()]}
-        pullRequestsByThread={pullRequestsByThread}
-        onRefreshPullRequests={onRefreshPullRequests}
       />,
     );
 
@@ -1330,12 +1298,6 @@ describe("PR stack badges, handoff cards and commit-message gating", () => {
     expect(within(card!).queryByText("#7")).not.toBeInTheDocument();
     expect(within(card!).queryByText("#6")).not.toBeInTheDocument();
     expect(
-      within(card!).queryByRole("link", { name: /#7/ }),
-    ).not.toBeInTheDocument();
-    expect(
-      within(card!).queryByRole("link", { name: /#6/ }),
-    ).not.toBeInTheDocument();
-    expect(
       within(card!).queryByRole("button", { name: /refresh/i }),
     ).not.toBeInTheDocument();
     list.unmount();
@@ -1351,27 +1313,20 @@ describe("PR stack badges, handoff cards and commit-message gating", () => {
         onGetBlob={vi.fn(async () => new Blob())}
         reviewOpen={false}
         onToggleReview={vi.fn()}
-        pullRequestsByThread={pullRequestsByThread}
-        onRefreshPullRequests={onRefreshPullRequests}
         onRenameThread={onRenameThread}
       />,
     );
 
-    expect(screen.getByText("#7")).toBeInTheDocument();
-    expect(screen.getByText("#6")).toBeInTheDocument();
-    expect(screen.getAllByText(/open/i).length).toBeGreaterThan(0);
-    expect(screen.getByRole("link", { name: /#7/ })).toHaveAttribute(
-      "href",
-      "https://github.com/org/repo/pull/7",
-    );
-    expect(screen.getByRole("link", { name: /#6/ })).toHaveAttribute(
-      "href",
-      "https://github.com/org/repo/pull/6",
-    );
-    expect(document.body.textContent).toMatch(/stack\s*(order\s*)?2/i);
-    expect(document.body.textContent).toMatch(/stack\s*(order\s*)?1/i);
-    fireEvent.click(screen.getByRole("button", { name: /refresh/i }));
-    expect(onRefreshPullRequests).toHaveBeenCalledWith("thread-1");
+    // The thread header leaves branch, worktree, pull-request and fork
+    // decoration out; only Review and Rename remain beside the title.
+    expect(screen.queryByText("#7")).not.toBeInTheDocument();
+    expect(screen.queryByText("#6")).not.toBeInTheDocument();
+    expect(
+      screen.queryByRole("button", { name: "Fork conversation" }),
+    ).not.toBeInTheDocument();
+    expect(
+      screen.queryByRole("button", { name: /refresh pull requests/i }),
+    ).not.toBeInTheDocument();
 
     fireEvent.click(screen.getByRole("button", { name: /rename/i }));
     const input = screen.getByRole("textbox", { name: /title/i });
@@ -1542,7 +1497,6 @@ type WiredHarness = {
   client: AppProps["client"];
   manager: AppProps["manager"];
   selectHost: ReturnType<typeof vi.fn>;
-  syncThreadPullRequests: ReturnType<typeof vi.fn>;
   generateCommitMessage: ReturnType<typeof vi.fn>;
   projectRoot: string;
   setDescriptor: (supportsPty: boolean) => void;
@@ -1566,7 +1520,6 @@ function createWiredHarness(approvalThreadId: string): WiredHarness {
     workspace_id: "ws-2",
   });
   const workspace = phase3Workspace();
-  const pullRequests = phase3PullRequests();
 
   store.setHostDescriptor("local-host", wiredDescriptor(false));
   store.setProjects("local-host", [project]);
@@ -1576,18 +1529,6 @@ function createWiredHarness(approvalThreadId: string): WiredHarness {
     stream_id: "thread-1",
     event: { type: "workspace_updated", workspace },
   });
-  store.applyEvent("local-host", {
-    seq: 2,
-    stream_id: "thread-1",
-    event: {
-      type: "pull_requests_updated",
-      thread_id: "thread-1",
-      pull_requests: pullRequests,
-    },
-  } satisfies EventEnvelope);
-
-  const listThreadPullRequests = vi.fn(async () => pullRequests);
-  const syncThreadPullRequests = vi.fn(async () => undefined);
   const generateCommitMessage = vi.fn(async () => ({
     message: "feat: add PR stack badges",
     source: "provider_fast" as const,
@@ -1597,8 +1538,6 @@ function createWiredHarness(approvalThreadId: string): WiredHarness {
     listProjects: vi.fn(async () => [project]),
     listThreads: vi.fn(async () => [first, second]),
     listWorkspaces: vi.fn(async () => [workspace]),
-    listThreadPullRequests,
-    syncThreadPullRequests,
     generateCommitMessage,
   };
   const client: AppProps["client"] = { ...base, http };
@@ -1622,7 +1561,6 @@ function createWiredHarness(approvalThreadId: string): WiredHarness {
     client,
     manager,
     selectHost,
-    syncThreadPullRequests,
     generateCommitMessage,
     projectRoot: project.root_path,
     setDescriptor: (supportsPty: boolean) => {
@@ -1651,21 +1589,20 @@ describe("real App workbench wiring", () => {
     platformHarness.trayListener = null;
   });
 
-  it("app_wires_pr_badges_rename_commit_message_and_pty_capability", async () => {
+  it("app_wires_rename_commit_message_and_pty_capability", async () => {
     const h = createWiredHarness("thread-2");
     renderWiredApp(h);
     await openThread("Original thread");
 
-    expect(await screen.findAllByText("#7")).not.toHaveLength(0);
-    expect(screen.getAllByText("#6").length).toBeGreaterThan(0);
-    expect(screen.getAllByText(/open/i).length).toBeGreaterThan(0);
-    expect(screen.getAllByText(/stack order 2/i).length).toBeGreaterThan(0);
-    expect(screen.getAllByText(/stack order 1/i).length).toBeGreaterThan(0);
-
-    fireEvent.click(
-      screen.getAllByRole("button", { name: /refresh pull requests/i })[0],
-    );
-    expect(h.syncThreadPullRequests).toHaveBeenCalledWith("thread-1");
+    // The thread header carries no branch, pull-request or fork decoration.
+    expect(screen.queryByText("#7")).not.toBeInTheDocument();
+    expect(screen.queryByText("#6")).not.toBeInTheDocument();
+    expect(
+      screen.queryByRole("button", { name: "Fork conversation" }),
+    ).not.toBeInTheDocument();
+    expect(
+      screen.queryByRole("button", { name: /refresh pull requests/i }),
+    ).not.toBeInTheDocument();
 
     fireEvent.click(screen.getByRole("button", { name: /rename thread/i }));
     fireEvent.change(screen.getByRole("textbox", { name: /thread title/i }), {
