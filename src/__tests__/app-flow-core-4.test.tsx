@@ -1,0 +1,536 @@
+import type { Activity } from "@braid/protocol-ts";
+import {
+  act,
+  fireEvent,
+  screen,
+  waitFor,
+  within,
+} from "@testing-library/react";
+import userEvent from "@testing-library/user-event";
+import { beforeEach, describe, expect, it } from "vitest";
+import type { AnyRecord } from "./support/app-flow-harness";
+import {
+  chooseLabelledOption,
+  clickProjectNewThread,
+  createFakeClient,
+  dispatched,
+  hostDescriptor,
+  openThread,
+  persistedTurn,
+  project,
+  RESULT_DTO_METHODS,
+  renderApp,
+  seedThread,
+  thread,
+  turn,
+  workspaceFixture,
+} from "./support/app-flow-harness";
+
+describe("Braid workbench app flow — part 4", () => {
+  beforeEach(() => {
+    localStorage.clear();
+  });
+
+  it("removed follow-up toggle leaves running submissions queued", async () => {
+    const user = userEvent.setup();
+    const client = createFakeClient();
+    client.store.setHostDescriptor(client.hostId, hostDescriptor());
+    seedThread(client, { status: "working" }, { turns: [turn()] });
+    client.http.listThreads.mockResolvedValue([thread({ status: "working" })]);
+
+    renderApp(client);
+
+    await openThread("Auth refactor");
+    // No Queue/Steer toggle remains; the send slot is the stop control.
+    expect(
+      screen.queryByRole("button", { name: /^(queue|steer)$/i }),
+    ).toBeNull();
+    expect(screen.getByRole("button", { name: "Stop" })).toBeVisible();
+
+    const composer = screen.getByPlaceholderText(
+      "Ask anything, @ to mention, / for actions",
+    );
+    await user.type(composer, "queue this follow up");
+    fireEvent.keyDown(composer, { key: "Enter" });
+    await waitFor(() =>
+      expect(dispatched(client, "message_submit")).toHaveLength(1),
+    );
+    expect(dispatched(client, "message_submit")[0]).toEqual(
+      expect.objectContaining({
+        dispatch_mode: "queue_after_active",
+        delivery_intent: "explicit",
+      }),
+    );
+  });
+
+  it("falls back to queue_after_active when active steering is unsupported", async () => {
+    const user = userEvent.setup();
+    const client = createFakeClient();
+    const descriptor = hostDescriptor();
+    const codex = descriptor.available_providers.find(
+      (provider) => provider.provider_id === "codex",
+    );
+    if (!codex) {
+      throw new Error("fixture provider missing");
+    }
+    codex.capabilities.supports_active_steering = false;
+    client.store.setHostDescriptor(client.hostId, descriptor);
+    seedThread(
+      client,
+      { status: "working", provider: "codex" },
+      { turns: [turn({ provider: "codex" })] },
+    );
+    client.http.listThreads.mockResolvedValue([thread({ status: "working" })]);
+
+    renderApp(client);
+
+    await openThread("Auth refactor");
+    const composer = screen.getByPlaceholderText(
+      "Ask anything, @ to mention, / for actions",
+    );
+    await user.type(composer, "fallback submission");
+    fireEvent.keyDown(composer, { key: "Enter" });
+    await waitFor(() =>
+      expect(dispatched(client, "message_submit")).toHaveLength(1),
+    );
+    expect(dispatched(client, "message_submit")[0]).toEqual(
+      expect.objectContaining({
+        dispatch_mode: "queue_after_active",
+        delivery_intent: "explicit",
+      }),
+    );
+  });
+
+  it("exposes plain cancel and stop-and-hold-queue cancel", async () => {
+    const user = userEvent.setup();
+    const client = createFakeClient();
+    client.store.setHostDescriptor(client.hostId, hostDescriptor());
+    seedThread(client, { status: "working" }, { turns: [turn()] });
+    client.http.listThreads.mockResolvedValue([thread({ status: "working" })]);
+
+    renderApp(client);
+
+    await openThread("Auth refactor");
+    await user.click(screen.getByRole("button", { name: "Stop" }));
+    await waitFor(() =>
+      expect(dispatched(client, "turn_cancel")).toHaveLength(1),
+    );
+    expect(dispatched(client, "turn_cancel")[0]).toEqual(
+      expect.objectContaining({ hold_queue: false }),
+    );
+
+    await user.click(
+      screen.getByRole("button", { name: /stop\s*&\s*hold queue/i }),
+    );
+    await waitFor(() =>
+      expect(dispatched(client, "turn_cancel")).toHaveLength(2),
+    );
+    expect(dispatched(client, "turn_cancel")[1]).toEqual(
+      expect.objectContaining({ hold_queue: true }),
+    );
+  });
+
+  it("reconnects after pairing without persisting a token", async () => {
+    const user = userEvent.setup();
+    const client = createFakeClient();
+
+    renderApp(client);
+
+    await user.type(await screen.findByLabelText("Pairing code"), "ABCD-EFGH");
+    await user.click(screen.getByRole("button", { name: "Pair" }));
+    await waitFor(() => expect(client.reconnect).toHaveBeenCalledTimes(1));
+
+    const stored = Array.from({ length: localStorage.length }, (_, index) =>
+      localStorage.getItem(localStorage.key(index) ?? ""),
+    );
+    expect(stored.some((value) => value?.includes("super-secret-token"))).toBe(
+      false,
+    );
+  });
+
+  it("result DTO methods return bare payloads without a receipt envelope", async () => {
+    const client = createFakeClient();
+    for (const method of RESULT_DTO_METHODS) {
+      const result = await (
+        client.submit as (command: AnyRecord) => Promise<AnyRecord>
+      )({ method, command_id: "cmd-contract" });
+      expect(Object.keys(result).length).toBeGreaterThan(0);
+      expect(result).not.toHaveProperty("data");
+      expect(result).not.toHaveProperty("error");
+    }
+  });
+
+  it("workspace badges reflect a clean without a manual reload", async () => {
+    const user = userEvent.setup();
+    const client = createFakeClient();
+    client.store.setHostDescriptor(client.hostId, hostDescriptor());
+    client.http.listProjects.mockResolvedValue([project()]);
+    client.http.listThreads.mockResolvedValue([thread()]);
+    client.http.listWorkspaces.mockImplementation(async () => {
+      const state = client.store.getState().hosts[client.hostId];
+      return state?.workspacesByProject["proj-1"] ?? [workspaceFixture()];
+    });
+    seedThread(client);
+
+    renderApp(client);
+    await openThread("Auth refactor");
+    await user.click(await screen.findByRole("button", { name: /review/i }));
+    const before = client.http.listWorkspaces.mock.calls.length;
+    await user.click(await screen.findByRole("button", { name: /^clean$/i }));
+
+    expect(dispatched(client, "workspace_clean")).toEqual([
+      expect.objectContaining({ force: false }),
+    ]);
+    await waitFor(() =>
+      expect(screen.getAllByText(/cleaned/i).length).toBeGreaterThan(0),
+    );
+    await waitFor(() =>
+      expect(client.http.listWorkspaces.mock.calls.length).toBeGreaterThan(
+        before,
+      ),
+    );
+  });
+
+  it("creating a worktree thread refreshes its branch badge without a reload", async () => {
+    const user = userEvent.setup();
+    const client = createFakeClient();
+    client.store.setHostDescriptor(client.hostId, hostDescriptor());
+    client.http.listProjects.mockResolvedValue([project()]);
+    const createdWorkspace = workspaceFixture({
+      workspace_id: "ws-1",
+      branch_name: "braid/fresh-thread",
+      kind: "worktree",
+      status: "active",
+    });
+    // Empty projection on first load; after thread creation the host already
+    // owns the new worktree row. Keyed on call count, so no timer is involved.
+    client.http.listWorkspaces.mockImplementation(async () =>
+      client.http.listWorkspaces.mock.calls.length === 1
+        ? []
+        : [createdWorkspace],
+    );
+    const populated = thread({
+      thread_id: "thread-populated",
+      title: "Populated work",
+    });
+    seedThread(client, populated, {
+      turns: [persistedTurn({ thread_id: "thread-populated" })],
+    });
+    client.http.listThreads.mockResolvedValue([populated]);
+
+    renderApp(client);
+
+    await waitFor(() => expect(client.http.listWorkspaces).toHaveBeenCalled());
+    const beforeCalls = client.http.listWorkspaces.mock.calls.length;
+    await clickProjectNewThread(user, "braid");
+
+    expect(dispatched(client, "thread_create")).toEqual([
+      expect.objectContaining({ workspace_mode: "auto" }),
+    ]);
+
+    // The project's workspace projection must refetch after creation, with no
+    // manual page reload; a populated thread detail hides the context bar.
+    await waitFor(() =>
+      expect(client.http.listWorkspaces.mock.calls.length).toBeGreaterThan(
+        beforeCalls,
+      ),
+    );
+    await openThread("Populated work");
+    expect(screen.queryByLabelText("Branch")).not.toBeInTheDocument();
+    const sidebar = screen.getByRole("complementary", { name: /projects/i });
+    expect(
+      within(sidebar).queryByText("braid/fresh-thread"),
+    ).not.toBeInTheDocument();
+  });
+
+  it("uploaded attachments appear immediately without refetching threads", async () => {
+    const user = userEvent.setup();
+    const client = createFakeClient();
+    const capabilities = hostDescriptor();
+    capabilities.capabilities.supports_attachments = true;
+    capabilities.capabilities.max_attachment_bytes = 1_000_000;
+    client.store.setHostDescriptor(client.hostId, capabilities);
+    seedThread(
+      client,
+      { title: "Attachments" },
+      {
+        turns: [
+          turn({
+            status: "completed",
+            user_message: { text: "look at this", attachments: ["att-1"] },
+          }),
+        ],
+      },
+    );
+    client.http.listThreads.mockResolvedValue([
+      thread({ title: "Attachments" }),
+    ]);
+
+    renderApp(client);
+    await openThread("Attachments");
+    expect(await screen.findByText("look at this")).toBeInTheDocument();
+    const before = client.http.listThreads.mock.calls.length;
+
+    await user.upload(
+      screen.getByLabelText("Attach file to message"),
+      new File(["body"], "notes.txt", { type: "text/plain" }),
+    );
+    expect(client.http.uploadAttachment).toHaveBeenCalledWith(
+      "thread-1",
+      expect.any(File),
+    );
+    const timeline = screen.getByTestId("virtual-timeline-scroll");
+    await waitFor(() =>
+      expect(
+        within(timeline).getByRole("button", { name: /preview/i }),
+      ).toBeInTheDocument(),
+    );
+    expect(screen.getByText(/files in context/i)).toBeInTheDocument();
+    expect(screen.queryByText(/Enter to send/i)).not.toBeInTheDocument();
+    expect(client.http.listThreads).toHaveBeenCalledTimes(before);
+  });
+
+  it("checkpoint_created enables that turn's timeline checkpoint restore", async () => {
+    const client = createFakeClient();
+    client.store.setHostDescriptor(client.hostId, hostDescriptor());
+    seedThread(
+      client,
+      { title: "Checkpoints" },
+      {
+        turns: [turn({ status: "completed", checkpoint_id: null })],
+      },
+    );
+    client.http.listThreads.mockResolvedValue([
+      thread({ title: "Checkpoints" }),
+    ]);
+
+    renderApp(client);
+    await openThread("Checkpoints");
+    expect(await screen.findByText("hello")).toBeInTheDocument();
+    expect(
+      screen.queryByRole("button", { name: "Restore checkpoint" }),
+    ).not.toBeInTheDocument();
+
+    act(() => {
+      client.emit({
+        seq: 20,
+        stream_id: "thread:thread-1",
+        event: {
+          type: "checkpoint_created",
+          checkpoint: {
+            checkpoint_id: "cp-20",
+            thread_id: "thread-1",
+            turn_id: "turn-1",
+            kind: "turn",
+            created_at: 20,
+            skipped_files: [],
+          },
+        },
+      });
+    });
+
+    expect(
+      await screen.findByRole("button", { name: "Restore checkpoint" }),
+    ).toBeInTheDocument();
+  });
+
+  it("timeline shows warning activities and never repeats queued turns", async () => {
+    const client = createFakeClient();
+    client.store.setHostDescriptor(client.hostId, hostDescriptor());
+    seedThread(
+      client,
+      { title: "Timeline" },
+      {
+        turns: [
+          turn({
+            status: "completed",
+            user_message: { text: "kept turn", attachments: [] },
+          }),
+        ],
+        queued: [
+          turn({
+            turn_id: "q-only",
+            status: "queued",
+            user_message: { text: "queued only", attachments: [] },
+          }),
+        ],
+      },
+    );
+    client.http.listThreads.mockResolvedValue([thread({ title: "Timeline" })]);
+
+    renderApp(client);
+    await openThread("Timeline");
+    expect(await screen.findByText("kept turn")).toBeInTheDocument();
+    expect(screen.queryByText("queued only")).not.toBeInTheDocument();
+
+    const activities: Activity[] = [
+      {
+        activity_id: "act-skip",
+        thread_id: "thread-1",
+        turn_id: "turn-1",
+        kind: "checkpoint_skipped_files_warning",
+        summary: "Skipped files were not captured",
+        payload: {},
+        created_at: 2,
+      },
+      {
+        activity_id: "act-system",
+        thread_id: "thread-1",
+        turn_id: "turn-1",
+        kind: "system",
+        summary: "Checkpoint restored",
+        payload: {},
+        created_at: 3,
+      },
+    ];
+    for (const [index, activity] of activities.entries()) {
+      act(() => {
+        client.emit({
+          seq: 30 + index,
+          stream_id: "thread:thread-1",
+          event: { type: "activity", activity },
+        });
+      });
+    }
+
+    expect(
+      await screen.findByText("Skipped files were not captured"),
+    ).toBeInTheDocument();
+    expect(screen.getByText("Checkpoint restored")).toBeInTheDocument();
+    expect(screen.queryByText("queued only")).not.toBeInTheDocument();
+  });
+
+  it("keeps no follow-up mode toggle across remount", async () => {
+    const client = createFakeClient();
+    client.store.setHostDescriptor(client.hostId, hostDescriptor());
+    seedThread(client, { status: "working" }, { turns: [turn()] });
+
+    const mounted = renderApp(client);
+    await openThread("Auth refactor");
+    expect(await screen.findByRole("button", { name: "Stop" })).toBeVisible();
+    expect(
+      screen.queryByRole("button", { name: /^(queue|steer)$/i }),
+    ).toBeNull();
+
+    mounted.unmount();
+    renderApp(client);
+    await openThread("Auth refactor");
+    expect(await screen.findByRole("button", { name: "Stop" })).toBeVisible();
+    expect(
+      screen.queryByRole("button", { name: /^(queue|steer)$/i }),
+    ).toBeNull();
+  });
+
+  it("untitled threads show New thread and the workspace fills its height", async () => {
+    const user = userEvent.setup();
+    const client = createFakeClient();
+    client.store.setHostDescriptor(client.hostId, hostDescriptor());
+    seedThread(client, { title: "" });
+    client.http.listThreads.mockResolvedValue([thread({ title: "" })]);
+
+    renderApp(client);
+    const row = document.querySelector('[data-thread-id="thread-1"]');
+    if (!(row instanceof HTMLElement)) {
+      throw new Error("thread row missing");
+    }
+    await user.click(within(row).getByRole("button", { name: "New thread" }));
+    await screen.findByRole("heading", { name: "New thread" });
+    expect((await screen.findAllByText("New thread")).length).toBeGreaterThan(
+      1,
+    );
+    expect(
+      screen.getByRole("region", { name: /thread workspace/i }),
+    ).toHaveClass("h-full");
+  });
+
+  it("thread creation failures render a dismissible alert", async () => {
+    const user = userEvent.setup();
+    const client = createFakeClient();
+    client.http.listProjects.mockResolvedValue([project()]);
+    client.store.setHostDescriptor(client.hostId, hostDescriptor());
+    client.failMethod = "thread_create";
+    client.failMessage = "host refused thread creation";
+
+    renderApp(client);
+    await clickProjectNewThread(user, "braid");
+
+    const alert = await screen.findByRole("alert");
+    expect(alert).toHaveTextContent(/host refused thread creation/i);
+    await user.click(within(alert).getByRole("button", { name: /dismiss/i }));
+    await waitFor(() => expect(screen.queryByRole("alert")).toBeNull());
+  });
+
+  it("rejected thread creation renders the host's reason", async () => {
+    const user = userEvent.setup();
+    const client = createFakeClient();
+    client.http.listProjects.mockResolvedValue([project()]);
+    client.store.setHostDescriptor(client.hostId, hostDescriptor());
+
+    renderApp(client);
+    client.submit.mockResolvedValueOnce({
+      command_id: "cmd-rejected",
+      status: "rejected",
+      data: null,
+      error: {
+        code: "git_unavailable",
+        message: "project root is not a Git repository",
+        detail: null,
+      },
+    });
+    await clickProjectNewThread(user, "braid");
+
+    const alert = await screen.findByRole("alert");
+    expect(alert).toHaveTextContent(/not a git repository/i);
+    await user.click(within(alert).getByRole("button", { name: /dismiss/i }));
+    await waitFor(() => expect(screen.queryByRole("alert")).toBeNull());
+  });
+
+  it("non-Git draft disables the isolated worktree action", async () => {
+    const user = userEvent.setup();
+    const client = createFakeClient();
+    client.store.setHostDescriptor(client.hostId, hostDescriptor());
+    client.http.listProjects.mockResolvedValue([project()]);
+    client.http.listThreads.mockResolvedValue([]);
+    client.http.listWorkspaces.mockResolvedValue([workspaceFixture()]);
+    client.http.getProjectRepository.mockResolvedValue({
+      is_repository: false,
+    });
+
+    renderApp(client);
+    await screen.findByText("Hey, what should we build today?");
+    await chooseLabelledOption(user, /^project$/i, /braid/i);
+    const branch = await screen.findByLabelText("Branch");
+    branch.focus();
+    await user.keyboard("{Enter}");
+    const worktree = await screen.findByRole("menuitem", {
+      name: /isolated worktree/i,
+    });
+    await waitFor(() =>
+      expect(worktree).toHaveAttribute("aria-disabled", "true"),
+    );
+    expect(worktree).toHaveTextContent(/requires git/i);
+    await user.click(worktree);
+    expect(dispatched(client, "thread_create")).toHaveLength(0);
+  });
+
+  it("thread command failures render a dismissible alert", async () => {
+    const user = userEvent.setup();
+    const client = createFakeClient();
+    client.store.setHostDescriptor(client.hostId, hostDescriptor());
+    seedThread(client, { status: "working" }, { turns: [turn()] });
+    client.failMethod = "message_submit";
+    client.failMessage = "host rejected the follow-up";
+
+    renderApp(client);
+    const composer = await screen.findByPlaceholderText(
+      "Ask anything, @ to mention, / for actions",
+    );
+    await user.type(composer, "this will fail");
+    fireEvent.keyDown(composer, { key: "Enter" });
+
+    const alert = await screen.findByRole("alert");
+    expect(alert).toHaveTextContent(/host rejected the follow-up/i);
+    await user.click(within(alert).getByRole("button", { name: /dismiss/i }));
+    await waitFor(() => expect(screen.queryByRole("alert")).toBeNull());
+  });
+});

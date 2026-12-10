@@ -1,7 +1,6 @@
 import type {
   Activity,
   Project,
-  Thread,
   WorktreeSetupAction,
   WorktreeSetupPayload,
 } from "@braid/protocol-ts";

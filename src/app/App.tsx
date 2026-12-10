@@ -1148,7 +1148,6 @@ export function App({ client, manager }: AppProps) {
     }
   }, [client, noProjectThreadsQuery.data]);
 
-
   useEffect(() => {
     const layout = preferences.layout;
     // The store always materializes a layout object, so only an absent width
