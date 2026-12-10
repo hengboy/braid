@@ -29,12 +29,28 @@
       "expires_on": "2027-05-26"
     },
     {
-      "path": "crates/braid-core/src/runtime/orchestrator.rs",
       "kind": "rust-allow",
-      "max_count": 5,
       "owner": "backend",
-      "reason": "Restore planning threads explicit persistence and rollback handles, turn construction binds every persisted field, the serial actor consumes each RuntimeRequest immediately so the heterogeneous variants stay inline, and the subagent projection and persistence call sites bind explicit transaction, run and item handles; structs or boxing would hide those call sites.",
-      "expires_on": "2027-05-26"
+      "reason": "The serial actor consumes each RuntimeRequest immediately, so boxing the largest payload would add an allocation on every request without avoiding a retained allocation.",
+      "expires_on": "2027-05-26",
+      "path": "crates/braid-core/src/runtime/orchestrator/mod.rs",
+      "max_count": 1
+    },
+    {
+      "kind": "rust-allow",
+      "owner": "backend",
+      "reason": "Native agent-event handlers bind explicit turn, tool and subagent handles on one persistence path; grouping them into structs would hide each call site.",
+      "expires_on": "2027-05-26",
+      "path": "crates/braid-core/src/runtime/orchestrator/agents.rs",
+      "max_count": 2
+    },
+    {
+      "kind": "rust-allow",
+      "owner": "backend",
+      "reason": "Restore planning threads explicit persistence and rollback handles so every pre-flight check is legible; a struct would hide the ordering.",
+      "expires_on": "2027-05-26",
+      "path": "crates/braid-core/src/runtime/orchestrator/workspaces.rs",
+      "max_count": 1
     },
     {
       "path": "crates/braid-core/src/storage.rs",
@@ -74,6 +90,14 @@
       "max_count": 1,
       "owner": "backend",
       "reason": "Headless live CLI smoke test requires authenticated local codex and claude binaries opted in via BRAID_LIVE_CLI_SMOKE=1.",
+      "expires_on": "2027-05-26"
+    },
+    {
+      "path": "crates/braid-core/src/runtime/orchestrator/support.rs",
+      "kind": "rust-allow",
+      "max_count": 1,
+      "owner": "backend",
+      "reason": "Turn construction binds every persisted field in one call so the insert statement stays legible; a builder struct would hide those call sites.",
       "expires_on": "2027-05-26"
     }
   ]
