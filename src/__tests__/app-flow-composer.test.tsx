@@ -2328,3 +2328,89 @@ describe("project New Thread draft reuse", () => {
     expect(dispatched(client, "thread_create")).toHaveLength(0);
   });
 });
+
+describe("per-conversation composer retention", () => {
+  beforeEach(() => {
+    localStorage.clear();
+  });
+
+  it("keeps each started conversation's unsent input when switching between them", async () => {
+    const user = userEvent.setup();
+    const client = createFakeClient();
+    client.store.setHostDescriptor(client.hostId, hostDescriptor());
+    seedThread(
+      client,
+      { thread_id: "thread-a", title: "Alpha", status: "idle" },
+      {
+        turns: [persistedTurn({ thread_id: "thread-a", turn_id: "turn-a" })],
+      },
+    );
+    seedThread(
+      client,
+      { thread_id: "thread-b", title: "Beta", status: "idle" },
+      {
+        turns: [persistedTurn({ thread_id: "thread-b", turn_id: "turn-b" })],
+      },
+    );
+    client.http.listThreads.mockResolvedValue([
+      thread({ thread_id: "thread-a", title: "Alpha", status: "idle" }),
+      thread({ thread_id: "thread-b", title: "Beta", status: "idle" }),
+    ]);
+    renderApp(client);
+
+    await openThread("Alpha");
+    const alpha = await screen.findByPlaceholderText(
+      "Ask anything, @ to mention, / for actions",
+    );
+    await user.type(alpha, "unsent alpha");
+
+    await user.click(screen.getByRole("button", { name: "Beta" }));
+    const beta = await screen.findByPlaceholderText(
+      "Ask anything, @ to mention, / for actions",
+    );
+    expect(beta.textContent).toBe("");
+    await user.type(beta, "unsent beta");
+
+    await user.click(screen.getByRole("button", { name: "Alpha" }));
+    const restoredAlpha = await screen.findByPlaceholderText(
+      "Ask anything, @ to mention, / for actions",
+    );
+    expect(restoredAlpha.textContent).toBe("unsent alpha");
+
+    await user.click(screen.getByRole("button", { name: "Beta" }));
+    const restoredBeta = await screen.findByPlaceholderText(
+      "Ask anything, @ to mention, / for actions",
+    );
+    expect(restoredBeta.textContent).toBe("unsent beta");
+  });
+
+  it("keeps the threadless New Thread draft input across a conversation switch", async () => {
+    const user = userEvent.setup();
+    const client = createFakeClient();
+    client.store.setHostDescriptor(client.hostId, hostDescriptor());
+    client.http.listProjects.mockResolvedValue([project()]);
+    client.http.getNoProject.mockResolvedValue(noProjectProject());
+    client.http.listThreads.mockResolvedValue([
+      thread({ thread_id: "thread-1", title: "Auth refactor" }),
+    ]);
+    seedThread(
+      client,
+      { thread_id: "thread-1", title: "Auth refactor" },
+      { turns: [persistedTurn({ thread_id: "thread-1", turn_id: "turn-1" })] },
+    );
+    renderApp(client);
+
+    const draft = await screen.findByPlaceholderText(
+      "Ask anything, @ to mention, / for actions",
+    );
+    await user.type(draft, "unsent home draft");
+
+    await openThread("Auth refactor");
+    await user.click(screen.getByRole("button", { name: "New Thread" }));
+
+    const restored = await screen.findByPlaceholderText(
+      "Ask anything, @ to mention, / for actions",
+    );
+    expect(restored.textContent).toBe("unsent home draft");
+  });
+});

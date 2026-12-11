@@ -43,7 +43,6 @@ import { resolveComposerDefaults } from "./composerDefaults";
 import { QueueBar } from "./QueueBar";
 import { SubagentPanel } from "./SubagentPanel";
 import { ProjectBadge } from "./thread-card-meta";
-import { isUnstartedThread } from "./thread-sections";
 import { VirtualTimeline } from "./VirtualTimeline";
 
 export type ThreadWorkspaceProps = {
@@ -348,22 +347,26 @@ export function ThreadWorkspace({
   }, [editingTitle]);
 
   const threadId = thread?.thread_id ?? null;
-  /** Local composer input kept per unstarted thread across workspace switches. */
+  /** Local composer input kept per conversation across workspace switches. */
   const composerInputsRef = useRef(new Map<string, ComposerInputState>());
-  const unstartedThread = thread ? isUnstartedThread(thread, turns) : false;
+  /** The threadless New Thread composer owns one cache of its own. */
+  const draftComposerInputRef = useRef<ComposerInputState | undefined>(
+    undefined,
+  );
   const rememberComposerInput = useCallback(
     (input: ComposerInputState) => {
-      if (!threadId || !unstartedThread) {
+      if (!threadId) {
+        draftComposerInputRef.current = input;
         return;
       }
       composerInputsRef.current.set(threadId, input);
     },
-    [threadId, unstartedThread],
+    [threadId],
   );
   const initialComposerInput =
-    unstartedThread && threadId
-      ? composerInputsRef.current.get(threadId)
-      : undefined;
+    threadId === null
+      ? draftComposerInputRef.current
+      : composerInputsRef.current.get(threadId);
   // The workspace stays mounted across a host's thread switch, so the inline
   // title edit, the in-flight stop and the resolution history reset with the
   // selected thread.
@@ -605,6 +608,8 @@ export function ThreadWorkspace({
                 onLoadAgentExtensions={onLoadAgentExtensions}
                 defaults={resolvedDefaults}
                 onDefaultsChange={onComposerDefaultsChange}
+                initialInput={initialComposerInput}
+                onInputChange={rememberComposerInput}
               />
             </div>
           ) : null}

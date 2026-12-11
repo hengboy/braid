@@ -88,10 +88,10 @@ export type ComposerDraft = {
 };
 
 /**
- * Local state of a conversation that has not sent its first message. The
- * workspace remounts the composer when it switches threads, so an unstarted
- * draft restores its message, attachments, picked agent extensions and posture
- * instead of falling back to the thread row's creation-time settings.
+ * Local state of one conversation's composer. The workspace remounts the
+ * composer when it switches threads, so unsent input restores the message,
+ * attachments, picked agent extensions and posture instead of falling back to
+ * the conversation's own creation-time settings.
  */
 export type ComposerInputState = {
   text: string;
@@ -177,9 +177,9 @@ export type ComposerProps = {
   defaults?: ResolvedComposerDefaults;
   /** Records an explicit selection so the next draft starts from it. */
   onDefaultsChange?: (defaults: ComposerDefaultPreferences) => void;
-  /** Restores the local input captured for this unstarted draft. */
+  /** Restores the local input captured for this conversation. */
   initialInput?: ComposerInputState;
-  /** Captures local input so an unstarted draft survives a remount. */
+  /** Captures local input so an unsent draft survives a remount. */
   onInputChange?: (input: ComposerInputState) => void;
 };
 
@@ -731,8 +731,8 @@ export function Composer({
     extensionRequestRef.current = null;
   }, [providerId, selectedExtensions]);
 
-  // The workspace remounts this composer when it switches conversations, so an
-  // unstarted draft hands its local input back to the owner after every edit.
+  // The workspace remounts this composer when it switches conversations, so
+  // unsent local input hands itself back to the owner after every edit.
   useEffect(() => {
     onInputChange?.({
       text,
@@ -1027,6 +1027,17 @@ export function Composer({
       rewrite("", 0);
       setAttachments([]);
       setSelectedExtensions([]);
+      // The accepted submission clears the owner's copy too, even when the
+      // composer unmounted while the host acknowledged it.
+      onInputChange?.({
+        text: "",
+        attachments: [],
+        selectedExtensions: [],
+        providerId,
+        modelId,
+        reasoningEffort: reasoning,
+        permissionMode,
+      });
     };
     const submittedReasoning =
       reasoningSupported && reasoning !== "" ? reasoning : null;
