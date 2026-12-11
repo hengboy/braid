@@ -1498,17 +1498,22 @@ describe("project groups, sections and row interactions", () => {
       card("a1").querySelector('[data-project-badge="proj-a"]'),
     ).not.toBeNull();
     expect(inRegion("Working", "a1")).toBe(true);
-    // The Working header's accent signal is the animated pulse, and the running
-    // card repeats it instead of painting the old static blue dot.
-    expect(
-      section("Working")
-        .querySelector("[data-section-title]")
-        ?.parentElement?.querySelector("[data-running-pulse]")
-        ?.tagName.toLowerCase(),
-    ).toBe("svg");
-    expect(
-      card("a1").querySelector("[data-running-pulse]")?.tagName.toLowerCase(),
-    ).toBe("svg");
+    // The Working header's accent signal is the breathing bars, and the running
+    // card repeats them instead of painting the old static blue dot.
+    const headerMarker = section("Working")
+      .querySelector("[data-section-title]")
+      ?.parentElement?.querySelector("[data-running-marker]");
+    expect(headerMarker?.querySelectorAll(".braid-running-bar")).toHaveLength(
+      3,
+    );
+    const runCardMarker = card("a1").querySelector("[data-running-marker]");
+    expect(runCardMarker?.querySelectorAll(".braid-running-bar")).toHaveLength(
+      3,
+    );
+    // The card marker hangs in the left padding so it never narrows the title.
+    expect(runCardMarker?.parentElement?.getAttribute("class")).toContain(
+      "absolute",
+    );
 
     // The hidden scratch space header renders a dashed folder outline, not a monogram.
     const scratchHeader = list.querySelector(
@@ -1780,13 +1785,9 @@ describe("project groups, sections and row interactions", () => {
     // shows the orange icon-and-text chip instead of a duplicate status dot.
     expect(card("run").querySelector("[data-thread-run-state]")).toBeNull();
 
-    // The running row marks itself with the animated pulse, not the old static
-    // blue dot.
-    const runPulse = card("run").querySelector("[data-running-pulse]");
-    expect(runPulse?.tagName.toLowerCase()).toBe("svg");
-    expect(
-      card("run").querySelector('span[data-status-signal="accent"]'),
-    ).toBeNull();
+    // The running row marks itself with the breathing bars, not a static dot.
+    const runMarker = card("run").querySelector("[data-running-marker]");
+    expect(runMarker?.querySelectorAll(".braid-running-bar")).toHaveLength(3);
     const waitingChip = card("ask").querySelector(
       '[data-thread-run-state="waiting_approval"]',
     );

@@ -98,7 +98,7 @@ Archived 单行卡（本来就是一行）：
 | --- | --- |
 | 卡片容器 | `px-2.5 py-2`，`rounded-lg`；hover `bg-surface-muted/55`，选中 `bg-surface-muted/90` |
 | 主体行 | `flex items-center gap-1.5`，最小高度约 18px |
-| 状态信号 | 6px 圆点；运行中仍用 `RunningPulse` 动画 |
+| 状态信号 | 6px 圆点；运行中用 `RunningActivity` 三段呼吸条，挂在卡片左内边距中，不占标题宽度 |
 | 标题 | `text-[13px] font-medium leading-snug`，单行截断 |
 | pin | 12px，`text-muted-foreground/75` |
 | 运行态 chip | 10px 文字 + 图标，保持现有 `Waiting approval` / `Interrupted` / `Done` 三种 |

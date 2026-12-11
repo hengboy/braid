@@ -18,7 +18,7 @@ import {
 import { Button } from "@/components/ui/button";
 import { cn } from "@/lib/utils";
 import { ProjectActionsMenu } from "./ProjectActionsMenu";
-import { RunningPulse } from "./RunningPulse";
+import { RunningActivity } from "./RunningActivity";
 import { ThreadContextMenu } from "./ThreadContextMenu";
 import { ThreadRow } from "./ThreadRow";
 import {
@@ -136,7 +136,7 @@ function StatusSignal({ dot }: { dot: StatusDot }) {
     return null;
   }
   if (dot === "accent") {
-    return <RunningPulse />;
+    return <RunningActivity />;
   }
   return (
     <span

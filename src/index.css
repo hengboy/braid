@@ -353,34 +353,32 @@
   }
 
   /*
-   * Running-session marker. The ring scales out from behind the core, so the
-   * loop restart is hidden, and both animated properties stay off the layout
-   * and paint paths.
+   * Running-session marker. Each bar breathes around its own centre with a
+   * staggered delay, and both animated properties stay off the layout and
+   * paint paths.
    */
-  .braid-running-pulse-ring {
-    transform-box: fill-box;
+  .braid-running-bar {
     transform-origin: center;
-    animation: braid-running-pulse 1.7s cubic-bezier(0.22, 0.61, 0.36, 1)
-      infinite;
+    animation: braid-running-bar 1.15s ease-in-out infinite;
     will-change: transform, opacity;
   }
 
-  @keyframes braid-running-pulse {
-    0% {
-      opacity: 0.9;
-      transform: scale(1);
+  @keyframes braid-running-bar {
+    0%,
+    100% {
+      opacity: 0.55;
+      transform: scaleY(0.55);
     }
 
-    100% {
-      opacity: 0;
-      transform: scale(2);
+    50% {
+      opacity: 1;
+      transform: scaleY(1);
     }
   }
 
   @media (prefers-reduced-motion: reduce) {
-    .braid-running-pulse-ring {
+    .braid-running-bar {
       animation: none;
-      opacity: 0;
     }
   }
 

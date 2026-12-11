@@ -25,7 +25,7 @@ import { Button } from "@/components/ui/button";
 import { Dialog } from "@/components/ui/dialog";
 import { PreviewCard } from "@/components/ui/preview-card";
 import { cn } from "@/lib/utils";
-import { RunningPulse } from "./RunningPulse";
+import { RunningActivity } from "./RunningActivity";
 import { ThreadActionsMenu, type ThreadCopyTarget } from "./ThreadActionsMenu";
 import { ProjectBadge, threadStatusLabel } from "./thread-card-meta";
 import type { StatusDot } from "./thread-sections";
@@ -270,10 +270,10 @@ export function ThreadRow({
           ? "done"
           : null;
   const showStatusInPreview = thread.status !== "idle" || runState === "done";
-  // A running row pulses instead of painting a static accent dot.
+  // A running row breathes instead of painting a static accent dot.
   const statusSignal =
     statusDot === "none" ? null : statusDot === "accent" ? (
-      <RunningPulse />
+      <RunningActivity />
     ) : (
       <span
         aria-hidden="true"
@@ -382,7 +382,7 @@ export function ThreadRow({
           <div className="flex items-center gap-2">
             <dt className="sr-only">Status</dt>
             {statusDot === "accent" ? (
-              <RunningPulse className="mx-1" />
+              <RunningActivity className="mx-1" />
             ) : (
               <span
                 aria-hidden="true"
@@ -550,8 +550,12 @@ export function ThreadRow({
             ) : (
               <>
                 {headerMetaRow}
-                <div className="flex w-full items-center gap-1.5">
-                  {runState === null ? statusSignal : null}
+                <div className="relative flex w-full items-center gap-1.5">
+                  {runState === null && statusSignal ? (
+                    <span className="absolute top-1/2 -left-2.5 flex w-2 -translate-y-1/2 justify-center">
+                      {statusSignal}
+                    </span>
+                  ) : null}
                   <span
                     className={cn(
                       "min-w-0 flex-1 truncate text-[13px] font-medium leading-snug",
