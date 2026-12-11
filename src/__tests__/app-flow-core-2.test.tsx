@@ -418,6 +418,17 @@ describe("Braid workbench app flow — part 2", () => {
     await waitFor(() =>
       expect(dispatched(client, "thread_create")).toHaveLength(1),
     );
+    expect(
+      await within(workspace).findByText("What should we build in braid?"),
+    ).toBeInTheDocument();
+    expect(
+      within(workspace).getByText(
+        "Describe the task below and the agent will work in this project.",
+      ),
+    ).toBeInTheDocument();
+    expect(
+      within(workspace).queryByRole("button", { name: /^choose project$/i }),
+    ).toBeNull();
   });
 
   it("timeline separates user assistant and tool activity in one turn", async () => {
@@ -674,6 +685,19 @@ describe("Braid workbench app flow — part 2", () => {
     // Branch is offered once the draft targets a registered project.
     await chooseLabelledOption(user, /^project$/i, /braid/i);
     expect(within(workspace).getByLabelText("Branch")).toBeInTheDocument();
+    await waitFor(() =>
+      expect(
+        within(workspace).getByText("What should we build in braid?"),
+      ).toBeInTheDocument(),
+    );
+    expect(
+      within(workspace).getByText(
+        "Describe the task below and the agent will work in this project.",
+      ),
+    ).toBeInTheDocument();
+    expect(
+      within(workspace).queryByRole("button", { name: /^choose project$/i }),
+    ).toBeNull();
 
     const projectTrigger = await screen.findByLabelText("Project");
     await user.click(projectTrigger);

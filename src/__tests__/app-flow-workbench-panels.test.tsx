@@ -726,6 +726,17 @@ describe("home and thread shell", () => {
         within(workspace).getByRole("button", { name: /^project$/i }),
       ).toHaveTextContent("braid"),
     );
+    expect(
+      within(workspace).getByText("What should we build in braid?"),
+    ).toBeInTheDocument();
+    expect(
+      within(workspace).getByText(
+        "Describe the task below and the agent will work in this project.",
+      ),
+    ).toBeInTheDocument();
+    expect(
+      within(workspace).queryByRole("button", { name: /^choose project$/i }),
+    ).toBeNull();
 
     await clickProjectNewThread(user, "braid");
     await waitFor(() =>

@@ -185,6 +185,26 @@ export type ThreadWorkspaceProps = {
   onComposerDefaultsChange?: (defaults: ComposerDefaultPreferences) => void;
 };
 
+/**
+ * Name of the project a welcome state is about. A real project gets its own
+ * copy, while the hidden No Project space and an unset target keep the generic
+ * greeting. The breadcrumb name is preferred because it is already resolved for
+ * the pending target or the selected thread.
+ */
+function resolveWelcomeProjectName(
+  projectId: string | null | undefined,
+  projectName: string | undefined,
+  projects: readonly Project[] | undefined,
+): string | undefined {
+  if (!projectId || projectId === NO_PROJECT_ID) {
+    return undefined;
+  }
+  const resolved =
+    projectName?.trim() ||
+    projects?.find((project) => project.project_id === projectId)?.name.trim();
+  return resolved || undefined;
+}
+
 const THREAD_STATUS: Record<
   ThreadStatus,
   { label: string; tone: "neutral" | "info" | "success" | "warning" | "danger" }
@@ -526,6 +546,11 @@ export function ThreadWorkspace({
   if (!thread) {
     const showDraftComposer = selectedProjectId !== null;
     const hasProjects = (projects ?? []).length > 0;
+    const draftProjectName = resolveWelcomeProjectName(
+      selectedProjectId,
+      projectName,
+      projects,
+    );
     // The hidden space must exist before a thread can bind it, and App owns
     // that ensure; the start request follows it because a `thread_create` that
     // reaches the host first is rejected for a project row that does not exist
@@ -586,31 +611,37 @@ export function ThreadWorkspace({
               alt="Braid"
               className="size-20 shrink-0 invert opacity-80 sm:size-24"
             />
-            <p className="text-2xl font-semibold tracking-tight text-foreground sm:text-3xl">
-              Hey, what should we build today?
+            <p className="max-w-2xl text-2xl font-semibold tracking-tight text-foreground sm:text-3xl">
+              {draftProjectName
+                ? `What should we build in ${draftProjectName}?`
+                : "Hey, what should we build today?"}
             </p>
             <p className="max-w-md text-base text-muted-foreground">
-              Choose a project, describe the task, and let the agents work.
+              {draftProjectName
+                ? "Describe the task below and the agent will work in this project."
+                : "Choose a project, describe the task, and let the agents work."}
             </p>
-            <div className="flex flex-wrap items-center justify-center gap-2">
-              {onOpenProjectPicker ? (
-                <Button onClick={() => onOpenProjectPicker()}>
-                  <FolderOpen aria-hidden="true" className="size-4" />
-                  Choose project
-                </Button>
-              ) : onNewProject ? (
-                <Button onClick={() => onNewProject()}>Add project</Button>
-              ) : null}
-              {!hasProjects && onSelectNoProject ? (
-                <Button
-                  variant="secondary"
-                  aria-label="No Project"
-                  onClick={() => void startInNoProject()}
-                >
-                  No Project
-                </Button>
-              ) : null}
-            </div>
+            {draftProjectName ? null : (
+              <div className="flex flex-wrap items-center justify-center gap-2">
+                {onOpenProjectPicker ? (
+                  <Button onClick={() => onOpenProjectPicker()}>
+                    <FolderOpen aria-hidden="true" className="size-4" />
+                    Choose project
+                  </Button>
+                ) : onNewProject ? (
+                  <Button onClick={() => onNewProject()}>Add project</Button>
+                ) : null}
+                {!hasProjects && onSelectNoProject ? (
+                  <Button
+                    variant="secondary"
+                    aria-label="No Project"
+                    onClick={() => void startInNoProject()}
+                  >
+                    No Project
+                  </Button>
+                ) : null}
+              </div>
+            )}
           </div>
           {showDraftComposer ? (
             <div className="shrink-0 px-3 pt-2 pb-3 sm:px-4">
@@ -659,6 +690,11 @@ export function ThreadWorkspace({
       thread.status === "working" ||
       thread.status === "preparing" ||
       thread.status === "waiting_approval",
+  );
+  const welcomeProjectName = resolveWelcomeProjectName(
+    thread.project_id,
+    projectName,
+    projects,
   );
   // A conversation still at its starting point keeps the composer context bar;
   // any recorded turn, hot snapshot, queued turn, running state, approval or
@@ -878,11 +914,15 @@ export function ThreadWorkspace({
               alt="Braid"
               className="size-20 shrink-0 invert opacity-80 sm:size-24"
             />
-            <p className="text-2xl font-medium tracking-tight text-foreground">
-              Hey, what should we build today?
+            <p className="max-w-2xl text-2xl font-medium tracking-tight text-foreground">
+              {welcomeProjectName
+                ? `What should we build in ${welcomeProjectName}?`
+                : "Hey, what should we build today?"}
             </p>
             <p className="max-w-md text-base text-muted-foreground">
-              Choose a project, describe the task, and let the agents work.
+              {welcomeProjectName
+                ? "Describe the task below and the agent will work in this project."
+                : "Choose a project, describe the task, and let the agents work."}
             </p>
           </div>
         ) : (
