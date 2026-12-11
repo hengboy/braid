@@ -15,6 +15,7 @@
 
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -70,6 +71,13 @@ const CATALOG_TIMEOUT: Duration = Duration::from_secs(4);
 /// Pause between catalog reads while a freshly started server is still loading its providers.
 const CATALOG_RETRY_INTERVAL: Duration = Duration::from_millis(250);
 
+/// How long an idle parent waits for its wake run after the last live child ended.
+///
+/// The provider injects the synthetic subagent result and starts the wake run within milliseconds
+/// of the child going idle; the grace only covers a wake that follows the child's terminal frame
+/// after the adapter already saw the parent execution finish.
+const TURN_WAKE_GRACE: Duration = Duration::from_secs(5);
+
 /// Base URL and credentials of one OpenCode server.
 struct ServerEndpoint {
     base_url: String,
@@ -104,6 +112,8 @@ struct ChildRun {
     ended: bool,
     /// The parent-stream completion was already published, so it is never reported twice.
     completed: bool,
+    /// Result preview a parent task tool call reported while the child was still running.
+    result_preview: Option<String>,
 }
 
 /// Child sessions and their launching tool calls for one turn.
@@ -157,6 +167,7 @@ impl SubagentTracker {
                 parent_tool_call_id: parent_tool_call_id.clone(),
                 ended: false,
                 completed: false,
+                result_preview: None,
             },
         );
         StartedChild {
@@ -198,7 +209,26 @@ impl SubagentTracker {
         }
     }
 
+    /// Returns a child to the live state when its session starts another execution.
+    fn mark_started(&mut self, session_id: &str) {
+        if let Some(run) = self.children.get_mut(session_id)
+            && !run.completed
+        {
+            run.ended = false;
+        }
+    }
+
+    /// Whether any child session may still produce frames.
+    fn any_live(&self) -> bool {
+        self.children
+            .values()
+            .any(|run| !run.ended && !run.completed)
+    }
+
     /// Completes one child exactly once.
+    ///
+    /// A preview stored while the child was still running is used when the close itself carries
+    /// none, so a background task result is not lost when the run is finally closed by the turn.
     fn finish(
         &mut self,
         session_id: &str,
@@ -215,12 +245,15 @@ impl SubagentTracker {
         Some(FinishedChild {
             subagent_id: session_id.to_owned(),
             status,
-            result_preview,
+            result_preview: result_preview.or_else(|| run.result_preview.take()),
             error_code,
         })
     }
 
-    /// Completes the child launched by one parent task tool call, when it is still open.
+    /// Completes the child launched by one parent task tool call, when it is already ended.
+    ///
+    /// A parent task tool can report success while its background child execution is still
+    /// running, so the call only records the result preview then; the run is closed with the turn.
     fn finish_for_tool(
         &mut self,
         tool_call_id: &str,
@@ -234,6 +267,12 @@ impl SubagentTracker {
                 run.parent_tool_call_id.as_deref() == Some(tool_call_id) && !run.completed
             })
             .map(|(session_id, _)| session_id.clone())?;
+        if !self.children.get(&session_id)?.ended {
+            if let Some(run) = self.children.get_mut(&session_id) {
+                run.result_preview = result_preview;
+            }
+            return None;
+        }
         let status = if failed {
             SubagentStatus::Failed
         } else {
@@ -273,6 +312,18 @@ struct TurnRuntime {
     approval_sessions: Mutex<HashMap<String, String>>,
     /// Handle that stops the stream reader once the turn is cancelled.
     abort: Mutex<Option<AbortHandle>>,
+    /// HTTP client used by turn-end reads, including the wake grace.
+    client: reqwest::Client,
+    /// The parent's execution reported success while a child session was still live.
+    parent_idle: AtomicBool,
+    /// Bumped whenever the deferred completion is disarmed, so a stale grace task does nothing.
+    wake_generation: AtomicU64,
+    /// Abort handle of the pending wake grace task, if one is armed.
+    wake_grace: Mutex<Option<AbortHandle>>,
+    /// Whether a terminal event was already claimed, so parent success and the grace never race.
+    completion_claimed: AtomicBool,
+    /// When this turn last saw a frame of its own parent or of one of its child sessions.
+    last_own_frame: Mutex<Instant>,
 }
 
 impl TurnRuntime {
@@ -354,6 +405,114 @@ impl TurnRuntime {
             .lock()
             .unwrap_or_else(|poison| poison.into_inner())
             .remove(request_id)
+    }
+
+    /// Marks that the parent's execution finished while its child session was still live.
+    fn enter_parent_idle(&self) {
+        self.parent_idle.store(true, Ordering::SeqCst);
+    }
+
+    /// Whether the parent's execution finished and the turn is still waiting on children or a wake.
+    fn parent_is_idle(&self) -> bool {
+        self.parent_idle.load(Ordering::SeqCst)
+    }
+
+    /// Clears the idle wait and invalidates any grace task armed for the previous idle period.
+    fn resume_parent(&self) {
+        self.parent_idle.store(false, Ordering::SeqCst);
+        self.disarm_wake_grace();
+    }
+
+    /// Invalidates the pending grace task, if any, so it can never complete a progressed turn.
+    fn disarm_wake_grace(&self) {
+        self.wake_generation.fetch_add(1, Ordering::SeqCst);
+        if let Some(handle) = self
+            .wake_grace
+            .lock()
+            .unwrap_or_else(|poison| poison.into_inner())
+            .take()
+        {
+            handle.abort();
+        }
+    }
+
+    /// Claims the turn's single terminal event; `false` when another path already claimed it.
+    fn claim_completion(&self) -> bool {
+        !self.completion_claimed.swap(true, Ordering::SeqCst)
+    }
+
+    /// Records that a frame owned by this turn (its parent or a child session) was seen.
+    fn touch_own(&self) {
+        *self
+            .last_own_frame
+            .lock()
+            .unwrap_or_else(|poison| poison.into_inner()) = Instant::now();
+    }
+
+    /// Time since the last frame of this turn, ignoring foreign sessions on the shared stream.
+    fn own_idle_for(&self) -> Duration {
+        self.last_own_frame
+            .lock()
+            .unwrap_or_else(|poison| poison.into_inner())
+            .elapsed()
+    }
+
+    /// Arms one grace task that completes the turn if the idle parent is never woken.
+    ///
+    /// The task only acts while its generation is still current and the parent is still idle with
+    /// no live child, so a wake run or a resumed child always wins over the grace window.
+    fn arm_wake_grace(self: &Arc<Self>, tx: &mpsc::Sender<NormalizedAgentEvent>) {
+        if !self.parent_is_idle() || self.subagents(|tracker| tracker.any_live()) {
+            return;
+        }
+        let generation = self.wake_generation.fetch_add(1, Ordering::SeqCst) + 1;
+        let handle = tokio::spawn({
+            let runtime = Arc::clone(self);
+            let tx = tx.clone();
+            async move {
+                loop {
+                    tokio::time::sleep(TURN_WAKE_GRACE).await;
+                    if runtime.wake_generation.load(Ordering::SeqCst) != generation
+                        || !runtime.parent_is_idle()
+                        || runtime.subagents(|tracker| tracker.any_live())
+                        || runtime.monitor.is_finished()
+                        || runtime.monitor.is_cancelled()
+                    {
+                        return;
+                    }
+                    // A wake run that is already streaming must not be cut off: the turn only
+                    // completes after a full grace window of continuous silence. Only this turn's
+                    // own frames reset the window; foreign sessions share the event stream.
+                    if runtime.own_idle_for() < TURN_WAKE_GRACE {
+                        continue;
+                    }
+                    let Some(session_id) = runtime.session.clone() else {
+                        return;
+                    };
+                    if !runtime.claim_completion() {
+                        return;
+                    }
+                    publish_turn_completed(&runtime, &session_id, &tx).await;
+                    if let Some(abort) = runtime
+                        .abort
+                        .lock()
+                        .unwrap_or_else(|poison| poison.into_inner())
+                        .take()
+                    {
+                        abort.abort();
+                    }
+                    return;
+                }
+            }
+        });
+        let previous = self
+            .wake_grace
+            .lock()
+            .unwrap_or_else(|poison| poison.into_inner())
+            .replace(handle.abort_handle());
+        if let Some(previous) = previous {
+            previous.abort();
+        }
     }
 }
 
@@ -1071,6 +1230,12 @@ impl ProviderAdapter for OpenCodeAdapter {
             subagents: Mutex::new(SubagentTracker::default()),
             approval_sessions: Mutex::new(HashMap::new()),
             abort: Mutex::new(None),
+            client: self.client.clone(),
+            parent_idle: AtomicBool::new(false),
+            wake_generation: AtomicU64::new(0),
+            wake_grace: Mutex::new(None),
+            completion_claimed: AtomicBool::new(false),
+            last_own_frame: Mutex::new(Instant::now()),
         });
         self.turns.insert(ctx.turn_id.clone(), runtime.clone());
 
@@ -1393,7 +1558,6 @@ impl TurnReader {
                 break;
             }
             terminal = ingest(
-                &self.client,
                 &self.runtime,
                 &self.session_id,
                 &mut self.gate,
@@ -1415,7 +1579,6 @@ impl TurnReader {
             };
             for payload in decoder.push(&String::from_utf8_lossy(chunk.as_ref())) {
                 terminal = ingest(
-                    &self.client,
                     &self.runtime,
                     &self.session_id,
                     &mut self.gate,
@@ -1450,8 +1613,7 @@ impl TurnReader {
 /// A child session's frames are projected onto the parent stream as subagent events and never reach
 /// the parent's own text, reasoning or tool stream.
 async fn ingest(
-    client: &reqwest::Client,
-    runtime: &TurnRuntime,
+    runtime: &Arc<TurnRuntime>,
     session_id: &str,
     gate: &mut TurnGate,
     payload: &str,
@@ -1461,6 +1623,15 @@ async fn ingest(
         return false;
     };
     runtime.monitor.touch();
+    // The shared event stream also carries other Braid turns of the same server, so only this
+    // turn's own parent, child and child-announcement frames reset its quiet window.
+    let owner = protocol::frame_session(&frame);
+    if owner == Some(session_id)
+        || owner.is_some_and(|owner| runtime.subagents(|tracker| tracker.is_child(owner)))
+        || protocol::child_session(&frame, session_id).is_some()
+    {
+        runtime.touch_own();
+    }
     match gate {
         TurnGate::Open => {}
         TurnGate::AwaitingInboxDelivery { inbox_id } => {
@@ -1494,6 +1665,11 @@ async fn ingest(
                 *gate = TurnGate::Open;
             }
         }
+    }
+    // A new parent execution (the wake run) means the parent is no longer idle: its own staged
+    // silence budget applies again and a pending grace must never complete the turn under it.
+    if protocol::is_execution_started(&frame, session_id) {
+        runtime.resume_parent();
     }
     if let Some(usage) = protocol::usage_update(&frame, session_id) {
         runtime.record_usage(&Some(usage));
@@ -1603,22 +1779,30 @@ async fn ingest(
             false
         }
         NormalizedAgentEvent::TurnCompleted { .. } => {
-            finish_open_children(runtime, SubagentStatus::Completed, tx).await;
-            runtime.monitor.finish();
-            true
+            // The parent execution can finish while a delegated child session keeps running; the
+            // provider then wakes the parent with the subagent result, so the turn stays open.
+            if runtime.subagents(|tracker| tracker.any_live()) {
+                runtime.enter_parent_idle();
+                return false;
+            }
+            if !runtime.claim_completion() {
+                return false;
+            }
+            runtime.disarm_wake_grace();
+            publish_turn_completed(runtime, session_id, tx).await;
+            return true;
         }
         NormalizedAgentEvent::TurnFailed { .. } | NormalizedAgentEvent::AuthRequired { .. } => {
+            if !runtime.claim_completion() {
+                return false;
+            }
+            runtime.disarm_wake_grace();
             finish_open_children(runtime, SubagentStatus::Failed, tx).await;
             runtime.monitor.finish();
             true
         }
         _ => false,
     };
-    // The runtime stops consuming this turn's channel at its terminal event, so a title the
-    // provider generated after the last content frame is published before the completion instead.
-    if matches!(event, NormalizedAgentEvent::TurnCompleted { .. }) {
-        publish_session_title(client, &runtime.endpoint, session_id, tx).await;
-    }
     let _ = tx.send(event).await;
     terminal
 }
@@ -1652,11 +1836,18 @@ async fn ingest_child_form(
 
 /// Projects one frame of a known child session onto the parent stream.
 async fn ingest_child(
-    runtime: &TurnRuntime,
+    runtime: &Arc<TurnRuntime>,
     child_session: &str,
     frame: &Value,
     tx: &mpsc::Sender<NormalizedAgentEvent>,
 ) -> bool {
+    if protocol::is_execution_started(frame, child_session) {
+        // A child that starts another execution is live again: it may outlive the parent's
+        // execution and keeps the turn open instead of falling into the wake grace.
+        runtime.subagents(|tracker| tracker.mark_started(child_session));
+        runtime.disarm_wake_grace();
+        return false;
+    }
     if let Some(item) = protocol::child_item(frame, child_session) {
         if runtime.subagents(|tracker| tracker.accepts_items(child_session)) {
             runtime.monitor.set_stage(match item.kind {
@@ -1704,8 +1895,30 @@ async fn ingest_child(
         {
             publish_finished(tx, finished).await;
         }
+        // The last child ended while the parent was already idle: the provider is about to wake
+        // the parent, so a grace window covers a wake that arrives after this frame.
+        runtime.arm_wake_grace(tx);
     }
     false
+}
+
+/// Publishes the single completion of one turn and closes its remaining child runs.
+///
+/// The parent-success path and the wake grace use the same sequence, so either ending publishes the
+/// provider title and exactly one `TurnCompleted` with the tokens last seen on the stream.
+async fn publish_turn_completed(
+    runtime: &TurnRuntime,
+    session_id: &str,
+    tx: &mpsc::Sender<NormalizedAgentEvent>,
+) {
+    finish_open_children(runtime, SubagentStatus::Completed, tx).await;
+    runtime.monitor.finish();
+    publish_session_title(&runtime.client, &runtime.endpoint, session_id, tx).await;
+    let _ = tx
+        .send(NormalizedAgentEvent::TurnCompleted {
+            usage: runtime.last_usage(),
+        })
+        .await;
 }
 
 /// Completes every open child run with one terminal status.
@@ -1743,6 +1956,25 @@ fn subagent_capabilities() -> SubagentCapabilities {
     }
 }
 
+/// Whether the current silence has outlived the active stage's budget.
+///
+/// The staged budgets guard the parent's own executions only. While the parent's execution already
+/// succeeded and a delegated child session is still live, the parent legitimately stays silent for
+/// as long as the child runs, so no stage expires. A stage without a budget (a pending human
+/// decision) never expires either.
+fn silence_failure(
+    stage: ActivityStage,
+    idle_for: Duration,
+    awaiting_children: bool,
+    timeouts: &WatchdogTimeouts,
+) -> Option<ActivityStage> {
+    if awaiting_children {
+        return None;
+    }
+    let limit = timeouts.for_stage(stage)?;
+    (idle_for >= limit).then_some(stage)
+}
+
 /// Fails a turn whose stream stayed silent past the current stage's budget.
 ///
 /// Only this turn is failed: its reader is aborted and the shared server keeps serving sibling and
@@ -1765,11 +1997,18 @@ fn spawn_turn_watchdog(
                 return;
             }
             let stage = monitor.stage();
+            let awaiting_children =
+                runtime.parent_is_idle() && runtime.subagents(|tracker| tracker.any_live());
+            let Some(stage) =
+                silence_failure(stage, monitor.idle_for(), awaiting_children, &timeouts)
+            else {
+                continue;
+            };
             let Some(limit) = timeouts.for_stage(stage) else {
                 continue;
             };
-            if monitor.idle_for() < limit {
-                continue;
+            if !runtime.claim_completion() {
+                return;
             }
             monitor.finish();
             let error_code = stage.timeout_error_code().to_owned();
@@ -1930,4 +2169,46 @@ fn session_for(runtime: &TurnRuntime, handle: &TurnHandle) -> Option<String> {
 
 fn normalize_url(url: &str) -> String {
     url.trim().trim_end_matches('/').to_owned()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn silence_is_ignored_while_a_child_session_is_live() {
+        let timeouts = WatchdogTimeouts::default();
+        let idle_for = timeouts.streaming;
+
+        assert_eq!(
+            silence_failure(ActivityStage::Streaming, idle_for, true, &timeouts),
+            None,
+            "a parent waiting on a live child must not fail its silence budget"
+        );
+        assert_eq!(
+            silence_failure(ActivityStage::Streaming, idle_for, false, &timeouts),
+            Some(ActivityStage::Streaming),
+            "the same silence expires while the parent is on its own"
+        );
+    }
+
+    #[test]
+    fn a_stage_without_a_budget_never_expires() {
+        let timeouts = WatchdogTimeouts::default();
+
+        assert_eq!(
+            timeouts.for_stage(ActivityStage::WaitingApproval),
+            None,
+            "a pending human decision has no silence budget"
+        );
+        assert_eq!(
+            silence_failure(
+                ActivityStage::WaitingApproval,
+                Duration::from_secs(86_400),
+                false,
+                &timeouts
+            ),
+            None
+        );
+    }
 }

@@ -4,7 +4,7 @@ use std::collections::VecDeque;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 #[cfg(unix)]
 use std::os::unix::fs::PermissionsExt;
@@ -491,6 +491,11 @@ impl MockServer {
     /// Sets the title `GET /api/session/{id}` answers with; until called, that route answers 404.
     async fn set_session_title(&self, title: &str) {
         *self.state.session_title.lock().await = Some(title.to_owned());
+    }
+
+    /// Pushes one frame onto the shared event stream after the initial script was delivered.
+    fn send(&self, event: String) {
+        let _ = self.state.events.send(event);
     }
 }
 
@@ -1311,6 +1316,7 @@ async fn child_form_surfaces_as_a_child_question_and_replies_to_the_child_sessio
                 }
             })
             .to_string(),
+            child_execution_succeeded(),
             parent_execution_succeeded(),
         ],
         "recovered final",
@@ -4019,5 +4025,508 @@ async fn cancel_then_restart_without_inbox_id_ignores_one_stale_interrupt() {
             .iter()
             .any(|event| matches!(event, NormalizedAgentEvent::TurnCompleted { .. })),
         "turn 2 must complete normally: {events:?}"
+    );
+}
+
+// A parent `session.execution.succeeded` that arrives while the delegated child session is still
+// live must not end the turn: the child keeps streaming and the turn completes only at the parent's
+// next execution terminal.
+#[tokio::test]
+async fn parent_completion_waits_for_a_live_child_session() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let server = start_mock(
+        "secret",
+        vec![
+            child_frame(
+                "session.text.delta",
+                json!({ "sessionID": "session-1", "delta": "first parent answer" }),
+            ),
+            child_session_created(),
+            parent_execution_succeeded(),
+            child_text("late child work"),
+            child_execution_succeeded(),
+            child_frame(
+                "session.text.delta",
+                json!({ "sessionID": "session-1", "delta": "wake answer" }),
+            ),
+            parent_execution_succeeded(),
+        ],
+        "recovered final",
+    )
+    .await;
+    let adapter = OpenCodeAdapter::new()
+        .with_server_url(server.url.clone())
+        .with_password("secret".to_owned());
+    let (tx, mut rx) = mpsc::channel(64);
+    adapter
+        .start_turn(ctx(dir.path(), None), tx)
+        .await
+        .expect("start live-child turn");
+    let events = collect_to_completion(&mut rx).await;
+
+    let completions: Vec<_> = events
+        .iter()
+        .filter(|event| matches!(event, NormalizedAgentEvent::TurnCompleted { .. }))
+        .collect();
+    assert_eq!(
+        completions.len(),
+        1,
+        "the turn must complete exactly once: {events:?}"
+    );
+    let late_child_index = events
+        .iter()
+        .position(|event| {
+            matches!(
+                event,
+                NormalizedAgentEvent::SubagentItem { subagent_id, text, .. }
+                    if subagent_id == "session-child" && text == "late child work"
+            )
+        })
+        .unwrap_or_else(|| panic!("the late child item was lost: {events:?}"));
+    let completion_index = events
+        .iter()
+        .position(|event| matches!(event, NormalizedAgentEvent::TurnCompleted { .. }))
+        .expect("the turn completed");
+    assert!(
+        late_child_index < completion_index,
+        "the late child item must precede the completion: {events:?}"
+    );
+    let child_completions: Vec<usize> = events
+        .iter()
+        .enumerate()
+        .filter_map(|(index, event)| match event {
+            NormalizedAgentEvent::SubagentCompleted { subagent_id, .. }
+                if subagent_id == "session-child" =>
+            {
+                Some(index)
+            }
+            _ => None,
+        })
+        .collect();
+    assert_eq!(
+        child_completions.len(),
+        1,
+        "the child must complete once: {events:?}"
+    );
+    assert!(
+        child_completions[0] > late_child_index,
+        "the child was completed at the first parent success: {events:?}"
+    );
+
+    // `collect_to_completion` stops at the first terminal, so drain the channel to prove the
+    // completion was published exactly once.
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    while let Ok(event) = rx.try_recv() {
+        assert!(
+            !matches!(
+                event,
+                NormalizedAgentEvent::TurnCompleted { .. }
+                    | NormalizedAgentEvent::TurnFailed { .. }
+                    | NormalizedAgentEvent::AuthRequired { .. }
+            ),
+            "the turn reached a second terminal event: {event:?}"
+        );
+    }
+}
+
+// The parent's wake run streams into the same turn: its text arrives before the single completion.
+#[tokio::test]
+async fn wake_run_text_joins_the_same_turn() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let server = start_mock(
+        "secret",
+        vec![
+            child_session_created(),
+            parent_execution_succeeded(),
+            child_text("late child work"),
+            child_execution_succeeded(),
+            child_frame(
+                "session.text.delta",
+                json!({ "sessionID": "session-1", "delta": "wake output" }),
+            ),
+            parent_execution_succeeded(),
+        ],
+        "recovered final",
+    )
+    .await;
+    let adapter = OpenCodeAdapter::new()
+        .with_server_url(server.url.clone())
+        .with_password("secret".to_owned());
+    let (tx, mut rx) = mpsc::channel(64);
+    adapter
+        .start_turn(ctx(dir.path(), None), tx)
+        .await
+        .expect("start wake-run turn");
+    let events = collect_to_completion(&mut rx).await;
+
+    assert_eq!(
+        events
+            .iter()
+            .filter(|event| matches!(event, NormalizedAgentEvent::TurnCompleted { .. }))
+            .count(),
+        1,
+        "the turn must complete exactly once: {events:?}"
+    );
+    let wake_index = events
+        .iter()
+        .position(|event| {
+            matches!(
+                event,
+                NormalizedAgentEvent::TextDelta { text } if text == "wake output"
+            )
+        })
+        .unwrap_or_else(|| panic!("the wake run text was lost: {events:?}"));
+    let completion_index = events
+        .iter()
+        .position(|event| matches!(event, NormalizedAgentEvent::TurnCompleted { .. }))
+        .expect("the turn completed");
+    assert!(
+        wake_index < completion_index,
+        "the wake run text must belong to the same turn: {events:?}"
+    );
+}
+
+// A successful parent task tool call says nothing about a child that is still running: it must not
+// complete the child run; the run closes once, when the turn ends.
+#[tokio::test]
+async fn task_success_does_not_complete_a_running_child() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let server = start_mock(
+        "secret",
+        vec![
+            parent_tool_started(
+                "tool-task-1",
+                "task",
+                json!({ "prompt": "Inspect the repo", "description": "Explore the repo" }),
+            ),
+            child_session_created(),
+            child_frame(
+                "session.tool.success",
+                json!({
+                    "sessionID": "session-1",
+                    "id": "tool-task-1",
+                    "content": [{"type": "text", "text": "child finished"}],
+                    "executed": true,
+                }),
+            ),
+            child_text("still working"),
+            child_execution_succeeded(),
+            parent_execution_succeeded(),
+        ],
+        "recovered final",
+    )
+    .await;
+    let adapter = OpenCodeAdapter::new()
+        .with_server_url(server.url.clone())
+        .with_password("secret".to_owned());
+    let (tx, mut rx) = mpsc::channel(64);
+    adapter
+        .start_turn(ctx(dir.path(), None), tx)
+        .await
+        .expect("start task-success turn");
+    let events = collect_to_completion(&mut rx).await;
+
+    let still_working_index = events
+        .iter()
+        .position(|event| {
+            matches!(
+                event,
+                NormalizedAgentEvent::SubagentItem { subagent_id, text, .. }
+                    if subagent_id == "session-child" && text == "still working"
+            )
+        })
+        .unwrap_or_else(|| panic!("the running child item was lost: {events:?}"));
+    let completions: Vec<(usize, SubagentStatus, Option<String>)> = events
+        .iter()
+        .enumerate()
+        .filter_map(|(index, event)| match event {
+            NormalizedAgentEvent::SubagentCompleted {
+                subagent_id,
+                status,
+                result_preview,
+                ..
+            } if subagent_id == "session-child" => Some((index, *status, result_preview.clone())),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(
+        completions.len(),
+        1,
+        "the child must complete exactly once: {events:?}"
+    );
+    assert_eq!(completions[0].1, SubagentStatus::Completed);
+    assert!(
+        completions[0].0 > still_working_index,
+        "the task tool success completed a running child: {events:?}"
+    );
+    assert!(
+        completions[0]
+            .2
+            .as_deref()
+            .is_some_and(|preview| preview.contains("child finished")),
+        "the deferred run keeps the task result preview: {events:?}"
+    );
+}
+
+// When the last live child ends while the parent is idle and no wake frame follows, the wake grace
+// still completes the turn exactly once.
+#[tokio::test]
+async fn idle_parent_completes_after_the_wake_grace_when_no_wake_arrives() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let server = start_mock(
+        "secret",
+        vec![
+            child_session_created(),
+            parent_execution_succeeded(),
+            child_text("last child item"),
+            child_execution_succeeded(),
+        ],
+        "recovered final",
+    )
+    .await;
+    let adapter = OpenCodeAdapter::new()
+        .with_server_url(server.url.clone())
+        .with_password("secret".to_owned());
+    let (tx, mut rx) = mpsc::channel(64);
+    adapter
+        .start_turn(ctx(dir.path(), None), tx)
+        .await
+        .expect("start grace turn");
+
+    let started = Instant::now();
+    let mut events = Vec::new();
+    tokio::time::timeout(Duration::from_secs(8), async {
+        loop {
+            let Some(event) = rx.recv().await else {
+                panic!("the event stream closed before the wake grace completed the turn");
+            };
+            let terminal = matches!(
+                event,
+                NormalizedAgentEvent::TurnCompleted { .. }
+                    | NormalizedAgentEvent::TurnFailed { .. }
+                    | NormalizedAgentEvent::AuthRequired { .. }
+            );
+            events.push(event);
+            if terminal {
+                break;
+            }
+        }
+    })
+    .await
+    .expect("the wake grace should complete the turn");
+
+    assert!(
+        started.elapsed() >= Duration::from_secs(5),
+        "the turn completed before the 5s wake grace: {:?}",
+        started.elapsed()
+    );
+    assert_eq!(
+        events
+            .iter()
+            .filter(|event| matches!(event, NormalizedAgentEvent::TurnCompleted { .. }))
+            .count(),
+        1,
+        "the grace must publish one completion: {events:?}"
+    );
+    assert!(
+        events.iter().any(|event| matches!(
+            event,
+            NormalizedAgentEvent::SubagentCompleted { subagent_id, .. }
+                if subagent_id == "session-child"
+        )),
+        "the grace closes the child run: {events:?}"
+    );
+
+    // The reader is aborted after the grace completion, so no second terminal may follow.
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    while let Ok(event) = rx.try_recv() {
+        assert!(
+            !matches!(
+                event,
+                NormalizedAgentEvent::TurnCompleted { .. }
+                    | NormalizedAgentEvent::TurnFailed { .. }
+                    | NormalizedAgentEvent::AuthRequired { .. }
+            ),
+            "the turn reached a second terminal event: {event:?}"
+        );
+    }
+}
+
+// Plan done predicate #4: a turn waiting on a live child must not hit the parent's silence budget.
+#[tokio::test]
+async fn live_child_silence_outlives_the_streaming_budget() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let server = start_mock(
+        "secret",
+        vec![
+            child_session_created(),
+            parent_execution_succeeded(),
+            child_frame(
+                "session.text.delta",
+                json!({ "sessionID": "session-1", "delta": "parent idle marker" }),
+            ),
+        ],
+        "recovered final",
+    )
+    .await;
+    let adapter = OpenCodeAdapter::new()
+        .with_server_url(server.url.clone())
+        .with_password("secret".to_owned())
+        .with_watchdog_timeouts(
+            Duration::from_millis(60),
+            Duration::from_millis(60),
+            Duration::from_millis(60),
+        );
+    let (tx, mut rx) = mpsc::channel(64);
+    adapter
+        .start_turn(ctx(dir.path(), None), tx)
+        .await
+        .expect("start live-child watchdog turn");
+    tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            match rx.recv().await {
+                Some(NormalizedAgentEvent::SubagentStarted { .. }) => break,
+                Some(_) => {}
+                None => panic!("event stream closed before the child started"),
+            }
+        }
+    })
+    .await
+    .expect("the child session should announce its run");
+    // The marker text follows the parent success on the same channel, so seeing it proves the
+    // parent-idle state is installed before the silence window starts.
+    tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            match rx.recv().await {
+                Some(NormalizedAgentEvent::TextDelta { text }) if text == "parent idle marker" => {
+                    break;
+                }
+                Some(_) => {}
+                None => panic!("event stream closed before the parent idle marker"),
+            }
+        }
+    })
+    .await
+    .expect("the parent idle marker should arrive");
+
+    // The parent execution already finished, so its own budget is exhausted; only the live-child
+    // exemption can keep the turn open. Drain longer than the 60ms budget.
+    let _ = tokio::time::timeout(Duration::from_millis(250), async {
+        loop {
+            match rx.recv().await {
+                Some(event) => assert!(
+                    !matches!(
+                        event,
+                        NormalizedAgentEvent::TurnCompleted { .. }
+                            | NormalizedAgentEvent::TurnFailed { .. }
+                            | NormalizedAgentEvent::AuthRequired { .. }
+                    ),
+                    "the watchdog ended a turn waiting on a live child: {event:?}"
+                ),
+                None => panic!("event stream closed while waiting on a live child"),
+            }
+        }
+    })
+    .await;
+
+    server.send(child_execution_succeeded());
+    server.send(parent_execution_succeeded());
+    let events = collect_to_completion(&mut rx).await;
+    assert_eq!(
+        events
+            .iter()
+            .filter(|event| matches!(event, NormalizedAgentEvent::TurnCompleted { .. }))
+            .count(),
+        1,
+        "the turn must complete exactly once: {events:?}"
+    );
+    assert!(
+        !events
+            .iter()
+            .any(|event| matches!(event, NormalizedAgentEvent::TurnFailed { .. })),
+        "the turn must not fail after the child ends: {events:?}"
+    );
+}
+
+// Foreign sessions share the server's event stream; their frames must not reset the turn's wake
+// grace, which stays bounded by this turn's own silence.
+#[tokio::test]
+async fn foreign_session_frames_do_not_postpone_the_wake_grace() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let server = start_mock(
+        "secret",
+        vec![
+            child_session_created(),
+            parent_execution_succeeded(),
+            child_execution_succeeded(),
+        ],
+        "recovered final",
+    )
+    .await;
+    let adapter = OpenCodeAdapter::new()
+        .with_server_url(server.url.clone())
+        .with_password("secret".to_owned());
+    let (tx, mut rx) = mpsc::channel(64);
+    adapter
+        .start_turn(ctx(dir.path(), None), tx)
+        .await
+        .expect("start foreign-traffic grace turn");
+
+    let started = Instant::now();
+    let mut events = Vec::new();
+    tokio::time::timeout(Duration::from_secs(8), async {
+        let mut ticker = tokio::time::interval(Duration::from_millis(800));
+        ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+        loop {
+            tokio::select! {
+                _ = ticker.tick() => {
+                    server.send(child_frame(
+                        "session.text.delta",
+                        json!({ "sessionID": "foreign-session", "delta": "foreign noise" }),
+                    ));
+                }
+                event = rx.recv() => {
+                    let Some(event) = event else {
+                        panic!("event stream closed before the wake grace completed the turn");
+                    };
+                    let terminal = matches!(
+                        event,
+                        NormalizedAgentEvent::TurnCompleted { .. }
+                            | NormalizedAgentEvent::TurnFailed { .. }
+                            | NormalizedAgentEvent::AuthRequired { .. }
+                    );
+                    events.push(event);
+                    if terminal {
+                        break;
+                    }
+                }
+            }
+        }
+    })
+    .await
+    .expect("foreign session traffic must not postpone the bounded wake grace");
+
+    let elapsed = started.elapsed();
+    assert!(
+        elapsed >= Duration::from_secs(5),
+        "the turn completed before the wake grace window: {elapsed:?}"
+    );
+    assert!(
+        elapsed <= Duration::from_secs(7),
+        "foreign traffic postponed the wake grace: {elapsed:?}"
+    );
+    assert_eq!(
+        events
+            .iter()
+            .filter(|event| matches!(event, NormalizedAgentEvent::TurnCompleted { .. }))
+            .count(),
+        1,
+        "the grace must publish one completion: {events:?}"
+    );
+    assert!(
+        !events
+            .iter()
+            .any(|event| matches!(event, NormalizedAgentEvent::TurnFailed { .. })),
+        "the turn must not fail: {events:?}"
     );
 }
