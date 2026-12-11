@@ -38,7 +38,6 @@ import {
   Composer,
   type ComposerDraft,
   type ComposerInputState,
-  type ContextChip,
 } from "./Composer";
 import { resolveComposerDefaults } from "./composerDefaults";
 import { QueueBar } from "./QueueBar";
@@ -86,7 +85,6 @@ export type ThreadWorkspaceProps = {
   attachments?: AttachmentInfo[];
   onUploadAttachment?: (file: File) => Promise<AttachmentInfo>;
   onGetAttachment?: (attachmentId: string) => Promise<Blob>;
-  contextChips?: ContextChip[];
   /** Lists the skills and commands the selected agent loads for this project. */
   onLoadAgentExtensions?: (providerId: string) => Promise<AgentExtensionList>;
   reviewOpen: boolean;
@@ -280,7 +278,6 @@ export function ThreadWorkspace({
   attachments,
   onUploadAttachment,
   onGetAttachment,
-  contextChips,
   repositoryAvailable,
   onLoadAgentExtensions,
   reviewOpen,
@@ -588,7 +585,6 @@ export function ThreadWorkspace({
                 onSubmit={onComposerSubmit}
                 onUploadAttachment={onUploadAttachment}
                 onGetAttachment={onGetAttachment}
-                contextChips={contextChips}
                 hosts={hosts}
                 activeHostId={activeHostId}
                 onSelectHost={onSelectHost}
@@ -898,7 +894,6 @@ export function ThreadWorkspace({
               pendingApprovals={pendingApprovals}
               onUploadAttachment={onUploadAttachment}
               onGetAttachment={onGetAttachment}
-              contextChips={contextChips}
               hosts={hosts}
               activeHostId={activeHostId}
               onSelectHost={onSelectHost}

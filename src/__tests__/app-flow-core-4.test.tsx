@@ -285,7 +285,6 @@ describe("Braid workbench app flow — part 4", () => {
         within(timeline).getByRole("button", { name: /preview/i }),
       ).toBeInTheDocument(),
     );
-    expect(screen.getByText(/files in context/i)).toBeInTheDocument();
     expect(screen.queryByText(/Enter to send/i)).not.toBeInTheDocument();
     expect(client.http.listThreads).toHaveBeenCalledTimes(before);
   });

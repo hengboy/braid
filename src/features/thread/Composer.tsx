@@ -74,9 +74,6 @@ import {
   threadReference,
 } from "./thread-drag";
 
-/** A `[label](braid-ctx://v1/...)` reference offered by the host or a plugin. */
-export type ContextChip = { label: string; uri: string };
-
 export type ComposerDraft = {
   text: string;
   provider: string;
@@ -132,8 +129,6 @@ export type ComposerProps = {
   repositoryAvailable?: boolean;
   onUploadAttachment?: (file: File) => Promise<AttachmentInfo>;
   onGetAttachment?: (attachmentId: string) => Promise<Blob>;
-  /** Candidate context references that can be inserted into the message. */
-  contextChips?: ContextChip[];
   /** Known hosts; more than one with `onSelectHost` makes the control interactive. */
   hosts?: { hostId: string; displayName: string }[];
   activeHostId?: string;
@@ -446,7 +441,6 @@ export function Composer({
   repositoryAvailable,
   onUploadAttachment,
   onGetAttachment,
-  contextChips = [],
   hosts,
   activeHostId,
   onSelectHost,
@@ -863,10 +857,6 @@ export function Composer({
   // The host can only cut a worktree from a Git repository; a probe that says
   // otherwise disables the start entry instead of letting the click fail later.
   const worktreeDisabled = repositoryAvailable === false;
-  const fileContextCount =
-    attachments.length +
-    contextChips.filter((chip) => chip.uri.includes("braid-ctx://v1/file/"))
-      .length;
 
   const requestFocus = (column: "agent" | "model" | "effort") => {
     setFocusRequest({ column, nonce: Date.now() });
@@ -2245,11 +2235,6 @@ export function Composer({
           </div>
         </div>
       </form>
-      <div className="flex items-center justify-end px-1 text-[0.65rem] text-muted-foreground">
-        {fileContextCount > 0 ? (
-          <span>{fileContextCount} files in context</span>
-        ) : null}
-      </div>
     </div>
   );
 }

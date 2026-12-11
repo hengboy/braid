@@ -4,7 +4,6 @@ import {
   type BraidStoreApi,
   type ComposerDefaultPreferences,
   checkpointKeys,
-  diffKeys,
   type HostState,
   HttpError,
   NO_PROJECT_ID,
@@ -951,36 +950,6 @@ export function App({ client, manager }: AppProps) {
     enabled: Boolean(selectedThreadId && client.http.listCheckpoints),
   });
 
-  // The changed files of the active Git checkout, read even while the review
-  // drawer is closed so the composer's file-context count stays current.
-  const diffContextQuery = useQuery({
-    queryKey: diffKeys.list(
-      client.hostId,
-      selectedProjectId ?? "",
-      workspace?.workspace_id,
-      { limit: 100 },
-    ).queryKey,
-    queryFn: () =>
-      client.http.getDiff?.(selectedProjectId ?? "", {
-        workspace_id: workspace?.workspace_id,
-        limit: 100,
-      }) ??
-      Promise.resolve({
-        files: [],
-        patches: [],
-        next_cursor: null,
-        has_more: false,
-      }),
-    enabled: Boolean(
-      selectedProjectId &&
-        workspace &&
-        workspace.status === "active" &&
-        (workspace.kind === "worktree" || workspace.kind === "main") &&
-        descriptor?.capabilities.supports_paginated_diff !== false &&
-        client.http.getDiff,
-    ),
-  });
-
   useEffect(() => {
     const layout = preferences.layout;
     // The store always materializes a layout object, so only an absent width
@@ -1541,30 +1510,6 @@ export function App({ client, manager }: AppProps) {
         Promise.reject(new Error("workspace file read is unavailable"))
     : undefined;
 
-  const contextChips = useMemo(() => {
-    const chips: Array<{ label: string; uri: string }> = [];
-    for (const file of diffContextQuery.data?.files ?? []) {
-      chips.push({
-        label: file.path,
-        uri: `braid-ctx://v1/file/${file.path}`,
-      });
-    }
-    if (workspace) {
-      const branch = workspace.branch_name || workspace.kind;
-      chips.push({
-        label: `${branch} (${workspace.workspace_id})`,
-        uri: `braid-ctx://v1/workspace/${workspace.workspace_id}`,
-      });
-    }
-    for (const checkpoint of checkpointsQuery.data ?? []) {
-      chips.push({
-        label: `Checkpoint ${checkpoint.checkpoint_id}`,
-        uri: `braid-ctx://v1/checkpoint/${checkpoint.checkpoint_id}`,
-      });
-    }
-    return chips;
-  }, [checkpointsQuery.data, diffContextQuery.data, workspace]);
-
   // The slash menu asks for the selected agent's catalog whenever it opens;
   // the project id follows the thread being composed, or the draft project.
   const loadAgentExtensions = useMemo(() => {
@@ -1855,7 +1800,6 @@ export function App({ client, manager }: AppProps) {
         attachments={attachments}
         activities={activities}
         workspaceExclusive={workspaceExclusive}
-        contextChips={contextChips}
         onLoadAgentExtensions={loadAgentExtensions}
         subagents={subagents}
         subagentItemsByRun={subagentItemsByRun}

@@ -549,7 +549,6 @@ const Chip = AttachmentChip as unknown as ComponentType<AttachmentProps>;
 const Drawer = WorkbenchPanel as unknown as ComponentType<DrawerProps>;
 const ComposerWithContext = Composer as unknown as ComponentType<
   ComposerProps & {
-    contextChips?: { label: string; uri: string }[];
     hosts?: { hostId: string; displayName: string }[];
     activeHostId?: string;
     onSelectHost?: (hostId: string) => void;
