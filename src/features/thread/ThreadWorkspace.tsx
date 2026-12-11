@@ -20,7 +20,7 @@ import type {
   TurnHotSnapshot,
   Workspace,
 } from "@braid/protocol-ts";
-import { FolderTree, PanelRight } from "lucide-react";
+import { FolderOpen, FolderTree, PanelRight } from "lucide-react";
 import {
   type ReactNode,
   useCallback,
@@ -140,6 +140,8 @@ export type ThreadWorkspaceProps = {
   onSelectNoProject?: () => Promise<unknown> | void;
   /** Opens the project registration flow for the composer control. */
   onNewProject?: () => void;
+  /** Opens the project picker dialog on the welcome page. */
+  onOpenProjectPicker?: () => void;
   /**
    * Starts a thread in the pending target. An explicit project id overrides the
    * pending target so the hidden No Project start cannot race a selection
@@ -314,6 +316,7 @@ export function ThreadWorkspace({
   onSelectProject,
   onSelectNoProject,
   onNewProject,
+  onOpenProjectPicker,
   onStartThread,
   favoriteModels,
   onToggleFavoriteModel,
@@ -577,42 +580,37 @@ export function ThreadWorkspace({
               ) : null}
             </div>
           ) : null}
-          <div className="flex min-h-0 flex-1 flex-col items-center justify-center gap-4 px-6 text-center">
+          <div className="flex min-h-0 flex-1 flex-col items-center justify-center gap-5 px-6 text-center">
             <img
               src="/favicon.svg"
               alt="Braid"
-              className="size-14 shrink-0 invert opacity-80"
+              className="size-20 shrink-0 invert opacity-80 sm:size-24"
             />
-            <p className="text-lg font-medium tracking-tight text-foreground">
+            <p className="text-2xl font-semibold tracking-tight text-foreground sm:text-3xl">
               Hey, what should we build today?
             </p>
-            <p className="text-sm text-muted-foreground">
-              Pick a project, describe the task, and let the agents work.
+            <p className="max-w-md text-base text-muted-foreground">
+              Choose a project, describe the task, and let the agents work.
             </p>
-            {hasProjects ? (
-              <div className="flex flex-wrap items-center justify-center gap-2">
-                {onNewProject ? (
-                  <Button variant="secondary" onClick={() => onNewProject()}>
-                    Add project
-                  </Button>
-                ) : null}
-              </div>
-            ) : (
-              <div className="flex flex-wrap items-center justify-center gap-2">
-                {onNewProject ? (
-                  <Button onClick={() => onNewProject()}>Add project</Button>
-                ) : null}
-                {onSelectNoProject ? (
-                  <Button
-                    variant="secondary"
-                    aria-label="No Project"
-                    onClick={() => void startInNoProject()}
-                  >
-                    No Project
-                  </Button>
-                ) : null}
-              </div>
-            )}
+            <div className="flex flex-wrap items-center justify-center gap-2">
+              {onOpenProjectPicker ? (
+                <Button onClick={() => onOpenProjectPicker()}>
+                  <FolderOpen aria-hidden="true" className="size-4" />
+                  Choose project
+                </Button>
+              ) : onNewProject ? (
+                <Button onClick={() => onNewProject()}>Add project</Button>
+              ) : null}
+              {!hasProjects && onSelectNoProject ? (
+                <Button
+                  variant="secondary"
+                  aria-label="No Project"
+                  onClick={() => void startInNoProject()}
+                >
+                  No Project
+                </Button>
+              ) : null}
+            </div>
           </div>
           {showDraftComposer ? (
             <div className="shrink-0 px-3 pt-2 pb-3 sm:px-4">
@@ -874,17 +872,17 @@ export function ThreadWorkspace({
           !hot &&
           approvals.length === 0 &&
           (activities ?? []).length === 0 ? (
-          <div className="flex min-h-0 flex-1 flex-col items-center justify-center gap-3 px-6 text-center">
+          <div className="flex min-h-0 flex-1 flex-col items-center justify-center gap-4 px-6 text-center">
             <img
               src="/favicon.svg"
               alt="Braid"
-              className="size-14 shrink-0 invert opacity-80"
+              className="size-20 shrink-0 invert opacity-80 sm:size-24"
             />
-            <p className="text-base font-medium tracking-tight text-foreground">
+            <p className="text-2xl font-medium tracking-tight text-foreground">
               Hey, what should we build today?
             </p>
-            <p className="text-sm text-muted-foreground">
-              Pick a project, describe the task, and let the agents work.
+            <p className="max-w-md text-base text-muted-foreground">
+              Choose a project, describe the task, and let the agents work.
             </p>
           </div>
         ) : (
