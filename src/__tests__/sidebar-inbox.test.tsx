@@ -1318,6 +1318,13 @@ const MENU_SOURCE = firstRawSource(
     eager: true,
   }) as Record<string, string>,
 );
+const THREAD_LIST_SOURCE = firstRawSource(
+  import.meta.glob("../features/thread/ThreadListColumn.tsx", {
+    query: "?raw",
+    import: "default",
+    eager: true,
+  }) as Record<string, string>,
+);
 
 /** Newly grouped sidebar contract plus preserved row/section interactions. */
 describe("project groups, sections and row interactions", () => {
@@ -3004,6 +3011,22 @@ describe("pointer cursor styling", () => {
     const menu = MENU_SOURCE;
     expect(menu).toContain("cursor-pointer");
     expect(menu).toContain("disabled:cursor-not-allowed");
+  });
+});
+
+/** Edge overscroll: the shell stays static and panes stop their own bounce. */
+describe("overscroll containment", () => {
+  it("keeps the document shell from scrolling or rubber-banding", () => {
+    const css = CSS_SOURCE;
+    expect(css).toMatch(/html,\s*body,\s*#root\s*\{[^}]*height:\s*100%/);
+    expect(css).toMatch(/\n\s*body\s*\{[^}]*overflow:\s*hidden/s);
+    expect(css).toMatch(/\n\s*body\s*\{[^}]*overscroll-behavior-y:\s*none/s);
+  });
+
+  it("stops the thread list panes from bouncing at their edges", () => {
+    expect(
+      THREAD_LIST_SOURCE.match(/overflow-y-auto overscroll-y-none/g),
+    ).toHaveLength(2);
   });
 });
 

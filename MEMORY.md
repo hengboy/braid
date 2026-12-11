@@ -54,7 +54,7 @@ Read this file first: it is the map. Layer ownership, boundaries, commands, conv
 
 ## Workbench
 
-`src/` is the React workbench over `packages/client-runtime`; `src/features/review`, `src/features/hosts` and `src/features/command-palette` are consumed through their `index.ts` barrels, and `src/features/thread/VirtualTimeline.tsx` owns the only scroll container of the thread workspace. Composer, timeline, subagent pane, review panel, sidebar, command palette, hosts and settings contracts are asserted under `src/__tests__/` and recorded in `docs/workbench-contracts.md`.
+`src/` is the React workbench over `packages/client-runtime`; `src/features/review`, `src/features/hosts` and `src/features/command-palette` are consumed through their `index.ts` barrels, and `src/features/thread/VirtualTimeline.tsx` owns the only scroll container of the thread workspace, while the document itself never scrolls or rubber-bands. Composer, timeline, subagent pane, review panel, sidebar, command palette, hosts and settings contracts are asserted under `src/__tests__/` and recorded in `docs/workbench-contracts.md`.
 
 ## Commands
 

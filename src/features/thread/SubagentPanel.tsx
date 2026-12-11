@@ -355,7 +355,7 @@ export function SubagentPanel({
         ref={scrollRef}
         data-testid="virtual-timeline-scroll"
         data-primary-scroll="true"
-        className="min-h-0 flex-1 overflow-y-auto px-4 py-2"
+        className="min-h-0 flex-1 overflow-y-auto overscroll-y-none px-4 py-2"
       >
         {items.length === 0 ? (
           <p className="py-4 text-xs text-muted-foreground">

@@ -95,8 +95,22 @@
     color-scheme: dark;
   }
 
+  /*
+   * The workbench shell owns every scroll container, so the document itself
+   * never scrolls or rubber-bands. On macOS WebKit a pane that reaches its edge
+   * chains the elastic bounce to the window, which reads as the whole interface
+   * shaking when the reader keeps scrolling past the top or bottom.
+   */
+  html,
+  body,
+  #root {
+    height: 100%;
+  }
+
   body {
     margin: 0;
+    overflow: hidden;
+    overscroll-behavior-y: none;
     background-color: var(--color-background);
     color: var(--color-foreground);
     font-family: var(--font-sans);

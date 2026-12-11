@@ -529,7 +529,7 @@ export function ThreadListColumn({
       <div
         data-testid="thread-list-scroll"
         data-scroll="true"
-        className="flex min-h-0 flex-1 flex-col gap-1.5 overflow-y-auto pr-0.5"
+        className="flex min-h-0 flex-1 flex-col gap-1.5 overflow-y-auto overscroll-y-none pr-0.5"
       >
         {projectsCollapsed ? null : (
           <div id="sidebar-threads-list" className="flex flex-col gap-2">
@@ -748,7 +748,7 @@ export function ThreadListColumn({
         className="flex shrink-0 flex-col gap-1 border-t border-border/70 pt-1"
       >
         {archivedCollapsed ? null : (
-          <div className="flex max-h-[45vh] flex-col gap-1.5 overflow-y-auto pr-0.5 pb-1">
+          <div className="flex max-h-[45vh] flex-col gap-1.5 overflow-y-auto overscroll-y-none pr-0.5 pb-1">
             {archivedList.length === 0 ? (
               <p className="px-2 py-1 text-xs text-muted-foreground">
                 No archived threads.

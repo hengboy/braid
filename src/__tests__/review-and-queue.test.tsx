@@ -740,6 +740,10 @@ describe("review workbench, queue and attachments", () => {
     expect(
       container.querySelectorAll('[data-testid="virtual-timeline-scroll"]'),
     ).toHaveLength(1);
+    expect(
+      screen.getByTestId("virtual-timeline-scroll").className,
+      "the timeline suppresses its own vertical edge bounce",
+    ).toContain("overscroll-y-none");
   });
 
   it("indexes user prompts in a rail, previews them and scrolls to the message", async () => {

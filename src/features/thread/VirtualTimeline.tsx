@@ -1188,7 +1188,7 @@ export function VirtualTimeline({
         <div
           ref={scrollRef}
           data-testid="virtual-timeline-scroll"
-          className="min-h-0 flex-1 overflow-y-auto px-3 sm:px-4"
+          className="min-h-0 flex-1 overflow-y-auto overscroll-y-none px-3 sm:px-4"
         >
           <div
             className="relative mx-auto w-full max-w-3xl"
