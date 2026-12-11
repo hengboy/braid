@@ -15,6 +15,7 @@ export type WorkspaceFileFetcher = (path: string) => Promise<Blob>;
 
 const WorkspaceFileContext = createContext<WorkspaceFileFetcher | null>(null);
 const WorkspaceRootContext = createContext<string | null>(null);
+const OpenFileContext = createContext<((path: string) => void) | null>(null);
 
 /**
  * Supplies the selected thread's workspace file reader to every preview in the
@@ -24,17 +25,22 @@ const WorkspaceRootContext = createContext<string | null>(null);
 export function FilePreviewProvider({
   fetcher,
   workspaceRoot = null,
+  onOpenFile,
   children,
 }: {
   fetcher?: WorkspaceFileFetcher;
   /** Absolute checkout the thread's tools ran in, used to relativize paths. */
   workspaceRoot?: string | null;
+  /** Opens a workspace file in the right-hand dynamic tab panel. */
+  onOpenFile?: (path: string) => void;
   children: ReactNode;
 }) {
   return (
     <WorkspaceFileContext.Provider value={fetcher ?? null}>
       <WorkspaceRootContext.Provider value={workspaceRoot}>
-        {children}
+        <OpenFileContext.Provider value={onOpenFile ?? null}>
+          {children}
+        </OpenFileContext.Provider>
       </WorkspaceRootContext.Provider>
     </WorkspaceFileContext.Provider>
   );
@@ -43,6 +49,11 @@ export function FilePreviewProvider({
 /** Absolute checkout path the surrounding timeline's tools ran in. */
 export function useWorkspaceRoot(): string | null {
   return useContext(WorkspaceRootContext);
+}
+
+/** Callback that opens a workspace file in the right-hand dynamic tab panel. */
+export function useOpenFile(): ((path: string) => void) | null {
+  return useContext(OpenFileContext);
 }
 
 /**
@@ -231,6 +242,7 @@ async function previewOf(path: string, blob: Blob): Promise<PreviewState> {
  */
 export function FilePreview({ path: rawPath }: { path: string | null }) {
   const workspaceRoot = useWorkspaceRoot();
+  const openFile = useOpenFile();
   const path = normalizeWorkspacePath(rawPath, workspaceRoot);
   const fetcher = useContext(WorkspaceFileContext);
   const [state, setState] = useState<PreviewState>({ status: "idle" });
@@ -295,13 +307,36 @@ export function FilePreview({ path: rawPath }: { path: string | null }) {
   return (
     <div className="flex min-w-0 flex-col gap-1">
       {state.status === "idle" && path && isTextPath(path) ? (
+        <div className="flex flex-wrap items-center gap-1.5">
+          <Button
+            size="sm"
+            variant="outline"
+            className="self-start"
+            onClick={() => void load()}
+          >
+            Load preview
+          </Button>
+          {openFile ? (
+            <Button
+              size="sm"
+              variant="ghost"
+              aria-label={`Open ${name} in tab`}
+              className="self-start"
+              onClick={() => openFile(path)}
+            >
+              Open in tab
+            </Button>
+          ) : null}
+        </div>
+      ) : path && openFile ? (
         <Button
           size="sm"
-          variant="outline"
-          className="self-start"
-          onClick={() => void load()}
+          variant="ghost"
+          aria-label={`Open ${name} in tab`}
+          className="h-6 self-start px-2 text-2xs text-muted-foreground hover:text-foreground"
+          onClick={() => openFile(path)}
         >
-          Load preview
+          Open in tab
         </Button>
       ) : null}
       {state.status === "loading" ? (

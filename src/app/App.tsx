@@ -11,10 +11,8 @@ import {
   workspaceKeys,
 } from "@braid/client-runtime";
 import type {
-  ActionApprovalOutcome,
   Activity,
   AgentExtensionList,
-  ApprovalDecision,
   AttachmentInfo,
   AuthTokenInfo,
   CheckpointRecord,
@@ -37,8 +35,6 @@ import type {
   ProjectPullRequests,
   ProjectRepositoryResponse,
   ProviderSummary,
-  PtySessionInfo,
-  QuickActionsResponse,
   SubagentHistoryResult,
   SubagentItem,
   SubagentSummary,
@@ -73,14 +69,9 @@ import { HostHeader } from "../features/host-status/HostHeader";
 import { SidebarProviderUpdatePill } from "../features/host-status/SidebarProviderUpdatePill";
 import { useUpdateCenter } from "../features/host-status/useUpdateCenter";
 import {
-  GlobalApprovalInbox,
-  type HostActionApprovalItem,
-  type HostApprovalItem,
-  type HostAuthRequirementItem,
   HostSettingsDialog,
   HostSwitcher,
   type HostSwitcherHost,
-  type InboxJumpTarget,
   RemoteHostDialog,
   type RemoteHostDialogMode,
 } from "../features/hosts";
@@ -94,6 +85,7 @@ import {
 import { SidebarProjectFilter } from "../features/projects/SidebarProjectFilter";
 import { WorkbenchPanel } from "../features/review";
 import { resolveComposerDefaults } from "../features/thread/composerDefaults";
+import { SubagentPanel } from "../features/thread/SubagentPanel";
 import { ThreadSearchDialog } from "../features/thread/ThreadSearchDialog";
 import { ThreadWorkspace } from "../features/thread/ThreadWorkspace";
 import { useThreadCompletion } from "../features/thread/thread-completion";
@@ -114,7 +106,7 @@ import {
 import { useProjectActions } from "./use-project-actions";
 import { useReviewDrawer } from "./use-review-drawer";
 import { useThreadArrangements } from "./use-thread-arrangements";
-import { jumpThread, useThreadNavigation } from "./use-thread-navigation";
+import { useThreadNavigation } from "./use-thread-navigation";
 import { useTrayMenu } from "./use-tray-menu";
 
 export type AppHttp = {
@@ -167,11 +159,6 @@ export type AppHttp = {
     projectId: string,
     params?: DiffQueryParams,
   ) => Promise<PaginatedDiffResponse>;
-  listQuickActions?: (
-    projectId: string,
-    workspaceId?: string,
-  ) => Promise<QuickActionsResponse>;
-  createPtySession?: (workspaceId: string) => Promise<PtySessionInfo>;
   listAttachments?: (threadId: string) => Promise<AttachmentInfo[]>;
   uploadAttachment?: (threadId: string, file: File) => Promise<AttachmentInfo>;
   getAttachment?: (attachmentId: string) => Promise<Blob>;
@@ -181,7 +168,6 @@ export type AppHttp = {
     projectId: string,
     request: CommitMessageRequest,
   ) => Promise<CommitMessageResponse>;
-  listPtySessions?: (workspaceId: string) => Promise<PtySessionInfo[]>;
   closePtySession?: (sessionId: string) => Promise<void>;
   /** Paired device tokens the host reports for device settings. */
   listTokens?: () => Promise<AuthTokenInfo[]>;
@@ -251,34 +237,12 @@ export type AppHostManager = {
   ) => Promise<unknown>;
   toggleHost?: (hostId: string, enabled: boolean) => Promise<unknown>;
   removeHost?: (hostId: string) => Promise<unknown>;
-  /** Pending approvals across every pooled host, with their origin host. */
-  pendingApprovals?: () => HostApprovalItem[];
-  /** Pending Quick Action approvals across every pooled host. */
-  pendingActionApprovals?: () => HostActionApprovalItem[];
-  /** Threads of every pooled host that are waiting for authentication. */
-  authRequiredThreads?: () => HostAuthRequirementItem[];
-  /** Routes one approval decision back to the host that reported it. */
-  respondApproval?: (
-    hostId: string,
-    threadId: string,
-    approvalId: string,
-    decision: "approve" | "reject" | ApprovalDecision,
-  ) => unknown;
-  /** Routes one Quick Action decision back to the host that asked for it. */
-  respondActionApproval?: (
-    hostId: string,
-    approvalId: string,
-    outcome: ActionApprovalOutcome,
-  ) => unknown;
 };
 
-/** Blockers the multi-host manager currently reports. */
+/** Host rows and pending approval count the multi-host manager currently reports. */
 type HostBlockerSnapshot = {
   hosts: HostSwitcherHost[];
   total: number;
-  pending: HostApprovalItem[];
-  pendingActions: HostActionApprovalItem[];
-  authRequired: HostAuthRequirementItem[];
 };
 
 /**
@@ -295,49 +259,13 @@ function readHostSnapshot(
     return {
       hosts: [],
       total: 0,
-      pending: [],
-      pendingActions: [],
-      authRequired: [],
     };
   }
   return {
     hosts: manager.hosts(),
     total: manager.totalPendingApprovals(),
-    pending: manager.pendingApprovals?.() ?? [],
-    pendingActions: manager.pendingActionApprovals?.() ?? [],
-    authRequired: manager.authRequiredThreads?.() ?? [],
   };
 }
-
-/**
- * Names the child run that raised an approval in the shared inbox row. The
- * decision still routes by the approval id and thread, so this is display text
- * only.
- */
-function withSubagentApprovalContext(item: HostApprovalItem): HostApprovalItem {
-  const subagentId = item.approval.subagent_id;
-  if (!subagentId) {
-    return item;
-  }
-  const toolName = item.approval.request.tool_name?.trim();
-  return {
-    ...item,
-    approval: {
-      ...item.approval,
-      request: {
-        ...item.approval.request,
-        tool_name: toolName
-          ? `${toolName} · subagent ${subagentId}`
-          : `subagent ${subagentId}`,
-      },
-    },
-  };
-}
-
-/**
- * Thread a jump targets. A blocker that names its thread selects that thread; a
- * workspace-wide blocker falls back to the workspace's first thread.
- */
 
 export type AppProps = {
   client: BraidClient;
@@ -485,22 +413,6 @@ export function App({ client, manager }: AppProps) {
   const hostSnapshot = readHostSnapshot(manager, hostVersion);
   const managedHosts = hostSnapshot.hosts;
   const totalPendingApprovals = hostSnapshot.total;
-  // Each blocker row names its host by display name and id, so the manager's
-  // rows supply the label the inbox shows next to the raw host id.
-  const hostNames = new Map(
-    managedHosts.map((row) => [row.hostId, row.displayName] as const),
-  );
-  const named = <T extends { hostId: string; hostName?: string }>(
-    item: T,
-  ): T => ({
-    ...item,
-    hostName: item.hostName ?? hostNames.get(item.hostId) ?? item.hostId,
-  });
-  const pendingApprovals = hostSnapshot.pending
-    .map(named)
-    .map(withSubagentApprovalContext);
-  const pendingActionApprovals = hostSnapshot.pendingActions.map(named);
-  const authRequiredThreads = hostSnapshot.authRequired.map(named);
 
   const { macTitlebar } = useDesktopEnvironment(manager, totalPendingApprovals);
   const theme = useTheme();
@@ -512,7 +424,6 @@ export function App({ client, manager }: AppProps) {
   /** Whether the review panel currently occupies the widened width. */
   const [paired, setPaired] = useState(false);
   const [layoutMeasured, setLayoutMeasured] = useState(false);
-  const [approvalsOpen, setApprovalsOpen] = useState(false);
   const [settingsOpen, setSettingsOpen] = useState(false);
   /** Keyboard-invoked command palette visibility. */
   const [paletteOpen, setPaletteOpen] = useState(false);
@@ -671,8 +582,7 @@ export function App({ client, manager }: AppProps) {
       forward: navigateForward,
       togglePalette: () => setPaletteOpen((current) => !current),
       // A blocking modal already owns the keyboard; Mod+K stays inert.
-      paletteBlocked:
-        settingsOpen || approvalsOpen || hostDialog !== null || newProjectOpen,
+      paletteBlocked: settingsOpen || hostDialog !== null || newProjectOpen,
     };
   });
   useEffect(() => {
@@ -849,7 +759,9 @@ export function App({ client, manager }: AppProps) {
   }, [host?.workspacesByProject, sidebarWorkspaces, workspacesQuery.data]);
 
   const activeHostName =
-    hostNames.get(client.hostId) ?? descriptor?.display_name ?? client.hostId;
+    managedHosts.find((row) => row.hostId === client.hostId)?.displayName ??
+    descriptor?.display_name ??
+    client.hostId;
 
   // The Branch menu offers an isolated checkout only where the host can create
   // one. The probe reads the working tree, so a repository initialized after the
@@ -914,25 +826,33 @@ export function App({ client, manager }: AppProps) {
   );
 
   const {
+    tabs: workbenchTabs,
+    activeTabId,
     drawerOpen,
-    drawerTab,
     drawerExpanded,
-    focusedDiffPath,
-    focusedPtySession,
-    setFocusedPtySession,
     drawerProjectId,
     drawerTargetVisible,
+    diffActive,
+    filesActive,
     drawerFiles,
-    toggleDrawer,
-    changeDrawerTab,
+    activateTab,
+    closeTab,
+    closeOtherTabs,
+    closeTabsToRight,
+    closeAllTabs,
+    toggleReviewTab,
+    toggleFilesTab,
     openDiff,
-    openTerminalSession,
+    openFiles,
+    openFile,
+    openSubagent,
+    openToolCall,
+    openBlob,
+    openAttachment,
     toggleDrawerWidth,
-    openSurface,
     closeNarrowDrawer,
   } = useReviewDrawer({
     client,
-    preferences,
     toolPage,
     selectedThread,
     selectedProjectId,
@@ -1266,12 +1186,6 @@ export function App({ client, manager }: AppProps) {
     setExplicitThreadId(threadId);
   };
 
-  // A retained terminal belongs to the thread that named it, so a thread switch
-  // drops the previous target instead of attaching it to the new conversation.
-  useEffect(() => {
-    setFocusedPtySession(null);
-  }, [selectedThreadId]);
-
   // A star only adds or removes its own pair. The next list is rebuilt from the
   // complete stored array, so favorites whose provider is absent on this host
   // survive a toggle instead of being dropped with the filtered display list.
@@ -1349,9 +1263,8 @@ export function App({ client, manager }: AppProps) {
     if (hostId !== client.hostId) {
       manager?.selectHost?.(hostId);
     }
-    // Choosing work from the tray reveals it, so an approval sheet, registry
-    // or settings dialog opened from the same menu must not keep covering it.
-    setApprovalsOpen(false);
+    // Choosing work from the tray reveals it, so a registry or settings dialog
+    // opened from the same menu must not keep covering it.
     setSettingsOpen(false);
     setHostDialog(null);
     selectThread(threadId, projectId);
@@ -1376,13 +1289,6 @@ export function App({ client, manager }: AppProps) {
       return;
     }
     switch (intent.kind) {
-      case "open_inbox":
-        setApprovalsOpen(true);
-        break;
-      case "open_host_inbox":
-        manager?.selectHost?.(intent.hostId);
-        setApprovalsOpen(true);
-        break;
       case "select_host":
         manager?.selectHost?.(intent.hostId);
         break;
@@ -1429,60 +1335,6 @@ export function App({ client, manager }: AppProps) {
       unlisten?.();
     };
   }, []);
-
-  const respondToApproval = (
-    item: HostApprovalItem,
-    decision: ApprovalDecision,
-  ) => {
-    void manager?.respondApproval?.(
-      item.hostId,
-      item.approval.thread_id,
-      item.approval.approval_id,
-      decision,
-    );
-  };
-
-  const respondToActionApproval = (
-    item: HostActionApprovalItem,
-    outcome: ActionApprovalOutcome,
-  ) => {
-    void manager?.respondActionApproval?.(
-      item.hostId,
-      item.approval.approval_id,
-      outcome,
-    );
-  };
-
-  /**
-   * Opens the work behind a blocker. A thread this client already knows is
-   * selected at once; otherwise the target host is selected and the jump is
-   * held until that host's projects and threads arrive.
-   */
-  const jumpTo = (target: InboxJumpTarget) => {
-    if (target.hostId !== client.hostId) {
-      manager?.selectHost?.(target.hostId);
-    }
-    const known = jumpThread(target, threads);
-    if (known) {
-      selectThread(known.thread_id, known.project_id);
-      if (target.tab) {
-        client.store.setPreferences({
-          drawer: { open: true, tab: target.tab },
-        });
-      }
-    }
-    setPendingJump(
-      known
-        ? null
-        : {
-            hostId: target.hostId,
-            threadId: target.threadId ?? null,
-            workspaceId: target.workspaceId ?? null,
-            tab: target.tab,
-          },
-    );
-    setApprovalsOpen(false);
-  };
 
   const dialogHost =
     hostDialog?.hostId !== undefined
@@ -1578,11 +1430,6 @@ export function App({ client, manager }: AppProps) {
       onEdit={(hostId) => setHostDialog({ mode: "edit", hostId })}
       onToggle={toggleHost}
       onRemove={(hostId) => setHostDialog({ mode: "remove", hostId })}
-      totalPendingApprovals={totalPendingApprovals}
-      onOpenApprovals={() => {
-        setHostsOpen(false);
-        setApprovalsOpen(true);
-      }}
     />
   ) : undefined;
 
@@ -1828,12 +1675,18 @@ export function App({ client, manager }: AppProps) {
         onGetAttachment={getAttachment}
         onRenameThread={renameThread}
         onOpenDiff={openDiff}
-        onOpenTerminal={openTerminalSession}
+        onOpenFile={openFile}
+        onOpenSubagent={openSubagent}
+        onOpenToolCall={openToolCall}
+        onOpenBlob={openBlob}
+        onOpenAttachment={openAttachment}
         onCloseTerminal={closeTerminalSession}
         onWatchSetupTail={watchSetupTail}
         onOpenFork={openForkThread}
-        reviewOpen={drawerOpen}
-        onToggleReview={toggleDrawer}
+        reviewOpen={diffActive}
+        onToggleReview={toggleReviewTab}
+        filesOpen={filesActive}
+        onToggleFiles={toggleFilesTab}
         projectId={headerProject?.projectId}
         projectName={headerProject?.projectName}
         onNewThreadInProject={(projectId) =>
@@ -1891,27 +1744,105 @@ export function App({ client, manager }: AppProps) {
       />
     ));
 
+  const resolveOpenTool = useCallback(
+    (toolCallId: string) => {
+      const liveMatch = hot?.active_tools.find(
+        (tool) => tool.tool_call_id === toolCallId,
+      );
+      if (liveMatch) {
+        return liveMatch;
+      }
+      for (let i = turns.length - 1; i >= 0; i -= 1) {
+        const match = turns[i]?.tool_calls.find(
+          (tool) => tool.tool_call_id === toolCallId,
+        );
+        if (match) {
+          return match;
+        }
+      }
+      return undefined;
+    },
+    [hot?.active_tools, turns],
+  );
+
+  const resolveOpenAttachment = useCallback(
+    (attachmentId: string) =>
+      attachments.find((item) => item.attachment_id === attachmentId),
+    [attachments],
+  );
+
+  const resolveSubagentMeta = useCallback(
+    (subagentId: string) => {
+      const run = subagents.find(
+        (candidate) => candidate.subagent_id === subagentId,
+      );
+      const hasPendingApproval = approvals.some(
+        (approval) =>
+          approval.subagent_id === subagentId && approval.status === "pending",
+      );
+      if (!run && !hasPendingApproval) {
+        return undefined;
+      }
+      return {
+        title: run?.title,
+        provider: run?.provider,
+        status: run?.status,
+        hasPendingApproval,
+      };
+    },
+    [approvals, subagents],
+  );
+
   const drawerBody = drawerTargetVisible ? (
     <WorkbenchPanel
       open
+      tabs={workbenchTabs}
+      activeTabId={activeTabId}
       client={client}
       projectId={drawerProjectId ?? undefined}
       threadId={selectedThread?.thread_id}
       workspace={workspace ?? undefined}
-      tab={drawerTab}
-      focusPath={focusedDiffPath}
-      terminalSessionId={focusedPtySession}
-      onTerminalSessionApplied={() => setFocusedPtySession(null)}
       workspaceExclusive={workspaceExclusive}
       checkpoints={checkpointsQuery.data ?? []}
-      capabilities={descriptor?.capabilities}
       onGenerateCommitMessage={generateCommitMessage}
-      onTabChange={changeDrawerTab}
-      onClose={toggleDrawer}
+      onActivateTab={activateTab}
+      onCloseTab={closeTab}
+      onCloseOtherTabs={closeOtherTabs}
+      onCloseTabsToRight={closeTabsToRight}
+      onCloseAllTabs={closeAllTabs}
+      onOpenDiff={openDiff}
+      onOpenFiles={openFiles}
+      onOpenFile={openFile}
+      onOpenBlob={openBlob}
       expanded={drawerExpanded}
       onToggleExpand={toggleDrawerWidth}
       onCommand={runCommand}
       files={drawerFiles}
+      getBlob={(sha256) => client.http.getBlob(sha256)}
+      getAttachmentBlob={getAttachment}
+      resolveTool={resolveOpenTool}
+      resolveAttachment={resolveOpenAttachment}
+      resolveSubagentMeta={resolveSubagentMeta}
+      renderSubagent={(tab) => {
+        const run = subagents.find(
+          (candidate) => candidate.subagent_id === tab.subagentId,
+        );
+        const items = subagentItemsByRun[tab.subagentId] ?? [];
+        return (
+          <SubagentPanel
+            key={tab.subagentId}
+            embedded
+            threadId={tab.threadId}
+            subagentId={tab.subagentId}
+            run={run}
+            items={items}
+            approvals={approvals}
+            onCommand={runCommand}
+            onLoadHistory={loadSubagentHistory}
+            onGetBlob={(sha256) => client.http.getBlob(sha256)}
+          />
+        );
+      }}
     />
   ) : null;
 
@@ -1935,14 +1866,11 @@ export function App({ client, manager }: AppProps) {
       new_thread: () => void newThread("auto"),
       add_project: () => void openNewProject(),
       open_settings: openSettings,
-      open_approvals: () => setApprovalsOpen(true),
       usage: () => setToolPage("usage"),
       pull_requests: () => setToolPage("pull-requests"),
       issues: () => setToolPage("issues"),
-      open_files: () => openSurface("files"),
-      open_diff: () => openSurface("diff"),
-      open_terminal: () => openSurface("terminal"),
-      open_quick_actions: () => openSurface("quick-actions"),
+      open_files: openFiles,
+      open_diff: () => openDiff(),
       open_project: (projectId) => {
         if (!projectId) {
           return;
@@ -2013,7 +1941,7 @@ export function App({ client, manager }: AppProps) {
             <>
               <div
                 className="absolute inset-0 z-20 bg-scrim backdrop-blur-sm"
-                onClick={toggleDrawer}
+                onClick={closeNarrowDrawer}
                 aria-hidden="true"
               />
               <div className="absolute inset-y-0 right-0 z-30 flex w-[85vw] max-w-[420px] flex-col border-l border-border bg-surface shadow-2xl">
@@ -2101,53 +2029,6 @@ export function App({ client, manager }: AppProps) {
           ) : null}
         </Group>
       )}
-      <Dialog
-        open={approvalsOpen}
-        onOpenChange={(next) => {
-          if (!next) {
-            setApprovalsOpen(false);
-          }
-        }}
-        title="Approval inbox"
-        description="Tool approvals, Quick Action requests and sign-in blockers across every connected host."
-        className="top-0 right-0 left-auto h-full w-[420px] max-w-[92vw] translate-x-0 translate-y-0 rounded-none border-l border-border p-5 overflow-hidden"
-      >
-        <div className="flex h-full flex-col gap-3">
-          <Button
-            size="sm"
-            variant="ghost"
-            aria-label="Close approvals"
-            className="absolute top-4 right-4 z-10"
-            onClick={() => setApprovalsOpen(false)}
-          >
-            Close
-          </Button>
-          <div className="max-h-[calc(100vh-8rem)] overflow-y-auto pr-1">
-            <GlobalApprovalInbox
-              approvals={pendingApprovals}
-              actionApprovals={pendingActionApprovals}
-              authRequiredThreads={authRequiredThreads}
-              onApprove={(item) =>
-                respondToApproval(item, {
-                  outcome: "approved",
-                  modified_input: null,
-                  answer: null,
-                })
-              }
-              onReject={(item) =>
-                respondToApproval(item, {
-                  outcome: "denied",
-                  modified_input: null,
-                  answer: null,
-                })
-              }
-              onAnswer={respondToApproval}
-              onActionApproval={respondToActionApproval}
-              onJump={jumpTo}
-            />
-          </div>
-        </div>
-      </Dialog>
       <Dialog
         open={pendingProjectDelete !== null}
         onOpenChange={(next) => {

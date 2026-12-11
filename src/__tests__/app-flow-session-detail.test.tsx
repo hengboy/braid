@@ -1384,8 +1384,10 @@ describe("session detail live state and assistant output", () => {
     await user.click(
       await screen.findByRole("button", { name: "Preview shot.png" }),
     );
-    const timeline = screen.getByTestId("virtual-timeline-scroll");
-    const image = await within(timeline).findByRole("img", {
+    const panel = await screen.findByRole("region", {
+      name: "Workbench panel",
+    });
+    const image = await within(panel).findByRole("img", {
       name: "shot.png",
     });
     fireEvent.click(image);
@@ -1611,25 +1613,6 @@ describe("subagent rows and child view", () => {
     });
   }
 
-  async function openApprovals(
-    user: ReturnType<typeof userEvent.setup>,
-  ): Promise<HTMLElement> {
-    await user.keyboard("{Meta>}k{/Meta}");
-    const palette = await screen.findByRole("dialog", {
-      name: "Command palette",
-    });
-    await user.click(
-      within(palette).getByRole("option", { name: "Open approvals" }),
-    );
-    return waitFor(() => {
-      const inbox = document.querySelector(
-        'section[aria-label="Approval inbox"]',
-      );
-      expect(inbox).not.toBeNull();
-      return inbox as HTMLElement;
-    });
-  }
-
   it("AC-024 renders one subagent row and a stacked group that expands", async () => {
     const user = userEvent.setup();
     const client = createFakeClient();
@@ -1749,7 +1732,7 @@ describe("subagent rows and child view", () => {
     );
   });
 
-  it("AC-024 opens a child view with a back action and its own timeline", async () => {
+  it("AC-024 opens a child view in a right-pane tab beside the parent timeline", async () => {
     const user = userEvent.setup();
     const client = createFakeClient();
     client.store.setHostDescriptor(client.hostId, hostDescriptor());
@@ -1811,7 +1794,14 @@ describe("subagent rows and child view", () => {
     expect(await screen.findByText("Parent one")).toBeInTheDocument();
 
     const view = await openChildView(user, "sa-steer");
-    expect(within(view).getByRole("button", { name: /back/i })).toBeVisible();
+    // Parent timeline stays mounted beside the dynamic subagent tab.
+    expect(screen.getByText("Parent one")).toBeInTheDocument();
+    const panel = await screen.findByRole("region", {
+      name: "Workbench panel",
+    });
+    expect(
+      within(panel).getByRole("tab", { name: /Steerable child/i }),
+    ).toHaveAttribute("aria-selected", "true");
     expect(
       within(view).getByText("Child reasoning summary"),
     ).toBeInTheDocument();
@@ -1830,10 +1820,15 @@ describe("subagent rows and child view", () => {
       ),
     ).toBeInTheDocument();
 
-    await user.click(within(view).getByRole("button", { name: /back/i }));
+    await user.click(
+      within(panel).getByRole("button", { name: "Close Steerable child" }),
+    );
     await waitFor(() =>
       expect(document.querySelector("[data-subagent-view]")).toBeNull(),
     );
+    expect(
+      screen.queryByRole("region", { name: "Workbench panel" }),
+    ).toBeNull();
     expect(screen.getByText("Parent one")).toBeInTheDocument();
 
     const readonly = await openChildView(user, "sa-readonly");
@@ -2232,7 +2227,7 @@ describe("subagent rows and child view", () => {
     );
   });
 
-  it("AC-033 a child approval appears once in the inbox and the child view and resolves in both", async () => {
+  it("AC-033 a child approval stays out of the parent path and resolves inside its subagent tab", async () => {
     platformHarness.mode = "tauri";
     const user = userEvent.setup();
     const client = createFakeClient();
@@ -2279,11 +2274,6 @@ describe("subagent rows and child view", () => {
       "a child approval stays out of the parent inline path",
     ).toBeNull();
 
-    const inbox = await openApprovals(user);
-    expect(within(inbox).getAllByText(/child-approval-1/)).toHaveLength(1);
-    expect(inbox.textContent ?? "").toContain("sa-1");
-    await user.click(screen.getByRole("button", { name: "Close approvals" }));
-
     const view = await openChildView(user, "sa-1");
     expect(
       within(view).getByText("Child asks to run the migration"),
@@ -2310,10 +2300,6 @@ describe("subagent rows and child view", () => {
       ).toHaveLength(0),
     );
     expect(view.textContent ?? "").toMatch(/approved/i);
-
-    act(() => manager.notify());
-    const resolvedInbox = await openApprovals(user);
-    expect(within(resolvedInbox).queryByText(/child-approval-1/)).toBeNull();
   });
 
   it("AC-033 a late child approval is no longer actionable without changing the run", async () => {

@@ -453,6 +453,10 @@ describe("sidebar tool pages", () => {
     const rootSidebar = await sidebar();
     await openThreadRow(user, rootSidebar, "Auth refactor");
     expect(
+      screen.queryByRole("region", { name: "Workbench panel" }),
+    ).toBeNull();
+    await user.click(await screen.findByRole("button", { name: "Review" }));
+    expect(
       await screen.findByRole("region", { name: "Workbench panel" }),
     ).toBeInTheDocument();
     expect(screen.getByPlaceholderText(/Ask anything/)).toBeInTheDocument();
@@ -1703,6 +1707,10 @@ describe("WorkbenchPanel files wiring in the sidebar flow", () => {
     renderApp(client);
     const rootSidebar = await sidebar();
     await openThreadRow(user, rootSidebar, "Auth refactor");
+    expect(
+      screen.queryByRole("region", { name: "Workbench panel" }),
+    ).toBeNull();
+    await user.click(await screen.findByRole("button", { name: "Files" }));
     const panel = await screen.findByRole("region", {
       name: "Workbench panel",
     });
@@ -1715,7 +1723,6 @@ describe("WorkbenchPanel files wiring in the sidebar flow", () => {
       within(panel).getByRole("button", { name: "Restore panel" }),
     );
     expect(panel).toHaveAttribute("data-width", "compact");
-    await user.click(within(panel).getByRole("tab", { name: "Files" }));
     await within(panel).findByText("notes.md");
 
     await user.type(
@@ -1738,6 +1745,9 @@ describe("WorkbenchPanel files wiring in the sidebar flow", () => {
       ),
     );
     expect(
+      within(panel).getByRole("tab", { name: "hidden.md" }),
+    ).toHaveAttribute("aria-selected", "true");
+    expect(
       await within(panel).findByText("sidebar deep preview"),
     ).toBeInTheDocument();
   });
@@ -1752,10 +1762,12 @@ describe("WorkbenchPanel files wiring in the sidebar flow", () => {
     Object.assign(client.http, { searchWorkspaceFiles });
 
     renderApp(client);
+    const rootSidebar = await sidebar();
+    await openThreadRow(user, rootSidebar, "Auth refactor");
+    await user.click(await screen.findByRole("button", { name: "Files" }));
     const panel = await screen.findByRole("region", {
       name: "Workbench panel",
     });
-    await user.click(within(panel).getByRole("tab", { name: "Files" }));
     await within(panel).findByText("notes.md");
     await user.type(
       within(panel).getByRole("textbox", { name: "Search files" }),

@@ -55,8 +55,6 @@ export type TrayAction =
   | { kind: "open" }
   | { kind: "about" }
   | { kind: "quit" }
-  | { kind: "approvals_open" }
-  | { kind: "approvals_host"; hostId: string }
   | { kind: "host"; hostId: string }
   | { kind: "add_host" }
   | { kind: "thread"; hostId: string; projectId: string; threadId: string }

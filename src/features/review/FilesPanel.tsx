@@ -28,6 +28,12 @@ export type FilesSource = {
 
 export type FilesPanelProps = {
   files: FilesSource;
+  /**
+   * When supplied (e.g. inside the multi-tab workbench), clicking a file opens
+   * or focuses a dedicated file viewer tab instead of rendering an inline
+   * preview below the tree.
+   */
+  onOpenFile?: (path: string) => void;
 };
 
 const LOADING = "Loading files…";
@@ -107,7 +113,7 @@ function rejectionStatus(error: unknown): unknown {
  * into the bounded backend search and falls back to filtering the loaded tree
  * when the host predates that route.
  */
-export function FilesPanel({ files }: FilesPanelProps) {
+export function FilesPanel({ files, onOpenFile }: FilesPanelProps) {
   const [directories, setDirectories] = useState<
     Record<string, DirectoryState>
   >({});
@@ -288,6 +294,10 @@ export function FilesPanel({ files }: FilesPanelProps) {
   };
 
   const openPath = async (path: string, fallbackName: string) => {
+    if (onOpenFile) {
+      onOpenFile(path);
+      return;
+    }
     const request = previewRequest.current + 1;
     previewRequest.current = request;
     const name = baseName(path) || fallbackName;
@@ -536,7 +546,7 @@ export function FilesPanel({ files }: FilesPanelProps) {
           renderDirectory(files.root)
         )}
       </div>
-      {preview.status === "idle" ? null : (
+      {onOpenFile || preview.status === "idle" ? null : (
         <div className="max-h-[45%] shrink-0 overflow-auto border-t border-border px-2 py-2">
           {preview.status === "loading" ? (
             <p className="text-xs text-muted-foreground">Loading preview…</p>

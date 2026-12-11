@@ -24,6 +24,8 @@ export type QueueBarProps = {
   onUploadAttachment?: (file: File) => Promise<AttachmentInfo>;
   /** Downloads one attachment for preview and download chips. */
   onGetAttachment?: (attachmentId: string) => Promise<Blob>;
+  /** Opens one attachment preview in a right-pane tab. */
+  onOpenAttachment?: (attachment: AttachmentInfo) => void;
   /** Attachment metadata already known for the queued turns. */
   attachments?: AttachmentInfo[];
 };
@@ -61,6 +63,7 @@ export function QueueBar({
   onCommand,
   onUploadAttachment,
   onGetAttachment,
+  onOpenAttachment,
   attachments,
 }: QueueBarProps) {
   const [editingTurnId, setEditingTurnId] = useState<string | null>(null);
@@ -325,6 +328,7 @@ export function QueueBar({
                           <AttachmentChip
                             attachment={attachment}
                             getBlob={onGetAttachment}
+                            onOpenAttachment={onOpenAttachment}
                           />
                           <Button
                             size="sm"
@@ -373,6 +377,7 @@ export function QueueBar({
                             known.get(id) ?? placeholderAttachment(id)
                           }
                           getBlob={onGetAttachment}
+                          onOpenAttachment={onOpenAttachment}
                         />
                       ))
                     : null}

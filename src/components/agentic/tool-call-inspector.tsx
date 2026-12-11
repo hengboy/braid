@@ -29,8 +29,12 @@ import { prettyToolInput, toolInputField, toolInputObject } from "./tool-input";
 export type ToolCallInspectorProps = {
   tool: ToolCallProgress;
   getBlob?: (sha256: string) => Promise<Blob>;
-  /** Opens the review drawer focused on one changed path. */
+  /** Opens the review tab focused on one changed path. */
   onOpenDiff?: (path: string) => void;
+  /** Opens a referenced workspace file in a dedicated file tab. */
+  onOpenFile?: (path: string) => void;
+  /** Opens spilled output in a dedicated blob viewer tab. */
+  onOpenBlob?: (sha256: string, label: string) => void;
 };
 
 const NOT_PROVIDED = "Not provided";
@@ -99,9 +103,11 @@ function EmptyNote({ text }: { text: string }) {
 function CommandEvidence({
   tool,
   getBlob,
+  onOpenBlob,
 }: {
   tool: ToolCallProgress;
   getBlob?: (sha256: string) => Promise<Blob>;
+  onOpenBlob?: (sha256: string, label: string) => void;
 }) {
   const [copied, setCopied] = useState<"idle" | "ok" | "failed">("idle");
   const command = valueOr(tool.input, NOT_PROVIDED);
@@ -170,6 +176,7 @@ function CommandEvidence({
           sha256={tool.blob_sha256}
           label="Expand output"
           getBlob={getBlob}
+          onOpenBlob={onOpenBlob}
         />
       ) : null}
     </>
@@ -179,9 +186,11 @@ function CommandEvidence({
 function FileReadEvidence({
   tool,
   getBlob,
+  onOpenBlob,
 }: {
   tool: ToolCallProgress;
   getBlob?: (sha256: string) => Promise<Blob>;
+  onOpenBlob?: (sha256: string, label: string) => void;
 }) {
   const workspaceRoot = useWorkspaceRoot();
   const path = normalizeWorkspacePath(toolFilePath(tool), workspaceRoot);
@@ -209,6 +218,7 @@ function FileReadEvidence({
           sha256={tool.blob_sha256}
           label="Expand content"
           getBlob={getBlob}
+          onOpenBlob={onOpenBlob}
         />
       ) : null}
     </>
@@ -279,7 +289,14 @@ function FileChangeEvidence({
   );
 }
 
-function FileSearchEvidence({ tool }: { tool: ToolCallProgress }) {
+function FileSearchEvidence({
+  tool,
+  onOpenFile,
+}: {
+  tool: ToolCallProgress;
+  onOpenFile?: (path: string) => void;
+}) {
+  const workspaceRoot = useWorkspaceRoot();
   const search = tool.metadata?.search;
   return (
     <>
@@ -291,11 +308,25 @@ function FileSearchEvidence({ tool }: { tool: ToolCallProgress }) {
       <Section label="Matches">
         {search && search.matches.length > 0 ? (
           <ul className="chat-code-scroll max-h-40 overflow-auto rounded-md border border-border/45 bg-surface/80 p-2 font-mono text-xs leading-relaxed text-foreground/90">
-            {search.matches.map((match) => (
-              <li key={match} className="break-all py-0.5">
-                {match}
-              </li>
-            ))}
+            {search.matches.map((match) => {
+              const normalized =
+                normalizeWorkspacePath(match, workspaceRoot) ?? match;
+              return (
+                <li key={match} className="break-all py-0.5">
+                  {onOpenFile ? (
+                    <button
+                      type="button"
+                      className="text-left text-accent hover:underline"
+                      onClick={() => onOpenFile(normalized)}
+                    >
+                      {match}
+                    </button>
+                  ) : (
+                    match
+                  )}
+                </li>
+              );
+            })}
           </ul>
         ) : (
           <EmptyNote text="No matches reported." />
@@ -570,21 +601,33 @@ export function ToolCallInspector({
   tool,
   getBlob,
   onOpenDiff,
+  onOpenFile,
+  onOpenBlob,
 }: ToolCallInspectorProps) {
   const category = tool.category ?? "unknown";
   return (
     <div className="flex flex-col gap-2.5 text-xs">
       <ToolHeader tool={tool} />
       {category === "command" ? (
-        <CommandEvidence tool={tool} getBlob={getBlob} />
+        <CommandEvidence
+          tool={tool}
+          getBlob={getBlob}
+          onOpenBlob={onOpenBlob}
+        />
       ) : null}
       {category === "file_read" ? (
-        <FileReadEvidence tool={tool} getBlob={getBlob} />
+        <FileReadEvidence
+          tool={tool}
+          getBlob={getBlob}
+          onOpenBlob={onOpenBlob}
+        />
       ) : null}
       {category === "file_change" ? (
         <FileChangeEvidence tool={tool} onOpenDiff={onOpenDiff} />
       ) : null}
-      {category === "file_search" ? <FileSearchEvidence tool={tool} /> : null}
+      {category === "file_search" ? (
+        <FileSearchEvidence tool={tool} onOpenFile={onOpenFile} />
+      ) : null}
       {category === "web_search" ? <WebSearchEvidence tool={tool} /> : null}
       {category === "web_fetch" ? <WebFetchEvidence tool={tool} /> : null}
       {category === "todo_list" ? <TodoEvidence tool={tool} /> : null}
@@ -613,6 +656,7 @@ export function ToolCallInspector({
           sha256={tool.blob_sha256}
           label="Expand output"
           getBlob={getBlob}
+          onOpenBlob={onOpenBlob}
         />
       ) : null}
       {tool.status === "failed" ? (

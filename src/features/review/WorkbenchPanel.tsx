@@ -1,14 +1,33 @@
-import type { MakePtySocket } from "@braid/client-runtime";
 import type {
+  AttachmentInfo,
   CheckpointRecord,
   CommitMessageResponse,
-  HostCapabilities,
+  SubagentStatus,
+  ToolCallProgress,
   Workspace,
 } from "@braid/protocol-ts";
-import { Maximize2, Minimize2, X } from "lucide-react";
-import { useCallback, useEffect, useState } from "react";
+import {
+  Bot,
+  FileDiff,
+  FileText,
+  FolderTree,
+  Maximize2,
+  Minimize2,
+  Paperclip,
+  Wrench,
+  X,
+} from "lucide-react";
+import {
+  type ReactNode,
+  useCallback,
+  useEffect,
+  useRef,
+  useState,
+} from "react";
+import { AgentLogo } from "@/components/agentic/agent-logo";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
+import { ContextMenu, ContextMenuItem } from "@/components/ui/context-menu";
 import { cn } from "@/lib/utils";
 import {
   DiffViewer,
@@ -16,41 +35,54 @@ import {
   type ReviewClient,
 } from "./DiffViewer";
 import { FilesPanel, type FilesSource } from "./FilesPanel";
-import { QuickActionsPanel } from "./QuickActionsPanel";
-import { TerminalPane } from "./TerminalPane";
+import { FileViewerPane } from "./FileViewerPane";
+import { FileKindIcon, fileKind } from "./fileIcons";
+import { BlobViewerPane, ToolCallPane } from "./ToolCallPane";
+import type { SubagentTab, WorkbenchTab } from "./tabs";
 
-/** One surface the workbench panel can host. */
-export type WorkbenchSurface = "files" | "diff" | "terminal" | "quick-actions";
+export type SubagentTabMeta = {
+  title?: string;
+  provider?: string;
+  status?: SubagentStatus;
+  hasPendingApproval?: boolean;
+};
 
 export type WorkbenchPanelProps = {
   open: boolean;
+  tabs: WorkbenchTab[];
+  activeTabId: string | null;
   client: ReviewClient;
   projectId?: string;
   threadId?: string;
   workspace?: Workspace;
-  tab: WorkbenchSurface | string;
   checkpointId?: string | null;
   /** Whether this thread solely owns an active isolated worktree. */
   workspaceExclusive?: boolean;
-  /** Thread checkpoints, newest last, shared by the diff and restore tabs. */
+  /** Thread checkpoints, newest last, shared by the diff viewer. */
   checkpoints?: CheckpointRecord[];
-  /** Changed file a tool row asked the Diff tab to reveal. */
-  focusPath?: string | null;
-  /** Retained terminal a timeline row asked the Terminal tab to attach. */
-  terminalSessionId?: string | null;
-  /** Acknowledges a timeline-requested session so a later request can reapply. */
-  onTerminalSessionApplied?: () => void;
-  makeSocket?: MakePtySocket;
-  onTabChange?: (tab: WorkbenchSurface) => void;
-  /** Closes the whole panel; when omitted no close control is rendered. */
-  onClose?: () => void;
+  /** Activates one open dynamic tab. */
+  onActivateTab?: (tabId: string) => void;
+  /** Closes one open dynamic tab. */
+  onCloseTab?: (tabId: string) => void;
+  /** Closes every open tab except `tabId`. */
+  onCloseOtherTabs?: (tabId: string) => void;
+  /** Closes every open tab after `tabId`. */
+  onCloseTabsToRight?: (tabId: string) => void;
+  /** Closes every open tab and hides the panel. */
+  onCloseAllTabs?: () => void;
+  /** Opens or focuses the Diff tab (also triggered by `D` while open). */
+  onOpenDiff?: (path?: string | null) => void;
+  /** Opens or focuses the Files tab (also triggered by `F` while open). */
+  onOpenFiles?: () => void;
+  /** Opens or focuses a single-file viewer tab. */
+  onOpenFile?: (path: string) => void;
+  /** Opens or focuses a spilled blob output tab. */
+  onOpenBlob?: (sha256: string, title: string) => void;
   /** Whether the panel currently occupies the widened desktop width. */
   expanded?: boolean;
   /** Toggles the widened desktop width; the panel tracks it when omitted. */
   onToggleExpand?: () => void;
   onCommand?: (command: Record<string, unknown>) => unknown;
-  /** Capabilities of the active host; `supports_pty = false` omits Terminal. */
-  capabilities?: HostCapabilities;
   /**
    * Generates a commit message from the working-tree diff. Resolving `null`
    * means the diff is empty, which the panel reports instead of an error.
@@ -59,31 +91,21 @@ export type WorkbenchPanelProps = {
     workspaceId: string,
     threadId: string,
   ) => Promise<CommitMessageResponse | null>;
-  /** Read-only file source; without it the Files surface stays unavailable. */
+  /** Read-only file source powering the Files tree and single-file viewer tabs. */
   files?: FilesSource;
+  /** Reads a spilled output blob by digest for tool and blob tabs. */
+  getBlob?: (sha256: string) => Promise<Blob>;
+  /** Reads an uploaded attachment by id for attachment tabs. */
+  getAttachmentBlob?: (attachmentId: string) => Promise<Blob>;
+  /** Resolves the latest tool progress for an open tool tab. */
+  resolveTool?: (toolCallId: string) => ToolCallProgress | undefined;
+  /** Resolves the latest attachment record for an open attachment tab. */
+  resolveAttachment?: (attachmentId: string) => AttachmentInfo | undefined;
+  /** Resolves live subagent header metadata (title, provider, status) for tab pills. */
+  resolveSubagentMeta?: (subagentId: string) => SubagentTabMeta | undefined;
+  /** Renders the active subagent tab body (supplied by the app shell to avoid cross-feature imports). */
+  renderSubagent?: (tab: SubagentTab) => ReactNode;
 };
-
-const SURFACES: { id: WorkbenchSurface; label: string }[] = [
-  { id: "files", label: "Files" },
-  { id: "diff", label: "Diff" },
-  { id: "terminal", label: "Terminal" },
-  { id: "quick-actions", label: "Quick actions" },
-];
-
-const SHORTCUTS: Record<string, WorkbenchSurface> = {
-  d: "diff",
-  t: "terminal",
-  q: "quick-actions",
-  f: "files",
-};
-
-const THREAD_REQUIRED = "Diff and Quick actions need a thread.";
-
-function normalizeSurface(tab: string): WorkbenchSurface {
-  return SURFACES.some((candidate) => candidate.id === tab)
-    ? (tab as WorkbenchSurface)
-    : "diff";
-}
 
 /** Commit-message generation progress of the active workspace scope. */
 type CommitMessageState =
@@ -105,41 +127,120 @@ export function readDiffView(client: ReviewClient): DiffViewSettings {
   return stored === "split" ? "split" : "unified";
 }
 
+function tabTooltip(tab: WorkbenchTab, resolvedTitle: string): string {
+  if (tab.kind === "file") {
+    return tab.path;
+  }
+  return resolvedTitle;
+}
+
+function TabLeadingIcon({
+  tab,
+  subagentMeta,
+}: {
+  tab: WorkbenchTab;
+  subagentMeta?: SubagentTabMeta;
+}) {
+  switch (tab.kind) {
+    case "diff":
+      return (
+        <FileDiff
+          aria-hidden="true"
+          className="size-3.5 shrink-0 text-muted-foreground"
+        />
+      );
+    case "files":
+      return (
+        <FolderTree
+          aria-hidden="true"
+          className="size-3.5 shrink-0 text-muted-foreground"
+        />
+      );
+    case "file":
+      return (
+        <FileKindIcon
+          kind={fileKind(tab.title)}
+          className="size-3.5 shrink-0 text-muted-foreground"
+        />
+      );
+    case "subagent":
+      return subagentMeta?.provider ? (
+        <AgentLogo
+          providerId={subagentMeta.provider}
+          className="size-3.5 shrink-0 text-muted-foreground"
+        />
+      ) : (
+        <Bot
+          aria-hidden="true"
+          className="size-3.5 shrink-0 text-muted-foreground"
+        />
+      );
+    case "tool":
+      return (
+        <Wrench
+          aria-hidden="true"
+          className="size-3.5 shrink-0 text-muted-foreground"
+        />
+      );
+    case "blob":
+      return (
+        <FileText
+          aria-hidden="true"
+          className="size-3.5 shrink-0 text-muted-foreground"
+        />
+      );
+    case "attachment":
+      return (
+        <Paperclip
+          aria-hidden="true"
+          className="size-3.5 shrink-0 text-muted-foreground"
+        />
+      );
+  }
+}
+
 /**
- * Context-aware right panel of the workbench. It shows every surface the host
- * and the current selection can serve, disables a thread-only surface without
- * a thread with one explanation, omits Terminal on a host without PTY, and
- * keeps exactly one active surface shared by the Diff, Terminal, Quick actions
- * and Files panes.
+ * Dynamic right-hand multi-tab workbench panel.
+ *
+ * No surface is fixed or pinned: the panel renders only while at least one tab
+ * is open, lets the reader switch, middle-click or context-menu close any tab,
+ * and disappears automatically once the last tab closes.
  */
 export function WorkbenchPanel({
   open,
+  tabs,
+  activeTabId,
   client,
   projectId,
   threadId,
   workspace,
-  tab,
   checkpointId = null,
   workspaceExclusive = true,
   checkpoints = [],
-  focusPath = null,
-  terminalSessionId = null,
-  onTerminalSessionApplied,
-  makeSocket,
-  onTabChange,
-  onClose,
+  onActivateTab,
+  onCloseTab,
+  onCloseOtherTabs,
+  onCloseTabsToRight,
+  onCloseAllTabs,
+  onOpenDiff,
+  onOpenFiles,
+  onOpenFile,
+  onOpenBlob,
   expanded,
   onToggleExpand,
   onCommand,
-  capabilities,
   onGenerateCommitMessage,
   files,
+  getBlob,
+  getAttachmentBlob,
+  resolveTool,
+  resolveAttachment,
+  resolveSubagentMeta,
+  renderSubagent,
 }: WorkbenchPanelProps) {
   const [view, setView] = useState<DiffViewSettings>(() =>
     readDiffView(client),
   );
-  // The panel owns its widened width unless the shell supplies it, so the
-  // toggle still works when the panel is embedded without a resizable pane.
   const [localExpanded, setLocalExpanded] = useState(false);
   const widthExpanded = expanded ?? localExpanded;
   const toggleWidth = () => {
@@ -148,25 +249,16 @@ export function WorkbenchPanel({
     }
     onToggleExpand?.();
   };
+
+  const [tabMenu, setTabMenu] = useState<{
+    tabId: string;
+    x: number;
+    y: number;
+  } | null>(null);
+  const tabRefs = useRef<Record<string, HTMLDivElement | null>>({});
+
   const threadScope =
     threadId && workspace ? `${threadId}|${workspace.workspace_id}` : "";
-  const [terminalSelection, setTerminalSelection] = useState<{
-    scope: string;
-    id: string | null;
-  }>({ scope: threadScope, id: terminalSessionId });
-  // A timeline row names a retained setup PTY, so the panel attaches that
-  // session instead of opening a fresh interactive shell. The request is
-  // acknowledged once applied, so pressing the same control again re-attaches
-  // the retained session after the reader moved the pane to another terminal.
-  useEffect(() => {
-    if (!terminalSessionId) {
-      return;
-    }
-    setTerminalSelection({ scope: threadScope, id: terminalSessionId });
-    onTerminalSessionApplied?.();
-  }, [onTerminalSessionApplied, terminalSessionId, threadScope]);
-  const selectedTerminalSessionId =
-    terminalSelection.scope === threadScope ? terminalSelection.id : null;
   const [banner, setBanner] = useState<{
     scope: string;
     message: string | null;
@@ -176,8 +268,7 @@ export function WorkbenchPanel({
     (message: string) => setBanner({ scope: threadScope, message }),
     [threadScope],
   );
-  // A generated message belongs to the workspace and thread that produced it,
-  // so a scope switch drops the previous suggestion.
+
   const [commitMessage, setCommitMessage] = useState<{
     scope: string;
     state: CommitMessageState;
@@ -187,41 +278,20 @@ export function WorkbenchPanel({
       ? commitMessage.state
       : ({ status: "idle" } as CommitMessageState);
 
-  const ptySupported = capabilities?.supports_pty !== false;
-  const filesAvailable = Boolean(files);
-  const threadSurfaces = Boolean(threadId && workspace);
-  const threadsOnly = !threadSurfaces;
-  const surfaceEnabled = (surface: WorkbenchSurface): boolean => {
-    if (surface === "files") {
-      return filesAvailable;
-    }
-    if (!threadSurfaces) {
-      return false;
-    }
-    return surface !== "terminal" || ptySupported;
-  };
-  const visibleSurfaces = SURFACES.filter(
-    (candidate) => candidate.id !== "terminal" || ptySupported,
-  );
-  const preferred = normalizeSurface(tab);
-  // Without a thread the panel opens on Files whatever the stored surface was;
-  // with a thread it honours a still-available stored surface and otherwise
-  // falls back to Diff, including a Terminal stored on a host without PTY.
-  const activeSurface: WorkbenchSurface = threadsOnly
-    ? "files"
-    : surfaceEnabled(preferred)
-      ? preferred
-      : "diff";
+  const activeTab =
+    tabs.find((tab) => tab.id === activeTabId) ??
+    (tabs.length > 0 ? tabs[tabs.length - 1] : null);
 
-  // Report the surface actually shown so the stored preference matches it: a
-  // draft forces Files, and a stored surface the current host or selection
-  // cannot serve falls back to Diff. The first report settles the preference,
-  // so the panel then receives that surface as the requested one.
+  // Keep the newly activated tab scrolled into view inside the horizontal strip.
   useEffect(() => {
-    if (open && onTabChange && activeSurface !== preferred) {
-      onTabChange(activeSurface);
+    if (!activeTab) {
+      return;
     }
-  }, [activeSurface, onTabChange, open, preferred]);
+    const element = tabRefs.current[activeTab.id];
+    if (element && typeof element.scrollIntoView === "function") {
+      element.scrollIntoView({ block: "nearest", inline: "nearest" });
+    }
+  }, [activeTab]);
 
   const changeView = (next: DiffViewSettings) => {
     setView(next);
@@ -256,22 +326,10 @@ export function WorkbenchPanel({
     }
   };
 
-  const openTerminal = (sessionId?: string | null) => {
-    if (sessionId) {
-      setTerminalSelection({ scope: threadScope, id: sessionId });
-    }
-    onTabChange?.("terminal");
-  };
-
-  // A fresh interactive terminal must not inherit a Quick Action's session.
-  const clearTerminalSession = () =>
-    setTerminalSelection({ scope: threadScope, id: null });
-
-  // D/T/Q/F switch to an available surface while the panel is open, without a
-  // modifier chord and outside an editable field. An absent or disabled
-  // surface ignores the key, and only an accepted shortcut prevents default.
+  // While the dynamic panel is open and focus sits outside editable fields,
+  // `D` opens/focuses Review (Diff) and `F` opens/focuses Files.
   useEffect(() => {
-    if (!open || !onTabChange) {
+    if (!open || tabs.length === 0) {
       return;
     }
     let handled: KeyboardEvent | null = null;
@@ -292,30 +350,32 @@ export function WorkbenchPanel({
       ) {
         return;
       }
-      const surface = SHORTCUTS[event.key.toLowerCase()];
-      if (!surface || !surfaceEnabled(surface)) {
-        return;
+      const key = event.key.toLowerCase();
+      if (key === "d" && onOpenDiff && threadId && workspace) {
+        handled = event;
+        event.preventDefault();
+        onOpenDiff();
+      } else if (key === "f" && onOpenFiles && files) {
+        handled = event;
+        event.preventDefault();
+        onOpenFiles();
       }
-      handled = event;
-      event.preventDefault();
-      onTabChange(surface);
     };
-    // A key event targeted at `document` bubbles to `window`, while one targeted
-    // at `window` never reaches `document`; both listeners feed the same handler
-    // and the first accepted event is handled once.
     document.addEventListener("keydown", onKeyDown);
     window.addEventListener("keydown", onKeyDown);
     return () => {
       document.removeEventListener("keydown", onKeyDown);
       window.removeEventListener("keydown", onKeyDown);
     };
-    // `surfaceEnabled` and `visibleSurfaces` derive from these values each
-    // render, so the effect re-subscribes when availability changes.
-  }, [open, onTabChange, filesAvailable, threadSurfaces, ptySupported]);
+  }, [files, onOpenDiff, onOpenFiles, open, tabs.length, threadId, workspace]);
 
-  if (!open) {
+  if (!open || !activeTab) {
     return null;
   }
+
+  const menuTabIndex = tabMenu
+    ? tabs.findIndex((tab) => tab.id === tabMenu.tabId)
+    : -1;
 
   return (
     <section
@@ -338,44 +398,114 @@ export function WorkbenchPanel({
           </Button>
         </div>
       ) : null}
+
       <div
         role="toolbar"
         aria-label="Workbench header"
-        className="mx-2 mt-2 flex items-center gap-1"
+        className="flex shrink-0 items-center gap-1 border-b border-border bg-surface/80 px-2 py-1.5"
       >
         <div
           role="tablist"
-          aria-label="Workbench surfaces"
-          className="flex min-w-0 flex-1 items-center gap-0.5 rounded-lg bg-surface-muted p-0.5"
+          aria-label="Workbench tabs"
+          className="chat-code-scroll flex min-w-0 flex-1 items-center gap-1 overflow-x-auto"
         >
-          {visibleSurfaces.map((candidate) => {
-            const enabled = surfaceEnabled(candidate.id);
+          {tabs.map((tab) => {
+            const active = tab.id === activeTab.id;
+            const subagentMeta =
+              tab.kind === "subagent"
+                ? resolveSubagentMeta?.(tab.subagentId)
+                : undefined;
+            const label =
+              (tab.kind === "subagent" && subagentMeta?.title?.trim()) ||
+              tab.title;
+            const tooltip = tabTooltip(tab, label);
+            const subagentRunning =
+              tab.kind === "subagent" && subagentMeta?.status === "running";
+            const subagentApproval =
+              tab.kind === "subagent" &&
+              Boolean(subagentMeta?.hasPendingApproval);
             return (
-              <button
-                key={candidate.id}
-                type="button"
-                role="tab"
-                aria-selected={activeSurface === candidate.id}
-                aria-disabled={enabled ? undefined : "true"}
-                className={cn(
-                  "flex-1 rounded-md px-2 py-1 text-xs whitespace-nowrap transition-colors",
-                  "focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-accent",
-                  activeSurface === candidate.id
-                    ? "bg-surface-raised font-medium text-foreground shadow-sm"
-                    : "text-muted-foreground hover:text-foreground",
-                  enabled ? "cursor-pointer" : "cursor-not-allowed opacity-60",
-                )}
-                onClick={() => {
-                  if (enabled) {
-                    onTabChange?.(candidate.id);
-                  }
+              <div
+                key={tab.id}
+                ref={(node) => {
+                  tabRefs.current[tab.id] = node;
                 }}
+                data-workbench-tab-id={tab.id}
+                data-workbench-tab-kind={tab.kind}
+                className={cn(
+                  "group/tab flex max-w-48 shrink-0 items-center gap-0.5 rounded-md border transition-colors",
+                  active
+                    ? "border-border-strong bg-surface-raised text-foreground shadow-xs"
+                    : "border-transparent bg-transparent text-muted-foreground hover:bg-surface-muted/70 hover:text-foreground",
+                )}
               >
-                {candidate.label}
-              </button>
+                <button
+                  type="button"
+                  role="tab"
+                  aria-selected={active}
+                  title={tooltip}
+                  className={cn(
+                    "flex min-w-0 items-center gap-1.5 rounded-l-md py-1 pl-2 pr-1 text-xs",
+                    "focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-accent",
+                    active && "font-medium",
+                  )}
+                  onClick={() => onActivateTab?.(tab.id)}
+                  onAuxClick={(event) => {
+                    if (event.button === 1) {
+                      event.preventDefault();
+                      onCloseTab?.(tab.id);
+                    }
+                  }}
+                  onContextMenu={(event) => {
+                    event.preventDefault();
+                    setTabMenu({
+                      tabId: tab.id,
+                      x: event.clientX,
+                      y: event.clientY,
+                    });
+                  }}
+                >
+                  <TabLeadingIcon tab={tab} subagentMeta={subagentMeta} />
+                  <span className="max-w-32 truncate">{label}</span>
+                  {subagentApproval ? (
+                    <span
+                      aria-hidden="true"
+                      title="Waiting approval"
+                      className="size-1.5 shrink-0 rounded-full bg-warning"
+                    />
+                  ) : subagentRunning ? (
+                    <span
+                      aria-hidden="true"
+                      title="Running"
+                      className="size-1.5 shrink-0 rounded-full bg-success"
+                    />
+                  ) : null}
+                </button>
+                {onCloseTab ? (
+                  <button
+                    type="button"
+                    aria-label={`Close ${label}`}
+                    title={`Close ${label}`}
+                    className={cn(
+                      "mr-1 flex size-4 shrink-0 items-center justify-center rounded-sm text-muted-foreground transition-colors",
+                      "hover:bg-surface-muted hover:text-foreground focus-visible:outline-2 focus-visible:outline-offset-1 focus-visible:outline-accent",
+                      active
+                        ? "opacity-80 hover:opacity-100"
+                        : "opacity-60 group-hover/tab:opacity-100",
+                    )}
+                    onClick={(event) => {
+                      event.stopPropagation();
+                      onCloseTab(tab.id);
+                    }}
+                  >
+                    <X aria-hidden="true" className="size-3" />
+                  </button>
+                ) : null}
+              </div>
             );
           })}
         </div>
+
         <Button
           size="sm"
           variant="ghost"
@@ -390,119 +520,225 @@ export function WorkbenchPanel({
             <Maximize2 aria-hidden="true" className="size-4" />
           )}
         </Button>
-        {onClose ? (
+        {onCloseAllTabs ? (
           <Button
             size="sm"
             variant="ghost"
             aria-label="Close panel"
+            title="Close all tabs"
             className="shrink-0 px-1.5"
-            onClick={onClose}
+            onClick={onCloseAllTabs}
           >
             <X aria-hidden="true" className="size-4" />
           </Button>
         ) : null}
       </div>
 
-      {threadsOnly ? (
-        <p className="px-3 pt-2 text-xs text-muted-foreground">
-          {THREAD_REQUIRED}
-        </p>
-      ) : null}
-
-      {activeSurface === "diff" && threadId && workspace ? (
-        <>
-          <div className="mx-2 mt-2 flex flex-col gap-1 rounded-lg border border-border bg-surface px-2 py-1.5">
-            {onGenerateCommitMessage ? (
-              <div className="flex items-center gap-2">
-                <Button
-                  size="sm"
-                  variant="outline"
-                  disabled={commitState.status === "pending"}
-                  onClick={() => void generateCommitMessage()}
-                >
-                  {commitState.status === "pending"
-                    ? "Generating commit message…"
-                    : "Generate commit message"}
-                </Button>
-                {commitState.status === "ready" ? (
-                  <Badge
-                    tone={
-                      commitState.source === "local_fallback"
-                        ? "warning"
-                        : "info"
-                    }
+      {activeTab.kind === "diff" ? (
+        threadId && workspace ? (
+          <>
+            <div className="mx-2 mt-2 flex flex-col gap-1 rounded-lg border border-border bg-surface px-2 py-1.5">
+              {onGenerateCommitMessage ? (
+                <div className="flex items-center gap-2">
+                  <Button
+                    size="sm"
+                    variant="outline"
+                    disabled={commitState.status === "pending"}
+                    onClick={() => void generateCommitMessage()}
                   >
-                    {commitState.source}
-                  </Badge>
-                ) : null}
-              </div>
-            ) : null}
-            {commitState.status === "ready" ? (
-              <p className="font-mono text-xs whitespace-pre-wrap text-foreground">
-                {commitState.message}
-              </p>
-            ) : null}
-            {commitState.status === "empty" ? (
-              <p className="text-xs text-muted-foreground">
-                No uncommitted changes to summarize.
-              </p>
-            ) : null}
-            {commitState.status === "error" ? (
-              <p role="alert" className="text-xs text-danger">
-                {commitState.message}
-              </p>
-            ) : null}
-          </div>
-          <DiffViewer
-            client={client}
-            projectId={projectId ?? ""}
-            threadId={threadId}
-            workspace={workspace}
-            checkpointId={checkpointId}
-            view={view}
-            onViewChange={changeView}
-            onCommand={onCommand}
-            checkpoints={checkpoints}
-            workspaceExclusive={workspaceExclusive}
-            focusPath={focusPath}
-            onError={reportError}
-          />
-        </>
+                    {commitState.status === "pending"
+                      ? "Generating commit message…"
+                      : "Generate commit message"}
+                  </Button>
+                  {commitState.status === "ready" ? (
+                    <Badge
+                      tone={
+                        commitState.source === "local_fallback"
+                          ? "warning"
+                          : "info"
+                      }
+                    >
+                      {commitState.source}
+                    </Badge>
+                  ) : null}
+                </div>
+              ) : null}
+              {commitState.status === "ready" ? (
+                <p className="font-mono text-xs whitespace-pre-wrap text-foreground">
+                  {commitState.message}
+                </p>
+              ) : null}
+              {commitState.status === "empty" ? (
+                <p className="text-xs text-muted-foreground">
+                  No uncommitted changes to summarize.
+                </p>
+              ) : null}
+              {commitState.status === "error" ? (
+                <p role="alert" className="text-xs text-danger">
+                  {commitState.message}
+                </p>
+              ) : null}
+            </div>
+            <DiffViewer
+              client={client}
+              projectId={projectId ?? ""}
+              threadId={threadId}
+              workspace={workspace}
+              checkpointId={activeTab.checkpointId ?? checkpointId}
+              view={view}
+              onViewChange={changeView}
+              onCommand={onCommand}
+              checkpoints={checkpoints}
+              workspaceExclusive={workspaceExclusive}
+              focusPath={activeTab.focusPath ?? null}
+              focusNonce={activeTab.focusNonce}
+              onError={reportError}
+            />
+          </>
+        ) : (
+          <p className="px-3 pt-2 text-xs text-muted-foreground">
+            Diff needs an active thread workspace.
+          </p>
+        )
       ) : null}
 
-      {activeSurface === "terminal" && threadId && workspace ? (
-        <TerminalPane
-          client={client}
-          workspace={workspace}
-          ptySessionId={selectedTerminalSessionId}
-          makeSocket={makeSocket}
-          active
-          supportsPty={ptySupported}
-          onClearSession={clearTerminalSession}
-        />
-      ) : null}
-
-      {activeSurface === "quick-actions" && threadId && workspace ? (
-        <QuickActionsPanel
-          client={client}
-          projectId={projectId ?? ""}
-          threadId={threadId}
-          workspace={workspace}
-          onCommand={onCommand}
-          onOpenTerminal={openTerminal}
-          onError={reportError}
-        />
-      ) : null}
-
-      {activeSurface === "files" ? (
+      {activeTab.kind === "files" ? (
         files ? (
-          <FilesPanel files={files} />
+          <FilesPanel files={files} onOpenFile={onOpenFile} />
         ) : (
           <p className="px-3 pt-2 text-xs text-muted-foreground">
             Files need a project or workspace.
           </p>
         )
       ) : null}
+
+      {activeTab.kind === "file" ? (
+        files ? (
+          <FileViewerPane
+            key={activeTab.id}
+            name={activeTab.title}
+            subtitle={activeTab.path}
+            readBlob={() => files.read(activeTab.path)}
+          />
+        ) : (
+          <p className="px-3 pt-2 text-xs text-muted-foreground">
+            File preview is unavailable without a project or workspace.
+          </p>
+        )
+      ) : null}
+
+      {activeTab.kind === "subagent" ? (
+        renderSubagent ? (
+          renderSubagent(activeTab)
+        ) : (
+          <p className="px-3 pt-2 text-xs text-muted-foreground">
+            Subagent view is unavailable here.
+          </p>
+        )
+      ) : null}
+
+      {activeTab.kind === "tool" ? (
+        <ToolCallPane
+          key={activeTab.id}
+          tool={resolveTool?.(activeTab.toolCallId) ?? activeTab.tool ?? null}
+          getBlob={getBlob}
+          onOpenDiff={onOpenDiff ? (path) => onOpenDiff(path) : undefined}
+          onOpenFile={onOpenFile}
+          onOpenBlob={onOpenBlob}
+          workspaceFileFetcher={files?.read}
+          workspaceRoot={files?.root ?? null}
+        />
+      ) : null}
+
+      {activeTab.kind === "blob" ? (
+        <BlobViewerPane
+          key={activeTab.id}
+          sha256={activeTab.sha256}
+          title={activeTab.title}
+          getBlob={getBlob}
+        />
+      ) : null}
+
+      {activeTab.kind === "attachment" ? (
+        getAttachmentBlob ? (
+          (() => {
+            const attachment =
+              resolveAttachment?.(activeTab.attachmentId) ??
+              activeTab.attachment;
+            const name = attachment?.name ?? activeTab.title;
+            return (
+              <FileViewerPane
+                key={activeTab.id}
+                name={name}
+                subtitle={attachment?.mime_type || name}
+                mimeTypeHint={attachment?.mime_type}
+                blockActiveExtensions={false}
+                readBlob={() => getAttachmentBlob(activeTab.attachmentId)}
+              />
+            );
+          })()
+        ) : (
+          <p className="px-3 pt-2 text-xs text-muted-foreground">
+            Attachment preview is unavailable here.
+          </p>
+        )
+      ) : null}
+
+      <ContextMenu
+        open={tabMenu !== null}
+        x={tabMenu?.x ?? 0}
+        y={tabMenu?.y ?? 0}
+        label="Tab actions"
+        onClose={() => setTabMenu(null)}
+      >
+        <ContextMenuItem
+          disabled={!onCloseTab || !tabMenu}
+          onClick={() => {
+            if (tabMenu) {
+              onCloseTab?.(tabMenu.tabId);
+            }
+            setTabMenu(null);
+          }}
+        >
+          Close
+        </ContextMenuItem>
+        <ContextMenuItem
+          disabled={!onCloseOtherTabs || !tabMenu || tabs.length <= 1}
+          onClick={() => {
+            if (tabMenu) {
+              onCloseOtherTabs?.(tabMenu.tabId);
+            }
+            setTabMenu(null);
+          }}
+        >
+          Close others
+        </ContextMenuItem>
+        <ContextMenuItem
+          disabled={
+            !onCloseTabsToRight ||
+            !tabMenu ||
+            menuTabIndex < 0 ||
+            menuTabIndex >= tabs.length - 1
+          }
+          onClick={() => {
+            if (tabMenu) {
+              onCloseTabsToRight?.(tabMenu.tabId);
+            }
+            setTabMenu(null);
+          }}
+        >
+          Close tabs to the right
+        </ContextMenuItem>
+        <ContextMenuItem
+          disabled={!onCloseAllTabs || tabs.length === 0}
+          onClick={() => {
+            onCloseAllTabs?.();
+            setTabMenu(null);
+          }}
+        >
+          Close all
+        </ContextMenuItem>
+      </ContextMenu>
     </section>
   );
 }

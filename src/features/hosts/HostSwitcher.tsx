@@ -1,5 +1,4 @@
 import type { HostKind } from "@braid/protocol-ts";
-import { Inbox } from "lucide-react";
 import { Badge, type BadgeTone } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import { cn } from "@/lib/utils";
@@ -36,10 +35,6 @@ export type HostSwitcherProps = {
   onEdit?: (hostId: string) => void;
   onToggle?: (hostId: string, enabled: boolean) => void;
   onRemove?: (hostId: string) => void;
-  /** Pending approvals across every connected host. */
-  totalPendingApprovals?: number;
-  /** Closes the panel and opens the aggregated approval inbox. */
-  onOpenApprovals?: () => void;
 };
 
 const STATUS_LABELS: Record<HostConnectionStatus, string> = {
@@ -75,8 +70,6 @@ export function HostSwitcher({
   onEdit,
   onToggle,
   onRemove,
-  totalPendingApprovals = 0,
-  onOpenApprovals,
 }: HostSwitcherProps) {
   return (
     <section
@@ -209,27 +202,6 @@ export function HostSwitcher({
           )}
         </fieldset>
       ) : null}
-      <div className="border-t border-border pt-2">
-        <Button
-          size="sm"
-          variant="ghost"
-          className="w-full justify-start"
-          aria-label={
-            totalPendingApprovals > 0
-              ? `Approvals, ${totalPendingApprovals} pending`
-              : "Approvals"
-          }
-          onClick={() => onOpenApprovals?.()}
-        >
-          <Inbox aria-hidden="true" className="size-3.5" />
-          <span>Approvals</span>
-          {totalPendingApprovals > 0 ? (
-            <Badge tone="warning" aria-hidden="true">
-              {totalPendingApprovals}
-            </Badge>
-          ) : null}
-        </Button>
-      </div>
     </section>
   );
 }

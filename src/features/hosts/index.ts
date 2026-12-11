@@ -1,12 +1,4 @@
 export {
-  GlobalApprovalInbox,
-  type GlobalApprovalInboxProps,
-  type HostActionApprovalItem,
-  type HostApprovalItem,
-  type HostAuthRequirementItem,
-  type InboxJumpTarget,
-} from "./GlobalApprovalInbox";
-export {
   HostSettingsDialog,
   type HostSettingsDialogProps,
 } from "./HostSettingsDialog";

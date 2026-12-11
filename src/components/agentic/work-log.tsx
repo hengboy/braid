@@ -9,6 +9,7 @@ import {
   Lightbulb,
   ListTodo,
   Loader2,
+  PanelRightOpen,
   Search,
   Sparkles,
   Terminal,
@@ -28,8 +29,14 @@ export type WorkLogProps = {
   /** Optional persisted reasoning summary folded inside the same turn work block. */
   reasoning?: string | null;
   getBlob?: (sha256: string) => Promise<Blob>;
-  /** Opens the review drawer focused on one changed path. */
+  /** Opens the review tab focused on one changed path. */
   onOpenDiff?: (path: string) => void;
+  /** Opens a referenced file in a dedicated file tab. */
+  onOpenFile?: (path: string) => void;
+  /** Opens a tool call's full evidence in a dedicated right-pane tab. */
+  onOpenToolCall?: (tool: ToolCallProgress, title?: string) => void;
+  /** Opens spilled output in a dedicated blob viewer tab. */
+  onOpenBlob?: (sha256: string, label: string) => void;
   /** Turn timestamps used when no tool reported its own. */
   startedAt?: number | null;
   finishedAt?: number | null;
@@ -419,10 +426,16 @@ function EntryRow({
   tool,
   getBlob,
   onOpenDiff,
+  onOpenFile,
+  onOpenToolCall,
+  onOpenBlob,
 }: {
   tool: ToolCallProgress;
   getBlob?: (sha256: string) => Promise<Blob>;
   onOpenDiff?: (path: string) => void;
+  onOpenFile?: (path: string) => void;
+  onOpenToolCall?: (tool: ToolCallProgress, title?: string) => void;
+  onOpenBlob?: (sha256: string, label: string) => void;
 }) {
   const [open, setOpen] = useState(false);
   const category = tool.category ?? "unknown";
@@ -431,61 +444,75 @@ function EntryRow({
   const legacy = !tool.category && !tool.input && !tool.metadata;
   const failed = tool.status === "failed";
   const diffTotals = category === "file_change" ? fileDiffTotals(tool) : null;
+  const title = entryTitle(tool);
   const detail = entryDetail(tool);
 
   return (
     <li data-tool-call-id={tool.tool_call_id} className="min-w-0">
-      <button
-        type="button"
-        aria-expanded={open}
-        className="group/work-entry flex min-h-7 w-full items-center gap-1.5 rounded-md px-1 py-0.5 text-left transition-colors hover:bg-surface-muted/45"
-        onClick={() => setOpen((current) => !current)}
-      >
-        <span className="flex w-6 shrink-0 items-center justify-center">
-          <ToolCategoryIcon category={category} status={tool.status} />
-        </span>
-        <span
-          className={cn(
-            "min-w-0 flex-1 truncate text-[13px] leading-relaxed",
-            failed
-              ? "font-medium text-danger"
-              : "text-muted-foreground group-hover/work-entry:text-foreground",
-          )}
+      <div className="group/work-row flex min-w-0 items-center gap-0.5">
+        <button
+          type="button"
+          aria-expanded={open}
+          className="group/work-entry flex min-h-7 min-w-0 flex-1 items-center gap-1.5 rounded-md px-1 py-0.5 text-left transition-colors hover:bg-surface-muted/45"
+          onClick={() => setOpen((current) => !current)}
         >
-          {entryTitle(tool)}
-        </span>
-        {detail ? (
+          <span className="flex w-6 shrink-0 items-center justify-center">
+            <ToolCategoryIcon category={category} status={tool.status} />
+          </span>
           <span
             className={cn(
-              "max-w-[45%] min-w-0 shrink-0 truncate text-xs text-muted-foreground/60",
-              category === "skill" ? "block" : "hidden sm:block",
+              "min-w-0 flex-1 truncate text-[13px] leading-relaxed",
+              failed
+                ? "font-medium text-danger"
+                : "text-muted-foreground group-hover/work-entry:text-foreground",
             )}
           >
-            · {detail}
+            {title}
           </span>
+          {detail ? (
+            <span
+              className={cn(
+                "max-w-[45%] min-w-0 shrink-0 truncate text-xs text-muted-foreground/60",
+                category === "skill" ? "block" : "hidden sm:block",
+              )}
+            >
+              · {detail}
+            </span>
+          ) : null}
+          {diffTotals ? (
+            <span className="inline-flex shrink-0 items-center gap-1 font-mono text-2xs tabular-nums">
+              <span className="text-success">+{diffTotals.additions}</span>
+              <span className="text-danger">-{diffTotals.deletions}</span>
+            </span>
+          ) : null}
+          {failed ? (
+            <span className="inline-flex shrink-0 items-center gap-0.5 text-2xs font-medium text-danger">
+              <X className="size-3" aria-hidden="true" />
+              <span>failed</span>
+            </span>
+          ) : tool.status === "cancelled" ? (
+            <span className="shrink-0 text-2xs text-warning">cancelled</span>
+          ) : null}
+          <ChevronRight
+            aria-hidden="true"
+            className={cn(
+              "size-3.5 shrink-0 text-muted-foreground/60 transition-transform",
+              open && "rotate-90 text-muted-foreground",
+            )}
+          />
+        </button>
+        {onOpenToolCall ? (
+          <button
+            type="button"
+            aria-label={`Open details for ${title}`}
+            title="Open in tab"
+            onClick={() => onOpenToolCall(tool, title)}
+            className="flex size-6 shrink-0 items-center justify-center rounded-md text-muted-foreground/70 opacity-0 transition-opacity hover:bg-surface-muted hover:text-foreground group-hover/work-row:opacity-100 focus-visible:opacity-100 focus-visible:outline-2 focus-visible:outline-offset-1 focus-visible:outline-accent"
+          >
+            <PanelRightOpen aria-hidden="true" className="size-3.5" />
+          </button>
         ) : null}
-        {diffTotals ? (
-          <span className="inline-flex shrink-0 items-center gap-1 font-mono text-2xs tabular-nums">
-            <span className="text-success">+{diffTotals.additions}</span>
-            <span className="text-danger">-{diffTotals.deletions}</span>
-          </span>
-        ) : null}
-        {failed ? (
-          <span className="inline-flex shrink-0 items-center gap-0.5 text-2xs font-medium text-danger">
-            <X className="size-3" aria-hidden="true" />
-            <span>failed</span>
-          </span>
-        ) : tool.status === "cancelled" ? (
-          <span className="shrink-0 text-2xs text-warning">cancelled</span>
-        ) : null}
-        <ChevronRight
-          aria-hidden="true"
-          className={cn(
-            "size-3.5 shrink-0 text-muted-foreground/60 transition-transform",
-            open && "rotate-90 text-muted-foreground",
-          )}
-        />
-      </button>
+      </div>
       {legacy ? (
         <div className="ms-7 mt-1 flex flex-col gap-1 border-l border-border/50 py-1 pl-3">
           {tool.output_preview ? (
@@ -498,6 +525,7 @@ function EntryRow({
               sha256={tool.blob_sha256}
               label="Expand output"
               getBlob={getBlob}
+              onOpenBlob={onOpenBlob}
             />
           ) : null}
         </div>
@@ -508,6 +536,8 @@ function EntryRow({
             tool={tool}
             getBlob={getBlob}
             onOpenDiff={onOpenDiff}
+            onOpenFile={onOpenFile}
+            onOpenBlob={onOpenBlob}
           />
         </div>
       ) : null}
@@ -527,6 +557,9 @@ export function WorkLog({
   reasoning,
   getBlob,
   onOpenDiff,
+  onOpenFile,
+  onOpenToolCall,
+  onOpenBlob,
   startedAt,
   finishedAt,
   status,
@@ -651,6 +684,9 @@ export function WorkLog({
                   tool={tool}
                   getBlob={getBlob}
                   onOpenDiff={onOpenDiff}
+                  onOpenFile={onOpenFile}
+                  onOpenToolCall={onOpenToolCall}
+                  onOpenBlob={onOpenBlob}
                 />
               ))}
             </ul>

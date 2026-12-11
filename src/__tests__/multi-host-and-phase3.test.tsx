@@ -1,6 +1,5 @@
 import { createBraidStore } from "@braid/client-runtime";
 import type {
-  ActionApproval,
   Activity,
   Approval,
   AuthTokenInfo,
@@ -28,9 +27,9 @@ import { type ComponentType, useEffect, useState } from "react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { App } from "../app/App";
 import { AppProviders } from "../app/providers";
-import type { HostApprovalItem, HostSwitcherHost } from "../features/hosts";
+import type { HostSwitcherHost } from "../features/hosts";
 import { ProjectSidebar } from "../features/projects/ProjectSidebar";
-import { TerminalPane, WorkbenchPanel } from "../features/review";
+import { diffTabId, WorkbenchPanel } from "../features/review";
 import { Composer } from "../features/thread/Composer";
 import { ThreadListColumn } from "../features/thread/ThreadListColumn";
 import { ThreadWorkspace } from "../features/thread/ThreadWorkspace";
@@ -327,46 +326,6 @@ describe("multi-host and phase 3 workbench", () => {
     }
   });
 
-  it("global_approval_inbox_shows_total_and_actions", async () => {
-    const { GlobalApprovalInbox } = await loadHosts();
-    const onApprove = vi.fn();
-    const onReject = vi.fn();
-    const onJump = vi.fn();
-    const approvals = [
-      { hostId: "remote-alpha", approval: approval("approval-a") },
-      { hostId: "remote-beta", approval: approval("approval-b") },
-    ];
-
-    render(
-      <GlobalApprovalInbox
-        approvals={approvals}
-        onApprove={onApprove}
-        onReject={onReject}
-        onJump={onJump}
-      />,
-    );
-
-    expect(
-      screen
-        .getAllByText(/approvals?/i)
-        .some((element) => /2/.test(element.textContent ?? "")),
-    ).toBe(true);
-    expect(screen.getByText(/remote-alpha/i)).toBeInTheDocument();
-    expect(screen.getByText(/remote-beta/i)).toBeInTheDocument();
-
-    fireEvent.click(screen.getAllByRole("button", { name: /approve/i })[0]);
-    expect(callIdentifies(onApprove.mock.calls[0], "remote-alpha")).toBe(true);
-    expect(callIdentifies(onApprove.mock.calls[0], "approval-a")).toBe(true);
-
-    fireEvent.click(screen.getAllByRole("button", { name: /reject/i })[1]);
-    expect(callIdentifies(onReject.mock.calls[0], "remote-beta")).toBe(true);
-    expect(callIdentifies(onReject.mock.calls[0], "approval-b")).toBe(true);
-
-    fireEvent.click(screen.getAllByRole("button", { name: /jump/i })[1]);
-    expect(callIdentifies(onJump.mock.calls[0], "remote-beta")).toBe(true);
-    expect(callIdentifies(onJump.mock.calls[0], "approval-b")).toBe(true);
-  });
-
   it("host_settings_lists_devices_and_exports_diagnostics", async () => {
     const { HostSettingsDialog } = await loadHosts();
     const onRevoke = vi.fn();
@@ -483,53 +442,6 @@ describe("multi-host and phase 3 workbench", () => {
       screen.getByRole("button", { name: /export diagnostics/i }),
     );
     await waitFor(() => expect(downloadDiagnostics).toHaveBeenCalled());
-  });
-
-  it("app_approval_inbox_approves_a_remote_host_approval", async () => {
-    const client = createFakeClient();
-    const item = { hostId: "remote-1", approval: approval("approval-r1") };
-    const respondApproval = vi.fn(async () => undefined);
-    const manager = {
-      hosts: () => [
-        {
-          hostId: "remote-1",
-          displayName: "Remote One",
-          kind: "remote_headless",
-          status: "connected",
-          pendingApprovals: 1,
-          enabled: true,
-        },
-      ],
-      totalPendingApprovals: () => 1,
-      onUpdate: () => () => undefined,
-      pendingApprovals: () => [item],
-      respondApproval,
-      selectHost: vi.fn(),
-    };
-    const props = { client, manager } as unknown as AppProps;
-
-    render(
-      <AppProviders>
-        <App {...props} />
-      </AppProviders>,
-    );
-
-    await openHostPopover();
-    const switcher = screen.getByTestId("host-switcher");
-    fireEvent.click(
-      await within(switcher).findByRole("button", { name: /approvals/i }),
-    );
-    expect(await screen.findByText(/remote-1/i)).toBeInTheDocument();
-
-    fireEvent.click(screen.getByRole("button", { name: /approve/i }));
-    await waitFor(() =>
-      expect(callIdentifies(respondApproval.mock.calls[0], "remote-1")).toBe(
-        true,
-      ),
-    );
-    expect(callIdentifies(respondApproval.mock.calls[0], "approval-r1")).toBe(
-      true,
-    );
   });
 });
 
@@ -709,18 +621,10 @@ describe("workbench tray publication and action routing", () => {
     });
   });
 
-  it("app_routes_tray_actions_to_inbox_hosts_settings_add_host_and_thread", async () => {
+  it("app_routes_tray_actions_to_hosts_settings_add_host_and_thread", async () => {
     const h = createTrayHarness();
     renderTrayApp(h);
     await waitFor(() => expect(platformHarness.trayListener).not.toBeNull());
-
-    act(() => {
-      platformHarness.trayListener?.({ kind: "approvals_open" });
-    });
-    expect(
-      await screen.findByRole("region", { name: "Approval inbox" }),
-    ).toBeInTheDocument();
-    expect(h.selectHost).not.toHaveBeenCalled();
 
     act(() => {
       platformHarness.trayListener?.({ kind: "host", hostId: "remote-1" });
@@ -1370,51 +1274,39 @@ describe("thread workspace header and rename", () => {
     expect(await screen.findByText("Prior work summary")).toBeInTheDocument();
   });
 
-  it("review_drawer_generates_commit_message_and_gates_terminal", async () => {
-    type DrawerProps = {
-      open: boolean;
-      client: Phase3Client;
-      projectId?: string;
-      threadId?: string;
-      workspace?: Workspace;
-      tab: string;
-      capabilities?: HostCapabilities;
-      onGenerateCommitMessage?: (
-        workspaceId?: string,
-        threadId?: string,
-      ) => Promise<CommitMessageResponse | null>;
-      files?: {
-        root: string;
-        list: (path?: string) => Promise<FsListResponse>;
-        read: (path: string) => Promise<Blob>;
-      };
-      onClose?: () => void;
+  it("review_drawer_generates_commit_message_in_dynamic_diff_tab", async () => {
+    const diffTab = {
+      id: diffTabId("ws-1"),
+      kind: "diff" as const,
+      workspaceId: "ws-1",
+      title: "Review",
     };
-    const Drawer = WorkbenchPanel as unknown as ComponentType<DrawerProps>;
-    const renderDrawer = (props: DrawerProps) =>
+    const renderDrawer = (
+      onGenerateCommitMessage: (
+        workspaceId: string,
+        threadId: string,
+      ) => Promise<CommitMessageResponse | null>,
+    ) =>
       render(
         <AppProviders>
-          <Drawer {...props} />
+          <WorkbenchPanel
+            open
+            tabs={[diffTab]}
+            activeTabId={diffTab.id}
+            client={phase3Client()}
+            projectId="proj-1"
+            threadId="thread-1"
+            workspace={phase3Workspace()}
+            onGenerateCommitMessage={onGenerateCommitMessage}
+          />
         </AppProviders>,
       );
-    const base = {
-      open: true,
-      client: phase3Client(),
-      projectId: "proj-1",
-      threadId: "thread-1",
-      workspace: phase3Workspace(),
-      tab: "diff",
-    };
     const generate = vi.fn(async () => ({
       message: "feat: add PR stack badges",
       source: "provider_fast" as const,
     }));
 
-    const mounted = renderDrawer({
-      ...base,
-      capabilities: hostCapabilities({ supports_pty: false }),
-      onGenerateCommitMessage: generate,
-    });
+    const mounted = renderDrawer(generate);
 
     expect(
       screen.queryByRole("tab", { name: /terminal/i }),
@@ -1429,11 +1321,7 @@ describe("thread workspace header and rename", () => {
     expect(generate).toHaveBeenCalledWith("ws-1", "thread-1");
     mounted.unmount();
 
-    const empty = renderDrawer({
-      ...base,
-      capabilities: hostCapabilities({ supports_pty: false }),
-      onGenerateCommitMessage: vi.fn(async () => null),
-    });
+    const empty = renderDrawer(vi.fn(async () => null));
     fireEvent.click(
       screen.getByRole("button", { name: /generate commit message/i }),
     );
@@ -1441,37 +1329,6 @@ describe("thread workspace header and rename", () => {
       await screen.findByText(/no uncommitted changes/i),
     ).toBeInTheDocument();
     empty.unmount();
-
-    renderDrawer({
-      ...base,
-      capabilities: hostCapabilities({ supports_pty: true }),
-      onGenerateCommitMessage: generate,
-    });
-    expect(screen.getByRole("tab", { name: /terminal/i })).toBeInTheDocument();
-  });
-
-  it("terminal_pane_reports_unavailable_when_pty_unsupported", () => {
-    type PaneProps = {
-      client: Phase3Client;
-      workspace: Workspace;
-      active: boolean;
-      supportsPty?: boolean;
-    };
-    const Pane = TerminalPane as unknown as ComponentType<PaneProps>;
-
-    render(
-      <Pane
-        client={phase3Client()}
-        workspace={phase3Workspace()}
-        active
-        supportsPty={false}
-      />,
-    );
-
-    expect(screen.getByText(/unavailable/i)).toBeInTheDocument();
-    expect(
-      screen.queryByRole("button", { name: /new terminal/i }),
-    ).not.toBeInTheDocument();
   });
 });
 
@@ -1542,18 +1399,10 @@ function createWiredHarness(approvalThreadId: string): WiredHarness {
   };
   const client: AppProps["client"] = { ...base, http };
   const selectHost = vi.fn();
-  const jumpApproval = {
-    ...approval("approval-jump"),
-    thread_id: approvalThreadId,
-  };
-  const pending: HostApprovalItem[] = [
-    { hostId: "remote-1", approval: jumpApproval },
-  ];
   const manager: AppProps["manager"] = {
     hosts: () => switcherHosts(),
-    totalPendingApprovals: () => pending.length,
+    totalPendingApprovals: () => 1,
     onUpdate: () => () => undefined,
-    pendingApprovals: () => pending,
     selectHost,
   };
 
@@ -1589,7 +1438,7 @@ describe("real App workbench wiring", () => {
     platformHarness.trayListener = null;
   });
 
-  it("app_wires_rename_commit_message_and_pty_capability", async () => {
+  it("app_wires_rename_and_commit_message_without_terminal", async () => {
     const h = createWiredHarness("thread-2");
     renderWiredApp(h);
     await openThread("Original thread");
@@ -1636,61 +1485,11 @@ describe("real App workbench wiring", () => {
     ).not.toBeInTheDocument();
     h.setDescriptor(true);
     expect(
-      await screen.findByRole("tab", { name: /terminal/i }),
-    ).toBeInTheDocument();
+      screen.queryByRole("tab", { name: /terminal/i }),
+    ).not.toBeInTheDocument();
   });
 
-  it("app_approval_jump_selects_host_and_approval_thread", async () => {
-    const h = createWiredHarness("thread-2");
-    renderWiredApp(h);
-
-    await openHostPopover();
-    const switcher = screen.getByTestId("host-switcher");
-    fireEvent.click(
-      await within(switcher).findByRole("button", { name: /approvals/i }),
-    );
-    fireEvent.click(
-      await screen.findByRole("button", {
-        name: /jump approval-jump/i,
-      }),
-    );
-    expect(h.selectHost).toHaveBeenCalledWith("remote-1");
-
-    const pane = screen.getByRole("region", { name: "Thread workspace" });
-    expect(within(pane).getByText("Approval thread")).toBeInTheDocument();
-  });
-
-  it("approval_inbox_jump_expands_a_collapsed_target_project", async () => {
-    const h = createWiredHarness("thread-2");
-    renderWiredApp(h);
-
-    const sidebar = await screen.findByRole("complementary", {
-      name: /projects/i,
-    });
-    await waitFor(() =>
-      expect(within(sidebar).getByText("Approval thread")).toBeInTheDocument(),
-    );
-
-    await openHostPopover();
-    const switcher = screen.getByTestId("host-switcher");
-    fireEvent.click(
-      await within(switcher).findByRole("button", { name: /approvals/i }),
-    );
-    fireEvent.click(
-      await screen.findByRole("button", { name: /jump approval-jump/i }),
-    );
-
-    expect(
-      await within(sidebar).findByText("Approval thread"),
-    ).toBeInTheDocument();
-    expect(
-      sidebar.querySelector('[data-thread-id="thread-2"]'),
-    ).toHaveAttribute("aria-current", "true");
-    const pane = screen.getByRole("region", { name: "Thread workspace" });
-    expect(within(pane).getByText("Approval thread")).toBeInTheDocument();
-  });
-
-  it("AC-004: composer Host trigger opens upward switcher, shows pending badge, and closes on Escape/outside/host switch/Approvals", async () => {
+  it("AC-004: composer Host trigger opens upward switcher, shows pending badge, and closes on Escape/outside/host switch", async () => {
     const h = createWiredHarness("thread-2");
     renderWiredApp(h);
     fireEvent.click(screen.getByRole("button", { name: "New Thread" }));
@@ -1717,6 +1516,9 @@ describe("real App workbench wiring", () => {
     expect(switcher.parentElement?.className).toContain("left-0");
     expect(switcher).toHaveAttribute("aria-label", "Hosts");
     expect(within(switcher).getByText("Remote One")).toBeVisible();
+    expect(
+      within(switcher).queryByRole("button", { name: /approvals/i }),
+    ).toBeNull();
 
     fireEvent.click(
       within(switcher).getByText("Remote One").closest("button") as HTMLElement,
@@ -1734,16 +1536,6 @@ describe("real App workbench wiring", () => {
     expect(switcher.closest("[hidden]")).toBeNull();
     fireEvent.keyDown(document, { key: "Escape", code: "Escape" });
     await waitFor(() => expect(switcher.closest("[hidden]")).not.toBeNull());
-
-    fireEvent.click(trigger);
-    expect(switcher.closest("[hidden]")).toBeNull();
-    fireEvent.click(
-      within(switcher).getByRole("button", { name: /approvals/i }),
-    );
-    expect(switcher.closest("[hidden]")).not.toBeNull();
-    expect(
-      screen.getByRole("region", { name: "Approval inbox" }),
-    ).toBeInTheDocument();
   });
 
   it("AC-005: browser composer Host is static status text without host switcher or listbox", async () => {
@@ -1777,43 +1569,6 @@ describe("real App workbench wiring", () => {
     ).not.toBeInTheDocument();
     expect(within(pane).getByTestId("host-readiness-dot")).toBeInTheDocument();
     expect(within(pane).getByText("Local Workstation")).toBeInTheDocument();
-  });
-
-  it("switcher approvals entry closes the panel and opens the approval inbox", async () => {
-    const h = createInboxHarness({
-      tools: [
-        toolApproval(
-          "approval-switcher",
-          "local-host",
-          "shell",
-          "echo ok",
-          "thread-local",
-        ),
-      ],
-    });
-    render(<SwitchingApp harness={h} />);
-
-    await openHostPopover();
-    const switcher = screen.getByTestId("host-switcher");
-    fireEvent.click(
-      within(switcher).getByRole("button", { name: /approvals, 1 pending/i }),
-    );
-
-    expect(switcher.closest("[hidden]")).not.toBeNull();
-    expect(
-      await screen.findByRole("region", { name: "Approval inbox" }),
-    ).toBeInTheDocument();
-  });
-
-  it("switcher approvals entry reads Approvals when nothing is pending", async () => {
-    const h = createInboxHarness();
-    render(<SwitchingApp harness={h} />);
-
-    await openHostPopover();
-    const switcher = screen.getByTestId("host-switcher");
-    expect(
-      within(switcher).getByRole("button", { name: "Approvals" }),
-    ).toBeInTheDocument();
   });
 });
 
@@ -2304,110 +2059,12 @@ describe("desktop remote host administration", () => {
   });
 });
 
-// Complete cross-host approval inbox and questionnaire answering. The fake
-// manager owns the same blocker projections as the real desktop pool, while two
-// fake clients model Host A active and Host B hydrating after a jump.
-
-type InboxActionItem = { hostId: string; approval: ActionApproval };
-type InboxAuthItem = { hostId: string; threadId: string };
-type ReplyCall = unknown[] | undefined;
-
 function deferred<T>(): { promise: Promise<T>; resolve: (value: T) => void } {
   let resolve!: (value: T) => void;
   const promise = new Promise<T>((done) => {
     resolve = done;
   });
   return { promise, resolve };
-}
-
-/** Accepts the manager's positional and object-shaped action reply forms. */
-function actionWirePayload(
-  call: ReplyCall,
-): { approval_id: string; outcome: string } | null {
-  if (!call) return null;
-  for (const arg of call) {
-    if (
-      arg &&
-      typeof arg === "object" &&
-      !Array.isArray(arg) &&
-      "approval_id" in arg &&
-      "outcome" in arg
-    ) {
-      const payload = arg as { approval_id: unknown; outcome: unknown };
-      expect(Object.keys(payload).sort()).toEqual(["approval_id", "outcome"]);
-      if (
-        typeof payload.approval_id === "string" &&
-        typeof payload.outcome === "string"
-      ) {
-        return payload as { approval_id: string; outcome: string };
-      }
-    }
-  }
-  const [, approvalId, outcome] = call;
-  return typeof approvalId === "string" && typeof outcome === "string"
-    ? { approval_id: approvalId, outcome }
-    : null;
-}
-
-function rawDecision(call: ReplyCall): Record<string, unknown> | null {
-  for (const arg of call ?? []) {
-    if (
-      arg &&
-      typeof arg === "object" &&
-      !Array.isArray(arg) &&
-      "outcome" in arg
-    ) {
-      return arg as Record<string, unknown>;
-    }
-  }
-  return null;
-}
-
-function toolApproval(
-  id: string,
-  hostId: string,
-  toolName: string,
-  command: string,
-  threadId = `thread-${id}`,
-): HostApprovalItem {
-  return {
-    hostId,
-    approval: {
-      ...approval(id),
-      thread_id: threadId,
-      request: { tool_name: toolName, command, payload: null },
-    },
-  };
-}
-
-function questionApproval(id: string, payload: unknown): Approval {
-  return {
-    ...approval(id),
-    kind: "user_input_question",
-    thread_id: `thread-${id}`,
-    request: { tool_name: null, command: null, payload },
-  };
-}
-
-function actionApproval(
-  id: string,
-  actionId: string,
-  command: string,
-  threadId: string | null,
-  sha256: string,
-): InboxActionItem {
-  return {
-    hostId: "remote-b",
-    approval: {
-      approval_id: id,
-      workspace_id: "ws-build",
-      thread_id: threadId,
-      action_id: actionId,
-      command_sha256: sha256,
-      canonical_commands: [command],
-      status: "pending",
-    },
-  };
 }
 
 function remoteProject(projectId: string): Project {
@@ -2421,47 +2078,20 @@ function remoteProject(projectId: string): Project {
   };
 }
 
-function remoteThread(id: string, title: string): Thread {
-  return phase3Thread({
-    thread_id: id,
-    project_id: "proj-build",
-    workspace_id: "ws-build",
-    title,
-  });
-}
-
-type InboxHarness = {
+type MultiHostHarness = {
   manager: AppProps["manager"];
   clients: Record<string, AppProps["client"]>;
-  respondApproval: ReturnType<typeof vi.fn>;
-  respondActionApproval: ReturnType<typeof vi.fn>;
   selectHost: ReturnType<typeof vi.fn>;
-  resolveRemote: (threads: Thread[]) => void;
 };
 
-function createInboxHarness(
-  blockers: {
-    tools?: HostApprovalItem[];
-    actions?: InboxActionItem[];
-    auth?: InboxAuthItem[];
-  } = {},
-): InboxHarness {
-  const tools = blockers.tools ?? [];
-  const actions = blockers.actions ?? [];
-  const auth = blockers.auth ?? [];
-  const localPending = tools.filter(
-    (item) => item.hostId === "local-host",
-  ).length;
-  const remotePending =
-    tools.filter((item) => item.hostId === "remote-b").length +
-    actions.filter((item) => item.hostId === "remote-b").length;
+function createMultiHostHarness(): MultiHostHarness {
   const hosts: HostSwitcherHost[] = [
     {
       hostId: "local-host",
       displayName: "Local Workstation",
       kind: "local_embedded",
       status: "connected",
-      pendingApprovals: localPending,
+      pendingApprovals: 0,
       enabled: true,
     },
     {
@@ -2469,7 +2099,7 @@ function createInboxHarness(
       displayName: "Build Peer",
       kind: "remote_headless",
       status: "connected",
-      pendingApprovals: remotePending,
+      pendingApprovals: 0,
       enabled: true,
     },
   ];
@@ -2486,36 +2116,27 @@ function createInboxHarness(
   const threads = deferred<Thread[]>();
   remote.http.listProjects = vi.fn(() => projects.promise);
   remote.http.listThreads = vi.fn(() => threads.promise);
-  const resolveRemote = (threadRows: Thread[]) => {
-    projects.resolve([
-      remoteProject("proj-other"),
-      remoteProject("proj-build"),
-    ]);
-    threads.resolve(threadRows);
-  };
 
   let activeHostId = "local-host";
   const listeners = new Set<() => void>();
-  const respondApproval = vi.fn(async () => undefined);
-  const respondActionApproval = vi.fn(async () => undefined);
   const selectHost = vi.fn((hostId: string) => {
     activeHostId = hostId;
     for (const listener of listeners) listener();
   });
   const manager = {
     hosts: () => hosts.map((row) => ({ ...row })),
-    totalPendingApprovals: () => tools.length + actions.length,
+    totalPendingApprovals: () => 0,
     onUpdate: (listener: () => void) => {
       listeners.add(listener);
       return () => listeners.delete(listener);
     },
     activeHostId: () => activeHostId,
     selectHost,
-    pendingApprovals: () => tools,
-    pendingActionApprovals: () => actions,
-    authRequiredThreads: () => auth,
-    respondApproval,
-    respondActionApproval,
+    pendingApprovals: () => [],
+    pendingActionApprovals: () => [],
+    authRequiredThreads: () => [],
+    respondApproval: vi.fn(async () => undefined),
+    respondActionApproval: vi.fn(async () => undefined),
   } as unknown as AppProps["manager"];
 
   return {
@@ -2524,15 +2145,12 @@ function createInboxHarness(
       "local-host": local as unknown as AppProps["client"],
       "remote-b": remote as unknown as AppProps["client"],
     },
-    respondApproval,
-    respondActionApproval,
     selectHost,
-    resolveRemote,
   };
 }
 
 /** Re-renders App against the manager's active host, as the desktop shell does. */
-function SwitchingApp({ harness }: { harness: InboxHarness }) {
+function SwitchingApp({ harness }: { harness: MultiHostHarness }) {
   const [hostId, setHostId] = useState(
     () => harness.manager?.activeHostId?.() ?? "local-host",
   );
@@ -2553,34 +2171,13 @@ function SwitchingApp({ harness }: { harness: InboxHarness }) {
   );
 }
 
-/** Opens approvals through the command palette (thread detail hides the composer host). */
-async function openApprovals(): Promise<void> {
-  fireEvent.keyDown(document, { key: "k", metaKey: true });
-  const palette = await screen.findByRole("dialog", {
-    name: "Command palette",
-  });
-  fireEvent.click(
-    within(palette).getByRole("option", { name: "Open approvals" }),
-  );
-}
-
-async function openInbox(): Promise<HTMLElement> {
-  await openApprovals();
-  const inbox = document.querySelector('section[aria-label="Approval inbox"]');
-  if (!inbox) {
-    throw new Error('inbox section[aria-label="Approval inbox"] is missing');
-  }
-  return inbox as HTMLElement;
-}
-
-function inboxRow(inbox: HTMLElement, needle: string): HTMLElement {
-  const row = within(inbox)
-    .getAllByRole("listitem")
-    .find((candidate) => candidate.textContent?.includes(needle));
-  if (!row) {
-    throw new Error(`inbox has no row containing ${needle}`);
-  }
-  return row;
+function questionApproval(id: string, payload: unknown): Approval {
+  return {
+    ...approval(id),
+    kind: "user_input_question",
+    thread_id: `thread-${id}`,
+    request: { tool_name: null, command: null, payload },
+  };
 }
 
 const QUESTION_A = {
@@ -2667,7 +2264,7 @@ function timelineAnswers(
     );
 }
 
-describe("complete approval inbox and questionnaire answering", () => {
+describe("timeline questionnaire answering", () => {
   beforeEach(() => {
     localStorage.clear();
     platformHarness.mode = "tauri";
@@ -2675,274 +2272,6 @@ describe("complete approval inbox and questionnaire answering", () => {
     platformHarness.updateTrayMenu.mockClear();
     platformHarness.onTrayAction.mockClear();
     platformHarness.trayListener = null;
-  });
-
-  it("inbox_preserves_the_e2e_selectors", async () => {
-    const { GlobalApprovalInbox } = await loadHosts();
-    const mounted = render(
-      <GlobalApprovalInbox approvals={[]} onApprove={vi.fn()} />,
-    );
-    expect(
-      document.querySelector('section[aria-label="Approval inbox"]'),
-    ).not.toBeNull();
-    expect(screen.getByText("No pending approvals.")).toBeInTheDocument();
-    mounted.unmount();
-
-    render(
-      <GlobalApprovalInbox
-        approvals={[
-          toolApproval("approval-sel", "local-host", "shell", "echo hi"),
-        ]}
-        onApprove={vi.fn()}
-      />,
-    );
-    const inbox = document.querySelector(
-      'section[aria-label="Approval inbox"]',
-    ) as HTMLElement;
-    expect(within(inbox).getAllByRole("listitem")).toHaveLength(1);
-    expect(
-      screen.getByRole("button", { name: "Approve approval-sel" }),
-    ).toBeInTheDocument();
-  });
-
-  it("approval sheet overlays the workspace and closes from close escape and backdrop", async () => {
-    const h = createInboxHarness({
-      tools: [
-        toolApproval(
-          "approval-sheet",
-          "local-host",
-          "shell",
-          "echo ok",
-          "thread-local",
-        ),
-      ],
-    });
-    render(<SwitchingApp harness={h} />);
-    expect((await screen.findAllByText("Local thread")).length).toBeGreaterThan(
-      0,
-    );
-
-    await openApprovals();
-    const sheet = screen.getByRole("dialog", { name: /approval inbox/i });
-    const inbox = within(sheet).getByRole("region", {
-      name: /approval inbox/i,
-    });
-    fireEvent.click(
-      within(inbox).getByRole("button", { name: /approve approval-sheet/i }),
-    );
-    await waitFor(() =>
-      expect(
-        callIdentifies(h.respondApproval.mock.calls[0], "approval-sheet"),
-      ).toBe(true),
-    );
-
-    const pane = screen.getByRole("region", {
-      name: "Thread workspace",
-      hidden: true,
-    });
-    // openApprovals() navigates to the No Project draft to reach composer Host trigger.
-    expect(pane).toBeInTheDocument();
-
-    fireEvent.click(
-      within(sheet).getByRole("button", { name: "Close approvals" }),
-    );
-    expect(
-      screen.queryByRole("dialog", { name: /approval inbox/i }),
-    ).toBeNull();
-
-    await openApprovals();
-    fireEvent.keyDown(document, { key: "Escape", code: "Escape" });
-    expect(
-      screen.queryByRole("dialog", { name: /approval inbox/i }),
-    ).toBeNull();
-
-    await openApprovals();
-    const currentSheet = screen.getByRole("dialog", {
-      name: /approval inbox/i,
-    });
-    const backdrop = Array.from(
-      document.querySelectorAll('[role="presentation"]'),
-    ).find((node) => !currentSheet.contains(node));
-    if (!backdrop) {
-      throw new Error("approval sheet is missing its presentation backdrop");
-    }
-    fireEvent.pointerDown(backdrop, { button: 0 });
-    fireEvent.click(backdrop);
-    expect(
-      screen.queryByRole("dialog", { name: /approval inbox/i }),
-    ).toBeNull();
-  });
-
-  it("ac012_inbox_previews_every_blocker_and_syncs_header_switcher_tray_counts", async () => {
-    const h = createInboxHarness({
-      tools: [
-        toolApproval("approval-a", "local-host", "shell", "echo hi"),
-        toolApproval("approval-b", "remote-b", "bash", "rm -rf build"),
-      ],
-      actions: [
-        actionApproval(
-          "approval-act-build",
-          "act-build",
-          "npm run build",
-          "thread-action",
-          "a".repeat(64),
-        ),
-        actionApproval(
-          "approval-act-clean",
-          "act-clean",
-          "rm -rf dist",
-          null,
-          "b".repeat(64),
-        ),
-      ],
-      auth: [{ hostId: "remote-b", threadId: "thread-auth" }],
-    });
-    render(<SwitchingApp harness={h} />);
-    await openHostPopover();
-    const switcher = screen.getByTestId("host-switcher");
-    const approvalsTrigger = within(switcher).getByRole("button", {
-      name: /approvals, 4 pending/i,
-    });
-    fireEvent.click(approvalsTrigger);
-    const inbox = document.querySelector(
-      'section[aria-label="Approval inbox"]',
-    ) as HTMLElement;
-
-    expect(within(inbox).getAllByRole("listitem")).toHaveLength(5);
-    for (const text of [
-      "Local Workstation",
-      "local-host",
-      "Build Peer",
-      "remote-b",
-      "shell",
-      "echo hi",
-      "bash",
-      "rm -rf build",
-      "act-build",
-      "npm run build",
-      "a".repeat(64),
-      "act-clean",
-      "rm -rf dist",
-      "b".repeat(64),
-      "thread-auth",
-    ]) {
-      expect(inbox.textContent).toContain(text);
-    }
-    expect(inbox.textContent).toMatch(/auth[_ -]?required/i);
-
-    expect(approvalsTrigger.textContent).toMatch(/4/);
-    expect(within(switcher).getByText(/1\s*pending/i)).toBeInTheDocument();
-    expect(within(switcher).getByText(/3\s*pending/i)).toBeInTheDocument();
-    await waitFor(() =>
-      expect(platformHarness.updateTrayBadge).toHaveBeenCalledWith(4),
-    );
-
-    fireEvent.click(
-      within(inboxRow(inbox, "act-build")).getByRole("button", {
-        name: /run once/i,
-      }),
-    );
-    fireEvent.click(
-      within(inboxRow(inbox, "act-clean")).getByRole("button", {
-        name: /always trust/i,
-      }),
-    );
-    fireEvent.click(
-      within(inboxRow(inbox, "act-build")).getByRole("button", {
-        name: /deny/i,
-      }),
-    );
-    expect(h.respondActionApproval).toHaveBeenCalledTimes(3);
-    for (const [index, expected] of [
-      { approval_id: "approval-act-build", outcome: "allow_once" },
-      { approval_id: "approval-act-clean", outcome: "trust_always" },
-      { approval_id: "approval-act-build", outcome: "denied" },
-    ].entries()) {
-      const call = h.respondActionApproval.mock.calls[index];
-      expect(call?.some((arg) => arg === "remote-b")).toBe(true);
-      expect(actionWirePayload(call)).toEqual(expected);
-    }
-  });
-
-  async function jumpAndHydrate(
-    h: InboxHarness,
-    needle: string,
-    targetTitle: string,
-  ): Promise<void> {
-    render(<SwitchingApp harness={h} />);
-    const inbox = await openInbox();
-    fireEvent.click(
-      within(inboxRow(inbox, needle)).getByRole("button", { name: /^jump/i }),
-    );
-    expect(h.selectHost).toHaveBeenCalledWith("remote-b");
-    await act(async () => {
-      h.resolveRemote([remoteThread("thread-build", targetTitle)]);
-    });
-    expect((await screen.findAllByText(targetTitle)).length).toBeGreaterThan(0);
-    const switcher = screen.getByTestId("host-switcher");
-    expect(
-      within(switcher).getByText("Build Peer").closest("button"),
-    ).toHaveAttribute("aria-current", "true");
-  }
-
-  it("ac012_tool_jump_persists_across_host_switch_until_remote_threads_hydrate", async () => {
-    const h = createInboxHarness({
-      tools: [
-        toolApproval("approval-a", "local-host", "shell", "echo hi"),
-        toolApproval(
-          "approval-b",
-          "remote-b",
-          "bash",
-          "rm -rf build",
-          "thread-build",
-        ),
-      ],
-    });
-    await jumpAndHydrate(h, "rm -rf build", "Build thread");
-  });
-
-  it("ac012_threaded_quick_action_jump_selects_its_thread_after_hydration", async () => {
-    const h = createInboxHarness({
-      actions: [
-        actionApproval(
-          "approval-act-build",
-          "act-build",
-          "npm run build",
-          "thread-build",
-          "a".repeat(64),
-        ),
-      ],
-    });
-    await jumpAndHydrate(h, "act-build", "Build thread");
-  });
-
-  it("ac012_workspace_only_action_jump_opens_the_quick_actions_tab", async () => {
-    const h = createInboxHarness({
-      actions: [
-        actionApproval(
-          "approval-act-clean",
-          "act-clean",
-          "rm -rf dist",
-          null,
-          "b".repeat(64),
-        ),
-      ],
-    });
-    await jumpAndHydrate(h, "act-clean", "Build thread");
-    expect(screen.getByRole("tab", { name: /quick actions/i })).toHaveAttribute(
-      "aria-selected",
-      "true",
-    );
-    expect(
-      h.clients["remote-b"].store.getState().preferences.drawer?.open,
-    ).toBe(true);
-  });
-
-  it("ac012_auth_required_jump_selects_the_blocked_thread_after_hydration", async () => {
-    const h = createInboxHarness({
-      auth: [{ hostId: "remote-b", threadId: "thread-build" }],
-    });
-    await jumpAndHydrate(h, "thread-build", "Build thread");
   });
 
   it("ac013_timeline_questionnaire_blocks_blank_answers_and_submits_object_options", async () => {
@@ -3000,7 +2329,7 @@ describe("complete approval inbox and questionnaire answering", () => {
     }
   });
 
-  it("ac013_timeline_and_inbox_submit_trimmed_free_text", async () => {
+  it("ac013_timeline_submits_trimmed_free_text", async () => {
     const submit = vi.fn(async () => undefined);
     const timeline = render(
       <ThreadWorkspace
@@ -3033,72 +2362,6 @@ describe("complete approval inbox and questionnaire answering", () => {
       },
     );
     timeline.unmount();
-
-    const h = createInboxHarness({
-      tools: [
-        {
-          hostId: "remote-b",
-          approval: questionApproval("approval-question-b", QUESTION_B),
-        },
-      ],
-    });
-    render(<SwitchingApp harness={h} />);
-    const inbox = await openInbox();
-    const row = inboxRow(inbox, "approval-question-b");
-    fireEvent.change(within(row).getByRole("textbox"), {
-      target: { value: "  remote answer  " },
-    });
-    fireEvent.click(submitButton(row));
-    expect(rawDecision(h.respondApproval.mock.calls[0])).toEqual({
-      outcome: "answered",
-      modified_input: null,
-      answer: "remote answer",
-    });
-  });
-
-  it("ac013_inbox_questionnaire_keeps_host_identity_and_jump_and_reject", async () => {
-    const h = createInboxHarness({
-      tools: [
-        {
-          hostId: "remote-b",
-          approval: questionApproval("approval-question-a", QUESTION_A),
-        },
-      ],
-    });
-    render(<SwitchingApp harness={h} />);
-    const inbox = await openInbox();
-    const row = inboxRow(inbox, "approval-question-a");
-
-    expect(inbox.textContent).toContain("Build Peer");
-    expect(inbox.textContent).toContain("remote-b");
-    expect(row.textContent).toContain("Pick target");
-    expect(
-      within(row).getByRole("button", { name: /^jump/i }),
-    ).toBeInTheDocument();
-    const reject = within(row).getByRole("button", { name: /^reject/i });
-    fireEvent.click(reject);
-    expect(rawDecision(h.respondApproval.mock.calls[0])?.outcome).toBe(
-      "denied",
-    );
-
-    const input = within(row).getByRole("textbox");
-    fireEvent.change(input, { target: { value: " " } });
-    fireEvent.click(submitButton(row));
-    expect(h.respondApproval).toHaveBeenCalledTimes(1);
-
-    const count = h.respondApproval.mock.calls.length;
-    fireEvent.click(within(row).getByText("Production"));
-    if (h.respondApproval.mock.calls.length === count) {
-      fireEvent.click(submitButton(row));
-    }
-    expect(rawDecision(h.respondApproval.mock.calls[count])).toEqual({
-      outcome: "answered",
-      modified_input: null,
-      answer: "prod-val",
-    });
-
-    fireEvent.click(within(row).getByRole("button", { name: /^jump/i }));
-    expect(h.selectHost).toHaveBeenCalledWith("remote-b");
   });
 });
 
@@ -3984,7 +3247,7 @@ describe("provider update host isolation", () => {
   });
 
   it("checks the active host only and applies the behind result after a switch", async () => {
-    const harness = createInboxHarness();
+    const harness = createMultiHostHarness();
     const local = harness.clients["local-host"] as unknown as UpdateMockClient;
     const remote = harness.clients["remote-b"] as unknown as UpdateMockClient;
     for (const [client, hostId, providerId, name] of [

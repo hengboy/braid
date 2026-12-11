@@ -7,8 +7,6 @@ import {
 import type {
   CheckpointRecord,
   PaginatedDiffResponse,
-  PtySessionInfo,
-  QuickActionsResponse,
   Workspace,
 } from "@braid/protocol-ts";
 import { parsePatchFiles } from "@pierre/diffs";
@@ -39,11 +37,6 @@ export type ReviewClient = {
       projectId: string,
       params?: DiffQueryParams,
     ) => Promise<PaginatedDiffResponse>;
-    listQuickActions?: (
-      projectId: string,
-      workspaceId?: string,
-    ) => Promise<QuickActionsResponse>;
-    createPtySession?: (workspaceId: string) => Promise<PtySessionInfo>;
   };
 };
 
@@ -469,6 +462,8 @@ export type DiffViewerProps = {
   workspaceExclusive?: boolean;
   /** Changed file to reveal; the matching loaded row becomes current. */
   focusPath?: string | null;
+  /** Monotonic trigger so re-selecting the same path scrolls back to it. */
+  focusNonce?: number;
   /** Announces a failed diff request or command to the drawer banner. */
   onError?: (message: string) => void;
 };
@@ -506,6 +501,7 @@ export function DiffViewer({
   checkpoints = [],
   workspaceExclusive = true,
   focusPath = null,
+  focusNonce,
   onError,
 }: DiffViewerProps) {
   const [selection, setSelection] = useState<{
@@ -680,6 +676,7 @@ export function DiffViewer({
     !diffQuery.isPending;
 
   useEffect(() => {
+    void focusNonce;
     const node = focusRowRef.current;
     if (!focusPath || !node) {
       return;
@@ -688,7 +685,7 @@ export function DiffViewer({
       node.scrollIntoView({ block: "nearest" });
     }
     node.focus({ preventScroll: true });
-  }, [focusPath, files]);
+  }, [focusNonce, focusPath, files]);
 
   const advance = (next: string | null) => {
     updatePaging({ history: [...paging.history, paging.cursor], cursor: next });

@@ -33,7 +33,7 @@ describe("WorkbenchPanel App integration (Step 4)", () => {
     localStorage.clear();
   });
 
-  it("draft header (selected project, no thread) shows Review toggle and opens Files surface", async () => {
+  it("draft header (selected project, no thread) shows Files toggle and opens dynamic Files tab", async () => {
     const user = userEvent.setup();
     const client = createFakeClient();
     client.store.setHostDescriptor(client.hostId, hostDescriptor());
@@ -61,10 +61,13 @@ describe("WorkbenchPanel App integration (Step 4)", () => {
 
     renderApp(client);
 
-    // Review is offered for a draft targeting a registered project.
+    // Files is offered for a draft targeting a registered project; right panel stays hidden until opened.
     await screen.findByRole("button", { name: /^project$/i });
     await chooseLabelledOption(user, /^project$/i, /braid/i);
-    const toggle = await screen.findByRole("button", { name: "Review" });
+    expect(
+      screen.queryByRole("region", { name: "Workbench panel" }),
+    ).toBeNull();
+    const toggle = await screen.findByRole("button", { name: "Files" });
     expect(toggle).toBeInTheDocument();
     await user.click(toggle);
 
@@ -79,7 +82,7 @@ describe("WorkbenchPanel App integration (Step 4)", () => {
     expect(client.http.listFs).toHaveBeenCalled();
   });
 
-  it("switching threads keeps panel open and keeps stored surface", async () => {
+  it("isolates dynamic tabs per thread and restores each thread's tabs on return", async () => {
     const user = userEvent.setup();
     const client = createFakeClient();
     client.store.setHostDescriptor(client.hostId, hostDescriptor());
@@ -108,30 +111,34 @@ describe("WorkbenchPanel App integration (Step 4)", () => {
     renderApp(client);
     await openThread("One");
     await screen.findByRole("button", { name: "One" });
-    await user.click(screen.getByRole("button", { name: "Review" }));
+    await user.click(screen.getByRole("button", { name: "Files" }));
     const panel = await screen.findByRole("region", {
       name: "Workbench panel",
     });
-    // switch to Files surface explicitly
-    await user.click(within(panel).getByRole("tab", { name: "Files" }));
     expect(within(panel).getByRole("tab", { name: "Files" })).toHaveAttribute(
       "aria-selected",
       "true",
     );
-    expect(client.store.getState().preferences.drawer?.tab).toBe("files");
 
+    // Switching to thread Two (which has no open tabs) hides the panel automatically.
     await user.click(screen.getByRole("button", { name: "Two" }));
-    expect(
-      await screen.findByRole("region", { name: "Workbench panel" }),
-    ).toBeInTheDocument();
-    const panel2 = screen.getByRole("region", { name: "Workbench panel" });
-    expect(within(panel2).getByRole("tab", { name: "Files" })).toHaveAttribute(
-      "aria-selected",
-      "true",
+    await waitFor(() =>
+      expect(
+        screen.queryByRole("region", { name: "Workbench panel" }),
+      ).toBeNull(),
     );
+
+    // Switching back to thread One restores its in-memory tabs.
+    await user.click(screen.getByRole("button", { name: "One" }));
+    const restored = await screen.findByRole("region", {
+      name: "Workbench panel",
+    });
+    expect(
+      within(restored).getByRole("tab", { name: "Files" }),
+    ).toHaveAttribute("aria-selected", "true");
   });
 
-  it("draft uses getProjectFile and thread uses getWorkspaceFile for previews", async () => {
+  it("draft uses getProjectFile and thread uses getWorkspaceFile for single-file tabs", async () => {
     const user = userEvent.setup();
     const client = createFakeClient();
     client.store.setHostDescriptor(client.hostId, hostDescriptor());
@@ -162,11 +169,14 @@ describe("WorkbenchPanel App integration (Step 4)", () => {
     renderApp(client);
     await screen.findByRole("button", { name: /^project$/i });
     await chooseLabelledOption(user, /^project$/i, /braid/i);
-    await user.click(await screen.findByRole("button", { name: "Review" }));
+    await user.click(await screen.findByRole("button", { name: "Files" }));
     const panel = await screen.findByRole("region", {
       name: "Workbench panel",
     });
     await user.click(await within(panel).findByText("README.md"));
+    expect(
+      within(panel).getByRole("tab", { name: "README.md" }),
+    ).toHaveAttribute("aria-selected", "true");
     expect(await within(panel).findByText("draft-preview")).toBeInTheDocument();
     expect(client.http.getProjectFile).toHaveBeenCalled();
     const projectCall = (client.http.getProjectFile as Mock).mock.calls[0];
@@ -179,17 +189,24 @@ describe("WorkbenchPanel App integration (Step 4)", () => {
       client.store.setThreads(client.hostId, p.project_id, [t1]);
     });
     await user.click(await screen.findByRole("button", { name: "One" }));
+    // Thread One starts with no open tabs; open Files dynamically.
+    expect(
+      screen.queryByRole("region", { name: "Workbench panel" }),
+    ).toBeNull();
+    await user.click(await screen.findByRole("button", { name: "Files" }));
     const panel2 = await screen.findByRole("region", {
       name: "Workbench panel",
     });
-    // files tab should remain active
     expect(within(panel2).getByRole("tab", { name: "Files" })).toHaveAttribute(
       "aria-selected",
       "true",
     );
-    // click file again in thread context
+    // click file in thread context -> opens single-file tab backed by getWorkspaceFile
     const fileBtn = await within(panel2).findByText("README.md");
     await user.click(fileBtn);
+    expect(
+      within(panel2).getByRole("tab", { name: "README.md" }),
+    ).toHaveAttribute("aria-selected", "true");
     expect(
       await within(panel2).findByText("thread-preview"),
     ).toBeInTheDocument();
@@ -258,7 +275,7 @@ describe("session boundary worktree setup and fork", () => {
     );
   }
 
-  it("AC-025 worktree setup card shows branch, base, path and every action status, and opens the running action's PTY", async () => {
+  it("AC-025 worktree setup card shows branch, base, path and every action status, and cancels the running action without a terminal tab", async () => {
     const user = userEvent.setup();
     const client = createFakeClient();
     seedSetupThread(client);
@@ -339,20 +356,9 @@ describe("session boundary worktree setup and fork", () => {
       expect(
         screen.getByText(/permission denied while preparing toolcache/i),
       ).toBeInTheDocument();
-
-      await user.click(screen.getByRole("button", { name: /open terminal/i }));
-      const drawer = await screen.findByRole("region", {
-        name: "Workbench panel",
-      });
       expect(
-        within(drawer).getByRole("tab", { name: /terminal/i }),
-        "review drawer on the Terminal tab",
-      ).toHaveAttribute("aria-selected", "true");
-      await waitFor(() =>
-        expect(screen.getByLabelText("Terminal session")).toHaveValue(
-          "pty-setup-run",
-        ),
-      );
+        screen.queryByRole("button", { name: /open terminal/i }),
+      ).toBeNull();
       expect(
         document.querySelectorAll('[data-testid="virtual-timeline-scroll"]'),
         "exactly one primary scroll container",
@@ -544,7 +550,7 @@ describe("session boundary worktree setup and fork", () => {
     }
   });
 
-  it("AC-025 Open terminal reopens the retained setup PTY after the drawer switched sessions", async () => {
+  it("AC-025 Show tail toggles and closes the retained setup PTY socket cleanly", async () => {
     const user = userEvent.setup();
     const client = createFakeClient();
     seedSetupThread(client);
@@ -574,33 +580,22 @@ describe("session boundary worktree setup and fork", () => {
         });
       });
 
-      await user.click(
-        await screen.findByRole("button", { name: /open terminal/i }),
-      );
-      await waitFor(() =>
-        expect(screen.getByLabelText("Terminal session")).toHaveValue(
-          "pty-setup-run",
-        ),
-      );
-
-      client.http.createPtySession.mockResolvedValue({
-        session_id: "pty-new",
-        status: "running",
+      const showTail = await screen.findByRole("button", {
+        name: /show tail/i,
       });
-      await user.click(screen.getByRole("button", { name: /new terminal/i }));
-      await waitFor(() =>
-        expect(screen.getByLabelText("Terminal session")).toHaveValue(
-          "pty-new",
-        ),
-      );
-
-      await user.click(screen.getByRole("button", { name: /open terminal/i }));
+      await user.click(showTail);
       await waitFor(() =>
         expect(
-          screen.getByLabelText("Terminal session"),
-          "re-requesting the setup PTY restores the retained session",
-        ).toHaveValue("pty-setup-run"),
+          RecordingWebSocket.instances.some((socket) =>
+            socket.url.includes("/ws/pty/pty-setup-run"),
+          ),
+        ).toBe(true),
       );
+      const firstSocket = RecordingWebSocket.instances.find((socket) =>
+        socket.url.includes("/ws/pty/pty-setup-run"),
+      );
+      await user.click(screen.getByRole("button", { name: /hide tail/i }));
+      expect(firstSocket?.readyState).toBe(3);
     } finally {
       vi.stubGlobal("WebSocket", originalWebSocket);
     }
@@ -1073,7 +1068,7 @@ describe("WorkbenchPanel width and file-search wiring", () => {
 
     await screen.findByRole("button", { name: /^project$/i });
     await chooseLabelledOption(user, /^project$/i, /braid/i);
-    await user.click(await screen.findByRole("button", { name: "Review" }));
+    await user.click(await screen.findByRole("button", { name: "Files" }));
     const panel = await screen.findByRole("region", {
       name: "Workbench panel",
     });
@@ -1106,7 +1101,7 @@ describe("WorkbenchPanel width and file-search wiring", () => {
 
     await screen.findByRole("button", { name: /^project$/i });
     await chooseLabelledOption(user, /^project$/i, /braid/i);
-    await user.click(await screen.findByRole("button", { name: "Review" }));
+    await user.click(await screen.findByRole("button", { name: "Files" }));
     const panel = await screen.findByRole("region", {
       name: "Workbench panel",
     });
@@ -1131,6 +1126,9 @@ describe("WorkbenchPanel width and file-search wiring", () => {
       ),
     );
     expect(
+      within(panel).getByRole("tab", { name: "readme.md" }),
+    ).toHaveAttribute("aria-selected", "true");
+    expect(
       await within(panel).findByText("project preview:docs/deep/readme.md"),
     ).toBeInTheDocument();
   });
@@ -1152,12 +1150,10 @@ describe("WorkbenchPanel width and file-search wiring", () => {
     renderApp(client);
     await openThread("Auth refactor");
 
-    await screen.findByRole("button", { name: "Review" });
-    await user.click(screen.getByRole("button", { name: "Review" }));
+    await user.click(await screen.findByRole("button", { name: "Files" }));
     const panel = await screen.findByRole("region", {
       name: "Workbench panel",
     });
-    await user.click(within(panel).getByRole("tab", { name: "Files" }));
     await user.type(
       within(panel).getByRole("textbox", { name: "Search files" }),
       "hidden",
@@ -1177,5 +1173,8 @@ describe("WorkbenchPanel width and file-search wiring", () => {
         "src/lib/deep/hidden.rs",
       ),
     );
+    expect(
+      within(panel).getByRole("tab", { name: "hidden.rs" }),
+    ).toHaveAttribute("aria-selected", "true");
   });
 });

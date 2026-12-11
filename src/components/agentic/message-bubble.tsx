@@ -22,8 +22,16 @@ export type MessageBubbleProps = {
   finishedAt?: number | null;
   /** Turn status used to choose the fold label ("Worked for" vs "Stopped after"). */
   status?: string;
-  /** Opens the review drawer focused on one changed path. */
+  /** Opens the review tab focused on one changed path. */
   onOpenDiff?: (path: string) => void;
+  /** Opens a workspace file in a dedicated file tab. */
+  onOpenFile?: (path: string) => void;
+  /** Opens a tool call inspector in a dedicated right-pane tab. */
+  onOpenToolCall?: (tool: ToolCallProgress, title?: string) => void;
+  /** Opens spilled output in a dedicated blob viewer tab. */
+  onOpenBlob?: (sha256: string, label: string) => void;
+  /** Opens an attachment preview in a dedicated attachment tab. */
+  onOpenAttachment?: (attachment: AttachmentInfo) => void;
   /** Digest of assistant text that overflowed the hot buffer. */
   blobSha256?: string | null;
   getBlob?: (sha256: string) => Promise<Blob>;
@@ -139,6 +147,10 @@ export function MessageBubble({
   finishedAt,
   status,
   onOpenDiff,
+  onOpenFile,
+  onOpenToolCall,
+  onOpenBlob,
+  onOpenAttachment,
   blobSha256,
   getBlob,
   attachments,
@@ -175,6 +187,9 @@ export function MessageBubble({
           finishedAt={finishedAt}
           status={status}
           onOpenDiff={onOpenDiff}
+          onOpenFile={onOpenFile}
+          onOpenToolCall={onOpenToolCall}
+          onOpenBlob={onOpenBlob}
         />
       ) : null}
       {text ? (
@@ -220,6 +235,7 @@ export function MessageBubble({
               key={attachment.attachment_id}
               attachment={attachment}
               getBlob={getAttachment}
+              onOpenAttachment={onOpenAttachment}
             />
           ))}
         </div>
@@ -238,6 +254,7 @@ export function MessageBubble({
           sha256={blobSha256}
           label="Show full output"
           getBlob={getBlob}
+          onOpenBlob={onOpenBlob}
         />
       ) : null}
       {isAssistant && text ? (

@@ -5,6 +5,8 @@ export type BlobOutputProps = {
   sha256: string;
   label: string;
   getBlob: (sha256: string) => Promise<Blob>;
+  /** When supplied, opens the spilled output in a dedicated right-pane tab. */
+  onOpenBlob?: (sha256: string, label: string) => void;
 };
 
 type BlobState =
@@ -18,10 +20,19 @@ type BlobState =
  * turn text above the hot-buffer limit live in the host blob store, so the
  * timeline only carries a digest and preview until the reader expands it.
  */
-export function BlobOutput({ sha256, label, getBlob }: BlobOutputProps) {
+export function BlobOutput({
+  sha256,
+  label,
+  getBlob,
+  onOpenBlob,
+}: BlobOutputProps) {
   const [state, setState] = useState<BlobState>({ status: "idle" });
 
   const expand = async () => {
+    if (onOpenBlob) {
+      onOpenBlob(sha256, label);
+      return;
+    }
     setState({ status: "loading" });
     try {
       const blob = await getBlob(sha256);

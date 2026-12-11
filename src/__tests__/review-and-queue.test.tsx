@@ -2,7 +2,6 @@ import {
   type BraidStoreApi,
   createBraidStore,
   HttpClient,
-  type PtySocket,
 } from "@braid/client-runtime";
 import type {
   ActionApproval,
@@ -40,7 +39,6 @@ import {
   within,
 } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
-import { Terminal } from "@xterm/xterm";
 import { type ComponentType, useEffect, useState } from "react";
 import { beforeEach, describe, expect, it, type Mock, vi } from "vitest";
 import { App } from "../app/App";
@@ -48,9 +46,16 @@ import { AppProviders } from "../app/providers";
 import { AttachmentChip } from "../components/agentic/attachment-chip";
 import { MessageBubble } from "../components/agentic/message-bubble";
 import {
+  diffTabId,
+  filesTabId,
+  fileTabId,
+  normalizeTabFilePath,
+  removeTab,
+  tabFileBaseName,
+  upsertTab,
   WorkbenchPanel,
   type WorkbenchPanelProps,
-  type WorkbenchSurface,
+  type WorkbenchTab,
 } from "../features/review";
 import { Composer, type ComposerProps } from "../features/thread/Composer";
 import { QueueBar } from "../features/thread/QueueBar";
@@ -519,18 +524,15 @@ type DrawerProps = {
   projectId?: string;
   threadId?: string;
   workspace?: Workspace;
-  tab: "diff" | "terminal" | "quick-actions" | "files";
+  tab: "diff" | "files";
   checkpointId?: string | null;
   workspaceExclusive?: boolean;
   checkpoints?: CheckpointRecord[];
-  makeSocket?: (url: string, protocols: string[]) => PtySocket;
   onTabChange?: (tab: string) => void;
   onClose?: () => void;
   onCommand?: (command: AnyRecord) => void;
   capabilities?: HostCapabilities;
   focusPath?: string | null;
-  terminalSessionId?: string | null;
-  onTerminalSessionApplied?: () => void;
   onGenerateCommitMessage?: (
     workspaceId: string,
     threadId: string,
@@ -549,7 +551,122 @@ type DrawerProps = {
 const Timeline = VirtualTimeline as unknown as ComponentType<TimelineProps>;
 const Queue = QueueBar as unknown as ComponentType<QueueProps>;
 const Chip = AttachmentChip as unknown as ComponentType<AttachmentProps>;
-const Drawer = WorkbenchPanel as unknown as ComponentType<DrawerProps>;
+
+function makeInitialTab(props: DrawerProps): WorkbenchTab {
+  if (props.tab === "files") {
+    const scope = props.workspace?.workspace_id ? "workspace" : "project";
+    const scopeId =
+      props.workspace?.workspace_id ?? props.projectId ?? "proj-1";
+    return {
+      id: filesTabId(scope, scopeId),
+      kind: "files",
+      scope,
+      scopeId,
+      title: "Files",
+    };
+  }
+  const workspaceId = props.workspace?.workspace_id ?? "ws-1";
+  return {
+    id: diffTabId(workspaceId),
+    kind: "diff",
+    workspaceId,
+    title: "Review",
+    focusPath: props.focusPath ?? null,
+    checkpointId: props.checkpointId ?? null,
+  };
+}
+
+function Drawer(props: DrawerProps) {
+  const [state, setState] = useState<{
+    tabs: WorkbenchTab[];
+    activeTabId: string | null;
+  }>(() => {
+    const initial = makeInitialTab(props);
+    return { tabs: [initial], activeTabId: initial.id };
+  });
+
+  useEffect(() => {
+    const next = makeInitialTab(props);
+    setState((current) => upsertTab(current, next));
+  }, [
+    props.checkpointId,
+    props.focusPath,
+    props.projectId,
+    props.tab,
+    props.workspace?.workspace_id,
+  ]);
+
+  const workspaceId = props.workspace?.workspace_id ?? "ws-1";
+  const fileScope = props.workspace?.workspace_id ? "workspace" : "project";
+  const fileScopeId =
+    props.workspace?.workspace_id ?? props.projectId ?? "proj-1";
+
+  return (
+    <WorkbenchPanel
+      open={props.open && state.tabs.length > 0}
+      tabs={state.tabs}
+      activeTabId={state.activeTabId}
+      client={props.client}
+      projectId={props.projectId}
+      threadId={props.threadId}
+      workspace={props.workspace}
+      checkpointId={props.checkpointId}
+      workspaceExclusive={props.workspaceExclusive}
+      checkpoints={props.checkpoints}
+      onActivateTab={(id) =>
+        setState((current) => ({ ...current, activeTabId: id }))
+      }
+      onCloseTab={(id) => setState((current) => removeTab(current, id))}
+      onCloseAllTabs={() => {
+        setState({ tabs: [], activeTabId: null });
+        props.onClose?.();
+      }}
+      onOpenDiff={(path) => {
+        setState((current) =>
+          upsertTab(current, {
+            id: diffTabId(workspaceId),
+            kind: "diff",
+            workspaceId,
+            title: "Review",
+            focusPath: path ?? null,
+          }),
+        );
+        props.onTabChange?.("diff");
+      }}
+      onOpenFiles={() => {
+        setState((current) =>
+          upsertTab(current, {
+            id: filesTabId(fileScope, fileScopeId),
+            kind: "files",
+            scope: fileScope,
+            scopeId: fileScopeId,
+            title: "Files",
+          }),
+        );
+        props.onTabChange?.("files");
+      }}
+      onOpenFile={(rawPath) => {
+        const normalized = normalizeTabFilePath(rawPath, props.files?.root);
+        if (!normalized) {
+          return;
+        }
+        setState((current) =>
+          upsertTab(current, {
+            id: fileTabId(fileScope, fileScopeId, normalized),
+            kind: "file",
+            scope: fileScope,
+            scopeId: fileScopeId,
+            path: normalized,
+            title: tabFileBaseName(normalized),
+          }),
+        );
+      }}
+      onCommand={props.onCommand}
+      onGenerateCommitMessage={props.onGenerateCommitMessage}
+      files={props.files}
+    />
+  );
+}
 const ComposerWithContext = Composer as unknown as ComponentType<
   ComposerProps & {
     hosts?: { hostId: string; displayName: string }[];
@@ -675,16 +792,19 @@ describe("review workbench, queue and attachments", () => {
     ).not.toBeInTheDocument();
 
     await openThread(user, "Queue audit");
-    await user.click(screen.getByRole("button", { name: /review/i }));
-    await user.click(await screen.findByRole("tab", { name: /diff/i }));
+    expect(
+      screen.queryByRole("region", { name: "Workbench panel" }),
+    ).toBeNull();
+    await user.click(screen.getByRole("button", { name: /^review$/i }));
+    expect(await screen.findByRole("tab", { name: "Review" })).toHaveAttribute(
+      "aria-selected",
+      "true",
+    );
     await user.click(screen.getByRole("button", { name: /split/i }));
     const separators = screen.getAllByRole("separator");
     fireEvent.keyDown(separators[0] ?? document.body, { key: "ArrowRight" });
 
     const stored = preferences();
-    expect(stored.drawer).toEqual(
-      expect.objectContaining({ open: true, tab: "diff" }),
-    );
     expect(stored.diff).toEqual(expect.objectContaining({ view: "split" }));
     expect(stored.layout).toBeDefined();
     expect(storedHasToken()).toBe(false);
@@ -694,7 +814,15 @@ describe("review workbench, queue and attachments", () => {
     seed(reloaded);
     renderApp(reloaded);
     await openThread(user, "Queue audit");
-    await user.click(await screen.findByRole("tab", { name: /diff/i }));
+    // Dynamic tabs stay in memory only, so a reload starts cleanly with no tabs open.
+    expect(
+      screen.queryByRole("region", { name: "Workbench panel" }),
+    ).toBeNull();
+    await user.click(screen.getByRole("button", { name: /^review$/i }));
+    expect(await screen.findByRole("tab", { name: "Review" })).toHaveAttribute(
+      "aria-selected",
+      "true",
+    );
     expect(
       await screen.findByRole("button", { name: /split/i, pressed: true }),
     ).toBeInTheDocument();
@@ -1224,99 +1352,6 @@ describe("review workbench, queue and attachments", () => {
     );
   });
 
-  it("terminal attaches the pty session and handles resize, exit and error", async () => {
-    const client = createFakeClient();
-    client.wsUrl = "ws://127.0.0.1:1/ws/rpc";
-    const sent: string[] = [];
-    let socket: PtySocket | null = null;
-    const makeSocket = vi.fn((url: string): PtySocket => {
-      expect(url).toBe("ws://127.0.0.1:1/ws/pty/pty-1");
-      const stub: PtySocket = {
-        readyState: 1,
-        send: (data) => sent.push(String(data)),
-        close: () => {},
-      };
-      stub.onopen?.();
-      socket = stub;
-      return stub;
-    });
-    renderDrawer(client, { tab: "terminal", makeSocket });
-
-    await waitFor(() =>
-      expect(client.http.createPtySession).toHaveBeenCalledWith("ws-1"),
-    );
-    expect(makeSocket.mock.calls[0]?.[0]).toBe("ws://127.0.0.1:1/ws/pty/pty-1");
-    expect(
-      document.querySelector(".xterm") !== null ||
-        screen.queryByText(/terminal unavailable/i),
-    ).toBeTruthy();
-
-    fireEvent(window, new Event("resize"));
-    await waitFor(() =>
-      expect(
-        sent.some((frame) => {
-          try {
-            return JSON.parse(frame).type === "resize";
-          } catch {
-            return false;
-          }
-        }),
-      ).toBe(true),
-    );
-
-    act(() => {
-      socket?.onmessage?.({
-        data: JSON.stringify({ type: "exit", exit_code: 0 }),
-      });
-    });
-    expect(await screen.findByText(/exited|exit code 0/i)).toBeInTheDocument();
-    act(() => {
-      socket?.onmessage?.({
-        data: JSON.stringify({
-          type: "error",
-          code: "internal_error",
-          message: "pty failed",
-        }),
-      });
-    });
-    expect(await screen.findByText(/pty failed/i)).toBeInTheDocument();
-  });
-
-  it("quick actions show trust badges, approvals and three-way responses", async () => {
-    const user = userEvent.setup();
-    const client = createFakeClient();
-    const onTabChange = vi.fn();
-    renderDrawer(client, { tab: "quick-actions", onTabChange });
-
-    await waitFor(() =>
-      expect(client.http.listQuickActions).toHaveBeenCalledWith(
-        "proj-1",
-        "ws-1",
-      ),
-    );
-    expect(await screen.findByText(/untrusted config/i)).toBeInTheDocument();
-    expect(screen.getAllByText(/trusted/i).length).toBeGreaterThan(0);
-    expect(screen.getByText(/hash changed|hash_changed/i)).toBeInTheDocument();
-
-    await user.click(screen.getByRole("button", { name: /run once/i }));
-    await user.click(screen.getByRole("button", { name: /always trust/i }));
-    await user.click(screen.getByRole("button", { name: /deny/i }));
-    expect(
-      dispatched(client, "action_approval_respond").map(
-        (command) => command.outcome,
-      ),
-    ).toEqual(expect.arrayContaining(["allow_once", "trust_always", "denied"]));
-
-    await user.click(screen.getByRole("button", { name: /^run tests$/i }));
-    expect(dispatched(client, "quick_action_run")[0]).toEqual(
-      expect.objectContaining({
-        action_id: "act-trusted",
-        workspace_id: "ws-1",
-      }),
-    );
-    expect(onTabChange).toHaveBeenCalledWith("terminal");
-  });
-
   it("quick actions HTTP client targets the workspace-scoped endpoint", async () => {
     const fetchImpl = vi.fn(
       async (_url: string) =>
@@ -1788,23 +1823,6 @@ describe("review workbench, queue and attachments", () => {
   });
 });
 
-type SocketRecord = { url: string; protocols: string[] };
-
-function socketHarness(records: SocketRecord[]) {
-  const sockets: PtySocket[] = [];
-  const makeSocket = vi.fn((url: string, protocols: string[]): PtySocket => {
-    records.push({ url, protocols });
-    const socket: PtySocket = {
-      readyState: 1,
-      send: () => {},
-      close: () => {},
-    };
-    sockets.push(socket);
-    return socket;
-  });
-  return { makeSocket, sockets };
-}
-
 /** Dropdowns may be native selects or buttons opening an option list. */
 async function chooseDropdownValue(
   user: ReturnType<typeof userEvent.setup>,
@@ -1915,13 +1933,33 @@ describe("WorkbenchPanel surfaces and Files (Step 4)", () => {
     };
   }
 
-  it("exports the WorkbenchPanel public surface types", () => {
-    const surface: WorkbenchSurface = "files";
-    const props: Partial<WorkbenchPanelProps> = { open: true, tab: surface };
-    expect(props.tab).toBe("files");
+  it("exports the WorkbenchPanel dynamic tab types and hides when empty", () => {
+    const tab: WorkbenchTab = {
+      id: filesTabId("project", "proj-1"),
+      kind: "files",
+      scope: "project",
+      scopeId: "proj-1",
+      title: "Files",
+    };
+    const props: Partial<WorkbenchPanelProps> = {
+      open: true,
+      tabs: [tab],
+      activeTabId: tab.id,
+    };
+    expect(props.tabs?.[0]?.kind).toBe("files");
+
+    const client = createFakeClient();
+    render(
+      <AppProviders>
+        <WorkbenchPanel open tabs={[]} activeTabId={null} client={client} />
+      </AppProviders>,
+    );
+    expect(
+      screen.queryByRole("region", { name: "Workbench panel" }),
+    ).toBeNull();
   });
 
-  it("renders workbench labels, tab order, and close action", async () => {
+  it("renders only opened dynamic tabs, supports close action and omits fixed tabs", async () => {
     const client = createFakeClient();
     const onClose = vi.fn();
     const { container } = renderHarness(client, {
@@ -1933,107 +1971,23 @@ describe("WorkbenchPanel surfaces and Files (Step 4)", () => {
     expect(
       screen.getByRole("region", { name: "Workbench panel" }),
     ).toBeInTheDocument();
-    const tablist = screen.getByRole("tablist", { name: "Workbench surfaces" });
+    const tablist = screen.getByRole("tablist", { name: "Workbench tabs" });
     const tabs = within(tablist)
       .getAllByRole("tab")
       .map((t) => t.textContent?.trim());
-    expect(tabs).toEqual(["Files", "Diff", "Terminal", "Quick actions"]);
+    expect(tabs).toEqual(["Review"]);
+    expect(within(tablist).queryByRole("tab", { name: "Terminal" })).toBeNull();
+    expect(
+      within(tablist).queryByRole("tab", { name: "Quick actions" }),
+    ).toBeNull();
     await userEvent.click(screen.getByRole("button", { name: "Close panel" }));
     expect(onClose).toHaveBeenCalledTimes(1);
-    // section landmark exists
     expect(
       container.querySelector('[aria-label="Workbench panel"]'),
-    ).not.toBeNull();
+    ).toBeNull();
   });
 
-  it("no thread: Files active, Diff/Quick actions disabled with explanation, Terminal disabled when PTY supported", async () => {
-    const client = createFakeClient();
-    render(
-      <AppProviders>
-        <Drawer
-          open
-          client={client}
-          projectId="proj-1"
-          tab="diff"
-          capabilities={descriptor().capabilities}
-          files={{
-            root: "/work/braid",
-            list: vi.fn(async () => fsResponse("/work/braid", [])),
-            read: vi.fn(async () => new Blob(["x"], { type: "text/plain" })),
-          }}
-        />
-      </AppProviders>,
-    );
-
-    const files = screen.getByRole("tab", { name: "Files" });
-    const diff = screen.getByRole("tab", { name: "Diff" });
-    const quick = screen.getByRole("tab", { name: "Quick actions" });
-    const terminal = screen.getByRole("tab", { name: "Terminal" });
-    expect(files).toHaveAttribute("aria-selected", "true");
-    expect(diff).toHaveAttribute("aria-disabled", "true");
-    expect(quick).toHaveAttribute("aria-disabled", "true");
-    expect(terminal).toHaveAttribute("aria-disabled", "true");
-    await userEvent.click(diff);
-    expect(files).toHaveAttribute("aria-selected", "true");
-    expect(
-      screen.getByText("Diff and Quick actions need a thread."),
-    ).toBeInTheDocument();
-  });
-
-  it("no thread and no PTY: Terminal absent, thread-only tabs still present but disabled", async () => {
-    const client = createFakeClient();
-    render(
-      <AppProviders>
-        <Drawer
-          open
-          client={client}
-          projectId="proj-1"
-          tab="files"
-          capabilities={{ ...descriptor().capabilities, supports_pty: false }}
-          files={{
-            root: "/work/braid",
-            list: vi.fn(async () => fsResponse("/work/braid", [])),
-            read: vi.fn(async () => new Blob(["x"], { type: "text/plain" })),
-          }}
-        />
-      </AppProviders>,
-    );
-    expect(screen.queryByRole("tab", { name: "Terminal" })).toBeNull();
-    expect(screen.getByRole("tab", { name: "Diff" })).toHaveAttribute(
-      "aria-disabled",
-      "true",
-    );
-    expect(screen.getByRole("tab", { name: "Quick actions" })).toHaveAttribute(
-      "aria-disabled",
-      "true",
-    );
-  });
-
-  it("with thread: activates requested available tab else Diff; stored terminal without PTY falls back to Diff", async () => {
-    const client = createFakeClient();
-    const { rerender } = renderHarness(client, {
-      tab: "terminal",
-      capabilities: { ...descriptor().capabilities, supports_pty: false },
-    });
-    expect(screen.getByRole("tab", { name: "Diff" })).toHaveAttribute(
-      "aria-selected",
-      "true",
-    );
-    expect(screen.queryByRole("tab", { name: "Terminal" })).toBeNull();
-
-    rerender(
-      harnessElement(client, {
-        tab: "quick-actions",
-        capabilities: descriptor().capabilities,
-      }),
-    );
-    expect(screen.getByRole("tab", { name: "Quick actions" })).toHaveAttribute(
-      "aria-selected",
-      "true",
-    );
-  });
-
-  it("keyboard shortcuts D/T/Q/F switch only when available and focus not editable", async () => {
+  it("keyboard shortcuts D/F open or focus dynamic tabs only when available and outside inputs", async () => {
     const client = createFakeClient();
     renderHarness(client, {
       tab: "diff",
@@ -2045,19 +1999,14 @@ describe("WorkbenchPanel surfaces and Files (Step 4)", () => {
       },
     });
 
-    const q = fireEvent.keyDown(window, { key: "q", cancelable: true });
-    expect(q, "accepted shortcut prevents default").toBe(false);
-    expect(screen.getByRole("tab", { name: "Quick actions" })).toHaveAttribute(
-      "aria-selected",
-      "true",
+    // Removed T/Q shortcuts are ignored and not prevented.
+    expect(fireEvent.keyDown(window, { key: "q", cancelable: true })).toBe(
+      true,
     );
     expect(fireEvent.keyDown(window, { key: "t", cancelable: true })).toBe(
-      false,
+      true,
     );
-    expect(screen.getByRole("tab", { name: "Terminal" })).toHaveAttribute(
-      "aria-selected",
-      "true",
-    );
+
     expect(fireEvent.keyDown(window, { key: "f", cancelable: true })).toBe(
       false,
     );
@@ -2068,7 +2017,7 @@ describe("WorkbenchPanel surfaces and Files (Step 4)", () => {
     expect(fireEvent.keyDown(window, { key: "d", cancelable: true })).toBe(
       false,
     );
-    expect(screen.getByRole("tab", { name: "Diff" })).toHaveAttribute(
+    expect(screen.getByRole("tab", { name: "Review" })).toHaveAttribute(
       "aria-selected",
       "true",
     );
@@ -2077,7 +2026,7 @@ describe("WorkbenchPanel surfaces and Files (Step 4)", () => {
     expect(
       fireEvent.keyDown(window, { key: "f", ctrlKey: true, cancelable: true }),
     ).toBe(true);
-    expect(screen.getByRole("tab", { name: "Diff" })).toHaveAttribute(
+    expect(screen.getByRole("tab", { name: "Review" })).toHaveAttribute(
       "aria-selected",
       "true",
     );
@@ -2087,7 +2036,7 @@ describe("WorkbenchPanel surfaces and Files (Step 4)", () => {
     document.body.appendChild(input);
     input.focus();
     expect(fireEvent.keyDown(input, { key: "f", cancelable: true })).toBe(true);
-    expect(screen.getByRole("tab", { name: "Diff" })).toHaveAttribute(
+    expect(screen.getByRole("tab", { name: "Review" })).toHaveAttribute(
       "aria-selected",
       "true",
     );
@@ -2250,22 +2199,23 @@ describe("WorkbenchPanel surfaces and Files (Step 4)", () => {
     expect(await screen.findByText("hello text")).toBeInTheDocument();
     expect(document.querySelector("pre")?.textContent).toContain("hello text");
 
-    await userEvent.click(screen.getByText("pic.png"));
+    await userEvent.click(screen.getByRole("tab", { name: "Files" }));
+    await userEvent.click(await screen.findByText("pic.png"));
     const img = await screen.findByRole("img", { name: "pic.png" });
     expect(img).toBeInTheDocument();
 
-    await userEvent.click(screen.getByText("bin.dat"));
+    await userEvent.click(screen.getByRole("tab", { name: "Files" }));
+    await userEvent.click(await screen.findByText("bin.dat"));
     expect(
       await screen.findByText("Preview not available for this file type."),
     ).toBeInTheDocument();
-    const download =
-      screen.queryByRole("link", { name: "Download bin.dat" }) ??
-      screen.queryByRole("button", { name: "Download bin.dat" });
-    expect(download, "download control for opaque file").not.toBeNull();
+    const downloads = screen.getAllByRole("link", { name: "Download bin.dat" });
+    expect(downloads.length).toBeGreaterThan(0);
     // no pre/img for octet-stream preview
     expect(screen.queryByRole("img", { name: "bin.dat" })).toBeNull();
 
-    await userEvent.click(screen.getByText("big.txt"));
+    await userEvent.click(screen.getByRole("tab", { name: "Files" }));
+    await userEvent.click(await screen.findByText("big.txt"));
     expect(
       await screen.findByText("File is too large to preview (limit 2 MiB)."),
     ).toBeInTheDocument();
@@ -2290,9 +2240,9 @@ describe("WorkbenchPanel surfaces and Files (Step 4)", () => {
     const header = within(panel).getByRole("toolbar", {
       name: "Workbench header",
     });
-    for (const name of ["Files", "Diff", "Terminal", "Quick actions"]) {
-      expect(within(header).getByRole("tab", { name })).toBeInTheDocument();
-    }
+    expect(
+      within(header).getByRole("tab", { name: "Files" }),
+    ).toBeInTheDocument();
     expect(panel).toHaveAttribute("data-width", "compact");
     const expand = within(header).getByRole("button", { name: "Expand panel" });
     expect(expand).toHaveAttribute("aria-pressed", "false");
@@ -2470,11 +2420,13 @@ describe("WorkbenchPanel surfaces and Files (Step 4)", () => {
     await userEvent.click(
       within(panel).getByRole("button", { name: "app.ts" }),
     );
-    await waitFor(() =>
-      expect(read).toHaveBeenCalledWith("/work/braid/app.ts"),
+    await waitFor(() => expect(read).toHaveBeenCalledWith("app.ts"));
+    expect(within(panel).getByRole("tab", { name: "app.ts" })).toHaveAttribute(
+      "aria-selected",
+      "true",
     );
     expect(
-      await within(panel).findByText("preview:/work/braid/app.ts"),
+      await within(panel).findByText("preview:app.ts"),
     ).toBeInTheDocument();
   });
 
@@ -2597,361 +2549,9 @@ describe("WorkbenchPanel surfaces and Files (Step 4)", () => {
   });
 });
 
-describe("review drawer terminal, quick action and diff behavior", () => {
+describe("review drawer diff behavior", () => {
   beforeEach(() => {
     localStorage.clear();
-  });
-
-  it("terminal forwards the pty token and reuses a running session without creating one", async () => {
-    const client = createFakeClient();
-    client.http.listPtySessions.mockResolvedValue([
-      { session_id: "pty-retained", status: "running" },
-    ]);
-    const records: SocketRecord[] = [];
-    renderHarness(client, {
-      tab: "terminal",
-      makeSocket: socketHarness(records).makeSocket,
-    });
-
-    await waitFor(() =>
-      expect(client.http.listPtySessions).toHaveBeenCalledWith("ws-1"),
-    );
-    expect(client.http.createPtySession).not.toHaveBeenCalled();
-    await waitFor(() =>
-      expect(
-        records.some((record) => record.url.endsWith("/ws/pty/pty-retained")),
-      ).toBe(true),
-    );
-    const retained = records.find((record) =>
-      record.url.endsWith("pty-retained"),
-    );
-    expect(retained?.protocols).toEqual(
-      expect.arrayContaining(["braid.v1", "auth.session-token"]),
-    );
-  });
-
-  it("terminal session switcher attaches a chosen retained session including a quick action session", async () => {
-    const client = createFakeClient();
-    const user = userEvent.setup();
-    client.http.listPtySessions.mockResolvedValue([
-      { session_id: "pty-shell", status: "running" },
-      { session_id: "pty-action", status: "running" },
-    ]);
-    const records: SocketRecord[] = [];
-    renderHarness(client, {
-      tab: "terminal",
-      makeSocket: socketHarness(records).makeSocket,
-    });
-
-    await waitFor(() =>
-      expect(records.some((record) => record.url.endsWith("pty-shell"))).toBe(
-        true,
-      ),
-    );
-    await chooseDropdownValue(user, /session/i, "pty-action");
-    await waitFor(() =>
-      expect(records.some((record) => record.url.endsWith("pty-action"))).toBe(
-        true,
-      ),
-    );
-  });
-
-  it("New terminal opens and attaches a fresh interactive shell", async () => {
-    const client = createFakeClient();
-    const user = userEvent.setup();
-    client.http.listPtySessions.mockResolvedValue([
-      { session_id: "pty-old", status: "running" },
-    ]);
-    client.http.createPtySession.mockResolvedValue({
-      session_id: "pty-fresh",
-      status: "running",
-    });
-    const records: SocketRecord[] = [];
-    renderHarness(client, {
-      tab: "terminal",
-      makeSocket: socketHarness(records).makeSocket,
-    });
-
-    await waitFor(() =>
-      expect(records.some((record) => record.url.endsWith("pty-old"))).toBe(
-        true,
-      ),
-    );
-    await user.click(screen.getByRole("button", { name: /new terminal/i }));
-    await waitFor(() =>
-      expect(client.http.createPtySession).toHaveBeenCalledWith("ws-1"),
-    );
-    await waitFor(() =>
-      expect(records.some((record) => record.url.endsWith("pty-fresh"))).toBe(
-        true,
-      ),
-    );
-  });
-
-  it("Close terminal closes the attached pty session through the host", async () => {
-    const client = createFakeClient();
-    const user = userEvent.setup();
-    client.http.listPtySessions.mockResolvedValue([
-      { session_id: "pty-close", status: "running" },
-    ]);
-    const records: SocketRecord[] = [];
-    renderHarness(client, {
-      tab: "terminal",
-      makeSocket: socketHarness(records).makeSocket,
-    });
-
-    await waitFor(() =>
-      expect(records.some((record) => record.url.endsWith("pty-close"))).toBe(
-        true,
-      ),
-    );
-    await user.click(screen.getByRole("button", { name: /close terminal/i }));
-    await waitFor(() =>
-      expect(client.http.closePtySession).toHaveBeenCalledWith("pty-close"),
-    );
-  });
-
-  it("changing workspace and thread clears a stale quick action terminal session", async () => {
-    const client = createFakeClient();
-    const user = userEvent.setup();
-    const records: SocketRecord[] = [];
-    const mounted = renderHarness(client, {
-      tab: "quick-actions",
-      makeSocket: socketHarness(records).makeSocket,
-    });
-
-    await user.click(
-      await screen.findByRole("button", { name: /^run tests$/i }),
-    );
-    await waitFor(() =>
-      expect(records.some((record) => record.url.endsWith("pty-1"))).toBe(true),
-    );
-
-    client.http.listPtySessions.mockResolvedValue([
-      { session_id: "pty-next", status: "running" },
-    ]);
-    mounted.rerender(
-      harnessElement(client, {
-        tab: "terminal",
-        threadId: "thread-2",
-        workspace: { ...workspaceFixture(), workspace_id: "ws-2" },
-        makeSocket: socketHarness(records).makeSocket,
-      }),
-    );
-
-    const before = records.length;
-    await waitFor(() =>
-      expect(client.http.listPtySessions).toHaveBeenCalledWith("ws-2"),
-    );
-    await waitFor(() =>
-      expect(
-        records.slice(before).some((record) => record.url.endsWith("pty-next")),
-      ).toBe(true),
-    );
-    expect(
-      records.slice(before).some((record) => record.url.endsWith("pty-1")),
-    ).toBe(false);
-  });
-
-  it("terminal stays read-only without creating a pty on gated workspaces", async () => {
-    const cleanedClient = createFakeClient();
-    const cleaned = renderHarness(cleanedClient, {
-      tab: "terminal",
-      workspace: workspaceFixture("worktree", "cleaned"),
-      makeSocket: socketHarness([]).makeSocket,
-    });
-    expect(
-      (await screen.findAllByText(/read.only|unavailable|disabled/i)).length,
-    ).toBeGreaterThan(0);
-    expect(cleanedClient.http.createPtySession).not.toHaveBeenCalled();
-    cleaned.unmount();
-
-    const noPtyClient = createFakeClient();
-    const gated = descriptor();
-    gated.capabilities.supports_pty = false;
-    noPtyClient.store.setHostDescriptor(HOST, gated);
-    renderHarness(noPtyClient, {
-      tab: "terminal",
-      makeSocket: socketHarness([]).makeSocket,
-    });
-    expect(
-      (await screen.findAllByText(/pty|terminal/i)).length,
-    ).toBeGreaterThan(0);
-    expect(screen.getAllByText(/unavailable|disabled/i).length).toBeGreaterThan(
-      0,
-    );
-    expect(noPtyClient.http.createPtySession).not.toHaveBeenCalled();
-  });
-
-  it("an approval-required action keeps Quick actions open with its pending card", async () => {
-    const client = createFakeClient();
-    client.http.listQuickActions.mockResolvedValue({
-      ...quickActions(),
-      pending_approvals: [],
-    });
-    client.submit.mockImplementationOnce(async (command) =>
-      command.method === "quick_action_run"
-        ? ({
-            outcome: "approval_required",
-            workspace_id: "ws-1",
-            approval: pendingApproval(),
-          } as unknown as AnyRecord)
-        : bareResult(String(command.method), command),
-    );
-    const user = userEvent.setup();
-    renderHarness(client, { tab: "quick-actions" });
-
-    await user.click(
-      await screen.findByRole("button", { name: /^run deploy$/i }),
-    );
-    expect(await screen.findByText("npm run test")).toBeInTheDocument();
-    expect(screen.getByRole("tab", { name: /quick actions/i })).toHaveAttribute(
-      "aria-selected",
-      "true",
-    );
-  });
-
-  it("Deny submits denied, drops the card on a store event and never opens Terminal", async () => {
-    const client = createFakeClient();
-    client.submit.mockImplementationOnce(async () => ({
-      approval: { ...pendingApproval(), status: "denied" },
-      workspace_id: "ws-1",
-      pty_session_id: null,
-    }));
-    const onTabChange = vi.fn();
-    const user = userEvent.setup();
-    renderHarness(client, { tab: "quick-actions", onTabChange });
-
-    await user.click(await screen.findByRole("button", { name: /^deny$/i }));
-    await waitFor(() =>
-      expect(dispatched(client, "action_approval_respond")[0]).toEqual(
-        expect.objectContaining({ outcome: "denied" }),
-      ),
-    );
-    act(() => {
-      client.emit({
-        seq: 3,
-        stream_id: HOST,
-        event: {
-          type: "action_approval_resolved",
-          approval: { ...pendingApproval(), status: "denied" },
-          workspace_id: "ws-1",
-          pty_session_id: null,
-        },
-      });
-    });
-    await waitFor(() =>
-      expect(screen.queryByText("npm run test")).not.toBeInTheDocument(),
-    );
-    expect(onTabChange).not.toHaveBeenCalledWith("terminal");
-  });
-
-  it("approval responses attach the returned pty session and show its output", async () => {
-    for (const [button, outcome] of [
-      [/run once/i, "allow_once"],
-      [/always trust/i, "trust_always"],
-    ] as const) {
-      const client = createFakeClient();
-      const user = userEvent.setup();
-      const records: SocketRecord[] = [];
-      const sockets = socketHarness(records);
-      const write = vi.spyOn(Terminal.prototype, "write");
-      client.http.createPtySession.mockResolvedValue({
-        session_id: "pty-fallback",
-        status: "running",
-      });
-      client.submit.mockImplementationOnce(async () => ({
-        approval: {
-          ...pendingApproval(),
-          status:
-            outcome === "trust_always" ? "trusted_always" : "allowed_once",
-        },
-        workspace_id: "ws-1",
-        pty_session_id: "pty-action-output",
-      }));
-      renderHarness(client, {
-        tab: "quick-actions",
-        makeSocket: sockets.makeSocket,
-      });
-
-      await user.click(await screen.findByRole("button", { name: button }));
-      await waitFor(() =>
-        expect(dispatched(client, "action_approval_respond")[0]).toEqual(
-          expect.objectContaining({ outcome }),
-        ),
-      );
-      await waitFor(() =>
-        expect(
-          records.some((record) => record.url.endsWith("pty-action-output")),
-        ).toBe(true),
-      );
-      expect(client.http.createPtySession).not.toHaveBeenCalled();
-      expect(
-        records.some((record) => record.url.endsWith("pty-fallback")),
-      ).toBe(false);
-      act(() => {
-        sockets.sockets.at(-1)?.onmessage?.({
-          data: new Uint8Array(new TextEncoder().encode("action output\r\n")),
-        });
-      });
-      await waitFor(() =>
-        expect(
-          write.mock.calls.some(([data]) =>
-            new TextDecoder()
-              .decode(data as Uint8Array)
-              .includes("action output"),
-          ),
-        ).toBe(true),
-      );
-      write.mockRestore();
-    }
-  });
-
-  it("an approval response without a pty session id stays on Quick actions", async () => {
-    const client = createFakeClient();
-    client.submit.mockImplementationOnce(async () => ({
-      approval: { ...pendingApproval(), status: "allowed_once" },
-      workspace_id: "ws-1",
-      pty_session_id: null,
-    }));
-    const onTabChange = vi.fn();
-    const user = userEvent.setup();
-    renderHarness(client, { tab: "quick-actions", onTabChange });
-
-    await user.click(await screen.findByRole("button", { name: /run once/i }));
-    await waitFor(() =>
-      expect(dispatched(client, "action_approval_respond")).toHaveLength(1),
-    );
-    expect(onTabChange).not.toHaveBeenCalledWith("terminal");
-    expect(screen.getByRole("tab", { name: /quick actions/i })).toHaveAttribute(
-      "aria-selected",
-      "true",
-    );
-  });
-
-  it("quick action trust badges refresh from store version updates without reload", async () => {
-    const client = createFakeClient();
-    renderHarness(client, { tab: "quick-actions" });
-    expect(await screen.findByText(/hash changed/i)).toBeInTheDocument();
-
-    const updated = quickActions();
-    updated.actions = updated.actions.map((action) =>
-      action.action_id === "act-changed"
-        ? { ...action, trust: "trusted" }
-        : action,
-    );
-    client.http.listQuickActions.mockResolvedValue(updated);
-    act(() => {
-      client.emit({
-        seq: 4,
-        stream_id: HOST,
-        event: { type: "quick_actions_updated", workspace_id: "ws-1" },
-      });
-    });
-    await waitFor(() =>
-      expect(screen.queryByText(/hash changed/i)).not.toBeInTheDocument(),
-    );
-    expect(screen.getAllByText(/trusted/i).length).toBeGreaterThan(0);
   });
 
   it("a cleaned workspace waits for checkpoints and views history without live diff requests", async () => {
@@ -3329,25 +2929,6 @@ describe("review drawer terminal, quick action and diff behavior", () => {
     ).toBeGreaterThan(0);
   });
 
-  it("a failed quick action command surfaces a dismissible alert", async () => {
-    const client = createFakeClient();
-    const user = userEvent.setup();
-    client.submit.mockImplementationOnce(async () => {
-      throw new Error("quick action RPC failed");
-    });
-    renderHarness(client, { tab: "quick-actions" });
-
-    await user.click(
-      await screen.findByRole("button", { name: /^run tests$/i }),
-    );
-    const alert = await screen.findByRole("alert");
-    expect(alert).toHaveTextContent(/quick action RPC failed/i);
-    await user.click(within(alert).getByRole("button", { name: /dismiss/i }));
-    await waitFor(() =>
-      expect(screen.queryByRole("alert")).not.toBeInTheDocument(),
-    );
-  });
-
   it("a failed diff command surfaces a dismissible alert", async () => {
     const client = createFakeClient();
     const user = userEvent.setup();
@@ -3368,8 +2949,8 @@ describe("review drawer terminal, quick action and diff behavior", () => {
   });
 });
 
-/** Public behavior for linked Quick Actions, guarded queue edits and undo feedback. */
-describe("quick actions, queued edits and undo feedback", () => {
+/** Public behavior for guarded queue edits and undo feedback. */
+describe("queued edits and undo feedback", () => {
   beforeEach(() => {
     localStorage.clear();
   });
@@ -3381,128 +2962,6 @@ describe("quick actions, queued edits and undo feedback", () => {
       queue_position: 1,
       user_message: { text: "original queued text", attachments: [] },
     });
-
-  it("workspace switch drops stale quick actions before the new load settles", async () => {
-    const client = createFakeClient();
-    client.http.listQuickActions.mockResolvedValueOnce(quickActions());
-    const mounted = renderHarness(client, { tab: "quick-actions" });
-    expect(
-      await screen.findByRole("button", { name: /^run tests$/i }),
-    ).toBeInTheDocument();
-
-    let settleNext: ((response: QuickActionsResponse) => void) | undefined;
-    client.http.listQuickActions.mockImplementationOnce(
-      () =>
-        new Promise<QuickActionsResponse>((resolve) => {
-          settleNext = resolve;
-        }),
-    );
-    mounted.rerender(
-      harnessElement(client, {
-        tab: "quick-actions",
-        workspace: { ...workspaceFixture(), workspace_id: "ws-2" },
-      }),
-    );
-    await waitFor(() =>
-      expect(client.http.listQuickActions).toHaveBeenCalledWith(
-        "proj-1",
-        "ws-2",
-      ),
-    );
-    expect(
-      screen.queryByRole("button", { name: /^run tests$/i }),
-    ).not.toBeInTheDocument();
-    settleNext?.({
-      workspace_id: "ws-2",
-      actions: [],
-      warnings: [],
-      pending_approvals: [],
-    });
-  });
-
-  it("workspace switch clears a stale quick actions error", async () => {
-    const client = createFakeClient();
-    client.http.listQuickActions
-      .mockRejectedValueOnce(new Error("workspace-one failed to load"))
-      .mockResolvedValueOnce(quickActions());
-    const mounted = renderHarness(client, { tab: "quick-actions" });
-    expect(
-      await screen.findByText("workspace-one failed to load"),
-    ).toBeInTheDocument();
-    mounted.rerender(
-      harnessElement(client, {
-        tab: "quick-actions",
-        workspace: { ...workspaceFixture(), workspace_id: "ws-2" },
-      }),
-    );
-    await waitFor(() =>
-      expect(
-        screen.queryByText("workspace-one failed to load"),
-      ).not.toBeInTheDocument(),
-    );
-  });
-
-  it("quick_action_run carries the selected thread id", async () => {
-    const client = createFakeClient();
-    const user = userEvent.setup();
-    renderHarness(client, { tab: "quick-actions" });
-    await user.click(
-      await screen.findByRole("button", { name: /^run tests$/i }),
-    );
-    await waitFor(() =>
-      expect(dispatched(client, "quick_action_run")).toHaveLength(1),
-    );
-    expect(dispatched(client, "quick_action_run")[0]).toEqual(
-      expect.objectContaining({
-        method: "quick_action_run",
-        project_id: "proj-1",
-        workspace_id: "ws-1",
-        thread_id: "thread-1",
-        action_id: "act-trusted",
-      }),
-    );
-  });
-
-  it("disables an in-flight quick action so a double click dispatches once", async () => {
-    const client = createFakeClient();
-    const user = userEvent.setup();
-    let settleRun: ((value: AnyRecord) => void) | undefined;
-    const inFlight = new Promise<AnyRecord>((resolve) => {
-      settleRun = resolve;
-    });
-    const onCommand = vi.fn((command: AnyRecord) =>
-      command.method === "quick_action_run" ? inFlight : client.submit(command),
-    );
-    const runCalls = () =>
-      onCommand.mock.calls.filter(
-        ([command]) => command.method === "quick_action_run",
-      );
-    renderHarness(client, { tab: "quick-actions", onCommand });
-
-    await user.click(
-      await screen.findByRole("button", { name: /^run tests$/i }),
-    );
-    expect(runCalls()).toHaveLength(1);
-    expect(screen.getByRole("button", { name: /^run tests$/i })).toBeDisabled();
-    await user.click(screen.getByRole("button", { name: /^run tests$/i }));
-    expect(runCalls()).toHaveLength(1);
-    settleRun?.({});
-  });
-
-  it("action_approval_respond sends exactly approval_id and outcome", async () => {
-    const client = createFakeClient();
-    const user = userEvent.setup();
-    renderHarness(client, { tab: "quick-actions" });
-    await user.click(await screen.findByRole("button", { name: /^deny$/i }));
-    await waitFor(() =>
-      expect(dispatched(client, "action_approval_respond")).toHaveLength(1),
-    );
-    expect(dispatched(client, "action_approval_respond")[0]).toEqual({
-      method: "action_approval_respond",
-      approval_id: "appr-1",
-      outcome: "denied",
-    });
-  });
 
   it("a failing undo is announced through the drawer error banner", async () => {
     const client = createFakeClient();
@@ -3954,8 +3413,8 @@ describe("session detail file-change evidence and Open diff", () => {
       name: "Workbench panel",
     });
     expect(
-      within(drawer).getByRole("tab", { name: /diff/i }),
-      "review drawer on the Diff tab",
+      within(drawer).getByRole("tab", { name: /review/i }),
+      "review drawer on the Review tab",
     ).toHaveAttribute("aria-selected", "true");
     expect(
       within(drawer).getAllByText(/src\/app\.ts/).length,
@@ -4005,8 +3464,8 @@ describe("session detail file-change evidence and Open diff", () => {
       name: "Workbench panel",
     });
     expect(
-      within(drawer).getByRole("tab", { name: /diff/i }),
-      "review drawer on the Diff tab",
+      within(drawer).getByRole("tab", { name: /review/i }),
+      "review drawer on the Review tab",
     ).toHaveAttribute("aria-selected", "true");
     expect(
       drawer,
@@ -4267,8 +3726,11 @@ describe("session detail file-change evidence and Open diff", () => {
     await waitFor(() =>
       expect(client.http.getBlob).toHaveBeenCalledWith("blob-evidence-1"),
     );
+    const panel = await screen.findByRole("region", {
+      name: "Workbench panel",
+    });
     expect(
-      await within(blobEntry).findByText(/blob-evidence-result-marker/i),
+      await within(panel).findByText(/blob-evidence-result-marker/i),
     ).toBeInTheDocument();
   });
 });

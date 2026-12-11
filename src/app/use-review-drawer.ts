@@ -1,20 +1,37 @@
 import { NO_PROJECT_ID } from "@braid/client-runtime";
 import type {
+  AttachmentInfo,
   FileSearchResponse,
   FsListResponse,
   Project,
   Thread,
+  ToolCallProgress,
   Workspace,
 } from "@braid/protocol-ts";
-import { useMemo, useState } from "react";
-import type { FilesSource } from "../features/review";
+import { useCallback, useMemo, useState } from "react";
+import {
+  attachmentTabId,
+  blobTabId,
+  diffTabId,
+  EMPTY_TAB_STATE,
+  type FilesSource,
+  type FileTabScope,
+  filesTabId,
+  fileTabId,
+  keepOnlyTab,
+  normalizeTabFilePath,
+  removeTab,
+  removeTabsToRight,
+  type ScopedTabState,
+  subagentTabId,
+  tabFileBaseName,
+  toolTabId,
+  upsertTab,
+  type WorkbenchTab,
+} from "../features/review";
 
 type DrawerClient = {
-  store: {
-    setPreferences: (value: {
-      drawer?: { open?: boolean; tab?: string };
-    }) => void;
-  };
+  hostId?: string;
   http: {
     listFs?: (path?: string) => Promise<FsListResponse>;
     getProjectFile?: (projectId: string, path: string) => Promise<Blob>;
@@ -31,33 +48,61 @@ type DrawerClient = {
 };
 
 export type ReviewDrawer = {
+  /** Active dynamic tabs for the current thread or project draft. */
+  tabs: WorkbenchTab[];
+  activeTabId: string | null;
+  activeTab: WorkbenchTab | null;
+  /** Whether the right-hand panel is currently open (`tabs.length > 0`). */
   drawerOpen: boolean;
-  drawerTab: string;
   drawerExpanded: boolean;
-  focusedDiffPath: string | null;
-  focusedPtySession: string | null;
-  setFocusedPtySession: (sessionId: string | null) => void;
   drawerProjectId: string | null;
+  /** True only when not on a host tool page and at least one tab is open. */
   drawerTargetVisible: boolean;
+  /** Whether the Files button can open a file tree in this context. */
+  canOpenFiles: boolean;
+  /** Whether the Review (git diff) button can open a diff tab in this context. */
+  canOpenDiff: boolean;
+  /** Active tab is the Diff tab (used for top-bar pressed state). */
+  diffActive: boolean;
+  /** Active tab is the Files tree tab (used for top-bar pressed state). */
+  filesActive: boolean;
   drawerFiles: FilesSource | undefined;
-  toggleDrawer: () => void;
-  changeDrawerTab: (tab: string) => void;
-  openDiff: (path: string) => void;
-  openTerminalSession: (sessionId: string) => void;
+  activateTab: (tabId: string) => void;
+  closeTab: (tabId: string) => void;
+  closeOtherTabs: (tabId: string) => void;
+  closeTabsToRight: (tabId: string) => void;
+  closeAllTabs: () => void;
+  /** Top-bar Review toggle: opens/focuses Diff, or closes if it's the sole active tab. */
+  toggleReviewTab: () => void;
+  /** Top-bar Files toggle: opens/focuses Files, or closes if it's the sole active tab. */
+  toggleFilesTab: () => void;
+  /** Opens or focuses the Diff tab, optionally focusing a specific changed path. */
+  openDiff: (path?: string | null, checkpointId?: string | null) => void;
+  /** Opens or focuses the Files tree tab. */
+  openFiles: () => void;
+  /** Opens or focuses a single-file viewer tab for a workspace or project path. */
+  openFile: (path: string, line?: number | null) => void;
+  /** Opens or focuses a subagent run tab without replacing the main timeline. */
+  openSubagent: (subagentId: string, title?: string) => void;
+  /** Opens or focuses a tool-call inspector tab. */
+  openToolCall: (tool: ToolCallProgress, title?: string) => void;
+  /** Opens or focuses a spilled blob output tab. */
+  openBlob: (sha256: string, title: string) => void;
+  /** Opens or focuses an attachment preview tab. */
+  openAttachment: (attachment: AttachmentInfo) => void;
   toggleDrawerWidth: () => void;
-  openSurface: (tab: string) => void;
   closeNarrowDrawer: () => void;
 };
 
 /**
- * Owns the review drawer: the stored open flag and tab, the widened width, the
- * file or terminal the drawer was asked to focus, and the confined file surface
- * it browses. The drawer is the only consumer, so its transient focus state
- * never has to live beside the thread selection.
+ * Owns the dynamic right-hand multi-tab workbench state.
+ *
+ * Tabs are strictly dynamic (no fixed/pinned surfaces), isolated per thread
+ * (or per project while composing a draft), and kept in memory only for the
+ * current runtime session so reloading starts clean with the panel hidden.
  */
 export function useReviewDrawer(input: {
   client: DrawerClient;
-  preferences: { drawer?: { open?: boolean; tab?: string } };
   toolPage: unknown;
   selectedThread: Thread | undefined;
   selectedProjectId: string | null;
@@ -75,108 +120,80 @@ export function useReviewDrawer(input: {
     drawerPanelRef,
     expandedDrawerPercent,
     knownProjects,
-    preferences,
     selectedProjectId,
     selectedThread,
     toolPage,
     workspace,
   } = input;
-  const drawerOpen = preferences.drawer?.open ?? false;
-  const drawerTab = preferences.drawer?.tab ?? "diff";
+
+  const [tabsByScope, setTabsByScope] = useState<
+    Record<string, ScopedTabState>
+  >({});
   const [drawerExpanded, setDrawerExpanded] = useState(false);
-  /** Changed file a tool row asked the review drawer to reveal. */
-  const [focusedDiffPath, setFocusedDiffPath] = useState<string | null>(null);
-  /** Retained setup PTY a timeline row asked the Terminal tab to attach. */
-  const [focusedPtySession, setFocusedPtySession] = useState<string | null>(
-    null,
-  );
 
-  const toggleDrawer = () => {
-    if (drawerOpen) {
-      setFocusedDiffPath(null);
-      setFocusedPtySession(null);
-    }
-    client.store.setPreferences({
-      drawer: { open: !drawerOpen, tab: drawerTab },
-    });
-  };
-
-  const changeDrawerTab = (tab: string) => {
-    if (tab !== "diff") {
-      setFocusedDiffPath(null);
-    }
-    client.store.setPreferences({ drawer: { tab } });
-  };
-
-  /** Opens the drawer on the Diff tab with one changed file in focus. */
-  const openDiff = (path: string) => {
-    setFocusedDiffPath(path);
-    client.store.setPreferences({ drawer: { open: true, tab: "diff" } });
-  };
-
-  /**
-   * Opens the drawer's Terminal tab on a retained session a timeline row named,
-   * so a worktree setup PTY reuses the drawer's single terminal surface.
-   */
-  const openTerminalSession = (sessionId: string) => {
-    setFocusedPtySession(sessionId);
-    client.store.setPreferences({ drawer: { open: true, tab: "terminal" } });
-  };
-
-  /** Widens or restores the review panel from its header control. */
-  const toggleDrawerWidth = () => {
-    const next = !drawerExpanded;
-    setDrawerExpanded(next);
-    drawerPanelRef.current?.resize(
-      `${next ? expandedDrawerPercent : defaultDrawerPercent}%`,
-    );
-  };
-
-  /** Opens one workbench surface through the stored drawer preference. */
-  const openSurface = (tab: string) => {
-    changeDrawerTab(tab);
-    client.store.setPreferences({ drawer: { open: true } });
-  };
-
-  const closeNarrowDrawer = () => {
-    client.store.setPreferences({ drawer: { open: false, tab: drawerTab } });
-  };
-
-  // The panel follows the selected thread when there is one and otherwise the
-  // selected project, so a draft can browse the project root before a thread
-  // exists. The hidden No Project space and a tool page keep it closed.
+  const hostKey = client.hostId ?? "local";
   const drawerProjectId =
     selectedThread?.project_id ?? selectedProjectId ?? null;
-  const drawerTargetVisible =
-    toolPage === null &&
-    drawerOpen &&
-    drawerProjectId !== null &&
-    drawerProjectId !== NO_PROJECT_ID;
-  const drawerFilesRoot =
-    workspace?.worktree_path ||
-    knownProjects.find((project) => project.project_id === drawerProjectId)
-      ?.root_path ||
-    "";
+  const hasRealProject =
+    drawerProjectId !== null && drawerProjectId !== NO_PROJECT_ID;
+
+  // Every thread (including No Project threads) gets its own isolated tab stack
+  // so subagents, tools and attachments can open beside the timeline. Drafts
+  // without a thread isolate by real project so Files/File tabs stay scoped.
+  const scopeKey = selectedThread
+    ? `thread:${hostKey}:${selectedThread.thread_id}`
+    : hasRealProject && drawerProjectId
+      ? `draft:${hostKey}:${drawerProjectId}`
+      : null;
+
+  const scopedState = scopeKey
+    ? (tabsByScope[scopeKey] ?? EMPTY_TAB_STATE)
+    : EMPTY_TAB_STATE;
+  const { tabs, activeTabId } = scopedState;
+  const activeTab = useMemo(
+    () =>
+      tabs.find((tab) => tab.id === activeTabId) ??
+      (tabs.length > 0 ? tabs[tabs.length - 1] : null),
+    [activeTabId, tabs],
+  );
+
+  const drawerOpen = tabs.length > 0;
+  const drawerTargetVisible = toolPage === null && drawerOpen;
+
+  const drawerFilesRoot = hasRealProject
+    ? workspace?.worktree_path ||
+      knownProjects.find((project) => project.project_id === drawerProjectId)
+        ?.root_path ||
+      ""
+    : "";
+  const drawerWorkspaceId =
+    hasRealProject && workspace?.workspace_id && workspace.worktree_path
+      ? workspace.workspace_id
+      : "";
+  const fileScope: FileTabScope | null = drawerWorkspaceId
+    ? "workspace"
+    : hasRealProject && drawerProjectId
+      ? "project"
+      : null;
+  const fileScopeId =
+    fileScope === "workspace"
+      ? drawerWorkspaceId
+      : fileScope === "project"
+        ? (drawerProjectId ?? "")
+        : "";
+
   const listFs = client.http.listFs;
   const projectFileRead = client.http.getProjectFile;
   const workspaceFileRead = client.http.getWorkspaceFile;
   const workspaceSearch = client.http.searchWorkspaceFiles;
   const projectSearch = client.http.searchProjectFiles;
-  const drawerWorkspaceId =
-    workspace?.workspace_id && workspace.worktree_path
-      ? workspace.workspace_id
-      : "";
-  const drawerFiles = useMemo(() => {
-    if (!drawerTargetVisible || !drawerFilesRoot || !listFs) {
+
+  const drawerFiles = useMemo<FilesSource | undefined>(() => {
+    if (!hasRealProject || !drawerFilesRoot || !listFs) {
       return undefined;
     }
     const root = drawerFilesRoot.replace(/\/+$/, "") || drawerFilesRoot;
-    const relativePath = (path: string) => {
-      if (path === root) {
-        return "";
-      }
-      return path.startsWith(`${root}/`) ? path.slice(root.length + 1) : path;
-    };
+    const relativePath = (path: string) => normalizeTabFilePath(path, root);
     return {
       root: drawerFilesRoot,
       list: (path?: string) => listFs(path),
@@ -200,8 +217,8 @@ export function useReviewDrawer(input: {
   }, [
     drawerFilesRoot,
     drawerProjectId,
-    drawerTargetVisible,
     drawerWorkspaceId,
+    hasRealProject,
     listFs,
     projectFileRead,
     projectSearch,
@@ -209,22 +226,290 @@ export function useReviewDrawer(input: {
     workspaceSearch,
   ]);
 
+  const canOpenFiles = Boolean(fileScope && fileScopeId && drawerFiles);
+  const canOpenDiff = Boolean(
+    hasRealProject && selectedThread && workspace?.workspace_id,
+  );
+
+  const updateCurrentScope = useCallback(
+    (updater: (current: ScopedTabState) => ScopedTabState) => {
+      if (!scopeKey) {
+        return;
+      }
+      setTabsByScope((previous) => {
+        const current = previous[scopeKey] ?? EMPTY_TAB_STATE;
+        const next = updater(current);
+        if (next === current) {
+          return previous;
+        }
+        if (next.tabs.length === 0) {
+          if (!(scopeKey in previous)) {
+            return previous;
+          }
+          const copy = { ...previous };
+          delete copy[scopeKey];
+          return copy;
+        }
+        return { ...previous, [scopeKey]: next };
+      });
+    },
+    [scopeKey],
+  );
+
+  const activateTab = useCallback(
+    (tabId: string) => {
+      updateCurrentScope((current) =>
+        current.tabs.some((tab) => tab.id === tabId)
+          ? { ...current, activeTabId: tabId }
+          : current,
+      );
+    },
+    [updateCurrentScope],
+  );
+
+  const closeTab = useCallback(
+    (tabId: string) => {
+      updateCurrentScope((current) => removeTab(current, tabId));
+    },
+    [updateCurrentScope],
+  );
+
+  const closeOtherTabs = useCallback(
+    (tabId: string) => {
+      updateCurrentScope((current) => keepOnlyTab(current, tabId));
+    },
+    [updateCurrentScope],
+  );
+
+  const closeTabsToRight = useCallback(
+    (tabId: string) => {
+      updateCurrentScope((current) => removeTabsToRight(current, tabId));
+    },
+    [updateCurrentScope],
+  );
+
+  const closeAllTabs = useCallback(() => {
+    updateCurrentScope(() => EMPTY_TAB_STATE);
+  }, [updateCurrentScope]);
+
+  const openDiff = useCallback(
+    (path?: string | null, checkpointId?: string | null) => {
+      if (!canOpenDiff || !workspace) {
+        return;
+      }
+      const normalized =
+        path && drawerFilesRoot
+          ? normalizeTabFilePath(path, drawerFilesRoot)
+          : (path ?? null);
+      updateCurrentScope((current) =>
+        upsertTab(current, {
+          id: diffTabId(workspace.workspace_id),
+          kind: "diff",
+          workspaceId: workspace.workspace_id,
+          title: "Review",
+          focusPath: normalized,
+          checkpointId: checkpointId ?? undefined,
+          focusNonce: 1,
+        }),
+      );
+    },
+    [canOpenDiff, drawerFilesRoot, updateCurrentScope, workspace],
+  );
+
+  const openFiles = useCallback(() => {
+    if (!canOpenFiles || !fileScope || !fileScopeId) {
+      return;
+    }
+    updateCurrentScope((current) =>
+      upsertTab(current, {
+        id: filesTabId(fileScope, fileScopeId),
+        kind: "files",
+        scope: fileScope,
+        scopeId: fileScopeId,
+        title: "Files",
+      }),
+    );
+  }, [canOpenFiles, fileScope, fileScopeId, updateCurrentScope]);
+
+  const openFile = useCallback(
+    (rawPath: string, line?: number | null) => {
+      if (!fileScope || !fileScopeId) {
+        return;
+      }
+      const normalized = normalizeTabFilePath(rawPath, drawerFilesRoot);
+      if (!normalized) {
+        return;
+      }
+      updateCurrentScope((current) =>
+        upsertTab(current, {
+          id: fileTabId(fileScope, fileScopeId, normalized),
+          kind: "file",
+          scope: fileScope,
+          scopeId: fileScopeId,
+          path: normalized,
+          title: tabFileBaseName(normalized),
+          line: line ?? undefined,
+        }),
+      );
+    },
+    [drawerFilesRoot, fileScope, fileScopeId, updateCurrentScope],
+  );
+
+  const openSubagent = useCallback(
+    (subagentId: string, title?: string) => {
+      if (!selectedThread || !subagentId) {
+        return;
+      }
+      updateCurrentScope((current) =>
+        upsertTab(current, {
+          id: subagentTabId(selectedThread.thread_id, subagentId),
+          kind: "subagent",
+          threadId: selectedThread.thread_id,
+          subagentId,
+          title: title?.trim() || subagentId,
+        }),
+      );
+    },
+    [selectedThread, updateCurrentScope],
+  );
+
+  const openToolCall = useCallback(
+    (tool: ToolCallProgress, title?: string) => {
+      if (!selectedThread || !tool.tool_call_id) {
+        return;
+      }
+      const label =
+        title?.trim() ||
+        tool.title?.trim() ||
+        tool.name?.trim() ||
+        tool.tool_call_id;
+      updateCurrentScope((current) =>
+        upsertTab(current, {
+          id: toolTabId(selectedThread.thread_id, tool.tool_call_id),
+          kind: "tool",
+          threadId: selectedThread.thread_id,
+          toolCallId: tool.tool_call_id,
+          title: label,
+          tool,
+        }),
+      );
+    },
+    [selectedThread, updateCurrentScope],
+  );
+
+  const openBlob = useCallback(
+    (sha256: string, title: string) => {
+      if (!selectedThread || !sha256) {
+        return;
+      }
+      updateCurrentScope((current) =>
+        upsertTab(current, {
+          id: blobTabId(selectedThread.thread_id, sha256),
+          kind: "blob",
+          threadId: selectedThread.thread_id,
+          sha256,
+          title: title.trim() || "Output",
+        }),
+      );
+    },
+    [selectedThread, updateCurrentScope],
+  );
+
+  const openAttachment = useCallback(
+    (attachment: AttachmentInfo) => {
+      if (!selectedThread || !attachment.attachment_id) {
+        return;
+      }
+      updateCurrentScope((current) =>
+        upsertTab(current, {
+          id: attachmentTabId(
+            selectedThread.thread_id,
+            attachment.attachment_id,
+          ),
+          kind: "attachment",
+          threadId: selectedThread.thread_id,
+          attachmentId: attachment.attachment_id,
+          title: attachment.name || attachment.attachment_id,
+          attachment,
+        }),
+      );
+    },
+    [selectedThread, updateCurrentScope],
+  );
+
+  const toggleReviewTab = useCallback(() => {
+    if (!canOpenDiff || !workspace) {
+      return;
+    }
+    const targetId = diffTabId(workspace.workspace_id);
+    if (tabs.length === 1 && activeTab?.id === targetId) {
+      closeTab(targetId);
+      return;
+    }
+    openDiff();
+  }, [activeTab?.id, canOpenDiff, closeTab, openDiff, tabs.length, workspace]);
+
+  const toggleFilesTab = useCallback(() => {
+    if (!canOpenFiles || !fileScope || !fileScopeId) {
+      return;
+    }
+    const targetId = filesTabId(fileScope, fileScopeId);
+    if (tabs.length === 1 && activeTab?.id === targetId) {
+      closeTab(targetId);
+      return;
+    }
+    openFiles();
+  }, [
+    activeTab?.id,
+    canOpenFiles,
+    closeTab,
+    fileScope,
+    fileScopeId,
+    openFiles,
+    tabs.length,
+  ]);
+
+  const toggleDrawerWidth = useCallback(() => {
+    setDrawerExpanded((current) => {
+      const next = !current;
+      drawerPanelRef.current?.resize(
+        `${next ? expandedDrawerPercent : defaultDrawerPercent}%`,
+      );
+      return next;
+    });
+  }, [defaultDrawerPercent, drawerPanelRef, expandedDrawerPercent]);
+
+  const diffActive = drawerTargetVisible && activeTab?.kind === "diff";
+  const filesActive = drawerTargetVisible && activeTab?.kind === "files";
+
   return {
+    tabs,
+    activeTabId: activeTab?.id ?? null,
+    activeTab,
     drawerOpen,
-    drawerTab,
     drawerExpanded,
-    focusedDiffPath,
-    focusedPtySession,
-    setFocusedPtySession,
     drawerProjectId,
     drawerTargetVisible,
+    canOpenFiles,
+    canOpenDiff,
+    diffActive,
+    filesActive,
     drawerFiles,
-    toggleDrawer,
-    changeDrawerTab,
+    activateTab,
+    closeTab,
+    closeOtherTabs,
+    closeTabsToRight,
+    closeAllTabs,
+    toggleReviewTab,
+    toggleFilesTab,
     openDiff,
-    openTerminalSession,
+    openFiles,
+    openFile,
+    openSubagent,
+    openToolCall,
+    openBlob,
+    openAttachment,
     toggleDrawerWidth,
-    openSurface,
-    closeNarrowDrawer,
+    closeNarrowDrawer: closeAllTabs,
   };
 }

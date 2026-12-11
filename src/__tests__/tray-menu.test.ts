@@ -129,11 +129,6 @@ describe("tray action planner", () => {
   // REQ-004/AC-004, REQ-005/AC-005, REQ-006/AC-006, REQ-007/AC-007.
   it("planner_maps_every_routable_action_to_its_intent", () => {
     const cases: Array<{ action: TrayAction; expected: unknown }> = [
-      { action: { kind: "approvals_open" }, expected: { kind: "open_inbox" } },
-      {
-        action: { kind: "approvals_host", hostId: "hostB" },
-        expected: { kind: "open_host_inbox", hostId: "hostB" },
-      },
       {
         action: { kind: "host", hostId: "hostB" },
         expected: { kind: "select_host", hostId: "hostB" },
@@ -158,10 +153,6 @@ describe("tray action planner", () => {
     for (const { action, expected } of cases) {
       expect(planTrayAction(action), action.kind).toEqual(expected);
     }
-
-    const inbox = planTrayAction({ kind: "approvals_open" });
-    expect(inbox).toEqual({ kind: "open_inbox" });
-    expect(inbox).not.toHaveProperty("hostId");
   });
 
   // REQ-007/AC-007, REQ-008/AC-008: native and unknown kinds are not routed.

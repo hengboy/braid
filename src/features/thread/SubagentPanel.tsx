@@ -27,7 +27,9 @@ export type SubagentPanelProps = {
   run?: SubagentSummary;
   items: SubagentItem[];
   approvals: Approval[];
-  onClose: () => void;
+  onClose?: () => void;
+  /** When embedded inside a dynamic workbench tab, hides the back button and yields primary scroll. */
+  embedded?: boolean;
   onCommand?: (command: Record<string, unknown>) => unknown;
   /** Reads the authoritative item history and applies it to the client store. */
   onLoadHistory?: (threadId: string, subagentId: string) => Promise<unknown>;
@@ -81,6 +83,7 @@ export function SubagentPanel({
   items,
   approvals,
   onClose,
+  embedded = false,
   onCommand,
   onLoadHistory,
   onGetBlob,
@@ -256,15 +259,17 @@ export function SubagentPanel({
       className="flex min-h-0 min-w-0 flex-1 flex-col"
     >
       <div className="flex min-w-0 flex-wrap items-center gap-2 border-b border-border px-4 py-2">
-        <Button
-          size="sm"
-          variant="ghost"
-          aria-label="Back to thread timeline"
-          onClick={onClose}
-        >
-          <ArrowLeft aria-hidden="true" className="size-3.5" />
-          Back
-        </Button>
+        {!embedded && onClose ? (
+          <Button
+            size="sm"
+            variant="ghost"
+            aria-label="Back to thread timeline"
+            onClick={onClose}
+          >
+            <ArrowLeft aria-hidden="true" className="size-3.5" />
+            Back
+          </Button>
+        ) : null}
         <AgentLogo
           providerId={run?.provider ?? ""}
           className="size-4 shrink-0 text-muted-foreground"
@@ -353,8 +358,10 @@ export function SubagentPanel({
 
       <div
         ref={scrollRef}
-        data-testid="virtual-timeline-scroll"
-        data-primary-scroll="true"
+        data-testid={
+          embedded ? "subagent-tab-scroll" : "virtual-timeline-scroll"
+        }
+        data-primary-scroll={embedded ? undefined : "true"}
         className="min-h-0 flex-1 overflow-y-auto overscroll-y-none px-4 py-2"
       >
         {items.length === 0 ? (

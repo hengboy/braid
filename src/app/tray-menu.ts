@@ -16,8 +16,6 @@ export const MAX_TRAY_LABEL_CHARS = 60;
 
 /** Workbench action one tray menu entry requests. */
 export type TrayIntent =
-  | { kind: "open_inbox" }
-  | { kind: "open_host_inbox"; hostId: string }
   | { kind: "select_host"; hostId: string }
   | { kind: "add_host" }
   | { kind: "open_thread"; hostId: string; projectId: string; threadId: string }
@@ -85,10 +83,6 @@ export function buildTrayMenuModel(input: TrayMenuInput): TrayMenuModel {
  */
 export function planTrayAction(action: TrayAction): TrayIntent | null {
   switch (action.kind) {
-    case "approvals_open":
-      return { kind: "open_inbox" };
-    case "approvals_host":
-      return { kind: "open_host_inbox", hostId: action.hostId };
     case "host":
       return { kind: "select_host", hostId: action.hostId };
     case "add_host":

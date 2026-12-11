@@ -6,9 +6,36 @@ export type {
 export { DiffViewer } from "./DiffViewer";
 export type { FilesPanelProps, FilesSource } from "./FilesPanel";
 export { FilesPanel } from "./FilesPanel";
-export type { QuickActionsPanelProps } from "./QuickActionsPanel";
-export { QuickActionsPanel } from "./QuickActionsPanel";
-export type { TerminalPaneProps } from "./TerminalPane";
-export { TerminalPane } from "./TerminalPane";
-export type { WorkbenchPanelProps, WorkbenchSurface } from "./WorkbenchPanel";
-export { WorkbenchPanel } from "./WorkbenchPanel";
+export type { FileViewerPaneProps } from "./FileViewerPane";
+export { FileViewerPane } from "./FileViewerPane";
+export type { BlobViewerPaneProps, ToolCallPaneProps } from "./ToolCallPane";
+export { BlobViewerPane, ToolCallPane } from "./ToolCallPane";
+export {
+  type AttachmentTab,
+  attachmentTabId,
+  type BlobTab,
+  blobTabId,
+  type DiffTab,
+  diffTabId,
+  EMPTY_TAB_STATE,
+  type FilesTab,
+  type FileTab,
+  type FileTabScope,
+  filesTabId,
+  fileTabId,
+  keepOnlyTab,
+  normalizeTabFilePath,
+  removeTab,
+  removeTabsToRight,
+  type ScopedTabState,
+  type SubagentTab,
+  subagentTabId,
+  type ToolTab,
+  tabFileBaseName,
+  toolTabId,
+  upsertTab,
+  type WorkbenchTab,
+  type WorkbenchTabKind,
+} from "./tabs";
+export type { SubagentTabMeta, WorkbenchPanelProps } from "./WorkbenchPanel";
+export { readDiffView, WorkbenchPanel } from "./WorkbenchPanel";

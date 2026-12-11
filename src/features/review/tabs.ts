@@ -1,0 +1,277 @@
+import type { AttachmentInfo, ToolCallProgress } from "@braid/protocol-ts";
+
+/** Scope that backs a file tree or single-file viewer tab. */
+export type FileTabScope = "workspace" | "project";
+
+/** Git working-tree / checkpoint diff tab, unique per workspace. */
+export type DiffTab = {
+  id: string;
+  kind: "diff";
+  workspaceId: string;
+  title: string;
+  focusPath?: string | null;
+  checkpointId?: string | null;
+  /** Monotonic counter so re-clicking the same diff path re-scrolls to it. */
+  focusNonce?: number;
+};
+
+/** Read-only workspace or project file tree tab, unique per scope. */
+export type FilesTab = {
+  id: string;
+  kind: "files";
+  scope: FileTabScope;
+  scopeId: string;
+  title: string;
+};
+
+/** Single file viewer tab, unique per scope + normalized relative path. */
+export type FileTab = {
+  id: string;
+  kind: "file";
+  scope: FileTabScope;
+  scopeId: string;
+  path: string;
+  title: string;
+  line?: number | null;
+};
+
+/** Child subagent run tab, unique per thread + subagent id. */
+export type SubagentTab = {
+  id: string;
+  kind: "subagent";
+  threadId: string;
+  subagentId: string;
+  title: string;
+};
+
+/** Expanded tool-call inspector tab, unique per thread + tool call id. */
+export type ToolTab = {
+  id: string;
+  kind: "tool";
+  threadId: string;
+  toolCallId: string;
+  title: string;
+  tool?: ToolCallProgress;
+};
+
+/** Spilled blob output viewer tab, unique per thread + content digest. */
+export type BlobTab = {
+  id: string;
+  kind: "blob";
+  threadId: string;
+  sha256: string;
+  title: string;
+};
+
+/** Attachment preview tab, unique per thread + attachment id. */
+export type AttachmentTab = {
+  id: string;
+  kind: "attachment";
+  threadId: string;
+  attachmentId: string;
+  title: string;
+  attachment?: AttachmentInfo;
+};
+
+/** Every dynamic tab the right-hand workbench panel can host. */
+export type WorkbenchTab =
+  | DiffTab
+  | FilesTab
+  | FileTab
+  | SubagentTab
+  | ToolTab
+  | BlobTab
+  | AttachmentTab;
+
+export type WorkbenchTabKind = WorkbenchTab["kind"];
+
+/** Normalizes a file path relative to an optional scope root for tab identity. */
+export function normalizeTabFilePath(
+  rawPath: string,
+  root?: string | null,
+): string {
+  const trimmed = rawPath.trim().replace(/\\/g, "/");
+  if (!trimmed) {
+    return "";
+  }
+  const cleanRoot = root?.trim().replace(/\\/g, "/").replace(/\/+$/, "") ?? "";
+  let relative = trimmed;
+  if (cleanRoot) {
+    if (relative === cleanRoot) {
+      relative = "";
+    } else if (relative.startsWith(`${cleanRoot}/`)) {
+      relative = relative.slice(cleanRoot.length + 1);
+    }
+  }
+  relative = relative.replace(/^\.\//, "");
+  return relative;
+}
+
+/** Short display label derived from the last segment of a file path. */
+export function tabFileBaseName(path: string): string {
+  const parts = path.split("/").filter(Boolean);
+  return parts.pop() ?? path;
+}
+
+export function diffTabId(workspaceId: string): string {
+  return `diff:${workspaceId}`;
+}
+
+export function filesTabId(scope: FileTabScope, scopeId: string): string {
+  return `files:${scope}:${scopeId}`;
+}
+
+export function fileTabId(
+  scope: FileTabScope,
+  scopeId: string,
+  normalizedPath: string,
+): string {
+  return `file:${scope}:${scopeId}:${normalizedPath}`;
+}
+
+export function subagentTabId(threadId: string, subagentId: string): string {
+  return `subagent:${threadId}:${subagentId}`;
+}
+
+export function toolTabId(threadId: string, toolCallId: string): string {
+  return `tool:${threadId}:${toolCallId}`;
+}
+
+export function blobTabId(threadId: string, sha256: string): string {
+  return `blob:${threadId}:${sha256}`;
+}
+
+export function attachmentTabId(
+  threadId: string,
+  attachmentId: string,
+): string {
+  return `attachment:${threadId}:${attachmentId}`;
+}
+
+/** Per-scope in-memory tab list and active selection. */
+export type ScopedTabState = {
+  tabs: WorkbenchTab[];
+  activeTabId: string | null;
+};
+
+export const EMPTY_TAB_STATE: ScopedTabState = {
+  tabs: [],
+  activeTabId: null,
+};
+
+/**
+ * Inserts a new dynamic tab or reuses the existing tab with the same unique
+ * `id`, updating its focus/payload fields in place and activating it.
+ */
+export function upsertTab(
+  current: ScopedTabState,
+  incoming: WorkbenchTab,
+): ScopedTabState {
+  const existingIndex = current.tabs.findIndex((tab) => tab.id === incoming.id);
+  if (existingIndex === -1) {
+    return {
+      tabs: [...current.tabs, incoming],
+      activeTabId: incoming.id,
+    };
+  }
+  const existing = current.tabs[existingIndex];
+  const merged = mergeTab(existing, incoming);
+  const nextTabs = [...current.tabs];
+  nextTabs[existingIndex] = merged;
+  return {
+    tabs: nextTabs,
+    activeTabId: merged.id,
+  };
+}
+
+function mergeTab(
+  existing: WorkbenchTab,
+  incoming: WorkbenchTab,
+): WorkbenchTab {
+  if (existing.kind === "diff" && incoming.kind === "diff") {
+    return {
+      ...existing,
+      ...incoming,
+      focusPath:
+        incoming.focusPath !== undefined
+          ? incoming.focusPath
+          : existing.focusPath,
+      checkpointId:
+        incoming.checkpointId !== undefined
+          ? incoming.checkpointId
+          : existing.checkpointId,
+      focusNonce: (existing.focusNonce ?? 0) + 1,
+    };
+  }
+  if (existing.kind === "file" && incoming.kind === "file") {
+    return {
+      ...existing,
+      ...incoming,
+      line: incoming.line !== undefined ? incoming.line : existing.line,
+    };
+  }
+  if (existing.kind === "tool" && incoming.kind === "tool") {
+    return {
+      ...existing,
+      ...incoming,
+      tool: incoming.tool ?? existing.tool,
+    };
+  }
+  if (existing.kind === "attachment" && incoming.kind === "attachment") {
+    return {
+      ...existing,
+      ...incoming,
+      attachment: incoming.attachment ?? existing.attachment,
+    };
+  }
+  return { ...existing, ...incoming } as WorkbenchTab;
+}
+
+/** Removes one tab and moves focus to its right sibling, else left sibling. */
+export function removeTab(
+  current: ScopedTabState,
+  tabId: string,
+): ScopedTabState {
+  const index = current.tabs.findIndex((tab) => tab.id === tabId);
+  if (index === -1) {
+    return current;
+  }
+  const nextTabs = current.tabs.filter((tab) => tab.id !== tabId);
+  if (nextTabs.length === 0) {
+    return EMPTY_TAB_STATE;
+  }
+  if (current.activeTabId !== tabId) {
+    return { tabs: nextTabs, activeTabId: current.activeTabId };
+  }
+  const nextActive = nextTabs[Math.min(index, nextTabs.length - 1)];
+  return { tabs: nextTabs, activeTabId: nextActive.id };
+}
+
+/** Keeps only the named tab and activates it. */
+export function keepOnlyTab(
+  current: ScopedTabState,
+  tabId: string,
+): ScopedTabState {
+  const target = current.tabs.find((tab) => tab.id === tabId);
+  if (!target) {
+    return current;
+  }
+  return { tabs: [target], activeTabId: target.id };
+}
+
+/** Closes every tab to the right of `tabId`, shifting focus if needed. */
+export function removeTabsToRight(
+  current: ScopedTabState,
+  tabId: string,
+): ScopedTabState {
+  const index = current.tabs.findIndex((tab) => tab.id === tabId);
+  if (index === -1) {
+    return current;
+  }
+  const nextTabs = current.tabs.slice(0, index + 1);
+  const stillPresent = nextTabs.some((tab) => tab.id === current.activeTabId);
+  return {
+    tabs: nextTabs,
+    activeTabId: stillPresent ? current.activeTabId : tabId,
+  };
+}

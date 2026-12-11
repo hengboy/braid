@@ -6,6 +6,7 @@ import type {
   CheckpointRestoreResult,
   RestoreMode,
   SubagentSummary,
+  ToolCallProgress,
   Turn,
   TurnHotSnapshot,
   Workspace,
@@ -59,12 +60,18 @@ export type VirtualTimelineProps = {
   subagents?: SubagentSummary[];
   /** Runs completed while the parent timeline was visible. */
   subagentCompletions?: SubagentSummary[];
-  /** Switches the thread pane to the selected child run. */
-  onOpenSubagent?: (subagentId: string) => void;
-  /** Opens the review drawer focused on one changed path. */
+  /** Opens the selected child run in a right-pane tab. */
+  onOpenSubagent?: (subagentId: string, title?: string) => void;
+  /** Opens the review tab focused on one changed path. */
   onOpenDiff?: (path: string) => void;
-  /** Opens the review drawer's Terminal tab on one running setup PTY. */
-  onOpenTerminal?: (sessionId: string) => void;
+  /** Opens a workspace file in a dedicated file viewer tab. */
+  onOpenFile?: (path: string) => void;
+  /** Opens a tool call inspector in a dedicated right-pane tab. */
+  onOpenToolCall?: (tool: ToolCallProgress, title?: string) => void;
+  /** Opens spilled output in a dedicated blob viewer tab. */
+  onOpenBlob?: (sha256: string, title: string) => void;
+  /** Opens an attachment preview in a dedicated attachment tab. */
+  onOpenAttachment?: (attachment: AttachmentInfo) => void;
   /** Closes the running worktree setup action's PTY session. */
   onCloseTerminal?: (sessionId: string) => void;
   /** Streams a retained setup PTY's tail; returns its cleanup. */
@@ -732,7 +739,10 @@ export function VirtualTimeline({
   subagentCompletions = [],
   onOpenSubagent,
   onOpenDiff,
-  onOpenTerminal,
+  onOpenFile,
+  onOpenToolCall,
+  onOpenBlob,
+  onOpenAttachment,
   onCloseTerminal,
   onWatchTail,
   onOpenFork,
@@ -910,7 +920,6 @@ export function VirtualTimeline({
       return (
         <WorktreeSetupCard
           activity={activity}
-          onOpenTerminal={onOpenTerminal}
           onCloseTerminal={onCloseTerminal}
           onWatchTail={onWatchTail}
         />
@@ -1020,6 +1029,7 @@ export function VirtualTimeline({
           text={turn.user_message.text}
           attachments={turnAttachments}
           getAttachment={onGetAttachment}
+          onOpenAttachment={onOpenAttachment}
         />
         {hasAssistantOutput(turn) ? (
           <MessageBubble
@@ -1033,6 +1043,9 @@ export function VirtualTimeline({
             blobSha256={turn.assistant_blob_sha256}
             getBlob={onGetBlob ?? unavailableBlob}
             onOpenDiff={onOpenDiff}
+            onOpenFile={onOpenFile}
+            onOpenToolCall={onOpenToolCall}
+            onOpenBlob={onOpenBlob}
           />
         ) : null}
         {row.subagents.length > 0 ? (
@@ -1043,7 +1056,7 @@ export function VirtualTimeline({
                 onOpen={() => {
                   const run = row.subagents[0];
                   if (run) {
-                    onOpenSubagent?.(run.subagent_id);
+                    onOpenSubagent?.(run.subagent_id, run.title);
                   }
                 }}
               />
@@ -1057,7 +1070,12 @@ export function VirtualTimeline({
                     [turn.turn_id]: !(current[turn.turn_id] ?? false),
                   }))
                 }
-                onOpen={(subagentId) => onOpenSubagent?.(subagentId)}
+                onOpen={(subagentId) => {
+                  const matched = row.subagents.find(
+                    (candidate) => candidate.subagent_id === subagentId,
+                  );
+                  onOpenSubagent?.(subagentId, matched?.title);
+                }}
               />
             )}
           </div>
@@ -1109,12 +1127,16 @@ export function VirtualTimeline({
           {row.completion ? (
             <SubagentCompletionRow
               run={row.run}
-              onOpen={() => onOpenSubagent?.(row.run.subagent_id)}
+              onOpen={() =>
+                onOpenSubagent?.(row.run.subagent_id, row.run.title)
+              }
             />
           ) : (
             <SubagentRow
               run={row.run}
-              onOpen={() => onOpenSubagent?.(row.run.subagent_id)}
+              onOpen={() =>
+                onOpenSubagent?.(row.run.subagent_id, row.run.title)
+              }
             />
           )}
         </div>
@@ -1143,6 +1165,9 @@ export function VirtualTimeline({
             tools={hot.active_tools}
             getBlob={onGetBlob}
             onOpenDiff={onOpenDiff}
+            onOpenFile={onOpenFile}
+            onOpenToolCall={onOpenToolCall}
+            onOpenBlob={onOpenBlob}
             startedAt={runningTurn?.started_at ?? null}
             defaultExpanded={hot.active_tools.length > 0}
             live
@@ -1156,6 +1181,7 @@ export function VirtualTimeline({
               sha256={hot.overflow_blob_sha256}
               label="Show overflow output"
               getBlob={onGetBlob}
+              onOpenBlob={onOpenBlob}
             />
           ) : null}
         </div>
@@ -1204,6 +1230,7 @@ export function VirtualTimeline({
     <FilePreviewProvider
       fetcher={workspaceFileFetcher}
       workspaceRoot={workspace?.worktree_path ?? null}
+      onOpenFile={onOpenFile}
     >
       <div className="flex min-h-0 flex-1">
         <UserInputHistoryRail turns={turns} onSelect={scrollToTurn} />

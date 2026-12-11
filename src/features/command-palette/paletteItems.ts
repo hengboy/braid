@@ -11,7 +11,6 @@ export type PaletteItem = {
 type PaletteCapabilities = {
   supports_pr_sync?: boolean;
   supports_issue_sync?: boolean;
-  supports_pty?: boolean;
 };
 
 /** Values the palette is built from; the workbench supplies live rows. */
@@ -63,13 +62,6 @@ export function buildPaletteItems(
       run: () => call("open_settings"),
     },
     {
-      id: "open_approvals",
-      label: "Open approvals",
-      group: "Actions",
-      keywords: ["inbox", "pending", "requests"],
-      run: () => call("open_approvals"),
-    },
-    {
       id: "usage",
       label: "Usage",
       group: "Navigate",
@@ -113,24 +105,6 @@ export function buildPaletteItems(
       run: () => call("open_diff"),
     },
   );
-
-  if (capabilities?.supports_pty === true) {
-    items.push({
-      id: "open_terminal",
-      label: "Open Terminal",
-      group: "Navigate",
-      keywords: ["shell", "pty", "console"],
-      run: () => call("open_terminal"),
-    });
-  }
-
-  items.push({
-    id: "open_quick_actions",
-    label: "Open Quick actions",
-    group: "Navigate",
-    keywords: ["actions", "commands", "scripts"],
-    run: () => call("open_quick_actions"),
-  });
 
   for (const project of projects) {
     items.push({

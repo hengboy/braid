@@ -159,24 +159,6 @@ pub fn menu_spec(state: &TrayMenuState) -> MenuSpec {
         .map(|host| host.display_name.clone())
         .unwrap_or_else(|| "Braid".to_owned());
 
-    // The inbox row is always present; host rows follow a divider so an empty host list never
-    // leaves a dangling separator.
-    let mut approvals = vec![MenuEntry::Item {
-        id: "approvals:inbox".to_owned(),
-        label: "Open Inbox".to_owned(),
-        enabled: state.total_pending_approvals > 0,
-    }];
-    if !state.hosts.is_empty() {
-        approvals.push(MenuEntry::Separator);
-        for host in &state.hosts {
-            approvals.push(MenuEntry::Item {
-                id: format!("approvals:host:{}", host.host_id),
-                label: format!("{} ({})", host.display_name, host.pending_approvals),
-                enabled: host.enabled,
-            });
-        }
-    }
-
     let mut hosts: Vec<MenuEntry> = state
         .hosts
         .iter()
@@ -229,10 +211,6 @@ pub fn menu_spec(state: &TrayMenuState) -> MenuSpec {
                 enabled: true,
             },
             MenuEntry::Submenu {
-                label: format!("Approvals ({})", state.total_pending_approvals),
-                entries: approvals,
-            },
-            MenuEntry::Submenu {
                 label: "Hosts".to_owned(),
                 entries: hosts,
             },
@@ -266,14 +244,6 @@ pub fn menu_spec(state: &TrayMenuState) -> MenuSpec {
 pub enum TrayAction {
     /// Reveal the main window.
     Open,
-    /// Open the cross-host approval inbox without switching host.
-    ApprovalsOpen,
-    /// Open the inbox on one host.
-    ApprovalsHost {
-        /// Host whose approvals should be shown.
-        #[serde(rename = "hostId")]
-        host_id: String,
-    },
     /// Switch to one host.
     Host {
         /// Host to activate.
@@ -309,9 +279,7 @@ pub enum TrayAction {
 /// reveal, about and quit actions never take that path.
 pub fn action_reveals_window(action: &TrayAction) -> bool {
     match action {
-        TrayAction::ApprovalsOpen
-        | TrayAction::ApprovalsHost { .. }
-        | TrayAction::Host { .. }
+        TrayAction::Host { .. }
         | TrayAction::AddHost
         | TrayAction::Thread { .. }
         | TrayAction::Settings => true,
@@ -327,7 +295,6 @@ pub fn action_reveals_window(action: &TrayAction) -> bool {
 pub fn action_for_menu_id(id: &str) -> Option<TrayAction> {
     match id {
         "open" => Some(TrayAction::Open),
-        "approvals:inbox" => Some(TrayAction::ApprovalsOpen),
         "hosts:add" => Some(TrayAction::AddHost),
         "settings" => Some(TrayAction::Settings),
         "about" => Some(TrayAction::About),
@@ -340,12 +307,6 @@ pub fn action_for_menu_id(id: &str) -> Option<TrayAction> {
 fn parse_action_id(id: &str) -> Option<TrayAction> {
     let (prefix, rest) = id.split_once(':')?;
     match prefix {
-        "approvals" => rest
-            .strip_prefix("host:")
-            .filter(|host_id| valid_id_segment(host_id))
-            .map(|host_id| TrayAction::ApprovalsHost {
-                host_id: host_id.to_owned(),
-            }),
         "host" => valid_id_segment(rest).then(|| TrayAction::Host {
             host_id: rest.to_owned(),
         }),

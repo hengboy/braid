@@ -295,15 +295,8 @@ async function bootstrap(): Promise<void> {
     return entry.client;
   };
 
-  const pendingForHost = (hostId: string): number => {
-    const tool = manager
-      .pendingApprovals()
-      .filter((item) => item.hostId === hostId).length;
-    const actions = manager
-      .pendingActionApprovals()
-      .filter((item) => item.hostId === hostId).length;
-    return tool + actions;
-  };
+  const pendingForHost = (hostId: string): number =>
+    manager.pendingApprovals().filter((item) => item.hostId === hostId).length;
 
   /** Registry requests run on the local host, which owns the peer table. */
   const localHttp = (): HostConnection["http"] | undefined =>
@@ -348,7 +341,7 @@ async function bootstrap(): Promise<void> {
       }
       return rows;
     },
-    totalPendingApprovals: () => manager.totalPendingApprovals(),
+    totalPendingApprovals: () => manager.pendingApprovals().length,
     onUpdate: (listener) => manager.onUpdate(listener),
     activeHostId: () => manager.activeHostId,
     selectHost: (hostId) => {
@@ -382,13 +375,6 @@ async function bootstrap(): Promise<void> {
       }
       return refreshAfter(http.deleteHost(hostId));
     },
-    pendingApprovals: () => manager.pendingApprovals(),
-    pendingActionApprovals: () => manager.pendingActionApprovals(),
-    authRequiredThreads: () => manager.authRequiredThreads?.() ?? [],
-    respondApproval: (hostId, threadId, approvalId, decision) =>
-      manager.get(hostId)?.rpc.respondApproval(threadId, approvalId, decision),
-    respondActionApproval: (hostId, approvalId, outcome) =>
-      manager.get(hostId)?.rpc.respondActionApproval(approvalId, outcome),
   };
 
   manager.onUpdate(syncClients);

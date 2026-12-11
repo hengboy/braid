@@ -1,7 +1,6 @@
 import { type BraidStoreApi, NO_PROJECT_ID } from "@braid/client-runtime";
 import type { Project, Thread } from "@braid/protocol-ts";
 import { useEffect, useMemo, useRef, useState } from "react";
-import type { InboxJumpTarget } from "../features/hosts";
 import { groupThreadsByProject } from "../features/thread/thread-sections";
 import {
   emptyNavigationHistory,
@@ -19,11 +18,11 @@ import {
 const ATTENTION_STATUSES = new Set(["waiting_approval"]);
 
 /**
- * Thread a jump targets. A blocker that names its thread selects that thread; a
- * workspace-wide blocker falls back to the workspace's first thread.
+ * Thread a jump targets. A request that names its thread selects that thread; a
+ * workspace-wide request falls back to the workspace's first thread.
  */
 export function jumpThread(
-  target: InboxJumpTarget,
+  target: { threadId?: string | null; workspaceId?: string | null },
   threads: Thread[],
 ): Thread | undefined {
   if (target.threadId) {
@@ -35,14 +34,13 @@ export function jumpThread(
   return undefined;
 }
 
-/** Blocker or thread the operator asked to open, kept until it hydrates. */
+/** Thread the operator asked to open, kept until it hydrates. */
 export type PendingJump = {
   hostId: string;
   threadId: string | null;
   workspaceId: string | null;
   /** Project the thread belongs to, when the jump crosses projects. */
   projectId?: string | null;
-  tab?: InboxJumpTarget["tab"];
 };
 
 type NavigationClient = {
@@ -369,11 +367,6 @@ export function useThreadNavigation(input: {
       return;
     }
     selectThread(target.thread_id, target.project_id);
-    if (pendingJump.tab) {
-      client.store.setPreferences({
-        drawer: { open: true, tab: pendingJump.tab },
-      });
-    }
     setPendingJump(null);
   }, [client, explicitProjectId, pendingJump, selectedProjectId, threads]);
 

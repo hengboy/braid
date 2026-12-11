@@ -15,11 +15,12 @@ import type {
   SubagentSummary,
   Thread,
   ThreadStatus,
+  ToolCallProgress,
   Turn,
   TurnHotSnapshot,
   Workspace,
 } from "@braid/protocol-ts";
-import { PanelRight } from "lucide-react";
+import { FolderTree, PanelRight } from "lucide-react";
 import {
   type ReactNode,
   useCallback,
@@ -88,6 +89,10 @@ export type ThreadWorkspaceProps = {
   onLoadAgentExtensions?: (providerId: string) => Promise<AgentExtensionList>;
   reviewOpen: boolean;
   onToggleReview: () => void;
+  /** Whether the Files dynamic tab is currently active. */
+  filesOpen?: boolean;
+  /** Opens or toggles the Files dynamic tab. */
+  onToggleFiles?: () => void;
   /** Display name of the thread's project, shown in the workspace breadcrumb. */
   projectName?: string;
   /**
@@ -151,10 +156,18 @@ export type ThreadWorkspaceProps = {
   onRefreshProviders?: () => void;
   /** Renames the thread; the header edits the title inline when supplied. */
   onRenameThread?: (threadId: string, title: string) => void;
-  /** Opens the review drawer focused on one changed file path. */
+  /** Opens the review tab focused on one changed file path. */
   onOpenDiff?: (path: string) => void;
-  /** Opens the review drawer's Terminal tab on one running setup PTY. */
-  onOpenTerminal?: (sessionId: string) => void;
+  /** Opens a workspace file in a dedicated right-pane file tab. */
+  onOpenFile?: (path: string) => void;
+  /** Opens a child subagent run in a right-pane tab without replacing the timeline. */
+  onOpenSubagent?: (subagentId: string, title?: string) => void;
+  /** Opens a tool call inspector in a dedicated right-pane tab. */
+  onOpenToolCall?: (tool: ToolCallProgress, title?: string) => void;
+  /** Opens spilled output in a dedicated blob viewer tab. */
+  onOpenBlob?: (sha256: string, title: string) => void;
+  /** Opens an attachment preview in a dedicated attachment tab. */
+  onOpenAttachment?: (attachment: AttachmentInfo) => void;
   /** Closes the running worktree setup action's PTY session. */
   onCloseTerminal?: (sessionId: string) => void;
   /** Streams a retained setup PTY's tail; returns its cleanup. */
@@ -281,6 +294,8 @@ export function ThreadWorkspace({
   onLoadAgentExtensions,
   reviewOpen,
   onToggleReview,
+  filesOpen = false,
+  onToggleFiles,
   projectName,
   projectId,
   onNewThreadInProject,
@@ -305,7 +320,11 @@ export function ThreadWorkspace({
   onRefreshProviders,
   onRenameThread,
   onOpenDiff,
-  onOpenTerminal,
+  onOpenFile,
+  onOpenSubagent,
+  onOpenToolCall,
+  onOpenBlob,
+  onOpenAttachment,
   onCloseTerminal,
   onWatchSetupTail,
   onOpenFork,
@@ -547,12 +566,13 @@ export function ThreadWorkspace({
                 <Button
                   size="sm"
                   variant="ghost"
-                  aria-label="Review"
-                  aria-expanded={reviewOpen}
+                  aria-label="Files"
+                  aria-expanded={filesOpen}
+                  title="Files"
                   className="ml-auto shrink-0"
-                  onClick={onToggleReview}
+                  onClick={onToggleFiles ?? onToggleReview}
                 >
-                  <PanelRight aria-hidden="true" className="size-3.5" />
+                  <FolderTree aria-hidden="true" className="size-3.5" />
                 </Button>
               ) : null}
             </div>
@@ -782,15 +802,30 @@ export function ThreadWorkspace({
           </div>
           <div className="ml-auto flex min-w-0 shrink-0 items-center gap-1 text-xs text-muted-foreground">
             {hiddenSpace ? null : (
-              <Button
-                size="sm"
-                variant="ghost"
-                aria-label="Review"
-                aria-expanded={reviewOpen}
-                onClick={onToggleReview}
-              >
-                <PanelRight aria-hidden="true" className="size-3.5" />
-              </Button>
+              <>
+                {onToggleFiles ? (
+                  <Button
+                    size="sm"
+                    variant="ghost"
+                    aria-label="Files"
+                    aria-expanded={filesOpen}
+                    title="Files"
+                    onClick={onToggleFiles}
+                  >
+                    <FolderTree aria-hidden="true" className="size-3.5" />
+                  </Button>
+                ) : null}
+                <Button
+                  size="sm"
+                  variant="ghost"
+                  aria-label="Review"
+                  aria-expanded={reviewOpen}
+                  title="Review"
+                  onClick={onToggleReview}
+                >
+                  <PanelRight aria-hidden="true" className="size-3.5" />
+                </Button>
+              </>
             )}
           </div>
         </div>
@@ -823,7 +858,7 @@ export function ThreadWorkspace({
           </p>
         ) : null}
 
-        {openSubagentId ? (
+        {!onOpenSubagent && openSubagentId ? (
           <SubagentPanel
             threadId={thread.thread_id}
             subagentId={openSubagentId}
@@ -869,16 +904,23 @@ export function ThreadWorkspace({
             activities={activities}
             subagents={subagents}
             subagentCompletions={subagentCompletions}
-            onOpenSubagent={setOpenSubagentId}
+            onOpenSubagent={
+              onOpenSubagent
+                ? (subagentId, title) => onOpenSubagent(subagentId, title)
+                : setOpenSubagentId
+            }
             onOpenDiff={onOpenDiff}
-            onOpenTerminal={onOpenTerminal}
+            onOpenFile={onOpenFile}
+            onOpenToolCall={onOpenToolCall}
+            onOpenBlob={onOpenBlob}
+            onOpenAttachment={onOpenAttachment}
             onCloseTerminal={onCloseTerminal}
             onWatchTail={onWatchSetupTail}
             onOpenFork={onOpenFork}
           />
         )}
 
-        {openSubagentId ? null : (
+        {!onOpenSubagent && openSubagentId ? null : (
           <div className="shrink-0 px-3 pt-2 pb-3 sm:px-4">
             {pendingQuestions.map((approval) => (
               <PendingQuestionPanel
@@ -897,6 +939,7 @@ export function ThreadWorkspace({
                 onCommand={onCommand}
                 onUploadAttachment={onUploadAttachment}
                 onGetAttachment={onGetAttachment}
+                onOpenAttachment={onOpenAttachment}
                 attachments={attachments}
               />
             ) : null}

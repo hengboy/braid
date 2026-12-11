@@ -143,10 +143,6 @@
     background-color: var(--color-accent);
     outline: none;
   }
-
-  .xterm {
-    height: 100%;
-  }
 }
 
 @layer components {

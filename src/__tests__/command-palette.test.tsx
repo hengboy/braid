@@ -468,21 +468,17 @@ describe("buildPaletteItems", () => {
     });
     const byLabel = new Map(items.map((i) => [i.label, i]));
 
-    for (const name of [
-      "New thread",
-      "Add project",
-      "Open settings",
-      "Open approvals",
-    ]) {
+    for (const name of ["New thread", "Add project", "Open settings"]) {
       expect(byLabel.get(name)?.group).toBe("Actions");
     }
+    expect(byLabel.has("Open approvals")).toBe(false);
     expect(byLabel.get("Usage")?.group).toBe("Navigate");
     expect(byLabel.get("Pull requests")?.group).toBe("Navigate");
     expect(byLabel.has("Issues")).toBe(false); // capability gated
-    expect(byLabel.has("Open Terminal")).toBe(false); // no PTY -> gated/absent in this context
+    expect(byLabel.has("Open Terminal")).toBe(false);
+    expect(byLabel.has("Open Quick actions")).toBe(false);
     expect(byLabel.get("Open Files")?.group).toBe("Navigate");
     expect(byLabel.get("Open Diff")?.group).toBe("Navigate");
-    expect(byLabel.get("Open Quick actions")?.group).toBe("Navigate");
     expect(byLabel.get("Open project braid")?.group).toBe("Projects");
     expect(byLabel.get("Open thread Auth refactor")?.group).toBe("Threads");
     expect(byLabel.get("Switch to Mac Studio")?.group).toBe("Hosts");

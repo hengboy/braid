@@ -3002,14 +3002,6 @@ async function runDesktopBridgeProfile({
         interaction_mode: "normal",
       },
     );
-    const approvalSheet = await openApprovalInbox(page);
-    const inbox = approvalSheet.locator('section[aria-label="Approval inbox"]');
-    await inbox.waitFor({ state: "visible", timeout: DEFAULT_TIMEOUT });
-    const inboxRow = inbox
-      .locator("li")
-      .filter({ hasText: registered2.host_id })
-      .first();
-    await inboxRow.waitFor({ state: "visible", timeout: LONG_TIMEOUT });
     const badge = await waitForTrayBadge(
       page,
       (value) => typeof value === "number" && value >= 1,
@@ -3047,27 +3039,13 @@ async function runDesktopBridgeProfile({
       Array.isArray(menu.recentThreads),
       "Tray menu recentThreads is not an array.",
     );
-    await screenshot(page, screenshotDir, "d3-cross-host-approval-inbox");
-    // A backdrop click left of the right-side sheet dismisses it.
-    await page.mouse.click(20, 400);
-    await approvalSheet.waitFor({ state: "hidden", timeout: DEFAULT_TIMEOUT });
-    const reopenedSheet = await openApprovalInbox(page);
-    const reopenedInbox = reopenedSheet.locator(
-      'section[aria-label="Approval inbox"]',
-    );
-    const reopenedRow = reopenedInbox
-      .locator("li")
-      .filter({ hasText: registered2.host_id })
-      .first();
-    await reopenedRow.waitFor({ state: "visible", timeout: LONG_TIMEOUT });
-    await reopenedRow.getByRole("button", { name: /^Approve / }).click();
-    await reopenedInbox
-      .getByText("No pending approvals.")
-      .waitFor({ state: "visible", timeout: LONG_TIMEOUT });
-    await approvalSheet
-      .getByRole("button", { name: "Close approvals" })
-      .click();
-    await approvalSheet.waitFor({ state: "hidden", timeout: DEFAULT_TIMEOUT });
+    // Switch to Remote Two and approve inline inside the thread timeline.
+    await switchHost(page, "Remote Two");
+    await selectProject(page, "Remote Two Project");
+    await selectThread(page, 0);
+    const approveBtn = page.getByRole("button", { name: /^Approve$/i }).first();
+    await approveBtn.waitFor({ state: "visible", timeout: LONG_TIMEOUT });
+    await approveBtn.click();
     await waitForTrayBadge(
       page,
       (value) => value === null,
@@ -3084,10 +3062,11 @@ async function runDesktopBridgeProfile({
       clearedMenu.totalPendingApprovals === 0,
       `Tray menu did not clear to zero: ${clearedMenu.totalPendingApprovals}.`,
     );
+    await switchHost(page, "Remote One");
     setCodexMode("fast");
     await screenshot(page, screenshotDir, "d4-tray-cleared");
     console.log(
-      `PASS desktop-cross-host-approval-inbox-and-tray-badge-${badge}-menu-${menu.totalPendingApprovals}`,
+      `PASS desktop-cross-host-inline-approval-and-tray-badge-${badge}-menu-${menu.totalPendingApprovals}`,
     );
 
     // ---------------------------------------------------------- outage and restart
@@ -3512,28 +3491,6 @@ async function openPermissionEntry(page, label) {
   return page.getByRole(role, { name: label, exact: true });
 }
 
-/** Opens the Approvals entry in the host switcher, which lives in desktop mode. */
-async function openApprovalInbox(page) {
-  const approvalSheet = page.getByRole("dialog", { name: /approval inbox/i });
-  if ((await approvalSheet.count()) > 0 && (await approvalSheet.isVisible())) {
-    return approvalSheet;
-  }
-  const switcher = page.locator('section[data-testid="host-switcher"]');
-  if (!(await switcher.isVisible())) {
-    const trigger = page.locator('[aria-label^="Switch host:"]');
-    if ((await trigger.count()) === 0 || !(await trigger.first().isVisible())) {
-      await page
-        .getByRole("button", { name: "New Thread", exact: true })
-        .click();
-    }
-    await page.locator('[aria-label^="Switch host:"]').first().click();
-  }
-  await switcher.waitFor({ state: "visible", timeout: DEFAULT_TIMEOUT });
-  await switcher.getByRole("button", { name: /^Approvals/i }).click();
-  await approvalSheet.waitFor({ state: "visible", timeout: DEFAULT_TIMEOUT });
-  return approvalSheet;
-}
-
 /**
  * Picks the deterministic fake Codex model in the composer cascade. Hosts may
  * advertise another ready provider first, while the legacy scenarios script the
@@ -3607,26 +3564,6 @@ async function waitForBodyText(page, text, timeout = LONG_TIMEOUT) {
         ? needle.test(body)
         : body.includes(needle);
     },
-    text,
-    { timeout },
-  );
-}
-
-/** Waits for real PTY output observed at the WebSocket frame boundary. */
-async function waitForPtyText(page, text, timeout = DEFAULT_TIMEOUT) {
-  await page.waitForFunction(
-    (needle) =>
-      (window.__ptyFrames ?? []).some((frame) => frame.includes(needle)),
-    text,
-    { timeout },
-  );
-}
-
-/** Waits for typed keystrokes observed at the PTY send boundary. */
-async function waitForPtySent(page, text, timeout = DEFAULT_TIMEOUT) {
-  await page.waitForFunction(
-    (needle) =>
-      (window.__ptySent ?? []).some((frame) => frame.includes(needle)),
     text,
     { timeout },
   );
@@ -4057,28 +3994,29 @@ async function selectThread(page, index = 0) {
 }
 
 async function openReview(page, tab = "diff") {
-  const reviewButton = page.getByRole("button", {
-    name: "Review",
+  const triggerName = tab === "files" ? "Files" : "Review";
+  const trigger = page.getByRole("button", {
+    name: triggerName,
     exact: true,
   });
-  if ((await reviewButton.getAttribute("aria-expanded")) !== "true") {
-    await reviewButton.click();
+  await trigger.waitFor({ state: "visible", timeout: DEFAULT_TIMEOUT });
+  if ((await trigger.getAttribute("aria-expanded")) !== "true") {
+    await trigger.click();
   }
   const tabButton = page.getByRole("tab", {
-    name:
-      tab === "quick-actions" ? /quick actions/i : new RegExp(`^${tab}$`, "i"),
+    name: new RegExp(`^${triggerName}$`, "i"),
   });
   await tabButton.waitFor({ state: "visible", timeout: DEFAULT_TIMEOUT });
   await tabButton.click();
 }
 
 async function closeReview(page) {
-  const reviewButton = page.getByRole("button", {
-    name: "Review",
+  const closePanel = page.getByRole("button", {
+    name: "Close panel",
     exact: true,
   });
-  if ((await reviewButton.getAttribute("aria-expanded")) === "true") {
-    await reviewButton.click();
+  if ((await closePanel.count()) > 0 && (await closePanel.isVisible())) {
+    await closePanel.click();
   }
 }
 
@@ -4217,18 +4155,6 @@ async function runLegacyProfile({
     const page = await context.newPage();
     const pageErrors = [];
     const invalidStateResponses = [];
-    // A session refresh only lists retained sessions; a leak creates a new PTY.
-    // Counting create POSTs proves tab reuse without failing legitimate refreshes.
-    const ptyCreateUrls = [];
-    const ptyCreatePathPattern = /\/api\/workspaces\/[^/]+\/pty$/;
-    page.on("request", (request) => {
-      if (
-        request.method() === "POST" &&
-        ptyCreatePathPattern.test(new URL(request.url()).pathname)
-      ) {
-        ptyCreateUrls.push(request.url());
-      }
-    });
     page.on("pageerror", (error) => {
       pageErrors.push(String(error?.message ? error.message : error));
     });
@@ -4379,27 +4305,6 @@ async function runLegacyProfile({
     const concurrencyRoot = createE2eGitRepo("Concurrency Project");
     const diffRoot = createE2eGitRepo();
     const restoreRoot = createE2eGitRepo();
-    const qaRoot = createE2eGitRepo();
-    mkdirSync(path.join(qaRoot, ".braid"), { recursive: true });
-    writeFileSync(
-      path.join(qaRoot, ".braid", "config.toml"),
-      [
-        'permission_mode = "full_access"',
-        "",
-        "[[quick_actions]]",
-        'action_id = "qa-once"',
-        'command = "echo"',
-        'args = ["QA_ONCE_OUTPUT"]',
-        "",
-        "[[quick_actions]]",
-        'action_id = "qa-trust"',
-        'command = "echo"',
-        'args = ["QA_TRUST_OUTPUT"]',
-        "",
-      ].join("\n"),
-    );
-    runGit(["add", ".braid/config.toml"], qaRoot);
-    runGit(["commit", "-m", "quick action fixtures"], qaRoot);
 
     // Existing paginated-diff coverage: a main project with many dirty files.
     for (let index = 0; index < 30; index += 1) {
@@ -5115,161 +5020,6 @@ async function runLegacyProfile({
     );
     console.log("PASS checkpoint-skipped-confirmation-preservation-and-undo");
 
-    // ---------------------------------------------------------------- quick actions
-    await createProjectThroughUi(page, "Quick Actions Project", qaRoot);
-    await createThreadThroughUi(page, "worktree");
-    const qaHello = await helloCount(page);
-    await submitViaForm(page, "quick actions seed");
-    await waitHello(page, qaHello + 1);
-    await reloadWorkspace(page, "Quick Actions Project");
-    await openReview(page, "quick-actions");
-    const trustWarnings = page.locator('ul[aria-label="Trust warnings"] li');
-    await trustWarnings
-      .first()
-      .waitFor({ state: "visible", timeout: DEFAULT_TIMEOUT });
-    check(
-      (await trustWarnings.count()) > 0,
-      "Untrusted action warning missing.",
-    );
-    const untrustedBadges = page.locator("li", { hasText: "untrusted" });
-    check((await untrustedBadges.count()) > 0, "Untrusted badge missing.");
-    // Run the untrusted action: approval card stays on Quick actions.
-    const qaOnceRun = page
-      .locator("li", { hasText: "qa-once" })
-      .getByRole("button", {
-        name: "qa-once",
-        exact: true,
-      });
-    const qaTrustRun = page
-      .locator("li", { hasText: "qa-trust" })
-      .getByRole("button", {
-        name: "qa-trust",
-        exact: true,
-      });
-    if ((await qaOnceRun.count()) === 0) {
-      const titles = await page.locator("li button").allTextContents();
-      fail(
-        `Quick Action button missing; buttons=${titles.slice(0, 20).join("|")}`,
-      );
-    }
-    await qaOnceRun.click();
-    await page
-      .getByText("Quick Action approval")
-      .waitFor({ state: "visible", timeout: DEFAULT_TIMEOUT });
-    check(
-      (await page
-        .getByRole("tab", { name: /quick actions/i })
-        .getAttribute("aria-selected")) === "true",
-      "Untrusted action must not jump to Terminal.",
-    );
-    await screenshot(page, screenshotDir, "16-quick-action-approval");
-    await page.getByRole("button", { name: "Deny", exact: true }).click();
-    await page
-      .getByText("Quick Action approval")
-      .waitFor({ state: "hidden", timeout: DEFAULT_TIMEOUT });
-    check(
-      (await page
-        .getByRole("tab", { name: /quick actions/i })
-        .getAttribute("aria-selected")) === "true",
-      "Deny must not open Terminal.",
-    );
-
-    await qaOnceRun.click();
-    await page.getByRole("button", { name: "Run once" }).click();
-    await page.getByRole("tab", { name: /^terminal$/i }).waitFor({
-      state: "visible",
-      timeout: DEFAULT_TIMEOUT,
-    });
-    await waitForPtyText(page, "QA_ONCE_OUTPUT");
-    await page.getByRole("tab", { name: /quick actions/i }).click();
-    await qaTrustRun.click();
-    await page.getByRole("button", { name: "Always trust" }).click();
-    await waitForPtyText(page, "QA_TRUST_OUTPUT");
-    await page.getByRole("tab", { name: /quick actions/i }).click();
-    const trustedBadge = page.getByText("trusted", { exact: true }).first();
-    await trustedBadge.waitFor({ state: "visible", timeout: DEFAULT_TIMEOUT });
-    await screenshot(page, screenshotDir, "17-quick-action-trusted-output");
-    console.log("PASS quick-actions-approval-deny-once-trust-pty");
-
-    // ---------------------------------------------------------------- interactive terminal
-    await openReview(page, "terminal");
-    await page
-      .locator(".xterm-screen")
-      .waitFor({ state: "visible", timeout: DEFAULT_TIMEOUT });
-    const sessionSelect = page.getByLabel("Terminal session");
-    await sessionSelect.waitFor({ state: "visible", timeout: DEFAULT_TIMEOUT });
-    const sessionOptionsBefore = await sessionSelect.locator("option").count();
-    // QA sessions have already exited; a fresh terminal is required for typing.
-    await page.getByRole("button", { name: "New terminal" }).click();
-    await page.waitForFunction(
-      (previous) =>
-        document.querySelectorAll(
-          'select[aria-label="Terminal session"] option',
-        ).length > previous,
-      sessionOptionsBefore,
-      { timeout: DEFAULT_TIMEOUT },
-    );
-    await page.locator(".xterm-screen").click();
-    await page.locator(".xterm-helper-textarea").focus();
-    await page.keyboard.insertText("echo hello");
-    await page.keyboard.press("Enter");
-    await waitForPtySent(page, "echo hello");
-    await screenshot(page, screenshotDir, "18-terminal-echo-hello");
-    const sessionId = await sessionSelect.inputValue();
-    check(
-      ptyCreateUrls.length > 0,
-      "Interactive terminal never created a PTY session.",
-    );
-    const workspacePtyPath = new URL(ptyCreateUrls.at(-1)).pathname;
-    const createsBeforeTab = ptyCreateUrls.length;
-    // The remount lists retained sessions; wait for that refresh before counting
-    // creates so a POST issued after the switch cannot escape the assertion.
-    const sessionListPromise = page.waitForResponse(
-      (response) =>
-        response.request().method() === "GET" &&
-        new URL(response.url()).pathname === workspacePtyPath,
-      { timeout: DEFAULT_TIMEOUT },
-    );
-    await page.getByRole("tab", { name: /^diff$/i }).click();
-    await page.getByRole("tab", { name: /^terminal$/i }).click();
-    await sessionSelect.waitFor({ state: "visible", timeout: DEFAULT_TIMEOUT });
-    const listed = await (await sessionListPromise).json();
-    const sessions = Array.isArray(listed?.sessions) ? listed.sessions : [];
-    check(
-      sessions.some(
-        (session) =>
-          session.session_id === sessionId && session.status === "running",
-      ),
-      `Tab switch did not reuse the running session ${sessionId}.`,
-    );
-    check(
-      (await sessionSelect.inputValue()) === sessionId,
-      "Diff→Terminal tab switch changed the selected PTY session.",
-    );
-    check(
-      ptyCreateUrls.length === createsBeforeTab,
-      "Diff→Terminal tab switch created a new PTY session.",
-    );
-    const optionsAfterTab = await sessionSelect.locator("option").count();
-    await sessionSelect.selectOption({ index: 0 });
-    await page.waitForFunction(
-      () => document.querySelector(".xterm-screen") !== null,
-      { timeout: DEFAULT_TIMEOUT },
-    );
-    await page.getByRole("button", { name: "New terminal" }).click();
-    await page.waitForFunction(
-      (previous) =>
-        document.querySelectorAll(
-          'select[aria-label="Terminal session"] option',
-        ).length > previous,
-      optionsAfterTab,
-      { timeout: DEFAULT_TIMEOUT },
-    );
-    await page.getByRole("button", { name: "Close terminal" }).click();
-    await waitForBodyText(page, "Terminal closed.");
-    await screenshot(page, screenshotDir, "19-terminal-session-lifecycle");
-    console.log("PASS interactive-terminal-and-session-lifecycle");
-
     // ---------------------------------------------------------------- dirty worktree force clean
     await selectProject(page, "Watcher Project");
     await selectThread(page, 0);
@@ -5363,11 +5113,6 @@ async function runLegacyProfile({
     check(
       invalidStateResponses.length === 0,
       "Zero-checkpoint cleaned workspace must not request a live diff.",
-    );
-    await page.getByRole("tab", { name: /^terminal$/i }).click();
-    await waitForBodyText(
-      page,
-      "This workspace is read-only, so the terminal is unavailable.",
     );
     await screenshot(page, screenshotDir, "22-clean-no-checkpoints-notice");
     console.log("PASS cleaned-history-zero-409-and-conversation-rollback");

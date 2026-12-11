@@ -1828,7 +1828,6 @@ fn tray_menu_spec_names_every_v1_action_and_host_count() {
         vec![
             "item:MacBook",
             "item:Open Braid",
-            "submenu:Approvals (2)",
             "submenu:Hosts",
             "submenu:Recent Threads",
             "item:Settings…",
@@ -1847,30 +1846,7 @@ fn tray_menu_spec_names_every_v1_action_and_host_count() {
     assert_eq!(label, "Open Braid");
     assert!(enabled);
 
-    let (_, approvals) = menu_submenu(&spec.entries[2]).expect("approvals submenu");
-    assert_eq!(approvals.len(), 5, "inbox, separator and one row per host");
-    let (id, label, enabled) = menu_item(&approvals[0]).expect("open inbox item");
-    assert_eq!(id, "approvals:inbox");
-    assert_eq!(label, "Open Inbox");
-    assert!(enabled, "inbox is enabled while approvals are pending");
-    assert!(matches!(&approvals[1], MenuEntry::Separator));
-    let (id, label, enabled) = menu_item(&approvals[2]).expect("macbook approval row");
-    assert_eq!(id, "approvals:host:macbook");
-    assert_eq!(label, "MacBook (1)");
-    assert!(enabled);
-    let (id, label, enabled) = menu_item(&approvals[3]).expect("studio approval row");
-    assert_eq!(id, "approvals:host:studio");
-    assert_eq!(label, "Studio (1)");
-    assert!(enabled);
-    let (id, label, enabled) = menu_item(&approvals[4]).expect("legacy approval row");
-    assert_eq!(id, "approvals:host:legacy");
-    assert_eq!(label, "Legacy (0)");
-    assert!(
-        !enabled,
-        "a disabled peer's approval row cannot be selected"
-    );
-
-    let (_, hosts) = menu_submenu(&spec.entries[3]).expect("hosts submenu");
+    let (_, hosts) = menu_submenu(&spec.entries[2]).expect("hosts submenu");
     assert_eq!(
         hosts.len(),
         5,
@@ -1897,7 +1873,7 @@ fn tray_menu_spec_names_every_v1_action_and_host_count() {
     assert_eq!(label, "Add Remote Host…");
     assert!(enabled);
 
-    let (_, threads) = menu_submenu(&spec.entries[4]).expect("recent threads submenu");
+    let (_, threads) = menu_submenu(&spec.entries[3]).expect("recent threads submenu");
     assert_eq!(threads.len(), 2, "every recent thread gets its own row");
     let (id, label, _) = menu_item(&threads[0]).expect("first thread row");
     assert_eq!(id, "thread:macbook:project-1:thread-1");
@@ -1906,13 +1882,13 @@ fn tray_menu_spec_names_every_v1_action_and_host_count() {
     assert_eq!(id, "thread:studio:project-2:thread-2");
     assert_eq!(label, "API — Review the pull request");
 
-    let (id, label, _) = menu_item(&spec.entries[5]).expect("settings item");
+    let (id, label, _) = menu_item(&spec.entries[4]).expect("settings item");
     assert_eq!(id, "settings");
     assert_eq!(label, "Settings…");
-    let (id, label, _) = menu_item(&spec.entries[6]).expect("about item");
+    let (id, label, _) = menu_item(&spec.entries[5]).expect("about item");
     assert_eq!(id, "about");
     assert_eq!(label, "About Braid");
-    let (id, label, _) = menu_item(&spec.entries[8]).expect("quit item");
+    let (id, label, _) = menu_item(&spec.entries[7]).expect("quit item");
     assert_eq!(id, "quit");
     assert_eq!(label, "Quit Braid");
 }
@@ -1931,7 +1907,6 @@ fn tray_menu_spec_keeps_empty_state_well_formed() {
         vec![
             "item:Braid",
             "item:Open Braid",
-            "submenu:Approvals (0)",
             "submenu:Hosts",
             "submenu:Recent Threads",
             "item:Settings…",
@@ -1941,21 +1916,7 @@ fn tray_menu_spec_keeps_empty_state_well_formed() {
         ]
     );
 
-    let (_, approvals) = menu_submenu(&spec.entries[2]).expect("approvals submenu");
-    assert_eq!(
-        approvals.len(),
-        1,
-        "no hosts means no separator and no host rows"
-    );
-    let (id, label, enabled) = menu_item(&approvals[0]).expect("open inbox item");
-    assert_eq!(id, "approvals:inbox");
-    assert_eq!(label, "Open Inbox");
-    assert!(
-        !enabled,
-        "Open Inbox is disabled when there are no pending approvals"
-    );
-
-    let (_, hosts) = menu_submenu(&spec.entries[3]).expect("hosts submenu");
+    let (_, hosts) = menu_submenu(&spec.entries[2]).expect("hosts submenu");
     assert_eq!(
         hosts.len(),
         2,
@@ -1967,7 +1928,7 @@ fn tray_menu_spec_keeps_empty_state_well_formed() {
     assert_eq!(label, "Add Remote Host…");
     assert!(enabled, "an empty host list still offers to add a peer");
 
-    let (_, threads) = menu_submenu(&spec.entries[4]).expect("recent threads submenu");
+    let (_, threads) = menu_submenu(&spec.entries[3]).expect("recent threads submenu");
     assert_eq!(threads.len(), 1, "an empty list shows one placeholder");
     let (id, label, enabled) = menu_item(&threads[0]).expect("recent-none item");
     assert_eq!(id, "recent:none");
@@ -1984,14 +1945,6 @@ fn tray_action_ids_round_trip_and_unknown_ids_are_ignored() {
 
     for (id, expected) in [
         ("open", serde_json::json!({"kind": "open"})),
-        (
-            "approvals:inbox",
-            serde_json::json!({"kind": "approvals_open"}),
-        ),
-        (
-            "approvals:host:host-1",
-            serde_json::json!({"kind": "approvals_host", "hostId": "host-1"}),
-        ),
         (
             "host:host-1",
             serde_json::json!({"kind": "host", "hostId": "host-1"}),
@@ -2028,16 +1981,14 @@ fn tray_action_ids_round_trip_and_unknown_ids_are_ignored() {
             "threadId": "thread-3",
         })
     );
-    assert_eq!(
-        serde_json::to_value(&TrayAction::ApprovalsOpen).expect("serialize ApprovalsOpen"),
-        serde_json::json!({"kind": "approvals_open"})
-    );
 
     for unknown in [
         "",
         "unknown",
         "header",
         "open:extra",
+        "approvals:inbox",
+        "approvals:host:host-1",
         "approvals:",
         "approvals:host:",
         "approvals:host:host-1:extra",
@@ -2155,10 +2106,6 @@ fn tray_about_text_names_version_protocol_and_host() {
 #[test]
 fn tray_forwarded_actions_reveal_the_window() {
     for action in [
-        TrayAction::ApprovalsOpen,
-        TrayAction::ApprovalsHost {
-            host_id: "peer".into(),
-        },
         TrayAction::Host {
             host_id: "peer".into(),
         },

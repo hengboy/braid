@@ -118,18 +118,6 @@ fn plan_event(event: &ServerEvent) -> Option<NotificationDraft> {
                 turn_id: None,
             })
         }
-        ServerEvent::ActionApprovalRequested {
-            approval,
-            workspace_id,
-            ..
-        } => Some(NotificationDraft {
-            title: "Quick Action approval",
-            detail: action_detail(approval),
-            sound: Some(ALERT_SOUND),
-            thread_id: approval.thread_id.clone(),
-            workspace_id: Some(workspace_id.clone()),
-            turn_id: None,
-        }),
         ServerEvent::AuthRequired {
             thread_id,
             provider,
@@ -284,22 +272,6 @@ fn question_count(payload: &Value) -> usize {
         }
     }
     1
-}
-
-/// Human description of a Quick Action approval.
-fn action_detail(approval: &braid_protocol::domain::ActionApproval) -> String {
-    let action = approval.action_id.trim();
-    let command = approval
-        .canonical_commands
-        .first()
-        .map(|command| collapse(command))
-        .filter(|command| !command.is_empty());
-    match command {
-        Some(command) if !action.is_empty() => format!("{action}: {command}"),
-        Some(command) => command,
-        None if !action.is_empty() => action.to_owned(),
-        None => "Open Braid to review the Quick Action".to_owned(),
-    }
 }
 
 /// Join two labels, skipping the empty one.
@@ -518,7 +490,7 @@ mod tests {
     }
 
     #[test]
-    fn action_approval_names_the_action_and_first_command() {
+    fn action_approval_stays_quiet() {
         let approval = ActionApproval {
             action_id: "run-tests".to_owned(),
             canonical_commands: vec!["pnpm test".to_owned(), "pnpm lint".to_owned()],
@@ -529,10 +501,7 @@ mod tests {
             workspace_id: "workspace-1".to_owned(),
             pty_session_id: None,
         };
-        let draft = plan_event(&event).expect("action approval notifies");
-        assert_eq!(draft.title, "Quick Action approval");
-        assert_eq!(draft.detail, "run-tests: pnpm test");
-        assert_eq!(draft.workspace_id.as_deref(), Some("workspace-1"));
+        assert!(plan_event(&event).is_none());
     }
 
     #[test]

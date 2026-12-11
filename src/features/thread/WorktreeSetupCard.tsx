@@ -4,15 +4,13 @@ import type {
   WorktreeSetupPayload,
   WorktreeSetupStatus,
 } from "@braid/protocol-ts";
-import { GitBranch, Terminal } from "lucide-react";
+import { GitBranch } from "lucide-react";
 import { useEffect, useState } from "react";
 import { Badge, type BadgeTone } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 
 export type WorktreeSetupCardProps = {
   activity: Activity;
-  /** Opens the running setup action's PTY in the review drawer's Terminal tab. */
-  onOpenTerminal?: (sessionId: string) => void;
   /** Asks the host to terminate the running setup action's PTY. */
   onCloseTerminal?: (sessionId: string) => void;
   /**
@@ -149,7 +147,6 @@ function SetupTail({
  */
 export function WorktreeSetupCard({
   activity,
-  onOpenTerminal,
   onCloseTerminal,
   onWatchTail,
 }: WorktreeSetupCardProps) {
@@ -169,7 +166,6 @@ export function WorktreeSetupCard({
       Boolean(action.pty_session_id) &&
       action.output_available,
   );
-  const canOpen = Boolean(running && onOpenTerminal);
   const canClose = Boolean(running && onCloseTerminal);
 
   return (
@@ -274,37 +270,20 @@ export function WorktreeSetupCard({
           })}
         </ol>
       ) : null}
-      {canOpen || canClose ? (
+      {canClose ? (
         <div className="mt-2 flex flex-wrap items-center gap-1">
-          {canOpen ? (
-            <Button
-              size="sm"
-              variant="outline"
-              onClick={() => {
-                const sessionId = running?.pty_session_id;
-                if (sessionId) {
-                  onOpenTerminal?.(sessionId);
-                }
-              }}
-            >
-              <Terminal aria-hidden="true" className="size-3.5" />
-              Open terminal
-            </Button>
-          ) : null}
-          {canClose ? (
-            <Button
-              size="sm"
-              variant="ghost"
-              onClick={() => {
-                const sessionId = running?.pty_session_id;
-                if (sessionId) {
-                  onCloseTerminal?.(sessionId);
-                }
-              }}
-            >
-              Cancel
-            </Button>
-          ) : null}
+          <Button
+            size="sm"
+            variant="ghost"
+            onClick={() => {
+              const sessionId = running?.pty_session_id;
+              if (sessionId) {
+                onCloseTerminal?.(sessionId);
+              }
+            }}
+          >
+            Cancel
+          </Button>
         </div>
       ) : null}
     </div>

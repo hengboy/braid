@@ -9,6 +9,8 @@ export type AttachmentChipProps = {
   attachment: AttachmentInfo;
   /** Fetches the bytes with host credentials; the chip never stores them. */
   getBlob: (attachmentId: string) => Promise<Blob>;
+  /** When supplied, previews the attachment in a dedicated right-pane tab. */
+  onOpenAttachment?: (attachment: AttachmentInfo) => void;
   className?: string;
 };
 
@@ -68,6 +70,7 @@ function formatBytes(bytes: number): string {
 export function AttachmentChip({
   attachment,
   getBlob,
+  onOpenAttachment,
   className,
 }: AttachmentChipProps) {
   const [state, setState] = useState<PreviewState>({ status: "idle" });
@@ -90,6 +93,10 @@ export function AttachmentChip({
   );
 
   const preview = async () => {
+    if (onOpenAttachment) {
+      onOpenAttachment(attachment);
+      return;
+    }
     setState({ status: "loading" });
     try {
       const blob = await getBlob(attachment.attachment_id);

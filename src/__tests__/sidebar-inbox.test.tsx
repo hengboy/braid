@@ -185,7 +185,9 @@ function createFakeClient() {
     hostId: HOST_ID,
     store,
     submit,
-    subscribeThread: vi.fn(async () => undefined),
+    subscribeThread: vi.fn(
+      async (_threadId: string): Promise<unknown> => undefined,
+    ),
     reconnect: vi.fn(async () => undefined),
     onEvent: (listener: (envelope: EventEnvelope) => void) => {
       listeners.add(listener);
