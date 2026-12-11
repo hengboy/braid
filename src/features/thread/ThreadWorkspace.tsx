@@ -347,6 +347,24 @@ export function ThreadWorkspace({
   }, [editingTitle]);
 
   const threadId = thread?.thread_id ?? null;
+  /** Bumped after an accepted send so the timeline reveals the newest row. */
+  const [timelineBottomRequest, setTimelineBottomRequest] = useState(0);
+  /**
+   * Submits the composer draft and, when the send is accepted, asks the
+   * timeline to reveal the newest row even if the reader had scrolled up.
+   */
+  const submitAndRevealLatest = (
+    draft: ComposerDraft,
+  ): ReturnType<typeof onComposerSubmit> => {
+    const reveal = (accepted: Awaited<ReturnType<typeof onComposerSubmit>>) => {
+      if (accepted !== false) {
+        setTimelineBottomRequest((current) => current + 1);
+      }
+      return accepted;
+    };
+    const outcome = onComposerSubmit(draft);
+    return outcome instanceof Promise ? outcome.then(reveal) : reveal(outcome);
+  };
   /** Local composer input kept per conversation across workspace switches. */
   const composerInputsRef = useRef(new Map<string, ComposerInputState>());
   /** The threadless New Thread composer owns one cache of its own. */
@@ -836,6 +854,8 @@ export function ThreadWorkspace({
           </div>
         ) : (
           <VirtualTimeline
+            threadId={thread.thread_id}
+            scrollToBottomRequest={timelineBottomRequest}
             turns={turns}
             approvals={parentApprovals}
             hot={hot}
@@ -888,7 +908,7 @@ export function ThreadWorkspace({
               onStop={activeTurn ? stopActiveTurn : undefined}
               stopping={stoppingActiveTurn}
               onHoldQueue={activeTurn ? () => cancelCommand(true) : undefined}
-              onSubmit={onComposerSubmit}
+              onSubmit={submitAndRevealLatest}
               workspace={workspace}
               hideContextBar={!isFreshThread}
               repositoryAvailable={repositoryAvailable}

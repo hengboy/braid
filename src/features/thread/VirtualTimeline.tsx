@@ -36,6 +36,10 @@ import { WorktreeSetupCard } from "./WorktreeSetupCard";
 
 export type VirtualTimelineProps = {
   turns: Turn[];
+  /** Thread owning the timeline; selecting another one reveals its newest row. */
+  threadId?: string;
+  /** Bumped on each accepted send so the timeline reveals the newest row. */
+  scrollToBottomRequest?: number;
   approvals?: Approval[];
   hot?: TurnHotSnapshot | null;
   onCommand?: (command: Record<string, unknown>) => unknown;
@@ -712,6 +716,8 @@ function SystemNotice({
  */
 export function VirtualTimeline({
   turns,
+  threadId,
+  scrollToBottomRequest = 0,
   approvals = [],
   hot,
   onCommand,
@@ -817,19 +823,35 @@ export function VirtualTimeline({
     virtualizer.scrollToIndex(index, { align: "start" });
   };
 
-  const totalRows = rows.length;
+  /** Whether the viewport should keep the newest row in view. */
+  const followLatestRef = useRef(true);
+  // Selecting another thread or submitting a message reveals the newest row,
+  // so the timeline re-pins before the next commit's scroll effect runs.
   useEffect(() => {
+    followLatestRef.current = true;
+  }, [threadId, scrollToBottomRequest]);
+
+  // Keep the newest row in view while the reader follows it. The effect runs
+  // after every render because measurement of a corrected row also moves the
+  // true bottom; a reader who scrolled up stays where they are.
+  useEffect(() => {
+    const element = scrollRef.current;
+    if (!element || !followLatestRef.current) {
+      return;
+    }
+    element.scrollTop = element.scrollHeight;
+  });
+
+  /** Re-pins the viewport when a scroll leaves the reader at the bottom. */
+  const followLatestOnScroll = () => {
     const element = scrollRef.current;
     if (!element) {
       return;
     }
     const distance =
       element.scrollHeight - element.scrollTop - element.clientHeight;
-    // Only follow new output when the reader is already at the bottom.
-    if (Number.isNaN(distance) || distance < 120) {
-      element.scrollTop = element.scrollHeight;
-    }
-  }, [totalRows]);
+    followLatestRef.current = Number.isNaN(distance) || distance < 120;
+  };
 
   /**
    * Restores one turn: a files-and-conversation restore names that turn's own
@@ -1188,6 +1210,7 @@ export function VirtualTimeline({
         <div
           ref={scrollRef}
           data-testid="virtual-timeline-scroll"
+          onScroll={followLatestOnScroll}
           className="min-h-0 flex-1 overflow-y-auto overscroll-y-none px-3 sm:px-4"
         >
           <div

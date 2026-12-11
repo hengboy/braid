@@ -54,6 +54,7 @@ import {
 } from "../features/review";
 import { Composer, type ComposerProps } from "../features/thread/Composer";
 import { QueueBar } from "../features/thread/QueueBar";
+import { ThreadWorkspace } from "../features/thread/ThreadWorkspace";
 import { VirtualTimeline } from "../features/thread/VirtualTimeline";
 import { makeHostDescriptor } from "./host-fixtures";
 
@@ -491,6 +492,8 @@ function storedHasToken(): boolean {
 
 type TimelineProps = {
   turns: Turn[];
+  threadId?: string;
+  scrollToBottomRequest?: number;
   approvals?: unknown[];
   hot?: unknown;
   onCommand?: (command: AnyRecord) => void;
@@ -810,6 +813,108 @@ describe("review workbench, queue and attachments", () => {
     } finally {
       delete (HTMLElement.prototype as { scrollTo?: unknown }).scrollTo;
     }
+  });
+
+  it("reveals the newest row on a thread switch or an accepted send", () => {
+    const turns = [
+      turnFixture({
+        turn_id: "scroll-1",
+        user_message: { text: "first scroll prompt", attachments: [] },
+      }),
+      turnFixture({
+        turn_id: "scroll-2",
+        ordinal: 2,
+        created_at: 2,
+        user_message: { text: "second scroll prompt", attachments: [] },
+      }),
+    ];
+    const { rerender } = render(
+      <Timeline threadId="thread-a" scrollToBottomRequest={0} turns={turns} />,
+    );
+    const timeline = screen.getByTestId("virtual-timeline-scroll");
+    Object.defineProperty(timeline, "scrollHeight", {
+      configurable: true,
+      value: 1000,
+    });
+    Object.defineProperty(timeline, "clientHeight", {
+      configurable: true,
+      value: 300,
+    });
+
+    // A reader who scrolled up keeps their position when output arrives.
+    timeline.scrollTop = 300;
+    fireEvent.scroll(timeline);
+    rerender(
+      <Timeline
+        threadId="thread-a"
+        scrollToBottomRequest={0}
+        turns={[
+          ...turns,
+          turnFixture({
+            turn_id: "scroll-3",
+            ordinal: 3,
+            created_at: 3,
+            user_message: { text: "third scroll prompt", attachments: [] },
+          }),
+        ]}
+      />,
+    );
+    expect(timeline.scrollTop).toBe(300);
+
+    // Selecting another thread lands on its newest row.
+    rerender(
+      <Timeline threadId="thread-b" scrollToBottomRequest={0} turns={turns} />,
+    );
+    expect(timeline.scrollTop).toBe(1000);
+
+    // A send lands on the newest row even after the reader scrolled up.
+    timeline.scrollTop = 300;
+    fireEvent.scroll(timeline);
+    rerender(
+      <Timeline threadId="thread-b" scrollToBottomRequest={1} turns={turns} />,
+    );
+    expect(timeline.scrollTop).toBe(1000);
+  });
+
+  it("an accepted send reveals the newest row of the thread", async () => {
+    const user = userEvent.setup();
+    const onSubmit = vi.fn(() => Promise.resolve(true));
+    render(
+      <ThreadWorkspace
+        thread={threadFixture()}
+        turns={[
+          turnFixture({
+            turn_id: "send-1",
+            user_message: { text: "first send prompt", attachments: [] },
+          }),
+        ]}
+        queuedTurns={[]}
+        approvals={[]}
+        onComposerSubmit={onSubmit}
+        onCommand={() => undefined}
+        onGetBlob={async () => new Blob()}
+        reviewOpen={false}
+        onToggleReview={() => undefined}
+      />,
+    );
+    const timeline = screen.getByTestId("virtual-timeline-scroll");
+    Object.defineProperty(timeline, "scrollHeight", {
+      configurable: true,
+      value: 1000,
+    });
+    Object.defineProperty(timeline, "clientHeight", {
+      configurable: true,
+      value: 300,
+    });
+    timeline.scrollTop = 300;
+    fireEvent.scroll(timeline);
+
+    const composer = screen.getByPlaceholderText(
+      "Ask anything, @ to mention, / for actions",
+    );
+    await user.type(composer, "follow up{Enter}");
+    await waitFor(() => expect(onSubmit).toHaveBeenCalledTimes(1));
+    await waitFor(() => expect(timeline.scrollTop).toBe(1000));
   });
 
   it("timeline collapses rolled-back turns", async () => {
