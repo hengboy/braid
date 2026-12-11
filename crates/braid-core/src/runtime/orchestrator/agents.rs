@@ -1014,6 +1014,27 @@ impl Actor {
         self.execute(actions).await;
         Ok(())
     }
+
+    /// The code a failed turn reports.
+    ///
+    /// A provider names its own transport failures, so a directory that disappeared mid-turn
+    /// arrives as an opaque code such as `unknown`. When the thread's workspace no longer exists,
+    /// that state is the actionable cause, so the turn keeps one stable code for it.
+    async fn effective_error_code(&self, thread_id: &str, error_code: String) -> String {
+        const MISSING: &str = "workspace_missing";
+        let Ok(Some(thread)) = self.storage.get_thread(thread_id).await else {
+            return error_code;
+        };
+        let Ok(Some(workspace)) = self.storage.get_workspace(&thread.workspace_id).await else {
+            return error_code;
+        };
+        if Path::new(&workspace.worktree_path).is_dir() {
+            error_code
+        } else {
+            MISSING.to_owned()
+        }
+    }
+
     pub(super) async fn agent_turn_failed(
         &self,
         turn: Turn,
@@ -1028,6 +1049,7 @@ impl Actor {
         }
         let thread_id = turn.thread_id.clone();
         let turn_id = turn.turn_id.clone();
+        let error_code = self.effective_error_code(&thread_id, error_code).await;
         tracing::warn!(
             thread_id = %thread_id,
             turn_id = %turn_id,

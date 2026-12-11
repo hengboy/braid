@@ -627,6 +627,19 @@ impl Storage {
         rows.iter().map(workspace_from_row).collect()
     }
 
+    /// Every isolated checkout the host still owns, ordered by creation.
+    ///
+    /// Startup re-locking reads this once: a cleaned workspace has no directory to protect and a
+    /// shared main workspace is the project root rather than a managed checkout.
+    pub async fn list_active_worktree_workspaces(&self) -> Result<Vec<Workspace>, CoreError> {
+        let sql = format!(
+            "SELECT {WORKSPACE_COLUMNS} FROM proj_workspaces \
+             WHERE kind = 'worktree' AND status = 'active' ORDER BY created_at, workspace_id"
+        );
+        let rows = self.fetch_all_read(sqlx::query(AssertSqlSafe(sql))).await?;
+        rows.iter().map(workspace_from_row).collect()
+    }
+
     /// Delete command receipts older than the configured TTL and return how many were removed.
     pub async fn purge_expired_receipts(&self, now_ms: i64) -> Result<u64, CoreError> {
         let cutoff = now_ms.saturating_sub(self.config.receipt_ttl.as_millis() as i64);

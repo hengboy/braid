@@ -584,6 +584,11 @@ pub struct WorktreeRequest {
     pub workspace_id: String,
 }
 
+/// The lock reason Braid records on a managed checkout, so a refused cleanup names its owner.
+pub fn worktree_lock_reason(workspace_id: &str) -> String {
+    format!("braid workspace {workspace_id}")
+}
+
 /// A created isolated worktree.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct WorktreeCheckout {
@@ -723,6 +728,18 @@ pub trait GitWorkspacePort: Send + Sync {
         project_id: &str,
         worktree_path: &Path,
         force: bool,
+    ) -> Result<(), PortError>;
+
+    /// Lock a managed checkout under its workspace, answering success when it is already locked.
+    ///
+    /// Braid locks every checkout it owns so an external `git worktree remove` cannot delete a
+    /// directory a turn is running in. A workspace created before that rule existed, or one an
+    /// operator unlocked by hand, is restored through this idempotent call at startup.
+    async fn ensure_worktree_locked(
+        &self,
+        project_id: &str,
+        worktree_path: &Path,
+        reason: &str,
     ) -> Result<(), PortError>;
 
     /// Merge an isolated worktree's branch into a target branch.

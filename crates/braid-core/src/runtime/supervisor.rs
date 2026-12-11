@@ -214,6 +214,17 @@ impl ActiveRunSupervisor {
         turn: &Turn,
         cwd: PathBuf,
     ) -> Result<(), CoreError> {
+        // A provider runs in the workspace directory, so a checkout that no longer exists can only
+        // produce an opaque provider failure. Report the real state before contacting it.
+        if !cwd.is_dir() {
+            self.report_failure(
+                &turn.turn_id,
+                "workspace_missing",
+                format!("workspace directory does not exist: {}", cwd.display()),
+            )
+            .await;
+            return Ok(());
+        }
         let Some(adapter) = self.providers.get(&turn.provider) else {
             self.report_failure(
                 &turn.turn_id,

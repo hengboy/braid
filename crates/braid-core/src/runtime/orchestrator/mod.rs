@@ -39,8 +39,9 @@ use crate::blob_store::BlobStore;
 use crate::error::CoreError;
 use crate::ports::{
     AdapterError, CheckpointDeletion, CheckpointRequest, CheckpointRestoreRequest,
-    CheckpointSnapshot, NormalizedAgentEvent, ProviderRegistry, PullRequestPort,
+    CheckpointSnapshot, GitWorkspacePort, NormalizedAgentEvent, ProviderRegistry, PullRequestPort,
     PullRequestSyncRequest, QuickActionSpawnRequest, SteerInput, WorktreeRequest,
+    worktree_lock_reason,
 };
 use crate::runtime::approval_router::ApprovalRouter;
 use crate::runtime::dispatch_policy::{self, ActiveTurn, DispatchRequest};
@@ -146,6 +147,11 @@ impl Runtime {
             }),
         );
         let ports = Arc::new(ports);
+        // A checkout created before Braid locked its worktrees, or one an operator unlocked by
+        // hand, is restored here before any turn runs. Best effort: a directory that already
+        // vanished is skipped and a Git error is logged, because one broken workspace must not
+        // keep the host from serving every other conversation.
+        relock_active_worktrees(&storage, ports.git.as_ref()).await;
         outbox.register(
             "create_checkpoint",
             Arc::new(CreateCheckpointHandler {
@@ -482,6 +488,42 @@ impl RuntimeHandle {
             .await
             .map_err(|_| CoreError::InvalidState("runtime stopped before replying".to_owned()))??;
         Ok(report)
+    }
+}
+
+/// Restore the lock on every managed checkout the host still owns.
+///
+/// The lock is what stops an external `git worktree remove` from deleting a directory a turn is
+/// running in, so a host upgrading from a build without it must not leave the checkouts it already
+/// has unprotected. A workspace whose directory is gone is skipped: there is nothing left to lock,
+/// and the turn path reports `workspace_missing` for it.
+async fn relock_active_worktrees(storage: &Storage, git: &dyn GitWorkspacePort) {
+    let workspaces = match storage.list_active_worktree_workspaces().await {
+        Ok(workspaces) => workspaces,
+        Err(error) => {
+            tracing::warn!(%error, "listing the workspaces to re-lock failed");
+            return;
+        }
+    };
+    for workspace in workspaces {
+        let path = PathBuf::from(&workspace.worktree_path);
+        if !path.is_dir() {
+            continue;
+        }
+        if let Err(error) = git
+            .ensure_worktree_locked(
+                &workspace.project_id,
+                &path,
+                &worktree_lock_reason(&workspace.workspace_id),
+            )
+            .await
+        {
+            tracing::warn!(
+                %error,
+                workspace_id = %workspace.workspace_id,
+                "re-locking a managed worktree failed"
+            );
+        }
     }
 }
 

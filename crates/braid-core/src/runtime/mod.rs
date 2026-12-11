@@ -108,6 +108,16 @@ impl GitWorkspacePort for UnavailablePorts {
         Err(Self::git_unavailable())
     }
 
+    async fn ensure_worktree_locked(
+        &self,
+        _project_id: &str,
+        _worktree_path: &Path,
+        _reason: &str,
+    ) -> Result<(), PortError> {
+        // A host without Git cannot have created a managed checkout, so there is nothing to lock.
+        Ok(())
+    }
+
     async fn merge_worktree(
         &self,
         _request: WorktreeMergeRequest,

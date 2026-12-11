@@ -114,6 +114,8 @@ where
 }
 
 async fn project(storage: &Storage) -> String {
+    // A dispatched turn runs in the workspace directory, so the fixture's project root must exist.
+    std::fs::create_dir_all("/tmp/braid-demo").expect("fixture project root");
     storage
         .create_project("Demo", "/tmp/braid-demo", "main")
         .await

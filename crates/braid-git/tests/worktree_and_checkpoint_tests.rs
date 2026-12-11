@@ -1459,6 +1459,49 @@ async fn managed_checkout_is_locked_against_external_removal() {
     );
 }
 
+// REQ-001 / AC-002: the startup pass restores a lock an operator released and repeating it is a
+// no-op, so a host can run it on every start without inspecting the checkout first.
+#[tokio::test]
+async fn ensure_worktree_locked_restores_and_tolerates_an_existing_lock() {
+    let repo = Repo::init("lock-idempotent");
+    repo.write("f.txt", "base\n");
+    repo.commit("base");
+    let ws = git_workspace(&root_for("lock-idempotent"));
+    let wt = checkout(&ws, &repo, "ws-relock", "relock").await;
+    let path = wt
+        .worktree_path
+        .to_str()
+        .expect("worktree path is valid utf-8");
+    let reason = braid_core::ports::worktree_lock_reason("ws-relock");
+
+    assert!(
+        lock_listed(&repo, "ws-relock"),
+        "creation already locked the checkout"
+    );
+    ws.ensure_worktree_locked("project-ws-relock", &wt.worktree_path, &reason)
+        .await
+        .expect("an existing lock is not an error");
+
+    repo.git(&["worktree", "unlock", path]);
+    assert!(
+        !lock_listed(&repo, "ws-relock"),
+        "the fixture released the lock"
+    );
+    ws.ensure_worktree_locked("project-ws-relock", &wt.worktree_path, &reason)
+        .await
+        .expect("a released lock is restored");
+    assert!(
+        lock_listed(&repo, "ws-relock"),
+        "the startup pass locks the checkout again"
+    );
+}
+
+/// Whether `git worktree list` reports the lock Braid writes for one workspace.
+fn lock_listed(repo: &Repo, workspace_id: &str) -> bool {
+    repo.stdout(&["worktree", "list", "--porcelain"])
+        .contains(&format!("locked braid workspace {workspace_id}"))
+}
+
 #[test]
 fn init_repository_uses_the_requested_branch_and_is_safe_on_an_existing_repo() {
     let base = root_for("init-repository");

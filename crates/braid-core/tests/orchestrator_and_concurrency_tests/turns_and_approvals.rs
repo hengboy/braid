@@ -1469,3 +1469,84 @@ async fn provider_title_is_broadcast_on_the_thread_stream() {
     );
     rig.handle.shutdown().await;
 }
+
+/// Point the thread's workspace at a directory that does not exist.
+async fn detach_workspace_path(rig: &CleanupRig, name: &str) {
+    let thread = rig
+        .storage
+        .get_thread(&rig.tid)
+        .await
+        .expect("thread lookup")
+        .expect("thread exists");
+    let gone = rig._dir.path().join(name);
+    assert!(!gone.is_dir(), "the workspace directory must be absent");
+    rig.storage
+        .execute_write(&format!(
+            "UPDATE proj_workspaces SET worktree_path = '{}' WHERE workspace_id = '{}'",
+            gone.to_string_lossy(),
+            thread.workspace_id
+        ))
+        .await
+        .expect("point the workspace at a missing directory");
+}
+
+// A turn is dispatched into its workspace, so a checkout that is already gone fails on that state
+// instead of asking a provider to explain a directory it cannot enter.
+#[tokio::test]
+async fn dispatch_fails_a_turn_whose_workspace_is_gone() {
+    let rig = CleanupRig::new(buffered_cleanup_script()).await;
+    detach_workspace_path(&rig, "gone-at-dispatch").await;
+
+    let turn_id = rig.send("missing-workspace-submit").await;
+    rig.wait_turn(&turn_id, TurnStatus::Failed).await;
+
+    assert_eq!(
+        rig.storage
+            .get_turn(&turn_id)
+            .await
+            .expect("turn lookup")
+            .expect("turn exists")
+            .error_code
+            .as_deref(),
+        Some("workspace_missing")
+    );
+    rig.handle.shutdown().await;
+}
+
+// A directory removed mid-turn arrives as the provider's own opaque code; the persisted failure
+// names the missing workspace instead, which is the cause an operator can act on.
+#[tokio::test]
+async fn a_missing_workspace_renames_a_mid_turn_provider_failure() {
+    let rig = CleanupRig::new(buffered_cleanup_script()).await;
+    let turn_id = rig.send("missing-mid-turn-submit").await;
+    let provider = rig.provider.clone();
+    assert!(
+        wait_until(move || {
+            let provider = provider.clone();
+            async move { provider.sender.lock().expect("sender lock").is_some() }
+        })
+        .await,
+        "the provider must start the turn before the test injects a failure"
+    );
+    detach_workspace_path(&rig, "gone-mid-turn").await;
+
+    rig.provider
+        .emit(NormalizedAgentEvent::TurnFailed {
+            error_code: "unknown".to_owned(),
+            message: "ENOENT: workspace directory is gone".to_owned(),
+        })
+        .await;
+    rig.wait_turn(&turn_id, TurnStatus::Failed).await;
+
+    assert_eq!(
+        rig.storage
+            .get_turn(&turn_id)
+            .await
+            .expect("turn lookup")
+            .expect("turn exists")
+            .error_code
+            .as_deref(),
+        Some("workspace_missing")
+    );
+    rig.handle.shutdown().await;
+}

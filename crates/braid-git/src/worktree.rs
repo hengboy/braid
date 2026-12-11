@@ -122,6 +122,46 @@ impl GitWorkspace {
         )))
     }
 
+    /// Lock one checkout, treating an existing lock as success.
+    ///
+    /// The caller already holds the project lock, so this never re-enters it: creation locks the
+    /// fresh checkout before the workspace row exists, and the startup pass restores a lock the
+    /// same way.
+    fn lock_checkout(
+        &self,
+        runner: &Path,
+        worktree_path: &Path,
+        reason: &str,
+    ) -> Result<(), GitError> {
+        if checkout_is_locked(runner, worktree_path)? {
+            return Ok(());
+        }
+        let mut lock = args(&["worktree", "lock", "--reason"]);
+        lock.push(reason.to_owned());
+        lock.push(worktree_path.to_string_lossy().into_owned());
+        let output = git_capture(runner, &lock)?;
+        if !output.status.success() {
+            return Err(GitError::git_unavailable(git_failure_message(
+                &lock, &output,
+            )));
+        }
+        Ok(())
+    }
+
+    async fn ensure_worktree_locked_inner(
+        &self,
+        project_id: &str,
+        worktree_path: &Path,
+        reason: &str,
+    ) -> Result<(), GitError> {
+        let _guard = self.locks.acquire(project_id).await;
+        self.validate_roots()?;
+        let canonical = self.managed_guard(worktree_path)?;
+        let common = common_dir(&canonical)?;
+        let main_root = main_checkout_root(&common)?;
+        self.lock_checkout(&main_root, &canonical, reason)
+    }
+
     async fn create_worktree_inner(
         &self,
         request: WorktreeRequest,
@@ -200,14 +240,15 @@ impl GitWorkspace {
         // Lock the checkout before it is announced, so the workspace is never observable to an
         // external cleanup as an unlocked tree. A lock that cannot be set fails the creation and
         // removes the fresh checkout instead of leaving an unprotected managed directory behind.
-        let lock = lock_args(&worktree_path, &request.workspace_id);
-        let locked = git_capture(&repository_root, &lock)?;
-        if !locked.status.success() {
-            let message = git_failure_message(&lock, &locked);
+        if let Err(error) = self.lock_checkout(
+            &repository_root,
+            &worktree_path,
+            &braid_core::ports::worktree_lock_reason(&request.workspace_id),
+        ) {
             let mut discard = args(&["worktree", "remove", "--force"]);
             discard.push(worktree_path.to_string_lossy().into_owned());
             let _ = git_capture(&repository_root, &discard);
-            return Err(GitError::git_unavailable(message));
+            return Err(error);
         }
         self.remember_repository(&request.project_id, &repository_root);
 
@@ -440,6 +481,17 @@ impl GitWorkspacePort for GitWorkspace {
             .await?)
     }
 
+    async fn ensure_worktree_locked(
+        &self,
+        project_id: &str,
+        worktree_path: &Path,
+        reason: &str,
+    ) -> Result<(), PortError> {
+        Ok(self
+            .ensure_worktree_locked_inner(project_id, worktree_path, reason)
+            .await?)
+    }
+
     async fn merge_worktree(
         &self,
         request: WorktreeMergeRequest,
@@ -473,18 +525,35 @@ impl GitWorkspacePort for GitWorkspace {
     }
 }
 
-/// Lock one managed checkout under the workspace that owns it.
+/// Whether Git already holds a lock on one checkout.
 ///
-/// The reason is what an operator sees in `git worktree list` and in the refusal Git prints for a
-/// cleanup attempt, so it names the owner instead of repeating "locked".
-fn lock_args(worktree_path: &Path, workspace_id: &str) -> Vec<String> {
-    let mut lock = args(&["worktree", "lock", "--reason"]);
-    lock.push(format!("braid workspace {workspace_id}"));
-    lock.push(worktree_path.to_string_lossy().into_owned());
-    lock
+/// The question is answered from `git worktree list --porcelain` instead of the failure text of
+/// `git worktree lock`, because that text is localized by Git and would make the idempotent path
+/// depend on the operator's locale.
+fn checkout_is_locked(runner: &Path, worktree_path: &Path) -> Result<bool, GitError> {
+    let listing = git_text(runner, &args(&["worktree", "list", "--porcelain"]))?;
+    let target =
+        std::fs::canonicalize(worktree_path).unwrap_or_else(|_| worktree_path.to_path_buf());
+    for block in listing.split("\n\n") {
+        let mut listed_path: Option<PathBuf> = None;
+        let mut locked = false;
+        for line in block.lines() {
+            if let Some(path) = line.strip_prefix("worktree ") {
+                let listed = Path::new(path);
+                listed_path =
+                    Some(std::fs::canonicalize(listed).unwrap_or_else(|_| listed.to_path_buf()));
+            } else if line.starts_with("locked") {
+                locked = true;
+            }
+        }
+        if listed_path.as_deref() == Some(target.as_path()) {
+            return Ok(locked);
+        }
+    }
+    Ok(false)
 }
 
-/// Release the lock `lock_args` took, so the host's own removal can proceed.
+/// Release the lock a managed checkout holds, so the host's own removal can proceed.
 fn unlock_args(worktree_path: &Path) -> Vec<String> {
     let mut unlock = args(&["worktree", "unlock"]);
     unlock.push(worktree_path.to_string_lossy().into_owned());

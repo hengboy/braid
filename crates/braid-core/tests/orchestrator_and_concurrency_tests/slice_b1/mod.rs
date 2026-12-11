@@ -134,6 +134,15 @@ impl GitWorkspacePort for FakePorts {
         Ok(())
     }
 
+    async fn ensure_worktree_locked(
+        &self,
+        _project_id: &str,
+        _worktree_path: &Path,
+        _reason: &str,
+    ) -> Result<(), PortError> {
+        Ok(())
+    }
+
     async fn merge_worktree(
         &self,
         request: WorktreeMergeRequest,
@@ -336,13 +345,16 @@ impl PortsRig {
             .expect("main workspace")
             .workspace_id;
         let wt_ws = "ws-worktree".to_owned();
+        // A dispatched turn runs in this directory, so the fixture models a live checkout.
+        let wt_path = dir.path().join("worktree");
+        std::fs::create_dir_all(&wt_path).expect("worktree directory");
         storage
                 .execute_write(&format!(
                     "INSERT INTO proj_workspaces \
                      (workspace_id, project_id, kind, status, branch_name, worktree_path, \
                       created_at, updated_at, base_branch) VALUES \
                      ('{wt_ws}', '{pid}', 'worktree', 'active', 'braid/demo-12345678', '{}', {}, {}, 'main')",
-                    dir.path().join("worktree").to_string_lossy(),
+                    wt_path.to_string_lossy(),
                     now_ms(),
                     now_ms()
                 ))
@@ -752,13 +764,16 @@ async fn b2_rig_with_rewind_failure(failure: RewindFailure) -> PortsRig {
         .expect("main workspace")
         .workspace_id;
     let wt_ws = "ws-worktree".to_owned();
+    // A dispatched turn runs in this directory, so the fixture models a live checkout.
+    let wt_path = dir.path().join("worktree");
+    std::fs::create_dir_all(&wt_path).expect("worktree directory");
     storage
             .execute_write(&format!(
                 "INSERT INTO proj_workspaces \
                  (workspace_id, project_id, kind, status, branch_name, worktree_path, \
                   created_at, updated_at, base_branch) VALUES \
                  ('{wt_ws}', '{pid}', 'worktree', 'active', 'braid/demo-12345678', '{}', {}, {}, 'main')",
-                dir.path().join("worktree").to_string_lossy(),
+                wt_path.to_string_lossy(),
                 now_ms(),
                 now_ms()
             ))
@@ -1094,6 +1109,8 @@ impl B3Rig {
             .expect("b3 main workspace")
             .workspace_id;
         let wt_ws = b3_ws_id();
+        // A dispatched turn runs in this directory, so the fixture models a live checkout.
+        std::fs::create_dir_all(&worktree_root).expect("b3 worktree directory");
         storage
             .execute_write(&format!(
                 "INSERT INTO proj_workspaces \

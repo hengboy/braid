@@ -101,6 +101,10 @@ impl Rig {
             .await
             .expect("project should be created")
             .project_id;
+        // A dispatched turn runs in the workspace directory, so the fixture root must exist.
+        std::fs::create_dir_all("/tmp/braid-session-detail").expect("fixture project root");
+        // A dispatched turn runs in the workspace directory, so the fixture root must exist.
+        std::fs::create_dir_all("/tmp/braid-session-detail").expect("fixture project root");
         Self {
             _dir: dir,
             storage,
