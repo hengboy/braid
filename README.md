@@ -542,11 +542,12 @@ Archived section above the footer.
 - **Draft composer.** Host, Project and Branch render in the initial draft and in a 0-turn empty
   thread; the draft names the target project's current main-checkout branch, refreshed from Git by
   the host's workspace listing. A populated or busy thread detail hides the Host, Project and
-  Branch controls and names the bound checkout's branch in its header instead, adding the managed
-  worktree directory when the conversation runs in isolation; switching Project from a 0-turn
-  thread moves to a draft for the chosen project without changing that thread's own `project_id`.
-  `braid.preferences` persists a validated `composerDefaults` group resolved by
-  `resolveComposerDefaults`: a stored provider, model or effort survives only while the host still
+  Branch controls and names the bound checkout in its session context panel instead: its branch,
+  plus the managed worktree directory and base branch when the conversation runs in isolation;
+  switching Project from a 0-turn thread moves to a draft for the chosen project without changing
+  that thread's own `project_id`. `braid.preferences` persists a validated `composerDefaults` group
+  resolved by `resolveComposerDefaults`: a stored provider, model or effort survives only while the
+  host still
   offers it, otherwise the first ready provider, its first model and that model's default effort
   take over, and the permission mode is clamped to what the provider declares. New Thread entry
   points are the fixed toolbar's always-visible New thread control, which opens the No Project
