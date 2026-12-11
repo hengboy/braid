@@ -1782,7 +1782,7 @@ export function Composer({
                         CASCADE_OPTION,
                         "py-1.5",
                         index === activeExtensionIndex
-                          ? "bg-surface-muted"
+                          ? "bg-surface-muted ring-1 ring-border-strong"
                           : null,
                       )}
                       onMouseEnter={() => setExtensionActive(index)}
