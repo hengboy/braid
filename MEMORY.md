@@ -102,7 +102,7 @@ Read this file first: it is the map. Layer ownership, boundaries, commands, conv
 
 - Rust 2024 edition, MSRV 1.91, workspace dependencies declared once in the root `Cargo.toml`; a new third-party crate is added there and enabled with `workspace = true`.
 - TypeScript is strict ESM managed by pnpm with `packageManager: pnpm@12.23.0` and one workspace catalog in `pnpm-workspace.yaml`; every frontend dependency references `catalog:`, and formatting and linting go through Biome.
-- Runtime state stays outside Git under `~/.braid` (database, `blobs/`, `worktrees/`, `tools/`, `trusted_actions.json`, optional `config.toml`, redacted `logs/`); only `.ai-workflow/plans/` is ignored workflow state.
+- Runtime state stays outside Git under `~/.braid` (database, `blobs/`, `worktrees/`, `tools/`, `trusted_actions.json`, `provider_catalog.json`, optional `config.toml`, redacted `logs/`); only `.ai-workflow/plans/` is ignored workflow state.
 - Documentation standards live in `.ai-workflow/AGENTS.md`; decision rationale lives in `.ai-workflow/notes/` and must stay consistent with this file.
 - Every commit message is written in Chinese, including merge commits. The Conventional Commits `type(scope):` prefix stays English while the summary and any body are Chinese, and a merge commit uses a Chinese subject instead of Git's default `Merge branch ...` message. Code identifiers and proper nouns keep their original form.
 

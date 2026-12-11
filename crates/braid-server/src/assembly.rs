@@ -39,6 +39,12 @@ use braid_pty::{PtyManager, PtyManagerConfig};
 /// continues in the background instead.
 const PROBE_BUDGET: Duration = Duration::from_secs(4);
 
+/// File under the host data directory carrying the last discovered provider catalog.
+///
+/// The registry hydrates this file at construction, so a start serves the previous model list
+/// immediately and only probes an installed CLI out of band.
+const PROVIDER_CATALOG_FILE: &str = "provider_catalog.json";
+
 /// Location of the optional SDK bridge executable inside the host data directory.
 const SDK_BRIDGE_RELATIVE_PATH: &str = "tools/sdk-bridge/braid-sdk-bridge";
 
@@ -247,12 +253,23 @@ pub async fn build_providers(
     let registry = Arc::new(
         AdapterRegistry::with_providers(adapters)
             .with_sdk_bridge(config.sdk_bridge_enabled, Some(sdk_bridge_path))
-            .with_runtime_limits(adapter_limits),
+            .with_runtime_limits(adapter_limits)
+            .with_catalog_cache(data_dir.join(PROVIDER_CATALOG_FILE)),
     );
-    if tokio::time::timeout(PROBE_BUDGET, registry.discover())
+    if registry.hydrated_from_cache() {
+        // The persisted catalog is served immediately, while the installed
+        // CLIs are probed out of band. The probe stays outside `refresh_lock`,
+        // like the startup-timeout continuation, so a slow or hung CLI can
+        // never block a picker refresh or a maintenance check.
+        let registry = Arc::clone(&registry);
+        tokio::spawn(async move {
+            registry.discover().await;
+        });
+    } else if tokio::time::timeout(PROBE_BUDGET, registry.discover())
         .await
         .is_err()
     {
+        // The deadline dropped the bounded probe; start it over out of band.
         let registry = Arc::clone(&registry);
         tokio::spawn(async move {
             registry.discover().await;

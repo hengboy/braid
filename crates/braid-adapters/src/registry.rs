@@ -4,7 +4,7 @@
 //! from their health, version, model and capability probes.
 
 use std::future::Future;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::pin::Pin;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, RwLock};
@@ -29,6 +29,25 @@ const MAINTENANCE_PAUSE: Duration = Duration::from_secs(5);
 /// A client-triggered refresh inside this window returns the cached catalog, so opening a model
 /// picker repeatedly does not re-probe every provider each time.
 const REFRESH_INTERVAL: Duration = Duration::from_secs(30);
+
+/// Schema version of the persisted provider catalog.
+///
+/// A file written by another version is ignored rather than interpreted, because the envelope and
+/// the summary shape can drift between releases.
+const CATALOG_CACHE_VERSION: u32 = 1;
+
+/// Largest catalog file the registry reads or writes.
+///
+/// A provider list is small; anything above this is treated as corrupt state instead of parsed.
+const CATALOG_CACHE_MAX_BYTES: u64 = 4 * 1024 * 1024;
+
+/// On-disk envelope of the last discovered provider catalog.
+#[derive(serde::Serialize, serde::Deserialize)]
+struct CachedCatalog {
+    version: u32,
+    server_version: String,
+    providers: Vec<ProviderSummary>,
+}
 
 /// Configurable runtime budgets applied to the adapters the registry creates itself.
 #[derive(Debug, Clone, Copy)]
@@ -65,6 +84,10 @@ pub struct AdapterRegistry {
     refresh_lock: tokio::sync::Mutex<()>,
     /// Monotonic instant of the last successful discovery that produced summaries.
     last_refresh: std::sync::Mutex<Option<Instant>>,
+    /// Optional path of the persisted catalog hydrated at construction and rewritten after discovery.
+    catalog_cache: Option<PathBuf>,
+    /// Whether the initial summaries came from the persisted catalog instead of a probe.
+    hydrated: bool,
 }
 
 impl AdapterRegistry {
@@ -78,6 +101,8 @@ impl AdapterRegistry {
             maintenance_started: AtomicBool::new(false),
             refresh_lock: tokio::sync::Mutex::new(()),
             last_refresh: std::sync::Mutex::new(None),
+            catalog_cache: None,
+            hydrated: false,
         }
     }
 
@@ -100,6 +125,47 @@ impl AdapterRegistry {
     pub fn with_runtime_limits(mut self, limits: RuntimeLimits) -> Self {
         self.limits = limits;
         self
+    }
+
+    /// Loads the last discovered catalog from `path` so summaries are available before probing.
+    ///
+    /// The catalog is filtered to the ids [`Self::effective_adapters`] resolves, so a provider
+    /// removed from the configuration disappears instead of lingering from the previous run.
+    /// Hydration does not seed the refresh window: the first [`Self::refresh`] still probes the
+    /// adapters, and a missing, corrupt, oversized or version-mismatched file leaves the registry
+    /// empty exactly as an unhinted registry would be.
+    ///
+    /// Call this after [`Self::with_sdk_bridge`] and [`Self::with_runtime_limits`], because the
+    /// filter reads the effective adapter set those two build.
+    pub fn with_catalog_cache(mut self, path: PathBuf) -> Self {
+        self.catalog_cache = Some(path.clone());
+        if let Some(providers) = load_catalog(&path) {
+            let ids: Vec<&str> = self
+                .effective_adapters()
+                .iter()
+                .map(|adapter| adapter.provider_id())
+                .collect();
+            let filtered: Vec<ProviderSummary> = providers
+                .into_iter()
+                .filter(|summary| ids.contains(&summary.provider_id.as_str()))
+                .collect();
+            if !filtered.is_empty() {
+                *self
+                    .summaries
+                    .write()
+                    .unwrap_or_else(|poison| poison.into_inner()) = filtered;
+                self.hydrated = true;
+            }
+        }
+        self
+    }
+
+    /// Whether construction installed the persisted catalog before any adapter probe.
+    ///
+    /// A later [`Self::discover`] replaces those summaries, so the host reads this immediately
+    /// after construction to choose between serving now and probing on the startup path.
+    pub fn hydrated_from_cache(&self) -> bool {
+        self.hydrated
     }
 
     /// Probes every known adapter and caches the resulting summaries.
@@ -138,6 +204,7 @@ impl AdapterRegistry {
             .last_refresh
             .lock()
             .unwrap_or_else(|poison| poison.into_inner()) = Some(Instant::now());
+        persist_catalog(self.catalog_cache.as_deref(), &summaries);
         summaries
     }
 
@@ -161,12 +228,7 @@ impl AdapterRegistry {
             if fresh {
                 return self.summaries();
             }
-            let summaries = self.discover().await;
-            *self
-                .last_refresh
-                .lock()
-                .unwrap_or_else(|poison| poison.into_inner()) = Some(now);
-            summaries
+            self.discover().await
         })
     }
 
@@ -271,6 +333,80 @@ impl ProviderRegistry for AdapterRegistry {
     fn start_maintenance(&self) {
         self.start_reapers();
     }
+}
+
+fn load_catalog(path: &Path) -> Option<Vec<ProviderSummary>> {
+    let metadata = std::fs::metadata(path).ok()?;
+    if !metadata.is_file() || metadata.len() > CATALOG_CACHE_MAX_BYTES {
+        return None;
+    }
+    let bytes = std::fs::read(path).ok()?;
+    let envelope: CachedCatalog = serde_json::from_slice(&bytes).ok()?;
+    if envelope.version != CATALOG_CACHE_VERSION
+        || envelope.server_version != env!("CARGO_PKG_VERSION")
+    {
+        return None;
+    }
+    Some(envelope.providers)
+}
+
+/// Writes `summaries` as the catalog envelope, replacing the previous file atomically.
+///
+/// A missing path, a serialization above the size cap, or an I/O failure only drops the cache: the
+/// caller has already committed the in-memory summaries, so persistence never fails discovery.
+fn persist_catalog(path: Option<&Path>, summaries: &[ProviderSummary]) {
+    let Some(path) = path else {
+        return;
+    };
+    let envelope = CachedCatalog {
+        version: CATALOG_CACHE_VERSION,
+        server_version: env!("CARGO_PKG_VERSION").to_owned(),
+        providers: summaries.to_vec(),
+    };
+    let bytes = match serde_json::to_vec(&envelope) {
+        Ok(bytes) => bytes,
+        Err(error) => {
+            tracing::warn!(%error, "serializing the provider catalog failed; keeping the old file");
+            return;
+        }
+    };
+    if bytes.len() as u64 > CATALOG_CACHE_MAX_BYTES {
+        tracing::warn!(
+            bytes = bytes.len(),
+            "provider catalog exceeds the cache size cap; keeping the old file"
+        );
+        return;
+    }
+    if let Some(parent) = path
+        .parent()
+        .filter(|parent| !parent.as_os_str().is_empty())
+        && let Err(error) = std::fs::create_dir_all(parent)
+    {
+        tracing::warn!(
+            %error,
+            path = %path.display(),
+            "creating the provider catalog directory failed"
+        );
+        return;
+    }
+    let temp = temp_path(path);
+    if let Err(error) = std::fs::write(&temp, &bytes) {
+        let _ = std::fs::remove_file(&temp);
+        tracing::warn!(%error, path = %path.display(), "writing the provider catalog failed");
+        return;
+    }
+    if let Err(error) = std::fs::rename(&temp, path) {
+        let _ = std::fs::remove_file(&temp);
+        tracing::warn!(%error, path = %path.display(), "replacing the provider catalog failed");
+    }
+}
+
+fn temp_path(path: &Path) -> PathBuf {
+    let name = path
+        .file_name()
+        .map(|name| name.to_string_lossy().into_owned())
+        .unwrap_or_else(|| "provider_catalog.json".to_owned());
+    path.with_file_name(format!(".{name}.tmp-{}", uuid::Uuid::now_v7()))
 }
 
 fn display_name(provider_id: &str) -> String {
@@ -420,6 +556,174 @@ mod tests {
             .iter()
             .flat_map(|summary| summary.models.iter().map(|model| model.model_id.clone()))
             .collect()
+    }
+
+    fn summary(provider_id: &str, model_id: &str) -> ProviderSummary {
+        ProviderSummary {
+            provider_id: provider_id.to_owned(),
+            display_name: display_name(provider_id),
+            version: Some("test".to_owned()),
+            health: ProviderHealth {
+                status: ProviderHealthStatus::Ready,
+                detail: Some("test".to_owned()),
+            },
+            capabilities: ProviderCapabilities::default(),
+            models: CountingAdapter::catalog(model_id),
+        }
+    }
+
+    fn write_cache(path: &std::path::Path, providers: Vec<ProviderSummary>) {
+        let envelope = CachedCatalog {
+            version: CATALOG_CACHE_VERSION,
+            server_version: env!("CARGO_PKG_VERSION").to_owned(),
+            providers,
+        };
+        std::fs::write(
+            path,
+            serde_json::to_vec(&envelope).expect("serialize catalog"),
+        )
+        .expect("write catalog");
+    }
+
+    #[tokio::test]
+    async fn registry_hydrates_the_persisted_catalog_without_probing() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let cache = dir.path().join("provider_catalog.json");
+
+        let (source, _, _) = test_registry();
+        source.with_catalog_cache(cache.clone()).discover().await;
+
+        let codex = Arc::new(CountingAdapter::new("codex", "codex-live"));
+        let claude = Arc::new(CountingAdapter::new("claude", "claude-live"));
+        let registry = AdapterRegistry::with_providers(vec![codex.clone(), claude.clone()])
+            .with_catalog_cache(cache);
+
+        assert!(registry.hydrated_from_cache());
+        assert_eq!(
+            model_ids(&registry.summaries()),
+            vec!["codex-old", "claude-old"]
+        );
+        assert_eq!((codex.probes(), codex.lists()), (0, 0));
+        assert_eq!((claude.probes(), claude.lists()), (0, 0));
+    }
+
+    #[tokio::test]
+    async fn registry_hydration_filters_providers_outside_the_effective_set() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let cache = dir.path().join("provider_catalog.json");
+        write_cache(
+            &cache,
+            vec![
+                summary("codex", "codex-old"),
+                summary("claude", "claude-old"),
+                summary("opencode", "opencode-old"),
+            ],
+        );
+
+        let codex = Arc::new(CountingAdapter::new("codex", "codex-live"));
+        let claude = Arc::new(CountingAdapter::new("claude", "claude-live"));
+        let registry = AdapterRegistry::with_providers(vec![codex.clone(), claude.clone()])
+            .with_catalog_cache(cache);
+
+        assert!(registry.hydrated_from_cache());
+        assert_eq!(
+            model_ids(&registry.summaries()),
+            vec!["codex-old", "claude-old"]
+        );
+        assert_eq!((codex.probes(), codex.lists()), (0, 0));
+    }
+
+    #[tokio::test]
+    async fn registry_ignores_invalid_catalogs() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let cases = [
+            ("corrupt", b"{ this is not json".to_vec()),
+            (
+                "schema version",
+                serde_json::to_vec(&CachedCatalog {
+                    version: CATALOG_CACHE_VERSION + 1,
+                    server_version: env!("CARGO_PKG_VERSION").to_owned(),
+                    providers: vec![summary("codex", "codex-old")],
+                })
+                .expect("serialize catalog"),
+            ),
+            (
+                "host version",
+                serde_json::to_vec(&CachedCatalog {
+                    version: CATALOG_CACHE_VERSION,
+                    server_version: "0.0.0-foreign".to_owned(),
+                    providers: vec![summary("codex", "codex-old")],
+                })
+                .expect("serialize catalog"),
+            ),
+        ];
+
+        for (label, bytes) in cases {
+            let path = dir.path().join(format!("{label}.json"));
+            std::fs::write(&path, bytes).expect("write catalog");
+            let codex = Arc::new(CountingAdapter::new("codex", "codex-live"));
+            let claude = Arc::new(CountingAdapter::new("claude", "claude-live"));
+            let registry =
+                AdapterRegistry::with_providers(vec![codex, claude]).with_catalog_cache(path);
+            assert!(!registry.hydrated_from_cache(), "{label}");
+            assert!(registry.summaries().is_empty(), "{label}");
+        }
+    }
+
+    #[tokio::test]
+    async fn registry_hydration_still_probes_on_the_first_refresh() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let cache = dir.path().join("provider_catalog.json");
+        write_cache(
+            &cache,
+            vec![
+                summary("codex", "codex-old"),
+                summary("claude", "claude-old"),
+            ],
+        );
+
+        let codex = Arc::new(CountingAdapter::new("codex", "codex-live"));
+        let claude = Arc::new(CountingAdapter::new("claude", "claude-live"));
+        let registry = AdapterRegistry::with_providers(vec![codex.clone(), claude.clone()])
+            .with_catalog_cache(cache);
+        assert_eq!(
+            model_ids(&registry.summaries()),
+            vec!["codex-old", "claude-old"]
+        );
+
+        let live = registry.refresh_at(Instant::now()).await;
+        assert_eq!(model_ids(&live), vec!["codex-live", "claude-live"]);
+        assert_eq!((codex.probes(), codex.lists()), (1, 1));
+        assert_eq!((claude.probes(), claude.lists()), (1, 1));
+    }
+
+    #[tokio::test]
+    async fn registry_persists_a_refreshed_catalog_for_the_next_start() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let cache = dir.path().join("provider_catalog.json");
+
+        let (registry, codex, claude) = test_registry();
+        let registry = registry.with_catalog_cache(cache.clone());
+        let base = Instant::now();
+        registry.discover().await;
+
+        codex.set_model("codex-new");
+        claude.set_model("claude-new");
+        let refreshed = registry.refresh_at(base + Duration::from_secs(31)).await;
+        assert_eq!(model_ids(&refreshed), vec!["codex-new", "claude-new"]);
+
+        let next_codex = Arc::new(CountingAdapter::new("codex", "codex-live"));
+        let next_claude = Arc::new(CountingAdapter::new("claude", "claude-live"));
+        let hydrated =
+            AdapterRegistry::with_providers(vec![next_codex.clone(), next_claude.clone()])
+                .with_catalog_cache(cache);
+        assert!(hydrated.hydrated_from_cache());
+        assert_eq!(
+            model_ids(&hydrated.summaries()),
+            vec!["codex-new", "claude-new"]
+        );
+        assert_eq!((next_codex.probes(), next_codex.lists()), (0, 0));
+        assert_eq!((next_claude.probes(), next_claude.lists()), (0, 0));
     }
 
     #[tokio::test]
