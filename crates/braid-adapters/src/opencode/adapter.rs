@@ -71,11 +71,11 @@ const CATALOG_TIMEOUT: Duration = Duration::from_secs(4);
 /// Pause between catalog reads while a freshly started server is still loading its providers.
 const CATALOG_RETRY_INTERVAL: Duration = Duration::from_millis(250);
 
-/// How long an idle parent waits for its wake run after the last live child ended.
+/// How long an idle parent waits for its wake run after the last live child or background job ended.
 ///
-/// The provider injects the synthetic subagent result and starts the wake run within milliseconds
-/// of the child going idle; the grace only covers a wake that follows the child's terminal frame
-/// after the adapter already saw the parent execution finish.
+/// The provider injects the synthetic result and starts the wake run within milliseconds of the
+/// child session or background job going idle; the grace only covers a wake that follows that
+/// terminal frame after the adapter already saw the parent execution finish.
 const TURN_WAKE_GRACE: Duration = Duration::from_secs(5);
 
 /// Base URL and credentials of one OpenCode server.
@@ -308,13 +308,15 @@ struct TurnRuntime {
     form_fields: Mutex<HashMap<String, Vec<protocol::FormField>>>,
     /// Child sessions and their launching tool calls.
     subagents: Mutex<SubagentTracker>,
+    /// Background jobs of this session that will wake it with their result when they finish.
+    jobs: Mutex<HashSet<String>>,
     /// Provider session that owns each pending approval, keyed by request id.
     approval_sessions: Mutex<HashMap<String, String>>,
     /// Handle that stops the stream reader once the turn is cancelled.
     abort: Mutex<Option<AbortHandle>>,
     /// HTTP client used by turn-end reads, including the wake grace.
     client: reqwest::Client,
-    /// The parent's execution reported success while a child session was still live.
+    /// The parent's execution reported success while a child session or background job was live.
     parent_idle: AtomicBool,
     /// Bumped whenever the deferred completion is disarmed, so a stale grace task does nothing.
     wake_generation: AtomicU64,
@@ -382,6 +384,28 @@ impl TurnRuntime {
         action(&mut tracker)
     }
 
+    /// Records one background job status change of this session.
+    fn record_job(&self, job_id: &str, running: bool) {
+        let mut jobs = self
+            .jobs
+            .lock()
+            .unwrap_or_else(|poison| poison.into_inner());
+        if running {
+            jobs.insert(job_id.to_owned());
+        } else {
+            jobs.remove(job_id);
+        }
+    }
+
+    /// Whether a background job that will wake this session with its result is still running.
+    fn has_live_jobs(&self) -> bool {
+        !self
+            .jobs
+            .lock()
+            .unwrap_or_else(|poison| poison.into_inner())
+            .is_empty()
+    }
+
     /// Binds a raised approval to the provider session that owns it.
     fn record_approval_session(&self, request_id: &str, session: &str) {
         self.approval_sessions
@@ -407,7 +431,7 @@ impl TurnRuntime {
             .remove(request_id)
     }
 
-    /// Marks that the parent's execution finished while its child session was still live.
+    /// Marks that the parent's execution finished while a child session or job was still live.
     fn enter_parent_idle(&self) {
         self.parent_idle.store(true, Ordering::SeqCst);
     }
@@ -460,9 +484,13 @@ impl TurnRuntime {
     /// Arms one grace task that completes the turn if the idle parent is never woken.
     ///
     /// The task only acts while its generation is still current and the parent is still idle with
-    /// no live child, so a wake run or a resumed child always wins over the grace window.
+    /// no live child or background job, so a wake run or a resumed child always wins over the grace
+    /// window.
     fn arm_wake_grace(self: &Arc<Self>, tx: &mpsc::Sender<NormalizedAgentEvent>) {
-        if !self.parent_is_idle() || self.subagents(|tracker| tracker.any_live()) {
+        if !self.parent_is_idle()
+            || self.subagents(|tracker| tracker.any_live())
+            || self.has_live_jobs()
+        {
             return;
         }
         let generation = self.wake_generation.fetch_add(1, Ordering::SeqCst) + 1;
@@ -475,6 +503,7 @@ impl TurnRuntime {
                     if runtime.wake_generation.load(Ordering::SeqCst) != generation
                         || !runtime.parent_is_idle()
                         || runtime.subagents(|tracker| tracker.any_live())
+                        || runtime.has_live_jobs()
                         || runtime.monitor.is_finished()
                         || runtime.monitor.is_cancelled()
                     {
@@ -1228,6 +1257,7 @@ impl ProviderAdapter for OpenCodeAdapter {
             last_usage: Mutex::new(None),
             form_fields: Mutex::new(HashMap::new()),
             subagents: Mutex::new(SubagentTracker::default()),
+            jobs: Mutex::new(HashSet::new()),
             approval_sessions: Mutex::new(HashMap::new()),
             abort: Mutex::new(None),
             client: self.client.clone(),
@@ -1671,6 +1701,14 @@ async fn ingest(
     if protocol::is_execution_started(&frame, session_id) {
         runtime.resume_parent();
     }
+    if let Some(job) = protocol::job_update(&frame, session_id) {
+        runtime.record_job(&job.job_id, job.running);
+        if !job.running {
+            // A finished background job wakes the session with its result, so a grace window covers
+            // a wake that follows the job's terminal frame.
+            runtime.arm_wake_grace(tx);
+        }
+    }
     if let Some(usage) = protocol::usage_update(&frame, session_id) {
         runtime.record_usage(&Some(usage));
         return false;
@@ -1779,9 +1817,10 @@ async fn ingest(
             false
         }
         NormalizedAgentEvent::TurnCompleted { .. } => {
-            // The parent execution can finish while a delegated child session keeps running; the
-            // provider then wakes the parent with the subagent result, so the turn stays open.
-            if runtime.subagents(|tracker| tracker.any_live()) {
+            // The parent execution can finish while a delegated child session or a background job
+            // keeps running; the provider then wakes the parent with that result, so the turn stays
+            // open.
+            if runtime.subagents(|tracker| tracker.any_live()) || runtime.has_live_jobs() {
                 runtime.enter_parent_idle();
                 return false;
             }
@@ -1959,16 +1998,16 @@ fn subagent_capabilities() -> SubagentCapabilities {
 /// Whether the current silence has outlived the active stage's budget.
 ///
 /// The staged budgets guard the parent's own executions only. While the parent's execution already
-/// succeeded and a delegated child session is still live, the parent legitimately stays silent for
-/// as long as the child runs, so no stage expires. A stage without a budget (a pending human
-/// decision) never expires either.
+/// succeeded and a delegated child session or a background job is still live, the parent
+/// legitimately stays silent until that work wakes it, so no stage expires. A stage without a
+/// budget (a pending human decision) never expires either.
 fn silence_failure(
     stage: ActivityStage,
     idle_for: Duration,
-    awaiting_children: bool,
+    awaiting_wake: bool,
     timeouts: &WatchdogTimeouts,
 ) -> Option<ActivityStage> {
-    if awaiting_children {
+    if awaiting_wake {
         return None;
     }
     let limit = timeouts.for_stage(stage)?;
@@ -1997,10 +2036,9 @@ fn spawn_turn_watchdog(
                 return;
             }
             let stage = monitor.stage();
-            let awaiting_children =
-                runtime.parent_is_idle() && runtime.subagents(|tracker| tracker.any_live());
-            let Some(stage) =
-                silence_failure(stage, monitor.idle_for(), awaiting_children, &timeouts)
+            let awaiting_wake = runtime.parent_is_idle()
+                && (runtime.subagents(|tracker| tracker.any_live()) || runtime.has_live_jobs());
+            let Some(stage) = silence_failure(stage, monitor.idle_for(), awaiting_wake, &timeouts)
             else {
                 continue;
             };

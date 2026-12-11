@@ -4,7 +4,6 @@ import {
 } from "@braid/client-runtime";
 import { RotateCcw } from "lucide-react";
 import { type KeyboardEvent, useRef, useState } from "react";
-import { Button } from "@/components/ui/button";
 import {
   chordFromEvent,
   formatShortcut,
@@ -12,8 +11,9 @@ import {
   reservedShortcutReason,
   resolvedNewThreadShortcut,
   storedShortcutFromChord,
-} from "../../app/keyboard-shortcuts";
-import { cn } from "../../lib/utils";
+} from "@/app/keyboard-shortcuts";
+import { Button } from "@/components/ui/button";
+import { cn } from "@/lib/utils";
 
 export type ShortcutSettingsProps = {
   /** Persisted New Thread chord, already canonicalized by the store. */

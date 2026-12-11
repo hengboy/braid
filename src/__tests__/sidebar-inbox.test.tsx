@@ -2021,16 +2021,18 @@ describe("project groups, sections and row interactions", () => {
     const { client } = createFakeClient();
     client.store.setHostDescriptor(HOST_ID, descriptor());
     client.http.listProjects.mockResolvedValue([project("proj-a", "Alpha")]);
+    const newerId = "018f0b6e-1c01-7000-8000-000000000002";
+    const olderId = "018f0b6e-1c00-7000-8000-000000000001";
     seedRows(client, [
       arranged({
-        thread_id: "newer",
+        thread_id: newerId,
         project_id: "proj-a",
         title: "Newer row",
         status: "working",
         updated_at: BASE + 300,
       }),
       arranged({
-        thread_id: "older",
+        thread_id: olderId,
         project_id: "proj-a",
         title: "Older row",
         status: "working",
@@ -2043,7 +2045,7 @@ describe("project groups, sections and row interactions", () => {
       thread: arranged({
         thread_id: threadId,
         project_id: "proj-a",
-        title: threadId === "older" ? "Older row" : "Newer row",
+        title: threadId === olderId ? "Older row" : "Newer row",
         status: "working",
         updated_at: BASE + 900,
       }),
@@ -2057,34 +2059,35 @@ describe("project groups, sections and row interactions", () => {
       hot: null,
     }));
     renderApp(client);
-    await waitFor(() => expect(card("older")).not.toBeNull());
+    await waitFor(() => expect(card(olderId)).not.toBeNull());
     const order = () =>
       [...section("Working").querySelectorAll("[data-thread-card]")].map(
         (row) => row.getAttribute("data-thread-id"),
       );
-    expect(order()).toEqual(["newer", "older"]);
+    expect(order()).toEqual([newerId, olderId]);
 
     await user.click(
-      within(card("older")).getByRole("button", { name: "Older row" }),
+      within(card(olderId)).getByRole("button", { name: "Older row" }),
     );
     await waitFor(() =>
       expect(
-        card("older")
+        card(olderId)
           .closest("[data-thread-card]")
           ?.getAttribute("aria-current"),
       ).toBe("true"),
     );
-    expect(order()).toEqual(["newer", "older"]);
+    expect(order()).toEqual([newerId, olderId]);
 
-    // A run that enters the section afterwards still sorts by its own activity.
+    // A run created afterwards still sorts by its own creation time.
+    const freshId = "018f0b6e-1c02-7000-8000-000000000003";
     act(() => {
       client.store.applyEvent(HOST_ID, {
         seq: 780,
-        stream_id: "thread:fresh",
+        stream_id: `thread:${freshId}`,
         event: {
           type: "thread_updated",
           thread: arranged({
-            thread_id: "fresh",
+            thread_id: freshId,
             project_id: "proj-a",
             title: "Fresh row",
             status: "working",
@@ -2093,7 +2096,7 @@ describe("project groups, sections and row interactions", () => {
         },
       });
     });
-    await waitFor(() => expect(order()).toEqual(["fresh", "newer", "older"]));
+    await waitFor(() => expect(order()).toEqual([freshId, newerId, olderId]));
   });
 
   it("keeps a Done mark across a remount until the row is opened", async () => {

@@ -12,7 +12,6 @@ import {
   type MouseEvent,
   useEffect,
   useMemo,
-  useRef,
   useState,
 } from "react";
 import { RunningActivity } from "@/components/agentic/running-activity";
@@ -145,39 +144,6 @@ function StatusSignal({ dot }: { dot: StatusDot }) {
       className={cn("size-1.5 shrink-0 rounded-full", dotClass(dot))}
     />
   );
-}
-
-/**
- * Orders the Working section by the activity time each row first carried there.
- *
- * Opening a conversation subscribes to it, and that read answers with the
- * host's current row, whose `updated_at` advances with every committed run
- * event. Sorting by the live timestamp would therefore reshuffle the section
- * the moment a row is opened. Anchoring each row to its first observed activity
- * keeps the arrangement stable while it stays in Working, while a run that
- * starts or re-enters the section still sorts to the top.
- */
-function useStableWorkingOrder(rows: Thread[]): Thread[] {
-  const anchors = useRef(new Map<string, number>());
-  return useMemo(() => {
-    const present = new Set(rows.map((row) => row.thread_id));
-    for (const threadId of [...anchors.current.keys()]) {
-      if (!present.has(threadId)) {
-        anchors.current.delete(threadId);
-      }
-    }
-    for (const row of rows) {
-      if (!anchors.current.has(row.thread_id)) {
-        anchors.current.set(row.thread_id, row.updated_at);
-      }
-    }
-    return [...rows].sort((left, right) => {
-      const anchored =
-        (anchors.current.get(right.thread_id) ?? 0) -
-        (anchors.current.get(left.thread_id) ?? 0);
-      return anchored !== 0 ? anchored : right.updated_at - left.updated_at;
-    });
-  }, [rows]);
 }
 
 type SectionHeaderProps = {
@@ -326,7 +292,7 @@ export function ThreadListColumn({
     [displayProjects, flatThreads],
   );
 
-  const workingThreads = useStableWorkingOrder(projectGroups.working);
+  const workingThreads = projectGroups.working;
 
   const allActiveThreads = useMemo(
     () => [

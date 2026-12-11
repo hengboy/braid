@@ -1414,6 +1414,51 @@ async fn clean_removal_succeeds_without_force_and_dirty_removal_is_refused() {
     );
 }
 
+// REQ-001 / AC-002: Braid owns a managed checkout for the life of its workspace, so it locks the
+// tree: an external cleanup cannot remove it, and only Braid's own removal releases the lock.
+#[tokio::test]
+async fn managed_checkout_is_locked_against_external_removal() {
+    let repo = Repo::init("lock-contract");
+    repo.write("f.txt", "base\n");
+    repo.commit("base");
+    let ws = git_workspace(&root_for("lock-contract"));
+    let wt = checkout(&ws, &repo, "ws-locked", "locked").await;
+    let path = wt
+        .worktree_path
+        .to_str()
+        .expect("worktree path is valid utf-8");
+
+    let listing = repo.stdout(&["worktree", "list", "--porcelain"]);
+    assert!(
+        listing.contains("locked braid workspace ws-locked"),
+        "the checkout is locked under the workspace that owns it: {listing}"
+    );
+
+    let plain = repo.git_result_at(&repo.root, &["worktree", "remove", path]);
+    assert!(
+        !plain.status.success(),
+        "an external removal of a running workspace is refused"
+    );
+    let forced = repo.git_result_at(&repo.root, &["worktree", "remove", "--force", path]);
+    assert!(
+        !forced.status.success(),
+        "even --force is refused while the checkout stays locked"
+    );
+    assert!(wt.worktree_path.exists(), "both refusals keep the tree");
+
+    ws.remove_worktree("project-ws-locked", &wt.worktree_path, false)
+        .await
+        .expect("Braid releases its own lock and removes the checkout");
+    assert!(!wt.worktree_path.exists(), "the directory is removed");
+    assert!(
+        repo.stdout(&["worktree", "list", "--porcelain"])
+            .matches("braid workspace ws-locked")
+            .count()
+            == 0,
+        "the removed checkout leaves no registration behind"
+    );
+}
+
 #[test]
 fn init_repository_uses_the_requested_branch_and_is_safe_on_an_existing_repo() {
     let base = root_for("init-repository");

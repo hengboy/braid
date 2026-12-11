@@ -14,6 +14,7 @@ import {
   subagentItem,
   subagentRun,
   subagentSummary,
+  workspaceFixture,
 } from "./support/app-flow-harness";
 
 /** The card itself, rendered beside the conversation. */
@@ -120,6 +121,90 @@ describe("session context panel", () => {
     const tokens = within(contextPanel()).getByTestId("session-context-tokens");
     expect(tokens.textContent).toBe("0");
     expect(tokens.getAttribute("title")).toBe("Input 0 · Output 0 · Total 0");
+  });
+
+  it("names the bound branch, worktree directory and base of an isolated checkout", async () => {
+    const client = createFakeClient();
+    client.store.setHostDescriptor(client.hostId, hostDescriptor());
+    client.http.listWorkspaces.mockResolvedValue([
+      workspaceFixture({
+        kind: "worktree",
+        branch_name: "braid/isolated-3916a3",
+        worktree_path: "/worktrees/braid/braid-isolated-3916a3",
+        base_branch: "main",
+      }),
+    ]);
+    seedOpenThread(client, { turns: [usageTurn()] });
+    renderApp(client);
+    await openThread("Auth refactor");
+
+    const panel = contextPanel();
+    expect(
+      within(panel).getByTestId("session-context-workspace-kind"),
+    ).toHaveTextContent("Isolated");
+    const branch = within(panel).getByTestId("session-context-branch");
+    expect(branch).toHaveTextContent("braid/isolated-3916a3");
+    expect(branch).toHaveAttribute("title", "braid/isolated-3916a3");
+    const worktree = within(panel).getByTestId("session-context-worktree");
+    expect(worktree).toHaveTextContent("braid-isolated-3916a3");
+    expect(worktree).toHaveAttribute(
+      "title",
+      "/worktrees/braid/braid-isolated-3916a3",
+    );
+    expect(
+      within(panel).getByTestId("session-context-base-branch"),
+    ).toHaveTextContent("main");
+  });
+
+  it("keeps a main checkout to its branch and badge", async () => {
+    const client = createFakeClient();
+    client.store.setHostDescriptor(client.hostId, hostDescriptor());
+    client.http.listWorkspaces.mockResolvedValue([
+      workspaceFixture({
+        kind: "main",
+        branch_name: "feature/current",
+        worktree_path: "/work/braid",
+        base_branch: null,
+      }),
+    ]);
+    seedOpenThread(client, { turns: [usageTurn()] });
+    renderApp(client);
+    await openThread("Auth refactor");
+
+    const panel = contextPanel();
+    expect(
+      within(panel).getByTestId("session-context-workspace-kind"),
+    ).toHaveTextContent("Main");
+    expect(
+      within(panel).getByTestId("session-context-branch"),
+    ).toHaveTextContent("feature/current");
+    expect(within(panel).queryByTestId("session-context-worktree")).toBeNull();
+    expect(
+      within(panel).queryByTestId("session-context-base-branch"),
+    ).toBeNull();
+  });
+
+  it("drops the worktree rows once the checkout is cleaned", async () => {
+    const client = createFakeClient();
+    client.store.setHostDescriptor(client.hostId, hostDescriptor());
+    client.http.listWorkspaces.mockResolvedValue([
+      workspaceFixture({ status: "cleaned", base_branch: "main" }),
+    ]);
+    seedOpenThread(client, { turns: [usageTurn()] });
+    renderApp(client);
+    await openThread("Auth refactor");
+
+    const panel = contextPanel();
+    expect(
+      within(panel).getByTestId("session-context-workspace-kind"),
+    ).toHaveTextContent("Cleaned");
+    expect(
+      within(panel).getByTestId("session-context-branch"),
+    ).toHaveTextContent("braid/review");
+    expect(within(panel).queryByTestId("session-context-worktree")).toBeNull();
+    expect(
+      within(panel).queryByTestId("session-context-base-branch"),
+    ).toBeNull();
   });
 
   it("lays running subagents out directly and folds finished ones behind History", async () => {

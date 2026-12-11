@@ -1,8 +1,11 @@
-import type { SubagentSummary, Turn } from "@braid/protocol-ts";
+import type { SubagentSummary, Turn, Workspace } from "@braid/protocol-ts";
 import {
   ChevronDown,
   ChevronRight,
   Coins,
+  CornerDownRight,
+  FolderGit2,
+  GitBranch,
   Laptop,
   type LucideIcon,
 } from "lucide-react";
@@ -11,6 +14,7 @@ import {
   formatElapsed,
   SubagentStatusDot,
 } from "@/components/agentic/subagent-row";
+import { Badge } from "@/components/ui/badge";
 import { formatTokenNumber } from "@/lib/usage";
 import { cn } from "@/lib/utils";
 import type { HostConnectionStatus } from "../hosts";
@@ -20,6 +24,8 @@ export type SessionContextPanelProps = {
   hostName: string;
   /** Connection state of that host; absent keeps the neutral tone. */
   hostStatus?: HostConnectionStatus;
+  /** Checkout the selected thread bound; absent hides the Workspace section. */
+  workspace?: Workspace | null;
   /** Turns of the selected conversation whose usage rolls into the total. */
   turns: Turn[];
   /** Child runs the selected thread launched. */
@@ -75,12 +81,15 @@ function ContextRow({
   value,
   title,
   testId,
+  mono = false,
 }: {
   icon: LucideIcon;
   label: string;
   value: string;
   title?: string;
   testId?: string;
+  /** Renders the value as a monospace name instead of a numeric total. */
+  mono?: boolean;
 }) {
   return (
     <div className="flex min-w-0 items-center gap-1.5 px-2.5 py-2 text-xs">
@@ -92,12 +101,46 @@ function ContextRow({
       <span
         data-testid={testId}
         title={title}
-        className="ml-auto min-w-0 truncate tabular-nums text-foreground"
+        className={cn(
+          "ml-auto min-w-0 truncate text-foreground",
+          mono ? "font-mono text-[0.7rem]" : "tabular-nums",
+        )}
       >
         {value}
       </span>
     </div>
   );
+}
+
+/** Final path segment of a checkout, used as the worktree's display name. */
+function checkoutName(path: string): string {
+  return (
+    path
+      .replace(/[\\/]+$/, "")
+      .split(/[\\/]/)
+      .filter(Boolean)
+      .pop() ?? ""
+  );
+}
+
+/** Badge copy and tone of the checkout the conversation is bound to. */
+function workspaceBadge(workspace: Workspace): {
+  label: string;
+  tone: "neutral" | "info" | "warning";
+} {
+  if (workspace.status === "cleaned") {
+    return { label: "Cleaned", tone: "warning" };
+  }
+  if (workspace.status === "archived") {
+    return { label: "Archived", tone: "warning" };
+  }
+  if (workspace.kind === "worktree") {
+    return { label: "Isolated", tone: "info" };
+  }
+  if (workspace.kind === "main") {
+    return { label: "Main", tone: "neutral" };
+  }
+  return { label: "Workspace", tone: "neutral" };
 }
 
 /** Optional trimmed progress note of a running child. */
@@ -112,14 +155,16 @@ function historyTime(run: SubagentSummary): number {
 
 /**
  * Read-only session context card pinned above the conversation. It names the
- * host and its status, totals the conversation's token usage and surfaces the
- * child runs: running ones stay listed while every finished run folds into a
- * collapsed `History (N)` disclosure. The card never scrolls the conversation
- * and never owns `data-primary-scroll`; only its expanded history is bounded.
+ * host and its status, names the bound checkout and its worktree directory,
+ * totals the conversation's token usage and surfaces the child runs: running
+ * ones stay listed while every finished run folds into a collapsed
+ * `History (N)` disclosure. The card never scrolls the conversation and never
+ * owns `data-primary-scroll`; only its expanded history is bounded.
  */
 export function SessionContextPanel({
   hostName,
   hostStatus,
+  workspace,
   turns,
   subagents,
   onOpenSubagent,
@@ -134,6 +179,19 @@ export function SessionContextPanel({
   const statusTone = hostStatus
     ? HOST_STATUS_TONE[hostStatus]
     : "bg-muted-foreground";
+  // A cleanup or archive removed the checkout, so only the branch it carried
+  // stays readable; the worktree name and its base would point at a directory
+  // that no longer exists.
+  const checkoutGone =
+    workspace?.status === "cleaned" || workspace?.status === "archived";
+  const branchName = workspace?.branch_name?.trim() ?? "";
+  const worktreeName =
+    workspace && !checkoutGone && workspace.kind === "worktree"
+      ? checkoutName(workspace.worktree_path)
+      : "";
+  const baseBranch =
+    workspace && worktreeName ? (workspace.base_branch?.trim() ?? "") : "";
+  const badge = workspace ? workspaceBadge(workspace) : null;
 
   return (
     <div
@@ -169,6 +227,60 @@ export function SessionContextPanel({
           testId="session-context-tokens"
         />
       </div>
+
+      {workspace && badge && workspace.kind !== "unknown" ? (
+        <div
+          className="border-t border-border"
+          data-testid="session-context-workspace"
+        >
+          <div className="flex min-w-0 items-center gap-1.5 px-2.5 py-2">
+            <span className="text-xs font-semibold text-foreground">
+              Workspace
+            </span>
+            <Badge
+              tone={badge.tone}
+              data-testid="session-context-workspace-kind"
+              className="ml-auto px-1.5 py-0 text-[0.6rem]"
+            >
+              {badge.label}
+            </Badge>
+          </div>
+          <ContextRow
+            icon={GitBranch}
+            label="Branch"
+            value={branchName || "No branch"}
+            title={branchName || undefined}
+            testId="session-context-branch"
+            mono
+          />
+          {worktreeName ? (
+            <ContextRow
+              icon={FolderGit2}
+              label="Worktree"
+              value={worktreeName}
+              title={workspace.worktree_path}
+              testId="session-context-worktree"
+              mono
+            />
+          ) : null}
+          {baseBranch ? (
+            <div className="flex min-w-0 items-center gap-1.5 px-2.5 pb-2 text-[0.7rem] text-muted-foreground">
+              <CornerDownRight
+                aria-hidden="true"
+                className="ml-5 size-3 shrink-0"
+              />
+              <span>Base</span>
+              <span
+                data-testid="session-context-base-branch"
+                title={baseBranch}
+                className="ml-auto min-w-0 truncate font-mono"
+              >
+                {baseBranch}
+              </span>
+            </div>
+          ) : null}
+        </div>
+      ) : null}
 
       <div className="border-t border-border">
         <div className="flex items-center gap-1.5 px-2.5 py-2">

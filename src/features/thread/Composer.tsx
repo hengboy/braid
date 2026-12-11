@@ -848,12 +848,6 @@ export function Composer({
     (workspace?.kind && workspace.kind !== "unknown"
       ? workspace.kind
       : "No branch");
-  // An isolated worktree names its checkout beside the branch it was cut from,
-  // so the trigger keeps both readable without hiding the branch itself.
-  const branchTriggerLabel =
-    workspace?.kind === "worktree" && workspace.branch_name?.trim()
-      ? `worktree · ${branchLabel}`
-      : branchLabel;
   // The host can only cut a worktree from a Git repository; a probe that says
   // otherwise disables the start entry instead of letting the click fail later.
   const worktreeDisabled = repositoryAvailable === false;
@@ -1606,7 +1600,7 @@ export function Composer({
                 >
                   <GitBranch aria-hidden="true" className="size-3.5" />
                   <span className="max-w-48 truncate font-mono">
-                    {branchTriggerLabel}
+                    {branchLabel}
                   </span>
                   <ChevronDown aria-hidden="true" className="size-3" />
                 </button>
@@ -1782,7 +1776,7 @@ export function Composer({
                         CASCADE_OPTION,
                         "py-1.5",
                         index === activeExtensionIndex
-                          ? "bg-surface-muted"
+                          ? "bg-surface-muted ring-1 ring-border-strong"
                           : null,
                       )}
                       onMouseEnter={() => setExtensionActive(index)}

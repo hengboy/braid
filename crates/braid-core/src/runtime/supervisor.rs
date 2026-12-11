@@ -231,7 +231,6 @@ impl ActiveRunSupervisor {
             self.blobs.clone(),
             self.limits,
         )));
-        self.bus.register_buffer(buffer.clone());
 
         let resolved_attachments = match self
             .storage
@@ -240,7 +239,6 @@ impl ActiveRunSupervisor {
         {
             Ok(resolved) => resolved,
             Err(error) => {
-                self.bus.remove_buffer(&thread.thread_id);
                 self.report_failure(&turn.turn_id, "attachment_unavailable", error.to_string())
                     .await;
                 return Ok(());
@@ -264,7 +262,6 @@ impl ActiveRunSupervisor {
         let handle = match adapter.start_turn(context, events).await {
             Ok(handle) => handle,
             Err(error) => {
-                self.bus.remove_buffer(&thread.thread_id);
                 self.report_failure(&turn.turn_id, "start_failed", error.to_string())
                     .await;
                 return Ok(());
@@ -282,6 +279,37 @@ impl ActiveRunSupervisor {
             },
         );
 
+        // The actor normally awaits this dispatch, so a `TurnCancel` cannot interleave with
+        // `adapter.start_turn`. A detached startup resume can: its cancel commits while no
+        // supervised run exists yet, `supervisor.cancel` silently no-ops, and the run is inserted
+        // afterwards. The run is inserted before this re-read, so a cancel committed before the
+        // read is caught here, while one committed after it necessarily observes the inserted run
+        // and cancels through the normal path. A stopped late start never registers its hot buffer,
+        // so it can neither clobber nor remove a successor turn's buffer on the same thread.
+        if let Some(persisted) = self.storage.get_turn(&turn_id).await?
+            && matches!(
+                persisted.status,
+                TurnStatus::Completed
+                    | TurnStatus::Failed
+                    | TurnStatus::Cancelled
+                    | TurnStatus::Interrupted
+            )
+        {
+            if let Some((handle, adapter)) = self.run(&turn_id)
+                && let Err(error) = adapter.cancel(&handle).await
+            {
+                tracing::warn!(
+                    %turn_id,
+                    %error,
+                    "cancelling a run whose turn stopped before its provider started failed"
+                );
+            }
+            // No forwarder is spawned for a stopped run, so this dispatch releases the run entry it
+            // just inserted instead of leaving a supervisor entry that no task will remove.
+            lock(&self.runs).remove(&turn_id);
+            return Ok(());
+        }
+
         let runs = self.runs.clone();
         let bus = self.bus.clone();
         let router = self.router.clone();
@@ -290,6 +318,10 @@ impl ActiveRunSupervisor {
         let forward_thread = thread_id.clone();
         let forward_handle = handle;
         let forward_adapter = adapter;
+        // Register the hot buffer only once the run is known to be live, immediately before the
+        // forwarder starts, so neither the forwarder nor the actor can observe an unregistered
+        // buffer for a live turn.
+        self.bus.register_buffer(buffer.clone());
         let buffer_for_task = buffer;
         let forwarder = tokio::spawn(async move {
             let mut terminated = false;
@@ -404,33 +436,6 @@ impl ActiveRunSupervisor {
         match lock(&self.runs).get_mut(&turn_id) {
             Some(run) => run.forwarder = Some(forwarder),
             None => forwarder.abort(),
-        }
-        // The actor normally awaits this dispatch, so a `TurnCancel` cannot interleave with
-        // `adapter.start_turn`. A detached startup resume can: its cancel commits while no
-        // supervised run exists yet, `supervisor.cancel` silently no-ops, and the run is inserted
-        // afterwards. The run is inserted before this re-read, so a cancel committed before the
-        // read is caught here, while one committed after it necessarily observes the inserted run
-        // and cancels through the normal path.
-        if let Some(persisted) = self.storage.get_turn(&turn_id).await?
-            && matches!(
-                persisted.status,
-                TurnStatus::Completed
-                    | TurnStatus::Failed
-                    | TurnStatus::Cancelled
-                    | TurnStatus::Interrupted
-            )
-        {
-            if let Some((handle, adapter)) = self.run(&turn_id)
-                && let Err(error) = adapter.cancel(&handle).await
-            {
-                tracing::warn!(
-                    %turn_id,
-                    %error,
-                    "cancelling a run whose turn stopped before its provider started failed"
-                );
-            }
-            self.bus.remove_buffer(&thread_id);
-            return Ok(());
         }
         Ok(())
     }

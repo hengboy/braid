@@ -809,7 +809,7 @@ describe("Braid workbench app flow — part 2", () => {
     expect(dispatched(client, "thread_create")).toHaveLength(0);
   });
 
-  it("populated thread header keeps the project name left-aligned and drops branch, worktree and fork decoration", async () => {
+  it("populated thread header keeps the project name left-aligned and leaves branch and worktree to the context panel", async () => {
     const client = createFakeClient();
     client.store.setHostDescriptor(client.hostId, hostDescriptor());
     client.http.listProjects.mockResolvedValue([project()]);
@@ -842,9 +842,15 @@ describe("Braid workbench app flow — part 2", () => {
       projectName.compareDocumentPosition(heading) &
         Node.DOCUMENT_POSITION_FOLLOWING,
     ).toBeTruthy();
+    // The top bar carries no decoration, so the checkout is named by the
+    // session context panel instead.
+    const panel = screen.getByTestId("session-context-panel");
     expect(
-      within(workspace).queryByText(/braid\/isolated|braid-isolated-abcd1234/),
-    ).toBeNull();
+      within(panel).getByTestId("session-context-branch"),
+    ).toHaveTextContent("braid/isolated");
+    expect(
+      within(panel).getByTestId("session-context-worktree"),
+    ).toHaveTextContent("braid-isolated-abcd1234");
   });
 
   it("draft branch control names the target project's current main branch", async () => {
