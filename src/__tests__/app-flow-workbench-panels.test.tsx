@@ -663,7 +663,7 @@ describe("home and thread shell", () => {
     localStorage.clear();
   });
 
-  it("AC-013: home keeps the mark and copy without a hero New Thread button", async () => {
+  it("AC-013: home keeps the mark and copy and chooses a project from the picker", async () => {
     const user = userEvent.setup();
     const client = createFakeClient();
     client.store.setHostDescriptor(client.hostId, hostDescriptor());
@@ -680,7 +680,7 @@ describe("home and thread shell", () => {
     expect(within(workspace).getByAltText("Braid")).toBeInTheDocument();
     expect(
       within(workspace).getByText(
-        "Pick a project, describe the task, and let the agents work.",
+        "Choose a project, describe the task, and let the agents work.",
       ),
     ).toBeInTheDocument();
     expect(
@@ -695,14 +695,36 @@ describe("home and thread shell", () => {
     expect(
       within(workspace).queryByText("Start a new thread"),
     ).not.toBeInTheDocument();
-    const addProject = within(workspace).getByRole("button", {
-      name: /^add project$/i,
+    const chooseProject = within(workspace).getByRole("button", {
+      name: /^choose project$/i,
     });
-    expect(addProject).toBeEnabled();
+    expect(chooseProject).toBeEnabled();
+    await user.click(chooseProject);
+
+    const picker = await screen.findByRole("dialog", {
+      name: "Choose project",
+    });
+    expect(
+      within(picker).getByRole("listbox", { name: "Projects" }),
+    ).toBeInTheDocument();
+    expect(
+      within(picker).getByRole("option", { name: /^braid/ }),
+    ).toBeInTheDocument();
+    const search = within(picker).getByRole("combobox", {
+      name: "Search projects",
+    });
+    await waitFor(() => expect(search).toHaveFocus());
+    await user.keyboard("{Enter}");
+
+    await waitFor(() =>
+      expect(
+        screen.queryByRole("dialog", { name: "Choose project" }),
+      ).toBeNull(),
+    );
     await waitFor(() =>
       expect(
         within(workspace).getByRole("button", { name: /^project$/i }),
-      ).toHaveTextContent("No Project"),
+      ).toHaveTextContent("braid"),
     );
 
     await clickProjectNewThread(user, "braid");
@@ -711,7 +733,7 @@ describe("home and thread shell", () => {
     );
   });
 
-  it("AC-013: home without projects makes Add project primary and No Project secondary", async () => {
+  it("AC-013: home without projects makes Choose project primary and No Project secondary", async () => {
     const user = userEvent.setup();
     const client = createFakeClient();
     client.store.setHostDescriptor(client.hostId, hostDescriptor());
@@ -723,7 +745,7 @@ describe("home and thread shell", () => {
       name: /thread workspace/i,
     });
     const primary = await within(workspace).findByRole("button", {
-      name: /^add project$/i,
+      name: /^choose project$/i,
     });
     // The empty-state entry is exactly `No Project`; the header's dashed
     // breadcrumb is `New thread in No Project`.
@@ -732,6 +754,21 @@ describe("home and thread shell", () => {
     });
     expect(primary).toBeEnabled();
     expect(secondary).toBeEnabled();
+
+    await user.click(primary);
+    const picker = await screen.findByRole("dialog", {
+      name: "Choose project",
+    });
+    expect(within(picker).getByText("No projects yet.")).toBeInTheDocument();
+    expect(
+      within(picker).getByRole("option", { name: "New project" }),
+    ).toBeInTheDocument();
+    await user.keyboard("{Escape}");
+    await waitFor(() =>
+      expect(
+        screen.queryByRole("dialog", { name: "Choose project" }),
+      ).toBeNull(),
+    );
 
     await user.click(secondary);
     await waitFor(() =>

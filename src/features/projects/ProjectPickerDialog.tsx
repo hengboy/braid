@@ -1,0 +1,236 @@
+import type { Project } from "@braid/protocol-ts";
+import { Check, Plus } from "lucide-react";
+import { type KeyboardEvent, type ReactNode, useEffect, useState } from "react";
+import { Dialog } from "@/components/ui/dialog";
+import { Input } from "@/components/ui/input";
+import { cn } from "@/lib/utils";
+import { ProjectBadge } from "../thread";
+
+export type ProjectPickerDialogProps = {
+  open: boolean;
+  onOpenChange: (open: boolean) => void;
+  projects: readonly Project[];
+  selectedProjectId?: string | null;
+  onSelectProject: (projectId: string) => void;
+  /** Opens the unified Add project flow after the picker closes. */
+  onCreateProject: () => void;
+};
+
+const OPTIONS_LIST_ID = "project-picker-options";
+const NEW_PROJECT_OPTION_ID = "project-picker-option-new";
+
+const KEYBOARD_HINTS = ["↑ ↓ Navigate", "Enter Select", "Esc Close"] as const;
+
+/** Option element id for a project's combobox active descendant. */
+function projectOptionId(projectId: string): string {
+  return `project-picker-option-${projectId}`;
+}
+
+/**
+ * Centered project picker for the workbench welcome page. The search input
+ * filters projects by name or root path while a bottom `New project` row keeps
+ * project creation reachable; keyboard and pointer share one highlight over
+ * the combined rows.
+ */
+export function ProjectPickerDialog({
+  open,
+  onOpenChange,
+  projects,
+  selectedProjectId,
+  onSelectProject,
+  onCreateProject,
+}: ProjectPickerDialogProps): ReactNode {
+  const [query, setQuery] = useState("");
+  const [highlighted, setHighlighted] = useState(0);
+
+  // Closing drops the transient search and highlight so reopening starts with
+  // the full list on its first row.
+  useEffect(() => {
+    if (open) {
+      return;
+    }
+    setQuery("");
+    setHighlighted(0);
+  }, [open]);
+
+  const normalizedQuery = query.trim().toLowerCase();
+  const visibleProjects = projects.filter(
+    (project) =>
+      project.name.toLowerCase().includes(normalizedQuery) ||
+      project.root_path.toLowerCase().includes(normalizedQuery),
+  );
+  const rowCount = visibleProjects.length + 1;
+  const activeIndex = Math.min(highlighted, rowCount - 1);
+  const activeProject =
+    activeIndex < visibleProjects.length
+      ? visibleProjects[activeIndex]
+      : undefined;
+  const activeDescendant = activeProject
+    ? projectOptionId(activeProject.project_id)
+    : NEW_PROJECT_OPTION_ID;
+
+  const selectProject = (projectId: string) => {
+    onSelectProject(projectId);
+    onOpenChange(false);
+  };
+
+  const createProject = () => {
+    onOpenChange(false);
+    onCreateProject();
+  };
+
+  const activateRow = (index: number) => {
+    if (index < visibleProjects.length) {
+      const project = visibleProjects[index];
+      if (project) {
+        selectProject(project.project_id);
+      }
+      return;
+    }
+    createProject();
+  };
+
+  const moveHighlight = (delta: number) => {
+    setHighlighted(
+      (current) =>
+        (Math.min(current, rowCount - 1) + delta + rowCount) % rowCount,
+    );
+  };
+
+  const onSearchKeyDown = (event: KeyboardEvent<HTMLInputElement>) => {
+    if (event.key === "ArrowDown") {
+      event.preventDefault();
+      moveHighlight(1);
+      return;
+    }
+    if (event.key === "ArrowUp") {
+      event.preventDefault();
+      moveHighlight(-1);
+      return;
+    }
+    if (event.key === "Enter") {
+      event.preventDefault();
+      activateRow(activeIndex);
+      return;
+    }
+    if (event.key === "Escape") {
+      event.preventDefault();
+      onOpenChange(false);
+    }
+  };
+
+  return (
+    <Dialog
+      open={open}
+      onOpenChange={onOpenChange}
+      title="Choose project"
+      description="Pick an existing project or create a new one."
+      className="w-[min(30rem,92vw)]"
+    >
+      <div className="flex flex-col gap-2">
+        <Input
+          role="combobox"
+          aria-label="Search projects"
+          placeholder="Search projects..."
+          aria-autocomplete="list"
+          aria-expanded
+          aria-controls={OPTIONS_LIST_ID}
+          aria-activedescendant={activeDescendant}
+          autoComplete="off"
+          spellCheck={false}
+          autoFocus
+          value={query}
+          onChange={(event) => {
+            setQuery(event.target.value);
+            setHighlighted(0);
+          }}
+          onKeyDown={onSearchKeyDown}
+        />
+        <div
+          id={OPTIONS_LIST_ID}
+          role="listbox"
+          aria-label="Projects"
+          className="max-h-[50vh] overflow-y-auto"
+        >
+          {visibleProjects.map((project, index) => {
+            const selected = project.project_id === selectedProjectId;
+            return (
+              <button
+                key={project.project_id}
+                id={projectOptionId(project.project_id)}
+                type="button"
+                role="option"
+                aria-selected={index === activeIndex}
+                tabIndex={-1}
+                className={cn(
+                  "flex w-full cursor-pointer items-center gap-2 rounded-md px-2 py-1.5 text-left",
+                  index === activeIndex
+                    ? "bg-surface-muted"
+                    : "hover:bg-surface-muted",
+                )}
+                onMouseMove={() => setHighlighted(index)}
+                onMouseDown={(event) => event.preventDefault()}
+                onClick={() => selectProject(project.project_id)}
+              >
+                <ProjectBadge
+                  projectId={project.project_id}
+                  projectName={project.name}
+                />
+                <span className="flex min-w-0 flex-1 flex-col">
+                  <span className="truncate text-sm text-foreground">
+                    {project.name}
+                  </span>
+                  <span className="truncate text-xs text-muted-foreground">
+                    {project.root_path}
+                  </span>
+                </span>
+                {selected ? (
+                  <Check
+                    aria-hidden="true"
+                    className="size-4 shrink-0 text-accent"
+                  />
+                ) : null}
+              </button>
+            );
+          })}
+          <div className="my-1 border-t border-border" />
+          {projects.length === 0 ? (
+            <p className="px-2 py-1 text-xs text-muted-foreground">
+              No projects yet.
+            </p>
+          ) : null}
+          <button
+            id={NEW_PROJECT_OPTION_ID}
+            type="button"
+            role="option"
+            aria-selected={activeIndex === visibleProjects.length}
+            tabIndex={-1}
+            className={cn(
+              "flex w-full cursor-pointer items-center gap-2 rounded-md px-2 py-1.5 text-left text-sm text-foreground",
+              activeIndex === visibleProjects.length
+                ? "bg-surface-muted"
+                : "hover:bg-surface-muted",
+            )}
+            onMouseMove={() => setHighlighted(visibleProjects.length)}
+            onMouseDown={(event) => event.preventDefault()}
+            onClick={createProject}
+          >
+            <Plus
+              aria-hidden="true"
+              className="size-4 shrink-0 text-muted-foreground"
+            />
+            <span className="truncate">New project</span>
+          </button>
+        </div>
+      </div>
+
+      <div className="mt-3 flex flex-wrap gap-3 border-t border-border pt-2 text-[11px] text-muted-foreground">
+        {KEYBOARD_HINTS.map((hint) => (
+          <kbd key={hint} className="font-sans">
+            {hint}
+          </kbd>
+        ))}
+      </div>
+    </Dialog>
+  );
+}

@@ -77,6 +77,7 @@ import {
 } from "../features/hosts";
 import { PairDialog } from "../features/pairing/PairDialog";
 import { NewProjectDialog } from "../features/projects/NewProjectDialog";
+import { ProjectPickerDialog } from "../features/projects/ProjectPickerDialog";
 import { ProjectSidebar } from "../features/projects/ProjectSidebar";
 import {
   SidebarFooter,
@@ -440,6 +441,7 @@ export function App({ client, manager }: AppProps) {
   );
   const [hostDialog, setHostDialog] = useState<HostDialogState | null>(null);
   const [newProjectOpen, setNewProjectOpen] = useState(false);
+  const [projectPickerOpen, setProjectPickerOpen] = useState(false);
   const collapsedProjectIds = useMemo<Record<string, boolean>>(() => {
     const map: Record<string, boolean> = {};
     for (const projectId of preferences.sidebar?.collapsedProjects ?? []) {
@@ -582,7 +584,11 @@ export function App({ client, manager }: AppProps) {
       forward: navigateForward,
       togglePalette: () => setPaletteOpen((current) => !current),
       // A blocking modal already owns the keyboard; Mod+K stays inert.
-      paletteBlocked: settingsOpen || hostDialog !== null || newProjectOpen,
+      paletteBlocked:
+        settingsOpen ||
+        hostDialog !== null ||
+        newProjectOpen ||
+        projectPickerOpen,
     };
   });
   useEffect(() => {
@@ -1728,6 +1734,7 @@ export function App({ client, manager }: AppProps) {
         }}
         onSelectNoProject={selectNoProject}
         onNewProject={() => void openNewProject()}
+        onOpenProjectPicker={() => setProjectPickerOpen(true)}
         onStartThread={(mode, projectId) =>
           void newThreadInProject(mode, projectId)
         }
@@ -2128,6 +2135,22 @@ export function App({ client, manager }: AppProps) {
         }
         capabilities={descriptor?.capabilities}
         remoteFs={remoteFs}
+      />
+      <ProjectPickerDialog
+        open={projectPickerOpen}
+        onOpenChange={setProjectPickerOpen}
+        projects={knownProjects}
+        selectedProjectId={newThreadProjectTarget}
+        onSelectProject={(projectId) => {
+          setNewThreadProjectId(projectId);
+          setExplicitProjectId(projectId);
+          setAtHome(true);
+          setProjectPickerOpen(false);
+        }}
+        onCreateProject={() => {
+          setProjectPickerOpen(false);
+          openNewProject();
+        }}
       />
       <PairDialog
         open={platformMode === "web" && !descriptor && !paired}

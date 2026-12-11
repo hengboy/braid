@@ -413,7 +413,7 @@ describe("Step 4 unified Add Project modal entries and Sources navigation", () =
       );
   }
 
-  it("home empty-state Add project opens the Sources modal", async () => {
+  it("home empty-state Choose project reaches Sources through the picker", async () => {
     const user = userEvent.setup();
     const client = createFakeClient();
     client.store.setHostDescriptor(client.hostId, hostDescriptor());
@@ -424,9 +424,24 @@ describe("Step 4 unified Add Project modal entries and Sources navigation", () =
     const workspace = await screen.findByRole("region", {
       name: /thread workspace/i,
     });
-    const dialog = await openSourcesModal(
-      user,
-      await within(workspace).findByRole("button", { name: "Add project" }),
+    await user.click(
+      await within(workspace).findByRole("button", { name: "Choose project" }),
+    );
+    const picker = await screen.findByRole("dialog", {
+      name: "Choose project",
+    });
+    const newProject = within(picker).getByRole("option", {
+      name: "New project",
+    });
+    expect(newProject).toBeInTheDocument();
+    await user.click(newProject);
+
+    const dialog = await screen.findByRole("dialog", { name: "Add project" });
+    expectSourcesModal(dialog);
+    await waitFor(() =>
+      expect(
+        screen.queryByRole("dialog", { name: "Choose project" }),
+      ).toBeNull(),
     );
     expect(
       within(dialog).queryByRole("textbox", { name: "Directory path" }),
