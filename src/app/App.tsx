@@ -70,6 +70,7 @@ import { HostHeader } from "../features/host-status/HostHeader";
 import { SidebarProviderUpdatePill } from "../features/host-status/SidebarProviderUpdatePill";
 import { useUpdateCenter } from "../features/host-status/useUpdateCenter";
 import {
+  type HostConnectionStatus,
   HostSettingsDialog,
   HostSwitcher,
   type HostSwitcherHost,
@@ -706,9 +707,6 @@ export function App({ client, manager }: AppProps) {
     : [];
   const subagentItemsByRun: Record<string, SubagentItem[]> =
     host?.subagentItemsByRun ?? {};
-  const subagentCompletions: SubagentSummary[] = selectedThreadId
-    ? (host?.subagentCompletionsByThread?.[selectedThreadId] ?? [])
-    : [];
   const activeTurn =
     turns.find((turn) => ACTIVE_STATUSES.has(turn.status)) ?? undefined;
   useTrayMenu({
@@ -773,6 +771,13 @@ export function App({ client, manager }: AppProps) {
     managedHosts.find((row) => row.hostId === client.hostId)?.displayName ??
     descriptor?.display_name ??
     client.hostId;
+
+  // The session context panel mirrors the active host's connection state the
+  // switcher already reports. Browser mode has one peer it is already talking
+  // to, so a present descriptor means connected.
+  const activeHostStatus: HostConnectionStatus | undefined =
+    managedHosts.find((row) => row.hostId === client.hostId)?.status ??
+    (descriptor ? "connected" : undefined);
 
   // The Branch menu offers an isolated checkout only where the host can create
   // one. The probe reads the working tree, so a repository initialized after the
@@ -1757,7 +1762,6 @@ export function App({ client, manager }: AppProps) {
         onLoadAgentExtensions={loadAgentExtensions}
         subagents={subagents}
         subagentItemsByRun={subagentItemsByRun}
-        subagentCompletions={subagentCompletions}
         onLoadSubagentHistory={loadSubagentHistory}
         onUploadAttachment={uploadAttachment}
         onGetAttachment={getAttachment}
@@ -1797,6 +1801,8 @@ export function App({ client, manager }: AppProps) {
         }
         activeHostId={desktopHosts?.activeHostId?.() ?? client.hostId}
         onSelectHost={desktopHosts?.selectHost}
+        hostName={activeHostName}
+        hostStatus={activeHostStatus}
         macTitlebar={macTitlebar}
         macTitlebarInset={macTitlebar && !sidebarVisible}
         hostSwitcher={hostSwitcherNode}

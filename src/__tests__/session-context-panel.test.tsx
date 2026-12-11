@@ -1,0 +1,367 @@
+import type { Thread, Turn } from "@braid/protocol-ts";
+import { screen, within } from "@testing-library/react";
+import userEvent from "@testing-library/user-event";
+import { beforeEach, describe, expect, it } from "vitest";
+import {
+  createFakeClient,
+  hostDescriptor,
+  openThread,
+  persistedTurn,
+  project,
+  renderApp,
+  seedThread,
+  subagentHistoryResult,
+  subagentItem,
+  subagentRun,
+  subagentSummary,
+} from "./support/app-flow-harness";
+
+/** The card itself, rendered beside the conversation. */
+function contextPanel(): HTMLElement {
+  const panel = document.querySelector(
+    '[data-testid="session-context-panel"]',
+  ) as HTMLElement | null;
+  if (!panel) {
+    throw new Error("session context panel missing");
+  }
+  return panel;
+}
+
+/** A persisted turn carrying token usage. */
+function usageTurn(overrides: Partial<Turn> = {}): Turn {
+  return persistedTurn({
+    usage: {
+      input_tokens: 120,
+      output_tokens: 80,
+      total_tokens: 200,
+      cost_usd: null,
+    },
+    ...overrides,
+  });
+}
+
+function seedOpenThread(
+  client: ReturnType<typeof createFakeClient>,
+  options: {
+    thread?: Partial<Thread>;
+    turns?: Turn[];
+    subagents?: ReturnType<typeof subagentSummary>[];
+  } = {},
+): Thread {
+  const seeded = seedThread(client, options.thread ?? {}, {
+    turns: options.turns ?? [],
+    subagents: options.subagents ?? [],
+  });
+  client.http.listThreads.mockResolvedValue([seeded]);
+  return seeded;
+}
+
+describe("session context panel", () => {
+  beforeEach(() => {
+    localStorage.clear();
+  });
+
+  it("names the host and reports its connection state in a read-only dot", async () => {
+    const client = createFakeClient();
+    client.store.setHostDescriptor(client.hostId, hostDescriptor());
+    seedOpenThread(client, { turns: [usageTurn()] });
+    renderApp(client);
+    await openThread("Auth refactor");
+
+    const panel = contextPanel();
+    expect(within(panel).getByText("Local Host")).toHaveAttribute(
+      "title",
+      "Local Host",
+    );
+    const status = within(panel).getByTestId("session-context-host-status");
+    expect(status).toHaveAttribute("aria-label", "Connected");
+    expect(status).toHaveClass("bg-success");
+    // The read-only dot never reuses the composer's readiness marker.
+    expect(within(panel).queryByTestId("host-readiness-dot")).toBeNull();
+  });
+
+  it("totals turn usage and explains input, output and total on hover", async () => {
+    const client = createFakeClient();
+    client.store.setHostDescriptor(client.hostId, hostDescriptor());
+    seedOpenThread(client, {
+      turns: [
+        usageTurn(),
+        usageTurn({
+          turn_id: "turn-2",
+          ordinal: 2,
+          usage: {
+            input_tokens: 30,
+            output_tokens: 20,
+            total_tokens: 50,
+            cost_usd: null,
+          },
+        }),
+      ],
+    });
+    renderApp(client);
+    await openThread("Auth refactor");
+
+    const tokens = within(contextPanel()).getByTestId("session-context-tokens");
+    expect(tokens).toHaveTextContent("250");
+    expect(tokens).toHaveClass("tabular-nums");
+    expect(tokens.getAttribute("title")).toBe(
+      "Input 150 · Output 100 · Total 250",
+    );
+  });
+
+  it("shows 0 when no turn reported usage and when the conversation has no turns", async () => {
+    const client = createFakeClient();
+    client.store.setHostDescriptor(client.hostId, hostDescriptor());
+    seedOpenThread(client, {
+      turns: [persistedTurn({ usage: null })],
+    });
+    renderApp(client);
+    await openThread("Auth refactor");
+    const tokens = within(contextPanel()).getByTestId("session-context-tokens");
+    expect(tokens.textContent).toBe("0");
+    expect(tokens.getAttribute("title")).toBe("Input 0 · Output 0 · Total 0");
+  });
+
+  it("lays running subagents out directly and folds finished ones behind History", async () => {
+    const user = userEvent.setup();
+    const client = createFakeClient();
+    client.store.setHostDescriptor(client.hostId, hostDescriptor());
+    seedOpenThread(client, {
+      turns: [usageTurn()],
+      subagents: [
+        subagentSummary({
+          subagent_id: "sa-run",
+          title: "Deploy audit",
+          status: "running",
+          progress: "Reading deployment routes",
+          started_at: 1_000,
+        }),
+        subagentSummary({
+          subagent_id: "sa-done",
+          title: "Finished check",
+          status: "completed",
+          started_at: 2_000,
+          finished_at: 5_000,
+        }),
+        subagentSummary({
+          subagent_id: "sa-failed",
+          title: "Broken check",
+          status: "failed",
+          started_at: 3_000,
+          finished_at: 9_000,
+        }),
+        subagentSummary({
+          subagent_id: "sa-stopped",
+          title: "Stopped check",
+          status: "cancelled",
+          started_at: 4_000,
+          finished_at: 7_000,
+        }),
+      ],
+    });
+    renderApp(client);
+    await openThread("Auth refactor");
+
+    const panel = contextPanel();
+    const runningRow = panel.querySelector(
+      '[data-session-context-running-run="sa-run"]',
+    );
+    expect(runningRow).not.toBeNull();
+    expect(runningRow).toHaveTextContent("Deploy audit");
+    expect(runningRow).toHaveTextContent("Reading deployment routes");
+
+    const toggle = within(panel).getByRole("button", {
+      name: /history \(3\)/i,
+    });
+    expect(toggle).toHaveAttribute("aria-expanded", "false");
+    expect(
+      panel.querySelectorAll("[data-session-context-history-run]"),
+      "history rows stay collapsed by default",
+    ).toHaveLength(0);
+
+    await user.click(toggle);
+    expect(toggle).toHaveAttribute("aria-expanded", "true");
+    const rows = Array.from(
+      panel.querySelectorAll("[data-session-context-history-run]"),
+    ).map((row) => row.getAttribute("data-session-context-history-run"));
+    // Newest finish first: failed (9s) → cancelled (7s) → completed (5s).
+    expect(rows).toEqual(["sa-failed", "sa-stopped", "sa-done"]);
+    expect(panel.querySelector("[data-session-context-history]")).toHaveClass(
+      "max-h-60",
+      "overflow-y-auto",
+      "overscroll-y-none",
+    );
+
+    await user.click(toggle);
+    expect(
+      panel.querySelectorAll("[data-session-context-history-run]"),
+    ).toHaveLength(0);
+  });
+
+  it("shows a plain empty line when the conversation launched no subagents", async () => {
+    const client = createFakeClient();
+    client.store.setHostDescriptor(client.hostId, hostDescriptor());
+    seedOpenThread(client, { turns: [usageTurn()] });
+    renderApp(client);
+    await openThread("Auth refactor");
+    expect(
+      within(contextPanel()).getByText("No subagents"),
+    ).toBeInTheDocument();
+  });
+
+  it("opens a running subagent in the right-hand workbench tab on click", async () => {
+    const user = userEvent.setup();
+    const client = createFakeClient();
+    client.store.setHostDescriptor(client.hostId, hostDescriptor());
+    const run = subagentRun({
+      subagent_id: "sa-running",
+      title: "Live audit",
+      status: "running",
+    });
+    client.subagentHistories["sa-running"] = subagentHistoryResult(run, [
+      subagentItem(1, { text: "Child evidence" }),
+    ]);
+    seedOpenThread(client, {
+      turns: [usageTurn()],
+      subagents: [
+        subagentSummary({
+          subagent_id: "sa-running",
+          title: "Live audit",
+          status: "running",
+        }),
+      ],
+    });
+    renderApp(client);
+    await openThread("Auth refactor");
+
+    const row = contextPanel().querySelector(
+      '[data-session-context-running-run="sa-running"]',
+    );
+    expect(row).not.toBeNull();
+    await user.click(row as HTMLElement);
+    const panel = await screen.findByRole("region", {
+      name: "Workbench panel",
+    });
+    expect(
+      within(panel).getByRole("tab", { name: "Live audit" }),
+    ).toBeInTheDocument();
+    expect(
+      await screen.findByText("Child evidence"),
+      "the drawer renders the child evidence",
+    ).toBeInTheDocument();
+  });
+
+  it("opens a historical subagent in the right-hand workbench tab on click", async () => {
+    const user = userEvent.setup();
+    const client = createFakeClient();
+    client.store.setHostDescriptor(client.hostId, hostDescriptor());
+    const run = subagentRun({
+      subagent_id: "sa-history",
+      title: "Archived audit",
+      status: "completed",
+      finished_at: 5_000,
+    });
+    client.subagentHistories["sa-history"] = subagentHistoryResult(run, [
+      subagentItem(1, { text: "Historic evidence" }),
+    ]);
+    seedOpenThread(client, {
+      turns: [usageTurn()],
+      subagents: [
+        subagentSummary({
+          subagent_id: "sa-history",
+          title: "Archived audit",
+          status: "completed",
+          finished_at: 5_000,
+        }),
+      ],
+    });
+    renderApp(client);
+    await openThread("Auth refactor");
+
+    const panel = contextPanel();
+    await user.click(
+      within(panel).getByRole("button", { name: /history \(1\)/i }),
+    );
+    const row = panel.querySelector(
+      '[data-session-context-history-run="sa-history"]',
+    );
+    expect(row).not.toBeNull();
+    await user.click(row as HTMLElement);
+    const workbench = await screen.findByRole("region", {
+      name: "Workbench panel",
+    });
+    expect(
+      within(workbench).getByRole("tab", { name: "Archived audit" }),
+    ).toBeInTheDocument();
+    expect(await screen.findByText("Historic evidence")).toBeInTheDocument();
+  });
+
+  it("stays hidden for an unsent draft", async () => {
+    const client = createFakeClient();
+    client.store.setHostDescriptor(client.hostId, hostDescriptor());
+    client.http.listProjects.mockResolvedValue([project()]);
+    client.http.listThreads.mockResolvedValue([]);
+    renderApp(client);
+    await screen.findByRole("region", { name: /thread workspace/i });
+    expect(
+      document.querySelector('[data-testid="session-context-panel"]'),
+      "the draft composer has no session context yet",
+    ).toBeNull();
+  });
+
+  it("appears for a zero-turn conversation with an empty total", async () => {
+    const client = createFakeClient();
+    client.store.setHostDescriptor(client.hostId, hostDescriptor());
+    seedOpenThread(client, { thread: { title: "Empty chat" } });
+    renderApp(client);
+    await openThread("Empty chat");
+
+    expect(contextPanel()).toBeInTheDocument();
+    expect(
+      within(contextPanel()).getByTestId("session-context-tokens").textContent,
+    ).toBe("0");
+    expect(
+      within(contextPanel()).getByText("No subagents"),
+    ).toBeInTheDocument();
+  });
+
+  it("keeps the timeline the only primary scroll container", async () => {
+    const user = userEvent.setup();
+    const client = createFakeClient();
+    client.store.setHostDescriptor(client.hostId, hostDescriptor());
+    seedOpenThread(client, {
+      turns: [usageTurn()],
+      subagents: [
+        subagentSummary({
+          subagent_id: "sa-run",
+          title: "Running audit",
+          status: "running",
+        }),
+        subagentSummary({
+          subagent_id: "sa-done",
+          title: "Completed audit",
+          status: "completed",
+          started_at: 2_000,
+          finished_at: 4_000,
+        }),
+      ],
+    });
+    renderApp(client);
+    await openThread("Auth refactor");
+    await user.click(
+      within(contextPanel()).getByRole("button", { name: /history \(1\)/i }),
+    );
+
+    const panel = contextPanel();
+    expect(panel.querySelector("[data-primary-scroll]")).toBeNull();
+    expect(
+      panel.querySelector('[data-testid="virtual-timeline-scroll"]'),
+    ).toBeNull();
+    expect(
+      document.querySelectorAll(
+        '[data-primary-scroll="true"], [data-testid="virtual-timeline-scroll"]',
+      ),
+      "exactly one primary scroll container",
+    ).toHaveLength(1);
+  });
+});

@@ -35,6 +35,7 @@ import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import { Card, CardContent, CardHeader, CardTitle } from "@/components/ui/card";
 import { cn } from "@/lib/utils";
+import type { HostConnectionStatus } from "../hosts";
 import {
   Composer,
   type ComposerDraft,
@@ -42,6 +43,7 @@ import {
 } from "./Composer";
 import { resolveComposerDefaults } from "./composerDefaults";
 import { QueueBar } from "./QueueBar";
+import { SessionContextPanel } from "./SessionContextPanel";
 import { SubagentPanel } from "./SubagentPanel";
 import { ProjectBadge } from "./thread-card-meta";
 import { VirtualTimeline } from "./VirtualTimeline";
@@ -75,8 +77,6 @@ export type ThreadWorkspaceProps = {
   subagents?: SubagentSummary[];
   /** Ordered child evidence already read for each run. */
   subagentItemsByRun?: Record<string, SubagentItem[]>;
-  /** Runs completed while the parent timeline was visible. */
-  subagentCompletions?: SubagentSummary[];
   /** Reads one child run's ordered history and applies it to the store. */
   onLoadSubagentHistory?: (
     threadId: string,
@@ -109,6 +109,10 @@ export type ThreadWorkspaceProps = {
   /** Known hosts for the composer context control. */
   hosts?: { hostId: string; displayName: string }[];
   activeHostId?: string;
+  /** Display name of the active host, shown in the session context panel. */
+  hostName?: string;
+  /** Connection state of the active host, shown as a read-only status dot. */
+  hostStatus?: HostConnectionStatus;
   onSelectHost?: (hostId: string) => void;
   /** Desktop management path: the composer Host trigger opens the panel. */
   onToggleHosts?: () => void;
@@ -307,7 +311,6 @@ export function ThreadWorkspace({
   activities,
   subagents = [],
   subagentItemsByRun = {},
-  subagentCompletions = [],
   onLoadSubagentHistory,
   attachments,
   onUploadAttachment,
@@ -323,6 +326,8 @@ export function ThreadWorkspace({
   onNewThreadInProject,
   hosts,
   activeHostId,
+  hostName,
+  hostStatus,
   onSelectHost,
   onToggleHosts,
   hostsOpen,
@@ -786,6 +791,19 @@ export function ThreadWorkspace({
     commitTitle();
   };
 
+  // The card names the host the conversation runs on, preferring the managed
+  // row's display name and falling back to the host descriptor.
+  const contextHostName =
+    hostName?.trim() ||
+    descriptor?.display_name?.trim() ||
+    hosts?.find((row) => row.hostId === activeHostId)?.displayName.trim() ||
+    "This host";
+  // Standalone workspaces without a right-pane opener keep the inline child
+  // pane, so the panel's rows fall back to the same local selection.
+  const openSubagentFromPanel = onOpenSubagent
+    ? (subagentId: string, title?: string) => onOpenSubagent(subagentId, title)
+    : (subagentId: string) => setOpenSubagentId(subagentId);
+
   return (
     <div className="flex h-full min-h-0 min-w-0 flex-1 flex-col">
       <section
@@ -871,168 +889,191 @@ export function ThreadWorkspace({
           </div>
         </div>
 
-        {thread.status === "interrupted" ? (
-          <Card className="mx-4 mt-2 border-warning/60 bg-warning-surface">
-            <CardHeader>
-              <CardTitle>Turn interrupted</CardTitle>
-            </CardHeader>
-            <CardContent>
-              The host restarted while this turn was running. Send a new message
-              to continue the thread.
-            </CardContent>
-          </Card>
-        ) : null}
-        {thread.status === "auth_required" ? (
-          <Card className="mx-4 mt-2 border-danger/60 bg-danger-surface">
-            <CardHeader>
-              <CardTitle>Provider sign-in required</CardTitle>
-            </CardHeader>
-            <CardContent>
-              Sign in to {thread.provider} on the host, then retry the message.
-            </CardContent>
-          </Card>
-        ) : null}
-        {cleaned ? (
-          <p className="mx-4 mt-2 rounded-md border border-border bg-surface-muted px-2 py-1 text-xs text-muted-foreground">
-            This cleaned workspace is read-only. Its history and
-            conversation-only rollback stay available.
-          </p>
-        ) : null}
+        {/*
+         * The conversation body is a size container: a wide workspace lays the
+         * context card in a fixed right column beside the timeline, and a
+         * narrow one stacks the card above the timeline. Only the timeline
+         * scrolls, so the card never covers a row and the mobile layout keeps
+         * its single scroll owner.
+         */}
+        <div className="@container flex min-h-0 min-w-0 flex-1 flex-col">
+          <div className="flex min-h-0 min-w-0 flex-1 flex-col @min-[720px]:flex-row">
+            <div className="order-2 flex min-h-0 min-w-0 flex-1 flex-col @min-[720px]:order-1">
+              {thread.status === "interrupted" ? (
+                <Card className="mx-4 mt-2 border-warning/60 bg-warning-surface">
+                  <CardHeader>
+                    <CardTitle>Turn interrupted</CardTitle>
+                  </CardHeader>
+                  <CardContent>
+                    The host restarted while this turn was running. Braid tries
+                    to resume it automatically on restart; otherwise, send a new
+                    message to continue the thread.
+                  </CardContent>
+                </Card>
+              ) : null}
+              {thread.status === "auth_required" ? (
+                <Card className="mx-4 mt-2 border-danger/60 bg-danger-surface">
+                  <CardHeader>
+                    <CardTitle>Provider sign-in required</CardTitle>
+                  </CardHeader>
+                  <CardContent>
+                    Sign in to {thread.provider} on the host, then retry the
+                    message.
+                  </CardContent>
+                </Card>
+              ) : null}
+              {cleaned ? (
+                <p className="mx-4 mt-2 rounded-md border border-border bg-surface-muted px-2 py-1 text-xs text-muted-foreground">
+                  This cleaned workspace is read-only. Its history and
+                  conversation-only rollback stay available.
+                </p>
+              ) : null}
 
-        {!onOpenSubagent && openSubagentId ? (
-          <SubagentPanel
-            threadId={thread.thread_id}
-            subagentId={openSubagentId}
-            run={selectedSubagent}
-            items={selectedItems}
-            approvals={timelineApprovals}
-            onClose={() => setOpenSubagentId(null)}
-            onCommand={onCommand}
-            onLoadHistory={onLoadSubagentHistory}
-            onGetBlob={onGetBlob}
-          />
-        ) : turns.length === 0 &&
-          !hot &&
-          approvals.length === 0 &&
-          (activities ?? []).length === 0 ? (
-          <div className="flex min-h-0 flex-1 flex-col items-center justify-center gap-4 px-6 text-center">
-            <img
-              src="/favicon.svg"
-              alt="Braid"
-              className="size-20 shrink-0 invert opacity-80 sm:size-24"
-            />
-            <p className="max-w-2xl text-2xl font-medium tracking-tight text-foreground">
-              {welcomeProjectName
-                ? `What should we build in ${welcomeProjectName}?`
-                : "Hey, what should we build today?"}
-            </p>
-            <p className="max-w-md text-base text-muted-foreground">
-              {welcomeProjectName
-                ? "Describe the task below and the agent will work in this project."
-                : "Choose a project, describe the task, and let the agents work."}
-            </p>
-          </div>
-        ) : (
-          <VirtualTimeline
-            threadId={thread.thread_id}
-            scrollToBottomRequest={timelineBottomRequest}
-            turns={turns}
-            approvals={parentApprovals}
-            hot={hot}
-            liveWorkFoldExpanded={liveWorkFoldExpanded[thread.thread_id]}
-            onLiveWorkFoldExpandedChange={(expanded) =>
-              setLiveWorkFoldExpanded((current) => ({
-                ...current,
-                [thread.thread_id]: expanded,
-              }))
-            }
-            onCommand={onCommand}
-            onGetBlob={onGetBlob}
-            onGetWorkspaceFile={onGetWorkspaceFile}
-            attachments={attachments}
-            onGetAttachment={onGetAttachment}
-            workspace={workspace}
-            workspaceExclusive={workspaceExclusive}
-            activities={activities}
-            subagents={subagents}
-            subagentCompletions={subagentCompletions}
-            onOpenSubagent={
-              onOpenSubagent
-                ? (subagentId, title) => onOpenSubagent(subagentId, title)
-                : setOpenSubagentId
-            }
-            onOpenDiff={onOpenDiff}
-            onOpenFile={onOpenFile}
-            onOpenToolCall={onOpenToolCall}
-            onOpenBlob={onOpenBlob}
-            onOpenAttachment={onOpenAttachment}
-            onCloseTerminal={onCloseTerminal}
-            onWatchTail={onWatchSetupTail}
-            onOpenFork={onOpenFork}
-          />
-        )}
+              {!onOpenSubagent && openSubagentId ? (
+                <SubagentPanel
+                  threadId={thread.thread_id}
+                  subagentId={openSubagentId}
+                  run={selectedSubagent}
+                  items={selectedItems}
+                  approvals={timelineApprovals}
+                  onClose={() => setOpenSubagentId(null)}
+                  onCommand={onCommand}
+                  onLoadHistory={onLoadSubagentHistory}
+                  onGetBlob={onGetBlob}
+                />
+              ) : turns.length === 0 &&
+                !hot &&
+                approvals.length === 0 &&
+                (activities ?? []).length === 0 ? (
+                <div className="flex min-h-0 flex-1 flex-col items-center justify-center gap-4 px-6 text-center">
+                  <img
+                    src="/favicon.svg"
+                    alt="Braid"
+                    className="size-20 shrink-0 invert opacity-80 sm:size-24"
+                  />
+                  <p className="max-w-2xl text-2xl font-medium tracking-tight text-foreground">
+                    {welcomeProjectName
+                      ? `What should we build in ${welcomeProjectName}?`
+                      : "Hey, what should we build today?"}
+                  </p>
+                  <p className="max-w-md text-base text-muted-foreground">
+                    {welcomeProjectName
+                      ? "Describe the task below and the agent will work in this project."
+                      : "Choose a project, describe the task, and let the agents work."}
+                  </p>
+                </div>
+              ) : (
+                <VirtualTimeline
+                  threadId={thread.thread_id}
+                  scrollToBottomRequest={timelineBottomRequest}
+                  turns={turns}
+                  approvals={parentApprovals}
+                  hot={hot}
+                  liveWorkFoldExpanded={liveWorkFoldExpanded[thread.thread_id]}
+                  onLiveWorkFoldExpandedChange={(expanded) =>
+                    setLiveWorkFoldExpanded((current) => ({
+                      ...current,
+                      [thread.thread_id]: expanded,
+                    }))
+                  }
+                  onCommand={onCommand}
+                  onGetBlob={onGetBlob}
+                  onGetWorkspaceFile={onGetWorkspaceFile}
+                  attachments={attachments}
+                  onGetAttachment={onGetAttachment}
+                  workspace={workspace}
+                  workspaceExclusive={workspaceExclusive}
+                  activities={activities}
+                  onOpenDiff={onOpenDiff}
+                  onOpenFile={onOpenFile}
+                  onOpenToolCall={onOpenToolCall}
+                  onOpenBlob={onOpenBlob}
+                  onOpenAttachment={onOpenAttachment}
+                  onCloseTerminal={onCloseTerminal}
+                  onWatchTail={onWatchSetupTail}
+                  onOpenFork={onOpenFork}
+                />
+              )}
 
-        {!onOpenSubagent && openSubagentId ? null : (
-          <div className="shrink-0 px-3 pt-2 pb-3 sm:px-4">
-            {pendingQuestions.map((approval) => (
-              <PendingQuestionPanel
-                key={approval.approval_id}
-                approval={approval}
-                error={questionErrors[approval.approval_id] ?? null}
-                onRespond={(decision) => respondToQuestion(approval, decision)}
-              />
-            ))}
-            {/* A queue only exists behind a running turn or a held queue; once the
+              {!onOpenSubagent && openSubagentId ? null : (
+                <div className="shrink-0 px-3 pt-2 pb-3 sm:px-4">
+                  {pendingQuestions.map((approval) => (
+                    <PendingQuestionPanel
+                      key={approval.approval_id}
+                      approval={approval}
+                      error={questionErrors[approval.approval_id] ?? null}
+                      onRespond={(decision) =>
+                        respondToQuestion(approval, decision)
+                      }
+                    />
+                  ))}
+                  {/* A queue only exists behind a running turn or a held queue; once the
             thread is idle and unheld the host dispatches queued rows at once. */}
-            {queuedTurns.length > 0 && (thread.queue_held || running) ? (
-              <QueueBar
-                thread={thread}
-                queuedTurns={queuedTurns}
-                onCommand={onCommand}
-                onUploadAttachment={onUploadAttachment}
-                onGetAttachment={onGetAttachment}
-                onOpenAttachment={onOpenAttachment}
-                attachments={attachments}
+                  {queuedTurns.length > 0 && (thread.queue_held || running) ? (
+                    <QueueBar
+                      thread={thread}
+                      queuedTurns={queuedTurns}
+                      onCommand={onCommand}
+                      onUploadAttachment={onUploadAttachment}
+                      onGetAttachment={onGetAttachment}
+                      onOpenAttachment={onOpenAttachment}
+                      attachments={attachments}
+                    />
+                  ) : null}
+                  <Composer
+                    key={thread.thread_id}
+                    thread={thread}
+                    descriptor={descriptor}
+                    running={running}
+                    onStop={activeTurn ? stopActiveTurn : undefined}
+                    stopping={stoppingActiveTurn}
+                    onHoldQueue={
+                      activeTurn ? () => cancelCommand(true) : undefined
+                    }
+                    onSubmit={submitAndRevealLatest}
+                    workspace={workspace}
+                    hideContextBar={!isFreshThread}
+                    repositoryAvailable={repositoryAvailable}
+                    onToggleHosts={onToggleHosts}
+                    hostsOpen={hostsOpen}
+                    onCloseHosts={onCloseHosts}
+                    hostSwitcher={hostSwitcher}
+                    pendingApprovals={pendingApprovals}
+                    onUploadAttachment={onUploadAttachment}
+                    onGetAttachment={onGetAttachment}
+                    hosts={hosts}
+                    activeHostId={activeHostId}
+                    onSelectHost={onSelectHost}
+                    projects={projects}
+                    selectedProjectId={selectedProjectId}
+                    onSelectProject={onSelectProject}
+                    onSelectNoProject={onSelectNoProject}
+                    onNewProject={onNewProject}
+                    onStartThread={onStartThread}
+                    favoriteModels={favoriteModels}
+                    onToggleFavoriteModel={onToggleFavoriteModel}
+                    onRefreshProviders={onRefreshProviders}
+                    onLoadAgentExtensions={onLoadAgentExtensions}
+                    onDefaultsChange={onComposerDefaultsChange}
+                    initialInput={initialComposerInput}
+                    onInputChange={rememberComposerInput}
+                  />
+                </div>
+              )}
+            </div>
+
+            <div className="order-1 shrink-0 px-3 pt-2 pb-3 sm:px-4 @min-[720px]:order-2 @min-[720px]:w-[256px] @min-[720px]:pr-3 @min-[720px]:pb-0 @min-[720px]:pl-0 @min-[720px]:pt-3">
+              <SessionContextPanel
+                key={thread.thread_id}
+                hostName={contextHostName}
+                hostStatus={hostStatus}
+                turns={turns}
+                subagents={subagents}
+                onOpenSubagent={openSubagentFromPanel}
               />
-            ) : null}
-            <Composer
-              key={thread.thread_id}
-              thread={thread}
-              descriptor={descriptor}
-              running={running}
-              onStop={activeTurn ? stopActiveTurn : undefined}
-              stopping={stoppingActiveTurn}
-              onHoldQueue={activeTurn ? () => cancelCommand(true) : undefined}
-              onSubmit={submitAndRevealLatest}
-              workspace={workspace}
-              hideContextBar={!isFreshThread}
-              repositoryAvailable={repositoryAvailable}
-              onToggleHosts={onToggleHosts}
-              hostsOpen={hostsOpen}
-              onCloseHosts={onCloseHosts}
-              hostSwitcher={hostSwitcher}
-              pendingApprovals={pendingApprovals}
-              onUploadAttachment={onUploadAttachment}
-              onGetAttachment={onGetAttachment}
-              hosts={hosts}
-              activeHostId={activeHostId}
-              onSelectHost={onSelectHost}
-              projects={projects}
-              selectedProjectId={selectedProjectId}
-              onSelectProject={onSelectProject}
-              onSelectNoProject={onSelectNoProject}
-              onNewProject={onNewProject}
-              onStartThread={onStartThread}
-              favoriteModels={favoriteModels}
-              onToggleFavoriteModel={onToggleFavoriteModel}
-              onRefreshProviders={onRefreshProviders}
-              onLoadAgentExtensions={onLoadAgentExtensions}
-              onDefaultsChange={onComposerDefaultsChange}
-              initialInput={initialComposerInput}
-              onInputChange={rememberComposerInput}
-            />
+            </div>
           </div>
-        )}
+        </div>
       </section>
     </div>
   );

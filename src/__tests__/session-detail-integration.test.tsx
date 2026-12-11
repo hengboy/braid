@@ -712,22 +712,39 @@ describe("session detail integration", () => {
       expect(screen.queryByText("Which environment should deploy?")).toBeNull(),
     );
 
-    // Opening the child replaces the parent timeline with its own bounded scroller.
-    const row = document.querySelector(
-      `[data-subagent-id="${CHILD_ID}"]`,
-    ) as HTMLElement | null;
-    expect(
-      row,
-      "the subagent row must render in the parent timeline",
-    ).not.toBeNull();
-    await user.click(
-      within(row as HTMLElement).getByRole("button", { name: /open/i }),
-    );
+    // The timeline renders no subagent rows; the session card opens the child.
+    for (const attribute of [
+      "data-subagent-id",
+      "data-subagent-group",
+      "data-subagent-completion",
+    ]) {
+      expect(
+        document.querySelector(`[${attribute}]`),
+        `the timeline must not render ${attribute}`,
+      ).toBeNull();
+    }
+    const row = await waitFor(() => {
+      const element = document.querySelector(
+        `[data-session-context-running-run="${CHILD_ID}"]`,
+      );
+      expect(
+        element,
+        "the running run must be listed in the session card",
+      ).not.toBeNull();
+      return element as HTMLElement;
+    });
+    await user.click(row);
     const childView = await waitFor(() => {
       const view = document.querySelector(`[data-subagent-view="${CHILD_ID}"]`);
       expect(view, "the child view must open").not.toBeNull();
       return view as HTMLElement;
     });
+    expect(
+      document.querySelector(
+        `[data-workbench-tab-id="subagent:${THREAD_ID}:${CHILD_ID}"]`,
+      ),
+      "the child opens its own workbench tab",
+    ).not.toBeNull();
     expect(
       within(childView).getByText(/Child inspected the workspace/),
     ).toBeInTheDocument();

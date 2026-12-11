@@ -144,8 +144,6 @@ export type HostState = {
   subagentRunsByThread: Record<string, SubagentSummary[]>;
   /** Ordered child evidence items, keyed by subagent id. */
   subagentItemsByRun: Record<string, SubagentItem[]>;
-  /** Runs completed while this client watched the thread, newest last. */
-  subagentCompletionsByThread: Record<string, SubagentSummary[]>;
   /** Timeline activities, appended in committed sequence order per thread. */
   activitiesByThread: Record<string, Activity[]>;
   checkpointByThread: Record<string, ThreadCheckpoint>;
@@ -608,7 +606,6 @@ function emptyHostState(): HostState {
     activitiesByThread: {},
     subagentRunsByThread: {},
     subagentItemsByRun: {},
-    subagentCompletionsByThread: {},
     checkpointByThread: {},
     hotByThread: {},
     lastSeqByThread: {},
@@ -632,7 +629,6 @@ const UNKNOWN_HOST_STATE: HostState = (() => {
   const legacy: Partial<HostState> = { ...emptyHostState() };
   delete legacy.subagentRunsByThread;
   delete legacy.subagentItemsByRun;
-  delete legacy.subagentCompletionsByThread;
   return legacy as HostState;
 })();
 
@@ -730,7 +726,6 @@ function withoutThread(host: HostState, threadId: string): HostState {
     activitiesByThread: omit(host.activitiesByThread),
     subagentRunsByThread: omit(host.subagentRunsByThread),
     subagentItemsByRun: items,
-    subagentCompletionsByThread: omit(host.subagentCompletionsByThread),
     checkpointByThread: omit(host.checkpointByThread),
     checkpointsByThread: omit(host.checkpointsByThread),
     hotByThread: omit(host.hotByThread),
@@ -962,32 +957,6 @@ function withSubagentItem(
   };
 }
 
-/** Records a completed run once so the parent timeline announces it once. */
-function withSubagentCompletion(
-  host: HostState,
-  threadId: string,
-  summary: SubagentSummary,
-): HostState {
-  const key = normalizeThreadKey(threadId);
-  const completions = host.subagentCompletionsByThread[key] ?? [];
-  const next = completions.some(
-    (run) => run.subagent_id === summary.subagent_id,
-  )
-    ? completions.map((run) =>
-        run.subagent_id === summary.subagent_id
-          ? mergeSubagentSummary(run, summary)
-          : run,
-      )
-    : [...completions, summary];
-  return {
-    ...host,
-    subagentCompletionsByThread: {
-      ...host.subagentCompletionsByThread,
-      [key]: next,
-    },
-  };
-}
-
 /**
  * Replaces one thread's run list from a snapshot and drops evidence for runs
  * the authoritative snapshot no longer lists.
@@ -1010,10 +979,6 @@ function withSubagentSnapshot(
     ...host,
     subagentRunsByThread: { ...host.subagentRunsByThread, [key]: runs },
     subagentItemsByRun: items,
-    subagentCompletionsByThread: {
-      ...host.subagentCompletionsByThread,
-      [key]: [],
-    },
   };
 }
 
@@ -1401,9 +1366,11 @@ function reduceEvent(
     return withSubagentItem(host, event.subagent_id, event.item);
   }
   if (event.type === "subagent_completed") {
-    const summary = subagentSummaryOf(event.run);
-    const updated = withSubagentSummary(host, event.run.thread_id, summary);
-    return withSubagentCompletion(updated, event.run.thread_id, summary);
+    return withSubagentSummary(
+      host,
+      event.run.thread_id,
+      subagentSummaryOf(event.run),
+    );
   }
 
   const streamThreadId = normalizeThreadKey(streamId);

@@ -1858,13 +1858,17 @@ describe("Step 3 draft landing and composer context", () => {
     renderApp(client);
     await openThread("Empty");
     const workspace = screen.getByRole("region", { name: /thread workspace/i });
-    expect(within(workspace).getByText("Local Host")).toBeInTheDocument();
-    const projectBtn = within(workspace).getByRole("button", {
+    const composer = workspace.querySelector("form");
+    if (!(composer instanceof HTMLElement)) {
+      throw new Error("composer missing");
+    }
+    expect(within(composer).getByText("Local Host")).toBeInTheDocument();
+    const projectBtn = within(composer).getByRole("button", {
       name: /^project$/i,
     });
     expect(projectBtn).toBeInTheDocument();
     expect(
-      within(workspace).getByRole("button", { name: /^branch$/i }),
+      within(composer).getByRole("button", { name: /^branch$/i }),
     ).toBeInTheDocument();
     await user.click(projectBtn);
     await user.click(await screen.findByRole("option", { name: "other" }));
@@ -1897,16 +1901,20 @@ describe("Step 3 draft landing and composer context", () => {
     renderApp(client);
     await openThread("Busy");
     const workspace = screen.getByRole("region", { name: /thread workspace/i });
+    const composer = workspace.querySelector("form");
+    if (!(composer instanceof HTMLElement)) {
+      throw new Error("composer missing");
+    }
     expect(
-      within(workspace).queryByRole("button", { name: /^host$/i }),
+      within(composer).queryByRole("button", { name: /^host$/i }),
     ).not.toBeInTheDocument();
     expect(
-      within(workspace).queryByRole("button", { name: /^project$/i }),
+      within(composer).queryByRole("button", { name: /^project$/i }),
     ).not.toBeInTheDocument();
     expect(
-      within(workspace).queryByRole("button", { name: /^branch$/i }),
+      within(composer).queryByRole("button", { name: /^branch$/i }),
     ).not.toBeInTheDocument();
-    expect(within(workspace).queryByText("Local Host")).not.toBeInTheDocument();
+    expect(within(composer).queryByText("Local Host")).not.toBeInTheDocument();
   });
 });
 

@@ -5,7 +5,6 @@ import type {
   AttachmentInfo,
   CheckpointRestoreResult,
   RestoreMode,
-  SubagentSummary,
   ToolCallProgress,
   Turn,
   TurnHotSnapshot,
@@ -13,7 +12,7 @@ import type {
 } from "@braid/protocol-ts";
 import { useVirtualizer } from "@tanstack/react-virtual";
 import { ChevronRight, GitFork, Lightbulb, Minimize2 } from "lucide-react";
-import { useEffect, useRef, useState } from "react";
+import { useRef, useState } from "react";
 import {
   ApprovalCard,
   approvalFailureMessage,
@@ -22,15 +21,11 @@ import { BlobOutput } from "@/components/agentic/blob-output";
 import { FilePreviewProvider } from "@/components/agentic/file-preview";
 import { MarkdownText } from "@/components/agentic/markdown-text";
 import { MessageBubble } from "@/components/agentic/message-bubble";
-import {
-  SubagentCompletionRow,
-  SubagentGroup,
-  SubagentRow,
-} from "@/components/agentic/subagent-row";
 import { WorkLog } from "@/components/agentic/work-log";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import { Dialog } from "@/components/ui/dialog";
+import { useFollowLatest } from "@/lib/use-follow-latest";
 import { cn } from "@/lib/utils";
 import { UserInputHistoryRail } from "./UserInputHistoryRail";
 import { WorktreeSetupCard } from "./WorktreeSetupCard";
@@ -63,12 +58,6 @@ export type VirtualTimelineProps = {
   workspaceExclusive?: boolean;
   /** Committed warning activities surfaced beside the turns. */
   activities?: Activity[];
-  /** Child runs projected for this thread, linked to their parent turn. */
-  subagents?: SubagentSummary[];
-  /** Runs completed while the parent timeline was visible. */
-  subagentCompletions?: SubagentSummary[];
-  /** Opens the selected child run in a right-pane tab. */
-  onOpenSubagent?: (subagentId: string, title?: string) => void;
   /** Opens the review tab focused on one changed path. */
   onOpenDiff?: (path: string) => void;
   /** Opens a workspace file in a dedicated file viewer tab. */
@@ -94,8 +83,6 @@ export type VirtualTimelineProps = {
 const ROW_ESTIMATE = 120;
 /** Rows painted before the scroll element reports a viewport height. */
 const INITIAL_ROWS = 8;
-/** Distance from the newest row still counted as "the reader is at the bottom". */
-const FOLLOW_LATEST_SLACK = 4;
 
 /**
  * Blob reader for a timeline rendered without a host blob client. Tool rows
@@ -114,14 +101,11 @@ type TurnRow = {
   activities: Activity[];
   /** Approvals linked to this turn by `turn_id`. */
   approvals: Approval[];
-  /** Child runs this turn launched. */
-  subagents: SubagentSummary[];
 };
 type TimelineRow =
   | TurnRow
   | { type: "activity"; activity: Activity }
   | { type: "approval"; approval: Approval }
-  | { type: "subagent"; run: SubagentSummary; completion: boolean }
   | { type: "model-switch"; previous: Turn; next: Turn }
   | { type: "hot" }
   | RolledBackGroup;
@@ -135,9 +119,6 @@ function turnKey(row: TimelineRow): string {
   }
   if (row.type === "approval") {
     return `approval-${row.approval.approval_id}`;
-  }
-  if (row.type === "subagent") {
-    return `${row.completion ? "completion" : "subagent"}-${row.run.subagent_id}`;
   }
   if (row.type === "model-switch") {
     return `model-switch-${row.previous.turn_id}-${row.next.turn_id}`;
@@ -276,24 +257,12 @@ function buildRows(
   approvals: Approval[],
   hot: TurnHotSnapshot | null | undefined,
   activities: Activity[],
-  subagents: SubagentSummary[],
-  subagentCompletions: SubagentSummary[],
 ): TimelineRow[] {
   type PendingRow = { createdAt: number; row: TimelineRow };
   const pending: PendingRow[] = [];
   const byTurn = new Map<string, TurnRow>();
   /** Activities are upserted by id, but a repeated row must never double up. */
   const seenActivityIds = new Set<string>();
-  const runsByTurn = new Map<string, SubagentSummary[]>();
-  const linkedRuns = new Set<string>();
-  for (const run of subagents) {
-    if (!run.parent_turn_id) {
-      continue;
-    }
-    const runs = runsByTurn.get(run.parent_turn_id) ?? [];
-    runs.push(run);
-    runsByTurn.set(run.parent_turn_id, runs);
-  }
   let rolled: Turn[] = [];
   /** Last committed turn, whose selection the next turn is compared against. */
   let previousTurn: Turn | null = null;
@@ -328,12 +297,8 @@ function buildRows(
       turn,
       activities: [],
       approvals: [],
-      subagents: runsByTurn.get(turn.turn_id) ?? [],
     };
     previousTurn = turn;
-    for (const run of row.subagents) {
-      linkedRuns.add(run.subagent_id);
-    }
     byTurn.set(turn.turn_id, row);
     pending.push({ createdAt: turn.created_at, row });
   }
@@ -373,20 +338,8 @@ function buildRows(
       row: { type: "approval", approval },
     });
   }
-  for (const run of subagents) {
-    if (linkedRuns.has(run.subagent_id)) {
-      continue;
-    }
-    pending.push({
-      createdAt: run.started_at,
-      row: { type: "subagent", run, completion: false },
-    });
-  }
   pending.sort((left, right) => left.createdAt - right.createdAt);
   const rows = pending.map((entry) => entry.row);
-  for (const run of subagentCompletions) {
-    rows.push({ type: "subagent", run, completion: true });
-  }
   if (hot) {
     rows.push({ type: "hot" });
   }
@@ -746,9 +699,6 @@ export function VirtualTimeline({
   workspace,
   workspaceExclusive = false,
   activities = [],
-  subagents = [],
-  subagentCompletions = [],
-  onOpenSubagent,
   onOpenDiff,
   onOpenFile,
   onOpenToolCall,
@@ -765,10 +715,6 @@ export function VirtualTimeline({
   );
   /** Handoff cards whose payload summary the reader opened. */
   const [expandedHandoffs, setExpandedHandoffs] = useState<
-    Record<string, boolean>
-  >({});
-  /** Parent turns whose child-run group the reader expanded. */
-  const [expandedSubagentGroups, setExpandedSubagentGroups] = useState<
     Record<string, boolean>
   >({});
   const [pendingRestore, setPendingRestore] = useState<{
@@ -792,14 +738,7 @@ export function VirtualTimeline({
     workspace?.kind === "worktree" &&
     workspaceStatus === "active";
 
-  const rows = buildRows(
-    turns,
-    approvals,
-    hot,
-    activities,
-    subagents,
-    subagentCompletions,
-  );
+  const rows = buildRows(turns, approvals, hot, activities);
   const watchedAttachmentIds = new Set(
     turns.flatMap((turn) => turn.user_message.attachments),
   );
@@ -844,46 +783,11 @@ export function VirtualTimeline({
     virtualizer.scrollToIndex(index, { align: "start" });
   };
 
-  /** Whether the viewport should keep the newest row in view. */
-  const followLatestRef = useRef(true);
-  // Selecting another thread or submitting a message reveals the newest row,
-  // so the timeline re-pins before the next commit's scroll effect runs.
-  useEffect(() => {
-    followLatestRef.current = true;
-  }, [threadId, scrollToBottomRequest]);
-
-  // Keep the newest row in view while the reader follows it. The effect runs
-  // after every render because measurement of a corrected row also moves the
-  // true bottom; a reader who scrolled up stays where they are.
-  useEffect(() => {
-    const element = scrollRef.current;
-    if (!element || !followLatestRef.current) {
-      return;
-    }
-    const distance =
-      element.scrollHeight - element.scrollTop - element.clientHeight;
-    // A render can arrive after a gesture settles (the virtualizer reports its
-    // scroll state has stopped); only land on the newest row when it moved.
-    if (Number.isNaN(distance) || distance > 1) {
-      element.scrollTop = element.scrollHeight;
-    }
-  });
-
-  /**
-   * Re-pins the viewport only when the reader is truly at the bottom. A wider
-   * "near the bottom" band let a short upward scroll be undone by the next
-   * render, which read as the timeline jumping back down.
-   */
-  const followLatestOnScroll = () => {
-    const element = scrollRef.current;
-    if (!element) {
-      return;
-    }
-    const distance =
-      element.scrollHeight - element.scrollTop - element.clientHeight;
-    followLatestRef.current =
-      Number.isNaN(distance) || distance <= FOLLOW_LATEST_SLACK;
-  };
+  /** Keeps the newest row in view while the reader stays at the bottom. */
+  const followLatestOnScroll = useFollowLatest(
+    scrollRef,
+    `${threadId ?? ""}:${scrollToBottomRequest}`,
+  );
 
   /**
    * Restores one turn: a files-and-conversation restore names that turn's own
@@ -1070,38 +974,6 @@ export function VirtualTimeline({
             onOpenBlob={onOpenBlob}
           />
         ) : null}
-        {row.subagents.length > 0 ? (
-          <div className="flex flex-col gap-1.5">
-            {row.subagents.length === 1 ? (
-              <SubagentRow
-                run={row.subagents[0] as SubagentSummary}
-                onOpen={() => {
-                  const run = row.subagents[0];
-                  if (run) {
-                    onOpenSubagent?.(run.subagent_id, run.title);
-                  }
-                }}
-              />
-            ) : (
-              <SubagentGroup
-                runs={row.subagents}
-                expanded={expandedSubagentGroups[turn.turn_id] ?? false}
-                onToggle={() =>
-                  setExpandedSubagentGroups((current) => ({
-                    ...current,
-                    [turn.turn_id]: !(current[turn.turn_id] ?? false),
-                  }))
-                }
-                onOpen={(subagentId) => {
-                  const matched = row.subagents.find(
-                    (candidate) => candidate.subagent_id === subagentId,
-                  );
-                  onOpenSubagent?.(subagentId, matched?.title);
-                }}
-              />
-            )}
-          </div>
-        ) : null}
         {row.activities.length > 0 ? (
           <div className="flex flex-col gap-1.5">
             {row.activities.map((activity) => (
@@ -1116,17 +988,12 @@ export function VirtualTimeline({
             ))}
           </div>
         ) : null}
-        {turn.checkpoint_id ? (
+        {checkpointEntry ? (
           <div
             data-turn-actions
             className="mt-0.5 flex flex-wrap items-center gap-x-3 gap-y-1 border-t border-border/40 pt-2"
           >
             {checkpointEntry}
-            {fileRestoreAvailable ? null : (
-              <p className="text-xs text-muted-foreground/80">
-                File restore needs an exclusive active worktree.
-              </p>
-            )}
           </div>
         ) : null}
       </div>
@@ -1142,27 +1009,6 @@ export function VirtualTimeline({
     }
     if (row.type === "approval") {
       return <div className="py-1">{renderApproval(row.approval)}</div>;
-    }
-    if (row.type === "subagent") {
-      return (
-        <div className="py-1">
-          {row.completion ? (
-            <SubagentCompletionRow
-              run={row.run}
-              onOpen={() =>
-                onOpenSubagent?.(row.run.subagent_id, row.run.title)
-              }
-            />
-          ) : (
-            <SubagentRow
-              run={row.run}
-              onOpen={() =>
-                onOpenSubagent?.(row.run.subagent_id, row.run.title)
-              }
-            />
-          )}
-        </div>
-      );
     }
     if (row.type === "model-switch") {
       return (
@@ -1231,7 +1077,6 @@ export function VirtualTimeline({
                   turn,
                   activities: [],
                   approvals: [],
-                  subagents: [],
                 })}
               </div>
             ))

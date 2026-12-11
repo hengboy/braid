@@ -1635,32 +1635,36 @@ describe("subagent rows and child view", () => {
     );
   }
 
-  async function findRow(subagentId: string): Promise<HTMLElement> {
-    return waitFor(() => {
-      const row = document.querySelector(`[data-subagent-id="${subagentId}"]`);
-      expect(row, `subagent row ${subagentId}`).not.toBeNull();
-      return row as HTMLElement;
-    });
-  }
-
-  function rowAction(row: HTMLElement): HTMLElement {
-    const action = within(row)
-      .getAllByRole("button")
-      .find((button) =>
-        /open|view/i.test(
-          `${button.getAttribute("aria-label") ?? ""} ${button.textContent ?? ""}`,
-        ),
-      );
-    if (!action) throw new Error("subagent row open action is missing");
-    return action;
-  }
-
+  /**
+   * Opens one child run from the session context card: a running run sits in
+   * the inline list, while a finished run needs its History disclosure opened.
+   */
   async function openChildView(
     user: ReturnType<typeof userEvent.setup>,
     subagentId: string,
   ): Promise<HTMLElement> {
-    const row = await findRow(subagentId);
-    await user.click(rowAction(row));
+    const running = document.querySelector(
+      `[data-session-context-running-run="${subagentId}"]`,
+    );
+    if (running instanceof HTMLElement) {
+      await user.click(running);
+    } else {
+      const toggle = document.querySelector(
+        "[data-session-context-history-toggle]",
+      );
+      if (!(toggle instanceof HTMLElement)) {
+        throw new Error("subagent history toggle is missing");
+      }
+      await user.click(toggle);
+      const run = await waitFor(() => {
+        const element = document.querySelector(
+          `[data-session-context-history-run="${subagentId}"]`,
+        );
+        expect(element, `history run ${subagentId}`).not.toBeNull();
+        return element as HTMLElement;
+      });
+      await user.click(run);
+    }
     return waitFor(() => {
       const view = document.querySelector(
         `[data-subagent-view="${subagentId}"]`,
@@ -1670,7 +1674,7 @@ describe("subagent rows and child view", () => {
     });
   }
 
-  it("AC-024 renders one subagent row and a stacked group that expands", async () => {
+  it("AC-024 keeps subagents out of the timeline and lists them in the session context panel", async () => {
     const user = userEvent.setup();
     const client = createFakeClient();
     client.store.setHostDescriptor(client.hostId, hostDescriptor());
@@ -1735,58 +1739,50 @@ describe("subagent rows and child view", () => {
     await openThread("Subagent turns");
     expect(await screen.findByText("Parent one done")).toBeInTheDocument();
 
-    const single = await findRow("sa-1");
-    expect(single.closest('[data-turn-id="turn-1"]')).not.toBeNull();
-    expect(single.querySelectorAll("[data-agent-logo]")).toHaveLength(1);
-    expect(single.querySelector("[data-subagent-status]")).not.toBeNull();
-    expect(single).toHaveTextContent("Auth audit");
-    expect(
-      single.querySelector("[data-subagent-elapsed]")?.textContent ?? "",
-    ).toMatch(/\d/);
-    const visible = single.textContent ?? "";
-    const titled = Array.from(single.querySelectorAll("[title]")).some(
-      (element) => (element.getAttribute("title") ?? "").includes(progressTail),
+    // The timeline renders no subagent rows, groups or completion notices.
+    const timeline = document.querySelector(
+      '[data-testid="virtual-timeline-scroll"]',
     );
-    expect(
-      !visible.includes(progressTail) || titled,
-      "progress stays truncated with the full text addressable",
-    ).toBe(true);
-    expect(within(single).getAllByRole("button").length).toBeGreaterThan(0);
+    expect(timeline).not.toBeNull();
+    expect(timeline?.querySelector("[data-subagent-id]")).toBeNull();
+    expect(timeline?.querySelector("[data-subagent-group]")).toBeNull();
+    expect(timeline?.querySelector("[data-subagent-completion]")).toBeNull();
+    expect(timeline?.textContent ?? "").not.toMatch(/Show \d+ subagents/);
 
-    const group = await waitFor(() => {
-      const element = document.querySelector("[data-subagent-group]");
-      expect(element, "subagent group").not.toBeNull();
+    // Running runs stay listed in the right-hand session context card.
+    const single = await waitFor(() => {
+      const element = document.querySelector(
+        '[data-session-context-running-run="sa-1"]',
+      );
+      expect(element, "running subagent card").not.toBeNull();
       return element as HTMLElement;
     });
-    expect(group.closest('[data-turn-id="turn-2"]')).not.toBeNull();
-    expect(group.querySelectorAll("[data-agent-logo]")).toHaveLength(3);
-    expect(group.textContent ?? "").toContain("+1");
-    expect(group.querySelector("[data-subagent-status]")).not.toBeNull();
+    expect(single).toHaveTextContent("Auth audit");
+    expect(single.querySelector("[data-subagent-status]")).not.toBeNull();
+    expect(single).toHaveTextContent("Reading every auth call site");
+
+    // The other running runs share the card, while finished runs fold into History.
     expect(
-      group.querySelector("[data-subagent-elapsed]")?.textContent ?? "",
-    ).toMatch(/\d/);
-    expect(document.querySelectorAll("[data-subagent-id]")).toHaveLength(1);
+      document.querySelector('[data-session-context-running-run="sa-2"]'),
+    ).not.toBeNull();
+    expect(
+      document.querySelector('[data-session-context-running-run="sa-4"]'),
+    ).not.toBeNull();
+    expect(
+      document.querySelector("[data-session-context-history-toggle]"),
+    ).toHaveTextContent("History (2)");
 
-    const expand = within(group)
-      .getAllByRole("button")
-      .find((button) =>
-        /expand|show|subagents?/i.test(
-          `${button.getAttribute("aria-label") ?? ""} ${button.textContent ?? ""}`,
-        ),
-      );
-    expect(expand, "group expand action").toBeDefined();
-    await user.click(expand as HTMLElement);
-    await waitFor(() =>
-      expect(document.querySelectorAll("[data-subagent-id]")).toHaveLength(5),
-    );
-
-    const card = await findRow("sa-2");
-    await user.click(rowAction(card));
+    await user.click(single);
     await waitFor(() =>
       expect(
-        document.querySelector('[data-subagent-view="sa-2"]'),
+        document.querySelector('[data-subagent-view="sa-1"]'),
       ).not.toBeNull(),
     );
+    const tab = document.querySelector(
+      '[data-workbench-tab-id="subagent:thread-1:sa-1"]',
+    );
+    expect(tab).not.toBeNull();
+    expect(tab).toHaveAttribute("data-workbench-tab-kind", "subagent");
   });
 
   it("AC-024 opens a child view in a right-pane tab beside the parent timeline", async () => {
@@ -2169,7 +2165,7 @@ describe("subagent rows and child view", () => {
     });
   });
 
-  it("AC-024 completion notifications name Finished, Failed and Stopped and open the child view", async () => {
+  it("AC-024 completed subagents fold into the session panel history without a timeline notice", async () => {
     const user = userEvent.setup();
     const client = createFakeClient();
     client.store.setHostDescriptor(client.hostId, hostDescriptor());
@@ -2260,29 +2256,62 @@ describe("subagent rows and child view", () => {
       });
     });
 
-    await waitFor(() =>
-      expect(
-        document.querySelectorAll("[data-subagent-completion]"),
-      ).toHaveLength(3),
+    // No completion notice reaches the timeline.
+    const timeline = document.querySelector(
+      '[data-testid="virtual-timeline-scroll"]',
     );
-    const completions = Array.from(
+    expect(timeline?.querySelector("[data-subagent-completion]")).toBeNull();
+    expect(
       document.querySelectorAll("[data-subagent-completion]"),
-    ) as HTMLElement[];
-    const text = completions.map((row) => row.textContent ?? "").join(" ");
-    expect(text).toMatch(/Finished/);
-    expect(text).toMatch(/Failed/);
-    expect(text).toMatch(/Stopped/);
+    ).toHaveLength(0);
 
-    const finished = completions.find((row) =>
-      (row.textContent ?? "").includes("Finished"),
+    // Every finished run folds into the panel's History disclosure.
+    const toggle = await waitFor(() => {
+      const element = document.querySelector(
+        "[data-session-context-history-toggle]",
+      );
+      expect(element, "history toggle").not.toBeNull();
+      return element as HTMLElement;
+    });
+    expect(toggle).toHaveTextContent("History (3)");
+    await user.click(toggle);
+    const historyRows = await waitFor(() => {
+      const rows = document.querySelectorAll(
+        "[data-session-context-history-run]",
+      );
+      expect(rows).toHaveLength(3);
+      return Array.from(rows) as HTMLElement[];
+    });
+    const statuses = new Set(
+      historyRows.map(
+        (row) =>
+          row
+            .querySelector("[data-subagent-status]")
+            ?.getAttribute("aria-label") ?? "",
+      ),
     );
-    expect(finished).toBeDefined();
-    await user.click(within(finished as HTMLElement).getAllByRole("button")[0]);
+    expect(statuses).toContain("Completed");
+    expect(statuses).toContain("Failed");
+    expect(statuses).toContain("Stopped");
+    expect(
+      document.querySelector('[data-session-context-history-run="sa-done"]'),
+    ).not.toBeNull();
+
+    await user.click(
+      document.querySelector(
+        '[data-session-context-history-run="sa-done"]',
+      ) as HTMLElement,
+    );
     await waitFor(() =>
       expect(
         document.querySelector('[data-subagent-view="sa-done"]'),
       ).not.toBeNull(),
     );
+    expect(
+      document.querySelector(
+        '[data-workbench-tab-id="subagent:thread-1:sa-done"]',
+      ),
+    ).not.toBeNull();
   });
 
   it("AC-033 a child approval stays out of the parent path and resolves inside its subagent tab", async () => {

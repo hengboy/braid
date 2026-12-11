@@ -9,6 +9,7 @@ import { ArrowLeft } from "lucide-react";
 import { useState } from "react";
 import { Button } from "@/components/ui/button";
 import { projectLabel } from "@/lib/projects";
+import { formatTokenCount } from "@/lib/usage";
 import { cn } from "@/lib/utils";
 
 /** Trailing periods the usage page offers, in days. */
@@ -45,11 +46,6 @@ function formatCost(cost: number | null | undefined): string | null {
     return null;
   }
   return `$${cost.toFixed(2)}`;
-}
-
-function formatCount(count: number): string {
-  const safe = Number.isFinite(count) ? count : 0;
-  return `${safe} tokens`;
 }
 
 /**
@@ -249,7 +245,7 @@ export function UsagePanel({
               <div>
                 <dt className="text-xs text-muted-foreground">Total</dt>
                 <dd className="tabular-nums">
-                  {formatCount(data.totals.total_tokens)}
+                  {formatTokenCount(data.totals.total_tokens)}
                 </dd>
               </div>
             ) : null}

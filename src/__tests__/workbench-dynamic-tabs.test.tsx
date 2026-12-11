@@ -533,22 +533,35 @@ describe("dynamic multi-tab right workbench integration", () => {
     renderApp(client);
     await openThread("Auth refactor");
 
-    // Multiple subagents start grouped behind "Expand subagents"; expand the tray first.
-    const expandSubagents = screen.queryByRole("button", {
-      name: /expand subagents/i,
+    // Subagents no longer render in the timeline; finished runs live under the
+    // session card's History disclosure.
+    const timeline = screen.getByTestId("virtual-timeline-scroll");
+    expect(timeline.querySelector("[data-subagent-id]")).toBeNull();
+    expect(timeline.querySelector("[data-subagent-group]")).toBeNull();
+    const history = await waitFor(() => {
+      const toggle = document.querySelector(
+        "[data-session-context-history-toggle]",
+      );
+      expect(toggle, "history toggle").not.toBeNull();
+      return toggle as HTMLElement;
     });
-    if (expandSubagents) {
-      await user.click(expandSubagents);
-    }
+    expect(history).toHaveTextContent("History (2)");
+    await user.click(history);
+    const card = screen.getByTestId("session-context-panel");
 
-    // Click first subagent card -> opens right tab without hiding parent timeline.
-    await user.click(screen.getByRole("button", { name: /Audit routes/i }));
+    // Click first subagent in the session card -> opens right tab without hiding parent timeline.
+    await user.click(
+      within(card).getByRole("button", { name: /Audit routes/i }),
+    );
     const panel = await screen.findByRole("region", {
       name: "Workbench panel",
     });
     expect(
       within(panel).getByRole("tab", { name: "Audit routes" }),
     ).toHaveAttribute("aria-selected", "true");
+    expect(
+      panel.querySelector('[data-workbench-tab-id="subagent:thread-1:sub-a"]'),
+    ).not.toBeNull();
     // Parent timeline stays rendered alongside the right tab.
     expect(screen.getByTestId("virtual-timeline-scroll")).toBeInTheDocument();
     expect(screen.getByText("Parent summary message")).toBeInTheDocument();
@@ -557,16 +570,17 @@ describe("dynamic multi-tab right workbench integration", () => {
     expect(panel.querySelector('[data-primary-scroll="true"]')).toBeNull();
 
     // Open second subagent -> two concurrent subagent tabs.
-    await user.click(screen.getByRole("button", { name: /Check security/i }));
+    await user.click(
+      within(card).getByRole("button", { name: /Check security/i }),
+    );
     expect(within(panel).getAllByRole("tab")).toHaveLength(2);
     expect(
       within(panel).getByRole("tab", { name: "Check security" }),
     ).toHaveAttribute("aria-selected", "true");
 
-    // Re-clicking first subagent in the parent timeline reuses and activates its existing tab (still 2 tabs).
-    const timeline = screen.getByTestId("virtual-timeline-scroll");
+    // Re-clicking first subagent in the session card reuses and activates its existing tab (still 2 tabs).
     await user.click(
-      within(timeline).getByRole("button", { name: /Audit routes/i }),
+      within(card).getByRole("button", { name: /Audit routes/i }),
     );
     expect(within(panel).getAllByRole("tab")).toHaveLength(2);
     expect(
@@ -878,14 +892,31 @@ describe("dynamic multi-tab right workbench integration", () => {
     expect(screen.queryByRole("button", { name: "Review" })).toBeNull();
     expect(screen.queryByRole("button", { name: "Files" })).toBeNull();
 
-    // Clicking a subagent still opens the dynamic right panel cleanly.
-    await user.click(screen.getByRole("button", { name: /Summarize RFC/i }));
+    // Clicking a subagent in the session card still opens the dynamic right panel cleanly.
+    const history = await waitFor(() => {
+      const toggle = document.querySelector(
+        "[data-session-context-history-toggle]",
+      );
+      expect(toggle, "history toggle").not.toBeNull();
+      return toggle as HTMLElement;
+    });
+    await user.click(history);
+    await user.click(
+      within(screen.getByTestId("session-context-panel")).getByRole("button", {
+        name: /Summarize RFC/i,
+      }),
+    );
     const panel = await screen.findByRole("region", {
       name: "Workbench panel",
     });
     expect(
       within(panel).getByRole("tab", { name: "Summarize RFC" }),
     ).toHaveAttribute("aria-selected", "true");
+    expect(
+      panel.querySelector(
+        '[data-workbench-tab-id="subagent:thread-scratch:sub-scratch"]',
+      ),
+    ).not.toBeNull();
     expect(screen.getByText("Here is the summary")).toBeInTheDocument();
   });
 
