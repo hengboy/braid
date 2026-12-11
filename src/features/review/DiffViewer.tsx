@@ -991,12 +991,6 @@ export function DiffViewer({
           Undo
         </Button>
       </div>
-      {!fileRestoreAvailable ? (
-        <p className="text-xs text-muted-foreground">
-          File restore is not available for this workspace; restoring files is
-          disabled. Conversation-only restore stays available.
-        </p>
-      ) : null}
 
       {page && page.files.length > 0 ? (
         <nav aria-label="Changed files" className="flex flex-wrap gap-1">

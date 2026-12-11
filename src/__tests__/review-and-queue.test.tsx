@@ -1352,10 +1352,10 @@ describe("review workbench, queue and attachments", () => {
       screen.getByRole("button", { name: /restore files/i }),
     ).toBeDisabled();
     expect(
-      screen.getByText(
+      screen.queryByText(
         /file restore.*not available|restoring files.*disabled/i,
       ),
-    ).toBeInTheDocument();
+    ).toBeNull();
     expect(
       screen.getByRole("button", { name: /conversation.only/i }),
     ).toBeEnabled();
@@ -1580,8 +1580,8 @@ describe("review workbench, queue and attachments", () => {
       screen.getByRole("button", { name: /restore files/i }),
     ).toBeDisabled();
     expect(
-      screen.getByText(/not available|exclusive|disabled/i),
-    ).toBeInTheDocument();
+      screen.queryByText(/file restore needs|file restore is not available/i),
+    ).toBeNull();
   });
 
   it("every queued turn offers promote to steer, including later positions", async () => {

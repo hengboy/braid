@@ -5094,12 +5094,15 @@ async function runLegacyProfile({
     // A second thread bound to the same (main) workspace via the public create surface.
     await createThreadThroughUi(page, "main");
     await openReview(page, "diff");
-    await waitForBodyText(
-      page,
-      "File restore is not available for this workspace",
-    );
+    const restoreFilesButton = page.getByRole("button", {
+      name: /^Restore files/,
+    });
+    await restoreFilesButton.waitFor({
+      state: "visible",
+      timeout: DEFAULT_TIMEOUT,
+    });
     check(
-      await page.getByRole("button", { name: /^Restore files/ }).isDisabled(),
+      await restoreFilesButton.isDisabled(),
       "Shared workspace must disable file restore.",
     );
     check(
