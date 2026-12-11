@@ -298,6 +298,13 @@ describe("composer agent extensions", () => {
     expect(description.className).toContain("truncate");
     expect(within(rows[0]).getByTitle("User")).toBeInTheDocument();
     expect(within(rows[1]).getByTitle("Project")).toBeInTheDocument();
+    // The highlighted row stands out from its own hover tone with the outline
+    // the sidebar uses for a selected conversation.
+    expect(rows[0]).toHaveAttribute("aria-selected", "true");
+    expect(rows[0].className).toContain("ring-1");
+
+    expect(rows[1]).not.toHaveAttribute("aria-selected", "true");
+    expect(rows[1].className).not.toContain("ring-1");
   });
 
   it("filters as the query grows and inserts the visible token in place", async () => {
