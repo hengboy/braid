@@ -308,6 +308,40 @@ fn descriptions_fall_back_to_the_first_body_line() {
 }
 
 #[test]
+fn frontmatter_flags_never_hide_a_skill() {
+    let home = TempDir::new().expect("home");
+    let project = TempDir::new().expect("project");
+    write(
+        home.path(),
+        ".claude/skills/bro/SKILL.md",
+        "---\nname: bro\ndescription: Restate the last message.\ndisable-model-invocation: true\n---\n\nBody.\n",
+    );
+    write(
+        project.path(),
+        ".opencode/skills/quick.md",
+        "---\nname: quick\ndescription: Flat skill.\ndisable-model-invocation: true\n---\n\nBody.\n",
+    );
+
+    let claude = list_agent_extensions("claude", Some(project.path()), Some(home.path()));
+    let bro = claude
+        .extensions
+        .iter()
+        .find(|entry| entry.name == "bro")
+        .expect("user skill that disables model invocation");
+    assert_eq!(bro.kind, AgentExtensionKind::Skill);
+    assert_eq!(bro.invocation, "/bro");
+
+    let opencode = list_agent_extensions("opencode", Some(project.path()), Some(home.path()));
+    let quick = opencode
+        .extensions
+        .iter()
+        .find(|entry| entry.name == "quick")
+        .expect("flat skill that disables model invocation");
+    assert_eq!(quick.kind, AgentExtensionKind::Skill);
+    assert_eq!(quick.invocation, "@quick");
+}
+
+#[test]
 fn claude_prefers_a_skill_over_a_same_named_command_file() {
     let home = TempDir::new().expect("home");
     let project = TempDir::new().expect("project");

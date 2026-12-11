@@ -9,6 +9,9 @@
 //! are scanned, so `~/.agents/skills` is reported for Codex and OpenCode but never for Claude Code.
 //! A project-scoped entry file must resolve inside its source directory, while a user-scoped entry
 //! may follow a symlink because the operator placed it there.
+//!
+//! Frontmatter never hides an entry: `disable-model-invocation` only stops the agent from choosing a
+//! skill on its own, while the operator can still type it, so the slash menu keeps listing it.
 
 use std::collections::{HashMap, HashSet};
 use std::fs;
