@@ -729,10 +729,10 @@ describe("session detail integration", () => {
       return view as HTMLElement;
     });
     expect(
-      within(childView).getByText("Child inspected the workspace"),
+      within(childView).getByText(/Child inspected the workspace/),
     ).toBeInTheDocument();
     expect(
-      within(childView).getByText("Child ran the file search"),
+      within(childView).getByText(/Child ran the file search/),
     ).toBeInTheDocument();
     expect(
       primaryScrollers(),

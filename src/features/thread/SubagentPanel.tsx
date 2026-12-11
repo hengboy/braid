@@ -6,20 +6,28 @@ import type {
   SubagentSummary,
 } from "@braid/protocol-ts";
 import { useVirtualizer } from "@tanstack/react-virtual";
-import { ArrowLeft } from "lucide-react";
-import { useEffect, useRef, useState } from "react";
+import { ArrowLeft, ChevronRight, Wrench } from "lucide-react";
+import { useEffect, useMemo, useRef, useState } from "react";
 import { AgentLogo } from "@/components/agentic/agent-logo";
 import {
   ApprovalCard,
   approvalFailureMessage,
 } from "@/components/agentic/approval-card";
+import { MarkdownText } from "@/components/agentic/markdown-text";
 import { QuestionnaireCard } from "@/components/agentic/questionnaire-card";
 import {
   formatElapsed,
   SubagentStatusDot,
 } from "@/components/agentic/subagent-row";
+import { ThoughtRow } from "@/components/agentic/thought-row";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
+import { useFollowLatest } from "@/lib/use-follow-latest";
+import { cn } from "@/lib/utils";
+import {
+  buildSubagentSegments,
+  type SubagentSegment,
+} from "./subagent-segments";
 
 export type SubagentPanelProps = {
   threadId: string;
@@ -37,8 +45,8 @@ export type SubagentPanelProps = {
   onGetBlob?: (sha256: string) => Promise<Blob>;
 };
 
-/** Row height used before a child item reports its measured size. */
-const ITEM_ESTIMATE = 56;
+/** Row height used before a child segment reports its measured size. */
+const SEGMENT_ESTIMATE = 88;
 /** Items painted before the scroll element reports a viewport height. */
 const INITIAL_ITEMS = 8;
 
@@ -71,6 +79,125 @@ function isFullyLoaded(
   return highest >= run.last_sequence;
 }
 
+/** One item's host-blob read, keyed by `item_id`. */
+type Expansion = { text?: string; loading?: boolean; error?: string };
+
+/** The blob-expand affordance a host-truncated segment keeps until its text arrives. */
+function TruncationControl({
+  truncated,
+  digest,
+  expansion,
+  onExpand,
+}: {
+  truncated: boolean;
+  digest: string | null | undefined;
+  expansion: Expansion | undefined;
+  onExpand: () => void;
+}) {
+  if (!truncated || expansion?.text !== undefined) {
+    return null;
+  }
+  if (expansion?.error) {
+    return (
+      <p role="alert" className="mt-0.5 text-[0.7rem] text-danger">
+        {expansion.error}
+      </p>
+    );
+  }
+  if (!digest) {
+    return <span className="text-[0.7rem] text-warning">Truncated</span>;
+  }
+  return (
+    <Button
+      size="sm"
+      variant="ghost"
+      className="mt-0.5 h-5 px-1 text-[0.7rem]"
+      disabled={expansion?.loading}
+      onClick={onExpand}
+    >
+      Show full text
+    </Button>
+  );
+}
+
+/**
+ * Splits one tool item's text into its leading name and the remaining detail:
+ * the name is the text before the first whitespace, and the detail is whatever
+ * follows it.
+ */
+function splitToolText(text: string): { name: string; detail: string } {
+  const trimmed = text.trim();
+  const match = /^(\S+)([\s\S]*)$/.exec(trimmed);
+  if (!match) {
+    return { name: "tool", detail: "" };
+  }
+  return { name: match[1], detail: match[2].trim() };
+}
+
+/**
+ * One tool item as a single icon-led row, matching the main work log entries:
+ * the leading name is visible, and opening the row reveals the raw text.
+ */
+function ToolSegmentRow({
+  segment,
+  expansion,
+  onExpand,
+}: {
+  segment: Extract<SubagentSegment, { kind: "tool" }>;
+  expansion: Expansion | undefined;
+  onExpand: () => void;
+}) {
+  const [open, setOpen] = useState(false);
+  const { name, detail } = splitToolText(segment.item.text);
+  return (
+    <div className="min-w-0">
+      <button
+        type="button"
+        aria-expanded={open}
+        className="flex min-h-7 w-full min-w-0 items-center gap-1.5 rounded-md px-1 py-0.5 text-left transition-colors hover:bg-surface-muted/45"
+        onClick={() => setOpen((current) => !current)}
+      >
+        <span className="flex w-6 shrink-0 items-center justify-center">
+          <Wrench
+            aria-hidden="true"
+            className="size-3.5 shrink-0 text-muted-foreground/75"
+          />
+        </span>
+        <span className="min-w-0 flex-1 truncate text-[13px] text-muted-foreground">
+          {name}
+        </span>
+        {detail ? (
+          <span className="max-w-[45%] min-w-0 shrink-0 truncate text-xs text-muted-foreground/60">
+            · {detail}
+          </span>
+        ) : null}
+        <ChevronRight
+          aria-hidden="true"
+          className={cn(
+            "size-3.5 shrink-0 text-muted-foreground/60 transition-transform",
+            open && "rotate-90 text-muted-foreground",
+          )}
+        />
+      </button>
+      {segment.item.text_truncated ? (
+        <div className="ms-7">
+          <TruncationControl
+            truncated
+            digest={segment.item.blob_sha256}
+            expansion={expansion}
+            onExpand={onExpand}
+          />
+        </div>
+      ) : null}
+      {open ? (
+        <pre className="chat-code-scroll ms-7 mt-1 max-h-40 overflow-auto break-all whitespace-pre-wrap border-l border-border/50 py-1 pl-3 font-mono text-xs text-muted-foreground">
+          {expansion?.text ?? segment.item.text}
+        </pre>
+      ) : null}
+    </div>
+  );
+}
+
 /**
  * Child run pane. It replaces the thread's timeline while keeping the parent
  * subscription untouched, renders the run's own bounded evidence list, its
@@ -95,9 +222,7 @@ export function SubagentPanel({
     satisfied ? subagentId : null,
   );
   const [loadError, setLoadError] = useState<string | null>(null);
-  const [expanded, setExpanded] = useState<
-    Record<string, { text?: string; loading?: boolean; error?: string }>
-  >({});
+  const [expanded, setExpanded] = useState<Record<string, Expansion>>({});
   const [draft, setDraft] = useState("");
   const [approvalErrors, setApprovalErrors] = useState<Record<string, string>>(
     {},
@@ -135,10 +260,15 @@ export function SubagentPanel({
     };
   }, [loadedFor, onLoadHistory, subagentId, threadId]);
 
+  const segments = useMemo(() => buildSubagentSegments(items), [items]);
+  const followLatestOnScroll = useFollowLatest(
+    scrollRef,
+    `${subagentId}:${run?.status ?? ""}`,
+  );
   const virtualizer = useVirtualizer({
-    count: items.length,
+    count: segments.length,
     getScrollElement: () => scrollRef.current,
-    estimateSize: () => ITEM_ESTIMATE,
+    estimateSize: () => SEGMENT_ESTIMATE,
     overscan: 6,
     initialRect: { width: 800, height: 600 },
   });
@@ -146,12 +276,13 @@ export function SubagentPanel({
   const mountedItems =
     measured.length > 0
       ? measured
-      : items.slice(0, INITIAL_ITEMS).map((_, index) => ({
+      : segments.slice(0, INITIAL_ITEMS).map((_, index) => ({
           index,
-          start: index * ITEM_ESTIMATE,
-          end: (index + 1) * ITEM_ESTIMATE,
+          start: index * SEGMENT_ESTIMATE,
+          end: (index + 1) * SEGMENT_ESTIMATE,
         }));
-  const totalSize = virtualizer.getTotalSize() || items.length * ITEM_ESTIMATE;
+  const totalSize =
+    virtualizer.getTotalSize() || segments.length * SEGMENT_ESTIMATE;
 
   if (!satisfied && loadedFor !== subagentId) {
     return (
@@ -363,58 +494,76 @@ export function SubagentPanel({
         }
         data-primary-scroll={embedded ? undefined : "true"}
         className="min-h-0 flex-1 overflow-y-auto overscroll-y-none px-4 py-2"
+        onScroll={followLatestOnScroll}
       >
-        {items.length === 0 ? (
+        {segments.length === 0 ? (
           <p className="py-4 text-xs text-muted-foreground">
             No child evidence yet.
           </p>
         ) : (
           <div className="relative w-full" style={{ height: `${totalSize}px` }}>
-            {mountedItems.map((item) => {
-              const entry = items[item.index];
-              if (!entry) {
+            {mountedItems.map((row) => {
+              const segment = segments[row.index];
+              if (!segment) {
                 return null;
               }
-              const expansion = expanded[entry.item_id];
+              const expansion = expanded[segment.key];
+              const expand = () => expandItem(segment.item);
               return (
                 <div
-                  key={entry.item_id}
+                  key={segment.key}
                   data-subagent-item
-                  data-index={item.index}
+                  data-subagent-segment={segment.kind}
+                  data-index={row.index}
                   ref={virtualizer.measureElement}
                   className="absolute top-0 left-0 w-full py-1"
-                  style={{ transform: `translateY(${item.start}px)` }}
+                  style={{ transform: `translateY(${row.start}px)` }}
                 >
-                  <div className="rounded-md border border-border bg-surface-muted px-2 py-1">
-                    <span className="text-[0.7rem] font-medium tracking-wide text-muted-foreground uppercase">
-                      {entry.kind}
-                    </span>
-                    <p className="mt-0.5 text-xs whitespace-pre-wrap break-words text-foreground">
-                      {expansion?.text ?? entry.text}
-                    </p>
-                    {expansion?.error ? (
-                      <p
-                        role="alert"
-                        className="mt-0.5 text-[0.7rem] text-danger"
-                      >
-                        {expansion.error}
-                      </p>
-                    ) : entry.text_truncated && entry.blob_sha256 ? (
-                      <Button
-                        size="sm"
-                        variant="ghost"
-                        className="mt-0.5 h-5 px-1 text-[0.7rem]"
-                        disabled={expansion?.loading}
-                        onClick={() => expandItem(entry)}
-                      >
-                        Show full text
-                      </Button>
-                    ) : entry.text_truncated ? (
-                      <span className="text-[0.7rem] text-warning">
-                        Truncated
+                  {segment.kind === "message" ? (
+                    <div className="min-w-0">
+                      <MarkdownText
+                        text={expansion?.text ?? segment.text}
+                        className="text-[13px] leading-relaxed text-foreground"
+                      />
+                      <TruncationControl
+                        truncated={segment.item.text_truncated}
+                        digest={segment.item.blob_sha256}
+                        expansion={expansion}
+                        onExpand={expand}
+                      />
+                    </div>
+                  ) : segment.kind === "reasoning" ? (
+                    <div className="min-w-0">
+                      <ThoughtRow reasoning={expansion?.text ?? segment.text} />
+                      <TruncationControl
+                        truncated={segment.item.text_truncated}
+                        digest={segment.item.blob_sha256}
+                        expansion={expansion}
+                        onExpand={expand}
+                      />
+                    </div>
+                  ) : segment.kind === "tool" ? (
+                    <ToolSegmentRow
+                      segment={segment}
+                      expansion={expansion}
+                      onExpand={expand}
+                    />
+                  ) : (
+                    <div className="rounded-md border border-border bg-surface-muted px-2 py-1">
+                      <span className="text-[0.7rem] font-medium tracking-wide text-muted-foreground uppercase">
+                        {segment.item.kind}
                       </span>
-                    ) : null}
-                  </div>
+                      <p className="mt-0.5 text-xs whitespace-pre-wrap break-words text-foreground">
+                        {expansion?.text ?? segment.item.text}
+                      </p>
+                      <TruncationControl
+                        truncated={segment.item.text_truncated}
+                        digest={segment.item.blob_sha256}
+                        expansion={expansion}
+                        onExpand={expand}
+                      />
+                    </div>
+                  )}
                 </div>
               );
             })}

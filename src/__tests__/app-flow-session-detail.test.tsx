@@ -1862,7 +1862,8 @@ describe("subagent rows and child view", () => {
     expect(
       within(view).getByText("Child reasoning summary"),
     ).toBeInTheDocument();
-    expect(within(view).getByText("Ran cargo test")).toBeInTheDocument();
+    expect(within(view).getByText("Ran")).toBeInTheDocument();
+    expect(within(view).getByText(/cargo test/)).toBeInTheDocument();
     const steer =
       within(view).queryByRole("textbox", { name: /steer/i }) ??
       within(view).queryByPlaceholderText(/steer/i);
@@ -1970,7 +1971,7 @@ describe("subagent rows and child view", () => {
       ),
     );
     await waitFor(() =>
-      expect(within(view).getByText("Child item 001")).toBeInTheDocument(),
+      expect(within(view).getByText(/Child item 001/)).toBeInTheDocument(),
     );
     expect(
       within(view).getByText("Truncated child preview"),

@@ -6,7 +6,6 @@ import {
   Eye,
   FilePenLine,
   Globe,
-  Lightbulb,
   ListTodo,
   Loader2,
   PanelRightOpen,
@@ -20,7 +19,7 @@ import { useEffect, useState } from "react";
 import { cn } from "../../lib/utils";
 import { Button } from "../ui/button";
 import { BlobOutput } from "./blob-output";
-import { MarkdownText } from "./markdown-text";
+import { ThoughtRow } from "./thought-row";
 import { ToolCallInspector } from "./tool-call-inspector";
 import { compactToolInput } from "./tool-input";
 
@@ -345,18 +344,6 @@ function liveActivityLabel(tools: ToolCallProgress[]): string | null {
   return toolActivityLabel(newest(running.length > 0 ? running : tools));
 }
 
-function flattenThoughtPreview(reasoning: string): string {
-  const flat = reasoning
-    .replace(/```[\s\S]*?```/g, " ")
-    .replace(/[#>*_`~[\]]+/g, "")
-    .replace(/\s+/g, " ")
-    .trim();
-  if (!flat) {
-    return "Thought";
-  }
-  return flat.length > 120 ? `${flat.slice(0, 120)}…` : flat;
-}
-
 function ToolCategoryIcon({
   category,
   status,
@@ -416,48 +403,6 @@ function fileDiffTotals(
     deletions += file.deletions ?? 0;
   }
   return { additions, deletions };
-}
-
-function ThoughtEntryRow({ reasoning }: { reasoning: string }) {
-  const [open, setOpen] = useState(false);
-  const preview = flattenThoughtPreview(reasoning);
-  return (
-    <details
-      data-work-reasoning
-      open={open}
-      onToggle={(event) => setOpen(event.currentTarget.open)}
-      className="group/thought rounded-md text-xs text-muted-foreground"
-    >
-      <summary className="flex min-h-7 cursor-pointer list-none items-center gap-1.5 rounded-md px-1 py-0.5 select-none transition-colors hover:bg-surface-muted/45 hover:text-foreground [&::-webkit-details-marker]:hidden">
-        <span className="flex w-6 shrink-0 items-center justify-center">
-          <Lightbulb
-            aria-hidden="true"
-            className="size-3.5 text-muted-foreground/75"
-          />
-        </span>
-        <span className="shrink-0 font-medium text-muted-foreground">
-          Thought
-        </span>
-        {!open && preview !== "Thought" ? (
-          <span className="min-w-0 flex-1 truncate text-muted-foreground/75">
-            · {preview}
-          </span>
-        ) : (
-          <span className="min-w-0 flex-1" />
-        )}
-        <ChevronRight
-          aria-hidden="true"
-          className="size-3.5 shrink-0 text-muted-foreground/65 transition-transform group-open/thought:rotate-90"
-        />
-      </summary>
-      <div className="ms-7 mt-1 max-h-96 overflow-auto border-l border-border/50 py-1 pl-3 select-text">
-        <MarkdownText
-          text={reasoning}
-          className="text-xs leading-relaxed text-muted-foreground"
-        />
-      </div>
-    </details>
-  );
 }
 
 function EntryRow({
@@ -706,9 +651,7 @@ export function WorkLog({
       </div>
       {expanded && expandable ? (
         <div className="flex flex-col gap-1 py-1">
-          {hasReasoning ? (
-            <ThoughtEntryRow reasoning={trimmedReasoning} />
-          ) : null}
+          {hasReasoning ? <ThoughtRow reasoning={trimmedReasoning} /> : null}
           {start > 0 ? (
             <Button
               size="sm"
