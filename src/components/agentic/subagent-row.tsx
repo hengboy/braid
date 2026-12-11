@@ -1,6 +1,7 @@
 import type { SubagentSummary } from "@braid/protocol-ts";
 import { cn } from "@/lib/utils";
 import type { BadgeTone } from "../ui/badge";
+import { RunningActivity } from "./running-activity";
 
 const STATUS_TONE: Record<
   SubagentSummary["status"],
@@ -60,9 +61,22 @@ export function formatElapsed(
   return `${hours}h ${minutes % 60}m`;
 }
 
-/** One status dot shared by the child view and the session context card. */
+/** One status marker shared by the child view and the session context card. */
 export function SubagentStatusDot({ run }: { run: SubagentSummary }) {
   const status = statusOf(run);
+  if (run.status === "running") {
+    return (
+      <span
+        data-subagent-status
+        role="img"
+        aria-label={status.label}
+        title={status.label}
+        className="inline-flex shrink-0 items-center"
+      >
+        <RunningActivity />
+      </span>
+    );
+  }
   return (
     <span
       data-subagent-status

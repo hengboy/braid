@@ -259,4 +259,47 @@ describe("subagent panel rendering", () => {
     expect(texts[2]).toContain("second thought");
     expect(texts[3]).toContain("tail note");
   });
+
+  it("marks an in-flight run with the shared three-bar breathing marker", () => {
+    const loadedItems = [item({ text: "Reading routes" })];
+    const { container, rerender } = render(
+      <SubagentPanel
+        threadId={THREAD_ID}
+        subagentId={SUBAGENT_ID}
+        run={run({
+          status: "running",
+          finished_at: null,
+          item_count: 1,
+          last_sequence: 1,
+        })}
+        items={loadedItems}
+        approvals={[]}
+        onLoadHistory={vi.fn()}
+        onGetBlob={vi.fn()}
+      />,
+    );
+    expect(
+      container.querySelector("[data-subagent-status] [data-running-marker]"),
+    ).not.toBeNull();
+    expect(container.querySelectorAll(".braid-running-bar")).toHaveLength(3);
+
+    rerender(
+      <SubagentPanel
+        threadId={THREAD_ID}
+        subagentId={SUBAGENT_ID}
+        run={run({
+          status: "completed",
+          finished_at: 2000,
+          item_count: 1,
+          last_sequence: 1,
+        })}
+        items={loadedItems}
+        approvals={[]}
+        onLoadHistory={vi.fn()}
+        onGetBlob={vi.fn()}
+      />,
+    );
+    expect(container.querySelector("[data-running-marker]")).toBeNull();
+    expect(container.querySelector("[data-subagent-status]")).not.toBeNull();
+  });
 });
