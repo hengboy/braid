@@ -46,8 +46,6 @@ export type WorkLogProps = {
   defaultExpanded?: boolean;
   /** Live active stream mode: keeps the running tool rows lightweight. */
   live?: boolean;
-  /** Current live activity (running tool name). */
-  liveActivity?: string | null;
 };
 
 /** Entries painted on the first page of an expanded work log. */
@@ -305,6 +303,41 @@ function entryDetail(tool: ToolCallProgress): string | null {
     default:
       return compactToolInput(tool.input);
   }
+}
+
+/**
+ * Friendly label of one invoked tool: its classified title, then a derived
+ * detail, then the provider name, avoiding a detail already carried by the title.
+ */
+function toolActivityLabel(tool: ToolCallProgress): string {
+  const title = tool.title?.trim();
+  const detail = entryDetail(tool);
+  if (title) {
+    if (detail && !title.toLowerCase().includes(detail.toLowerCase())) {
+      return `${title} · ${detail}`;
+    }
+    return title;
+  }
+  return detail || entryTitle(tool);
+}
+
+/**
+ * Selects the tool the live fold header names: the newest running call wins,
+ * otherwise the last started call. Input order breaks ties, and a call without
+ * a known start never outranks one that reported it.
+ */
+function liveActivityLabel(tools: ToolCallProgress[]): string | null {
+  if (tools.length === 0) {
+    return null;
+  }
+  const startedValue = (tool: ToolCallProgress): number =>
+    tool.started_at ?? Number.NEGATIVE_INFINITY;
+  const newest = (pool: ToolCallProgress[]): ToolCallProgress =>
+    pool.reduce((best, tool) =>
+      startedValue(tool) >= startedValue(best) ? tool : best,
+    );
+  const running = tools.filter((tool) => tool.status === "running");
+  return toolActivityLabel(newest(running.length > 0 ? running : tools));
 }
 
 function flattenThoughtPreview(reasoning: string): string {
@@ -565,7 +598,6 @@ export function WorkLog({
   status,
   defaultExpanded = false,
   live = false,
-  liveActivity,
 }: WorkLogProps) {
   const [expanded, setExpanded] = useState(defaultExpanded);
   const [windowStart, setWindowStart] = useState<number | null>(null);
@@ -618,6 +650,9 @@ export function WorkLog({
       : duration
         ? `Worked for ${duration}`
         : "Worked";
+  // Derived from the same tools the fold renders, so the live header always
+  // names the latest invoked tool and the persisted fold stays unchanged.
+  const liveLabel = live ? liveActivityLabel(tools) : null;
 
   const ariaLabel = `${foldTitle}. Work log: ${parts || (hasReasoning ? "reasoning" : "no tool calls")}. Elapsed ${duration ?? "no duration"}.`;
 
@@ -637,12 +672,12 @@ export function WorkLog({
           }}
         >
           <span className="shrink-0 font-normal">{foldTitle}</span>
-          {live && liveActivity ? (
+          {live && liveLabel ? (
             <>
               <span aria-hidden="true" className="shrink-0">
                 ·
               </span>
-              <span className="min-w-0 truncate">{liveActivity}</span>
+              <span className="min-w-0 truncate">{liveLabel}</span>
             </>
           ) : null}
           {expandable ? (

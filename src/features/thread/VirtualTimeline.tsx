@@ -1154,10 +1154,6 @@ export function VirtualTimeline({
         return null;
       }
       const runningTurn = turns.find((turn) => turn.turn_id === hot.turn_id);
-      const liveTool =
-        hot.active_tools.find((tool) => tool.status === "running") ??
-        hot.active_tools[0];
-      const liveActivity = liveTool?.name ?? null;
       return (
         <div className="flex flex-col gap-2 py-2">
           {hot.reasoning ? <LiveThinking reasoning={hot.reasoning} /> : null}
@@ -1171,7 +1167,6 @@ export function VirtualTimeline({
             startedAt={runningTurn?.started_at ?? null}
             defaultExpanded={hot.active_tools.length > 0}
             live
-            liveActivity={liveActivity}
           />
           {hot.text ? (
             <MessageBubble author="assistant" text={hot.text} />
