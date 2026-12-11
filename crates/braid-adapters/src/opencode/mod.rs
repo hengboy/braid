@@ -5,6 +5,7 @@
 //! answers its permission and form replies.
 
 mod adapter;
+mod invocation;
 mod protocol;
 
 pub use adapter::OpenCodeAdapter;

@@ -271,6 +271,32 @@ async fn prompt(
     Json(response).into_response()
 }
 
+async fn command(
+    State(state): State<MockState>,
+    AxumPath(id): AxumPath<String>,
+    headers: HeaderMap,
+    body: String,
+) -> Response {
+    if !auth_ok(&state, &headers) {
+        return StatusCode::UNAUTHORIZED.into_response();
+    }
+    record(
+        &state,
+        &headers,
+        "POST",
+        format!("/api/session/{id}/command"),
+        body,
+    )
+    .await;
+    if !state.connected.load(Ordering::SeqCst) {
+        return (StatusCode::CONFLICT, "event stream not connected").into_response();
+    }
+    for event in state.script.lock().await.clone() {
+        let _ = state.events.send(event);
+    }
+    StatusCode::NO_CONTENT.into_response()
+}
+
 async fn permission_reply(
     State(state): State<MockState>,
     AxumPath((id, request_id)): AxumPath<(String, String)>,
@@ -501,6 +527,7 @@ async fn start_mock(password: &str, script: Vec<String>, recovered: &str) -> Moc
         .route("/api/session/{id}", patch(update_session).get(read_session))
         .route("/api/session/{id}/model", post(update_model))
         .route("/api/session/{id}/prompt", post(prompt))
+        .route("/api/session/{id}/command", post(command))
         .route(
             "/api/session/{id}/permission/{request_id}/reply",
             post(permission_reply),
@@ -2682,6 +2709,141 @@ async fn v2_prompt_carries_text_and_percent_encoded_files_only() {
             "v2 prompt must not carry `{removed}`: {body}"
         );
     }
+}
+
+/// Writes one skill or command manifest under `root`.
+fn write_extension(root: &Path, relative: &str, body: &str) {
+    let path = root.join(relative);
+    std::fs::create_dir_all(path.parent().expect("manifest parent")).expect("create manifest dir");
+    std::fs::write(path, body).expect("write manifest");
+}
+
+#[tokio::test]
+async fn v2_prompt_sends_a_picked_skill_as_a_structured_attachment() {
+    let dir = tempfile::tempdir().expect("project");
+    let home = tempfile::tempdir().expect("home");
+    write_extension(
+        dir.path(),
+        ".opencode/skills/bro/SKILL.md",
+        "---\nname: bro\ndescription: Restate the last message.\n---\n\nBody.\n",
+    );
+    let server = start_mock("secret", succeeded_script(), "recovered final").await;
+    let adapter = OpenCodeAdapter::new()
+        .with_server_url(server.url.clone())
+        .with_password("secret".to_owned())
+        .with_extension_home(home.path());
+    let mut turn = ctx(dir.path(), Some("session-1"));
+    turn.user_message.text = "@bro".to_owned();
+    let (tx, mut rx) = mpsc::channel(64);
+    adapter
+        .start_turn(turn, tx)
+        .await
+        .expect("start skill turn");
+    let _ = collect_to_completion(&mut rx).await;
+
+    let requests = server.state.requests.lock().await;
+    let prompt = requests
+        .iter()
+        .find(|request| request.path == "/api/session/session-1/prompt")
+        .expect("skill-only prompt must still reach the prompt endpoint");
+    let body = recorded_json(prompt);
+    assert_eq!(
+        body["text"],
+        json!("@bro"),
+        "prompt keeps the visible token"
+    );
+    assert_eq!(
+        body["skills"],
+        json!([{
+            "id": "bro",
+            "mention": { "start": 0, "end": 4, "text": "@bro" },
+        }]),
+        "a picked skill must arrive as a structured attachment: {body}"
+    );
+    assert!(
+        !requests
+            .iter()
+            .any(|request| request.path == "/api/session/session-1/command"),
+        "a skill must not run through the command endpoint: {requests:?}"
+    );
+}
+
+#[tokio::test]
+async fn v2_command_runs_through_the_command_endpoint() {
+    let dir = tempfile::tempdir().expect("project");
+    let home = tempfile::tempdir().expect("home");
+    write_extension(
+        dir.path(),
+        ".opencode/commands/team/review.md",
+        "---\ndescription: Team review.\n---\n\nReview $ARGUMENTS.\n",
+    );
+    let server = start_mock("secret", succeeded_script(), "recovered final").await;
+    let adapter = OpenCodeAdapter::new()
+        .with_server_url(server.url.clone())
+        .with_password("secret".to_owned())
+        .with_extension_home(home.path());
+    let mut turn = ctx(dir.path(), Some("session-1"));
+    turn.user_message.text = "/team/review --staged".to_owned();
+    let (tx, mut rx) = mpsc::channel(64);
+    adapter
+        .start_turn(turn, tx)
+        .await
+        .expect("start command turn");
+    let _ = collect_to_completion(&mut rx).await;
+
+    let requests = server.state.requests.lock().await;
+    let command = requests
+        .iter()
+        .find(|request| request.path == "/api/session/session-1/command")
+        .expect("a picked command must reach the command endpoint");
+    assert_eq!(
+        recorded_json(command),
+        json!({ "name": "team/review", "text": "--staged" }),
+        "the command request carries its name and arguments"
+    );
+    assert!(
+        !requests
+            .iter()
+            .any(|request| request.path == "/api/session/session-1/prompt"),
+        "a command must not also post a prompt: {requests:?}"
+    );
+}
+
+#[tokio::test]
+async fn v2_unknown_extension_tokens_stay_ordinary_prompt_text() {
+    let dir = tempfile::tempdir().expect("project");
+    let home = tempfile::tempdir().expect("home");
+    let server = start_mock("secret", succeeded_script(), "recovered final").await;
+    let adapter = OpenCodeAdapter::new()
+        .with_server_url(server.url.clone())
+        .with_password("secret".to_owned())
+        .with_extension_home(home.path());
+    let mut turn = ctx(dir.path(), Some("session-1"));
+    turn.user_message.text = "@missing and /missing".to_owned();
+    let (tx, mut rx) = mpsc::channel(64);
+    adapter
+        .start_turn(turn, tx)
+        .await
+        .expect("start plain turn");
+    let _ = collect_to_completion(&mut rx).await;
+
+    let requests = server.state.requests.lock().await;
+    let prompt = requests
+        .iter()
+        .find(|request| request.path == "/api/session/session-1/prompt")
+        .expect("unknown tokens stay on the prompt endpoint");
+    let body = recorded_json(prompt);
+    assert_eq!(body["text"], json!("@missing and /missing"));
+    assert!(
+        body.get("skills").is_none(),
+        "an unknown mention must not become an attachment: {body}"
+    );
+    assert!(
+        !requests
+            .iter()
+            .any(|request| request.path == "/api/session/session-1/command"),
+        "an unknown slash token must not run a command: {requests:?}"
+    );
 }
 
 #[tokio::test]
