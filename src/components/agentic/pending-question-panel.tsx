@@ -27,7 +27,7 @@ export function PendingQuestionPanel({
   return (
     <section
       aria-label="Question from the agent"
-      className="mb-2 flex flex-col gap-2 rounded-card border border-accent/35 bg-surface-raised p-3"
+      className="mx-auto mb-2 flex w-full max-w-3xl flex-col gap-2 rounded-card border border-accent/35 bg-surface-raised p-3"
     >
       <div className="flex items-center gap-2">
         <MessageCircleQuestion
