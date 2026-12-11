@@ -24,7 +24,10 @@ question was current.
   hides the row; a question with no options keeps the input row, which is the only way to answer it.
 - A resolved question no longer appears in the separate answer component at the top. It renders in
   the timeline as the reader's own user bubble (`data-message-author="user"`,
-  `data-question-reply`), with the question text as a muted line above the reply.
+  `data-question-reply`), with the question text as a muted line above the reply. The bubble ends its
+  turn, below the turn's assistant output, and a running turn's reply follows that turn's live output
+  in its own row, so the answer stays where the reader submitted it and never moves when the turn
+  completes.
 
 ## Consequences
 
