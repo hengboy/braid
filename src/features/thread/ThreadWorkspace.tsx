@@ -20,7 +20,7 @@ import type {
   TurnHotSnapshot,
   Workspace,
 } from "@braid/protocol-ts";
-import { FolderOpen, FolderTree, PanelRight } from "lucide-react";
+import { FolderOpen, FolderTree, Info, PanelRight } from "lucide-react";
 import {
   type ReactNode,
   useCallback,
@@ -34,6 +34,7 @@ import { PendingQuestionPanel } from "@/components/agentic/pending-question-pane
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import { Card, CardContent, CardHeader, CardTitle } from "@/components/ui/card";
+import { useEscapeDismiss } from "@/components/ui/escape-layer";
 import { cn } from "@/lib/utils";
 import type { HostConnectionStatus } from "../hosts";
 import {
@@ -374,6 +375,8 @@ export function ThreadWorkspace({
   const [questionErrors, setQuestionErrors] = useState<Record<string, string>>(
     {},
   );
+  /** Whether the narrow-window context overlay is open over the conversation. */
+  const [contextOpen, setContextOpen] = useState(false);
   /**
    * Live `Working for` fold disclosure the reader chose, kept per conversation
    * so switching threads away and back restores the same state.
@@ -448,7 +451,11 @@ export function ThreadWorkspace({
     setOpenSubagentId(null);
     setResolvedApprovals([]);
     setQuestionErrors({});
+    setContextOpen(false);
   }, [threadId]);
+
+  // The narrow context overlay joins the shared non-modal Escape stack.
+  useEscapeDismiss(contextOpen, () => setContextOpen(false));
 
   useEffect(() => {
     const resolutions = approvals.filter(
@@ -801,14 +808,20 @@ export function ThreadWorkspace({
   // Standalone workspaces without a right-pane opener keep the inline child
   // pane, so the panel's rows fall back to the same local selection.
   const openSubagentFromPanel = onOpenSubagent
-    ? (subagentId: string, title?: string) => onOpenSubagent(subagentId, title)
-    : (subagentId: string) => setOpenSubagentId(subagentId);
+    ? (subagentId: string, title?: string) => {
+        setContextOpen(false);
+        onOpenSubagent(subagentId, title);
+      }
+    : (subagentId: string) => {
+        setContextOpen(false);
+        setOpenSubagentId(subagentId);
+      };
 
   return (
     <div className="flex h-full min-h-0 min-w-0 flex-1 flex-col">
       <section
         aria-label="Thread workspace"
-        className="flex h-full min-h-0 min-w-0 flex-1 flex-col"
+        className="@container flex h-full min-h-0 min-w-0 flex-1 flex-col"
       >
         <div
           className="flex flex-wrap items-center gap-x-2 gap-y-1 border-b border-border py-2 pr-4 pl-2"
@@ -860,6 +873,17 @@ export function ThreadWorkspace({
             )}
           </div>
           <div className="ml-auto flex min-w-0 shrink-0 items-center gap-1 text-xs text-muted-foreground">
+            <Button
+              size="sm"
+              variant="ghost"
+              aria-label="Session context"
+              aria-expanded={contextOpen}
+              title="Session context"
+              onClick={() => setContextOpen((open) => !open)}
+              className="@min-[720px]:hidden"
+            >
+              <Info aria-hidden="true" className="size-3.5" />
+            </Button>
             {hiddenSpace ? null : (
               <>
                 {onToggleFiles ? (
@@ -890,15 +914,16 @@ export function ThreadWorkspace({
         </div>
 
         {/*
-         * The conversation body is a size container: a wide workspace lays the
-         * context card in a fixed right column beside the timeline, and a
-         * narrow one stacks the card above the timeline. Only the timeline
-         * scrolls, so the card never covers a row and the mobile layout keeps
-         * its single scroll owner.
+         * The workspace is a size container: a wide one lays the context card
+         * in a fixed right column beside the timeline, and a narrow one hides
+         * the card in flow; the top bar's `Session context` button opens that
+         * same card as a scrim-backed overlay over the conversation. Only the
+         * timeline scrolls, so the card never covers a row and the mobile
+         * layout keeps its single scroll owner.
          */}
-        <div className="@container flex min-h-0 min-w-0 flex-1 flex-col">
+        <div className="relative flex min-h-0 min-w-0 flex-1 flex-col">
           <div className="flex min-h-0 min-w-0 flex-1 flex-col @min-[720px]:flex-row">
-            <div className="order-2 flex min-h-0 min-w-0 flex-1 flex-col @min-[720px]:order-1">
+            <div className="flex min-h-0 min-w-0 flex-1 flex-col">
               {thread.status === "interrupted" ? (
                 <Card className="mx-4 mt-2 border-warning/60 bg-warning-surface">
                   <CardHeader>
@@ -1062,7 +1087,24 @@ export function ThreadWorkspace({
               )}
             </div>
 
-            <div className="order-1 shrink-0 px-3 pt-2 pb-3 sm:px-4 @min-[720px]:order-2 @min-[720px]:w-[256px] @min-[720px]:pr-3 @min-[720px]:pb-0 @min-[720px]:pl-0 @min-[720px]:pt-3">
+            {contextOpen ? (
+              <div
+                data-session-context-backdrop
+                aria-hidden="true"
+                onClick={() => setContextOpen(false)}
+                className="absolute inset-0 z-20 bg-scrim backdrop-blur-sm @min-[720px]:hidden"
+              />
+            ) : null}
+
+            <div
+              className={cn(
+                "shrink-0",
+                contextOpen
+                  ? "absolute top-2 right-3 z-30 w-72 max-w-[calc(100%-1.5rem)] shadow-2xl"
+                  : "hidden",
+                "@min-[720px]:static @min-[720px]:z-auto @min-[720px]:block @min-[720px]:w-[256px] @min-[720px]:max-w-none @min-[720px]:shadow-none @min-[720px]:pt-3 @min-[720px]:pr-3",
+              )}
+            >
               <SessionContextPanel
                 key={thread.thread_id}
                 hostName={contextHostName}
