@@ -1,5 +1,5 @@
 import type { Thread, Turn } from "@braid/protocol-ts";
-import { screen, within } from "@testing-library/react";
+import { screen, waitFor, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { beforeEach, describe, expect, it } from "vitest";
 import {
@@ -408,6 +408,86 @@ describe("session context panel", () => {
     expect(
       within(contextPanel()).getByText("No subagents"),
     ).toBeInTheDocument();
+  });
+
+  it("hides with a narrow conversation and returns to the right column from 720px", async () => {
+    const client = createFakeClient();
+    client.store.setHostDescriptor(client.hostId, hostDescriptor());
+    seedOpenThread(client, { turns: [usageTurn()] });
+    renderApp(client);
+    await openThread("Auth refactor");
+
+    const column = contextPanel().parentElement as HTMLElement;
+    expect(column.className.split(/\s+/)).toEqual(
+      expect.arrayContaining(["hidden", "@min-[720px]:block"]),
+    );
+    expect(column.className).toContain("@min-[720px]:w-[256px]");
+    // The card never shifts above the conversation in the narrow layout.
+    expect(column.className.split(/\s+/)).not.toContain("order-1");
+  });
+
+  it("opens the single context card as a narrow overlay and dismisses it", async () => {
+    const user = userEvent.setup();
+    const client = createFakeClient();
+    client.store.setHostDescriptor(client.hostId, hostDescriptor());
+    seedOpenThread(client, { turns: [usageTurn()] });
+    renderApp(client);
+    await openThread("Auth refactor");
+
+    const trigger = screen.getByRole("button", { name: "Session context" });
+    expect(trigger).toHaveAttribute("aria-expanded", "false");
+    expect(trigger).toHaveClass("@min-[720px]:hidden");
+    const column = contextPanel().parentElement as HTMLElement;
+    expect(column.className.split(/\s+/)).toContain("hidden");
+    expect(column.className.split(/\s+/)).not.toContain("absolute");
+    expect(
+      document.querySelector("[data-session-context-backdrop]"),
+      "the closed overlay has no scrim",
+    ).toBeNull();
+
+    await user.click(trigger);
+    expect(trigger).toHaveAttribute("aria-expanded", "true");
+    expect(
+      document.querySelector("[data-session-context-backdrop]"),
+    ).not.toBeNull();
+    expect(column.className.split(/\s+/)).toContain("absolute");
+    expect(column.className.split(/\s+/)).not.toContain("hidden");
+    expect(
+      document.querySelectorAll('[data-testid="session-context-panel"]'),
+      "the overlay reuses the one card instance",
+    ).toHaveLength(1);
+
+    await user.keyboard("{Escape}");
+    await waitFor(
+      () => expect(column.className.split(/\s+/)).toContain("hidden"),
+      { timeout: 1_000 },
+    );
+    expect(trigger).toHaveAttribute("aria-expanded", "false");
+    expect(
+      document.querySelector("[data-session-context-backdrop]"),
+    ).toBeNull();
+
+    await user.click(trigger);
+    const scrim = document.querySelector(
+      "[data-session-context-backdrop]",
+    ) as HTMLElement | null;
+    expect(scrim).not.toBeNull();
+    await user.click(scrim as HTMLElement);
+    expect(column.className.split(/\s+/)).toContain("hidden");
+    expect(
+      document.querySelector("[data-session-context-backdrop]"),
+    ).toBeNull();
+    expect(trigger).toHaveAttribute("aria-expanded", "false");
+
+    // A second press of the trigger also closes it, like the other bar toggles.
+    await user.click(trigger);
+    expect(trigger).toHaveAttribute("aria-expanded", "true");
+    await user.click(trigger);
+    expect(trigger).toHaveAttribute("aria-expanded", "false");
+    expect(column.className.split(/\s+/)).toContain("hidden");
+    expect(
+      document.querySelector("[data-session-context-backdrop]"),
+    ).toBeNull();
   });
 
   it("keeps the timeline the only primary scroll container", async () => {
