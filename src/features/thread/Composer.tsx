@@ -1150,11 +1150,15 @@ export function Composer({
         }}
       >
         {options.favorites ? (
-          <Star
-            aria-hidden="true"
-            className="size-3 shrink-0 text-amber-400"
-            fill="currentColor"
-          />
+          // The star keeps the brand mark's 20px leading slot so the icon
+          // column stays centred and every agent row shares one label edge.
+          <span className="flex size-5 shrink-0 items-center justify-center">
+            <Star
+              aria-hidden="true"
+              className="size-4 text-amber-400"
+              fill="currentColor"
+            />
+          </span>
         ) : (
           // The brand mark occupies the leading slot; the tint stays as a
           // secondary cue while the dedicated dot below carries the health

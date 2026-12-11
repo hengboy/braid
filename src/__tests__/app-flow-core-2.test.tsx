@@ -191,6 +191,31 @@ describe("Braid workbench app flow — part 2", () => {
     expect(acp).toHaveAttribute("aria-hidden", "true");
   });
 
+  it("Favorites row centres its star in the same leading slot as an agent brand mark", async () => {
+    const user = userEvent.setup();
+    const client = createFakeClient();
+    client.store.setHostDescriptor(client.hostId, hostDescriptor());
+    seedThread(client);
+
+    renderApp(client);
+    await user.click(screen.getByRole("button", { name: "Models" }));
+    const agents = await screen.findByRole("listbox", { name: "Agents" });
+
+    const favorites = within(agents).getByRole("option", { name: /Favorites/ });
+    const star = favorites.querySelector("svg");
+    const slot = star?.parentElement;
+    const mark = within(agents)
+      .getByRole("option", { name: "Codex" })
+      .querySelector("[data-agent-logo]");
+    // The star sits in a box the size of a brand mark, so the icon column stays
+    // centred instead of pulling the Favorites label to the left.
+    expect(slot).not.toBeNull();
+    expect(slot?.classList.contains("size-5")).toBe(true);
+    expect(slot?.classList.contains("items-center")).toBe(true);
+    expect(slot?.classList.contains("justify-center")).toBe(true);
+    expect(mark?.classList.contains("size-5")).toBe(true);
+  });
+
   it("composer trigger shows a labeled brand mark with the model name and follows provider changes", async () => {
     const user = userEvent.setup();
     const client = createFakeClient();
