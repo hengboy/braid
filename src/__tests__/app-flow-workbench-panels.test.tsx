@@ -340,16 +340,17 @@ describe("session boundary worktree setup and fork", () => {
       });
 
       expect(
-        await screen.findByText("braid/setup-card-4f2b"),
-        "setup branch",
-      ).toBeInTheDocument();
-      expect(screen.getByText("release-base-7f3a")).toBeInTheDocument();
-      expect(
-        screen.getByText(/\/worktrees\/braid\/setup-card-4f2b/),
+        await screen.findByText(/npm install --frozen-lockfile/),
+        "setup action commands",
       ).toBeInTheDocument();
       expect(
-        screen.getByText(/npm install --frozen-lockfile/),
-      ).toBeInTheDocument();
+        screen.queryByText("braid/setup-card-4f2b"),
+        "the timeline does not repeat the setup branch",
+      ).toBeNull();
+      expect(
+        screen.queryByText(/\/worktrees\/braid\/setup-card-4f2b/),
+        "the timeline does not repeat the worktree path",
+      ).toBeNull();
       expect(screen.getByText(/pending approval/i)).toBeInTheDocument();
       expect(screen.getByText(/^succeeded$/i)).toBeInTheDocument();
       expect(screen.getByText(/^failed$/i)).toBeInTheDocument();
@@ -373,6 +374,47 @@ describe("session boundary worktree setup and fork", () => {
     } finally {
       vi.stubGlobal("WebSocket", originalWebSocket);
     }
+  });
+
+  it("AC-025 a worktree setup without actions leaves the timeline untouched", async () => {
+    const client = createFakeClient();
+    seedSetupThread(client);
+    renderApp(client);
+    await openThread("Worktree setup");
+    expect(await screen.findByText("source ready")).toBeInTheDocument();
+    act(() => {
+      client.emit({
+        seq: 24,
+        stream_id: "thread:thread-1",
+        event: {
+          type: "activity",
+          activity: worktreeSetupActivity([]),
+        },
+      });
+      client.emit({
+        seq: 25,
+        stream_id: "thread:thread-1",
+        event: {
+          type: "activity",
+          activity: {
+            activity_id: "act-settled",
+            thread_id: "thread-1",
+            turn_id: null,
+            kind: "system",
+            summary: "setup row settled",
+            payload: null,
+            created_at: 11,
+          },
+        },
+      });
+    });
+
+    await screen.findByText("setup row settled");
+    const timeline = document.querySelector(
+      '[data-testid="virtual-timeline-scroll"]',
+    ) as HTMLElement;
+    expect(within(timeline).queryByText("Worktree setup")).toBeNull();
+    expect(within(timeline).queryByText(/\/worktrees\//)).toBeNull();
   });
 
   it("AC-025 a purged worktree terminal explains that the tail is unavailable", async () => {
@@ -502,9 +544,7 @@ describe("session boundary worktree setup and fork", () => {
         });
       });
 
-      expect(
-        await screen.findByText("braid/setup-card-4f2b"),
-      ).toBeInTheDocument();
+      expect(await screen.findByText(/npm run verify/)).toBeInTheDocument();
       expect(
         screen.queryAllByText(/^Running$/i),
         "an exited or purged setup terminal is not an empty running state",

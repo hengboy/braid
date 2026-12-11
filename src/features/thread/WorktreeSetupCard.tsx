@@ -139,11 +139,13 @@ function SetupTail({
 }
 
 /**
- * Identity and setup progress of a newly created isolated worktree. The
- * running action owns the terminal controls, so a failed or already finished
- * action never offers them; a retained terminal streams its bounded tail on
- * request, while a purged or exited one explains why its output is gone
- * instead of pretending it still streams.
+ * Setup progress of a newly created isolated worktree. The checkout's branch,
+ * base and path stay out of the timeline because the session context panel
+ * already names them, so a setup with no actions renders nothing. The running
+ * action owns the terminal controls, so a failed or already finished action
+ * never offers them; a retained terminal streams its bounded tail on request,
+ * while a purged or exited one explains why its output is gone instead of
+ * pretending it still streams.
  */
 export function WorktreeSetupCard({
   activity,
@@ -168,6 +170,10 @@ export function WorktreeSetupCard({
   );
   const canClose = Boolean(running && onCloseTerminal);
 
+  if (setup.setup_actions.length === 0) {
+    return null;
+  }
+
   return (
     <div className="rounded-md border border-border bg-surface-muted px-2 py-1.5 text-xs">
       <div className="flex flex-wrap items-center gap-2">
@@ -177,99 +183,77 @@ export function WorktreeSetupCard({
         />
         <span className="font-semibold text-foreground">Worktree setup</span>
       </div>
-      <dl className="mt-1 grid grid-cols-[auto_minmax(0,1fr)] gap-x-2 gap-y-0.5 text-muted-foreground">
-        <dt>Branch</dt>
-        <dd>
-          <span className="font-mono break-all text-foreground">
-            {setup.branch}
-          </span>
-        </dd>
-        <dt>Base branch</dt>
-        <dd>
-          <span className="font-mono break-all text-foreground">
-            {setup.base_branch ?? "unknown"}
-          </span>
-        </dd>
-        <dt>Path</dt>
-        <dd>
-          <span className="font-mono break-all text-foreground">
-            {setup.path}
-          </span>
-        </dd>
-      </dl>
-      {setup.setup_actions.length > 0 ? (
-        <ol className="mt-2 flex flex-col gap-1">
-          {setup.setup_actions.map((action) => {
-            const commands = action.commands
-              .map((command) => command.command)
-              .filter(Boolean)
-              .join("\n");
-            const status = displayStatus(action);
-            const retainedTail = Boolean(
-              action.pty_session_id && action.output_available,
-            );
-            const expanded = expandedAction === action.action_id;
-            return (
-              <li
-                key={action.action_id}
-                className="flex flex-col gap-0.5 rounded-md border border-border/60 bg-surface px-1.5 py-1"
-              >
-                <div className="flex flex-wrap items-center gap-2">
-                  <span className="font-mono text-foreground">
-                    {action.action_id}
-                  </span>
-                  <SetupStatus status={status} />
-                  {retainedTail && onWatchTail ? (
-                    <Button
-                      size="sm"
-                      variant="ghost"
-                      className="h-5 px-1 text-[0.7rem]"
-                      aria-expanded={expanded}
-                      onClick={() =>
-                        setExpandedAction(expanded ? null : action.action_id)
-                      }
-                    >
-                      {expanded ? "Hide tail" : "Show tail"}
-                    </Button>
-                  ) : null}
-                </div>
-                {commands ? (
-                  <pre className="max-h-24 overflow-auto font-mono text-[0.7rem] break-all whitespace-pre-wrap text-muted-foreground">
-                    {commands}
-                  </pre>
+      <ol className="mt-2 flex flex-col gap-1">
+        {setup.setup_actions.map((action) => {
+          const commands = action.commands
+            .map((command) => command.command)
+            .filter(Boolean)
+            .join("\n");
+          const status = displayStatus(action);
+          const retainedTail = Boolean(
+            action.pty_session_id && action.output_available,
+          );
+          const expanded = expandedAction === action.action_id;
+          return (
+            <li
+              key={action.action_id}
+              className="flex flex-col gap-0.5 rounded-md border border-border/60 bg-surface px-1.5 py-1"
+            >
+              <div className="flex flex-wrap items-center gap-2">
+                <span className="font-mono text-foreground">
+                  {action.action_id}
+                </span>
+                <SetupStatus status={status} />
+                {retainedTail && onWatchTail ? (
+                  <Button
+                    size="sm"
+                    variant="ghost"
+                    className="h-5 px-1 text-[0.7rem]"
+                    aria-expanded={expanded}
+                    onClick={() =>
+                      setExpandedAction(expanded ? null : action.action_id)
+                    }
+                  >
+                    {expanded ? "Hide tail" : "Show tail"}
+                  </Button>
                 ) : null}
-                {action.status === "failed" && action.reason ? (
-                  <p className="break-words text-danger">{action.reason}</p>
-                ) : null}
-                {status === "unavailable" ? (
-                  <p className="break-words text-muted-foreground">
-                    The setup output tail is unavailable because the terminal is
-                    no longer running.
-                    {action.reason ? ` ${action.reason}` : ""}
-                  </p>
-                ) : null}
-                {action.status === "running" &&
-                !action.output_available &&
-                !action.pty_session_id ? (
-                  <p className="break-words text-muted-foreground">
-                    The setup output tail is unavailable because no terminal was
-                    retained.
-                  </p>
-                ) : null}
-                {expanded &&
-                retainedTail &&
-                action.pty_session_id &&
-                onWatchTail ? (
-                  <SetupTail
-                    sessionId={action.pty_session_id}
-                    onWatchTail={onWatchTail}
-                  />
-                ) : null}
-              </li>
-            );
-          })}
-        </ol>
-      ) : null}
+              </div>
+              {commands ? (
+                <pre className="max-h-24 overflow-auto font-mono text-[0.7rem] break-all whitespace-pre-wrap text-muted-foreground">
+                  {commands}
+                </pre>
+              ) : null}
+              {action.status === "failed" && action.reason ? (
+                <p className="break-words text-danger">{action.reason}</p>
+              ) : null}
+              {status === "unavailable" ? (
+                <p className="break-words text-muted-foreground">
+                  The setup output tail is unavailable because the terminal is
+                  no longer running.
+                  {action.reason ? ` ${action.reason}` : ""}
+                </p>
+              ) : null}
+              {action.status === "running" &&
+              !action.output_available &&
+              !action.pty_session_id ? (
+                <p className="break-words text-muted-foreground">
+                  The setup output tail is unavailable because no terminal was
+                  retained.
+                </p>
+              ) : null}
+              {expanded &&
+              retainedTail &&
+              action.pty_session_id &&
+              onWatchTail ? (
+                <SetupTail
+                  sessionId={action.pty_session_id}
+                  onWatchTail={onWatchTail}
+                />
+              ) : null}
+            </li>
+          );
+        })}
+      </ol>
       {canClose ? (
         <div className="mt-2 flex flex-wrap items-center gap-1">
           <Button
