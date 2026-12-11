@@ -1,4 +1,5 @@
 import type { AttachmentInfo } from "@braid/protocol-ts";
+import { X } from "lucide-react";
 import { useEffect, useRef, useState } from "react";
 import { cn } from "../../lib/utils";
 import { Badge } from "../ui/badge";
@@ -7,202 +8,155 @@ import { ImageLightbox } from "./image-lightbox";
 
 export type AttachmentChipProps = {
   attachment: AttachmentInfo;
-  /** Fetches the bytes with host credentials; the chip never stores them. */
-  getBlob: (attachmentId: string) => Promise<Blob>;
-  /** When supplied, previews the attachment in a dedicated right-pane tab. */
+  /** Fetches the bytes with host credentials; image pills use it for a thumbnail. */
+  getBlob?: (attachmentId: string) => Promise<Blob>;
+  /** When supplied, a non-image pill opens the attachment in a right-pane tab. */
   onOpenAttachment?: (attachment: AttachmentInfo) => void;
+  /** When supplied, a small control removes the attachment from its draft. */
+  onRemove?: (attachment: AttachmentInfo) => void;
   className?: string;
 };
 
-type PreviewKind = "image" | "text" | "binary";
-
-type PreviewState =
-  | { status: "idle" }
-  | { status: "loading" }
-  | { status: "error" }
-  | {
-      status: "ready";
-      objectUrl: string;
-      kind: PreviewKind;
-      text: string | null;
-    };
-
-/** MIME types the browser renders as plain text inside a `<pre>`. */
-const TEXT_MIME = [
-  "application/json",
-  "application/xml",
-  "application/javascript",
-  "application/x-javascript",
-  "application/x-sh",
-  "application/x-yaml",
-  "application/yaml",
-  "application/toml",
-];
-
-/** How a fetched attachment should preview, from its declared media type. */
-function previewKind(mimeType: string): PreviewKind {
-  if (mimeType.startsWith("image/")) {
-    return "image";
+/**
+ * Uppercase file type label: the file extension when it is short enough, else
+ * the MIME subtype without parameters, else a generic fallback.
+ */
+function fileTypeLabel(attachment: AttachmentInfo): string {
+  const dot = attachment.name.lastIndexOf(".");
+  const extension = dot > 0 ? attachment.name.slice(dot + 1).toUpperCase() : "";
+  if (extension.length > 0 && extension.length <= 5) {
+    return extension;
   }
-  if (mimeType.startsWith("text/") || TEXT_MIME.includes(mimeType)) {
-    return "text";
-  }
-  return "binary";
-}
-
-function formatBytes(bytes: number): string {
-  if (bytes < 1024) {
-    return `${bytes} B`;
-  }
-  if (bytes < 1024 * 1024) {
-    return `${Math.round(bytes / 1024)} KiB`;
-  }
-  return `${(bytes / (1024 * 1024)).toFixed(1)} MiB`;
+  const subtype = attachment.mime_type.split("/")[1]?.split(/[;+]/)[0]?.trim();
+  return subtype ? subtype.toUpperCase() : "FILE";
 }
 
 /**
- * One attachment reference rendered as a previewable and downloadable chip.
- * Previewing fetches the bytes through the authenticated HTTP client and keeps
- * them in an object URL; downloads reuse the same fetch path, and every URL is
- * revoked once the browser has had time to start the download or when the chip
- * unmounts, so a download is never aborted by an eager revoke.
+ * One attachment reference rendered as a compact pill. An image pill fetches
+ * its bytes once on mount, shows a square thumbnail and opens the shared
+ * lightbox on click; any other pill shows a type badge and a truncating name.
+ * The full name always stays available through the pill's tooltip.
  */
 export function AttachmentChip({
   attachment,
   getBlob,
   onOpenAttachment,
+  onRemove,
   className,
 }: AttachmentChipProps) {
-  const [state, setState] = useState<PreviewState>({ status: "idle" });
+  const [thumbnailUrl, setThumbnailUrl] = useState<string | null>(null);
+  const [thumbnailFailed, setThumbnailFailed] = useState(false);
   const [lightboxOpen, setLightboxOpen] = useState(false);
-  const urls = useRef<Set<string>>(new Set());
+  // Keep the fetcher in a ref so an inline callback does not refetch the bytes.
+  const getBlobRef = useRef(getBlob);
+  getBlobRef.current = getBlob;
+  const isImage = attachment.mime_type.startsWith("image/") && Boolean(getBlob);
 
-  const track = (url: string): string => {
-    urls.current.add(url);
-    return url;
-  };
-
-  useEffect(
-    () => () => {
-      for (const url of urls.current) {
-        URL.revokeObjectURL(url);
-      }
-      urls.current.clear();
-    },
-    [],
-  );
-
-  const preview = async () => {
-    if (onOpenAttachment) {
-      onOpenAttachment(attachment);
+  useEffect(() => {
+    if (!isImage) {
       return;
     }
-    setState({ status: "loading" });
-    try {
-      const blob = await getBlob(attachment.attachment_id);
-      const kind = previewKind(attachment.mime_type);
-      const url = track(URL.createObjectURL(blob));
-      setState({
-        status: "ready",
-        objectUrl: url,
-        kind,
-        text: kind === "text" ? await blob.text() : null,
-      });
-    } catch {
-      setState({ status: "error" });
+    const fetchBlob = getBlobRef.current;
+    if (!fetchBlob) {
+      return;
     }
-  };
-
-  const download = () => {
-    void getBlob(attachment.attachment_id)
+    let cancelled = false;
+    let objectUrl: string | null = null;
+    setThumbnailUrl(null);
+    setThumbnailFailed(false);
+    void fetchBlob(attachment.attachment_id)
       .then((blob) => {
-        const url = track(URL.createObjectURL(blob));
-        const anchor = document.createElement("a");
-        anchor.href = url;
-        anchor.download = attachment.name;
-        anchor.rel = "noopener";
-        document.body.append(anchor);
-        anchor.click();
-        anchor.remove();
-        // A browser starts reading the blob asynchronously, so the URL stays
-        // alive briefly after the click and is revoked on the next turn.
-        window.setTimeout(() => {
-          urls.current.delete(url);
-          URL.revokeObjectURL(url);
-        }, 1000);
+        if (cancelled) {
+          return;
+        }
+        objectUrl = URL.createObjectURL(blob);
+        setThumbnailUrl(objectUrl);
       })
       .catch(() => {
-        setState({ status: "error" });
+        if (!cancelled) {
+          setThumbnailFailed(true);
+        }
       });
-  };
+    return () => {
+      cancelled = true;
+      if (objectUrl) {
+        URL.revokeObjectURL(objectUrl);
+      }
+    };
+  }, [attachment.attachment_id, isImage]);
+
+  const typeLabel = fileTypeLabel(attachment);
+  const body = (
+    <>
+      <Badge tone="neutral" className="shrink-0">
+        {typeLabel}
+      </Badge>
+      <span className="min-w-0 max-w-40 truncate">{attachment.name}</span>
+    </>
+  );
 
   return (
-    <span className={cn("inline-flex flex-col gap-1", className)}>
-      <span className="inline-flex items-center gap-1">
-        <Button
-          variant="outline"
-          size="sm"
-          aria-label={`Preview ${attachment.name}`}
-          aria-expanded={state.status === "ready"}
-          onClick={() => void preview()}
-        >
-          Preview
-        </Button>
-        <span className="truncate text-xs text-foreground">
-          {attachment.name}
-        </span>
-        <Badge tone="neutral">{formatBytes(attachment.size_bytes)}</Badge>
-        <a
-          className="text-xs text-accent underline"
-          href={`/api/attachments/${attachment.attachment_id}`}
-          download={attachment.name}
-          aria-label={`Download ${attachment.name}`}
-          onClick={(event) => {
-            // The visible link names the canonical URL, but the bytes must be
-            // fetched with the host client so token-authenticated hosts work.
-            event.preventDefault();
-            download();
-          }}
-        >
-          Download
-        </a>
-      </span>
-      {state.status === "loading" ? (
-        <span className="text-xs text-muted-foreground">Loading preview…</span>
-      ) : null}
-      {state.status === "error" ? (
-        <span className="text-xs text-danger">Preview unavailable.</span>
-      ) : null}
-      {state.status === "ready" ? (
-        state.kind === "image" ? (
-          <>
+    <span
+      title={attachment.name}
+      className={cn(
+        "inline-flex min-w-0 max-w-full items-center gap-1.5 rounded-full border border-border bg-surface-muted px-1 py-0.5 text-xs text-foreground",
+        className,
+      )}
+    >
+      {isImage ? (
+        <>
+          {thumbnailUrl ? (
             <button
               type="button"
-              aria-label={`Open image: ${attachment.name}`}
-              className="max-w-full cursor-zoom-in self-start"
+              aria-label={`Open image ${attachment.name}`}
+              className="shrink-0 cursor-zoom-in"
               onClick={() => setLightboxOpen(true)}
             >
               <img
-                src={state.objectUrl}
+                src={thumbnailUrl}
                 alt={attachment.name}
-                className="max-h-48 max-w-full rounded-md border border-border"
+                className="size-6 rounded object-cover"
               />
             </button>
-            <ImageLightbox
-              src={lightboxOpen ? state.objectUrl : null}
-              alt={attachment.name}
-              onClose={() => setLightboxOpen(false)}
+          ) : (
+            <span
+              role="img"
+              aria-label={attachment.name}
+              title={
+                thumbnailFailed ? "Thumbnail unavailable" : "Loading thumbnail"
+              }
+              className="size-6 shrink-0 rounded bg-border"
             />
-          </>
-        ) : state.kind === "text" ? (
-          <pre className="max-h-48 overflow-auto rounded-md bg-surface-muted p-2 font-mono text-xs whitespace-pre-wrap text-foreground">
-            {state.text}
-          </pre>
-        ) : (
-          <p className="rounded-md bg-surface-muted p-2 text-xs text-muted-foreground">
-            This file is not previewable; download it to open it.
-          </p>
-        )
+          )}
+          <ImageLightbox
+            src={lightboxOpen ? thumbnailUrl : null}
+            alt={attachment.name}
+            onClose={() => setLightboxOpen(false)}
+          />
+        </>
+      ) : onOpenAttachment ? (
+        <button
+          type="button"
+          aria-label={`Open ${attachment.name}`}
+          className="flex min-w-0 items-center gap-1.5 rounded-full text-left"
+          onClick={() => onOpenAttachment(attachment)}
+        >
+          {body}
+        </button>
+      ) : (
+        <span className="flex min-w-0 items-center gap-1.5">{body}</span>
+      )}
+      {onRemove ? (
+        <Button
+          variant="ghost"
+          size="sm"
+          className="size-5 shrink-0 px-0"
+          aria-label={`Remove ${attachment.name}`}
+          title="Remove attachment"
+          onClick={() => onRemove(attachment)}
+        >
+          <X aria-hidden="true" className="size-3" />
+        </Button>
       ) : null}
     </span>
   );

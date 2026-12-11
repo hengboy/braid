@@ -942,32 +942,40 @@ export function Composer({
     }
   };
 
-  const upload = (files: FileList | null) => {
-    const file = files?.[0];
-    if (!file || !onUploadAttachment) {
+  /**
+   * Uploads the clipboard or picker files one at a time. A rejected file keeps
+   * the files that already landed and never aborts the rest of the batch.
+   */
+  const uploadFiles = (files: File[]) => {
+    if (files.length === 0 || !onUploadAttachment) {
       return;
     }
     if (!attachmentsSupported) {
       setUploadError("This host does not accept attachments.");
       return;
     }
-    if (
-      typeof maxAttachmentBytes === "number" &&
-      file.size > maxAttachmentBytes
-    ) {
-      setUploadError(
-        `This file is ${file.size} bytes, above the host limit of ${maxAttachmentBytes} bytes.`,
-      );
-      return;
-    }
     setUploadError(null);
-    void onUploadAttachment(file)
-      .then((uploaded) => {
-        setAttachments((current) => [...current, uploaded]);
-      })
-      .catch(() => {
-        setUploadError("Could not upload the attachment.");
-      });
+    void files.reduce(
+      (chain, file) =>
+        chain.then(async () => {
+          if (
+            typeof maxAttachmentBytes === "number" &&
+            file.size > maxAttachmentBytes
+          ) {
+            setUploadError(
+              `This file is ${file.size} bytes, above the host limit of ${maxAttachmentBytes} bytes.`,
+            );
+            return;
+          }
+          try {
+            const uploaded = await onUploadAttachment(file);
+            setAttachments((current) => [...current, uploaded]);
+          } catch {
+            setUploadError("Could not upload the attachment.");
+          }
+        }),
+      Promise.resolve(),
+    );
   };
 
   /**
@@ -1718,36 +1726,19 @@ export function Composer({
         {attachments.length > 0 ? (
           <div className="flex flex-wrap items-center gap-2">
             {attachments.map((attachment) => (
-              <span
+              <AttachmentChip
                 key={attachment.attachment_id}
-                className="flex items-center gap-1"
-              >
-                {onGetAttachment ? (
-                  <AttachmentChip
-                    attachment={attachment}
-                    getBlob={onGetAttachment}
-                  />
-                ) : (
-                  <span className="text-xs text-foreground">
-                    {attachment.name}
-                  </span>
-                )}
-                <Button
-                  size="sm"
-                  variant="ghost"
-                  aria-label={`Remove ${attachment.name}`}
-                  onClick={() =>
-                    setAttachments((current) =>
-                      current.filter(
-                        (candidate) =>
-                          candidate.attachment_id !== attachment.attachment_id,
-                      ),
-                    )
-                  }
-                >
-                  Remove
-                </Button>
-              </span>
+                attachment={attachment}
+                getBlob={onGetAttachment}
+                onRemove={(target) =>
+                  setAttachments((current) =>
+                    current.filter(
+                      (candidate) =>
+                        candidate.attachment_id !== target.attachment_id,
+                    ),
+                  )
+                }
+              />
             ))}
           </div>
         ) : null}
@@ -1856,6 +1847,7 @@ export function Composer({
                 setCaret(nextCaret);
               }}
               onCaretChange={setCaret}
+              onPasteFiles={canAttach ? uploadFiles : undefined}
               onDragOver={(event) => {
                 if (!readOnly && hasThreadDrag(event.dataTransfer)) {
                   event.preventDefault();
@@ -1953,11 +1945,12 @@ export function Composer({
                 <input
                   id="composer-attach"
                   type="file"
+                  multiple
                   aria-label="Attach file to message"
                   className="sr-only"
                   disabled={readOnly}
                   onChange={(event) => {
-                    upload(event.target.files);
+                    uploadFiles(Array.from(event.target.files ?? []));
                     event.target.value = "";
                   }}
                 />

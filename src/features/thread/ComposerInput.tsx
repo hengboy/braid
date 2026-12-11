@@ -43,6 +43,8 @@ export type ComposerInputProps = {
   onKeyDown?: (event: KeyboardEvent<HTMLDivElement>) => void;
   onDragOver?: (event: DragEvent<HTMLDivElement>) => void;
   onDrop?: (event: DragEvent<HTMLDivElement>) => void;
+  /** Receives clipboard files instead of pasting their text. */
+  onPasteFiles?: (files: File[]) => void;
 };
 
 const ROOT_CLASSES = [
@@ -442,6 +444,7 @@ export function ComposerInput({
   onKeyDown,
   onDragOver,
   onDrop,
+  onPasteFiles,
 }: ComposerInputProps) {
   const rootRef = useRef<HTMLDivElement>(null);
   const builtRevision = useRef<number | null>(null);
@@ -548,8 +551,36 @@ export function ComposerInput({
     onChange(serializeComposerInput(root), offset);
   }
 
+  /** Clipboard files, so a screenshot or Finder copy becomes an attachment. */
+  function clipboardFiles(data: DataTransfer): File[] {
+    const items = data.items;
+    const files: File[] = [];
+    for (let index = 0; index < (items?.length ?? 0); index += 1) {
+      const item = items?.[index];
+      if (item?.kind !== "file") {
+        continue;
+      }
+      const file = item.getAsFile();
+      if (file) {
+        files.push(file);
+      }
+    }
+    if (files.length === 0) {
+      for (const file of Array.from(data.files ?? [])) {
+        files.push(file);
+      }
+    }
+    return files;
+  }
+
   function handlePaste(event: ClipboardEvent<HTMLDivElement>): void {
     if (disabled) {
+      return;
+    }
+    const files = clipboardFiles(event.clipboardData);
+    if (files.length > 0 && onPasteFiles) {
+      event.preventDefault();
+      onPasteFiles(files);
       return;
     }
     event.preventDefault();

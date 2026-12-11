@@ -319,37 +319,24 @@ export function QueueBar({
                     </div>
                   </div>
                   {draft.attachments.length > 0 && onGetAttachment ? (
-                    <div className="flex flex-col gap-1">
+                    <div className="flex flex-wrap items-center gap-1">
                       {draft.attachments.map((attachment) => (
-                        <span
+                        <AttachmentChip
                           key={attachment.attachment_id}
-                          className="flex items-center gap-1"
-                        >
-                          <AttachmentChip
-                            attachment={attachment}
-                            getBlob={onGetAttachment}
-                            onOpenAttachment={onOpenAttachment}
-                          />
-                          <Button
-                            size="sm"
-                            variant="ghost"
-                            className={ROW_ACTION}
-                            aria-label={`Remove ${attachment.name}`}
-                            title="Remove attachment"
-                            onClick={() =>
-                              setDraft((current) => ({
-                                ...current,
-                                attachments: current.attachments.filter(
-                                  (candidate) =>
-                                    candidate.attachment_id !==
-                                    attachment.attachment_id,
-                                ),
-                              }))
-                            }
-                          >
-                            <X aria-hidden="true" className="size-3.5" />
-                          </Button>
-                        </span>
+                          attachment={attachment}
+                          getBlob={onGetAttachment}
+                          onOpenAttachment={onOpenAttachment}
+                          onRemove={(target) =>
+                            setDraft((current) => ({
+                              ...current,
+                              attachments: current.attachments.filter(
+                                (candidate) =>
+                                  candidate.attachment_id !==
+                                  target.attachment_id,
+                              ),
+                            }))
+                          }
+                        />
                       ))}
                     </div>
                   ) : null}

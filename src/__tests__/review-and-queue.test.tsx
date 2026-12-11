@@ -516,7 +516,9 @@ type QueueProps = {
 };
 type AttachmentProps = {
   attachment: AttachmentInfo;
-  getBlob: (id: string) => Promise<Blob>;
+  getBlob?: (id: string) => Promise<Blob>;
+  onOpenAttachment?: (attachment: AttachmentInfo) => void;
+  onRemove?: (attachment: AttachmentInfo) => void;
 };
 type DrawerProps = {
   open: boolean;
@@ -1088,6 +1090,7 @@ describe("review workbench, queue and attachments", () => {
         queuedTurns={[q1, q2]}
         onCommand={(command) => void client.submit(command)}
         onUploadAttachment={(file) => client.http.uploadAttachment(file)}
+        onGetAttachment={async () => new Blob(["body"])}
       />,
     );
 
@@ -1098,6 +1101,13 @@ describe("review workbench, queue and attachments", () => {
     await user.type(box, "edited queued text");
     const file = new File(["body"], "notes.txt", { type: "text/plain" });
     await user.upload(screen.getByLabelText(/attach file/i), file);
+    // The draft pill removes and re-adds the attachment before saving.
+    await user.click(
+      await screen.findByRole("button", { name: "Remove notes.txt" }),
+    );
+    expect(screen.queryByTitle("notes.txt")).toBeNull();
+    await user.upload(screen.getByLabelText(/attach file/i), file);
+    expect(await screen.findByTitle("notes.txt")).toBeInTheDocument();
     await user.click(screen.getByRole("button", { name: /save/i }));
     await waitFor(() =>
       expect(dispatched(client, "queued_turn_edit")[0]).toEqual(
@@ -1129,27 +1139,31 @@ describe("review workbench, queue and attachments", () => {
     expect(dispatched(client, "queue_resume")).toHaveLength(1);
   });
 
-  it("attachment chips preview and download, revoking the object URL", async () => {
+  it("attachment chips render a compact type pill without preview or download controls", async () => {
     const user = userEvent.setup();
     const getBlob = vi.fn(async () => new Blob(["preview body"]));
-    const create = vi
-      .mocked(URL.createObjectURL)
-      .mockReturnValue("blob:preview-1");
-    const revoke = vi.mocked(URL.revokeObjectURL);
-    const mounted = render(
-      <Chip attachment={attachmentFixture()} getBlob={getBlob} />,
+    const onOpenAttachment = vi.fn();
+    const attachment = attachmentFixture();
+    render(
+      <Chip
+        attachment={attachment}
+        getBlob={getBlob}
+        onOpenAttachment={onOpenAttachment}
+        onRemove={vi.fn()}
+      />,
     );
 
-    await user.click(screen.getByRole("button", { name: /preview/i }));
-    expect(await screen.findByText("preview body")).toBeInTheDocument();
-    expect(getBlob).toHaveBeenCalledWith("att-1");
-    expect(create).toHaveBeenCalled();
+    const pill = screen.getByTitle("notes.txt");
+    expect(pill).toHaveTextContent("TXT");
+    expect(pill).toHaveTextContent("notes.txt");
     expect(
-      screen.getByRole("link", { name: /download/i }).getAttribute("download"),
-    ).toBe("notes.txt");
+      screen.queryByRole("button", { name: /preview/i }),
+    ).not.toBeInTheDocument();
+    expect(screen.queryByRole("link")).not.toBeInTheDocument();
+    expect(getBlob).not.toHaveBeenCalled();
 
-    mounted.unmount();
-    expect(revoke).toHaveBeenCalledWith("blob:preview-1");
+    await user.click(screen.getByRole("button", { name: "Open notes.txt" }));
+    expect(onOpenAttachment).toHaveBeenCalledWith(attachment);
   });
 
   it("context references render as braid-ctx links in user messages", async () => {
@@ -1533,26 +1547,12 @@ describe("review workbench, queue and attachments", () => {
     );
   });
 
-  it("attachment chip downloads directly and previews by media type", async () => {
-    const user = userEvent.setup();
-    const create = vi
-      .mocked(URL.createObjectURL)
-      .mockReturnValue("blob:preview-1");
+  it("attachment chip shows image thumbnails and type pills by media type", async () => {
+    vi.mocked(URL.createObjectURL).mockReturnValue("blob:image-2");
     const revoke = vi.mocked(URL.revokeObjectURL);
     const getBlob = vi.fn(
       async () => new Blob(["preview body"], { type: "text/plain" }),
     );
-
-    const mounted = render(
-      <Chip attachment={attachmentFixture()} getBlob={getBlob} />,
-    );
-    const download = screen.getByRole("link", { name: /download/i });
-    expect(download).toHaveAttribute("download", "notes.txt");
-    await user.click(download);
-    expect(getBlob).toHaveBeenCalledWith("att-1");
-    expect(create).toHaveBeenCalled();
-    mounted.unmount();
-    expect(revoke).toHaveBeenCalledWith("blob:preview-1");
 
     const image = render(
       <Chip
@@ -1564,11 +1564,14 @@ describe("review workbench, queue and attachments", () => {
         getBlob={getBlob}
       />,
     );
-    await user.click(screen.getByRole("button", { name: /preview/i }));
-    expect(
-      await screen.findByRole("img", { name: "shot.png" }),
-    ).toHaveAttribute("src", "blob:preview-1");
+    await waitFor(() =>
+      expect(screen.getByRole("img", { name: "shot.png" })).toHaveAttribute(
+        "src",
+        "blob:image-2",
+      ),
+    );
     image.unmount();
+    expect(revoke).toHaveBeenCalledWith("blob:image-2");
 
     render(
       <Chip
@@ -1580,12 +1583,13 @@ describe("review workbench, queue and attachments", () => {
         getBlob={getBlob}
       />,
     );
-    await user.click(screen.getByRole("button", { name: /preview/i }));
+    const pill = screen.getByTitle("blob.bin");
+    expect(pill).toHaveTextContent("BIN");
+    expect(pill).toHaveTextContent("blob.bin");
     expect(
-      await screen.findByText(/cannot preview|not previewable/i),
-    ).toBeInTheDocument();
-    expect(screen.queryByText("preview body")).not.toBeInTheDocument();
-    expect(screen.getByRole("link", { name: /download/i })).toBeInTheDocument();
+      screen.queryByRole("button", { name: /preview/i }),
+    ).not.toBeInTheDocument();
+    expect(screen.queryByRole("link")).not.toBeInTheDocument();
   });
 
   it("attachment upload gates on capabilities and the byte ceiling", async () => {
@@ -1616,6 +1620,84 @@ describe("review workbench, queue and attachments", () => {
       /4 bytes|limit|too large/i,
     );
     expect(onUpload).not.toHaveBeenCalled();
+  });
+
+  it("composer pastes clipboard files as removable pills", async () => {
+    const user = userEvent.setup();
+    const onUploadAttachment = vi.fn(async (file: File) => ({
+      ...attachmentFixture(file.name),
+      name: file.name,
+    }));
+    render(
+      <ComposerWithContext
+        thread={threadFixture()}
+        descriptor={descriptor()}
+        running={false}
+        onSubmit={() => {}}
+        onUploadAttachment={onUploadAttachment}
+      />,
+    );
+
+    const field = screen.getByRole("textbox", { name: "Message" });
+    const first = new File(["one"], "one.txt", { type: "text/plain" });
+    const second = new File(["two"], "two.txt", { type: "text/plain" });
+    fireEvent.paste(field, {
+      clipboardData: {
+        items: [
+          { kind: "file", getAsFile: () => first },
+          { kind: "file", getAsFile: () => second },
+        ],
+        getData: () => "",
+      },
+    });
+
+    await waitFor(() => expect(onUploadAttachment).toHaveBeenCalledTimes(2));
+    expect(onUploadAttachment).toHaveBeenCalledWith(first);
+    expect(onUploadAttachment).toHaveBeenCalledWith(second);
+    expect(await screen.findByTitle("one.txt")).toBeInTheDocument();
+    expect(screen.getByTitle("two.txt")).toBeInTheDocument();
+
+    await user.click(screen.getByRole("button", { name: "Remove one.txt" }));
+    expect(screen.queryByTitle("one.txt")).not.toBeInTheDocument();
+    expect(screen.getByTitle("two.txt")).toBeInTheDocument();
+  });
+
+  it("keeps uploading the rest of a pasted batch after one rejected file", async () => {
+    const onUploadAttachment = vi
+      .fn()
+      .mockRejectedValueOnce(new Error("upload refused"))
+      .mockResolvedValueOnce({
+        ...attachmentFixture("att-two"),
+        name: "two.txt",
+      });
+    render(
+      <ComposerWithContext
+        thread={threadFixture()}
+        descriptor={descriptor()}
+        running={false}
+        onSubmit={() => {}}
+        onUploadAttachment={onUploadAttachment}
+      />,
+    );
+
+    const field = screen.getByRole("textbox", { name: "Message" });
+    const first = new File(["one"], "one.txt", { type: "text/plain" });
+    const second = new File(["two"], "two.txt", { type: "text/plain" });
+    fireEvent.paste(field, {
+      clipboardData: {
+        items: [
+          { kind: "file", getAsFile: () => first },
+          { kind: "file", getAsFile: () => second },
+        ],
+        getData: () => "",
+      },
+    });
+
+    expect(await screen.findByRole("alert")).toHaveTextContent(
+      /could not upload/i,
+    );
+    expect(await screen.findByTitle("two.txt")).toBeInTheDocument();
+    expect(screen.queryByTitle("one.txt")).not.toBeInTheDocument();
   });
 
   it("standalone composer keeps the legacy host listbox path for non-App callers", async () => {

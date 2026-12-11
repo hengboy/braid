@@ -21,6 +21,7 @@ type HarnessProps = {
   initialCaret?: number;
   insertAt?: number;
   onKeyDown?: (event: KeyboardEvent<HTMLDivElement>) => void;
+  onPasteFiles?: (files: File[]) => void;
 };
 
 /**
@@ -32,6 +33,7 @@ function Harness({
   initialCaret,
   insertAt,
   onKeyDown,
+  onPasteFiles,
 }: HarnessProps) {
   const [value, setValue] = useState(initial);
   const [revision, setRevision] = useState(0);
@@ -72,6 +74,7 @@ function Harness({
         onChange={handleChange}
         onCaretChange={handleCaretChange}
         onKeyDown={onKeyDown}
+        onPasteFiles={onPasteFiles}
       />
       <button type="button" onClick={insertToken}>
         insert token
@@ -175,6 +178,52 @@ describe("ComposerInput inline pills", () => {
     await user.paste("hello\nworld");
 
     expect(currentValue()).toBe("hello\nworld");
+  });
+
+  it("forwards clipboard files to the paste handler instead of text", () => {
+    const onPasteFiles = vi.fn();
+    const file = new File(["image"], "shot.png", { type: "image/png" });
+    render(<Harness onPasteFiles={onPasteFiles} />);
+
+    fireEvent.paste(messageField(), {
+      clipboardData: {
+        items: [{ kind: "file", getAsFile: () => file }],
+        getData: () => "",
+      },
+    });
+
+    expect(onPasteFiles).toHaveBeenCalledTimes(1);
+    expect(onPasteFiles).toHaveBeenCalledWith([file]);
+    expect(currentValue()).toBe("");
+  });
+
+  it("reads clipboard files from the file list when items are absent", () => {
+    const onPasteFiles = vi.fn();
+    const file = new File(["pdf"], "doc.pdf", { type: "application/pdf" });
+    render(<Harness onPasteFiles={onPasteFiles} />);
+
+    fireEvent.paste(messageField(), {
+      clipboardData: {
+        items: [],
+        files: [file],
+        getData: () => "",
+      },
+    });
+
+    expect(onPasteFiles).toHaveBeenCalledWith([file]);
+  });
+
+  it("falls back to the pasted text when no file handler is wired", () => {
+    render(<Harness />);
+
+    fireEvent.paste(messageField(), {
+      clipboardData: {
+        items: [{ kind: "file", getAsFile: () => new File(["x"], "shot.png") }],
+        getData: () => "spreadsheet cell",
+      },
+    });
+
+    expect(currentValue()).toBe("spreadsheet cell");
   });
 
   it("forwards plain keys and lets a prevented key insert nothing", async () => {

@@ -653,7 +653,7 @@ function createFakeClient(): FakeClient {
       ),
       listAttachments: vi.fn(async () => [] as AttachmentInfo[]),
       uploadAttachment: vi.fn(
-        async (file: File) =>
+        async (_threadId: string, file: File) =>
           ({
             attachment_id: "att-1",
             thread_id: "thread-1",

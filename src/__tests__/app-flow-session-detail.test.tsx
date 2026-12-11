@@ -1382,31 +1382,27 @@ describe("session detail live state and assistant output", () => {
     renderApp(client);
     await openThread("Image attachment");
     await user.click(
-      await screen.findByRole("button", { name: "Preview shot.png" }),
+      await screen.findByRole("button", { name: "Open image shot.png" }),
     );
-    const panel = await screen.findByRole("region", {
-      name: "Workbench panel",
-    });
-    const image = await within(panel).findByRole("img", {
-      name: "shot.png",
-    });
-    fireEvent.click(image);
 
-    const lightbox = findLightbox();
+    const lightbox = await waitFor(() => {
+      const found = findLightbox();
+      expect(
+        found,
+        "the attachment image should open a lightbox",
+      ).not.toBeNull();
+      return found as HTMLElement;
+    });
     expect(
-      lightbox,
-      "the attachment image should open a lightbox",
-    ).not.toBeNull();
-    expect(
-      within(lightbox as HTMLElement).getByRole("img"),
+      within(lightbox).getByRole("img"),
       "the lightbox should show the attachment image",
     ).toBeInTheDocument();
-    await user.click(
-      within(lightbox as HTMLElement).getByRole("button", { name: /close/i }),
-    );
+    await user.click(within(lightbox).getByRole("button", { name: /close/i }));
     expect(findLightbox()).toBeNull();
 
-    fireEvent.click(image);
+    await user.click(
+      screen.getByRole("button", { name: "Open image shot.png" }),
+    );
     expect(findLightbox()).not.toBeNull();
     fireEvent.keyDown(document, { key: "Escape" });
     await waitFor(() => expect(findLightbox()).toBeNull());
@@ -1477,13 +1473,13 @@ describe("session detail live state and assistant output", () => {
       "the collapsed message should show a gradient fade",
     ).toBe(true);
     expect(
-      within(root).getByRole("button", { name: "Preview note.txt" }),
+      within(root).getByRole("button", { name: "Open note.txt" }),
     ).toBeInTheDocument();
 
     await user.click(reveal as HTMLElement);
     expect((root.textContent ?? "").includes(tail)).toBe(true);
     expect(
-      within(root).getByRole("button", { name: "Preview note.txt" }),
+      within(root).getByRole("button", { name: "Open note.txt" }),
     ).toBeInTheDocument();
   });
 });

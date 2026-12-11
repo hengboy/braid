@@ -281,9 +281,7 @@ describe("Braid workbench app flow — part 4", () => {
     );
     const timeline = screen.getByTestId("virtual-timeline-scroll");
     await waitFor(() =>
-      expect(
-        within(timeline).getByRole("button", { name: /preview/i }),
-      ).toBeInTheDocument(),
+      expect(within(timeline).getByTitle("notes.txt")).toBeInTheDocument(),
     );
     expect(screen.queryByText(/Enter to send/i)).not.toBeInTheDocument();
     expect(client.http.listThreads).toHaveBeenCalledTimes(before);
