@@ -31,7 +31,7 @@ export type ProjectGroups = {
   pinned: Thread[];
   /**
    * Conversations that left their project group for the Working section, newest
-   * first: in-flight runs and restart-interrupted runs.
+   * creation first: in-flight runs and restart-interrupted runs.
    */
   working: Thread[];
   archived: Thread[];
@@ -143,6 +143,24 @@ export function nextArchivedCount(shown: number): number {
  */
 export function newestFirst(threads: Thread[]): Thread[] {
   return [...threads].sort((left, right) => right.updated_at - left.updated_at);
+}
+
+/**
+ * Newest creation first, independent of activity.
+ *
+ * Thread identifiers are UUIDv7 (a recorded runtime invariant), so descending
+ * identifier order is creation order. Unlike `updated_at`, which advances with
+ * every committed run event, that order never changes when a row is refreshed,
+ * so the Working section keeps its arrangement while runs keep producing
+ * activity.
+ */
+export function newestCreatedFirst(threads: Thread[]): Thread[] {
+  return [...threads].sort((left, right) => {
+    if (left.thread_id === right.thread_id) {
+      return 0;
+    }
+    return left.thread_id < right.thread_id ? 1 : -1;
+  });
 }
 
 /**
@@ -336,7 +354,7 @@ export function buildProjectGroups(
   return {
     groups,
     pinned: orderPinnedThreads(pinned),
-    working: newestFirst(working),
+    working: newestCreatedFirst(working),
     archived: newestFirst(archived),
   };
 }

@@ -8,6 +8,7 @@ import {
   groupThreadsByProject,
   highestPriorityDot,
   isUnstartedThread,
+  newestCreatedFirst,
   newestFirst,
   nextArchivedCount,
   orderPinnedThreads,
@@ -115,11 +116,35 @@ describe("project-grouped thread sections", () => {
       thread("idle", "proj-a", { updated_at: 100 }),
     ]);
 
-    // A restart interruption and every in-flight status share the Working list,
-    // ordered by activity; only a failed run rejoins its project group.
-    expect(ids(result.working)).toEqual(["stopped", "ask", "run"]);
+    // A restart interruption and every in-flight status share the Working list;
+    // only a failed run rejoins its project group.
+    expect(ids(result.working).sort()).toEqual(["ask", "run", "stopped"]);
     expect(ids(at(result.groups, 0).threads)).toEqual(["failed", "idle"]);
     expect(at(result.groups, 0).statusDot).toBe("danger");
+  });
+
+  it("orders the Working list by creation and keeps that order as activity advances", () => {
+    const older = thread("018f0b6e-1c00-7000-8000-000000000001", "proj-a", {
+      status: "working",
+      updated_at: 900,
+    });
+    const newer = thread("018f0b6e-1c01-7000-8000-000000000002", "proj-a", {
+      status: "working",
+      updated_at: 100,
+    });
+    const projects = [project("proj-a", "Alpha")];
+
+    expect(ids(buildProjectGroups(projects, [older, newer]).working)).toEqual([
+      newer.thread_id,
+      older.thread_id,
+    ]);
+
+    // A subscription refresh returns the same conversations with a newer
+    // activity time; creation order must not reshuffle the section.
+    const refreshedOlder = { ...older, updated_at: 9_000 };
+    expect(
+      ids(buildProjectGroups(projects, [refreshedOlder, newer]).working),
+    ).toEqual([newer.thread_id, older.thread_id]);
   });
 
   it("never moves an archived restart-interrupted conversation into Working", () => {
@@ -349,6 +374,31 @@ describe("flat project grouping and ordering", () => {
 
     expect(ids(newestFirst(rows))).toEqual(["new", "mid", "old"]);
     expect(ids(rows)).toEqual(["old", "new", "mid"]);
+  });
+
+  it("orders newest creation first from the UUIDv7 identifier", () => {
+    const rows = [
+      thread("018f0b6e-1c00-7000-8000-000000000001", "proj-a", {
+        updated_at: 30,
+      }),
+      thread("018f0b6e-1c02-7000-8000-000000000003", "proj-a", {
+        updated_at: 10,
+      }),
+      thread("018f0b6e-1c01-7000-8000-000000000002", "proj-a", {
+        updated_at: 20,
+      }),
+    ];
+
+    expect(ids(newestCreatedFirst(rows))).toEqual([
+      "018f0b6e-1c02-7000-8000-000000000003",
+      "018f0b6e-1c01-7000-8000-000000000002",
+      "018f0b6e-1c00-7000-8000-000000000001",
+    ]);
+    expect(ids(rows)).toEqual([
+      "018f0b6e-1c00-7000-8000-000000000001",
+      "018f0b6e-1c02-7000-8000-000000000003",
+      "018f0b6e-1c01-7000-8000-000000000002",
+    ]);
   });
 });
 
