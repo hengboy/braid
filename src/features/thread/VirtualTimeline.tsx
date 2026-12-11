@@ -18,6 +18,7 @@ import {
   approvalFailureMessage,
 } from "@/components/agentic/approval-card";
 import { BlobOutput } from "@/components/agentic/blob-output";
+import { CopyButton } from "@/components/agentic/copy-button";
 import { FilePreviewProvider } from "@/components/agentic/file-preview";
 import { MarkdownText } from "@/components/agentic/markdown-text";
 import { MessageBubble } from "@/components/agentic/message-bubble";
@@ -456,12 +457,13 @@ function QuestionReply({ activity }: { activity: Activity }) {
   if (rows.length === 0) {
     return null;
   }
+  const answers = rows.map((row) => row.answer ?? "No answer").join("\n");
   return (
     <article
       data-message-author="user"
       data-question-reply
       aria-label="Answer to the agent's question"
-      className="ml-auto flex max-w-[80%] flex-col gap-1.5 rounded-2xl rounded-tr-md border border-border/50 bg-surface-muted/90 px-3.5 py-2.5"
+      className="group/user relative ml-auto flex max-w-[80%] flex-col gap-1.5 rounded-2xl rounded-tr-md border border-border/50 bg-surface-muted/90 px-3.5 py-2.5"
     >
       <span className="sr-only">You answered the agent</span>
       {rows.map((row, index) => (
@@ -472,6 +474,9 @@ function QuestionReply({ activity }: { activity: Activity }) {
           </span>
         </div>
       ))}
+      <div className="absolute top-1/2 right-full flex -translate-y-1/2 pr-1.5 opacity-0 transition-opacity duration-150 group-hover/user:opacity-100 focus-within:opacity-100">
+        <CopyButton text={answers} label="Copy your answer" iconOnly />
+      </div>
     </article>
   );
 }

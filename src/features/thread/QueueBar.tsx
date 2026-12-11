@@ -11,6 +11,7 @@ import {
 } from "lucide-react";
 import { useRef, useState } from "react";
 import { AttachmentChip } from "@/components/agentic/attachment-chip";
+import { CopyButton } from "@/components/agentic/copy-button";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import { describeError, failureOf } from "@/lib/errors";
@@ -369,6 +370,14 @@ export function QueueBar({
                       ))
                     : null}
                   <div className="flex shrink-0 items-center gap-0.5">
+                    {turn.user_message.text ? (
+                      <CopyButton
+                        text={turn.user_message.text}
+                        label="Copy queued message"
+                        iconOnly
+                        className={ROW_ACTION}
+                      />
+                    ) : null}
                     <Button
                       size="sm"
                       variant="ghost"
