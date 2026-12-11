@@ -594,3 +594,210 @@ describe("image lightbox", () => {
     expect(screen.getByText("Real disclosure")).toBeInTheDocument();
   });
 });
+
+describe("file path pills", () => {
+  function renderWithHandlers(text: string) {
+    const onOpenFile = vi.fn();
+    const onOpenDiff = vi.fn();
+    const result = render(
+      <MarkdownText
+        text={text}
+        onOpenFile={onOpenFile}
+        onOpenDiff={onOpenDiff}
+      />,
+    );
+    return { ...result, onOpenFile, onOpenDiff };
+  }
+
+  it("turns a prose path into a base-name pill that opens the file tab", () => {
+    const { onOpenFile, onOpenDiff } = renderWithHandlers(
+      "See src/features/review/tabs.ts for details.",
+    );
+
+    const pill = screen.getByRole("button", {
+      name: "Open src/features/review/tabs.ts in a tab",
+    });
+    expect(pill.textContent).toBe("tabs.ts");
+    expect(pill).toHaveAttribute("title", "src/features/review/tabs.ts");
+
+    fireEvent.click(pill);
+    expect(onOpenFile).toHaveBeenCalledWith("src/features/review/tabs.ts");
+    expect(onOpenDiff).not.toHaveBeenCalled();
+  });
+
+  it("opens a path with a line suffix at that line", () => {
+    const { onOpenFile } = renderWithHandlers(
+      "The crash is at src/app/App.tsx:412 in the run.",
+    );
+
+    const pill = screen.getByRole("button", {
+      name: "Open src/app/App.tsx in a tab",
+    });
+    expect(pill.textContent).toBe("App.tsx");
+    fireEvent.click(pill);
+    expect(onOpenFile).toHaveBeenCalledWith("src/app/App.tsx", 412);
+  });
+
+  it("turns a path-only inline code span into a pill and leaves other code spans", () => {
+    const { container } = renderWithHandlers(
+      "Edit `src/a.ts` but keep `const value = 1` as code.",
+    );
+
+    const pill = screen.getByRole("button", {
+      name: "Open src/a.ts in a tab",
+    });
+    expect(pill.textContent).toBe("a.ts");
+
+    const code = container.querySelector("code");
+    expect(code?.textContent).toBe("const value = 1");
+    expect(container.textContent).not.toContain("`src/a.ts`");
+  });
+
+  it("renders a path run as one change summary whose pills open the review diff", () => {
+    const { onOpenFile, onOpenDiff } = renderWithHandlers(
+      ["- src/a.ts", "- src/app/b.ts", "- src/app/c.ts"].join("\n"),
+    );
+
+    expect(screen.getByText("Changed files · 3 files")).toBeInTheDocument();
+    const pills = screen.getAllByRole("button", {
+      name: /^Open review diff for /,
+    });
+    expect(pills).toHaveLength(3);
+    expect(pills[0]?.textContent).toBe("a.ts");
+
+    const paths = ["src/a.ts", "src/app/b.ts", "src/app/c.ts"];
+    for (const pill of pills) {
+      fireEvent.click(pill);
+    }
+    for (const [index, path] of paths.entries()) {
+      expect(onOpenDiff).toHaveBeenNthCalledWith(index + 1, path);
+    }
+    expect(onOpenFile).not.toHaveBeenCalled();
+
+    fireEvent.click(screen.getByRole("button", { name: "Open full diff" }));
+    expect(onOpenDiff).toHaveBeenLastCalledWith();
+  });
+
+  it("detects a table with at least two path rows as a change summary", () => {
+    renderWithHandlers(
+      [
+        "| File | Change |",
+        "| --- | --- |",
+        "| src/a.ts | +1 |",
+        "| src/app/b.ts | +2 |",
+      ].join("\n"),
+    );
+
+    expect(screen.getByText("Changed files · 2 files")).toBeInTheDocument();
+    expect(
+      screen.getByRole("button", {
+        name: "Open review diff for src/app/b.ts",
+      }),
+    ).toBeInTheDocument();
+  });
+
+  it("renders a table path run as a real table inside the change summary", () => {
+    const { container } = renderWithHandlers(
+      [
+        "| File | Change |",
+        "| --- | --- |",
+        "| src/a.ts | +1 |",
+        "| src/app/b.ts | +2 |",
+      ].join("\n"),
+    );
+
+    expect(screen.getByText("Changed files · 2 files")).toBeInTheDocument();
+    const table = screen.getByRole("table");
+    expect(
+      within(table).getByRole("columnheader", { name: "File" }),
+    ).toBeInTheDocument();
+    const pills = within(table).getAllByRole("button", {
+      name: /^Open review diff for /,
+    });
+    expect(pills.map((pill) => pill.textContent)).toEqual(["a.ts", "b.ts"]);
+    expect(container.textContent).not.toContain("|");
+  });
+
+  it("keeps a single path line as a plain file pill", () => {
+    renderWithHandlers("src/a.ts");
+
+    expect(screen.queryByText(/Changed files/)).not.toBeInTheDocument();
+    expect(
+      screen.getByRole("button", { name: "Open src/a.ts in a tab" }),
+    ).toBeInTheDocument();
+  });
+
+  it("leaves prose, links, fenced code and out-of-workspace paths untouched", () => {
+    const { container } = renderWithHandlers(
+      [
+        "Versions 1.2.3 and e.g. stay prose.",
+        "A ratio a/b stays prose.",
+        "The URL https://example.com/a.ts stays a link.",
+        "A parent path ../outside.ts stays prose.",
+        "An absolute /etc/passwd stays prose.",
+        "",
+        "```ts",
+        'const file = "src/a.ts";',
+        "```",
+        "",
+        "Keep [x](src/a.ts) as a link.",
+      ].join("\n"),
+    );
+
+    expect(
+      within(container).queryAllByRole("button", { name: /^Open / }),
+    ).toHaveLength(0);
+    expect(container.textContent).toContain("1.2.3");
+    expect(container.textContent).toContain("e.g.");
+    expect(container.textContent).toContain("a/b");
+    expect(container.textContent).toContain("../outside.ts");
+    expect(container.textContent).toContain("/etc/passwd");
+    expect(container.querySelector("pre code")?.textContent).toContain(
+      "src/a.ts",
+    );
+    expect(screen.getByRole("link", { name: "x" })).toHaveAttribute(
+      "href",
+      "src/a.ts",
+    );
+  });
+
+  it("renders no pills at all when no handler is passed", () => {
+    const { container } = render(
+      <MarkdownText text="See src/features/review/tabs.ts for details." />,
+    );
+
+    expect(container.querySelector("button")).toBeNull();
+    expect(container.textContent).toContain(
+      "src/features/review/tabs.ts for details.",
+    );
+    expect(container.textContent).not.toContain("Changed files");
+  });
+
+  it("keeps the full path as text when only the diff handler is available", () => {
+    const onOpenDiff = vi.fn();
+    const { container } = render(
+      <MarkdownText text="Edit src/a.ts now" onOpenDiff={onOpenDiff} />,
+    );
+
+    expect(container.querySelector("button")).toBeNull();
+    expect(container.textContent).toContain("Edit src/a.ts now");
+  });
+
+  it("shows summary paths in full and hides Open full diff without a diff handler", () => {
+    const onOpenFile = vi.fn();
+    const { container } = render(
+      <MarkdownText
+        text={["- src/a.ts", "- src/app/b.ts"].join("\n")}
+        onOpenFile={onOpenFile}
+      />,
+    );
+
+    expect(screen.getByText("Changed files · 2 files")).toBeInTheDocument();
+    expect(
+      screen.queryByRole("button", { name: "Open full diff" }),
+    ).not.toBeInTheDocument();
+    expect(within(container).queryAllByRole("button")).toHaveLength(0);
+    expect(container.textContent).toContain("src/a.ts");
+    expect(container.textContent).toContain("src/app/b.ts");
+  });
+});

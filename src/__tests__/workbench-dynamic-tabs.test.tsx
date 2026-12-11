@@ -477,6 +477,77 @@ describe("dynamic multi-tab right workbench integration", () => {
     );
   });
 
+  it("opens a file tab from an assistant path pill and Review from a change-summary pill", async () => {
+    const user = userEvent.setup();
+    const client = createFakeClient();
+    const descriptor = hostDescriptor();
+    descriptor.capabilities = {
+      ...descriptor.capabilities,
+      supports_paginated_diff: true,
+    };
+    client.store.setHostDescriptor(client.hostId, descriptor);
+    client.http.listProjects.mockResolvedValue([project()]);
+    client.http.listThreads.mockResolvedValue([thread()]);
+    setupFilesClient(client);
+    client.http.getDiff.mockResolvedValue({
+      files: [{ path: "src/utils.ts", additions: 2, deletions: 1 }],
+      patches: [{ path: "src/utils.ts", patch: "@@ -1 +1 @@\n-old\n+new" }],
+      next_cursor: null,
+      has_more: false,
+    });
+    seedThread(
+      client,
+      {},
+      {
+        turns: [
+          persistedTurn({
+            user_message: { text: "refactor the entry point", attachments: [] },
+            assistant_message: [
+              "Updated the entry point in src/app.ts and kept the wiring.",
+              "",
+              "- src/app.ts",
+              "- src/utils.ts",
+            ].join("\n"),
+          }),
+        ],
+      },
+    );
+
+    renderApp(client);
+    await openThread("Auth refactor");
+
+    // A prose path shows only its base name and opens the file tab.
+    const prosePill = await screen.findByRole("button", {
+      name: "Open src/app.ts in a tab",
+    });
+    expect(prosePill).toHaveTextContent(/^app\.ts$/);
+    expect(prosePill).toHaveAttribute("title", "src/app.ts");
+    await user.click(prosePill);
+
+    const panel = await screen.findByRole("region", {
+      name: "Workbench panel",
+    });
+    expect(within(panel).getByRole("tab", { name: "app.ts" })).toHaveAttribute(
+      "aria-selected",
+      "true",
+    );
+    expect(await within(panel).findByText(/answer = 42/)).toBeInTheDocument();
+
+    // The two-line path run renders as one changed-files block whose pill opens Review.
+    expect(screen.getByText(/Changed files/)).toHaveTextContent("2 files");
+    await user.click(
+      screen.getByRole("button", { name: "Open review diff for src/utils.ts" }),
+    );
+    expect(within(panel).getByRole("tab", { name: "Review" })).toHaveAttribute(
+      "aria-selected",
+      "true",
+    );
+    expect(
+      within(panel).getAllByText(/src\/utils\.ts/).length,
+      "review diff focused on the clicked summary path",
+    ).toBeGreaterThan(0);
+  });
+
   it("opens multiple subagents in right-hand tabs while keeping the parent timeline visible", async () => {
     const user = userEvent.setup();
     const client = createFakeClient();

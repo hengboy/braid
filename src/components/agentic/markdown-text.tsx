@@ -6,12 +6,22 @@ import {
   Link2,
   OctagonAlert,
 } from "lucide-react";
-import { Children, isValidElement, type ReactNode, useState } from "react";
+import {
+  Children,
+  isValidElement,
+  type ReactNode,
+  useMemo,
+  useState,
+} from "react";
 import type { Components } from "react-markdown";
 import Markdown from "react-markdown";
 import remarkGfm from "remark-gfm";
 import { cn } from "../../lib/utils";
 import { CodeBlock } from "./code-block";
+import {
+  type FilePathSegment,
+  scanFilePathSegments,
+} from "./file-path-segments";
 import { ImageLightbox } from "./image-lightbox";
 import { type DetailsSegment, splitDetailsSegments } from "./rehype-details";
 
@@ -152,12 +162,26 @@ function MarkdownImage({ src, alt }: { src?: string; alt?: string }) {
 /** The details member of a parsed segment list. */
 type DetailsBlock = Extract<DetailsSegment, { kind: "details" }>;
 
+/** Handlers a file-path pill may call. */
+type PillHandlers = {
+  onOpenFile?: (path: string, line?: number | null) => void;
+  onOpenDiff?: (path?: string | null) => void;
+};
+
 /**
  * One parsed details block from the narrow subset. The disclosure is
  * controlled so both the summary and the body render as Markdown, and opening
  * it keeps interactive children mounted instead of re-parsing them.
  */
-function SafeDetails({ segment }: { segment: DetailsBlock }) {
+function SafeDetails({
+  segment,
+  onOpenFile,
+  onOpenDiff,
+}: {
+  segment: DetailsBlock;
+  onOpenFile?: (path: string, line?: number | null) => void;
+  onOpenDiff?: (path?: string | null) => void;
+}) {
   // The native disclosure owns the open state: the browser toggles it on the
   // summary, and a re-render with the same prop never resets it. Summaries and
   // bodies are Markdown, and nothing inside is remounted on toggle.
@@ -167,10 +191,21 @@ function SafeDetails({ segment }: { segment: DetailsBlock }) {
       className="my-2.5 rounded-lg border border-border/60 bg-surface/65 px-3 py-2"
     >
       <summary className="cursor-pointer select-none text-xs font-medium text-muted-foreground transition-colors hover:text-foreground">
-        <MarkdownText text={segment.summary} inline className="text-xs" />
+        <MarkdownText
+          text={segment.summary}
+          inline
+          className="text-xs"
+          onOpenFile={onOpenFile}
+          onOpenDiff={onOpenDiff}
+        />
       </summary>
       <div className="mt-2 border-t border-border/45 pt-2">
-        <MarkdownText text={segment.body} className="text-xs" />
+        <MarkdownText
+          text={segment.body}
+          className="text-xs"
+          onOpenFile={onOpenFile}
+          onOpenDiff={onOpenDiff}
+        />
       </div>
     </details>
   );
@@ -306,106 +341,270 @@ function MarkdownBlockquote({ children }: { children?: ReactNode }) {
   return <blockquote>{children}</blockquote>;
 }
 
-const components: Components = {
-  h1: ({ children }) => <h1>{children}</h1>,
-  h2: ({ children }) => <h2>{children}</h2>,
-  h3: ({ children }) => <h3>{children}</h3>,
-  h4: ({ children }) => <h4>{children}</h4>,
-  h5: ({ children }) => <h5>{children}</h5>,
-  h6: ({ children }) => <h6>{children}</h6>,
-  p: ({ children }) => <p>{children}</p>,
-  strong: ({ children }) => (
-    <strong className="font-bold text-foreground">{children}</strong>
-  ),
-  em: ({ children }) => <em className="italic">{children}</em>,
-  ul: ({ children }) => <ul>{children}</ul>,
-  ol: ({ children }) => <ol>{children}</ol>,
-  li: ({ children }) => <li>{children}</li>,
-  blockquote: ({ children }) => (
-    <MarkdownBlockquote>{children}</MarkdownBlockquote>
-  ),
-  hr: () => <hr />,
-  pre: ({ node, children }) => {
-    const child = Array.isArray(children) ? children[0] : children;
-    const props = isValidElement(child)
-      ? (child.props as {
-          className?: string;
-          children?: ReactNode;
-        })
-      : null;
-    const codeNode = node?.children?.[0] as
-      | { data?: { meta?: unknown } }
-      | undefined;
-    const language =
-      /language-([^\s]+)/.exec(props?.className ?? "")?.[1] ?? "";
-    const meta =
-      typeof codeNode?.data?.meta === "string" ? codeNode.data.meta : "";
-    const titleMatch = /(?:^|\s)title=(?:"([^"]+)"|'([^']+)'|(\S+))/.exec(meta);
-    const title = titleMatch?.[1] ?? titleMatch?.[2] ?? titleMatch?.[3];
+/** A `braid-file:` or `braid-diff:` target encoded in a generated link. */
+type PillTarget = {
+  kind: "file" | "diff";
+  path: string;
+  line: number | null;
+};
+
+const PILL_HREF = /^(braid-file|braid-diff):(.+?)(?:#L(\d+))?$/i;
+const PILL_HREF_PREFIX = /^braid-(?:file|diff):/i;
+const PILL_CLASS =
+  "inline-flex max-w-full items-center gap-1 rounded-md border border-accent/25 bg-accent/10 px-1.5 py-0.5 align-baseline font-mono text-[0.82em] font-medium text-accent no-underline transition-colors hover:border-accent/45 hover:bg-accent/15 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-focus/70";
+
+/** Last path segment, used as a pill's visible label. */
+function pillLabel(path: string): string {
+  const parts = path.split("/");
+  return parts[parts.length - 1] ?? path;
+}
+
+/** Reads a pill target from a generated link destination, else null. */
+function parsePillHref(href: string): PillTarget | null {
+  const match = PILL_HREF.exec(href.trim());
+  if (!match) {
+    return null;
+  }
+  const path = match[2];
+  if (!path) {
+    return null;
+  }
+  return {
+    kind: match[1].toLowerCase() === "braid-diff" ? "diff" : "file",
+    path,
+    line: match[3] ? Number(match[3]) : null,
+  };
+}
+
+/**
+ * One file-path pill: the visible label is the base name, the title and
+ * accessible name carry the full path, and activation opens the file tab at its
+ * line or the review diff for that path. Without the matching handler the pill
+ * degrades to its full path text, so no directory or line is silently lost.
+ */
+function FilePill({
+  target,
+  handlers,
+}: {
+  target: PillTarget;
+  handlers: PillHandlers;
+}) {
+  const label = pillLabel(target.path);
+  if (target.kind === "diff") {
+    const openDiff = handlers.onOpenDiff;
+    if (!openDiff) {
+      return <span>{target.path}</span>;
+    }
     return (
-      <CodeBlock
-        code={textOf(props?.children ?? children)}
-        language={language}
-        title={title}
-      />
-    );
-  },
-  code: ({ className, children }) => {
-    const isBlock =
-      typeof className === "string" && /language-/.test(className);
-    return (
-      <code
-        className={cn(
-          "font-mono",
-          isBlock && "block text-xs whitespace-pre text-foreground",
-        )}
+      <button
+        type="button"
+        title={target.path}
+        aria-label={`Open review diff for ${target.path}`}
+        className={PILL_CLASS}
+        onClick={() => openDiff(target.path)}
       >
-        {children}
-      </code>
+        {label}
+      </button>
     );
-  },
-  table: ({ children }) => (
-    <div className="chat-markdown-table-container overflow-x-auto">
-      <table>{children}</table>
-    </div>
-  ),
-  thead: ({ children }) => <thead>{children}</thead>,
-  tbody: ({ children }) => <tbody>{children}</tbody>,
-  tr: ({ children }) => <tr>{children}</tr>,
-  th: ({ children }) => <th>{children}</th>,
-  td: ({ children }) => <td>{children}</td>,
-  a: ({ href, children }) => {
-    const target = safeHref(href);
-    if (target === null) {
-      return <span>{children}</span>;
-    }
-    if (/^braid-ctx:/i.test(target)) {
-      return (
-        <a
-          className="inline-flex items-center gap-1 rounded-md border border-accent/25 bg-accent/10 px-1.5 py-0.5 align-baseline font-mono text-[0.82em] font-medium text-accent no-underline transition-colors hover:border-accent/45 hover:bg-accent/15 hover:no-underline"
-          href={target}
-          rel="noopener noreferrer"
-        >
-          <Link2 className="size-3 shrink-0 opacity-80" aria-hidden="true" />
-          <span>{children}</span>
-        </a>
-      );
-    }
+  }
+  const openFile = handlers.onOpenFile;
+  if (!openFile) {
     return (
-      <a href={target} rel="noopener noreferrer">
-        {children}
+      <span>
+        {target.line === null ? target.path : `${target.path}:${target.line}`}
+      </span>
+    );
+  }
+  return (
+    <button
+      type="button"
+      title={target.path}
+      aria-label={`Open ${target.path} in a tab`}
+      className={PILL_CLASS}
+      onClick={() =>
+        target.line === null
+          ? openFile(target.path)
+          : openFile(target.path, target.line)
+      }
+    >
+      {label}
+    </button>
+  );
+}
+
+/**
+ * One Markdown link. A generated file or diff pill is intercepted before the
+ * scheme allowlist because `safeHref` rejects every unknown scheme; other links
+ * keep the existing allowlisted rendering.
+ */
+function MarkdownLink({
+  href,
+  handlers,
+  children,
+}: {
+  href?: string;
+  handlers: PillHandlers;
+  children: ReactNode;
+}) {
+  const pill = href ? parsePillHref(href) : null;
+  if (pill) {
+    return <FilePill target={pill} handlers={handlers} />;
+  }
+  const target = safeHref(href);
+  if (target === null) {
+    return <span>{children}</span>;
+  }
+  if (/^braid-ctx:/i.test(target)) {
+    return (
+      <a
+        className="inline-flex items-center gap-1 rounded-md border border-accent/25 bg-accent/10 px-1.5 py-0.5 align-baseline font-mono text-[0.82em] font-medium text-accent no-underline transition-colors hover:border-accent/45 hover:bg-accent/15 hover:no-underline"
+        href={target}
+        rel="noopener noreferrer"
+      >
+        <Link2 className="size-3 shrink-0 opacity-80" aria-hidden="true" />
+        <span>{children}</span>
       </a>
     );
-  },
-  img: ({ src, alt }) => <MarkdownImage src={src} alt={alt} />,
-};
+  }
+  return (
+    <a href={target} rel="noopener noreferrer">
+      {children}
+    </a>
+  );
+}
 
-const inlineComponents: Components = {
-  ...components,
-  p: ({ children }) => <span className="inline">{children}</span>,
-};
+/**
+ * The full element mapping for one set of pill handlers. Built per render from
+ * `MarkdownText`'s `useMemo`, so the pill closures always match the current
+ * callbacks.
+ */
+function buildComponents(handlers: PillHandlers): Components {
+  return {
+    h1: ({ children }) => <h1>{children}</h1>,
+    h2: ({ children }) => <h2>{children}</h2>,
+    h3: ({ children }) => <h3>{children}</h3>,
+    h4: ({ children }) => <h4>{children}</h4>,
+    h5: ({ children }) => <h5>{children}</h5>,
+    h6: ({ children }) => <h6>{children}</h6>,
+    p: ({ children }) => <p>{children}</p>,
+    strong: ({ children }) => (
+      <strong className="font-bold text-foreground">{children}</strong>
+    ),
+    em: ({ children }) => <em className="italic">{children}</em>,
+    ul: ({ children }) => <ul>{children}</ul>,
+    ol: ({ children }) => <ol>{children}</ol>,
+    li: ({ children }) => <li>{children}</li>,
+    blockquote: ({ children }) => (
+      <MarkdownBlockquote>{children}</MarkdownBlockquote>
+    ),
+    hr: () => <hr />,
+    pre: ({ node, children }) => {
+      const child = Array.isArray(children) ? children[0] : children;
+      const props = isValidElement(child)
+        ? (child.props as {
+            className?: string;
+            children?: ReactNode;
+          })
+        : null;
+      const codeNode = node?.children?.[0] as
+        | { data?: { meta?: unknown } }
+        | undefined;
+      const language =
+        /language-([^\s]+)/.exec(props?.className ?? "")?.[1] ?? "";
+      const meta =
+        typeof codeNode?.data?.meta === "string" ? codeNode.data.meta : "";
+      const titleMatch = /(?:^|\s)title=(?:"([^"]+)"|'([^']+)'|(\S+))/.exec(
+        meta,
+      );
+      const title = titleMatch?.[1] ?? titleMatch?.[2] ?? titleMatch?.[3];
+      return (
+        <CodeBlock
+          code={textOf(props?.children ?? children)}
+          language={language}
+          title={title}
+        />
+      );
+    },
+    code: ({ className, children }) => {
+      const isBlock =
+        typeof className === "string" && /language-/.test(className);
+      return (
+        <code
+          className={cn(
+            "font-mono",
+            isBlock && "block text-xs whitespace-pre text-foreground",
+          )}
+        >
+          {children}
+        </code>
+      );
+    },
+    table: ({ children }) => (
+      <div className="chat-markdown-table-container overflow-x-auto">
+        <table>{children}</table>
+      </div>
+    ),
+    thead: ({ children }) => <thead>{children}</thead>,
+    tbody: ({ children }) => <tbody>{children}</tbody>,
+    tr: ({ children }) => <tr>{children}</tr>,
+    th: ({ children }) => <th>{children}</th>,
+    td: ({ children }) => <td>{children}</td>,
+    a: ({ href, children }) => (
+      <MarkdownLink href={href} handlers={handlers}>
+        {children}
+      </MarkdownLink>
+    ),
+    img: ({ src, alt }) => <MarkdownImage src={src} alt={alt} />,
+  };
+}
 
-const URL_TRANSFORM = (url: string) => safeHref(url) ?? "";
+/** Passes generated pill destinations through and allowlists every other URL. */
+const URL_TRANSFORM = (url: string) =>
+  PILL_HREF_PREFIX.test(url) ? url : (safeHref(url) ?? "");
+
+/** One details block or scan segment, flattened for rendering. */
+type RenderSegment =
+  | FilePathSegment
+  | { kind: "details"; segment: DetailsBlock };
+
+/**
+ * A change-summary run: two or more consecutive path-led lines lifted out of
+ * the prose. Each path renders as a diff pill, and "Open full diff" is offered
+ * only when the caller can open the review tab.
+ */
+function ChangedFilesBlock({
+  segment,
+  components,
+  onOpenDiff,
+}: {
+  segment: Extract<FilePathSegment, { kind: "summary" }>;
+  components: Components;
+  onOpenDiff?: (path?: string | null) => void;
+}) {
+  return (
+    <div className="my-2.5 rounded-lg border border-border/60 bg-surface/65 px-3 py-2">
+      <div className="mb-1.5 flex items-center justify-between gap-2 text-xs font-medium text-muted-foreground">
+        <span>{`Changed files · ${segment.paths.length} files`}</span>
+        {onOpenDiff ? (
+          <button
+            type="button"
+            className="rounded-md px-1.5 py-0.5 text-2xs text-accent transition-colors hover:bg-accent/10 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-focus/70"
+            onClick={() => onOpenDiff()}
+          >
+            Open full diff
+          </button>
+        ) : null}
+      </div>
+      <Markdown
+        remarkPlugins={[remarkGfm]}
+        components={components}
+        urlTransform={URL_TRANSFORM}
+      >
+        {escapeLineLeadingHtml(segment.markdown)}
+      </Markdown>
+    </div>
+  );
+}
 
 /**
  * Renders assistant Markdown through `react-markdown` and `remark-gfm`. No
@@ -416,19 +615,47 @@ const URL_TRANSFORM = (url: string) => safeHref(url) ?? "";
  * block that would consume the following Markdown; fenced code keeps its
  * content unchanged. The component mapping covers every semantic element, the
  * link allowlist, fenced code blocks with copy and wrap controls, and images
- * limited to `http:` and `https:` sources. The container wraps an unbroken
- * token instead of widening the timeline.
+ * limited to `http:` and `https:` sources. When a file handler is supplied,
+ * path tokens become pills and path runs become change summaries; without one
+ * every byte renders exactly as before. The container wraps an unbroken token
+ * instead of widening the timeline.
  */
 export function MarkdownText({
   text,
   className,
   inline = false,
+  onOpenFile,
+  onOpenDiff,
 }: {
   text: string;
   className?: string;
   inline?: boolean;
+  onOpenFile?: (path: string, line?: number | null) => void;
+  onOpenDiff?: (path?: string | null) => void;
 }) {
-  const segments = splitDetailsSegments(text);
+  const scanning = Boolean(onOpenFile || onOpenDiff);
+  const components = useMemo(
+    () => buildComponents({ onOpenFile, onOpenDiff }),
+    [onOpenFile, onOpenDiff],
+  );
+  const activeComponents = useMemo<Components>(
+    () =>
+      inline
+        ? {
+            ...components,
+            p: ({ children }) => <span className="inline">{children}</span>,
+          }
+        : components,
+    [components, inline],
+  );
+  const segments = splitDetailsSegments(text).flatMap<RenderSegment>(
+    (segment) =>
+      segment.kind === "details"
+        ? [{ kind: "details", segment }]
+        : scanning
+          ? scanFilePathSegments(segment.text)
+          : [{ kind: "markdown", markdown: segment.text }],
+  );
   const Root = inline ? "span" : "div";
   return (
     <Root
@@ -440,15 +667,27 @@ export function MarkdownText({
     >
       {segments.map((segment, index) =>
         segment.kind === "details" ? (
-          <SafeDetails key={index} segment={segment} />
-        ) : segment.text.trim() === "" ? null : (
+          <SafeDetails
+            key={index}
+            segment={segment.segment}
+            onOpenFile={onOpenFile}
+            onOpenDiff={onOpenDiff}
+          />
+        ) : segment.kind === "summary" ? (
+          <ChangedFilesBlock
+            key={index}
+            segment={segment}
+            components={activeComponents}
+            onOpenDiff={onOpenDiff}
+          />
+        ) : segment.markdown.trim() === "" ? null : (
           <Markdown
             key={index}
             remarkPlugins={[remarkGfm]}
-            components={inline ? inlineComponents : components}
+            components={activeComponents}
             urlTransform={URL_TRANSFORM}
           >
-            {escapeLineLeadingHtml(segment.text)}
+            {escapeLineLeadingHtml(segment.markdown)}
           </Markdown>
         ),
       )}

@@ -1,6 +1,12 @@
 import type { AttachmentInfo, ToolCallProgress } from "@braid/protocol-ts";
 import { Check, Copy, Link2 } from "lucide-react";
-import { type ReactNode, useEffect, useRef, useState } from "react";
+import {
+  type ReactNode,
+  useCallback,
+  useEffect,
+  useRef,
+  useState,
+} from "react";
 import { cn } from "../../lib/utils";
 import { AttachmentChip } from "./attachment-chip";
 import { BlobOutput } from "./blob-output";
@@ -24,8 +30,8 @@ export type MessageBubbleProps = {
   status?: string;
   /** Opens the review tab focused on one changed path. */
   onOpenDiff?: (path: string) => void;
-  /** Opens a workspace file in a dedicated file tab. */
-  onOpenFile?: (path: string) => void;
+  /** Opens a workspace file in a dedicated file tab, optionally at a line. */
+  onOpenFile?: (path: string, line?: number | null) => void;
   /** Opens a tool call inspector in a dedicated right-pane tab. */
   onOpenToolCall?: (tool: ToolCallProgress, title?: string) => void;
   /** Opens spilled output in a dedicated blob viewer tab. */
@@ -166,6 +172,16 @@ export function MessageBubble({
   const hasWork =
     isAssistant &&
     ((tools !== undefined && tools.length > 0) || Boolean(reasoning?.trim()));
+  // MarkdownText may call the diff handler without a path ("Open full diff"),
+  // while this component's own contract keeps the path required.
+  const openDiffFromMarkdown = useCallback(
+    (path?: string | null) => {
+      if (path) {
+        onOpenDiff?.(path);
+      }
+    },
+    [onOpenDiff],
+  );
 
   return (
     <article
@@ -194,7 +210,11 @@ export function MessageBubble({
       ) : null}
       {text ? (
         isAssistant ? (
-          <MarkdownText text={text} />
+          <MarkdownText
+            text={text}
+            onOpenFile={onOpenFile}
+            onOpenDiff={onOpenDiff ? openDiffFromMarkdown : undefined}
+          />
         ) : collapsible ? (
           <div className="flex flex-col gap-1.5">
             <div
