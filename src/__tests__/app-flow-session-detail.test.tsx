@@ -1209,8 +1209,24 @@ describe("session detail live state and assistant output", () => {
         return element as HTMLElement;
       });
 
-    // The live fold opens by default while it carries tool calls.
+    // The live fold starts collapsed even while it carries tool calls.
     let summary = await liveSummary();
+    expect(summary).toHaveAttribute("aria-expanded", "false");
+    expect(
+      document.querySelector('[data-tool-call-id="live-tool"]'),
+    ).toBeNull();
+
+    await user.click(summary);
+    expect(summary).toHaveAttribute("aria-expanded", "true");
+    expect(
+      document.querySelector('[data-tool-call-id="live-tool"]'),
+    ).not.toBeNull();
+
+    // Leaving for another conversation and returning restores the last choice.
+    await openThread("Quiet thread");
+    expect(document.querySelector("[data-work-log-summary]")).toBeNull();
+    await openThread("Live status");
+    summary = await liveSummary();
     expect(summary).toHaveAttribute("aria-expanded", "true");
     expect(
       document.querySelector('[data-tool-call-id="live-tool"]'),
@@ -1222,21 +1238,14 @@ describe("session detail live state and assistant output", () => {
       document.querySelector('[data-tool-call-id="live-tool"]'),
     ).toBeNull();
 
-    // Leaving for another conversation and returning restores the choice.
+    // A collapsed choice is remembered the same way.
     await openThread("Quiet thread");
-    expect(document.querySelector("[data-work-log-summary]")).toBeNull();
     await openThread("Live status");
     summary = await liveSummary();
     expect(summary).toHaveAttribute("aria-expanded", "false");
     expect(
       document.querySelector('[data-tool-call-id="live-tool"]'),
     ).toBeNull();
-
-    await user.click(summary);
-    expect(summary).toHaveAttribute("aria-expanded", "true");
-    expect(
-      document.querySelector('[data-tool-call-id="live-tool"]'),
-    ).not.toBeNull();
   });
 
   it("AC-012 stop controls stay actionable and the status explains stopping", async () => {
