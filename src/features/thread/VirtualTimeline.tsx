@@ -94,6 +94,8 @@ export type VirtualTimelineProps = {
 const ROW_ESTIMATE = 120;
 /** Rows painted before the scroll element reports a viewport height. */
 const INITIAL_ROWS = 8;
+/** Distance from the newest row still counted as "the reader is at the bottom". */
+const FOLLOW_LATEST_SLACK = 4;
 
 /**
  * Blob reader for a timeline rendered without a host blob client. Tool rows
@@ -858,10 +860,20 @@ export function VirtualTimeline({
     if (!element || !followLatestRef.current) {
       return;
     }
-    element.scrollTop = element.scrollHeight;
+    const distance =
+      element.scrollHeight - element.scrollTop - element.clientHeight;
+    // A render can arrive after a gesture settles (the virtualizer reports its
+    // scroll state has stopped); only land on the newest row when it moved.
+    if (Number.isNaN(distance) || distance > 1) {
+      element.scrollTop = element.scrollHeight;
+    }
   });
 
-  /** Re-pins the viewport when a scroll leaves the reader at the bottom. */
+  /**
+   * Re-pins the viewport only when the reader is truly at the bottom. A wider
+   * "near the bottom" band let a short upward scroll be undone by the next
+   * render, which read as the timeline jumping back down.
+   */
   const followLatestOnScroll = () => {
     const element = scrollRef.current;
     if (!element) {
@@ -869,7 +881,8 @@ export function VirtualTimeline({
     }
     const distance =
       element.scrollHeight - element.scrollTop - element.clientHeight;
-    followLatestRef.current = Number.isNaN(distance) || distance < 120;
+    followLatestRef.current =
+      Number.isNaN(distance) || distance <= FOLLOW_LATEST_SLACK;
   };
 
   /**

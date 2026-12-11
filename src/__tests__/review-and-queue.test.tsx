@@ -1006,6 +1006,104 @@ describe("review workbench, queue and attachments", () => {
     expect(timeline.scrollTop).toBe(1000);
   });
 
+  it("keeps a reader who stopped near the bottom in place across renders", () => {
+    const turns = [
+      turnFixture({
+        turn_id: "near-1",
+        user_message: { text: "first near prompt", attachments: [] },
+      }),
+      turnFixture({
+        turn_id: "near-2",
+        ordinal: 2,
+        created_at: 2,
+        user_message: { text: "second near prompt", attachments: [] },
+      }),
+    ];
+    const { rerender } = render(
+      <Timeline
+        threadId="thread-near"
+        scrollToBottomRequest={0}
+        turns={turns}
+      />,
+    );
+    const timeline = screen.getByTestId("virtual-timeline-scroll");
+    Object.defineProperty(timeline, "scrollHeight", {
+      configurable: true,
+      value: 1000,
+    });
+    Object.defineProperty(timeline, "clientHeight", {
+      configurable: true,
+      value: 300,
+    });
+
+    // The reader stops 60px above the bottom, inside the old 120px band.
+    timeline.scrollTop = 637;
+    fireEvent.scroll(timeline);
+    // A render triggered by the virtualizer settling its scroll state must not
+    // pull the viewport back down.
+    rerender(
+      <Timeline
+        threadId="thread-near"
+        scrollToBottomRequest={0}
+        turns={turns}
+      />,
+    );
+    expect(timeline.scrollTop).toBe(637);
+
+    // At the true bottom the timeline still follows new content.
+    timeline.scrollTop = 700;
+    fireEvent.scroll(timeline);
+    Object.defineProperty(timeline, "scrollHeight", {
+      configurable: true,
+      value: 1200,
+    });
+    rerender(
+      <Timeline
+        threadId="thread-near"
+        scrollToBottomRequest={0}
+        turns={turns}
+      />,
+    );
+    expect(timeline.scrollTop).toBe(1200);
+  });
+
+  it("keeps the top of a barely scrollable conversation in place", () => {
+    const turns = [
+      turnFixture({
+        turn_id: "barely-1",
+        user_message: { text: "first barely prompt", attachments: [] },
+      }),
+    ];
+    const { rerender } = render(
+      <Timeline
+        threadId="thread-barely"
+        scrollToBottomRequest={0}
+        turns={turns}
+      />,
+    );
+    const timeline = screen.getByTestId("virtual-timeline-scroll");
+    Object.defineProperty(timeline, "scrollHeight", {
+      configurable: true,
+      value: 400,
+    });
+    Object.defineProperty(timeline, "clientHeight", {
+      configurable: true,
+      value: 300,
+    });
+
+    // Only 100px of content sits below the top, inside the old 120px band.
+    timeline.scrollTop = 0;
+    fireEvent.scroll(timeline);
+    rerender(
+      <Timeline
+        threadId="thread-barely"
+        scrollToBottomRequest={0}
+        turns={turns}
+      />,
+    );
+    expect(timeline.scrollTop).toBe(0);
+  });
+
   it("an accepted send reveals the newest row of the thread", async () => {
     const user = userEvent.setup();
     const onSubmit = vi.fn(() => Promise.resolve(true));
