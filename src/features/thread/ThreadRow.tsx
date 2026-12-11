@@ -139,7 +139,7 @@ export type ThreadRowProps = {
   projectId: string;
   projectName: string;
   projectPath: string;
-  /** Host name displayed in the card footer and hover detail card. */
+  /** Host name displayed in the hover detail card. */
   hostName?: string;
   /** Workspace or project branch shown in the hover detail card. */
   branchName?: string | null;
@@ -185,10 +185,10 @@ export type ThreadRowProps = {
 };
 
 /**
- * One sidebar conversation card. Three rows frame the project identity and
- * quick actions, the conversation subject, and the host with provider marks;
- * the compact archived variant keeps only the subject and agent marks. Hovering
- * reveals a floating detail card to the right with full metadata.
+ * One sidebar conversation card. Two rows frame the project identity and quick
+ * actions, then the conversation subject with provider marks; the compact
+ * archived variant keeps only the subject and agent marks. Hovering reveals a
+ * floating detail card to the right with full metadata, including the host.
  */
 export function ThreadRow({
   thread,
@@ -444,25 +444,19 @@ export function ThreadRow({
   );
 
   const agentMarks = (
-    <span className="flex shrink-0 items-center gap-1 text-foreground/70">
+    <span
+      className={cn(
+        "flex shrink-0 items-center gap-1 text-foreground/70 transition-opacity",
+        menuOpen
+          ? "opacity-0"
+          : "group-hover:opacity-0 group-focus-within:opacity-0",
+      )}
+    >
       {showHandoffMark && handedOffFromProvider ? (
         <AgentLogo providerId={handedOffFromProvider} className="size-3.5" />
       ) : null}
       <AgentLogo providerId={thread.provider} className="size-3.5" />
     </span>
-  );
-
-  const footerRow = (
-    <div className="flex w-full items-center justify-between gap-2">
-      <span
-        data-thread-host
-        className="flex min-w-0 items-center gap-1.5 text-[11px] leading-none text-muted-foreground/80"
-      >
-        <Laptop aria-hidden="true" className="size-3 shrink-0 opacity-80" />
-        <span className="min-w-0 truncate">{hostLabel}</span>
-      </span>
-      {agentMarks}
-    </div>
   );
 
   return (
@@ -527,7 +521,6 @@ export function ThreadRow({
                 )}
               />
             </form>
-            {compact ? null : footerRow}
           </div>
         ) : (
           <button
@@ -552,16 +545,7 @@ export function ThreadRow({
                 >
                   {title}
                 </span>
-                <span
-                  className={cn(
-                    "shrink-0 transition-opacity",
-                    menuOpen
-                      ? "opacity-0"
-                      : "group-hover:opacity-0 group-focus-within:opacity-0",
-                  )}
-                >
-                  {agentMarks}
-                </span>
+                {agentMarks}
               </>
             ) : (
               <>
@@ -577,8 +561,8 @@ export function ThreadRow({
                     {title}
                   </span>
                   {hideProjectBadge ? trailingMeta : null}
+                  {agentMarks}
                 </div>
-                {footerRow}
               </>
             )}
           </button>

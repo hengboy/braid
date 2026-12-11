@@ -1489,9 +1489,11 @@ describe("project groups, sections and row interactions", () => {
     ].map((row) => row.getAttribute("data-thread-id"));
     expect(activeIds).toEqual(["a2", "b1", "s1"]);
     // Grouped active cards omit the redundant project header badge/label while
-    // keeping their host footer; cross-project Working cards retain it.
+    // also dropping the per-card host footer; cross-project Working cards
+    // retain the project badge.
     expect(card("a2").querySelector("[data-project-badge]")).toBeNull();
-    expect(card("a2")).toHaveTextContent("Local Host");
+    expect(card("a2")).not.toHaveTextContent("Local Host");
+    expect(card("a2").querySelector("[data-agent-logo]")).not.toBeNull();
     expect(
       card("a1").querySelector('[data-project-badge="proj-a"]'),
     ).not.toBeNull();
@@ -1647,7 +1649,7 @@ describe("project groups, sections and row interactions", () => {
     );
   });
 
-  it("orders cross-project flat cards newest-first with project badges and host footers", async () => {
+  it("orders cross-project flat cards newest-first with project badges and agent marks", async () => {
     const { client } = createFakeClient();
     client.store.setHostDescriptor(HOST_ID, descriptor());
     client.http.listProjects.mockResolvedValue([
@@ -1719,9 +1721,7 @@ describe("project groups, sections and row interactions", () => {
     }
     for (const id of ["a-new", "a-old", "b-new", "c-mid"]) {
       expect(card(id).querySelector("[data-project-badge]")).toBeNull();
-      expect(card(id).querySelector("[data-thread-host]")).toHaveTextContent(
-        "Local Host",
-      );
+      expect(card(id)).not.toHaveTextContent("Local Host");
       expect(card(id).querySelector("[data-agent-logo]")).not.toBeNull();
     }
   });
@@ -2092,7 +2092,7 @@ describe("project groups, sections and row interactions", () => {
     expect(archivedRegion()).toBeInTheDocument();
   });
 
-  it("shows project badge, host footer and status dot on an active row and one compact archived row", async () => {
+  it("shows project badge, agent marks and status dot on an active row and one compact archived row", async () => {
     const { client } = createFakeClient();
     client.store.setHostDescriptor(HOST_ID, descriptor());
     client.http.listProjects.mockResolvedValue([project("proj-a", "Alpha")]);
@@ -2126,7 +2126,8 @@ describe("project groups, sections and row interactions", () => {
       within(card("ar")).queryByRole("button", { name: "Archive thread" }),
     ).toBeNull();
     expect(card("ac")).toHaveTextContent("Alpha");
-    expect(card("ac").querySelector("[data-thread-host]")).not.toBeNull();
+    expect(card("ac").querySelector("[data-thread-host]")).toBeNull();
+    expect(card("ac").querySelector("[data-agent-logo]")).not.toBeNull();
     expect(within(section("Archived")).getByText("ar")).toBeInTheDocument();
     for (const row of document.querySelectorAll("[data-thread-card]")) {
       expect(row.textContent ?? "").not.toMatch(/branch|pull request|issue/i);
@@ -2256,9 +2257,8 @@ describe("project groups, sections and row interactions", () => {
     // An in-flight row sits in the cross-project Working section, so it keeps
     // its own project badge.
     expect(row.querySelector('[data-project-badge="proj-tu"]')).not.toBeNull();
-    expect(row.querySelector("[data-thread-host]")).toHaveTextContent(
-      "于起宇 的MacBook Pro",
-    );
+    expect(row.querySelector("[data-thread-host]")).toBeNull();
+    expect(row).not.toHaveTextContent("于起宇 的MacBook Pro");
     expect(row.querySelectorAll("[data-agent-logo]")).toHaveLength(2);
 
     const trigger = row.parentElement as HTMLElement;

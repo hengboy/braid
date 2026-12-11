@@ -1514,6 +1514,9 @@ export function App({ client, manager }: AppProps) {
             showRevealInFinder={
               platformMode === "tauri" && descriptor?.kind !== "remote_headless"
             }
+            hosts={desktopHosts ? managedHosts : []}
+            activeHostId={desktopHosts?.activeHostId?.() ?? client.hostId}
+            onSelectHost={(hostId) => desktopHosts?.selectHost?.(hostId)}
           />
           <button
             type="button"

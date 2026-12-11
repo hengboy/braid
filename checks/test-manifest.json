@@ -8,7 +8,7 @@
     "max_ignored": 0
   },
   "vitest_root": {
-    "min_total": 555,
+    "min_total": 564,
     "max_pending": 0
   },
   "vitest_client_runtime": {

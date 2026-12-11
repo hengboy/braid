@@ -16,9 +16,23 @@ import { ProjectActionsMenu, ProjectBadge } from "../thread";
 const ALL_PROJECTS = "__all__";
 
 /** Fixed popup width in pixels, used to clamp it to the viewport. */
-const POPUP_WIDTH = 256;
+const POPUP_WIDTH = 288;
 const POPUP_GAP = 4;
 const VIEWPORT_PADDING = 8;
+
+/** One host row the popup offers for single-host selection. */
+export type SidebarProjectFilterHost = {
+  hostId: string;
+  displayName: string;
+  status:
+    | "connected"
+    | "connecting"
+    | "reconnecting"
+    | "incompatible"
+    | "offline";
+  enabled: boolean;
+  credentialError?: string | null;
+};
 
 export type SidebarProjectFilterProps = {
   /** Visible projects of the active host; the hidden space is separate. */
@@ -42,6 +56,12 @@ export type SidebarProjectFilterProps = {
   onDeleteProject?: (projectId: string) => Promise<void> | void;
   /** Whether the active host can reveal a project in the file manager. */
   showRevealInFinder?: boolean;
+  /** Connected/registered hosts, shown only when more than one exists. */
+  hosts?: SidebarProjectFilterHost[];
+  /** Host whose projects the popup is currently filtering. */
+  activeHostId?: string;
+  /** Switches the active host; selection rebuilds the surrounding sidebar. */
+  onSelectHost?: (hostId: string) => void;
 };
 
 /**
@@ -61,6 +81,9 @@ export function SidebarProjectFilter({
   onRevealProject,
   onDeleteProject,
   showRevealInFinder = false,
+  hosts = [],
+  activeHostId,
+  onSelectHost,
 }: SidebarProjectFilterProps) {
   const [open, setOpen] = useState(false);
   const [actionError, setActionError] = useState<string | null>(null);
@@ -294,6 +317,81 @@ export function SidebarProjectFilter({
               }}
               className="fixed z-40 flex flex-col gap-2 rounded-card border border-border-strong bg-surface-raised p-2 shadow-2xl"
             >
+              {hosts.length > 1 ? (
+                <section
+                  aria-label="Hosts"
+                  className="flex flex-col gap-1.5 border-b border-border/60 pb-2"
+                >
+                  <h3 className="px-0.5 text-[10px] font-semibold tracking-widest text-muted-foreground uppercase">
+                    Hosts
+                  </h3>
+                  <fieldset
+                    aria-label="Switch host"
+                    className="m-0 flex min-w-0 flex-wrap gap-1 border-0 p-0"
+                  >
+                    {hosts.map((host) => {
+                      const isCurrent = host.hostId === activeHostId;
+                      const selectable =
+                        host.enabled &&
+                        !host.credentialError &&
+                        host.status === "connected";
+                      const reason =
+                        host.credentialError ??
+                        (!host.enabled
+                          ? "Disabled"
+                          : host.status === "incompatible"
+                            ? "Incompatible"
+                            : host.status === "offline"
+                              ? "Offline"
+                              : "Connecting");
+                      const dotClass =
+                        host.status === "connected"
+                          ? "bg-success"
+                          : host.status === "connecting" ||
+                              host.status === "reconnecting"
+                            ? "bg-warning"
+                            : host.status === "incompatible"
+                              ? "bg-danger"
+                              : "bg-muted-foreground";
+                      return (
+                        <button
+                          key={host.hostId}
+                          type="button"
+                          aria-current={isCurrent ? "true" : undefined}
+                          aria-disabled={selectable ? undefined : "true"}
+                          title={
+                            isCurrent
+                              ? "Current host"
+                              : selectable
+                                ? "Switch to this host"
+                                : reason
+                          }
+                          onClick={() => {
+                            if (!selectable || isCurrent) {
+                              return;
+                            }
+                            setOpen(false);
+                            onSelectHost?.(host.hostId);
+                          }}
+                          className={cn(
+                            "inline-flex max-w-[132px] shrink-0 items-center gap-1.5 rounded-full border px-2 py-[3px] text-[11px] leading-none transition-colors focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-focus",
+                            isCurrent
+                              ? "border-border-strong bg-surface-muted font-medium text-foreground"
+                              : "border-border text-muted-foreground hover:bg-surface-muted/60 hover:text-foreground",
+                            selectable ? "" : "cursor-not-allowed opacity-60",
+                          )}
+                        >
+                          <span
+                            aria-hidden="true"
+                            className={cn("size-[5px] rounded-full", dotClass)}
+                          />
+                          <span className="truncate">{host.displayName}</span>
+                        </button>
+                      );
+                    })}
+                  </fieldset>
+                </section>
+              ) : null}
               <Combobox
                 searchLabel="Search projects"
                 listLabel="Projects"

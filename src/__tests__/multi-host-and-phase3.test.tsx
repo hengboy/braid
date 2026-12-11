@@ -396,6 +396,60 @@ describe("multi-host and phase 3 workbench", () => {
     expect(screen.queryByTestId("host-switcher")).not.toBeInTheDocument();
   });
 
+  it("app_project_filter_switches_active_host_from_host_pills", async () => {
+    const client = createFakeClient();
+    const selectHost = vi.fn();
+    const manager = {
+      hosts: () => [
+        {
+          hostId: "local-host",
+          displayName: "Local Workstation",
+          kind: "local_embedded",
+          status: "connected",
+          pendingApprovals: 0,
+          enabled: true,
+        },
+        {
+          hostId: "remote-1",
+          displayName: "Remote One",
+          kind: "remote_headless",
+          status: "connected",
+          pendingApprovals: 0,
+          enabled: true,
+        },
+      ],
+      totalPendingApprovals: () => 0,
+      onUpdate: () => () => undefined,
+      activeHostId: () => "remote-1",
+      selectHost,
+    };
+    const props = { client, manager } as unknown as AppProps;
+
+    render(
+      <AppProviders>
+        <App {...props} />
+      </AppProviders>,
+    );
+
+    fireEvent.click(
+      await screen.findByRole("button", { name: "Project filter" }),
+    );
+    const dialog = await screen.findByRole("dialog", {
+      name: "Project filter",
+    });
+    const group = within(dialog).getByRole("group", { name: "Switch host" });
+    // The manager's active host differs from the client host, so this also
+    // proves the popup reads `activeHostId` instead of falling back to it.
+    expect(
+      within(group).getByRole("button", { name: /Remote One/ }),
+    ).toHaveAttribute("aria-current", "true");
+
+    fireEvent.click(
+      within(group).getByRole("button", { name: /Local Workstation/ }),
+    );
+    expect(selectHost).toHaveBeenCalledWith("local-host");
+  });
+
   it("app_settings_button_revokes_devices_and_exports_diagnostics", async () => {
     const base = createFakeClient();
     const listTokens = vi.fn(async () => [
