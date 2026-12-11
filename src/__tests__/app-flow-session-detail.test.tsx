@@ -1178,6 +1178,67 @@ describe("session detail live state and assistant output", () => {
     }
   });
 
+  it("remembers the live work fold disclosure per conversation", async () => {
+    const user = userEvent.setup();
+    const client = createFakeClient();
+    liveFixture(client);
+    seedThread(client, {
+      thread_id: "thread-quiet",
+      title: "Quiet thread",
+      status: "idle",
+    });
+    client.http.listThreads.mockResolvedValue([
+      thread({
+        thread_id: "thread-live",
+        title: "Live status",
+        status: "working",
+      }),
+      thread({
+        thread_id: "thread-quiet",
+        title: "Quiet thread",
+        status: "idle",
+      }),
+    ]);
+
+    renderApp(client);
+    await openThread("Live status");
+    const liveSummary = async (): Promise<HTMLElement> =>
+      waitFor(() => {
+        const element = document.querySelector("[data-work-log-summary]");
+        expect(element).not.toBeNull();
+        return element as HTMLElement;
+      });
+
+    // The live fold opens by default while it carries tool calls.
+    let summary = await liveSummary();
+    expect(summary).toHaveAttribute("aria-expanded", "true");
+    expect(
+      document.querySelector('[data-tool-call-id="live-tool"]'),
+    ).not.toBeNull();
+
+    await user.click(summary);
+    expect(summary).toHaveAttribute("aria-expanded", "false");
+    expect(
+      document.querySelector('[data-tool-call-id="live-tool"]'),
+    ).toBeNull();
+
+    // Leaving for another conversation and returning restores the choice.
+    await openThread("Quiet thread");
+    expect(document.querySelector("[data-work-log-summary]")).toBeNull();
+    await openThread("Live status");
+    summary = await liveSummary();
+    expect(summary).toHaveAttribute("aria-expanded", "false");
+    expect(
+      document.querySelector('[data-tool-call-id="live-tool"]'),
+    ).toBeNull();
+
+    await user.click(summary);
+    expect(summary).toHaveAttribute("aria-expanded", "true");
+    expect(
+      document.querySelector('[data-tool-call-id="live-tool"]'),
+    ).not.toBeNull();
+  });
+
   it("AC-012 stop controls stay actionable and the status explains stopping", async () => {
     const user = userEvent.setup();
     const client = createFakeClient();

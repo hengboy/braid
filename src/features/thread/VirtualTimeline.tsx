@@ -43,6 +43,13 @@ export type VirtualTimelineProps = {
   scrollToBottomRequest?: number;
   approvals?: Approval[];
   hot?: TurnHotSnapshot | null;
+  /**
+   * Reader's disclosure choice for this conversation's live `Working for`
+   * fold, remembered by the workspace across thread switches.
+   */
+  liveWorkFoldExpanded?: boolean;
+  /** Records the reader's live `Working for` disclosure choice. */
+  onLiveWorkFoldExpandedChange?: (expanded: boolean) => void;
   onCommand?: (command: Record<string, unknown>) => unknown;
   onGetBlob?: (sha256: string) => Promise<Blob>;
   /** Reads one file of the thread workspace as raw bytes. */
@@ -727,6 +734,8 @@ export function VirtualTimeline({
   scrollToBottomRequest = 0,
   approvals = [],
   hot,
+  liveWorkFoldExpanded,
+  onLiveWorkFoldExpandedChange,
   onCommand,
   onGetBlob,
   onGetWorkspaceFile,
@@ -1158,6 +1167,7 @@ export function VirtualTimeline({
         <div className="flex flex-col gap-2 py-2">
           {hot.reasoning ? <LiveThinking reasoning={hot.reasoning} /> : null}
           <WorkLog
+            key={hot.turn_id}
             tools={hot.active_tools}
             getBlob={onGetBlob}
             onOpenDiff={onOpenDiff}
@@ -1165,7 +1175,10 @@ export function VirtualTimeline({
             onOpenToolCall={onOpenToolCall}
             onOpenBlob={onOpenBlob}
             startedAt={runningTurn?.started_at ?? null}
-            defaultExpanded={hot.active_tools.length > 0}
+            defaultExpanded={
+              liveWorkFoldExpanded ?? hot.active_tools.length > 0
+            }
+            onExpandedChange={onLiveWorkFoldExpandedChange}
             live
           />
           {hot.text ? (

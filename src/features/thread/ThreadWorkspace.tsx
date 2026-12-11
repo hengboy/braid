@@ -369,6 +369,13 @@ export function ThreadWorkspace({
   const [questionErrors, setQuestionErrors] = useState<Record<string, string>>(
     {},
   );
+  /**
+   * Live `Working for` fold disclosure the reader chose, kept per conversation
+   * so switching threads away and back restores the same state.
+   */
+  const [liveWorkFoldExpanded, setLiveWorkFoldExpanded] = useState<
+    Record<string, boolean>
+  >({});
   const titleInputRef = useRef<HTMLInputElement>(null);
   /** Set by Escape so the input's blur does not commit the abandoned draft. */
   const cancellingTitleEdit = useRef(false);
@@ -932,6 +939,13 @@ export function ThreadWorkspace({
             turns={turns}
             approvals={parentApprovals}
             hot={hot}
+            liveWorkFoldExpanded={liveWorkFoldExpanded[thread.thread_id]}
+            onLiveWorkFoldExpandedChange={(expanded) =>
+              setLiveWorkFoldExpanded((current) => ({
+                ...current,
+                [thread.thread_id]: expanded,
+              }))
+            }
             onCommand={onCommand}
             onGetBlob={onGetBlob}
             onGetWorkspaceFile={onGetWorkspaceFile}

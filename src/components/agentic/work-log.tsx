@@ -44,6 +44,11 @@ export type WorkLogProps = {
   status?: string;
   /** Starts expanded; the live work log uses this, persisted turns do not. */
   defaultExpanded?: boolean;
+  /**
+   * Reports the reader's disclosure choice so the parent can remember it for
+   * this conversation and restore it on the next mount.
+   */
+  onExpandedChange?: (expanded: boolean) => void;
   /** Live active stream mode: keeps the running tool rows lightweight. */
   live?: boolean;
 };
@@ -597,6 +602,7 @@ export function WorkLog({
   finishedAt,
   status,
   defaultExpanded = false,
+  onExpandedChange,
   live = false,
 }: WorkLogProps) {
   const [expanded, setExpanded] = useState(defaultExpanded);
@@ -667,7 +673,9 @@ export function WorkLog({
           className="group/work-fold flex min-w-0 flex-1 items-center gap-1.5 rounded-md px-1 py-0.5 text-left text-sm leading-relaxed text-muted-foreground tabular-nums transition-colors hover:text-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-focus/70"
           onClick={() => {
             if (expandable) {
-              setExpanded((current) => !current);
+              const next = !expanded;
+              setExpanded(next);
+              onExpandedChange?.(next);
             }
           }}
         >
