@@ -496,7 +496,7 @@ export function ThreadRow({
           multiSelected
             ? "bg-accent/15 ring-1 ring-accent/40"
             : selected
-              ? "bg-surface-muted/90"
+              ? "bg-surface-raised ring-1 ring-border-strong"
               : "hover:bg-surface-muted/55",
         )}
       >
