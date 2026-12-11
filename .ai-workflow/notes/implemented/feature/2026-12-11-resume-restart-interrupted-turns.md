@@ -12,7 +12,7 @@ A host restart ended every unfinished turn as `interrupted` and left it there un
 
 - After reconciliation commits and before the listener binds, the actor collects the newest interrupted turn of every unarchived thread. Each eligible turn is reset to `preparing` under its original turn id, ordinal and persisted user message in its own transaction, which commits `turn_started` and `thread_updated`; the thread becomes `preparing` while its held queue stays held. The provider dispatch then runs in a background task, so a slow CLI never delays host bind or the serial command path.
 - A turn that had started (`started_at` present and a persisted provider session) is dispatched once more on that provider session with one host-restart continuation prompt, and its persisted attachments are not re-sent because the provider already received them. A turn the provider never started is dispatched with its original message and attachments, because the provider never saw the request.
-- Only the thread's newest ordinal is eligible. Archived threads, threads whose workspace is no longer active, rolled-back turns, and interrupted turns that a later turn already superseded are skipped and keep the terminal `interrupted` state for the operator to decide.
+- Only the thread's newest non-queued ordinal is eligible, because a queued turn is a future message rather than work that already ran. Archived threads, threads whose workspace is no longer active, rolled-back turns, and interrupted turns that a later turn already superseded are skipped and keep the terminal `interrupted` state for the operator to decide.
 
 ## Alternatives considered
 

@@ -12,7 +12,7 @@ Status: implemented
 
 - 对账提交后、监听器绑定前，actor 收集每个未归档线程中最新被中断的轮次。每个符合条件的轮次都会在各自的事务中按原始 turn id、ordinal 与已持久化用户消息重置为 `preparing`，并提交 `turn_started` 与 `thread_updated`；线程变为 `preparing`，其被保持的队列继续保持。随后 provider 派发在后台任务中执行，因此缓慢的 CLI 不会拖延宿主绑定或串行命令路径。
 - 已开始的轮次（`started_at` 存在且有已持久化的 provider 会话）会在该 provider 会话上再派发一次，并只带一条宿主重启续跑提示；其已持久化附件不会重发，因为 provider 已经收到过。provider 从未开始的轮次则用原始消息与附件派发，因为 provider 从未收到过该请求。
-- 只有线程中最大的 ordinal 符合条件。已归档线程、工作区已不再活跃的线程、已回滚的轮次，以及已被后续轮次取代的中断轮次都会跳过，并保留终态 `interrupted` 供操作者决定。
+- 只有线程中最大的非排队 ordinal 符合条件，因为排队轮次是未来消息而不是已经运行过的工作。已归档线程、工作区已不再活跃的线程、已回滚的轮次，以及已被后续轮次取代的中断轮次都会跳过，并保留终态 `interrupted` 供操作者决定。
 
 ## Alternatives considered
 

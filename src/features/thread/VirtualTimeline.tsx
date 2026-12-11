@@ -40,7 +40,8 @@ export type VirtualTimelineProps = {
   hot?: TurnHotSnapshot | null;
   /**
    * Reader's disclosure choice for this conversation's live `Working for`
-   * fold, remembered by the workspace across thread switches.
+   * fold. Absent means the fold starts collapsed; `true` reopens it because
+   * the reader expanded it when this conversation was last shown.
    */
   liveWorkFoldExpanded?: boolean;
   /** Records the reader's live `Working for` disclosure choice. */
@@ -1055,9 +1056,9 @@ export function VirtualTimeline({
             onOpenToolCall={onOpenToolCall}
             onOpenBlob={onOpenBlob}
             startedAt={runningTurn?.started_at ?? null}
-            defaultExpanded={
-              liveWorkFoldExpanded ?? hot.active_tools.length > 0
-            }
+            // Starts collapsed; only a remembered "expanded" choice from the
+            // reader reopens it when this conversation is entered again.
+            defaultExpanded={liveWorkFoldExpanded ?? false}
             onExpandedChange={onLiveWorkFoldExpandedChange}
             live
           />

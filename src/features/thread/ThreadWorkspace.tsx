@@ -1067,6 +1067,7 @@ export function ThreadWorkspace({
                 key={thread.thread_id}
                 hostName={contextHostName}
                 hostStatus={hostStatus}
+                workspace={hiddenSpace ? null : workspace}
                 turns={turns}
                 subagents={subagents}
                 onOpenSubagent={openSubagentFromPanel}

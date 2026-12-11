@@ -426,6 +426,9 @@ describe("Braid workbench app flow — part 3", () => {
     renderApp(client);
 
     await openThread("Auth refactor");
+    // The live work fold starts collapsed, so expand it before reaching the
+    // spilled output entry it holds.
+    await user.click(await screen.findByRole("button", { name: /^Working/ }));
     await user.click(
       await screen.findByRole("button", { name: "Expand output" }),
     );
