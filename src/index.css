@@ -2,7 +2,9 @@
 
 /*
  * Workbench design tokens. Every value is an OKLCH color so surfaces, borders,
- * status colors and focus rings stay perceptually even across the dark theme.
+ * status colors and focus rings stay perceptually even in both themes.
+ * The `@theme` block below holds the dark palette as the default; the light
+ * palette overrides it through `data-theme="light"` on the document element.
  * The status tokens are what `bg-success`, `text-warning` and `bg-danger`
  * resolve to, and the foreground/muted pairs stay legible on every surface.
  */
@@ -24,6 +26,7 @@
   --color-danger: oklch(0.72 0.17 25);
   --color-danger-surface: oklch(0.3 0.055 25);
   --color-focus: oklch(0.72 0.11 255);
+  --color-scrim: oklch(0 0 0 / 0.7);
   --radius-card: 0.75rem;
   --font-sans:
     -apple-system, BlinkMacSystemFont, "Inter Variable", "Inter", "Segoe UI",
@@ -34,6 +37,57 @@
   --text-2xs: 0.6875rem;
   --text-3xs: 0.625rem;
   --font-size-code: 0.8125rem;
+}
+
+/*
+ * Light palette. These declarations are intentionally unlayered: Tailwind
+ * emits the `@theme` tokens into its own layer, and an unlayered rule wins.
+ */
+:root[data-theme="light"] {
+  color-scheme: light;
+  --color-background: oklch(0.985 0.002 255);
+  --color-surface: oklch(0.967 0.003 255);
+  --color-surface-muted: oklch(0.94 0.004 255);
+  --color-surface-raised: oklch(0.999 0 0);
+  --color-border: oklch(0.905 0.004 255);
+  --color-border-strong: oklch(0.79 0.006 255);
+  --color-foreground: oklch(0.26 0.006 255);
+  --color-muted-foreground: oklch(0.51 0.008 255);
+  --color-accent: oklch(0.55 0.15 255);
+  --color-accent-foreground: oklch(0.99 0.002 255);
+  --color-success: oklch(0.5 0.12 155);
+  --color-success-surface: oklch(0.94 0.045 155);
+  --color-warning: oklch(0.55 0.11 82);
+  --color-warning-surface: oklch(0.95 0.05 82);
+  --color-danger: oklch(0.55 0.17 25);
+  --color-danger-surface: oklch(0.95 0.04 25);
+  --color-focus: oklch(0.55 0.14 255);
+  --color-scrim: oklch(0.2 0.01 255 / 0.4);
+}
+
+/* Mirrors the light block above for the paint before `data-theme` is set. */
+@media (prefers-color-scheme: light) {
+  :root:not([data-theme]) {
+    color-scheme: light;
+    --color-background: oklch(0.985 0.002 255);
+    --color-surface: oklch(0.967 0.003 255);
+    --color-surface-muted: oklch(0.94 0.004 255);
+    --color-surface-raised: oklch(0.999 0 0);
+    --color-border: oklch(0.905 0.004 255);
+    --color-border-strong: oklch(0.79 0.006 255);
+    --color-foreground: oklch(0.26 0.006 255);
+    --color-muted-foreground: oklch(0.51 0.008 255);
+    --color-accent: oklch(0.55 0.15 255);
+    --color-accent-foreground: oklch(0.99 0.002 255);
+    --color-success: oklch(0.5 0.12 155);
+    --color-success-surface: oklch(0.94 0.045 155);
+    --color-warning: oklch(0.55 0.11 82);
+    --color-warning-surface: oklch(0.95 0.05 82);
+    --color-danger: oklch(0.55 0.17 25);
+    --color-danger-surface: oklch(0.95 0.04 25);
+    --color-focus: oklch(0.55 0.14 255);
+    --color-scrim: oklch(0.2 0.01 255 / 0.4);
+  }
 }
 
 @layer base {

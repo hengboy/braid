@@ -5,11 +5,13 @@ import type {
   ProviderUpdateCheck,
   UpdateJob,
 } from "@braid/protocol-ts";
+import { type LucideIcon, Monitor, Moon, Sun } from "lucide-react";
 import { useCallback, useEffect, useRef, useState } from "react";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import { Dialog } from "@/components/ui/dialog";
 import { failureOr } from "@/lib/errors";
+import type { ThemePreference } from "@/lib/theme";
 import { ProviderSettingsPanel } from "./ProviderSettingsPanel";
 
 export type HostSettingsDialogProps = {
@@ -51,7 +53,22 @@ export type HostSettingsDialogProps = {
   ) => Promise<void> | void;
   /** Moves focus to this project's card when the dialog opens. */
   focusedProjectId?: string | null;
+  /** Persisted appearance preference; defaults to following the system. */
+  themePreference?: ThemePreference;
+  /** Applies a new appearance preference. */
+  onThemePreferenceChange?: (preference: ThemePreference) => void;
 };
+
+/** Appearance choices in display order, each with its decorative icon. */
+const APPEARANCE_OPTIONS: readonly {
+  value: ThemePreference;
+  label: string;
+  icon: LucideIcon;
+}[] = [
+  { value: "system", label: "System", icon: Monitor },
+  { value: "light", label: "Light", icon: Sun },
+  { value: "dark", label: "Dark", icon: Moon },
+];
 
 /** Human-readable text for a failed device or diagnostics request. */
 /** Grace period before a finished download releases its object URL. */
@@ -108,6 +125,8 @@ export function HostSettingsDialog({
   projects = [],
   onToggleAutoWorktree,
   focusedProjectId,
+  themePreference = "system",
+  onThemePreferenceChange,
 }: HostSettingsDialogProps) {
   const [loaded, setLoaded] = useState<AuthTokenInfo[] | null>(null);
   const [loading, setLoading] = useState(false);
@@ -309,6 +328,33 @@ export function HostSettingsDialog({
       className="w-[640px] max-w-[92vw] max-h-[85vh] overflow-y-auto"
     >
       <div className="flex flex-col gap-4">
+        <section className="flex flex-col gap-2">
+          <h3 className="text-xs font-semibold tracking-wide text-foreground uppercase">
+            Appearance
+          </h3>
+          <div
+            role="toolbar"
+            aria-label="Appearance"
+            className="grid grid-cols-3 gap-1 rounded-md border border-border bg-surface p-1"
+          >
+            {APPEARANCE_OPTIONS.map(({ value, label, icon: Icon }) => (
+              <button
+                key={value}
+                type="button"
+                aria-pressed={themePreference === value}
+                aria-label={label}
+                className="inline-flex items-center justify-center gap-1.5 rounded-sm border border-transparent px-2 py-1.5 text-xs font-medium text-muted-foreground transition-colors hover:bg-surface-muted hover:text-foreground focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-focus aria-pressed:border-border aria-pressed:bg-surface-raised aria-pressed:text-foreground aria-pressed:shadow-sm"
+                onClick={() => onThemePreferenceChange?.(value)}
+              >
+                <Icon className="size-3.5" aria-hidden="true" />
+                {label}
+              </button>
+            ))}
+          </div>
+          <p className="text-[0.65rem] text-muted-foreground">
+            System follows your computer's appearance setting.
+          </p>
+        </section>
         {checks !== undefined || availableProviders !== undefined ? (
           <ProviderSettingsPanel
             checks={checks ?? null}

@@ -100,6 +100,7 @@ import { useThreadCompletion } from "../features/thread/thread-completion";
 import { groupThreadsByProject } from "../features/thread/thread-sections";
 import { IssuesPanel, PullRequestsPanel, UsagePanel } from "../features/tools";
 import { describeError } from "../lib/errors";
+import { useTheme } from "../lib/theme";
 import type { TrayAction } from "../platform";
 import { getPlatform, platformMode } from "../platform";
 import { nextCommandId } from "./command-results";
@@ -502,6 +503,7 @@ export function App({ client, manager }: AppProps) {
   const authRequiredThreads = hostSnapshot.authRequired.map(named);
 
   const { macTitlebar } = useDesktopEnvironment(manager, totalPendingApprovals);
+  const theme = useTheme();
 
   /** Sidebar panel handle, so a double-click can restore the default width. */
   const sidebarPanelRef = usePanelRef();
@@ -1993,7 +1995,7 @@ export function App({ client, manager }: AppProps) {
           {drawerBody ? (
             <>
               <div
-                className="absolute inset-0 z-20 bg-black/60 backdrop-blur-sm"
+                className="absolute inset-0 z-20 bg-scrim backdrop-blur-sm"
                 onClick={toggleDrawer}
                 aria-hidden="true"
               />
@@ -2005,7 +2007,7 @@ export function App({ client, manager }: AppProps) {
           {sidebarVisible ? (
             <>
               <div
-                className="absolute inset-0 z-30 bg-black/60 backdrop-blur-sm"
+                className="absolute inset-0 z-30 bg-scrim backdrop-blur-sm"
                 onClick={() => setSidebarOpen(false)}
                 aria-hidden="true"
               />
@@ -2196,6 +2198,8 @@ export function App({ client, manager }: AppProps) {
         projects={knownProjects}
         focusedProjectId={focusedProjectId}
         onToggleAutoWorktree={toggleAutoWorktree}
+        themePreference={theme.preference}
+        onThemePreferenceChange={theme.setPreference}
         onClose={() => {
           setSettingsOpen(false);
           setFocusedProjectId(null);

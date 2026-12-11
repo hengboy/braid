@@ -15,11 +15,15 @@ import { createRoot } from "react-dom/client";
 import { App, type AppHostManager, type BraidClient } from "./app/App";
 import { AppProviders } from "./app/providers";
 import type { HostConnectionStatus, HostSwitcherHost } from "./features/hosts";
+import { initializeTheme, ThemeProvider } from "./lib/theme";
 import { getPlatform } from "./platform";
 import "./index.css";
 
 /** Delay between latency probes of one pooled host. */
 const LATENCY_PROBE_INTERVAL_MS = 30_000;
+
+// Applied before React mounts so the first paint already uses the stored theme.
+initializeTheme();
 
 /** Switcher status for one pooled connection. */
 function switcherStatus(
@@ -398,9 +402,15 @@ async function bootstrap(): Promise<void> {
 
   createRoot(container).render(
     <StrictMode>
-      <AppProviders>
-        <Workbench manager={manager} clientFor={clientFor} adapter={adapter} />
-      </AppProviders>
+      <ThemeProvider>
+        <AppProviders>
+          <Workbench
+            manager={manager}
+            clientFor={clientFor}
+            adapter={adapter}
+          />
+        </AppProviders>
+      </ThemeProvider>
     </StrictMode>,
   );
 

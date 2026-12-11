@@ -10,7 +10,15 @@ export type HighlightToken = {
   fontStyle?: number;
 };
 
-type HighlightRequest = { id: number; language: string; lines: string[] };
+/** Shiki theme family the worker highlights against. */
+export type HighlightTheme = "light" | "dark";
+
+type HighlightRequest = {
+  id: number;
+  language: string;
+  lines: string[];
+  theme: HighlightTheme;
+};
 
 type HighlightResponse =
   | { id: number; lines: HighlightToken[][] }
@@ -75,6 +83,7 @@ function getHighlightWorker(): Worker | null {
 export function requestHighlight(
   language: string,
   lines: string[],
+  theme: HighlightTheme,
 ): HighlightHandle {
   const activeWorker = lines.length > 0 ? getHighlightWorker() : null;
   if (!activeWorker) {
@@ -91,6 +100,7 @@ export function requestHighlight(
         id,
         language: highlightLanguage(language),
         lines,
+        theme,
       } satisfies HighlightRequest);
     } catch {
       pending.delete(id);

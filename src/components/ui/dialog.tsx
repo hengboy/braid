@@ -33,7 +33,7 @@ export function Dialog({
   return (
     <BaseDialog.Root open={open} onOpenChange={onOpenChange}>
       <BaseDialog.Portal>
-        <BaseDialog.Backdrop className="fixed inset-0 z-40 bg-black/70 backdrop-blur-sm" />
+        <BaseDialog.Backdrop className="fixed inset-0 z-40 bg-scrim backdrop-blur-sm" />
         <BaseDialog.Popup
           className={cn(
             "fixed top-1/2 left-1/2 z-50 w-80 -translate-x-1/2 -translate-y-1/2",

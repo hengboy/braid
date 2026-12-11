@@ -1,19 +1,22 @@
 /**
  * Syntax highlighting worker shared by assistant code blocks and the review
  * drawer. Shiki runs off the main thread on its JavaScript regex engine, so the
- * worker ships no WebAssembly, and the theme and each grammar arrive as separate
- * dynamic imports the first time a block asks for them. The answer is a plain
- * token list rather than HTML so the renderer stays the only place that writes
- * markup.
+ * worker ships no WebAssembly, and the light and dark themes and each grammar
+ * arrive as separate dynamic imports the first time a block asks for them. The
+ * answer is a plain token list rather than HTML so the renderer stays the only
+ * place that writes markup.
  */
 import type { HighlighterCore, LanguageRegistration } from "shiki/core";
 import { createHighlighterCore } from "shiki/core";
 import { createJavaScriptRegexEngine } from "shiki/engine/javascript";
 
+type HighlightTheme = "light" | "dark";
+
 type HighlightRequest = {
   id: number;
   language: string;
   lines: string[];
+  theme: HighlightTheme;
 };
 
 type HighlightToken = { content: string; color?: string; fontStyle?: number };
@@ -29,7 +32,10 @@ type WorkerScope = {
 
 const scope = self as unknown as WorkerScope;
 
-const THEME = "github-dark-default";
+const THEMES = {
+  dark: "github-dark-default",
+  light: "github-light-default",
+} as const;
 
 /**
  * Grammars that ship as their own chunk, keyed by the language id a caller
@@ -75,7 +81,10 @@ function getCore(): Promise<HighlighterCore> {
   if (!corePromise) {
     corePromise = createHighlighterCore({
       engine: createJavaScriptRegexEngine(),
-      themes: [() => import("shiki/themes/github-dark-default.mjs")],
+      themes: [
+        () => import("shiki/themes/github-dark-default.mjs"),
+        () => import("shiki/themes/github-light-default.mjs"),
+      ],
     });
   }
   return corePromise;
@@ -113,7 +122,7 @@ async function highlight(
   }
   const result = core.codeToTokens(request.lines.join("\n"), {
     lang: language ?? "text",
-    theme: THEME,
+    theme: request.theme === "light" ? THEMES.light : THEMES.dark,
   });
   return result.tokens.map((line) =>
     line.map((token) => ({

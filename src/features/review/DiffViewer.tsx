@@ -25,6 +25,7 @@ import { Button } from "@/components/ui/button";
 import { Dialog } from "@/components/ui/dialog";
 import { type HighlightToken, requestHighlight } from "@/lib/code-highlight";
 import { describeError } from "@/lib/errors";
+import { useResolvedTheme } from "@/lib/theme";
 import { cn } from "@/lib/utils";
 
 /** Structural host client the review surfaces depend on. */
@@ -56,6 +57,7 @@ function useHighlightedLines(
   lines: string[],
 ): HighlightToken[][] | null {
   const [tokens, setTokens] = useState<HighlightToken[][] | null>(null);
+  const resolved = useResolvedTheme();
   const key = useMemo(() => lines.join("\n"), [lines]);
 
   useEffect(() => {
@@ -63,7 +65,7 @@ function useHighlightedLines(
     if (key.length === 0) {
       return;
     }
-    const request = requestHighlight(language, lines);
+    const request = requestHighlight(language, lines, resolved);
     let cancelled = false;
     void request.result.then((rows) => {
       if (!cancelled && rows) {
@@ -74,7 +76,7 @@ function useHighlightedLines(
       cancelled = true;
       request.cancel();
     };
-  }, [key, language, lines]);
+  }, [key, language, lines, resolved]);
 
   return tokens;
 }

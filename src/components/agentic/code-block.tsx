@@ -5,6 +5,7 @@ import {
   type HighlightToken,
   requestHighlight,
 } from "../../lib/code-highlight";
+import { useResolvedTheme } from "../../lib/theme";
 import { cn } from "../../lib/utils";
 import { Button } from "../ui/button";
 
@@ -67,6 +68,7 @@ export function HighlightedCode({
   className?: string;
 }) {
   const [tokens, setTokens] = useState<HighlightToken[][] | null>(null);
+  const resolved = useResolvedTheme();
   const source = useMemo(() => code.replace(/\n$/, ""), [code]);
 
   useEffect(() => {
@@ -74,7 +76,7 @@ export function HighlightedCode({
     if (!language.trim() || !source) {
       return;
     }
-    const request = requestHighlight(language, source.split("\n"));
+    const request = requestHighlight(language, source.split("\n"), resolved);
     let cancelled = false;
     void request.result.then((lines) => {
       if (!cancelled && lines) {
@@ -85,7 +87,7 @@ export function HighlightedCode({
       cancelled = true;
       request.cancel();
     };
-  }, [language, source]);
+  }, [language, source, resolved]);
 
   return (
     <code className={cn("font-mono", className)}>
@@ -115,6 +117,7 @@ export function CodeBlock({
   const [copyState, setCopyState] = useState<CopyState>("idle");
   const [tokens, setTokens] = useState<HighlightToken[][] | null>(null);
   const resetTimerRef = useRef<number | null>(null);
+  const resolved = useResolvedTheme();
   const source = useMemo(() => code.replace(/\n$/, ""), [code]);
   const label = title?.trim() || codeLanguageLabel(language);
 
@@ -131,7 +134,7 @@ export function CodeBlock({
     if (!language.trim()) {
       return;
     }
-    const request = requestHighlight(language, source.split("\n"));
+    const request = requestHighlight(language, source.split("\n"), resolved);
     let cancelled = false;
     void request.result.then((lines) => {
       if (!cancelled && lines) {
@@ -142,7 +145,7 @@ export function CodeBlock({
       cancelled = true;
       request.cancel();
     };
-  }, [language, source]);
+  }, [language, source, resolved]);
 
   const copy = () => {
     const clipboard =
