@@ -18,7 +18,9 @@
   反之选择选项会清空输入。provider 显式 `isOther: false` 且存在选项时隐藏该行；没有任何选项的题目
   仍保留输入行，否则无法作答。
 - 已解决的问题不再出现在顶部单独的回答组件里，而是在时间线中渲染为读者自己的用户气泡
-  （`data-message-author="user"`、`data-question-reply`），题干以弱化小字置于答案上方。
+  （`data-message-author="user"`、`data-question-reply`），题干以弱化小字置于答案上方。气泡位于该轮
+  末尾、助手输出之下；运行中轮次的回答则作为独立一行排在其实时输出之后，因此回答始终留在读者刚
+  提交的位置，轮次结束时也不会移动。
 
 ## Consequences
 

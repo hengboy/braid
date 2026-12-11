@@ -303,6 +303,8 @@ function buildRows(
     pending.push({ createdAt: turn.created_at, row });
   }
   flush();
+  /** Answers of the running turn, rendered under its live output. */
+  const liveAnswers: Activity[] = [];
   for (const activity of activities) {
     if (
       !surfacesActivity(activity) ||
@@ -313,6 +315,18 @@ function buildRows(
     seenActivityIds.add(activity.activity_id);
     const target = activity.turn_id ? byTurn.get(activity.turn_id) : undefined;
     if (target) {
+      // The live output of this turn renders in its own row below every
+      // committed turn. An answer given while it is still running therefore
+      // belongs after that output: above it the reply would sit over the work
+      // log, away from where the reader just answered.
+      if (
+        hot &&
+        activity.kind === "user_question" &&
+        activity.turn_id === hot.turn_id
+      ) {
+        liveAnswers.push(activity);
+        continue;
+      }
       target.activities.push(activity);
       continue;
     }
@@ -343,6 +357,13 @@ function buildRows(
   if (hot) {
     rows.push({ type: "hot" });
   }
+  // The running turn owns the newest row, so an answer it received stays the
+  // last thing the reader sees right after submitting it.
+  rows.push(
+    ...liveAnswers.map(
+      (activity): TimelineRow => ({ type: "activity", activity }),
+    ),
+  );
   return rows;
 }
 

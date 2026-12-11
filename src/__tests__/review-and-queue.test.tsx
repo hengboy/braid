@@ -945,6 +945,84 @@ describe("review workbench, queue and attachments", () => {
     }
   });
 
+  it("keeps an answered question at the end of its turn, below the assistant output", () => {
+    const answer: Activity = {
+      activity_id: "act-answer",
+      thread_id: "thread-1",
+      turn_id: "turn-1",
+      kind: "user_question",
+      summary: "Answered 1 question",
+      payload: {
+        questions: [{ id: "env", text: "Which environment?", answer: "prod" }],
+        answers: ["prod"],
+      },
+      created_at: 3,
+    };
+
+    const { rerender } = render(
+      <Timeline
+        turns={[turnFixture({ assistant_message: "deployed to prod" })]}
+        activities={[answer]}
+      />,
+    );
+    const reply = document.querySelector(
+      "[data-question-reply]",
+    ) as HTMLElement | null;
+    expect(
+      reply,
+      "the answer renders as the reader's reply bubble",
+    ).not.toBeNull();
+    const prompt = screen.getByText("prompt 0");
+    const assistant = screen.getByText("deployed to prod");
+    // The answer is the reader's own message, so it comes after the prompt and
+    // after the assistant output that asked the question, at the end of the
+    // turn rather than inside the assistant bubble.
+    expect(
+      (reply as HTMLElement).compareDocumentPosition(prompt) &
+        Node.DOCUMENT_POSITION_PRECEDING,
+    ).toBeTruthy();
+    expect(
+      (reply as HTMLElement).compareDocumentPosition(assistant) &
+        Node.DOCUMENT_POSITION_PRECEDING,
+    ).toBeTruthy();
+
+    // While the turn is still streaming the answer follows the live output
+    // too, so it stays the last thing the reader sees after submitting it and
+    // its place does not change when the turn completes.
+    rerender(
+      <Timeline
+        turns={[
+          turnFixture({
+            status: "running",
+            finished_at: null,
+            assistant_message: null,
+          }),
+        ]}
+        activities={[answer]}
+        hot={{
+          turn_id: "turn-1",
+          delta_seq: 1,
+          base_seq: 0,
+          text: "working on it",
+          reasoning: "",
+          active_tools: [],
+          approx_bytes: 10,
+          overflow_blob_sha256: null,
+          overflow_truncated: false,
+        }}
+      />,
+    );
+    const liveReply = document.querySelector(
+      "[data-question-reply]",
+    ) as HTMLElement | null;
+    expect(liveReply).not.toBeNull();
+    expect(
+      (liveReply as HTMLElement).compareDocumentPosition(
+        screen.getByText("working on it"),
+      ) & Node.DOCUMENT_POSITION_PRECEDING,
+    ).toBeTruthy();
+  });
+
   it("reveals the newest row on a thread switch or an accepted send", () => {
     const turns = [
       turnFixture({

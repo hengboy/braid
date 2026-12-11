@@ -218,7 +218,8 @@ directly with `referrerPolicy="no-referrer"` under the desktop `img-src 'self' d
 policy; Braid does not proxy it, so the remote origin still sees the reader's request without a
 referrer. A structured question answers one field at a time, each offered option on its own numbered row
 with a recommendation mark and a final custom-answer row, and a resolved question becomes the reader's
-own reply bubble in the conversation.
+own reply bubble at the end of that turn, below the assistant output, so it stays where the reader
+answered instead of jumping when the turn finishes.
 
 A subagent is a parent-stream projection, not a child thread: its run summary rides the parent
 snapshot, its ordered items are read through `subagent_history`, its progress is a snapshot string
