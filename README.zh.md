@@ -76,7 +76,7 @@ Braid 以「一台机器一个宿主」为单位，而桌面工作台可以联�
 | 约束 | 落点 |
 | --- | --- |
 | 持久化状态只有一个写入者 | `braid-core` 在单个 SQLite 事务里应用每条命令 |
-| 智能体工作不可重试 | `ActiveRunSupervisor` 让轮次至多执行一次；崩溃后以 `interrupted` 收尾 |
+| 每个 provider 运行至多执行一次 | `ActiveRunSupervisor` 将崩溃轮次收尾为 `interrupted`；宿主随后在已持久化的 provider 会话上恢复该线程最新的轮次 |
 | 线协议只有一个权威来源 | `braid-protocol` 定义，`packages/protocol-ts` 由生成得到 |
 | 传输层不持有状态 | `braid-server` 只做翻译与校验，从不持久化 |
 | 内存占用有上限 | `ActiveTurnBuffer` 把单个轮次限制在 4 MiB，溢出写入 blob |
@@ -113,7 +113,7 @@ Braid 以「一台机器一个宿主」为单位，而桌面工作台可以联�
 | 组件 | 模块 | 职责 | 不变量 |
 | --- | --- | --- | --- |
 | 串行 actor | `braid-core/src/runtime/orchestrator.rs` | 在同一条有序路径上应用命令与 provider 事件 | 每条命令一个事务，覆盖回执、事件与投影 |
-| 轮次监管 | `braid-core/src/runtime/supervisor.rs` | 启动、steer、取消并应答运行中的 provider 轮次 | 至多一次，崩溃后绝不重放 |
+| 轮次监管 | `braid-core/src/runtime/supervisor.rs` | 启动、steer、取消并应答运行中的 provider 轮次 | 每个 provider 运行至多一次；启动恢复在已持久化会话上重新派发最新的崩溃轮次 |
 | 轮次缓冲区 | `braid-core/src/runtime/hot_buffer.rs` | 持有进行中的文本、推理与工具进度 | 4 MiB 上限、256 KiB 工具溢写、64 KiB 尾部窗口 |
 | 事件总线 | `braid-core/src/runtime/event_bus.rs` | 为订阅方排序已提交事件与瞬时事件 | 先订阅后快照，不丢帧也不重复帧 |
 | 审批路由 | `braid-core/src/runtime/approval_router.rs` | 唤醒阻塞在人工决策上的轮次 | 首个决策生效，重复应答无副作用 |
@@ -353,7 +353,7 @@ provider 会话时上报 `supports_session_fork`。OpenCode 上报全部五项�
 | 事件流断档 | 收到 `thread_resync_required`，客户端从 `lastSeq` 重新订阅 |
 | 套接字断开 | 从 1 s 到 30 s 的指数退避重连，成功后重新 `session.hello` |
 | provider 中途静默退出 | 流式看门狗判定该轮次失败，且绝不自动重放 |
-| 宿主重启 | 未完成轮次在监听器绑定前转为 `interrupted` |
+| 宿主重启 | 未完成轮次在监听器绑定前转为 `interrupted`，随后在 provider 会话上恢复每个可恢复线程的最新轮次 |
 | 副作用失败 | 带租约的有限重试，之后进入 `dead_letter` |
 
 ## 环境要求
@@ -477,14 +477,15 @@ cargo tauri build                                # 需要 Tauri CLI
   并为需要关注的智能体显示独立的危险圆点。
 
 - **按项目分组。** `src/features/thread/thread-sections.ts` 导出 `buildProjectGroups`，按宿主的项目
-  显示顺序为每个可见项目返回一个 `ProjectGroup`，并附带全局的进行中列表与归档列表。每个既未归档
-  也未进行中的线程出现在其所属项目下，组内置顶优先、其余按最新活动优先；
+  显示顺序为每个可见项目返回一个 `ProjectGroup`，并附带全局的置顶列表、进行中列表与归档列表。置顶
+  会话离开其所属项目，统一进入滚动区顶部的固定 Pinned 分组并按最新置顶优先；未归档、未置顶且未进行中
+  的线程出现在其所属项目下，按最新活动优先；
   No Project 仅在其拥有已列出会话时排在最后，没有已列出会话的项目仍保留标题与一行空状态。每个项目
   表头无前置折叠箭头，显示 `ProjectBadge`（No Project 为虚线文件夹）、计数、最高优先级状态点、
   同名不同路径的最短父目录消歧，以及悬浮/聚焦时的 `New thread` 与 `Project actions` 操作；折叠状态
   持久化到 `braid.preferences.sidebar.collapsedProjects` 并在切换宿主时重置。点击已折叠的表头会
   将该项设为下一次 New Thread 的目标并展开，点击已展开的表头仅收起，任何表头点击都不会打开会话。
-  分组内的活跃卡片省略重复的项目标题行，而跨项目的 Working 与 Archived 保留完整三行卡片；每张卡片的
+  分组内的活跃卡片省略重复的项目标题行，而跨项目的 Pinned、Working 与 Archived 保留完整三行卡片；每张卡片的
   悬浮详情卡都会显示分支（包含 No Project），并将模型与推理强度分开两行显示。Archived 默认收起，
   展开后先显示 10 行，每次 **Show more** 再显示 25 行，并在折叠后保留已展开的行数。
 - **固定归档区与全局进行中分组。** Archived
@@ -492,8 +493,8 @@ cargo tauri build                                # 需要 Tauri CLI
   控件，其行在标题上方、于有界滚动区内展开。其行保留取消归档、重命名、复制、删除、多选、拖拽与单个
   或批量上下文菜单，该分组仍然接受归档拖放。所有进行中的轮次，以及被宿主重启中断的会话，都会离开其
   项目进入滚动区底部的 `Working` 分组并在重启后仍留在那里：被中断的卡片显示灰调的 `Interrupted`
-  标记（标题为 `Host restarted during this run`），并保持原位直到下一条消息开启新的轮次，其工作
-  绝不会被自动重放。
+  标记（标题为 `Host restarted during this run`），并保持原位直到宿主把该轮次恢复为 `preparing`；
+  若该轮次无法自动恢复，则等待下一条消息开启新的轮次。
 - **持久排列。** `thread_pin` 与 `thread_unpin` 写入或清除迁移
   `0006_thread_arrangement.sql` 带来的可空 `pinned_at` 列，`thread_archive` 与 `thread_unarchive`
   写入或清除 `0005_hidden_projects_and_thread_archives.sql` 的可空 `archived_at` 标记。置顶会拒绝
@@ -707,7 +708,10 @@ bash scripts/verify-protocol-ts.sh             # 检查漂移并做类型检查
   签名密钥；提交的配置不含二者，真实的签名下载/安装/重启冒烟仍是 CI 不覆盖的外部发布基础设施缺口。
 - 侧边栏搜索是对标题与已持久化轮次文本的有界 `LIKE` 读取（至多 50 行），不是全文搜索。用量最多覆盖
   最近 365 天。拉取请求与议题页需要已登录的 `gh` 与 GitHub 远端，否则显示明确的不可用状态。
-- 崩溃恢复对未完成轮次有意采取有损策略：它们变为 `interrupted`，只能由用户显式恢复。
+- 崩溃恢复保留未完成轮次已持久化的消息、附件与 provider 会话：轮次先在监听器绑定前变为
+  `interrupted`，随后宿主自动恢复每个未归档且工作区仍活跃的线程中最新被中断的轮次——已开始的
+  轮次只收到一条续跑提示，尚未开始的轮次则重放原始消息；已归档线程、非活跃工作区、已回滚的轮次以及
+  已被后续轮次取代的旧轮次保持 `interrupted`，等待操作者决定。
 - `src-tauri/gen/` 在构建期生成，不纳入版本控制。
 
 ## 文档索引

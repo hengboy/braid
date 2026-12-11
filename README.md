@@ -92,7 +92,7 @@ shape follows from five constraints:
 | Constraint | Where it lands |
 | --- | --- |
 | One writer owns persisted state | `braid-core` applies every command in one SQLite transaction |
-| Agent work is not retryable | `ActiveRunSupervisor` runs a turn at most once; a crash ends it as `interrupted` |
+| Agent work runs at most once per provider run | `ActiveRunSupervisor` ends a crashed turn as `interrupted`; the host then resumes the newest one on its persisted provider session |
 | The wire schema has one authority | `braid-protocol` defines it; `packages/protocol-ts` is generated |
 | The transport owns no state | `braid-server` translates and enforces, never persists |
 | Memory stays bounded | `ActiveTurnBuffer` caps a turn at 4 MiB and spills overflow to blobs |
@@ -131,7 +131,7 @@ it to the webview through one native IPC command, so it never reaches disk.
 | Component | Module | Responsibility | Invariant |
 | --- | --- | --- | --- |
 | Serial actor | `braid-core/src/runtime/orchestrator.rs` | applies commands and provider events on one ordered path | one transaction per command covering receipt, events and projections |
-| Run supervisor | `braid-core/src/runtime/supervisor.rs` | starts, steers, cancels and answers live provider turns | at most once, never replayed after a crash |
+| Run supervisor | `braid-core/src/runtime/supervisor.rs` | starts, steers, cancels and answers live provider turns | at most once per provider run; the startup resume pass re-dispatches the newest crashed turn on its persisted session |
 | Turn buffer | `braid-core/src/runtime/hot_buffer.rs` | holds in-flight text, reasoning and tool progress | 4 MiB cap, 256 KiB tool spill, 64 KiB trailing window |
 | Event bus | `braid-core/src/runtime/event_bus.rs` | sequences committed and transient events for subscribers | subscribe-before-snapshot, no missed or duplicated frame |
 | Approval router | `braid-core/src/runtime/approval_router.rs` | wakes a turn blocked on a human decision | first decision wins, duplicates are inert |
@@ -416,7 +416,7 @@ speaks and stops retrying that host, while additive fields and unknown enum stri
 | stream gap | `thread_resync_required`, then a fresh subscribe from `lastSeq` |
 | socket drop | exponential backoff from 1 s to 30 s, then `session.hello` again |
 | provider exit without a terminal frame | the streaming watchdog fails the turn; it is never replayed automatically |
-| host restart | unfinished turns become `interrupted` before the listener binds |
+| host restart | unfinished turns become `interrupted` before the listener binds, then the newest turn of each eligible thread is resumed on its provider session |
 | side effect failure | leased retry with a bounded budget, then `dead_letter` |
 
 ## Requirements
@@ -556,8 +556,9 @@ Archived section above the footer.
 
 - **Project-grouped list.** `src/features/thread/thread-sections.ts` exports `buildProjectGroups`,
   which returns one `ProjectGroup` per visible project in the host's display order plus a global
-  working list and an archived list. Every thread that is neither archived nor in flight appears
-  under its project, pinned first and then newest first; No Project
+  pinned list, a working list and an archived list. Pinned conversations leave their project for one
+  top-most Pinned section, newest pin first; every thread that is neither archived, pinned nor in
+  flight appears under its project, newest first; No Project
   appears last only while it owns a listed conversation, and a project with no listed conversation
   keeps its header and an empty-state line. Each header toggles collapse without a leading chevron
   and carries its `ProjectBadge` (or dashed folder for No Project), count, highest-priority status
@@ -566,7 +567,7 @@ Archived section above the footer.
   `braid.preferences.sidebar.collapsedProjects` and reset on host switches. Clicking a collapsed
   header also makes that project the target of the next New Thread, an expanded-header click only
   collapses it, and no header click opens a conversation. Grouped active cards omit the redundant
-  project header line while cross-project Working and Archived cards retain full three-row cards;
+  project header line while cross-project Pinned, Working and Archived cards retain full three-row cards;
   every card's hover preview card displays its branch (including No Project) and splits `Model` and
   `Reasoning effort` onto separate rows. Archived starts collapsed; opening it shows 10 rows and
   reveals 25 more per **Show more**, keeping the revealed count across a collapse.
@@ -578,7 +579,8 @@ Archived section above the footer.
   restart interrupted leaves its project for the bottom `Working` section inside the scroll area
   and stays there across the restart: the interrupted card
   carries a muted `Interrupted` chip titled `Host restarted during this run`, keeps its place until
-  the next message starts a fresh run, and is never replayed automatically.
+  the host resumes that turn as `preparing`, or until the next message starts a fresh run when the
+  turn cannot be resumed automatically.
 - **Durable arrangement.** `thread_pin` and `thread_unpin` write or clear the nullable `pinned_at`
   column from migration `0006_thread_arrangement.sql`, while `thread_archive` and `thread_unarchive`
   write or clear the nullable `archived_at` marker from `0005_hidden_projects_and_thread_archives.sql`.
@@ -835,8 +837,12 @@ site; the client-runtime regression test enumerates every prototype method of al
 - Sidebar search is a bounded `LIKE` read over titles and persisted turn text (at most 50 rows); it
   is not full-text search. Usage covers at most the trailing 365 days. Pull-request and issue pages
   need an authenticated `gh` and a GitHub remote, and otherwise show their explicit unavailable state.
-- Crash recovery is deliberately lossy for in-flight turns: they become `interrupted` and resume
-  only by explicit user action.
+- Crash recovery keeps an in-flight turn's persisted message, attachments and provider session: the
+  turn becomes `interrupted` before the listener binds, then the host automatically resumes the
+  newest interrupted turn of every unarchived thread whose workspace is still active, sending a
+  started turn one continuation prompt and a never-started turn its original message. Archived
+  threads, inactive workspaces, rolled-back turns and older superseded turns stay `interrupted`
+  until the operator acts.
 - `src-tauri/gen/` is generated at build time and is not tracked.
 
 ## Documentation map

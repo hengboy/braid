@@ -43,7 +43,7 @@ Read this file first: it is the map. Layer ownership, boundaries, commands, conv
 ## Runtime invariants
 
 - A single serial actor owns every persisted state change: one bounded command channel, one SQLite transaction per command covering receipt, events and projections, and publication only after that commit.
-- `ActiveRunSupervisor` is at-most-once: startup reconciliation turns unfinished turns into `interrupted`, cancels pending approvals, holds the thread queue and preserves queued turns before the listener binds, and a turn is never replayed automatically.
+- `ActiveRunSupervisor` is at-most-once: startup reconciliation turns unfinished turns into `interrupted`, cancels pending approvals, holds the thread queue and preserves queued turns before the listener binds. The host then resumes the newest interrupted turn of every unarchived thread whose workspace is still active: a turn that had started is dispatched once more with a host-restart continuation prompt on its persisted provider session, while a turn the provider never started is replayed with its original message; older superseded turns, rolled-back turns, archived threads and inactive workspaces stay interrupted for the operator to decide.
 - `EventBus` subscriptions are thread-scoped; a receiver that falls behind gets `ThreadResyncRequired`.
 - Provider subprocesses run under the four-stage watchdog (`WaitingApproval` never times out), and SQLite runs in WAL with one writer and four readers over the versioned migrations.
 - The turn buffer caps, permission-mode mapping, provider catalog rules, subagent projection, session hooks, tool classification and the hidden No Project space are detailed in `docs/runtime-invariants.md`.
