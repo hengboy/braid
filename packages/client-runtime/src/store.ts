@@ -25,6 +25,7 @@ import type {
 import { createStore, type StoreApi } from "zustand/vanilla";
 import { upsertById } from "./collections";
 import { isRecord } from "./record";
+import { parseShortcut, serializeShortcut } from "./shortcuts";
 
 /** Stable identifier of one connected host. */
 export type HostId = string;
@@ -100,6 +101,15 @@ export type SidebarPreferences = {
 };
 
 /**
+ * Persisted keyboard chords. Only canonical `Mod`/`Alt` chords survive a read,
+ * so an unrepresentable stored value never becomes a binding that cannot fire.
+ */
+export type ShortcutPreferences = {
+  /** New Thread chord, serialized by `serializeShortcut`. */
+  newThread?: string;
+};
+
+/**
  * Non-sensitive display preferences. They never contain credentials, and the
  * store drops any field it does not recognize before persisting.
  */
@@ -108,6 +118,7 @@ export type UiPreferences = {
   sidebar?: SidebarPreferences;
   drawer?: DrawerPreferences;
   diff?: DiffPreferences;
+  shortcuts?: ShortcutPreferences;
   favoriteModels?: FavoriteModelPreference[];
   composerDefaults?: ComposerDefaultPreferences;
 };
@@ -329,6 +340,26 @@ function readSidebar(value: unknown): SidebarPreferences | undefined {
   return collapsedProjects.length > 0 ? { collapsedProjects } : undefined;
 }
 
+/**
+ * Reads the stored keyboard chords, keeping only entries whose text parses back
+ * into the same canonical chord. An unrecognised or unrepresentable value is
+ * dropped so the documented default binding stays live; an empty group yields
+ * no value.
+ */
+function readShortcuts(value: unknown): ShortcutPreferences | undefined {
+  if (!isRecord(value)) {
+    return undefined;
+  }
+  const shortcuts: ShortcutPreferences = {};
+  if (typeof value.newThread === "string") {
+    const chord = parseShortcut(value.newThread);
+    if (chord) {
+      shortcuts.newThread = serializeShortcut(chord);
+    }
+  }
+  return Object.keys(shortcuts).length > 0 ? shortcuts : undefined;
+}
+
 /** Upper bound on persisted favorite models, keeping the first seen. */
 const FAVORITE_MODELS_LIMIT = 100;
 
@@ -480,6 +511,10 @@ function readPreferences(): StoredPreferences {
   if (composerDefaults) {
     preferences.composerDefaults = composerDefaults;
   }
+  const shortcuts = readShortcuts(parsed.shortcuts);
+  if (shortcuts) {
+    preferences.shortcuts = shortcuts;
+  }
   return preferences;
 }
 
@@ -522,6 +557,11 @@ function writePreferences(preferences: StoredPreferences): void {
   if (composerDefaults) {
     serialized.composerDefaults = composerDefaults;
   }
+  // Revalidate so a chord the matcher cannot rebuild never reaches storage.
+  const shortcuts = readShortcuts(preferences.shortcuts);
+  if (shortcuts) {
+    serialized.shortcuts = shortcuts;
+  }
   storage.setItem(PREFERENCES_KEY, JSON.stringify(serialized));
 }
 
@@ -550,6 +590,9 @@ function mergePreferences(
     composerDefaults: patch.composerDefaults
       ? { ...current.composerDefaults, ...patch.composerDefaults }
       : current.composerDefaults,
+    shortcuts: patch.shortcuts
+      ? readShortcuts({ ...current.shortcuts, ...patch.shortcuts })
+      : current.shortcuts,
   };
 }
 

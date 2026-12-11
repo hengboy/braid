@@ -13,6 +13,7 @@ import { Dialog } from "@/components/ui/dialog";
 import { failureOr } from "@/lib/errors";
 import type { ThemePreference } from "@/lib/theme";
 import { ProviderSettingsPanel } from "./ProviderSettingsPanel";
+import { ShortcutSettings } from "./ShortcutSettings";
 
 export type HostSettingsDialogProps = {
   open: boolean;
@@ -57,6 +58,10 @@ export type HostSettingsDialogProps = {
   themePreference?: ThemePreference;
   /** Applies a new appearance preference. */
   onThemePreferenceChange?: (preference: ThemePreference) => void;
+  /** Persisted New Thread chord; omitted keeps the Shortcuts group unmounted. */
+  newThreadShortcut?: string;
+  /** Applies a recorded New Thread chord. */
+  onChangeNewThreadShortcut?: (shortcut: string) => void;
 };
 
 /** Appearance choices in display order, each with its decorative icon. */
@@ -127,6 +132,8 @@ export function HostSettingsDialog({
   focusedProjectId,
   themePreference = "system",
   onThemePreferenceChange,
+  newThreadShortcut,
+  onChangeNewThreadShortcut,
 }: HostSettingsDialogProps) {
   const [loaded, setLoaded] = useState<AuthTokenInfo[] | null>(null);
   const [loading, setLoading] = useState(false);
@@ -355,6 +362,13 @@ export function HostSettingsDialog({
             System follows your computer's appearance setting.
           </p>
         </section>
+        {newThreadShortcut !== undefined &&
+        onChangeNewThreadShortcut !== undefined ? (
+          <ShortcutSettings
+            newThreadShortcut={newThreadShortcut}
+            onChangeNewThreadShortcut={onChangeNewThreadShortcut}
+          />
+        ) : null}
         {checks !== undefined || availableProviders !== undefined ? (
           <ProviderSettingsPanel
             checks={checks ?? null}

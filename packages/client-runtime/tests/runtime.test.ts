@@ -36,6 +36,7 @@ import {
   type RpcClientOptions,
   type RpcSocket,
 } from "../src/rpc-client";
+import { parseShortcut, serializeShortcut } from "../src/shortcuts";
 import { type BraidStoreApi, createBraidStore } from "../src/store";
 
 // --- minimal protocol-shaped fixtures -------------------------------------
@@ -4910,5 +4911,92 @@ describe("subagent projection and history", () => {
       result: { run: result.run, items: [] },
     });
     await expect(second).resolves.toEqual({ run: result.run, items: [] });
+  });
+});
+
+describe("new thread shortcut preference", () => {
+  const preferencesKey = "braid.preferences";
+
+  function rawShortcut() {
+    const raw = window.localStorage.getItem(preferencesKey);
+    if (!raw) {
+      return undefined;
+    }
+    return (JSON.parse(raw) as { shortcuts?: { newThread?: unknown } })
+      .shortcuts?.newThread;
+  }
+
+  it("new_thread_shortcut_round_trips_and_normalizes_case", () => {
+    const store = createBraidStore();
+    store.setPreferences({ shortcuts: { newThread: "mod+shift+n" } });
+
+    expect(store.getState().preferences.shortcuts?.newThread).toBe(
+      "Mod+Shift+N",
+    );
+    expect(rawShortcut()).toBe("Mod+Shift+N");
+    expect(createBraidStore().getState().preferences.shortcuts?.newThread).toBe(
+      "Mod+Shift+N",
+    );
+  });
+
+  it("unparseable_shortcuts_are_dropped_and_leave_other_groups_intact", () => {
+    expect(parseShortcut("N")).toBeNull();
+    expect(parseShortcut("Mod+")).toBeNull();
+    expect(parseShortcut("Mod+Enter")).toBeNull();
+    expect(parseShortcut("Mod+Mod+N")).toBeNull();
+    expect(parseShortcut("Shift+N")).toBeNull();
+    // The key must be the final token; a trailing modifier names no key.
+    expect(parseShortcut("Mod+N+Shift")).toBeNull();
+    expect(parseShortcut("Mod+Shift+N")).toEqual({
+      mod: true,
+      alt: false,
+      shift: true,
+      key: "n",
+    });
+    expect(serializeShortcut(parseShortcut("Mod+Alt+K")!)).toBe("Mod+Alt+K");
+
+    window.localStorage.setItem(
+      preferencesKey,
+      JSON.stringify({
+        shortcuts: { newThread: "Mod+Space" },
+        composerDefaults: { providerId: "codex" },
+      }),
+    );
+    const store = createBraidStore();
+    expect(store.getState().preferences.shortcuts).toBeUndefined();
+    expect(store.getState().preferences.composerDefaults?.providerId).toBe(
+      "codex",
+    );
+
+    store.setPreferences({
+      shortcuts: { newThread: "Mod+Shift+N" },
+      composerDefaults: { modelId: "gpt-5" },
+    });
+    expect(store.getState().preferences.shortcuts?.newThread).toBe(
+      "Mod+Shift+N",
+    );
+    expect(store.getState().preferences.composerDefaults).toEqual({
+      providerId: "codex",
+      modelId: "gpt-5",
+    });
+    expect(rawShortcut()).toBe("Mod+Shift+N");
+  });
+
+  it("a dropped shortcut never reappears in storage", () => {
+    const store = createBraidStore();
+    store.setPreferences({ shortcuts: { newThread: "Mod+Shift+N" } });
+    expect(rawShortcut()).toBe("Mod+Shift+N");
+
+    window.localStorage.setItem(
+      preferencesKey,
+      JSON.stringify({
+        shortcuts: { newThread: "Alt" },
+        favoriteModels: [{ providerId: "codex", modelId: "gpt-5" }],
+      }),
+    );
+    const reloaded = createBraidStore();
+    expect(reloaded.getState().preferences.shortcuts).toBeUndefined();
+    reloaded.setPreferences({ diff: { view: "split" } });
+    expect(rawShortcut()).toBeUndefined();
   });
 });

@@ -13,3 +13,7 @@ export {
   type RemoteHostDialogMode,
   type RemoteHostDialogProps,
 } from "./RemoteHostDialog";
+export {
+  ShortcutSettings,
+  type ShortcutSettingsProps,
+} from "./ShortcutSettings";

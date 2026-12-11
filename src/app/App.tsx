@@ -4,6 +4,7 @@ import {
   type BraidStoreApi,
   type ComposerDefaultPreferences,
   checkpointKeys,
+  DEFAULT_NEW_THREAD_SHORTCUT,
   type HostState,
   HttpError,
   NO_PROJECT_ID,
@@ -97,6 +98,10 @@ import { useTheme } from "../lib/theme";
 import type { TrayAction } from "../platform";
 import { getPlatform, platformMode } from "../platform";
 import { nextCommandId } from "./command-results";
+import {
+  eventMatchesShortcut,
+  resolvedNewThreadShortcut,
+} from "./keyboard-shortcuts";
 import { planTrayAction } from "./tray-menu";
 import { useDesktopEnvironment } from "./use-desktop-environment";
 import {
@@ -1041,6 +1046,84 @@ export function App({ client, manager }: AppProps) {
     threadsByProject,
     turnsByThread: host?.turnsByThread,
   });
+
+  /**
+   * The New Thread chord targets the project the sidebar highlights, and the
+   * New Thread draft when the host offers no project at all. Both the blocking
+   * surfaces and the resolved chord are read through a ref so the document
+   * listener never re-registers as settings or the draft change.
+   */
+  const newThreadShortcutHandlers = useRef<{
+    run: () => void;
+    stored: string;
+    blocked: boolean;
+  }>({ run: () => {}, stored: "", blocked: true });
+  // The hidden space is not a real project, so it falls back to the same draft
+  // the sidebar's own New Thread control opens. The visible filter narrows the
+  // sidebar, so a highlighted project outside it is not highlighted anywhere.
+  const newThreadShortcutTarget =
+    selectedProjectId &&
+    selectedProjectId !== NO_PROJECT_ID &&
+    sidebarProjects.some((project) => project.project_id === selectedProjectId)
+      ? selectedProjectId
+      : null;
+  useEffect(() => {
+    newThreadShortcutHandlers.current = {
+      run: () => {
+        // A host-wide tool page owns the workspace pane, so the new conversation
+        // has to replace it the way the sidebar's own New Thread control does.
+        setToolPage(null);
+        if (newThreadShortcutTarget) {
+          void newThreadInProject("auto", newThreadShortcutTarget);
+          return;
+        }
+        goToHome();
+      },
+      stored: resolvedNewThreadShortcut(preferences.shortcuts?.newThread),
+      // A dialog that owns the keyboard also owns this chord.
+      blocked:
+        settingsOpen ||
+        hostDialog !== null ||
+        newProjectOpen ||
+        projectPickerOpen ||
+        paletteOpen ||
+        searchOpen ||
+        pendingProjectDelete !== null,
+    };
+  }, [
+    goToHome,
+    hostDialog,
+    newThreadInProject,
+    newThreadShortcutTarget,
+    newProjectOpen,
+    paletteOpen,
+    pendingProjectDelete,
+    preferences.shortcuts?.newThread,
+    projectPickerOpen,
+    searchOpen,
+    settingsOpen,
+  ]);
+  useEffect(() => {
+    const onKeyDown = (event: KeyboardEvent) => {
+      const handlers = newThreadShortcutHandlers.current;
+      // Another workbench binding already consumed the chord, so it must not
+      // also create a thread (the sidebar and palette handlers run first).
+      // Holding the chord must not stack empty conversations either: the
+      // created row is not in the store until the host answers.
+      if (
+        event.defaultPrevented ||
+        event.repeat ||
+        handlers.blocked ||
+        !eventMatchesShortcut(event, handlers.stored)
+      ) {
+        return;
+      }
+      event.preventDefault();
+      handlers.run();
+    };
+    document.addEventListener("keydown", onKeyDown);
+    return () => document.removeEventListener("keydown", onKeyDown);
+  }, []);
 
   const renameThread = (threadId: string, title: string) => {
     // Renaming acts on a row, so that row stays the visible thread even when
@@ -2104,6 +2187,12 @@ export function App({ client, manager }: AppProps) {
         onToggleAutoWorktree={toggleAutoWorktree}
         themePreference={theme.preference}
         onThemePreferenceChange={theme.setPreference}
+        newThreadShortcut={
+          preferences.shortcuts?.newThread ?? DEFAULT_NEW_THREAD_SHORTCUT
+        }
+        onChangeNewThreadShortcut={(shortcut) =>
+          client.store.setPreferences({ shortcuts: { newThread: shortcut } })
+        }
         onClose={() => {
           setSettingsOpen(false);
           setFocusedProjectId(null);
