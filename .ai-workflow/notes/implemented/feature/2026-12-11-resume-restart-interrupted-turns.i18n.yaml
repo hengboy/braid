@@ -2,5 +2,5 @@
 # side as of the last confirmed-consistent state. Both languages carry equal authority;
 # after editing either side, bring the other along and re-record with:
 # ai-workflow notes pairing --project <project-root> --write .ai-workflow/notes/implemented/feature/2026-12-11-resume-restart-interrupted-turns.md
-2026-12-11-resume-restart-interrupted-turns.md: 7d951bee1f141c10e03747e062e8f3dcb187f818
-2026-12-11-resume-restart-interrupted-turns.zh.md: 69668dd8d741787bac2d1e2353a62e0dfdf15346
+2026-12-11-resume-restart-interrupted-turns.md: 77bf31caf118d6f80e6355ffc841dbb121d69075
+2026-12-11-resume-restart-interrupted-turns.zh.md: 3e034e071a80c8c1c00c6f8d6955571d571ae180
