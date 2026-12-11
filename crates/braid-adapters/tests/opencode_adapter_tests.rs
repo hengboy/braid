@@ -3299,6 +3299,32 @@ fn parent_execution_succeeded() -> String {
     )
 }
 
+/// One background-job status change for the parent session.
+fn parent_job(job_id: &str, status: &str) -> String {
+    child_frame(
+        "experimental.job.updated",
+        json!({
+            "info": {
+                "id": job_id,
+                "kind": "shell",
+                "sessionID": "session-1",
+                "status": status,
+                "title": "pnpm verify",
+                "shellID": "sh-job-1",
+                "command": "pnpm verify",
+                "time": { "started": 1 },
+            }
+        }),
+    )
+}
+
+fn parent_execution_started() -> String {
+    child_frame(
+        "session.execution.started",
+        json!({ "sessionID": "session-1" }),
+    )
+}
+
 fn subagent_items(events: &[NormalizedAgentEvent], subagent_id: &str) -> Vec<NormalizedAgentEvent> {
     events
         .iter()
@@ -4183,6 +4209,225 @@ async fn wake_run_text_joins_the_same_turn() {
     assert!(
         wake_index < completion_index,
         "the wake run text must belong to the same turn: {events:?}"
+    );
+}
+
+// A background job can outlive the execution that started it. The provider then wakes the session
+// with the job result, so the turn must stay open and stream that wake run into the same turn.
+#[tokio::test]
+async fn background_job_wake_run_joins_the_same_turn() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let server = start_mock(
+        "secret",
+        vec![parent_job("job-1", "running"), parent_execution_succeeded()],
+        "recovered final",
+    )
+    .await;
+    let adapter = OpenCodeAdapter::new()
+        .with_server_url(server.url.clone())
+        .with_password("secret".to_owned());
+    let (tx, mut rx) = mpsc::channel(64);
+    adapter
+        .start_turn(ctx(dir.path(), None), tx)
+        .await
+        .expect("start background-job turn");
+
+    // The parent execution already succeeded, so only the live background job keeps the turn open.
+    let _ = tokio::time::timeout(Duration::from_millis(300), async {
+        loop {
+            let Some(event) = rx.recv().await else {
+                panic!("the event stream closed while a background job was live");
+            };
+            assert!(
+                !matches!(
+                    event,
+                    NormalizedAgentEvent::TurnCompleted { .. }
+                        | NormalizedAgentEvent::TurnFailed { .. }
+                        | NormalizedAgentEvent::AuthRequired { .. }
+                ),
+                "the turn ended while its background job was still running: {event:?}"
+            );
+        }
+    })
+    .await;
+
+    server.send(parent_execution_started());
+    server.send(parent_job("job-1", "completed"));
+    server.send(child_frame(
+        "session.text.delta",
+        json!({ "sessionID": "session-1", "delta": "wake output" }),
+    ));
+    server.send(parent_execution_succeeded());
+    let events = collect_to_completion(&mut rx).await;
+
+    assert_eq!(
+        events
+            .iter()
+            .filter(|event| matches!(event, NormalizedAgentEvent::TurnCompleted { .. }))
+            .count(),
+        1,
+        "the turn must complete exactly once: {events:?}"
+    );
+    let wake_index = events
+        .iter()
+        .position(|event| {
+            matches!(
+                event,
+                NormalizedAgentEvent::TextDelta { text } if text == "wake output"
+            )
+        })
+        .unwrap_or_else(|| panic!("the background-job wake text was lost: {events:?}"));
+    let completion_index = events
+        .iter()
+        .position(|event| matches!(event, NormalizedAgentEvent::TurnCompleted { .. }))
+        .expect("the turn completed");
+    assert!(
+        wake_index < completion_index,
+        "the wake run text must belong to the same turn: {events:?}"
+    );
+}
+
+// A background job that never wakes the session must not hang the turn: the wake grace completes it
+// once after the job reports its terminal status.
+#[tokio::test]
+async fn idle_parent_completes_after_the_wake_grace_when_a_background_job_never_wakes() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let server = start_mock(
+        "secret",
+        vec![
+            parent_job("job-1", "running"),
+            parent_execution_succeeded(),
+            parent_job("job-1", "completed"),
+        ],
+        "recovered final",
+    )
+    .await;
+    let adapter = OpenCodeAdapter::new()
+        .with_server_url(server.url.clone())
+        .with_password("secret".to_owned());
+    let (tx, mut rx) = mpsc::channel(64);
+    adapter
+        .start_turn(ctx(dir.path(), None), tx)
+        .await
+        .expect("start background-job grace turn");
+
+    let started = Instant::now();
+    let mut events = Vec::new();
+    tokio::time::timeout(Duration::from_secs(8), async {
+        loop {
+            let Some(event) = rx.recv().await else {
+                panic!("the event stream closed before the wake grace completed the turn");
+            };
+            let terminal = matches!(
+                event,
+                NormalizedAgentEvent::TurnCompleted { .. }
+                    | NormalizedAgentEvent::TurnFailed { .. }
+                    | NormalizedAgentEvent::AuthRequired { .. }
+            );
+            events.push(event);
+            if terminal {
+                break;
+            }
+        }
+    })
+    .await
+    .expect("the wake grace should complete the turn");
+
+    assert!(
+        started.elapsed() >= Duration::from_secs(5),
+        "the turn completed before the 5s wake grace: {:?}",
+        started.elapsed()
+    );
+    assert_eq!(
+        events
+            .iter()
+            .filter(|event| matches!(event, NormalizedAgentEvent::TurnCompleted { .. }))
+            .count(),
+        1,
+        "the grace must publish one completion: {events:?}"
+    );
+}
+
+// A turn waiting on a live background job must not hit the parent's silence budget.
+#[tokio::test]
+async fn live_background_job_silence_outlives_the_streaming_budget() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let server = start_mock(
+        "secret",
+        vec![
+            parent_job("job-1", "running"),
+            parent_execution_succeeded(),
+            child_frame(
+                "session.text.delta",
+                json!({ "sessionID": "session-1", "delta": "parent idle marker" }),
+            ),
+        ],
+        "recovered final",
+    )
+    .await;
+    let adapter = OpenCodeAdapter::new()
+        .with_server_url(server.url.clone())
+        .with_password("secret".to_owned())
+        .with_watchdog_timeouts(
+            Duration::from_millis(60),
+            Duration::from_millis(60),
+            Duration::from_millis(60),
+        );
+    let (tx, mut rx) = mpsc::channel(64);
+    adapter
+        .start_turn(ctx(dir.path(), None), tx)
+        .await
+        .expect("start background-job watchdog turn");
+    tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            match rx.recv().await {
+                Some(NormalizedAgentEvent::TextDelta { text }) if text == "parent idle marker" => {
+                    break;
+                }
+                Some(_) => {}
+                None => panic!("event stream closed before the parent idle marker"),
+            }
+        }
+    })
+    .await
+    .expect("the parent idle marker should arrive");
+
+    // The parent execution already finished, so its own budget is exhausted; only the live-job
+    // exemption can keep the turn open. Drain longer than the 60ms budget.
+    let _ = tokio::time::timeout(Duration::from_millis(250), async {
+        loop {
+            match rx.recv().await {
+                Some(event) => assert!(
+                    !matches!(
+                        event,
+                        NormalizedAgentEvent::TurnCompleted { .. }
+                            | NormalizedAgentEvent::TurnFailed { .. }
+                            | NormalizedAgentEvent::AuthRequired { .. }
+                    ),
+                    "the watchdog ended a turn waiting on a live background job: {event:?}"
+                ),
+                None => panic!("event stream closed while waiting on a background job"),
+            }
+        }
+    })
+    .await;
+
+    server.send(parent_job("job-1", "completed"));
+    server.send(parent_execution_succeeded());
+    let events = collect_to_completion(&mut rx).await;
+    assert_eq!(
+        events
+            .iter()
+            .filter(|event| matches!(event, NormalizedAgentEvent::TurnCompleted { .. }))
+            .count(),
+        1,
+        "the turn must complete exactly once: {events:?}"
+    );
+    assert!(
+        !events
+            .iter()
+            .any(|event| matches!(event, NormalizedAgentEvent::TurnFailed { .. })),
+        "the turn must not fail after the job ends: {events:?}"
     );
 }
 

@@ -752,6 +752,36 @@ pub fn is_execution_started(frame: &Value, session_id: &str) -> bool {
     ) && frame_session(frame) == Some(session_id)
 }
 
+/// One background job status change of the session stream.
+pub struct JobStatus {
+    /// Identifier the job keeps across every status change.
+    pub job_id: String,
+    /// Whether the job is still running; a finished job wakes the session with its result.
+    pub running: bool,
+}
+
+/// Reads a background job status change that belongs to `session_id`.
+///
+/// OpenCode runs a tool call that outlives its execution as a background job and wakes the session
+/// with the result once it finishes, so a running job keeps the turn open exactly like a live child
+/// session. The nested `info.sessionID` names the owning session, the job kinds share one status
+/// vocabulary, and a subagent job is projected through the child-session tracker instead.
+pub fn job_update(frame: &Value, session_id: &str) -> Option<JobStatus> {
+    if frame.get("type").and_then(Value::as_str) != Some("experimental.job.updated") {
+        return None;
+    }
+    let info = frame.get("data")?.get("info")?;
+    if info.get("kind").and_then(Value::as_str) == Some("subagent")
+        || info.get("sessionID").and_then(Value::as_str) != Some(session_id)
+    {
+        return None;
+    }
+    Some(JobStatus {
+        job_id: non_blank(info.get("id"))?.to_owned(),
+        running: info.get("status").and_then(Value::as_str) == Some("running"),
+    })
+}
+
 /// Builds the permission reply body for one decision.
 ///
 /// A plain approval grants the single request, an approval whose modified input is `always` stores
