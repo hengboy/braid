@@ -25,6 +25,7 @@ import { Button } from "@/components/ui/button";
 import { Dialog } from "@/components/ui/dialog";
 import { PreviewCard } from "@/components/ui/preview-card";
 import { cn } from "@/lib/utils";
+import { RunningPulse } from "./RunningPulse";
 import { ThreadActionsMenu, type ThreadCopyTarget } from "./ThreadActionsMenu";
 import { ProjectBadge, threadStatusLabel } from "./thread-card-meta";
 import type { StatusDot } from "./thread-sections";
@@ -279,6 +280,17 @@ export function ThreadRow({
           ? "done"
           : null;
   const showStatusInPreview = thread.status !== "idle" || runState === "done";
+  // A running row pulses instead of painting a static accent dot.
+  const statusSignal =
+    statusDot === "none" ? null : statusDot === "accent" ? (
+      <RunningPulse />
+    ) : (
+      <span
+        aria-hidden="true"
+        data-status-signal={statusDot}
+        className={cn("size-1.5 shrink-0 rounded-full", DOT_CLASS[statusDot])}
+      />
+    );
 
   const beginRename = () => {
     setDraft(title);
@@ -379,15 +391,19 @@ export function ThreadRow({
         {showStatusInPreview ? (
           <div className="flex items-center gap-2">
             <dt className="sr-only">Status</dt>
-            <span
-              aria-hidden="true"
-              className={cn(
-                "mx-1 size-1.5 shrink-0 rounded-full",
-                statusDot === "none"
-                  ? "bg-muted-foreground"
-                  : DOT_CLASS[statusDot],
-              )}
-            />
+            {statusDot === "accent" ? (
+              <RunningPulse className="mx-1" />
+            ) : (
+              <span
+                aria-hidden="true"
+                className={cn(
+                  "mx-1 size-1.5 shrink-0 rounded-full",
+                  statusDot === "none"
+                    ? "bg-muted-foreground"
+                    : DOT_CLASS[statusDot],
+                )}
+              />
+            )}
             <dd className="min-w-0 truncate">
               {runState === "done" ? "Done" : threadStatusLabel(thread.status)}
             </dd>
@@ -570,16 +586,7 @@ export function ThreadRow({
               <>
                 {headerMetaRow}
                 <div className="flex w-full items-center gap-1.5">
-                  {statusDot === "none" || runState !== null ? null : (
-                    <span
-                      aria-hidden="true"
-                      data-status-signal={statusDot}
-                      className={cn(
-                        "size-1.5 shrink-0 rounded-full",
-                        DOT_CLASS[statusDot],
-                      )}
-                    />
-                  )}
+                  {runState === null ? statusSignal : null}
                   <span
                     className={cn(
                       "min-w-0 flex-1 truncate text-[13px] font-medium leading-snug",

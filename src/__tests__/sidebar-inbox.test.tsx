@@ -1514,6 +1514,17 @@ describe("project groups, sections and row interactions", () => {
       card("a1").querySelector('[data-project-badge="proj-a"]'),
     ).not.toBeNull();
     expect(inRegion("Working", "a1")).toBe(true);
+    // The Working header's accent signal is the animated pulse, and the running
+    // card repeats it instead of painting the old static blue dot.
+    expect(
+      section("Working")
+        .querySelector("[data-section-title]")
+        ?.parentElement?.querySelector("[data-running-pulse]")
+        ?.tagName.toLowerCase(),
+    ).toBe("svg");
+    expect(
+      card("a1").querySelector("[data-running-pulse]")?.tagName.toLowerCase(),
+    ).toBe("svg");
     expect(
       card("sz").querySelector('[data-project-badge="proj-a"]'),
     ).not.toBeNull();
@@ -1804,6 +1815,14 @@ describe("project groups, sections and row interactions", () => {
     // A plain working run carries no card chip; the Waiting approval card
     // shows the orange icon-and-text chip instead of a duplicate status dot.
     expect(card("run").querySelector("[data-thread-run-state]")).toBeNull();
+
+    // The running row marks itself with the animated pulse, not the old static
+    // blue dot.
+    const runPulse = card("run").querySelector("[data-running-pulse]");
+    expect(runPulse?.tagName.toLowerCase()).toBe("svg");
+    expect(
+      card("run").querySelector('span[data-status-signal="accent"]'),
+    ).toBeNull();
     const waitingChip = card("ask").querySelector(
       '[data-thread-run-state="waiting_approval"]',
     );

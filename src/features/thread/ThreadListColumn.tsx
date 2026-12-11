@@ -17,6 +17,7 @@ import {
 import { Button } from "@/components/ui/button";
 import { cn } from "@/lib/utils";
 import { ProjectActionsMenu } from "./ProjectActionsMenu";
+import { RunningPulse } from "./RunningPulse";
 import { SnoozeDialog } from "./SnoozeDialog";
 import { ThreadContextMenu } from "./ThreadContextMenu";
 import { ThreadRow } from "./ThreadRow";
@@ -130,6 +131,23 @@ function dotClass(dot: StatusDot): string {
         : "bg-accent";
 }
 
+/** A section or project header's status mark; the accent value animates. */
+function StatusSignal({ dot }: { dot: StatusDot }) {
+  if (dot === "none") {
+    return null;
+  }
+  if (dot === "accent") {
+    return <RunningPulse />;
+  }
+  return (
+    <span
+      aria-hidden="true"
+      data-status-signal={dot}
+      className={cn("size-1.5 shrink-0 rounded-full", dotClass(dot))}
+    />
+  );
+}
+
 type SectionHeaderProps = {
   title: string;
   count: number;
@@ -143,13 +161,7 @@ function SectionHeader({ title, count, dot }: SectionHeaderProps) {
       <span data-section-title className="min-w-0 flex-1 truncate">
         {title} <span className="tabular-nums">{count}</span>
       </span>
-      {dot === undefined || dot === "none" ? null : (
-        <span
-          aria-hidden="true"
-          data-status-signal={dot}
-          className={cn("size-1.5 shrink-0 rounded-full", dotClass(dot))}
-        />
-      )}
+      {dot === undefined ? null : <StatusSignal dot={dot} />}
     </div>
   );
 }
@@ -614,16 +626,7 @@ export function ThreadListColumn({
                                 : null,
                             )}
                           >
-                            {group.statusDot === "none" ? null : (
-                              <span
-                                aria-hidden="true"
-                                data-status-signal={group.statusDot}
-                                className={cn(
-                                  "size-1.5 shrink-0 rounded-full",
-                                  dotClass(group.statusDot),
-                                )}
-                              />
-                            )}
+                            <StatusSignal dot={group.statusDot} />
                             <span
                               aria-hidden="true"
                               className="text-[11px] leading-none tabular-nums text-muted-foreground/75"
