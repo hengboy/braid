@@ -121,6 +121,163 @@ impl Actor {
         }
         Ok(outcome)
     }
+    /// Commit every change in an isolated worktree, merge it into its base branch and clean up.
+    ///
+    /// Every guard that can fail without touching disk runs before the Git port commits anything,
+    /// and the cleanup bookkeeping is shared with `workspace_clean`. A commit that merges cleanly
+    /// is followed by an unforced removal because the source tree is clean by then.
+    pub(super) async fn plan_workspace_finish(
+        &self,
+        transaction: &mut Transaction<'_, Sqlite>,
+        project_id: &str,
+        workspace_id: &str,
+        now: i64,
+    ) -> Result<Outcome, CoreError> {
+        let Some(workspace) = load_workspace(transaction, workspace_id).await? else {
+            return Ok(Outcome::rejected_with(
+                workspace_id,
+                ErrorCode::NotFound,
+                format!("workspace `{workspace_id}` does not exist"),
+            ));
+        };
+        if workspace.project_id != project_id {
+            return Ok(Outcome::rejected_with(
+                workspace_id,
+                ErrorCode::ValidationFailed,
+                "workspace does not belong to the requested project",
+            ));
+        }
+        if workspace.kind != WorkspaceKind::Worktree || workspace.status != WorkspaceStatus::Active
+        {
+            return Ok(Outcome::rejected_with(
+                workspace_id,
+                ErrorCode::InvalidState,
+                "only an active isolated worktree can be finished",
+            ));
+        }
+        let Some(main_workspace_id) = main_workspace_id(transaction, project_id).await? else {
+            return Ok(Outcome::rejected_with(
+                workspace_id,
+                ErrorCode::InvalidState,
+                "the project has no main workspace to validate",
+            ));
+        };
+        if turns_busy(transaction, &[workspace_id, &main_workspace_id]).await? {
+            return Ok(Outcome::rejected_with(
+                workspace_id,
+                ErrorCode::InvalidState,
+                "a finish requires the source and main workspaces to have no active or queued turns",
+            ));
+        }
+        // Checking the terminal before the commit keeps a merge from landing and then failing to
+        // remove the checkout it came from.
+        match self.ports.quick_action.has_running_pty(workspace_id).await {
+            Ok(true) => {
+                return Ok(Outcome::rejected_with(
+                    workspace_id,
+                    ErrorCode::InvalidState,
+                    "a workspace with a running terminal session cannot be finished",
+                ));
+            }
+            Ok(false) => {}
+            Err(error) => {
+                return Ok(Outcome::rejected_with(
+                    workspace_id,
+                    error.code,
+                    error.message,
+                ));
+            }
+        }
+        let Some(target_branch) = workspace.base_branch.clone() else {
+            return Ok(Outcome::rejected_with(
+                workspace_id,
+                ErrorCode::NotFound,
+                "the workspace has no base branch to merge into",
+            ));
+        };
+        if !valid_branch_name(&target_branch) {
+            return Ok(Outcome::rejected_with(
+                workspace_id,
+                ErrorCode::ValidationFailed,
+                format!("`{target_branch}` is not a valid branch name"),
+            ));
+        }
+        let title: Option<String> = sqlx::query_scalar(
+            "SELECT title FROM proj_threads WHERE workspace_id = ? \
+             ORDER BY updated_at, thread_id LIMIT 1",
+        )
+        .bind(workspace_id)
+        .fetch_optional(&mut **transaction)
+        .await?;
+        let message = finish_commit_message(title.as_deref().unwrap_or_default());
+
+        let finished = match self
+            .ports
+            .git
+            .finish_worktree(crate::ports::WorktreeFinishRequest {
+                project_id: project_id.to_owned(),
+                worktree_path: PathBuf::from(&workspace.worktree_path),
+                merge_target_branch: target_branch.clone(),
+                message,
+            })
+            .await
+        {
+            Ok(finished) => finished,
+            Err(error) => {
+                return Ok(Outcome::rejected_with(
+                    workspace_id,
+                    error.code,
+                    error.message,
+                ));
+            }
+        };
+
+        if let Err(error) = self
+            .ports
+            .git
+            .remove_worktree(project_id, Path::new(&workspace.worktree_path), false)
+            .await
+        {
+            return Ok(Outcome::rejected_with(
+                workspace_id,
+                error.code,
+                error.message,
+            ));
+        }
+
+        let (mut outcome, cleaned, cancelled_approval_ids) = self
+            .clean_workspace_record(transaction, &workspace, now)
+            .await?;
+        // Finishing moves the branch a pull request tracks, so the transaction that records the
+        // merge also refreshes the stack of the thread that owns the source checkout.
+        let owner_thread: Option<String> = sqlx::query_scalar(
+            "SELECT thread_id FROM proj_threads WHERE workspace_id = ? \
+             ORDER BY updated_at, thread_id LIMIT 1",
+        )
+        .bind(workspace_id)
+        .fetch_optional(&mut **transaction)
+        .await?;
+        if let Some(thread_id) = owner_thread {
+            self.outbox
+                .enqueue_in_tx(
+                    transaction,
+                    "sync_pr",
+                    Some(&format!("thread:{thread_id}")),
+                    json!({ "thread_id": thread_id }),
+                    PR_SYNC_RETRIES,
+                )
+                .await?;
+        }
+        outcome.data = serde_json::to_value(WorkspaceFinishResult {
+            workspace: cleaned,
+            target_branch,
+            committed: finished.commit_sha.is_some(),
+            commit_sha: finished.commit_sha,
+            merged_commit_sha: finished.merged_commit_sha,
+            cancelled_approval_ids,
+        })?;
+        Ok(outcome)
+    }
     /// Release an isolated worktree after it has no live work.
     pub(super) async fn plan_workspace_clean(
         &self,
@@ -190,6 +347,26 @@ impl Actor {
             ));
         }
 
+        let (mut outcome, cleaned, cancelled_approval_ids) = self
+            .clean_workspace_record(transaction, &workspace, now)
+            .await?;
+        outcome.data = serde_json::to_value(WorkspaceCleanResult {
+            workspace: cleaned,
+            cancelled_approval_ids,
+        })?;
+        Ok(outcome)
+    }
+
+    /// Mark a worktree cleaned, cancel its pending approvals and emit the cleanup actions.
+    ///
+    /// The caller has already removed the checkout (or merged it away) and holds the transaction.
+    async fn clean_workspace_record(
+        &self,
+        transaction: &mut Transaction<'_, Sqlite>,
+        workspace: &Workspace,
+        now: i64,
+    ) -> Result<(Outcome, Workspace, Vec<String>), CoreError> {
+        let workspace_id = workspace.workspace_id.as_str();
         sqlx::query(
             "UPDATE proj_workspaces SET status = 'cleaned', updated_at = ? \
                      WHERE workspace_id = ?",
@@ -251,11 +428,7 @@ impl Actor {
         outcome.actions.push(Action::PurgeExitedSessions {
             workspace_id: workspace_id.to_owned(),
         });
-        outcome.data = serde_json::to_value(WorkspaceCleanResult {
-            workspace: cleaned,
-            cancelled_approval_ids,
-        })?;
-        Ok(outcome)
+        Ok((outcome, cleaned, cancelled_approval_ids))
     }
     /// Guard a restore, align the worktree and soft-roll back the conversation.
     ///
@@ -811,4 +984,22 @@ impl Actor {
         })?;
         Ok(outcome)
     }
+}
+
+/// One commit subject for a finished worktree, derived from the owning thread's title.
+///
+/// Collapsing whitespace keeps a multiline or padded title a single subject line, and a titleless
+/// worktree still gets a readable fallback.
+fn finish_commit_message(title: &str) -> String {
+    let subject = title.split_whitespace().collect::<Vec<_>>().join(" ");
+    let subject = if subject.is_empty() {
+        "finish worktree".to_owned()
+    } else {
+        subject
+    };
+    let mut message = format!("braid: {subject}");
+    if message.chars().count() > 120 {
+        message = message.chars().take(120).collect();
+    }
+    message
 }

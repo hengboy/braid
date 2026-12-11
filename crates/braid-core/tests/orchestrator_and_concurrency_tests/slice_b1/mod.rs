@@ -9,8 +9,8 @@ use std::path::PathBuf;
 use braid_core::ports::{
     CheckpointDeletion, CheckpointRequest, CheckpointRestoreOutcome, CheckpointRestoreRequest,
     GitWorkspacePort, PortError, QuickActionRunnerPort, QuickActionSpawnRequest,
-    WorkspaceWatcherPort, WorktreeCheckout, WorktreeMergeOutcome, WorktreeMergeRequest,
-    WorktreeRequest,
+    WorkspaceWatcherPort, WorktreeCheckout, WorktreeFinishOutcome, WorktreeFinishRequest,
+    WorktreeMergeOutcome, WorktreeMergeRequest, WorktreeRequest,
 };
 
 use braid_core::runtime::RuntimePorts;
@@ -21,8 +21,8 @@ use braid_core::storage::ActionApprovalRecord;
 
 use braid_protocol::domain::{
     ActionApprovalStatus, PromoteDispatchOutcome, PromoteToSteerResult, QueueReorderResult,
-    RestoreMode, Turn, WorkspaceCleanResult, WorkspaceKind, WorkspaceMergeResult, WorkspaceMode,
-    WorkspaceStatus,
+    RestoreMode, Turn, WorkspaceCleanResult, WorkspaceFinishResult, WorkspaceKind,
+    WorkspaceMergeResult, WorkspaceMode, WorkspaceStatus,
 };
 
 use braid_protocol::error::ErrorCode;
@@ -54,6 +54,7 @@ struct PortCalls {
     unwatched: Vec<String>,
     touched: Vec<String>,
     merged: Vec<WorktreeMergeRequest>,
+    finished: Vec<WorktreeFinishRequest>,
     removed: Vec<(String, PathBuf, bool)>,
     worktrees: Vec<WorktreeRequest>,
     spawned: Vec<QuickActionSpawnRequest>,
@@ -68,6 +69,7 @@ struct FakePorts {
     calls: Arc<Mutex<PortCalls>>,
     merge_behavior: Arc<Mutex<MergeBehavior>>,
     remove_behavior: Arc<Mutex<RemoveBehavior>>,
+    finish_clean: Arc<Mutex<bool>>,
     b2: Arc<Mutex<B2Calls>>,
     b2_behavior: Arc<Mutex<B2Behavior>>,
     b2_storage: Arc<Mutex<Option<Storage>>>,
@@ -79,6 +81,9 @@ impl FakePorts {
     }
     fn set_remove(&self, behavior: RemoveBehavior) {
         *self.remove_behavior.lock().unwrap() = behavior;
+    }
+    fn set_finish_clean(&self, clean: bool) {
+        *self.finish_clean.lock().unwrap() = clean;
     }
     fn set_running(&self, workspace_id: &str) {
         self.calls
@@ -136,6 +141,26 @@ impl GitWorkspacePort for FakePorts {
         self.calls.lock().unwrap().merged.push(request);
         match *self.merge_behavior.lock().unwrap() {
             MergeBehavior::Success => Ok(WorktreeMergeOutcome {
+                merged_commit_sha: "merge-sha".to_owned(),
+            }),
+            MergeBehavior::Dirty => Err(PortError::new(ErrorCode::DirtyWorktree, "dirty source")),
+            MergeBehavior::Conflict => Err(PortError::new(
+                ErrorCode::WorktreeConflict,
+                "merge conflict",
+            )),
+            MergeBehavior::NotFound => Err(PortError::not_found("missing branch")),
+            MergeBehavior::InvalidState => Err(PortError::invalid_state("wrong main checkout")),
+        }
+    }
+
+    async fn finish_worktree(
+        &self,
+        request: WorktreeFinishRequest,
+    ) -> Result<WorktreeFinishOutcome, PortError> {
+        self.calls.lock().unwrap().finished.push(request);
+        match *self.merge_behavior.lock().unwrap() {
+            MergeBehavior::Success => Ok(WorktreeFinishOutcome {
+                commit_sha: (!*self.finish_clean.lock().unwrap()).then(|| "commit-sha".to_owned()),
                 merged_commit_sha: "merge-sha".to_owned(),
             }),
             MergeBehavior::Dirty => Err(PortError::new(ErrorCode::DirtyWorktree, "dirty source")),
@@ -366,6 +391,13 @@ impl PortsRig {
             project_id: self.pid.clone(),
             workspace_id: self.wt_ws.clone(),
             force,
+        }
+    }
+
+    fn finish(&self) -> Command {
+        Command::WorkspaceFinish {
+            project_id: self.pid.clone(),
+            workspace_id: self.wt_ws.clone(),
         }
     }
 

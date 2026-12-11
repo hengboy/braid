@@ -37,7 +37,8 @@ use crate::ports::{
     CheckpointDeletion, CheckpointRequest, CheckpointRestoreOutcome, CheckpointRestoreRequest,
     ForgeReadPort, GitWorkspacePort, NormalizedAgentEvent, PortError, PullRequestPort,
     QuickActionRunnerPort, QuickActionSpawnRequest, WorkspaceWatcherPort, WorktreeCheckout,
-    WorktreeMergeOutcome, WorktreeMergeRequest, WorktreeRequest,
+    WorktreeFinishOutcome, WorktreeFinishRequest, WorktreeMergeOutcome, WorktreeMergeRequest,
+    WorktreeRequest,
 };
 
 /// Externally owned capabilities the runtime invokes on behalf of a command.
@@ -111,6 +112,13 @@ impl GitWorkspacePort for UnavailablePorts {
         &self,
         _request: WorktreeMergeRequest,
     ) -> Result<WorktreeMergeOutcome, PortError> {
+        Err(Self::git_unavailable())
+    }
+
+    async fn finish_worktree(
+        &self,
+        _request: WorktreeFinishRequest,
+    ) -> Result<WorktreeFinishOutcome, PortError> {
         Err(Self::git_unavailable())
     }
 

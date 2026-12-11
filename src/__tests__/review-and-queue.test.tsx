@@ -1419,6 +1419,14 @@ describe("review workbench, queue and attachments", () => {
         merge_target_branch: "main",
       },
     ]);
+    await user.click(screen.getByRole("button", { name: /^finish$/i }));
+    expect(dispatched(client, "workspace_finish")).toEqual([
+      {
+        method: "workspace_finish",
+        project_id: "proj-1",
+        workspace_id: "ws-1",
+      },
+    ]);
     await user.click(screen.getByRole("button", { name: /^clean$/i }));
     expect(dispatched(client, "workspace_clean")).toEqual([
       {

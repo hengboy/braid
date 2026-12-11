@@ -2067,3 +2067,216 @@ async fn b1_promote_queue_after_active_stays_queued() {
     );
     rig.handle.shutdown().await;
 }
+
+// REQ-002 / AC-003: finish rejects missing, foreign, main, cleaned, busy and terminal-held
+// workspaces before the Git port commits or merges anything.
+#[tokio::test]
+async fn b1_finish_rejects_missing_foreign_main_inactive_and_busy_workspaces() {
+    let rig = PortsRig::new(caps(true, true, true), None).await;
+    assert_code(
+        &rig.submit(
+            "f-missing",
+            Command::WorkspaceFinish {
+                project_id: rig.pid.clone(),
+                workspace_id: "ws-missing".to_owned(),
+            },
+        )
+        .await,
+        ErrorCode::NotFound,
+    );
+    assert_code(
+        &rig.submit(
+            "f-foreign",
+            Command::WorkspaceFinish {
+                project_id: "foreign-project".to_owned(),
+                workspace_id: rig.wt_ws.clone(),
+            },
+        )
+        .await,
+        ErrorCode::ValidationFailed,
+    );
+    assert_code(
+        &rig.submit(
+            "f-main",
+            Command::WorkspaceFinish {
+                project_id: rig.pid.clone(),
+                workspace_id: rig.main_ws.clone(),
+            },
+        )
+        .await,
+        ErrorCode::InvalidState,
+    );
+    set_workspace_status(&rig.storage, &rig.wt_ws, WorkspaceStatus::Cleaned).await;
+    assert_code(
+        &rig.submit("f-cleaned", rig.finish()).await,
+        ErrorCode::InvalidState,
+    );
+    set_workspace_status(&rig.storage, &rig.wt_ws, WorkspaceStatus::Active).await;
+
+    let wt_tid = "thread-worktree";
+    add_thread(&rig.storage, &rig.pid, &rig.wt_ws, wt_tid).await;
+    insert_turn(
+        &rig.storage,
+        wt_tid,
+        "turn-source-active-finish",
+        1,
+        TurnStatus::Running,
+        None,
+        None,
+        "source",
+        &[],
+    )
+    .await;
+    assert_code(
+        &rig.submit("f-source-active", rig.finish()).await,
+        ErrorCode::InvalidState,
+    );
+
+    set_turn_status(
+        &rig.storage,
+        "turn-source-active-finish",
+        TurnStatus::Completed,
+    )
+    .await;
+    insert_turn(
+        &rig.storage,
+        &rig.tid,
+        "turn-main-queued-finish",
+        1,
+        TurnStatus::Queued,
+        Some(1),
+        None,
+        "main queued",
+        &[],
+    )
+    .await;
+    assert_code(
+        &rig.submit("f-main-queued", rig.finish()).await,
+        ErrorCode::InvalidState,
+    );
+
+    set_turn_status(
+        &rig.storage,
+        "turn-main-queued-finish",
+        TurnStatus::Completed,
+    )
+    .await;
+    rig.ports.set_running(&rig.wt_ws);
+    assert_code(
+        &rig.submit("f-terminal", rig.finish()).await,
+        ErrorCode::InvalidState,
+    );
+
+    assert!(
+        rig.ports.calls().finished.is_empty(),
+        "rejected finishes must never reach the Git port"
+    );
+    assert!(rig.ports.calls().removed.is_empty());
+    rig.handle.shutdown().await;
+}
+
+// REQ-002 / AC-003: finish commits the whole tree under the thread title, merges into the recorded
+// base branch and removes the checkout in one command.
+#[tokio::test]
+async fn b1_finish_commits_merges_and_cleans_in_one_command() {
+    let rig = PortsRig::new(caps(true, true, true), None).await;
+    add_thread(&rig.storage, &rig.pid, &rig.wt_ws, "thread-worktree").await;
+    let mut events = rig.handle.events();
+
+    let response = rig.submit("f-ok", rig.finish()).await;
+    assert_eq!(response.status, CommandStatus::Accepted, "{response:?}");
+    let result: WorkspaceFinishResult =
+        serde_json::from_value(response.data).expect("finish result DTO");
+    assert_eq!(result.workspace.workspace_id, rig.wt_ws);
+    assert_eq!(result.workspace.status, WorkspaceStatus::Cleaned);
+    assert_eq!(result.target_branch, "main");
+    assert!(result.committed);
+    assert_eq!(result.commit_sha.as_deref(), Some("commit-sha"));
+    assert_eq!(result.merged_commit_sha, "merge-sha");
+    assert!(result.cancelled_approval_ids.is_empty());
+
+    let calls = rig.ports.calls();
+    assert_eq!(calls.finished.len(), 1, "one finish reaches the Git port");
+    assert_eq!(calls.finished[0].merge_target_branch, "main");
+    assert_eq!(calls.finished[0].message, "braid: Thread");
+    assert_eq!(calls.removed.len(), 1, "finish removes the checkout");
+    assert!(
+        !calls.removed[0].2,
+        "finish never force-removes a clean tree"
+    );
+    assert_eq!(calls.purged, vec![rig.wt_ws.clone()]);
+
+    let stored = rig
+        .storage
+        .list_workspaces(&rig.pid)
+        .await
+        .expect("workspaces");
+    assert_eq!(
+        stored
+            .iter()
+            .find(|ws| ws.workspace_id == rig.wt_ws)
+            .expect("source")
+            .status,
+        WorkspaceStatus::Cleaned
+    );
+
+    let envelope = recv_event(&mut events, |event| {
+        matches!(event.event, ServerEvent::WorkspaceUpdated { .. })
+    })
+    .await;
+    assert!(matches!(
+        envelope.event,
+        ServerEvent::WorkspaceUpdated { workspace }
+            if workspace.workspace_id == rig.wt_ws
+                && workspace.status == WorkspaceStatus::Cleaned
+    ));
+    rig.handle.shutdown().await;
+}
+
+// REQ-002 / AC-003: a conflict keeps both sides intact: the commit survives, the merged checkout
+// stays on main and the worktree remains active.
+#[tokio::test]
+async fn b1_finish_conflict_keeps_commit_and_active_worktree() {
+    let rig = PortsRig::new(caps(true, true, true), None).await;
+    rig.ports.set_merge(MergeBehavior::Conflict);
+    assert_code(
+        &rig.submit("f-conflict", rig.finish()).await,
+        ErrorCode::WorktreeConflict,
+    );
+    let calls = rig.ports.calls();
+    assert_eq!(calls.finished.len(), 1);
+    assert!(
+        calls.removed.is_empty(),
+        "a conflicted finish must keep the worktree"
+    );
+    let stored = rig
+        .storage
+        .list_workspaces(&rig.pid)
+        .await
+        .expect("workspaces");
+    assert_eq!(
+        stored
+            .iter()
+            .find(|ws| ws.workspace_id == rig.wt_ws)
+            .expect("source")
+            .status,
+        WorkspaceStatus::Active
+    );
+    rig.handle.shutdown().await;
+}
+
+// REQ-002 / AC-003: an already-clean checkout merges without inventing an empty commit.
+#[tokio::test]
+async fn b1_finish_skips_the_commit_when_the_tree_is_clean() {
+    let rig = PortsRig::new(caps(true, true, true), None).await;
+    rig.ports.set_finish_clean(true);
+    let response = rig.submit("f-clean-tree", rig.finish()).await;
+    assert_eq!(response.status, CommandStatus::Accepted, "{response:?}");
+    let result: WorkspaceFinishResult =
+        serde_json::from_value(response.data).expect("finish result DTO");
+    assert!(!result.committed);
+    assert_eq!(result.commit_sha, None);
+    assert_eq!(result.merged_commit_sha, "merge-sha");
+    assert_eq!(result.workspace.status, WorkspaceStatus::Cleaned);
+    rig.handle.shutdown().await;
+}

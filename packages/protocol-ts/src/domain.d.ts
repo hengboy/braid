@@ -329,6 +329,11 @@ export type Workspace = { workspace_id: string, project_id: string, kind: Worksp
 export type WorkspaceCleanResult = { workspace: Workspace, cancelled_approval_ids: Array<string>, };
 
 /**
+ * The commit-and-merge a finish request produced and the cleaned workspace it left behind.
+ */
+export type WorkspaceFinishResult = { workspace: Workspace, target_branch: string, committed: boolean, commit_sha?: string | null, merged_commit_sha: string, cancelled_approval_ids: Array<string>, };
+
+/**
  * Whether a workspace is the main checkout or an isolated worktree.
  */
 export type WorkspaceKind = "main" | "worktree" | "unknown";

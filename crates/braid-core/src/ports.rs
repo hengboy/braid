@@ -683,6 +683,28 @@ pub struct WorktreeMergeOutcome {
     pub merged_commit_sha: String,
 }
 
+/// A request to commit a worktree's full working tree and merge it into a target branch.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct WorktreeFinishRequest {
+    /// Project whose repository performs the work.
+    pub project_id: String,
+    /// Worktree whose changes are committed and merged.
+    pub worktree_path: PathBuf,
+    /// Branch that receives the merge.
+    pub merge_target_branch: String,
+    /// Commit subject used when the working tree is dirty.
+    pub message: String,
+}
+
+/// Result of finishing an isolated worktree.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct WorktreeFinishOutcome {
+    /// Commit created for the working tree, or `None` when it was already clean.
+    pub commit_sha: Option<String>,
+    /// Commit created by the merge.
+    pub merged_commit_sha: String,
+}
+
 /// Git operations the runtime drives for isolated worktrees and checkpoints.
 ///
 /// Implementations own the repository lock, the temporary index and the `refs/braid/*` namespace,
@@ -708,6 +730,12 @@ pub trait GitWorkspacePort: Send + Sync {
         &self,
         request: WorktreeMergeRequest,
     ) -> Result<WorktreeMergeOutcome, PortError>;
+
+    /// Commit a worktree's full working tree and merge it into a target branch.
+    async fn finish_worktree(
+        &self,
+        request: WorktreeFinishRequest,
+    ) -> Result<WorktreeFinishOutcome, PortError>;
 
     /// Capture a checkpoint snapshot without touching the user's real Git index.
     async fn create_checkpoint(

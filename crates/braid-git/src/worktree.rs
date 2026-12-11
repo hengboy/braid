@@ -11,8 +11,8 @@ use std::sync::Mutex;
 use async_trait::async_trait;
 use braid_core::ports::{
     CheckpointDeletion, CheckpointRequest, CheckpointRestoreOutcome, CheckpointRestoreRequest,
-    CheckpointSnapshot, GitWorkspacePort, PortError, WorktreeCheckout, WorktreeMergeOutcome,
-    WorktreeMergeRequest, WorktreeRequest,
+    CheckpointSnapshot, GitWorkspacePort, PortError, WorktreeCheckout, WorktreeFinishOutcome,
+    WorktreeFinishRequest, WorktreeMergeOutcome, WorktreeMergeRequest, WorktreeRequest,
 };
 use sha2::{Digest, Sha256};
 
@@ -250,11 +250,24 @@ impl GitWorkspace {
         let _guard = self.locks.acquire(&request.project_id).await;
         self.validate_roots()?;
         validate_branch_name(&request.merge_target_branch)?;
+        self.merge_worktree_locked(&request.worktree_path, &request.merge_target_branch)
+            .await
+    }
 
-        let worktree_path = request.worktree_path.canonicalize().map_err(|error| {
+    /// Merge a worktree branch into a target branch while the caller holds the project lock.
+    ///
+    /// The source tree must be clean and the main checkout must already sit on the target branch
+    /// with no operation in progress. A conflict is aborted before the error escapes, so the main
+    /// checkout keeps its pre-merge state and the source branch keeps its commits.
+    async fn merge_worktree_locked(
+        &self,
+        worktree_path: &Path,
+        merge_target_branch: &str,
+    ) -> Result<WorktreeMergeOutcome, GitError> {
+        let worktree_path = worktree_path.canonicalize().map_err(|error| {
             GitError::not_found(format!(
                 "worktree does not exist: {} ({error})",
-                request.worktree_path.display()
+                worktree_path.display()
             ))
         })?;
         let common = common_dir(&worktree_path)?;
@@ -266,7 +279,7 @@ impl GitWorkspace {
             ));
         }
 
-        let target_ref = format!("refs/heads/{}", request.merge_target_branch);
+        let target_ref = format!("refs/heads/{merge_target_branch}");
         let verify = args(&[
             "rev-parse",
             "--verify",
@@ -275,8 +288,7 @@ impl GitWorkspace {
         ]);
         if !git_succeeds(&main_root, &verify) {
             return Err(GitError::not_found(format!(
-                "target branch does not exist: {}",
-                request.merge_target_branch
+                "target branch does not exist: {merge_target_branch}"
             )));
         }
 
@@ -284,8 +296,7 @@ impl GitWorkspace {
         let head_text = String::from_utf8_lossy(&head_ref.stdout).trim().to_owned();
         if !head_ref.status.success() || head_text != target_ref {
             return Err(GitError::invalid_state(format!(
-                "main checkout is not on {}",
-                request.merge_target_branch
+                "main checkout is not on {merge_target_branch}"
             )));
         }
 
@@ -330,6 +341,64 @@ impl GitWorkspace {
         let merged_commit_sha = git_text(&main_root, &args(&["rev-parse", "HEAD"]))?;
         Ok(WorktreeMergeOutcome { merged_commit_sha })
     }
+
+    /// Stage every working-tree change, commit it when the tree is dirty, then merge the branch.
+    ///
+    /// Both halves run under one project lock so another operation cannot slip between the commit
+    /// and the merge. A failed merge leaves the commit in place; nothing removes either side.
+    async fn finish_worktree_inner(
+        &self,
+        request: WorktreeFinishRequest,
+    ) -> Result<WorktreeFinishOutcome, GitError> {
+        let _guard = self.locks.acquire(&request.project_id).await;
+        self.validate_roots()?;
+        validate_branch_name(&request.merge_target_branch)?;
+        let worktree_path = request.worktree_path.canonicalize().map_err(|error| {
+            GitError::not_found(format!(
+                "worktree does not exist: {} ({error})",
+                request.worktree_path.display()
+            ))
+        })?;
+
+        let commit_sha = if worktree_is_dirty(&worktree_path)? {
+            let add = args(&["add", "-A"]);
+            with_lock_retry(|| {
+                let output = git_capture(&worktree_path, &add)?;
+                if output.status.success() {
+                    Ok(())
+                } else {
+                    Err(GitError::git_unavailable(git_failure_message(
+                        &add, &output,
+                    )))
+                }
+            })
+            .await?;
+            let mut commit = identity_overrides(&worktree_path);
+            commit.extend(args(&["commit", "-m", &request.message]));
+            with_lock_retry(|| {
+                let output = git_capture(&worktree_path, &commit)?;
+                if output.status.success() {
+                    Ok(())
+                } else {
+                    Err(GitError::git_unavailable(git_failure_message(
+                        &commit, &output,
+                    )))
+                }
+            })
+            .await?;
+            Some(git_text(&worktree_path, &args(&["rev-parse", "HEAD"]))?)
+        } else {
+            None
+        };
+
+        let merged = self
+            .merge_worktree_locked(&worktree_path, &request.merge_target_branch)
+            .await?;
+        Ok(WorktreeFinishOutcome {
+            commit_sha,
+            merged_commit_sha: merged.merged_commit_sha,
+        })
+    }
 }
 
 #[async_trait]
@@ -357,6 +426,13 @@ impl GitWorkspacePort for GitWorkspace {
         request: WorktreeMergeRequest,
     ) -> Result<WorktreeMergeOutcome, PortError> {
         Ok(self.merge_worktree_inner(request).await?)
+    }
+
+    async fn finish_worktree(
+        &self,
+        request: WorktreeFinishRequest,
+    ) -> Result<WorktreeFinishOutcome, PortError> {
+        Ok(self.finish_worktree_inner(request).await?)
     }
 
     async fn create_checkpoint(

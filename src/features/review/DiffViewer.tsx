@@ -732,6 +732,14 @@ export function DiffViewer({
     }).then((result) => handleWorkspaceResult(result));
   };
 
+  const finishWorkspace = () => {
+    void runCommand({
+      method: "workspace_finish",
+      project_id: projectId,
+      workspace_id: workspace.workspace_id,
+    }).then((result) => handleWorkspaceResult(result, false));
+  };
+
   const cleanWorkspace = (force: boolean) => {
     void runCommand({
       method: "workspace_clean",
@@ -947,6 +955,14 @@ export function DiffViewer({
           onClick={mergeWorkspace}
         >
           Merge
+        </Button>
+        <Button
+          size="sm"
+          variant="outline"
+          disabled={!canManageWorktree}
+          onClick={finishWorkspace}
+        >
+          Finish
         </Button>
         <Button
           size="sm"

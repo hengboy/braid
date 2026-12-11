@@ -997,6 +997,21 @@ pub struct WorkspaceMergeResult {
     pub merged_commit_sha: String,
 }
 
+/// The commit-and-merge a finish request produced and the cleaned workspace it left behind.
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Default, TS)]
+#[serde(default)]
+#[ts(export_to = "../../packages/protocol-ts/src/domain.d.ts")]
+pub struct WorkspaceFinishResult {
+    pub workspace: Workspace,
+    pub target_branch: String,
+    pub committed: bool,
+    #[serde(default)]
+    #[ts(optional = nullable)]
+    pub commit_sha: Option<String>,
+    pub merged_commit_sha: String,
+    pub cancelled_approval_ids: Vec<String>,
+}
+
 /// The workspace left behind by a clean request and the approvals it cancelled.
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Default, TS)]
 #[serde(default)]

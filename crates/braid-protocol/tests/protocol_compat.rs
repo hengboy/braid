@@ -29,7 +29,8 @@ use braid_protocol::{
     PtySessionsResponse, QueueReorderResult, QuickActionCommand, QuickActionRunResult,
     QuickActionSummary, QuickActionTrustStatus, QuickActionsResponse, RestoreMode,
     ThreadCreateParams, ThreadSubscribeResult, TrustWarning, UpdateProjectRequest, Workspace,
-    WorkspaceCleanResult, WorkspaceMergeResult, WorkspaceMode, WorkspacesResponse,
+    WorkspaceCleanResult, WorkspaceFinishResult, WorkspaceMergeResult, WorkspaceMode,
+    WorkspacesResponse,
 };
 use braid_protocol::{
     CommitMessageRequest, CommitMessageResponse, CreateRemoteHostRequest, DiagnosticsBundle,
@@ -691,6 +692,36 @@ fn workspaces_response_round_trips_collection_and_ignores_unknown_extras() {
 }
 
 #[test]
+fn workspace_finish_result_round_trips_commit_and_cleanup_fields() {
+    let finished: WorkspaceFinishResult = serde_json::from_value(json!({
+        "workspace": { "workspace_id": "ws-1", "status": "cleaned" },
+        "target_branch": "main",
+        "committed": true,
+        "commit_sha": "commit-sha",
+        "merged_commit_sha": "merge-sha",
+        "cancelled_approval_ids": ["ap-1"]
+    }))
+    .unwrap();
+    let value = serde_json::to_value(&finished).unwrap();
+    assert_eq!(value["workspace"]["workspace_id"], json!("ws-1"));
+    assert_eq!(value["target_branch"], json!("main"));
+    assert_eq!(value["committed"], json!(true));
+    assert_eq!(value["commit_sha"], json!("commit-sha"));
+    assert_eq!(value["merged_commit_sha"], json!("merge-sha"));
+    assert_eq!(value["cancelled_approval_ids"], json!(["ap-1"]));
+
+    let clean: WorkspaceFinishResult = serde_json::from_value(json!({
+        "workspace": { "workspace_id": "ws-2" },
+        "target_branch": "main",
+        "committed": false,
+        "merged_commit_sha": "merge-sha"
+    }))
+    .unwrap();
+    assert!(!clean.committed);
+    assert_eq!(clean.commit_sha, None);
+}
+
+#[test]
 fn workspace_merge_and_clean_results_round_trip_identity_fields() {
     let merged: WorkspaceMergeResult = serde_json::from_value(json!({
         "workspace": { "workspace_id": "ws-1" },
@@ -1275,6 +1306,7 @@ fn additive_commands_are_recognized_instead_of_falling_back_to_unknown() {
         "queued_turn_promote_to_steer",
         "workspace_merge",
         "workspace_clean",
+        "workspace_finish",
         "checkpoint_restore",
         "checkpoint_undo_restore",
         "quick_action_run",

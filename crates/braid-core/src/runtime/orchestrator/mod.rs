@@ -21,9 +21,9 @@ use braid_protocol::domain::{
     QueueReorderResult, QuickActionCommand, QuickActionRunResult, QuickActionTrustStatus,
     RestoreMode, ServerEvent, SubagentCapabilities, SubagentItem, SubagentItemKind, SubagentRun,
     SubagentStatus, Thread, ThreadStatus, ToolCallMetadata, ToolCallProgress, ToolCallStatus,
-    TrustWarning, Turn, TurnStatus, UserMessage, Workspace, WorkspaceCleanResult, WorkspaceKind,
-    WorkspaceMergeResult, WorkspaceMode, WorkspaceStatus, WorktreeSetupAction,
-    WorktreeSetupPayload, WorktreeSetupStatus,
+    TrustWarning, Turn, TurnStatus, UserMessage, Workspace, WorkspaceCleanResult,
+    WorkspaceFinishResult, WorkspaceKind, WorkspaceMergeResult, WorkspaceMode, WorkspaceStatus,
+    WorktreeSetupAction, WorktreeSetupPayload, WorktreeSetupStatus,
 };
 use braid_protocol::error::ErrorCode;
 use braid_protocol::http::{ErrorBody, PullRequestRecord, TextGenerationSource};
@@ -993,6 +993,13 @@ impl Actor {
                 force,
             } => {
                 self.plan_workspace_clean(&mut transaction, &project_id, &workspace_id, force, now)
+                    .await?
+            }
+            Command::WorkspaceFinish {
+                project_id,
+                workspace_id,
+            } => {
+                self.plan_workspace_finish(&mut transaction, &project_id, &workspace_id, now)
                     .await?
             }
             Command::CheckpointRestore {

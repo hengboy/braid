@@ -52,6 +52,7 @@ const RESULT_DTO_METHODS: &[&str] = &[
     "queued_turn_promote_to_steer",
     "workspace_merge",
     "workspace_clean",
+    "workspace_finish",
     "checkpoint_restore",
     "checkpoint_undo_restore",
     "quick_action_run",

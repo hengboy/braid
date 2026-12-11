@@ -8,7 +8,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use braid_core::ports::{
     CheckpointDeletion, CheckpointRequest, CheckpointRestoreRequest, GitWorkspacePort, PortError,
-    WorktreeCheckout, WorktreeMergeRequest, WorktreeRequest,
+    WorktreeCheckout, WorktreeFinishRequest, WorktreeMergeRequest, WorktreeRequest,
 };
 use braid_git::{GitWorkspace, GitWorkspaceConfig};
 use braid_protocol::domain::CheckpointKind;
@@ -755,6 +755,110 @@ async fn successful_merge_returns_the_new_commit_sha() {
     assert_eq!(
         std::fs::read_to_string(repo.root.join("f.txt")).expect("read target"),
         "source\n"
+    );
+}
+
+#[tokio::test]
+async fn finish_commits_a_dirty_tree_and_merges_it_into_the_target() {
+    let repo = Repo::init("finish");
+    repo.write("f.txt", "base\n");
+    repo.commit("base");
+    let ws = git_workspace(&root_for("finish"));
+    let wt = checkout(&ws, &repo, "ws-finish", "finish me").await;
+    repo.write_at(&wt.worktree_path, "f.txt", "uncommitted\n");
+    repo.write_at(&wt.worktree_path, "added.txt", "untracked\n");
+
+    let outcome = ws
+        .finish_worktree(WorktreeFinishRequest {
+            project_id: "project-ws-finish".to_owned(),
+            worktree_path: wt.worktree_path.clone(),
+            merge_target_branch: "main".to_owned(),
+            message: "braid: finish me".to_owned(),
+        })
+        .await
+        .expect("finish succeeds");
+    let commit_sha = outcome.commit_sha.expect("dirty tree gets a commit");
+    assert_eq!(commit_sha.len(), 40, "returns a full source sha");
+    assert_eq!(
+        repo.stdout_at(&wt.worktree_path, &["log", "-1", "--pretty=%s"]),
+        "braid: finish me",
+        "the commit carries the generated subject"
+    );
+    assert_eq!(
+        repo.stdout_at(&wt.worktree_path, &["status", "--porcelain"]),
+        "",
+        "finishing leaves the checkout clean"
+    );
+    assert_eq!(
+        std::fs::read_to_string(repo.root.join("f.txt")).expect("read target"),
+        "uncommitted\n",
+        "the merge carries working-tree edits"
+    );
+    assert_eq!(
+        std::fs::read_to_string(repo.root.join("added.txt")).expect("read target"),
+        "untracked\n",
+        "the merge carries untracked files"
+    );
+}
+
+#[tokio::test]
+async fn finish_skips_the_commit_for_a_clean_tree() {
+    let repo = Repo::init("finish-clean");
+    repo.write("f.txt", "base\n");
+    repo.commit("base");
+    let ws = git_workspace(&root_for("finish-clean"));
+    let wt = checkout(&ws, &repo, "ws-finish-clean", "clean").await;
+
+    let outcome = ws
+        .finish_worktree(WorktreeFinishRequest {
+            project_id: "project-ws-finish-clean".to_owned(),
+            worktree_path: wt.worktree_path.clone(),
+            merge_target_branch: "main".to_owned(),
+            message: "braid: clean".to_owned(),
+        })
+        .await
+        .expect("finish succeeds");
+    assert_eq!(outcome.commit_sha, None);
+    assert_eq!(outcome.merged_commit_sha.len(), 40);
+}
+
+#[tokio::test]
+async fn finish_keeps_the_commit_when_the_merge_conflicts() {
+    let repo = Repo::init("finish-conflict");
+    repo.write("f.txt", "base\n");
+    repo.commit("base");
+    let ws = git_workspace(&root_for("finish-conflict"));
+    let wt = checkout(&ws, &repo, "ws-finish-conflict", "conflict").await;
+    repo.write_at(&wt.worktree_path, "f.txt", "source\n");
+    repo.commit_at(&wt.worktree_path, "source edit");
+    repo.write_at(&wt.worktree_path, "f.txt", "source uncommitted\n");
+
+    repo.write("f.txt", "main\n");
+    repo.commit("main edit");
+
+    let error = ws
+        .finish_worktree(WorktreeFinishRequest {
+            project_id: "project-ws-finish-conflict".to_owned(),
+            worktree_path: wt.worktree_path.clone(),
+            merge_target_branch: "main".to_owned(),
+            message: "braid: conflict".to_owned(),
+        })
+        .await
+        .expect_err("conflict is reported");
+    assert_eq!(error.code, ErrorCode::WorktreeConflict);
+    assert_eq!(
+        repo.stdout_at(&wt.worktree_path, &["log", "-1", "--pretty=%s"]),
+        "braid: conflict",
+        "the source commit survives the failed merge"
+    );
+    assert!(
+        wt.worktree_path.exists(),
+        "the caller still owns a usable checkout"
+    );
+    assert_eq!(
+        std::fs::read_to_string(repo.root.join("f.txt")).expect("read target"),
+        "main\n",
+        "the target keeps its own side"
     );
 }
 
