@@ -99,6 +99,14 @@
       "owner": "backend",
       "reason": "Turn construction binds every persisted field in one call so the insert statement stays legible; a builder struct would hide those call sites.",
       "expires_on": "2027-05-26"
+    },
+    {
+      "path": "src/features/thread/ComposerInput.tsx",
+      "kind": "biome-ignore",
+      "max_count": 1,
+      "owner": "frontend",
+      "reason": "The message field must be a contenteditable so selected skill and command tokens render as inline pills; a textarea cannot hold them, so the textbox role has no semantic element to switch to.",
+      "expires_on": "2027-06-10"
     }
   ]
 }

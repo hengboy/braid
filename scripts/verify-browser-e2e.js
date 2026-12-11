@@ -4088,7 +4088,7 @@ async function submitViaForm(page, text, shortcut = false) {
     await page.getByRole("textbox", { name: "Message" }).press("Control+Enter");
   } else {
     const submit = page.locator(
-      "form:has(textarea[aria-label='Message']) button[type='submit']",
+      "form:has([role='textbox'][aria-label='Message']) button[type='submit']",
     );
     await submit.click();
   }
@@ -4530,7 +4530,7 @@ async function runLegacyProfile({
     await waitHello(page, statusBefore + 1);
     await waitForBadge(page, "Idle");
     const idleSubmit = page.locator(
-      "form:has(textarea[aria-label='Message']) button[type='submit']",
+      "form:has([role='textbox'][aria-label='Message']) button[type='submit']",
     );
     await page.waitForFunction(
       () =>
@@ -4874,9 +4874,9 @@ async function runLegacyProfile({
       `Checkpoint context chip missing: ${optionLabels.join(", ")}`,
     );
     await options.first().click();
-    let messageValue = await page
-      .getByRole("textbox", { name: "Message" })
-      .inputValue();
+    let messageValue =
+      (await page.getByRole("textbox", { name: "Message" }).textContent()) ??
+      "";
     check(
       messageValue.includes("braid-ctx://v1/"),
       "Context chip insert failed.",
@@ -4888,9 +4888,9 @@ async function runLegacyProfile({
     const relativePath = page.getByLabel("Relative path");
     await relativePath.fill("src/custom.ts");
     await relativePath.press("Enter");
-    messageValue = await page
-      .getByRole("textbox", { name: "Message" })
-      .inputValue();
+    messageValue =
+      (await page.getByRole("textbox", { name: "Message" }).textContent()) ??
+      "";
     check(
       messageValue.includes("braid-ctx://v1/file/src/custom.ts"),
       "Valid manual path was not inserted.",
@@ -4910,7 +4910,9 @@ async function runLegacyProfile({
       await alert.waitFor({ state: "visible", timeout: DEFAULT_TIMEOUT });
       check(
         !(
-          await page.getByRole("textbox", { name: "Message" }).inputValue()
+          (await page
+            .getByRole("textbox", { name: "Message" })
+            .textContent()) ?? ""
         ).includes(value === "" ? "braid-ctx" : value),
         `Invalid path '${value}' was inserted.`,
       );

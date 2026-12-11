@@ -1610,7 +1610,7 @@ describe("Step 3 draft landing and composer context", () => {
     fireEvent.keyDown(composer, { key: "Enter" });
     const alert = await screen.findByRole("alert");
     expect(dispatched(client, "message_submit")).toHaveLength(1);
-    expect(composer).toHaveValue("keep this text");
+    expect(composer.textContent).toBe("keep this text");
     expect(
       within(alert).getByRole("button", { name: "Dismiss" }),
     ).toBeEnabled();
@@ -1690,7 +1690,7 @@ describe("Step 3 draft landing and composer context", () => {
     expect(alert).toHaveTextContent(/nope/i);
     expect(dispatched(client, "thread_create")).toHaveLength(0);
     expect(dispatched(client, "message_submit")).toHaveLength(0);
-    expect(composer).toHaveValue("keep me");
+    expect(composer.textContent).toBe("keep me");
     expect(
       within(alert).getByRole("button", { name: "Dismiss" }),
     ).toBeEnabled();
@@ -2252,7 +2252,7 @@ describe("project New Thread draft reuse", () => {
     const restored = await screen.findByPlaceholderText(
       "Ask anything, @ to mention, / for actions",
     );
-    expect(restored).toHaveValue("keep this draft");
+    expect(restored.textContent).toBe("keep this draft");
     const model = screen.getByRole("button", { name: "Models" });
     expect(model).toHaveTextContent("Sonnet");
     expect(model).toHaveTextContent("High");

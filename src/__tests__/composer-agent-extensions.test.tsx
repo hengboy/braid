@@ -11,6 +11,7 @@ import {
   composeExtensionMessage,
   filterAgentExtensions,
   removeExtensionTokens,
+  splitExtensionSegments,
 } from "@/features/thread/agentExtensions";
 import { Composer } from "@/features/thread/Composer";
 import { makeHostDescriptor } from "./host-fixtures";
@@ -194,6 +195,58 @@ describe("composeExtensionMessage", () => {
   });
 });
 
+describe("splitExtensionSegments", () => {
+  const [skill, review] = extensionList.extensions;
+
+  /** Compact description of one split, so an order change stays visible. */
+  function shape(text: string): string[] {
+    return splitExtensionSegments(text, extensionList.extensions).map(
+      (segment) =>
+        segment.kind === "text" ? `text:${segment.text}` : segment.entry.name,
+    );
+  }
+
+  it("keeps plain text as one run", () => {
+    expect(shape("just words")).toEqual(["text:just words"]);
+    expect(shape("")).toEqual([]);
+  });
+
+  it("splits a token at the start, middle and end", () => {
+    expect(shape("/command:review now")).toEqual(["review", "text: now"]);
+    expect(shape("run /command:review now")).toEqual([
+      "text:run ",
+      "review",
+      "text: now",
+    ]);
+    expect(shape("run /skill:bro")).toEqual(["text:run ", "bro"]);
+  });
+
+  it("splits every standalone occurrence", () => {
+    expect(shape("/skill:bro then /skill:bro")).toEqual([
+      "bro",
+      "text: then ",
+      "bro",
+    ]);
+  });
+
+  it("leaves a token inside a longer name as text", () => {
+    expect(shape("/command:reviewer")).toEqual(["text:/command:reviewer"]);
+    expect(shape("x/command:review")).toEqual(["text:x/command:review"]);
+  });
+
+  it("keeps the longest token when two share a start", () => {
+    const longer = { ...review, name: "review:deep" };
+    const entries = [review, longer];
+    expect(
+      splitExtensionSegments("/command:review:deep now", entries).map(
+        (segment) =>
+          segment.kind === "text" ? `text:${segment.text}` : segment.entry.name,
+      ),
+    ).toEqual(["review:deep", "text: now"]);
+    expect(skill.kind).toBe("skill");
+  });
+});
+
 describe("removeExtensionTokens", () => {
   const review = extensionList.extensions[1];
 
@@ -263,8 +316,13 @@ describe("composer agent extensions", () => {
     expect(
       screen.queryByRole("listbox", { name: "Skills and commands" }),
     ).toBeNull();
-    expect(composer).toHaveValue("/command:review ");
-    // The token is ordinary editable text, not a pinned pill beside the field.
+    // The token now renders in place as one atomic pill (icon + name) whose
+    // serialized draft value is still the agent token.
+    const pill = composer.querySelector('[data-token="/command:review"]');
+    expect(pill).not.toBeNull();
+    expect(pill).toHaveAttribute("data-extension-kind", "command");
+    expect(composer.textContent).toBe("review ");
+    // Still no pinned chip row beside the field.
     expect(screen.queryByTestId("composer-extensions")).toBeNull();
     expect(screen.queryByRole("button", { name: "Remove review" })).toBeNull();
   });
@@ -278,7 +336,10 @@ describe("composer agent extensions", () => {
     await screen.findByRole("listbox", { name: "Skills and commands" });
     await user.keyboard("{Enter}");
 
-    expect(composer).toHaveValue("Please review /command:review ");
+    expect(
+      composer.querySelector('[data-token="/command:review"]'),
+    ).not.toBeNull();
+    expect(composer.textContent).toBe("Please review review ");
     await user.type(composer, "src/app.ts{Enter}");
 
     expect(onSubmit).toHaveBeenCalledWith(
@@ -303,7 +364,7 @@ describe("composer agent extensions", () => {
     );
   });
 
-  it("navigates rows with the arrow keys before the textarea sends", async () => {
+  it("navigates rows with the arrow keys before the field sends", async () => {
     const user = userEvent.setup();
     renderComposer();
     const composer = screen.getByLabelText("Message");
@@ -312,7 +373,9 @@ describe("composer agent extensions", () => {
     await screen.findByRole("listbox", { name: "Skills and commands" });
     await user.keyboard("{ArrowDown}{Enter}");
 
-    expect(composer).toHaveValue("/command:review ");
+    expect(
+      composer.querySelector('[data-token="/command:review"]'),
+    ).not.toBeNull();
   });
 
   it("refetches the catalog and clears the stale token after the agent changes", async () => {
@@ -327,7 +390,9 @@ describe("composer agent extensions", () => {
     await screen.findByRole("listbox", { name: "Skills and commands" });
     expect(onLoadAgentExtensions).toHaveBeenCalledWith("codex");
     await user.keyboard("{Enter}");
-    expect(composer).toHaveValue("/command:review ");
+    expect(
+      composer.querySelector('[data-token="/command:review"]'),
+    ).not.toBeNull();
 
     await user.click(screen.getByRole("button", { name: "Models" }));
     const agents = screen.getByRole("listbox", { name: "Agents" });
@@ -338,8 +403,9 @@ describe("composer agent extensions", () => {
     );
 
     // The previous provider's visible token and its separator are stripped, so
-    // neither the token nor a stale invocation-map entry survives the switch.
-    expect(composer).toHaveValue("");
+    // neither the pill nor a stale invocation-map entry survives the switch.
+    expect(composer.querySelector("[data-token]")).toBeNull();
+    expect(composer.textContent).toBe("");
 
     await user.type(composer, "/");
     await screen.findByRole("listbox", { name: "Skills and commands" });

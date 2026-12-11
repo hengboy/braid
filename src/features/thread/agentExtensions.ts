@@ -65,6 +65,58 @@ export function extensionToken(entry: AgentExtensionEntry): string {
 /** Characters that can appear inside an extension token. */
 const TOKEN_CHARACTER = /[\w./:-]/;
 
+/** One run of the draft: plain text or a whole selected extension token. */
+export type ExtensionSegment =
+  | { kind: "text"; text: string }
+  | { kind: "extension"; entry: AgentExtensionEntry };
+
+/**
+ * Splits a draft into plain runs and whole extension tokens.
+ *
+ * A token counts only when it is delimited exactly like send-time expansion, so
+ * a shorter name never splits the prefix of a longer one, and the longest
+ * matching token wins at a shared start.
+ */
+export function splitExtensionSegments(
+  text: string,
+  entries: AgentExtensionEntry[],
+): ExtensionSegment[] {
+  const candidates = entries
+    .map((entry) => ({ entry, token: extensionToken(entry) }))
+    .filter((candidate) => candidate.token.length > 0)
+    .sort((a, b) => b.token.length - a.token.length);
+  const segments: ExtensionSegment[] = [];
+  let runStart = 0;
+  let index = 0;
+  while (index < text.length) {
+    const match = candidates.find(({ token }) => {
+      if (!text.startsWith(token, index)) {
+        return false;
+      }
+      const before = index === 0 ? "" : text.charAt(index - 1);
+      const after = text.charAt(index + token.length);
+      return (
+        (before === "" || !TOKEN_CHARACTER.test(before)) &&
+        (after === "" || !TOKEN_CHARACTER.test(after))
+      );
+    });
+    if (!match) {
+      index += 1;
+      continue;
+    }
+    if (index > runStart) {
+      segments.push({ kind: "text", text: text.slice(runStart, index) });
+    }
+    segments.push({ kind: "extension", entry: match.entry });
+    index += match.token.length;
+    runStart = index;
+  }
+  if (runStart < text.length) {
+    segments.push({ kind: "text", text: text.slice(runStart) });
+  }
+  return segments;
+}
+
 /**
  * Replaces every delimited occurrence of `token` with `replacement`.
  *

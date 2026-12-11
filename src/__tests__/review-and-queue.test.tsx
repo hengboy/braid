@@ -1592,7 +1592,7 @@ describe("review workbench, queue and attachments", () => {
       "Ask anything, @ to mention, / for actions",
     );
     await user.type(composer, "first line{Shift>}{Enter}{/Shift}second line");
-    expect(composer).toHaveValue("first line\nsecond line");
+    expect(composer.textContent).toBe("first line\nsecond line");
     expect(onSubmit).not.toHaveBeenCalled();
     await user.type(composer, "{Enter}");
     expect(onSubmit).toHaveBeenCalledTimes(1);
@@ -3554,16 +3554,14 @@ describe("Step 8 composer references and partial batch results", () => {
     client.http.listTurns.mockResolvedValue([]);
 
     renderApp(client);
-    const composer = (await screen.findByPlaceholderText(
-      composerPlaceholder,
-    )) as HTMLTextAreaElement;
+    const composer = await screen.findByPlaceholderText(composerPlaceholder);
     const transfer = dropTransfer(["ctx-one", "ctx-two"]);
     fireEvent.dragOver(composer, { dataTransfer: transfer });
     fireEvent.drop(composer, { dataTransfer: transfer });
 
     await waitFor(() => {
-      expect(composer.value).toContain("braid-ctx://v1/thread/ctx-one");
-      expect(composer.value).toContain("braid-ctx://v1/thread/ctx-two");
+      expect(composer.textContent).toContain("braid-ctx://v1/thread/ctx-one");
+      expect(composer.textContent).toContain("braid-ctx://v1/thread/ctx-two");
     });
   });
 

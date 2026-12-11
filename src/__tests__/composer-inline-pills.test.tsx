@@ -1,0 +1,226 @@
+import type { AgentExtensionEntry } from "@braid/protocol-ts";
+import { fireEvent, render, screen, within } from "@testing-library/react";
+import userEvent from "@testing-library/user-event";
+import { type KeyboardEvent, useRef, useState } from "react";
+import { describe, expect, it, vi } from "vitest";
+import {
+  ComposerInput,
+  type ComposerInputCaret,
+} from "@/features/thread/ComposerInput";
+
+const review: AgentExtensionEntry = {
+  kind: "command",
+  name: "review",
+  description: "Review code for correctness and missing tests.",
+  source: "project",
+  invocation: "/prompts:review",
+};
+
+type HarnessProps = {
+  initial?: string;
+  initialCaret?: number;
+  insertAt?: number;
+  onKeyDown?: (event: KeyboardEvent<HTMLDivElement>) => void;
+};
+
+/**
+ * Mirrors the app: the plain text is the source of truth, and a programmatic
+ * insertion bumps the revision and hands back a caret nonce.
+ */
+function Harness({
+  initial = "",
+  initialCaret,
+  insertAt,
+  onKeyDown,
+}: HarnessProps) {
+  const [value, setValue] = useState(initial);
+  const [revision, setRevision] = useState(0);
+  const [caret, setCaret] = useState<ComposerInputCaret | null>(
+    initialCaret === undefined ? null : { offset: initialCaret, nonce: 1 },
+  );
+  const caretRef = useRef(initialCaret ?? initial.length);
+  const nonceRef = useRef(1);
+
+  const handleChange = (next: string, nextCaret: number) => {
+    setValue(next);
+    caretRef.current = nextCaret;
+  };
+
+  const handleCaretChange = (nextCaret: number) => {
+    caretRef.current = nextCaret;
+  };
+
+  const insertToken = () => {
+    const offset = insertAt ?? caretRef.current;
+    const token = "/command:review ";
+    const next = `${value.slice(0, offset)}${token}${value.slice(offset)}`;
+    nonceRef.current += 1;
+    caretRef.current = offset + token.length;
+    setValue(next);
+    setRevision((current) => current + 1);
+    setCaret({ offset: offset + token.length, nonce: nonceRef.current });
+  };
+
+  return (
+    <div>
+      <ComposerInput
+        value={value}
+        tokens={[review]}
+        revision={revision}
+        caret={caret}
+        placeholder="Ask anything, @ to mention, / for actions"
+        onChange={handleChange}
+        onCaretChange={handleCaretChange}
+        onKeyDown={onKeyDown}
+      />
+      <button type="button" onClick={insertToken}>
+        insert token
+      </button>
+      <output data-testid="value">{value}</output>
+    </div>
+  );
+}
+
+function messageField(): HTMLElement {
+  return screen.getByRole("textbox", { name: "Message" });
+}
+
+function currentValue(): string {
+  return screen.getByTestId("value").textContent ?? "";
+}
+
+describe("ComposerInput inline pills", () => {
+  it("renders a mid-message token as one pill while keeping the plain token", async () => {
+    const user = userEvent.setup();
+    const { container } = render(
+      <Harness initial="Please review  now" insertAt={14} />,
+    );
+
+    await user.click(screen.getByRole("button", { name: "insert token" }));
+
+    const field = messageField();
+    const pills = container.querySelectorAll("[data-extension-kind]");
+    expect(pills).toHaveLength(1);
+
+    const pill = pills[0] as HTMLElement;
+    expect(pill).toHaveAttribute("data-extension-kind", "command");
+    expect(pill).toHaveAttribute("data-token", "/command:review");
+    expect(pill.querySelector("svg")).not.toBeNull();
+    expect(within(pill).getByText("review")).toBeInTheDocument();
+    expect(field.textContent).not.toContain("/command:review");
+    expect(currentValue()).toContain("/command:review");
+  });
+
+  it("appends typed text after a programmatic pill", async () => {
+    const user = userEvent.setup();
+    const { container } = render(
+      <Harness initial="Please review  now" insertAt={14} />,
+    );
+
+    await user.click(screen.getByRole("button", { name: "insert token" }));
+    await user.keyboard("please");
+
+    expect(currentValue()).toContain("/command:review please");
+    expect(container.querySelectorAll("[data-extension-kind]")).toHaveLength(1);
+  });
+
+  it("removes a trailing space first, then the whole pill on Backspace", async () => {
+    const user = userEvent.setup();
+    const { container } = render(<Harness initial="" insertAt={0} />);
+
+    await user.click(screen.getByRole("button", { name: "insert token" }));
+    expect(currentValue()).toBe("/command:review ");
+    expect(container.querySelector("[data-extension-kind]")).not.toBeNull();
+
+    await user.keyboard("{Backspace}");
+    expect(currentValue()).toBe("/command:review");
+    expect(container.querySelector("[data-extension-kind]")).not.toBeNull();
+
+    await user.keyboard("{Backspace}");
+    expect(currentValue()).toBe("");
+    expect(container.querySelector("[data-extension-kind]")).toBeNull();
+  });
+
+  it("removes a pill atomically with Delete before it", async () => {
+    const user = userEvent.setup();
+    const { container } = render(
+      <Harness initial="/command:review" initialCaret={0} />,
+    );
+
+    expect(container.querySelector("[data-extension-kind]")).not.toBeNull();
+
+    await user.keyboard("{Delete}");
+
+    expect(currentValue()).toBe("");
+    expect(container.querySelector("[data-extension-kind]")).toBeNull();
+  });
+
+  it("serializes Shift+Enter as a newline", async () => {
+    const user = userEvent.setup();
+    render(<Harness />);
+
+    await user.click(messageField());
+    await user.keyboard("line one");
+    await user.keyboard("{Shift>}{Enter}{/Shift}");
+    await user.keyboard("line two");
+
+    expect(currentValue()).toBe("line one\nline two");
+  });
+
+  it("inserts pasted text as plain text", async () => {
+    const user = userEvent.setup();
+    render(<Harness />);
+
+    await user.click(messageField());
+    await user.paste("hello\nworld");
+
+    expect(currentValue()).toBe("hello\nworld");
+  });
+
+  it("forwards plain keys and lets a prevented key insert nothing", async () => {
+    const user = userEvent.setup();
+    const onKeyDown = vi.fn((event: KeyboardEvent<HTMLDivElement>) => {
+      if (event.key === "Enter") {
+        event.preventDefault();
+      }
+    });
+    render(<Harness onKeyDown={onKeyDown} />);
+
+    await user.click(messageField());
+    await user.keyboard("ab");
+    await user.keyboard("{ArrowDown}");
+    await user.keyboard("{Enter}");
+
+    const keys = onKeyDown.mock.calls.map(([event]) => event.key);
+    expect(keys).toContain("ArrowDown");
+    expect(keys).toContain("Enter");
+    expect(currentValue()).toBe("ab");
+  });
+
+  it("ignores paste and an IME Enter while disabled", () => {
+    const onChange = vi.fn();
+    const onKeyDown = vi.fn();
+    render(
+      <ComposerInput
+        value=""
+        tokens={[review]}
+        revision={0}
+        caret={null}
+        placeholder="Ask anything, @ to mention, / for actions"
+        disabled
+        onChange={onChange}
+        onCaretChange={vi.fn()}
+        onKeyDown={onKeyDown}
+      />,
+    );
+    const field = messageField();
+
+    fireEvent.paste(field, { clipboardData: { getData: () => "pasted" } });
+    fireEvent.keyDown(field, { key: "Enter", keyCode: 229 });
+    fireEvent.keyDown(field, { key: "Enter" });
+
+    expect(onChange).not.toHaveBeenCalled();
+    // WebKit commits composition with keyCode 229 even though isComposing is false.
+    expect(onKeyDown).toHaveBeenCalledTimes(1);
+  });
+});

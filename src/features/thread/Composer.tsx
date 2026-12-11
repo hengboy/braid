@@ -53,6 +53,11 @@ import {
   matchSlashTrigger,
   removeExtensionTokens,
 } from "./agentExtensions";
+import {
+  ComposerInput,
+  type ComposerInputCaret,
+  isComposingKey,
+} from "./ComposerInput";
 import type { ResolvedComposerDefaults } from "./composerDefaults";
 import {
   isSupportedPermissionMode,
@@ -487,6 +492,12 @@ export function Composer({
   );
   const [text, setText] = useState(initialInput?.text ?? "");
   const [caret, setCaret] = useState(0);
+  // Every programmatic rewrite of the draft bumps `revision`, which is the only
+  // time the rich field rebuilds its DOM; `caret` places the caret after it.
+  const [sync, setSync] = useState<{
+    revision: number;
+    caret: ComposerInputCaret | null;
+  }>({ revision: 0, caret: null });
   const [attachments, setAttachments] = useState<AttachmentInfo[]>(
     initialInput?.attachments ?? [],
   );
@@ -502,8 +513,6 @@ export function Composer({
   const [selectedExtensions, setSelectedExtensions] = useState<
     AgentExtensionEntry[]
   >(initialInput?.selectedExtensions ?? []);
-  // Caret position to restore after a selection rewrites the controlled value.
-  const [pendingCaret, setPendingCaret] = useState<number | null>(null);
   const [modelOpen, setModelOpen] = useState(false);
   const [permissionsOpen, setPermissionsOpen] = useState(false);
   // The slot whose name and description the popover's detail block shows;
@@ -540,7 +549,6 @@ export function Composer({
   const effortsRef = useRef<HTMLDivElement | null>(null);
   const extensionMenuRef = useRef<HTMLDivElement | null>(null);
   const extensionListRef = useRef<HTMLDivElement | null>(null);
-  const textareaRef = useRef<HTMLTextAreaElement | null>(null);
   // The provider whose extension list is already requested or loaded.
   const extensionRequestRef = useRef<string | null>(null);
   const providerIdRef = useRef(providerId);
@@ -714,6 +722,12 @@ export function Composer({
     extensionProviderRef.current = providerId;
     if (selectedExtensions.length > 0) {
       setText((current) => removeExtensionTokens(current, selectedExtensions));
+      // The visible pills live in the same DOM, so the field must rebuild from
+      // the stripped text even though the tokens are also dropped below.
+      setSync((current) => ({
+        revision: current.revision + 1,
+        caret: null,
+      }));
     }
     setSelectedExtensions([]);
     setExtensionEntries(null);
@@ -798,19 +812,6 @@ export function Composer({
     readOnly,
     text,
   ]);
-
-  // Restore the caret once the controlled textarea has rendered the rewritten
-  // draft that removed the typed `/query`.
-  useLayoutEffect(() => {
-    if (pendingCaret === null) {
-      return;
-    }
-    const textarea = textareaRef.current;
-    textarea?.focus();
-    textarea?.setSelectionRange(pendingCaret, pendingCaret);
-    setCaret(pendingCaret);
-    setPendingCaret(null);
-  }, [pendingCaret]);
 
   // Keep the keyboard-selected row inside the scrollable menu.
   useEffect(() => {
@@ -979,18 +980,35 @@ export function Composer({
       });
   };
 
+  /**
+   * Rewrites the draft from plain text and lets the rich field rebuild its DOM,
+   * placing the caret when an offset is given.
+   */
+  const rewrite = (next: string, caretOffset: number | null) => {
+    setText(next);
+    if (caretOffset !== null) {
+      setCaret(caretOffset);
+    }
+    setSync((current) => ({
+      revision: current.revision + 1,
+      caret:
+        caretOffset === null
+          ? null
+          : { offset: caretOffset, nonce: current.revision + 1 },
+    }));
+  };
+
   /** Replaces the typed `/query` with the visible token at that position. */
   const chooseExtension = (entry: AgentExtensionEntry) => {
-    const trigger = matchSlashTrigger(
-      text,
-      textareaRef.current?.selectionStart ?? caret,
-    );
+    const trigger = matchSlashTrigger(text, caret);
     if (trigger) {
       const next = insertExtensionToken(text, trigger, entry);
-      setText(next.text);
-      setPendingCaret(next.caret);
+      rewrite(next.text, next.caret);
     } else {
-      setPendingCaret(text.length);
+      setSync((current) => ({
+        revision: current.revision + 1,
+        caret: { offset: text.length, nonce: current.revision + 1 },
+      }));
     }
     setSelectedExtensions((current) =>
       current.some(
@@ -1016,7 +1034,7 @@ export function Composer({
       : "start_immediately";
     const deliveryIntent: DeliveryIntent = running ? "explicit" : "auto";
     const clearDraft = () => {
-      setText("");
+      rewrite("", 0);
       setAttachments([]);
       setSelectedExtensions([]);
     };
@@ -1825,17 +1843,18 @@ export function Composer({
           ) : null}
 
           <div className="flex items-start gap-1.5">
-            <textarea
-              ref={textareaRef}
-              className={cn(
-                "field-sizing-content max-h-48 min-h-12 min-w-0 flex-1 resize-none border-0 bg-transparent px-1 py-2 text-sm text-foreground",
-                "placeholder:text-muted-foreground",
-                "focus-visible:outline-none",
-              )}
-              placeholder="Ask anything, @ to mention, / for actions"
+            <ComposerInput
               value={text}
-              aria-label="Message"
+              tokens={selectedExtensions}
+              revision={sync.revision}
+              caret={sync.caret}
+              placeholder="Ask anything, @ to mention, / for actions"
               disabled={readOnly}
+              onChange={(next, nextCaret) => {
+                setText(next);
+                setCaret(nextCaret);
+              }}
+              onCaretChange={setCaret}
               onDragOver={(event) => {
                 if (!readOnly && hasThreadDrag(event.dataTransfer)) {
                   event.preventDefault();
@@ -1852,31 +1871,16 @@ export function Composer({
                 }
                 event.preventDefault();
                 const references = ids.map(threadReference).join(" ");
-                setText((current) =>
-                  current.trim().length === 0
+                const next =
+                  text.trim().length === 0
                     ? references
-                    : `${current.trimEnd()} ${references}`,
-                );
+                    : `${text.trimEnd()} ${references}`;
+                rewrite(next, next.length);
               }}
-              onChange={(event) => {
-                setText(event.target.value);
-                setCaret(
-                  event.target.selectionStart ?? event.target.value.length,
-                );
-              }}
-              onSelect={(event) =>
-                setCaret(
-                  event.currentTarget.selectionStart ??
-                    event.currentTarget.value.length,
-                )
-              }
-              onClick={(event) =>
-                setCaret(
-                  event.currentTarget.selectionStart ??
-                    event.currentTarget.value.length,
-                )
-              }
               onKeyDown={(event) => {
+                if (isComposingKey(event.nativeEvent)) {
+                  return;
+                }
                 if (extensionOpen && extensionsSupported) {
                   if (event.key === "ArrowDown" || event.key === "ArrowUp") {
                     event.preventDefault();
