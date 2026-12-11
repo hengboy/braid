@@ -14,7 +14,7 @@
 //! resumed session keeps its server; `close_session` terminates it.
 
 use std::collections::{HashMap, HashSet, VecDeque};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -30,6 +30,7 @@ use braid_protocol::domain::{
 use braid_protocol::host::{
     ModelDescriptor, ProviderCapabilities, ProviderHealth, ProviderHealthStatus,
 };
+use braid_protocol::http::AgentExtensionKind;
 use futures_util::{Stream, StreamExt};
 use serde_json::{Value, json};
 use tokio::process::ChildStdin;
@@ -38,8 +39,10 @@ use tokio::sync::mpsc;
 use tokio::task::AbortHandle;
 
 use crate::executable;
+use crate::extensions::list_agent_extensions;
 use crate::process::{self, ActivityMonitor, ActivityStage, ManagedProcess, WatchdogTimeouts};
 
+use super::invocation::{self, Catalog};
 use super::protocol;
 
 /// HTTP Basic user every OpenCode request authenticates with.
@@ -427,6 +430,8 @@ pub struct OpenCodeAdapter {
     idle_reap: Duration,
     /// Time a managed server was last spawned or reused, so a fresh sink is never reaped at once.
     last_used: Mutex<Instant>,
+    /// Home directory whose user-scoped skills and commands a prompt may name.
+    extension_home: Option<PathBuf>,
 }
 
 impl Default for OpenCodeAdapter {
@@ -454,7 +459,14 @@ impl OpenCodeAdapter {
             pending_interrupts: Mutex::new(HashSet::new()),
             idle_reap: process::DEFAULT_IDLE_REAP,
             last_used: Mutex::new(Instant::now()),
+            extension_home: braid_core::storage::default_home_directory(),
         }
+    }
+
+    /// Overrides the home directory scanned for user-scoped skills and commands.
+    pub fn with_extension_home(mut self, home: impl Into<PathBuf>) -> Self {
+        self.extension_home = Some(home.into());
+        self
     }
 
     /// Sets the idle budget after which a managed server with no active turn is terminated.
@@ -811,15 +823,28 @@ impl OpenCodeAdapter {
             .remove(session_id)
     }
 
-    async fn send_prompt(
+    /// Posts the turn's message as the structured invocation OpenCode understands.
+    ///
+    /// A leading known command runs through `/command` and answers without an inbox item, while a
+    /// plain prompt keeps its visible text and carries every known `@skill` token as a skill
+    /// attachment. A token left as plain text would reach the model as prose instead of loading the
+    /// skill or running the command it names.
+    async fn send_message(
         &self,
         endpoint: &ServerEndpoint,
         session_id: &str,
         ctx: &TurnContext,
     ) -> Result<Option<String>, AdapterError> {
-        let mut body = json!({
-            "text": &ctx.user_message.text,
-        });
+        let text = ctx.user_message.text.as_str();
+        let catalog = self.extension_catalog(&ctx.cwd, text).await;
+        let command = invocation::command(text, &catalog);
+        let mut body = match &command {
+            Some(invoked) => json!({
+                "name": invoked.name,
+                "text": invoked.arguments,
+            }),
+            None => json!({ "text": text }),
+        };
         if !ctx.resolved_attachments.is_empty() {
             body["files"] = Value::Array(
                 ctx.resolved_attachments
@@ -833,17 +858,61 @@ impl OpenCodeAdapter {
                     .collect(),
             );
         }
-        let path = format!("/api/session/{session_id}/prompt");
+        if command.is_none() {
+            let mentions = invocation::skill_mentions(text, &catalog);
+            if !mentions.is_empty() {
+                body["skills"] = Value::Array(
+                    mentions
+                        .iter()
+                        .map(invocation::SkillMention::attachment)
+                        .collect(),
+                );
+            }
+        }
+        let (path, context) = if command.is_some() {
+            (format!("/api/session/{session_id}/command"), "command")
+        } else {
+            (format!("/api/session/{session_id}/prompt"), "prompt")
+        };
         let response = self
-            .call(
-                endpoint,
-                reqwest::Method::POST,
-                &path,
-                Some(&body),
-                "prompt",
-            )
+            .call(endpoint, reqwest::Method::POST, &path, Some(&body), context)
             .await?;
+        if command.is_some() {
+            return Ok(None);
+        }
         Ok(protocol::prompt_inbox_id(&response))
+    }
+
+    /// Resolves the skills and commands the turn's text may name.
+    ///
+    /// Discovery is bounded and only runs when the text could carry a token, so plain prose costs
+    /// nothing. The checkout and the operator's home are the same sources OpenCode loads, so a name
+    /// this scan cannot find is left as ordinary text rather than sent as an attachment the server
+    /// would reject.
+    async fn extension_catalog(&self, cwd: &Path, text: &str) -> Catalog {
+        if !Catalog::may_invoke(text) {
+            return Catalog::default();
+        }
+        let cwd = cwd.to_path_buf();
+        let home = self.extension_home.clone();
+        let list = tokio::task::spawn_blocking(move || {
+            list_agent_extensions("opencode", Some(&cwd), home.as_deref())
+        })
+        .await
+        .unwrap_or_default();
+        let mut catalog = Catalog::default();
+        for entry in list.extensions {
+            match entry.kind {
+                AgentExtensionKind::Skill => {
+                    catalog.skills.insert(entry.name);
+                }
+                AgentExtensionKind::Command => {
+                    catalog.commands.insert(entry.name);
+                }
+                AgentExtensionKind::Unknown => {}
+            }
+        }
+        catalog
     }
 }
 
@@ -985,7 +1054,7 @@ impl ProviderAdapter for OpenCodeAdapter {
             .provider_session_id
             .as_deref()
             .is_some_and(|session| self.take_pending_interrupt(session));
-        let inbox_id = self.send_prompt(&endpoint, &session_id, &ctx).await?;
+        let inbox_id = self.send_message(&endpoint, &session_id, &ctx).await?;
         let gate = match inbox_id {
             Some(inbox_id) => TurnGate::AwaitingInboxDelivery { inbox_id },
             None if had_pending_interrupt => TurnGate::IgnoringStaleInterrupt,
