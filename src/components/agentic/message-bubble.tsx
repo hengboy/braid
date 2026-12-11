@@ -1,15 +1,10 @@
 import type { AttachmentInfo, ToolCallProgress } from "@braid/protocol-ts";
-import { Check, Copy, Link2 } from "lucide-react";
-import {
-  type ReactNode,
-  useCallback,
-  useEffect,
-  useRef,
-  useState,
-} from "react";
+import { Link2 } from "lucide-react";
+import { type ReactNode, useCallback, useState } from "react";
 import { cn } from "../../lib/utils";
 import { AttachmentChip } from "./attachment-chip";
 import { BlobOutput } from "./blob-output";
+import { CopyButton } from "./copy-button";
 import { MarkdownText } from "./markdown-text";
 import { WorkLog } from "./work-log";
 
@@ -90,54 +85,6 @@ function renderContextLinks(text: string): ReactNode[] {
   return nodes;
 }
 
-function AssistantCopyButton({ text }: { text: string }) {
-  const [copied, setCopied] = useState(false);
-  const timerRef = useRef<number | null>(null);
-
-  useEffect(() => {
-    return () => {
-      if (timerRef.current !== null) {
-        window.clearTimeout(timerRef.current);
-      }
-    };
-  }, []);
-
-  const copy = () => {
-    const clipboard =
-      typeof navigator === "undefined" ? undefined : navigator.clipboard;
-    if (!clipboard?.writeText) {
-      return;
-    }
-    void clipboard.writeText(text).then(
-      () => {
-        setCopied(true);
-        if (timerRef.current !== null) {
-          window.clearTimeout(timerRef.current);
-        }
-        timerRef.current = window.setTimeout(() => setCopied(false), 1500);
-      },
-      () => {},
-    );
-  };
-
-  return (
-    <button
-      type="button"
-      aria-label={copied ? "Copied message" : "Copy message"}
-      title={copied ? "Copied" : "Copy message"}
-      onClick={copy}
-      className="inline-flex h-6 items-center gap-1 rounded-md px-1.5 text-2xs text-muted-foreground transition-colors hover:bg-surface-muted/60 hover:text-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-focus/70"
-    >
-      {copied ? (
-        <Check className="size-3 text-success" aria-hidden="true" />
-      ) : (
-        <Copy className="size-3" aria-hidden="true" />
-      )}
-      <span>{copied ? "Copied" : "Copy"}</span>
-    </button>
-  );
-}
-
 /**
  * One timeline message rendered from Braid's own turn model. Assistant
  * messages fold their reasoning summary and tool trace into a single
@@ -190,7 +137,7 @@ export function MessageBubble({
         "flex flex-col",
         isAssistant
           ? "group/assistant min-w-0 gap-2.5 px-1 py-0.5"
-          : "ml-auto max-w-[80%] gap-1.5 rounded-2xl rounded-tr-md border border-border/50 bg-surface-muted/90 px-3.5 py-2.5",
+          : "group/user relative ml-auto max-w-[80%] gap-1.5 rounded-2xl rounded-tr-md border border-border/50 bg-surface-muted/90 px-3.5 py-2.5",
       )}
     >
       <span className="sr-only">{isAssistant ? "Agent" : "You"}</span>
@@ -277,9 +224,14 @@ export function MessageBubble({
           onOpenBlob={onOpenBlob}
         />
       ) : null}
+      {!isAssistant && text ? (
+        <div className="absolute top-1/2 right-full flex -translate-y-1/2 pr-1.5 opacity-0 transition-opacity duration-150 group-hover/user:opacity-100 focus-within:opacity-100">
+          <CopyButton text={text} label="Copy your message" iconOnly />
+        </div>
+      ) : null}
       {isAssistant && text ? (
         <div className="flex items-center gap-1 pt-0.5 opacity-0 transition-opacity duration-150 group-hover/assistant:opacity-100 focus-within:opacity-100">
-          <AssistantCopyButton text={text} />
+          <CopyButton text={text} />
         </div>
       ) : null}
     </article>

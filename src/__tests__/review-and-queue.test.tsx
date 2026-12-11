@@ -1315,6 +1315,84 @@ describe("review workbench, queue and attachments", () => {
     expect(dispatched(client, "queue_resume")).toHaveLength(1);
   });
 
+  it("user bubbles and queued rows copy their text", async () => {
+    const user = userEvent.setup();
+    const writeText = vi.fn(async (_text: string): Promise<void> => {});
+    const originalClipboard = Object.getOwnPropertyDescriptor(
+      navigator,
+      "clipboard",
+    );
+    Object.defineProperty(navigator, "clipboard", {
+      configurable: true,
+      value: { writeText },
+    });
+    try {
+      render(
+        <>
+          <Timeline
+            turns={[
+              turnFixture({
+                user_message: { text: "copy this prompt", attachments: [] },
+              }),
+            ]}
+            activities={[
+              {
+                activity_id: "act-answer",
+                thread_id: "thread-1",
+                turn_id: null,
+                kind: "user_question",
+                summary: "Answered the agent's question",
+                payload: {
+                  questions: [{ text: "Which environment?", answer: "prod" }],
+                },
+                created_at: 2,
+              },
+            ]}
+          />
+          <Queue
+            thread={threadFixture()}
+            queuedTurns={[
+              turnFixture({
+                turn_id: "q-copy",
+                status: "queued",
+                queue_position: 1,
+                user_message: { text: "queued copy text", attachments: [] },
+              }),
+            ]}
+            onCommand={vi.fn()}
+          />
+        </>,
+      );
+
+      // userEvent's setup() installs a clipboard stub once; this spy replaces it
+      // so the clicks write through the observed mock.
+      Object.defineProperty(navigator, "clipboard", {
+        configurable: true,
+        value: { writeText },
+      });
+      await user.click(
+        screen.getByRole("button", { name: "Copy your message" }),
+      );
+      expect(writeText).toHaveBeenCalledWith("copy this prompt");
+
+      await user.click(
+        screen.getByRole("button", { name: "Copy queued message" }),
+      );
+      expect(writeText).toHaveBeenCalledWith("queued copy text");
+
+      await user.click(
+        screen.getByRole("button", { name: "Copy your answer" }),
+      );
+      expect(writeText).toHaveBeenCalledWith("prod");
+    } finally {
+      if (originalClipboard) {
+        Object.defineProperty(navigator, "clipboard", originalClipboard);
+      } else {
+        Reflect.deleteProperty(navigator, "clipboard");
+      }
+    }
+  });
+
   it("attachment chips render a compact type pill without preview or download controls", async () => {
     const user = userEvent.setup();
     const getBlob = vi.fn(async () => new Blob(["preview body"]));
