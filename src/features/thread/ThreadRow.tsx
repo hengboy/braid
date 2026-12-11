@@ -21,11 +21,11 @@ import {
   useState,
 } from "react";
 import { AgentLogo } from "@/components/agentic/agent-logo";
+import { RunningActivity } from "@/components/agentic/running-activity";
 import { Button } from "@/components/ui/button";
 import { Dialog } from "@/components/ui/dialog";
 import { PreviewCard } from "@/components/ui/preview-card";
 import { cn } from "@/lib/utils";
-import { RunningActivity } from "./RunningActivity";
 import { ThreadActionsMenu, type ThreadCopyTarget } from "./ThreadActionsMenu";
 import { ProjectBadge, threadStatusLabel } from "./thread-card-meta";
 import type { StatusDot } from "./thread-sections";

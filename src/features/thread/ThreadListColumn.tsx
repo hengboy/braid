@@ -15,10 +15,10 @@ import {
   useRef,
   useState,
 } from "react";
+import { RunningActivity } from "@/components/agentic/running-activity";
 import { Button } from "@/components/ui/button";
 import { cn } from "@/lib/utils";
 import { ProjectActionsMenu } from "./ProjectActionsMenu";
-import { RunningActivity } from "./RunningActivity";
 import { ThreadContextMenu } from "./ThreadContextMenu";
 import { ThreadRow } from "./ThreadRow";
 import {
