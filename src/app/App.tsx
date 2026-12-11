@@ -1136,7 +1136,7 @@ export function App({ client, manager }: AppProps) {
    * touches the newly selected host, and a rejected or malformed answer leaves
    * the stored catalog in place.
    */
-  const refreshProviders = async () => {
+  const refreshProviders = useCallback(async () => {
     const hostId = client.hostId;
     try {
       const result = await client.submit({ method: "provider_refresh" });
@@ -1155,7 +1155,24 @@ export function App({ client, manager }: AppProps) {
     } catch {
       // A host that predates the refresh method keeps its stored catalog.
     }
-  };
+  }, [client]);
+
+  // The host hydrates its cached catalog before probing the CLIs out of band, so
+  // a descriptor can arrive with a stale not-ready row. One refresh per client
+  // reconciles it with the settled catalog. The guard records the attempt, not
+  // the outcome, so a provider that stays not ready or a rejected answer cannot
+  // loop, and a fresh client object is allowed its own single attempt.
+  const convergedClients = useRef(new WeakSet<BraidClient>());
+  useEffect(() => {
+    const stale = descriptor?.available_providers.some(
+      (provider) => provider.health.status !== "ready",
+    );
+    if (!stale || convergedClients.current.has(client)) {
+      return;
+    }
+    convergedClients.current.add(client);
+    void refreshProviders();
+  }, [client, descriptor, refreshProviders]);
 
   /**
    * Asks the host for a commit message from the thread's diff. An empty diff is

@@ -9,6 +9,7 @@ pub mod commands;
 pub mod logging;
 pub mod notifications;
 pub mod secret;
+mod shell_path;
 pub mod tray;
 
 use std::net::SocketAddr;
@@ -558,6 +559,10 @@ fn host_descriptor(
 
 /// Run the Tauri application that hosts the embedded local server.
 pub fn run() {
+    // A Finder-launched bundle inherits a minimal `PATH`; adopt the login shell's directories
+    // before anything spawns a provider CLI. This runs before the Tauri builder and the embedded
+    // host thread, which is what makes the environment replacement below sound.
+    shell_path::apply_login_shell_path();
     let data_dir = default_data_dir();
     if let Err(error) = logging::init_for_data_dir(&data_dir) {
         eprintln!("desktop file logging is unavailable: {error}");

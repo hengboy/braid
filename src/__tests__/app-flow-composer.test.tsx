@@ -481,6 +481,69 @@ describe("composer model cascade", () => {
     ).toBeInTheDocument();
   });
 
+  it("ac009_a_stale_descriptor_converges_from_one_mount_refresh", async () => {
+    const descriptor = JSON.parse(
+      JSON.stringify(cascadeDescriptor()),
+    ) as HostDescriptor;
+    for (const provider of descriptor.available_providers) {
+      provider.health = { status: "not_installed", detail: null };
+    }
+    const settled = hostDescriptor();
+    const codex = settled.available_providers.find(
+      (provider) => provider.provider_id === "codex",
+    );
+    if (!codex) throw new Error("fixture codex provider missing");
+    codex.models.push({
+      model_id: "codex-model-2",
+      display_name: "Fresh model",
+      reasoning_efforts: [],
+      default_reasoning_effort: null,
+    });
+
+    const client = createFakeClient();
+    client.store.setHostDescriptor(client.hostId, descriptor);
+    seedThread(client);
+    const original = client.submit.getMockImplementation() as
+      | SubmitImplementation
+      | undefined;
+    client.submit.mockImplementation(async (command: unknown) => {
+      if (asRecord(command)?.method === "provider_refresh") {
+        return { providers: settled.available_providers };
+      }
+      return original?.(command);
+    });
+    renderApp(client);
+
+    await waitFor(() =>
+      expect(dispatched(client, "provider_refresh")).toHaveLength(1),
+    );
+    await waitFor(() =>
+      expect(
+        client.store
+          .getState()
+          .hosts[client.hostId]?.descriptor?.available_providers.find(
+            (provider) => provider.provider_id === "codex",
+          )
+          ?.models.map((model) => model.model_id),
+      ).toContain("codex-model-2"),
+    );
+    const dot = screen.getByTestId("host-readiness-dot");
+    expect(dot).toHaveClass("bg-success");
+    expect(dot).not.toHaveClass("bg-warning");
+    expect(dispatched(client, "provider_refresh")).toHaveLength(1);
+  });
+
+  it("ac009_a_ready_descriptor_dispatches_no_mount_refresh", async () => {
+    const client = renderCascade();
+    await screen.findByPlaceholderText(
+      "Ask anything, @ to mention, / for actions",
+    );
+    await act(async () => {
+      await Promise.resolve();
+    });
+    expect(dispatched(client, "provider_refresh")).toHaveLength(0);
+  });
+
   it("AC-008: merged model trigger shows brand mark, model name, and active effort only when eligible", async () => {
     const _user = userEvent.setup();
     const descriptor = effortDescriptor();
