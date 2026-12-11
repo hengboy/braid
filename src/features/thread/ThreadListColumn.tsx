@@ -12,6 +12,7 @@ import {
   type MouseEvent,
   useEffect,
   useMemo,
+  useRef,
   useState,
 } from "react";
 import { Button } from "@/components/ui/button";
@@ -148,6 +149,39 @@ function StatusSignal({ dot }: { dot: StatusDot }) {
   );
 }
 
+/**
+ * Orders the Working section by the activity time each row first carried there.
+ *
+ * Opening a conversation subscribes to it, and that read answers with the
+ * host's current row, whose `updated_at` advances with every committed run
+ * event. Sorting by the live timestamp would therefore reshuffle the section
+ * the moment a row is opened. Anchoring each row to its first observed activity
+ * keeps the arrangement stable while it stays in Working, while a run that
+ * starts or re-enters the section still sorts to the top.
+ */
+function useStableWorkingOrder(rows: Thread[]): Thread[] {
+  const anchors = useRef(new Map<string, number>());
+  return useMemo(() => {
+    const present = new Set(rows.map((row) => row.thread_id));
+    for (const threadId of [...anchors.current.keys()]) {
+      if (!present.has(threadId)) {
+        anchors.current.delete(threadId);
+      }
+    }
+    for (const row of rows) {
+      if (!anchors.current.has(row.thread_id)) {
+        anchors.current.set(row.thread_id, row.updated_at);
+      }
+    }
+    return [...rows].sort((left, right) => {
+      const anchored =
+        (anchors.current.get(right.thread_id) ?? 0) -
+        (anchors.current.get(left.thread_id) ?? 0);
+      return anchored !== 0 ? anchored : right.updated_at - left.updated_at;
+    });
+  }, [rows]);
+}
+
 type SectionHeaderProps = {
   title: string;
   count: number;
@@ -171,8 +205,10 @@ function SectionHeader({ title, count, dot }: SectionHeaderProps) {
  * project headers (with No Project last only when non-empty) and ordered
  * pinned-then-newest-first within each group. In-flight conversations and the
  * conversations a host restart interrupted leave their project for one Working
- * section below the groups, newest first, so work interrupted by a restart stays
- * in the list the reader was watching.
+ * section below the groups, newest first when a row enters and keeping that
+ * arrangement while it stays, so opening a detail subscription cannot reshuffle
+ * the rows the reader is watching. Work interrupted by a restart stays in the
+ * list the reader was watching.
  * Grouped cards omit the redundant project label while cross-project Working and
  * Snoozed sections retain full three-row cards and Archived rows collapse to one
  * compact title-and-agent-mark row; every card's hover detail card shows its
@@ -299,15 +335,15 @@ export function ThreadListColumn({
     [displayProjects, flatThreads, snoozeNowMs],
   );
 
+  const workingThreads = useStableWorkingOrder(projectGroups.working);
+
   const allActiveThreads = useMemo(
     () => [
       ...projectGroups.groups.flatMap((group) => group.threads),
-      ...projectGroups.working,
+      ...workingThreads,
     ],
-    [projectGroups.groups, projectGroups.working],
+    [projectGroups.groups, workingThreads],
   );
-
-  const workingThreads = projectGroups.working;
 
   const snoozedThreads = projectGroups.snoozed;
 

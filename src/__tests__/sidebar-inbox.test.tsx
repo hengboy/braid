@@ -1941,6 +1941,86 @@ describe("project groups, sections and row interactions", () => {
     expect(inRegion("Working", "stopped")).toBe(true);
   });
 
+  it("keeps the Working arrangement when opening a run refreshes its activity", async () => {
+    const user = userEvent.setup();
+    const { client } = createFakeClient();
+    client.store.setHostDescriptor(HOST_ID, descriptor());
+    client.http.listProjects.mockResolvedValue([project("proj-a", "Alpha")]);
+    seedRows(client, [
+      arranged({
+        thread_id: "newer",
+        project_id: "proj-a",
+        title: "Newer row",
+        status: "working",
+        updated_at: BASE + 300,
+      }),
+      arranged({
+        thread_id: "older",
+        project_id: "proj-a",
+        title: "Older row",
+        status: "working",
+        updated_at: BASE + 200,
+      }),
+    ]);
+    // A real subscription answers with the host's row, whose activity time has
+    // advanced with the events the run committed while the card sat unopened.
+    client.subscribeThread.mockImplementation(async (threadId: string) => ({
+      thread: arranged({
+        thread_id: threadId,
+        project_id: "proj-a",
+        title: threadId === "older" ? "Older row" : "Newer row",
+        status: "working",
+        updated_at: BASE + 900,
+      }),
+      turns: [],
+      queued_turns: [],
+      approvals: [],
+      action_approvals: [],
+      attachments: [],
+      subagents: [],
+      committed_seq: 10,
+      hot: null,
+    }));
+    renderApp(client);
+    await waitFor(() => expect(card("older")).not.toBeNull());
+    const order = () =>
+      [...section("Working").querySelectorAll("[data-thread-card]")].map(
+        (row) => row.getAttribute("data-thread-id"),
+      );
+    expect(order()).toEqual(["newer", "older"]);
+
+    await user.click(
+      within(card("older")).getByRole("button", { name: "Older row" }),
+    );
+    await waitFor(() =>
+      expect(
+        card("older")
+          .closest("[data-thread-card]")
+          ?.getAttribute("aria-current"),
+      ).toBe("true"),
+    );
+    expect(order()).toEqual(["newer", "older"]);
+
+    // A run that enters the section afterwards still sorts by its own activity.
+    act(() => {
+      client.store.applyEvent(HOST_ID, {
+        seq: 780,
+        stream_id: "thread:fresh",
+        event: {
+          type: "thread_updated",
+          thread: arranged({
+            thread_id: "fresh",
+            project_id: "proj-a",
+            title: "Fresh row",
+            status: "working",
+            updated_at: BASE + 950,
+          }),
+        },
+      });
+    });
+    await waitFor(() => expect(order()).toEqual(["fresh", "newer", "older"]));
+  });
+
   it("keeps a Done mark across a remount until the row is opened", async () => {
     const { client } = createFakeClient();
     client.store.setHostDescriptor(HOST_ID, descriptor());
