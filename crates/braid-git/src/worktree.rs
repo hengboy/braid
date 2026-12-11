@@ -3,6 +3,10 @@
 //! A workspace lives at `{worktrees_root}/{repo_name}/{directory_prefix}-{hash16}`. The hash binds
 //! the directory to the repository's canonical common Git directory and the generated branch, so
 //! two repositories that share a basename still receive distinct managed directories.
+//!
+//! Every managed checkout is `git worktree lock`ed for as long as Braid owns it. Git then refuses
+//! an external `git worktree remove`, even with `--force`, and only `remove_worktree` releases the
+//! lock, so a concurrent cleanup cannot pull the directory out from under a running turn.
 
 use std::collections::HashMap;
 use std::path::{Component, Path, PathBuf};
@@ -193,6 +197,18 @@ impl GitWorkspace {
                 &add, &output,
             )));
         }
+        // Lock the checkout before it is announced, so the workspace is never observable to an
+        // external cleanup as an unlocked tree. A lock that cannot be set fails the creation and
+        // removes the fresh checkout instead of leaving an unprotected managed directory behind.
+        let lock = lock_args(&worktree_path, &request.workspace_id);
+        let locked = git_capture(&repository_root, &lock)?;
+        if !locked.status.success() {
+            let message = git_failure_message(&lock, &locked);
+            let mut discard = args(&["worktree", "remove", "--force"]);
+            discard.push(worktree_path.to_string_lossy().into_owned());
+            let _ = git_capture(&repository_root, &discard);
+            return Err(GitError::git_unavailable(message));
+        }
         self.remember_repository(&request.project_id, &repository_root);
 
         Ok(WorktreeCheckout {
@@ -221,6 +237,9 @@ impl GitWorkspace {
         }
         let common = common_dir(&canonical)?;
         let main_root = main_checkout_root(&common)?;
+        // Braid locks every managed checkout, and Git refuses to remove a locked tree, so removal
+        // releases the lock first. A tree that is not locked reports an error that is harmless.
+        let _ = git_capture(&main_root, &unlock_args(&canonical));
         // Force is opt-in: an unforced removal of a clean tree must let Git validate the tree, and
         // a dirty tree was already refused above.
         let mut remove = args(&["worktree", "remove"]);
@@ -452,6 +471,24 @@ impl GitWorkspacePort for GitWorkspace {
     async fn delete_checkpoint(&self, request: CheckpointDeletion) -> Result<(), PortError> {
         Ok(checkpoint::delete_checkpoint(self, request).await?)
     }
+}
+
+/// Lock one managed checkout under the workspace that owns it.
+///
+/// The reason is what an operator sees in `git worktree list` and in the refusal Git prints for a
+/// cleanup attempt, so it names the owner instead of repeating "locked".
+fn lock_args(worktree_path: &Path, workspace_id: &str) -> Vec<String> {
+    let mut lock = args(&["worktree", "lock", "--reason"]);
+    lock.push(format!("braid workspace {workspace_id}"));
+    lock.push(worktree_path.to_string_lossy().into_owned());
+    lock
+}
+
+/// Release the lock `lock_args` took, so the host's own removal can proceed.
+fn unlock_args(worktree_path: &Path) -> Vec<String> {
+    let mut unlock = args(&["worktree", "unlock"]);
+    unlock.push(worktree_path.to_string_lossy().into_owned());
+    unlock
 }
 
 /// Whether a checked-out directory has tracked or untracked changes.
