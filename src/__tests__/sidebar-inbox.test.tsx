@@ -1510,8 +1510,12 @@ describe("project groups, sections and row interactions", () => {
     expect(runCardMarker?.querySelectorAll(".braid-running-bar")).toHaveLength(
       3,
     );
-    // The card marker hangs in the left padding so it never narrows the title.
+    // The card marker sits in the content column's leading slot, aligned with
+    // the project badge on the row above.
     expect(runCardMarker?.parentElement?.getAttribute("class")).toContain(
+      "w-2",
+    );
+    expect(runCardMarker?.parentElement?.getAttribute("class")).not.toContain(
       "absolute",
     );
 

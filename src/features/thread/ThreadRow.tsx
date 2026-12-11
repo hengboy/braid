@@ -431,6 +431,17 @@ export function ThreadRow({
     </div>
   );
 
+  // Cards that show a project row keep a leading status slot so the marker
+  // aligns with the project badge and titles never shift between run states.
+  const leadingStatusSlot = hideProjectBadge ? null : (
+    <span
+      aria-hidden="true"
+      className="flex w-2 shrink-0 items-center justify-center"
+    >
+      {runState === null ? statusSignal : null}
+    </span>
+  );
+
   const headerMetaRow = hideProjectBadge ? null : (
     <div className="flex h-5 w-full items-center justify-between gap-2">
       <div className="flex min-w-0 items-center gap-1.5">
@@ -551,11 +562,12 @@ export function ThreadRow({
               <>
                 {headerMetaRow}
                 <div className="relative flex w-full items-center gap-1.5">
-                  {runState === null && statusSignal ? (
+                  {hideProjectBadge && runState === null && statusSignal ? (
                     <span className="absolute top-1/2 -left-2.5 flex w-2 -translate-y-1/2 justify-center">
                       {statusSignal}
                     </span>
                   ) : null}
+                  {leadingStatusSlot}
                   <span
                     className={cn(
                       "min-w-0 flex-1 truncate text-[13px] font-medium leading-snug",
