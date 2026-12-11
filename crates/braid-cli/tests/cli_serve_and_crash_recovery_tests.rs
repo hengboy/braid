@@ -496,23 +496,36 @@ async fn sigkill_restart_reconciles_unfinished_turns() {
     kill(first.id().expect("first host pid"), libc::SIGKILL);
     first.wait().await.expect("await killed host");
 
-    // The second host reconciles before it prints its listening banner.
+    // The second host reconciles and resumes before it prints its listening banner.
     let (mut second, _, _) = spawn_serve(home.path(), &["--bind", "127.0.0.1:0"]).await;
     second.kill().await.ok();
 
     let reopened = Storage::open(config).await.expect("reopen storage");
-    for ordinal in 0..3 {
+    // Resume runs after reconciliation and before the banner, so the newest interrupted turn is
+    // already reset. Its background dispatch may have failed once the host was killed, so only the
+    // fact that it is no longer interrupted is stable.
+    for ordinal in 0..2 {
         let turn = reopened
             .get_turn(&format!("turn-active-{ordinal}"))
             .await
-            .expect("read active turn")
-            .expect("active turn survives restart");
+            .expect("read older turn")
+            .expect("older interrupted turn survives restart");
         assert_eq!(
             turn.status,
             TurnStatus::Interrupted,
-            "unfinished turns must be interrupted, never auto-restarted"
+            "an interrupted turn a later turn superseded must stay interrupted"
         );
     }
+    let newest = reopened
+        .get_turn("turn-active-2")
+        .await
+        .expect("read newest turn")
+        .expect("newest interrupted turn survives restart");
+    assert_ne!(
+        newest.status,
+        TurnStatus::Interrupted,
+        "the newest interrupted turn must be resumed by the second host"
+    );
     let queued = reopened
         .get_turn("turn-queued")
         .await
@@ -534,7 +547,11 @@ async fn sigkill_restart_reconciles_unfinished_turns() {
         .await
         .expect("read thread")
         .expect("thread survives restart");
-    assert_eq!(thread.status, ThreadStatus::Interrupted);
+    assert_ne!(
+        thread.status,
+        ThreadStatus::Interrupted,
+        "a thread with a resumed turn must leave the interrupted state"
+    );
     assert!(thread.queue_held, "recovery must hold the queue");
 }
 

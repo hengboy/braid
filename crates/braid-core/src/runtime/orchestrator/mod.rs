@@ -48,7 +48,9 @@ use crate::runtime::event_bus::{EventBus, thread_stream_id};
 use crate::runtime::handoff;
 use crate::runtime::hooks::{HookRegistry, RunHookHandler};
 use crate::runtime::subagents::{self, SubagentCursor};
-use crate::runtime::supervisor::{ActiveRunSupervisor, QuestionSubmission, question_submission};
+use crate::runtime::supervisor::{
+    ActiveRunSupervisor, QuestionSubmission, ReconcileReport, question_submission,
+};
 use crate::runtime::tool_activity::classify;
 use crate::runtime::worker::{EffectHandler, Heartbeat, OutboxWorker};
 use crate::runtime::{RuntimeConfig, RuntimePorts, RuntimeSink};
@@ -211,6 +213,7 @@ impl Runtime {
             checkpoint_max_file_bytes: config.checkpoint_max_file_bytes,
             checkpoint_max_untracked: config.checkpoint_max_untracked,
             lightweight_generation_timeout: config.lightweight_generation_timeout,
+            resume_tasks: std::sync::Mutex::new(Vec::new()),
         };
         tokio::spawn(async move { actor.run(rx).await });
 
@@ -463,6 +466,23 @@ impl RuntimeHandle {
     pub fn approval_router(&self) -> Arc<ApprovalRouter> {
         self.router.clone()
     }
+
+    /// Reconcile turns that survived a crash, then restart the ones that can resume.
+    ///
+    /// Both host entry points run this before they bind their listener, so a client never observes
+    /// a turn that no process is running any more.
+    pub async fn reconcile_and_resume(&self) -> Result<ReconcileReport, CoreError> {
+        let report = ActiveRunSupervisor::reconcile_startup(&self.storage, &self.bus).await?;
+        let (reply, response) = oneshot::channel();
+        self.tx
+            .send(RuntimeRequest::ResumeInterruptedTurns { reply })
+            .await
+            .map_err(|_| CoreError::InvalidState("runtime is not accepting commands".to_owned()))?;
+        response
+            .await
+            .map_err(|_| CoreError::InvalidState("runtime stopped before replying".to_owned()))??;
+        Ok(report)
+    }
 }
 
 /// One unit of work serialised by the actor.
@@ -504,6 +524,10 @@ enum RuntimeRequest {
         thread_id: String,
         pull_requests: Vec<PullRequestRecord>,
         reply: oneshot::Sender<Result<(), CoreError>>,
+    },
+    /// Restart the newest interrupted turn of every eligible thread.
+    ResumeInterruptedTurns {
+        reply: oneshot::Sender<Result<usize, CoreError>>,
     },
     /// Stop the actor after the current request.
     Shutdown { reply: oneshot::Sender<()> },
@@ -668,6 +692,8 @@ struct Actor {
     checkpoint_max_file_bytes: u64,
     checkpoint_max_untracked: u64,
     lightweight_generation_timeout: Duration,
+    /// Background dispatches of startup-resumed turns, drained before shutdown replies.
+    resume_tasks: std::sync::Mutex<Vec<tokio::task::JoinHandle<()>>>,
 }
 
 impl Actor {
@@ -715,7 +741,24 @@ impl Actor {
                     let result = self.persist_pull_requests(thread_id, pull_requests).await;
                     let _ = reply.send(result);
                 }
+                RuntimeRequest::ResumeInterruptedTurns { reply } => {
+                    let result = self.resume_interrupted_turns().await;
+                    let _ = reply.send(result);
+                }
                 RuntimeRequest::Shutdown { reply } => {
+                    // A spawned resume dispatch may still be inside `adapter.start_turn`. Draining
+                    // its task before replying means the supervisor has recorded the run (or the
+                    // task already returned) before `RuntimeHandle::shutdown` cancels supervised
+                    // turns, so a resumed provider process can never register after the drain.
+                    let tasks = std::mem::take(
+                        &mut *self
+                            .resume_tasks
+                            .lock()
+                            .unwrap_or_else(|error| error.into_inner()),
+                    );
+                    for task in tasks {
+                        let _ = task.await;
+                    }
                     let _ = reply.send(());
                     break;
                 }
@@ -1376,6 +1419,73 @@ impl Actor {
         )];
         self.finalize(transaction, &thread_id, &events, None, now)
             .await
+    }
+
+    /// Restart the newest interrupted turn of every eligible thread.
+    ///
+    /// Each turn is reset and announced in its own committed transaction, then dispatched in a
+    /// background task so a slow provider start never delays host bind or the serial command path.
+    async fn resume_interrupted_turns(&self) -> Result<usize, CoreError> {
+        let candidates = self.storage.list_latest_interrupted_turns().await?;
+        let mut resumed = 0usize;
+        for (thread_id, turn_id) in candidates {
+            let now = crate::now_ms();
+            let mut transaction = self.storage.write_pool().begin().await?;
+            let planned =
+                match plan_resume_interrupted_turn(&mut transaction, &thread_id, &turn_id, now)
+                    .await
+                {
+                    Ok(planned) => planned,
+                    Err(error) => {
+                        tracing::warn!(
+                            %thread_id,
+                            %turn_id,
+                            %error,
+                            "planning a restart resume failed"
+                        );
+                        transaction.rollback().await?;
+                        continue;
+                    }
+                };
+            let Some(mut outcome) = planned else {
+                transaction.rollback().await?;
+                continue;
+            };
+            let events = std::mem::take(&mut outcome.events);
+            let actions = std::mem::take(&mut outcome.actions);
+            self.finalize(transaction, &thread_id, &events, None, now)
+                .await?;
+            for action in actions {
+                let Action::Dispatch {
+                    thread,
+                    turn,
+                    cwd,
+                    handoff,
+                } = action
+                else {
+                    continue;
+                };
+                debug_assert!(handoff.is_none());
+                let supervisor = self.supervisor.clone();
+                let handle = tokio::spawn(async move {
+                    if let Err(error) = supervisor.dispatch(&thread, &turn, cwd).await {
+                        tracing::warn!(
+                            turn_id = %turn.turn_id,
+                            %error,
+                            "resumed turn dispatch failed"
+                        );
+                    }
+                });
+                let mut tasks = self
+                    .resume_tasks
+                    .lock()
+                    .unwrap_or_else(|error| error.into_inner());
+                tasks.push(handle);
+                drop(tasks);
+                resumed += 1;
+            }
+        }
+        Ok(resumed)
     }
 
     async fn execute(&self, actions: Vec<Action>) {

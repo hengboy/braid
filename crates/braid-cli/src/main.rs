@@ -20,7 +20,7 @@ use anyhow::{Context, Result, bail};
 use braid_core::auth::{PairingStore, TokenService};
 use braid_core::host_registry::HostRegistry;
 use braid_core::ports::SecretStore;
-use braid_core::runtime::{ActiveRunSupervisor, Runtime};
+use braid_core::runtime::Runtime;
 use braid_core::storage::{Storage, StorageConfig, default_data_dir};
 use braid_git::GitDiffService;
 use braid_protocol::host::HostKind;
@@ -210,7 +210,8 @@ async fn run_serve(args: ServeArgs, data_dir: PathBuf) -> Result<()> {
 
     // Reconciliation must complete before the listener accepts a client; otherwise a client could
     // observe a turn that no process is running any more.
-    ActiveRunSupervisor::reconcile_startup(&storage, &runtime.bus())
+    runtime
+        .reconcile_and_resume()
         .await
         .context("reconcile turns that survived a crash")?;
 

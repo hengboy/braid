@@ -1,0 +1,551 @@
+//! Startup resume of turns that a previous host left interrupted.
+
+use super::*;
+
+async fn provider_session(storage: &Storage, thread_id: &str) -> Option<String> {
+    storage
+        .get_thread(thread_id)
+        .await
+        .ok()
+        .flatten()
+        .and_then(|thread| thread.provider_session_id)
+}
+
+async fn status_is(storage: &Storage, turn_id: &str, expected: TurnStatus) -> bool {
+    turn_status(storage, turn_id).await == Some(expected)
+}
+
+// A crashed turn that already started reuses its id and provider session and continues with the
+// restart prompt instead of replaying the original request; the persisted message stays untouched.
+#[tokio::test]
+async fn started_turn_resumes_with_session_and_continuation_prompt() {
+    let dir = tempfile::tempdir().expect("temp dir");
+    let provider = Arc::new(MockProvider::new("codex", caps(true, true, true)));
+    provider.queue_turn(MockTurnScript {
+        gate_start: true,
+        hold_until_cancel: true,
+        ..Default::default()
+    });
+    let (storage, handle) =
+        runtime_with_config(dir.path(), vec![provider.clone()], RuntimeConfig::default()).await;
+    let pid = project(&storage).await;
+    let tid = create_thread(
+        &handle,
+        "thread-create",
+        &pid,
+        "codex",
+        PermissionMode::Supervised,
+        InteractionMode::Normal,
+    )
+    .await;
+
+    let original_text = "Audit the release notes and summarise the risks";
+    let response = handle
+        .submit(envelope(
+            "message-1",
+            message(
+                &tid,
+                original_text,
+                DispatchMode::StartImmediately,
+                DeliveryIntent::Auto,
+                None,
+                None,
+                None,
+            ),
+        ))
+        .await
+        .expect("submit");
+    assert_eq!(response.status, CommandStatus::Accepted);
+    let turn_id = response.data["turn_id"]
+        .as_str()
+        .expect("turn id")
+        .to_owned();
+
+    provider.release_start();
+    {
+        let storage = storage.clone();
+        let tid = tid.clone();
+        let turn_id = turn_id.clone();
+        assert!(
+            wait_until(move || {
+                let storage = storage.clone();
+                let tid = tid.clone();
+                let turn_id = turn_id.clone();
+                async move {
+                    status_is(&storage, &turn_id, TurnStatus::Running).await
+                        && provider_session(&storage, &tid).await.is_some()
+                }
+            })
+            .await,
+            "the first host must leave the turn running with a persisted session"
+        );
+    }
+    let session = provider_session(&storage, &tid)
+        .await
+        .expect("the provider session must be persisted");
+
+    // A crash leaves the running row behind; shutdown stops the runtime without finishing it.
+    handle.shutdown().await;
+    assert_eq!(
+        turn_status(&storage, &turn_id).await,
+        Some(TurnStatus::Running),
+        "shutdown must leave the DB row running so the test models a crash"
+    );
+
+    let provider2 = Arc::new(MockProvider::new("codex", caps(true, true, true)));
+    provider2.queue_turn(MockTurnScript {
+        hold_until_cancel: true,
+        ..Default::default()
+    });
+    let (storage2, handle2) = runtime_with_config(
+        dir.path(),
+        vec![provider2.clone()],
+        RuntimeConfig::default(),
+    )
+    .await;
+    let report = handle2
+        .reconcile_and_resume()
+        .await
+        .expect("reconcile and resume");
+    assert_eq!(report.turns_interrupted, 1);
+
+    {
+        let storage = storage2.clone();
+        let turn_id = turn_id.clone();
+        assert!(
+            wait_until(move || {
+                let storage = storage.clone();
+                let turn_id = turn_id.clone();
+                async move { status_is(&storage, &turn_id, TurnStatus::Running).await }
+            })
+            .await,
+            "the crashed turn must be dispatched again"
+        );
+    }
+    assert!(provider2.start_calls() == 1, "the turn must start once");
+    assert_eq!(
+        provider2.contexts().len(),
+        1,
+        "the resumed dispatch must reach the provider exactly once"
+    );
+    let context = &provider2.contexts()[0];
+    assert_eq!(context.turn_id, turn_id, "the resumed turn keeps its id");
+    assert_eq!(
+        context.provider_session_id.as_deref(),
+        Some(session.as_str()),
+        "the resumed turn continues in the same provider session"
+    );
+    assert_ne!(
+        context.user_message.text, original_text,
+        "a started turn must not replay the original request"
+    );
+    assert!(
+        context
+            .user_message
+            .text
+            .to_ascii_lowercase()
+            .contains("host restarted"),
+        "a started turn must receive the host-restart continuation prompt: {}",
+        context.user_message.text
+    );
+    assert!(
+        context.user_message.attachments.is_empty(),
+        "a started turn must not re-upload its original attachments"
+    );
+    let persisted = storage2
+        .get_turn(&turn_id)
+        .await
+        .expect("read resumed turn")
+        .expect("resumed turn survives");
+    assert_eq!(
+        persisted.user_message.text, original_text,
+        "resume must never rewrite the persisted user message"
+    );
+}
+
+// A turn the provider never started has no session to continue, so the original message and its
+// attachments are replayed verbatim.
+#[tokio::test]
+async fn never_started_turn_replays_original_message() {
+    let dir = tempfile::tempdir().expect("temp dir");
+    let provider = Arc::new(MockProvider::new("codex", caps(true, true, true)));
+    provider.queue_turn(MockTurnScript {
+        hold_until_cancel: true,
+        ..Default::default()
+    });
+    let (storage, handle) =
+        runtime_with_config(dir.path(), vec![provider.clone()], RuntimeConfig::default()).await;
+    let pid = project(&storage).await;
+    let tid = create_thread(
+        &handle,
+        "thread-create",
+        &pid,
+        "codex",
+        PermissionMode::Supervised,
+        InteractionMode::Normal,
+    )
+    .await;
+
+    let now = now_ms();
+    let attachment_id = "att-restart";
+    let sha256 = "a".repeat(64);
+    storage
+        .execute_write(&format!(
+            "INSERT INTO attachments \
+             (attachment_id, thread_id, sha256, filename, mime_type, size_bytes, created_at) \
+             VALUES ('{attachment_id}', '{tid}', '{sha256}', 'notes.txt', 'text/plain', 12, {now})"
+        ))
+        .await
+        .expect("seed attachment");
+
+    let turn_id = "turn-never-started";
+    let original_text = "Summarise the attached notes";
+    let user_message = json!({
+        "text": original_text,
+        "attachments": [attachment_id],
+    })
+    .to_string();
+    storage
+        .execute_write(&format!(
+            "INSERT INTO proj_turns (turn_id, thread_id, ordinal, status, queue_position, \
+             steer_when_ready_turn_id, provider, model, reasoning_effort, user_message_json, \
+             created_at) VALUES ('{turn_id}', '{tid}', 1, 'interrupted', NULL, NULL, 'codex', \
+             'model-a', NULL, '{user_message}', {now})"
+        ))
+        .await
+        .expect("seed interrupted turn");
+    storage
+        .execute_write(&format!(
+            "UPDATE proj_threads SET status = 'interrupted', queue_held = 1 \
+             WHERE thread_id = '{tid}'"
+        ))
+        .await
+        .expect("mark thread interrupted");
+
+    let report = handle
+        .reconcile_and_resume()
+        .await
+        .expect("reconcile and resume");
+    assert_eq!(
+        report.turns_interrupted, 0,
+        "an already interrupted turn is not interrupted twice"
+    );
+
+    {
+        let storage = storage.clone();
+        let turn_id = turn_id.to_owned();
+        assert!(
+            wait_until(move || {
+                let storage = storage.clone();
+                let turn_id = turn_id.clone();
+                async move { status_is(&storage, &turn_id, TurnStatus::Running).await }
+            })
+            .await,
+            "the never-started turn must be dispatched"
+        );
+    }
+    assert!(provider.start_calls() == 1, "the turn must start once");
+    let context = &provider.contexts()[0];
+    assert_eq!(context.turn_id, turn_id);
+    assert_eq!(
+        context.user_message.text, original_text,
+        "a never-started turn replays its original message"
+    );
+    assert_eq!(
+        context.user_message.attachments,
+        vec![attachment_id.to_owned()],
+        "a never-started turn replays its original attachments"
+    );
+}
+
+/// Seed a thread's newest turn as interrupted, optionally marking it rolled back.
+async fn seed_interrupted_turn(
+    storage: &Storage,
+    thread_id: &str,
+    turn_id: &str,
+    rolled_back_at: Option<i64>,
+) {
+    let now = now_ms();
+    let user_message = json!({ "text": "seeded interrupted turn", "attachments": [] }).to_string();
+    let rolled_back = rolled_back_at
+        .map(|value| value.to_string())
+        .unwrap_or_else(|| "NULL".to_owned());
+    storage
+        .execute_write(&format!(
+            "INSERT INTO proj_turns (turn_id, thread_id, ordinal, status, queue_position, \
+             steer_when_ready_turn_id, provider, model, reasoning_effort, user_message_json, \
+             created_at, rolled_back_at) VALUES ('{turn_id}', '{thread_id}', 1, 'interrupted', \
+             NULL, NULL, 'codex', 'model-a', NULL, '{user_message}', {now}, {rolled_back})"
+        ))
+        .await
+        .expect("seed interrupted turn");
+    storage
+        .execute_write(&format!(
+            "UPDATE proj_threads SET status = 'interrupted', queue_held = 1 \
+             WHERE thread_id = '{thread_id}'"
+        ))
+        .await
+        .expect("mark thread interrupted");
+}
+
+// A cancel that commits while a detached resume is still opening the provider must stop the late
+// run instead of letting it start with nobody listening.
+#[tokio::test]
+async fn cancel_during_start_cancels_the_late_starting_resumed_turn() {
+    let dir = tempfile::tempdir().expect("temp dir");
+    let provider = Arc::new(MockProvider::new("codex", caps(true, true, true)));
+    provider.queue_turn(MockTurnScript {
+        gate_start: true,
+        hold_until_cancel: true,
+        ..Default::default()
+    });
+    let (storage, handle) =
+        runtime_with_config(dir.path(), vec![provider.clone()], RuntimeConfig::default()).await;
+    let pid = project(&storage).await;
+    let tid = create_thread(
+        &handle,
+        "thread-create",
+        &pid,
+        "codex",
+        PermissionMode::Supervised,
+        InteractionMode::Normal,
+    )
+    .await;
+    let response = handle
+        .submit(envelope(
+            "message-1",
+            message(
+                &tid,
+                "Open the provider session",
+                DispatchMode::StartImmediately,
+                DeliveryIntent::Auto,
+                None,
+                None,
+                None,
+            ),
+        ))
+        .await
+        .expect("submit");
+    let turn_id = response.data["turn_id"]
+        .as_str()
+        .expect("turn id")
+        .to_owned();
+    provider.release_start();
+    {
+        let storage = storage.clone();
+        let tid = tid.clone();
+        let turn_id = turn_id.clone();
+        assert!(
+            wait_until(move || {
+                let storage = storage.clone();
+                let tid = tid.clone();
+                let turn_id = turn_id.clone();
+                async move {
+                    status_is(&storage, &turn_id, TurnStatus::Running).await
+                        && provider_session(&storage, &tid).await.is_some()
+                }
+            })
+            .await,
+            "the first host must leave the turn running with a persisted session"
+        );
+    }
+    handle.shutdown().await;
+
+    let provider2 = Arc::new(MockProvider::new("codex", caps(true, true, true)));
+    provider2.queue_turn(MockTurnScript {
+        block_start_call: true,
+        hold_until_cancel: true,
+        ..Default::default()
+    });
+    let (storage2, handle2) = runtime_with_config(
+        dir.path(),
+        vec![provider2.clone()],
+        RuntimeConfig::default(),
+    )
+    .await;
+    let report = handle2
+        .reconcile_and_resume()
+        .await
+        .expect("reconcile and resume");
+    assert_eq!(report.turns_interrupted, 1);
+
+    // The detached dispatch is now blocked inside `adapter.start_turn`, before it registers a run.
+    {
+        let provider = provider2.clone();
+        let turn_id = turn_id.clone();
+        assert!(
+            wait_until(move || {
+                let provider = provider.clone();
+                let turn_id = turn_id.clone();
+                async move {
+                    provider
+                        .contexts()
+                        .iter()
+                        .any(|context| context.turn_id == turn_id)
+                }
+            })
+            .await,
+            "the resumed dispatch must enter start_turn"
+        );
+    }
+    let cancel = handle2
+        .submit(envelope(
+            "cancel-1",
+            Command::TurnCancel {
+                thread_id: tid.clone(),
+                turn_id: turn_id.clone(),
+                hold_queue: true,
+            },
+        ))
+        .await
+        .expect("cancel");
+    assert_eq!(cancel.status, CommandStatus::Accepted);
+    assert_eq!(
+        turn_status(&storage2, &turn_id).await,
+        Some(TurnStatus::Cancelled),
+        "the cancel must commit even though no run is supervised yet"
+    );
+
+    provider2.release_start_call();
+    {
+        let provider = provider2.clone();
+        assert!(
+            wait_until(move || {
+                let provider = provider.clone();
+                async move { provider.cancel_calls() >= 1 }
+            })
+            .await,
+            "the late-starting run must be cancelled after it registers"
+        );
+    }
+    assert_eq!(
+        turn_status(&storage2, &turn_id).await,
+        Some(TurnStatus::Cancelled),
+        "the late provider start must not resurrect a cancelled turn"
+    );
+}
+
+// A rolled-back turn was already reverted by the operator, so startup resume must leave it alone.
+#[tokio::test]
+async fn rolled_back_interrupted_turn_stays_terminal() {
+    let dir = tempfile::tempdir().expect("temp dir");
+    let provider = Arc::new(MockProvider::new("codex", caps(true, true, true)));
+    let (storage, handle) =
+        runtime_with_config(dir.path(), vec![provider.clone()], RuntimeConfig::default()).await;
+    let pid = project(&storage).await;
+    let tid = create_thread(
+        &handle,
+        "thread-create",
+        &pid,
+        "codex",
+        PermissionMode::Supervised,
+        InteractionMode::Normal,
+    )
+    .await;
+    let turn_id = "turn-rolled-back";
+    seed_interrupted_turn(&storage, &tid, turn_id, Some(now_ms())).await;
+
+    let report = handle
+        .reconcile_and_resume()
+        .await
+        .expect("reconcile and resume");
+    assert_eq!(report.turns_interrupted, 0);
+    assert_eq!(
+        provider.start_calls(),
+        0,
+        "a rolled-back turn must never be dispatched"
+    );
+    assert_eq!(
+        turn_status(&storage, turn_id).await,
+        Some(TurnStatus::Interrupted),
+        "a rolled-back turn stays interrupted"
+    );
+}
+
+// An archived thread keeps its interrupted turn terminal.
+#[tokio::test]
+async fn archived_thread_interrupted_turn_stays_terminal() {
+    let dir = tempfile::tempdir().expect("temp dir");
+    let provider = Arc::new(MockProvider::new("codex", caps(true, true, true)));
+    let (storage, handle) =
+        runtime_with_config(dir.path(), vec![provider.clone()], RuntimeConfig::default()).await;
+    let pid = project(&storage).await;
+    let tid = create_thread(
+        &handle,
+        "thread-create",
+        &pid,
+        "codex",
+        PermissionMode::Supervised,
+        InteractionMode::Normal,
+    )
+    .await;
+    let turn_id = "turn-archived";
+    seed_interrupted_turn(&storage, &tid, turn_id, None).await;
+    storage
+        .execute_write(&format!(
+            "UPDATE proj_threads SET archived_at = {} WHERE thread_id = '{tid}'",
+            now_ms()
+        ))
+        .await
+        .expect("archive thread");
+
+    let report = handle
+        .reconcile_and_resume()
+        .await
+        .expect("reconcile and resume");
+    assert_eq!(report.turns_interrupted, 0);
+    assert_eq!(
+        provider.start_calls(),
+        0,
+        "an archived thread must never resume a turn"
+    );
+    assert_eq!(
+        turn_status(&storage, turn_id).await,
+        Some(TurnStatus::Interrupted),
+        "an archived thread keeps its interrupted turn"
+    );
+}
+
+// A cleaned workspace no longer accepts mutations, so its interrupted turn stays terminal.
+#[tokio::test]
+async fn cleaned_workspace_interrupted_turn_stays_terminal() {
+    let dir = tempfile::tempdir().expect("temp dir");
+    let provider = Arc::new(MockProvider::new("codex", caps(true, true, true)));
+    let (storage, handle) =
+        runtime_with_config(dir.path(), vec![provider.clone()], RuntimeConfig::default()).await;
+    let pid = project(&storage).await;
+    let tid = create_thread(
+        &handle,
+        "thread-create",
+        &pid,
+        "codex",
+        PermissionMode::Supervised,
+        InteractionMode::Normal,
+    )
+    .await;
+    let turn_id = "turn-cleaned";
+    seed_interrupted_turn(&storage, &tid, turn_id, None).await;
+    storage
+        .execute_write(&format!(
+            "UPDATE proj_workspaces SET status = 'cleaned' WHERE workspace_id = \
+             (SELECT workspace_id FROM proj_threads WHERE thread_id = '{tid}')"
+        ))
+        .await
+        .expect("clean workspace");
+
+    let report = handle
+        .reconcile_and_resume()
+        .await
+        .expect("reconcile and resume");
+    assert_eq!(report.turns_interrupted, 0);
+    assert_eq!(
+        provider.start_calls(),
+        0,
+        "a cleaned workspace must never resume a turn"
+    );
+    assert_eq!(
+        turn_status(&storage, turn_id).await,
+        Some(TurnStatus::Interrupted),
+        "a cleaned workspace keeps its interrupted turn"
+    );
+}

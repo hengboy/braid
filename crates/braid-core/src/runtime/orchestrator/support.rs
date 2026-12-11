@@ -378,6 +378,100 @@ pub(super) fn user_question_activity(
     }
 }
 
+/// Prompt sent to a provider session when a crashed, already-started turn resumes.
+pub(super) const RESUMED_TURN_PROMPT: &str = "The host restarted while this turn was running. Continue the same task from where it stopped. Do not repeat a step whose result is already present in the conversation; if a tool call outcome is unknown, inspect the current state before repeating it. If you were waiting for approval, request it again.";
+
+/// Reset one restart-interrupted turn so startup resume can dispatch it again.
+///
+/// Only the turn a thread was last working on may resume: an older interrupted turn that a later
+/// turn already superseded, an archived thread and an inactive workspace all stay terminal. A turn
+/// that never reached its provider replays the persisted message, while a turn whose provider
+/// session already received the request continues from one host-restart prompt instead.
+pub(super) async fn plan_resume_interrupted_turn(
+    transaction: &mut Transaction<'_, Sqlite>,
+    thread_id: &str,
+    turn_id: &str,
+    now: i64,
+) -> Result<Option<Outcome>, CoreError> {
+    let Some(thread) = load_thread(transaction, thread_id).await? else {
+        return Ok(None);
+    };
+    if thread.archived_at.is_some()
+        || !workspace_is_active(transaction, &thread.workspace_id).await?
+    {
+        return Ok(None);
+    }
+    let Some(turn) = load_turn(transaction, turn_id).await? else {
+        return Ok(None);
+    };
+    if turn.status != TurnStatus::Interrupted || turn.rolled_back_at.is_some() {
+        return Ok(None);
+    }
+    let newest: Option<i64> = sqlx::query_scalar(
+        "SELECT MAX(ordinal) FROM proj_turns WHERE thread_id = ? AND status <> 'queued'",
+    )
+    .bind(thread_id)
+    .fetch_one(&mut **transaction)
+    .await?;
+    if newest != Some(turn.ordinal) {
+        return Ok(None);
+    }
+    let claimed = sqlx::query(
+        "UPDATE proj_turns SET status = 'preparing', finished_at = NULL, error_code = NULL \
+         WHERE turn_id = ? AND status = 'interrupted'",
+    )
+    .bind(turn_id)
+    .execute(&mut **transaction)
+    .await?;
+    if claimed.rows_affected() == 0 {
+        return Ok(None);
+    }
+    // Queue heldness is deliberate recovery state; resuming one turn must not release the queue.
+    sqlx::query("UPDATE proj_threads SET status = 'preparing', updated_at = ? WHERE thread_id = ?")
+        .bind(now)
+        .bind(thread_id)
+        .execute(&mut **transaction)
+        .await?;
+
+    let Some(thread_after) = load_thread(transaction, thread_id).await? else {
+        return Ok(None);
+    };
+    let mut resumed = turn;
+    resumed.status = TurnStatus::Preparing;
+    resumed.finished_at = None;
+    resumed.error_code = None;
+
+    // A provider session that already received this request continues from one prompt without
+    // re-uploading files; a turn the provider never started is replayed verbatim.
+    let mut dispatch_turn = resumed.clone();
+    if resumed.started_at.is_some() && thread.provider_session_id.is_some() {
+        dispatch_turn.user_message.text = RESUMED_TURN_PROMPT.to_owned();
+        dispatch_turn.user_message.attachments.clear();
+    }
+    let cwd = thread_cwd(transaction, &thread_after).await?;
+
+    let mut outcome = Outcome::accepted(thread_id);
+    outcome.events.push((
+        "turn_started",
+        ServerEvent::TurnStarted {
+            turn: resumed.clone(),
+        },
+    ));
+    outcome.events.push((
+        "thread_updated",
+        ServerEvent::ThreadUpdated {
+            thread: thread_after.clone(),
+        },
+    ));
+    outcome.actions.push(Action::Dispatch {
+        thread: Box::new(thread_after),
+        turn: Box::new(dispatch_turn),
+        cwd,
+        handoff: None,
+    });
+    Ok(Some(outcome))
+}
+
 /// Warning activity raised by a setup action that was refused or could not start.
 pub(super) fn setup_warning_activity(
     thread: &Thread,

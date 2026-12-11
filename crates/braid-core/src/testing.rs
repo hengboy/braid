@@ -30,6 +30,11 @@ use crate::ports::{
 pub struct MockTurnScript {
     /// Hold the turn before it reports `TurnStarted` until [`MockProvider::release_start`].
     pub gate_start: bool,
+    /// Block inside `start_turn` itself until [`MockProvider::release_start_call`].
+    ///
+    /// This models a provider CLI that needs time to open its session, so a concurrent persisted
+    /// cancel can commit while no supervised run exists yet.
+    pub block_start_call: bool,
     /// Events streamed in order after the turn reports that it started.
     pub events: Vec<NormalizedAgentEvent>,
     /// Wait for one approval decision per emitted approval request before completing.
@@ -63,10 +68,12 @@ struct MockState {
 struct MockShared {
     state: Mutex<MockState>,
     start_gate: Notify,
+    start_call_gate: Notify,
     cancel_notify: Notify,
     approval_notify: Notify,
     cancel_gate: Notify,
     gate_open: AtomicBool,
+    start_call_gate_open: AtomicBool,
     cancel_gate_open: AtomicBool,
 }
 
@@ -86,10 +93,12 @@ impl MockProvider {
             shared: Arc::new(MockShared {
                 state: Mutex::new(MockState::default()),
                 start_gate: Notify::new(),
+                start_call_gate: Notify::new(),
                 cancel_notify: Notify::new(),
                 approval_notify: Notify::new(),
                 cancel_gate: Notify::new(),
                 gate_open: AtomicBool::new(false),
+                start_call_gate_open: AtomicBool::new(false),
                 cancel_gate_open: AtomicBool::new(false),
             }),
         }
@@ -116,6 +125,17 @@ impl MockProvider {
         self.shared.cancel_gate_open.store(true, Ordering::SeqCst);
         self.shared.cancel_gate.notify_waiters();
         self.shared.cancel_gate.notify_one();
+    }
+
+    /// Release every `start_turn` call blocked by [`MockTurnScript::block_start_call`].
+    ///
+    /// The flag stays open so later start calls behave normally.
+    pub fn release_start_call(&self) {
+        self.shared
+            .start_call_gate_open
+            .store(true, Ordering::SeqCst);
+        self.shared.start_call_gate.notify_waiters();
+        self.shared.start_call_gate.notify_one();
     }
 
     /// Number of turns this provider was asked to start.
@@ -210,6 +230,11 @@ impl ProviderAdapter for MockProvider {
             state.contexts.push(ctx.clone());
             state.scripts.pop_front().unwrap_or_default()
         };
+        if script.block_start_call {
+            while !self.shared.start_call_gate_open.load(Ordering::SeqCst) {
+                self.shared.start_call_gate.notified().await;
+            }
+        }
         let handle = TurnHandle {
             thread_id: ctx.thread_id.clone(),
             turn_id: ctx.turn_id.clone(),

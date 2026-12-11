@@ -1748,6 +1748,7 @@ async fn seed_running_child_run(storage: &Storage, run: &SubagentRun) {
 
 mod lightweight_and_handoff;
 mod pr_sync;
+mod restart_resume;
 mod slice_b1;
 mod steering_and_queue;
 mod turns_and_approvals;

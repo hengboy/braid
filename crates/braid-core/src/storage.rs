@@ -1192,6 +1192,34 @@ impl Storage {
         rows.iter().map(turn_from_row).collect()
     }
 
+    /// Newest interrupted turn of every unarchived thread, newest thread activity first.
+    ///
+    /// Startup resume only ever restarts the turn a thread was last working on; an older interrupted
+    /// turn that a later turn already superseded must stay terminal. Queued turns are future
+    /// messages rather than work a thread was running, so they never supersede the last turn, and a
+    /// rolled-back turn stays terminal because the operator already reverted it.
+    pub async fn list_latest_interrupted_turns(&self) -> Result<Vec<(String, String)>, CoreError> {
+        let rows = self
+            .fetch_all_read(sqlx::query(
+                "SELECT t.thread_id, t.turn_id FROM proj_turns t \
+                 JOIN proj_threads th ON th.thread_id = t.thread_id \
+                 WHERE t.status = 'interrupted' AND t.rolled_back_at IS NULL \
+                 AND th.archived_at IS NULL \
+                 AND t.ordinal = (SELECT MAX(latest.ordinal) FROM proj_turns latest \
+                 WHERE latest.thread_id = t.thread_id AND latest.status <> 'queued') \
+                 ORDER BY th.updated_at DESC, t.turn_id",
+            ))
+            .await?;
+        let mut latest = Vec::with_capacity(rows.len());
+        for row in &rows {
+            latest.push((
+                row.try_get::<String, _>("thread_id")?,
+                row.try_get::<String, _>("turn_id")?,
+            ));
+        }
+        Ok(latest)
+    }
+
     /// Persist a project's isolated-worktree policy and return the refreshed projection.
     pub async fn set_project_auto_worktree(
         &self,

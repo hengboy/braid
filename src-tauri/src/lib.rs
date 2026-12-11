@@ -23,7 +23,7 @@ use braid_core::auth::TokenService;
 use braid_core::host_identity::HostIdentity;
 use braid_core::host_registry::HostRegistry;
 use braid_core::ports::{ProviderRegistry, QuickActionRunnerPort, SecretStore};
-use braid_core::runtime::{ActiveRunSupervisor, Runtime, RuntimeHandle};
+use braid_core::runtime::{Runtime, RuntimeHandle};
 use braid_core::storage::{Storage, default_data_dir};
 use braid_git::{GitDiffService, WorkspaceWatcher};
 use braid_protocol::host::{HostCapabilities, HostDescriptor, HostKind};
@@ -441,8 +441,10 @@ async fn start_host(
     .await
     .context("start the turn runtime")?;
 
-    // A client must never observe a turn that no process is running any more.
-    ActiveRunSupervisor::reconcile_startup(&storage, &runtime_handle.bus())
+    // A client must never observe a turn that no process is running any more; the combined pass
+    // also restarts the newest turn of every thread that reconciliation marked interrupted.
+    runtime_handle
+        .reconcile_and_resume()
         .await
         .context("reconcile turns that survived a crash")?;
 

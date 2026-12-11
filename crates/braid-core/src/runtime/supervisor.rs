@@ -12,7 +12,7 @@ use std::sync::{Arc, Mutex, MutexGuard};
 
 use braid_protocol::domain::{
     Approval, ApprovalDecision, ApprovalKind, ApprovalOutcome, ApprovalRequest, ApprovalStatus,
-    ServerEvent, SubagentStatus, Thread, Turn,
+    ServerEvent, SubagentStatus, Thread, Turn, TurnStatus,
 };
 use braid_protocol::rpc::EventEnvelope;
 use serde_json::Value;
@@ -404,6 +404,33 @@ impl ActiveRunSupervisor {
         match lock(&self.runs).get_mut(&turn_id) {
             Some(run) => run.forwarder = Some(forwarder),
             None => forwarder.abort(),
+        }
+        // The actor normally awaits this dispatch, so a `TurnCancel` cannot interleave with
+        // `adapter.start_turn`. A detached startup resume can: its cancel commits while no
+        // supervised run exists yet, `supervisor.cancel` silently no-ops, and the run is inserted
+        // afterwards. The run is inserted before this re-read, so a cancel committed before the
+        // read is caught here, while one committed after it necessarily observes the inserted run
+        // and cancels through the normal path.
+        if let Some(persisted) = self.storage.get_turn(&turn_id).await?
+            && matches!(
+                persisted.status,
+                TurnStatus::Completed
+                    | TurnStatus::Failed
+                    | TurnStatus::Cancelled
+                    | TurnStatus::Interrupted
+            )
+        {
+            if let Some((handle, adapter)) = self.run(&turn_id)
+                && let Err(error) = adapter.cancel(&handle).await
+            {
+                tracing::warn!(
+                    %turn_id,
+                    %error,
+                    "cancelling a run whose turn stopped before its provider started failed"
+                );
+            }
+            self.bus.remove_buffer(&thread_id);
+            return Ok(());
         }
         Ok(())
     }
