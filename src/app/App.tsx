@@ -983,7 +983,6 @@ export function App({ client, manager }: AppProps) {
     undoArrangement,
     pinThread,
     unpinThread,
-    snoozeThreads,
     archiveThread,
     unarchiveThread,
   } = useThreadArrangements({ client, runCommand });
@@ -1577,9 +1576,6 @@ export function App({ client, manager }: AppProps) {
           onDeleteThread={deleteThread}
           onPinThread={pinThread}
           onUnpinThread={unpinThread}
-          onSnoozeThreads={(threadIds, snoozedUntil) =>
-            void snoozeThreads(threadIds, snoozedUntil)
-          }
         />
       </div>
       <SidebarFooter

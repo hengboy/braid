@@ -81,7 +81,6 @@ export type ProjectSidebarProps = {
   onDeleteThread?: (threadId: string) => void;
   onPinThread?: (threadId: string) => void;
   onUnpinThread?: (threadId: string) => void;
-  onSnoozeThreads?: (threadIds: string[], snoozedUntil: number) => void;
 };
 
 /**
@@ -126,7 +125,6 @@ export function ProjectSidebar({
   onDeleteThread,
   onPinThread,
   onUnpinThread,
-  onSnoozeThreads,
 }: ProjectSidebarProps) {
   const [name, setName] = useState("");
   const [rootPath, setRootPath] = useState("");
@@ -324,7 +322,6 @@ export function ProjectSidebar({
         onDeleteThread={onDeleteThread}
         onPinThread={onPinThread}
         onUnpinThread={onUnpinThread}
-        onSnoozeThreads={onSnoozeThreads}
         hideHeading
       />
     </section>

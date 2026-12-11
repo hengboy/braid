@@ -114,7 +114,6 @@ function thread(overrides: Partial<Thread> = {}): Thread {
     last_event_seq: 0,
     updated_at: 10,
     pinned_at: null,
-    snoozed_until: null,
     archived_at: null,
     ...overrides,
   };

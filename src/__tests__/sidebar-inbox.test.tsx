@@ -438,7 +438,7 @@ async function lastSearchCall(client: FakeClient): Promise<unknown[]> {
 
 /**
  * The project-grouped contract uses `data-folder-header` buttons named by the
- * project, `data-inbox-section` regions for Snoozed/Archived, and rows carrying
+ * project, `data-inbox-section` regions for Working/Archived, and rows carrying
  * `[data-thread-card][data-thread-id]`. Archived sits outside the scroll area.
  */
 describe("project-grouped sidebar search and filter", () => {
@@ -1345,7 +1345,6 @@ describe("project groups, sections and row interactions", () => {
     return thread({
       updated_at: BASE,
       pinned_at: null,
-      snoozed_until: null,
       title: String(overrides.thread_id ?? "row"),
       ...overrides,
     });
@@ -1365,8 +1364,6 @@ describe("project groups, sections and row interactions", () => {
       const arrangement = [
         "thread_pin",
         "thread_unpin",
-        "thread_snooze",
-        "thread_wake",
         "thread_archive",
         "thread_unarchive",
       ];
@@ -1383,12 +1380,6 @@ describe("project groups, sections and row interactions", () => {
                 : method === "thread_unpin"
                   ? null
                   : (current.pinned_at ?? null),
-            snoozed_until:
-              method === "thread_snooze"
-                ? Number(record.snoozed_until)
-                : method === "thread_wake"
-                  ? null
-                  : (current.snoozed_until ?? null),
             archived_at:
               method === "thread_archive"
                 ? BASE
@@ -1421,12 +1412,6 @@ describe("project groups, sections and row interactions", () => {
     return section(name).contains(card(id));
   }
 
-  async function openSnooze(row: HTMLElement): Promise<HTMLElement> {
-    const trigger = within(row).getByRole("button", { name: "Snooze thread" });
-    fireEvent.click(trigger);
-    return screen.findByRole("dialog", { name: "Snooze thread" });
-  }
-
   function transferred(ids: string[]): DataTransfer {
     return {
       setData: vi.fn(),
@@ -1442,7 +1427,7 @@ describe("project groups, sections and row interactions", () => {
     } as unknown as DataTransfer;
   }
 
-  it("renders project-grouped collapsible cards with Snoozed and fixed Archived", async () => {
+  it("renders project-grouped collapsible cards with fixed Archived", async () => {
     const { client } = createFakeClient();
     client.store.setHostDescriptor(HOST_ID, descriptor());
     client.http.listProjects.mockResolvedValue([
@@ -1472,11 +1457,6 @@ describe("project groups, sections and row interactions", () => {
         thread_id: "s1",
         project_id: NO_PROJECT_ID,
         updated_at: BASE,
-      }),
-      arranged({
-        thread_id: "sz",
-        project_id: "proj-a",
-        snoozed_until: BASE + 60_000,
       }),
       ...Array.from({ length: 40 }, (_, index) =>
         arranged({
@@ -1509,7 +1489,7 @@ describe("project groups, sections and row interactions", () => {
     ].map((row) => row.getAttribute("data-thread-id"));
     expect(activeIds).toEqual(["a2", "b1", "s1"]);
     // Grouped active cards omit the redundant project header badge/label while
-    // keeping their host footer; cross-project Working and Snoozed cards retain it.
+    // keeping their host footer; cross-project Working cards retain it.
     expect(card("a2").querySelector("[data-project-badge]")).toBeNull();
     expect(card("a2")).toHaveTextContent("Local Host");
     expect(
@@ -1527,10 +1507,6 @@ describe("project groups, sections and row interactions", () => {
     expect(
       card("a1").querySelector("[data-running-pulse]")?.tagName.toLowerCase(),
     ).toBe("svg");
-    expect(
-      card("sz").querySelector('[data-project-badge="proj-a"]'),
-    ).not.toBeNull();
-    expect(card("sz")).toHaveTextContent("Alpha");
 
     // The hidden scratch space header renders a dashed folder outline, not a monogram.
     const scratchHeader = list.querySelector(
@@ -1553,20 +1529,6 @@ describe("project groups, sections and row interactions", () => {
     }
     expect(screen.queryByRole("button", { name: "View options" })).toBeNull();
     expect(screen.queryByText("Working shelf")).toBeNull();
-
-    // Snoozed is one global section inside the scroll area, with no header
-    // control or icon; its row leaves the active flat stream.
-    expect(inRegion("Snoozed", "sz")).toBe(true);
-    expect(activeIds).not.toContain("sz");
-    const snoozedTitle = section("Snoozed").querySelector(
-      "[data-section-title]",
-    );
-    expect(
-      snoozedTitle?.parentElement?.querySelectorAll("button"),
-    ).toHaveLength(0);
-    expect(snoozedTitle?.parentElement?.querySelectorAll("svg")).toHaveLength(
-      0,
-    );
 
     // Archived is fixed outside the scroll area, with the disclosure chevron.
     expect(scrollerContains("Archived")).toBe(false);
@@ -2130,7 +2092,7 @@ describe("project groups, sections and row interactions", () => {
     expect(archivedRegion()).toBeInTheDocument();
   });
 
-  it("shows project badge, host footer, status dot and Snoozed marker on active rows and one compact archived row", async () => {
+  it("shows project badge, host footer and status dot on an active row and one compact archived row", async () => {
     const { client } = createFakeClient();
     client.store.setHostDescriptor(HOST_ID, descriptor());
     client.http.listProjects.mockResolvedValue([project("proj-a", "Alpha")]);
@@ -2142,9 +2104,9 @@ describe("project groups, sections and row interactions", () => {
         status: "working",
       }),
       arranged({
-        thread_id: "sz",
+        thread_id: "ac",
         project_id: "proj-a",
-        snoozed_until: BASE + 60_000,
+        status: "working",
       }),
     ]);
     renderApp(client);
@@ -2161,12 +2123,10 @@ describe("project groups, sections and row interactions", () => {
     expect(card("ar").querySelector("[data-agent-logo]")).not.toBeNull();
     expect(card("ar").textContent).not.toMatch(/\bArchived\b/);
     expect(
-      within(card("ar")).queryByRole("button", { name: "Snooze thread" }),
+      within(card("ar")).queryByRole("button", { name: "Archive thread" }),
     ).toBeNull();
-    expect(card("sz")).toHaveAttribute("data-snoozed", "true");
-    expect(card("sz")).toHaveTextContent("Snoozed");
-    expect(card("sz")).toHaveTextContent("Alpha");
-    expect(card("sz").querySelector("[data-thread-host]")).not.toBeNull();
+    expect(card("ac")).toHaveTextContent("Alpha");
+    expect(card("ac").querySelector("[data-thread-host]")).not.toBeNull();
     expect(within(section("Archived")).getByText("ar")).toBeInTheDocument();
     for (const row of document.querySelectorAll("[data-thread-card]")) {
       expect(row.textContent ?? "").not.toMatch(/branch|pull request|issue/i);
@@ -2608,7 +2568,7 @@ describe("project groups, sections and row interactions", () => {
     expect(screen.getByRole("menuitem", { name: "Copy" })).toBeInTheDocument();
   });
 
-  it("exposes snooze, archive and overflow actions on hover/focus, pins via menu and saves inline rename on Enter", async () => {
+  it("exposes archive and overflow actions on hover/focus, pins via menu and saves inline rename on Enter", async () => {
     const user = userEvent.setup();
     const client = projectionClient(createFakeClient().client);
     client.store.setHostDescriptor(HOST_ID, descriptor());
@@ -2622,9 +2582,6 @@ describe("project groups, sections and row interactions", () => {
     expect(
       within(card("row")).queryByRole("button", { name: "Pin thread" }),
     ).toBeNull();
-    expect(
-      within(card("row")).getByRole("button", { name: "Snooze thread" }),
-    ).toBeInTheDocument();
     const archiveButton = within(card("row")).getByRole("button", {
       name: "Archive thread",
     });
@@ -2674,9 +2631,6 @@ describe("project groups, sections and row interactions", () => {
     const batch = await screen.findByRole("menu", {
       name: "2 threads selected",
     });
-    expect(
-      within(batch).getByRole("menuitem", { name: /snooze/i }),
-    ).toBeInTheDocument();
     expect(
       within(batch).getByRole("menuitem", { name: /archive/i }),
     ).toBeInTheDocument();
@@ -2740,94 +2694,6 @@ describe("project groups, sections and row interactions", () => {
         expect.objectContaining({ thread_id: "arch-row" }),
       ]),
     );
-  });
-
-  it("snooze accepts presets and future custom times, and rejects invalid times at the host", async () => {
-    const user = userEvent.setup();
-    const client = projectionClient(createFakeClient().client);
-    client.store.setHostDescriptor(HOST_ID, descriptor());
-    client.http.listProjects.mockResolvedValue([project("proj-a", "Alpha")]);
-    seedRows(client, [arranged({ thread_id: "snooze", project_id: "proj-a" })]);
-    renderApp(client);
-    await sidebar();
-    await waitFor(() => expect(card("snooze")).not.toBeNull());
-
-    let dialog = await openSnooze(card("snooze"));
-    expect(
-      within(dialog).getByRole("button", { name: "Tomorrow" }),
-    ).toBeInTheDocument();
-    expect(
-      within(dialog).getByRole("button", { name: "Next week" }),
-    ).toBeInTheDocument();
-    expect(
-      within(dialog).getByLabelText("Custom wake time"),
-    ).toBeInTheDocument();
-    await user.click(within(dialog).getByRole("button", { name: "Snooze" }));
-    await waitFor(() =>
-      expect(dispatched(client, "thread_snooze")).toHaveLength(1),
-    );
-    expect(inRegion("Snoozed", "snooze")).toBe(true);
-
-    // 11 years ahead is safely outside the ten-year bound; a 10-year+1ms value
-    // truncates to the minute and lands inside it.
-    for (const timestamp of [BASE, BASE - 1, BASE + 11 * 365 * 24 * 3600_000]) {
-      client.submit.mockImplementationOnce(async () => {
-        throw new Error(
-          "snooze time must be in the future and within ten years",
-        );
-      });
-      dialog = await openSnooze(card("snooze"));
-      fireEvent.change(within(dialog).getByLabelText("Custom wake time"), {
-        target: { value: new Date(timestamp).toISOString().slice(0, 16) },
-      });
-      await user.click(within(dialog).getByRole("button", { name: "Snooze" }));
-      expect(await screen.findByRole("alert")).toHaveTextContent(
-        /future|ten years/i,
-      );
-    }
-    expect(dispatched(client, "thread_snooze")).toHaveLength(1);
-  });
-
-  it("reclassifies an expired snooze on the minute tick without a wake command", async () => {
-    const client = createFakeClient().client;
-    client.store.setHostDescriptor(HOST_ID, descriptor());
-    client.http.listProjects.mockResolvedValue([project("proj-a", "Alpha")]);
-    seedRows(client, [
-      arranged({
-        thread_id: "expiring",
-        project_id: "proj-a",
-        snoozed_until: BASE + 60_000,
-      }),
-    ]);
-    const now = vi.spyOn(Date, "now").mockReturnValue(BASE);
-    const realSetInterval = globalThis.setInterval;
-    let tick: (() => void) | null = null;
-    const intervals = vi
-      .spyOn(globalThis, "setInterval")
-      .mockImplementation((callback, ms, ...args) => {
-        if (ms === 60_000) {
-          tick = callback as () => void;
-        }
-        return realSetInterval(callback, ms, ...args);
-      });
-    try {
-      renderApp(client);
-      await sidebar();
-      await waitFor(() => expect(inRegion("Snoozed", "expiring")).toBe(true));
-
-      now.mockReturnValue(BASE + 60_000);
-      act(() => tick?.());
-      expect(
-        listScroller().querySelector(
-          '#sidebar-threads-list [data-thread-id="expiring"]',
-        ),
-      ).not.toBeNull();
-      expect(screen.queryByRole("region", { name: "Snoozed" })).toBeNull();
-      expect(dispatched(client, "thread_wake")).toEqual([]);
-    } finally {
-      intervals.mockRestore();
-      now.mockRestore();
-    }
   });
 
   it("drag to Archived archives the selected set and inert drops do nothing", async () => {
@@ -2927,33 +2793,6 @@ describe("project groups, sections and row interactions", () => {
       ),
     ).not.toBeNull();
     await waitFor(() => expect(within(root).queryByRole("status")).toBeNull());
-  });
-
-  it("undoes a snooze with the inverse wake command", async () => {
-    const user = userEvent.setup();
-    const client = projectionClient(createFakeClient().client);
-    client.store.setHostDescriptor(HOST_ID, descriptor());
-    client.http.listProjects.mockResolvedValue([project("proj-a", "Alpha")]);
-    seedRows(client, [arranged({ thread_id: "row", project_id: "proj-a" })]);
-    renderApp(client);
-    const root = await sidebar();
-    await waitFor(() => expect(card("row")).not.toBeNull());
-
-    const dialog = await openSnooze(card("row"));
-    await user.click(within(dialog).getByRole("button", { name: "Snooze" }));
-    await waitFor(() =>
-      expect(dispatched(client, "thread_snooze")).toHaveLength(1),
-    );
-    const notice = await within(root).findByRole("status");
-    expect(notice).toHaveTextContent(/snoozed 1 thread/i);
-
-    await user.click(within(notice).getByRole("button", { name: "Undo" }));
-    await waitFor(() =>
-      expect(dispatched(client, "thread_wake")).toHaveLength(1),
-    );
-    expect(dispatched(client, "thread_wake")[0]).toEqual(
-      expect.objectContaining({ thread_id: "row" }),
-    );
   });
 
   it("does not undo anything from an expired notice", async () => {

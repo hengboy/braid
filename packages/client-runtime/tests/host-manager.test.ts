@@ -522,7 +522,7 @@ describe("HostManager connection pool", () => {
     try {
       const h = createHarness({
         platformMode: "desktop",
-        hello: { "remote-1": { minCompatible: 2 } },
+        hello: { "remote-1": { minCompatible: 3 } },
       });
       await h.start().catch(() => undefined);
       expect(h.manager.get("remote-1")?.status).toBe("incompatible");

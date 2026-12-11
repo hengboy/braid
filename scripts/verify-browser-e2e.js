@@ -1648,11 +1648,6 @@ async function runPureBrowserProfile({
         projectLabel: document
           .querySelector("[data-folder-header] > span")
           ?.textContent?.trim(),
-        snoozed: x(
-          document.querySelector(
-            'section[aria-label="Snoozed"] [data-section-title]',
-          ),
-        ),
         archived: x(
           document.querySelector(
             'section[aria-label="Archived"] > button > span',
@@ -1672,12 +1667,6 @@ async function runPureBrowserProfile({
       titleOrigins.projectName === titleOrigins.projectLabel,
       `A project header must not carry a trailing thread count: ${JSON.stringify(titleOrigins)}`,
     );
-    if (titleOrigins.snoozed !== null) {
-      check(
-        titleOrigins.project === titleOrigins.snoozed,
-        `Project and Snoozed titles do not share one x origin: ${JSON.stringify(titleOrigins)}`,
-      );
-    }
 
     // The footer is one icon-only action row: a named group of five titled
     // buttons, all on the same visual line.
@@ -1716,12 +1705,22 @@ async function runPureBrowserProfile({
     );
     const undoNotice = sidebar.locator('[role="status"]');
     const alphaCard = cardByTitle(page, alphaTitle);
-    await alphaCard.hover();
-    await alphaCard
-      .getByRole("button", { name: "Pin thread", exact: true })
-      .click();
-    await alphaCard
-      .getByRole("button", { name: "Unpin thread", exact: true })
+    // Pin lives in the row's overflow menu, not on the hover action row.
+    const openThreadActions = async () => {
+      await alphaCard.hover();
+      await alphaCard
+        .getByRole("button", { name: "Thread actions", exact: true })
+        .click();
+      const menu = page.getByRole("menu");
+      await menu.waitFor({ state: "visible", timeout: DEFAULT_TIMEOUT });
+      return menu;
+    };
+    const rowMenu = await openThreadActions();
+    await rowMenu.getByRole("menuitem", { name: "Pin", exact: true }).click();
+    await page
+      .locator(
+        `[data-thread-card][aria-label=${JSON.stringify(alphaTitle)}][data-pinned="true"]`,
+      )
       .waitFor({ state: "attached", timeout: DEFAULT_TIMEOUT });
     check(
       (await page.locator('section[aria-label="Pinned"]').count()) === 0,
@@ -1734,58 +1733,20 @@ async function runPureBrowserProfile({
       "The pin notice did not report the reversed arrangement.",
     );
     await page.keyboard.press("Control+z");
-    await alphaCard
-      .getByRole("button", { name: "Pin thread", exact: true })
-      .waitFor({ state: "attached", timeout: DEFAULT_TIMEOUT });
+    await page.waitForFunction(
+      ({ wanted }) => {
+        const card = Array.from(
+          document.querySelectorAll("[data-thread-card]"),
+        ).find((row) => row.getAttribute("aria-label") === wanted);
+        return (
+          card !== undefined && card.getAttribute("data-pinned") !== "true"
+        );
+      },
+      { wanted: alphaTitle },
+      { timeout: DEFAULT_TIMEOUT },
+    );
     await waitForProjectRow(page, alphaTitle, true);
     await undoNotice.waitFor({ state: "hidden", timeout: DEFAULT_TIMEOUT });
-
-    await alphaCard.hover();
-    await alphaCard
-      .getByRole("button", { name: "Snooze thread", exact: true })
-      .click();
-    const snoozeDialog = page.getByRole("dialog", { name: "Snooze thread" });
-    await snoozeDialog.waitFor({ state: "visible", timeout: DEFAULT_TIMEOUT });
-    await snoozeDialog
-      .getByRole("button", { name: "Snooze", exact: true })
-      .click();
-    await waitForSectionTitle(page, "Snoozed", alphaTitle, true);
-    // With a snoozed row present, the Snoozed title shares the project and
-    // Archived title left edge; it is absent only while no row is snoozed.
-    const snoozedOrigin = await page.evaluate(() => {
-      const x = (element) =>
-        element === null ? null : Math.round(element.getBoundingClientRect().x);
-      return {
-        project: x(
-          document.querySelector(
-            "[data-folder-header] [data-project-folder-icon]",
-          ),
-        ),
-        snoozed: x(
-          document.querySelector(
-            'section[aria-label="Snoozed"] [data-section-title]',
-          ),
-        ),
-        archived: x(
-          document.querySelector(
-            'section[aria-label="Archived"] > button > span',
-          ),
-        ),
-      };
-    });
-    check(
-      snoozedOrigin.project !== null &&
-        snoozedOrigin.snoozed !== null &&
-        snoozedOrigin.archived !== null &&
-        snoozedOrigin.project === snoozedOrigin.snoozed &&
-        snoozedOrigin.snoozed === snoozedOrigin.archived,
-      `Snoozed, project and Archived titles do not align: ${JSON.stringify(snoozedOrigin)}`,
-    );
-    await waitForProjectRow(page, alphaTitle, false);
-    await undoNotice.waitFor({ state: "visible", timeout: DEFAULT_TIMEOUT });
-    await page.keyboard.press("Control+z");
-    await waitForSectionTitle(page, "Snoozed", alphaTitle, false);
-    await waitForProjectRow(page, alphaTitle, true);
 
     await alphaCard.hover();
     await alphaCard
@@ -1802,7 +1763,7 @@ async function runPureBrowserProfile({
     await waitForProjectRow(page, alphaTitle, true);
     await undoNotice.waitFor({ state: "hidden", timeout: DEFAULT_TIMEOUT });
     await screenshot(page, screenshotDir, "p9d-arrangement-undo");
-    console.log("PASS pure-browser-pin-snooze-archive-and-undo");
+    console.log("PASS pure-browser-pin-archive-and-undo");
 
     // The message thread needs one persisted user message for message search.
     await page
@@ -3438,8 +3399,7 @@ async function waitForSectionTitle(page, sectionName, title, present) {
 async function waitForProjectRow(page, title, present) {
   await page.waitForFunction(
     ({ wanted, wantedPresent }) => {
-      const globalSections =
-        'section[aria-label="Snoozed"], section[aria-label="Archived"]';
+      const globalSections = 'section[aria-label="Archived"]';
       const found = Array.from(
         document.querySelectorAll("[data-thread-card]"),
       ).some(

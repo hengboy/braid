@@ -510,7 +510,7 @@ async fn await_ready_providers(rpc: &mut Rpc) -> Value {
             !result["host"]["host_id"].as_str().unwrap_or("").is_empty(),
             "session.hello must expose a HostDescriptor: {result}"
         );
-        assert_eq!(result["host"]["protocol_version"], 1);
+        assert_eq!(result["host"]["protocol_version"], 2);
         let providers = result["host"]["available_providers"]
             .as_array()
             .expect("session.hello provider summaries");

@@ -48,11 +48,11 @@ directories, read pull-request stacks, export redacted diagnostics and switch be
 hosts. The session view adds a categorised work log, live work state, workspace-file previews,
 multi-field questions, parent-stream subagents, worktree setup, compaction and model-switch
 dividers, and a guarded conversation fork. The sidebar is one project-grouped list with a fixed
-Archived section above the footer, durable pin and snooze, bounded title-and-message search, Usage,
+Archived section above the footer, durable pin and archive, bounded title-and-message search, Usage,
 Pull requests and Issues tool pages, transient undo and composer references, and supported provider
 CLI update checks. The
-database schema stays additive, so an older build
-keeps reading its own rows.
+database schema stays additive apart from migration `0009`, which drops the retired snooze column,
+so a build that predates that migration still reads its own rows.
 
 ## Repository layout
 
@@ -151,10 +151,11 @@ One database holds all of it. Groups below follow the migration that creates the
 | Federation | `remote_hosts` | public peer connection metadata; the device token stays in the secret backend |
 | Delivery state | `proj_pull_requests`, `checkpoints`, `attachments`, `proj_action_approvals` | PR stacks, undo points, uploads, three-way action approvals |
 
-Six additive migrations follow the initial tables: persisted turn outputs, worktree rollback and
-action approvals, peer hosts plus the thread title lock, hidden projects and thread archives,
-subagent runs plus their items, and the nullable thread fork source. No applied migration is ever
-edited, and every added column is nullable or defaulted.
+Additive migrations follow the initial tables: persisted turn outputs, worktree rollback and action
+approvals, peer hosts plus the thread title lock, hidden projects and thread archives, the nullable
+pin marker, subagent runs plus their items, and the nullable thread fork source. A final migration
+drops the retired `snoozed_until` column, so the schema is additive except for that one removal. No
+applied migration is ever edited, and every added column is nullable or defaulted.
 
 WAL mode, epoch-millisecond timestamps from `braid_core::now_ms` and UUIDv7 identifiers keep
 appends sequential and comparable across tables. A read goes to the read-only pool, which fails at
@@ -404,8 +405,9 @@ outcome. A live subagent reuses the same command path through `subagent_steer` a
 
 ### Versioning and failure behaviour
 
-Both sides declare `protocol_version` and `min_compatible_protocol`; currently both are `1`, and
-`WS_SUBPROTOCOL` is `braid.v1`. A client refuses a host whose minimum is higher than the version it
+Both sides declare `protocol_version` and `min_compatible_protocol`; currently
+`protocol_version` is `2` while `min_compatible_protocol` stays `1`, and `WS_SUBPROTOCOL` is
+`braid.v1`. A client refuses a host whose minimum is higher than the version it
 speaks and stops retrying that host, while additive fields and unknown enum strings degrade to
 `Unknown` instead of failing a decode.
 
@@ -554,8 +556,8 @@ Archived section above the footer.
 
 - **Project-grouped list.** `src/features/thread/thread-sections.ts` exports `buildProjectGroups`,
   which returns one `ProjectGroup` per visible project in the host's display order plus a global
-  snoozed list and an archived list. Every thread that is neither archived nor snoozed appears under
-  its project, pinned first and then newest first; archived wins over a future snooze; No Project
+  working list and an archived list. Every thread that is neither archived nor in flight appears
+  under its project, pinned first and then newest first; No Project
   appears last only while it owns a listed conversation, and a project with no listed conversation
   keeps its header and an empty-state line. Each header toggles collapse without a leading chevron
   and carries its `ProjectBadge` (or dashed folder for No Project), count, highest-priority status
@@ -564,24 +566,24 @@ Archived section above the footer.
   `braid.preferences.sidebar.collapsedProjects` and reset on host switches. Clicking a collapsed
   header also makes that project the target of the next New Thread, an expanded-header click only
   collapses it, and no header click opens a conversation. Grouped active cards omit the redundant
-  project header line while cross-project Snoozed and Archived cards retain full three-row cards;
+  project header line while cross-project Working and Archived cards retain full three-row cards;
   every card's hover preview card displays its branch (including No Project) and splits `Model` and
   `Reasoning effort` onto separate rows. Archived starts collapsed; opening it shows 10 rows and
   reveals 25 more per **Show more**, keeping the revealed count across a collapse.
-- **Fixed Archived and global Snoozed.** Snoozed threads leave their project for one host-wide
-  section inside the scroll area. The Archived section sits outside that scroll area, fixed
+- **Fixed Archived and global Working.** The Archived section sits outside the scroll area, fixed
   immediately above the footer action row, with its count on the left, its trailing chevron as the
   sidebar's only disclosure control, and its rows opening above the header inside a bounded scroll.
   Its rows keep unarchive, rename, copy, delete, selection, drag and single or batch context menus,
   and the section still accepts archive drops. Every in-flight run and every conversation a host
-  restart interrupted stays in the bottom `Working` section across the restart: the interrupted card
+  restart interrupted leaves its project for the bottom `Working` section inside the scroll area
+  and stays there across the restart: the interrupted card
   carries a muted `Interrupted` chip titled `Host restarted during this run`, keeps its place until
   the next message starts a fresh run, and is never replayed automatically.
-- **Durable arrangement.** `thread_pin`, `thread_unpin`, `thread_snooze` and `thread_wake` write the
-  nullable `pinned_at` and `snoozed_until` columns from migration `0006_thread_arrangement.sql`.
-  A snooze must end strictly in the future and within ten years; pin and snooze reject an archived
-  thread, and archiving keeps the arrangement markers. Rows support Cmd/Ctrl and Shift selection,
-  batch context menus, pin/snooze/wake/archive actions, drag to Archived, and a composer
+- **Durable arrangement.** `thread_pin` and `thread_unpin` write or clear the nullable `pinned_at`
+  column from migration `0006_thread_arrangement.sql`, while `thread_archive` and `thread_unarchive`
+  write or clear the nullable `archived_at` marker from `0005_hidden_projects_and_thread_archives.sql`.
+  A pin rejects an archived thread, and archiving keeps the pin marker. Rows support Cmd/Ctrl and
+  Shift selection, batch context menus, pin and archive actions, drag to Archived, and a composer
   drop that inserts one `braid-ctx://v1/thread/<id>` reference per row.
 - **Search, filter and history.** The fixed toolbar searches thread titles and persisted turn text
   through `GET /api/threads/search`, bounded to 50 rows, with title matches first, deduplicated

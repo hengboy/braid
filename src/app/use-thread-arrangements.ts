@@ -23,10 +23,6 @@ export type ThreadArrangements = {
   undoArrangement: () => void;
   pinThread: (threadId: string) => void;
   unpinThread: (threadId: string) => void;
-  snoozeThreads: (
-    threadIds: string[],
-    snoozedUntil: number,
-  ) => Promise<unknown[]>;
   archiveThread: (threadId: string) => void;
   unarchiveThread: (threadId: string) => void;
 };
@@ -61,7 +57,6 @@ export function useThreadArrangements(input: {
     method: ArrangementMethod;
     entries: Array<{
       threadId: string;
-      previousSnoozedUntil?: number | null;
     }>;
   };
   const arrangementQueue = useRef<QueuedArrangement | null>(null);
@@ -83,45 +78,23 @@ export function useThreadArrangements(input: {
       {
         method: queue.method,
         threadIds,
-        previousSnoozedUntil: queue.entries.find(
-          (entry) => typeof entry.previousSnoozedUntil === "number",
-        )?.previousSnoozedUntil,
       },
       Date.now(),
     );
-    if (notice && queue.method === "thread_wake") {
-      // Every woken thread restores the wake time it carried at dispatch time,
-      // which a batch may report differently per thread.
-      const previous = new Map(
-        queue.entries.map(
-          (entry) => [entry.threadId, entry.previousSnoozedUntil] as const,
-        ),
-      );
-      notice.commands = notice.commands.map((command) => {
-        const prior = previous.get(command.thread_id);
-        return typeof prior === "number"
-          ? { ...command, snoozed_until: prior }
-          : command;
-      });
-    }
     setUndoNotice(notice);
   };
 
-  const queueArrangement = (
-    method: ArrangementMethod,
-    threadId: string,
-    previousSnoozedUntil?: number | null,
-  ) => {
+  const queueArrangement = (method: ArrangementMethod, threadId: string) => {
     const queue = arrangementQueue.current;
     if (queue && queue.method !== method) {
       flushArrangementNotice();
     }
     if (arrangementQueue.current) {
-      arrangementQueue.current.entries.push({ threadId, previousSnoozedUntil });
+      arrangementQueue.current.entries.push({ threadId });
     } else {
       arrangementQueue.current = {
         method,
-        entries: [{ threadId, previousSnoozedUntil }],
+        entries: [{ threadId }],
       };
     }
     if (arrangementFlush.current === null) {
@@ -140,7 +113,6 @@ export function useThreadArrangements(input: {
   const applyArrangement = (
     method: Exclude<ArrangementMethod, "thread_delete">,
     threadId: string,
-    snoozedUntil?: number,
   ) => {
     const hostState = client.store.getState().hosts[client.hostId];
     const row = [
@@ -157,13 +129,9 @@ export function useThreadArrangements(input: {
         ? row.pinned_at !== null && row.pinned_at !== undefined
         : method === "thread_unpin"
           ? row.pinned_at === null || row.pinned_at === undefined
-          : method === "thread_snooze"
-            ? row.snoozed_until === snoozedUntil
-            : method === "thread_wake"
-              ? row.snoozed_until === null || row.snoozed_until === undefined
-              : method === "thread_archive"
-                ? row.archived_at !== null && row.archived_at !== undefined
-                : row.archived_at === null || row.archived_at === undefined;
+          : method === "thread_archive"
+            ? row.archived_at !== null && row.archived_at !== undefined
+            : row.archived_at === null || row.archived_at === undefined;
     if (reflected) {
       return;
     }
@@ -176,12 +144,6 @@ export function useThreadArrangements(input: {
           : method === "thread_unpin"
             ? null
             : (row.pinned_at ?? null),
-      snoozed_until:
-        method === "thread_snooze"
-          ? (snoozedUntil ?? null)
-          : method === "thread_wake"
-            ? null
-            : (row.snoozed_until ?? null),
       archived_at:
         method === "thread_archive"
           ? now
@@ -207,11 +169,7 @@ export function useThreadArrangements(input: {
     for (const command of commands) {
       void runCommand({ ...command }).then((result) => {
         if (!commandRejected(result)) {
-          applyArrangement(
-            command.method,
-            command.thread_id,
-            command.snoozed_until,
-          );
+          applyArrangement(command.method, command.thread_id);
         }
       });
     }
@@ -286,22 +244,6 @@ export function useThreadArrangements(input: {
     );
   };
 
-  const snoozeThreads = (threadIds: string[], snoozedUntil: number) =>
-    Promise.all(
-      threadIds.map(async (threadId) => {
-        const result = await runCommand({
-          method: "thread_snooze",
-          thread_id: threadId,
-          snoozed_until: snoozedUntil,
-        });
-        if (!commandRejected(result)) {
-          applyArrangement("thread_snooze", threadId, snoozedUntil);
-          queueArrangement("thread_snooze", threadId);
-        }
-        return result;
-      }),
-    );
-
   const archiveThread = (threadId: string) => {
     void runCommand({ method: "thread_archive", thread_id: threadId }).then(
       (result) => {
@@ -328,7 +270,6 @@ export function useThreadArrangements(input: {
     undoArrangement,
     pinThread,
     unpinThread,
-    snoozeThreads,
     archiveThread,
     unarchiveThread,
   };

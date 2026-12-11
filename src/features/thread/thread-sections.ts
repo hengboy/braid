@@ -14,14 +14,14 @@ export const ARCHIVED_PAGE_SIZE = 25;
 export type ProjectGroup = {
   projectId: string;
   name: string;
-  /** Every non-archived, non-snoozed, non-working thread of the project, pinned then newest first. */
+  /** Every non-archived, non-working thread of the project, pinned then newest first. */
   threads: Thread[];
   /** Number of listed rows, matching `threads.length`. */
   count: number;
   statusDot: StatusDot;
 };
 
-/** Project groups plus the global working, snoozed and archived lists. */
+/** Project groups plus the global working and archived lists. */
 export type ProjectGroups = {
   groups: ProjectGroup[];
   /**
@@ -29,7 +29,6 @@ export type ProjectGroups = {
    * first: in-flight runs and restart-interrupted runs.
    */
   working: Thread[];
-  snoozed: Thread[];
   archived: Thread[];
 };
 
@@ -92,14 +91,6 @@ export function isUnstartedThread(
   );
 }
 
-function isSnoozed(thread: Thread, nowMs: number): boolean {
-  return (
-    thread.snoozed_until !== null &&
-    thread.snoozed_until !== undefined &&
-    thread.snoozed_until > nowMs
-  );
-}
-
 /** Color for one thread's status signal. */
 export function statusDot(thread: Thread): StatusDot {
   switch (thread.status) {
@@ -142,8 +133,8 @@ export function nextArchivedCount(shown: number): number {
 }
 
 /**
- * Newest activity first. Snoozed and archived projections order through this
- * comparator so global lists stay chronological.
+ * Newest activity first. The archived projection orders through this comparator
+ * so the global list stays chronological.
  */
 export function newestFirst(threads: Thread[]): Thread[] {
   return [...threads].sort((left, right) => right.updated_at - left.updated_at);
@@ -258,8 +249,8 @@ export function disambiguateProjectPaths(
 /**
  * Groups threads by project id for callers that need the raw map, keeping the
  * order each thread arrived in. The rendered sidebar classification goes
- * through `buildProjectGroups`, which adds archive, snooze and No Project
- * ordering on top of the same project key.
+ * through `buildProjectGroups`, which adds archive and No Project ordering on
+ * top of the same project key.
  */
 export function groupThreadsByProject(
   threads: Thread[],
@@ -295,27 +286,21 @@ function projectGroup(
 
 /**
  * Groups every visible project in display order, including projects with no
- * listed conversations. Archived rows win over a snooze; an in-flight row and a
- * restart-interrupted row leave their project for one global working list,
- * snoozed rows join one global snoozed list, and No Project sorts last.
+ * listed conversations. Archived rows leave their project for one global
+ * archived list; an in-flight row and a restart-interrupted row leave their
+ * project for one global working list, and No Project sorts last.
  */
 export function buildProjectGroups(
   projects: Project[],
   threads: Thread[],
-  options: { nowMs: number },
 ): ProjectGroups {
   const byProject = new Map<string, Thread[]>();
   const working: Thread[] = [];
-  const snoozed: Thread[] = [];
   const archived: Thread[] = [];
 
   for (const thread of threads) {
     if (thread.archived_at !== null && thread.archived_at !== undefined) {
       archived.push(thread);
-      continue;
-    }
-    if (isSnoozed(thread, options.nowMs)) {
-      snoozed.push(thread);
       continue;
     }
     if (isWorkingSectionStatus(thread.status)) {
@@ -351,7 +336,6 @@ export function buildProjectGroups(
   return {
     groups,
     working: newestFirst(working),
-    snoozed: newestFirst(snoozed),
     archived: newestFirst(archived),
   };
 }

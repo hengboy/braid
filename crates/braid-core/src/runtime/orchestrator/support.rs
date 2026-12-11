@@ -449,9 +449,6 @@ pub(super) fn thread_not_found(thread_id: &str) -> Outcome {
     )
 }
 
-/// Longest snooze accepted by the arrangement commands, in milliseconds: ten 365-day years.
-pub(super) const MAX_SNOOZE_AHEAD_MS: i64 = 10 * 365 * 24 * 60 * 60 * 1000;
-
 /// Rejection for an arrangement command that cannot act on an archived thread.
 pub(super) fn thread_arrangement_archived(thread_id: &str, action: &str) -> Outcome {
     Outcome::rejected_with(

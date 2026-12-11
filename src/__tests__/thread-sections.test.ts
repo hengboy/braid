@@ -16,12 +16,10 @@ import {
 
 /**
  * Public classification contract for the project-grouped sidebar. The module
- * must export `buildProjectGroups(projects, threads, { nowMs })`, returning one
- * group per visible project plus global `working`, `snoozed` and `archived`
- * lists, and keep the status-dot and Archived-pagination helpers.
+ * must export `buildProjectGroups(projects, threads)`, returning one group per
+ * visible project plus global `working` and `archived` lists, and keep the
+ * status-dot and Archived-pagination helpers.
  */
-const NOW = 2_000_000;
-
 function project(projectId: string, name: string, updatedAt = 100): Project {
   return {
     project_id: projectId,
@@ -55,7 +53,6 @@ function thread(
     updated_at: 100,
     archived_at: null,
     pinned_at: null,
-    snoozed_until: null,
     ...overrides,
   };
 }
@@ -78,14 +75,10 @@ describe("project-grouped thread sections", () => {
       project("proj-two", "Two"),
       project("proj-three", "Three"),
     ];
-    const result = buildProjectGroups(
-      projects,
-      [
-        thread("t-one", "proj-one", { updated_at: 500 }),
-        thread("t-three", "proj-three", { updated_at: 300 }),
-      ],
-      { nowMs: NOW },
-    );
+    const result = buildProjectGroups(projects, [
+      thread("t-one", "proj-one", { updated_at: 500 }),
+      thread("t-three", "proj-three", { updated_at: 300 }),
+    ]);
 
     expect(result.groups.map((group) => group.projectId)).toEqual([
       "proj-one",
@@ -103,29 +96,24 @@ describe("project-grouped thread sections", () => {
     expect(empty.threads).toEqual([]);
     expect(empty.count).toBe(0);
     expect(empty.statusDot).toBe("none");
-    expect(result.snoozed).toEqual([]);
     expect(result.archived).toEqual([]);
   });
 
   it("keeps a restart-interrupted conversation in the Working list beside live runs", () => {
     const projects = [project("proj-a", "Alpha")];
-    const result = buildProjectGroups(
-      projects,
-      [
-        thread("run", "proj-a", { status: "working", updated_at: 500 }),
-        thread("stopped", "proj-a", {
-          status: "interrupted",
-          updated_at: 900,
-        }),
-        thread("ask", "proj-a", {
-          status: "waiting_approval",
-          updated_at: 700,
-        }),
-        thread("failed", "proj-a", { status: "error", updated_at: 300 }),
-        thread("idle", "proj-a", { updated_at: 100 }),
-      ],
-      { nowMs: NOW },
-    );
+    const result = buildProjectGroups(projects, [
+      thread("run", "proj-a", { status: "working", updated_at: 500 }),
+      thread("stopped", "proj-a", {
+        status: "interrupted",
+        updated_at: 900,
+      }),
+      thread("ask", "proj-a", {
+        status: "waiting_approval",
+        updated_at: 700,
+      }),
+      thread("failed", "proj-a", { status: "error", updated_at: 300 }),
+      thread("idle", "proj-a", { updated_at: 100 }),
+    ]);
 
     // A restart interruption and every in-flight status share the Working list,
     // ordered by activity; only a failed run rejoins its project group.
@@ -134,44 +122,34 @@ describe("project-grouped thread sections", () => {
     expect(at(result.groups, 0).statusDot).toBe("danger");
   });
 
-  it("never moves a snoozed or archived restart-interrupted conversation into Working", () => {
+  it("never moves an archived restart-interrupted conversation into Working", () => {
     const result = buildProjectGroups(
       [project("proj-a", "Alpha")],
       [
-        thread("snoozed", "proj-a", {
-          status: "interrupted",
-          snoozed_until: NOW + 60_000,
-        }),
         thread("archived", "proj-a", {
           status: "interrupted",
           archived_at: 100,
         }),
       ],
-      { nowMs: NOW },
     );
 
     expect(result.working).toEqual([]);
-    expect(ids(result.snoozed)).toEqual(["snoozed"]);
     expect(ids(result.archived)).toEqual(["archived"]);
   });
 
   it("places pinned threads first inside each project group, followed by newest activity first", () => {
     const projects = [project("proj-a", "Alpha"), project("proj-b", "Beta")];
-    const result = buildProjectGroups(
-      projects,
-      [
-        thread("older", "proj-a", { updated_at: 100 }),
-        thread("newest", "proj-a", { updated_at: 900 }),
-        thread("pinned-old", "proj-a", { pinned_at: 200, updated_at: 300 }),
-        thread("pinned-new", "proj-a", { pinned_at: 500, updated_at: 250 }),
-        thread("working", "proj-a", {
-          status: "working",
-          updated_at: 600,
-        }),
-        thread("beta", "proj-b", { updated_at: 400 }),
-      ],
-      { nowMs: NOW },
-    );
+    const result = buildProjectGroups(projects, [
+      thread("older", "proj-a", { updated_at: 100 }),
+      thread("newest", "proj-a", { updated_at: 900 }),
+      thread("pinned-old", "proj-a", { pinned_at: 200, updated_at: 300 }),
+      thread("pinned-new", "proj-a", { pinned_at: 500, updated_at: 250 }),
+      thread("working", "proj-a", {
+        status: "working",
+        updated_at: 600,
+      }),
+      thread("beta", "proj-b", { updated_at: 400 }),
+    ]);
 
     const alpha = at(result.groups, 0);
     expect(ids(alpha.threads)).toEqual([
@@ -218,23 +196,17 @@ describe("project-grouped thread sections", () => {
 
   it("adds a No Project group only when it owns a listed thread and sorts it last", () => {
     const projects = [project("proj-a", "Alpha")];
-    const withoutScratch = buildProjectGroups(
-      projects,
-      [thread("t", "proj-a", { updated_at: 100 })],
-      { nowMs: NOW },
-    );
+    const withoutScratch = buildProjectGroups(projects, [
+      thread("t", "proj-a", { updated_at: 100 }),
+    ]);
     expect(withoutScratch.groups.map((group) => group.projectId)).toEqual([
       "proj-a",
     ]);
 
-    const withScratch = buildProjectGroups(
-      projects,
-      [
-        thread("t", "proj-a", { updated_at: 100 }),
-        thread("scratch", "no-project", { updated_at: 700 }),
-      ],
-      { nowMs: NOW },
-    );
+    const withScratch = buildProjectGroups(projects, [
+      thread("t", "proj-a", { updated_at: 100 }),
+      thread("scratch", "no-project", { updated_at: 700 }),
+    ]);
     expect(withScratch.groups.map((group) => group.projectId)).toEqual([
       "proj-a",
       "no-project",
@@ -244,59 +216,22 @@ describe("project-grouped thread sections", () => {
     expect(at(withScratch.groups, 1).count).toBe(1);
   });
 
-  it("moves actively snoozed and archived threads into newest-first global lists", () => {
+  it("moves archived threads into a newest-first global list", () => {
     const projects = [project("proj-a", "Alpha")];
-    const result = buildProjectGroups(
-      projects,
-      [
-        thread("live", "proj-a", { updated_at: 200 }),
-        thread("snooze-old", "proj-a", {
-          snoozed_until: NOW + 10_000,
-          updated_at: 300,
-        }),
-        thread("snooze-new", "proj-a", {
-          snoozed_until: NOW + 20_000,
-          updated_at: 800,
-        }),
-        thread("archive-old", "proj-a", { archived_at: 50, updated_at: 400 }),
-        thread("archive-new", "proj-a", { archived_at: 60, updated_at: 700 }),
-      ],
-      { nowMs: NOW },
-    );
+    const result = buildProjectGroups(projects, [
+      thread("live", "proj-a", { updated_at: 200 }),
+      thread("archive-old", "proj-a", { archived_at: 50, updated_at: 400 }),
+      thread("archive-new", "proj-a", { archived_at: 60, updated_at: 700 }),
+    ]);
 
     expect(ids(at(result.groups, 0).threads)).toEqual(["live"]);
-    expect(ids(result.snoozed)).toEqual(["snooze-new", "snooze-old"]);
     expect(ids(result.archived)).toEqual(["archive-new", "archive-old"]);
   });
 
-  it("returns an expired snooze to its project group", () => {
-    const projects = [project("proj-a", "Alpha")];
-    const result = buildProjectGroups(
-      projects,
-      [
-        thread("expired", "proj-a", {
-          snoozed_until: NOW - 1,
-          updated_at: 100,
-        }),
-        thread("boundary", "proj-a", { snoozed_until: NOW, updated_at: 90 }),
-        thread("future", "proj-a", {
-          snoozed_until: NOW + 1_000,
-          updated_at: 80,
-        }),
-      ],
-      { nowMs: NOW },
-    );
-
-    expect(ids(at(result.groups, 0).threads)).toEqual(["expired", "boundary"]);
-    expect(ids(result.snoozed)).toEqual(["future"]);
-    expect(result.archived).toEqual([]);
-  });
-
   it("handles a host with no projects and no threads", () => {
-    const result = buildProjectGroups([], [], { nowMs: NOW });
+    const result = buildProjectGroups([], []);
     expect(result.groups).toEqual([]);
     expect(result.working).toEqual([]);
-    expect(result.snoozed).toEqual([]);
     expect(result.archived).toEqual([]);
   });
 
@@ -354,9 +289,7 @@ describe("project-grouped thread sections", () => {
         updated_at: 1_000 - index,
       }),
     );
-    const result = buildProjectGroups([project("proj-a", "Alpha")], archived, {
-      nowMs: NOW,
-    });
+    const result = buildProjectGroups([project("proj-a", "Alpha")], archived);
     expect(result.archived).toHaveLength(80);
     expect(ids(result.archived.slice(0, ARCHIVED_INITIAL_COUNT))).toEqual(
       ids(archived.slice(0, 10)),

@@ -37,7 +37,7 @@ Read this file first: it is the map. Layer ownership, boundaries, commands, conv
 ## Protocol discipline
 
 - `crates/braid-protocol` is the only authority for the wire schema. Never hand-write the generated TypeScript under `packages/protocol-ts`; regenerate it with `cargo run -p braid-protocol --bin export-ts`. `bash scripts/verify-protocol-ts.sh` fails on any drift.
-- Wire changes stay additive: network structs tolerate missing and unknown fields, and an unknown enum string deserializes to `Unknown` rather than failing. `PROTOCOL_VERSION` and `MIN_COMPATIBLE_PROTOCOL` are both `1` and `WS_SUBPROTOCOL` is `braid.v1`; renaming or removing a field needs a protocol version step. The type inventory is the crate itself, not a list here.
+- Wire changes stay additive: network structs tolerate missing and unknown fields, and an unknown enum string deserializes to `Unknown` rather than failing. `PROTOCOL_VERSION` is `2` and `MIN_COMPATIBLE_PROTOCOL` is `1`, and `WS_SUBPROTOCOL` is `braid.v1`; renaming or removing a field needs a protocol version step. The type inventory is the crate itself, not a list here.
 - `/ws/rpc` authenticates with a device token in the RFC 6455 subprotocol `auth.<token>` beside `braid.v1`, or with the same-origin `HttpOnly; SameSite=Strict` `braid_session` cookie, and echoes only `braid.v1`. Every upgrade needs an accepted `Origin`. `/api` accepts the same credentials as an `Authorization: Bearer` token or that cookie, and a cookie-authenticated `POST`, `PUT`, `PATCH` or `DELETE` additionally needs an accepted `Origin` or `Sec-Fetch-Site: same-origin`. Both surfaces share one strict `scheme://authority` origin policy; `crates/braid-server` and its auth tests are the authority for the exact refusals and their status codes.
 
 ## Runtime invariants
@@ -45,7 +45,7 @@ Read this file first: it is the map. Layer ownership, boundaries, commands, conv
 - A single serial actor owns every persisted state change: one bounded command channel, one SQLite transaction per command covering receipt, events and projections, and publication only after that commit.
 - `ActiveRunSupervisor` is at-most-once: startup reconciliation turns unfinished turns into `interrupted`, cancels pending approvals, holds the thread queue and preserves queued turns before the listener binds, and a turn is never replayed automatically.
 - `EventBus` subscriptions are thread-scoped; a receiver that falls behind gets `ThreadResyncRequired`.
-- Provider subprocesses run under the four-stage watchdog (`WaitingApproval` never times out), and SQLite runs in WAL with one writer and four readers over the additive migrations.
+- Provider subprocesses run under the four-stage watchdog (`WaitingApproval` never times out), and SQLite runs in WAL with one writer and four readers over the versioned migrations.
 - The turn buffer caps, permission-mode mapping, provider catalog rules, subagent projection, session hooks, tool classification and the hidden No Project space are detailed in `docs/runtime-invariants.md`.
 
 ## Host entry points

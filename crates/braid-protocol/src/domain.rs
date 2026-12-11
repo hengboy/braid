@@ -340,9 +340,6 @@ pub struct Thread {
     #[serde(default)]
     #[ts(optional = nullable)]
     pub pinned_at: Option<i64>,
-    #[serde(default)]
-    #[ts(optional = nullable)]
-    pub snoozed_until: Option<i64>,
     /// Thread this conversation was forked from, when it was created by a fork.
     #[serde(default)]
     #[ts(optional = nullable)]

@@ -4,7 +4,6 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use braid_core::blob_store::BlobStore;
-use braid_core::now_ms;
 use braid_core::runtime::{Runtime, RuntimeConfig, RuntimeHandle};
 use braid_core::storage::{Storage, StorageConfig};
 use braid_core::testing::{MockProvider, MockRegistry, MockTurnScript};
@@ -233,10 +232,6 @@ async fn fresh_storage_opens_with_arrangement_migration_and_new_threads_default_
         .expect("thread exists");
 
     assert_eq!(thread.pinned_at, None, "new thread must start unpinned");
-    assert_eq!(
-        thread.snoozed_until, None,
-        "new thread must start unsnoozed"
-    );
 
     let applied = storage
         .read_scalar_i64("SELECT COUNT(*) FROM _sqlx_migrations WHERE version = 6 AND success = 1")
@@ -275,10 +270,6 @@ async fn pin_and_unpin_persist_refreshed_thread_publish_update_and_survive_reope
     let pinned_thread: Thread = serde_json::from_value(pinned.data.clone()).expect("pinned thread");
     let pinned_at = pinned_thread.pinned_at.expect("pinned_at set");
     assert!(pinned_at > 0, "pinned_at must be a timestamp");
-    assert_eq!(
-        pinned_thread.snoozed_until, None,
-        "pin must not change snooze"
-    );
     assert!(
         committed_thread_updated(&storage, &tid).await,
         "pin must publish thread_updated"
@@ -331,177 +322,7 @@ async fn pin_and_unpin_persist_refreshed_thread_publish_update_and_survive_reope
 }
 
 #[tokio::test]
-async fn snooze_and_wake_persist_refreshed_thread_and_survive_reopen() {
-    let dir = tempfile::tempdir().expect("temp dir");
-    let data_dir = dir.path().to_path_buf();
-    let (storage, handle) = runtime_with_config(
-        &data_dir,
-        vec![Arc::new(MockProvider::new("codex", caps(true, true, true)))],
-        fast_runtime_config(),
-    )
-    .await;
-    let pid = project(&storage).await;
-    let tid = create_thread(&handle, "thread-create", &pid).await;
-
-    let snoozed_until = now_ms() + 60 * 60 * 1000;
-    let snoozed = handle
-        .submit(envelope(
-            "snooze-1",
-            Command::ThreadSnooze {
-                thread_id: tid.clone(),
-                snoozed_until,
-            },
-        ))
-        .await
-        .expect("snooze submit");
-    assert_eq!(snoozed.status, CommandStatus::Accepted);
-    let snoozed_thread: Thread =
-        serde_json::from_value(snoozed.data.clone()).expect("snoozed thread");
-    assert_eq!(snoozed_thread.snoozed_until, Some(snoozed_until));
-    assert_eq!(snoozed_thread.pinned_at, None, "snooze must not change pin");
-    assert!(
-        committed_thread_updated(&storage, &tid).await,
-        "snooze must publish thread_updated"
-    );
-
-    drop(handle);
-    let reopened = open_storage(&data_dir).await;
-    let after_reopen = reopened
-        .get_thread(&tid)
-        .await
-        .expect("get thread")
-        .expect("thread exists");
-    assert_eq!(after_reopen.snoozed_until, Some(snoozed_until));
-
-    let (storage2, handle2) = runtime_with_config(
-        &data_dir,
-        vec![Arc::new(MockProvider::new("codex", caps(true, true, true)))],
-        fast_runtime_config(),
-    )
-    .await;
-    let woken = handle2
-        .submit(envelope(
-            "wake-1",
-            Command::ThreadWake {
-                thread_id: tid.clone(),
-            },
-        ))
-        .await
-        .expect("wake submit");
-    assert_eq!(woken.status, CommandStatus::Accepted);
-    let woken_thread: Thread = serde_json::from_value(woken.data.clone()).expect("woken thread");
-    assert_eq!(
-        woken_thread.snoozed_until, None,
-        "wake must clear snoozed_until"
-    );
-    assert!(
-        committed_thread_updated(&storage2, &tid).await,
-        "wake must publish thread_updated"
-    );
-
-    drop(handle2);
-    let reopened2 = open_storage(&data_dir).await;
-    let after_wake = reopened2
-        .get_thread(&tid)
-        .await
-        .expect("get thread")
-        .expect("thread exists");
-    assert_eq!(after_wake.snoozed_until, None);
-}
-
-#[tokio::test]
-async fn snooze_rejects_invalid_timestamps_without_storing_changes() {
-    let rig = Rig::new(None).await;
-    let now = now_ms();
-    let ten_years_ms: i64 = 10 * 365 * 24 * 60 * 60 * 1000;
-
-    let invalid = [
-        ("snooze-eq-now", now),
-        ("snooze-past", now - 60_000),
-        ("snooze-already-past-at-submit", 1i64),
-    ];
-
-    for (id, ts) in invalid {
-        let response = rig
-            .submit(
-                id,
-                Command::ThreadSnooze {
-                    thread_id: rig.tid.clone(),
-                    snoozed_until: ts,
-                },
-            )
-            .await;
-        assert_rejected_invalid_state(&response);
-        let stored = rig
-            .storage
-            .get_thread(&rig.tid)
-            .await
-            .expect("get thread")
-            .expect("thread exists");
-        assert_eq!(
-            stored.snoozed_until, None,
-            "{id} must leave snoozed_until unchanged"
-        );
-    }
-
-    // Compute at submit time with margin outside scheduler jitter so the
-    // fixture remains over the ten-year limit at receipt.
-    let snoozed_until = now_ms() + ten_years_ms + 60_000;
-    let response = rig
-        .submit(
-            "snooze-over-ten-years",
-            Command::ThreadSnooze {
-                thread_id: rig.tid.clone(),
-                snoozed_until,
-            },
-        )
-        .await;
-    assert_rejected_invalid_state(&response);
-    let stored = rig
-        .storage
-        .get_thread(&rig.tid)
-        .await
-        .expect("get thread")
-        .expect("thread exists");
-    assert_eq!(
-        stored.snoozed_until, None,
-        "snooze-over-ten-years must leave snoozed_until unchanged"
-    );
-
-    rig.handle.shutdown().await;
-}
-
-#[tokio::test]
-async fn snooze_accepts_exact_ten_year_boundary() {
-    let rig = Rig::new(None).await;
-    let ten_years_ms: i64 = 10 * 365 * 24 * 60 * 60 * 1000;
-    // Compute immediately before submit; exact boundary is accepted because
-    // receipt-time advance only makes the value further within the allowed window.
-    let snoozed_until = now_ms() + ten_years_ms;
-    let response = rig
-        .submit(
-            "snooze-exact-ten-years",
-            Command::ThreadSnooze {
-                thread_id: rig.tid.clone(),
-                snoozed_until,
-            },
-        )
-        .await;
-    assert_eq!(response.status, CommandStatus::Accepted);
-    let thread: Thread = serde_json::from_value(response.data.clone()).expect("thread");
-    assert_eq!(thread.snoozed_until, Some(snoozed_until));
-    let stored = rig
-        .storage
-        .get_thread(&rig.tid)
-        .await
-        .expect("get thread")
-        .expect("thread exists");
-    assert_eq!(stored.snoozed_until, Some(snoozed_until));
-    rig.handle.shutdown().await;
-}
-
-#[tokio::test]
-async fn archived_thread_rejects_pin_and_snooze_without_storing_changes() {
+async fn archived_thread_rejects_pin_without_storing_changes() {
     let rig = Rig::new(None).await;
     let archived = rig
         .submit(
@@ -523,17 +344,6 @@ async fn archived_thread_rejects_pin_and_snooze_without_storing_changes() {
         .await;
     assert_rejected_invalid_state(&pin);
 
-    let snooze = rig
-        .submit(
-            "snooze-archived",
-            Command::ThreadSnooze {
-                thread_id: rig.tid.clone(),
-                snoozed_until: now_ms() + 60_000,
-            },
-        )
-        .await;
-    assert_rejected_invalid_state(&snooze);
-
     let stored = rig
         .storage
         .get_thread(&rig.tid)
@@ -541,10 +351,6 @@ async fn archived_thread_rejects_pin_and_snooze_without_storing_changes() {
         .expect("get thread")
         .expect("thread exists");
     assert_eq!(stored.pinned_at, None, "rejected pin must not persist");
-    assert_eq!(
-        stored.snoozed_until, None,
-        "rejected snooze must not persist"
-    );
     assert!(
         stored.archived_at.is_some(),
         "rejected commands must not unarchive"
@@ -570,18 +376,6 @@ async fn archiving_and_unarchiving_preserve_arrangement_fields() {
         .pinned_at
         .expect("pinned_at");
 
-    let snoozed_until = now_ms() + 60 * 60 * 1000;
-    let snoozed = rig
-        .submit(
-            "snooze-1",
-            Command::ThreadSnooze {
-                thread_id: rig.tid.clone(),
-                snoozed_until,
-            },
-        )
-        .await;
-    assert_eq!(snoozed.status, CommandStatus::Accepted);
-
     let archived = rig
         .submit(
             "archive-1",
@@ -594,7 +388,6 @@ async fn archiving_and_unarchiving_preserve_arrangement_fields() {
     let archived_thread: Thread =
         serde_json::from_value(archived.data.clone()).expect("archived thread");
     assert_eq!(archived_thread.pinned_at, Some(pinned_at));
-    assert_eq!(archived_thread.snoozed_until, Some(snoozed_until));
     assert!(archived_thread.archived_at.is_some());
 
     let unarchived = rig
@@ -609,7 +402,6 @@ async fn archiving_and_unarchiving_preserve_arrangement_fields() {
     let unarchived_thread: Thread =
         serde_json::from_value(unarchived.data.clone()).expect("unarchived thread");
     assert_eq!(unarchived_thread.pinned_at, Some(pinned_at));
-    assert_eq!(unarchived_thread.snoozed_until, Some(snoozed_until));
     assert!(unarchived_thread.archived_at.is_none());
     rig.handle.shutdown().await;
 }
@@ -751,5 +543,4 @@ fn thread_json_without_arrangement_fields_deserializes_with_null_defaults() {
     });
     let thread: Thread = serde_json::from_value(value).expect("legacy thread deserializes");
     assert_eq!(thread.pinned_at, None);
-    assert_eq!(thread.snoozed_until, None);
 }

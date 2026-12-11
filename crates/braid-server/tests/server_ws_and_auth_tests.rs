@@ -893,7 +893,8 @@ async fn ws_hello_returns_persisted_host_descriptor() {
     )
     .await;
     assert_eq!(result["host"]["host_id"], json!(identity.host_id));
-    assert_eq!(result["host"]["protocol_version"], json!(1));
+    assert_eq!(result["host"]["protocol_version"], json!(2));
+    assert_eq!(result["host"]["min_compatible_protocol"], json!(1));
     let providers = result["host"]["available_providers"]
         .as_array()
         .expect("provider summaries");
@@ -1371,11 +1372,11 @@ async fn ws_session_hello_rejects_incompatible_protocol_versions() {
     for (id, params) in [
         (
             30,
-            json!({ "client_name": "old", "protocol_version": 1, "min_compatible_protocol": 2 }),
+            json!({ "client_name": "old", "protocol_version": 1, "min_compatible_protocol": 3 }),
         ),
         (
             31,
-            json!({ "client_name": "future", "protocol_version": 99, "min_compatible_protocol": 2 }),
+            json!({ "client_name": "future", "protocol_version": 99, "min_compatible_protocol": 3 }),
         ),
     ] {
         let reply = rpc_frame(&mut ws, id, "session.hello", params).await;

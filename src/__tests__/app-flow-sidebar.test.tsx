@@ -1615,7 +1615,6 @@ describe("Step 8 arrangement handlers at App level", () => {
       title: "Arrange one",
       status: "idle",
       pinned_at: null,
-      snoozed_until: null,
       archived_at: null,
     });
     seedThread(client, {
@@ -1623,7 +1622,6 @@ describe("Step 8 arrangement handlers at App level", () => {
       title: "Arrange two",
       status: "waiting_approval",
       pinned_at: null,
-      snoozed_until: null,
       archived_at: null,
     });
     return client;
@@ -1640,8 +1638,6 @@ describe("Step 8 arrangement handlers at App level", () => {
         [
           "thread_pin",
           "thread_unpin",
-          "thread_snooze",
-          "thread_wake",
           "thread_archive",
           "thread_unarchive",
         ].includes(method)
@@ -1659,10 +1655,6 @@ describe("Step 8 arrangement handlers at App level", () => {
               thread: {
                 ...current,
                 pinned_at: method === "thread_pin" ? 5 : current.pinned_at,
-                snoozed_until:
-                  method === "thread_snooze"
-                    ? Number(record.snoozed_until)
-                    : current.snoozed_until,
                 archived_at:
                   method === "thread_archive" ? 5 : current.archived_at,
               },
@@ -1674,7 +1666,7 @@ describe("Step 8 arrangement handlers at App level", () => {
     });
   }
 
-  it("issues pin, unpin, snooze, wake and archive commands with explicit thread ids", async () => {
+  it("issues pin and unpin commands with explicit thread ids", async () => {
     const user = userEvent.setup();
     const client = arrangementClient();
     applyProjection(client, "thread_pin");

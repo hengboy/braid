@@ -3078,7 +3078,6 @@ describe("Step 8 composer references and partial batch results", () => {
       project_id: "proj-1",
       title: `${threadId} title`,
       pinned_at: null,
-      snoozed_until: null,
       archived_at: null,
       ...overrides,
     });

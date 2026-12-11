@@ -164,8 +164,6 @@ export type ThreadRowProps = {
   /** Whether the row belongs to the sidebar's multi-selection. */
   multiSelected?: boolean;
   nowMs: number;
-  /** Whether the sidebar classifies the row as snoozed right now. */
-  snoozed?: boolean;
   statusDot?: StatusDot;
   /** Whether the thread's finished run has not been opened yet. */
   done?: boolean;
@@ -180,7 +178,6 @@ export type ThreadRowProps = {
   onDragStart?: (thread: Thread, event: DragEvent) => void;
   onPin?: (threadId: string) => void;
   onUnpin?: (threadId: string) => void;
-  onSnooze?: (threadId: string) => void;
   onArchive?: (threadId: string) => void;
   onUnarchive?: (threadId: string) => void;
   onRename?: (threadId: string, title: string) => void;
@@ -211,7 +208,6 @@ export function ThreadRow({
   selected,
   multiSelected = false,
   nowMs,
-  snoozed: snoozedOverride,
   statusDot = "none",
   done = false,
   renameRequest,
@@ -221,7 +217,6 @@ export function ThreadRow({
   onDragStart,
   onPin,
   onUnpin,
-  onSnooze,
   onArchive,
   onUnarchive,
   onRename,
@@ -256,11 +251,6 @@ export function ThreadRow({
   const title = thread.title.trim() || "New thread";
   const archived =
     thread.archived_at !== null && thread.archived_at !== undefined;
-  const snoozed =
-    snoozedOverride ??
-    (thread.snoozed_until !== null &&
-      thread.snoozed_until !== undefined &&
-      thread.snoozed_until > nowMs);
   const pinned = thread.pinned_at !== null && thread.pinned_at !== undefined;
   const activity =
     thread.updated_at < MIN_ACTIVITY_MS
@@ -429,14 +419,6 @@ export function ThreadRow({
           className="size-3 shrink-0 text-muted-foreground/75"
         />
       ) : null}
-      {snoozed ? (
-        <span
-          data-thread-marker="snoozed"
-          className="shrink-0 rounded-sm bg-surface-raised px-1 py-0.5 text-[10px] leading-none text-muted-foreground"
-        >
-          Snoozed
-        </span>
-      ) : null}
       {runState === null ? null : <RunStateChip state={runState} />}
       {runState === null && activity ? (
         <span
@@ -494,7 +476,6 @@ export function ThreadRow({
         data-project-id={projectId}
         data-status-dot={statusDot}
         data-archived={archived ? "true" : undefined}
-        data-snoozed={snoozed ? "true" : undefined}
         data-pinned={pinned ? "true" : undefined}
         data-selected={multiSelected ? "true" : undefined}
         aria-label={title}
@@ -633,40 +614,22 @@ export function ThreadRow({
                 <ArchiveRestore aria-hidden="true" className="size-3.5" />
               </button>
             ) : (
-              <>
-                <button
-                  type="button"
-                  aria-label="Snooze thread"
-                  title="Snooze thread"
-                  onClick={(event) => {
-                    event.stopPropagation();
-                    onSnooze?.(thread.thread_id);
-                  }}
-                  className={cn(
-                    "inline-flex size-5 items-center justify-center rounded-sm text-muted-foreground transition-colors",
-                    "hover:bg-surface-raised hover:text-foreground",
-                    "focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-focus",
-                  )}
-                >
-                  <Clock aria-hidden="true" className="size-3.5" />
-                </button>
-                <button
-                  type="button"
-                  aria-label="Archive thread"
-                  title="Archive thread"
-                  onClick={(event) => {
-                    event.stopPropagation();
-                    onArchive?.(thread.thread_id);
-                  }}
-                  className={cn(
-                    "inline-flex size-5 items-center justify-center rounded-sm text-muted-foreground transition-colors",
-                    "hover:bg-surface-raised hover:text-foreground",
-                    "focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-focus",
-                  )}
-                >
-                  <Archive aria-hidden="true" className="size-3.5" />
-                </button>
-              </>
+              <button
+                type="button"
+                aria-label="Archive thread"
+                title="Archive thread"
+                onClick={(event) => {
+                  event.stopPropagation();
+                  onArchive?.(thread.thread_id);
+                }}
+                className={cn(
+                  "inline-flex size-5 items-center justify-center rounded-sm text-muted-foreground transition-colors",
+                  "hover:bg-surface-raised hover:text-foreground",
+                  "focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-focus",
+                )}
+              >
+                <Archive aria-hidden="true" className="size-3.5" />
+              </button>
             )}
             <ThreadActionsMenu
               archived={archived}

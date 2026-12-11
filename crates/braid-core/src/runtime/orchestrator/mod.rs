@@ -946,17 +946,6 @@ impl Actor {
                 self.plan_thread_unpin(&mut transaction, &thread_id, now)
                     .await?
             }
-            Command::ThreadSnooze {
-                thread_id,
-                snoozed_until,
-            } => {
-                self.plan_thread_snooze(&mut transaction, &thread_id, snoozed_until, now)
-                    .await?
-            }
-            Command::ThreadWake { thread_id } => {
-                self.plan_thread_wake(&mut transaction, &thread_id, now)
-                    .await?
-            }
             Command::ThreadDelete { thread_id } => {
                 self.plan_thread_delete(&mut transaction, &thread_id)
                     .await?

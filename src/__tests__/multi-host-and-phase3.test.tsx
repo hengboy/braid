@@ -3083,7 +3083,7 @@ describe("Step 8 arrangement on the active host", () => {
     platformHarness.mode = "tauri";
   });
 
-  it("dispatches pin and snooze with the active host's thread id and no host override", async () => {
+  it("dispatches pin with the active host's thread id and no host override", async () => {
     const client = createFakeClient();
     const projectRow: Project = {
       project_id: "proj-1",
@@ -3099,7 +3099,6 @@ describe("Step 8 arrangement on the active host", () => {
       title: "Active row",
       status: "idle",
       pinned_at: null,
-      snoozed_until: null,
       archived_at: null,
       updated_at: 10,
     };

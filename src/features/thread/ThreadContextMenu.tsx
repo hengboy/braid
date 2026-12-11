@@ -11,7 +11,6 @@ export type ThreadContextMenuProps = {
   onRename: (threadId: string) => void;
   onPin: (threadIds: string[]) => void;
   onUnpin: (threadIds: string[]) => void;
-  onSnooze: (threadIds: string[]) => void;
   onArchive: (threadIds: string[]) => void;
   onUnarchive: (threadIds: string[]) => void;
 };
@@ -34,7 +33,6 @@ export function ThreadContextMenu({
   onRename,
   onPin,
   onUnpin,
-  onSnooze,
   onArchive,
   onUnarchive,
 }: ThreadContextMenuProps) {
@@ -82,15 +80,6 @@ export function ThreadContextMenu({
         }}
       >
         {allPinned ? "Unpin" : "Pin"}
-      </ContextMenuItem>
-      <ContextMenuItem
-        disabled={allArchived}
-        onClick={() => {
-          onClose();
-          onSnooze(ids);
-        }}
-      >
-        Snooze
       </ContextMenuItem>
       <ContextMenuItem
         onClick={() => {

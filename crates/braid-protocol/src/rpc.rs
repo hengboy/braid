@@ -245,13 +245,6 @@ pub enum Command {
     ThreadUnpin {
         thread_id: String,
     },
-    ThreadSnooze {
-        thread_id: String,
-        snoozed_until: i64,
-    },
-    ThreadWake {
-        thread_id: String,
-    },
     /// Fork the completed conversation of an idle shared-main thread into a new thread.
     ThreadFork {
         thread_id: String,
@@ -316,8 +309,6 @@ const KNOWN_COMMAND_METHODS: &[&str] = &[
     "thread_unarchive",
     "thread_pin",
     "thread_unpin",
-    "thread_snooze",
-    "thread_wake",
     "thread_delete",
     "thread_fork",
     "thread_isolate",
@@ -416,13 +407,6 @@ enum KnownCommand {
         thread_id: String,
     },
     ThreadUnpin {
-        thread_id: String,
-    },
-    ThreadSnooze {
-        thread_id: String,
-        snoozed_until: i64,
-    },
-    ThreadWake {
         thread_id: String,
     },
     /// Fork the completed conversation of an idle shared-main thread into a new thread.
@@ -566,14 +550,6 @@ impl From<KnownCommand> for Command {
             KnownCommand::ThreadUnarchive { thread_id } => Self::ThreadUnarchive { thread_id },
             KnownCommand::ThreadPin { thread_id } => Self::ThreadPin { thread_id },
             KnownCommand::ThreadUnpin { thread_id } => Self::ThreadUnpin { thread_id },
-            KnownCommand::ThreadSnooze {
-                thread_id,
-                snoozed_until,
-            } => Self::ThreadSnooze {
-                thread_id,
-                snoozed_until,
-            },
-            KnownCommand::ThreadWake { thread_id } => Self::ThreadWake { thread_id },
             KnownCommand::ThreadFork { thread_id } => Self::ThreadFork { thread_id },
             KnownCommand::ThreadIsolate { thread_id } => Self::ThreadIsolate { thread_id },
             KnownCommand::ThreadDelete { thread_id } => Self::ThreadDelete { thread_id },

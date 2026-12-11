@@ -9,8 +9,6 @@ export const UNDO_NOTICE_MS = 8_000;
 export type ArrangementMethod =
   | "thread_pin"
   | "thread_unpin"
-  | "thread_snooze"
-  | "thread_wake"
   | "thread_archive"
   | "thread_unarchive"
   | "thread_delete";
@@ -19,16 +17,11 @@ export type ArrangementOperation = {
   method: ArrangementMethod;
   /** Threads the host accepted, in the order they were dispatched. */
   threadIds: string[];
-  /** Wake time a snooze stored, kept for reference by the inverse. */
-  snoozedUntil?: number | null;
-  /** Wake time a wake command cleared, restored by the inverse snooze. */
-  previousSnoozedUntil?: number | null;
 };
 
 export type UndoCommand = {
   method: Exclude<ArrangementMethod, "thread_delete">;
   thread_id: string;
-  snoozed_until?: number;
 };
 
 export type UndoNotice = {
@@ -45,8 +38,6 @@ type Inverse = {
 const INVERSES: Record<Exclude<ArrangementMethod, "thread_delete">, Inverse> = {
   thread_pin: { method: "thread_unpin", summary: "Pinned" },
   thread_unpin: { method: "thread_pin", summary: "Unpinned" },
-  thread_snooze: { method: "thread_wake", summary: "Snoozed" },
-  thread_wake: { method: "thread_snooze", summary: "Woke" },
   thread_archive: { method: "thread_unarchive", summary: "Archived" },
   thread_unarchive: { method: "thread_archive", summary: "Unarchived" },
 };
@@ -56,19 +47,10 @@ function inverseCommand(
   threadId: string,
 ): UndoCommand {
   const inverse = INVERSES[operation.method as keyof typeof INVERSES];
-  const command: UndoCommand = {
+  return {
     method: inverse.method,
     thread_id: threadId,
   };
-  // Waking a thread restores the wake time it carried before the command, and
-  // only that time can make the inverse snooze meaningful again.
-  if (
-    inverse.method === "thread_snooze" &&
-    typeof operation.previousSnoozedUntil === "number"
-  ) {
-    command.snoozed_until = operation.previousSnoozedUntil;
-  }
-  return command;
 }
 
 /**

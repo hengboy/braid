@@ -19,7 +19,6 @@ import { Button } from "@/components/ui/button";
 import { cn } from "@/lib/utils";
 import { ProjectActionsMenu } from "./ProjectActionsMenu";
 import { RunningPulse } from "./RunningPulse";
-import { SnoozeDialog } from "./SnoozeDialog";
 import { ThreadContextMenu } from "./ThreadContextMenu";
 import { ThreadRow } from "./ThreadRow";
 import {
@@ -89,7 +88,7 @@ export type ThreadListColumnProps = {
   onToggleProjectCollapsed?: (projectId: string, collapsed: boolean) => void;
   /** Hides the section heading when a parent header already names the list. */
   hideHeading?: boolean;
-  /** Hides the active thread list while keeping Snoozed, Archived and search. */
+  /** Hides the active thread list while keeping Archived and search. */
   projectsCollapsed?: boolean;
   /** Threads of the hidden "No Project" space. */
   noProjectThreads?: Thread[];
@@ -103,7 +102,6 @@ export type ThreadListColumnProps = {
   doneThreadIds?: ReadonlySet<string>;
   onPinThread?: (threadId: string) => void;
   onUnpinThread?: (threadId: string) => void;
-  onSnoozeThreads?: (threadIds: string[], snoozedUntil: number) => void;
   onArchiveThread?: (threadId: string) => void;
   onUnarchiveThread?: (threadId: string) => void;
   onRenameThread?: (threadId: string, title: string) => void;
@@ -209,8 +207,8 @@ function SectionHeader({ title, count, dot }: SectionHeaderProps) {
  * arrangement while it stays, so opening a detail subscription cannot reshuffle
  * the rows the reader is watching. Work interrupted by a restart stays in the
  * list the reader was watching.
- * Grouped cards omit the redundant project label while cross-project Working and
- * Snoozed sections retain full three-row cards and Archived rows collapse to one
+ * Grouped cards omit the redundant project label while cross-project Working
+ * cards retain full three-row cards and Archived rows collapse to one
  * compact title-and-agent-mark row; every card's hover detail card shows its
  * project, host, branch and separate Model and Reasoning effort rows.
  */
@@ -241,7 +239,6 @@ export function ThreadListColumn({
   doneThreadIds,
   onPinThread,
   onUnpinThread,
-  onSnoozeThreads,
   onArchiveThread,
   onUnarchiveThread,
   onRenameThread,
@@ -249,14 +246,9 @@ export function ThreadListColumn({
 }: ThreadListColumnProps) {
   const grouped = threadsByProject ?? groupThreadsByProject(threads ?? []);
   const [nowMs, setNowMs] = useState(() => Date.now());
-  // Until the first minute tick, only the stored arrangement decides whether a
-  // snooze is live; the tick then compares the wake times against the clock.
-  const [snoozeNowMs, setSnoozeNowMs] = useState(0);
   useEffect(() => {
     const timer = setInterval(() => {
-      const now = Date.now();
-      setNowMs(now);
-      setSnoozeNowMs(now);
+      setNowMs(Date.now());
     }, MINUTE_MS);
     return () => clearInterval(timer);
   }, []);
@@ -269,7 +261,6 @@ export function ThreadListColumn({
     y: number;
     threadIds: string[];
   } | null>(null);
-  const [snoozeIds, setSnoozeIds] = useState<string[] | null>(null);
   const [renameRequest, setRenameRequest] = useState<{
     threadId: string;
     nonce: number;
@@ -330,9 +321,8 @@ export function ThreadListColumn({
   }, [threadsByProject, threads, noProjectThreads]);
 
   const projectGroups = useMemo(
-    () =>
-      buildProjectGroups(displayProjects, flatThreads, { nowMs: snoozeNowMs }),
-    [displayProjects, flatThreads, snoozeNowMs],
+    () => buildProjectGroups(displayProjects, flatThreads),
+    [displayProjects, flatThreads],
   );
 
   const workingThreads = useStableWorkingOrder(projectGroups.working);
@@ -345,8 +335,6 @@ export function ThreadListColumn({
     [projectGroups.groups, workingThreads],
   );
 
-  const snoozedThreads = projectGroups.snoozed;
-
   // The archive route is the live host-wide projection; without it the locally
   // committed rows (and finally the grouped classification) stay usable.
   const archivedList = newestFirst(
@@ -356,27 +344,23 @@ export function ThreadListColumn({
 
   const allOrderedRows = useMemo(() => {
     const byId = new Map<string, Thread>();
-    for (const thread of [
-      ...allActiveThreads,
-      ...snoozedThreads,
-      ...visibleArchived,
-    ]) {
+    for (const thread of [...allActiveThreads, ...visibleArchived]) {
       if (!byId.has(thread.thread_id)) {
         byId.set(thread.thread_id, thread);
       }
     }
     return [...byId.values()];
-  }, [allActiveThreads, snoozedThreads, visibleArchived]);
+  }, [allActiveThreads, visibleArchived]);
 
   const allRows = useMemo(() => {
     const byId = new Map<string, Thread>();
-    for (const thread of [...flatThreads, ...snoozedThreads, ...archivedList]) {
+    for (const thread of [...flatThreads, ...archivedList]) {
       if (!byId.has(thread.thread_id)) {
         byId.set(thread.thread_id, thread);
       }
     }
     return [...byId.values()];
-  }, [flatThreads, snoozedThreads, archivedList]);
+  }, [flatThreads, archivedList]);
 
   const titlesById = useMemo(
     () =>
@@ -445,11 +429,6 @@ export function ThreadListColumn({
         selected={thread.thread_id === selectedThreadId}
         multiSelected={selection.has(thread.thread_id)}
         nowMs={nowMs}
-        snoozed={
-          thread.snoozed_until !== null &&
-          thread.snoozed_until !== undefined &&
-          thread.snoozed_until > snoozeNowMs
-        }
         statusDot={statusDot(thread)}
         done={doneThreadIds?.has(thread.thread_id) ?? false}
         renameRequest={
@@ -470,7 +449,6 @@ export function ThreadListColumn({
         onDragStart={(row, event) => startDrag(row, event, allOrderedRows)}
         onPin={onPinThread}
         onUnpin={onUnpinThread}
-        onSnooze={(threadId) => setSnoozeIds([threadId])}
         onArchive={onArchiveThread}
         onUnarchive={onUnarchiveThread}
         onRename={onRenameThread}
@@ -582,11 +560,9 @@ export function ThreadListColumn({
         {projectsCollapsed ? null : (
           <div id="sidebar-threads-list" className="flex flex-col gap-2">
             {projectGroups.groups.length === 0 ? (
-              snoozedThreads.length === 0 ? (
-                <p className="px-2 py-1 text-xs text-muted-foreground">
-                  No projects yet.
-                </p>
-              ) : null
+              <p className="px-2 py-1 text-xs text-muted-foreground">
+                No projects yet.
+              </p>
             ) : (
               <ul className="flex flex-col gap-2">
                 {projectGroups.groups.map((group) => {
@@ -742,22 +718,6 @@ export function ThreadListColumn({
             ) : null}
           </div>
         )}
-        {snoozedThreads.length === 0 ? null : (
-          <section
-            aria-label="Snoozed"
-            data-inbox-section="snoozed"
-            className="flex flex-col gap-1.5"
-          >
-            <SectionHeader
-              title="Snoozed"
-              count={snoozedThreads.length}
-              dot={highestPriorityDot(snoozedThreads)}
-            />
-            {snoozedThreads.map((thread) =>
-              renderThreadRow(thread, projectForThread(thread), snoozedThreads),
-            )}
-          </section>
-        )}
         {workingThreads.length === 0 ? null : (
           <section
             aria-label="Working"
@@ -869,7 +829,6 @@ export function ThreadListColumn({
             onUnpinThread?.(id);
           }
         }}
-        onSnooze={(ids) => setSnoozeIds(ids)}
         onArchive={(ids) => {
           for (const id of ids) {
             onArchiveThread?.(id);
@@ -881,14 +840,6 @@ export function ThreadListColumn({
           }
         }}
       />
-      {snoozeIds === null ? null : (
-        <SnoozeDialog
-          open
-          threadIds={snoozeIds}
-          onClose={() => setSnoozeIds(null)}
-          onSnooze={(ids, until) => onSnoozeThreads?.(ids, until)}
-        />
-      )}
     </section>
   );
 }

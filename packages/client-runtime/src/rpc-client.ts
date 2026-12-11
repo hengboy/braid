@@ -36,7 +36,7 @@ export type RpcConnectionStatus =
   | "closed";
 
 /** Protocol version this client speaks. */
-const PROTOCOL_VERSION = 1;
+const PROTOCOL_VERSION = 2;
 /** Oldest host protocol this client can still interoperate with. */
 const MIN_COMPATIBLE_PROTOCOL = 1;
 const CLIENT_NAME = "braid-client-runtime";
@@ -531,7 +531,7 @@ export class RpcClient {
     const params: HelloParams = {
       client_name: CLIENT_NAME,
       protocol_version: PROTOCOL_VERSION,
-      min_compatible_protocol: PROTOCOL_VERSION,
+      min_compatible_protocol: MIN_COMPATIBLE_PROTOCOL,
     };
     try {
       socket.send(

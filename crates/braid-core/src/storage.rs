@@ -41,7 +41,7 @@ pub(crate) const WORKSPACE_COLUMNS: &str = "workspace_id, project_id, kind, stat
 /// Selected columns of a persisted thread, in the order [`thread_from_row`] reads them.
 pub(crate) const THREAD_COLUMNS: &str = "thread_id, project_id, workspace_id, title, status, \
      provider, provider_session_id, model, reasoning_effort, permission_mode, interaction_mode, \
-     queue_held, last_event_seq, updated_at, archived_at, pinned_at, snoozed_until, \
+     queue_held, last_event_seq, updated_at, archived_at, pinned_at, \
      forked_from_thread_id";
 
 /// Selected columns of a persisted turn, in the order [`turn_from_row`] reads them.
@@ -2225,7 +2225,6 @@ pub(crate) fn thread_from_row(row: &SqliteRow) -> Result<Thread, CoreError> {
         updated_at: row.try_get("updated_at")?,
         archived_at: row.try_get("archived_at")?,
         pinned_at: row.try_get("pinned_at")?,
-        snoozed_until: row.try_get("snoozed_until")?,
         forked_from_thread_id: row.try_get("forked_from_thread_id")?,
     })
 }

@@ -150,64 +150,6 @@ impl Actor {
         thread.updated_at = now;
         arrangement_accepted(thread)
     }
-    /// Stamp a thread's snooze wake time and commit its refreshed projection.
-    ///
-    /// The wake time must be strictly in the future and no more than ten years ahead, validated
-    /// against the command's receipt time so a request the picker produced earlier cannot land in
-    /// the past. An archived thread is rejected like the pin command, without any mutation.
-    pub(super) async fn plan_thread_snooze(
-        &self,
-        transaction: &mut Transaction<'_, Sqlite>,
-        thread_id: &str,
-        snoozed_until: i64,
-        now: i64,
-    ) -> Result<Outcome, CoreError> {
-        if snoozed_until <= now || snoozed_until > now.saturating_add(MAX_SNOOZE_AHEAD_MS) {
-            return Ok(Outcome::rejected_with(
-                thread_id,
-                ErrorCode::InvalidState,
-                "a snooze must end strictly in the future and no more than ten years ahead",
-            ));
-        }
-        let Some(mut thread) = load_thread(transaction, thread_id).await? else {
-            return Ok(thread_not_found(thread_id));
-        };
-        if thread.archived_at.is_some() {
-            return Ok(thread_arrangement_archived(thread_id, "snoozed"));
-        }
-        sqlx::query(
-            "UPDATE proj_threads SET snoozed_until = ?, updated_at = ? WHERE thread_id = ?",
-        )
-        .bind(snoozed_until)
-        .bind(now)
-        .bind(thread_id)
-        .execute(&mut **transaction)
-        .await?;
-        thread.snoozed_until = Some(snoozed_until);
-        thread.updated_at = now;
-        arrangement_accepted(thread)
-    }
-    /// Clear a thread's snooze wake time and commit its refreshed projection.
-    pub(super) async fn plan_thread_wake(
-        &self,
-        transaction: &mut Transaction<'_, Sqlite>,
-        thread_id: &str,
-        now: i64,
-    ) -> Result<Outcome, CoreError> {
-        let Some(mut thread) = load_thread(transaction, thread_id).await? else {
-            return Ok(thread_not_found(thread_id));
-        };
-        sqlx::query(
-            "UPDATE proj_threads SET snoozed_until = NULL, updated_at = ? WHERE thread_id = ?",
-        )
-        .bind(now)
-        .bind(thread_id)
-        .execute(&mut **transaction)
-        .await?;
-        thread.snoozed_until = None;
-        thread.updated_at = now;
-        arrangement_accepted(thread)
-    }
     /// Remove a thread and every row that belongs to it, committing one deletion event.
     ///
     /// Turns (queued ones included), approvals, checkpoints and pull-request rows go first, then
@@ -470,7 +412,6 @@ impl Actor {
             updated_at: now,
             archived_at: None,
             pinned_at: None,
-            snoozed_until: None,
             forked_from_thread_id: None,
         };
         insert_thread(transaction, &thread).await?;

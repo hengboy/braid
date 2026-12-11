@@ -9,8 +9,6 @@ import { describe, expect, it } from "vitest";
 type ArrangementMethod =
   | "thread_pin"
   | "thread_unpin"
-  | "thread_snooze"
-  | "thread_wake"
   | "thread_archive"
   | "thread_unarchive"
   | "thread_delete";
@@ -18,14 +16,11 @@ type ArrangementMethod =
 type ArrangementOperation = {
   method: ArrangementMethod;
   threadIds: string[];
-  snoozedUntil?: number | null;
-  previousSnoozedUntil?: number | null;
 };
 
 type UndoCommand = {
   method: Exclude<ArrangementMethod, "thread_delete">;
   thread_id: string;
-  snoozed_until?: number;
 };
 
 type UndoNotice = {
@@ -71,25 +66,13 @@ describe("arrangement undo notice", () => {
     expect(notice?.expiresAt).toBe(NOW + 8_000);
   });
 
-  it("maps every arrangement to its inverse and restores the prior wake time", async () => {
+  it("maps every arrangement to its inverse", async () => {
     const { reduceUndoNotice } = await loadUndo();
     const inverseOf = (operation: ArrangementOperation) =>
       reduceUndoNotice(null, operation, NOW)?.commands;
 
     expect(inverseOf({ method: "thread_unpin", threadIds: ["t"] })).toEqual([
       { method: "thread_pin", thread_id: "t" },
-    ]);
-    expect(
-      inverseOf({ method: "thread_snooze", threadIds: ["t"], snoozedUntil: 5 }),
-    ).toEqual([{ method: "thread_wake", thread_id: "t" }]);
-    expect(
-      inverseOf({
-        method: "thread_wake",
-        threadIds: ["t"],
-        previousSnoozedUntil: 1_234,
-      }),
-    ).toEqual([
-      { method: "thread_snooze", thread_id: "t", snoozed_until: 1_234 },
     ]);
     expect(inverseOf({ method: "thread_archive", threadIds: ["t"] })).toEqual([
       { method: "thread_unarchive", thread_id: "t" },

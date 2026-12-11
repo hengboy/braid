@@ -535,7 +535,7 @@ describe("client runtime", () => {
       (frame) => frame.method === "session.hello",
     );
     expect(hello?.params).toMatchObject({
-      protocol_version: 1,
+      protocol_version: 2,
       min_compatible_protocol: 1,
     });
 
@@ -562,7 +562,7 @@ describe("client runtime", () => {
       hostId: "hostB",
       url: "ws://localhost/ws/rpc",
       makeSocket: helloFactory(
-        { host: hostDescriptor("hostB", 2), session_id: "session-2" },
+        { host: hostDescriptor("hostB", 3), session_id: "session-2" },
         badCapture,
       ),
     });
@@ -880,7 +880,7 @@ describe("client runtime", () => {
     const incompatible: Array<{ label: string; host: HostDescriptor }> = [
       {
         label: "host requires a newer client",
-        host: hostDescriptor("host-new", 2),
+        host: hostDescriptor("host-new", 3),
       },
       {
         label: "host speaks an older protocol",
@@ -3283,7 +3283,7 @@ describe("client runtime federation bindings", () => {
     vi.useFakeTimers();
     try {
       const skewHosts = [
-        { label: "newer minimum", host: hostDescriptor("host-new", 2) },
+        { label: "newer minimum", host: hostDescriptor("host-new", 3) },
         {
           label: "older protocol",
           host: { ...hostDescriptor("host-old"), protocol_version: 0 },
