@@ -106,6 +106,8 @@ struct MockState {
     prompt_responses: Arc<Mutex<VecDeque<Value>>>,
     /// Optional sequence of custom `POST /api/session/{id}/interrupt` JSON responses.
     interrupt_responses: Arc<Mutex<VecDeque<Value>>>,
+    /// Title a `GET /api/session/{id}` answers with; absent until configured, so the route 404s.
+    session_title: Arc<Mutex<Option<String>>>,
 }
 
 fn auth_ok(state: &MockState, headers: &HeaderMap) -> bool {
@@ -190,6 +192,30 @@ async fn update_session(
     )
     .await;
     StatusCode::NO_CONTENT.into_response()
+}
+
+/// Reads one session; a mock with no configured title answers 404 so existing tests keep their
+/// behavior.
+async fn read_session(
+    State(state): State<MockState>,
+    AxumPath(id): AxumPath<String>,
+    headers: HeaderMap,
+) -> Response {
+    if !auth_ok(&state, &headers) {
+        return StatusCode::UNAUTHORIZED.into_response();
+    }
+    record(
+        &state,
+        &headers,
+        "GET",
+        format!("/api/session/{id}"),
+        String::new(),
+    )
+    .await;
+    match state.session_title.lock().await.clone() {
+        Some(title) => Json(json!({ "data": { "id": id, "title": title } })).into_response(),
+        None => StatusCode::NOT_FOUND.into_response(),
+    }
 }
 
 async fn update_model(
@@ -435,6 +461,11 @@ impl MockServer {
     async fn settle_provider_after_model_reads(&self, threshold: usize, after: Value) {
         *self.state.provider_after_model_reads.lock().await = Some((threshold, after));
     }
+
+    /// Sets the title `GET /api/session/{id}` answers with; until called, that route answers 404.
+    async fn set_session_title(&self, title: &str) {
+        *self.state.session_title.lock().await = Some(title.to_owned());
+    }
 }
 
 impl Drop for MockServer {
@@ -460,13 +491,14 @@ async fn start_mock(password: &str, script: Vec<String>, recovered: &str) -> Moc
         provider_after_model_reads: Arc::new(Mutex::new(None)),
         prompt_responses: Arc::new(Mutex::new(VecDeque::new())),
         interrupt_responses: Arc::new(Mutex::new(VecDeque::new())),
+        session_title: Arc::new(Mutex::new(None)),
     };
     let app = Router::new()
         .route("/api/event", get(event_stream))
         .route("/api/model", get(model_catalog))
         .route("/api/provider", get(provider_listing))
         .route("/api/session", post(create_session))
-        .route("/api/session/{id}", patch(update_session))
+        .route("/api/session/{id}", patch(update_session).get(read_session))
         .route("/api/session/{id}/model", post(update_model))
         .route("/api/session/{id}/prompt", post(prompt))
         .route(
@@ -700,6 +732,142 @@ async fn foreign_session_delta_is_dropped_while_own_session_delta_is_published()
     assert!(
         !texts.iter().any(|text| text.contains("foreign")),
         "a foreign-session delta leaked into the turn: {events:?}"
+    );
+}
+
+// The provider generates the thread title itself, so a rename of the active session becomes a
+// TitleSuggested event instead of being dropped as an unknown frame type; a sibling rename stays out.
+#[tokio::test]
+async fn session_renamed_streams_the_provider_title_of_the_active_session() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let server = start_mock(
+        "secret",
+        vec![
+            json!({"type":"session.renamed","data":{"sessionID":"other-session","title":"Foreign title"}}).to_string(),
+            json!({"type":"session.renamed","data":{"sessionID":"session-1","title":"Native title"}}).to_string(),
+            json!({"type":"session.execution.succeeded","data":{"sessionID":"session-1"}}).to_string(),
+        ],
+        "recovered final",
+    )
+    .await;
+    let adapter = OpenCodeAdapter::new()
+        .with_server_url(server.url.clone())
+        .with_password("secret".to_owned());
+    let (tx, mut rx) = mpsc::channel(64);
+    adapter
+        .start_turn(ctx(dir.path(), None), tx)
+        .await
+        .expect("start renamed turn");
+    let events = collect_to_completion(&mut rx).await;
+    let titles: Vec<&str> = events
+        .iter()
+        .filter_map(|event| match event {
+            NormalizedAgentEvent::TitleSuggested { title } => Some(title.as_str()),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(
+        titles,
+        vec!["Native title"],
+        "only the active session's rename may become a title: {events:?}"
+    );
+}
+
+// A terminal frame on the live stream publishes the provider title before the completion, because
+// the runtime stops consuming the turn's channel at its terminal event.
+#[tokio::test]
+async fn stream_terminal_reads_provider_title_before_completion() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let server = start_mock(
+        "secret",
+        vec![
+            json!({"type":"session.text.delta","data":{"sessionID":"session-1","assistantMessageID":"msg-1","ordinal":0,"delta":"hello"}}).to_string(),
+            json!({"type":"session.execution.succeeded","data":{"sessionID":"session-1"}}).to_string(),
+        ],
+        "recovered final",
+    )
+    .await;
+    server.set_session_title("Stream title").await;
+    let adapter = OpenCodeAdapter::new()
+        .with_server_url(server.url.clone())
+        .with_password("secret".to_owned());
+    let (tx, mut rx) = mpsc::channel(64);
+    adapter
+        .start_turn(ctx(dir.path(), None), tx)
+        .await
+        .expect("start stream-terminal title turn");
+    let events = collect_to_completion(&mut rx).await;
+    let title_index = events
+        .iter()
+        .position(|event| {
+            matches!(
+                event,
+                NormalizedAgentEvent::TitleSuggested { title } if title == "Stream title"
+            )
+        })
+        .unwrap_or_else(|| {
+            panic!("the session title was not read at the terminal frame: {events:?}")
+        });
+    let completion_index = events
+        .iter()
+        .position(|event| matches!(event, NormalizedAgentEvent::TurnCompleted { .. }))
+        .unwrap_or_else(|| panic!("the turn never completed: {events:?}"));
+    assert!(
+        title_index < completion_index,
+        "the terminal title must be published before the turn completes: {events:?}"
+    );
+}
+
+// A title generated just after the stream closes is still read from the session route, and it is
+// published before the turn completes so the thread is renamed with the provider's own title.
+#[tokio::test]
+async fn late_provider_title_is_read_at_turn_end_before_completion() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let server = start_mock(
+        "secret",
+        vec![
+            json!({"type":"session.text.delta","data":{"sessionID":"session-1","assistantMessageID":"msg-1","ordinal":0,"delta":"hello"}}).to_string(),
+            "__close__".to_owned(),
+        ],
+        "hello recovered",
+    )
+    .await;
+    server.set_session_title("Late title").await;
+    let adapter = OpenCodeAdapter::new()
+        .with_server_url(server.url.clone())
+        .with_password("secret".to_owned());
+    let (tx, mut rx) = mpsc::channel(64);
+    adapter
+        .start_turn(ctx(dir.path(), None), tx)
+        .await
+        .expect("start late-title turn");
+    let events = collect_to_completion(&mut rx).await;
+    let title_index = events
+        .iter()
+        .position(|event| {
+            matches!(
+                event,
+                NormalizedAgentEvent::TitleSuggested { title } if title == "Late title"
+            )
+        })
+        .unwrap_or_else(|| panic!("the session title was not read at turn end: {events:?}"));
+    let completion_index = events
+        .iter()
+        .position(|event| matches!(event, NormalizedAgentEvent::TurnCompleted { .. }))
+        .unwrap_or_else(|| panic!("the turn never completed: {events:?}"));
+    assert!(
+        title_index < completion_index,
+        "the late title must be published before the turn completes: {events:?}"
+    );
+    assert!(
+        server
+            .state
+            .requests
+            .lock()
+            .await
+            .iter()
+            .any(|entry| { entry.method == "GET" && entry.path == "/api/session/session-1" }),
+        "the session title route was not read"
     );
 }
 

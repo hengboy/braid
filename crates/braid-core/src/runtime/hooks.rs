@@ -3,7 +3,7 @@
 //! A hook observes a committed lifecycle event; it never owns a state transition. The serial actor
 //! derives one envelope per event and enqueues a `run_hook` effect inside the same transaction, so
 //! a hook can never run before its event is durable. Execution happens on a dedicated outbox
-//! worker, which keeps a slow or failing command away from the actor and from title, checkpoint and
+//! worker, which keeps a slow or failing command away from the actor and from checkpoint and
 //! pull-request effects.
 
 use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};

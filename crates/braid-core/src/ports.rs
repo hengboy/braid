@@ -37,6 +37,8 @@ use serde::{Deserialize, Serialize};
 pub enum NormalizedAgentEvent {
     /// The provider accepted the turn and, when it has one, its resumable session id.
     TurnStarted { provider_session_id: Option<String> },
+    /// The provider generated a session title for the thread.
+    TitleSuggested { title: String },
     /// Incremental assistant answer text.
     TextDelta { text: String },
     /// Incremental reasoning text.
@@ -226,8 +228,6 @@ pub struct SteerAck {
 /// Categories of short generated text a provider's fast model may produce.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum LightweightKind {
-    /// A concise thread title derived from its first message.
-    ThreadTitle,
     /// A portable summary handed to a replacement provider.
     HandoffSummary,
     /// A commit message derived from a working-tree diff.

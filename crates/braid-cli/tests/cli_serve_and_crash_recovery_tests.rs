@@ -1145,15 +1145,27 @@ async fn revoked_only_token_non_loopback_start_fails_closed() {
     );
 }
 
-/// AC-003/AC-011: a short configured outbox interval runs the title effect in the background.
+/// AC-003/AC-011: a short configured outbox interval runs a session hook in the background.
 #[tokio::test]
-async fn short_outbox_interval_derives_title_without_manual_pass() {
+async fn short_outbox_interval_runs_session_hook_without_manual_pass() {
     let home = tempfile::tempdir().expect("temp HOME");
     write_config(
         home.path(),
         "outbox_poll_interval_ms = 20\nmaintenance_interval_secs = 1\n",
     );
     let data_dir = home.path().join(".braid");
+    let marker = data_dir.join("hook-ran.marker");
+    std::fs::write(
+        data_dir.join("hooks.toml"),
+        format!(
+            "[[hooks]]\nid = \"interval-marker\"\nevent = \"turn.ended\"\n\
+             command = \"/bin/sh\"\nargs = [\"-c\", \"printf ran > {}\"]\ncwd = \"host\"\n\
+             timeout_secs = 5\n",
+            marker.display()
+        ),
+    )
+    .expect("write hooks.toml");
+
     let config = StorageConfig {
         data_dir: data_dir.clone(),
         read_timeout: Duration::from_secs(5),
@@ -1163,58 +1175,45 @@ async fn short_outbox_interval_derives_title_without_manual_pass() {
         .duration_since(UNIX_EPOCH)
         .expect("clock")
         .as_millis() as i64;
-    let seed = Storage::open(config.clone()).await.expect("seed storage");
-    let project = seed
-        .create_project("interval", "/tmp/interval", "main")
-        .await
-        .expect("create project");
-    let workspace_id = seed
-        .list_workspaces(&project.project_id)
-        .await
-        .expect("list workspaces")[0]
-        .workspace_id
-        .clone();
-    let thread_id = "thread-interval-propagation";
-    seed.execute_write(&format!(
-        "INSERT INTO proj_threads (thread_id, project_id, workspace_id, title, status, provider, \
-         provider_session_id, model, reasoning_effort, permission_mode, interaction_mode, \
-         queue_held, last_event_seq, updated_at) VALUES ('{thread_id}', '{pid}', '{wid}', 'Draft', \
-         'working', 'codex', NULL, 'model', NULL, 'supervised', 'normal', 0, 0, {now})",
-        pid = project.project_id,
-        wid = workspace_id,
-    ))
-    .await
-    .expect("insert thread");
+    let seed = Storage::open(config).await.expect("seed storage");
+    let payload = json!({
+        "hook_id": "interval-marker",
+        "event": {
+            "hook_version": "braid.hook.v1",
+            "event": "turn.ended",
+            "event_id": "seed:1",
+            "occurred_at": now,
+            "data": {},
+        },
+    });
     seed.execute_write(&format!(
         "INSERT INTO outbox_effects (effect_id, effect_type, dedupe_key, payload_json, status, \
          locked_until, retry_count, max_retries, created_at, updated_at) VALUES \
-         ('effect-title', 'gen_title', NULL, \
-         '{{\"thread_id\":\"{thread_id}\",\"text\":\"poll driven title\"}}', 'pending', NULL, 0, 5, \
-         {now}, {now})"
+         ('effect-hook', 'run_hook', NULL, '{}', 'pending', NULL, 0, 5, {now}, {now})",
+        payload.to_string().replace('\'', "''")
     ))
     .await
-    .expect("insert pending title effect");
+    .expect("insert pending hook effect");
     drop(seed);
 
     let (mut child, _, _) = spawn_serve(home.path(), &["--bind", "127.0.0.1:0"]).await;
-    let reopened = Storage::open(config).await.expect("reopen storage");
     let deadline = Instant::now() + Duration::from_secs(5);
-    let mut titled = false;
+    let mut ran = false;
     while Instant::now() < deadline {
-        if reopened
-            .get_thread(thread_id)
-            .await
-            .expect("read thread")
-            .is_some_and(|thread| thread.title == "poll driven title")
-        {
-            titled = true;
+        if marker.exists() {
+            ran = true;
             break;
         }
         tokio::time::sleep(Duration::from_millis(50)).await;
     }
     assert!(
-        titled,
-        "the background worker must derive the title without a manual outbox pass"
+        ran,
+        "the background hook worker must run the effect without a manual outbox pass"
+    );
+    assert_eq!(
+        std::fs::read_to_string(&marker).expect("hook marker"),
+        "ran",
+        "the configured hook command must have written the marker file"
     );
     child.kill().await.ok();
 }

@@ -640,6 +640,20 @@ impl ProviderAdapter for CodexAdapter {
             .or_else(|| session.clone())
             .unwrap_or_else(|| ctx.thread_id.clone());
 
+        // A headless app-server thread never generates a title of its own, so Braid only reads the
+        // name the thread already carries and never writes one back.
+        if let Some(title) = response
+            .pointer("/thread/name")
+            .and_then(Value::as_str)
+            .filter(|title| !title.is_empty())
+        {
+            tx.send(NormalizedAgentEvent::TitleSuggested {
+                title: title.to_owned(),
+            })
+            .await
+            .map_err(|_| AdapterError::Cancelled)?;
+        }
+
         tx.send(NormalizedAgentEvent::TurnStarted {
             provider_session_id: Some(wire_thread_id.clone()),
         })
@@ -1110,6 +1124,22 @@ async fn handle_frame(
                     .await;
                     runtime.monitor.set_stage(ActivityStage::Streaming);
                 }
+            }
+            false
+        }
+        "thread/name/updated" => {
+            let thread = params.get("threadId").and_then(Value::as_str);
+            let title = params.get("threadName").and_then(Value::as_str);
+            if thread == Some(runtime.thread_id.as_str())
+                && let Some(title) = title.filter(|title| !title.is_empty())
+            {
+                send(
+                    tx,
+                    NormalizedAgentEvent::TitleSuggested {
+                        title: title.to_owned(),
+                    },
+                )
+                .await;
             }
             false
         }

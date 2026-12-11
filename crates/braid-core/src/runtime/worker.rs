@@ -1,10 +1,11 @@
 //! Lease-based execution of short, idempotent side effects.
 //!
 //! Long-lived agent turns never enter this table: they live in the supervisor and are never
-//! retried after a crash. What runs here is bounded work such as deriving a thread title. A worker
-//! claims one effect by taking a lease, keeps that lease alive while the handler runs and either
-//! marks the effect done or returns it to the queue with a bounded retry budget. A handler that
-//! blocks cannot stall the async runtime because it always runs on a blocking thread.
+//! retried after a crash. What runs here is bounded work such as checkpoints, pull-request sync or
+//! session hooks. A worker claims one effect by taking a lease, keeps that lease alive while the
+//! handler runs and either marks the effect done or returns it to the queue with a bounded retry
+//! budget. A handler that blocks cannot stall the async runtime because it always runs on a
+//! blocking thread.
 
 use std::collections::HashMap;
 use std::sync::{Arc, RwLock, RwLockReadGuard};

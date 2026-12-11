@@ -1,9 +1,11 @@
 //! Short generated text and portable handoff summaries.
 //!
-//! Thread titles, cross-provider handoffs and commit messages all need a small amount of text that
-//! a provider's fastest model can produce cheaply. Every generator here is bounded by a caller
-//! supplied timeout and degrades to deterministic local text, so a slow, unavailable or failing
-//! model never blocks a turn or leaves an empty artifact behind.
+//! Cross-provider handoffs and commit messages need a small amount of text that a provider's
+//! fastest model can produce cheaply. Thread titles are cheaper still: a thread's first completed
+//! assistant reply already contains the subject, so the title is derived locally at zero token
+//! cost. The model-backed generators are bounded by a caller supplied timeout and degrade to
+//! deterministic local text, so a slow, unavailable or failing model never blocks a turn or leaves
+//! an empty artifact behind.
 
 use std::time::Duration;
 
@@ -17,8 +19,42 @@ use crate::ports::{LightweightKind, LightweightRequest, ProviderAdapter};
 const HANDOFF_TURNS: usize = 6;
 /// Characters kept from one user or assistant message inside a handoff summary.
 const HANDOFF_EXCERPT_CHARS: usize = 400;
-/// Characters kept from the first message line when deriving a title locally.
-const TITLE_CHARS: usize = 60;
+/// Longest thread title the runtime keeps, in characters.
+pub(crate) const SUGGESTED_TITLE_CHARS: usize = 200;
+/// Longest locally derived thread title, in characters.
+const DERIVED_TITLE_CHARS: usize = 60;
+/// Shortest title worth keeping; a weaker line yields to the next prose line.
+const MIN_DERIVED_TITLE_CHARS: usize = 4;
+/// Acknowledgments and status phrases that must never become a title, longest prefix first.
+const TITLE_OPENERS: &[&str] = &[
+    "已完成",
+    "没问题",
+    "我们来",
+    "好的",
+    "当然",
+    "可以",
+    "明白",
+    "收到",
+    "完成",
+    "我来",
+    "我先",
+    "让我",
+    "Completed",
+    "Finished",
+    "Certainly",
+    "Of course",
+    "Okay",
+    "Done",
+    "Sure",
+    "OK",
+    "Let me",
+    "Let's",
+    "I will",
+    "I'll",
+    "好",
+];
+/// Lead-ins that introduce an action; Chinese writes them directly against the verb.
+const ACTION_OPENERS: &[&str] = &["我们来", "我来", "我先", "让我"];
 
 /// Ask a provider's fast model for `kind`, or `None` when it is unavailable, slow or empty.
 async fn request(
@@ -39,31 +75,257 @@ async fn request(
     }
 }
 
-/// Generate a thread title, falling back to the first line of the first message.
-pub async fn generate_title(
-    provider: Option<&dyn ProviderAdapter>,
-    text: &str,
-    timeout: Duration,
-) -> (String, TextGenerationSource) {
-    let prompt = format!(
-        "Write a concise thread title of at most eight words for this first message. \
-         Reply with the title only.\n\n{text}"
-    );
-    match request(provider, LightweightKind::ThreadTitle, prompt, timeout).await {
-        Some(title) => (title, TextGenerationSource::ProviderFast),
-        None => (local_title(text), TextGenerationSource::LocalFallback),
+/// Derive a thread title from a completed assistant reply without asking a model.
+///
+/// The first usable prose line is reduced to its leading clause after any acknowledgment opener is
+/// removed: a short colon-prefixed claim wins, otherwise the first sentence, otherwise the first
+/// comma-separated fragment. A line that only acknowledges, or that leaves fewer than four
+/// characters, yields to the next prose line. Empty or markup-only replies yield an empty string so
+/// the placeholder survives.
+pub(crate) fn derive_title(text: &str) -> String {
+    for line in usable_lines(text) {
+        let stripped = strip_markup(&line);
+        let collapsed = stripped.split_whitespace().collect::<Vec<_>>().join(" ");
+        let without_openers = strip_openers(&collapsed);
+        if without_openers.is_empty() {
+            continue;
+        }
+        let truncated = cut_title(&without_openers);
+        let title = truncated
+            .trim_end_matches(is_title_trailing_punctuation)
+            .trim();
+        if title.chars().count() < MIN_DERIVED_TITLE_CHARS {
+            continue;
+        }
+        return title.chars().take(DERIVED_TITLE_CHARS).collect();
+    }
+    String::new()
+}
+
+/// Every line that carries prose rather than a fence, heading, table row or markup separator.
+fn usable_lines(text: &str) -> Vec<String> {
+    let mut fenced = false;
+    let mut lines = Vec::new();
+    for raw in text.lines() {
+        let line = raw.trim();
+        if line.starts_with("```") || line.starts_with("~~~") {
+            fenced = !fenced;
+            continue;
+        }
+        if fenced || line.is_empty() || line.starts_with('#') || line.starts_with('|') {
+            continue;
+        }
+        if !line.chars().any(char::is_alphanumeric) {
+            continue;
+        }
+        lines.push(line.to_owned());
+    }
+    lines
+}
+
+/// Strip every acknowledgment or status opener that leads the line.
+fn strip_openers(text: &str) -> String {
+    let mut rest = text.trim();
+    loop {
+        let mut stripped = false;
+        for opener in TITLE_OPENERS {
+            let Some(after) = strip_opener_prefix(rest, opener) else {
+                continue;
+            };
+            let boundary = after.chars().next().is_none_or(is_opener_boundary);
+            if !boundary && !ACTION_OPENERS.contains(opener) {
+                continue;
+            }
+            rest = trim_openers(after);
+            stripped = true;
+            break;
+        }
+        if !stripped || rest.is_empty() {
+            return rest.to_owned();
+        }
     }
 }
 
-/// Derive a title from the first line of a message without asking a model.
-fn local_title(text: &str) -> String {
-    let first = text.lines().next().unwrap_or("").trim();
-    let title: String = first.chars().take(TITLE_CHARS).collect();
-    if title.is_empty() {
-        "New thread".to_owned()
+/// Match one opener at the start of the text, ignoring ASCII case for English openers.
+fn strip_opener_prefix<'a>(text: &'a str, opener: &str) -> Option<&'a str> {
+    if opener.is_ascii() {
+        let head = text.get(..opener.len())?;
+        head.eq_ignore_ascii_case(opener)
+            .then(|| &text[opener.len()..])
     } else {
-        title
+        text.strip_prefix(opener)
     }
+}
+
+/// Drop the whitespace and separators that followed a stripped opener.
+fn trim_openers(text: &str) -> &str {
+    text.trim_start_matches(|c: char| c.is_whitespace() || is_separator_punctuation(c))
+}
+
+/// Whether an opener ends at a word, clause or line boundary rather than inside a word.
+fn is_opener_boundary(c: char) -> bool {
+    c.is_whitespace()
+        || c.is_ascii_punctuation()
+        || matches!(
+            c,
+            '，' | '。'
+                | '、'
+                | '；'
+                | '：'
+                | '！'
+                | '？'
+                | '…'
+                | '“'
+                | '”'
+                | '‘'
+                | '’'
+                | '（'
+                | '）'
+                | '【'
+                | '】'
+                | '《'
+                | '》'
+                | '「'
+                | '」'
+                | '『'
+                | '』'
+                | '·'
+        )
+}
+
+/// Separators that may follow a stripped opener before the actual title text.
+fn is_separator_punctuation(c: char) -> bool {
+    matches!(
+        c,
+        ',' | '.' | ';' | ':' | '!' | '?' | '，' | '。' | '、' | '；' | '：' | '！' | '？'
+    )
+}
+
+/// Remove block and inline markdown while keeping the words it wraps.
+fn strip_markup(line: &str) -> String {
+    let mut text = line.trim();
+    loop {
+        let before = text;
+        text = text.trim_start();
+        if let Some(rest) = text
+            .strip_prefix('#')
+            .or_else(|| text.strip_prefix('>'))
+            .or_else(|| text.strip_prefix('*'))
+            .or_else(|| text.strip_prefix('-').filter(|rest| is_marker_tail(rest)))
+        {
+            text = rest;
+        } else if let Some(rest) = strip_ordered_marker(text) {
+            text = rest;
+        } else {
+            break;
+        }
+        if text == before {
+            break;
+        }
+    }
+    let text = strip_links(text);
+    let text = text.replace(['*', '`', '~'], "");
+    strip_emphasis_underscores(&text).trim().to_owned()
+}
+
+/// Whether text after a block marker starts the marker's content rather than a word.
+fn is_marker_tail(rest: &str) -> bool {
+    rest.is_empty() || rest.starts_with(char::is_whitespace)
+}
+
+/// Strip an ordered-list marker such as `1.` or `2)`.
+fn strip_ordered_marker(text: &str) -> Option<&str> {
+    let index = text.find(|c: char| !c.is_ascii_digit())?;
+    if index == 0 {
+        return None;
+    }
+    let rest = text[index..]
+        .strip_prefix('.')
+        .or_else(|| text[index..].strip_prefix(')'))?;
+    is_marker_tail(rest).then_some(rest)
+}
+
+/// Replace `[label](target)` with `label`.
+fn strip_links(text: &str) -> String {
+    let chars: Vec<char> = text.chars().collect();
+    let mut out = String::new();
+    let mut index = 0;
+    while index < chars.len() {
+        if chars[index] == '['
+            && let Some(label_end) = chars[index + 1..]
+                .iter()
+                .position(|&c| c == ']')
+                .map(|offset| index + 1 + offset)
+            && chars.get(label_end + 1) == Some(&'(')
+            && let Some(target_end) = chars[label_end + 2..]
+                .iter()
+                .position(|&c| c == ')')
+                .map(|offset| label_end + 2 + offset)
+        {
+            out.extend(&chars[index + 1..label_end]);
+            index = target_end + 1;
+            continue;
+        }
+        out.push(chars[index]);
+        index += 1;
+    }
+    out
+}
+
+/// Drop emphasis underscores while keeping underscores inside identifiers.
+fn strip_emphasis_underscores(text: &str) -> String {
+    let chars: Vec<char> = text.chars().collect();
+    let mut out = String::new();
+    for (index, &c) in chars.iter().enumerate() {
+        if c == '_' {
+            let prev = index.checked_sub(1).map(|before| chars[before]);
+            let next = chars.get(index + 1).copied();
+            if prev.is_some_and(char::is_alphanumeric) && next.is_some_and(char::is_alphanumeric) {
+                out.push(c);
+            }
+        } else {
+            out.push(c);
+        }
+    }
+    out
+}
+
+/// Cut the cleaned line down to its leading clause.
+fn cut_title(text: &str) -> &str {
+    if let Some(index) = text.find(['：', ':'])
+        && text[..index].chars().count() >= 4
+    {
+        return &text[..index];
+    }
+    if let Some(index) = text.find(['。', '！', '？', '.', '!', '?']) {
+        return &text[..index];
+    }
+    if let Some(index) = text.find([',', '，', ';', '；']) {
+        return &text[..index];
+    }
+    text
+}
+
+/// Punctuation that never belongs at a derived title's end.
+fn is_title_trailing_punctuation(c: char) -> bool {
+    c.is_ascii_punctuation()
+        || matches!(
+            c,
+            '。' | '！' | '？' | '，' | '、' | '；' | '：' | '…' | '·'
+        )
+}
+
+/// Reduce a provider-suggested title to one bounded line.
+pub(crate) fn normalize_title(raw: &str) -> String {
+    raw.lines()
+        .next()
+        .unwrap_or_default()
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ")
+        .chars()
+        .take(SUGGESTED_TITLE_CHARS)
+        .collect()
 }
 
 /// Build a portable handoff summary for the provider that continues the thread.
@@ -184,4 +446,74 @@ fn fallback_commit_message(diff: &str) -> String {
         }
     }
     format!("chore: update {files} file(s) (+{added}/-{removed})")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::derive_title;
+
+    #[test]
+    fn derives_a_chinese_colon_prefixed_claim() {
+        let title = derive_title("会话标题：本地生成，不额外调用模型\n\n更多细节");
+        assert_eq!(title, "会话标题");
+    }
+
+    #[test]
+    fn derives_an_english_first_sentence() {
+        let title = derive_title("Fix the flaky checkpoint tests. Then update the docs.");
+        assert_eq!(title, "Fix the flaky checkpoint tests");
+    }
+
+    #[test]
+    fn skips_a_leading_fenced_code_block() {
+        let title = derive_title("```rust\nfn main() {}\n```\n\nDerived from the reply body");
+        assert_eq!(title, "Derived from the reply body");
+    }
+
+    #[test]
+    fn strips_markdown_and_heading_noise() {
+        let title =
+            derive_title("## Heading\n\n**Bold** and `code` [label](https://example.com)\n---");
+        assert_eq!(title, "Bold and code label");
+    }
+
+    #[test]
+    fn empty_or_markup_only_reply_has_no_title() {
+        assert_eq!(derive_title("   \n\t"), "");
+        assert_eq!(derive_title("```\ncode only\n```"), "");
+        assert_eq!(derive_title("---\n***"), "");
+    }
+
+    #[test]
+    fn strips_chinese_acknowledgment_and_action_openers() {
+        let title = derive_title("好的，我来处理这个问题。另外补充说明");
+        assert_eq!(title, "处理这个问题");
+    }
+
+    #[test]
+    fn strips_an_english_acknowledgment_opener() {
+        let title = derive_title("Sure, here is the fix. More detail");
+        assert_eq!(title, "here is the fix");
+    }
+
+    #[test]
+    fn skips_a_completion_status_line_for_the_next_prose_line() {
+        let title = derive_title("已完成。\n\n修复了会话标题的占位符");
+        assert_eq!(title, "修复了会话标题的占位符");
+    }
+
+    #[test]
+    fn skips_a_bare_done_line_for_the_next_prose_line() {
+        let title = derive_title("Done.\n\nFixed the parser regression");
+        assert_eq!(title, "Fixed the parser regression");
+    }
+
+    #[test]
+    fn keeps_an_opener_prefix_that_is_part_of_a_word() {
+        assert_eq!(
+            derive_title("好的方法能解决这个问题"),
+            "好的方法能解决这个问题"
+        );
+        assert_eq!(derive_title("Donegal is a county"), "Donegal is a county");
+    }
 }

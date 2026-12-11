@@ -21,6 +21,14 @@ impl Actor {
                 self.agent_turn_started(turn, provider_session_id, now)
                     .await
             }
+            NormalizedAgentEvent::TitleSuggested { title } => {
+                let title = handoff::normalize_title(&title);
+                if title.is_empty() {
+                    return Ok(());
+                }
+                self.rename_thread(thread_id.clone(), title, true, None)
+                    .await
+            }
             NormalizedAgentEvent::TextDelta { text } => {
                 self.push_delta(&thread_id, &text, false, now).await
             }

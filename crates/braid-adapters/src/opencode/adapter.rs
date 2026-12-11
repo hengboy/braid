@@ -57,6 +57,10 @@ const MANAGED_ARGS: [&str; 5] = ["serve", "--hostname", "127.0.0.1", "--port", "
 /// Longest wait for the server announcement or the first stream frame.
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(15);
 
+/// Longest time the turn-end title read may spend, so a stalled session read cannot noticeably
+/// delay the terminal event.
+const TITLE_TIMEOUT: Duration = Duration::from_secs(2);
+
 /// Longest time discovery keeps polling a model catalog the server still reports as empty.
 const CATALOG_TIMEOUT: Duration = Duration::from_secs(4);
 
@@ -1320,6 +1324,7 @@ impl TurnReader {
                 break;
             }
             terminal = ingest(
+                &self.client,
                 &self.runtime,
                 &self.session_id,
                 &mut self.gate,
@@ -1341,6 +1346,7 @@ impl TurnReader {
             };
             for payload in decoder.push(&String::from_utf8_lossy(chunk.as_ref())) {
                 terminal = ingest(
+                    &self.client,
                     &self.runtime,
                     &self.session_id,
                     &mut self.gate,
@@ -1375,6 +1381,7 @@ impl TurnReader {
 /// A child session's frames are projected onto the parent stream as subagent events and never reach
 /// the parent's own text, reasoning or tool stream.
 async fn ingest(
+    client: &reqwest::Client,
     runtime: &TurnRuntime,
     session_id: &str,
     gate: &mut TurnGate,
@@ -1458,6 +1465,16 @@ async fn ingest(
     {
         return ingest_child(runtime, frame_session, &frame, tx).await;
     }
+    // A rename of this turn's own session is the title the provider generated; a child rename was
+    // already routed to its child run and a foreign rename is dropped like every foreign frame.
+    if let Some((renamed_session, title)) = protocol::title_updated(&frame)
+        && renamed_session == session_id
+    {
+        let _ = tx
+            .send(NormalizedAgentEvent::TitleSuggested { title })
+            .await;
+        return false;
+    }
     if let Some(launch) = protocol::task_launch(&frame) {
         runtime.subagents(|tracker| {
             tracker.record_launch(PendingLaunch {
@@ -1528,6 +1545,11 @@ async fn ingest(
         }
         _ => false,
     };
+    // The runtime stops consuming this turn's channel at its terminal event, so a title the
+    // provider generated after the last content frame is published before the completion instead.
+    if matches!(event, NormalizedAgentEvent::TurnCompleted { .. }) {
+        publish_session_title(client, &runtime.endpoint, session_id, tx).await;
+    }
     let _ = tx.send(event).await;
     terminal
 }
@@ -1736,11 +1758,44 @@ async fn reconcile(
             .await;
     }
     runtime.monitor.finish();
+    // The provider may generate its title just after the turn stream closes, so the session is
+    // read again here before the turn completes.
+    publish_session_title(client, endpoint, session_id, tx).await;
     let _ = tx
         .send(NormalizedAgentEvent::TurnCompleted {
             usage: runtime.last_usage(),
         })
         .await;
+}
+
+/// Reads the provider session title and publishes it when the server reports one.
+///
+/// The rename frame can arrive after the turn stream closed, so the turn end re-reads the session.
+/// This is best effort: an HTTP or parse failure publishes nothing, and the read is bounded by a
+/// short title timeout, so it can neither fail the turn nor noticeably delay its completion.
+async fn publish_session_title(
+    client: &reqwest::Client,
+    endpoint: &ServerEndpoint,
+    session_id: &str,
+    tx: &mpsc::Sender<NormalizedAgentEvent>,
+) {
+    let path = format!("/api/session/{session_id}");
+    let request = authorized(client, endpoint, reqwest::Method::GET, &path);
+    let title = tokio::time::timeout(TITLE_TIMEOUT, async {
+        let response = request.send().await.ok()?;
+        let response = response.error_for_status().ok()?;
+        let text = response.text().await.ok()?;
+        serde_json::from_str::<Value>(&text).ok()
+    })
+    .await
+    .ok()
+    .flatten()
+    .and_then(|response| protocol::session_title_of(&response));
+    if let Some(title) = title {
+        let _ = tx
+            .send(NormalizedAgentEvent::TitleSuggested { title })
+            .await;
+    }
 }
 
 /// Builds one request with the server's Basic credentials.

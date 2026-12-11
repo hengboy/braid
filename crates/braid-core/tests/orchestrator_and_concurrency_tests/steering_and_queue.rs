@@ -451,62 +451,42 @@ async fn start_turn_never_enters_outbox() {
 }
 
 #[tokio::test]
-async fn gen_title_updates_thread() {
-    let rig = Rig::new(caps(true, true, true), None).await;
-    rig.send("m-1", "Fix the flaky checkpoint tests please")
+async fn first_prompt_schedules_title_generation_without_becoming_title() {
+    let script = MockTurnScript {
+        events: vec![NormalizedAgentEvent::TextDelta {
+            text: "Assistant reply for the title".to_owned(),
+        }],
+        ..Default::default()
+    };
+    let rig = Rig::new(caps(true, true, true), Some(script)).await;
+    let response = rig
+        .send("m-1", "Fix the flaky checkpoint tests please")
         .await;
-    let mut title_effect = false;
-    let deadline = std::time::Instant::now() + Duration::from_secs(2);
-    while std::time::Instant::now() < deadline {
-        if rig
-            .handle
-            .run_outbox_once()
-            .await
-            .expect("outbox pass")
-            .as_deref()
-            == Some("gen_title")
-        {
-            title_effect = true;
-            break;
-        }
-        // The background outbox worker may consume the effect before this manual
-        // pass, so an already-updated title is equally valid evidence.
-        if rig
-            .storage
+    let turn_id = response.data["turn_id"]
+        .as_str()
+        .expect("turn id")
+        .to_owned();
+    assert!(rig.status(&turn_id, TurnStatus::Completed).await);
+    let payloads = gen_title_payloads(&rig.storage).await;
+    assert_eq!(
+        payloads.len(),
+        1,
+        "the first completed message must schedule exactly one title derivation"
+    );
+    assert_eq!(payloads[0]["thread_id"].as_str(), Some(rig.tid.as_str()));
+    assert_eq!(
+        payloads[0]["text"].as_str(),
+        Some("Assistant reply for the title")
+    );
+    assert_eq!(
+        rig.storage
             .get_thread(&rig.tid)
             .await
-            .ok()
-            .flatten()
-            .is_some_and(|thread| {
-                !thread.title.is_empty() && thread.title.contains("Fix the flaky")
-            })
-        {
-            title_effect = true;
-            break;
-        }
-        tokio::time::sleep(Duration::from_millis(20)).await;
-    }
-    assert!(title_effect, "gen_title effect should be processed");
-    let storage = rig.storage.clone();
-    let tid = rig.tid.clone();
-    assert!(
-        wait_until(move || {
-            let storage = storage.clone();
-            let tid = tid.clone();
-            async move {
-                storage
-                    .get_thread(&tid)
-                    .await
-                    .ok()
-                    .flatten()
-                    .is_some_and(|thread| {
-                        !thread.title.is_empty()
-                            && thread.title != "Draft"
-                            && thread.title.contains("Fix the flaky")
-                    })
-            }
-        })
-        .await
+            .expect("thread lookup")
+            .expect("thread exists")
+            .title,
+        "Draft",
+        "the first prompt must not become the title"
     );
     rig.handle.shutdown().await;
 }

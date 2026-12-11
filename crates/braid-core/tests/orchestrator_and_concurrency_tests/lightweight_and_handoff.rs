@@ -297,6 +297,70 @@ async fn handoff_falls_back_locally_on_timeout() {
     rig.handle.shutdown().await;
 }
 
+fn title_script(title: &str) -> MockTurnScript {
+    MockTurnScript {
+        events: vec![NormalizedAgentEvent::TitleSuggested {
+            title: title.to_owned(),
+        }],
+        ..Default::default()
+    }
+}
+
+async fn wait_for_title(rig: &HandoffRig, expected: &str) -> bool {
+    let storage = rig.storage.clone();
+    let tid = rig.tid.clone();
+    let expected = expected.to_owned();
+    wait_until(move || {
+        let storage = storage.clone();
+        let tid = tid.clone();
+        let expected = expected.clone();
+        async move {
+            storage
+                .get_thread(&tid)
+                .await
+                .ok()
+                .flatten()
+                .is_some_and(|thread| thread.title == expected)
+        }
+    })
+    .await
+}
+
+async fn wait_for_turn_completion(storage: &Storage, turn_id: &str) -> bool {
+    let storage = storage.clone();
+    let turn_id = turn_id.to_owned();
+    wait_until(move || {
+        let storage = storage.clone();
+        let turn_id = turn_id.clone();
+        async move { turn_status(&storage, &turn_id).await == Some(TurnStatus::Completed) }
+    })
+    .await
+}
+
+fn assistant_script(text: &str) -> MockTurnScript {
+    MockTurnScript {
+        events: vec![NormalizedAgentEvent::TextDelta {
+            text: text.to_owned(),
+        }],
+        ..Default::default()
+    }
+}
+
+#[tokio::test]
+async fn provider_title_replaces_the_new_thread_placeholder() {
+    let rig = HandoffRig::new(fast_runtime_config()).await;
+    rig.codex.queue_turn(title_script("Native session title"));
+    let first = rig
+        .send("title-first", "Fix the flaky checkpoint tests please", None)
+        .await;
+    assert_eq!(first.status, CommandStatus::Accepted);
+    assert!(
+        wait_for_title(&rig, "Native session title").await,
+        "the provider-suggested title must replace the placeholder"
+    );
+    rig.handle.shutdown().await;
+}
+
 async fn drive_title(storage: &Storage, handle: &RuntimeHandle, tid: &str, expected: &str) -> bool {
     let deadline = std::time::Instant::now() + Duration::from_secs(3);
     while std::time::Instant::now() < deadline {
@@ -316,26 +380,128 @@ async fn drive_title(storage: &Storage, handle: &RuntimeHandle, tid: &str, expec
 }
 
 #[tokio::test]
-async fn gen_title_uses_fast_model_and_respects_manual_lock() {
+async fn local_derivation_fills_the_new_thread_placeholder() {
     let rig = HandoffRig::new(fast_runtime_config()).await;
-    rig.codex
-        .queue_lightweight(Ok("Fast model title".to_owned()));
+    let pid = rig
+        .storage
+        .list_projects()
+        .await
+        .expect("projects")
+        .into_iter()
+        .next()
+        .expect("project")
+        .project_id;
+    let created = rig
+        .handle
+        .submit(envelope(
+            "local-title-create",
+            Command::ThreadCreate(ThreadCreateParams {
+                project_id: pid,
+                title: String::new(),
+                provider: "codex".to_owned(),
+                model: "model-a".to_owned(),
+                reasoning_effort: None,
+                permission_mode: PermissionMode::Supervised,
+                interaction_mode: InteractionMode::Normal,
+                workspace_mode: None,
+            }),
+        ))
+        .await
+        .expect("thread create");
+    assert_eq!(created.status, CommandStatus::Accepted);
+    assert_eq!(created.data["title"], "New Thread");
+    let tid = created.data["thread_id"]
+        .as_str()
+        .expect("thread id")
+        .to_owned();
+
+    rig.codex.queue_turn(assistant_script(
+        "会话标题：本地生成，不额外调用模型\n\n更多细节",
+    ));
     let first = rig
-        .send("title-first", "Fix the flaky checkpoint tests please", None)
-        .await;
+        .handle
+        .submit(envelope(
+            "local-title-message",
+            message(
+                &tid,
+                "Fix the flaky checkpoint tests please",
+                DispatchMode::StartImmediately,
+                DeliveryIntent::Auto,
+                None,
+                None,
+                None,
+            ),
+        ))
+        .await
+        .expect("message submit");
     assert_eq!(first.status, CommandStatus::Accepted);
     assert!(
-        drive_title(&rig.storage, &rig.handle, &rig.tid, "Fast model title").await,
-        "the fast model title must be persisted"
+        drive_title(&rig.storage, &rig.handle, &tid, "会话标题").await,
+        "the derived title must replace the placeholder"
     );
     assert!(
-        rig.codex
-            .lightweight_requests()
-            .iter()
-            .any(|request| request.kind == LightweightKind::ThreadTitle),
-        "title generation must request the ThreadTitle lightweight kind"
+        rig.codex.lightweight_requests().is_empty(),
+        "local derivation must not call a model"
     );
+    rig.handle.shutdown().await;
+}
 
+#[tokio::test]
+async fn native_title_already_present_skips_derivation() {
+    let config = RuntimeConfig {
+        // Keep the background worker out of the way so the explicit passes below are the ones that
+        // process the generation effect.
+        outbox_poll_interval: Duration::from_secs(3600),
+        ..fast_runtime_config()
+    };
+    let rig = HandoffRig::new(config).await;
+    rig.codex.queue_turn(title_script("Native title"));
+    let first = rig.send("title-first", "first native turn", None).await;
+    assert_eq!(first.status, CommandStatus::Accepted);
+    assert!(
+        wait_for_title(&rig, "Native title").await,
+        "the native title must apply before derivation runs"
+    );
+    let turn_id = first.data["turn_id"].as_str().expect("turn id").to_owned();
+    assert!(
+        wait_for_turn_completion(&rig.storage, &turn_id).await,
+        "the turn must complete so its title effect is scheduled"
+    );
+    let mut processed = false;
+    for _ in 0..5 {
+        if rig
+            .handle
+            .run_outbox_once()
+            .await
+            .expect("outbox pass")
+            .as_deref()
+            == Some("gen_title")
+        {
+            processed = true;
+            break;
+        }
+    }
+    assert!(processed, "the title effect must be processed");
+    let thread = rig
+        .storage
+        .get_thread(&rig.tid)
+        .await
+        .expect("thread lookup")
+        .expect("thread exists");
+    assert_eq!(
+        thread.title, "Native title",
+        "a title that already landed must not be replaced"
+    );
+    assert!(
+        rig.codex.lightweight_requests().is_empty(),
+        "title derivation must not call a model once a title is present"
+    );
+    rig.handle.shutdown().await;
+}
+
+#[tokio::test]
+async fn later_provider_title_keeps_manual_title() {
+    let rig = HandoffRig::new(fast_runtime_config()).await;
     let renamed = rig
         .handle
         .submit(envelope(
@@ -348,80 +514,158 @@ async fn gen_title_uses_fast_model_and_respects_manual_lock() {
         .await
         .expect("rename submit");
     assert_eq!(renamed.status, CommandStatus::Accepted);
+    assert_eq!(title_locked(&rig.storage, &rig.tid).await, "1");
+
+    rig.codex.queue_turn(title_script("Later native title"));
+    let response = rig
+        .send("title-after-lock", "another turn after rename", None)
+        .await;
+    assert_eq!(response.status, CommandStatus::Accepted);
+    let turn_id = response.data["turn_id"]
+        .as_str()
+        .expect("turn id")
+        .to_owned();
+    assert!(
+        wait_for_turn_completion(&rig.storage, &turn_id).await,
+        "the later turn must finish after applying its provider title"
+    );
     let thread = rig
         .storage
         .get_thread(&rig.tid)
         .await
         .expect("thread lookup")
         .expect("thread exists");
-    assert_eq!(thread.title, "Manual title");
-    assert_eq!(title_locked(&rig.storage, &rig.tid).await, "1");
-    let events = rig
-        .storage
-        .events_after(&format!("thread:{}", rig.tid), 0, i64::MAX)
-        .await
-        .expect("events");
-    assert!(
-        events.iter().any(|entry| matches!(
-            &entry.event,
-            ServerEvent::ThreadRenamed { thread } if thread.title == "Manual title"
-        )),
-        "a thread_renamed event must be persisted"
-    );
-
-    rig.send("title-after-lock", "another turn after rename", None)
-        .await;
-    for _ in 0..20 {
-        let _ = rig.handle.run_outbox_once().await.expect("outbox pass");
-        tokio::time::sleep(Duration::from_millis(20)).await;
-    }
     assert_eq!(
-        rig.storage
-            .get_thread(&rig.tid)
-            .await
-            .expect("thread lookup")
-            .expect("thread exists")
-            .title,
-        "Manual title",
-        "a manual title must survive later title generation"
+        thread.title, "Manual title",
+        "a manual rename must keep later provider titles out"
     );
     rig.handle.shutdown().await;
 }
 
 #[tokio::test]
-async fn gen_title_falls_back_to_first_message_on_provider_error() {
+async fn later_provider_title_replaces_earlier_provider_title() {
     let rig = HandoffRig::new(fast_runtime_config()).await;
-    rig.codex.queue_lightweight(Err("down".to_owned()));
-    let first_line = "Fallback title from first line";
-    let first = rig
-        .send(
-            "title-error-first",
-            &format!("{first_line}\nsecond line"),
-            None,
-        )
-        .await;
+    rig.codex.queue_turn(title_script("First native title"));
+    let first = rig.send("title-first", "first native turn", None).await;
     assert_eq!(first.status, CommandStatus::Accepted);
-    let storage = rig.storage.clone();
-    let tid = rig.tid.clone();
-    let expected = first_line.to_owned();
     assert!(
-        wait_until(move || {
-            let storage = storage.clone();
-            let tid = tid.clone();
-            let expected = expected.clone();
-            async move {
-                storage
-                    .get_thread(&tid)
-                    .await
-                    .ok()
-                    .flatten()
-                    .is_some_and(|thread| thread.title.contains(&expected))
-            }
-        })
-        .await,
-        "the derived first line must become the title when the fast model fails"
+        wait_for_title(&rig, "First native title").await,
+        "the first provider title must apply"
+    );
+
+    rig.codex
+        .queue_turn(title_script("Second   native\ntitle line two"));
+    let second = rig.send("title-second", "second native turn", None).await;
+    assert_eq!(second.status, CommandStatus::Accepted);
+    assert!(
+        wait_for_title(&rig, "Second native").await,
+        "an unlocked thread must keep only the newest provider title"
     );
     rig.handle.shutdown().await;
+}
+
+#[tokio::test]
+async fn empty_provider_title_keeps_the_current_title() {
+    let rig = HandoffRig::new(fast_runtime_config()).await;
+    rig.codex.queue_turn(title_script("Kept title"));
+    let first = rig.send("title-first", "first native turn", None).await;
+    assert_eq!(first.status, CommandStatus::Accepted);
+    assert!(
+        wait_for_title(&rig, "Kept title").await,
+        "the first provider title must apply"
+    );
+
+    rig.codex.queue_turn(title_script("  \n\t "));
+    let second = rig.send("title-empty", "second native turn", None).await;
+    assert_eq!(second.status, CommandStatus::Accepted);
+    let turn_id = second.data["turn_id"].as_str().expect("turn id").to_owned();
+    assert!(
+        wait_for_turn_completion(&rig.storage, &turn_id).await,
+        "the empty-title turn must finish"
+    );
+    let thread = rig
+        .storage
+        .get_thread(&rig.tid)
+        .await
+        .expect("thread lookup")
+        .expect("thread exists");
+    assert_eq!(
+        thread.title, "Kept title",
+        "an empty provider title must not clear the current title"
+    );
+    rig.handle.shutdown().await;
+}
+
+#[tokio::test]
+async fn untitled_thread_keeps_new_thread_placeholder() {
+    let dir = tempfile::tempdir().expect("temp dir");
+    let provider = Arc::new(MockProvider::new("codex", caps(true, true, true)));
+    let (storage, handle) =
+        runtime_with_config(dir.path(), vec![provider], fast_runtime_config()).await;
+    let pid = project(&storage).await;
+    let response = handle
+        .submit(envelope(
+            "empty-title-create",
+            Command::ThreadCreate(ThreadCreateParams {
+                project_id: pid,
+                title: String::new(),
+                provider: "codex".to_owned(),
+                model: "model-a".to_owned(),
+                reasoning_effort: None,
+                permission_mode: PermissionMode::Supervised,
+                interaction_mode: InteractionMode::Normal,
+                workspace_mode: None,
+            }),
+        ))
+        .await
+        .expect("thread create");
+    assert_eq!(response.status, CommandStatus::Accepted);
+    assert_eq!(response.data["title"], "New Thread");
+    let thread_id = response.data["thread_id"]
+        .as_str()
+        .expect("thread id")
+        .to_owned();
+    let thread = storage
+        .get_thread(&thread_id)
+        .await
+        .expect("thread lookup")
+        .expect("thread exists");
+    assert_eq!(thread.title, "New Thread");
+
+    let submitted = handle
+        .submit(envelope(
+            "empty-title-message",
+            message(
+                &thread_id,
+                "first prompt without a provider title",
+                DispatchMode::StartImmediately,
+                DeliveryIntent::Auto,
+                None,
+                None,
+                None,
+            ),
+        ))
+        .await
+        .expect("message submit");
+    assert_eq!(submitted.status, CommandStatus::Accepted);
+    let turn_id = submitted.data["turn_id"]
+        .as_str()
+        .expect("turn id")
+        .to_owned();
+    assert!(
+        wait_for_turn_completion(&storage, &turn_id).await,
+        "the first turn must complete"
+    );
+    let thread = storage
+        .get_thread(&thread_id)
+        .await
+        .expect("thread lookup")
+        .expect("thread exists");
+    assert_eq!(
+        thread.title, "New Thread",
+        "the first prompt must not become the title"
+    );
+    handle.shutdown().await;
 }
 
 #[tokio::test]

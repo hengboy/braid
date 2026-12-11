@@ -984,11 +984,24 @@ async fn apply_update(
                 }
             }
         }
+        SessionUpdate::SessionInfoUpdate(info) => {
+            if let Some(title) = info.title.value() {
+                let title = title.trim();
+                if !title.is_empty() {
+                    send(
+                        tx,
+                        NormalizedAgentEvent::TitleSuggested {
+                            title: title.to_owned(),
+                        },
+                    )
+                    .await;
+                }
+            }
+        }
         SessionUpdate::UsageUpdate(_)
         | SessionUpdate::AvailableCommandsUpdate(_)
         | SessionUpdate::CurrentModeUpdate(_)
-        | SessionUpdate::ConfigOptionUpdate(_)
-        | SessionUpdate::SessionInfoUpdate(_) => {
+        | SessionUpdate::ConfigOptionUpdate(_) => {
             // Valid ACP session-state notifications; acknowledged without emitting noise.
         }
         _ => {}

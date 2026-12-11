@@ -1303,8 +1303,8 @@ async fn ws_message_submit_forwards_client_command_id_and_is_idempotent() {
     );
     assert_eq!(first["status"], json!("accepted"));
 
-    // Let the turn and its background title effect settle before taking the baseline, so the
-    // comparison measures only what the retry itself commits.
+    // Let the turn settle before taking the baseline, so the comparison measures only what the
+    // retry itself commits. A completed turn never rewrites a title from its prompt text.
     assert!(
         wait_until(|| async {
             let turns = r.storage.list_turns(&r.thread_id).await.unwrap_or_default();
@@ -1314,11 +1314,11 @@ async fn ws_message_submit_forwards_client_command_id_and_is_idempotent() {
                 .await
                 .ok()
                 .flatten()
-                .is_some_and(|thread| thread.title == "dedupe me");
+                .is_some_and(|thread| thread.title == "Draft");
             turns.len() == 1 && turns[0].status == TurnStatus::Completed && titled
         })
         .await,
-        "the first submit must persist one completed turn and generate its title"
+        "the first submit must persist one completed turn and keep its existing title"
     );
 
     let turns_before = r.storage.list_turns(&r.thread_id).await.expect("turns");

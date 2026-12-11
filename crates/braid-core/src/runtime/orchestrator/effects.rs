@@ -1,16 +1,13 @@
 use super::*;
 
-/// Outbox effect that derives a thread's title from its first message.
+/// Outbox effect that derives a thread's title from its first completed assistant reply.
 ///
-/// The thread's own provider is asked for a title with its fast model, bounded by the configured
-/// generation timeout. A locked title skips the model entirely, and an unavailable or failing model
-/// falls back to the derived first line.
+/// A locked or already-titled thread skips the derivation entirely, and the rename may only replace
+/// the `New Thread` placeholder, so a native or manual title that lands first always wins.
 pub(super) struct GenTitleHandler {
     pub(super) handle: tokio::runtime::Handle,
     pub(super) storage: Storage,
-    pub(super) providers: Arc<dyn ProviderRegistry>,
     pub(super) requests: mpsc::Sender<RuntimeRequest>,
-    pub(super) timeout: Duration,
 }
 
 impl EffectHandler for GenTitleHandler {
@@ -26,9 +23,7 @@ impl EffectHandler for GenTitleHandler {
             .unwrap_or_default()
             .to_owned();
         let storage = self.storage.clone();
-        let providers = self.providers.clone();
         let requests = self.requests.clone();
-        let timeout = self.timeout;
         // The actor owns the projection write, the committed event and its broadcast, so the
         // handler only asks for the rename and waits for that transaction to finish.
         self.handle.block_on(async move {
@@ -46,15 +41,20 @@ impl EffectHandler for GenTitleHandler {
             {
                 return Ok(());
             }
-            let adapter = providers.get(&thread.provider);
-            let (title, _source) =
-                handoff::generate_title(adapter.as_deref(), &text, timeout).await;
+            if thread.title != super::NEW_THREAD_TITLE {
+                return Ok(());
+            }
+            let title = handoff::derive_title(&text);
+            if title.is_empty() {
+                return Ok(());
+            }
             let (reply, response) = oneshot::channel();
             requests
                 .send(RuntimeRequest::RenameThread {
                     thread_id,
                     title,
                     auto: true,
+                    expected_title: Some(super::NEW_THREAD_TITLE.to_owned()),
                     reply,
                 })
                 .await

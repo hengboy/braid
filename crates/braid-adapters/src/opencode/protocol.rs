@@ -386,6 +386,29 @@ pub fn translate(frame: &Value, session_id: &str) -> Option<NormalizedAgentEvent
     })
 }
 
+/// Reads the new title a `session.renamed` frame names, with the session it belongs to.
+///
+/// The server broadcasts a rename of any session on the same stream, so the caller must compare the
+/// returned session id with its own before publishing the title. A blank id or title is not a
+/// usable rename.
+pub fn title_updated(frame: &Value) -> Option<(String, String)> {
+    if frame.get("type").and_then(Value::as_str) != Some("session.renamed") {
+        return None;
+    }
+    let data = frame.get("data")?;
+    let session_id = non_blank(data.get("sessionID"))?;
+    let title = non_blank(data.get("title"))?;
+    Some((session_id.to_owned(), title.to_owned()))
+}
+
+/// Reads the title a `GET /api/session/{id}` answer carries.
+///
+/// The answer wraps the session in a `data` envelope, so only `data.title` names a title; an absent
+/// or blank title yields `None`.
+pub fn session_title_of(response: &Value) -> Option<String> {
+    non_blank(response.get("data").and_then(|data| data.get("title"))).map(str::to_owned)
+}
+
 /// The provider session a standard v2 frame names in its payload.
 pub fn frame_session(frame: &Value) -> Option<&str> {
     frame

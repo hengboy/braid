@@ -292,20 +292,33 @@ impl Actor {
     ///
     /// The reply is sent by the caller only after this returns, so a title change reaches the event
     /// stream before the effect that produced it is marked done. An automatic rename leaves a
-    /// locked title untouched: the lock is checked inside the same transaction that would rewrite
-    /// it, so a manual rename that commits first always wins.
+    /// locked title untouched and skips a title that already matches: the lock and the current
+    /// title are read inside the same transaction that would rewrite it, so a manual rename that
+    /// commits first always wins. An `expected_title` additionally bounds an automatic rename to a
+    /// thread that still carries that title, which keeps a generated title from replacing one that
+    /// arrived first.
     pub(super) async fn rename_thread(
         &self,
         thread_id: String,
         title: String,
         auto: bool,
+        expected_title: Option<String>,
     ) -> Result<(), CoreError> {
+        let title = if auto { title.trim().to_owned() } else { title };
         let now = crate::now_ms();
         let mut transaction = self.storage.write_pool().begin().await?;
         let mut thread = load_thread(&mut transaction, &thread_id)
             .await?
             .ok_or(CoreError::NotFound)?;
+        if let Some(expected) = expected_title.as_deref()
+            && thread.title != expected
+        {
+            return Ok(());
+        }
         if auto && title_is_locked(&mut transaction, &thread_id).await? {
+            return Ok(());
+        }
+        if auto && title == thread.title {
             return Ok(());
         }
         sqlx::query("UPDATE proj_threads SET title = ?, updated_at = ? WHERE thread_id = ?")
@@ -378,6 +391,13 @@ impl Actor {
         let use_worktree = requested_worktree && hidden == 0;
 
         let thread_id = uuid::Uuid::now_v7().to_string();
+        // A provider title or a locally derived reply title replaces this placeholder; until one
+        // exists the thread keeps the literal placeholder instead of the user's first prompt.
+        let title = if params.title.trim().is_empty() {
+            super::NEW_THREAD_TITLE.to_owned()
+        } else {
+            params.title.clone()
+        };
         let mut created_workspace: Option<Workspace> = None;
         let workspace_id = if use_worktree {
             let workspace_id = uuid::Uuid::now_v7().to_string();
@@ -437,7 +457,7 @@ impl Actor {
             thread_id,
             project_id: params.project_id,
             workspace_id,
-            title: params.title,
+            title,
             status: ThreadStatus::Idle,
             provider: params.provider,
             provider_session_id: None,

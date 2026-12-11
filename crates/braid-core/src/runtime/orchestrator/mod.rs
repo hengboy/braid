@@ -79,7 +79,9 @@ mod workspaces;
 
 /// Lease held by the runtime's own outbox worker.
 const OUTBOX_LEASE: Duration = Duration::from_secs(30);
-/// Retry budget of a title derivation.
+/// Placeholder every thread carries until a provider reports or generates a title.
+const NEW_THREAD_TITLE: &str = "New Thread";
+/// Retry budget of a title generation.
 const TITLE_RETRIES: u32 = 3;
 /// Retry budget of one pull request stack refresh.
 const PR_SYNC_RETRIES: u32 = 3;
@@ -138,9 +140,7 @@ impl Runtime {
             Arc::new(GenTitleHandler {
                 handle: tokio::runtime::Handle::current(),
                 storage: storage.clone(),
-                providers: providers.clone(),
                 requests: tx.clone(),
-                timeout: config.lightweight_generation_timeout,
             }),
         );
         let ports = Arc::new(ports);
@@ -487,6 +487,8 @@ enum RuntimeRequest {
         title: String,
         /// Automatic renames honour a locked title; an explicit rename always applies.
         auto: bool,
+        /// When set, an automatic rename applies only while the thread still has this title.
+        expected_title: Option<String>,
         reply: oneshot::Sender<Result<(), CoreError>>,
     },
     /// Persist one captured turn checkpoint, link its turn and publish the result.
@@ -685,9 +687,12 @@ impl Actor {
                     thread_id,
                     title,
                     auto,
+                    expected_title,
                     reply,
                 } => {
-                    let result = self.rename_thread(thread_id, title, auto).await;
+                    let result = self
+                        .rename_thread(thread_id, title, auto, expected_title)
+                        .await;
                     let _ = reply.send(result);
                 }
                 RuntimeRequest::PersistCheckpoint {
@@ -1097,71 +1102,57 @@ impl Actor {
         event: &ServerEvent,
         _now: i64,
     ) -> Result<(), CoreError> {
-        match event {
-            // The first turn is the only one that derives a title, exactly as the old direct call
-            // did on the message-submit path.
-            ServerEvent::TurnStarted { turn } if turn.ordinal == 1 => {
-                // A promoted first turn after a restart must not derive a second title when the
-                // first delivery already ran. Any row with this dedupe key counts as delivered.
-                let already: Option<String> = sqlx::query_scalar(
-                    "SELECT effect_id FROM outbox_effects \
-                     WHERE effect_type = 'gen_title' AND dedupe_key = ? LIMIT 1",
+        // A completed turn captures one checkpoint and refreshes the pull-request stack unless the
+        // thread belongs to the hidden No Project space. The first completed turn also supplies the
+        // text for a locally derived title at zero token cost.
+        let ServerEvent::TurnCompleted { turn } = event else {
+            return Ok(());
+        };
+        if turn.ordinal == 1 {
+            self.outbox
+                .enqueue_in_tx(
+                    transaction,
+                    "gen_title",
+                    Some(&turn.thread_id),
+                    json!({
+                        "thread_id": turn.thread_id.clone(),
+                        "text": turn.assistant_message.clone().unwrap_or_default(),
+                    }),
+                    TITLE_RETRIES,
                 )
-                .bind(&turn.thread_id)
-                .fetch_optional(&mut **transaction)
                 .await?;
-                if already.is_none() {
-                    self.outbox
-                        .enqueue_in_tx(
-                            transaction,
-                            "gen_title",
-                            Some(&turn.thread_id),
-                            json!({
-                                "thread_id": turn.thread_id.clone(),
-                                "text": turn.user_message.text.clone(),
-                            }),
-                            TITLE_RETRIES,
-                        )
-                        .await?;
-                }
-            }
-            // A completed turn captures one checkpoint and refreshes the pull-request stack unless
-            // the thread belongs to the hidden No Project space.
-            ServerEvent::TurnCompleted { turn } => {
-                let hidden_project: i64 = sqlx::query_scalar(
-                    "SELECT p.hidden FROM proj_threads t \
-                     JOIN proj_projects p ON p.project_id = t.project_id WHERE t.thread_id = ?",
+        }
+        let hidden_project: i64 = sqlx::query_scalar(
+            "SELECT p.hidden FROM proj_threads t \
+             JOIN proj_projects p ON p.project_id = t.project_id WHERE t.thread_id = ?",
+        )
+        .bind(&turn.thread_id)
+        .fetch_optional(&mut **transaction)
+        .await?
+        .unwrap_or(0);
+        if hidden_project == 0 {
+            self.outbox
+                .enqueue_in_tx(
+                    transaction,
+                    "create_checkpoint",
+                    Some(&turn.turn_id),
+                    json!({
+                        "thread_id": turn.thread_id.clone(),
+                        "turn_id": turn.turn_id.clone(),
+                        "checkpoint_id": uuid::Uuid::now_v7().to_string(),
+                    }),
+                    3,
                 )
-                .bind(&turn.thread_id)
-                .fetch_optional(&mut **transaction)
-                .await?
-                .unwrap_or(0);
-                if hidden_project == 0 {
-                    self.outbox
-                        .enqueue_in_tx(
-                            transaction,
-                            "create_checkpoint",
-                            Some(&turn.turn_id),
-                            json!({
-                                "thread_id": turn.thread_id.clone(),
-                                "turn_id": turn.turn_id.clone(),
-                                "checkpoint_id": uuid::Uuid::now_v7().to_string(),
-                            }),
-                            3,
-                        )
-                        .await?;
-                    self.outbox
-                        .enqueue_in_tx(
-                            transaction,
-                            "sync_pr",
-                            Some(&format!("thread:{}", turn.thread_id)),
-                            json!({ "thread_id": turn.thread_id.clone() }),
-                            PR_SYNC_RETRIES,
-                        )
-                        .await?;
-                }
-            }
-            _ => {}
+                .await?;
+            self.outbox
+                .enqueue_in_tx(
+                    transaction,
+                    "sync_pr",
+                    Some(&format!("thread:{}", turn.thread_id)),
+                    json!({ "thread_id": turn.thread_id.clone() }),
+                    PR_SYNC_RETRIES,
+                )
+                .await?;
         }
         Ok(())
     }

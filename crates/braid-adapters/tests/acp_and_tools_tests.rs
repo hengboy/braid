@@ -73,6 +73,29 @@ fn compaction_fixture(dir: &Path) -> PathBuf {
     path
 }
 
+/// Writes a temporary copy of the fake agent that reports one provider title, one empty title and
+/// one title-less `session_info_update`. The checked-in fixture stays untouched.
+fn title_fixture(dir: &Path) -> PathBuf {
+    let source = std::fs::read_to_string(fixture()).expect("read fake acp agent");
+    let anchor = r#"    update({
+      sessionUpdate: "agent_message_chunk",
+      content: { type: "text", text: "hello from acp" },
+    });"#;
+    assert!(source.contains(anchor), "fixture chunk anchor changed");
+    let patched = source.replace(
+        anchor,
+        &format!(
+            "{anchor}\n    update({{\n      sessionUpdate: \"session_info_update\",\n      \
+             title: \"ACP session title\",\n    }});\n    \
+             update({{ sessionUpdate: \"session_info_update\", title: \"\" }});\n    \
+             update({{ sessionUpdate: \"session_info_update\" }});"
+        ),
+    );
+    let path = dir.join("fake_acp_title.mjs");
+    std::fs::write(&path, patched).expect("write title fixture");
+    path
+}
+
 fn log_lines(path: &Path) -> Vec<Value> {
     let content = std::fs::read_to_string(path)
         .unwrap_or_else(|error| panic!("read log {}: {error}", path.display()));
@@ -289,6 +312,34 @@ async fn compaction_update_frames_normalize_to_shared_compaction_events() {
         compactions[1]["reason"],
         json!("summary model unavailable"),
         "a failed ACP compaction keeps its error text"
+    );
+}
+
+#[tokio::test]
+async fn session_info_update_title_normalizes_to_title_suggested() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let log = dir.path().join("title.log");
+    let script = title_fixture(dir.path());
+    let acp = AcpAdapter::new(
+        "acp-fake",
+        AcpAgentConfig {
+            agent_id: "fake-acp".to_owned(),
+            command: "node".to_owned(),
+            args: vec![script.to_string_lossy().into_owned()],
+        },
+    );
+    let (_handle, events) = turn_with(&acp, ctx(dir.path(), &log), Some(approved())).await;
+    let titles: Vec<String> = events
+        .iter()
+        .filter_map(|event| match event {
+            NormalizedAgentEvent::TitleSuggested { title } => Some(title.clone()),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(
+        titles,
+        vec!["ACP session title".to_owned()],
+        "only the non-empty ACP title must normalize: {events:?}"
     );
 }
 

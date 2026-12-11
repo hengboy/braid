@@ -60,6 +60,40 @@ fn compaction_fixture(dir: &Path) -> PathBuf {
     path
 }
 
+/// Writes a temporary copy of the fake app-server whose thread reply also carries `thread.name`.
+/// The checked-in fixture stays untouched.
+fn titled_thread_fixture(dir: &Path, name: &str) -> PathBuf {
+    let source = std::fs::read_to_string(fixture()).expect("read fake codex app-server");
+    let anchor = r#"        thread: { id: THREAD_ID, sessionId: SESSION_ID },"#;
+    assert!(
+        source.contains(anchor),
+        "fixture thread reply anchor changed"
+    );
+    let patched = source.replace(
+        anchor,
+        &format!("        thread: {{ id: THREAD_ID, sessionId: SESSION_ID, name: {name:?} }},"),
+    );
+    let path = dir.join("fake_codex_titled.mjs");
+    std::fs::write(&path, patched).expect("write titled fixture");
+    path
+}
+
+/// Writes a temporary copy of the fake app-server that also emits the given
+/// `thread/name/updated` notifications after the turn starts.
+fn rename_fixture(dir: &Path, tag: &str, notifications: &[&str]) -> PathBuf {
+    let source = std::fs::read_to_string(fixture()).expect("read fake codex app-server");
+    let anchor = r#"  notify("turn/started", { threadId: THREAD_ID });"#;
+    assert!(source.contains(anchor), "fixture turn start anchor changed");
+    let extra: String = notifications
+        .iter()
+        .map(|params| format!("\n  notify(\"thread/name/updated\", {params});"))
+        .collect();
+    let patched = source.replace(anchor, &format!("{anchor}{extra}"));
+    let path = dir.join(format!("fake_codex_rename_{tag}.mjs"));
+    std::fs::write(&path, patched).expect("write rename fixture");
+    path
+}
+
 fn ctx(dir: &Path, session: Option<&str>) -> TurnContext {
     TurnContext {
         thread_id: "thread-test".into(),
@@ -137,6 +171,30 @@ async fn collect_for(
             Ok(None) | Err(_) => return,
         }
     }
+}
+
+/// Drains events up to the turn's terminal event so their order can be asserted afterwards.
+async fn collect_until_completed(
+    rx: &mut Receiver<NormalizedAgentEvent>,
+) -> Vec<NormalizedAgentEvent> {
+    let mut events = Vec::new();
+    let deadline = Instant::now() + Duration::from_secs(10);
+    loop {
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        let event = timeout(remaining, rx.recv())
+            .await
+            .expect("the turn reaches its terminal event")
+            .expect("the event channel stays open");
+        let terminal = matches!(
+            event,
+            NormalizedAgentEvent::TurnCompleted { .. } | NormalizedAgentEvent::TurnFailed { .. }
+        );
+        events.push(event);
+        if terminal {
+            break;
+        }
+    }
+    events
 }
 
 fn log_frames(path: &Path) -> Vec<Value> {
@@ -481,6 +539,95 @@ async fn two_turns_on_one_thread_resume_with_the_wire_thread_id() {
     assert_eq!(
         resume_count, 1,
         "only the second turn should resume a thread"
+    );
+}
+
+// A thread that already carries a name reports it on `thread/start`; Braid reads it as the native
+// title without ever writing one back.
+#[tokio::test]
+async fn thread_name_on_thread_start_emits_title_before_turn_started() {
+    let dir = temp_dir("native-title");
+    let log = dir.join("frames.log");
+    let script = titled_thread_fixture(&dir, "Codex native title");
+    let adapter = CodexAdapter::with_command("node", vec![script.to_string_lossy().into_owned()])
+        .with_env("FAKE_CODEX_LOG", log.to_string_lossy().into_owned());
+    let (_handle, mut rx) = start(&adapter, &dir, None).await;
+
+    let events = collect_until_completed(&mut rx).await;
+    let title = events
+        .iter()
+        .position(|event| {
+            matches!(
+                event,
+                NormalizedAgentEvent::TitleSuggested { title } if title == "Codex native title"
+            )
+        })
+        .unwrap_or_else(|| panic!("thread.name must emit TitleSuggested: {events:?}"));
+    let started = events
+        .iter()
+        .position(|event| matches!(event, NormalizedAgentEvent::TurnStarted { .. }))
+        .expect("TurnStarted should arrive");
+    let completed = events
+        .iter()
+        .position(|event| matches!(event, NormalizedAgentEvent::TurnCompleted { .. }))
+        .expect("TurnCompleted should arrive");
+    assert!(
+        title < started,
+        "TitleSuggested must precede TurnStarted: {events:?}"
+    );
+    assert!(
+        title < completed,
+        "TitleSuggested must precede TurnCompleted: {events:?}"
+    );
+}
+
+// `thread/name/updated` carries the rename the user made in Codex itself.
+#[tokio::test]
+async fn thread_name_updated_notification_emits_title_during_the_turn() {
+    let dir = temp_dir("native-title-update");
+    let log = dir.join("frames.log");
+    let script = rename_fixture(
+        &dir,
+        "title",
+        &[r#"{ threadId: THREAD_ID, threadName: "Renamed in Codex" }"#],
+    );
+    let adapter = CodexAdapter::with_command("node", vec![script.to_string_lossy().into_owned()])
+        .with_env("FAKE_CODEX_LOG", log.to_string_lossy().into_owned());
+    let (_handle, mut rx) = start(&adapter, &dir, None).await;
+
+    let events = collect_until_completed(&mut rx).await;
+    assert!(
+        events.iter().any(|event| matches!(
+            event,
+            NormalizedAgentEvent::TitleSuggested { title } if title == "Renamed in Codex"
+        )),
+        "thread/name/updated must emit TitleSuggested: {events:?}"
+    );
+}
+
+// Only a rename of the turn's own thread with a non-empty name becomes a title.
+#[tokio::test]
+async fn thread_name_of_another_thread_or_an_empty_name_emits_no_title() {
+    let dir = temp_dir("native-title-negative");
+    let log = dir.join("frames.log");
+    let script = rename_fixture(
+        &dir,
+        "negative",
+        &[
+            r#"{ threadId: "thread-other", threadName: "Another thread" }"#,
+            r#"{ threadId: THREAD_ID, threadName: "" }"#,
+        ],
+    );
+    let adapter = CodexAdapter::with_command("node", vec![script.to_string_lossy().into_owned()])
+        .with_env("FAKE_CODEX_LOG", log.to_string_lossy().into_owned());
+    let (_handle, mut rx) = start(&adapter, &dir, None).await;
+
+    let events = collect_until_completed(&mut rx).await;
+    assert!(
+        !events
+            .iter()
+            .any(|event| matches!(event, NormalizedAgentEvent::TitleSuggested { .. })),
+        "a foreign thread name or an empty name must not emit a title: {events:?}"
     );
 }
 

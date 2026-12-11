@@ -1355,67 +1355,101 @@ async fn auth_aborted_waiting_approval_turn_persists_output_and_releases_waiters
     rig.handle.shutdown().await;
 }
 
-// AC-003: the first accepted message puts its gen_title effect in the committed state before the
-// command returns; a rejected message and later messages on the same thread add nothing.
+// The first completed message commits exactly one title derivation; a rejected message and later
+// messages on the same thread add nothing. The effect is scheduled by the completed turn, not by
+// its start, so nothing exists before the turn finishes.
 #[tokio::test]
-async fn first_message_commits_exactly_one_gen_title_effect() {
-    let rig = Rig::new_background(caps(true, true, true), Some(gated())).await;
+async fn first_completed_message_commits_exactly_one_gen_title_effect() {
+    let script = MockTurnScript {
+        gate_start: true,
+        events: vec![NormalizedAgentEvent::TextDelta {
+            text: "Derived assistant reply for the title".to_owned(),
+        }],
+        ..Default::default()
+    };
+    let rig = Rig::new_background(caps(true, true, true), Some(script)).await;
     let rejected = rig.send("outbox-empty", "   ").await;
     assert_eq!(rejected.status, CommandStatus::Rejected);
     assert!(gen_title_payloads(&rig.storage).await.is_empty());
 
-    let text = "Derive this title\nsecond line is not part of it";
-    let accepted = rig.send("outbox-first", text).await;
+    let accepted = rig
+        .send(
+            "outbox-first",
+            "Derive this title\nsecond line is not part of it",
+        )
+        .await;
     assert_eq!(accepted.status, CommandStatus::Accepted);
+    assert!(
+        gen_title_payloads(&rig.storage).await.is_empty(),
+        "title derivation waits for the first turn to complete"
+    );
+
+    let second = rig.queue("outbox-second", "a later message").await;
+    assert_eq!(second.status, CommandStatus::Accepted);
+    let first_turn = accepted.data["turn_id"]
+        .as_str()
+        .expect("turn id")
+        .to_owned();
+    rig.provider.release_start();
+    assert!(rig.status(&first_turn, TurnStatus::Completed).await);
+
     let payloads = gen_title_payloads(&rig.storage).await;
     assert_eq!(
         payloads.len(),
         1,
-        "the first message must leave exactly one gen_title effect without any manual outbox pass"
+        "the first completed message must leave exactly one gen_title effect"
     );
     assert_eq!(payloads[0]["thread_id"].as_str(), Some(rig.tid.as_str()));
-    assert_eq!(payloads[0]["text"].as_str(), Some(text));
-
-    let second = rig.queue("outbox-second", "a later message").await;
-    assert_eq!(second.status, CommandStatus::Accepted);
     assert_eq!(
-        gen_title_payloads(&rig.storage).await.len(),
-        1,
-        "a second message on the same thread must not enqueue another gen_title"
+        payloads[0]["text"].as_str(),
+        Some("Derived assistant reply for the title")
+    );
+    let thread = rig
+        .storage
+        .get_thread(&rig.tid)
+        .await
+        .expect("thread lookup")
+        .expect("thread exists");
+    assert_eq!(
+        thread.title, "Draft",
+        "the first prompt must not become the title"
     );
     rig.handle.shutdown().await;
 }
 
-// AC-003: the runtime polls outbox effects itself and publishes the derived title on the thread
-// stream; no test code calls run_outbox_once.
+// A provider-suggested title reaches the thread stream through the runtime's own background
+// path: no test code calls run_outbox_once and no model generates the title.
 #[tokio::test]
-async fn background_outbox_derives_and_broadcasts_thread_title() {
-    let rig = Rig::new_background(caps(true, true, true), Some(gated())).await;
-    let first_line = "Automatic title from first message";
+async fn provider_title_is_broadcast_on_the_thread_stream() {
+    let script = MockTurnScript {
+        events: vec![NormalizedAgentEvent::TitleSuggested {
+            title: "Provider session title".to_owned(),
+        }],
+        ..Default::default()
+    };
+    let rig = Rig::new_background(caps(true, true, true), Some(script)).await;
     let accepted = rig
-        .send("bg-title-first", &format!("{first_line}\nsecond line"))
+        .send("bg-title-first", "Fix the flaky checkpoint tests please")
         .await;
     assert_eq!(accepted.status, CommandStatus::Accepted);
 
     let storage = rig.storage.clone();
     let tid = rig.tid.clone();
-    let expected = first_line.to_owned();
     assert!(
         wait_until(move || {
             let storage = storage.clone();
             let tid = tid.clone();
-            let expected = expected.clone();
             async move {
                 storage
                     .get_thread(&tid)
                     .await
                     .ok()
                     .flatten()
-                    .is_some_and(|thread| thread.title == expected)
+                    .is_some_and(|thread| thread.title == "Provider session title")
             }
         })
         .await,
-        "the background outbox must update the persisted title without a manual outbox pass"
+        "the background runtime must persist the provider title without a manual outbox pass"
     );
     let events = rig
         .storage
@@ -1427,11 +1461,11 @@ async fn background_outbox_derives_and_broadcasts_thread_title() {
             .iter()
             .filter(|entry| matches!(
                 &entry.event,
-                ServerEvent::ThreadUpdated { thread } if thread.title.as_str() == first_line
+                ServerEvent::ThreadUpdated { thread } if thread.title == "Provider session title"
             ))
             .count(),
         1,
-        "the committed thread stream must carry one thread_updated with the derived title"
+        "the committed thread stream must carry one thread_updated with the provider title"
     );
     rig.handle.shutdown().await;
 }
