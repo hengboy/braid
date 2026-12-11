@@ -14,16 +14,21 @@ export const ARCHIVED_PAGE_SIZE = 25;
 export type ProjectGroup = {
   projectId: string;
   name: string;
-  /** Every non-archived, non-working thread of the project, pinned then newest first. */
+  /** Every non-archived, non-pinned, non-working thread of the project, newest first. */
   threads: Thread[];
   /** Number of listed rows, matching `threads.length`. */
   count: number;
   statusDot: StatusDot;
 };
 
-/** Project groups plus the global working and archived lists. */
+/** Project groups plus the global pinned, working and archived lists. */
 export type ProjectGroups = {
   groups: ProjectGroup[];
+  /**
+   * Pinned conversations that left their project group for the one global
+   * Pinned section, newest pin first.
+   */
+  pinned: Thread[];
   /**
    * Conversations that left their project group for the Working section, newest
    * first: in-flight runs and restart-interrupted runs.
@@ -141,24 +146,13 @@ export function newestFirst(threads: Thread[]): Thread[] {
 }
 
 /**
- * Orders a project group's active threads with pinned conversations first
- * (newest pin first), followed by unpinned conversations newest activity first.
+ * Orders the one global Pinned list with the newest pin first, then newest
+ * activity for rows that share a pin timestamp.
  */
-export function orderGroupThreads(threads: Thread[]): Thread[] {
+export function orderPinnedThreads(threads: Thread[]): Thread[] {
   return [...threads].sort((left, right) => {
-    const leftPinned = left.pinned_at !== null && left.pinned_at !== undefined;
-    const rightPinned =
-      right.pinned_at !== null && right.pinned_at !== undefined;
-    if (leftPinned !== rightPinned) {
-      return leftPinned ? -1 : 1;
-    }
-    if (leftPinned && rightPinned) {
-      const pinDiff = (right.pinned_at ?? 0) - (left.pinned_at ?? 0);
-      if (pinDiff !== 0) {
-        return pinDiff;
-      }
-    }
-    return right.updated_at - left.updated_at;
+    const pinDiff = (right.pinned_at ?? 0) - (left.pinned_at ?? 0);
+    return pinDiff !== 0 ? pinDiff : right.updated_at - left.updated_at;
   });
 }
 
@@ -278,7 +272,7 @@ function projectGroup(
   return {
     projectId,
     name,
-    threads: orderGroupThreads(rows),
+    threads: newestFirst(rows),
     count: rows.length,
     statusDot: highestPriorityDot(rows),
   };
@@ -287,20 +281,26 @@ function projectGroup(
 /**
  * Groups every visible project in display order, including projects with no
  * listed conversations. Archived rows leave their project for one global
- * archived list; an in-flight row and a restart-interrupted row leave their
- * project for one global working list, and No Project sorts last.
+ * archived list, pinned rows leave their project for one top-most pinned list,
+ * an in-flight row and a restart-interrupted row leave their project for one
+ * global working list, and No Project sorts last.
  */
 export function buildProjectGroups(
   projects: Project[],
   threads: Thread[],
 ): ProjectGroups {
   const byProject = new Map<string, Thread[]>();
+  const pinned: Thread[] = [];
   const working: Thread[] = [];
   const archived: Thread[] = [];
 
   for (const thread of threads) {
     if (thread.archived_at !== null && thread.archived_at !== undefined) {
       archived.push(thread);
+      continue;
+    }
+    if (thread.pinned_at !== null && thread.pinned_at !== undefined) {
+      pinned.push(thread);
       continue;
     }
     if (isWorkingSectionStatus(thread.status)) {
@@ -335,6 +335,7 @@ export function buildProjectGroups(
 
   return {
     groups,
+    pinned: orderPinnedThreads(pinned),
     working: newestFirst(working),
     archived: newestFirst(archived),
   };

@@ -1439,7 +1439,7 @@ async function runPureBrowserProfile({
     console.log("PASS pure-browser-project-filter-and-no-project-visibility");
 
     // The default view is project-grouped: one header per project, No Project
-    // last, no flat Active/Pinned/Working sections and no View options control.
+    // last, no flat Active/Working sections and no View options control.
     await page.waitForFunction(
       () => document.querySelectorAll("[data-folder-header]").length >= 2,
       undefined,
@@ -1450,7 +1450,7 @@ async function runPureBrowserProfile({
       (await folderHeaders.last().getAttribute("aria-label")) === "No Project",
       "The project-grouped sidebar must place No Project last.",
     );
-    for (const old of ["Active", "Pinned", "Working"]) {
+    for (const old of ["Active", "Working"]) {
       check(
         (await page.locator(`section[aria-label="${old}"]`).count()) === 0,
         `The removed ${old} section must not render.`,
@@ -1722,9 +1722,16 @@ async function runPureBrowserProfile({
         `[data-thread-card][aria-label=${JSON.stringify(alphaTitle)}][data-pinned="true"]`,
       )
       .waitFor({ state: "attached", timeout: DEFAULT_TIMEOUT });
+    const pinnedSection = page.locator('section[aria-label="Pinned"]');
     check(
-      (await page.locator('section[aria-label="Pinned"]').count()) === 0,
-      "Pinning a row must not create a Pinned section header.",
+      (await pinnedSection.count()) === 1,
+      "Pinning a row must create the one Pinned section.",
+    );
+    check(
+      (await pinnedSection
+        .locator(`[data-thread-card][aria-label=${JSON.stringify(alphaTitle)}]`)
+        .count()) === 1,
+      "The pinned row must render inside the Pinned section.",
     );
     await waitForProjectRow(page, alphaTitle, true);
     await undoNotice.waitFor({ state: "visible", timeout: DEFAULT_TIMEOUT });
@@ -1746,6 +1753,10 @@ async function runPureBrowserProfile({
       { timeout: DEFAULT_TIMEOUT },
     );
     await waitForProjectRow(page, alphaTitle, true);
+    check(
+      (await page.locator('section[aria-label="Pinned"]').count()) === 0,
+      "Undoing a pin must remove the empty Pinned section.",
+    );
     await undoNotice.waitFor({ state: "hidden", timeout: DEFAULT_TIMEOUT });
 
     await alphaCard.hover();

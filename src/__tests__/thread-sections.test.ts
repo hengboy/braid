@@ -10,15 +10,15 @@ import {
   isUnstartedThread,
   newestFirst,
   nextArchivedCount,
-  orderGroupThreads,
+  orderPinnedThreads,
   statusDot,
 } from "../features/thread/thread-sections";
 
 /**
  * Public classification contract for the project-grouped sidebar. The module
  * must export `buildProjectGroups(projects, threads)`, returning one group per
- * visible project plus global `working` and `archived` lists, and keep the
- * status-dot and Archived-pagination helpers.
+ * visible project plus global `pinned`, `working` and `archived` lists, and keep
+ * the status-dot and Archived-pagination helpers.
  */
 function project(projectId: string, name: string, updatedAt = 100): Project {
   return {
@@ -137,40 +137,63 @@ describe("project-grouped thread sections", () => {
     expect(ids(result.archived)).toEqual(["archived"]);
   });
 
-  it("places pinned threads first inside each project group, followed by newest activity first", () => {
+  it("collects pinned conversations into one global Pinned list, newest pin first", () => {
     const projects = [project("proj-a", "Alpha"), project("proj-b", "Beta")];
     const result = buildProjectGroups(projects, [
       thread("older", "proj-a", { updated_at: 100 }),
       thread("newest", "proj-a", { updated_at: 900 }),
       thread("pinned-old", "proj-a", { pinned_at: 200, updated_at: 300 }),
-      thread("pinned-new", "proj-a", { pinned_at: 500, updated_at: 250 }),
+      thread("pinned-new", "proj-b", { pinned_at: 500, updated_at: 250 }),
       thread("working", "proj-a", {
         status: "working",
         updated_at: 600,
       }),
+      thread("pinned-working", "proj-b", {
+        status: "working",
+        pinned_at: 600,
+        updated_at: 700,
+      }),
       thread("beta", "proj-b", { updated_at: 400 }),
     ]);
 
-    const alpha = at(result.groups, 0);
-    expect(ids(alpha.threads)).toEqual([
+    // Pin membership wins over the project group and the Working shelf, so a
+    // pinned running conversation still sits in Pinned with its run status.
+    expect(ids(result.pinned)).toEqual([
+      "pinned-working",
       "pinned-new",
       "pinned-old",
-      "newest",
-      "older",
     ]);
-    expect(alpha.count).toBe(4);
+    const alpha = at(result.groups, 0);
+    expect(ids(alpha.threads)).toEqual(["newest", "older"]);
+    expect(alpha.count).toBe(2);
     expect(alpha.statusDot).toBe("none");
     expect(ids(result.working)).toEqual(["working"]);
     expect(ids(at(result.groups, 1).threads)).toEqual(["beta"]);
     expect(at(result.groups, 1).count).toBe(1);
     expect(
       ids(
-        orderGroupThreads([
-          thread("a", "proj-a", { updated_at: 200 }),
-          thread("b", "proj-a", { pinned_at: 100, updated_at: 100 }),
+        orderPinnedThreads([
+          thread("a", "proj-a", { pinned_at: 100, updated_at: 900 }),
+          thread("b", "proj-a", { pinned_at: 200, updated_at: 100 }),
         ]),
       ),
     ).toEqual(["b", "a"]);
+  });
+
+  it("keeps an archived pinned conversation in Archived instead of Pinned", () => {
+    const result = buildProjectGroups(
+      [project("proj-a", "Alpha")],
+      [
+        thread("archived-pinned", "proj-a", {
+          archived_at: 100,
+          pinned_at: 200,
+        }),
+      ],
+    );
+
+    expect(result.pinned).toEqual([]);
+    expect(ids(result.archived)).toEqual(["archived-pinned"]);
+    expect(at(result.groups, 0).threads).toEqual([]);
   });
 
   it("disambiguates duplicate project names with the shortest distinct parent path", () => {
@@ -231,6 +254,7 @@ describe("project-grouped thread sections", () => {
   it("handles a host with no projects and no threads", () => {
     const result = buildProjectGroups([], []);
     expect(result.groups).toEqual([]);
+    expect(result.pinned).toEqual([]);
     expect(result.working).toEqual([]);
     expect(result.archived).toEqual([]);
   });

@@ -438,8 +438,9 @@ async function lastSearchCall(client: FakeClient): Promise<unknown[]> {
 
 /**
  * The project-grouped contract uses `data-folder-header` buttons named by the
- * project, `data-inbox-section` regions for Working/Archived, and rows carrying
- * `[data-thread-card][data-thread-id]`. Archived sits outside the scroll area.
+ * project, `data-inbox-section` regions for Pinned/Working/Archived, and rows
+ * carrying `[data-thread-card][data-thread-id]`. Archived sits outside the
+ * scroll area.
  */
 describe("project-grouped sidebar search and filter", () => {
   beforeEach(() => {
@@ -1534,10 +1535,8 @@ describe("project groups, sections and row interactions", () => {
         ?.tagName.toLowerCase(),
     ).toBe("span");
 
-    // Old arrangement headings and controls are gone.
-    for (const old of ["Pinned", "Active"]) {
-      expect(screen.queryByRole("region", { name: old })).toBeNull();
-    }
+    // The old Active arrangement heading is gone.
+    expect(screen.queryByRole("region", { name: "Active" })).toBeNull();
     expect(screen.queryByRole("button", { name: "View options" })).toBeNull();
     expect(screen.queryByText("Working shelf")).toBeNull();
 
@@ -1579,6 +1578,113 @@ describe("project groups, sections and row interactions", () => {
         ),
       );
     }
+  });
+
+  it("collects pinned conversations into one fixed Pinned section above the project groups", async () => {
+    const client = projectionClient(createFakeClient().client);
+    client.store.setHostDescriptor(HOST_ID, descriptor());
+    client.http.listProjects.mockResolvedValue([
+      project("proj-a", "Alpha"),
+      project("proj-b", "Beta"),
+    ]);
+    seedRows(client, [
+      arranged({
+        thread_id: "alpha-pinned",
+        project_id: "proj-a",
+        title: "Alpha pinned",
+        pinned_at: BASE + 200,
+      }),
+      arranged({
+        thread_id: "beta-pinned",
+        project_id: "proj-b",
+        title: "Beta pinned",
+        pinned_at: BASE + 300,
+      }),
+      arranged({
+        thread_id: "beta-pinned-run",
+        project_id: "proj-b",
+        title: "Beta pinned run",
+        status: "interrupted",
+        pinned_at: BASE + 400,
+      }),
+      arranged({
+        thread_id: "alpha-live",
+        project_id: "proj-a",
+        title: "Alpha live",
+        updated_at: BASE + 400,
+      }),
+    ]);
+    renderApp(client);
+    await waitFor(() => expect(card("alpha-pinned")).not.toBeNull());
+
+    // Pinned is one fixed cross-project section at the top of the scroller.
+    const pinned = section("Pinned");
+    expect(pinned).toHaveAttribute("data-inbox-section", "pinned");
+    expect(listScroller().firstElementChild).toBe(pinned);
+    expect(
+      [...pinned.querySelectorAll("[data-thread-card]")].map((row) =>
+        row.getAttribute("data-thread-id"),
+      ),
+    ).toEqual(["beta-pinned-run", "beta-pinned", "alpha-pinned"]);
+    // Cross-project Pinned cards keep the project badge.
+    expect(
+      card("alpha-pinned").querySelector('[data-project-badge="proj-a"]'),
+    ).not.toBeNull();
+    // Pinned rows leave their project group.
+    const alphaGroup = listScroller().querySelector("#project-threads-proj-a");
+    expect(
+      alphaGroup?.querySelector('[data-thread-id="alpha-pinned"]'),
+    ).toBeNull();
+    expect(
+      alphaGroup?.querySelector('[data-thread-id="alpha-live"]'),
+    ).not.toBeNull();
+    // A pinned interrupted row keeps its run chip in Pinned instead of
+    // leaving for the Working section.
+    expect(
+      card("beta-pinned-run").querySelector(
+        '[data-thread-run-state="interrupted"]',
+      ),
+    ).not.toBeNull();
+    expect(screen.queryByRole("region", { name: "Working" })).toBeNull();
+
+    // Unpinning returns a row to its project group, and unpinning the last row
+    // removes the now-empty Pinned section.
+    const user = userEvent.setup();
+    const unpin = async (id: string) => {
+      fireEvent.mouseEnter(card(id));
+      await user.click(
+        within(card(id)).getByRole("button", { name: "Thread actions" }),
+      );
+      await user.click(await screen.findByRole("menuitem", { name: "Unpin" }));
+    };
+    await unpin("alpha-pinned");
+    await waitFor(() =>
+      expect(
+        listScroller().querySelector(
+          '#project-threads-proj-a [data-thread-id="alpha-pinned"]',
+        ),
+      ).not.toBeNull(),
+    );
+    // An unpinned interrupted row rejoins the Working section instead.
+    await unpin("beta-pinned-run");
+    await waitFor(() =>
+      expect(
+        listScroller().querySelector(
+          '[data-inbox-section="working"] [data-thread-id="beta-pinned-run"]',
+        ),
+      ).not.toBeNull(),
+    );
+    await unpin("beta-pinned");
+    await waitFor(() =>
+      expect(
+        listScroller().querySelector(
+          '#project-threads-proj-b [data-thread-id="beta-pinned"]',
+        ),
+      ).not.toBeNull(),
+    );
+    await waitFor(() =>
+      expect(screen.queryByRole("region", { name: "Pinned" })).toBeNull(),
+    );
   });
 
   it("renders the empty Archived section as usable and preserves collapse/expand", async () => {

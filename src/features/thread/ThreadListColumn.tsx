@@ -199,16 +199,17 @@ function SectionHeader({ title, count, dot }: SectionHeaderProps) {
 }
 
 /**
- * Sidebar thread list. Active conversations are grouped under collapsible
- * project headers (with No Project last only when non-empty) and ordered
- * pinned-then-newest-first within each group. In-flight conversations and the
- * conversations a host restart interrupted leave their project for one Working
- * section below the groups, newest first when a row enters and keeping that
- * arrangement while it stays, so opening a detail subscription cannot reshuffle
- * the rows the reader is watching. Work interrupted by a restart stays in the
- * list the reader was watching.
- * Grouped cards omit the redundant project label while cross-project Working
- * cards retain full three-row cards and Archived rows collapse to one
+ * Sidebar thread list. Pinned conversations of every project leave their group
+ * for one fixed Pinned section at the top, newest pin first. Remaining active
+ * conversations are grouped under collapsible project headers (with No Project
+ * last only when non-empty) and ordered newest-first within each group.
+ * In-flight conversations and the conversations a host restart interrupted
+ * leave their project for one Working section below the groups, newest first
+ * when a row enters and keeping that arrangement while it stays, so opening a
+ * detail subscription cannot reshuffle the rows the reader is watching. Work
+ * interrupted by a restart stays in the list the reader was watching.
+ * Grouped cards omit the redundant project label while cross-project Pinned and
+ * Working cards retain full three-row cards and Archived rows collapse to one
  * compact title-and-agent-mark row; every card's hover detail card shows its
  * project, host, branch and separate Model and Reasoning effort rows.
  */
@@ -329,10 +330,11 @@ export function ThreadListColumn({
 
   const allActiveThreads = useMemo(
     () => [
+      ...projectGroups.pinned,
       ...projectGroups.groups.flatMap((group) => group.threads),
       ...workingThreads,
     ],
-    [projectGroups.groups, workingThreads],
+    [projectGroups.pinned, projectGroups.groups, workingThreads],
   );
 
   // The archive route is the live host-wide projection; without it the locally
@@ -557,6 +559,26 @@ export function ThreadListColumn({
         data-scroll="true"
         className="flex min-h-0 flex-1 flex-col gap-1.5 overflow-y-auto overscroll-y-none pr-0.5"
       >
+        {projectGroups.pinned.length === 0 ? null : (
+          <section
+            aria-label="Pinned"
+            data-inbox-section="pinned"
+            className="flex flex-col gap-1.5"
+          >
+            <SectionHeader
+              title="Pinned"
+              count={projectGroups.pinned.length}
+              dot={highestPriorityDot(projectGroups.pinned)}
+            />
+            {projectGroups.pinned.map((thread) =>
+              renderThreadRow(
+                thread,
+                projectForThread(thread),
+                projectGroups.pinned,
+              ),
+            )}
+          </section>
+        )}
         {projectsCollapsed ? null : (
           <div id="sidebar-threads-list" className="flex flex-col gap-2">
             {projectGroups.groups.length === 0 ? (
