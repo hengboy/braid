@@ -78,6 +78,206 @@ async fn b1_worktree_thread_create_passes_thread_id_title_and_persists_branch() 
     handle.shutdown().await;
 }
 
+// REQ-001 / AC-001: a worktree picked for an unstarted conversation binds that conversation to the
+// new checkout in place, so no second empty thread is created.
+#[tokio::test]
+async fn b1_thread_isolate_binds_an_unstarted_thread_to_a_new_worktree() {
+    let dir = tempfile::tempdir().expect("temp dir");
+    let root = dir.path().join("repo-root");
+    std::fs::create_dir_all(&root).expect("usable project root");
+    let storage = open_storage(dir.path()).await;
+    let provider = Arc::new(MockProvider::new("codex", caps(true, true, true)));
+    let registry: Arc<dyn ProviderRegistry> = Arc::new(MockRegistry::new(vec![provider]));
+    let ports = Arc::new(FakePorts::default());
+    let handle = Runtime::spawn_with_ports(
+        storage.clone(),
+        registry,
+        BlobStore::new(dir.path().join("blobs")),
+        RuntimeConfig::default(),
+        RuntimePorts {
+            git: ports.clone() as Arc<dyn GitWorkspacePort>,
+            watcher: ports.clone() as Arc<dyn WorkspaceWatcherPort>,
+            quick_action: ports.clone() as Arc<dyn QuickActionRunnerPort>,
+            ..RuntimePorts::default()
+        },
+    )
+    .await
+    .expect("runtime with injected ports");
+    let pid = storage
+        .create_project("Demo", root.to_str().expect("utf8 root"), "main")
+        .await
+        .expect("project")
+        .project_id;
+    let created = handle
+        .submit(envelope(
+            "create-main-thread",
+            Command::ThreadCreate(ThreadCreateParams {
+                project_id: pid.clone(),
+                title: String::new(),
+                provider: "codex".to_owned(),
+                model: "model-a".to_owned(),
+                reasoning_effort: None,
+                permission_mode: PermissionMode::Supervised,
+                interaction_mode: InteractionMode::Normal,
+                workspace_mode: Some(WorkspaceMode::Main),
+            }),
+        ))
+        .await
+        .expect("submit thread create");
+    assert_eq!(created.status, CommandStatus::Accepted, "{created:?}");
+    let tid = created.data["thread_id"]
+        .as_str()
+        .expect("thread id")
+        .to_owned();
+    let before = storage
+        .get_thread(&tid)
+        .await
+        .expect("thread")
+        .expect("persisted thread");
+    assert_eq!(created.data["title"], "New Thread");
+
+    let response = handle
+        .submit(envelope(
+            "isolate-thread",
+            Command::ThreadIsolate {
+                thread_id: tid.clone(),
+            },
+        ))
+        .await
+        .expect("submit thread isolate");
+    assert_eq!(response.status, CommandStatus::Accepted, "{response:?}");
+    assert_eq!(
+        response.data["thread_id"].as_str(),
+        Some(tid.as_str()),
+        "the same conversation moves instead of a new one being created"
+    );
+    let requested = ports.calls().worktrees;
+    assert_eq!(requested.len(), 1, "exactly one worktree must be requested");
+    assert_eq!(requested[0].thread_id, tid);
+    assert_eq!(
+        requested[0].branch_prefix, "New Thread",
+        "the placeholder title supplies the branch slug"
+    );
+    let after = storage
+        .get_thread(&tid)
+        .await
+        .expect("thread")
+        .expect("persisted thread");
+    assert_ne!(
+        after.workspace_id, before.workspace_id,
+        "the thread must leave its previous checkout"
+    );
+    let workspace = storage
+        .get_workspace(&after.workspace_id)
+        .await
+        .expect("workspace")
+        .expect("persisted workspace");
+    assert_eq!(workspace.kind, WorkspaceKind::Worktree);
+    assert_eq!(workspace.status, WorkspaceStatus::Active);
+    assert_eq!(workspace.branch_name, "New Thread");
+    assert_eq!(workspace.base_branch.as_deref(), Some("main"));
+    assert_eq!(
+        storage.list_threads(&pid).await.expect("threads").len(),
+        1,
+        "the workspace switch must not add a row"
+    );
+    handle.shutdown().await;
+}
+
+// REQ-001 / AC-001: a started conversation keeps its checkout, because its provider session and
+// checkpoints belong to the directory it ran in.
+#[tokio::test]
+async fn b1_thread_isolate_rejects_a_thread_that_already_has_a_turn() {
+    let dir = tempfile::tempdir().expect("temp dir");
+    let root = dir.path().join("repo-root");
+    std::fs::create_dir_all(&root).expect("usable project root");
+    let storage = open_storage(dir.path()).await;
+    let provider = Arc::new(MockProvider::new("codex", caps(true, true, true)));
+    let registry: Arc<dyn ProviderRegistry> = Arc::new(MockRegistry::new(vec![provider]));
+    let ports = Arc::new(FakePorts::default());
+    let handle = Runtime::spawn_with_ports(
+        storage.clone(),
+        registry,
+        BlobStore::new(dir.path().join("blobs")),
+        RuntimeConfig::default(),
+        RuntimePorts {
+            git: ports.clone() as Arc<dyn GitWorkspacePort>,
+            watcher: ports.clone() as Arc<dyn WorkspaceWatcherPort>,
+            quick_action: ports.clone() as Arc<dyn QuickActionRunnerPort>,
+            ..RuntimePorts::default()
+        },
+    )
+    .await
+    .expect("runtime with injected ports");
+    let pid = storage
+        .create_project("Demo", root.to_str().expect("utf8 root"), "main")
+        .await
+        .expect("project")
+        .project_id;
+    let created = handle
+        .submit(envelope(
+            "create-started-thread",
+            Command::ThreadCreate(ThreadCreateParams {
+                project_id: pid.clone(),
+                title: String::new(),
+                provider: "codex".to_owned(),
+                model: "model-a".to_owned(),
+                reasoning_effort: None,
+                permission_mode: PermissionMode::Supervised,
+                interaction_mode: InteractionMode::Normal,
+                workspace_mode: Some(WorkspaceMode::Main),
+            }),
+        ))
+        .await
+        .expect("submit thread create");
+    assert_eq!(created.status, CommandStatus::Accepted, "{created:?}");
+    let tid = created.data["thread_id"]
+        .as_str()
+        .expect("thread id")
+        .to_owned();
+    let before = storage
+        .get_thread(&tid)
+        .await
+        .expect("thread")
+        .expect("persisted thread");
+    storage
+        .execute_write(&format!(
+            "INSERT INTO proj_turns \
+             (turn_id, thread_id, ordinal, status, provider, model, user_message_json, created_at) \
+             VALUES ('turn-started', '{tid}', 1, 'completed', 'codex', 'model-a', \
+              '{{\"text\":\"hello\",\"attachments\":[]}}', {})",
+            now_ms()
+        ))
+        .await
+        .expect("insert completed turn");
+
+    let response = handle
+        .submit(envelope(
+            "isolate-started-thread",
+            Command::ThreadIsolate {
+                thread_id: tid.clone(),
+            },
+        ))
+        .await
+        .expect("submit thread isolate");
+    assert_eq!(response.status, CommandStatus::Rejected, "{response:?}");
+    assert_eq!(
+        response.error.as_ref().expect("structured error").code,
+        ErrorCode::InvalidState
+    );
+    assert!(
+        ports.calls().worktrees.is_empty(),
+        "a started conversation must not request a worktree"
+    );
+    let after = storage
+        .get_thread(&tid)
+        .await
+        .expect("thread")
+        .expect("persisted thread");
+    assert_eq!(after.workspace_id, before.workspace_id);
+    handle.shutdown().await;
+}
+
 // REQ-009 / AC-016: project_delete removes only Braid rows, emits a host-wide summary,
 // closes every project thread provider session, cancels pending Quick Action approvals,
 // and leaves no mutation on hidden, busy, running-pty, or unknown projects.

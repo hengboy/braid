@@ -256,6 +256,10 @@ pub enum Command {
     ThreadFork {
         thread_id: String,
     },
+    /// Move an unstarted thread into a fresh isolated worktree.
+    ThreadIsolate {
+        thread_id: String,
+    },
     ThreadDelete {
         thread_id: String,
     },
@@ -316,6 +320,7 @@ const KNOWN_COMMAND_METHODS: &[&str] = &[
     "thread_wake",
     "thread_delete",
     "thread_fork",
+    "thread_isolate",
     "project_delete",
     "subagent_history",
     "subagent_steer",
@@ -422,6 +427,9 @@ enum KnownCommand {
     },
     /// Fork the completed conversation of an idle shared-main thread into a new thread.
     ThreadFork {
+        thread_id: String,
+    },
+    ThreadIsolate {
         thread_id: String,
     },
     ThreadDelete {
@@ -567,6 +575,7 @@ impl From<KnownCommand> for Command {
             },
             KnownCommand::ThreadWake { thread_id } => Self::ThreadWake { thread_id },
             KnownCommand::ThreadFork { thread_id } => Self::ThreadFork { thread_id },
+            KnownCommand::ThreadIsolate { thread_id } => Self::ThreadIsolate { thread_id },
             KnownCommand::ThreadDelete { thread_id } => Self::ThreadDelete { thread_id },
             KnownCommand::ProjectDelete { project_id } => Self::ProjectDelete { project_id },
             KnownCommand::SubagentHistory {

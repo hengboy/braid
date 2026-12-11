@@ -57,6 +57,7 @@ const RESULT_DTO_METHODS: &[&str] = &[
     "quick_action_run",
     "action_approval_respond",
     "thread_fork",
+    "thread_isolate",
     "subagent_history",
     "subagent_steer",
     "subagent_cancel",

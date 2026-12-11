@@ -870,6 +870,10 @@ impl Actor {
                 self.plan_thread_create(&mut transaction, params, now)
                     .await?
             }
+            Command::ThreadIsolate { thread_id } => {
+                self.plan_thread_isolate(&mut transaction, &thread_id, now)
+                    .await?
+            }
             Command::MessageSubmit(params) => {
                 self.plan_message_submit(&mut transaction, params, now, prepared_handoff)
                     .await?

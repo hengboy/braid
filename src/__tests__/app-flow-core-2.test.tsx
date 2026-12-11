@@ -730,6 +730,36 @@ describe("Braid workbench app flow — part 2", () => {
     ).toHaveLength(0);
   });
 
+  it("switches an unstarted conversation to an isolated worktree in place", async () => {
+    const user = userEvent.setup();
+    const client = createFakeClient();
+    client.store.setHostDescriptor(client.hostId, hostDescriptor());
+    client.http.listProjects.mockResolvedValue([project()]);
+    client.http.listThreads.mockResolvedValue([
+      thread({ thread_id: "thread-draft", title: "New Thread" }),
+    ]);
+    client.http.listWorkspaces.mockResolvedValue([
+      workspaceFixture({ kind: "main", branch_name: "main" }),
+    ]);
+
+    renderApp(client);
+    await clickProjectNewThread(user, "braid");
+    // The host keeps the `New Thread` placeholder until a real title arrives, so
+    // the project action resumes this empty conversation instead of adding one.
+    const branch = await screen.findByLabelText("Branch");
+    branch.focus();
+    await user.keyboard("{Enter}");
+    await clickActionEntry(user, /start new thread in isolated worktree/i);
+
+    await waitFor(() =>
+      expect(dispatched(client, "thread_isolate")).toHaveLength(1),
+    );
+    expect(dispatched(client, "thread_isolate")[0]).toEqual(
+      expect.objectContaining({ thread_id: "thread-draft" }),
+    );
+    expect(dispatched(client, "thread_create")).toHaveLength(0);
+  });
+
   it("populated thread header keeps the project name left-aligned and drops branch, worktree and fork decoration", async () => {
     const client = createFakeClient();
     client.store.setHostDescriptor(client.hostId, hostDescriptor());

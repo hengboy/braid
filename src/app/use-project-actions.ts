@@ -310,6 +310,50 @@ export function useProjectActions(input: {
   };
 
   /**
+   * Moves the selected conversation into a fresh isolated worktree when it has
+   * not started. A worktree picked for a new conversation belongs to that
+   * conversation, so the switch never leaves a second empty row behind. Returns
+   * `false` when there is no unstarted conversation to reuse and the caller has
+   * to create one instead.
+   */
+  const isolateUnstartedThread = async (
+    projectId: string,
+  ): Promise<boolean> => {
+    if (!selectedThread || selectedThread.project_id !== projectId) {
+      return false;
+    }
+    if (
+      !isUnstartedThread(
+        selectedThread,
+        turnsByThread?.[selectedThread.thread_id],
+      )
+    ) {
+      return false;
+    }
+    try {
+      await client.submit({
+        method: "thread_isolate",
+        thread_id: selectedThread.thread_id,
+        command_id: nextCommandId(),
+      });
+    } catch (error) {
+      setCommandError(describeError(error));
+      return true;
+    }
+    await Promise.all([
+      queryClient.invalidateQueries({
+        queryKey: threadKeys.all(client.hostId),
+      }),
+      // The isolated row is persisted with the thread, so the project's
+      // workspace projection must refetch for the branch badge to follow.
+      queryClient.invalidateQueries({
+        queryKey: workspaceKeys.byProject(client.hostId, projectId).queryKey,
+      }),
+    ]);
+    return true;
+  };
+
+  /**
    * Newest conversation of a project that has not sent its first message. The
    * New Thread entry points resume this row so repeated clicks do not stack
    * identical empty conversations, and its typed input and posture stay on the
@@ -328,6 +372,15 @@ export function useProjectActions(input: {
   ) => {
     revealProject(projectId);
     setNewThreadProjectId(projectId);
+    // A worktree pick on a conversation that has not started moves that
+    // conversation instead of opening a second empty one beside it.
+    if (
+      workspaceMode === "worktree" &&
+      (await isolateUnstartedThread(projectId))
+    ) {
+      setAtHome(false);
+      return;
+    }
     // Only the mode-agnostic entry points resume a draft; an explicit worktree
     // or main-checkout request always creates the conversation it asked for.
     if (workspaceMode === "auto") {

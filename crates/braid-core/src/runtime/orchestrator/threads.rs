@@ -511,7 +511,170 @@ impl Actor {
         }
         Ok(outcome)
     }
-    /// Evaluate `setup_actions` for a newly created isolated worktree.
+    /// Move an unstarted thread into a fresh isolated worktree in place.
+    ///
+    /// A worktree chosen for a conversation that has not started belongs to that conversation, so
+    /// the thread keeps its id, draft and provider posture instead of leaving an empty row behind.
+    /// Only a thread without any turn may move: a started conversation's provider session and
+    /// checkpoints belong to the checkout it ran in. A thread already on an active worktree is
+    /// returned unchanged, so a repeated request cannot orphan a second checkout.
+    pub(super) async fn plan_thread_isolate(
+        &self,
+        transaction: &mut Transaction<'_, Sqlite>,
+        thread_id: &str,
+        now: i64,
+    ) -> Result<Outcome, CoreError> {
+        let Some(mut thread) = load_thread(transaction, thread_id).await? else {
+            return Ok(thread_not_found(thread_id));
+        };
+        let turns: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM proj_turns WHERE thread_id = ?")
+            .bind(thread_id)
+            .fetch_one(&mut **transaction)
+            .await?;
+        if turns > 0 {
+            return Ok(Outcome::rejected_with(
+                thread_id,
+                ErrorCode::InvalidState,
+                "only a thread without turns can move into an isolated worktree",
+            ));
+        }
+        let project = sqlx::query(
+            "SELECT root_path, default_branch, hidden FROM proj_projects WHERE project_id = ?",
+        )
+        .bind(&thread.project_id)
+        .fetch_optional(&mut **transaction)
+        .await?;
+        let Some(project) = project else {
+            return Err(CoreError::InvalidInput(format!(
+                "project `{}` does not exist",
+                thread.project_id
+            )));
+        };
+        let project_root: String = project.try_get("root_path")?;
+        let default_branch: String = project.try_get("default_branch")?;
+        let hidden: i64 = project.try_get("hidden")?;
+        // The hidden space binds its single main workspace, so it has no checkout to isolate.
+        if hidden != 0 {
+            return Ok(Outcome::rejected_with(
+                thread_id,
+                ErrorCode::ValidationFailed,
+                "the hidden space has no isolated worktree",
+            ));
+        }
+        if load_workspace(transaction, &thread.workspace_id)
+            .await?
+            .is_some_and(|workspace| {
+                workspace.kind == WorkspaceKind::Worktree
+                    && workspace.status == WorkspaceStatus::Active
+            })
+        {
+            let mut outcome = Outcome::accepted(thread_id);
+            outcome.data = serde_json::to_value(&thread)?;
+            return Ok(outcome);
+        }
+        if !Path::new(&project_root).is_dir() {
+            return Ok(Outcome::rejected_with(
+                thread_id,
+                ErrorCode::GitUnavailable,
+                format!(
+                    "project `{}` is not a repository this host can isolate",
+                    thread.project_id
+                ),
+            ));
+        }
+
+        let workspace_id = uuid::Uuid::now_v7().to_string();
+        let checkout = match self
+            .ports
+            .git
+            .create_worktree(WorktreeRequest {
+                project_id: thread.project_id.clone(),
+                repository_root: PathBuf::from(&project_root),
+                base_branch: default_branch.clone(),
+                thread_id: thread_id.to_owned(),
+                branch_prefix: thread.title.clone(),
+                workspace_id: workspace_id.clone(),
+            })
+            .await
+        {
+            Ok(checkout) => checkout,
+            Err(error) => {
+                return Ok(Outcome::rejected_with(thread_id, error.code, error.message));
+            }
+        };
+        let workspace = Workspace {
+            workspace_id,
+            project_id: thread.project_id.clone(),
+            kind: WorkspaceKind::Worktree,
+            status: WorkspaceStatus::Active,
+            branch_name: checkout.branch_name,
+            worktree_path: checkout.worktree_path.to_string_lossy().to_string(),
+            created_at: now,
+            updated_at: now,
+            base_branch: Some(default_branch),
+        };
+        sqlx::query(
+            "INSERT INTO proj_workspaces \
+             (workspace_id, project_id, kind, status, branch_name, worktree_path, \
+              created_at, updated_at, base_branch) \
+             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
+        )
+        .bind(&workspace.workspace_id)
+        .bind(&workspace.project_id)
+        .bind(workspace.kind.as_str())
+        .bind(workspace.status.as_str())
+        .bind(&workspace.branch_name)
+        .bind(&workspace.worktree_path)
+        .bind(workspace.created_at)
+        .bind(workspace.updated_at)
+        .bind(&workspace.base_branch)
+        .execute(&mut **transaction)
+        .await?;
+        sqlx::query("UPDATE proj_threads SET workspace_id = ?, updated_at = ? WHERE thread_id = ?")
+            .bind(&workspace.workspace_id)
+            .bind(now)
+            .bind(thread_id)
+            .execute(&mut **transaction)
+            .await?;
+        thread.workspace_id = workspace.workspace_id.clone();
+        thread.updated_at = now;
+
+        let mut outcome = Outcome::accepted(thread_id);
+        outcome.events.push((
+            "thread_updated",
+            ServerEvent::ThreadUpdated {
+                thread: thread.clone(),
+            },
+        ));
+        // The new checkout is announced to its threads after the commit, so the workbench learns
+        // the branch badge without refetching the project's workspace projection.
+        outcome.notices.push(WorkspaceNotice {
+            workspace_id: workspace.workspace_id.clone(),
+            event: ServerEvent::WorkspaceUpdated {
+                workspace: workspace.clone(),
+            },
+        });
+        outcome.data = serde_json::to_value(&thread)?;
+        self.apply_setup_actions(
+            transaction,
+            &thread,
+            &workspace,
+            &project_root,
+            &mut outcome,
+            now,
+        )
+        .await?;
+        self.outbox
+            .enqueue_in_tx(
+                transaction,
+                "sync_pr",
+                Some(&format!("thread:{}", thread.thread_id)),
+                json!({ "thread_id": &thread.thread_id }),
+                PR_SYNC_RETRIES,
+            )
+            .await?;
+        Ok(outcome)
+    }
     ///
     /// A trusted action starts its terminal immediately and announces the update; an untrusted or
     /// hash-changed action becomes a pending approval. Nothing here fails thread creation: a

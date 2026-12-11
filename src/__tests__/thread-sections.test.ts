@@ -427,6 +427,15 @@ describe("unstarted conversation classification", () => {
     expect(isUnstartedThread(draft({ status: "unknown" }))).toBe(true);
   });
 
+  it("treats the host placeholder title as an unstarted conversation", () => {
+    expect(isUnstartedThread(draft({ title: "New Thread" }))).toBe(true);
+    expect(isUnstartedThread(draft({ title: " New Thread " }), [])).toBe(true);
+    expect(
+      isUnstartedThread(draft({ title: "New Thread", status: "working" })),
+    ).toBe(false);
+    expect(isUnstartedThread(draft({ title: "New Threads" }))).toBe(false);
+  });
+
   it("never treats a titled, non-idle or turned row as unstarted", () => {
     expect(isUnstartedThread(thread("titled", "proj-a"))).toBe(false);
     expect(isUnstartedThread(draft(), [turn()])).toBe(false);

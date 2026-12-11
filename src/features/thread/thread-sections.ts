@@ -64,11 +64,19 @@ export function isWorkingSectionStatus(status: Thread["status"]): boolean {
 }
 
 /**
- * Whether a thread is still waiting for its first message. The host titles a
- * conversation from its first message, so an idle untitled row is a draft that
- * New Thread can resume instead of stacking another empty conversation beside
- * it. Known turns always win over the title, and a row that left idle (error,
- * interruption or another attention state) is never treated as untouched.
+ * Title the host stores until a native or derived one arrives. It is a
+ * placeholder, never an operator choice, so a row that still carries it has not
+ * started.
+ */
+export const NEW_THREAD_PLACEHOLDER = "New Thread";
+
+/**
+ * Whether a thread is still waiting for its first message. Until a native or
+ * derived title arrives the host keeps the `New Thread` placeholder, so an idle
+ * row that still carries it is a draft that New Thread can resume instead of
+ * stacking another empty conversation beside it. Known turns always win over
+ * the title, and a row that left idle (error, interruption or another attention
+ * state) is never treated as untouched.
  */
 export function isUnstartedThread(
   thread: Thread,
@@ -77,8 +85,9 @@ export function isUnstartedThread(
   if (turns !== undefined && turns.length > 0) {
     return false;
   }
+  const title = thread.title.trim();
   return (
-    thread.title.trim().length === 0 &&
+    (title.length === 0 || title === NEW_THREAD_PLACEHOLDER) &&
     (thread.status === "idle" || thread.status === "unknown")
   );
 }
