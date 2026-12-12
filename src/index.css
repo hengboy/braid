@@ -119,6 +119,14 @@
   }
 
   /*
+   * The approval reminder renders inside its own borderless window as one
+   * floating card, so the page behind it stays transparent.
+   */
+  body[data-surface="approval-popover"] {
+    background-color: transparent;
+  }
+
+  /*
    * Enabled buttons and button-role controls advertise clickability, while a
    * disabled control keeps the native not-allowed cursor even when a primitive
    * removes pointer events. Plain text form labels stay unaffected.

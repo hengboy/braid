@@ -14,6 +14,7 @@ import { StrictMode, useCallback, useSyncExternalStore } from "react";
 import { createRoot } from "react-dom/client";
 import { App, type AppHostManager, type BraidClient } from "./app/App";
 import { AppProviders } from "./app/providers";
+import { ApprovalPopover } from "./features/approval-popover";
 import type { HostConnectionStatus, HostSwitcherHost } from "./features/hosts";
 import { initializeTheme, ThemeProvider } from "./lib/theme";
 import { getPlatform } from "./platform";
@@ -99,6 +100,34 @@ type ClientEntry = {
   /** Releases every listener this client registered on its connection. */
   dispose: () => void;
 };
+
+/**
+ * Renders the approval reminder window. It owns no host connection or manager:
+ * the shell hands it its entries and routes an opened entry back to the main
+ * window. Returns whether this page is the reminder surface.
+ */
+function bootstrapApprovalPopover(): boolean {
+  if (
+    new URLSearchParams(window.location.search).get("surface") !==
+    "approval-popover"
+  ) {
+    return false;
+  }
+  const container = document.getElementById("root");
+  if (!container) {
+    throw new Error("missing #root mount point");
+  }
+  // The window is borderless, so the page behind the card stays transparent.
+  document.body.dataset.surface = "approval-popover";
+  createRoot(container).render(
+    <StrictMode>
+      <ThemeProvider>
+        <ApprovalPopover />
+      </ThemeProvider>
+    </StrictMode>,
+  );
+  return true;
+}
 
 async function bootstrap(): Promise<void> {
   const container = document.getElementById("root");
@@ -342,6 +371,7 @@ async function bootstrap(): Promise<void> {
       return rows;
     },
     totalPendingApprovals: () => manager.pendingApprovals().length,
+    pendingApprovals: () => manager.pendingApprovals(),
     onUpdate: (listener) => manager.onUpdate(listener),
     activeHostId: () => manager.activeHostId,
     selectHost: (hostId) => {
@@ -405,4 +435,8 @@ async function bootstrap(): Promise<void> {
   void manager.start();
 }
 
-void bootstrap();
+// The approval reminder window is a surface of its own: it never connects a
+// host or builds the pool, so it is routed before the workbench bootstraps.
+if (!bootstrapApprovalPopover()) {
+  void bootstrap();
+}

@@ -1,4 +1,8 @@
-import { type BraidStoreApi, createBraidStore } from "@braid/client-runtime";
+import {
+  type BraidStoreApi,
+  createBraidStore,
+  type PendingHostApproval,
+} from "@braid/client-runtime";
 import type {
   ActionApprovalRespondResult,
   Activity,
@@ -61,6 +65,13 @@ vi.mock("../../platform", () => ({
     updateTrayBadge: vi.fn(async () => undefined),
     updateTrayMenu: vi.fn(async () => undefined),
     onTrayAction: vi.fn(async () => () => undefined),
+    showApprovalPopover: vi.fn(async () => undefined),
+    hideApprovalPopover: vi.fn(async () => undefined),
+    holdApprovalPopover: vi.fn(async () => undefined),
+    getApprovalPopoverState: vi.fn(async () => []),
+    resizeApprovalPopover: vi.fn(async () => undefined),
+    openApprovalPopoverEntry: vi.fn(async () => undefined),
+    onApprovalOpen: vi.fn(async () => () => undefined),
   })),
 }));
 
@@ -1367,7 +1378,7 @@ async function importWorkbench(h: BootstrapHarness): Promise<void> {
 
     async refreshHosts(): Promise<void> {}
 
-    pendingApprovals(): unknown[] {
+    pendingApprovals(): PendingHostApproval[] {
       return [];
     }
 
@@ -1419,6 +1430,13 @@ async function importWorkbench(h: BootstrapHarness): Promise<void> {
       updateTrayBadge: vi.fn(async () => undefined),
       updateTrayMenu: vi.fn(async () => undefined),
       onTrayAction: vi.fn(async () => () => undefined),
+      showApprovalPopover: vi.fn(async () => undefined),
+      hideApprovalPopover: vi.fn(async () => undefined),
+      holdApprovalPopover: vi.fn(async () => undefined),
+      getApprovalPopoverState: vi.fn(async () => []),
+      resizeApprovalPopover: vi.fn(async () => undefined),
+      openApprovalPopoverEntry: vi.fn(async () => undefined),
+      onApprovalOpen: vi.fn(async () => () => undefined),
     })),
   }));
   vi.doMock("@braid/client-runtime", async (importOriginal) => {

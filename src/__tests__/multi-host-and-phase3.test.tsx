@@ -360,6 +360,7 @@ describe("multi-host and phase 3 workbench", () => {
     const manager = {
       hosts: () => hosts,
       totalPendingApprovals: () => total,
+      pendingApprovals: () => [],
       onUpdate: (listener: () => void) => {
         listeners.add(listener);
         return () => listeners.delete(listener);
@@ -419,6 +420,7 @@ describe("multi-host and phase 3 workbench", () => {
         },
       ],
       totalPendingApprovals: () => 0,
+      pendingApprovals: () => [],
       onUpdate: () => () => undefined,
       activeHostId: () => "remote-1",
       selectHost,
@@ -468,6 +470,7 @@ describe("multi-host and phase 3 workbench", () => {
     const manager = {
       hosts: () => [],
       totalPendingApprovals: () => 0,
+      pendingApprovals: () => [],
       onUpdate: () => () => undefined,
     };
     const props = { client, manager } as unknown as AppProps;
@@ -984,6 +987,13 @@ describe("remote filesystem browsing and capability degradation", () => {
       updateTrayBadge: vi.fn(async () => undefined),
       updateTrayMenu: vi.fn(async () => undefined),
       onTrayAction: vi.fn(async () => () => undefined),
+      showApprovalPopover: vi.fn(async () => undefined),
+      hideApprovalPopover: vi.fn(async () => undefined),
+      holdApprovalPopover: vi.fn(async () => undefined),
+      getApprovalPopoverState: vi.fn(async () => []),
+      resizeApprovalPopover: vi.fn(async () => undefined),
+      openApprovalPopoverEntry: vi.fn(async () => undefined),
+      onApprovalOpen: vi.fn(async () => () => undefined),
     }));
     const local = render(
       <ProjectSidebar {...baseProps} hostKind="local_embedded" />,
@@ -1456,6 +1466,7 @@ function createWiredHarness(approvalThreadId: string): WiredHarness {
   const manager: AppProps["manager"] = {
     hosts: () => switcherHosts(),
     totalPendingApprovals: () => 1,
+    pendingApprovals: () => [],
     onUpdate: () => () => undefined,
     selectHost,
   };
@@ -1599,6 +1610,7 @@ describe("real App workbench wiring", () => {
     const manager = {
       hosts: () => switcherHosts(),
       totalPendingApprovals: () => 1,
+      pendingApprovals: () => [],
       onUpdate: () => () => undefined,
       activeHostId: () => "local-host",
       selectHost: vi.fn(),
@@ -1779,6 +1791,7 @@ function createAdminHarness(rows = adminRows()): AdminHarness {
   const manager = {
     hosts: () => current.map((row) => ({ ...row })),
     totalPendingApprovals: () => 0,
+    pendingApprovals: () => [],
     onUpdate: (listener: () => void) => {
       listeners.add(listener);
       return () => listeners.delete(listener);
@@ -1797,7 +1810,6 @@ function createAdminHarness(rows = adminRows()): AdminHarness {
     toggleHost,
     removeHost,
     refreshHosts,
-    pendingApprovals: () => [],
   } as unknown as AppProps["manager"];
 
   const base = createFakeClient();
@@ -2443,6 +2455,7 @@ describe("REQ-007 scoped device settings and diagnostics download", () => {
         },
       ],
       totalPendingApprovals: () => 0,
+      pendingApprovals: () => [],
       onUpdate: (listener: () => void) => {
         listeners.add(listener);
         return () => listeners.delete(listener);
@@ -3014,6 +3027,7 @@ describe("provider refresh across hosts", () => {
         },
       ],
       totalPendingApprovals: () => 0,
+      pendingApprovals: () => [],
       onUpdate: (listener: () => void) => {
         listeners.add(listener);
         return () => {
@@ -3375,6 +3389,7 @@ describe("Step 4 local-folder flow across hosts", () => {
     const manager = {
       hosts: () => [],
       totalPendingApprovals: () => 0,
+      pendingApprovals: () => [],
       onUpdate: () => () => undefined,
     } as unknown as AppProps["manager"];
     render(

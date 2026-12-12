@@ -4,11 +4,11 @@
     "max_ignored": 6
   },
   "rust_desktop": {
-    "min_total": 55,
+    "min_total": 65,
     "max_ignored": 0
   },
   "vitest_root": {
-    "min_total": 651,
+    "min_total": 664,
     "max_pending": 0
   },
   "vitest_client_runtime": {

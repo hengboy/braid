@@ -8,6 +8,7 @@ import {
   type HostState,
   HttpError,
   NO_PROJECT_ID,
+  type PendingHostApproval,
   projectKeys,
   workspaceKeys,
 } from "@braid/client-runtime";
@@ -96,7 +97,7 @@ import { groupThreadsByProject } from "../features/thread/thread-sections";
 import { IssuesPanel, PullRequestsPanel, UsagePanel } from "../features/tools";
 import { describeError } from "../lib/errors";
 import { useTheme } from "../lib/theme";
-import type { TrayAction } from "../platform";
+import type { ApprovalOpenTarget, TrayAction } from "../platform";
 import { getPlatform, platformMode } from "../platform";
 import { nextCommandId } from "./command-results";
 import {
@@ -104,6 +105,10 @@ import {
   resolvedNewThreadShortcut,
 } from "./keyboard-shortcuts";
 import { planTrayAction } from "./tray-menu";
+import {
+  buildApprovalPopoverRows,
+  useApprovalPopover,
+} from "./use-approval-popover";
 import { useDesktopEnvironment } from "./use-desktop-environment";
 import {
   placeholderWorkspace,
@@ -234,6 +239,8 @@ export type BraidClient = {
 export type AppHostManager = {
   hosts: () => HostSwitcherHost[];
   totalPendingApprovals: () => number;
+  /** Pending tool approvals across every pooled host, with their origin. */
+  pendingApprovals: () => PendingHostApproval[];
   onUpdate: (listener: () => void) => () => void;
   activeHostId?: () => string | undefined;
   selectHost?: (hostId: string) => void;
@@ -423,6 +430,20 @@ export function App({ client, manager }: AppProps) {
 
   const { macTitlebar } = useDesktopEnvironment(manager, totalPendingApprovals);
   const theme = useTheme();
+
+  // Pending approvals across every pooled host become reminder rows. The
+  // manager owns that list outside the single-client store, so the host version
+  // re-derives the rows whenever the pool reports a change.
+  const approvalPopoverRows = useMemo(
+    () =>
+      buildApprovalPopoverRows({
+        pending: manager ? manager.pendingApprovals() : [],
+        hosts: manager ? manager.hosts() : [],
+        threads,
+      }),
+    [manager, hostVersion, threads],
+  );
+  useApprovalPopover({ manager, entries: approvalPopoverRows });
 
   /** Sidebar panel handle, so a double-click can restore the default width. */
   const sidebarPanelRef = usePanelRef();
@@ -1422,6 +1443,85 @@ export function App({ client, manager }: AppProps) {
       })
       .catch(() => {
         // A missing desktop bridge leaves tray actions unrouted.
+      });
+    return () => {
+      mounted = false;
+      unlisten?.();
+    };
+  }, []);
+
+  /**
+   * Opens the session one approval reminder names. A row the workbench already
+   * lists is selected at once; an unknown or cross-host target holds a pending
+   * jump until that host's projects and threads hydrate.
+   */
+  const openApprovalEntry = (target: ApprovalOpenTarget) => {
+    const projectId =
+      target.projectId ??
+      threads.find((thread) => thread.thread_id === target.threadId)
+        ?.project_id ??
+      null;
+    if (target.hostId !== client.hostId) {
+      manager?.selectHost?.(target.hostId);
+    }
+    // Choosing work from the reminder reveals it, so a registry or settings
+    // dialog opened earlier must not keep covering it.
+    setSettingsOpen(false);
+    setHostDialog(null);
+    if (projectId === null) {
+      setPendingJump({
+        hostId: target.hostId,
+        threadId: target.threadId,
+        workspaceId: null,
+        projectId: null,
+      });
+      return;
+    }
+    selectThread(target.threadId, projectId);
+    const known = threads.some(
+      (thread) =>
+        thread.thread_id === target.threadId && thread.project_id === projectId,
+    );
+    if (known) {
+      setPendingJump(null);
+      return;
+    }
+    setPendingJump({
+      hostId: target.hostId,
+      threadId: target.threadId,
+      workspaceId: null,
+      projectId,
+    });
+  };
+
+  // The shell reports an opened reminder through one long-lived listener, so
+  // the latest handler travels in a ref and the subscription is established
+  // only once.
+  const approvalOpenHandler = useRef(openApprovalEntry);
+  useEffect(() => {
+    approvalOpenHandler.current = openApprovalEntry;
+  });
+  useEffect(() => {
+    if (platformMode !== "tauri") {
+      return;
+    }
+    let unlisten: (() => void) | null = null;
+    let mounted = true;
+    void getPlatform()
+      .then((platform) =>
+        platform.onApprovalOpen((target) =>
+          approvalOpenHandler.current(target),
+        ),
+      )
+      .then((remove) => {
+        if (mounted) {
+          unlisten = remove;
+        } else {
+          remove();
+        }
+      })
+      .catch(() => {
+        // A missing desktop bridge leaves reminder opens unrouted.
       });
     return () => {
       mounted = false;

@@ -47,6 +47,26 @@ export type TrayMenuModel = {
 };
 
 /**
+ * One row of the approval reminder popover. Only labels and ids cross the
+ * native boundary; the shell truncates the list, labels stay untrimmed here.
+ */
+export type ApprovalPopoverEntry = {
+  hostId: string;
+  threadId: string;
+  projectId: string | null;
+  hostName: string;
+  title: string;
+  detail: string;
+};
+
+/** Session an approval reminder opens in the main window. */
+export type ApprovalOpenTarget = {
+  hostId: string;
+  threadId: string;
+  projectId: string | null;
+};
+
+/**
  * Action the desktop shell reports from its tray menu. Native items (`open`,
  * `about`, `quit`) are handled inside the shell; the rest are routed by the
  * workbench.
@@ -106,6 +126,30 @@ export interface Platform {
    * the subscription.
    */
   onTrayAction(listener: (action: TrayAction) => void): Promise<() => void>;
+  /** Replaces the approval reminder popover content and shows it. */
+  showApprovalPopover(entries: ApprovalPopoverEntry[]): Promise<void>;
+  /** Hides the approval reminder popover. */
+  hideApprovalPopover(): Promise<void>;
+  /**
+   * Pauses the popover's auto-dismiss countdown while the pointer rests on it.
+   */
+  holdApprovalPopover(holding: boolean): Promise<void>;
+  /** Reads the popover's current entries; empty means it is about to hide. */
+  getApprovalPopoverState(): Promise<ApprovalPopoverEntry[]>;
+  /**
+   * Sizes the popover window to the height its card reports, so the transparent
+   * rest of the window never covers another application's clicks.
+   */
+  resizeApprovalPopover(height: number): Promise<void>;
+  /** Opens one popover entry in the main window. */
+  openApprovalPopoverEntry(target: ApprovalOpenTarget): Promise<void>;
+  /**
+   * Subscribes to the shell's request that the workbench open one session and
+   * resolves to a function that removes the subscription.
+   */
+  onApprovalOpen(
+    listener: (target: ApprovalOpenTarget) => void,
+  ): Promise<() => void>;
   /** Desktop-only runtime environment; absent in browser mode. */
   getDesktopEnvironment?(): Promise<DesktopEnvironment>;
   /** Checks the signed release feed; resolves to `null` when up to date. */

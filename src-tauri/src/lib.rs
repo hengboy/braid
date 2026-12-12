@@ -8,6 +8,7 @@
 pub mod commands;
 pub mod logging;
 pub mod notifications;
+pub mod popover;
 pub mod secret;
 mod shell_path;
 pub mod tray;
@@ -581,6 +582,7 @@ pub fn run() {
             let storage = handle.storage();
             app.manage(handle);
             app.manage(store);
+            app.manage(popover::PopoverState::default());
             notifications::start(app.handle().clone(), runtime, storage);
             // The tray is presentation only: it announces the pending-approval count the badge
             // command pushes and shows the status menu the workbench publishes, while providers,
@@ -627,7 +629,13 @@ pub fn run() {
             commands::window_control,
             commands::update_tray_badge,
             commands::update_tray_menu,
-            commands::desktop_environment
+            commands::desktop_environment,
+            popover::show_approval_popover,
+            popover::hide_approval_popover,
+            popover::hold_approval_popover,
+            popover::approval_popover_state,
+            popover::open_approval_entry,
+            popover::resize_approval_popover
         ])
         .on_window_event(|window, event| {
             let tauri::WindowEvent::CloseRequested { api, .. } = event else {

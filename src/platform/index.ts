@@ -2,6 +2,8 @@ import type { Platform, PlatformMode } from "./types";
 import { createWebAdapter } from "./web-adapter";
 
 export type {
+  ApprovalOpenTarget,
+  ApprovalPopoverEntry,
   AppUpdateInfo,
   AppUpdateProgress,
   DesktopEnvironment,

@@ -10,7 +10,7 @@ use std::process::Command;
 use braid_core::HostConfig;
 use braid_core::storage::default_data_dir;
 use serde::Serialize;
-use tauri::{AppHandle, Emitter, State, Window};
+use tauri::{AppHandle, Emitter, Manager, State, Window};
 
 use crate::LocalHostHandle;
 
@@ -133,11 +133,12 @@ pub fn window_control(window: Window, action: String) -> Result<(), String> {
     operation.map_err(|error| error.to_string())
 }
 
-/// Publish the cross-host pending-approval count to the tray and the webview.
+/// Publish the cross-host pending-approval count to the tray, the Dock and the webview.
 ///
 /// The OS tray is the surface an operator sees while the window is hidden, so the title (macOS
-/// menu bar) and the tooltip are updated before the event reaches the workbench. A missing tray
-/// icon is not an error: the event still carries the same badge for the in-app indicator.
+/// menu bar) and the tooltip are updated before the event reaches the workbench. The Dock tile
+/// carries the same count as the tray badge, and a zero or absent count clears both. A missing
+/// tray icon is not an error: the event still carries the same badge for the in-app indicator.
 #[tauri::command]
 pub fn update_tray_badge(app: AppHandle, count: Option<u32>) -> Result<(), String> {
     let (badge, tooltip) = tray_badge(count);
@@ -146,6 +147,10 @@ pub fn update_tray_badge(app: AppHandle, count: Option<u32>) -> Result<(), Strin
         // update stays best effort: the emitted event always carries the same badge.
         let _ = tray.set_title(badge.as_deref());
         let _ = tray.set_tooltip(Some(tooltip.as_str()));
+    }
+    // The Dock badge is best effort too: Windows and some Linux desktops ignore it.
+    if let Some(window) = app.get_webview_window("main") {
+        let _ = window.set_badge_count(dock_badge_count(count));
     }
     app.emit("braid://tray-badge", TrayBadgePayload { badge, tooltip })
         .map_err(|error| error.to_string())
@@ -204,6 +209,17 @@ pub fn tray_badge(count: Option<u32>) -> (Option<String>, String) {
 /// Render the tray badge label, hiding a zero or absent count.
 pub fn tray_badge_text(count: Option<u32>) -> Option<String> {
     tray_badge(count).0
+}
+
+/// Map the same pending-approval count onto the Dock tile badge.
+///
+/// The tray and the Dock share one number; zero and absent both clear the Dock badge, which is
+/// what `set_badge_count(None)` and a zero value already mean.
+pub fn dock_badge_count(count: Option<u32>) -> Option<i64> {
+    match count {
+        Some(pending) if pending > 0 => Some(i64::from(pending)),
+        _ => None,
+    }
 }
 
 /// A shell-free command that opens one path in an allowlisted editor or the platform default.
@@ -483,4 +499,18 @@ pub fn open_in_editor(path: &str, editor: Option<&str>) -> Result<(), String> {
     let config = HostConfig::load_from(&HostConfig::path_in(&data_dir))
         .map_err(|error| format!("load the host configuration: {error}"))?;
     launch_editor(path, editor, &config.allowed_project_roots, &data_dir)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn dock_badge_mirrors_the_tray_count_and_clears_at_zero() {
+        assert_eq!(dock_badge_count(None), None);
+        assert_eq!(dock_badge_count(Some(0)), None);
+        assert_eq!(dock_badge_count(Some(1)), Some(1));
+        assert_eq!(dock_badge_count(Some(7)), Some(7));
+        assert_eq!(dock_badge_count(Some(u32::MAX)), Some(4_294_967_295));
+    }
 }
