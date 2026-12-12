@@ -1368,6 +1368,54 @@ async fn global_subscription_receives_broadcast_frames_live() {
 }
 
 #[tokio::test]
+async fn global_summary_survives_a_delta_flood() {
+    let dir = tempfile::tempdir().expect("temp dir");
+    let storage = open_storage(dir.path()).await;
+    let bus = EventBus::with_capacity(2);
+    let mut raw = bus.subscribe_raw();
+    let mut global = bus
+        .open_global_subscription(&storage)
+        .await
+        .expect("global subscription should open");
+
+    for delta_seq in 1..=8 {
+        bus.broadcast(EventEnvelope {
+            seq: 0,
+            stream_id: thread_stream_id("t-flood"),
+            event: ServerEvent::TextDelta {
+                thread_id: "t-flood".into(),
+                turn_id: "turn-1".into(),
+                delta_seq,
+                text: "x".into(),
+            },
+        });
+    }
+    assert!(
+        matches!(raw.recv().await, Err(RecvError::Lagged(_))),
+        "a delta flood must overflow the raw firehose"
+    );
+
+    let expected = EventEnvelope {
+        seq: 1,
+        stream_id: thread_stream_id("t-summary"),
+        event: ServerEvent::ThreadUpdated {
+            thread: Thread::default(),
+        },
+    };
+    bus.broadcast(expected.clone());
+
+    let received = tokio::time::timeout(Duration::from_secs(2), global.rx.recv())
+        .await
+        .expect("global receiver should not time out")
+        .expect("summary frame should arrive");
+    assert_eq!(received, expected);
+    assert!(
+        global.rx.try_recv().is_err(),
+        "deltas must never enter the summary channel"
+    );
+}
+
+#[tokio::test]
 async fn global_subscription_receives_thread_deleted_summary() {
     let dir = tempfile::tempdir().expect("temp dir");
     let storage = open_storage(dir.path()).await;

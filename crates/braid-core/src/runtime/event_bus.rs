@@ -1,10 +1,11 @@
 //! Event fan-out and gap-free thread subscription for a running host.
 //!
-//! Committed events are broadcast on one channel shared by every connected client, and each thread
-//! keeps at most one in-flight [`ActiveTurnBuffer`]. A subscription attaches its receiver before it
-//! reads the committed watermark, the hot snapshot and the mirrored pending approvals; anything that
-//! arrives between those reads is deduplicated against the snapshot, which is what makes a
-//! mid-stream reconnect exact instead of approximate.
+//! Every committed and transient event is broadcast on a raw channel shared by every connected
+//! client, while the host-wide summary kinds ride a second channel so a flood of streaming deltas
+//! can never evict a summary frame. Each thread keeps at most one in-flight [`ActiveTurnBuffer`].
+//! A subscription attaches its receiver before it reads the committed watermark, the hot snapshot
+//! and the mirrored pending approvals; anything that arrives between those reads is deduplicated
+//! against the snapshot, which is what makes a mid-stream reconnect exact instead of approximate.
 
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex, MutexGuard};
@@ -68,9 +69,14 @@ struct BusState {
 }
 
 /// Fan-out point for committed and transient events.
+///
+/// [`EventBus::subscribe_raw`] listeners and thread subscriptions read every event from the raw
+/// channel, while [`EventBus::open_global_subscription`] reads only the host-wide summary kinds
+/// from a separate channel so streaming deltas cannot evict a summary frame.
 #[derive(Clone)]
 pub struct EventBus {
     sender: broadcast::Sender<EventEnvelope>,
+    summary_sender: broadcast::Sender<EventEnvelope>,
     state: Arc<Mutex<BusState>>,
 }
 
@@ -89,8 +95,10 @@ impl EventBus {
     /// Create a bus with an explicit broadcast capacity.
     pub fn with_capacity(capacity: usize) -> Self {
         let (sender, _receiver) = broadcast::channel(capacity.max(1));
+        let (summary_sender, _summary_receiver) = broadcast::channel(capacity.max(1));
         Self {
             sender,
+            summary_sender,
             state: Arc::new(Mutex::new(BusState::default())),
         }
     }
@@ -104,7 +112,13 @@ impl EventBus {
     }
 
     /// Publish an event to every current subscriber; publishing with none is not an error.
+    ///
+    /// A summary kind is also published on the summary channel, so a global subscription keeps
+    /// every summary frame even when streaming deltas overflow the raw channel.
     pub fn broadcast(&self, envelope: EventEnvelope) {
+        if is_summary_event(&envelope.event) {
+            let _ = self.summary_sender.send(envelope.clone());
+        }
         let _ = self.sender.send(envelope);
     }
 
@@ -343,14 +357,16 @@ impl EventBus {
 
     /// Open a host-wide subscription to the summary stream.
     ///
-    /// The receiver attaches before any snapshot read, so a summary published during the reads
-    /// stays queued for the caller. The pending approvals come from the in-memory mirror, while
-    /// Quick Action approvals and auth-required threads are read from storage outside the bus lock.
+    /// The receiver attaches to the summary channel before any snapshot read, so a summary
+    /// published during the reads stays queued for the caller and a flood of streaming deltas on
+    /// the raw channel cannot evict one. The pending approvals come from the in-memory mirror,
+    /// while Quick Action approvals and auth-required threads are read from storage outside the bus
+    /// lock.
     pub async fn open_global_subscription(
         &self,
         storage: &Storage,
     ) -> Result<GlobalSubscription, CoreError> {
-        let rx = self.subscribe_raw();
+        let rx = self.summary_sender.subscribe();
         let mut pending_approvals: Vec<Approval> = {
             let state = self.state();
             state
@@ -431,9 +447,10 @@ impl Subscription {
 ///
 /// Unlike [`Subscription`], a global subscription is not bound to one stream: it selects frames by
 /// event kind so a client can keep a host-wide overview current, including host-scoped frames such
-/// as remote host changes that carry no thread.
+/// as remote host changes that carry no thread. Its receiver listens on the summary channel, so
+/// streaming deltas on the raw channel never evict a summary frame.
 pub struct GlobalSubscription {
-    /// Live frames published after this subscription attached.
+    /// Live summary frames published after this subscription attached on the summary channel.
     pub rx: broadcast::Receiver<EventEnvelope>,
     /// Approvals still awaiting a decision across every thread, oldest first.
     pub pending_approvals: Vec<Approval>,
@@ -449,21 +466,30 @@ impl GlobalSubscription {
     /// Only host-summary events pass and the stream they were published on is irrelevant: the same
     /// kind may arrive on a thread stream or on a host- or workspace-scoped stream.
     pub fn should_deliver(&self, envelope: &EventEnvelope) -> bool {
-        matches!(
-            &envelope.event,
-            ServerEvent::ApprovalRequested { .. }
-                | ServerEvent::ApprovalResolved { .. }
-                | ServerEvent::ActionApprovalRequested { .. }
-                | ServerEvent::ActionApprovalResolved { .. }
-                | ServerEvent::AuthRequired { .. }
-                | ServerEvent::ThreadUpdated { .. }
-                | ServerEvent::ThreadRenamed { .. }
-                | ServerEvent::ThreadDeleted { .. }
-                | ServerEvent::ProjectDeleted { .. }
-                | ServerEvent::PullRequestsUpdated { .. }
-                | ServerEvent::RemoteHostsUpdated { .. }
-        )
+        is_summary_event(&envelope.event)
     }
+}
+
+/// Whether an event belongs to the host-wide summary stream.
+///
+/// The summary kinds are the host-scoped state a client overview mirrors, so
+/// [`EventBus::broadcast`] publishes them on the dedicated summary channel as well as the raw
+/// channel that carries every event.
+fn is_summary_event(event: &ServerEvent) -> bool {
+    matches!(
+        event,
+        ServerEvent::ApprovalRequested { .. }
+            | ServerEvent::ApprovalResolved { .. }
+            | ServerEvent::ActionApprovalRequested { .. }
+            | ServerEvent::ActionApprovalResolved { .. }
+            | ServerEvent::AuthRequired { .. }
+            | ServerEvent::ThreadUpdated { .. }
+            | ServerEvent::ThreadRenamed { .. }
+            | ServerEvent::ThreadDeleted { .. }
+            | ServerEvent::ProjectDeleted { .. }
+            | ServerEvent::PullRequestsUpdated { .. }
+            | ServerEvent::RemoteHostsUpdated { .. }
+    )
 }
 
 fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
