@@ -7,13 +7,16 @@
 //!
 //! A notification names the action, the project and thread, and the concrete object that needs
 //! attention. The host display name is deliberately absent.
+//!
+//! Waiting approvals and structured questions are not banners: the shell shows them in the
+//! menu-bar approval popover, which lists every host at once. Authentication failures and terminal
+//! turn outcomes still post banners because they cannot wait for the operator to look.
 
 use std::collections::HashSet;
 
 use braid_core::runtime::RuntimeHandle;
 use braid_core::storage::Storage;
-use braid_protocol::domain::{ApprovalKind, ServerEvent, Turn, TurnStatus};
-use serde_json::Value;
+use braid_protocol::domain::{ServerEvent, Turn, TurnStatus};
 use tauri::{AppHandle, Manager, Runtime};
 use tauri_plugin_notification::NotificationExt;
 
@@ -101,23 +104,11 @@ pub fn start<R: Runtime>(app: AppHandle<R>, runtime: RuntimeHandle, storage: Sto
 }
 
 /// Map one committed event onto a notification, or `None` for events that stay quiet.
+///
+/// `ApprovalRequested` carries tool approvals, questions and login hand-offs the popover already
+/// lists; keeping it silent here avoids a banner for work the operator can see in the popover.
 fn plan_event(event: &ServerEvent) -> Option<NotificationDraft> {
     match event {
-        ServerEvent::ApprovalRequested { approval } => {
-            let (title, detail) = if approval.kind == ApprovalKind::UserInputQuestion {
-                ("Answer needed", question_detail(approval))
-            } else {
-                ("Approval needed", tool_detail(approval))
-            };
-            Some(NotificationDraft {
-                title,
-                detail,
-                sound: Some(ALERT_SOUND),
-                thread_id: Some(approval.thread_id.clone()),
-                workspace_id: None,
-                turn_id: None,
-            })
-        }
         ServerEvent::AuthRequired {
             thread_id,
             provider,
@@ -192,86 +183,6 @@ fn is_terminal(status: TurnStatus) -> bool {
             | TurnStatus::Failed
             | TurnStatus::Cancelled
     )
-}
-
-/// Human description of a tool approval.
-fn tool_detail(approval: &braid_protocol::domain::Approval) -> String {
-    let tool = approval
-        .request
-        .tool_name
-        .as_deref()
-        .map(str::trim)
-        .filter(|name| !name.is_empty())
-        .unwrap_or("Tool");
-    let command = approval
-        .request
-        .command
-        .as_deref()
-        .map(collapse)
-        .filter(|command| !command.is_empty());
-    let detail = match command {
-        Some(command) => format!("{tool}: {command}"),
-        None => tool.to_owned(),
-    };
-    if approval.subagent_id.is_some() {
-        format!("Subagent · {detail}")
-    } else {
-        detail
-    }
-}
-
-/// Human description of a structured question.
-fn question_detail(approval: &braid_protocol::domain::Approval) -> String {
-    let payload = &approval.request.payload;
-    let question = question_text(payload)
-        .or_else(|| approval.request.command.as_deref().map(collapse))
-        .or_else(|| approval.request.tool_name.clone())
-        .unwrap_or_else(|| "Open Braid to answer the question".to_owned());
-    let count = question_count(payload);
-    if count > 1 {
-        format!("{question} ({count} questions)")
-    } else {
-        question
-    }
-}
-
-/// First question label from the provider-specific payload.
-fn question_text(payload: &Value) -> Option<String> {
-    for list in ["questions", "fields"] {
-        if let Some(first) = payload
-            .get(list)
-            .and_then(Value::as_array)
-            .and_then(|items| items.first())
-        {
-            for key in ["question", "header", "prompt", "label", "message"] {
-                if let Some(text) = first.get(key).and_then(Value::as_str) {
-                    let text = collapse(text);
-                    if !text.is_empty() {
-                        return Some(text);
-                    }
-                }
-            }
-        }
-    }
-    for key in ["question", "prompt", "message"] {
-        if let Some(text) = payload.get(key).and_then(Value::as_str) {
-            let text = collapse(text);
-            if !text.is_empty() {
-                return Some(text);
-            }
-        }
-    }
-    None
-}
-
-/// Number of questions in a structured payload, defaulting to one.
-fn question_count(payload: &Value) -> usize {
-    for list in ["questions", "fields"] {
-        if let Some(questions) = payload.get(list).and_then(Value::as_array) {
-            return questions.len().max(1);
-        }
-    }
-    1
 }
 
 /// Join two labels, skipping the empty one.
@@ -395,8 +306,9 @@ fn show<R: Runtime>(app: &AppHandle<R>, title: &str, body: &str, sound: Option<&
 #[cfg(test)]
 mod tests {
     use super::*;
-    use braid_protocol::domain::{ActionApproval, Approval, ApprovalRequest, TurnStatus};
-    use serde_json::json;
+    use braid_protocol::domain::{
+        ActionApproval, Approval, ApprovalKind, ApprovalRequest, TurnStatus,
+    };
 
     fn approval(kind: ApprovalKind, request: ApprovalRequest) -> Approval {
         Approval {
@@ -419,74 +331,18 @@ mod tests {
     }
 
     #[test]
-    fn tool_approval_names_the_tool_and_command() {
+    fn approval_request_is_left_to_the_popover() {
         let event = ServerEvent::ApprovalRequested {
             approval: approval(
                 ApprovalKind::ToolApproval,
                 ApprovalRequest {
                     tool_name: Some("Bash".to_owned()),
-                    command: Some("pnpm test\n--filter braid".to_owned()),
+                    command: Some("pnpm test".to_owned()),
                     ..ApprovalRequest::default()
                 },
             ),
         };
-        let draft = plan_event(&event).expect("tool approval notifies");
-        assert_eq!(draft.title, "Approval needed");
-        assert_eq!(draft.detail, "Bash: pnpm test --filter braid");
-        assert_eq!(draft.sound, Some(ALERT_SOUND));
-        assert_eq!(draft.thread_id.as_deref(), Some("thread-1"));
-    }
-
-    #[test]
-    fn subagent_approval_is_named() {
-        let mut approval = approval(
-            ApprovalKind::ToolApproval,
-            ApprovalRequest {
-                tool_name: Some("Read".to_owned()),
-                ..ApprovalRequest::default()
-            },
-        );
-        approval.subagent_id = Some("subagent-1".to_owned());
-        let event = ServerEvent::ApprovalRequested { approval };
-        let draft = plan_event(&event).expect("subagent approval notifies");
-        assert_eq!(draft.detail, "Subagent · Read");
-    }
-
-    #[test]
-    fn question_uses_the_first_question_and_count() {
-        let event = ServerEvent::ApprovalRequested {
-            approval: approval(
-                ApprovalKind::UserInputQuestion,
-                ApprovalRequest {
-                    tool_name: Some("AskUserQuestion".to_owned()),
-                    payload: json!({
-                        "questions": [
-                            { "question": "Ship it to main?", "header": "Branch" },
-                            { "question": "Add tests?", "header": "Tests" }
-                        ]
-                    }),
-                    ..ApprovalRequest::default()
-                },
-            ),
-        };
-        let draft = plan_event(&event).expect("question notifies");
-        assert_eq!(draft.title, "Answer needed");
-        assert_eq!(draft.detail, "Ship it to main? (2 questions)");
-    }
-
-    #[test]
-    fn question_falls_back_to_a_single_root_prompt() {
-        let event = ServerEvent::ApprovalRequested {
-            approval: approval(
-                ApprovalKind::UserInputQuestion,
-                ApprovalRequest {
-                    payload: json!({ "prompt": "Which branch?" }),
-                    ..ApprovalRequest::default()
-                },
-            ),
-        };
-        let draft = plan_event(&event).expect("question notifies");
-        assert_eq!(draft.detail, "Which branch?");
+        assert!(plan_event(&event).is_none());
     }
 
     #[test]

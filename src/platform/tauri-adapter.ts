@@ -7,6 +7,8 @@ import {
   type Update,
 } from "@tauri-apps/plugin-updater";
 import type {
+  ApprovalOpenTarget,
+  ApprovalPopoverEntry,
   AppUpdateInfo,
   DesktopEnvironment,
   LocalHostEndpoint,
@@ -62,6 +64,25 @@ export function createTauriAdapter(): Platform {
     updateTrayMenu: (model) => invoke<void>("update_tray_menu", { model }),
     onTrayAction: (listener) =>
       listen<TrayAction>("braid://tray-action", (event) =>
+        listener(event.payload),
+      ),
+    showApprovalPopover: (entries) =>
+      invoke<void>("show_approval_popover", { entries }),
+    hideApprovalPopover: () => invoke<void>("hide_approval_popover"),
+    holdApprovalPopover: (holding) =>
+      invoke<void>("hold_approval_popover", { holding }),
+    getApprovalPopoverState: () =>
+      invoke<ApprovalPopoverEntry[]>("approval_popover_state"),
+    resizeApprovalPopover: (height) =>
+      invoke<void>("resize_approval_popover", { height }),
+    openApprovalPopoverEntry: (target) =>
+      invoke<void>("open_approval_entry", {
+        hostId: target.hostId,
+        threadId: target.threadId,
+        projectId: target.projectId,
+      }),
+    onApprovalOpen: (listener) =>
+      listen<ApprovalOpenTarget>("braid://approval-open", (event) =>
         listener(event.payload),
       ),
     async getDesktopEnvironment(): Promise<DesktopEnvironment> {

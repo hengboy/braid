@@ -50,5 +50,27 @@ export function createWebAdapter(): Platform {
       // Browser mode never receives tray actions.
       return () => {};
     },
+    async showApprovalPopover() {
+      // No native approval popover exists in browser mode.
+    },
+    async hideApprovalPopover() {
+      // No native approval popover exists in browser mode.
+    },
+    async holdApprovalPopover() {
+      // No native approval popover exists in browser mode.
+    },
+    async getApprovalPopoverState() {
+      return [];
+    },
+    async resizeApprovalPopover() {
+      // No native approval popover exists in browser mode.
+    },
+    async openApprovalPopoverEntry() {
+      // No native approval popover exists in browser mode.
+    },
+    async onApprovalOpen() {
+      // Browser mode never receives approval-open requests.
+      return () => {};
+    },
   };
 }
