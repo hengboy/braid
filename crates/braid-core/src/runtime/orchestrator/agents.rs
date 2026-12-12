@@ -579,27 +579,44 @@ impl Actor {
         capabilities: SubagentCapabilities,
         now: i64,
     ) -> Result<(), CoreError> {
-        let run = SubagentRun {
-            subagent_id,
-            thread_id: turn.thread_id.clone(),
-            parent_turn_id: Some(turn.turn_id.clone()),
-            parent_tool_call_id,
-            provider: turn.provider.clone(),
-            model: turn.model.clone(),
-            title,
-            prompt,
-            status: SubagentStatus::Running,
-            progress: None,
-            result_preview: None,
-            error_code: None,
-            started_at: now,
-            finished_at: None,
-            capabilities,
-            item_count: 0,
-            last_sequence: 0,
-        };
         let mut transaction = self.storage.write_pool().begin().await?;
-        Storage::insert_subagent_run_in_tx(&mut transaction, &run).await?;
+        // A provider-native child session can be reused by a follow-up launch after it reported a
+        // terminal state. The same run is reopened for the new round instead of inserting a second
+        // row, so its ordered items and cursor stay continuous.
+        let run = match Storage::get_subagent_in_tx(&mut transaction, &subagent_id).await? {
+            Some(mut run) => {
+                run.status = SubagentStatus::Running;
+                run.progress = None;
+                run.result_preview = None;
+                run.error_code = None;
+                run.finished_at = None;
+                Storage::update_subagent_run_in_tx(&mut transaction, &run).await?;
+                run
+            }
+            None => {
+                let run = SubagentRun {
+                    subagent_id,
+                    thread_id: turn.thread_id.clone(),
+                    parent_turn_id: Some(turn.turn_id.clone()),
+                    parent_tool_call_id,
+                    provider: turn.provider.clone(),
+                    model: turn.model.clone(),
+                    title,
+                    prompt,
+                    status: SubagentStatus::Running,
+                    progress: None,
+                    result_preview: None,
+                    error_code: None,
+                    started_at: now,
+                    finished_at: None,
+                    capabilities,
+                    item_count: 0,
+                    last_sequence: 0,
+                };
+                Storage::insert_subagent_run_in_tx(&mut transaction, &run).await?;
+                run
+            }
+        };
         self.finalize(
             transaction,
             &run.thread_id,
