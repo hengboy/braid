@@ -3,9 +3,7 @@ import {
   ChevronDown,
   ChevronRight,
   Coins,
-  CornerDownRight,
   FileDiff,
-  FolderGit2,
   GitBranch,
   Laptop,
   type LucideIcon,
@@ -88,15 +86,12 @@ function ContextRow({
   value,
   title,
   testId,
-  mono = false,
 }: {
   icon: LucideIcon;
   label: string;
   value: string;
   title?: string;
   testId?: string;
-  /** Renders the value as a monospace name instead of a numeric total. */
-  mono?: boolean;
 }) {
   return (
     <div className="flex min-w-0 items-center gap-1.5 px-2.5 py-2 text-xs">
@@ -108,25 +103,11 @@ function ContextRow({
       <span
         data-testid={testId}
         title={title}
-        className={cn(
-          "ml-auto min-w-0 truncate text-foreground",
-          mono ? "font-mono text-[0.7rem]" : "tabular-nums",
-        )}
+        className="ml-auto min-w-0 truncate text-foreground tabular-nums"
       >
         {value}
       </span>
     </div>
-  );
-}
-
-/** Final path segment of a checkout, used as the worktree's display name. */
-function checkoutName(path: string): string {
-  return (
-    path
-      .replace(/[\\/]+$/, "")
-      .split(/[\\/]/)
-      .filter(Boolean)
-      .pop() ?? ""
   );
 }
 
@@ -162,12 +143,13 @@ function historyTime(run: SubagentSummary): number {
 
 /**
  * Read-only session context card pinned above the conversation. It names the
- * host and its status, names the bound checkout and its worktree directory,
- * totals the conversation's token usage, shows the checkout's live uncommitted
- * `Changes` totals and commit state, and surfaces the child runs: running ones
- * stay listed while every finished run folds into a collapsed `History (N)`
- * disclosure. The card never scrolls the conversation and never owns
- * `data-primary-scroll`; only its expanded history is bounded.
+ * host and its status, names the bound checkout by its branch (or by the
+ * branch an isolated worktree grew from), totals the conversation's token
+ * usage, shows the checkout's live uncommitted `Changes` totals and commit
+ * state, and surfaces the child runs: running ones stay listed while every
+ * finished run folds into a collapsed `History (N)` disclosure. The card never
+ * scrolls the conversation and never owns `data-primary-scroll`; only its
+ * expanded history is bounded.
  */
 export function SessionContextPanel({
   hostName,
@@ -188,18 +170,16 @@ export function SessionContextPanel({
   const statusTone = hostStatus
     ? HOST_STATUS_TONE[hostStatus]
     : "bg-muted-foreground";
-  // A cleanup or archive removed the checkout, so only the branch it carried
-  // stays readable; the worktree name and its base would point at a directory
-  // that no longer exists.
+  // A cleanup or archive removed the checkout, so the row falls back to the
+  // branch it carried. An active worktree is named by the branch it grew from;
+  // its own branch and directory stay out of the card.
   const checkoutGone =
     workspace?.status === "cleaned" || workspace?.status === "archived";
   const branchName = workspace?.branch_name?.trim() ?? "";
-  const worktreeName =
+  const worktreeBase =
     workspace && !checkoutGone && workspace.kind === "worktree"
-      ? checkoutName(workspace.worktree_path)
+      ? workspace.base_branch?.trim() || branchName
       : "";
-  const baseBranch =
-    workspace && worktreeName ? (workspace.base_branch?.trim() ?? "") : "";
   const badge = workspace ? workspaceBadge(workspace) : null;
 
   return (
@@ -301,40 +281,36 @@ export function SessionContextPanel({
               {badge.label}
             </Badge>
           </div>
-          <ContextRow
-            icon={GitBranch}
-            label="Branch"
-            value={branchName || "No branch"}
-            title={branchName || undefined}
-            testId="session-context-branch"
-            mono
-          />
-          {worktreeName ? (
-            <ContextRow
-              icon={FolderGit2}
-              label="Worktree"
-              value={worktreeName}
-              title={workspace.worktree_path}
-              testId="session-context-worktree"
-              mono
-            />
-          ) : null}
-          {baseBranch ? (
-            <div className="flex min-w-0 items-center gap-1.5 px-2.5 pb-2 text-[0.7rem] text-muted-foreground">
-              <CornerDownRight
+          {worktreeBase ? (
+            <div className="flex min-w-0 items-center gap-1.5 px-2.5 pb-2 text-xs">
+              <GitBranch
                 aria-hidden="true"
-                className="ml-5 size-3 shrink-0"
+                className="size-3.5 shrink-0 text-muted-foreground"
               />
-              <span>Base</span>
               <span
-                data-testid="session-context-base-branch"
-                title={baseBranch}
-                className="ml-auto min-w-0 truncate font-mono"
+                data-testid="session-context-worktree"
+                title={`${branchName || "No branch"} · ${workspace.worktree_path}`}
+                className="min-w-0 truncate font-mono text-[0.7rem] text-foreground"
               >
-                {baseBranch}
+                {`From ${worktreeBase}`}
+                <span className="text-muted-foreground"> (worktree)</span>
               </span>
             </div>
-          ) : null}
+          ) : (
+            <div className="flex min-w-0 items-center gap-1.5 px-2.5 pb-2 text-xs">
+              <GitBranch
+                aria-hidden="true"
+                className="size-3.5 shrink-0 text-muted-foreground"
+              />
+              <span
+                data-testid="session-context-branch"
+                title={branchName || undefined}
+                className="min-w-0 truncate font-mono text-[0.7rem] text-foreground"
+              >
+                {branchName || "No branch"}
+              </span>
+            </div>
+          )}
         </div>
       ) : null}
 

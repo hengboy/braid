@@ -124,7 +124,7 @@ describe("session context panel", () => {
     expect(tokens.getAttribute("title")).toBe("Input 0 · Output 0 · Total 0");
   });
 
-  it("names the bound branch, worktree directory and base of an isolated checkout", async () => {
+  it("names an isolated worktree by the branch it grew from", async () => {
     const client = createFakeClient();
     client.store.setHostDescriptor(client.hostId, hostDescriptor());
     client.http.listWorkspaces.mockResolvedValue([
@@ -143,18 +143,16 @@ describe("session context panel", () => {
     expect(
       within(panel).getByTestId("session-context-workspace-kind"),
     ).toHaveTextContent("Isolated");
-    const branch = within(panel).getByTestId("session-context-branch");
-    expect(branch).toHaveTextContent("braid/isolated-3916a3");
-    expect(branch).toHaveAttribute("title", "braid/isolated-3916a3");
     const worktree = within(panel).getByTestId("session-context-worktree");
-    expect(worktree).toHaveTextContent("braid-isolated-3916a3");
+    expect(worktree).toHaveTextContent("From main (worktree)");
     expect(worktree).toHaveAttribute(
       "title",
-      "/worktrees/braid/braid-isolated-3916a3",
+      "braid/isolated-3916a3 · /worktrees/braid/braid-isolated-3916a3",
     );
+    expect(within(panel).queryByTestId("session-context-branch")).toBeNull();
     expect(
-      within(panel).getByTestId("session-context-base-branch"),
-    ).toHaveTextContent("main");
+      within(panel).queryByTestId("session-context-base-branch"),
+    ).toBeNull();
   });
 
   it("keeps a main checkout to its branch and badge", async () => {
