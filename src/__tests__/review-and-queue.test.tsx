@@ -1084,6 +1084,62 @@ describe("review workbench, queue and attachments", () => {
     expect(timeline.scrollTop).toBe(1000);
   });
 
+  it("rebuilds the scroll range from the selected thread's row heights", () => {
+    const original = Object.getOwnPropertyDescriptor(
+      HTMLElement.prototype,
+      "offsetHeight",
+    );
+    let rowHeight = 300;
+    Object.defineProperty(HTMLElement.prototype, "offsetHeight", {
+      configurable: true,
+      get(this: HTMLElement) {
+        return this.hasAttribute("data-index") ? rowHeight : 0;
+      },
+    });
+    try {
+      const tall = Array.from({ length: 5 }, (_, index) =>
+        turnFixture({
+          thread_id: "thread-tall",
+          turn_id: `tall-${index}`,
+          ordinal: index + 1,
+          created_at: index + 1,
+          user_message: { text: `tall prompt ${index}`, attachments: [] },
+        }),
+      );
+      const short = Array.from({ length: 3 }, (_, index) =>
+        turnFixture({
+          thread_id: "thread-short",
+          turn_id: `short-${index}`,
+          ordinal: index + 1,
+          created_at: index + 1,
+          user_message: { text: `short prompt ${index}`, attachments: [] },
+        }),
+      );
+      const { rerender } = render(
+        <Timeline threadId="thread-tall" turns={tall} />,
+      );
+      const content = screen.getByTestId("virtual-timeline-scroll")
+        .firstElementChild as HTMLElement;
+      expect(content.style.height, "the tall thread owns 5 x 300px").toBe(
+        "1500px",
+      );
+
+      rowHeight = 90;
+      // Switching to a thread with shorter rows rebuilds the scrollable range
+      // instead of carrying the previous thread's measured heights over.
+      rerender(<Timeline threadId="thread-short" turns={short} />);
+      expect(content.style.height, "the short thread owns 3 x 90px").toBe(
+        "270px",
+      );
+    } finally {
+      if (original) {
+        Object.defineProperty(HTMLElement.prototype, "offsetHeight", original);
+      } else {
+        Reflect.deleteProperty(HTMLElement.prototype, "offsetHeight");
+      }
+    }
+  });
+
   it("keeps a reader who stopped near the bottom in place across renders", () => {
     const turns = [
       turnFixture({

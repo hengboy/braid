@@ -781,6 +781,14 @@ export function VirtualTimeline({
     count: rows.length,
     getScrollElement: () => scrollRef.current,
     estimateSize: () => ROW_ESTIMATE,
+    // Measurements belong to the row they were taken from, so switching to
+    // another thread never replays the previous thread's row heights into the
+    // new scroll range. The thread id keeps the single live row (and any other
+    // repeated key) distinct per conversation.
+    getItemKey: (index) => {
+      const row = rows[index];
+      return row ? `${threadId ?? ""}:${turnKey(row)}` : index;
+    },
     overscan: 6,
     initialRect: { width: 800, height: 600 },
   });
