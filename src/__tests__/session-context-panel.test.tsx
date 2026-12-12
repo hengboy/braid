@@ -411,6 +411,23 @@ describe("session context panel", () => {
     ).toBeInTheDocument();
   });
 
+  it("keeps the composer on the workspace axis, outside the context column", async () => {
+    const client = createFakeClient();
+    client.store.setHostDescriptor(client.hostId, hostDescriptor());
+    seedOpenThread(client, { turns: [usageTurn()] });
+    renderApp(client);
+    await openThread("Auth refactor");
+
+    const column = contextPanel().parentElement as HTMLElement;
+    const row = column.parentElement as HTMLElement;
+    const message = screen.getByRole("textbox", { name: "Message" });
+    expect(
+      row.contains(message),
+      "the composer must not sit in the row the context column narrows",
+    ).toBe(false);
+    expect(message.closest(".mx-auto.max-w-3xl")).not.toBeNull();
+  });
+
   it("hides with a narrow conversation and returns to the right column from 720px", async () => {
     const client = createFakeClient();
     client.store.setHostDescriptor(client.hostId, hostDescriptor());
