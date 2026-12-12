@@ -935,8 +935,10 @@ export function ThreadWorkspace({
          * in a fixed right column beside the timeline, and a narrow one hides
          * the card in flow; the top bar's `Session context` button opens that
          * same card as a scrim-backed overlay over the conversation. Only the
-         * timeline scrolls, so the card never covers a row and the mobile
-         * layout keeps its single scroll owner.
+         * timeline scrolls, and the composer row sits below this container at
+         * the workspace's own width, so the context column can neither cover a
+         * row nor shift the centred composer, and the mobile layout keeps its
+         * single scroll owner.
          */}
         <div className="relative flex min-h-0 min-w-0 flex-1 flex-col">
           <div className="flex min-h-0 min-w-0 flex-1 flex-col @min-[720px]:flex-row">
@@ -1036,72 +1038,6 @@ export function ThreadWorkspace({
                   onOpenFork={onOpenFork}
                 />
               )}
-
-              {!onOpenSubagent && openSubagentId ? null : (
-                <div className="shrink-0 px-3 pt-2 pb-3 sm:px-4">
-                  {pendingQuestions.map((approval) => (
-                    <PendingQuestionPanel
-                      key={approval.approval_id}
-                      approval={approval}
-                      error={questionErrors[approval.approval_id] ?? null}
-                      onRespond={(decision) =>
-                        respondToQuestion(approval, decision)
-                      }
-                    />
-                  ))}
-                  {/* A queue only exists behind a running turn or a held queue; once the
-            thread is idle and unheld the host dispatches queued rows at once. */}
-                  {queuedTurns.length > 0 && (thread.queue_held || running) ? (
-                    <QueueBar
-                      thread={thread}
-                      queuedTurns={queuedTurns}
-                      onCommand={onCommand}
-                      onUploadAttachment={onUploadAttachment}
-                      onGetAttachment={onGetAttachment}
-                      onOpenAttachment={onOpenAttachment}
-                      attachments={attachments}
-                    />
-                  ) : null}
-                  <Composer
-                    key={thread.thread_id}
-                    thread={thread}
-                    descriptor={descriptor}
-                    running={running}
-                    onStop={activeTurn ? stopActiveTurn : undefined}
-                    stopping={stoppingActiveTurn}
-                    onHoldQueue={
-                      activeTurn ? () => cancelCommand(true) : undefined
-                    }
-                    onSubmit={submitAndRevealLatest}
-                    workspace={workspace}
-                    hideContextBar={!isFreshThread}
-                    repositoryAvailable={repositoryAvailable}
-                    onToggleHosts={onToggleHosts}
-                    hostsOpen={hostsOpen}
-                    onCloseHosts={onCloseHosts}
-                    hostSwitcher={hostSwitcher}
-                    pendingApprovals={pendingApprovals}
-                    onUploadAttachment={onUploadAttachment}
-                    onGetAttachment={onGetAttachment}
-                    hosts={hosts}
-                    activeHostId={activeHostId}
-                    onSelectHost={onSelectHost}
-                    projects={projects}
-                    selectedProjectId={selectedProjectId}
-                    onSelectProject={onSelectProject}
-                    onSelectNoProject={onSelectNoProject}
-                    onNewProject={onNewProject}
-                    onStartThread={onStartThread}
-                    favoriteModels={favoriteModels}
-                    onToggleFavoriteModel={onToggleFavoriteModel}
-                    onRefreshProviders={onRefreshProviders}
-                    onLoadAgentExtensions={onLoadAgentExtensions}
-                    onDefaultsChange={onComposerDefaultsChange}
-                    initialInput={initialComposerInput}
-                    onInputChange={rememberComposerInput}
-                  />
-                </div>
-              )}
             </div>
 
             {contextOpen ? (
@@ -1135,6 +1071,68 @@ export function ThreadWorkspace({
             </div>
           </div>
         </div>
+
+        {!onOpenSubagent && openSubagentId ? null : (
+          <div className="shrink-0 px-3 pt-2 pb-3 sm:px-4">
+            {pendingQuestions.map((approval) => (
+              <PendingQuestionPanel
+                key={approval.approval_id}
+                approval={approval}
+                error={questionErrors[approval.approval_id] ?? null}
+                onRespond={(decision) => respondToQuestion(approval, decision)}
+              />
+            ))}
+            {/* A queue only exists behind a running turn or a held queue; once the
+                thread is idle and unheld the host dispatches queued rows at once. */}
+            {queuedTurns.length > 0 && (thread.queue_held || running) ? (
+              <QueueBar
+                thread={thread}
+                queuedTurns={queuedTurns}
+                onCommand={onCommand}
+                onUploadAttachment={onUploadAttachment}
+                onGetAttachment={onGetAttachment}
+                onOpenAttachment={onOpenAttachment}
+                attachments={attachments}
+              />
+            ) : null}
+            <Composer
+              key={thread.thread_id}
+              thread={thread}
+              descriptor={descriptor}
+              running={running}
+              onStop={activeTurn ? stopActiveTurn : undefined}
+              stopping={stoppingActiveTurn}
+              onHoldQueue={activeTurn ? () => cancelCommand(true) : undefined}
+              onSubmit={submitAndRevealLatest}
+              workspace={workspace}
+              hideContextBar={!isFreshThread}
+              repositoryAvailable={repositoryAvailable}
+              onToggleHosts={onToggleHosts}
+              hostsOpen={hostsOpen}
+              onCloseHosts={onCloseHosts}
+              hostSwitcher={hostSwitcher}
+              pendingApprovals={pendingApprovals}
+              onUploadAttachment={onUploadAttachment}
+              onGetAttachment={onGetAttachment}
+              hosts={hosts}
+              activeHostId={activeHostId}
+              onSelectHost={onSelectHost}
+              projects={projects}
+              selectedProjectId={selectedProjectId}
+              onSelectProject={onSelectProject}
+              onSelectNoProject={onSelectNoProject}
+              onNewProject={onNewProject}
+              onStartThread={onStartThread}
+              favoriteModels={favoriteModels}
+              onToggleFavoriteModel={onToggleFavoriteModel}
+              onRefreshProviders={onRefreshProviders}
+              onLoadAgentExtensions={onLoadAgentExtensions}
+              onDefaultsChange={onComposerDefaultsChange}
+              initialInput={initialComposerInput}
+              onInputChange={rememberComposerInput}
+            />
+          </div>
+        )}
       </section>
     </div>
   );
