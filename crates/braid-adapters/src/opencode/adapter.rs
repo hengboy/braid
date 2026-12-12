@@ -108,10 +108,15 @@ struct PendingLaunch {
 /// Live state of one child session under the parent turn.
 struct ChildRun {
     parent_tool_call_id: Option<String>,
+    /// Title and prompt of the launch, replayed when a follow-up round reopens the run.
+    title: String,
+    prompt: String,
     /// The child reported its own execution terminal, so it accepts no new approval.
     ended: bool,
     /// The parent-stream completion was already published, so it is never reported twice.
     completed: bool,
+    /// The launching tool call already returned, so its success can no longer close the run.
+    tool_finished: bool,
     /// Result preview a parent task tool call reported while the child was still running.
     result_preview: Option<String>,
 }
@@ -165,8 +170,11 @@ impl SubagentTracker {
             session_id.to_owned(),
             ChildRun {
                 parent_tool_call_id: parent_tool_call_id.clone(),
+                title: title.clone(),
+                prompt: prompt.clone(),
                 ended: false,
                 completed: false,
+                tool_finished: false,
                 result_preview: None,
             },
         );
@@ -210,12 +218,20 @@ impl SubagentTracker {
     }
 
     /// Returns a child to the live state when its session starts another execution.
-    fn mark_started(&mut self, session_id: &str) {
-        if let Some(run) = self.children.get_mut(session_id)
-            && !run.completed
-        {
-            run.ended = false;
-        }
+    ///
+    /// A provider-native child session can be reused by a follow-up launch after it went idle.
+    /// Reopening a completed run reports its launch again so the parent stream sees the new round.
+    fn mark_started(&mut self, session_id: &str) -> Option<StartedChild> {
+        let run = self.children.get_mut(session_id)?;
+        let resumed = run.completed;
+        run.ended = false;
+        run.completed = false;
+        resumed.then(|| StartedChild {
+            subagent_id: session_id.to_owned(),
+            parent_tool_call_id: run.parent_tool_call_id.clone(),
+            title: run.title.clone(),
+            prompt: run.prompt.clone(),
+        })
     }
 
     /// Whether any child session may still produce frames.
@@ -252,12 +268,15 @@ impl SubagentTracker {
 
     /// Completes the child launched by one parent task tool call, when it is already ended.
     ///
-    /// A parent task tool can report success while its background child execution is still
-    /// running, so the call only records the result preview then; the run is closed with the turn.
+    /// A background launcher returns while its child is still running, so the call only records
+    /// that the launch finished and keeps a real result preview; the run closes at the child's own
+    /// terminal. A blocking launcher reports the child's final result, so it stores the preview
+    /// until the child terminal lets this call close the run.
     fn finish_for_tool(
         &mut self,
         tool_call_id: &str,
         failed: bool,
+        background: bool,
         result_preview: Option<String>,
     ) -> Option<FinishedChild> {
         let session_id = self
@@ -268,7 +287,9 @@ impl SubagentTracker {
             })
             .map(|(session_id, _)| session_id.clone())?;
         if !self.children.get(&session_id)?.ended {
-            if let Some(run) = self.children.get_mut(&session_id) {
+            let run = self.children.get_mut(&session_id)?;
+            run.tool_finished = true;
+            if !background {
                 run.result_preview = result_preview;
             }
             return None;
@@ -278,7 +299,30 @@ impl SubagentTracker {
         } else {
             SubagentStatus::Completed
         };
-        self.finish(&session_id, status, result_preview, None)
+        self.finish(
+            &session_id,
+            status,
+            if background { None } else { result_preview },
+            None,
+        )
+    }
+
+    /// Completes an ended child whose launching tool call can no longer close it.
+    ///
+    /// A blocking launcher reports the child's result on its own success frame, so a successful
+    /// terminal only records the end until that frame arrives. A background launcher already
+    /// returned while the child ran, so the child's own terminal is the only remaining close.
+    fn finish_ended(
+        &mut self,
+        session_id: &str,
+        status: SubagentStatus,
+        result_preview: Option<String>,
+        error_code: Option<String>,
+    ) -> Option<FinishedChild> {
+        if status == SubagentStatus::Completed && !self.children.get(session_id)?.tool_finished {
+            return None;
+        }
+        self.finish(session_id, status, result_preview, error_code)
     }
 
     /// Completes every still-open child with one terminal status.
@@ -1769,7 +1813,12 @@ async fn ingest(
     }
     if let Some(result) = protocol::task_result(&frame, session_id)
         && let Some(finished) = runtime.subagents(|tracker| {
-            tracker.finish_for_tool(&result.tool_call_id, result.failed, result.result_preview)
+            tracker.finish_for_tool(
+                &result.tool_call_id,
+                result.failed,
+                result.background,
+                result.result_preview,
+            )
         })
     {
         publish_finished(tx, finished).await;
@@ -1882,8 +1931,19 @@ async fn ingest_child(
 ) -> bool {
     if protocol::is_execution_started(frame, child_session) {
         // A child that starts another execution is live again: it may outlive the parent's
-        // execution and keeps the turn open instead of falling into the wake grace.
-        runtime.subagents(|tracker| tracker.mark_started(child_session));
+        // execution and keeps the turn open instead of falling into the wake grace. A follow-up
+        // round reopens a run that already reported its terminal state.
+        if let Some(started) = runtime.subagents(|tracker| tracker.mark_started(child_session)) {
+            let _ = tx
+                .send(NormalizedAgentEvent::SubagentStarted {
+                    subagent_id: started.subagent_id,
+                    parent_tool_call_id: started.parent_tool_call_id,
+                    title: started.title,
+                    prompt: started.prompt,
+                    capabilities: subagent_capabilities(),
+                })
+                .await;
+        }
         runtime.disarm_wake_grace();
         return false;
     }
@@ -1922,16 +1982,14 @@ async fn ingest_child(
     }
     if let Some(terminal) = protocol::child_terminal(frame, child_session) {
         runtime.subagents(|tracker| tracker.mark_ended(child_session));
-        if terminal.status != SubagentStatus::Completed
-            && let Some(finished) = runtime.subagents(|tracker| {
-                tracker.finish(
-                    child_session,
-                    terminal.status,
-                    terminal.result_preview,
-                    terminal.error_code,
-                )
-            })
-        {
+        if let Some(finished) = runtime.subagents(|tracker| {
+            tracker.finish_ended(
+                child_session,
+                terminal.status,
+                terminal.result_preview,
+                terminal.error_code,
+            )
+        }) {
             publish_finished(tx, finished).await;
         }
         // The last child ended while the parent was already idle: the provider is about to wake

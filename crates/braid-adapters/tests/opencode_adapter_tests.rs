@@ -3285,6 +3285,32 @@ fn child_execution_succeeded() -> String {
     )
 }
 
+fn child_execution_started() -> String {
+    child_frame(
+        "session.execution.started",
+        json!({ "sessionID": "session-child" }),
+    )
+}
+
+/// One native subagent launch result that returned while the child kept running.
+fn background_subagent_succeeded(id: &str, session_id: &str) -> String {
+    child_frame(
+        "session.tool.success",
+        json!({
+            "sessionID": "session-1",
+            "id": id,
+            "content": [{
+                "type": "text",
+                "text": format!(
+                    "The subagent is working in the background (sessionID: {session_id})."
+                ),
+            }],
+            "metadata": { "sessionID": session_id, "status": "running", "truncated": false },
+            "executed": true,
+        }),
+    )
+}
+
 fn parent_tool_started(id: &str, name: &str, input: Value) -> String {
     child_frame(
         "session.tool.input.started",
@@ -4432,7 +4458,8 @@ async fn live_background_job_silence_outlives_the_streaming_budget() {
 }
 
 // A successful parent task tool call says nothing about a child that is still running: it must not
-// complete the child run; the run closes once, when the turn ends.
+// complete the child run; the run closes once, at the child's own terminal, and keeps the result
+// preview the launch reported.
 #[tokio::test]
 async fn task_success_does_not_complete_a_running_child() {
     let dir = tempfile::tempdir().expect("tempdir");
@@ -4510,6 +4537,262 @@ async fn task_success_does_not_complete_a_running_child() {
             .as_deref()
             .is_some_and(|preview| preview.contains("child finished")),
         "the deferred run keeps the task result preview: {events:?}"
+    );
+}
+
+// A background subagent tool returns while its child keeps running, so the child's own terminal
+// must close the run while the parent turn is still live.
+#[tokio::test]
+async fn background_subagent_terminal_completes_the_run_before_the_parent_continues() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let server = start_mock(
+        "secret",
+        vec![
+            parent_tool_started(
+                "call-bg-1",
+                "subagent",
+                json!({ "prompt": "Inspect the repo", "description": "Explore the repo" }),
+            ),
+            child_session_created(),
+            background_subagent_succeeded("call-bg-1", "session-child"),
+            child_text("background answer"),
+            child_execution_succeeded(),
+            child_frame(
+                "session.text.delta",
+                json!({ "sessionID": "session-1", "delta": "parent continued" }),
+            ),
+            parent_execution_succeeded(),
+        ],
+        "recovered final",
+    )
+    .await;
+    let adapter = OpenCodeAdapter::new()
+        .with_server_url(server.url.clone())
+        .with_password("secret".to_owned());
+    let (tx, mut rx) = mpsc::channel(64);
+    adapter
+        .start_turn(ctx(dir.path(), None), tx)
+        .await
+        .expect("start background turn");
+    let events = collect_to_completion(&mut rx).await;
+
+    let started: Vec<_> = events
+        .iter()
+        .filter_map(|event| match event {
+            NormalizedAgentEvent::SubagentStarted {
+                parent_tool_call_id,
+                ..
+            } => Some(parent_tool_call_id.clone()),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(started.len(), 1, "one launch starts one child: {events:?}");
+    assert_eq!(
+        started[0].as_deref(),
+        Some("call-bg-1"),
+        "the background subagent launch links its child run"
+    );
+
+    let parent_continued = events
+        .iter()
+        .position(|event| {
+            matches!(
+                event,
+                NormalizedAgentEvent::TextDelta { text } if text == "parent continued"
+            )
+        })
+        .unwrap_or_else(|| panic!("the parent continuation was lost: {events:?}"));
+    let completions: Vec<(usize, SubagentStatus, Option<String>)> = events
+        .iter()
+        .enumerate()
+        .filter_map(|(index, event)| match event {
+            NormalizedAgentEvent::SubagentCompleted {
+                subagent_id,
+                status,
+                result_preview,
+                ..
+            } if subagent_id == "session-child" => Some((index, *status, result_preview.clone())),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(
+        completions.len(),
+        1,
+        "the child must reach exactly one terminal state: {events:?}"
+    );
+    assert_eq!(completions[0].1, SubagentStatus::Completed);
+    assert!(
+        !completions[0]
+            .2
+            .as_deref()
+            .is_some_and(|preview| preview.contains("working in the background")),
+        "the launch acknowledgement must not become the result preview: {events:?}"
+    );
+    assert!(
+        completions[0].0 < parent_continued,
+        "the run must close at the child's own terminal, not with the turn: {events:?}"
+    );
+}
+
+// A follow-up launch reuses an idle child session; the completed run reopens for the new round and
+// keeps streaming its ordered items.
+#[tokio::test]
+async fn follow_up_round_reopens_the_completed_child_run() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let server = start_mock(
+        "secret",
+        vec![
+            parent_tool_started(
+                "call-bg-1",
+                "subagent",
+                json!({ "prompt": "Inspect the repo", "description": "Explore the repo" }),
+            ),
+            child_session_created(),
+            background_subagent_succeeded("call-bg-1", "session-child"),
+            child_text("round one"),
+            child_execution_succeeded(),
+            parent_tool_started(
+                "call-bg-2",
+                "subagent",
+                json!({
+                    "sessionID": "session-child",
+                    "prompt": "Round two",
+                    "description": "More work",
+                }),
+            ),
+            background_subagent_succeeded("call-bg-2", "session-child"),
+            child_execution_started(),
+            child_text("round two"),
+            child_execution_succeeded(),
+            parent_execution_succeeded(),
+        ],
+        "recovered final",
+    )
+    .await;
+    let adapter = OpenCodeAdapter::new()
+        .with_server_url(server.url.clone())
+        .with_password("secret".to_owned());
+    let (tx, mut rx) = mpsc::channel(64);
+    adapter
+        .start_turn(ctx(dir.path(), None), tx)
+        .await
+        .expect("start follow-up turn");
+    let events = collect_to_completion(&mut rx).await;
+
+    let starts: Vec<usize> = events
+        .iter()
+        .enumerate()
+        .filter_map(|(index, event)| match event {
+            NormalizedAgentEvent::SubagentStarted { subagent_id, .. }
+                if subagent_id == "session-child" =>
+            {
+                Some(index)
+            }
+            _ => None,
+        })
+        .collect();
+    let completions: Vec<(usize, SubagentStatus)> = events
+        .iter()
+        .enumerate()
+        .filter_map(|(index, event)| match event {
+            NormalizedAgentEvent::SubagentCompleted {
+                subagent_id,
+                status,
+                ..
+            } if subagent_id == "session-child" => Some((index, *status)),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(
+        starts.len(),
+        2,
+        "the follow-up starts a new round: {events:?}"
+    );
+    assert_eq!(
+        completions.len(),
+        2,
+        "each round reports its own terminal: {events:?}"
+    );
+    assert!(starts[0] < completions[0].0 && completions[0].0 < starts[1]);
+    assert!(starts[1] < completions[1].0);
+    assert!(
+        completions
+            .iter()
+            .all(|(_, status)| *status == SubagentStatus::Completed),
+        "both rounds succeeded: {events:?}"
+    );
+
+    let texts: Vec<&str> = events
+        .iter()
+        .filter_map(|event| match event {
+            NormalizedAgentEvent::SubagentItem { text, .. } => Some(text.as_str()),
+            _ => None,
+        })
+        .collect();
+    assert!(
+        texts.contains(&"round one") && texts.contains(&"round two"),
+        "both rounds keep their items: {texts:?}"
+    );
+}
+
+// A follow-up call names an existing child and must not consume the launch slot of the next child.
+#[tokio::test]
+async fn follow_up_launch_does_not_pair_the_next_child_session() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let server = start_mock(
+        "secret",
+        vec![
+            parent_tool_started(
+                "call-follow",
+                "subagent",
+                json!({
+                    "sessionID": "session-existing",
+                    "prompt": "More work",
+                    "description": "More work",
+                }),
+            ),
+            parent_tool_started(
+                "call-new",
+                "subagent",
+                json!({ "prompt": "Inspect the repo", "description": "Explore the repo" }),
+            ),
+            child_session_created(),
+            background_subagent_succeeded("call-new", "session-child"),
+            child_execution_succeeded(),
+            parent_execution_succeeded(),
+        ],
+        "recovered final",
+    )
+    .await;
+    let adapter = OpenCodeAdapter::new()
+        .with_server_url(server.url.clone())
+        .with_password("secret".to_owned());
+    let (tx, mut rx) = mpsc::channel(64);
+    adapter
+        .start_turn(ctx(dir.path(), None), tx)
+        .await
+        .expect("start paired turn");
+    let events = collect_to_completion(&mut rx).await;
+
+    let started: Vec<_> = events
+        .iter()
+        .filter_map(|event| match event {
+            NormalizedAgentEvent::SubagentStarted {
+                parent_tool_call_id,
+                ..
+            } => Some(parent_tool_call_id.clone()),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(
+        started.len(),
+        1,
+        "one child session is announced: {events:?}"
+    );
+    assert_eq!(
+        started[0].as_deref(),
+        Some("call-new"),
+        "the follow-up call must not take the new child's launch slot: {events:?}"
     );
 }
 

@@ -452,18 +452,25 @@ pub struct TaskLaunch {
 
 /// Reads a parent `session.tool.input.started` frame that launches a child task.
 ///
-/// The `task` tool carries the child's prompt and description in its input; any other tool is not a
-/// child launcher and is left to the regular tool event mapping.
+/// The native subagent tool carries the child's prompt and description in its input; OpenCode v2
+/// names it `subagent` while older builds used `task`. A follow-up call names an existing child in
+/// `sessionID` and never announces a new session, so it must not consume a launch slot.
 pub fn task_launch(frame: &Value) -> Option<TaskLaunch> {
     if frame.get("type").and_then(Value::as_str) != Some("session.tool.input.started") {
         return None;
     }
     let data = frame.get("data")?;
     let name = non_blank(data.get("name"))?;
-    if !name.eq_ignore_ascii_case("task") {
+    if !name.eq_ignore_ascii_case("task") && !name.eq_ignore_ascii_case("subagent") {
         return None;
     }
     let input = data.get("input");
+    if input
+        .and_then(|input| non_blank(input.get("sessionID")))
+        .is_some()
+    {
+        return None;
+    }
     let prompt = input
         .and_then(|input| non_blank(input.get("prompt")))
         .unwrap_or_default()
@@ -617,12 +624,16 @@ pub struct TaskResult {
     pub tool_call_id: String,
     pub result_preview: Option<String>,
     pub failed: bool,
+    /// The tool returned while its child kept running in the background.
+    pub background: bool,
 }
 
 /// Reads the parent tool completion that ends a launched child task.
 ///
-/// The completion of the launching `task` tool carries the child's final content, which is the
-/// result preview of the child run; a failure frame keeps its error text as the preview.
+/// The completion of the launching native subagent tool carries the child's final content, which
+/// is the result preview of the child run; a failure frame keeps its error text as the preview. A
+/// background launch reports `metadata.status = "running"`: its text only acknowledges the launch,
+/// so it is never the child's result and the run closes at the child's own terminal instead.
 pub fn task_result(frame: &Value, parent_session: &str) -> Option<TaskResult> {
     let kind = frame.get("type").and_then(Value::as_str)?;
     let failed = match kind {
@@ -635,6 +646,11 @@ pub fn task_result(frame: &Value, parent_session: &str) -> Option<TaskResult> {
         return None;
     }
     let tool_call_id = non_blank(data.get("id"))?.to_owned();
+    let background = data
+        .get("metadata")
+        .and_then(|metadata| metadata.get("status"))
+        .and_then(Value::as_str)
+        == Some("running");
     let preview = first_text_content(data).or_else(|| {
         data.get("error")
             .and_then(|error| error.get("message"))
@@ -646,6 +662,7 @@ pub fn task_result(frame: &Value, parent_session: &str) -> Option<TaskResult> {
         tool_call_id,
         result_preview: preview,
         failed,
+        background,
     })
 }
 

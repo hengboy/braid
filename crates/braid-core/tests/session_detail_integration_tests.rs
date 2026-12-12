@@ -18,8 +18,8 @@ use braid_core::storage::{Storage, StorageConfig};
 use braid_core::testing::{MockProvider, MockRegistry, MockTurnScript};
 use braid_protocol::domain::{
     ApprovalDecision, ApprovalKind, ApprovalOutcome, ApprovalRequest, DeliveryIntent, DispatchMode,
-    InteractionMode, PermissionMode, SubagentCapabilities, SubagentItemKind, ThreadStatus,
-    ToolCallCategory, ToolCallMetadata, ToolCallStatus, UserMessage, WorkspaceKind,
+    InteractionMode, PermissionMode, SubagentCapabilities, SubagentItemKind, SubagentStatus,
+    ThreadStatus, ToolCallCategory, ToolCallMetadata, ToolCallStatus, UserMessage, WorkspaceKind,
 };
 use braid_protocol::error::ErrorCode;
 use braid_protocol::host::ProviderCapabilities;
@@ -32,6 +32,13 @@ use serde_json::json;
 const COMMAND_ID: &str = "call-command";
 const READ_ID: &str = "call-read";
 const CHILD_ID: &str = "subagent-detail";
+const CHILD_CAPABILITIES: SubagentCapabilities = SubagentCapabilities {
+    native_child_events: true,
+    steer: true,
+    cancel: true,
+    child_approval: true,
+    session_fork: false,
+};
 
 fn config(dir: &Path) -> StorageConfig {
     StorageConfig {
@@ -525,6 +532,105 @@ async fn scripted_turn_persists_evidence_and_recovers_a_live_child() {
     assert_eq!(read.category, Some(ToolCallCategory::FileRead));
     assert_eq!(read.title.as_deref(), Some("Read src/app.ts"));
 
+    rig.handle.shutdown().await;
+}
+
+/// A provider-native child session can be reused by a follow-up launch; the same run reopens for
+/// the new round without losing its ordered items.
+#[tokio::test]
+async fn a_follow_up_round_reopens_the_same_child_run() {
+    let script = MockTurnScript {
+        events: vec![
+            NormalizedAgentEvent::SubagentStarted {
+                subagent_id: CHILD_ID.to_owned(),
+                parent_tool_call_id: Some("call-child".to_owned()),
+                title: "Explore the parser".to_owned(),
+                prompt: "Inspect the parser boundaries".to_owned(),
+                capabilities: CHILD_CAPABILITIES,
+            },
+            NormalizedAgentEvent::SubagentItem {
+                subagent_id: CHILD_ID.to_owned(),
+                kind: SubagentItemKind::Message,
+                text: "round one".to_owned(),
+                blob_sha256: None,
+            },
+            NormalizedAgentEvent::SubagentCompleted {
+                subagent_id: CHILD_ID.to_owned(),
+                status: SubagentStatus::Completed,
+                result_preview: Some("round one done".to_owned()),
+                error_code: None,
+            },
+            NormalizedAgentEvent::SubagentStarted {
+                subagent_id: CHILD_ID.to_owned(),
+                parent_tool_call_id: Some("call-child".to_owned()),
+                title: "Explore the parser".to_owned(),
+                prompt: "Inspect the parser boundaries".to_owned(),
+                capabilities: CHILD_CAPABILITIES,
+            },
+            NormalizedAgentEvent::SubagentItem {
+                subagent_id: CHILD_ID.to_owned(),
+                kind: SubagentItemKind::Message,
+                text: "round two".to_owned(),
+                blob_sha256: None,
+            },
+        ],
+        hold_until_cancel: true,
+        ..Default::default()
+    };
+    let rig = Rig::new(capabilities(true), vec![script]).await;
+    let thread_id = rig.create_thread().await;
+    let submitted = rig.send(&thread_id, "run two child rounds").await;
+    assert_eq!(submitted.status, CommandStatus::Accepted, "{submitted:?}");
+    let turn_id = submitted.data["turn_id"]
+        .as_str()
+        .expect("turn id")
+        .to_owned();
+
+    let reopened = wait_until(|| async {
+        rig.storage
+            .get_subagent(CHILD_ID)
+            .await
+            .ok()
+            .flatten()
+            .is_some_and(|run| run.status.as_str() == "running" && run.item_count >= 2)
+    })
+    .await;
+    assert!(reopened, "the follow-up round did not reopen the child run");
+
+    let run = rig
+        .storage
+        .get_subagent(CHILD_ID)
+        .await
+        .expect("run lookup")
+        .expect("run exists");
+    assert!(run.finished_at.is_none(), "a reopened run is live again");
+    assert!(
+        run.result_preview.is_none(),
+        "the previous round's result must not survive the reopen"
+    );
+    let items = rig
+        .storage
+        .list_subagent_items(CHILD_ID, None)
+        .await
+        .expect("child items");
+    let texts: Vec<&str> = items.iter().map(|item| item.text.as_str()).collect();
+    assert_eq!(
+        texts,
+        vec!["round one", "round two"],
+        "both rounds keep their ordinal-ordered items"
+    );
+
+    rig.handle
+        .submit(envelope(
+            "turn-cancel",
+            Command::TurnCancel {
+                thread_id: thread_id.clone(),
+                turn_id,
+                hold_queue: false,
+            },
+        ))
+        .await
+        .expect("cancel should answer");
     rig.handle.shutdown().await;
 }
 
