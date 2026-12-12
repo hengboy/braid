@@ -46,6 +46,10 @@ import { QueueBar } from "./QueueBar";
 import { SessionContextPanel } from "./SessionContextPanel";
 import { SubagentPanel } from "./SubagentPanel";
 import { ProjectBadge } from "./thread-card-meta";
+import {
+  type SessionChangesSource,
+  useSessionChanges,
+} from "./useSessionChanges";
 import { VirtualTimeline } from "./VirtualTimeline";
 
 export type ThreadWorkspaceProps = {
@@ -65,6 +69,11 @@ export type ThreadWorkspaceProps = {
   onGetWorkspaceFile?: (workspaceId: string, path: string) => Promise<Blob>;
   /** Workspace of the selected thread, when the host reported one. */
   workspace?: Workspace | null;
+  /**
+   * Read-only source of the checkout's live diff totals for the session card;
+   * omitted keeps the card's Changes section hidden.
+   */
+  changesSource?: SessionChangesSource;
   /** Current branch of the draft's target project before a thread binds one. */
   draftBranch?: string;
   /** Whether the target project is a Git repository the host can isolate worktrees from. */
@@ -306,6 +315,7 @@ export function ThreadWorkspace({
   onGetBlob,
   onGetWorkspaceFile,
   workspace,
+  changesSource,
   draftBranch,
   workspaceExclusive,
   activities,
@@ -401,6 +411,14 @@ export function ThreadWorkspace({
   }, [editingTitle]);
 
   const threadId = thread?.thread_id ?? null;
+  // The hidden "No Project" space binds no checkout, so the card names neither
+  // a workspace nor live diff totals there.
+  const hiddenSpace = thread?.project_id === NO_PROJECT_ID;
+  const sessionChanges = useSessionChanges({
+    source: changesSource,
+    workspace: hiddenSpace ? null : workspace,
+    enabled: descriptor?.capabilities.supports_paginated_diff !== false,
+  });
   /** Bumped after an accepted send so the timeline reveals the newest row. */
   const [timelineBottomRequest, setTimelineBottomRequest] = useState(0);
   /**
@@ -719,7 +737,6 @@ export function ThreadWorkspace({
     approvals.length === 0 &&
     (activities ?? []).length === 0;
   const cleaned = workspace?.status === "cleaned";
-  const hiddenSpace = thread.project_id === NO_PROJECT_ID;
   const selectedSubagent = openSubagentId
     ? subagents.find((run) => run.subagent_id === openSubagentId)
     : undefined;
@@ -1068,6 +1085,7 @@ export function ThreadWorkspace({
                 hostName={contextHostName}
                 hostStatus={hostStatus}
                 workspace={hiddenSpace ? null : workspace}
+                changes={sessionChanges}
                 turns={turns}
                 subagents={subagents}
                 onOpenSubagent={openSubagentFromPanel}

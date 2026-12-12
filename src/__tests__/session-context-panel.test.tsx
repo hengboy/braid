@@ -1,7 +1,8 @@
 import type { Thread, Turn } from "@braid/protocol-ts";
-import { screen, within } from "@testing-library/react";
+import { act, screen, waitFor, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { beforeEach, describe, expect, it } from "vitest";
+import { makeHostDescriptor } from "./host-fixtures";
 import {
   createFakeClient,
   hostDescriptor,
@@ -448,5 +449,183 @@ describe("session context panel", () => {
       ),
       "exactly one primary scroll container",
     ).toHaveLength(1);
+  });
+
+  it("totals the workspace diff and reports uncommitted changes", async () => {
+    const client = createFakeClient();
+    client.store.setHostDescriptor(
+      client.hostId,
+      makeHostDescriptor({
+        host_id: client.hostId,
+        capabilities: { supports_paginated_diff: true },
+      }),
+    );
+    client.http.getDiff.mockResolvedValue({
+      files: [
+        { path: "a.ts", additions: 12, deletions: 3 },
+        { path: "b.ts", additions: 4, deletions: 0 },
+      ],
+      patches: [],
+      has_more: false,
+      next_cursor: null,
+    });
+    seedOpenThread(client, { turns: [usageTurn()] });
+    renderApp(client);
+    await openThread("Auth refactor");
+
+    const panel = contextPanel();
+    await waitFor(() =>
+      expect(
+        within(panel).getByTestId("session-context-changes-status"),
+      ).toHaveTextContent("Uncommitted"),
+    );
+    expect(
+      within(panel).getByTestId("session-context-changes-additions"),
+    ).toHaveTextContent("+16");
+    expect(
+      within(panel).getByTestId("session-context-changes-deletions"),
+    ).toHaveTextContent("-3");
+    expect(within(panel).getByText("2 files")).toBeInTheDocument();
+    expect(client.http.getDiff).toHaveBeenCalledWith(
+      "proj-1",
+      expect.objectContaining({ workspace_id: "ws-1", limit: 100 }),
+    );
+  });
+
+  it("follows diff pages", async () => {
+    const client = createFakeClient();
+    client.store.setHostDescriptor(
+      client.hostId,
+      makeHostDescriptor({
+        host_id: client.hostId,
+        capabilities: { supports_paginated_diff: true },
+      }),
+    );
+    client.http.getDiff.mockImplementation(
+      async (_projectId: string, params?: { cursor?: string }) =>
+        params?.cursor === "100"
+          ? {
+              files: [{ path: "b.ts", additions: 2, deletions: 7 }],
+              patches: [],
+              has_more: false,
+              next_cursor: null,
+            }
+          : {
+              files: [{ path: "a.ts", additions: 5, deletions: 1 }],
+              patches: [],
+              has_more: true,
+              next_cursor: "100",
+            },
+    );
+    seedOpenThread(client, { turns: [usageTurn()] });
+    renderApp(client);
+    await openThread("Auth refactor");
+
+    const panel = contextPanel();
+    await waitFor(() =>
+      expect(
+        within(panel).getByTestId("session-context-changes-additions"),
+      ).toHaveTextContent("+7"),
+    );
+    expect(
+      within(panel).getByTestId("session-context-changes-status"),
+    ).toHaveTextContent("Uncommitted");
+    expect(
+      within(panel).getByTestId("session-context-changes-deletions"),
+    ).toHaveTextContent("-8");
+    expect(within(panel).getByText("2 files")).toBeInTheDocument();
+  });
+
+  it("reports a committed checkout when the diff is empty", async () => {
+    const client = createFakeClient();
+    client.store.setHostDescriptor(
+      client.hostId,
+      makeHostDescriptor({
+        host_id: client.hostId,
+        capabilities: { supports_paginated_diff: true },
+      }),
+    );
+    seedOpenThread(client, { turns: [usageTurn()] });
+    renderApp(client);
+    await openThread("Auth refactor");
+
+    const panel = contextPanel();
+    await waitFor(() =>
+      expect(
+        within(panel).getByTestId("session-context-changes-status"),
+      ).toHaveTextContent("Committed"),
+    );
+    expect(within(panel).getByText("No changes")).toBeInTheDocument();
+    expect(
+      within(panel).getByTestId("session-context-changes-additions"),
+    ).toHaveTextContent("+0");
+    expect(
+      within(panel).getByTestId("session-context-changes-deletions"),
+    ).toHaveTextContent("-0");
+  });
+
+  it("hides changes for a cleaned workspace and issues no diff call", async () => {
+    const client = createFakeClient();
+    client.store.setHostDescriptor(
+      client.hostId,
+      makeHostDescriptor({
+        host_id: client.hostId,
+        capabilities: { supports_paginated_diff: true },
+      }),
+    );
+    client.http.listWorkspaces.mockResolvedValue([
+      workspaceFixture({ status: "cleaned" }),
+    ]);
+    seedOpenThread(client, { turns: [usageTurn()] });
+    renderApp(client);
+    await openThread("Auth refactor");
+
+    expect(
+      within(contextPanel()).queryByTestId("session-context-changes"),
+    ).toBeNull();
+    expect(client.http.getDiff).not.toHaveBeenCalled();
+  });
+
+  it("drops the totals when the checkout is cleaned after they load", async () => {
+    const client = createFakeClient();
+    client.store.setHostDescriptor(
+      client.hostId,
+      makeHostDescriptor({
+        host_id: client.hostId,
+        capabilities: { supports_paginated_diff: true },
+      }),
+    );
+    client.http.getDiff.mockResolvedValue({
+      files: [{ path: "a.ts", additions: 9, deletions: 2 }],
+      patches: [],
+      has_more: false,
+      next_cursor: null,
+    });
+    seedOpenThread(client, { turns: [usageTurn()] });
+    renderApp(client);
+    await openThread("Auth refactor");
+
+    await waitFor(() =>
+      expect(
+        within(contextPanel()).getByTestId("session-context-changes-status"),
+      ).toHaveTextContent("Uncommitted"),
+    );
+
+    act(() => {
+      client.store.applyEvent(client.hostId, {
+        seq: 99,
+        stream_id: client.hostId,
+        event: {
+          type: "workspace_updated",
+          workspace: workspaceFixture({ status: "cleaned" }),
+        },
+      });
+    });
+
+    await waitFor(() =>
+      expect(
+        within(contextPanel()).queryByTestId("session-context-changes"),
+      ).toBeNull(),
+    );
   });
 });

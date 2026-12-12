@@ -469,7 +469,8 @@ cargo tauri build                                # 需要 Tauri CLI
 - **草稿撰写器。** Host、Project 与 Branch 显示在初始草稿与零轮次空会话中；草稿会自动命名目标项目
   主检出当前所在的分支，宿主在列出工作区时从 Git 刷新该分支。有内容或运行中的会话详情会隐藏
   Host、Project 与 Branch 控件，改为在会话上下文卡片中显示所绑定的检出：分支，以及隔离会话的
-  受管 worktree 目录名与基分支；从零轮次会话切换 Project 会转到面向所选项目的草稿，同时不改变该
+  受管 worktree 目录名与基分支，外加该检出未提交的 `Changes` 总计与 `Uncommitted`/`Committed`
+  状态；从零轮次会话切换 Project 会转到面向所选项目的草稿，同时不改变该
   会话自身的 `project_id`。`braid.preferences` 持久化由 `resolveComposerDefaults` 解析的、经过校验的
   `composerDefaults` 组：已记录的 provider、模型或推理强度仅在宿主仍提供时保留，否则回退到第一个就绪
   provider、其第一个模型与该模型的默认推理强度，权限模式也会被钳制到 provider 声明的范围内。新建
