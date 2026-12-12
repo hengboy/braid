@@ -1,0 +1,159 @@
+import {
+  type BraidStoreApi,
+  type DiffQueryParams,
+  diffKeys,
+} from "@braid/client-runtime";
+import type { PaginatedDiffResponse, Workspace } from "@braid/protocol-ts";
+import {
+  QueryClient,
+  QueryClientContext,
+  useQuery,
+} from "@tanstack/react-query";
+import { useContext, useEffect, useRef, useSyncExternalStore } from "react";
+
+/** Host client pieces the session card reads its live diff totals from. */
+export type SessionChangesSource = {
+  /** Host whose checkout diff is read; it also scopes the query key. */
+  hostId?: string;
+  /** Store whose per-workspace file-change counter refreshes the totals. */
+  store?: BraidStoreApi;
+  /** Paginated diff reader of the same host client. */
+  getDiff?: (
+    projectId: string,
+    params?: DiffQueryParams,
+  ) => Promise<PaginatedDiffResponse>;
+};
+
+/** Uncommitted line totals of one checkout, as the session card shows them. */
+export type SessionChangeTotals = {
+  files: number;
+  additions: number;
+  deletions: number;
+  uncommitted: boolean;
+};
+
+/** Files requested per diff page. */
+const PAGE_LIMIT = 100;
+/** Bound on followed pages so a misbehaving host cannot loop forever. */
+const MAX_PAGES = 20;
+/** Delay that folds a burst of file-change events into one diff read. */
+const REFRESH_DELAY_MS = 500;
+
+function noopSubscribe() {
+  return () => {};
+}
+
+/**
+ * A standalone card rendered without `AppProviders` has no shared client. This
+ * keeps the hook legal there instead of throwing; the gate keeps it unqueried.
+ */
+const standaloneClient = new QueryClient();
+
+/**
+ * Read-only uncommitted totals of the conversation's checkout. The live diff
+ * compares the worktree with `HEAD`, untracked files included, so a parent and
+ * its subagents both count with no per-agent attribution. It pages the shared
+ * diff endpoint, stays disabled unless the workspace is an active Git checkout
+ * with a diff reader, and refreshes on the host's file-change signal so a burst
+ * of writes costs one request. A failed read yields `null`, which hides the
+ * section instead of surfacing an error.
+ */
+export function useSessionChanges({
+  source,
+  workspace,
+  enabled = true,
+}: {
+  source?: SessionChangesSource;
+  workspace?: Workspace | null;
+  enabled?: boolean;
+}): SessionChangeTotals | null {
+  const hostId = source?.hostId ?? "";
+  const store = source?.store;
+  const getDiff = source?.getDiff;
+  const projectId = workspace?.project_id ?? "";
+  const workspaceId = workspace?.workspace_id ?? "";
+
+  const active =
+    enabled &&
+    workspace?.status === "active" &&
+    (workspace.kind === "worktree" || workspace.kind === "main") &&
+    Boolean(getDiff) &&
+    Boolean(workspace.project_id) &&
+    Boolean(workspace.workspace_id);
+
+  const fileChangeVersion = useSyncExternalStore(
+    store ? store.subscribe : noopSubscribe,
+    () =>
+      store
+        ? (store.getState().hosts[hostId]?.fileChangesVersionByWorkspace[
+            workspaceId
+          ] ?? 0)
+        : 0,
+    () => 0,
+  );
+
+  const queryClient = useContext(QueryClientContext) ?? standaloneClient;
+  const totalsQuery = useQuery(
+    {
+      queryKey: diffKeys.list(hostId, projectId, workspaceId, {
+        limit: PAGE_LIMIT,
+      }).queryKey,
+      queryFn: async (): Promise<SessionChangeTotals> => {
+        if (!getDiff) {
+          throw new Error("This host does not expose diffs.");
+        }
+        let files = 0;
+        let additions = 0;
+        let deletions = 0;
+        let cursor: string | undefined;
+        for (let page = 0; page < MAX_PAGES; page += 1) {
+          const response = await getDiff(projectId, {
+            workspace_id: workspaceId,
+            limit: PAGE_LIMIT,
+            ...(cursor ? { cursor } : {}),
+          });
+          files += response.files.length;
+          for (const file of response.files) {
+            additions += file.additions;
+            deletions += file.deletions;
+          }
+          cursor = response.next_cursor ?? undefined;
+          if (!response.has_more || !cursor) {
+            break;
+          }
+        }
+        return { files, additions, deletions, uncommitted: files > 0 };
+      },
+      enabled: active,
+    },
+    queryClient,
+  );
+
+  // The store bumps one counter per workspace on every file-change event; a
+  // short delay coalesces a burst into one diff read. The counter is scoped to
+  // the workspace so switching checkouts cannot compare two unrelated counts.
+  const lastVersion = useRef({ workspaceId, version: fileChangeVersion });
+  useEffect(() => {
+    const previous = lastVersion.current;
+    if (previous.workspaceId !== workspaceId) {
+      lastVersion.current = { workspaceId, version: fileChangeVersion };
+      return;
+    }
+    if (previous.version === fileChangeVersion) {
+      return;
+    }
+    lastVersion.current = { workspaceId, version: fileChangeVersion };
+    if (!active) {
+      return;
+    }
+    const timer = setTimeout(() => {
+      void totalsQuery.refetch();
+    }, REFRESH_DELAY_MS);
+    return () => clearTimeout(timer);
+  }, [active, fileChangeVersion, totalsQuery.refetch, workspaceId]);
+
+  // A disabled query keeps its last successful page in the cache, so the gate
+  // also has to drop the display: a checkout cleaned after its totals loaded
+  // must not keep a stale Uncommitted row.
+  return active ? (totalsQuery.data ?? null) : null;
+}

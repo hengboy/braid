@@ -1753,6 +1753,11 @@ export function App({ client, manager }: AppProps) {
         onCommand={runCommand}
         onGetBlob={(sha256) => client.http.getBlob(sha256)}
         onGetWorkspaceFile={getWorkspaceFile}
+        changesSource={{
+          hostId: client.hostId,
+          store: client.store,
+          getDiff: client.http.getDiff,
+        }}
         workspace={workspace}
         draftBranch={draftBranch}
         repositoryAvailable={repositoryAvailable}

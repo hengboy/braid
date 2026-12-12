@@ -4,6 +4,7 @@ import {
   ChevronRight,
   Coins,
   CornerDownRight,
+  FileDiff,
   FolderGit2,
   GitBranch,
   Laptop,
@@ -18,6 +19,7 @@ import { Badge } from "@/components/ui/badge";
 import { formatTokenNumber } from "@/lib/usage";
 import { cn } from "@/lib/utils";
 import type { HostConnectionStatus } from "../hosts";
+import type { SessionChangeTotals } from "./useSessionChanges";
 
 export type SessionContextPanelProps = {
   /** Display name of the host this conversation runs on. */
@@ -26,6 +28,11 @@ export type SessionContextPanelProps = {
   hostStatus?: HostConnectionStatus;
   /** Checkout the selected thread bound; absent hides the Workspace section. */
   workspace?: Workspace | null;
+  /**
+   * Live uncommitted totals of that checkout; absent or `null` hides the
+   * read-only Changes section.
+   */
+  changes?: SessionChangeTotals | null;
   /** Turns of the selected conversation whose usage rolls into the total. */
   turns: Turn[];
   /** Child runs the selected thread launched. */
@@ -156,15 +163,17 @@ function historyTime(run: SubagentSummary): number {
 /**
  * Read-only session context card pinned above the conversation. It names the
  * host and its status, names the bound checkout and its worktree directory,
- * totals the conversation's token usage and surfaces the child runs: running
- * ones stay listed while every finished run folds into a collapsed
- * `History (N)` disclosure. The card never scrolls the conversation and never
- * owns `data-primary-scroll`; only its expanded history is bounded.
+ * totals the conversation's token usage, shows the checkout's live uncommitted
+ * `Changes` totals and commit state, and surfaces the child runs: running ones
+ * stay listed while every finished run folds into a collapsed `History (N)`
+ * disclosure. The card never scrolls the conversation and never owns
+ * `data-primary-scroll`; only its expanded history is bounded.
  */
 export function SessionContextPanel({
   hostName,
   hostStatus,
   workspace,
+  changes,
   turns,
   subagents,
   onOpenSubagent,
@@ -227,6 +236,53 @@ export function SessionContextPanel({
           testId="session-context-tokens"
         />
       </div>
+
+      {changes ? (
+        <div
+          className="border-t border-border"
+          data-testid="session-context-changes"
+        >
+          <div className="flex min-w-0 items-center gap-1.5 px-2.5 py-2">
+            <span className="text-xs font-semibold text-foreground">
+              Changes
+            </span>
+            <Badge
+              tone={changes.uncommitted ? "warning" : "success"}
+              data-testid="session-context-changes-status"
+              className="ml-auto px-1.5 py-0 text-[0.6rem]"
+            >
+              {changes.uncommitted ? "Uncommitted" : "Committed"}
+            </Badge>
+          </div>
+          <div className="flex min-w-0 items-center gap-1.5 px-2.5 pb-2 text-xs">
+            <FileDiff
+              aria-hidden="true"
+              className="size-3.5 shrink-0 text-muted-foreground"
+            />
+            <span className="text-muted-foreground">
+              {changes.files === 0
+                ? "No changes"
+                : changes.files === 1
+                  ? "1 file"
+                  : `${changes.files} files`}
+            </span>
+            <span className="ml-auto flex shrink-0 items-center gap-1.5 tabular-nums">
+              <span
+                data-testid="session-context-changes-additions"
+                className="text-success"
+              >
+                +{changes.additions}
+              </span>
+              <span
+                data-testid="session-context-changes-deletions"
+                className="text-danger"
+              >
+                -{changes.deletions}
+              </span>
+            </span>
+          </div>
+        </div>
+      ) : null}
 
       {workspace && badge && workspace.kind !== "unknown" ? (
         <div
