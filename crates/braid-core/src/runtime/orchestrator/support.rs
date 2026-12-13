@@ -83,6 +83,17 @@ pub(super) async fn workspace_is_active(
         .is_some_and(|workspace| workspace.status == WorkspaceStatus::Active))
 }
 
+/// Whether an active worktree's checkout no longer exists on disk.
+///
+/// An operator or another process can remove an isolated checkout while Braid still records it as
+/// active. That state is terminal for the workspace, so both the turn failure path and the finish
+/// command test it with this one predicate.
+pub(super) fn checkout_is_removed(workspace: &Workspace) -> bool {
+    workspace.kind == WorkspaceKind::Worktree
+        && workspace.status == WorkspaceStatus::Active
+        && !Path::new(&workspace.worktree_path).is_dir()
+}
+
 /// Identifier of a project's main workspace.
 pub(super) async fn main_workspace_id(
     transaction: &mut Transaction<'_, Sqlite>,

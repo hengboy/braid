@@ -1,5 +1,11 @@
 use super::*;
 
+use braid_core::ports::{GitWorkspacePort, QuickActionRunnerPort, WorkspaceWatcherPort};
+
+use braid_protocol::domain::{WorkspaceFinishResult, WorkspaceKind, WorkspaceStatus};
+
+use slice_b1::FakePorts;
+
 // REQ-003 / AC-005: a permission-only override persists full access and leaves normal intact.
 #[tokio::test]
 async fn full_access_override_preserves_normal_interaction_and_reaches_provider() {
@@ -1548,5 +1554,528 @@ async fn a_missing_workspace_renames_a_mid_turn_provider_failure() {
             .as_deref(),
         Some("workspace_missing")
     );
+    rig.handle.shutdown().await;
+}
+
+// U1: a checkout removed outside Braid is terminal for its workspace. The failed turn keeps the
+// dedicated code, the workspace becomes cleaned, the queued turn is cancelled and the thread is
+// left idle with an unheld queue instead of the ordinary held `error` transition.
+struct RemovedCheckoutRig {
+    _dir: tempfile::TempDir,
+    storage: Storage,
+    handle: RuntimeHandle,
+    provider: Arc<DrivingProvider>,
+    ports: Arc<FakePorts>,
+    pid: String,
+    tid: String,
+    workspace_id: String,
+    worktree_path: std::path::PathBuf,
+}
+
+impl RemovedCheckoutRig {
+    async fn new(script: Option<MockTurnScript>) -> Self {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let root = dir.path().join("repo-root");
+        std::fs::create_dir_all(&root).expect("usable project root");
+        let storage = open_storage(dir.path()).await;
+        let provider = DrivingProvider::new(caps(true, true, true));
+        if let Some(script) = script {
+            provider.queue_turn(script);
+        }
+        let registry: Arc<dyn ProviderRegistry> = Arc::new(DrivingRegistry {
+            provider: provider.clone(),
+        });
+        let ports = Arc::new(FakePorts::default());
+        let handle = Runtime::spawn_with_ports(
+            storage.clone(),
+            registry,
+            BlobStore::new(dir.path().join("blobs")),
+            fast_runtime_config(),
+            RuntimePorts {
+                git: ports.clone() as Arc<dyn GitWorkspacePort>,
+                watcher: ports.clone() as Arc<dyn WorkspaceWatcherPort>,
+                quick_action: ports.clone() as Arc<dyn QuickActionRunnerPort>,
+                ..RuntimePorts::default()
+            },
+        )
+        .await
+        .expect("runtime with injected ports");
+        let pid = storage
+            .create_project("Demo", root.to_str().expect("utf8 root"), "main")
+            .await
+            .expect("project")
+            .project_id;
+        let response = handle
+            .submit(envelope(
+                "removed-checkout-thread-create",
+                Command::ThreadCreate(ThreadCreateParams {
+                    project_id: pid.clone(),
+                    title: "Removed checkout".to_owned(),
+                    provider: "codex".to_owned(),
+                    model: "model-a".to_owned(),
+                    reasoning_effort: None,
+                    permission_mode: PermissionMode::Supervised,
+                    interaction_mode: InteractionMode::Normal,
+                    workspace_mode: Some(WorkspaceMode::Worktree),
+                }),
+            ))
+            .await
+            .expect("create worktree thread");
+        assert_eq!(response.status, CommandStatus::Accepted, "{response:?}");
+        let tid = response.data["thread_id"]
+            .as_str()
+            .expect("thread id")
+            .to_owned();
+        let thread = storage
+            .get_thread(&tid)
+            .await
+            .expect("thread lookup")
+            .expect("thread row");
+        let workspace = storage
+            .get_workspace(&thread.workspace_id)
+            .await
+            .expect("workspace lookup")
+            .expect("workspace row");
+        assert_eq!(workspace.kind, WorkspaceKind::Worktree);
+        // The fake Git port returns `repository_root/worktree`, so the fixture creates exactly the
+        // checkout the persisted workspace points at.
+        let worktree_path = std::path::PathBuf::from(&workspace.worktree_path);
+        std::fs::create_dir_all(&worktree_path).expect("worktree directory");
+        Self {
+            _dir: dir,
+            storage,
+            handle,
+            provider,
+            ports,
+            pid,
+            tid,
+            workspace_id: workspace.workspace_id,
+            worktree_path,
+        }
+    }
+
+    async fn submit(&self, id: &str, command: Command) -> CommandResponse {
+        self.handle
+            .submit(envelope(id, command))
+            .await
+            .expect("submit")
+    }
+
+    async fn send(&self, id: &str, text: &str) -> String {
+        let response = self
+            .submit(
+                id,
+                message(
+                    &self.tid,
+                    text,
+                    DispatchMode::StartImmediately,
+                    DeliveryIntent::Auto,
+                    None,
+                    None,
+                    None,
+                ),
+            )
+            .await;
+        assert_eq!(response.status, CommandStatus::Accepted, "{response:?}");
+        response.data["turn_id"]
+            .as_str()
+            .expect("turn id")
+            .to_owned()
+    }
+
+    async fn queue(&self, id: &str, text: &str) -> String {
+        let response = self
+            .submit(
+                id,
+                message(
+                    &self.tid,
+                    text,
+                    DispatchMode::QueueAfterActive,
+                    DeliveryIntent::Explicit,
+                    None,
+                    None,
+                    None,
+                ),
+            )
+            .await;
+        assert_eq!(response.status, CommandStatus::Accepted, "{response:?}");
+        response.data["queued_turn_id"]
+            .as_str()
+            .expect("queued turn id")
+            .to_owned()
+    }
+
+    fn remove_checkout(&self) {
+        std::fs::remove_dir_all(&self.worktree_path).expect("remove the checkout");
+        assert!(!self.worktree_path.is_dir());
+    }
+
+    /// Create a second worktree thread in its own project whose checkout stays on disk.
+    async fn add_worktree_thread(&self, command_id: &str, root_dir: &str) -> (String, String) {
+        let root = self._dir.path().join(root_dir);
+        std::fs::create_dir_all(&root).expect("usable project root");
+        let pid = self
+            .storage
+            .create_project("Kept", root.to_str().expect("utf8 root"), "main")
+            .await
+            .expect("second project")
+            .project_id;
+        let response = self
+            .submit(
+                command_id,
+                Command::ThreadCreate(ThreadCreateParams {
+                    project_id: pid,
+                    title: "Kept checkout".to_owned(),
+                    provider: "codex".to_owned(),
+                    model: "model-a".to_owned(),
+                    reasoning_effort: None,
+                    permission_mode: PermissionMode::Supervised,
+                    interaction_mode: InteractionMode::Normal,
+                    workspace_mode: Some(WorkspaceMode::Worktree),
+                }),
+            )
+            .await;
+        assert_eq!(response.status, CommandStatus::Accepted, "{response:?}");
+        let tid = response.data["thread_id"]
+            .as_str()
+            .expect("thread id")
+            .to_owned();
+        let thread = self
+            .storage
+            .get_thread(&tid)
+            .await
+            .expect("thread lookup")
+            .expect("thread row");
+        let workspace = self
+            .storage
+            .get_workspace(&thread.workspace_id)
+            .await
+            .expect("workspace lookup")
+            .expect("workspace row");
+        std::fs::create_dir_all(&workspace.worktree_path).expect("kept worktree directory");
+        (tid, workspace.workspace_id)
+    }
+
+    async fn wait_turn(&self, turn_id: &str, expected: TurnStatus) {
+        let storage = self.storage.clone();
+        let turn_id = turn_id.to_owned();
+        assert!(
+            wait_until(move || {
+                let storage = storage.clone();
+                let turn_id = turn_id.clone();
+                async move { turn_status(&storage, &turn_id).await == Some(expected) }
+            })
+            .await,
+            "turn must reach {expected:?}"
+        );
+    }
+
+    async fn thread(&self) -> braid_protocol::domain::Thread {
+        self.storage
+            .get_thread(&self.tid)
+            .await
+            .expect("thread lookup")
+            .expect("thread row")
+    }
+
+    async fn workspace(&self) -> braid_protocol::domain::Workspace {
+        self.storage
+            .get_workspace(&self.workspace_id)
+            .await
+            .expect("workspace lookup")
+            .expect("workspace row")
+    }
+
+    async fn wait_unwatch(&self) {
+        let ports = self.ports.clone();
+        let workspace_id = self.workspace_id.clone();
+        assert!(
+            wait_until(move || {
+                let ports = ports.clone();
+                let workspace_id = workspace_id.clone();
+                async move {
+                    let calls = ports.calls();
+                    calls.unwatched.contains(&workspace_id) && calls.purged.contains(&workspace_id)
+                }
+            })
+            .await,
+            "the cleaned workspace must be unwatched and its terminals purged"
+        );
+    }
+}
+
+#[tokio::test]
+async fn a_checkout_removed_mid_turn_cleans_the_workspace_and_releases_the_queue() {
+    let rig = RemovedCheckoutRig::new(Some(MockTurnScript {
+        hold_until_cancel: true,
+        ..Default::default()
+    }))
+    .await;
+    let turn_id = rig.send("removed-mid-turn", "do the work").await;
+    rig.wait_turn(&turn_id, TurnStatus::Running).await;
+
+    let queued_id = rig.queue("removed-mid-queue", "follow up").await;
+    assert_eq!(
+        turn_status(&rig.storage, &queued_id).await,
+        Some(TurnStatus::Queued)
+    );
+
+    rig.remove_checkout();
+    rig.provider
+        .emit(NormalizedAgentEvent::TurnFailed {
+            error_code: "unknown".to_owned(),
+            message: "ENOENT: the workspace directory is gone".to_owned(),
+        })
+        .await;
+    rig.wait_turn(&turn_id, TurnStatus::Failed).await;
+    rig.wait_unwatch().await;
+
+    let failed = rig
+        .storage
+        .get_turn(&turn_id)
+        .await
+        .expect("turn lookup")
+        .expect("turn row");
+    assert_eq!(failed.error_code.as_deref(), Some("workspace_removed"));
+
+    let thread = rig.thread().await;
+    assert_eq!(thread.status, ThreadStatus::Idle);
+    assert!(!thread.queue_held);
+    assert_eq!(rig.workspace().await.status, WorkspaceStatus::Cleaned);
+
+    let queued = rig
+        .storage
+        .get_turn(&queued_id)
+        .await
+        .expect("queued lookup")
+        .expect("queued row");
+    assert_eq!(queued.status, TurnStatus::Cancelled);
+    assert_eq!(queued.queue_position, None);
+    assert_eq!(queued.steer_when_ready_turn_id, None);
+
+    let activities = committed_payloads(&rig.storage, &rig.tid, "activity").await;
+    assert!(
+        activities.iter().any(|payload| {
+            payload["activity"]["kind"] == json!("system")
+                && payload["activity"]["summary"]
+                    .as_str()
+                    .is_some_and(|summary| summary.contains("Workspace removed"))
+                && payload["activity"]["payload"]["workspace_id"].as_str()
+                    == Some(rig.workspace_id.as_str())
+                && payload["activity"]["payload"]["error_code"].as_str()
+                    == Some("workspace_removed")
+        }),
+        "the removal must be recorded as a system activity: {activities:?}"
+    );
+    assert!(
+        committed_payloads(&rig.storage, &rig.tid, "queue_changed")
+            .await
+            .iter()
+            .any(|payload| payload["queue_held"].as_bool() == Some(false)),
+        "the released queue must be published with queue_held false"
+    );
+    rig.handle.shutdown().await;
+}
+
+#[tokio::test]
+async fn a_checkout_removed_before_dispatch_cleans_the_workspace_and_releases_the_queue() {
+    let rig = RemovedCheckoutRig::new(None).await;
+    rig.remove_checkout();
+
+    let turn_id = rig.send("removed-before-dispatch", "run it").await;
+    rig.wait_turn(&turn_id, TurnStatus::Failed).await;
+    rig.wait_unwatch().await;
+
+    let failed = rig
+        .storage
+        .get_turn(&turn_id)
+        .await
+        .expect("turn lookup")
+        .expect("turn row");
+    assert_eq!(failed.error_code.as_deref(), Some("workspace_missing"));
+
+    let thread = rig.thread().await;
+    assert_eq!(thread.status, ThreadStatus::Idle);
+    assert!(!thread.queue_held);
+    assert_eq!(rig.workspace().await.status, WorkspaceStatus::Cleaned);
+
+    let activities = committed_payloads(&rig.storage, &rig.tid, "activity").await;
+    assert!(
+        activities.iter().any(|payload| {
+            payload["activity"]["kind"] == json!("system")
+                && payload["activity"]["payload"]["error_code"].as_str()
+                    == Some("workspace_missing")
+        }),
+        "a failure before dispatch must still record the removal: {activities:?}"
+    );
+    rig.handle.shutdown().await;
+}
+
+#[tokio::test]
+async fn finishing_a_removed_checkout_cleans_the_record_without_git() {
+    let rig = RemovedCheckoutRig::new(None).await;
+    rig.remove_checkout();
+
+    let response = rig
+        .submit(
+            "removed-finish",
+            Command::WorkspaceFinish {
+                project_id: rig.pid.clone(),
+                workspace_id: rig.workspace_id.clone(),
+            },
+        )
+        .await;
+    assert_eq!(response.status, CommandStatus::Accepted, "{response:?}");
+    let result: WorkspaceFinishResult =
+        serde_json::from_value(response.data).expect("finish result");
+    assert!(!result.committed);
+    assert!(result.commit_sha.is_none());
+    assert_eq!(result.merged_commit_sha, "");
+    assert_eq!(result.workspace.status, WorkspaceStatus::Cleaned);
+
+    let thread = rig.thread().await;
+    assert_eq!(thread.status, ThreadStatus::Idle);
+    assert!(!thread.queue_held);
+    rig.wait_unwatch().await;
+
+    let calls = rig.ports.calls();
+    assert!(
+        calls.finished.is_empty(),
+        "Git must not commit a checkout that is already gone"
+    );
+    assert!(
+        calls.removed.is_empty(),
+        "Git must not remove a checkout that is already gone"
+    );
+    rig.handle.shutdown().await;
+}
+
+// U2: the host reconciles a checkout that was removed while no process was running. The startup
+// pass runs after interruption reconciliation and before interrupted turns resume, so it leaves the
+// workspace cleaned, the thread idle with an unheld queue, the queued turn cancelled and the legacy
+// `workspace_missing` failure renamed to the removal's own code, while a checkout that still exists
+// is untouched.
+#[tokio::test]
+async fn startup_reconciliation_cleans_a_removed_workspace_before_resume() {
+    let rig = RemovedCheckoutRig::new(Some(MockTurnScript {
+        hold_until_cancel: true,
+        ..Default::default()
+    }))
+    .await;
+    let (kept_tid, kept_workspace_id) = rig
+        .add_worktree_thread("reconcile-kept-create", "repo-kept")
+        .await;
+
+    let turn_id = rig.send("reconcile-startup-turn", "do the work").await;
+    rig.wait_turn(&turn_id, TurnStatus::Running).await;
+    let queued_id = rig.queue("reconcile-startup-queue", "follow up").await;
+    assert_eq!(
+        turn_status(&rig.storage, &queued_id).await,
+        Some(TurnStatus::Queued)
+    );
+
+    // The previous process failed the turn while the checkout still existed; the directory is
+    // removed afterwards, so the persisted row keeps the pre-dispatch code it recorded back then.
+    rig.provider
+        .emit(NormalizedAgentEvent::TurnFailed {
+            error_code: "unknown".to_owned(),
+            message: "the provider stopped with the checkout still present".to_owned(),
+        })
+        .await;
+    rig.wait_turn(&turn_id, TurnStatus::Failed).await;
+    rig.storage
+        .execute_write(&format!(
+            "UPDATE proj_turns SET error_code = 'workspace_missing' WHERE turn_id = '{turn_id}'"
+        ))
+        .await
+        .expect("rewrite the legacy failure code");
+    rig.remove_checkout();
+
+    rig.handle
+        .reconcile_and_resume()
+        .await
+        .expect("startup reconciliation");
+
+    let failed = rig
+        .storage
+        .get_turn(&turn_id)
+        .await
+        .expect("turn lookup")
+        .expect("turn row");
+    assert!(failed.started_at.is_some());
+    assert_eq!(failed.error_code.as_deref(), Some("workspace_removed"));
+
+    let thread = rig.thread().await;
+    assert_eq!(thread.status, ThreadStatus::Idle);
+    assert!(!thread.queue_held);
+    assert_eq!(rig.workspace().await.status, WorkspaceStatus::Cleaned);
+
+    let queued = rig
+        .storage
+        .get_turn(&queued_id)
+        .await
+        .expect("queued lookup")
+        .expect("queued row");
+    assert_eq!(queued.status, TurnStatus::Cancelled);
+    assert_eq!(queued.queue_position, None);
+
+    assert!(
+        committed_payloads(&rig.storage, &rig.tid, "turn_updated")
+            .await
+            .iter()
+            .any(|payload| {
+                payload["turn"]["turn_id"].as_str() == Some(turn_id.as_str())
+                    && payload["turn"]["error_code"].as_str() == Some("workspace_removed")
+            }),
+        "the repaired failure must be published on the thread stream"
+    );
+    assert!(
+        committed_payloads(&rig.storage, &rig.tid, "queue_changed")
+            .await
+            .iter()
+            .any(|payload| payload["queue_held"].as_bool() == Some(false)),
+        "the released queue must be published with queue_held false"
+    );
+    rig.wait_unwatch().await;
+
+    // The second worktree still has its checkout, so neither its workspace nor its thread moves.
+    let kept = rig
+        .storage
+        .get_workspace(&kept_workspace_id)
+        .await
+        .expect("kept workspace lookup")
+        .expect("kept workspace row");
+    assert_eq!(kept.status, WorkspaceStatus::Active);
+    let kept_thread = rig
+        .storage
+        .get_thread(&kept_tid)
+        .await
+        .expect("kept thread lookup")
+        .expect("kept thread row");
+    assert_eq!(kept_thread.status, ThreadStatus::Idle);
+    assert!(!kept_thread.queue_held);
+    let calls = rig.ports.calls();
+    assert!(!calls.unwatched.contains(&kept_workspace_id));
+
+    // A second pass sees no active workspace with a missing checkout and publishes nothing new.
+    let removed_updates = || {
+        let storage = rig.storage.clone();
+        let tid = rig.tid.clone();
+        async move {
+            committed_payloads(&storage, &tid, "turn_updated")
+                .await
+                .iter()
+                .filter(|payload| {
+                    payload["turn"]["error_code"].as_str() == Some("workspace_removed")
+                })
+                .count()
+        }
+    };
+    assert_eq!(removed_updates().await, 1);
+    rig.handle
+        .reconcile_and_resume()
+        .await
+        .expect("a second startup reconciliation");
+    assert_eq!(removed_updates().await, 1);
     rig.handle.shutdown().await;
 }

@@ -49,23 +49,23 @@ enum RemoveBehavior {
 }
 
 #[derive(Clone, Default)]
-struct PortCalls {
-    watched: Vec<(String, PathBuf)>,
-    unwatched: Vec<String>,
-    touched: Vec<String>,
-    merged: Vec<WorktreeMergeRequest>,
-    finished: Vec<WorktreeFinishRequest>,
-    removed: Vec<(String, PathBuf, bool)>,
-    worktrees: Vec<WorktreeRequest>,
-    spawned: Vec<QuickActionSpawnRequest>,
-    closed: Vec<String>,
-    purged: Vec<String>,
+pub(super) struct PortCalls {
+    pub(super) watched: Vec<(String, PathBuf)>,
+    pub(super) unwatched: Vec<String>,
+    pub(super) touched: Vec<String>,
+    pub(super) merged: Vec<WorktreeMergeRequest>,
+    pub(super) finished: Vec<WorktreeFinishRequest>,
+    pub(super) removed: Vec<(String, PathBuf, bool)>,
+    pub(super) worktrees: Vec<WorktreeRequest>,
+    pub(super) spawned: Vec<QuickActionSpawnRequest>,
+    pub(super) closed: Vec<String>,
+    pub(super) purged: Vec<String>,
     running: HashSet<String>,
     exited: HashSet<String>,
 }
 
 #[derive(Default)]
-struct FakePorts {
+pub(super) struct FakePorts {
     calls: Arc<Mutex<PortCalls>>,
     merge_behavior: Arc<Mutex<MergeBehavior>>,
     remove_behavior: Arc<Mutex<RemoveBehavior>>,
@@ -99,7 +99,7 @@ impl FakePorts {
             .exited
             .insert(workspace_id.to_owned());
     }
-    fn calls(&self) -> PortCalls {
+    pub(super) fn calls(&self) -> PortCalls {
         self.calls.lock().unwrap().clone()
     }
 }

@@ -473,12 +473,27 @@ impl RuntimeHandle {
         self.router.clone()
     }
 
-    /// Reconcile turns that survived a crash, then restart the ones that can resume.
+    /// Reconcile turns that survived a crash, cleaned up removed checkouts, then restart the ones
+    /// that can resume.
     ///
     /// Both host entry points run this before they bind their listener, so a client never observes
-    /// a turn that no process is running any more.
+    /// a turn that no process is running any more. A checkout removed outside Braid is terminal for
+    /// its workspace and is reconciled between the two passes, so the resume pass can never dispatch
+    /// into a workspace that has no directory left.
     pub async fn reconcile_and_resume(&self) -> Result<ReconcileReport, CoreError> {
         let report = ActiveRunSupervisor::reconcile_startup(&self.storage, &self.bus).await?;
+        let (reply, response) = oneshot::channel();
+        self.tx
+            .send(RuntimeRequest::ReconcileRemovedWorkspaces { reply })
+            .await
+            .map_err(|_| CoreError::InvalidState("runtime is not accepting commands".to_owned()))?;
+        let reconciled = response
+            .await
+            .map_err(|_| CoreError::InvalidState("runtime stopped before replying".to_owned()))??;
+        tracing::info!(
+            workspaces = reconciled,
+            "reconciled workspaces whose checkout was removed"
+        );
         let (reply, response) = oneshot::channel();
         self.tx
             .send(RuntimeRequest::ResumeInterruptedTurns { reply })
@@ -496,7 +511,7 @@ impl RuntimeHandle {
 /// The lock is what stops an external `git worktree remove` from deleting a directory a turn is
 /// running in, so a host upgrading from a build without it must not leave the checkouts it already
 /// has unprotected. A workspace whose directory is gone is skipped: there is nothing left to lock,
-/// and the turn path reports `workspace_missing` for it.
+/// and the actor reconciles it into `cleaned` before any turn resumes.
 async fn relock_active_worktrees(storage: &Storage, git: &dyn GitWorkspacePort) {
     let workspaces = match storage.list_active_worktree_workspaces().await {
         Ok(workspaces) => workspaces,
@@ -569,6 +584,10 @@ enum RuntimeRequest {
     },
     /// Restart the newest interrupted turn of every eligible thread.
     ResumeInterruptedTurns {
+        reply: oneshot::Sender<Result<usize, CoreError>>,
+    },
+    /// Mark every active worktree whose checkout was removed outside Braid as cleaned.
+    ReconcileRemovedWorkspaces {
         reply: oneshot::Sender<Result<usize, CoreError>>,
     },
     /// Stop the actor after the current request.
@@ -785,6 +804,10 @@ impl Actor {
                 }
                 RuntimeRequest::ResumeInterruptedTurns { reply } => {
                     let result = self.resume_interrupted_turns().await;
+                    let _ = reply.send(result);
+                }
+                RuntimeRequest::ReconcileRemovedWorkspaces { reply } => {
+                    let result = self.reconcile_removed_workspaces().await;
                     let _ = reply.send(result);
                 }
                 RuntimeRequest::Shutdown { reply } => {

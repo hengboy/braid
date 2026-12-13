@@ -1036,17 +1036,24 @@ impl Actor {
     ///
     /// A provider names its own transport failures, so a directory that disappeared mid-turn
     /// arrives as an opaque code such as `unknown`. When the thread's workspace no longer exists,
-    /// that state is the actionable cause, so the turn keeps one stable code for it.
-    async fn effective_error_code(&self, thread_id: &str, error_code: String) -> String {
+    /// that state is the actionable cause, so the turn keeps one stable code for it: an active
+    /// worktree whose checkout was removed mid-turn is `workspace_removed`, while a checkout that
+    /// was already gone before the provider started keeps `workspace_missing`.
+    fn effective_error_code(
+        workspace: Option<&Workspace>,
+        started: bool,
+        error_code: String,
+    ) -> String {
         const MISSING: &str = "workspace_missing";
-        let Ok(Some(thread)) = self.storage.get_thread(thread_id).await else {
-            return error_code;
-        };
-        let Ok(Some(workspace)) = self.storage.get_workspace(&thread.workspace_id).await else {
+        const REMOVED: &str = "workspace_removed";
+        let Some(workspace) = workspace else {
             return error_code;
         };
         if Path::new(&workspace.worktree_path).is_dir() {
-            error_code
+            return error_code;
+        }
+        if checkout_is_removed(workspace) && started {
+            REMOVED.to_owned()
         } else {
             MISSING.to_owned()
         }
@@ -1066,7 +1073,15 @@ impl Actor {
         }
         let thread_id = turn.thread_id.clone();
         let turn_id = turn.turn_id.clone();
-        let error_code = self.effective_error_code(&thread_id, error_code).await;
+        // The workspace decides both the reported code and whether the failure is the removal of
+        // the checkout, so it is read once for the whole transition.
+        let workspace = match self.storage.get_thread(&thread_id).await {
+            Ok(Some(thread)) => self.storage.get_workspace(&thread.workspace_id).await?,
+            _ => None,
+        };
+        let checkout_removed = workspace.as_ref().is_some_and(checkout_is_removed);
+        let error_code =
+            Self::effective_error_code(workspace.as_ref(), turn.started_at.is_some(), error_code);
         tracing::warn!(
             thread_id = %thread_id,
             turn_id = %turn_id,
@@ -1090,28 +1105,100 @@ impl Actor {
             now,
         )
         .await?;
-        sqlx::query(
-            "UPDATE proj_threads SET status = 'error', queue_held = 1, updated_at = ? \
-             WHERE thread_id = ?",
-        )
-        .bind(now)
-        .bind(&thread_id)
-        .execute(&mut *transaction)
-        .await?;
         let approvals =
             cancel_pending_approvals(&mut transaction, &thread_id, &turn_id, now).await?;
-        // A staged message can never reach a failed turn, so it becomes an ordinary queued turn
-        // instead of keeping a marker that points at a finished turn.
-        let staged = list_staged(&mut transaction, &thread_id, &turn_id).await?;
-        let demoted = demote_staged(&mut transaction, &thread_id, staged).await?;
-        let thread_after = load_thread(&mut transaction, &thread_id)
-            .await?
-            .ok_or(CoreError::NotFound)?;
-        let queued_turn_ids = queued_ids(&mut transaction, &thread_id).await?;
-
         let mut events = vec![("turn_updated", ServerEvent::TurnUpdated { turn: failed })];
-        for turn in demoted {
-            events.push(("turn_updated", ServerEvent::TurnUpdated { turn }));
+        let mut removed = None;
+        if checkout_removed {
+            // A checkout that disappeared outside Braid is terminal for its workspace: the failed
+            // turn keeps its buffered outputs, the record is cleaned and the thread becomes
+            // actionable instead of holding a queue nothing can drain.
+            let workspace = workspace.as_ref().ok_or(CoreError::NotFound)?;
+            let cleanup = self
+                .clean_removed_workspace(&mut transaction, workspace, now)
+                .await?;
+            for turn in &cleanup.cancelled_turns {
+                events.push((
+                    "turn_updated",
+                    ServerEvent::TurnUpdated { turn: turn.clone() },
+                ));
+            }
+            let summary = if turn.started_at.is_some() {
+                "Workspace removed during the turn; the checkout is no longer available."
+            } else {
+                "Workspace directory is missing; the turn could not start."
+            };
+            events.push((
+                "activity",
+                ServerEvent::Activity {
+                    activity: Activity {
+                        activity_id: uuid::Uuid::now_v7().to_string(),
+                        thread_id: thread_id.clone(),
+                        turn_id: Some(turn_id.clone()),
+                        kind: ActivityKind::System,
+                        summary: summary.to_owned(),
+                        payload: json!({
+                            "workspace_id": cleanup.workspace.workspace_id,
+                            "error_code": error_code,
+                        }),
+                        created_at: now,
+                    },
+                },
+            ));
+            for thread in &cleanup.threads {
+                events.push((
+                    "thread_updated",
+                    ServerEvent::ThreadUpdated {
+                        thread: thread.clone(),
+                    },
+                ));
+                let queued_turn_ids = queued_ids(&mut transaction, &thread.thread_id).await?;
+                events.push((
+                    "queue_changed",
+                    ServerEvent::QueueChanged {
+                        thread_id: thread.thread_id.clone(),
+                        queue_held: thread.queue_held,
+                        queued_turn_ids,
+                    },
+                ));
+            }
+            removed = Some(cleanup);
+        } else {
+            sqlx::query(
+                "UPDATE proj_threads SET status = 'error', queue_held = 1, updated_at = ? \
+                 WHERE thread_id = ?",
+            )
+            .bind(now)
+            .bind(&thread_id)
+            .execute(&mut *transaction)
+            .await?;
+            // A staged message can never reach a failed turn, so it becomes an ordinary queued turn
+            // instead of keeping a marker that points at a finished turn.
+            let staged = list_staged(&mut transaction, &thread_id, &turn_id).await?;
+            let demoted = demote_staged(&mut transaction, &thread_id, staged).await?;
+            let thread_after = load_thread(&mut transaction, &thread_id)
+                .await?
+                .ok_or(CoreError::NotFound)?;
+            let queued_turn_ids = queued_ids(&mut transaction, &thread_id).await?;
+            for turn in demoted {
+                events.push(("turn_updated", ServerEvent::TurnUpdated { turn }));
+            }
+            events.push((
+                "thread_updated",
+                ServerEvent::ThreadUpdated {
+                    thread: thread_after,
+                },
+            ));
+            // The queue stays held for this terminal transition, emitted once whether or not a
+            // staged message had to be demoted into it.
+            events.push((
+                "queue_changed",
+                ServerEvent::QueueChanged {
+                    thread_id: thread_id.clone(),
+                    queue_held: true,
+                    queued_turn_ids,
+                },
+            ));
         }
         for approval in &approvals {
             events.push((
@@ -1121,22 +1208,6 @@ impl Actor {
                 },
             ));
         }
-        events.push((
-            "thread_updated",
-            ServerEvent::ThreadUpdated {
-                thread: thread_after,
-            },
-        ));
-        // The queue stays held for this terminal transition, emitted once whether or not a staged
-        // message had to be demoted into it.
-        events.push((
-            "queue_changed",
-            ServerEvent::QueueChanged {
-                thread_id: thread_id.clone(),
-                queue_held: true,
-                queued_turn_ids,
-            },
-        ));
         // A child still running under a failed turn is closed with the same commit.
         let closed_children = subagents::close_turn_child_runs(
             &mut transaction,
@@ -1156,6 +1227,10 @@ impl Actor {
         }
         self.finalize(transaction, &thread_id, &events, None, now)
             .await?;
+        if let Some(cleanup) = removed {
+            self.publish_notices(cleanup.notices).await;
+            self.execute(cleanup.actions).await;
+        }
         self.release_terminal_state(TerminalCleanup {
             thread_id,
             cancelled_approvals: approvals,
