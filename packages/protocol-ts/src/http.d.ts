@@ -167,9 +167,10 @@ export type LogoutResponse = { ok: boolean, };
 /**
  * One page of a workspace diff.
  *
- * A non-empty `next_cursor` names the offset of the following page.
+ * A non-empty `next_cursor` names the offset of the following page. The `total_*` fields describe
+ * the whole diff, not only the returned page, and stay absent on older hosts.
  */
-export type PaginatedDiffResponse = { files: Array<DiffFileSummary>, patches: Array<DiffFilePatch>, next_cursor?: string | null, has_more: boolean, };
+export type PaginatedDiffResponse = { files: Array<DiffFileSummary>, patches: Array<DiffFilePatch>, next_cursor?: string | null, has_more: boolean, total_files?: number | null, total_additions?: number | null, total_deletions?: number | null, };
 
 /**
  * One-time pairing code redemption request.

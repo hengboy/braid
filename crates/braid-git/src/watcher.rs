@@ -91,7 +91,7 @@ impl WorkspaceWatcher {
                 return;
             };
             if events.iter().any(|event| {
-                !is_filtered_path(&event.path) && !is_attached_directory(&existing, &event.path)
+                !is_git_internal_path(&event.path) && !is_attached_directory(&existing, &event.path)
             }) {
                 let _ = sender.send(WorkspaceFileChange {
                     workspace_id: owner.clone(),
@@ -183,7 +183,7 @@ fn existing_directories(root: &Path) -> HashSet<PathBuf> {
         for entry in entries.flatten() {
             let path = entry.path();
             let is_directory = entry.file_type().is_ok_and(|kind| kind.is_dir());
-            if !is_directory || is_filtered_path(&path) {
+            if !is_directory || is_git_internal_path(&path) || is_bulk_directory(&path) {
                 continue;
             }
             pending.push(path.clone());
@@ -193,21 +193,26 @@ fn existing_directories(root: &Path) -> HashSet<PathBuf> {
     directories
 }
 
-/// Whether an event path belongs to a directory the workspace summary ignores.
-fn is_filtered_path(path: &Path) -> bool {
+/// Whether an event path is Git's internal object store.
+///
+/// Only object writes are noise; a tracked file that merely lives under a directory named
+/// `dist`, `target`, `node_modules` or `.venv` is still a real diff change and must notify.
+fn is_git_internal_path(path: &Path) -> bool {
     let components: Vec<String> = path
         .components()
         .map(|component| component.as_os_str().to_string_lossy().into_owned())
         .collect();
-    if components.iter().any(|component| {
-        matches!(
-            component.as_str(),
-            "node_modules" | "target" | "dist" | ".venv"
-        )
-    }) {
-        return true;
-    }
     components
         .windows(2)
         .any(|pair| pair[0] == ".git" && pair[1] == "objects")
+}
+
+/// Whether a directory only holds bulk output the attach-time walk can skip.
+fn is_bulk_directory(path: &Path) -> bool {
+    path.components().any(|component| {
+        matches!(
+            component.as_os_str().to_string_lossy().as_ref(),
+            "node_modules" | "target" | "dist" | ".venv"
+        )
+    })
 }

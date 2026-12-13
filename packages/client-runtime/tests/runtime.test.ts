@@ -664,6 +664,149 @@ describe("client runtime", () => {
     }
   });
 
+  it("manual connect cancels a pending reconnect", async () => {
+    vi.useFakeTimers();
+    try {
+      const sockets: FakeWebSocket[] = [];
+      const makeSocket = (url: string, protocols: string[]): RpcSocket => {
+        const socket = new FakeWebSocket(url, protocols);
+        sockets.push(socket);
+        queueMicrotask(() => socket.open());
+        return socket;
+      };
+      const client = new RpcClient({
+        hostId: "hostA",
+        url: "ws://localhost/ws/rpc",
+        makeSocket,
+        baseReconnectDelayMs: 10,
+        maxReconnectDelayMs: 10,
+      });
+
+      // The first handshake never gets a reply, so closing it schedules a reconnect.
+      const failed = client.connect().catch(() => undefined);
+      sockets[0]?.onclose?.();
+      await flush();
+      await expect(failed).resolves.toBeUndefined();
+      expect(sockets).toHaveLength(1);
+
+      const events: unknown[] = [];
+      client.onEvent((frame) => events.push(frame));
+      const reconnected = client.connect();
+      await flush();
+      replyHello(sockets[1], {
+        host: hostDescriptor("hostA"),
+        session_id: "surviving",
+      });
+      await expect(reconnected).resolves.toMatchObject({ host_id: "hostA" });
+
+      // The cancelled timer must not open a third socket.
+      await vi.advanceTimersByTimeAsync(100);
+      expect(sockets).toHaveLength(2);
+
+      // Frames on the surviving socket still reach listeners.
+      sockets[1].deliver({
+        jsonrpc: "2.0",
+        method: "braid.event",
+        seq: 1,
+        stream_id: "t1",
+        event: { type: "thread_resync_required", thread_id: "t1" },
+      });
+      expect(events).toHaveLength(1);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it("connect reuses an in-flight handshake", async () => {
+    const sockets: FakeWebSocket[] = [];
+    const makeSocket = (url: string, protocols: string[]): RpcSocket => {
+      const socket = new FakeWebSocket(url, protocols);
+      sockets.push(socket);
+      queueMicrotask(() => socket.open());
+      return socket;
+    };
+    const client = new RpcClient({
+      hostId: "hostA",
+      url: "ws://localhost/ws/rpc",
+      makeSocket,
+    });
+
+    const first = client.connect();
+    const second = client.connect();
+    await flush();
+    expect(sockets).toHaveLength(1);
+
+    replyHello(sockets[0], {
+      host: hostDescriptor("hostA"),
+      session_id: "one-socket",
+    });
+    const [firstDescriptor, secondDescriptor] = await Promise.all([
+      first,
+      second,
+    ]);
+    expect(sockets).toHaveLength(1);
+    expect(firstDescriptor.host_id).toBe("hostA");
+    expect(secondDescriptor).toEqual(firstDescriptor);
+  });
+
+  it("a late reconnect timer does not replace a manually connected socket", async () => {
+    vi.useFakeTimers();
+    try {
+      const sockets: FakeWebSocket[] = [];
+      const makeSocket = (url: string, protocols: string[]): RpcSocket => {
+        const socket = new FakeWebSocket(url, protocols);
+        sockets.push(socket);
+        queueMicrotask(() => socket.open());
+        return socket;
+      };
+      const client = new RpcClient({
+        hostId: "hostA",
+        url: "ws://localhost/ws/rpc",
+        makeSocket,
+        baseReconnectDelayMs: 10,
+        maxReconnectDelayMs: 10,
+      });
+
+      // Fail the first handshake so a reconnect timer is armed, then let the
+      // timer open the automatic reconnect with its hello still in flight.
+      const failed = client.connect().catch(() => undefined);
+      sockets[0]?.onclose?.();
+      await flush();
+      await expect(failed).resolves.toBeUndefined();
+      await vi.advanceTimersByTimeAsync(10);
+      expect(sockets).toHaveLength(2);
+
+      // A manual connect replaces the in-flight auto socket and completes.
+      const manual = client.connect();
+      expect(sockets).toHaveLength(3);
+      await flush();
+      replyHello(sockets[2], {
+        host: hostDescriptor("hostA"),
+        session_id: "manual",
+      });
+      await expect(manual).resolves.toMatchObject({ host_id: "hostA" });
+
+      // The replaced auto socket's rejection arms a second timer. It must see the
+      // live manual connection and leave it alone when it fires.
+      await vi.advanceTimersByTimeAsync(1_000);
+      expect(sockets).toHaveLength(3);
+      expect(sockets[2].readyState).toBe(1);
+
+      const events: unknown[] = [];
+      client.onEvent((frame) => events.push(frame));
+      sockets[2].deliver({
+        jsonrpc: "2.0",
+        method: "braid.event",
+        seq: 1,
+        stream_id: "t1",
+        event: { type: "thread_resync_required", thread_id: "t1" },
+      });
+      expect(events).toHaveLength(1);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
   it("http_client_uses_cookie_or_bearer_and_parses_errors", async () => {
     const cookieCalls: Array<Record<string, unknown>> = [];
     const cookieClient = new HttpClient({

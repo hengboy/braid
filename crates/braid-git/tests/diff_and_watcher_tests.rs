@@ -1,4 +1,4 @@
-//! Behavior tests for paginated diffs and filtered, debounced workspace watching.
+//! Behavior tests for paginated diffs and debounced workspace watching.
 //! Traceability: REQ-004/REQ-007 -> AC-007/AC-012.
 //! Diffs and file changes are driven only through the public service and port APIs.
 
@@ -239,6 +239,69 @@ async fn large_diff_paginates_with_stable_cursors_and_matching_slices() {
 }
 
 #[tokio::test]
+async fn diff_totals_cover_the_whole_diff_on_every_page() {
+    let repo = large_repo("totals", 12, 1000);
+    let wt = checkout(&repo, "ws-totals", "totals").await;
+    append_lines(&wt, 12, 1000);
+    let service = GitDiffService::new();
+
+    let first = service
+        .diff(diff_request(&repo.root, Some(&wt), 5, 0))
+        .await
+        .expect("first page");
+    let second = service
+        .diff(diff_request(&repo.root, Some(&wt), 5, 5))
+        .await
+        .expect("second page");
+
+    for page in [&first, &second] {
+        assert_eq!(page.files.len(), 5, "each page still holds only five files");
+        assert_eq!(
+            page.total_files,
+            Some(12),
+            "total files cover the whole diff"
+        );
+        assert_eq!(
+            page.total_additions,
+            Some(12_000),
+            "total additions cover the whole diff"
+        );
+        assert_eq!(
+            page.total_deletions,
+            Some(0),
+            "total deletions cover the whole diff"
+        );
+    }
+    assert_eq!(first.next_cursor.as_deref(), Some("5"));
+}
+
+#[tokio::test]
+async fn diff_totals_count_untracked_and_deleted_files() {
+    let repo = large_repo("totals-mixed", 3, 1000);
+    let wt = checkout(&repo, "ws-totals-mixed", "mixed").await;
+    std::fs::remove_file(wt.join("f01.txt")).expect("delete a tracked file");
+    repo.write_at(&wt, "fresh.txt", "alpha\nbeta\ngamma\n");
+
+    let page = GitDiffService::new()
+        .diff(diff_request(&repo.root, Some(&wt), 100, 0))
+        .await
+        .expect("mixed diff");
+
+    assert_eq!(page.files.len(), 2, "one deletion plus one untracked file");
+    assert_eq!(page.total_files, Some(2));
+    assert_eq!(
+        page.total_additions,
+        Some(3),
+        "an untracked file contributes its line count"
+    );
+    assert_eq!(
+        page.total_deletions,
+        Some(1000),
+        "a deleted file contributes one file with its deletion count"
+    );
+}
+
+#[tokio::test]
 async fn file_path_restricts_the_diff_to_one_file() {
     let repo = large_repo("onefile", 3, 1000);
     let wt = checkout(&repo, "ws-onefile", "onefile").await;
@@ -412,7 +475,7 @@ async fn watcher_evicts_lru_protects_touched_and_stops_on_unwatch() {
 }
 
 #[tokio::test]
-async fn watcher_debounces_src_and_ignores_known_directories() {
+async fn watcher_debounces_src_and_ignores_git_internals() {
     let _guard = WATCHER_SERIAL.lock().await;
     let repo = Repo::init("watch-filter");
     std::fs::create_dir_all(repo.root.join("src")).expect("create src dir");
@@ -423,13 +486,15 @@ async fn watcher_debounces_src_and_ignores_known_directories() {
         .await
         .expect("watch filtered repo");
 
-    for dir in ["node_modules", "target", "dist", ".venv", ".git/objects"] {
-        repo.write_at(&repo.root, &format!("{dir}/artifact.txt"), "noise\n");
-    }
+    repo.write_at(&repo.root, ".git/objects/artifact.txt", "noise\n");
     expect_silence(&mut rx, "ws-filter").await;
 
+    // A tracked build directory is a real diff change, so writing there must notify.
+    repo.write_at(&repo.root, "dist/artifact.txt", "built\n");
+    expect_change(&mut rx, "ws-filter").await;
+
     // A single write burst may emit more than one transient event because the debouncer works per
-    // path; what matters is that src changes emit while ignored directories stay silent.
+    // path; what matters is that src changes emit while Git internals stay silent.
     repo.write_at(&repo.root, "src/one.txt", "one\n");
     repo.write_at(&repo.root, "src/two.txt", "two\n");
     expect_change(&mut rx, "ws-filter").await;
