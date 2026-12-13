@@ -172,8 +172,8 @@ export type ThreadWorkspaceProps = {
   onRefreshProviders?: () => void;
   /** Renames the thread; the header edits the title inline when supplied. */
   onRenameThread?: (threadId: string, title: string) => void;
-  /** Opens the review tab focused on one changed file path. */
-  onOpenDiff?: (path: string) => void;
+  /** Opens the review tab, optionally focused on one changed file path. */
+  onOpenDiff?: (path?: string | null) => void;
   /** Opens a workspace file in a dedicated right-pane file tab. */
   onOpenFile?: (path: string) => void;
   /** Opens a child subagent run in a right-pane tab without replacing the timeline. */
@@ -833,6 +833,16 @@ export function ThreadWorkspace({
         setContextOpen(false);
         setOpenSubagentId(subagentId);
       };
+  // The card's Changes block opens the same diff tab as the top-bar Review
+  // toggle; closing the narrow popup keeps the right-hand panel visible.
+  const openChangesFromPanel = () => {
+    setContextOpen(false);
+    if (onOpenDiff) {
+      onOpenDiff();
+      return;
+    }
+    onToggleReview();
+  };
 
   return (
     <div className="flex h-full min-h-0 min-w-0 flex-1 flex-col">
@@ -1064,6 +1074,7 @@ export function ThreadWorkspace({
                 hostStatus={hostStatus}
                 workspace={hiddenSpace ? null : workspace}
                 changes={sessionChanges}
+                onOpenChanges={openChangesFromPanel}
                 turns={turns}
                 subagents={subagents}
                 onOpenSubagent={openSubagentFromPanel}

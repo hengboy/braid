@@ -587,6 +587,41 @@ describe("session context panel", () => {
     );
   });
 
+  it("opens the Review tab when the Changes block is clicked", async () => {
+    const user = userEvent.setup();
+    const client = createFakeClient();
+    client.store.setHostDescriptor(
+      client.hostId,
+      makeHostDescriptor({
+        host_id: client.hostId,
+        capabilities: { supports_paginated_diff: true },
+      }),
+    );
+    client.http.getDiff.mockResolvedValue({
+      files: [{ path: "a.ts", additions: 2, deletions: 1 }],
+      patches: [],
+      has_more: false,
+      next_cursor: null,
+    });
+    seedOpenThread(client, { turns: [usageTurn()] });
+    renderApp(client);
+    await openThread("Auth refactor");
+
+    const panel = contextPanel();
+    await waitFor(() =>
+      expect(
+        within(panel).getByTestId("session-context-changes-status"),
+      ).toHaveTextContent("Uncommitted"),
+    );
+
+    await user.click(within(panel).getByTestId("session-context-changes-open"));
+
+    expect(await screen.findByRole("tab", { name: "Review" })).toHaveAttribute(
+      "aria-selected",
+      "true",
+    );
+  });
+
   it("follows diff pages", async () => {
     const client = createFakeClient();
     client.store.setHostDescriptor(
@@ -631,7 +666,8 @@ describe("session context panel", () => {
     expect(within(panel).getByText("2 files")).toBeInTheDocument();
   });
 
-  it("reports a committed checkout when the diff is empty", async () => {
+  it("hides the Changes section when the checkout has an empty diff", async () => {
+    let settled = false;
     const client = createFakeClient();
     client.store.setHostDescriptor(
       client.hostId,
@@ -640,23 +676,23 @@ describe("session context panel", () => {
         capabilities: { supports_paginated_diff: true },
       }),
     );
+    client.http.getDiff.mockImplementation(async () => {
+      settled = true;
+      return {
+        files: [],
+        patches: [],
+        has_more: false,
+        next_cursor: null,
+      };
+    });
     seedOpenThread(client, { turns: [usageTurn()] });
     renderApp(client);
     await openThread("Auth refactor");
 
     const panel = contextPanel();
-    await waitFor(() =>
-      expect(
-        within(panel).getByTestId("session-context-changes-status"),
-      ).toHaveTextContent("Committed"),
-    );
-    expect(within(panel).getByText("No changes")).toBeInTheDocument();
-    expect(
-      within(panel).getByTestId("session-context-changes-additions"),
-    ).toHaveTextContent("+0");
-    expect(
-      within(panel).getByTestId("session-context-changes-deletions"),
-    ).toHaveTextContent("-0");
+    await waitFor(() => expect(settled).toBe(true));
+    await act(async () => {});
+    expect(within(panel).queryByTestId("session-context-changes")).toBeNull();
   });
 
   it("hides changes for a cleaned workspace and issues no diff call", async () => {
