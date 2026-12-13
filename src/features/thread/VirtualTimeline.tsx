@@ -12,7 +12,7 @@ import type {
 } from "@braid/protocol-ts";
 import { useVirtualizer } from "@tanstack/react-virtual";
 import { ChevronRight, GitFork, Lightbulb, Minimize2 } from "lucide-react";
-import { useRef, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import {
   ApprovalCard,
   approvalFailureMessage,
@@ -755,6 +755,8 @@ export function VirtualTimeline({
   const [approvalErrors, setApprovalErrors] = useState<Record<string, string>>(
     {},
   );
+  /** Turn whose prompt sits at the top of the timeline; the rail follows it. */
+  const [activeTurnId, setActiveTurnId] = useState<string | null>(null);
 
   const workspaceStatus = workspace?.status ?? "active";
   // Restoring files rewrites the checkout, so it needs an exclusive active
@@ -766,6 +768,14 @@ export function VirtualTimeline({
     workspaceStatus === "active";
 
   const rows = buildRows(turns, approvals, hot, activities);
+  /**
+   * Turn rows in render order. `buildRows` already drops queued prompts and
+   * folds rolled-back ones into their own group, so these are exactly the
+   * prompts the history rail lists.
+   */
+  const turnAnchors = rows.flatMap((row, index) =>
+    row.type === "turn" ? [{ index, turnId: row.turn.turn_id }] : [],
+  );
   const watchedAttachmentIds = new Set(
     turns.flatMap((turn) => turn.user_message.attachments),
   );
@@ -807,6 +817,37 @@ export function VirtualTimeline({
         }));
   const totalSize = virtualizer.getTotalSize() || rows.length * ROW_ESTIMATE;
 
+  /**
+   * The prompt covering the top of the viewport: the last turn row that starts
+   * at or above the scroll offset. A long reply keeps its own prompt active,
+   * and a rolled-back group or an unassigned activity keeps the prompt above
+   * it. Row starts come from the virtualizer, which also knows the rows above
+   * the viewport that are too tall to stay mounted.
+   */
+  const activeTurnAt = (offset: number): string | null => {
+    const { measurementsCache } = virtualizer;
+    let low = 0;
+    let high = turnAnchors.length - 1;
+    let found = -1;
+    while (low <= high) {
+      const middle = (low + high) >> 1;
+      const anchor = turnAnchors[middle];
+      const start = anchor ? measurementsCache[anchor.index]?.start : undefined;
+      if (start === undefined) {
+        break;
+      }
+      if (start <= offset) {
+        found = middle;
+        low = middle + 1;
+      } else {
+        high = middle - 1;
+      }
+    }
+    return found >= 0
+      ? (turnAnchors[found]?.turnId ?? null)
+      : (turnAnchors[0]?.turnId ?? null);
+  };
+
   /** Brings one user turn's row to the top of the timeline. */
   const scrollToTurn = (turnId: string) => {
     const index = rows.findIndex(
@@ -823,6 +864,29 @@ export function VirtualTimeline({
     scrollRef,
     `${threadId ?? ""}:${scrollToBottomRequest}`,
   );
+
+  /** Tracks the reader's follow position and the prompt under the viewport top. */
+  const handleScroll = () => {
+    followLatestOnScroll();
+    const element = scrollRef.current;
+    if (!element) {
+      return;
+    }
+    const next = activeTurnAt(element.scrollTop);
+    setActiveTurnId((current) => (current === next ? current : next));
+  };
+
+  // A thread switch, a new row or a corrected row height moves the row starts
+  // under a static offset, so the active prompt is re-derived after every
+  // render; an unchanged value does not re-render.
+  useEffect(() => {
+    const element = scrollRef.current;
+    if (!element) {
+      return;
+    }
+    const next = activeTurnAt(element.scrollTop);
+    setActiveTurnId((current) => (current === next ? current : next));
+  });
 
   /**
    * Restores one turn: a files-and-conversation restore names that turn's own
@@ -1134,11 +1198,15 @@ export function VirtualTimeline({
       onOpenFile={onOpenFile}
     >
       <div className="flex min-h-0 flex-1">
-        <UserInputHistoryRail turns={turns} onSelect={scrollToTurn} />
+        <UserInputHistoryRail
+          turns={turns}
+          activeTurnId={activeTurnId}
+          onSelect={scrollToTurn}
+        />
         <div
           ref={scrollRef}
           data-testid="virtual-timeline-scroll"
-          onScroll={followLatestOnScroll}
+          onScroll={handleScroll}
           className="min-h-0 flex-1 overflow-y-auto overscroll-y-none px-3 sm:px-4"
         >
           <div

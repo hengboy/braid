@@ -238,6 +238,29 @@ function threadFixture(overrides: Partial<Thread> = {}): Thread {
   };
 }
 
+/**
+ * jsdom reports no layout, so a virtualized row would measure zero and every
+ * row would collapse onto offset zero. Give each row a real height until the
+ * returned restore function runs.
+ */
+function stubRowHeights(height = 120): () => void {
+  const original = Object.getOwnPropertyDescriptor(
+    HTMLElement.prototype,
+    "offsetHeight",
+  );
+  Object.defineProperty(HTMLElement.prototype, "offsetHeight", {
+    configurable: true,
+    get(this: HTMLElement) {
+      return this.hasAttribute("data-index") ? height : 0;
+    },
+  });
+  return () => {
+    if (original) {
+      Object.defineProperty(HTMLElement.prototype, "offsetHeight", original);
+    }
+  };
+}
+
 function turnFixture(overrides: Partial<Turn> = {}): Turn {
   return {
     turn_id: "turn-1",
@@ -881,7 +904,19 @@ describe("review workbench, queue and attachments", () => {
 
   it("indexes user prompts in a rail, previews them and scrolls to the message", async () => {
     const user = userEvent.setup();
-    const scrollTo = vi.fn();
+    // jsdom has no layout, so the browser's own `scrollTo` is emulated: it
+    // applies the requested offset and reports the scroll the way a real
+    // viewport would.
+    const scrollTo = vi.fn(function (
+      this: HTMLElement,
+      options?: ScrollToOptions,
+    ) {
+      if (typeof options?.top === "number") {
+        this.scrollTop = options.top;
+        this.dispatchEvent(new Event("scroll"));
+      }
+    });
+    const restoreHeights = stubRowHeights();
     Object.defineProperty(HTMLElement.prototype, "scrollTo", {
       configurable: true,
       writable: true,
@@ -938,10 +973,81 @@ describe("review workbench, queue and attachments", () => {
       expect(popup.textContent).not.toContain("User message");
       expect(popup.textContent).toContain("1 attachment");
 
+      const scroller = screen.getByTestId("virtual-timeline-scroll");
+      // jsdom reports no scroll height, which would clamp every jump to zero.
+      Object.defineProperty(scroller, "scrollHeight", {
+        configurable: true,
+        value: 240,
+      });
       await user.click(dots[1] as HTMLElement);
       await waitFor(() => expect(scrollTo).toHaveBeenCalled());
+      await waitFor(() =>
+        expect(
+          scroller.scrollTop,
+          "selecting the second prompt lands its row at the viewport top",
+        ).toBe(120),
+      );
+      await waitFor(() =>
+        expect(
+          dots[1],
+          "the jumped-to prompt becomes the active dot",
+        ).toHaveAttribute("data-active", "true"),
+      );
     } finally {
+      restoreHeights();
       delete (HTMLElement.prototype as { scrollTo?: unknown }).scrollTo;
+    }
+  });
+
+  it("highlights the prompt at the top of the timeline and follows scrolling", async () => {
+    const restoreHeights = stubRowHeights();
+    try {
+      const turns = ["one", "two", "three"].map((name, index) =>
+        turnFixture({
+          turn_id: `rail-${name}`,
+          ordinal: index + 1,
+          created_at: index + 1,
+          user_message: { text: `${name} rail prompt`, attachments: [] },
+        }),
+      );
+
+      render(<Timeline turns={turns} />);
+      const rail = await screen.findByRole("navigation", {
+        name: /user message history/i,
+      });
+      const dots = within(rail).getAllByRole("button", {
+        name: /jump to message/i,
+      });
+      expect(
+        dots[0],
+        "an unscrolled conversation highlights its first prompt",
+      ).toHaveAttribute("data-active", "true");
+      expect(dots[2]).toHaveAttribute("data-muted", "true");
+
+      // Two 120px rows down, the viewport top reaches the third prompt.
+      const scroller = screen.getByTestId("virtual-timeline-scroll");
+      await act(async () => {
+        scroller.scrollTop = 240;
+        fireEvent.scroll(scroller);
+      });
+      expect(dots[2]).toHaveAttribute("data-active", "true");
+      expect(dots[0]).toHaveAttribute("data-muted", "true");
+      expect(dots[0]).not.toHaveAttribute("data-active");
+
+      // The strip is its own scroll area, so an active dot below it is brought
+      // back into view without touching the conversation.
+      rail.getBoundingClientRect = () =>
+        ({ top: 0, bottom: 32 }) as unknown as DOMRect;
+      dots[0].getBoundingClientRect = () =>
+        ({ top: 80, bottom: 96 }) as unknown as DOMRect;
+      await act(async () => {
+        scroller.scrollTop = 0;
+        fireEvent.scroll(scroller);
+      });
+      expect(dots[0]).toHaveAttribute("data-active", "true");
+      expect(rail.scrollTop).toBe(64);
+    } finally {
+      restoreHeights();
     }
   });
 
