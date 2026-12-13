@@ -192,6 +192,7 @@ export class RpcClient {
   >();
 
   private socket?: RpcSocket;
+  private connecting?: Promise<HostDescriptor>;
   private handshake?: Handshake;
   private helloId?: number;
   private nextRequestId = 1;
@@ -240,18 +241,31 @@ export class RpcClient {
     ) {
       return Promise.resolve(this.descriptor);
     }
+    if (this.connecting) {
+      return this.connecting;
+    }
+    this.cancelReconnect();
     this.closed = false;
     this.suppressReconnect = false;
     this.reconnecting = false;
     this.reconnectAttempt = 0;
     this.setStatus("connecting");
-    return this.open();
+    const connecting = this.open();
+    this.connecting = connecting;
+    const clearConnecting = () => {
+      if (this.connecting === connecting) {
+        this.connecting = undefined;
+      }
+    };
+    connecting.then(clearConnecting, clearConnecting);
+    return connecting;
   }
 
   /** Closes the connection and stops reconnecting. */
   close(): void {
     this.closed = true;
     this.cancelReconnect();
+    this.connecting = undefined;
     this.rejectHandshake(new Error("rpc client closed"));
     this.rejectPending(new Error("rpc client closed"));
     this.closeSocket();
@@ -504,6 +518,13 @@ export class RpcClient {
     } catch (cause) {
       return Promise.reject(errorOf(cause));
     }
+    // Keep one socket authoritative: retire the previous socket, including its
+    // in-flight handshake and requests, before installing the replacement.
+    if (this.socket) {
+      this.rejectHandshake(new Error("connection replaced"));
+      this.rejectPending(new Error("connection replaced"));
+    }
+    this.closeSocket();
     this.socket = socket;
     return new Promise<HostDescriptor>((resolve, reject) => {
       this.handshake = { resolve, reject };
@@ -725,6 +746,18 @@ export class RpcClient {
     this.reconnectTimer = setTimeout(() => {
       this.reconnectTimer = undefined;
       if (this.closed) {
+        return;
+      }
+      // A live connection already owns the socket; reconnecting would tear down
+      // a healthy connection that the app has subscribed to.
+      if (this.socket?.readyState === SOCKET_OPEN && this.descriptor) {
+        return;
+      }
+      // A manual connect owns the connection while it is in flight; keep checking
+      // back instead of opening a second socket, so a hung attempt cannot stall
+      // reconnect forever.
+      if (this.connecting) {
+        this.scheduleReconnect();
         return;
       }
       this.reconnecting = true;

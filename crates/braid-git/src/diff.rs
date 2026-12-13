@@ -62,6 +62,8 @@ impl GitDiffService {
         let mut files;
         let mut patches = Vec::new();
         let total;
+        let total_additions;
+        let total_deletions;
         if let Some(checkpoint_ref) = &request.checkpoint_ref {
             validate_checkpoint_ref(checkpoint_ref)?;
             let repository = canonical_repository(&request.project_root)?;
@@ -80,6 +82,7 @@ impl GitDiffService {
             }
             sort_and_dedupe(&mut files);
             total = files.len();
+            (total_additions, total_deletions) = line_totals(&files);
             let page = paginate(&files, limit, request.cursor);
             for file in page {
                 let patch = git_capture(
@@ -142,6 +145,7 @@ impl GitDiffService {
             }
             sort_and_dedupe(&mut files);
             total = files.len();
+            (total_additions, total_deletions) = line_totals(&files);
             let page = paginate(&files, limit, request.cursor);
             for file in page {
                 let patch = if untracked.contains(&file.path) {
@@ -168,6 +172,9 @@ impl GitDiffService {
             patches,
             next_cursor: has_more.then(|| end.to_string()),
             has_more,
+            total_files: Some(total as u32),
+            total_additions: Some(total_additions),
+            total_deletions: Some(total_deletions),
         })
     }
 }
@@ -201,6 +208,13 @@ fn paginate(files: &[ChangedFile], limit: usize, cursor: u64) -> &[ChangedFile] 
 fn sort_and_dedupe(files: &mut Vec<ChangedFile>) {
     files.sort_by(|left, right| left.path.cmp(&right.path));
     files.dedup_by(|left, right| left.path == right.path);
+}
+
+/// Whole-diff added and removed line counts across every changed file.
+fn line_totals(files: &[ChangedFile]) -> (u32, u32) {
+    files.iter().fold((0, 0), |(additions, deletions), file| {
+        (additions + file.additions, deletions + file.deletions)
+    })
 }
 
 fn numstat(dir: &Path, arguments: &[String]) -> Result<Vec<ChangedFile>, GitError> {

@@ -270,7 +270,8 @@ pub struct DiffFilePatch {
 
 /// One page of a workspace diff.
 ///
-/// A non-empty `next_cursor` names the offset of the following page.
+/// A non-empty `next_cursor` names the offset of the following page. The `total_*` fields describe
+/// the whole diff, not only the returned page, and stay absent on older hosts.
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Default, TS)]
 #[serde(default)]
 #[ts(export_to = "../../packages/protocol-ts/src/http.d.ts")]
@@ -281,6 +282,15 @@ pub struct PaginatedDiffResponse {
     #[ts(optional = nullable)]
     pub next_cursor: Option<String>,
     pub has_more: bool,
+    #[serde(default)]
+    #[ts(optional = nullable)]
+    pub total_files: Option<u32>,
+    #[serde(default)]
+    #[ts(optional = nullable)]
+    pub total_additions: Option<u32>,
+    #[serde(default)]
+    #[ts(optional = nullable)]
+    pub total_deletions: Option<u32>,
 }
 
 /// Metadata of one uploaded attachment.

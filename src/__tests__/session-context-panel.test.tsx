@@ -622,6 +622,52 @@ describe("session context panel", () => {
     );
   });
 
+  it("trusts the host-reported whole-diff totals over one page", async () => {
+    const client = createFakeClient();
+    client.store.setHostDescriptor(
+      client.hostId,
+      makeHostDescriptor({
+        host_id: client.hostId,
+        capabilities: { supports_paginated_diff: true },
+      }),
+    );
+    client.http.getDiff.mockResolvedValue({
+      files: Array.from({ length: 100 }, (_, index) => ({
+        path: `src/file-${index}.ts`,
+        additions: 1,
+        deletions: 0,
+      })),
+      patches: [],
+      has_more: true,
+      next_cursor: "100",
+      total_files: 2107,
+      total_additions: 2115,
+      total_deletions: 3,
+    });
+    seedOpenThread(client, { turns: [usageTurn()] });
+    renderApp(client);
+    await openThread("Auth refactor");
+
+    const panel = contextPanel();
+    await waitFor(() =>
+      expect(
+        within(panel).getByTestId("session-context-changes-status"),
+      ).toHaveTextContent("Uncommitted"),
+    );
+    expect(within(panel).getByText("2107 files")).toBeInTheDocument();
+    expect(
+      within(panel).getByTestId("session-context-changes-additions"),
+    ).toHaveTextContent("+2115");
+    expect(
+      within(panel).getByTestId("session-context-changes-deletions"),
+    ).toHaveTextContent("-3");
+    expect(client.http.getDiff).toHaveBeenCalledTimes(1);
+    expect(client.http.getDiff.mock.calls[0]?.[1]).toEqual({
+      workspace_id: "ws-1",
+      limit: 100,
+    });
+  });
+
   it("follows diff pages", async () => {
     const client = createFakeClient();
     client.store.setHostDescriptor(
@@ -663,6 +709,99 @@ describe("session context panel", () => {
     expect(
       within(panel).getByTestId("session-context-changes-deletions"),
     ).toHaveTextContent("-8");
+    expect(within(panel).getByText("2 files")).toBeInTheDocument();
+  });
+
+  it("stops a totals-less host at the page-following bound", async () => {
+    const client = createFakeClient();
+    client.store.setHostDescriptor(
+      client.hostId,
+      makeHostDescriptor({
+        host_id: client.hostId,
+        capabilities: { supports_paginated_diff: true },
+      }),
+    );
+    // Every page claims another one, so only the bound stops the walk.
+    client.http.getDiff.mockImplementation(
+      async (_projectId: string, params?: { cursor?: string }) => {
+        const page = params?.cursor ? Number(params.cursor) / 100 : 0;
+        return {
+          files: [{ path: `file-${page}.ts`, additions: 1, deletions: 0 }],
+          patches: [],
+          has_more: true,
+          next_cursor: String((page + 1) * 100),
+        };
+      },
+    );
+    seedOpenThread(client, { turns: [usageTurn()] });
+    renderApp(client);
+    await openThread("Auth refactor");
+
+    const panel = contextPanel();
+    await waitFor(() =>
+      expect(
+        within(panel).getByTestId("session-context-changes-status"),
+      ).toHaveTextContent("Uncommitted"),
+    );
+    expect(within(panel).getByText("20 files")).toBeInTheDocument();
+    expect(
+      within(panel).getByTestId("session-context-changes-additions"),
+    ).toHaveTextContent("+20");
+    // The first page counts against MAX_PAGES instead of sitting on top of it.
+    expect(client.http.getDiff).toHaveBeenCalledTimes(20);
+  });
+
+  it("refreshes the totals when the host reports workspace file changes", async () => {
+    const client = createFakeClient();
+    client.store.setHostDescriptor(
+      client.hostId,
+      makeHostDescriptor({
+        host_id: client.hostId,
+        capabilities: { supports_paginated_diff: true },
+      }),
+    );
+    client.http.getDiff
+      .mockResolvedValueOnce({
+        files: [{ path: "a.ts", additions: 2, deletions: 1 }],
+        patches: [],
+        has_more: false,
+        next_cursor: null,
+      })
+      .mockResolvedValue({
+        files: [
+          { path: "a.ts", additions: 2, deletions: 1 },
+          { path: "subagent/b.ts", additions: 5, deletions: 0 },
+        ],
+        patches: [],
+        has_more: false,
+        next_cursor: null,
+      });
+    seedOpenThread(client, { turns: [usageTurn()] });
+    renderApp(client);
+    await openThread("Auth refactor");
+
+    const panel = contextPanel();
+    await waitFor(() =>
+      expect(
+        within(panel).getByTestId("session-context-changes-additions"),
+      ).toHaveTextContent("+2"),
+    );
+
+    // A subagent writes into the same checkout; the host announces it per
+    // workspace and the card must re-read the live diff instead of staying stale.
+    act(() => {
+      client.emit({
+        seq: 0,
+        stream_id: client.hostId,
+        event: { type: "workspace_files_changed", workspace_id: "ws-1" },
+      });
+    });
+
+    await waitFor(() =>
+      expect(
+        within(panel).getByTestId("session-context-changes-additions"),
+      ).toHaveTextContent("+7"),
+    );
     expect(within(panel).getByText("2 files")).toBeInTheDocument();
   });
 
