@@ -1,11 +1,16 @@
 import type { Turn } from "@braid/protocol-ts";
-import { useMemo } from "react";
+import { useEffect, useMemo, useRef } from "react";
 import { PreviewCard } from "@/components/ui/preview-card";
 import { cn } from "@/lib/utils";
 
 export type UserInputHistoryRailProps = {
   /** Committed turns of the selected thread, in conversation order. */
   turns: Turn[];
+  /**
+   * Turn at the top of the timeline. Absent or unknown keeps the first prompt
+   * active, which matches an unscrolled conversation.
+   */
+  activeTurnId?: string | null;
   /** Scrolls the timeline to the selected user message. */
   onSelect: (turnId: string) => void;
 };
@@ -29,13 +34,15 @@ function formatMessageTime(createdAt: number): string | null {
 
 /**
  * Vertical quick-navigation strip for the thread's user messages. One dot per
- * committed prompt sits beside the sidebar; the first dot keeps more contrast
- * while the rest stay muted until hovered or focused. Hovering a dot previews
- * the prompt and the start of the agent reply, and selecting it scrolls the
- * virtualized timeline to that turn.
+ * committed prompt sits beside the sidebar; the dot of the prompt the reader
+ * has reached — the one at the top of the timeline — keeps the strongest
+ * contrast while the rest stay muted until hovered or focused. Hovering a dot
+ * previews the prompt and the start of the agent reply, and selecting it
+ * scrolls the virtualized timeline to that turn.
  */
 export function UserInputHistoryRail({
   turns,
+  activeTurnId,
   onSelect,
 }: UserInputHistoryRailProps) {
   const messages = useMemo(
@@ -45,6 +52,29 @@ export function UserInputHistoryRail({
       ),
     [turns],
   );
+  const navRef = useRef<HTMLElement | null>(null);
+  const dotRefs = useRef<(HTMLButtonElement | null)[]>([]);
+  const activeIndex = Math.max(
+    0,
+    messages.findIndex((turn) => turn.turn_id === activeTurnId),
+  );
+
+  // The strip is its own scroll area, so an active dot that scrolled out of it
+  // is brought back into view without moving the conversation itself.
+  useEffect(() => {
+    const nav = navRef.current;
+    const dot = dotRefs.current[activeIndex];
+    if (!nav || !dot) {
+      return;
+    }
+    const navRect = nav.getBoundingClientRect();
+    const dotRect = dot.getBoundingClientRect();
+    if (dotRect.top < navRect.top) {
+      nav.scrollTop -= navRect.top - dotRect.top;
+    } else if (dotRect.bottom > navRect.bottom) {
+      nav.scrollTop += dotRect.bottom - navRect.bottom;
+    }
+  }, [activeIndex]);
 
   if (messages.length === 0) {
     return null;
@@ -52,6 +82,7 @@ export function UserInputHistoryRail({
 
   return (
     <nav
+      ref={navRef}
       aria-label="User message history"
       data-testid="user-input-history-rail"
       className="flex w-8 shrink-0 flex-col overflow-y-auto py-3"
@@ -62,7 +93,7 @@ export function UserInputHistoryRail({
           const reply = turn.assistant_message?.trim() ?? "";
           const attachments = turn.user_message.attachments.length;
           const time = formatMessageTime(turn.created_at);
-          const first = index === 0;
+          const active = index === activeIndex;
           return (
             <PreviewCard
               key={turn.turn_id}
@@ -98,19 +129,24 @@ export function UserInputHistoryRail({
             >
               <button
                 type="button"
+                ref={(node) => {
+                  dotRefs.current[index] = node;
+                }}
+                aria-current={active ? "true" : undefined}
                 aria-label={`Jump to message ${index + 1}`}
                 data-user-turn-id={turn.turn_id}
-                data-muted={first ? undefined : "true"}
+                data-active={active ? "true" : undefined}
+                data-muted={active ? undefined : "true"}
                 onClick={() => onSelect(turn.turn_id)}
                 className="group/dot flex size-4 items-center justify-center rounded-full focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-focus"
               >
                 <span
                   aria-hidden="true"
                   className={cn(
-                    "size-2 rounded-full transition-[background-color,opacity]",
-                    first
-                      ? "bg-muted-foreground/70 group-hover/dot:bg-muted-foreground/80"
-                      : "bg-muted-foreground/30 opacity-60 group-hover/dot:bg-muted-foreground/80 group-hover/dot:opacity-100 group-focus-visible/dot:bg-muted-foreground/80 group-focus-visible/dot:opacity-100",
+                    "rounded-full transition-[background-color,opacity]",
+                    active
+                      ? "size-2.5 bg-muted-foreground"
+                      : "size-2 bg-muted-foreground/30 opacity-60 group-hover/dot:bg-muted-foreground/80 group-hover/dot:opacity-100 group-focus-visible/dot:bg-muted-foreground/80 group-focus-visible/dot:opacity-100",
                   )}
                 />
               </button>
