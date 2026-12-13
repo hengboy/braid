@@ -27,10 +27,12 @@ export type SessionContextPanelProps = {
   /** Checkout the selected thread bound; absent hides the Workspace section. */
   workspace?: Workspace | null;
   /**
-   * Live uncommitted totals of that checkout; absent or `null` hides the
-   * read-only Changes section.
+   * Live uncommitted totals of that checkout; absent, `null` or a zero-file
+   * diff hides the `Changes` section.
    */
   changes?: SessionChangeTotals | null;
+  /** Opens or focuses the checkout's diff tab in the right-hand workbench. */
+  onOpenChanges?: () => void;
   /** Turns of the selected conversation whose usage rolls into the total. */
   turns: Turn[];
   /** Child runs the selected thread launched. */
@@ -145,9 +147,9 @@ function historyTime(run: SubagentSummary): number {
  * Read-only session context card pinned above the conversation. It names the
  * host and its status, names the bound checkout by its branch (or by the
  * branch an isolated worktree grew from), totals the conversation's token
- * usage, shows the checkout's live uncommitted `Changes` totals and commit
- * state, and surfaces the child runs: running ones stay listed while every
- * finished run folds into a collapsed `History (N)` disclosure. The card never
+ * usage, shows the checkout's live uncommitted `Changes` totals whenever that
+ * diff has any file, and surfaces the child runs: running ones stay listed
+ * while every finished run folds into a collapsed `History (N)` disclosure. The card never
  * scrolls the conversation and never owns `data-primary-scroll`; only its
  * expanded history is bounded.
  */
@@ -156,6 +158,7 @@ export function SessionContextPanel({
   hostStatus,
   workspace,
   changes,
+  onOpenChanges,
   turns,
   subagents,
   onOpenSubagent,
@@ -217,50 +220,54 @@ export function SessionContextPanel({
         />
       </div>
 
-      {changes ? (
+      {changes && changes.files > 0 ? (
         <div
           className="border-t border-border"
           data-testid="session-context-changes"
         >
-          <div className="flex min-w-0 items-center gap-1.5 px-2.5 py-2">
-            <span className="text-xs font-semibold text-foreground">
-              Changes
-            </span>
-            <Badge
-              tone={changes.uncommitted ? "warning" : "success"}
-              data-testid="session-context-changes-status"
-              className="ml-auto px-1.5 py-0 text-[0.6rem]"
-            >
-              {changes.uncommitted ? "Uncommitted" : "Committed"}
-            </Badge>
-          </div>
-          <div className="flex min-w-0 items-center gap-1.5 px-2.5 pb-2 text-xs">
-            <FileDiff
-              aria-hidden="true"
-              className="size-3.5 shrink-0 text-muted-foreground"
-            />
-            <span className="text-muted-foreground">
-              {changes.files === 0
-                ? "No changes"
-                : changes.files === 1
-                  ? "1 file"
-                  : `${changes.files} files`}
-            </span>
-            <span className="ml-auto flex shrink-0 items-center gap-1.5 tabular-nums">
-              <span
-                data-testid="session-context-changes-additions"
-                className="text-success"
-              >
-                +{changes.additions}
+          <button
+            type="button"
+            data-testid="session-context-changes-open"
+            title="Open in Review"
+            onClick={onOpenChanges}
+            className="flex w-full cursor-pointer flex-col text-left transition-colors hover:bg-surface-muted focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-focus"
+          >
+            <div className="flex min-w-0 items-center gap-1.5 px-2.5 py-2">
+              <span className="text-xs font-semibold text-foreground">
+                Changes
               </span>
-              <span
-                data-testid="session-context-changes-deletions"
-                className="text-danger"
+              <Badge
+                tone="warning"
+                data-testid="session-context-changes-status"
+                className="ml-auto px-1.5 py-0 text-[0.6rem]"
               >
-                -{changes.deletions}
+                Uncommitted
+              </Badge>
+            </div>
+            <div className="flex min-w-0 items-center gap-1.5 px-2.5 pb-2 text-xs">
+              <FileDiff
+                aria-hidden="true"
+                className="size-3.5 shrink-0 text-muted-foreground"
+              />
+              <span className="text-muted-foreground">
+                {changes.files === 1 ? "1 file" : `${changes.files} files`}
               </span>
-            </span>
-          </div>
+              <span className="ml-auto flex shrink-0 items-center gap-1.5 tabular-nums">
+                <span
+                  data-testid="session-context-changes-additions"
+                  className="text-success"
+                >
+                  +{changes.additions}
+                </span>
+                <span
+                  data-testid="session-context-changes-deletions"
+                  className="text-danger"
+                >
+                  -{changes.deletions}
+                </span>
+              </span>
+            </div>
+          </button>
         </div>
       ) : null}
 

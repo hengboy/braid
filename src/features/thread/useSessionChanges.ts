@@ -29,7 +29,6 @@ export type SessionChangeTotals = {
   files: number;
   additions: number;
   deletions: number;
-  uncommitted: boolean;
 };
 
 /** Files requested per diff page. */
@@ -122,7 +121,7 @@ export function useSessionChanges({
             break;
           }
         }
-        return { files, additions, deletions, uncommitted: files > 0 };
+        return { files, additions, deletions };
       },
       enabled: active,
     },
