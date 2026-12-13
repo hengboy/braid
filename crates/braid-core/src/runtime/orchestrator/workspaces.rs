@@ -1,5 +1,20 @@
 use super::*;
 
+/// Persisted reconciliation of a worktree whose checkout was removed outside Braid.
+///
+/// The caller owns the transaction and the event stream: this carries the cleaned workspace, the
+/// turns it cancelled and the threads whose queue it released, plus the workspace notices and
+/// cleanup actions to publish once the transaction commits. No Git call runs here, because the
+/// checkout is already gone.
+pub(super) struct RemovedWorkspaceCleanup {
+    pub(super) workspace: Workspace,
+    pub(super) cancelled_turns: Vec<Turn>,
+    pub(super) threads: Vec<Thread>,
+    pub(super) cancelled_approval_ids: Vec<String>,
+    pub(super) notices: Vec<WorkspaceNotice>,
+    pub(super) actions: Vec<Action>,
+}
+
 impl Actor {
     /// Merge an isolated worktree into a target branch after every lifecycle guard passed.
     pub(super) async fn plan_workspace_merge(
@@ -201,6 +216,50 @@ impl Actor {
                 ErrorCode::ValidationFailed,
                 format!("`{target_branch}` is not a valid branch name"),
             ));
+        }
+        // A checkout removed outside Braid cannot be committed, merged or removed again. The
+        // removal is the terminal state, so the record is reconciled and no Git call runs.
+        if checkout_is_removed(&workspace) {
+            let cleanup = self
+                .clean_removed_workspace(transaction, &workspace, now)
+                .await?;
+            let mut outcome = Outcome::accepted(workspace_id);
+            // A workspace command has no thread stream of its own, so every thread-scoped update
+            // travels as a workspace notice and reaches the threads that actually live here.
+            for turn in &cleanup.cancelled_turns {
+                outcome.notices.push(WorkspaceNotice {
+                    workspace_id: workspace_id.to_owned(),
+                    event: ServerEvent::TurnUpdated { turn: turn.clone() },
+                });
+            }
+            for thread in &cleanup.threads {
+                outcome.notices.push(WorkspaceNotice {
+                    workspace_id: workspace_id.to_owned(),
+                    event: ServerEvent::ThreadUpdated {
+                        thread: thread.clone(),
+                    },
+                });
+                let queued_turn_ids = queued_ids(transaction, &thread.thread_id).await?;
+                outcome.notices.push(WorkspaceNotice {
+                    workspace_id: workspace_id.to_owned(),
+                    event: ServerEvent::QueueChanged {
+                        thread_id: thread.thread_id.clone(),
+                        queue_held: thread.queue_held,
+                        queued_turn_ids,
+                    },
+                });
+            }
+            outcome.notices.extend(cleanup.notices);
+            outcome.actions = cleanup.actions;
+            outcome.data = serde_json::to_value(WorkspaceFinishResult {
+                workspace: cleanup.workspace,
+                target_branch,
+                committed: false,
+                commit_sha: None,
+                merged_commit_sha: String::new(),
+                cancelled_approval_ids: cleanup.cancelled_approval_ids,
+            })?;
+            return Ok(outcome);
         }
         let title: Option<String> = sqlx::query_scalar(
             "SELECT title FROM proj_threads WHERE workspace_id = ? \
@@ -429,6 +488,178 @@ impl Actor {
             workspace_id: workspace_id.to_owned(),
         });
         Ok((outcome, cleaned, cancelled_approval_ids))
+    }
+    /// Reconcile a worktree whose checkout was removed outside Braid.
+    ///
+    /// The caller holds the transaction and has already established that the active worktree's
+    /// directory is gone. The workspace becomes `cleaned`, every thread bound to it becomes `idle`
+    /// with an unheld queue, and every queued or staged turn is cancelled. The returned notices and
+    /// actions must be published after the commit; no Git call runs here.
+    pub(super) async fn clean_removed_workspace(
+        &self,
+        transaction: &mut Transaction<'_, Sqlite>,
+        workspace: &Workspace,
+        now: i64,
+    ) -> Result<RemovedWorkspaceCleanup, CoreError> {
+        let (outcome, cleaned, cancelled_approval_ids) = self
+            .clean_workspace_record(transaction, workspace, now)
+            .await?;
+        let thread_ids: Vec<String> = sqlx::query_scalar(
+            "SELECT thread_id FROM proj_threads WHERE workspace_id = ? \
+             ORDER BY updated_at, thread_id",
+        )
+        .bind(&workspace.workspace_id)
+        .fetch_all(&mut **transaction)
+        .await?;
+
+        let mut cancelled_turns = Vec::new();
+        let mut threads = Vec::with_capacity(thread_ids.len());
+        for thread_id in &thread_ids {
+            // A queued or staged turn can no longer reach a provider in a workspace that has no
+            // checkout, so it becomes terminal instead of waiting in a queue that never drains.
+            for turn in list_staged_or_queue(transaction, thread_id).await? {
+                sqlx::query(
+                    "UPDATE proj_turns SET queue_position = NULL, \
+                     steer_when_ready_turn_id = NULL WHERE turn_id = ?",
+                )
+                .bind(&turn.turn_id)
+                .execute(&mut **transaction)
+                .await?;
+                let cancelled = Storage::update_turn_outputs_in_tx(
+                    transaction,
+                    &turn.turn_id,
+                    TurnStatus::Cancelled,
+                    None,
+                    None,
+                    None,
+                    &[],
+                    None,
+                    turn.error_code.as_deref(),
+                    now,
+                )
+                .await?;
+                cancelled_turns.push(cancelled);
+            }
+            sqlx::query(
+                "UPDATE proj_threads SET status = 'idle', queue_held = 0, updated_at = ? \
+                 WHERE thread_id = ?",
+            )
+            .bind(now)
+            .bind(thread_id)
+            .execute(&mut **transaction)
+            .await?;
+            if let Some(thread) = load_thread(transaction, thread_id).await? {
+                threads.push(thread);
+            }
+        }
+
+        Ok(RemovedWorkspaceCleanup {
+            workspace: cleaned,
+            cancelled_turns,
+            threads,
+            cancelled_approval_ids,
+            notices: outcome.notices,
+            actions: outcome.actions,
+        })
+    }
+    /// Reconcile every active worktree whose checkout was removed outside Braid.
+    ///
+    /// The actor runs this after startup interruption reconciliation and before interrupted turns
+    /// resume, so a resumed turn never dispatches into a workspace this pass cleaned. Each affected
+    /// workspace commits in its own transaction and publishes its notices and actions afterwards.
+    /// A workspace whose directory still exists is untouched, and a cleaned workspace is no longer in
+    /// the active list, which makes the pass idempotent.
+    pub(super) async fn reconcile_removed_workspaces(&self) -> Result<usize, CoreError> {
+        let workspaces = self.storage.list_active_worktree_workspaces().await?;
+        let mut reconciled = 0usize;
+        for workspace in workspaces {
+            if !checkout_is_removed(&workspace) {
+                continue;
+            }
+            let now = crate::now_ms();
+            // The repair target of each bound thread is the turn that owns its conversation. It is
+            // resolved before the cleanup turns queued messages into cancelled rows, so a cancelled
+            // message can never hide the newest turn that actually ran.
+            let mut latest_owned_turns = Vec::new();
+            for thread_id in self
+                .storage
+                .list_thread_ids_by_workspace(&workspace.workspace_id)
+                .await?
+            {
+                if let Some(turn) = self
+                    .storage
+                    .list_turns(&thread_id)
+                    .await?
+                    .into_iter()
+                    .rev()
+                    .find(|turn| turn.status != TurnStatus::Queued)
+                {
+                    latest_owned_turns.push(turn.turn_id);
+                }
+            }
+            let mut transaction = self.storage.write_pool().begin().await?;
+            let cleanup = self
+                .clean_removed_workspace(&mut transaction, &workspace, now)
+                .await?;
+            let mut events: Vec<(&'static str, ServerEvent)> = Vec::new();
+            for turn in &cleanup.cancelled_turns {
+                events.push((
+                    "turn_updated",
+                    ServerEvent::TurnUpdated { turn: turn.clone() },
+                ));
+            }
+            // A row persisted by a build that predates the removal code keeps its pre-dispatch
+            // classification even though its provider did start before the checkout vanished.
+            for turn_id in &latest_owned_turns {
+                let Some(mut turn) = load_turn(&mut transaction, turn_id).await? else {
+                    continue;
+                };
+                if turn.status != TurnStatus::Failed
+                    || turn.error_code.as_deref() != Some("workspace_missing")
+                    || turn.started_at.is_none()
+                {
+                    continue;
+                }
+                sqlx::query(
+                    "UPDATE proj_turns SET error_code = 'workspace_removed' WHERE turn_id = ?",
+                )
+                .bind(&turn.turn_id)
+                .execute(&mut *transaction)
+                .await?;
+                turn.error_code = Some("workspace_removed".to_owned());
+                events.push(("turn_updated", ServerEvent::TurnUpdated { turn }));
+            }
+            for thread in &cleanup.threads {
+                events.push((
+                    "thread_updated",
+                    ServerEvent::ThreadUpdated {
+                        thread: thread.clone(),
+                    },
+                ));
+                let queued_turn_ids = queued_ids(&mut transaction, &thread.thread_id).await?;
+                events.push((
+                    "queue_changed",
+                    ServerEvent::QueueChanged {
+                        thread_id: thread.thread_id.clone(),
+                        queue_held: thread.queue_held,
+                        queued_turn_ids,
+                    },
+                ));
+            }
+            match cleanup.threads.first() {
+                Some(thread) => {
+                    self.finalize(transaction, &thread.thread_id, &events, None, now)
+                        .await?;
+                }
+                // A workspace with no thread has no stream for the events, but its own row update
+                // still has to become durable before the notices are published.
+                None => transaction.commit().await?,
+            }
+            self.publish_notices(cleanup.notices).await;
+            self.execute(cleanup.actions).await;
+            reconciled += 1;
+        }
+        Ok(reconciled)
     }
     /// Guard a restore, align the worktree and soft-roll back the conversation.
     ///
