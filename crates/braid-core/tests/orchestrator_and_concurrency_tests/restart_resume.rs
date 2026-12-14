@@ -549,3 +549,88 @@ async fn cleaned_workspace_interrupted_turn_stays_terminal() {
         "a cleaned workspace keeps its interrupted turn"
     );
 }
+
+// Startup resume restarts at most the configured budget of turns and keeps the provider starts
+// inside the configured concurrency limit; a turn beyond the budget stays interrupted.
+#[tokio::test]
+async fn startup_resume_honours_budget_and_concurrency_limit() {
+    let dir = tempfile::tempdir().expect("temp dir");
+    let provider = Arc::new(MockProvider::new("codex", caps(true, true, true)));
+    for _ in 0..2 {
+        provider.queue_turn(MockTurnScript {
+            start_delay: Some(Duration::from_millis(120)),
+            ..Default::default()
+        });
+    }
+    let config = RuntimeConfig {
+        resume_max_concurrency: 1,
+        resume_budget: 2,
+        ..RuntimeConfig::default()
+    };
+    let (storage, handle) = runtime_with_config(dir.path(), vec![provider.clone()], config).await;
+    let pid = project(&storage).await;
+
+    // `list_latest_interrupted_turns` orders by the thread's last activity, newest first, so the
+    // budget keeps the two threads touched last and leaves the oldest turn for manual recovery.
+    let mut seeded = Vec::new();
+    for (position, label) in ["oldest", "middle", "newest"].iter().enumerate() {
+        let tid = create_thread(
+            &handle,
+            &format!("thread-create-{label}"),
+            &pid,
+            "codex",
+            PermissionMode::Supervised,
+            InteractionMode::Normal,
+        )
+        .await;
+        let turn_id = format!("turn-{label}");
+        seed_interrupted_turn(&storage, &tid, &turn_id, None).await;
+        storage
+            .execute_write(&format!(
+                "UPDATE proj_threads SET updated_at = {} WHERE thread_id = '{tid}'",
+                1_000 + position as i64
+            ))
+            .await
+            .expect("order the thread");
+        seeded.push((tid, turn_id));
+    }
+
+    let report = handle
+        .reconcile_and_resume()
+        .await
+        .expect("reconcile and resume");
+    assert_eq!(
+        report.turns_interrupted, 0,
+        "already interrupted turns are not interrupted twice"
+    );
+
+    for (_, turn_id) in &seeded[1..] {
+        let storage = storage.clone();
+        let label = turn_id.clone();
+        let expected = turn_id.clone();
+        assert!(
+            wait_until(move || {
+                let storage = storage.clone();
+                let label = label.clone();
+                async move { status_is(&storage, &label, TurnStatus::Completed).await }
+            })
+            .await,
+            "a turn inside the resume budget must be restored and completed: {expected}"
+        );
+    }
+    assert_eq!(
+        provider.start_calls(),
+        2,
+        "only the two budgeted turns reach the provider"
+    );
+    assert_eq!(
+        turn_status(&storage, &seeded[0].1).await,
+        Some(TurnStatus::Interrupted),
+        "a turn beyond the budget keeps its interrupted state for manual recovery"
+    );
+    assert!(
+        provider.max_concurrent_starts() <= 1,
+        "resume dispatches must never exceed the configured concurrency: {}",
+        provider.max_concurrent_starts()
+    );
+}

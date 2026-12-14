@@ -369,13 +369,22 @@ export function App({ client, manager }: AppProps) {
   // An archived row never reaches the visible groups or the implicit selection
   // fallback, but an explicit selection may still name one: opening an archived
   // thread from the Archived group shows it read-only without unarchiving it.
-  const threads = (host?.threads ?? []).filter(
-    (thread) => thread.archived_at === null || thread.archived_at === undefined,
+  const threads = useMemo(
+    () =>
+      (host?.threads ?? []).filter(
+        (thread) =>
+          thread.archived_at === null || thread.archived_at === undefined,
+      ),
+    [host?.threads],
   );
   // A finished run stays "Done" on its card until the reader opens that
   // conversation; the marks live in browser storage so a reload keeps them.
   const { marksByHost, markSeen } = useThreadCompletion(state.hosts);
-  const doneThreadIds = new Set(Object.keys(marksByHost[client.hostId] ?? {}));
+  const hostCompletionMarks = marksByHost[client.hostId];
+  const doneThreadIds = useMemo(
+    () => new Set(Object.keys(hostCompletionMarks ?? {})),
+    [hostCompletionMarks],
+  );
   /** Chosen project ids; an empty list keeps every project in view. */
   const [filterProjectIds, setFilterProjectIds] = useState<string[]>([]);
   const archivedRows = useMemo(
@@ -1849,6 +1858,49 @@ export function App({ client, manager }: AppProps) {
       ? { projectId: headerProjectId, projectName: headerProjectName }
       : null;
 
+  const getBlob = useCallback(
+    (sha256: string) => client.http.getBlob(sha256),
+    [client.http],
+  );
+  const changesSource = useMemo(
+    () => ({
+      hostId: client.hostId,
+      store: client.store,
+      getDiff: client.http.getDiff,
+    }),
+    [client.hostId, client.http.getDiff, client.store],
+  );
+  const pushSource = useMemo(
+    () => ({
+      hostId: client.hostId,
+      store: client.store,
+      getPushPreview: client.http.getPushPreview,
+    }),
+    [client.hostId, client.http.getPushPreview, client.store],
+  );
+  const workspaceHosts = useMemo(
+    () =>
+      desktopHosts
+        ? managedHosts.map((row) => ({
+            hostId: row.hostId,
+            displayName: row.displayName,
+          }))
+        : descriptor
+          ? [
+              {
+                hostId: client.hostId,
+                displayName: descriptor.display_name,
+              },
+            ]
+          : [],
+    [client.hostId, descriptor, desktopHosts, managedHosts],
+  );
+  const handleCloseHosts = useCallback(() => setHostsOpen(false), []);
+  const handleToggleHosts = useMemo(
+    () => (desktopHosts ? () => setHostsOpen((open) => !open) : undefined),
+    [desktopHosts],
+  );
+
   const workspaceBody =
     toolBody ??
     (knownProjects.length > 0 ||
@@ -1872,19 +1924,11 @@ export function App({ client, manager }: AppProps) {
         activeTurn={activeTurn}
         onComposerSubmit={submitMessage}
         onCommand={runCommand}
-        onGetBlob={(sha256) => client.http.getBlob(sha256)}
+        onGetBlob={getBlob}
         onGetWorkspaceFile={getWorkspaceFile}
-        changesSource={{
-          hostId: client.hostId,
-          store: client.store,
-          getDiff: client.http.getDiff,
-        }}
+        changesSource={changesSource}
         remoteUrl={repositoryQuery.data?.remote_url ?? null}
-        pushSource={{
-          hostId: client.hostId,
-          store: client.store,
-          getPushPreview: client.http.getPushPreview,
-        }}
+        pushSource={pushSource}
         workspace={workspace}
         draftBranch={draftBranch}
         repositoryAvailable={repositoryAvailable}
@@ -1916,21 +1960,7 @@ export function App({ client, manager }: AppProps) {
         onNewThreadInProject={(projectId) =>
           void newThreadForProject(projectId, "auto")
         }
-        hosts={
-          desktopHosts
-            ? managedHosts.map((row) => ({
-                hostId: row.hostId,
-                displayName: row.displayName,
-              }))
-            : descriptor
-              ? [
-                  {
-                    hostId: client.hostId,
-                    displayName: descriptor.display_name,
-                  },
-                ]
-              : []
-        }
+        hosts={workspaceHosts}
         activeHostId={desktopHosts?.activeHostId?.() ?? client.hostId}
         onSelectHost={desktopHosts?.selectHost}
         hostName={activeHostName}
@@ -1939,10 +1969,8 @@ export function App({ client, manager }: AppProps) {
         macTitlebarInset={macTitlebar && !sidebarVisible}
         hostSwitcher={hostSwitcherNode}
         hostsOpen={hostsOpen}
-        onToggleHosts={
-          desktopHosts ? () => setHostsOpen((open) => !open) : undefined
-        }
-        onCloseHosts={() => setHostsOpen(false)}
+        onToggleHosts={handleToggleHosts}
+        onCloseHosts={handleCloseHosts}
         pendingApprovals={totalPendingApprovals}
         projects={knownProjects}
         selectedProjectId={newThreadProjectTarget}

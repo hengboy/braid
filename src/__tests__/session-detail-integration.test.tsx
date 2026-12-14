@@ -567,6 +567,8 @@ function seedThread(
     committed_seq: 5,
     hot: null,
     subagents,
+    activities: [],
+    replay_truncated: false,
   };
   client.store.applySnapshot(client.hostId, seeded.thread_id, snapshot);
   return seeded;

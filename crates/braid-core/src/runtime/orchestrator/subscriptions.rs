@@ -38,6 +38,8 @@ impl Actor {
             .map(|record| crate::storage::attachment_to_wire(record, thread_id))
             .collect();
         let subagents = self.storage.list_subagent_summaries(thread_id).await?;
+        let activities = self.storage.list_thread_activities(thread_id).await?;
+        let replay_truncated = subscription.replay_truncated;
         let mut approvals = subscription.approvals;
         for approval in self.storage.list_pending_approvals(thread_id).await? {
             if !approvals
@@ -57,6 +59,8 @@ impl Actor {
             action_approvals,
             attachments,
             subagents,
+            activities,
+            replay_truncated,
         })
     }
     /// Read one run and the items a client is missing, keyed by the run's monotonic cursor.

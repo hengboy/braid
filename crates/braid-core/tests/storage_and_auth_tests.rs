@@ -254,6 +254,76 @@ async fn maintenance_purges_only_expired_receipts_and_checkpoints() {
 }
 
 #[tokio::test]
+async fn maintenance_prunes_only_stale_streaming_noise_of_idle_threads() {
+    let dir = tempfile::tempdir().expect("temp dir");
+    let storage = open_storage(dir.path()).await;
+    let base = now_ms();
+    let stale = base - 8 * 24 * 60 * 60 * 1_000;
+    let recent = base - 60 * 60 * 1_000;
+
+    insert_project_row(&storage, "stream-project", "Streaming", base).await;
+    insert_workspace_row(&storage, "stream-ws", "stream-project", base).await;
+    insert_thread_row(
+        &storage,
+        "idle-thread",
+        "stream-project",
+        "stream-ws",
+        "Idle",
+        "idle",
+        base,
+    )
+    .await;
+    insert_thread_row(
+        &storage,
+        "busy-thread",
+        "stream-project",
+        "stream-ws",
+        "Busy",
+        "working",
+        base,
+    )
+    .await;
+
+    let events = [
+        ("idle-old-delta", "idle-thread", "subagent_delta", stale),
+        ("idle-old-progress", "idle-thread", "tool_progress", stale),
+        ("idle-old-activity", "idle-thread", "activity", stale),
+        ("idle-old-completed", "idle-thread", "turn_completed", stale),
+        ("idle-recent-delta", "idle-thread", "subagent_delta", recent),
+        ("busy-old-delta", "busy-thread", "subagent_delta", stale),
+    ];
+    for (event_id, thread_id, event_type, created_at) in events {
+        insert_event_row(&storage, event_id, thread_id, event_type, created_at).await;
+    }
+
+    let report = storage.maintenance().await.expect("maintenance");
+    assert_eq!(
+        report.streaming_events_purged, 2,
+        "only the stale deltas of the idle thread are collectable"
+    );
+
+    let remaining = storage
+        .read_string_column("SELECT event_id FROM events ORDER BY event_id")
+        .await
+        .expect("remaining events");
+    assert_eq!(
+        remaining,
+        vec![
+            "busy-old-delta".to_string(),
+            "idle-old-activity".to_string(),
+            "idle-old-completed".to_string(),
+            "idle-recent-delta".to_string(),
+        ],
+        "recent noise, active threads and non-noise events must survive"
+    );
+    let watermark = storage
+        .read_scalar_i64("SELECT last_event_seq FROM proj_threads WHERE thread_id = 'idle-thread'")
+        .await
+        .expect("idle thread watermark");
+    assert_eq!(watermark, 7, "pruning must not move the resume watermark");
+}
+
+#[tokio::test]
 async fn host_identity_is_stable_uuid_v7_with_private_file() {
     let dir = tempfile::tempdir().expect("temp dir");
     let path = dir.path().join("host.json");
@@ -932,6 +1002,25 @@ async fn insert_thread_row(
         ))
         .await
         .expect("insert thread row");
+}
+
+async fn insert_event_row(
+    storage: &Storage,
+    event_id: &str,
+    thread_id: &str,
+    event_type: &str,
+    created_at: i64,
+) {
+    storage
+        .execute_write(&format!(
+            "INSERT INTO events (event_id, stream_id, event_type, payload_json, created_at) \
+             VALUES ({}, {}, {}, '{{}}', {created_at})",
+            sql_text(event_id),
+            sql_text(&format!("thread:{thread_id}")),
+            sql_text(event_type),
+        ))
+        .await
+        .expect("insert event row");
 }
 
 struct StoredOutputs<'a> {

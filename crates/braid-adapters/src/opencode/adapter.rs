@@ -11,7 +11,8 @@
 //! adapter has not attached yet. A stream that ends before the execution finishes is reconciled
 //! against `GET /api/session/{id}/message`, which recovers the persisted answer and completes the
 //! turn instead of leaving it hanging. One managed child is shared by every turn of an adapter so a
-//! resumed session keeps its server; `close_session` terminates it.
+//! resumed session keeps its server; `close_session` only releases its session state, the idle
+//! reaper stops an unused server and dropping the adapter terminates it.
 
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::path::{Path, PathBuf};
@@ -20,6 +21,7 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use async_trait::async_trait;
+use braid_core::config::OpenCodeMcpPolicy;
 use braid_core::ports::{
     AdapterError, NormalizedAgentEvent, ProviderAdapter, SteerAck, SteerInput, TurnContext,
     TurnHandle, UserInputAnswers,
@@ -43,7 +45,9 @@ use crate::executable;
 use crate::extensions::list_agent_extensions;
 use crate::process::{self, ActivityMonitor, ActivityStage, ManagedProcess, WatchdogTimeouts};
 
+use super::coalesce::{TextBatch, TextBuffer};
 use super::invocation::{self, Catalog};
+use super::mcp_policy;
 use super::protocol;
 
 /// HTTP Basic user every OpenCode request authenticates with.
@@ -705,6 +709,10 @@ pub struct OpenCodeAdapter {
     last_used: Mutex<Instant>,
     /// Home directory whose user-scoped skills and commands a prompt may name.
     extension_home: Option<PathBuf>,
+    /// MCP fan-out the managed server may start from the user's own config.
+    mcp_policy: OpenCodeMcpPolicy,
+    /// Optional directory where managed `opencode serve` PID records are persisted for orphan cleanup.
+    managed_registry_dir: Option<PathBuf>,
 }
 
 impl Default for OpenCodeAdapter {
@@ -733,12 +741,32 @@ impl OpenCodeAdapter {
             idle_reap: process::DEFAULT_IDLE_REAP,
             last_used: Mutex::new(Instant::now()),
             extension_home: braid_core::storage::default_home_directory(),
+            mcp_policy: OpenCodeMcpPolicy::default(),
+            managed_registry_dir: None,
         }
     }
 
     /// Overrides the home directory scanned for user-scoped skills and commands.
     pub fn with_extension_home(mut self, home: impl Into<PathBuf>) -> Self {
         self.extension_home = Some(home.into());
+        self
+    }
+
+    /// Sets which MCP servers a managed `opencode serve` may start from the user's config.
+    pub fn with_mcp_policy(mut self, policy: OpenCodeMcpPolicy) -> Self {
+        self.mcp_policy = policy;
+        self
+    }
+
+    /// MCP fan-out policy the managed server is started with.
+    pub fn mcp_policy(&self) -> OpenCodeMcpPolicy {
+        self.mcp_policy
+    }
+
+    /// Persists managed `opencode serve` PID records under `dir` so a restarted host can reap
+    /// orphans left behind after a crash or `SIGKILL`.
+    pub fn with_managed_registry_dir(mut self, dir: impl Into<PathBuf>) -> Self {
+        self.managed_registry_dir = Some(dir.into());
         self
     }
 
@@ -793,6 +821,18 @@ impl OpenCodeAdapter {
                 password: self.password.clone(),
             }));
         }
+        self.managed_endpoint(&ctx.cwd, &ctx.env).await
+    }
+
+    /// Resolves the shared managed server, starting it in `cwd` when none runs yet.
+    ///
+    /// A managed child is shared by every turn and every later operation of the adapter, so a turn
+    /// that finds a live server reuses it and only marks it as just used.
+    async fn managed_endpoint(
+        &self,
+        cwd: &std::path::Path,
+        env: &[(String, String)],
+    ) -> Result<Arc<ServerEndpoint>, AdapterError> {
         let mut managed = self.managed.lock().await;
         if let Some(server) = managed.as_ref() {
             *self
@@ -801,38 +841,33 @@ impl OpenCodeAdapter {
                 .unwrap_or_else(|poison| poison.into_inner()) = Instant::now();
             return Ok(server.endpoint.clone());
         }
-        let server = self.spawn_managed(&ctx.cwd, &ctx.env).await?;
+        let server = self.spawn_managed(cwd, env).await?;
         let endpoint = server.endpoint.clone();
         *managed = Some(server);
         Ok(endpoint)
     }
 
-    /// Resolves the server a catalog read talks to, starting the managed child when none runs yet.
+    /// Resolves the server a catalog read talks to, without starting a managed child.
     ///
-    /// Discovery happens before any turn exists, so a managed child it starts has no turn workspace.
-    /// It is started in a neutral directory with an empty environment and then kept for later turns;
-    /// every session carries its own `location`, so the server's working directory never decides
-    /// where a turn runs.
-    async fn discovery_endpoint(&self) -> Result<Arc<ServerEndpoint>, AdapterError> {
+    /// Discovery happens before any turn exists, and a managed child started only to probe a model
+    /// catalog would spend one full server start — including its MCP fan-out — before the first
+    /// turn. It therefore queries a configured or already running server and otherwise reports that
+    /// no server exists, so the caller keeps the fallback catalog and the first turn starts the
+    /// server when it really runs work.
+    async fn discovery_endpoint(&self) -> Option<Arc<ServerEndpoint>> {
         if let Some(url) = &self.attached_url {
-            return Ok(Arc::new(ServerEndpoint {
+            return Some(Arc::new(ServerEndpoint {
                 base_url: url.clone(),
                 password: self.password.clone(),
             }));
         }
-        let mut managed = self.managed.lock().await;
-        if let Some(server) = managed.as_ref() {
-            *self
-                .last_used
-                .lock()
-                .unwrap_or_else(|poison| poison.into_inner()) = Instant::now();
-            return Ok(server.endpoint.clone());
-        }
-        let cwd = std::env::temp_dir();
-        let server = self.spawn_managed(&cwd, &[]).await?;
-        let endpoint = server.endpoint.clone();
-        *managed = Some(server);
-        Ok(endpoint)
+        let managed = self.managed.lock().await;
+        let server = managed.as_ref()?;
+        *self
+            .last_used
+            .lock()
+            .unwrap_or_else(|poison| poison.into_inner()) = Instant::now();
+        Some(server.endpoint.clone())
     }
 
     /// Reads the enabled-provider snapshot once, after the catalog has settled.
@@ -909,7 +944,8 @@ impl OpenCodeAdapter {
             .ok_or_else(|| AdapterError::Spawn("`opencode` was not found on PATH".to_owned()))?;
         let program = program.to_string_lossy().into_owned();
         let args: Vec<String> = MANAGED_ARGS.iter().map(|arg| (*arg).to_owned()).collect();
-        let (process, io) = ManagedProcess::spawn(&program, &args, cwd, env)?;
+        let env = self.managed_env(env);
+        let (process, io) = ManagedProcess::spawn(&program, &args, cwd, &env)?;
         // A freshly spawned server counts as just used before it announces, so a reaper that acquires
         // the managed lock while this spawn is still waiting cannot terminate it.
         *self
@@ -963,6 +999,23 @@ impl OpenCodeAdapter {
                 "`opencode serve` did not announce its endpoint".to_owned(),
             ));
         };
+        if let Some(dir) = self.managed_registry_dir.as_deref() {
+            match process::register_managed_server(
+                dir,
+                process.pid(),
+                process::OPENCODE_SERVE_COMMAND_MARKER,
+            ) {
+                Ok(path) => process.set_registry_file(path),
+                Err(error) => {
+                    tracing::warn!(
+                        %error,
+                        pid = process.pid(),
+                        dir = %dir.display(),
+                        "writing managed opencode server PID record failed"
+                    );
+                }
+            }
+        }
         // A freshly spawned server counts as just used, so the reaper gives it a full idle window.
         *self
             .last_used
@@ -976,6 +1029,35 @@ impl OpenCodeAdapter {
             process,
             _stdin: io.stdin,
         }))
+    }
+
+    /// Environment the managed `opencode serve` starts with, including the MCP policy override.
+    ///
+    /// The user's config file is never modified: the policy is expressed as an inline config
+    /// document that OpenCode merges over that file. A document the host or the operator already
+    /// carries in `OPENCODE_CONFIG_CONTENT` is the merge base, so keys it declared are preserved.
+    fn managed_env(&self, env: &[(String, String)]) -> Vec<(String, String)> {
+        let mut env = env.to_vec();
+        let Some(config_path) = self
+            .extension_home
+            .as_ref()
+            .map(|home| home.join(mcp_policy::USER_CONFIG_RELATIVE_PATH))
+        else {
+            return env;
+        };
+        let existing = env
+            .iter()
+            .rev()
+            .find(|(key, _)| key == mcp_policy::CONFIG_CONTENT_ENV)
+            .map(|(_, value)| value.clone())
+            .or_else(|| std::env::var(mcp_policy::CONFIG_CONTENT_ENV).ok());
+        let Some(content) =
+            mcp_policy::config_content(self.mcp_policy, &config_path, existing.as_deref())
+        else {
+            return env;
+        };
+        env.push((mcp_policy::CONFIG_CONTENT_ENV.to_owned(), content));
+        env
     }
 
     /// Issues one authenticated request against the server.
@@ -1242,11 +1324,11 @@ impl ProviderAdapter for OpenCodeAdapter {
     }
 
     async fn list_models(&self) -> Result<Vec<ModelDescriptor>, AdapterError> {
-        // Discovery must never hang or fail: a slow, unreachable or malformed catalog degrades to the
-        // neutral default so thread creation still has a selectable model. Resolving the endpoint
-        // stays outside the catalog window because a cold managed start is bounded by the connect
-        // timeout, while only the settle poll below spends the catalog budget.
-        let Ok(endpoint) = self.discovery_endpoint().await else {
+        // Discovery must never hang, fail or start a server: a slow, unreachable or malformed
+        // catalog degrades to the neutral default so thread creation still has a selectable model.
+        // Only a configured or already running server is queried; the first turn starts the managed
+        // child, and a later discovery then reuses it.
+        let Some(endpoint) = self.discovery_endpoint().await else {
             return Ok(vec![fallback_model()]);
         };
         let catalog = tokio::time::timeout(CATALOG_TIMEOUT, self.settle_catalog(&endpoint)).await;
@@ -1362,6 +1444,7 @@ impl ProviderAdapter for OpenCodeAdapter {
             gate,
             decoder,
             pending,
+            text: TextBuffer::default(),
             tx: tx.clone(),
         };
         let handle = tokio::spawn(reader.run(stream));
@@ -1554,9 +1637,16 @@ impl ProviderAdapter for OpenCodeAdapter {
     }
 
     async fn fork_session(&self, session_id: &str) -> Result<String, AdapterError> {
-        // A fork may arrive after the managed server was reaped, so it uses the discovery path that
-        // lazily starts the child again instead of failing on a missing server.
-        let endpoint = self.discovery_endpoint().await?;
+        // A fork may arrive after the managed server was reaped, so it starts the child again in the
+        // neutral discovery directory instead of failing on a missing server. Every session carries
+        // its own `location`, so the server's working directory never decides where a fork runs.
+        let endpoint = match &self.attached_url {
+            Some(url) => Arc::new(ServerEndpoint {
+                base_url: url.clone(),
+                password: self.password.clone(),
+            }),
+            None => self.managed_endpoint(&std::env::temp_dir(), &[]).await?,
+        };
         let path = format!("/api/session/{session_id}/fork");
         let response = self
             .call(
@@ -1585,10 +1675,9 @@ impl ProviderAdapter for OpenCodeAdapter {
                 abort.abort();
             }
         }
-        let mut managed = self.managed.lock().await;
-        if let Some(server) = managed.take() {
-            server.process.terminate().await;
-        }
+        // The managed child is shared with sibling sessions and every later turn, so closing one
+        // session only releases its tracking state; `reap_idle_processes` stops the server once it
+        // is unused and `Drop` terminates it immediately.
         Ok(())
     }
 
@@ -1658,6 +1747,8 @@ struct TurnReader {
     gate: TurnGate,
     decoder: protocol::SseDecoder,
     pending: Vec<String>,
+    /// Text deltas of child sessions waiting for their 50 ms / 1 KiB batch to complete.
+    text: TextBuffer,
     tx: mpsc::Sender<NormalizedAgentEvent>,
 }
 
@@ -1668,7 +1759,7 @@ impl TurnReader {
         B: AsRef<[u8]>,
     {
         let mut terminal = false;
-        for payload in self.pending {
+        for payload in std::mem::take(&mut self.pending) {
             if self.runtime.monitor.is_cancelled() {
                 break;
             }
@@ -1676,6 +1767,7 @@ impl TurnReader {
                 &self.runtime,
                 &self.session_id,
                 &mut self.gate,
+                &mut self.text,
                 &payload,
                 &self.tx,
             )
@@ -1684,9 +1776,25 @@ impl TurnReader {
                 break;
             }
         }
-        let mut decoder = self.decoder;
+        let mut decoder = std::mem::take(&mut self.decoder);
         while !terminal && !self.runtime.monitor.is_cancelled() {
-            let Some(next) = stream.next().await else {
+            // A buffered text batch must reach its consumer even while the stream stays silent, so
+            // the next frame competes with the batch's deadline. `StreamExt::next` and the sleep are
+            // both cancel-safe, so losing the race drops neither a frame nor the batch.
+            let next = match self.text.deadline() {
+                None => stream.next().await,
+                Some(deadline) => {
+                    tokio::select! {
+                        biased;
+                        () = tokio::time::sleep_until(deadline.into()) => {
+                            self.flush_text().await;
+                            continue;
+                        }
+                        next = stream.next() => next,
+                    }
+                }
+            };
+            let Some(next) = next else {
                 break;
             };
             let Ok(chunk) = next else {
@@ -1697,6 +1805,7 @@ impl TurnReader {
                     &self.runtime,
                     &self.session_id,
                     &mut self.gate,
+                    &mut self.text,
                     &payload,
                     &self.tx,
                 )
@@ -1706,6 +1815,8 @@ impl TurnReader {
                 }
             }
         }
+        // Whatever is still buffered belongs before the recovered suffix and the terminal event.
+        self.flush_text().await;
         if terminal || self.runtime.monitor.is_cancelled() {
             return;
         }
@@ -1717,6 +1828,32 @@ impl TurnReader {
             &self.tx,
         )
         .await;
+    }
+
+    /// Publishes the buffered child text batch, if one is pending.
+    async fn flush_text(&mut self) {
+        if let Some(batch) = self.text.take() {
+            publish_subagent_text(&self.tx, batch).await;
+        }
+    }
+}
+
+/// Publishes one buffered child text batch as a single subagent item.
+async fn publish_subagent_text(tx: &mpsc::Sender<NormalizedAgentEvent>, batch: TextBatch) {
+    let _ = tx
+        .send(NormalizedAgentEvent::SubagentItem {
+            subagent_id: batch.subagent_id,
+            kind: batch.kind,
+            text: batch.text,
+            blob_sha256: None,
+        })
+        .await;
+}
+
+/// Publishes the buffered child text now, so a following item of another kind stays ordered.
+async fn flush_subagent_text(text: &mut TextBuffer, tx: &mpsc::Sender<NormalizedAgentEvent>) {
+    if let Some(batch) = text.take() {
+        publish_subagent_text(tx, batch).await;
     }
 }
 
@@ -1731,6 +1868,7 @@ async fn ingest(
     runtime: &Arc<TurnRuntime>,
     session_id: &str,
     gate: &mut TurnGate,
+    text: &mut TextBuffer,
     payload: &str,
     tx: &mpsc::Sender<NormalizedAgentEvent>,
 ) -> bool {
@@ -1756,6 +1894,7 @@ async fn ingest(
             }
             if protocol::inbox_cancelled(&frame, session_id) == Some(inbox_id.as_str()) {
                 *gate = TurnGate::Open;
+                flush_subagent_text(text, tx).await;
                 finish_open_children(runtime, SubagentStatus::Failed, tx).await;
                 runtime.monitor.finish();
                 let _ = tx
@@ -1831,7 +1970,7 @@ async fn ingest(
         && frame_session != session_id
         && runtime.subagents(|tracker| tracker.is_child(frame_session))
     {
-        return ingest_child(runtime, frame_session, &frame, tx).await;
+        return ingest_child(runtime, frame_session, &frame, text, tx).await;
     }
     // A rename of this turn's own session is the title the provider generated; a child rename was
     // already routed to its child run and a foreign rename is dropped like every foreign frame.
@@ -1870,6 +2009,7 @@ async fn ingest(
             )
         })
     {
+        flush_subagent_text(text, tx).await;
         publish_finished(tx, finished).await;
     }
     let Some(mut event) = protocol::translate(&frame, session_id) else {
@@ -1926,6 +2066,7 @@ async fn ingest(
                 return false;
             }
             runtime.disarm_wake_grace();
+            flush_subagent_text(text, tx).await;
             publish_turn_completed(runtime, session_id, tx).await;
             return true;
         }
@@ -1934,6 +2075,7 @@ async fn ingest(
                 return false;
             }
             runtime.disarm_wake_grace();
+            flush_subagent_text(text, tx).await;
             finish_open_children(runtime, SubagentStatus::Failed, tx).await;
             runtime.monitor.finish();
             true
@@ -1976,6 +2118,7 @@ async fn ingest_child(
     runtime: &Arc<TurnRuntime>,
     child_session: &str,
     frame: &Value,
+    text: &mut TextBuffer,
     tx: &mpsc::Sender<NormalizedAgentEvent>,
 ) -> bool {
     if protocol::is_execution_started(frame, child_session) {
@@ -2015,19 +2158,32 @@ async fn ingest_child(
                     ActivityStage::Streaming
                 }
             });
-            let _ = tx
-                .send(NormalizedAgentEvent::SubagentItem {
-                    subagent_id: child_session.to_owned(),
-                    kind: item.kind,
-                    text: item.text,
-                    blob_sha256: None,
-                })
-                .await;
+            if item.kind == SubagentItemKind::Tool {
+                // A tool item is one complete evidence row, so buffered text is published first to
+                // keep the provider order the parent stream already observed.
+                flush_subagent_text(text, tx).await;
+                let _ = tx
+                    .send(NormalizedAgentEvent::SubagentItem {
+                        subagent_id: child_session.to_owned(),
+                        kind: item.kind,
+                        text: item.text,
+                        blob_sha256: None,
+                    })
+                    .await;
+            } else {
+                if let Some(batch) = text.push(child_session, item.kind, &item.text) {
+                    publish_subagent_text(tx, batch).await;
+                }
+                if let Some(batch) = text.take_full() {
+                    publish_subagent_text(tx, batch).await;
+                }
+            }
         }
         return false;
     }
     if let Some((request_id, request)) = protocol::child_permission(frame, child_session) {
         if runtime.subagents(|tracker| tracker.accepts_approval(child_session)) {
+            flush_subagent_text(text, tx).await;
             runtime.record_approval_session(&request_id, child_session);
             runtime.monitor.pause();
             let _ = tx
@@ -2042,6 +2198,7 @@ async fn ingest_child(
         return false;
     }
     if let Some(terminal) = protocol::child_terminal(frame, child_session) {
+        flush_subagent_text(text, tx).await;
         runtime.subagents(|tracker| tracker.mark_ended(child_session));
         if let Some(finished) = runtime.subagents(|tracker| {
             tracker.finish_ended(

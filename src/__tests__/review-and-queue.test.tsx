@@ -599,6 +599,8 @@ function seed(
     action_approvals: [],
     attachments: [],
     subagents: [],
+    activities: [],
+    replay_truncated: false,
   });
 }
 
@@ -4202,6 +4204,8 @@ describe("Step 8 composer references and partial batch results", () => {
         action_approvals: [],
         attachments: [],
         subagents: [],
+        activities: [],
+        replay_truncated: false,
         committed_seq: 1,
         hot: null,
       });
@@ -4236,6 +4240,8 @@ describe("Step 8 composer references and partial batch results", () => {
         action_approvals: [],
         attachments: [],
         subagents: [],
+        activities: [],
+        replay_truncated: false,
         committed_seq: 1,
         hot: null,
       });

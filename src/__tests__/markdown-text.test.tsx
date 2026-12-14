@@ -179,6 +179,24 @@ describe("assistant markdown output", () => {
       "braid-ctx://workspace/one",
     );
   });
+
+  it("handles deeply nested container prefixes in linear time without backtracking", () => {
+    const deep = `${"> ".repeat(40)}plain text without opener`;
+    const start = performance.now();
+    const { container } = render(<MarkdownText text={deep} />);
+    const elapsedMs = performance.now() - start;
+    expect(container.textContent).toContain("plain text without opener");
+    expect(elapsedMs).toBeLessThan(200);
+  });
+
+  it("defers synchronous Markdown parsing for oversized payloads behind an opt-in button", () => {
+    const huge = `heading\n\n${"a".repeat(100_050)}`;
+    const { container } = render(<MarkdownText text={huge} />);
+    expect(container.querySelector("pre")).not.toBeNull();
+    expect(
+      screen.getByRole("button", { name: /Render formatted Markdown/i }),
+    ).toBeInTheDocument();
+  });
 });
 
 describe("assistant code blocks", () => {

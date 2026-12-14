@@ -1,5 +1,5 @@
 import type { AttachmentInfo, ToolCallProgress } from "@braid/protocol-ts";
-import { useCallback, useState } from "react";
+import { memo, useCallback, useState } from "react";
 import { cn } from "../../lib/utils";
 import { AttachmentChip } from "./attachment-chip";
 import { BlobOutput } from "./blob-output";
@@ -80,7 +80,7 @@ export function formatMessageTime(
  * "Worked for xx" disclosure above the stream-styled Markdown answer; user
  * messages stay in a right-aligned rounded bubble with attachment chips.
  */
-export function MessageBubble({
+export const MessageBubble = memo(function MessageBubble({
   author,
   text,
   reasoning,
@@ -241,4 +241,4 @@ export function MessageBubble({
       ) : null}
     </article>
   );
-}
+});

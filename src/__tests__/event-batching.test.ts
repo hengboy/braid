@@ -1,0 +1,127 @@
+import { createBraidStore } from "@braid/client-runtime";
+import type { EventEnvelope } from "@braid/protocol-ts";
+import { afterEach, describe, expect, it, vi } from "vitest";
+import {
+  createEventBatcher,
+  EVENT_BATCH_WINDOW_MS,
+} from "../app/event-batcher";
+
+function textDelta(deltaSeq: number, text: string): EventEnvelope {
+  return {
+    seq: 0,
+    stream_id: "t1",
+    event: {
+      type: "text_delta",
+      thread_id: "t1",
+      turn_id: "turn-1",
+      delta_seq: deltaSeq,
+      text,
+    },
+  };
+}
+
+describe("event batcher", () => {
+  afterEach(() => {
+    vi.useRealTimers();
+  });
+
+  it("coalesces frames within 16ms into one ordered flush", () => {
+    vi.useFakeTimers();
+    const batches: EventEnvelope[][] = [];
+    const batcher = createEventBatcher((batch) => {
+      batches.push([...batch]);
+    });
+
+    const frames = [
+      textDelta(1, "a"),
+      textDelta(2, "b"),
+      textDelta(3, "c"),
+      textDelta(4, "d"),
+    ];
+    for (const frame of frames) {
+      batcher.push(frame);
+    }
+
+    vi.advanceTimersByTime(EVENT_BATCH_WINDOW_MS - 1);
+    expect(batches).toHaveLength(0);
+
+    vi.advanceTimersByTime(1);
+    expect(batches).toHaveLength(1);
+    expect(batches[0]).toEqual(frames);
+
+    // A second burst starts a fresh 16ms window.
+    const nextFrame = textDelta(5, "e");
+    batcher.push(nextFrame);
+    vi.advanceTimersByTime(EVENT_BATCH_WINDOW_MS);
+    expect(batches).toHaveLength(2);
+    expect(batches[1]).toEqual([nextFrame]);
+  });
+
+  it("flushes buffered frames immediately on flush() and ignores empty flushes", () => {
+    vi.useFakeTimers();
+    const onFlush = vi.fn();
+    const batcher = createEventBatcher(onFlush);
+
+    batcher.flush();
+    expect(onFlush).not.toHaveBeenCalled();
+
+    const first = textDelta(1, "x");
+    const second = textDelta(2, "y");
+    batcher.push(first);
+    batcher.push(second);
+    batcher.flush();
+
+    expect(onFlush).toHaveBeenCalledTimes(1);
+    expect(onFlush).toHaveBeenCalledWith([first, second]);
+
+    // The pending timer was cancelled, so advancing time does not flush again.
+    vi.advanceTimersByTime(EVENT_BATCH_WINDOW_MS * 2);
+    expect(onFlush).toHaveBeenCalledTimes(1);
+  });
+
+  it("cancels pending flush and drops queued frames on dispose()", () => {
+    vi.useFakeTimers();
+    const onFlush = vi.fn();
+    const batcher = createEventBatcher(onFlush);
+
+    batcher.push(textDelta(1, "dropped-1"));
+    batcher.push(textDelta(2, "dropped-2"));
+    batcher.dispose();
+
+    vi.advanceTimersByTime(EVENT_BATCH_WINDOW_MS * 2);
+    expect(onFlush).not.toHaveBeenCalled();
+
+    // Pushes and manual flushes after dispose are no-ops.
+    batcher.push(textDelta(3, "ignored"));
+    batcher.flush();
+    vi.advanceTimersByTime(EVENT_BATCH_WINDOW_MS * 2);
+    expect(onFlush).not.toHaveBeenCalled();
+  });
+
+  it("applies a 16ms burst to BraidStore with a single subscriber notification", () => {
+    vi.useFakeTimers();
+    const store = createBraidStore();
+    let notifications = 0;
+    const unsubscribe = store.subscribe(() => {
+      notifications += 1;
+    });
+
+    const batcher = createEventBatcher((batch) => {
+      store.applyEvents("hostA", batch);
+    });
+
+    batcher.push(textDelta(1, "foo"));
+    batcher.push(textDelta(2, " "));
+    batcher.push(textDelta(3, "bar"));
+
+    expect(notifications).toBe(0);
+    vi.advanceTimersByTime(EVENT_BATCH_WINDOW_MS);
+
+    expect(notifications).toBe(1);
+    expect(store.getState().hosts.hostA?.hotByThread.t1?.text).toBe("foo bar");
+    expect(store.getState().hosts.hostA?.hotByThread.t1?.delta_seq).toBe(3);
+
+    batcher.dispose();
+    unsubscribe();
+  });
+});

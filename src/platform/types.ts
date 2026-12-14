@@ -2,7 +2,10 @@
 export type PlatformMode = "tauri" | "web";
 
 /** Native window operations exposed by the desktop shell. */
-export type WindowControlAction = "minimize" | "maximize" | "close";
+export type WindowControlAction = "minimize" | "maximize" | "close" | "reload";
+
+/** Severity level forwarded from the workbench into the desktop log file. */
+export type WebviewLogLevel = "info" | "warn" | "error";
 
 /**
  * Connection info for the local host, as the workbench consumes it. Adapters
@@ -157,6 +160,12 @@ export interface Platform {
   /** Downloads and installs the last checked update, reporting byte progress. */
   downloadAndInstallAppUpdate?(
     onProgress?: (progress: AppUpdateProgress) => void,
+  ): Promise<void>;
+  /** Forwards a bounded frontend diagnostic entry to the shell's redacted log. */
+  logWebview?(
+    level: WebviewLogLevel,
+    message: string,
+    detail?: string,
   ): Promise<void>;
   /** Relaunches the desktop shell after an install. */
   relaunchApp?(): Promise<void>;

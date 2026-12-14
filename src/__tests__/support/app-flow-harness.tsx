@@ -730,6 +730,8 @@ function seedThread(
     committed_seq: 1,
     hot: extra.hot ?? null,
     subagents: extra.subagents ?? [],
+    activities: [],
+    replay_truncated: false,
   });
   return seeded;
 }
@@ -978,6 +980,8 @@ function snapshotFor(
     committed_seq: extra.committedSeq ?? 2,
     hot: extra.hot ?? null,
     subagents: [],
+    activities: [],
+    replay_truncated: false,
   };
 }
 

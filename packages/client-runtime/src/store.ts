@@ -204,6 +204,11 @@ export type BraidStoreApi = StoreApi<BraidState> & {
     pullRequests: PullRequestRecord[],
   ): void;
   applyEvent(hostId: HostId, envelope: EventEnvelope): void;
+  /**
+   * Folds a batch of envelopes sequentially in one store commit, notifying
+   * subscribers at most once and firing resync handlers after state commits.
+   */
+  applyEvents(hostId: HostId, envelopes: readonly EventEnvelope[]): void;
   applySnapshot(
     hostId: HostId,
     threadId: string,
@@ -965,14 +970,30 @@ function withSubagentItem(
   subagentId: string,
   item: SubagentItem,
 ): HostState {
+  const existing = host.subagentItemsByRun[subagentId];
+  let nextItems: SubagentItem[];
+  if (!existing || existing.length === 0) {
+    nextItems = [item];
+  } else {
+    const last = existing[existing.length - 1];
+    if (item.sequence === last.sequence) {
+      return host;
+    }
+    if (
+      item.sequence > last.sequence &&
+      (item.ordinal > last.ordinal ||
+        (item.ordinal === last.ordinal && item.sequence > last.sequence))
+    ) {
+      nextItems = [...existing, item];
+    } else {
+      nextItems = mergeSubagentItems(existing, [item]);
+    }
+  }
   return {
     ...host,
     subagentItemsByRun: {
       ...host.subagentItemsByRun,
-      [subagentId]: mergeSubagentItems(
-        host.subagentItemsByRun[subagentId] ?? [],
-        [item],
-      ),
+      [subagentId]: nextItems,
     },
   };
 }
@@ -1386,7 +1407,7 @@ function appendHotToolItem(
 }
 
 function upsertHotQuestionItem(host: HostState, approval: Approval): HostState {
-  if (approval.kind !== "user_input_question") {
+  if (approval.kind !== "user_input_question" || !approval.turn_id) {
     return host;
   }
   const threadId = normalizeThreadKey(approval.thread_id);
@@ -1414,7 +1435,10 @@ function upsertHotQuestionItem(host: HostState, approval: Approval): HostState {
       tool_call_id: null,
       approval_id: approval.approval_id,
       subagent_id: null,
-      payload: { status: "pending", request: approval.request.payload },
+      payload: {
+        status: "pending",
+        request: approval.request?.payload ?? null,
+      },
       created_at: approval.created_at,
       finished_at: null,
     });
@@ -1847,6 +1871,18 @@ function reduceEvent(
   }
 }
 
+/** Merges snapshot activities by id and returns the timeline in chronological order. */
+function mergeActivities(
+  existing: readonly Activity[],
+  incoming: readonly Activity[],
+): Activity[] {
+  let merged = existing.slice();
+  for (const activity of incoming) {
+    merged = upsertById(merged, activity, (item) => item.activity_id);
+  }
+  return merged.sort((left, right) => left.created_at - right.created_at);
+}
+
 function reduceSnapshot(
   host: HostState,
   rawThreadId: string,
@@ -1874,8 +1910,23 @@ function reduceSnapshot(
     threadId,
     snapshot.subagents ?? [],
   );
+  // The snapshot's activity list is the authoritative history, so a bounded event replay can never
+  // drop a timeline card the client already missed. Merging by id keeps cards a live frame already
+  // delivered and orders the result chronologically.
+  const snapshotActivities = snapshot.activities ?? [];
+  const activitiesByThread =
+    snapshotActivities.length > 0
+      ? {
+          ...withSubagents.activitiesByThread,
+          [threadId]: mergeActivities(
+            withSubagents.activitiesByThread[threadId] ?? [],
+            snapshotActivities,
+          ),
+        }
+      : withSubagents.activitiesByThread;
   return {
     ...withSubagents,
+    activitiesByThread,
     turnsByThread: { ...next.turnsByThread, [threadId]: snapshot.turns },
     queuedTurns: { ...next.queuedTurns, [threadId]: snapshot.queued_turns },
     activeTurns: {
@@ -1960,6 +2011,58 @@ export function createBraidStore(): BraidStoreApi {
     return changed;
   };
 
+  const applyEvents = (
+    hostId: HostId,
+    envelopes: readonly EventEnvelope[],
+  ): void => {
+    if (envelopes.length === 0) {
+      return;
+    }
+    const liveCreated: string[] = [];
+    const resyncThreads: string[] = [];
+    const seenResync = new Set<string>();
+    const changed = updateHost(hostId, (initialHost) => {
+      liveCreated.length = 0;
+      resyncThreads.length = 0;
+      seenResync.clear();
+      let current = initialHost;
+      let anyChanged = false;
+      for (const envelope of envelopes) {
+        const next = reduceEvent(current, envelope);
+        if (!next) {
+          continue;
+        }
+        current = next;
+        anyChanged = true;
+        const { event } = envelope;
+        if (event.type === "thread_created") {
+          liveCreated.push(normalizeThreadKey(event.thread.thread_id));
+        } else if (event.type === "thread_resync_required") {
+          const threadId = event.thread_id;
+          if (!seenResync.has(threadId)) {
+            seenResync.add(threadId);
+            resyncThreads.push(threadId);
+          }
+        }
+      }
+      return anyChanged ? current : null;
+    });
+    if (!changed) {
+      return;
+    }
+    if (liveCreated.length > 0) {
+      const created = createdLive(hostId);
+      for (const threadId of liveCreated) {
+        created.add(threadId);
+      }
+    }
+    for (const threadId of resyncThreads) {
+      for (const handler of resyncHandlers) {
+        handler(hostId, threadId);
+      }
+    }
+  };
+
   return {
     ...store,
     setHostDescriptor(hostId, descriptor) {
@@ -2003,19 +2106,9 @@ export function createBraidStore(): BraidStoreApi {
         },
       }));
     },
+    applyEvents,
     applyEvent(hostId, envelope) {
-      const changed = updateHost(hostId, (host) => reduceEvent(host, envelope));
-      const { event } = envelope;
-      if (changed && event.type === "thread_created") {
-        createdLive(hostId).add(normalizeThreadKey(event.thread.thread_id));
-      }
-      if (!changed || event.type !== "thread_resync_required") {
-        return;
-      }
-      const { thread_id: threadId } = event;
-      for (const handler of resyncHandlers) {
-        handler(hostId, threadId);
-      }
+      applyEvents(hostId, [envelope]);
     },
     applySnapshot(hostId, threadId, snapshot) {
       updateHost(hostId, (host) => reduceSnapshot(host, threadId, snapshot));

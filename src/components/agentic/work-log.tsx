@@ -15,7 +15,7 @@ import {
   Wrench,
   X,
 } from "lucide-react";
-import { useEffect, useState } from "react";
+import { memo, useEffect, useMemo, useState } from "react";
 import { cn } from "../../lib/utils";
 import { Button } from "../ui/button";
 import { BlobOutput } from "./blob-output";
@@ -819,7 +819,7 @@ function EntryRow({
  * Entry rows stay unmounted while collapsed, so a long turn never pays for a
  * hidden list.
  */
-export function WorkLog({
+export const WorkLog = memo(function WorkLog({
   tools,
   reasoning,
   getBlob,
@@ -851,11 +851,21 @@ export function WorkLog({
   const trimmedReasoning = reasoning?.trim() || "";
   const hasReasoning = trimmedReasoning.length > 0;
 
+  const { ordered, counts, parts, summaryText } = useMemo(() => {
+    const sorted = chronological(tools);
+    const nextCounts = collectCounts(tools);
+    return {
+      ordered: sorted,
+      counts: nextCounts,
+      parts: summaryParts(nextCounts).join(" · "),
+      summaryText: naturalSummary(nextCounts, hasReasoning),
+    };
+  }, [tools, hasReasoning]);
+
   if (!live && tools.length === 0 && !hasReasoning) {
     return null;
   }
 
-  const ordered = chronological(tools);
   const total = ordered.length;
   const expandable = hasReasoning || total > 0;
   const initialStart = Math.max(0, total - PAGE_SIZE);
@@ -863,9 +873,6 @@ export function WorkLog({
     windowStart === null ? initialStart : Math.min(windowStart, initialStart);
   const windowSize = Math.min(MAX_WINDOW, total);
   const entries = ordered.slice(start, start + windowSize);
-  const counts = collectCounts(tools);
-  const parts = summaryParts(counts).join(" · ");
-  const summaryText = naturalSummary(counts, hasReasoning);
   const duration = elapsedDuration(
     tools,
     startedAt,
@@ -965,7 +972,7 @@ export function WorkLog({
       ) : null}
     </div>
   );
-}
+});
 
 export type ToolGroupRowProps = {
   tools: ToolCallProgress[];
@@ -992,7 +999,7 @@ export type ToolGroupRowProps = {
  * - All other groups expand to Braid's rich per-tool `EntryRow` list, keeping
  *   brief context on every row and detailed inspection on click.
  */
-export function ToolGroupRow({
+export const ToolGroupRow = memo(function ToolGroupRow({
   tools,
   editOnly = false,
   live = false,
@@ -1023,27 +1030,36 @@ export function ToolGroupRow({
     return () => window.clearInterval(timer);
   }, [hasRunning]);
 
+  const isEditGroup =
+    editOnly || tools.every((tool) => tool.category === "file_change");
+  const {
+    changedFiles,
+    totalAdditions,
+    totalDeletions,
+    ordered,
+    counts,
+    parts,
+  } = useMemo(() => {
+    const files = isEditGroup
+      ? aggregateChangedFiles(tools, workspaceRoot)
+      : [];
+    const additions = files.reduce((sum, item) => sum + item.additions, 0);
+    const deletions = files.reduce((sum, item) => sum + item.deletions, 0);
+    const sorted = chronological(tools);
+    const nextCounts = collectCounts(sorted);
+    return {
+      changedFiles: files,
+      totalAdditions: additions,
+      totalDeletions: deletions,
+      ordered: sorted,
+      counts: nextCounts,
+      parts: summaryParts(nextCounts).join(" · "),
+    };
+  }, [isEditGroup, tools, workspaceRoot]);
+
   if (tools.length === 0) {
     return null;
   }
-
-  const isEditGroup =
-    editOnly || tools.every((tool) => tool.category === "file_change");
-  const changedFiles = isEditGroup
-    ? aggregateChangedFiles(tools, workspaceRoot)
-    : [];
-  const totalAdditions = changedFiles.reduce(
-    (sum, item) => sum + item.additions,
-    0,
-  );
-  const totalDeletions = changedFiles.reduce(
-    (sum, item) => sum + item.deletions,
-    0,
-  );
-
-  const ordered = chronological(tools);
-  const counts = collectCounts(ordered);
-  const parts = summaryParts(counts).join(" · ");
   const duration = elapsedDuration(
     ordered,
     startedAt,
@@ -1193,4 +1209,4 @@ export function ToolGroupRow({
       ) : null}
     </div>
   );
-}
+});

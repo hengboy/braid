@@ -220,6 +220,13 @@ pub struct RuntimeConfig {
     pub hot_buffer_limits: HotBufferLimits,
     /// Depth of the inbound command channel.
     pub command_capacity: usize,
+    /// Largest number of startup-resumed turns dispatched to providers at once.
+    pub resume_max_concurrency: usize,
+    /// Largest number of interrupted turns one startup pass resumes.
+    ///
+    /// A turn beyond the budget keeps its terminal `interrupted` state so the operator decides
+    /// when to restart it instead of the host starting every thread at once.
+    pub resume_budget: usize,
     /// Spacing of the background outbox poll.
     pub outbox_poll_interval: Duration,
     /// Spacing of the background storage maintenance pass.
@@ -250,6 +257,8 @@ impl Default for RuntimeConfig {
             event_bus_capacity: 4096,
             hot_buffer_limits: HotBufferLimits::default(),
             command_capacity: 256,
+            resume_max_concurrency: 2,
+            resume_budget: 10,
             outbox_poll_interval: Duration::from_secs(1),
             maintenance_interval: Duration::from_secs(300),
             checkpoint_max_file_bytes: 10 * 1024 * 1024,

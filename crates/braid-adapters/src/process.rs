@@ -7,11 +7,13 @@
 //! `SIGKILL`, followed by reaping. The same module hosts the per-turn activity monitor used by the
 //! staging watchdog.
 
-use std::path::Path;
+#[cfg(unix)]
+use std::collections::{HashMap, HashSet, VecDeque};
+use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use braid_core::ports::{AdapterError, NormalizedAgentEvent};
 use serde_json::Value;
@@ -29,6 +31,24 @@ const REAP_POLL: Duration = Duration::from_millis(50);
 
 /// Default idle budget before a completed provider child is reaped.
 pub const DEFAULT_IDLE_REAP: Duration = Duration::from_secs(300);
+
+/// Substring verified against `ps` before an orphaned `opencode serve` process is terminated.
+pub const OPENCODE_SERVE_COMMAND_MARKER: &str = "opencode serve --hostname 127.0.0.1 --port 0";
+
+/// Grace period given to a verified orphan before escalating from `SIGTERM` to `SIGKILL`.
+#[cfg(unix)]
+const ORPHAN_REAP_GRACE: Duration = Duration::from_millis(500);
+
+/// On-disk PID record written for a managed `opencode serve` child so a restarted host can reap
+/// orphans left behind after a crash or `SIGKILL`.
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize, PartialEq, Eq)]
+pub struct ManagedServerRecord {
+    pub pid: u32,
+    pub pgid: u32,
+    pub host_pid: u32,
+    pub started_at_ms: u64,
+    pub command_marker: String,
+}
 
 /// Stage-aware silence budgets of the streaming watchdog.
 ///
@@ -103,6 +123,8 @@ pub struct ProcessIo {
 pub struct ManagedProcess {
     pid: u32,
     child: Mutex<Option<Child>>,
+    /// Optional PID registry file removed when this process is terminated or dropped.
+    registry_file: Mutex<Option<PathBuf>>,
     /// Job object whose handle closes with this process, killing the remaining subtree. Windows-only
     /// because Unix uses `setsid` instead.
     #[cfg(windows)]
@@ -253,6 +275,7 @@ impl ManagedProcess {
         let process = Arc::new(Self {
             pid,
             child: Mutex::new(Some(child)),
+            registry_file: Mutex::new(None),
             #[cfg(windows)]
             job,
         });
@@ -279,37 +302,90 @@ impl ManagedProcess {
         self.try_reap()
     }
 
-    /// Terminates the process group: `SIGTERM`, up to two seconds of grace, then `SIGKILL`.
+    /// Associates a PID registry file that will be removed on [`Self::terminate`],
+    /// [`Self::force_kill`], or [`Drop`].
+    pub fn set_registry_file(&self, path: PathBuf) {
+        *self
+            .registry_file
+            .lock()
+            .unwrap_or_else(|poison| poison.into_inner()) = Some(path);
+    }
+
+    /// Terminates the full process tree: `SIGTERM` to the process group and all recorded
+    /// descendants (including children that called `setpgid`/`setsid`), up to two seconds of
+    /// grace, then `SIGKILL` to the group and descendants.
     pub async fn terminate(&self) {
         #[cfg(unix)]
-        signal_group(self.pid, libc::SIGTERM);
+        let mut descendants = collect_descendants(self.pid);
+        #[cfg(unix)]
+        {
+            signal_group(self.pid, libc::SIGTERM);
+            for &descendant in &descendants {
+                signal_pid(descendant, libc::SIGTERM);
+            }
+        }
         #[cfg(not(unix))]
         self.start_kill();
 
         let deadline = Instant::now() + GRACE_PERIOD;
-        while !self.try_reap() {
-            if Instant::now() >= deadline {
+        loop {
+            let child_reaped = self.try_reap();
+            #[cfg(unix)]
+            let all_gone = child_reaped
+                && descendants
+                    .iter()
+                    .all(|&descendant| !is_running_process(descendant));
+            #[cfg(not(unix))]
+            let all_gone = child_reaped;
+            if all_gone || Instant::now() >= deadline {
                 break;
             }
             tokio::time::sleep(REAP_POLL).await;
         }
 
         #[cfg(unix)]
-        signal_group(self.pid, libc::SIGKILL);
+        {
+            merge_descendants(&mut descendants, collect_descendants(self.pid));
+            signal_group(self.pid, libc::SIGKILL);
+            for &descendant in &descendants {
+                signal_pid(descendant, libc::SIGKILL);
+            }
+        }
         self.start_kill();
         for _ in 0..50 {
-            if self.try_reap() {
-                return;
+            let child_reaped = self.try_reap();
+            #[cfg(unix)]
+            let all_gone = child_reaped
+                && descendants
+                    .iter()
+                    .all(|&descendant| !is_running_process(descendant));
+            #[cfg(not(unix))]
+            let all_gone = child_reaped;
+            if all_gone {
+                break;
             }
             tokio::time::sleep(Duration::from_millis(10)).await;
         }
+        self.remove_registry_file();
     }
 
-    /// Kills the process group immediately without awaiting the child.
+    /// Kills the full process tree immediately without awaiting the child.
     pub fn force_kill(&self) {
         #[cfg(unix)]
-        signal_group(self.pid, libc::SIGKILL);
+        kill_tree_now(self.pid);
         self.start_kill();
+        self.remove_registry_file();
+    }
+
+    fn remove_registry_file(&self) {
+        let path = self
+            .registry_file
+            .lock()
+            .unwrap_or_else(|poison| poison.into_inner())
+            .take();
+        if let Some(path) = path {
+            remove_file_if_exists(&path);
+        }
     }
 
     fn start_kill(&self) {
@@ -337,26 +413,404 @@ impl ManagedProcess {
 impl Drop for ManagedProcess {
     fn drop(&mut self) {
         #[cfg(unix)]
-        signal_group(self.pid, libc::SIGKILL);
+        kill_tree_now(self.pid);
         if let Ok(mut guard) = self.child.lock()
             && let Some(child) = guard.as_mut()
         {
             let _ = child.start_kill();
         }
+        self.remove_registry_file();
+    }
+}
+
+/// Terminates `pid`, its process group, and every descendant (including detached process groups):
+/// `SIGTERM`, bounded grace period, then `SIGKILL`.
+#[cfg(unix)]
+pub async fn terminate_tree(pid: u32) {
+    if pid <= 1 || pid == std::process::id() {
+        return;
+    }
+    let mut descendants = collect_descendants(pid);
+    signal_group(pid, libc::SIGTERM);
+    signal_pid(pid, libc::SIGTERM);
+    for &descendant in &descendants {
+        signal_pid(descendant, libc::SIGTERM);
+    }
+
+    let deadline = Instant::now() + GRACE_PERIOD;
+    loop {
+        let all_gone = !is_running_process(pid)
+            && descendants
+                .iter()
+                .all(|&descendant| !is_running_process(descendant));
+        if all_gone || Instant::now() >= deadline {
+            break;
+        }
+        tokio::time::sleep(REAP_POLL).await;
+    }
+
+    merge_descendants(&mut descendants, collect_descendants(pid));
+    signal_group(pid, libc::SIGKILL);
+    signal_pid(pid, libc::SIGKILL);
+    for &descendant in &descendants {
+        signal_pid(descendant, libc::SIGKILL);
+    }
+
+    for _ in 0..50 {
+        let all_gone = !is_running_process(pid)
+            && descendants
+                .iter()
+                .all(|&descendant| !is_running_process(descendant));
+        if all_gone {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+}
+
+/// Non-Unix stub for [`terminate_tree`]; Windows reaps subtrees through job objects.
+#[cfg(not(unix))]
+pub async fn terminate_tree(_pid: u32) {}
+
+/// Immediately sends `SIGKILL` to `pid`, its process group, and every currently known descendant
+/// without waiting or sleeping (suitable for `Drop`).
+#[cfg(unix)]
+pub fn kill_tree_now(pid: u32) {
+    if pid <= 1 || pid == std::process::id() {
+        return;
+    }
+    let descendants = collect_descendants(pid);
+    signal_group(pid, libc::SIGKILL);
+    signal_pid(pid, libc::SIGKILL);
+    for descendant in descendants {
+        signal_pid(descendant, libc::SIGKILL);
+    }
+}
+
+/// Non-Unix stub for [`kill_tree_now`]; Windows reaps subtrees through job objects.
+#[cfg(not(unix))]
+pub fn kill_tree_now(_pid: u32) {}
+
+/// Atomically writes `<dir>/serve-<pid>.json` for a newly started managed server.
+pub fn register_managed_server(
+    dir: &Path,
+    pid: u32,
+    command_marker: &str,
+) -> std::io::Result<PathBuf> {
+    std::fs::create_dir_all(dir)?;
+    let started_at_ms = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_millis() as u64;
+    let record = ManagedServerRecord {
+        pid,
+        pgid: process_pgid(pid),
+        host_pid: std::process::id(),
+        started_at_ms,
+        command_marker: command_marker.to_owned(),
+    };
+    let bytes = serde_json::to_vec(&record)
+        .map_err(|error| std::io::Error::new(std::io::ErrorKind::InvalidData, error))?;
+    let path = dir.join(format!("serve-{pid}.json"));
+    let temp = dir.join(format!(".serve-{pid}.json.tmp-{}", uuid::Uuid::now_v7()));
+    if let Err(error) = std::fs::write(&temp, &bytes) {
+        let _ = std::fs::remove_file(&temp);
+        return Err(error);
+    }
+    if let Err(error) = std::fs::rename(&temp, &path) {
+        let _ = std::fs::remove_file(&temp);
+        return Err(error);
+    }
+    Ok(path)
+}
+
+/// Scans `dir` for `serve-*.json` records left behind by dead hosts, terminates verified orphaned
+/// `opencode serve` process trees, and removes handled or stale registry files.
+///
+/// Returns the number of verified orphan servers terminated.
+#[cfg(unix)]
+pub fn reap_registered_orphans(dir: &Path) -> usize {
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return 0;
+    };
+    let current_pid = std::process::id();
+    let mut reaped = 0;
+
+    for entry in entries.flatten() {
+        let path = entry.path();
+        let Some(file_name) = path.file_name().and_then(|name| name.to_str()) else {
+            continue;
+        };
+        if !file_name.starts_with("serve-") || !file_name.ends_with(".json") {
+            continue;
+        }
+        let Ok(bytes) = std::fs::read(&path) else {
+            continue;
+        };
+        let Ok(record) = serde_json::from_slice::<ManagedServerRecord>(&bytes) else {
+            tracing::debug!(
+                path = %path.display(),
+                "removing unreadable managed server registry file"
+            );
+            remove_file_if_exists(&path);
+            continue;
+        };
+        // Skip entries owned by another live host process.
+        if record.host_pid != current_pid && process_alive(record.host_pid) {
+            continue;
+        }
+        if !is_running_process(record.pid) {
+            remove_file_if_exists(&path);
+            continue;
+        }
+        let ppid = process_ppid(record.pid);
+        // If our own PID matches and the child is still directly parented by us, leave it alone.
+        if record.host_pid == current_pid && ppid == Some(current_pid) {
+            continue;
+        }
+        let command = process_command(record.pid);
+        let verified_orphan = ppid == Some(1)
+            && command
+                .as_deref()
+                .is_some_and(|cmd| cmd.contains(OPENCODE_SERVE_COMMAND_MARKER));
+        if verified_orphan {
+            terminate_orphan_tree_sync(record.pid, record.pgid);
+            tracing::info!(
+                pid = record.pid,
+                pgid = record.pgid,
+                host_pid = record.host_pid,
+                "reaped orphaned managed opencode server process tree"
+            );
+            reaped += 1;
+        } else {
+            tracing::debug!(
+                pid = record.pid,
+                ppid = ?ppid,
+                command = ?command,
+                path = %path.display(),
+                "skipping non-matching PID during orphan sweep and removing stale registry file"
+            );
+        }
+        remove_file_if_exists(&path);
+    }
+
+    reaped
+}
+
+/// Non-Unix stub for [`reap_registered_orphans`]; Windows job objects terminate subtrees on host
+/// exit.
+#[cfg(not(unix))]
+pub fn reap_registered_orphans(_dir: &Path) -> usize {
+    0
+}
+
+fn remove_file_if_exists(path: &Path) {
+    match std::fs::remove_file(path) {
+        Ok(()) => {}
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+        Err(error) => {
+            tracing::debug!(
+                %error,
+                path = %path.display(),
+                "removing managed process registry file failed"
+            );
+        }
+    }
+}
+
+#[cfg(unix)]
+fn process_pgid(pid: u32) -> u32 {
+    // SAFETY: `getpgid` queries kernel metadata for `pid` without side effects.
+    let pgid = unsafe { libc::getpgid(pid as libc::pid_t) };
+    if pgid > 0 { pgid as u32 } else { pid }
+}
+
+#[cfg(not(unix))]
+fn process_pgid(pid: u32) -> u32 {
+    pid
+}
+
+#[cfg(unix)]
+fn terminate_orphan_tree_sync(pid: u32, pgid: u32) {
+    if pid <= 1 || pid == std::process::id() {
+        return;
+    }
+    let group_target = if pgid > 1 && pgid != std::process::id() {
+        pgid
+    } else {
+        pid
+    };
+    let mut descendants = collect_descendants(pid);
+    signal_group(group_target, libc::SIGTERM);
+    signal_pid(pid, libc::SIGTERM);
+    for &descendant in &descendants {
+        signal_pid(descendant, libc::SIGTERM);
+    }
+
+    let deadline = Instant::now() + ORPHAN_REAP_GRACE;
+    loop {
+        let all_gone = !is_running_process(pid)
+            && descendants
+                .iter()
+                .all(|&descendant| !is_running_process(descendant));
+        if all_gone || Instant::now() >= deadline {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(25));
+    }
+
+    merge_descendants(&mut descendants, collect_descendants(pid));
+    signal_group(group_target, libc::SIGKILL);
+    signal_pid(pid, libc::SIGKILL);
+    for &descendant in &descendants {
+        signal_pid(descendant, libc::SIGKILL);
+    }
+
+    for _ in 0..30 {
+        let all_gone = !is_running_process(pid)
+            && descendants
+                .iter()
+                .all(|&descendant| !is_running_process(descendant));
+        if all_gone {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    }
+}
+
+#[cfg(unix)]
+fn collect_descendants(root_pid: u32) -> Vec<u32> {
+    let Ok(output) = std::process::Command::new("ps")
+        .args(["-Ao", "pid=,ppid="])
+        .output()
+    else {
+        return Vec::new();
+    };
+    if !output.status.success() {
+        return Vec::new();
+    }
+    let table = String::from_utf8_lossy(&output.stdout);
+    let mut children_by_parent: HashMap<u32, Vec<u32>> = HashMap::new();
+    for line in table.lines() {
+        let mut parts = line.split_whitespace();
+        let (Some(pid_str), Some(ppid_str)) = (parts.next(), parts.next()) else {
+            continue;
+        };
+        if let (Ok(pid), Ok(ppid)) = (pid_str.parse::<u32>(), ppid_str.parse::<u32>()) {
+            children_by_parent.entry(ppid).or_default().push(pid);
+        }
+    }
+    let self_pid = std::process::id();
+    let mut descendants = Vec::new();
+    let mut visited = HashSet::new();
+    visited.insert(root_pid);
+    let mut queue = VecDeque::new();
+    queue.push_back(root_pid);
+    while let Some(current) = queue.pop_front() {
+        if let Some(children) = children_by_parent.get(&current) {
+            for &child in children {
+                if child <= 1 || child == self_pid || !visited.insert(child) {
+                    continue;
+                }
+                descendants.push(child);
+                queue.push_back(child);
+            }
+        }
+    }
+    descendants
+}
+
+#[cfg(unix)]
+fn merge_descendants(existing: &mut Vec<u32>, newly_found: Vec<u32>) {
+    let mut seen: HashSet<u32> = existing.iter().copied().collect();
+    for pid in newly_found {
+        if seen.insert(pid) {
+            existing.push(pid);
+        }
+    }
+}
+
+#[cfg(unix)]
+fn process_alive(pid: u32) -> bool {
+    if pid == 0 {
+        return false;
+    }
+    // SAFETY: `kill(pid, 0)` only checks whether the target process exists.
+    let rc = unsafe { libc::kill(pid as libc::pid_t, 0) };
+    if rc == 0 {
+        return true;
+    }
+    std::io::Error::last_os_error().raw_os_error() == Some(libc::EPERM)
+}
+
+#[cfg(unix)]
+fn is_running_process(pid: u32) -> bool {
+    process_alive(pid) && !process_is_zombie(pid)
+}
+
+#[cfg(unix)]
+fn process_is_zombie(pid: u32) -> bool {
+    let Ok(output) = std::process::Command::new("ps")
+        .args(["-p", &pid.to_string(), "-o", "stat="])
+        .output()
+    else {
+        return false;
+    };
+    if !output.status.success() {
+        return false;
+    }
+    String::from_utf8_lossy(&output.stdout)
+        .trim_start()
+        .starts_with('Z')
+}
+
+#[cfg(unix)]
+fn process_ppid(pid: u32) -> Option<u32> {
+    let output = std::process::Command::new("ps")
+        .args(["-p", &pid.to_string(), "-o", "ppid="])
+        .output()
+        .ok()?;
+    if !output.status.success() {
+        return None;
+    }
+    String::from_utf8_lossy(&output.stdout).trim().parse().ok()
+}
+
+#[cfg(unix)]
+fn process_command(pid: u32) -> Option<String> {
+    let output = std::process::Command::new("ps")
+        .args(["-ww", "-p", &pid.to_string(), "-o", "command="])
+        .output()
+        .ok()?;
+    if !output.status.success() {
+        return None;
+    }
+    let command = String::from_utf8_lossy(&output.stdout).trim().to_owned();
+    (!command.is_empty()).then_some(command)
+}
+
+#[cfg(unix)]
+fn signal_pid(pid: u32, signal: libc::c_int) {
+    if pid <= 1 || pid == std::process::id() {
+        return;
+    }
+    // SAFETY: `kill(2)` is async-signal-safe and targets one recorded descendant pid.
+    unsafe {
+        libc::kill(pid as libc::pid_t, signal);
     }
 }
 
 #[cfg(unix)]
 fn signal_group(pid: u32, signal: libc::c_int) {
+    if pid <= 1 || pid == std::process::id() {
+        return;
+    }
     // SAFETY: `kill(2)` is async-signal-safe and addresses only the child's own process group,
     // whose leader pid the OS has not recycled while the child handle is still alive.
     unsafe {
         libc::kill(-(pid as libc::pid_t), signal);
     }
 }
-
-#[cfg(not(unix))]
-fn signal_group(_pid: u32, _signal: i32) {}
 
 /// Reads one newline-delimited frame from a child's stdout.
 pub async fn read_line(reader: &mut BufReader<ChildStdout>) -> std::io::Result<Option<String>> {

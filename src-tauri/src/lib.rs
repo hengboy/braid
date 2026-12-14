@@ -584,10 +584,22 @@ pub fn run() {
         eprintln!("desktop file logging is unavailable: {error}");
     }
 
-    tauri::Builder::default()
+    let builder = tauri::Builder::default()
         .plugin(tauri_plugin_notification::init())
         .plugin(tauri_plugin_updater::Builder::new().build())
-        .plugin(tauri_plugin_process::init())
+        .plugin(tauri_plugin_process::init());
+
+    #[cfg(any(target_os = "macos", target_os = "ios"))]
+    let builder = builder.on_web_content_process_terminate(|webview| {
+        tracing::error!(
+            target: "braid.webview",
+            label = webview.label(),
+            "web content process terminated; reloading webview"
+        );
+        let _ = webview.reload();
+    });
+
+    builder
         .setup(move |app| {
             let handle = start_local_host(data_dir.clone()).map_err(std::io::Error::other)?;
             let store = handle.secret_store();
@@ -640,6 +652,7 @@ pub fn run() {
             commands::open_in_external_editor,
             commands::reveal_in_file_manager,
             commands::window_control,
+            commands::log_webview,
             commands::update_tray_badge,
             commands::update_tray_menu,
             commands::desktop_environment,

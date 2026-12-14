@@ -731,6 +731,23 @@ export function VirtualTimeline({
     () => buildRows(turns, approvals, hot, activities),
     [turns, approvals, hot, activities],
   );
+  const hotRow = useMemo(
+    () => rows.find((row) => row.type === "hot") ?? null,
+    [rows],
+  );
+  const memoizedHotSegments = useMemo(() => {
+    if (!hot || !hotRow) {
+      return [];
+    }
+    const runningTurn = turns.find((turn) => turn.turn_id === hot.turn_id);
+    return buildHotTurnSegments({
+      threadId: threadId ?? runningTurn?.thread_id ?? "",
+      hot,
+      activities: hotRow.questionActivities,
+      pendingQuestions: hotRow.pendingQuestions,
+      subagents,
+    });
+  }, [hot, hotRow, subagents, threadId, turns]);
   const watchedAttachmentIds = new Set(
     turns.flatMap((turn) => turn.user_message.attachments),
   );
@@ -1211,13 +1228,7 @@ export function VirtualTimeline({
         return null;
       }
       const runningTurn = turns.find((turn) => turn.turn_id === hot.turn_id);
-      const hotSegments = buildHotTurnSegments({
-        threadId: threadId ?? runningTurn?.thread_id ?? "",
-        hot,
-        activities: row.questionActivities,
-        pendingQuestions: row.pendingQuestions,
-        subagents,
-      });
+      const hotSegments = memoizedHotSegments;
       const lastToolGroupIndex = hotSegments.reduce(
         (lastIndex, segment, index) =>
           segment.kind === "tool_group" ? index : lastIndex,

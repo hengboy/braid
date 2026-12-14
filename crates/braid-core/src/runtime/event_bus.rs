@@ -51,6 +51,14 @@ pub trait StreamSnapshotReader: Send + Sync {
     async fn list_pending_approvals(&self, thread_id: &str) -> Result<Vec<Approval>, CoreError>;
 }
 
+/// Event types a bounded web subscription skips when it replays from the start of a thread.
+///
+/// `thread.subscribe` already returns the authoritative `turns`, `subagents` and hot snapshot plus
+/// the per-run `subagent_history` read, so replaying the streaming noise of every past child run
+/// would only inflate one response. Lightweight metadata such as `thread_created`, `turn_started`
+/// and `activity` still replays.
+const STREAMING_NOISE_EVENT_TYPES: &[&str] = &["subagent_delta", "tool_progress"];
+
 /// The durable stream every thread writes its events to.
 pub fn thread_stream_id(thread_id: &str) -> String {
     format!("thread:{thread_id}")
@@ -314,6 +322,84 @@ impl EventBus {
     where
         S: StreamSnapshotReader + ?Sized,
     {
+        let (rx, committed_seq, hot, approvals) =
+            self.attach_and_snapshot(storage, thread_id).await?;
+        let replay = storage
+            .events_after(&thread_stream_id(thread_id), last_seq, committed_seq)
+            .await?;
+        Ok(Subscription {
+            thread_id: thread_id.to_owned(),
+            rx,
+            committed_seq,
+            hot,
+            approvals,
+            replay,
+            replay_truncated: false,
+        })
+    }
+
+    /// Open a subscription whose replay is bounded to the newest `max_replay` events.
+    ///
+    /// The attach-before-read order is unchanged; only the durable replay read is windowed, so a
+    /// thread with a long history answers with its newest events instead of the whole stream. With
+    /// `skip_streaming_noise` the child-run deltas and tool progress a snapshot already covers are
+    /// excluded from the replay, and [`Subscription::replay_truncated`] reports a dropped window.
+    pub async fn open_subscription_bounded(
+        &self,
+        storage: &Storage,
+        thread_id: &str,
+        last_seq: i64,
+        max_replay: usize,
+        skip_streaming_noise: bool,
+    ) -> Result<Subscription, CoreError> {
+        let exclude: &[&str] = if skip_streaming_noise {
+            STREAMING_NOISE_EVENT_TYPES
+        } else {
+            &[]
+        };
+        let (rx, committed_seq, hot, approvals) =
+            self.attach_and_snapshot(storage, thread_id).await?;
+        let (replay, replay_truncated) = storage
+            .events_after_bounded(
+                &thread_stream_id(thread_id),
+                last_seq,
+                committed_seq,
+                max_replay,
+                exclude,
+            )
+            .await?;
+        Ok(Subscription {
+            thread_id: thread_id.to_owned(),
+            rx,
+            committed_seq,
+            hot,
+            approvals,
+            replay,
+            replay_truncated,
+        })
+    }
+
+    /// Attach a live receiver and read the watermark, hot snapshot and pending approvals as one
+    /// consistent state.
+    ///
+    /// Every subscription shares this read order, so a frame published while the snapshot is read
+    /// stays queued on the returned receiver instead of racing the snapshot it belongs to.
+    async fn attach_and_snapshot<S>(
+        &self,
+        storage: &S,
+        thread_id: &str,
+    ) -> Result<
+        (
+            broadcast::Receiver<EventEnvelope>,
+            i64,
+            Option<TurnHotSnapshot>,
+            Vec<Approval>,
+        ),
+        CoreError,
+    >
+    where
+        S: StreamSnapshotReader + ?Sized,
+    {
         let rx = self.subscribe_raw();
         let durable_seq = storage.committed_seq(thread_id).await?;
         // Waiting for the hot-buffer writer before the snapshot means the critical section below
@@ -342,17 +428,7 @@ impl EventBus {
             (committed_seq, hot, approvals)
         };
         drop(hot_guard);
-        let replay = storage
-            .events_after(&thread_stream_id(thread_id), last_seq, committed_seq)
-            .await?;
-        Ok(Subscription {
-            thread_id: thread_id.to_owned(),
-            rx,
-            committed_seq,
-            hot,
-            approvals,
-            replay,
-        })
+        Ok((rx, committed_seq, hot, approvals))
     }
 
     /// Open a host-wide subscription to the summary stream.
@@ -413,6 +489,8 @@ pub struct Subscription {
     pub approvals: Vec<Approval>,
     /// Committed events after the client's `last_seq`, up to `committed_seq`.
     pub replay: Vec<EventEnvelope>,
+    /// Whether older committed events were dropped by a bounded replay.
+    pub replay_truncated: bool,
 }
 
 impl Subscription {

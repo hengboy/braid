@@ -60,6 +60,8 @@ export function createTauriAdapter(): Platform {
     revealInFileManager: (path) =>
       invoke<void>("reveal_in_file_manager", { path }),
     windowControl: (action) => invoke<void>("window_control", { action }),
+    logWebview: (level, message, detail) =>
+      invoke<void>("log_webview", { level, message, detail }),
     updateTrayBadge: (count) => invoke<void>("update_tray_badge", { count }),
     updateTrayMenu: (model) => invoke<void>("update_tray_menu", { model }),
     onTrayAction: (listener) =>

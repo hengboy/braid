@@ -5,7 +5,10 @@
 //! answers its permission and form replies.
 
 mod adapter;
+mod coalesce;
 mod invocation;
+mod mcp_policy;
 mod protocol;
 
+pub use crate::process::reap_registered_orphans;
 pub use adapter::OpenCodeAdapter;

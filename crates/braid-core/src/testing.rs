@@ -30,6 +30,8 @@ use crate::ports::{
 pub struct MockTurnScript {
     /// Hold the turn before it reports `TurnStarted` until [`MockProvider::release_start`].
     pub gate_start: bool,
+    /// Keep `start_turn` open for this long, so concurrent dispatches can be observed.
+    pub start_delay: Option<Duration>,
     /// Block inside `start_turn` itself until [`MockProvider::release_start_call`].
     ///
     /// This models a provider CLI that needs time to open its session, so a concurrent persisted
@@ -63,6 +65,10 @@ struct MockState {
     lightweight_delay: Option<Duration>,
     starts: usize,
     cancels: usize,
+    /// `start_turn` calls currently inside the provider.
+    active_starts: usize,
+    /// Highest number of `start_turn` calls that were ever inside the provider together.
+    max_concurrent_starts: usize,
 }
 
 struct MockShared {
@@ -141,6 +147,11 @@ impl MockProvider {
     /// Number of turns this provider was asked to start.
     pub fn start_calls(&self) -> usize {
         lock(&self.shared.state).starts
+    }
+
+    /// Highest number of `start_turn` calls that were inside the provider at the same time.
+    pub fn max_concurrent_starts(&self) -> usize {
+        lock(&self.shared.state).max_concurrent_starts
     }
 
     /// Steering inputs received so far.
@@ -228,8 +239,13 @@ impl ProviderAdapter for MockProvider {
             let mut state = self.state();
             state.starts += 1;
             state.contexts.push(ctx.clone());
+            state.active_starts += 1;
+            state.max_concurrent_starts = state.max_concurrent_starts.max(state.active_starts);
             state.scripts.pop_front().unwrap_or_default()
         };
+        if let Some(delay) = script.start_delay {
+            tokio::time::sleep(delay).await;
+        }
         if script.block_start_call {
             while !self.shared.start_call_gate_open.load(Ordering::SeqCst) {
                 self.shared.start_call_gate.notified().await;
@@ -245,6 +261,7 @@ impl ProviderAdapter for MockProvider {
         tokio::spawn(async move {
             play_script(shared, scripted_handle, script, tx).await;
         });
+        self.state().active_starts -= 1;
         Ok(handle)
     }
 

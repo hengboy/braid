@@ -129,15 +129,17 @@ describe("desktop bootstrap and per-host event isolation", () => {
       });
     });
 
-    const remote = store.getState().hosts["remote-1"];
-    expect(remote?.threads.some((t) => t.thread_id === "remote-thread")).toBe(
-      true,
-    );
-    expect(
-      remote?.turnsByThread["remote-thread"]?.some(
-        (t) => t.turn_id === "remote-turn",
-      ),
-    ).toBe(true);
+    await vi.waitFor(() => {
+      const remote = store.getState().hosts["remote-1"];
+      expect(remote?.threads.some((t) => t.thread_id === "remote-thread")).toBe(
+        true,
+      );
+      expect(
+        remote?.turnsByThread["remote-thread"]?.some(
+          (t) => t.turn_id === "remote-turn",
+        ),
+      ).toBe(true);
+    });
     expect(
       JSON.stringify(store.getState().hosts["local-host"]?.threads ?? []),
     ).toBe(localBefore);

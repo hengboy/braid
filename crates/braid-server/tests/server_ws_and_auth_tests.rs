@@ -4182,3 +4182,211 @@ async fn project_init_rejects_at_sign_branch_with_validation_failed() {
         "@ branch must not create a directory"
     );
 }
+
+/// Insert one committed stream event so a bounded replay has a history to window.
+async fn seed_stream_event(storage: &Storage, stream_id: &str, event_type: &str, payload: &str) {
+    static NEXT_SEEDED_EVENT: AtomicU64 = AtomicU64::new(0);
+    let event_id = NEXT_SEEDED_EVENT.fetch_add(1, Ordering::Relaxed);
+    let payload = payload.replace('\'', "''");
+    storage
+        .execute_write(&format!(
+            "INSERT INTO events (event_id, stream_id, event_type, payload_json, created_at) \
+             VALUES ('seeded-{event_id}', '{stream_id}', '{event_type}', '{payload}', 1)"
+        ))
+        .await
+        .expect("seeded event should be inserted");
+}
+
+/// Collect the event types of every replayed frame, including frames buffered while waiting for
+/// the subscribe response, until the socket stays quiet for `wait`.
+async fn collect_replay_types(client: &mut Client, wait: Duration) -> Vec<String> {
+    let mut types: Vec<String> = client
+        .events
+        .iter()
+        .filter_map(|frame| {
+            frame
+                .pointer("/event/type")
+                .and_then(Value::as_str)
+                .map(str::to_owned)
+        })
+        .collect();
+    client.events.clear();
+    while let Some(frame) = client.next_json(wait).await {
+        if frame.get("method").and_then(Value::as_str) != Some("braid.event") {
+            continue;
+        }
+        if let Some(kind) = frame.pointer("/event/type").and_then(Value::as_str) {
+            types.push(kind.to_owned());
+        }
+    }
+    types
+}
+
+// A subscribe response replays only the newest bounded window and reports the truncation, so a
+// long thread never makes one response unbounded.
+#[tokio::test]
+async fn ws_subscribe_bounds_its_replay_and_reports_truncation() {
+    let r = rig().await;
+    let stream = thread_stream_id(&r.thread_id);
+    let payload = format!(
+        "{{\"type\":\"thread_resync_required\",\"thread_id\":\"{}\"}}",
+        r.thread_id
+    );
+    for _ in 0..300 {
+        seed_stream_event(&r.storage, &stream, "thread_resync_required", &payload).await;
+    }
+
+    let handle = serve(r.state.clone()).await.expect("serve");
+    let auth = auth_protocol(MEMORY_TOKEN);
+    let mut ws = ws_connect(
+        handle.addr(),
+        &r.origin,
+        &[PROTOCOL_V1, auth.as_str()],
+        None,
+    )
+    .await;
+    let snapshot = rpc(
+        &mut ws,
+        1,
+        "thread.subscribe",
+        json!({ "thread_id": r.thread_id, "last_seq": 0 }),
+    )
+    .await;
+    let committed_seq = snapshot["committed_seq"]
+        .as_i64()
+        .expect("committed sequence");
+    assert_eq!(
+        snapshot["replay_truncated"],
+        json!(true),
+        "a cut replay window must be reported to the client"
+    );
+
+    let mut replayed_seqs: Vec<i64> = ws
+        .events
+        .iter()
+        .filter_map(|frame| frame.get("seq").and_then(Value::as_i64))
+        .filter(|seq| *seq > 0)
+        .collect();
+    ws.events.clear();
+    while let Some(frame) = ws.next_json(Duration::from_millis(300)).await {
+        if let Some(seq) = frame.get("seq").and_then(Value::as_i64)
+            && seq > 0
+        {
+            replayed_seqs.push(seq);
+        }
+    }
+    replayed_seqs.sort_unstable();
+    assert_eq!(
+        replayed_seqs.len(),
+        256,
+        "replay is bounded to the newest window"
+    );
+    assert_eq!(
+        replayed_seqs.first().copied(),
+        Some(committed_seq - 255),
+        "the window starts at the newest 256th event"
+    );
+    assert_eq!(
+        replayed_seqs.last().copied(),
+        Some(committed_seq),
+        "the window reaches the committed watermark"
+    );
+    handle.shutdown().await;
+}
+
+// A fresh subscribe skips the streaming noise a snapshot already covers and carries the ordered
+// activities, while a reconnect from a known cursor keeps every event type.
+#[tokio::test]
+async fn ws_subscribe_from_zero_skips_streaming_noise_and_carries_activities() {
+    let r = rig().await;
+    let stream = thread_stream_id(&r.thread_id);
+    let activity = format!(
+        "{{\"type\":\"activity\",\"activity\":{{\"activity_id\":\"act-1\",\
+         \"thread_id\":\"{}\",\"turn_id\":null,\"kind\":\"system\",\"summary\":\"seeded\",\
+         \"payload\":{{}},\"created_at\":1}}}}",
+        r.thread_id
+    );
+    seed_stream_event(&r.storage, &stream, "activity", &activity).await;
+    let subagent_delta = format!(
+        "{{\"type\":\"subagent_delta\",\"thread_id\":\"{}\",\"subagent_id\":\"sa-1\",\"item\":{{}}}}",
+        r.thread_id
+    );
+    seed_stream_event(&r.storage, &stream, "subagent_delta", &subagent_delta).await;
+    let tool_progress = format!(
+        "{{\"type\":\"tool_progress\",\"thread_id\":\"{}\",\"turn_id\":\"turn-1\",\
+         \"progress\":{{}}}}",
+        r.thread_id
+    );
+    seed_stream_event(&r.storage, &stream, "tool_progress", &tool_progress).await;
+
+    let handle = serve(r.state.clone()).await.expect("serve");
+    let auth = auth_protocol(MEMORY_TOKEN);
+    let mut ws = ws_connect(
+        handle.addr(),
+        &r.origin,
+        &[PROTOCOL_V1, auth.as_str()],
+        None,
+    )
+    .await;
+    let snapshot = rpc(
+        &mut ws,
+        1,
+        "thread.subscribe",
+        json!({ "thread_id": r.thread_id, "last_seq": 0 }),
+    )
+    .await;
+    assert_eq!(
+        snapshot["activities"][0]["activity_id"],
+        json!("act-1"),
+        "the snapshot carries the persisted timeline cards"
+    );
+    assert_eq!(snapshot["replay_truncated"], json!(false));
+
+    let fresh = collect_replay_types(&mut ws, Duration::from_millis(300)).await;
+    assert!(
+        fresh.iter().any(|kind| kind == "activity"),
+        "the activity still replays as lightweight metadata: {fresh:?}"
+    );
+    assert!(
+        fresh.iter().any(|kind| kind == "thread_created"),
+        "lightweight thread metadata still replays: {fresh:?}"
+    );
+    assert!(
+        !fresh
+            .iter()
+            .any(|kind| kind == "subagent_delta" || kind == "tool_progress"),
+        "a fresh subscribe skips streaming noise the snapshot already covers: {fresh:?}"
+    );
+    let committed_seq = snapshot["committed_seq"]
+        .as_i64()
+        .expect("committed sequence");
+
+    // The three newest events were seeded last, so replaying from three behind them proves a
+    // reconnect from a known cursor keeps every event type.
+    let mut resumed_ws = ws_connect(
+        handle.addr(),
+        &r.origin,
+        &[PROTOCOL_V1, auth.as_str()],
+        None,
+    )
+    .await;
+    let resumed = rpc(
+        &mut resumed_ws,
+        2,
+        "thread.subscribe",
+        json!({ "thread_id": r.thread_id, "last_seq": committed_seq - 3 }),
+    )
+    .await;
+    assert_eq!(resumed["replay_truncated"], json!(false));
+    let incremental = collect_replay_types(&mut resumed_ws, Duration::from_millis(300)).await;
+    assert_eq!(
+        incremental,
+        vec![
+            "activity".to_owned(),
+            "subagent_delta".to_owned(),
+            "tool_progress".to_owned(),
+        ],
+        "a reconnect from a known cursor keeps every event type"
+    );
+    handle.shutdown().await;
+}

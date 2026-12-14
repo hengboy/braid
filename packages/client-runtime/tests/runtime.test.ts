@@ -465,6 +465,46 @@ describe("client runtime", () => {
     ).toBe("completed");
   });
 
+  it("apply_snapshot_merges_persisted_activities_by_id", () => {
+    const store = createBraidStore();
+    const activity = (activityId: string, createdAt: number): Activity => ({
+      activity_id: activityId,
+      thread_id: "t1",
+      turn_id: null,
+      kind: "system",
+      summary: activityId,
+      payload: null,
+      created_at: createdAt,
+    });
+    // A live frame delivered the newest card before the subscription reopened.
+    store.applyEvent(
+      "hostA",
+      envelope(9, "t1", {
+        type: "activity",
+        activity: activity("act-new", 20),
+      }),
+    );
+
+    store.applySnapshot("hostA", "t1", {
+      thread: thread("t1"),
+      turns: [],
+      queued_turns: [],
+      approvals: [],
+      committed_seq: 11,
+      hot: null,
+      activities: [
+        activity("act-old", 1),
+        activity("act-mid", 10),
+        activity("act-new", 20),
+      ],
+      replay_truncated: true,
+    });
+
+    expect(
+      hostState(store)?.activitiesByThread.t1?.map((item) => item.activity_id),
+    ).toEqual(["act-old", "act-mid", "act-new"]);
+  });
+
   it("resync_required_triggers_re_subscription_callback", () => {
     const store = createBraidStore();
     const calls: Array<[string, string]> = [];
@@ -1002,6 +1042,56 @@ describe("client runtime", () => {
     await flush();
     expect(rejected).toBeUndefined();
     expect(resolved?.host_id).toBe("hostA");
+  });
+
+  it("rpc_client_keeps_delivering_after_an_event_listener_throws", async () => {
+    const sockets: FakeWebSocket[] = [];
+    const makeSocket = (url: string, protocols: string[]): RpcSocket => {
+      const socket = new FakeWebSocket(url, protocols);
+      sockets.push(socket);
+      queueMicrotask(() => socket.open());
+      return socket;
+    };
+    const client = new RpcClient({
+      hostId: "hostA",
+      url: "ws://localhost/ws/rpc",
+      makeSocket,
+    });
+    const connected = client.connect();
+    await flush();
+    replyHello(sockets[0], {
+      host: hostDescriptor("hostA"),
+      session_id: "session-1",
+    });
+    await expect(connected).resolves.toMatchObject({ host_id: "hostA" });
+
+    const seen: number[] = [];
+    const resyncs: string[] = [];
+    client.onEvent(() => {
+      throw new Error("listener boom");
+    });
+    client.onEvent((frame) => seen.push(frame.seq));
+    client.onResync((threadId) => resyncs.push(threadId));
+
+    sockets[0].deliver({
+      jsonrpc: "2.0",
+      method: "braid.event",
+      seq: 1,
+      stream_id: "t1",
+      event: { type: "thread_resync_required", thread_id: "t1" },
+    });
+    expect(seen).toEqual([1]);
+    expect(resyncs).toEqual(["t1"]);
+
+    // The socket loop keeps reading frames after the throwing listener.
+    sockets[0].deliver({
+      jsonrpc: "2.0",
+      method: "braid.event",
+      seq: 2,
+      stream_id: "t1",
+      event: { type: "turn_completed", turn: turn("turn-1", "t1") },
+    });
+    expect(seen).toEqual([1, 2]);
   });
 
   it("rpc_client_offers_only_the_base_subprotocol_without_a_token", async () => {
@@ -5197,5 +5287,137 @@ describe("new thread shortcut preference", () => {
     expect(reloaded.getState().preferences.shortcuts).toBeUndefined();
     reloaded.setPreferences({ diff: { view: "split" } });
     expect(rawShortcut()).toBeUndefined();
+  });
+});
+
+describe("batched applyEvents", () => {
+  it("apply_events_folds_batch_with_single_notification_and_dedupes_seq", () => {
+    const store = createBraidStore();
+    let notifications = 0;
+    const unsubscribe = store.subscribe(() => {
+      notifications += 1;
+    });
+
+    // Empty batch never notifies subscribers.
+    store.applyEvents("hostA", []);
+    expect(notifications).toBe(0);
+
+    const batch: EventEnvelope[] = [
+      envelope(1, "t1", {
+        type: "thread_created",
+        thread: thread("t1", "p1"),
+      }),
+      envelope(2, "t1", {
+        type: "turn_started",
+        turn: turn("turn-1", "t1", 1, "running"),
+      }),
+      // Duplicate seq=2 must be ignored within the same batch.
+      envelope(2, "t1", {
+        type: "turn_updated",
+        turn: turn("turn-dup", "t1", 99, "failed"),
+      }),
+      envelope(0, "t1", {
+        type: "text_delta",
+        thread_id: "t1",
+        turn_id: "turn-1",
+        delta_seq: 1,
+        text: "hel",
+      }),
+      envelope(0, "t1", {
+        type: "text_delta",
+        thread_id: "t1",
+        turn_id: "turn-1",
+        delta_seq: 2,
+        text: "lo",
+      }),
+      // Duplicate delta_seq=2 must be ignored.
+      envelope(0, "t1", {
+        type: "text_delta",
+        thread_id: "t1",
+        turn_id: "turn-1",
+        delta_seq: 2,
+        text: "IGNORED",
+      }),
+    ];
+
+    store.applyEvents("hostA", batch);
+    expect(notifications).toBe(1);
+
+    const host = hostState(store, "hostA");
+    expect(host?.threads.map((item) => item.thread_id)).toEqual(["t1"]);
+    expect(host?.turnsByThread.t1?.map((item) => item.turn_id)).toEqual([
+      "turn-1",
+    ]);
+    expect(host?.hotByThread.t1?.text).toBe("hello");
+    expect(host?.hotByThread.t1?.delta_seq).toBe(2);
+    expect(host?.lastSeqByThread.t1).toBe(2);
+
+    // Replaying already-applied envelopes triggers zero notifications.
+    store.applyEvents("hostA", [batch[0], batch[1], batch[3]]);
+    expect(notifications).toBe(1);
+
+    unsubscribe();
+  });
+
+  it("apply_events_fires_unique_resyncs_in_order_after_batch_commit", () => {
+    const store = createBraidStore();
+    const observed: Array<{
+      hostId: string;
+      threadId: string;
+      committedSeqT1: number | undefined;
+      committedSeqT2: number | undefined;
+      hotText: string | undefined;
+    }> = [];
+    let notifications = 0;
+
+    const unsubState = store.subscribe(() => {
+      notifications += 1;
+    });
+    const unsubResync = store.onResync((hostId, threadId) => {
+      const host = store.getState().hosts[hostId];
+      observed.push({
+        hostId,
+        threadId,
+        committedSeqT1: host?.lastSeqByThread.t1,
+        committedSeqT2: host?.lastSeqByThread.t2,
+        hotText: host?.hotByThread.t1?.text,
+      });
+    });
+
+    store.applyEvents("hostA", [
+      envelope(1, "t1", { type: "thread_resync_required", thread_id: "t1" }),
+      envelope(1, "t2", { type: "thread_resync_required", thread_id: "t2" }),
+      // Second resync for t1 in the same batch must be deduplicated.
+      envelope(2, "t1", { type: "thread_resync_required", thread_id: "t1" }),
+      // Trailing event in the same batch must already be committed when resync fires.
+      envelope(0, "t1", {
+        type: "text_delta",
+        thread_id: "t1",
+        turn_id: "turn-1",
+        delta_seq: 1,
+        text: "committed-before-resync",
+      }),
+    ]);
+
+    expect(notifications).toBe(1);
+    expect(observed).toEqual([
+      {
+        hostId: "hostA",
+        threadId: "t1",
+        committedSeqT1: 2,
+        committedSeqT2: 1,
+        hotText: "committed-before-resync",
+      },
+      {
+        hostId: "hostA",
+        threadId: "t2",
+        committedSeqT1: 2,
+        committedSeqT2: 1,
+        hotText: "committed-before-resync",
+      },
+    ]);
+
+    unsubResync();
+    unsubState();
   });
 });

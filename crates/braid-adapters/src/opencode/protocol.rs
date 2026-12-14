@@ -517,11 +517,6 @@ pub fn task_launch_with_name(frame: &Value, known_name: Option<&str>) -> Option<
     })
 }
 
-/// Convenience wrapper without a prior `tool_started_name` lookup.
-pub fn task_launch(frame: &Value) -> Option<TaskLaunch> {
-    task_launch_with_name(frame, None)
-}
-
 /// One child-session frame normalised into a parent-stream item.
 pub struct ChildItem {
     pub kind: SubagentItemKind,
@@ -572,11 +567,6 @@ pub fn child_item_with_tool_name(
         }
         _ => None,
     }
-}
-
-/// Convenience wrapper without a prior `tool_started_name` lookup.
-pub fn child_item(frame: &Value, child_session: &str) -> Option<ChildItem> {
-    child_item_with_tool_name(frame, child_session, None)
 }
 
 /// Reads a child-session permission request into the provider-neutral approval shape.

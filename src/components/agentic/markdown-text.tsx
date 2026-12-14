@@ -10,6 +10,7 @@ import {
 import {
   Children,
   isValidElement,
+  memo,
   type ReactNode,
   useMemo,
   useState,
@@ -59,19 +60,102 @@ function safeHref(href: string | undefined): string | null {
 }
 
 /**
- * Container prefixes that precede line-leading content: blockquote markers and
- * bullet or ordered list markers, nested in any order. Leading indentation
- * before the first marker stays within CommonMark's three-space limit so an
- * indented code block keeps its bytes.
+ * A real tag-like raw-HTML opener immediately following `<`. The name boundary
+ * excludes autolinks such as `<https://example.com>` or `<user@example.com>`,
+ * whose name is followed by `:` or `@`.
  */
-const LINE_PREFIX = String.raw`(?: {0,3}(?:>[ \t]*|[-*+][ \t]+|\d{1,9}[.)][ \t]+))*`;
+const HTML_OPENER_AT_START = /^(?:\/?[A-Za-z][A-Za-z0-9-]*(?=[\s/>]|$)|[!?])/;
+
 /**
- * A real tag-like raw-HTML opener. The name boundary excludes autolinks such
- * as `<https://example.com>` or `<user@example.com>`, whose name is followed
- * by `:` or `@`.
+ * Linear-time scan matching CommonMark container prefixes (`>`, `-`/`*`/`+`,
+ * ordered list markers) with up to 3 leading spaces per marker. Replaces the
+ * previous nested-quantifier regex to eliminate catastrophic backtracking on
+ * deeply nested blockquotes.
  */
-const HTML_OPENER = String.raw`(?:\/?[A-Za-z][A-Za-z0-9-]*(?=[\s/>]|$)|[!?])`;
-const LINE_LEADING_HTML = new RegExp(`^(${LINE_PREFIX})(<)(?=${HTML_OPENER})`);
+function findContainerPrefixEnd(line: string): number {
+  const len = line.length;
+  let i = 0;
+  while (i < len) {
+    let cursor = i;
+    let spaces = 0;
+    while (cursor < len && spaces < 3 && line.charCodeAt(cursor) === 32) {
+      cursor += 1;
+      spaces += 1;
+    }
+    if (cursor >= len) {
+      break;
+    }
+    const ch = line.charCodeAt(cursor);
+    // Blockquote marker: `>[ \t]*`
+    if (ch === 62) {
+      cursor += 1;
+      while (
+        cursor < len &&
+        (line.charCodeAt(cursor) === 32 || line.charCodeAt(cursor) === 9)
+      ) {
+        cursor += 1;
+      }
+      i = cursor;
+      continue;
+    }
+    // Bullet list marker: `[-*+][ \t]+`
+    if (ch === 45 || ch === 42 || ch === 43) {
+      const next = cursor + 1;
+      if (
+        next < len &&
+        (line.charCodeAt(next) === 32 || line.charCodeAt(next) === 9)
+      ) {
+        cursor = next + 1;
+        while (
+          cursor < len &&
+          (line.charCodeAt(cursor) === 32 || line.charCodeAt(cursor) === 9)
+        ) {
+          cursor += 1;
+        }
+        i = cursor;
+        continue;
+      }
+      break;
+    }
+    // Ordered list marker: `\d{1,9}[.)][ \t]+`
+    if (ch >= 48 && ch <= 57) {
+      let digits = 0;
+      while (
+        cursor < len &&
+        digits < 9 &&
+        line.charCodeAt(cursor) >= 48 &&
+        line.charCodeAt(cursor) <= 57
+      ) {
+        cursor += 1;
+        digits += 1;
+      }
+      if (
+        cursor < len &&
+        (line.charCodeAt(cursor) === 46 || line.charCodeAt(cursor) === 41)
+      ) {
+        const afterPunct = cursor + 1;
+        if (
+          afterPunct < len &&
+          (line.charCodeAt(afterPunct) === 32 ||
+            line.charCodeAt(afterPunct) === 9)
+        ) {
+          cursor = afterPunct + 1;
+          while (
+            cursor < len &&
+            (line.charCodeAt(cursor) === 32 || line.charCodeAt(cursor) === 9)
+          ) {
+            cursor += 1;
+          }
+          i = cursor;
+          continue;
+        }
+      }
+      break;
+    }
+    break;
+  }
+  return i;
+}
 
 /**
  * Backslash-escapes a line-leading raw-HTML block opener outside fenced code,
@@ -108,10 +192,18 @@ function escapeLineLeadingHtml(text: string): string {
         }
         return line;
       }
-      if (fenceChar !== "" || !LINE_LEADING_HTML.test(line)) {
+      if (fenceChar !== "") {
         return line;
       }
-      return line.replace(LINE_LEADING_HTML, "$1\\<");
+      const prefixEnd = findContainerPrefixEnd(line);
+      if (
+        prefixEnd >= line.length ||
+        line.charCodeAt(prefixEnd) !== 60 ||
+        !HTML_OPENER_AT_START.test(line.slice(prefixEnd + 1))
+      ) {
+        return line;
+      }
+      return `${line.slice(0, prefixEnd)}\\<${line.slice(prefixEnd + 1)}`;
     })
     .join("\n");
 }
@@ -716,7 +808,119 @@ function CompletionReportBlock({
   );
 }
 
-export function MarkdownText({
+const REMARK_PLUGINS = [remarkGfm];
+
+const MAX_PREPROCESSED_CACHE_ENTRIES = 200;
+const MAX_CACHED_TEXT_LENGTH = 64 * 1024;
+
+type PreparedMarkdownSegment =
+  | { kind: "details"; segment: DetailsBlock }
+  | { kind: "summary"; segment: FilePathSegment & { kind: "summary" } }
+  | { kind: "markdown"; escaped: string };
+
+type PreparedMarkdown = {
+  segments: PreparedMarkdownSegment[];
+  report: CompletionReport | null;
+};
+
+const preprocessedCache = new Map<string, PreparedMarkdown>();
+
+function prepareMarkdown(
+  text: string,
+  inline: boolean,
+  enhanceCompletionReport: boolean,
+  scanning: boolean,
+): PreparedMarkdown {
+  const cacheable = text.length <= MAX_CACHED_TEXT_LENGTH;
+  const cacheKey = cacheable
+    ? `${inline ? "1" : "0"}:${enhanceCompletionReport ? "1" : "0"}:${scanning ? "1" : "0"}:${text}`
+    : null;
+  if (cacheKey !== null) {
+    const cached = preprocessedCache.get(cacheKey);
+    if (cached) {
+      // Refresh LRU recency.
+      preprocessedCache.delete(cacheKey);
+      preprocessedCache.set(cacheKey, cached);
+      return cached;
+    }
+  }
+  const split =
+    !inline && enhanceCompletionReport
+      ? splitCompletionReport(text)
+      : { leadMarkdown: text, report: null };
+  const rawSegments = splitDetailsSegments(
+    split.leadMarkdown,
+  ).flatMap<RenderSegment>((segment) =>
+    segment.kind === "details"
+      ? [{ kind: "details", segment }]
+      : scanning
+        ? scanFilePathSegments(segment.text)
+        : [{ kind: "markdown", markdown: segment.text }],
+  );
+  const segments: PreparedMarkdownSegment[] = [];
+  for (const segment of rawSegments) {
+    if (segment.kind === "details") {
+      segments.push(segment);
+    } else if (segment.kind === "summary") {
+      segments.push({ kind: "summary", segment });
+    } else if (segment.markdown.trim() !== "") {
+      segments.push({
+        kind: "markdown",
+        escaped: escapeLineLeadingHtml(segment.markdown),
+      });
+    }
+  }
+  const prepared: PreparedMarkdown = { segments, report: split.report };
+  if (cacheKey !== null) {
+    if (preprocessedCache.size >= MAX_PREPROCESSED_CACHE_ENTRIES) {
+      const oldest = preprocessedCache.keys().next().value;
+      if (oldest !== undefined) {
+        preprocessedCache.delete(oldest);
+      }
+    }
+    preprocessedCache.set(cacheKey, prepared);
+  }
+  return prepared;
+}
+
+const MAX_SYNC_MARKDOWN_CHARS = 100_000;
+
+const MemoizedMarkdown = memo(function MemoizedMarkdown({
+  content,
+  components,
+}: {
+  content: string;
+  components: Components;
+}) {
+  const [forceFormatted, setForceFormatted] = useState(false);
+  if (content.length > MAX_SYNC_MARKDOWN_CHARS && !forceFormatted) {
+    return (
+      <div className="flex flex-col gap-2">
+        <pre className="max-h-96 overflow-auto rounded-md border border-border/60 bg-surface-muted/40 p-3 font-mono text-xs whitespace-pre-wrap text-foreground">
+          {content}
+        </pre>
+        <button
+          type="button"
+          className="self-start text-xs text-muted-foreground underline underline-offset-2 transition-colors hover:text-foreground"
+          onClick={() => setForceFormatted(true)}
+        >
+          Render formatted Markdown ({Math.round(content.length / 1024)} KB)
+        </button>
+      </div>
+    );
+  }
+  return (
+    <Markdown
+      remarkPlugins={REMARK_PLUGINS}
+      components={components}
+      urlTransform={URL_TRANSFORM}
+    >
+      {content}
+    </Markdown>
+  );
+});
+
+export const MarkdownText = memo(function MarkdownText({
   text,
   className,
   inline = false,
@@ -750,18 +954,9 @@ export function MarkdownText({
         : components,
     [components, inline],
   );
-  const split =
-    !inline && enhanceCompletionReport
-      ? splitCompletionReport(text)
-      : { leadMarkdown: text, report: null };
-  const segments = splitDetailsSegments(
-    split.leadMarkdown,
-  ).flatMap<RenderSegment>((segment) =>
-    segment.kind === "details"
-      ? [{ kind: "details", segment }]
-      : scanning
-        ? scanFilePathSegments(segment.text)
-        : [{ kind: "markdown", markdown: segment.text }],
+  const prepared = useMemo(
+    () => prepareMarkdown(text, inline, enhanceCompletionReport, scanning),
+    [text, inline, enhanceCompletionReport, scanning],
   );
   const Root = inline ? "span" : "div";
   return (
@@ -772,7 +967,7 @@ export function MarkdownText({
         className,
       )}
     >
-      {segments.map((segment, index) =>
+      {prepared.segments.map((segment, index) =>
         segment.kind === "details" ? (
           <SafeDetails
             key={index}
@@ -783,28 +978,25 @@ export function MarkdownText({
         ) : segment.kind === "summary" ? (
           <ChangedFilesBlock
             key={index}
-            segment={segment}
+            segment={segment.segment}
             components={activeComponents}
             onOpenDiff={onOpenDiff}
           />
-        ) : segment.markdown.trim() === "" ? null : (
-          <Markdown
+        ) : (
+          <MemoizedMarkdown
             key={index}
-            remarkPlugins={[remarkGfm]}
+            content={segment.escaped}
             components={activeComponents}
-            urlTransform={URL_TRANSFORM}
-          >
-            {escapeLineLeadingHtml(segment.markdown)}
-          </Markdown>
+          />
         ),
       )}
-      {split.report ? (
+      {prepared.report ? (
         <CompletionReportBlock
-          report={split.report}
+          report={prepared.report}
           onOpenFile={onOpenFile}
           onOpenDiff={onOpenDiff}
         />
       ) : null}
     </Root>
   );
-}
+});

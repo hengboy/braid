@@ -37,8 +37,24 @@ export function createWebAdapter(): Platform {
         "revealing a path in the file manager is not available in browser mode",
       );
     },
-    async windowControl() {
-      // Browsers own their window chrome; nothing to delegate.
+    async windowControl(action) {
+      if (action === "reload" && typeof window !== "undefined") {
+        window.location.reload();
+      }
+      // Browsers own their window chrome; other actions stay no-ops.
+    },
+    async logWebview(level, message, detail) {
+      const fn =
+        level === "error"
+          ? console.error
+          : level === "warn"
+            ? console.warn
+            : console.info;
+      if (detail) {
+        fn(`[braid.webview] ${message}`, detail);
+      } else {
+        fn(`[braid.webview] ${message}`);
+      }
     },
     async updateTrayBadge() {
       // No tray exists in browser mode.

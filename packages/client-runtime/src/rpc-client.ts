@@ -630,11 +630,19 @@ export class RpcClient {
       event: event as ServerEvent,
     };
     for (const listener of this.eventListeners) {
-      listener(frame);
+      try {
+        listener(frame);
+      } catch {
+        // A failing event listener must not break the socket loop or starve resync.
+      }
     }
     if (frame.event.type === "thread_resync_required") {
       for (const listener of this.resyncListeners) {
-        listener(frame.event.thread_id);
+        try {
+          listener(frame.event.thread_id);
+        } catch {
+          // A failing resync listener must not block sibling listeners.
+        }
       }
     }
   }

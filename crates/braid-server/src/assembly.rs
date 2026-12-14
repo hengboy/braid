@@ -180,6 +180,30 @@ pub async fn open_host_state(data_dir: &Path) -> Result<OpenedHostState, HostSta
     })
 }
 
+/// Build one managed-or-attached OpenCode adapter from the host configuration.
+///
+/// The MCP policy travels with the adapter so the managed server never starts the user's local
+/// `npx` MCP servers unless the operator asked for `inherit`.
+fn opencode_adapter(
+    config: &HostConfig,
+    managed_registry_dir: PathBuf,
+    limits: AdapterRuntimeLimits,
+) -> OpenCodeAdapter {
+    let adapter = OpenCodeAdapter::new()
+        .with_managed_registry_dir(managed_registry_dir)
+        .with_mcp_policy(config.opencode_mcp)
+        .with_watchdog_timeouts(
+            limits.watchdog.streaming,
+            limits.watchdog.reasoning,
+            limits.watchdog.tool_running,
+        )
+        .with_idle_reap_secs(limits.idle_reap);
+    match &config.opencode_server_url {
+        Some(url) => adapter.with_server_url(url.clone()),
+        None => adapter,
+    }
+}
+
 /// The provider surface one host dispatches through.
 pub struct ProviderAssembly {
     /// Registry serving descriptor summaries and maintenance lookups.
@@ -200,30 +224,28 @@ pub async fn build_providers(
     data_dir: &Path,
     limits: HostLimits,
 ) -> ProviderAssembly {
+    let managed_registry_dir = data_dir.join("managed");
+    let reap_dir = managed_registry_dir.clone();
+    if let Ok(reaped) = tokio::task::spawn_blocking(move || {
+        braid_adapters::opencode::reap_registered_orphans(&reap_dir)
+    })
+    .await
+        && reaped > 0
+    {
+        tracing::info!(
+            reaped,
+            dir = %managed_registry_dir.display(),
+            "reaped orphaned managed opencode servers at startup"
+        );
+    }
     let adapter_limits = limits.adapter_limits();
     let watchdog = adapter_limits.watchdog;
     let mut adapters: Vec<Arc<dyn ProviderAdapter>> = vec![
-        match &config.opencode_server_url {
-            Some(url) => Arc::new(
-                OpenCodeAdapter::new()
-                    .with_server_url(url.clone())
-                    .with_watchdog_timeouts(
-                        watchdog.streaming,
-                        watchdog.reasoning,
-                        watchdog.tool_running,
-                    )
-                    .with_idle_reap_secs(adapter_limits.idle_reap),
-            ),
-            None => Arc::new(
-                OpenCodeAdapter::new()
-                    .with_watchdog_timeouts(
-                        watchdog.streaming,
-                        watchdog.reasoning,
-                        watchdog.tool_running,
-                    )
-                    .with_idle_reap_secs(adapter_limits.idle_reap),
-            ),
-        },
+        Arc::new(opencode_adapter(
+            config,
+            managed_registry_dir,
+            adapter_limits,
+        )),
         Arc::new(AntigravityAdapter::new().with_watchdog_timeouts(
             watchdog.streaming,
             watchdog.reasoning,
@@ -540,7 +562,11 @@ async fn observe_checkout(
 
 #[cfg(test)]
 mod tests {
-    use super::{CheckoutObservation, CheckoutTransition, checkout_transitions};
+    use std::path::PathBuf;
+
+    use braid_core::config::{HostConfig, OpenCodeMcpPolicy};
+
+    use super::{CheckoutObservation, CheckoutTransition, checkout_transitions, opencode_adapter};
 
     fn observation(head: Option<&str>, ahead: u32) -> CheckoutObservation {
         CheckoutObservation {
@@ -591,5 +617,29 @@ mod tests {
         let previous = observation(Some("aaa"), 2);
         let current = observation(Some("aaa"), 2);
         assert_eq!(checkout_transitions(Some(&previous), &current), Vec::new());
+    }
+
+    #[test]
+    fn the_opencode_adapter_carries_the_configured_mcp_policy() {
+        for policy in [
+            OpenCodeMcpPolicy::RemoteOnly,
+            OpenCodeMcpPolicy::Inherit,
+            OpenCodeMcpPolicy::Off,
+        ] {
+            let config = HostConfig {
+                opencode_mcp: policy,
+                ..HostConfig::default()
+            };
+            let adapter = opencode_adapter(
+                &config,
+                PathBuf::from("/tmp/braid-managed"),
+                Default::default(),
+            );
+            assert_eq!(
+                adapter.mcp_policy(),
+                policy,
+                "the assembly must pass the configured MCP policy to the adapter"
+            );
+        }
     }
 }

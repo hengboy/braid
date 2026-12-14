@@ -9,8 +9,8 @@ use braid_core::runtime::hot_buffer::{ActiveTurnBuffer, HotBufferLimits};
 use braid_core::runtime::supervisor::ActiveRunSupervisor;
 use braid_core::storage::{Storage, StorageConfig};
 use braid_protocol::domain::{
-    Approval, ApprovalKind, ApprovalRequest, ApprovalStatus, ServerEvent, ToolCallStatus,
-    WorkspaceKind,
+    Activity, ActivityKind, Approval, ApprovalKind, ApprovalRequest, ApprovalStatus, ServerEvent,
+    SubagentItem, ToolCallStatus, WorkspaceKind,
 };
 use braid_protocol::rpc::EventEnvelope;
 use tokio::sync::broadcast::error::RecvError;
@@ -1600,4 +1600,171 @@ async fn hot_buffer_records_interleaved_turn_items_and_separates_text_segments()
 
     let snapshot = buf.snapshot();
     assert_eq!(snapshot.items.as_ref().map(Vec::len), Some(7));
+}
+
+// --- Bounded replay and snapshot activities for the WebSocket subscription ---
+
+/// Insert one committed event row of an explicit type and payload.
+///
+/// The event type matters more than the payload here: an excluded row is never deserialized, which
+/// is exactly what the noise filter proves.
+async fn seed_event_payload(storage: &Storage, thread_id: &str, event_type: &str, payload: &str) {
+    static NEXT_TYPED_EVENT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let event_id = format!(
+        "typed-{}",
+        NEXT_TYPED_EVENT.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+    );
+    let payload = payload.replace('\'', "''");
+    storage
+        .execute_write(&format!(
+            "INSERT INTO events (event_id, stream_id, event_type, payload_json, created_at) \
+             VALUES ('{event_id}', '{}', '{event_type}', '{payload}', 1)",
+            thread_stream_id(thread_id)
+        ))
+        .await
+        .expect("typed event should be inserted");
+}
+
+fn sample_activity(activity_id: &str) -> Activity {
+    Activity {
+        activity_id: activity_id.to_owned(),
+        thread_id: "t-1".to_owned(),
+        turn_id: None,
+        kind: ActivityKind::System,
+        summary: "seeded activity".to_owned(),
+        payload: serde_json::json!({}),
+        created_at: 1,
+    }
+}
+
+#[tokio::test]
+async fn bounded_subscription_replays_the_newest_window_and_reports_truncation() {
+    let dir = tempfile::tempdir().expect("temp dir");
+    let storage = open_storage(dir.path()).await;
+    seed_thread(&storage, "t-1").await;
+    seed_committed_burst(&storage, "t-1", 12).await;
+
+    let bus = EventBus::new();
+    let bounded = bus
+        .open_subscription_bounded(&storage, "t-1", 0, 5, false)
+        .await
+        .expect("bounded subscription should open");
+    let seqs: Vec<i64> = bounded.replay.iter().map(|event| event.seq).collect();
+    assert_eq!(
+        seqs,
+        vec![8, 9, 10, 11, 12],
+        "the bound keeps the newest events in ascending order"
+    );
+    assert!(
+        bounded.replay_truncated,
+        "a dropped window must be reported to the client"
+    );
+    assert_eq!(
+        bounded.committed_seq, 12,
+        "the watermark still reports the newest committed sequence"
+    );
+
+    let complete = bus
+        .open_subscription_bounded(&storage, "t-1", 0, 12, false)
+        .await
+        .expect("complete subscription should open");
+    assert_eq!(
+        complete.replay.len(),
+        12,
+        "a window that fits keeps every event"
+    );
+    assert!(!complete.replay_truncated);
+}
+
+#[tokio::test]
+async fn bounded_subscription_from_zero_skips_streaming_noise_and_keeps_activities() {
+    let dir = tempfile::tempdir().expect("temp dir");
+    let storage = open_storage(dir.path()).await;
+    seed_thread(&storage, "t-1").await;
+
+    let resync = ServerEvent::ThreadResyncRequired {
+        thread_id: "t-1".to_owned(),
+    };
+    seed_event_payload(
+        &storage,
+        "t-1",
+        "thread_resync_required",
+        &serde_json::to_string(&resync).expect("resync serializes"),
+    )
+    .await;
+    let noise_delta = ServerEvent::SubagentDelta {
+        thread_id: "t-1".to_owned(),
+        subagent_id: "sa-1".to_owned(),
+        item: SubagentItem::default(),
+    };
+    seed_event_payload(
+        &storage,
+        "t-1",
+        "subagent_delta",
+        &serde_json::to_string(&noise_delta).expect("delta serializes"),
+    )
+    .await;
+    let noise_progress = ServerEvent::ToolProgress {
+        thread_id: "t-1".to_owned(),
+        turn_id: "turn-1".to_owned(),
+        progress: ToolCallProgress::default(),
+    };
+    seed_event_payload(
+        &storage,
+        "t-1",
+        "tool_progress",
+        &serde_json::to_string(&noise_progress).expect("progress serializes"),
+    )
+    .await;
+    let activity = sample_activity("act-1");
+    let activity_event = ServerEvent::Activity {
+        activity: activity.clone(),
+    };
+    seed_event_payload(
+        &storage,
+        "t-1",
+        "activity",
+        &serde_json::to_string(&activity_event).expect("activity serializes"),
+    )
+    .await;
+
+    let bus = EventBus::new();
+    let fresh = bus
+        .open_subscription_bounded(&storage, "t-1", 0, 256, true)
+        .await
+        .expect("bounded subscription should open");
+    assert_eq!(
+        fresh.replay.len(),
+        2,
+        "streaming noise is skipped while lightweight metadata replays"
+    );
+    assert!(matches!(
+        fresh.replay[0].event,
+        ServerEvent::ThreadResyncRequired { .. }
+    ));
+    assert!(matches!(
+        fresh.replay[1].event,
+        ServerEvent::Activity { .. }
+    ));
+    assert!(!fresh.replay_truncated);
+
+    let resumed = bus
+        .open_subscription_bounded(&storage, "t-1", 0, 256, false)
+        .await
+        .expect("unbounded-type subscription should open");
+    assert_eq!(
+        resumed.replay.len(),
+        4,
+        "a reconnect from a known cursor keeps every event type"
+    );
+
+    let activities = storage
+        .list_thread_activities("t-1")
+        .await
+        .expect("activities should be listed");
+    assert_eq!(
+        activities,
+        vec![activity],
+        "the snapshot activities are the ordered persisted timeline cards"
+    );
 }

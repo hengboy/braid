@@ -10,11 +10,11 @@ use std::process::Command;
 use braid_core::HostConfig;
 use braid_core::storage::default_data_dir;
 use serde::Serialize;
-use tauri::{AppHandle, Emitter, Manager, State, Window};
+use tauri::{AppHandle, Emitter, Manager, State, WebviewWindow};
 
 use crate::LocalHostHandle;
 
-/// Native window operations requested by the custom title bar.
+/// Native window operations requested by the custom title bar or recovery shortcuts.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum WindowAction {
     /// Minimize the window.
@@ -23,6 +23,72 @@ pub enum WindowAction {
     Maximize,
     /// Close the window.
     Close,
+    /// Reload the webview content in place.
+    Reload,
+}
+
+/// Maximum bytes retained for a single webview log message.
+const MAX_WEBVIEW_LOG_MESSAGE_BYTES: usize = 512;
+/// Maximum bytes retained for a webview log detail payload (such as a stack trace).
+const MAX_WEBVIEW_LOG_DETAIL_BYTES: usize = 4096;
+
+/// Bounded, normalized webview log level forwarded into the shell's redacted file logger.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum WebviewLogLevel {
+    Info,
+    Warn,
+    Error,
+}
+
+/// Normalize and bound a webview diagnostic message before it reaches the shell logger.
+pub fn normalize_webview_log(
+    level: &str,
+    message: &str,
+    detail: Option<&str>,
+) -> (WebviewLogLevel, String, Option<String>) {
+    let parsed_level = match level.trim().to_ascii_lowercase().as_str() {
+        "error" => WebviewLogLevel::Error,
+        "warn" | "warning" => WebviewLogLevel::Warn,
+        _ => WebviewLogLevel::Info,
+    };
+    let clean_message = truncate_utf8(message.trim(), MAX_WEBVIEW_LOG_MESSAGE_BYTES);
+    let clean_detail = detail
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+        .map(|value| truncate_utf8(value, MAX_WEBVIEW_LOG_DETAIL_BYTES));
+    (parsed_level, clean_message, clean_detail)
+}
+
+fn truncate_utf8(input: &str, max_bytes: usize) -> String {
+    if input.len() <= max_bytes {
+        return input.to_owned();
+    }
+    let mut end = max_bytes;
+    while end > 0 && !input.is_char_boundary(end) {
+        end -= 1;
+    }
+    let mut out = input[..end].to_owned();
+    out.push_str("...[truncated]");
+    out
+}
+
+/// Forward a frontend diagnostic or uncaught-error report into the redacted desktop log file.
+#[tauri::command]
+pub fn log_webview(level: String, message: String, detail: Option<String>) {
+    let (parsed, clean_message, clean_detail) =
+        normalize_webview_log(&level, &message, detail.as_deref());
+    let detail_ref = clean_detail.as_deref().unwrap_or("");
+    match parsed {
+        WebviewLogLevel::Error => {
+            tracing::error!(target: "braid.webview", detail = detail_ref, "{clean_message}");
+        }
+        WebviewLogLevel::Warn => {
+            tracing::warn!(target: "braid.webview", detail = detail_ref, "{clean_message}");
+        }
+        WebviewLogLevel::Info => {
+            tracing::info!(target: "braid.webview", detail = detail_ref, "{clean_message}");
+        }
+    }
 }
 
 /// Return the embedded host endpoint held by the shell.
@@ -128,9 +194,9 @@ pub fn reveal_in_file_manager(
     )
 }
 
-/// Apply a window control action from the custom title bar.
+/// Apply a window control action from the custom title bar or recovery shortcuts.
 #[tauri::command]
-pub fn window_control(window: Window, action: String) -> Result<(), String> {
+pub fn window_control(window: WebviewWindow, action: String) -> Result<(), String> {
     let operation = match resolve_window_action(&action)? {
         WindowAction::Minimize => window.minimize(),
         WindowAction::Maximize => {
@@ -141,6 +207,7 @@ pub fn window_control(window: Window, action: String) -> Result<(), String> {
             }
         }
         WindowAction::Close => window.close(),
+        WindowAction::Reload => window.reload(),
     };
     operation.map_err(|error| error.to_string())
 }
@@ -193,6 +260,7 @@ pub fn resolve_window_action(action: &str) -> Result<WindowAction, String> {
         "minimize" => Ok(WindowAction::Minimize),
         "maximize" => Ok(WindowAction::Maximize),
         "close" => Ok(WindowAction::Close),
+        "reload" => Ok(WindowAction::Reload),
         other => Err(format!("unsupported window action `{other}`")),
     }
 }
@@ -559,5 +627,29 @@ mod tests {
         assert_eq!(dock_badge_count(Some(1)), Some(1));
         assert_eq!(dock_badge_count(Some(7)), Some(7));
         assert_eq!(dock_badge_count(Some(u32::MAX)), Some(4_294_967_295));
+    }
+
+    #[test]
+    fn resolve_window_action_accepts_reload() {
+        assert_eq!(resolve_window_action("reload"), Ok(WindowAction::Reload));
+        assert!(resolve_window_action("unknown").is_err());
+    }
+
+    #[test]
+    fn normalize_webview_log_maps_levels_and_bounds_payloads() {
+        let (lvl, msg, detail) = normalize_webview_log("ERROR", "  boom  ", Some("   "));
+        assert_eq!(lvl, WebviewLogLevel::Error);
+        assert_eq!(msg, "boom");
+        assert_eq!(detail, None);
+
+        let long_msg = "a".repeat(MAX_WEBVIEW_LOG_MESSAGE_BYTES + 128);
+        let long_detail = "中".repeat(MAX_WEBVIEW_LOG_DETAIL_BYTES);
+        let (lvl2, msg2, detail2) = normalize_webview_log("warning", &long_msg, Some(&long_detail));
+        assert_eq!(lvl2, WebviewLogLevel::Warn);
+        assert!(msg2.ends_with("...[truncated]"));
+        assert!(msg2.len() <= MAX_WEBVIEW_LOG_MESSAGE_BYTES + "...[truncated]".len());
+        let detail2 = detail2.expect("detail retained");
+        assert!(detail2.ends_with("...[truncated]"));
+        assert!(detail2.len() <= MAX_WEBVIEW_LOG_DETAIL_BYTES + "...[truncated]".len());
     }
 }

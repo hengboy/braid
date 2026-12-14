@@ -5,7 +5,7 @@ use serde_json::Value;
 use ts_rs::TS;
 
 use crate::domain::{
-    ActionApproval, ActionApprovalOutcome, Approval, ApprovalDecision, DeliveryIntent,
+    ActionApproval, ActionApprovalOutcome, Activity, Approval, ApprovalDecision, DeliveryIntent,
     DispatchMode, InteractionMode, PermissionMode, RestoreMode, ServerEvent, SubagentItem,
     SubagentRun, SubagentSummary, Thread, ToolCallProgress, Turn, TurnItem, UserMessage,
     WorkspaceMode,
@@ -741,6 +741,12 @@ pub struct ThreadSubscribeResult {
     pub attachments: Vec<AttachmentInfo>,
     #[serde(default)]
     pub subagents: Vec<SubagentSummary>,
+    /// Persisted timeline cards of the thread, ordered by their stream sequence.
+    #[serde(default)]
+    pub activities: Vec<Activity>,
+    /// Whether the replayed event window was cut on its oldest end by the transport's bound.
+    #[serde(default)]
+    pub replay_truncated: bool,
 }
 
 /// The authoritative run and the ordered items of one subagent.

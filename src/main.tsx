@@ -13,15 +13,101 @@ import type {
 import { StrictMode, useCallback, useSyncExternalStore } from "react";
 import { createRoot } from "react-dom/client";
 import { App, type AppHostManager, type BraidClient } from "./app/App";
+import {
+  FatalShell,
+  formatErrorDetails,
+  reportWorkbenchError,
+  WorkbenchErrorBoundary,
+} from "./app/ErrorBoundary";
+import { createEventBatcher } from "./app/event-batcher";
 import { AppProviders } from "./app/providers";
 import { ApprovalPopover } from "./features/approval-popover";
 import type { HostConnectionStatus, HostSwitcherHost } from "./features/hosts";
 import { initializeTheme, ThemeProvider } from "./lib/theme";
-import { getPlatform } from "./platform";
+import { getPlatform, type Platform } from "./platform";
 import "./index.css";
 
 /** Delay between latency probes of one pooled host. */
 const LATENCY_PROBE_INTERVAL_MS = 30_000;
+/**
+ * Maximum time first paint waits for initial local hydration before mounting
+ * the workbench anyway so a slow host never leaves `#root` blank.
+ */
+const LOCAL_HYDRATION_TIMEOUT_MS = 3_000;
+
+function reloadSurface(
+  platform?: Pick<Platform, "windowControl"> | null,
+): void {
+  if (platform?.windowControl) {
+    void platform.windowControl("reload").catch(() => {
+      if (typeof window !== "undefined") {
+        window.location.reload();
+      }
+    });
+    return;
+  }
+  if (typeof window !== "undefined") {
+    window.location.reload();
+  }
+}
+
+function renderFatalFallback(
+  platform: Pick<Platform, "logWebview" | "windowControl"> | null | undefined,
+  source: string,
+  error: unknown,
+): void {
+  reportWorkbenchError(platform, source, error);
+  const container = document.getElementById("root");
+  if (!container) {
+    return;
+  }
+  const { message, detail } = formatErrorDetails(error);
+  createRoot(container).render(
+    <ThemeProvider>
+      <FatalShell
+        title="Braid failed to start"
+        message={message}
+        detail={detail}
+        onReload={() => reloadSurface(platform)}
+      />
+    </ThemeProvider>,
+  );
+}
+
+let globalHandlersInstalled = false;
+
+function installGlobalRecoveryHandlers(platform: Platform): void {
+  if (globalHandlersInstalled || typeof window === "undefined") {
+    return;
+  }
+  globalHandlersInstalled = true;
+  window.addEventListener("error", (event) => {
+    reportWorkbenchError(
+      platform,
+      "window.error",
+      event.error ?? event.message,
+      event.filename
+        ? `${event.filename}:${event.lineno}:${event.colno}`
+        : undefined,
+    );
+  });
+  window.addEventListener("unhandledrejection", (event) => {
+    reportWorkbenchError(platform, "window.unhandledrejection", event.reason);
+  });
+  if (platform.mode === "tauri") {
+    window.addEventListener("keydown", (event) => {
+      if (
+        (event.metaKey || event.ctrlKey) &&
+        !event.altKey &&
+        !event.shiftKey &&
+        event.key.toLowerCase() === "r"
+      ) {
+        event.preventDefault();
+        reloadSurface(platform);
+      }
+    });
+  }
+}
 
 // Applied before React mounts so the first paint already uses the stored theme.
 initializeTheme();
@@ -223,10 +309,18 @@ async function bootstrap(): Promise<void> {
       },
       subscribeThread: async (threadId) => {
         activeThreadId = threadId;
-        return rpc.subscribeThread(
-          threadId,
-          store.getState().hosts[hostId]?.lastSeqByThread[threadId] ?? 0,
-        );
+        const lastSeq =
+          store.getState().hosts[hostId]?.lastSeqByThread[threadId] ?? 0;
+        const snapshot = (await rpc.subscribeThread(threadId, lastSeq)) as
+          | ThreadSubscribeResult
+          | undefined;
+        // A bounded replay can drop events between the client's cursor and the window the host
+        // kept, so the truncated snapshot is applied as an authoritative reset instead of an
+        // incremental merge. It is idempotent with the workbench's own `applySnapshot`.
+        if (lastSeq > 0 && snapshot?.thread && snapshot.replay_truncated) {
+          store.applySnapshot(hostId, threadId, snapshot);
+        }
+        return snapshot;
       },
       reconnect: async () => {
         const descriptor = await rpc.connect();
@@ -241,6 +335,10 @@ async function bootstrap(): Promise<void> {
       ptyToken: connection.token,
     };
 
+    const eventBatcher = createEventBatcher((batch) => {
+      store.applyEvents(hostId, batch);
+    });
+
     // Every pooled host feeds its own store slice, so an inactive peer's
     // events never reach the active host's thread, turn or approval views.
     const disposers: Array<() => void> = [
@@ -250,8 +348,9 @@ async function bootstrap(): Promise<void> {
           stream_id: frame.stream_id,
           event: frame.event,
         };
-        store.applyEvent(hostId, envelope);
+        eventBatcher.push(envelope);
       }),
+      () => eventBatcher.dispose(),
       rpc.onStatus((status) => {
         if (status !== "connected") {
           return;
@@ -409,34 +508,63 @@ async function bootstrap(): Promise<void> {
 
   manager.onUpdate(syncClients);
   syncClients();
-  // Only the local host's committed rows are awaited: the workbench then paints
-  // with real project and thread content, while a remote peer settles behind it.
+  // Only the local host's committed rows are awaited, bounded by a timeout so
+  // a slow or stuck host never blocks first paint indefinitely.
   const localHydration = hydrations.get(localHostId);
   if (localHydration) {
-    await localHydration;
+    await Promise.race([
+      localHydration,
+      new Promise<void>((resolve) => {
+        setTimeout(resolve, LOCAL_HYDRATION_TIMEOUT_MS);
+      }),
+    ]);
   }
+
+  installGlobalRecoveryHandlers(platform);
+  const handleReload = () => reloadSurface(platform);
 
   createRoot(container).render(
     <StrictMode>
       <ThemeProvider>
-        <AppProviders>
-          <Workbench
-            manager={manager}
-            clientFor={clientFor}
-            adapter={adapter}
-          />
-        </AppProviders>
+        <WorkbenchErrorBoundary
+          onReload={handleReload}
+          onError={(error, info) => {
+            reportWorkbenchError(
+              platform,
+              "react.render",
+              error,
+              info.componentStack ?? undefined,
+            );
+          }}
+        >
+          <AppProviders>
+            <Workbench
+              manager={manager}
+              clientFor={clientFor}
+              adapter={adapter}
+            />
+          </AppProviders>
+        </WorkbenchErrorBoundary>
       </ThemeProvider>
     </StrictMode>,
   );
 
   // The workbench is already mounted against the local host, so a slow or
   // unreachable peer delays only its own row and never the first paint.
-  void manager.start();
+  void manager.start().catch((error) => {
+    reportWorkbenchError(platform, "host_manager.start", error);
+  });
 }
 
 // The approval reminder window is a surface of its own: it never connects a
 // host or builds the pool, so it is routed before the workbench bootstraps.
-if (!bootstrapApprovalPopover()) {
-  void bootstrap();
+try {
+  if (!bootstrapApprovalPopover()) {
+    void bootstrap().catch(async (error) => {
+      const platform = await getPlatform().catch(() => null);
+      renderFatalFallback(platform, "bootstrap", error);
+    });
+  }
+} catch (error) {
+  renderFatalFallback(null, "bootstrap.popover", error);
 }

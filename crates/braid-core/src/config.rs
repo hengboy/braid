@@ -21,6 +21,23 @@ const CONFIG_FILE: &str = "config.toml";
 /// Subdirectory of the host data directory that holds isolated worktrees.
 const WORKTREES_DIR: &str = "worktrees";
 
+/// What the managed OpenCode server may do with the user's configured MCP servers.
+///
+/// Every local command server is a separate `npx` process that the server starts once per
+/// directory, so the default keeps the remote servers a user configured while dropping the local
+/// fan-out.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, serde::Deserialize, serde::Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum OpenCodeMcpPolicy {
+    /// Disable every local command server and keep every remote server.
+    #[default]
+    RemoteOnly,
+    /// Start the managed server with the user's own MCP configuration untouched.
+    Inherit,
+    /// Disable every configured MCP server.
+    Off,
+}
+
 /// One ACP agent the host may launch.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct AcpAgentConfig {
@@ -80,6 +97,8 @@ pub struct HostConfig {
     pub acp_registry_url: Option<String>,
     /// OpenCode server the host may talk to instead of spawning the CLI.
     pub opencode_server_url: Option<String>,
+    /// MCP fan-out policy of a managed OpenCode server.
+    pub opencode_mcp: OpenCodeMcpPolicy,
     /// ACP agents configured for this host.
     pub acp_agents: Vec<AcpAgentConfig>,
     /// Whether the Claude SDK bridge integration is enabled.
@@ -121,6 +140,7 @@ impl Default for HostConfig {
             projects_directory,
             acp_registry_url: None,
             opencode_server_url: None,
+            opencode_mcp: OpenCodeMcpPolicy::default(),
             acp_agents: Vec::new(),
             sdk_bridge_enabled: false,
             sdk_bridge_path: None,
@@ -339,6 +359,8 @@ impl HostConfig {
 
         config.acp_registry_url = optional_string(path, table, "acp_registry_url")?;
         config.opencode_server_url = optional_string(path, table, "opencode_server_url")?;
+        config.opencode_mcp =
+            optional_mcp_policy(path, table, "opencode_mcp")?.unwrap_or(defaults.opencode_mcp);
         config.acp_agents = parse_acp_agents(path, table)?;
         config.sdk_bridge_enabled = optional_bool(path, table, "sdk_bridge_enabled")?
             .unwrap_or(defaults.sdk_bridge_enabled);
@@ -531,6 +553,27 @@ fn optional_bool(path: &Path, table: &Table, key: &str) -> Result<Option<bool>, 
     }
 }
 
+/// Read the `opencode_mcp` policy, rejecting an unknown document string.
+fn optional_mcp_policy(
+    path: &Path,
+    table: &Table,
+    key: &str,
+) -> Result<Option<OpenCodeMcpPolicy>, CoreError> {
+    let Some(value) = table.get(key) else {
+        return Ok(None);
+    };
+    value
+        .clone()
+        .try_into::<OpenCodeMcpPolicy>()
+        .map(Some)
+        .map_err(|_| {
+            invalid(
+                path,
+                &format!("key `{key}` must be one of `remote_only`, `inherit` or `off`"),
+            )
+        })
+}
+
 /// Read the `[[acp_agents]]` array, rejecting an entry that lacks `id`, `command` or well-typed
 /// `args`. Unknown entry keys are ignored so a newer config file stays readable.
 fn parse_acp_agents(path: &Path, table: &Table) -> Result<Vec<AcpAgentConfig>, CoreError> {
@@ -640,4 +683,56 @@ fn positive_integer(path: &Path, table: &Table, key: &str, default: u64) -> Resu
 
 fn invalid(path: &Path, reason: &str) -> CoreError {
     CoreError::InvalidInput(format!("invalid host config {}: {reason}", path.display()))
+}
+
+#[cfg(test)]
+mod tests {
+    use std::path::PathBuf;
+
+    use super::{HostConfig, OpenCodeMcpPolicy};
+
+    /// Writes `contents` as the host config of a fresh data directory and loads it back.
+    fn load(contents: &str) -> HostConfig {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path: PathBuf = dir.path().join("config.toml");
+        std::fs::write(&path, contents).expect("write config");
+        HostConfig::load_from(&path).expect("config should load")
+    }
+
+    #[test]
+    fn opencode_mcp_defaults_to_remote_only() {
+        assert_eq!(
+            HostConfig::default().opencode_mcp,
+            OpenCodeMcpPolicy::RemoteOnly
+        );
+        assert_eq!(
+            load("").opencode_mcp,
+            OpenCodeMcpPolicy::RemoteOnly,
+            "an absent key must keep the remote-only default"
+        );
+    }
+
+    #[test]
+    fn opencode_mcp_parses_every_documented_value() {
+        for (document, expected) in [
+            ("remote_only", OpenCodeMcpPolicy::RemoteOnly),
+            ("inherit", OpenCodeMcpPolicy::Inherit),
+            ("off", OpenCodeMcpPolicy::Off),
+        ] {
+            let config = load(&format!("opencode_mcp = \"{document}\"\n"));
+            assert_eq!(config.opencode_mcp, expected, "`{document}` must parse");
+        }
+    }
+
+    #[test]
+    fn opencode_mcp_rejects_an_unknown_value() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("config.toml");
+        std::fs::write(&path, "opencode_mcp = \"everywhere\"\n").expect("write config");
+        let error = HostConfig::load_from(&path).expect_err("unknown policy must fail startup");
+        assert!(
+            error.to_string().contains("opencode_mcp"),
+            "the error must name the rejected key: {error}"
+        );
+    }
 }

@@ -36,6 +36,11 @@ use crate::state::ServerState;
 
 /// Capacity of the per-connection outbound frame queue.
 const OUTBOUND_CAPACITY: usize = 512;
+/// Largest committed-event window one `thread.subscribe` replays.
+///
+/// The snapshot already carries the authoritative turns, subagents, hot state and activities, so a
+/// long thread answers with its newest events instead of its whole history.
+const MAX_WS_REPLAY_EVENTS: usize = 256;
 /// Coalescing window applied to live events so one burst costs one wakeup and one write.
 const LIVE_COALESCE: std::time::Duration = std::time::Duration::from_millis(10);
 
@@ -486,10 +491,37 @@ async fn open_subscription(
         .get_thread(&params.thread_id)
         .await?
         .ok_or(CoreError::NotFound)?;
-    let live = state
-        .runtime
-        .bus()
-        .open_subscription(&state.storage, &params.thread_id, params.last_seq)
+    let live = if params.last_seq == 0 {
+        // A fresh subscribe already receives the authoritative turns, subagents, hot state and
+        // activities, so replaying every past child-run delta and tool progress would only add
+        // bulk. A reconnect from a known cursor keeps every event type but still bounds the window.
+        state
+            .runtime
+            .bus()
+            .open_subscription_bounded(
+                &state.storage,
+                &params.thread_id,
+                0,
+                MAX_WS_REPLAY_EVENTS,
+                true,
+            )
+            .await?
+    } else {
+        state
+            .runtime
+            .bus()
+            .open_subscription_bounded(
+                &state.storage,
+                &params.thread_id,
+                params.last_seq,
+                MAX_WS_REPLAY_EVENTS,
+                false,
+            )
+            .await?
+    };
+    let activities = state
+        .storage
+        .list_thread_activities(&params.thread_id)
         .await?;
     let turns = state.storage.list_turns(&params.thread_id).await?;
     let queued_turns = state.storage.list_queued_turns(&params.thread_id).await?;
@@ -535,6 +567,8 @@ async fn open_subscription(
         action_approvals,
         attachments,
         subagents,
+        activities,
+        replay_truncated: live.replay_truncated,
     };
     // The hidden "No Project" space runs in a shared scratch root, so its threads never attach a
     // workspace watcher for that root.

@@ -3204,6 +3204,8 @@ describe("Step 8 arrangement on the active host", () => {
       action_approvals: [],
       attachments: [],
       subagents: [],
+      activities: [],
+      replay_truncated: false,
       committed_seq: 1,
       hot: null,
     });

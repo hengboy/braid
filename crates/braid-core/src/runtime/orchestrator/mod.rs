@@ -220,6 +220,10 @@ impl Runtime {
             checkpoint_max_file_bytes: config.checkpoint_max_file_bytes,
             checkpoint_max_untracked: config.checkpoint_max_untracked,
             lightweight_generation_timeout: config.lightweight_generation_timeout,
+            resume_semaphore: Arc::new(tokio::sync::Semaphore::new(
+                config.resume_max_concurrency.max(1),
+            )),
+            resume_budget: config.resume_budget,
             resume_tasks: std::sync::Mutex::new(Vec::new()),
         };
         tokio::spawn(async move { actor.run(rx).await });
@@ -413,6 +417,8 @@ impl RuntimeHandle {
             .map(|record| crate::storage::attachment_to_wire(record, thread_id))
             .collect();
         let subagents = self.storage.list_subagent_summaries(thread_id).await?;
+        let activities = self.storage.list_thread_activities(thread_id).await?;
+        let replay_truncated = subscription.replay_truncated;
         let mut approvals = subscription.approvals;
         for approval in self.storage.list_pending_approvals(thread_id).await? {
             if !approvals
@@ -432,6 +438,8 @@ impl RuntimeHandle {
             action_approvals,
             attachments,
             subagents,
+            activities,
+            replay_truncated,
         })
     }
 
@@ -834,6 +842,10 @@ struct Actor {
     checkpoint_max_file_bytes: u64,
     checkpoint_max_untracked: u64,
     lightweight_generation_timeout: Duration,
+    /// Bounds how many startup-resumed dispatches reach their provider at once.
+    resume_semaphore: Arc<tokio::sync::Semaphore>,
+    /// Largest number of interrupted turns one startup pass resumes.
+    resume_budget: usize,
     /// Background dispatches of startup-resumed turns, drained before shutdown replies.
     resume_tasks: std::sync::Mutex<Vec<tokio::task::JoinHandle<()>>>,
 }
@@ -1578,8 +1590,20 @@ impl Actor {
     ///
     /// Each turn is reset and announced in its own committed transaction, then dispatched in a
     /// background task so a slow provider start never delays host bind or the serial command path.
+    /// The plan and its commit stay serial, and only the provider dispatch is throttled: the first
+    /// `resume_budget` candidates are restarted and a turn beyond the budget keeps `interrupted`.
     async fn resume_interrupted_turns(&self) -> Result<usize, CoreError> {
         let candidates = self.storage.list_latest_interrupted_turns().await?;
+        let offered = candidates.len();
+        let candidates: Vec<(String, String)> =
+            candidates.into_iter().take(self.resume_budget).collect();
+        if candidates.len() < offered {
+            tracing::info!(
+                skipped = offered - candidates.len(),
+                budget = self.resume_budget,
+                "startup resume budget left interrupted turns for manual recovery"
+            );
+        }
         let mut resumed = 0usize;
         for (thread_id, turn_id) in candidates {
             let now = crate::now_ms();
@@ -1620,7 +1644,12 @@ impl Actor {
                 };
                 debug_assert!(handoff.is_none());
                 let supervisor = self.supervisor.clone();
+                let semaphore = self.resume_semaphore.clone();
                 let handle = tokio::spawn(async move {
+                    // The permit lives for the whole dispatch and is released when this task ends.
+                    let Ok(_permit) = semaphore.acquire_owned().await else {
+                        return;
+                    };
                     if let Err(error) = supervisor.dispatch(&thread, &turn, cwd).await {
                         tracing::warn!(
                             turn_id = %turn.turn_id,

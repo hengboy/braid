@@ -161,6 +161,8 @@ describe("Braid workbench app flow — part 4", () => {
         action_approvals: [],
         attachments: [],
         subagents: [],
+        activities: [],
+        replay_truncated: false,
         committed_seq: 2,
         hot: null,
       });
@@ -210,6 +212,8 @@ describe("Braid workbench app flow — part 4", () => {
         action_approvals: [],
         attachments: [],
         subagents: [],
+        activities: [],
+        replay_truncated: false,
         committed_seq: 2,
         hot: null,
       });
@@ -230,6 +234,8 @@ describe("Braid workbench app flow — part 4", () => {
         action_approvals: [],
         attachments: [],
         subagents: [],
+        activities: [],
+        replay_truncated: false,
         committed_seq: 3,
         hot: null,
       });

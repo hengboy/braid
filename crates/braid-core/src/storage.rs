@@ -6,11 +6,12 @@ use std::time::Duration;
 
 use async_trait::async_trait;
 use braid_protocol::domain::{
-    ActionApproval, ActionApprovalOutcome, ActionApprovalStatus, Approval, ApprovalDecision,
-    ApprovalKind, ApprovalRequest, ApprovalStatus, CheckpointKind, InteractionMode, PermissionMode,
-    Project, QuickActionCommand, ServerEvent, SubagentCapabilities, SubagentItem, SubagentItemKind,
-    SubagentRun, SubagentStatus, SubagentSummary, Thread, ThreadStatus, ToolCallProgress, Turn,
-    TurnItem, TurnStatus, TurnUsage, UserMessage, Workspace, WorkspaceKind, WorkspaceStatus,
+    ActionApproval, ActionApprovalOutcome, ActionApprovalStatus, Activity, Approval,
+    ApprovalDecision, ApprovalKind, ApprovalRequest, ApprovalStatus, CheckpointKind,
+    InteractionMode, PermissionMode, Project, QuickActionCommand, ServerEvent,
+    SubagentCapabilities, SubagentItem, SubagentItemKind, SubagentRun, SubagentStatus,
+    SubagentSummary, Thread, ThreadStatus, ToolCallProgress, Turn, TurnItem, TurnStatus, TurnUsage,
+    UserMessage, Workspace, WorkspaceKind, WorkspaceStatus,
 };
 use braid_protocol::http::{
     AttachmentInfo, ThreadMatchKind, ThreadSearchResponse, ThreadSearchResult, UsageGroup,
@@ -95,6 +96,10 @@ const DAY_MS: i64 = 24 * 60 * 60 * 1_000;
 const ATTACHMENT_ORPHAN_AGE_MS: i64 = DAY_MS;
 /// Grace window protecting blobs written by a turn that has not persisted its outputs yet.
 const BLOB_SPILL_GRACE_MS: i64 = DAY_MS;
+/// Default age after which historical streaming noise of an idle thread becomes collectable.
+const STREAMING_EVENT_MAX_AGE_DAYS: u64 = 7;
+/// Rows one maintenance pass may prune, bounding the single-writer transaction.
+const STREAMING_EVENT_PRUNE_LIMIT: i64 = 5_000;
 
 /// Configuration of a [`Storage`] instance.
 #[derive(Clone, Debug)]
@@ -163,6 +168,8 @@ pub struct MaintenanceReport {
     pub attachments_purged: u64,
     /// Number of blob files deleted because nothing referenced them.
     pub blobs_purged: u64,
+    /// Number of historical streaming-noise events deleted from idle threads.
+    pub streaming_events_purged: u64,
 }
 
 /// A persisted checkpoint snapshot, including whether it is a turn or pre-rollback baseline.
@@ -673,22 +680,61 @@ impl Storage {
         Ok(())
     }
 
-    /// Checkpoint the WAL, prune expired receipts and collect orphaned attachments and blobs.
+    /// Checkpoint the WAL, prune expired receipts and old streaming noise, then collect orphaned
+    /// attachments and blobs.
     ///
     /// An attachment row is collectable when it lost its thread binding or is older than 24 hours
     /// and no queued or completed user message refers to it. A blob file is deleted only when
     /// neither an attachment row nor a persisted assistant answer still addresses its digest.
     pub async fn maintenance(&self) -> Result<MaintenanceReport, CoreError> {
         self.wal_checkpoint_passive().await?;
-        let receipts_purged = self.purge_expired_receipts(crate::now_ms()).await?;
-        let attachments_purged = self.purge_orphan_attachments(crate::now_ms()).await?;
+        let now_ms = crate::now_ms();
+        let receipts_purged = self.purge_expired_receipts(now_ms).await?;
+        let streaming_events_purged = self
+            .prune_old_streaming_events(now_ms, STREAMING_EVENT_MAX_AGE_DAYS)
+            .await?;
+        let attachments_purged = self.purge_orphan_attachments(now_ms).await?;
         let blobs_purged = self.purge_unreferenced_blobs().await?;
         Ok(MaintenanceReport {
             receipts_purged,
             checkpoint_ran: true,
             attachments_purged,
             blobs_purged,
+            streaming_events_purged,
         })
+    }
+
+    /// Delete old streaming-noise events of threads that are not actively running.
+    ///
+    /// Only `subagent_delta` and `tool_progress` rows older than `max_age_days` are collectable,
+    /// and only when their thread is not in an active run: a live run keeps its deltas because
+    /// hot-state resume and the open subscription may still read them. One call deletes at most
+    /// [`STREAMING_EVENT_PRUNE_LIMIT`] rows so maintenance cannot hold the single writer for long.
+    ///
+    /// `proj_threads.last_event_seq` is never touched. Pruning leaves seq gaps, and the watermark
+    /// stays a monotonic resume cursor rather than a row count.
+    pub async fn prune_old_streaming_events(
+        &self,
+        now_ms: i64,
+        max_age_days: u64,
+    ) -> Result<u64, CoreError> {
+        let max_age_ms = (max_age_days as i64).saturating_mul(DAY_MS);
+        let cutoff = now_ms.saturating_sub(max_age_ms);
+        let result = sqlx::query(
+            "DELETE FROM events WHERE seq IN (\
+                 SELECT e.seq FROM events e \
+                 JOIN proj_threads t ON e.stream_id = 'thread:' || t.thread_id \
+                 WHERE e.event_type IN ('subagent_delta', 'tool_progress') \
+                   AND e.created_at < ? \
+                   AND t.status NOT IN ('working', 'running', 'waiting_approval', 'preparing') \
+                 ORDER BY e.seq LIMIT ?\
+             )",
+        )
+        .bind(cutoff)
+        .bind(STREAMING_EVENT_PRUNE_LIMIT)
+        .execute(&self.write_pool)
+        .await?;
+        Ok(result.rows_affected())
     }
 
     /// Delete attachment rows that no user message still refers to and that are orphaned.
@@ -2086,6 +2132,87 @@ impl Storage {
             });
         }
         Ok(events)
+    }
+
+    /// Timeline cards of a thread, ordered by their committed stream sequence.
+    ///
+    /// An activity is persisted as an `activity` event row, so reading the thread's stream is the
+    /// authoritative activity history a subscription snapshot can merge without a second table.
+    pub async fn list_thread_activities(
+        &self,
+        thread_id: &str,
+    ) -> Result<Vec<Activity>, CoreError> {
+        let rows = self
+            .fetch_all_read(
+                sqlx::query(
+                    "SELECT payload_json FROM events \
+                     WHERE stream_id = ? AND event_type = 'activity' ORDER BY seq",
+                )
+                .bind(thread_stream_id(thread_id)),
+            )
+            .await?;
+        let mut activities = Vec::with_capacity(rows.len());
+        for row in &rows {
+            let payload_json: String = row.try_get("payload_json")?;
+            if let ServerEvent::Activity { activity } =
+                serde_json::from_str::<ServerEvent>(&payload_json)?
+            {
+                activities.push(activity);
+            }
+        }
+        Ok(activities)
+    }
+
+    /// The newest committed events of `stream_id` in `(after_seq, upto_seq]`, up to `limit` rows.
+    ///
+    /// The rows are read newest first so the bound keeps the events closest to the current state
+    /// instead of the oldest ones, then returned in ascending sequence order. The flag reports that
+    /// older events were dropped, so a caller can tell a complete replay from a windowed one.
+    /// Event types named in `exclude_event_types` are skipped before the bound applies.
+    pub async fn events_after_bounded(
+        &self,
+        stream_id: &str,
+        after_seq: i64,
+        upto_seq: i64,
+        limit: usize,
+        exclude_event_types: &[&str],
+    ) -> Result<(Vec<EventEnvelope>, bool), CoreError> {
+        let mut sql = String::from(
+            "SELECT seq, stream_id, payload_json FROM events \
+             WHERE stream_id = ? AND seq > ? AND seq <= ?",
+        );
+        if !exclude_event_types.is_empty() {
+            sql.push_str(" AND event_type NOT IN (");
+            for index in 0..exclude_event_types.len() {
+                if index > 0 {
+                    sql.push_str(", ");
+                }
+                sql.push('?');
+            }
+            sql.push(')');
+        }
+        sql.push_str(" ORDER BY seq DESC LIMIT ?");
+        let mut query = sqlx::query(AssertSqlSafe(sql))
+            .bind(stream_id)
+            .bind(after_seq)
+            .bind(upto_seq);
+        for event_type in exclude_event_types {
+            query = query.bind(*event_type);
+        }
+        let fetch = i64::try_from(limit.saturating_add(1)).unwrap_or(i64::MAX);
+        let rows = self.fetch_all_read(query.bind(fetch)).await?;
+        let truncated = rows.len() > limit;
+        let mut events = Vec::with_capacity(rows.len().min(limit));
+        for row in rows.iter().take(limit) {
+            let payload_json: String = row.try_get("payload_json")?;
+            events.push(EventEnvelope {
+                seq: row.try_get("seq")?,
+                stream_id: row.try_get("stream_id")?,
+                event: serde_json::from_str::<ServerEvent>(&payload_json)?,
+            });
+        }
+        events.reverse();
+        Ok((events, truncated))
     }
 
     /// Result data stored for an already accepted command, if any.

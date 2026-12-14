@@ -16,6 +16,7 @@ use axum::response::{IntoResponse, Response};
 use axum::routing::{get, patch, post};
 use axum::{Json, Router};
 use braid_adapters::opencode::OpenCodeAdapter;
+use braid_core::config::OpenCodeMcpPolicy;
 use braid_core::ports::{
     NormalizedAgentEvent, ProviderAdapter, ResolvedAttachment, TurnContext, UserInputAnswers,
 };
@@ -1450,7 +1451,7 @@ async fn fork_returns_new_session_and_cancel_posts_interrupt_without_completion(
 
 #[cfg(unix)]
 #[tokio::test]
-async fn managed_mode_parses_stdout_and_close_session_terminates_child() {
+async fn managed_mode_parses_stdout_and_close_session_keeps_the_shared_child() {
     let dir = tempfile::tempdir().expect("tempdir");
     let server = start_mock(
         "managed-pass",
@@ -1477,7 +1478,9 @@ while :; do sleep 1; done
     std::fs::set_permissions(&executable, std::fs::Permissions::from_mode(0o755))
         .expect("make fake executable runnable");
 
-    let adapter = OpenCodeAdapter::new().with_executable(executable);
+    let adapter = OpenCodeAdapter::new()
+        .with_executable(executable)
+        .with_idle_reap_secs(Duration::from_millis(50));
     let (tx, mut rx) = mpsc::channel(64);
     adapter
         .start_turn(ctx(dir.path(), None), tx)
@@ -1512,13 +1515,16 @@ while :; do sleep 1; done
         .close_session(&session_id)
         .await
         .expect("close managed session");
-    tokio::time::timeout(Duration::from_secs(2), async {
-        while !marker.exists() {
-            tokio::time::sleep(Duration::from_millis(20)).await;
-        }
-    })
-    .await
-    .expect("child should terminate and write the marker within 2s");
+    assert!(
+        !marker.exists(),
+        "closing one session must keep the shared managed child alive: {} appeared",
+        marker.display()
+    );
+
+    // The released session leaves no active turn, so the idle reaper owns the child from here.
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    adapter.reap_idle_processes().await;
+    wait_for_marker(&marker).await;
 }
 
 /// Writes an executable fake `opencode serve` that traps TERM/INT into `marker`, announces the mock
@@ -1685,7 +1691,14 @@ async fn active_turn_is_not_reaped() {
         .close_session(&session)
         .await
         .expect("close the managed session");
-    // The explicit close still terminates the shared child, proving cleanup works after cancel.
+    assert!(
+        !marker.exists(),
+        "closing the session must keep the shared child alive: {} appeared",
+        marker.display()
+    );
+    // Only the idle reaper stops a server that no session holds any more.
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    adapter.reap_idle_processes().await;
     wait_for_marker(&marker).await;
 }
 
@@ -1757,8 +1770,9 @@ async fn turn_after_reap_respawns_managed_server() {
         spawn_log.display()
     );
 
-    // Cleanup: terminate the second managed child.
-    let _ = adapter.close_session("session-1").await;
+    // Cleanup: dropping the adapter terminates the second managed child immediately.
+    drop(adapter);
+    wait_for_marker(&marker).await;
 }
 
 /// Writes a fake `opencode serve` that sleeps before announcing, so a managed spawn still waits for
@@ -1878,7 +1892,7 @@ async fn reaper_does_not_kill_a_server_while_a_turn_is_starting() {
         "the reaper killed the server of a turn that was still spawning"
     );
 
-    let _ = adapter.close_session("session-1").await;
+    drop(adapter);
 }
 
 // F3: a fork that arrives after the managed server was reaped must lazily respawn it instead of
@@ -1942,8 +1956,8 @@ async fn fork_after_reap_respawns_managed_server() {
         spawn_log.display()
     );
 
-    // Cleanup: terminate the respawned managed child.
-    let _ = adapter.close_session("session-1").await;
+    // Cleanup: dropping the adapter terminates the respawned managed child.
+    drop(adapter);
 }
 
 #[tokio::test]
@@ -2455,9 +2469,9 @@ async fn catalog_without_enabled_models_falls_back_to_neutral_default() {
 
 #[cfg(unix)]
 #[tokio::test]
-async fn managed_server_catalog_discovery_without_attached_url() {
+async fn discovery_does_not_start_a_managed_server_before_the_first_turn() {
     let dir = tempfile::tempdir().expect("tempdir");
-    let server = start_mock("managed-pass", vec![], "recovered final").await;
+    let server = start_mock("managed-pass", succeeded_script(), "recovered final").await;
     server
         .set_catalog(json!({
             "data": [
@@ -2465,43 +2479,78 @@ async fn managed_server_catalog_discovery_without_attached_url() {
             ]
         }))
         .await;
-    let executable: PathBuf = dir.path().join("fake-opencode-catalog.sh");
-    let script = format!(
-        r#"#!/bin/sh
-printf 'server listening on {url}\n'
-printf 'server password managed-pass\n'
-while :; do sleep 1; done
-"#,
-        url = server.url.clone(),
+    let spawn_log = dir.path().join("spawns.log");
+    let executable = write_fake_managed_script(
+        dir.path(),
+        "fake-opencode-catalog.sh",
+        "managed-pass",
+        &server.url,
+        &dir.path().join("marker"),
+        Some(&spawn_log),
     );
-    std::fs::write(&executable, script).expect("write fake managed executable");
-    std::fs::set_permissions(&executable, std::fs::Permissions::from_mode(0o755))
-        .expect("make fake executable runnable");
 
-    let adapter = OpenCodeAdapter::new().with_executable(executable);
-    let models = adapter.list_models().await;
-    // Terminate the announced managed child whether or not the assertion below succeeds.
-    let _ = adapter.close_session("discovery").await;
-    let models = models.expect("managed discovery should list models");
+    let adapter = OpenCodeAdapter::new()
+        .with_executable(executable)
+        .with_idle_reap_secs(Duration::from_millis(50));
 
+    // Discovery with no running server must answer the fallback catalog instead of paying for a
+    // full server start (and its MCP fan-out) before any turn exists.
+    let before = adapter.list_models().await.expect("fallback discovery");
     assert_eq!(
-        models.len(),
+        before.len(),
         1,
-        "managed discovery should return the server catalog: {models:?}"
+        "a lazy discovery returns exactly the fallback descriptor: {before:?}"
     );
     assert_eq!(
-        models[0].model_id, "gateway/deepseek-v4.1-flash",
-        "managed discovery should expose the provider-qualified catalog id: {models:?}"
+        before[0].model_id, "opencode/default",
+        "a lazy discovery returns the neutral fallback: {before:?}"
+    );
+    assert!(
+        !spawn_log.exists(),
+        "discovery must not spawn a managed child before the first turn: {} exists",
+        spawn_log.display()
+    );
+
+    // The first turn starts the shared server, and a later discovery reads its real catalog.
+    let (tx, mut rx) = mpsc::channel(64);
+    adapter
+        .start_turn(ctx(dir.path(), None), tx)
+        .await
+        .expect("start managed turn");
+    let events = collect_to_completion(&mut rx).await;
+    assert!(
+        events
+            .iter()
+            .any(|event| matches!(event, NormalizedAgentEvent::TurnCompleted { .. })),
+        "the first managed turn did not complete: {events:?}"
+    );
+
+    let after = adapter.list_models().await.expect("catalog discovery");
+    assert_eq!(
+        after
+            .iter()
+            .map(|model| model.model_id.as_str())
+            .collect::<Vec<_>>(),
+        vec!["gateway/deepseek-v4.1-flash"],
+        "a running managed server serves its catalog: {after:?}"
     );
     assert_eq!(
-        models[0].display_name, "DeepSeek V4.1 Flash (latest)",
-        "managed discovery should preserve the display name: {models:?}"
-    );
-    assert_eq!(
-        models[0].reasoning_efforts,
+        after[0].reasoning_efforts,
         vec!["high", "low", "max"],
-        "managed discovery should preserve variant ids in order: {models:?}"
+        "managed discovery should preserve variant ids in order: {after:?}"
     );
+
+    let spawn_count = std::fs::read_to_string(&spawn_log)
+        .map(|log| log.lines().filter(|line| *line == "spawn").count())
+        .unwrap_or(0);
+    assert_eq!(
+        spawn_count,
+        1,
+        "exactly one managed child may be started: {} held {spawn_count} entries",
+        spawn_log.display()
+    );
+
+    drop(adapter);
 }
 
 fn recorded_json(request: &Recorded) -> Value {
@@ -5062,5 +5111,386 @@ async fn foreign_session_frames_do_not_postpone_the_wake_grace() {
             .iter()
             .any(|event| matches!(event, NormalizedAgentEvent::TurnFailed { .. })),
         "the turn must not fail: {events:?}"
+    );
+}
+
+// U2c: a run's short text deltas are buffered per `(subagent_id, kind)` and published as one item
+// once the batch boundary is reached, instead of one row per token.
+#[tokio::test]
+async fn twenty_short_child_reasoning_fragments_coalesce_into_one_item() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let mut script = vec![
+        parent_tool_started(
+            "tool-task-1",
+            "task",
+            json!({ "prompt": "Inspect the repo", "description": "Explore the repo" }),
+        ),
+        child_session_created(),
+    ];
+    let mut expected = String::new();
+    for index in 0..20 {
+        let fragment = format!("fragment-{index};");
+        expected.push_str(&fragment);
+        script.push(child_reasoning(&fragment));
+    }
+    script.push(child_execution_succeeded());
+    script.push(child_frame(
+        "session.tool.success",
+        json!({
+            "sessionID": "session-1",
+            "id": "tool-task-1",
+            "content": [{"type": "text", "text": "child finished"}],
+            "executed": true,
+        }),
+    ));
+    script.push(parent_execution_succeeded());
+    let server = start_mock("secret", script, "recovered final").await;
+    let adapter = OpenCodeAdapter::new()
+        .with_server_url(server.url.clone())
+        .with_password("secret".to_owned());
+
+    let (tx, mut rx) = mpsc::channel(64);
+    adapter
+        .start_turn(ctx(dir.path(), None), tx)
+        .await
+        .expect("start attached turn");
+    let events = collect_to_completion(&mut rx).await;
+
+    let items = subagent_items(&events, "session-child");
+    assert_eq!(
+        items.len(),
+        1,
+        "20 short reasoning fragments must become exactly one item: {events:?}"
+    );
+    let NormalizedAgentEvent::SubagentItem { kind, text, .. } = &items[0] else {
+        panic!("expected one subagent item: {items:?}");
+    };
+    assert_eq!(*kind, SubagentItemKind::Reasoning);
+    assert_eq!(
+        text, &expected,
+        "the coalesced text must keep every fragment in order"
+    );
+    let completed = events
+        .iter()
+        .position(|event| matches!(event, NormalizedAgentEvent::SubagentCompleted { .. }))
+        .expect("the child reports its terminal");
+    let item = events
+        .iter()
+        .position(|event| matches!(event, NormalizedAgentEvent::SubagentItem { .. }))
+        .expect("the child item reached the stream");
+    assert!(
+        item < completed,
+        "the coalesced item must precede the child terminal: {events:?}"
+    );
+}
+
+// U2c: the byte budget publishes a batch immediately, without waiting for the window or a boundary.
+#[tokio::test]
+async fn a_full_kilobyte_child_text_batch_is_published_immediately() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let big = "a".repeat(1024);
+    let server = start_mock(
+        "secret",
+        vec![
+            parent_tool_started("tool-task-1", "task", json!({ "prompt": "Inspect" })),
+            child_session_created(),
+            child_reasoning(&big),
+            child_reasoning("tail"),
+            child_execution_succeeded(),
+            child_frame(
+                "session.tool.success",
+                json!({ "sessionID": "session-1", "id": "tool-task-1", "executed": true }),
+            ),
+            parent_execution_succeeded(),
+        ],
+        "recovered final",
+    )
+    .await;
+    let adapter = OpenCodeAdapter::new()
+        .with_server_url(server.url.clone())
+        .with_password("secret".to_owned());
+
+    let (tx, mut rx) = mpsc::channel(64);
+    adapter
+        .start_turn(ctx(dir.path(), None), tx)
+        .await
+        .expect("start attached turn");
+    let events = collect_to_completion(&mut rx).await;
+
+    let texts: Vec<String> = subagent_items(&events, "session-child")
+        .into_iter()
+        .filter_map(|event| match event {
+            NormalizedAgentEvent::SubagentItem { text, .. } => Some(text),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(
+        texts.len(),
+        2,
+        "the 1 KiB batch must be published before the remaining delta: {events:?}"
+    );
+    assert_eq!(
+        texts[0].len(),
+        1024,
+        "the first batch is exactly the budget"
+    );
+    assert_eq!(
+        texts[1], "tail",
+        "the remainder waits for the next boundary"
+    );
+}
+
+// U2c: a tool item is its own evidence row, so the buffered text is published ahead of it.
+#[tokio::test]
+async fn a_child_tool_item_flushes_buffered_text_first() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let server = start_mock(
+        "secret",
+        vec![
+            parent_tool_started("tool-task-1", "task", json!({ "prompt": "Inspect" })),
+            child_session_created(),
+            child_reasoning("thinking"),
+            child_tool_started("child-tool-1", "shell"),
+            child_execution_succeeded(),
+            child_frame(
+                "session.tool.success",
+                json!({ "sessionID": "session-1", "id": "tool-task-1", "executed": true }),
+            ),
+            parent_execution_succeeded(),
+        ],
+        "recovered final",
+    )
+    .await;
+    let adapter = OpenCodeAdapter::new()
+        .with_server_url(server.url.clone())
+        .with_password("secret".to_owned());
+
+    let (tx, mut rx) = mpsc::channel(64);
+    adapter
+        .start_turn(ctx(dir.path(), None), tx)
+        .await
+        .expect("start attached turn");
+    let events = collect_to_completion(&mut rx).await;
+
+    let items = subagent_items(&events, "session-child");
+    let kinds: Vec<SubagentItemKind> = items
+        .iter()
+        .filter_map(|event| match event {
+            NormalizedAgentEvent::SubagentItem { kind, .. } => Some(*kind),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(
+        kinds,
+        vec![SubagentItemKind::Reasoning, SubagentItemKind::Tool],
+        "buffered reasoning must precede the tool item: {events:?}"
+    );
+    match &items[0] {
+        NormalizedAgentEvent::SubagentItem { text, .. } => assert_eq!(text, "thinking"),
+        _ => panic!("expected the reasoning item first: {items:?}"),
+    }
+}
+
+// U2c: a closed stream still delivers whatever the window buffered, before the turn completes.
+#[tokio::test]
+async fn a_closed_stream_flushes_buffered_child_text_before_completion() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let server = start_mock(
+        "secret",
+        vec![
+            parent_tool_started("tool-task-1", "task", json!({ "prompt": "Inspect" })),
+            child_session_created(),
+            child_reasoning("buffered child work"),
+            "__close__".to_owned(),
+        ],
+        "recovered final",
+    )
+    .await;
+    let adapter = OpenCodeAdapter::new()
+        .with_server_url(server.url.clone())
+        .with_password("secret".to_owned());
+
+    let (tx, mut rx) = mpsc::channel(64);
+    adapter
+        .start_turn(ctx(dir.path(), None), tx)
+        .await
+        .expect("start attached turn");
+    let events = collect_to_completion(&mut rx).await;
+
+    let item = events
+        .iter()
+        .position(|event| {
+            matches!(
+                event,
+                NormalizedAgentEvent::SubagentItem { subagent_id, text, .. }
+                    if subagent_id == "session-child" && text == "buffered child work"
+            )
+        })
+        .unwrap_or_else(|| panic!("the buffered child text was lost: {events:?}"));
+    let completion = events
+        .iter()
+        .position(|event| matches!(event, NormalizedAgentEvent::TurnCompleted { .. }))
+        .expect("the turn completed after reconciliation");
+    assert!(
+        item < completion,
+        "the buffered item must precede the completion: {events:?}"
+    );
+}
+
+// U2c: a silent stream publishes the buffered batch when its 50 ms window closes.
+#[tokio::test]
+async fn an_idle_stream_publishes_the_buffered_child_text_at_the_window_deadline() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let server = start_mock(
+        "secret",
+        vec![
+            parent_tool_started("tool-task-1", "task", json!({ "prompt": "Inspect" })),
+            child_session_created(),
+            child_reasoning("windowed child text"),
+        ],
+        "recovered final",
+    )
+    .await;
+    let adapter = OpenCodeAdapter::new()
+        .with_server_url(server.url.clone())
+        .with_password("secret".to_owned());
+
+    let (tx, mut rx) = mpsc::channel(64);
+    let handle = adapter
+        .start_turn(ctx(dir.path(), None), tx)
+        .await
+        .expect("start attached turn");
+    let text = tokio::time::timeout(Duration::from_secs(2), async {
+        loop {
+            match rx.recv().await {
+                Some(NormalizedAgentEvent::SubagentItem {
+                    subagent_id, text, ..
+                }) if subagent_id == "session-child" => return text,
+                Some(_) => {}
+                None => panic!("the event stream closed before the buffered text was published"),
+            }
+        }
+    })
+    .await
+    .expect("the 50 ms window must publish the buffered text on a silent stream");
+    assert_eq!(text, "windowed child text");
+    adapter.cancel(&handle).await.expect("cancel the turn");
+}
+
+/// Writes the user's OpenCode config under `home` and returns the home directory.
+fn opencode_home_with_local_and_remote_servers() -> tempfile::TempDir {
+    let home = tempfile::tempdir().expect("tempdir");
+    let config_dir = home.path().join(".config/opencode");
+    std::fs::create_dir_all(&config_dir).expect("create config dir");
+    std::fs::write(
+        config_dir.join("opencode.json"),
+        json!({
+            "mcp": {
+                "servers": {
+                    "local-tool": { "type": "local", "command": ["npx", "-y", "some-mcp"] },
+                    "remote-tool": { "type": "remote", "url": "https://mcp.example.test/mcp" },
+                }
+            }
+        })
+        .to_string(),
+    )
+    .expect("write user config");
+    home
+}
+
+/// Writes a fake `opencode serve` that records `OPENCODE_CONFIG_CONTENT` into `out` before it
+/// announces `url`, then stays alive until it is terminated.
+#[cfg(unix)]
+fn write_env_recording_managed_script(dir: &Path, name: &str, url: &str, out: &Path) -> PathBuf {
+    let executable = dir.join(name);
+    let script = format!(
+        r#"#!/bin/sh
+trap 'exit 0' TERM INT
+printf '%s' "$OPENCODE_CONFIG_CONTENT" > "{out}"
+printf 'server listening on {url}\n'
+printf 'server password managed-pass\n'
+while :; do sleep 1; done
+"#,
+        out = out.display(),
+        url = url,
+    );
+    std::fs::write(&executable, script).expect("write env recording executable");
+    std::fs::set_permissions(&executable, std::fs::Permissions::from_mode(0o755))
+        .expect("make env recording executable runnable");
+    executable
+}
+
+// U2d: the managed server receives the MCP policy as an inline config document, while the user's
+// config file is left untouched.
+#[cfg(unix)]
+#[tokio::test]
+async fn managed_server_receives_the_configured_mcp_policy() {
+    const CONFIG_CONTENT: &str = "OPENCODE_CONFIG_CONTENT";
+    let home = opencode_home_with_local_and_remote_servers();
+    let user_config = home.path().join(".config/opencode/opencode.json");
+    let before = std::fs::read_to_string(&user_config).expect("read user config");
+
+    for (name, policy) in [
+        ("remote_only", OpenCodeMcpPolicy::RemoteOnly),
+        ("off", OpenCodeMcpPolicy::Off),
+        ("inherit", OpenCodeMcpPolicy::Inherit),
+    ] {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let server = start_mock("managed-pass", succeeded_script(), "recovered final").await;
+        let out = dir.path().join(format!("{name}.env"));
+        let executable = write_env_recording_managed_script(
+            dir.path(),
+            &format!("fake-opencode-{name}.sh"),
+            &server.url,
+            &out,
+        );
+        let adapter = OpenCodeAdapter::new()
+            .with_executable(executable)
+            .with_extension_home(home.path())
+            .with_mcp_policy(policy);
+        let mut turn = ctx(dir.path(), None);
+        // Keep the inherited environment deterministic: the child sees exactly this value.
+        turn.env = vec![(CONFIG_CONTENT.to_owned(), String::new())];
+        let (tx, mut rx) = mpsc::channel(64);
+        adapter
+            .start_turn(turn, tx)
+            .await
+            .expect("start managed turn");
+        let _ = collect_to_completion(&mut rx).await;
+
+        let recorded = std::fs::read_to_string(&out).expect("the fake server recorded its env");
+        match policy {
+            OpenCodeMcpPolicy::Inherit => assert!(
+                recorded.is_empty(),
+                "`inherit` must not inject a config document: {recorded}"
+            ),
+            OpenCodeMcpPolicy::RemoteOnly | OpenCodeMcpPolicy::Off => {
+                let document: Value = serde_json::from_str(&recorded).unwrap_or_else(|error| {
+                    panic!("{name} content is not JSON: {error}: {recorded}")
+                });
+                let servers = &document["mcp"]["servers"];
+                assert_eq!(
+                    servers["local-tool"]["disabled"],
+                    json!(true),
+                    "`{name}` disables the local command server: {recorded}"
+                );
+                let remote_disabled = servers
+                    .get("remote-tool")
+                    .and_then(|server| server.get("disabled"))
+                    == Some(&json!(true));
+                assert_eq!(
+                    remote_disabled,
+                    policy == OpenCodeMcpPolicy::Off,
+                    "`{name}` only disables the remote server when the policy is `off`: {recorded}"
+                );
+            }
+        }
+        drop(adapter);
+    }
+
+    assert_eq!(
+        std::fs::read_to_string(&user_config).expect("read user config again"),
+        before,
+        "the user's config file must never be modified"
     );
 }
