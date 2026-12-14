@@ -11,6 +11,7 @@ type PreferencesState = {
     layout?: {
       sidebarCollapsed?: unknown;
       sidebarPercent?: unknown;
+      sidebarWidth?: unknown;
       threadPercent?: unknown;
     };
     drawer?: { open?: unknown; tab?: unknown };
@@ -233,5 +234,40 @@ describe("persisted preferences without the removed sidebar group", () => {
       JSON.stringify({ diff: { view: "unified", railWidth: -100 } }),
     );
     expect(preferencesOf(createBraidStore()).diff).toEqual({ view: "unified" });
+  });
+
+  it("pixel_sidebar_width_restores_next_to_the_legacy_percent", () => {
+    window.localStorage.setItem(
+      PREFERENCES_KEY,
+      JSON.stringify({ layout: { sidebarWidth: 288, sidebarPercent: 19 } }),
+    );
+    const store = createBraidStore();
+
+    expect(preferencesOf(store).layout).toMatchObject({
+      sidebarWidth: 288,
+      sidebarPercent: 19,
+    });
+  });
+
+  it("pixel_sidebar_width_round_trips_through_preferences", () => {
+    const store = createBraidStore() as PreferencesStore;
+    store.setPreferences({ layout: { sidebarWidth: 264 } });
+
+    expect(storedPreferences().layout).toMatchObject({ sidebarWidth: 264 });
+    expect(preferencesOf(createBraidStore()).layout?.sidebarWidth).toBe(264);
+  });
+
+  it("invalid_sidebar_width_is_dropped", () => {
+    for (const invalid of [0, -24, "288", null]) {
+      window.localStorage.setItem(
+        PREFERENCES_KEY,
+        JSON.stringify({
+          layout: { sidebarWidth: invalid, sidebarCollapsed: true },
+        }),
+      );
+      expect(
+        preferencesOf(createBraidStore()).layout?.sidebarWidth,
+      ).toBeUndefined();
+    }
   });
 });

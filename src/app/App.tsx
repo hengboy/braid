@@ -307,9 +307,22 @@ const ACTIVE_STATUSES = new Set<Turn["status"]>([
 ]);
 
 const DEFAULT_SIDEBAR_PERCENT = 19;
+/**
+ * Sidebar bounds in CSS pixels. A pixel width is what keeps the pane stable
+ * when the window resizes, so min/max can no longer be relative.
+ */
+const MIN_SIDEBAR_WIDTH = 240;
+const MAX_SIDEBAR_WIDTH = 480;
 const DEFAULT_WORKSPACE_PERCENT = 76;
 const DEFAULT_DRAWER_PERCENT = 30;
 const DRAWER_EXPANDED_PERCENT = 60;
+
+function clampSidebarWidth(width: number): number {
+  return Math.min(
+    MAX_SIDEBAR_WIDTH,
+    Math.max(MIN_SIDEBAR_WIDTH, Math.round(width)),
+  );
+}
 
 /**
  * Whether a provider entry carries the fields the cascade reads: identity,
@@ -454,6 +467,8 @@ export function App({ client, manager }: AppProps) {
 
   /** Sidebar panel handle, so a double-click can restore the default width. */
   const sidebarPanelRef = usePanelRef();
+  /** Group element used to translate percent layouts into pixel widths. */
+  const groupElementRef = useRef<HTMLDivElement | null>(null);
   /** Review panel handle, so the header toggle can widen and restore it. */
   const drawerPanelRef = usePanelRef();
   /** Whether the review panel currently occupies the widened width. */
@@ -563,10 +578,22 @@ export function App({ client, manager }: AppProps) {
 
   /** Restores the default pane width from a double-click on its edge. */
   const resetSidebarWidth = () => {
-    sidebarPanelRef.current?.resize(`${DEFAULT_SIDEBAR_PERCENT}%`);
-    client.store.setPreferences({
-      layout: { sidebarPercent: DEFAULT_SIDEBAR_PERCENT },
-    });
+    const groupWidth =
+      groupElementRef.current?.getBoundingClientRect().width ?? 0;
+    // Before the shell is measured the panel has no pixel size to reset to;
+    // the relative default still restores the same starting proportion.
+    if (groupWidth <= 0) {
+      sidebarPanelRef.current?.resize(`${DEFAULT_SIDEBAR_PERCENT}%`);
+      client.store.setPreferences({
+        layout: { sidebarPercent: DEFAULT_SIDEBAR_PERCENT },
+      });
+      return;
+    }
+    const width = clampSidebarWidth(
+      (groupWidth * DEFAULT_SIDEBAR_PERCENT) / 100,
+    );
+    sidebarPanelRef.current?.resize(width);
+    client.store.setPreferences({ layout: { sidebarWidth: width } });
   };
 
   // A narrow viewport turns the sidebar into an overlay instead of a pane. The
@@ -661,6 +688,7 @@ export function App({ client, manager }: AppProps) {
 
   const [commandError, setCommandError] = useState<string | null>(null);
 
+  const sidebarWidth = preferences.layout?.sidebarWidth;
   const sidebarPercent = preferences.layout?.sidebarPercent;
 
   const {
@@ -944,20 +972,27 @@ export function App({ client, manager }: AppProps) {
   });
 
   useEffect(() => {
-    const layout = preferences.layout;
-    // The store always materializes a layout object, so only an absent width
-    // override needs the default written; the older thread width stays readable
-    // and is never produced here.
-    if (
-      layout?.sidebarPercent !== undefined ||
-      layout?.threadPercent !== undefined
-    ) {
+    if (!layoutMeasured) {
       return;
     }
+    const layout = preferences.layout;
+    // A stored pixel width is authoritative; only a legacy relative width
+    // needs freezing at the size the pane currently occupies.
+    if (layout?.sidebarWidth !== undefined) {
+      return;
+    }
+    const groupWidth =
+      groupElementRef.current?.getBoundingClientRect().width ?? 0;
+    if (groupWidth <= 0) {
+      return;
+    }
+    const percent = layout?.sidebarPercent ?? DEFAULT_SIDEBAR_PERCENT;
     client.store.setPreferences({
-      layout: { sidebarPercent: DEFAULT_SIDEBAR_PERCENT },
+      layout: {
+        sidebarWidth: clampSidebarWidth((groupWidth * percent) / 100),
+      },
     });
-  }, [client, preferences.layout]);
+  }, [client, layoutMeasured, preferences.layout]);
 
   useEffect(() => {
     if (!selectedThreadId) {
@@ -996,6 +1031,7 @@ export function App({ client, manager }: AppProps) {
   }, [client]);
 
   const measureGroup = (element: HTMLDivElement | null) => {
+    groupElementRef.current = element;
     if (element && element.getBoundingClientRect().width > 0) {
       setLayoutMeasured(true);
     }
@@ -2225,18 +2261,20 @@ export function App({ client, manager }: AppProps) {
           // presses meant for the panes. Enable resizing once it is measured.
           disabled={!layoutMeasured}
           elementRef={measureGroup}
-          onLayoutChanged={(layout) => {
-            const sidebar = layout.sidebar;
-            if (typeof sidebar !== "number") {
+          onLayoutChanged={() => {
+            const size = sidebarPanelRef.current?.getSize();
+            if (!size || !Number.isFinite(size.inPixels)) {
               return;
             }
-            const nextSidebarPercent = Math.round(sidebar * 100) / 100;
+            // Persist the panel's actual pixel width. A window resize keeps it
+            // unchanged, so a real drag is what moves this value.
+            const nextSidebarWidth = clampSidebarWidth(size.inPixels);
             const stored = client.store.getState().preferences.layout;
-            if (stored?.sidebarPercent === nextSidebarPercent) {
+            if (stored?.sidebarWidth === nextSidebarWidth) {
               return;
             }
             client.store.setPreferences({
-              layout: { sidebarPercent: nextSidebarPercent },
+              layout: { sidebarWidth: nextSidebarWidth },
             });
           }}
         >
@@ -2245,9 +2283,13 @@ export function App({ client, manager }: AppProps) {
               <Panel
                 id="sidebar"
                 panelRef={sidebarPanelRef}
-                minSize="18%"
-                maxSize="40%"
-                defaultSize={`${sidebarPercent ?? DEFAULT_SIDEBAR_PERCENT}%`}
+                minSize={MIN_SIDEBAR_WIDTH}
+                maxSize={MAX_SIDEBAR_WIDTH}
+                defaultSize={
+                  sidebarWidth ??
+                  `${sidebarPercent ?? DEFAULT_SIDEBAR_PERCENT}%`
+                }
+                groupResizeBehavior="preserve-pixel-size"
               >
                 {sidebarBody}
               </Panel>
