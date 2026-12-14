@@ -907,6 +907,7 @@ async fn apply_update(
                     tx,
                     NormalizedAgentEvent::TextDelta {
                         text: text.text.clone(),
+                        segment_id: chunk.message_id.as_ref().map(|id| id.0.to_string()),
                     },
                 )
                 .await;
@@ -921,6 +922,7 @@ async fn apply_update(
                     tx,
                     NormalizedAgentEvent::ReasoningDelta {
                         text: text.text.clone(),
+                        segment_id: chunk.message_id.as_ref().map(|id| id.0.to_string()),
                     },
                 )
                 .await;

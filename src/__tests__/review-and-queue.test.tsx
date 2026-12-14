@@ -4240,19 +4240,47 @@ describe("session detail file-change evidence and Open diff", () => {
     return root as HTMLElement;
   }
 
-  function workLogSummary(root: HTMLElement): HTMLElement | null {
-    return (
-      within(root).queryByRole("button", { name: WORK_LOG_NAME }) ??
-      (root.querySelector("[data-work-log-summary]") as HTMLElement | null)
+  function workLogSummaries(root: HTMLElement): HTMLElement[] {
+    const byRole = within(root).queryAllByRole("button", {
+      name: WORK_LOG_NAME,
+    });
+    if (byRole.length > 0) {
+      return byRole;
+    }
+    return Array.from(
+      root.querySelectorAll<HTMLElement>("[data-work-log-summary]"),
     );
   }
 
   async function openWorkLog(user: User, turnId: string): Promise<HTMLElement> {
     const root = turnRoot(turnId);
-    const summary = workLogSummary(root);
-    expect(summary, `collapsed work-log summary for ${turnId}`).not.toBeNull();
-    await user.click(summary as HTMLElement);
+    const summaries = workLogSummaries(root);
+    expect(
+      summaries.length,
+      `collapsed work-log summary for ${turnId}`,
+    ).toBeGreaterThan(0);
+    for (const summary of summaries) {
+      await user.click(summary);
+    }
     return root;
+  }
+
+  async function expandFileDiffRow(
+    user: User,
+    root: HTMLElement,
+    path: string,
+  ): Promise<void> {
+    const editGroup = root.querySelector<HTMLElement>(
+      '[data-tool-group="edit"]',
+    );
+    expect(editGroup, `edit group for ${path}`).not.toBeNull();
+    const pathNode = (editGroup as HTMLElement).querySelector<HTMLElement>(
+      `[title="${path}"]`,
+    );
+    expect(pathNode, `changed file row for ${path}`).not.toBeNull();
+    const button = pathNode?.closest("button");
+    expect(button, `expand button for ${path}`).not.toBeNull();
+    await user.click(button as HTMLElement);
   }
 
   function expandControlFor(title: string): HTMLElement | null {
@@ -4313,19 +4341,16 @@ describe("session detail file-change evidence and Open diff", () => {
       "diff text hidden while the work log is collapsed",
     ).not.toHaveTextContent(/diff-marker-7f3a/);
     await openWorkLog(user, "turn-file-change");
-
-    expect(
-      await screen.findByText("Edit src/app.ts"),
-      "file-change entry after expanding the work log",
-    ).toBeInTheDocument();
-    await expandEntry(user, "Edit src/app.ts");
+    await expandFileDiffRow(user, root, "src/app.ts");
 
     expect(root, "workspace-relative path").toHaveTextContent(/src\/app\.ts/);
     expect(root, "addition count").toHaveTextContent(/\+2/);
     expect(root, "deletion count").toHaveTextContent(/-1/);
     expect(root, "diff text").toHaveTextContent(/diff-marker-7f3a/);
 
-    const openDiff = within(root).queryByRole("button", {
+    const openDiff = within(
+      root.querySelector('[data-tool-group="edit"]') as HTMLElement,
+    ).queryByRole("button", {
       name: /open diff/i,
     });
     expect(openDiff, "Open diff control").not.toBeNull();
@@ -4374,9 +4399,11 @@ describe("session detail file-change evidence and Open diff", () => {
     await openThread(user, "Session detail");
     const root = turnRoot("turn-file-change");
     await openWorkLog(user, "turn-file-change");
-    await expandEntry(user, "Edit src/missing.ts");
+    await expandFileDiffRow(user, root, "src/missing.ts");
 
-    const openDiff = within(root).queryByRole("button", {
+    const openDiff = within(
+      root.querySelector('[data-tool-group="edit"]') as HTMLElement,
+    ).queryByRole("button", {
       name: /open diff/i,
     });
     expect(openDiff, "Open diff control").not.toBeNull();
@@ -4499,13 +4526,15 @@ describe("session detail file-change evidence and Open diff", () => {
     await openThread(user, "Session detail");
     const root = turnRoot("turn-file-change");
     await openWorkLog(user, "turn-file-change");
-    await expandEntry(user, "Edit src/app.ts");
+    await expandFileDiffRow(user, root, "src/app.ts");
 
     expect(root.textContent ?? "").not.toContain(workspaceRoot);
     expect(root, "workspace-relative changed path").toHaveTextContent(
       /src\/app\.ts/,
     );
-    const openDiff = within(root).queryByRole("button", {
+    const openDiff = within(
+      root.querySelector('[data-tool-group="edit"]') as HTMLElement,
+    ).queryByRole("button", {
       name: /open diff/i,
     });
     expect(openDiff, "Open diff control").not.toBeNull();

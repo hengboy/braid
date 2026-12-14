@@ -29,12 +29,14 @@ export interface TextDeltaEvent {
   type: "text.delta";
   turn_id: string;
   text: string;
+  segment_id?: string;
 }
 
 export interface ReasoningDeltaEvent {
   type: "reasoning.delta";
   turn_id: string;
   text: string;
+  segment_id?: string;
 }
 
 export interface TurnCompletedEvent {

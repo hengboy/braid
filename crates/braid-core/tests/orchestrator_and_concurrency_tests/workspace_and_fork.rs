@@ -160,12 +160,15 @@ async fn completed_turn_persists_buffered_outputs_and_event_carries_them() {
         events: vec![
             NormalizedAgentEvent::ReasoningDelta {
                 text: REASONING.to_owned(),
+                segment_id: None,
             },
             NormalizedAgentEvent::TextDelta {
                 text: "assembled ".to_owned(),
+                segment_id: None,
             },
             NormalizedAgentEvent::TextDelta {
                 text: "answer".to_owned(),
+                segment_id: None,
             },
             NormalizedAgentEvent::ToolStarted {
                 tool_call_id: TOOL_ID.to_owned(),
@@ -274,6 +277,7 @@ async fn completed_overflow_turn_persists_trailing_window_and_full_blob() {
     let script = MockTurnScript {
         events: vec![NormalizedAgentEvent::TextDelta {
             text: original.clone(),
+            segment_id: None,
         }],
         ..Default::default()
     };

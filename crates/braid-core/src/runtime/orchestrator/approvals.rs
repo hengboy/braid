@@ -128,12 +128,20 @@ impl Actor {
         if decision.outcome == ApprovalOutcome::Answered
             && let Some(submission) = submission.as_ref()
         {
-            outcome.events.push((
-                "activity",
-                ServerEvent::Activity {
-                    activity: user_question_activity(&approval, submission, now),
-                },
-            ));
+            let activity = user_question_activity(&approval, submission, now);
+            if let Some(buffer) = self.bus.buffer_for(&approval.thread_id) {
+                let mut guard = buffer.lock().await;
+                if guard.turn_id() == approval.turn_id {
+                    guard.record_user_question_resolved(
+                        &approval.approval_id,
+                        activity.payload.clone(),
+                        now,
+                    );
+                }
+            }
+            outcome
+                .events
+                .push(("activity", ServerEvent::Activity { activity }));
         }
         outcome.events.push((
             "approval_resolved",

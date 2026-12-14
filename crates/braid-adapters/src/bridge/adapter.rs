@@ -297,11 +297,13 @@ async fn dispatch(turns: &TurnSenders, frame: &Value) {
             text: string_field(&params, frame, "text")
                 .unwrap_or_default()
                 .to_owned(),
+            segment_id: string_field(&params, frame, "segment_id").map(str::to_owned),
         },
         "reasoning.delta" => NormalizedAgentEvent::ReasoningDelta {
             text: string_field(&params, frame, "text")
                 .unwrap_or_default()
                 .to_owned(),
+            segment_id: string_field(&params, frame, "segment_id").map(str::to_owned),
         },
         "tool.started" => NormalizedAgentEvent::ToolStarted {
             tool_call_id: string_field(&params, frame, "tool_call_id")

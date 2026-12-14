@@ -2281,8 +2281,15 @@ const COMPOSER_PLACEHOLDER = "Ask anything, @ to mention, / for actions";
  * panel outside the timeline, so the lookup throws with that observation.
  */
 function pendingQuestionPanel(text: string): HTMLElement {
-  const label = screen.getByText(text);
   const timeline = screen.getByTestId("virtual-timeline-scroll");
+  const label = screen
+    .getAllByText(text)
+    .find((candidate) => !timeline.contains(candidate));
+  if (!label) {
+    throw new Error(
+      `pending question "${text}" has no panel outside the timeline`,
+    );
+  }
   let node: HTMLElement | null = label as HTMLElement;
   while (node && node !== document.body) {
     if (node.contains(timeline)) {
@@ -2374,11 +2381,13 @@ describe("timeline questionnaire answering", () => {
       />,
     );
 
-    // The pending question belongs to the sticky panel above the composer, not
-    // to the inline timeline, and it must appear exactly once.
+    // The timeline shows read-only waiting rows while the sticky panel above
+    // the composer owns the interactive form.
     const timeline = screen.getByTestId("virtual-timeline-scroll");
-    expect(timeline).not.toHaveTextContent("Pick target");
-    expect(screen.getAllByText("Pick target")).toHaveLength(1);
+    expect(timeline.querySelectorAll("[data-user-input-pending]")).toHaveLength(
+      2,
+    );
+    expect(timeline).toHaveTextContent("Waiting for your input");
     const card = panelAboveComposer("Pick target");
     expect(timeline.contains(card)).toBe(false);
     expect(card.textContent).toContain("Production");
@@ -2425,11 +2434,11 @@ describe("timeline questionnaire answering", () => {
         onToggleReview={vi.fn()}
       />,
     );
-    // The pending question lives only in the sticky panel above the composer.
-    expect(screen.getByTestId("virtual-timeline-scroll")).not.toHaveTextContent(
-      "Explain rationale",
-    );
-    expect(screen.getAllByText("Explain rationale")).toHaveLength(1);
+    // The timeline shows a read-only waiting row while the sticky panel above
+    // the composer owns the interactive form.
+    const scroll = screen.getByTestId("virtual-timeline-scroll");
+    expect(scroll.querySelector("[data-user-input-pending]")).not.toBeNull();
+    expect(scroll).toHaveTextContent("Waiting for your input");
     const card = panelAboveComposer("Explain rationale");
     fireEvent.change(within(card).getByRole("textbox"), {
       target: { value: "  because it is safe  " },

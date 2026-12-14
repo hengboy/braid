@@ -523,6 +523,7 @@ export function SubagentPanel({
                     <div className="min-w-0">
                       <MarkdownText
                         text={expansion?.text ?? segment.text}
+                        enhanceCompletionReport
                         className="text-[13px] leading-relaxed text-foreground"
                       />
                       <TruncationControl

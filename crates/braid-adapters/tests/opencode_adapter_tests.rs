@@ -650,14 +650,14 @@ async fn attached_turn_streams_text_reasoning_tools_and_usage_with_basic_auth() 
     assert!(
         events.iter().any(|event| matches!(
             event,
-            NormalizedAgentEvent::TextDelta { text } if text == "hello"
+            NormalizedAgentEvent::TextDelta { text, .. } if text == "hello"
         )),
         "text delta missing: {events:?}"
     );
     assert!(
         events.iter().any(|event| matches!(
             event,
-            NormalizedAgentEvent::ReasoningDelta { text } if text == "thinking"
+            NormalizedAgentEvent::ReasoningDelta { text, .. } if text == "thinking"
         )),
         "reasoning delta missing: {events:?}"
     );
@@ -753,7 +753,7 @@ async fn foreign_session_delta_is_dropped_while_own_session_delta_is_published()
     let texts: Vec<&str> = events
         .iter()
         .filter_map(|event| match event {
-            NormalizedAgentEvent::TextDelta { text } => Some(text.as_str()),
+            NormalizedAgentEvent::TextDelta { text, .. } => Some(text.as_str()),
             _ => None,
         })
         .collect();
@@ -1653,7 +1653,9 @@ async fn active_turn_is_not_reaped() {
     tokio::time::timeout(Duration::from_secs(5), async {
         loop {
             match rx.recv().await {
-                Some(NormalizedAgentEvent::TextDelta { text }) if text == "still running" => break,
+                Some(NormalizedAgentEvent::TextDelta { text, .. }) if text == "still running" => {
+                    break;
+                }
                 Some(_) => {}
                 None => panic!("stream closed before the live delta"),
             }
@@ -1968,7 +1970,7 @@ async fn sse_disconnect_reconciles_only_unstreamed_suffix_then_completes() {
     let texts: Vec<&str> = events
         .iter()
         .filter_map(|event| match event {
-            NormalizedAgentEvent::TextDelta { text } => Some(text.as_str()),
+            NormalizedAgentEvent::TextDelta { text, .. } => Some(text.as_str()),
             _ => None,
         })
         .collect();
@@ -2117,7 +2119,7 @@ async fn foreign_execution_succeeded_does_not_end_the_turn() {
     assert!(
         events.iter().any(|event| matches!(
             event,
-            NormalizedAgentEvent::TextDelta { text } if text == "hello"
+            NormalizedAgentEvent::TextDelta { text, .. } if text == "hello"
         )),
         "own-session delta after the foreign terminal frame was lost: {events:?}"
     );
@@ -3493,7 +3495,7 @@ async fn ac022_child_session_frames_stream_ordered_subagent_items_and_completion
     assert!(
         !events.iter().any(|event| matches!(
             event,
-            NormalizedAgentEvent::TextDelta { text } if text == "child answer"
+            NormalizedAgentEvent::TextDelta { text, .. } if text == "child answer"
         )),
         "child text must not leak into the parent answer: {events:?}"
     );
@@ -3950,7 +3952,7 @@ async fn restart_ignores_stale_interrupt_until_new_inbox_is_delivered() {
     let texts: Vec<&str> = events
         .iter()
         .filter_map(|event| match event {
-            NormalizedAgentEvent::TextDelta { text } => Some(text.as_str()),
+            NormalizedAgentEvent::TextDelta { text, .. } => Some(text.as_str()),
             _ => None,
         })
         .collect();
@@ -4068,7 +4070,7 @@ async fn cancel_then_restart_without_inbox_id_ignores_one_stale_interrupt() {
     assert!(
         events.iter().any(|event| matches!(
             event,
-            NormalizedAgentEvent::TextDelta { text } if text == "restarted ok"
+            NormalizedAgentEvent::TextDelta { text, .. } if text == "restarted ok"
         )),
         "turn 2 output was lost after stale interrupt: {events:?}"
     );
@@ -4224,7 +4226,7 @@ async fn wake_run_text_joins_the_same_turn() {
         .position(|event| {
             matches!(
                 event,
-                NormalizedAgentEvent::TextDelta { text } if text == "wake output"
+                NormalizedAgentEvent::TextDelta { text, .. } if text == "wake output"
             )
         })
         .unwrap_or_else(|| panic!("the wake run text was lost: {events:?}"));
@@ -4299,7 +4301,7 @@ async fn background_job_wake_run_joins_the_same_turn() {
         .position(|event| {
             matches!(
                 event,
-                NormalizedAgentEvent::TextDelta { text } if text == "wake output"
+                NormalizedAgentEvent::TextDelta { text, .. } if text == "wake output"
             )
         })
         .unwrap_or_else(|| panic!("the background-job wake text was lost: {events:?}"));
@@ -4407,7 +4409,9 @@ async fn live_background_job_silence_outlives_the_streaming_budget() {
     tokio::time::timeout(Duration::from_secs(5), async {
         loop {
             match rx.recv().await {
-                Some(NormalizedAgentEvent::TextDelta { text }) if text == "parent idle marker" => {
+                Some(NormalizedAgentEvent::TextDelta { text, .. })
+                    if text == "parent idle marker" =>
+                {
                     break;
                 }
                 Some(_) => {}
@@ -4598,7 +4602,7 @@ async fn background_subagent_terminal_completes_the_run_before_the_parent_contin
         .position(|event| {
             matches!(
                 event,
-                NormalizedAgentEvent::TextDelta { text } if text == "parent continued"
+                NormalizedAgentEvent::TextDelta { text, .. } if text == "parent continued"
             )
         })
         .unwrap_or_else(|| panic!("the parent continuation was lost: {events:?}"));
@@ -4926,7 +4930,9 @@ async fn live_child_silence_outlives_the_streaming_budget() {
     tokio::time::timeout(Duration::from_secs(5), async {
         loop {
             match rx.recv().await {
-                Some(NormalizedAgentEvent::TextDelta { text }) if text == "parent idle marker" => {
+                Some(NormalizedAgentEvent::TextDelta { text, .. })
+                    if text == "parent idle marker" =>
+                {
                     break;
                 }
                 Some(_) => {}

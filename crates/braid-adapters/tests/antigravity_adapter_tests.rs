@@ -168,11 +168,11 @@ async fn antigravity_applies_model_effort_permission_and_emits_diff_and_usage() 
 
     assert!(events.iter().any(|e| matches!(
         e,
-        NormalizedAgentEvent::ReasoningDelta { text } if text == "planning edits"
+        NormalizedAgentEvent::ReasoningDelta { text, .. } if text == "planning edits"
     )));
     assert!(events.iter().any(|e| matches!(
         e,
-        NormalizedAgentEvent::TextDelta { text } if text == "ok:claude-opus-5-5:medium:default"
+        NormalizedAgentEvent::TextDelta { text, .. } if text == "ok:claude-opus-5-5:medium:default"
     )));
 
     let tool = events.iter().find_map(|e| match e {
@@ -226,7 +226,7 @@ async fn antigravity_maps_auto_accept_edits_plan_and_full_access_modes() {
     let (_handle, events) = run_turn(&adapter, ctx, None).await;
     assert!(events.iter().any(|e| matches!(
         e,
-        NormalizedAgentEvent::TextDelta { text } if text.ends_with(":accept-edits")
+        NormalizedAgentEvent::TextDelta { text, .. } if text.ends_with(":accept-edits")
     )));
 
     // Plan interaction mode -> session/set_mode("plan")
@@ -236,7 +236,7 @@ async fn antigravity_maps_auto_accept_edits_plan_and_full_access_modes() {
     let (_handle, plan_events) = run_turn(&adapter, plan_ctx, None).await;
     assert!(plan_events.iter().any(|e| matches!(
         e,
-        NormalizedAgentEvent::TextDelta { text } if text.ends_with(":plan")
+        NormalizedAgentEvent::TextDelta { text, .. } if text.ends_with(":plan")
     )));
 
     // FullAccess -> appends --dangerously-skip-permissions
@@ -330,7 +330,7 @@ async fn antigravity_supports_session_fork_and_merged_active_steering() {
     assert!(
         events.iter().any(|e| matches!(
             e,
-            NormalizedAgentEvent::TextDelta { text } if text == "merged-steered-answer"
+            NormalizedAgentEvent::TextDelta { text, .. } if text == "merged-steered-answer"
         )),
         "steered answer must arrive before turn completion: {events:?}"
     );

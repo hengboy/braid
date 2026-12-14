@@ -61,18 +61,25 @@ describe("Braid workbench app flow — part 3", () => {
     renderApp(client);
     await openThread("Auth refactor");
 
-    const first = await screen.findByText("Which environment should deploy?");
+    const panel = questionnairePanel();
+    const first = await within(panel).findByText(
+      "Which environment should deploy?",
+    );
     const timeline = screen.getByTestId("virtual-timeline-scroll");
-    // A pending question belongs in the sticky panel above the composer, not
-    // in the inline timeline, and it must appear exactly once.
-    expect(timeline.textContent).not.toContain(
+    // The timeline shows a read-only waiting row while the sticky panel above
+    // the composer remains the sole interactive form for submitting answers.
+    const pendingRow = timeline.querySelector("[data-user-input-pending]");
+    expect(pendingRow).not.toBeNull();
+    expect(pendingRow?.textContent).toContain("Waiting for your input");
+    expect(pendingRow?.textContent).toContain(
       "Which environment should deploy?",
     );
     expect(
-      screen.getAllByText("Which environment should deploy?"),
-    ).toHaveLength(1);
+      within(pendingRow as HTMLElement).queryByRole("button", {
+        name: /next|submit|answer/i,
+      }),
+    ).toBeNull();
 
-    const panel = questionnairePanel();
     expect(panel.contains(first)).toBe(true);
     expect(panel.textContent).toContain("Production");
     expect(panel.textContent).toContain("QA");
@@ -173,12 +180,12 @@ describe("Braid workbench app flow — part 3", () => {
     renderApp(client);
     await openThread("Auth refactor");
 
-    const question = await screen.findByText(
+    const panel = questionnairePanel();
+    const scope = within(panel);
+    const question = await scope.findByText(
       "Which hook families should apply?",
     );
     expect(question).toBeInTheDocument();
-    const panel = questionnairePanel();
-    const scope = within(panel);
     // Toggling two options keeps both, and a third click on one of them removes only that one.
     await user.click(scope.getByRole("button", { name: "Session" }));
     await user.click(scope.getByRole("button", { name: "Turn" }));
@@ -569,25 +576,26 @@ describe("Braid workbench app flow — part 3", () => {
         "Three modules were refactored with rollback support.",
       ),
     ).toBeInTheDocument();
-    // Both reasoning and the work log stay folded inside the "Worked for"
-    // disclosure until expanded.
-    expect(
-      screen.queryByText(
-        "Chose the reversible design after comparing two options.",
-      ),
-    ).not.toBeInTheDocument();
+    // Reasoning renders as its own collapsed ThoughtRow directly in the
+    // timeline while tool entries stay folded inside the work-group disclosure.
     const historyRoot = document.querySelector(
       '[data-turn-id="turn-history"]',
     ) as HTMLElement | null;
     expect(historyRoot).not.toBeNull();
+    const thoughtDetails = historyRoot?.querySelector(
+      "details[data-work-reasoning]",
+    ) as HTMLDetailsElement | null;
+    expect(thoughtDetails).not.toBeNull();
+    expect(thoughtDetails?.open).toBe(false);
+    expect(
+      screen.getByText(
+        "Chose the reversible design after comparing two options.",
+      ),
+    ).toBeInTheDocument();
     const summary = within(historyRoot as HTMLElement).getByRole("button", {
       name: /work log|work summary|tool activity|tool calls|tools|activities/i,
     });
     await user.click(summary);
-    const reasoning = screen.getByText(
-      "Chose the reversible design after comparing two options.",
-    );
-    expect(reasoning.closest("details")).not.toBeNull();
     expect(screen.getByText("first lines of the file")).toBeInTheDocument();
 
     for (const button of screen

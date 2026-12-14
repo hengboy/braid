@@ -1846,6 +1846,7 @@ async fn b1_promote_restart_active_snapshots_outputs_and_cancels_approvals() {
         events: vec![
             NormalizedAgentEvent::TextDelta {
                 text: "partial work before steer".to_owned(),
+                segment_id: None,
             },
             NormalizedAgentEvent::ApprovalRequested {
                 request_id: "req-restart-approval".to_owned(),

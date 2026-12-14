@@ -1370,6 +1370,7 @@ async fn first_completed_message_commits_exactly_one_gen_title_effect() {
         gate_start: true,
         events: vec![NormalizedAgentEvent::TextDelta {
             text: "Derived assistant reply for the title".to_owned(),
+            segment_id: None,
         }],
         ..Default::default()
     };

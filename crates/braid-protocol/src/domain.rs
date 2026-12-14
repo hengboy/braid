@@ -281,6 +281,53 @@ wire_enum! {
     }
 }
 
+wire_enum! {
+    /// Kind of ordered timeline segment captured within a turn.
+    #[ts(export_to = "../../packages/protocol-ts/src/domain.d.ts")]
+    TurnItemKind {
+        Reasoning => "reasoning",
+        AssistantText => "assistant_text",
+        ToolCall => "tool_call",
+        UserQuestion => "user_question",
+        Subagent => "subagent",
+    }
+}
+
+/// One ordered timeline segment emitted during a turn.
+///
+/// Preserves per-reasoning segments, interleaved assistant replies, tool invocations,
+/// user-input questions, and delegated subagent runs in their true execution order.
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Default, TS)]
+#[serde(default)]
+#[ts(export_to = "../../packages/protocol-ts/src/domain.d.ts")]
+pub struct TurnItem {
+    pub item_id: String,
+    pub ordinal: i64,
+    pub kind: TurnItemKind,
+    #[serde(default)]
+    #[ts(optional = nullable)]
+    pub segment_id: Option<String>,
+    #[serde(default)]
+    #[ts(optional = nullable)]
+    pub text: Option<String>,
+    #[serde(default)]
+    #[ts(optional = nullable)]
+    pub tool_call_id: Option<String>,
+    #[serde(default)]
+    #[ts(optional = nullable)]
+    pub approval_id: Option<String>,
+    #[serde(default)]
+    #[ts(optional = nullable)]
+    pub subagent_id: Option<String>,
+    #[serde(default)]
+    #[ts(optional = nullable, type = "Record<string, unknown> | null")]
+    pub payload: Option<serde_json::Value>,
+    pub created_at: i64,
+    #[serde(default)]
+    #[ts(optional = nullable)]
+    pub finished_at: Option<i64>,
+}
+
 /// A local repository registered on a host.
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Default, TS)]
 #[serde(default)]
@@ -380,6 +427,9 @@ pub struct Turn {
     pub checkpoint_id: Option<String>,
     #[serde(default)]
     pub tool_calls: Vec<ToolCallProgress>,
+    #[serde(default)]
+    #[ts(optional = nullable)]
+    pub items: Option<Vec<TurnItem>>,
     #[serde(default)]
     #[ts(optional = nullable)]
     pub rolled_back_at: Option<i64>,
@@ -1102,12 +1152,18 @@ pub enum ServerEvent {
         turn_id: String,
         delta_seq: u64,
         text: String,
+        #[serde(default)]
+        #[ts(optional = nullable)]
+        segment_id: Option<String>,
     },
     ReasoningDelta {
         thread_id: String,
         turn_id: String,
         delta_seq: u64,
         text: String,
+        #[serde(default)]
+        #[ts(optional = nullable)]
+        segment_id: Option<String>,
     },
     TurnHotSnapshot {
         thread_id: String,
@@ -1283,12 +1339,16 @@ enum KnownServerEvent {
         turn_id: String,
         delta_seq: u64,
         text: String,
+        #[serde(default)]
+        segment_id: Option<String>,
     },
     ReasoningDelta {
         thread_id: String,
         turn_id: String,
         delta_seq: u64,
         text: String,
+        #[serde(default)]
+        segment_id: Option<String>,
     },
     TurnHotSnapshot {
         thread_id: String,
@@ -1407,22 +1467,26 @@ impl From<KnownServerEvent> for ServerEvent {
                 turn_id,
                 delta_seq,
                 text,
+                segment_id,
             } => Self::TextDelta {
                 thread_id,
                 turn_id,
                 delta_seq,
                 text,
+                segment_id,
             },
             KnownServerEvent::ReasoningDelta {
                 thread_id,
                 turn_id,
                 delta_seq,
                 text,
+                segment_id,
             } => Self::ReasoningDelta {
                 thread_id,
                 turn_id,
                 delta_seq,
                 text,
+                segment_id,
             },
             KnownServerEvent::TurnHotSnapshot {
                 thread_id,

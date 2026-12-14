@@ -5,7 +5,10 @@
 //! output and overflowing text to the content-addressed blob store, and exposes a snapshot that a
 //! reconnecting client merges with committed events to recover without a gap.
 
-use braid_protocol::domain::{ServerEvent, ToolCallMetadata, ToolCallProgress, ToolCallStatus};
+use braid_protocol::domain::{
+    Approval, ServerEvent, ToolCallMetadata, ToolCallProgress, ToolCallStatus, TurnItem,
+    TurnItemKind,
+};
 use braid_protocol::rpc::TurnHotSnapshot;
 use serde_json::Value;
 
@@ -54,6 +57,8 @@ pub struct ActiveTurnBuffer {
     text: String,
     reasoning: String,
     active_tools: Vec<ToolCallProgress>,
+    items: Vec<TurnItem>,
+    next_item_ordinal: i64,
     approx_bytes: usize,
     overflow_blob_sha256: Option<String>,
     reasoning_blob_sha256: Option<String>,
@@ -86,6 +91,8 @@ impl ActiveTurnBuffer {
             text: String::new(),
             reasoning: String::new(),
             active_tools: Vec::new(),
+            items: Vec::new(),
+            next_item_ordinal: 0,
             approx_bytes: 0,
             overflow_blob_sha256: None,
             reasoning_blob_sha256: None,
@@ -145,10 +152,33 @@ impl ActiveTurnBuffer {
         self.active_tools.clone()
     }
 
+    /// Ordered timeline items accumulated for this turn.
+    pub fn items(&self) -> Vec<TurnItem> {
+        self.items.clone()
+    }
+
     /// Append an assistant text delta and return the event describing it.
     pub async fn push_text(&mut self, text: &str) -> Result<ServerEvent, CoreError> {
+        self.push_text_segment(text, None, crate::now_ms()).await
+    }
+
+    /// Append an assistant text delta associated with an optional provider segment boundary.
+    pub async fn push_text_segment(
+        &mut self,
+        text: &str,
+        segment_id: Option<&str>,
+        now: i64,
+    ) -> Result<ServerEvent, CoreError> {
         self.delta_seq = self.delta_seq.saturating_add(1);
         let delta_seq = self.delta_seq;
+        let started_new = self.append_text_item(TurnItemKind::AssistantText, text, segment_id, now);
+        if started_new
+            && !self.text.is_empty()
+            && !self.text.ends_with('\n')
+            && !text.starts_with('\n')
+        {
+            self.text.push_str("\n\n");
+        }
         self.text.push_str(text);
         self.ensure_under_cap().await?;
         Ok(ServerEvent::TextDelta {
@@ -156,13 +186,33 @@ impl ActiveTurnBuffer {
             turn_id: self.turn_id.clone(),
             delta_seq,
             text: text.to_owned(),
+            segment_id: segment_id.map(str::to_owned),
         })
     }
 
     /// Append a reasoning delta and return the event describing it.
     pub async fn push_reasoning(&mut self, text: &str) -> Result<ServerEvent, CoreError> {
+        self.push_reasoning_segment(text, None, crate::now_ms())
+            .await
+    }
+
+    /// Append a reasoning delta associated with an optional provider segment boundary.
+    pub async fn push_reasoning_segment(
+        &mut self,
+        text: &str,
+        segment_id: Option<&str>,
+        now: i64,
+    ) -> Result<ServerEvent, CoreError> {
         self.delta_seq = self.delta_seq.saturating_add(1);
         let delta_seq = self.delta_seq;
+        let started_new = self.append_text_item(TurnItemKind::Reasoning, text, segment_id, now);
+        if started_new
+            && !self.reasoning.is_empty()
+            && !self.reasoning.ends_with('\n')
+            && !text.starts_with('\n')
+        {
+            self.reasoning.push_str("\n\n");
+        }
         self.reasoning.push_str(text);
         self.ensure_under_cap().await?;
         Ok(ServerEvent::ReasoningDelta {
@@ -170,7 +220,124 @@ impl ActiveTurnBuffer {
             turn_id: self.turn_id.clone(),
             delta_seq,
             text: text.to_owned(),
+            segment_id: segment_id.map(str::to_owned),
         })
+    }
+
+    /// Record a pending user-input question at its true timeline position.
+    pub fn record_user_question_requested(&mut self, approval: &Approval, now: i64) {
+        if self
+            .items
+            .iter()
+            .any(|item| item.approval_id.as_deref() == Some(approval.approval_id.as_str()))
+        {
+            return;
+        }
+        let ordinal = self.next_item_ordinal;
+        self.next_item_ordinal += 1;
+        self.items.push(TurnItem {
+            item_id: format!("{}:item:{ordinal}", self.turn_id),
+            ordinal,
+            kind: TurnItemKind::UserQuestion,
+            segment_id: None,
+            text: None,
+            tool_call_id: None,
+            approval_id: Some(approval.approval_id.clone()),
+            subagent_id: None,
+            payload: Some(serde_json::json!({
+                "status": "pending",
+                "request": approval.request.payload,
+            })),
+            created_at: now,
+            finished_at: None,
+        });
+    }
+
+    /// Update an existing user-input question item (or append one) once the reader submits answers.
+    pub fn record_user_question_resolved(&mut self, approval_id: &str, payload: Value, now: i64) {
+        if let Some(existing) = self
+            .items
+            .iter_mut()
+            .find(|item| item.approval_id.as_deref() == Some(approval_id))
+        {
+            existing.payload = Some(payload);
+            existing.finished_at = Some(now);
+            return;
+        }
+        let ordinal = self.next_item_ordinal;
+        self.next_item_ordinal += 1;
+        self.items.push(TurnItem {
+            item_id: format!("{}:item:{ordinal}", self.turn_id),
+            ordinal,
+            kind: TurnItemKind::UserQuestion,
+            segment_id: None,
+            text: None,
+            tool_call_id: None,
+            approval_id: Some(approval_id.to_owned()),
+            subagent_id: None,
+            payload: Some(payload),
+            created_at: now,
+            finished_at: Some(now),
+        });
+    }
+
+    /// Record a delegated subagent launch at its true timeline position.
+    pub fn record_subagent_started(&mut self, subagent_id: &str, now: i64) {
+        if self
+            .items
+            .iter()
+            .any(|item| item.subagent_id.as_deref() == Some(subagent_id))
+        {
+            return;
+        }
+        let ordinal = self.next_item_ordinal;
+        self.next_item_ordinal += 1;
+        self.items.push(TurnItem {
+            item_id: format!("{}:item:{ordinal}", self.turn_id),
+            ordinal,
+            kind: TurnItemKind::Subagent,
+            segment_id: None,
+            text: None,
+            tool_call_id: None,
+            approval_id: None,
+            subagent_id: Some(subagent_id.to_owned()),
+            payload: None,
+            created_at: now,
+            finished_at: None,
+        });
+    }
+
+    fn append_text_item(
+        &mut self,
+        kind: TurnItemKind,
+        text: &str,
+        segment_id: Option<&str>,
+        now: i64,
+    ) -> bool {
+        if let Some(last) = self.items.last_mut()
+            && last.kind == kind
+            && (segment_id.is_none() || last.segment_id.as_deref() == segment_id)
+        {
+            last.text.get_or_insert_with(String::new).push_str(text);
+            last.finished_at = Some(now);
+            return false;
+        }
+        let ordinal = self.next_item_ordinal;
+        self.next_item_ordinal += 1;
+        self.items.push(TurnItem {
+            item_id: format!("{}:item:{ordinal}", self.turn_id),
+            ordinal,
+            kind,
+            segment_id: segment_id.map(str::to_owned),
+            text: Some(text.to_owned()),
+            tool_call_id: None,
+            approval_id: None,
+            subagent_id: None,
+            payload: None,
+            created_at: now,
+            finished_at: Some(now),
+        });
+        true
     }
 
     /// Record that a tool call started.
@@ -214,7 +381,24 @@ impl ActiveTurnBuffer {
             .find(|existing| existing.tool_call_id == tool_call_id)
         {
             Some(existing) => *existing = progress.clone(),
-            None => self.active_tools.push(progress.clone()),
+            None => {
+                self.active_tools.push(progress.clone());
+                let ordinal = self.next_item_ordinal;
+                self.next_item_ordinal += 1;
+                self.items.push(TurnItem {
+                    item_id: format!("{}:item:{ordinal}", self.turn_id),
+                    ordinal,
+                    kind: TurnItemKind::ToolCall,
+                    segment_id: None,
+                    text: None,
+                    tool_call_id: Some(tool_call_id.to_owned()),
+                    approval_id: None,
+                    subagent_id: None,
+                    payload: None,
+                    created_at: started_at,
+                    finished_at: None,
+                });
+            }
         }
         self.recompute();
         progress
@@ -396,6 +580,7 @@ impl ActiveTurnBuffer {
             text: self.text.clone(),
             reasoning: self.reasoning.clone(),
             active_tools: self.active_tools.clone(),
+            items: (!self.items.is_empty()).then(|| self.items.clone()),
             approx_bytes: self.approx_bytes as u64,
             overflow_blob_sha256: self.overflow_blob_sha256.clone(),
             overflow_truncated: self.overflow_truncated,

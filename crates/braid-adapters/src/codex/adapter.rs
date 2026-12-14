@@ -1064,14 +1064,27 @@ async fn handle_frame(
         "item/agentMessage/delta" => {
             if let Some(text) = protocol::delta_text(&params) {
                 runtime.monitor.set_stage(ActivityStage::Streaming);
-                send(tx, NormalizedAgentEvent::TextDelta { text }).await;
+                let item_id = protocol::item_id(&params);
+                let segment_id = (!item_id.is_empty()).then_some(item_id);
+                send(tx, NormalizedAgentEvent::TextDelta { text, segment_id }).await;
             }
             false
         }
         "item/reasoning/textDelta" | "item/reasoning/summaryTextDelta" => {
             if let Some(text) = protocol::delta_text(&params) {
                 runtime.monitor.set_stage(ActivityStage::Reasoning);
-                send(tx, NormalizedAgentEvent::ReasoningDelta { text }).await;
+                let item_id = protocol::item_id(&params);
+                let suffix = if method == "item/reasoning/summaryTextDelta" {
+                    ":summary"
+                } else {
+                    ""
+                };
+                let segment_id = (!item_id.is_empty()).then(|| format!("{item_id}{suffix}"));
+                send(
+                    tx,
+                    NormalizedAgentEvent::ReasoningDelta { text, segment_id },
+                )
+                .await;
             }
             false
         }

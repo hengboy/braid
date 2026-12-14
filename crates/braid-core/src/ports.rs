@@ -40,9 +40,17 @@ pub enum NormalizedAgentEvent {
     /// The provider generated a session title for the thread.
     TitleSuggested { title: String },
     /// Incremental assistant answer text.
-    TextDelta { text: String },
+    TextDelta {
+        text: String,
+        #[serde(default)]
+        segment_id: Option<String>,
+    },
     /// Incremental reasoning text.
-    ReasoningDelta { text: String },
+    ReasoningDelta {
+        text: String,
+        #[serde(default)]
+        segment_id: Option<String>,
+    },
     /// A tool invocation began.
     ToolStarted {
         tool_call_id: String,

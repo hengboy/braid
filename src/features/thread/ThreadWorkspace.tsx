@@ -418,8 +418,21 @@ export function ThreadWorkspace({
     Record<string, boolean>
   >({});
   const titleInputRef = useRef<HTMLInputElement>(null);
+  const pendingQuestionContainerRef = useRef<HTMLDivElement>(null);
   /** Set by Escape so the input's blur does not commit the abandoned draft. */
   const cancellingTitleEdit = useRef(false);
+
+  const focusPendingQuestionPanel = useCallback(() => {
+    const container = pendingQuestionContainerRef.current;
+    if (!container) {
+      return;
+    }
+    container.scrollIntoView?.({ behavior: "smooth", block: "nearest" });
+    const focusable = container.querySelector<HTMLElement>(
+      "textarea, input, button:not([disabled])",
+    );
+    focusable?.focus();
+  }, []);
 
   // The title editor takes the caret with its text selected, so typing
   // replaces the old name and Enter saves it.
@@ -1125,6 +1138,9 @@ export function ThreadWorkspace({
                   workspace={workspace}
                   workspaceExclusive={workspaceExclusive}
                   activities={activities}
+                  subagents={subagents}
+                  onOpenSubagent={openSubagentFromPanel}
+                  onFocusPendingQuestion={focusPendingQuestionPanel}
                   onOpenDiff={onOpenDiff}
                   onOpenFile={onOpenFile}
                   onOpenToolCall={onOpenToolCall}
@@ -1173,14 +1189,20 @@ export function ThreadWorkspace({
 
         {!onOpenSubagent && openSubagentId ? null : (
           <div className="shrink-0 px-3 pt-2 pb-3 sm:px-4">
-            {pendingQuestions.map((approval) => (
-              <PendingQuestionPanel
-                key={approval.approval_id}
-                approval={approval}
-                error={questionErrors[approval.approval_id] ?? null}
-                onRespond={(decision) => respondToQuestion(approval, decision)}
-              />
-            ))}
+            {pendingQuestions.length > 0 ? (
+              <div ref={pendingQuestionContainerRef}>
+                {pendingQuestions.map((approval) => (
+                  <PendingQuestionPanel
+                    key={approval.approval_id}
+                    approval={approval}
+                    error={questionErrors[approval.approval_id] ?? null}
+                    onRespond={(decision) =>
+                      respondToQuestion(approval, decision)
+                    }
+                  />
+                ))}
+              </div>
+            ) : null}
             {/* A queue only exists behind a running turn or a held queue; once the
                 thread is idle and unheld the host dispatches queued rows at once. */}
             {queuedTurns.length > 0 && (thread.queue_held || running) ? (

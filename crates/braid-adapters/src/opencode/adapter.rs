@@ -145,8 +145,38 @@ struct FinishedChild {
 }
 
 impl SubagentTracker {
-    /// Remembers a parent task tool call until its child session is announced.
+    /// Remembers a parent task tool call until its child session is announced, or enriches an
+    /// already-recorded launch when `session.tool.called` arrives with the full `input`.
     fn record_launch(&mut self, launch: PendingLaunch) {
+        if !launch.tool_call_id.is_empty() {
+            if let Some(existing) = self
+                .launches
+                .iter_mut()
+                .find(|entry| entry.tool_call_id == launch.tool_call_id)
+            {
+                if !launch.prompt.is_empty() {
+                    existing.prompt = launch.prompt;
+                }
+                if !launch.title.is_empty()
+                    && !launch.title.eq_ignore_ascii_case("subagent")
+                    && !launch.title.eq_ignore_ascii_case("task")
+                {
+                    existing.title = launch.title;
+                }
+                return;
+            }
+            if let Some(child) = self.children.values_mut().find(|run| {
+                run.parent_tool_call_id.as_deref() == Some(launch.tool_call_id.as_str())
+            }) {
+                if child.prompt.is_empty() && !launch.prompt.is_empty() {
+                    child.prompt = launch.prompt;
+                }
+                if child.title.is_empty() && !launch.title.is_empty() {
+                    child.title = launch.title;
+                }
+                return;
+            }
+        }
         self.launches.push_back(launch);
     }
 
@@ -1861,7 +1891,7 @@ async fn ingest(
         event = NormalizedAgentEvent::TurnCompleted { usage: Some(usage) };
     }
     let terminal = match &event {
-        NormalizedAgentEvent::TextDelta { text } => {
+        NormalizedAgentEvent::TextDelta { text, .. } => {
             runtime.record_streamed(text);
             false
         }
@@ -2158,7 +2188,10 @@ async fn reconcile(
         && let Some(suffix) = protocol::unstreamed_suffix(&runtime.streamed(), &final_text)
     {
         let _ = tx
-            .send(NormalizedAgentEvent::TextDelta { text: suffix })
+            .send(NormalizedAgentEvent::TextDelta {
+                text: suffix,
+                segment_id: None,
+            })
             .await;
     }
     runtime.monitor.finish();

@@ -1,6 +1,5 @@
 import type { AttachmentInfo, ToolCallProgress } from "@braid/protocol-ts";
-import { Link2 } from "lucide-react";
-import { type ReactNode, useCallback, useState } from "react";
+import { useCallback, useState } from "react";
 import { cn } from "../../lib/utils";
 import { AttachmentChip } from "./attachment-chip";
 import { BlobOutput } from "./blob-output";
@@ -45,9 +44,12 @@ export type MessageBubbleProps = {
   onRestoreCheckpoint?: () => void;
   /** Message clock time shown beside the copy action; omitted when unknown. */
   timestamp?: number | null;
+  /**
+   * When true (default on assistant messages), separates glued `Status` blocks
+   * and formats structured completion reports with folded verification details.
+   */
+  enhanceCompletionReport?: boolean;
 };
-
-const CONTEXT_LINK = /\[([^\]]+)\]\((braid-ctx:\/\/[^\s)]+)\)/g;
 
 /**
  * Character ceiling above which a user message starts collapsed. Short prompts
@@ -70,39 +72,6 @@ export function formatMessageTime(
     minute: "2-digit",
     hourCycle: "h23",
   });
-}
-
-/**
- * Renders Braid context references inside plain message text. Only the
- * `braid-ctx://` scheme becomes a link, so pasted external URLs stay inert and
- * no HTML in a provider response is interpreted.
- */
-function renderContextLinks(text: string): ReactNode[] {
-  const nodes: ReactNode[] = [];
-  let cursor = 0;
-  let match = CONTEXT_LINK.exec(text);
-  while (match) {
-    if (match.index > cursor) {
-      nodes.push(text.slice(cursor, match.index));
-    }
-    nodes.push(
-      <a
-        key={`${match.index}-${match[2]}`}
-        className="inline-flex items-center gap-1 rounded-md border border-accent/25 bg-accent/10 px-1.5 py-0.5 align-baseline font-mono text-[0.82em] font-medium text-accent no-underline transition-colors hover:border-accent/45 hover:bg-accent/15"
-        href={match[2]}
-      >
-        <Link2 className="size-3 shrink-0 opacity-80" aria-hidden="true" />
-        <span>{match[1]}</span>
-      </a>,
-    );
-    cursor = match.index + match[0].length;
-    match = CONTEXT_LINK.exec(text);
-  }
-  if (cursor < text.length) {
-    nodes.push(text.slice(cursor));
-  }
-  CONTEXT_LINK.lastIndex = 0;
-  return nodes;
 }
 
 /**
@@ -131,6 +100,7 @@ export function MessageBubble({
   checkpointId,
   onRestoreCheckpoint,
   timestamp,
+  enhanceCompletionReport = true,
 }: MessageBubbleProps) {
   const isAssistant = author === "assistant";
   const [messageExpanded, setMessageExpanded] = useState(false);
@@ -181,6 +151,7 @@ export function MessageBubble({
         isAssistant ? (
           <MarkdownText
             text={text}
+            enhanceCompletionReport={enhanceCompletionReport}
             onOpenFile={onOpenFile}
             onOpenDiff={onOpenDiff ? openDiffFromMarkdown : undefined}
           />
@@ -192,9 +163,10 @@ export function MessageBubble({
                 !messageExpanded && "collapsed max-h-40 overflow-hidden",
               )}
             >
-              <p className="text-sm leading-relaxed whitespace-pre-wrap text-foreground">
-                {renderContextLinks(text)}
-              </p>
+              <MarkdownText
+                text={text}
+                className="text-sm leading-relaxed text-foreground"
+              />
               {messageExpanded ? null : (
                 <div
                   aria-hidden="true"
@@ -212,9 +184,10 @@ export function MessageBubble({
             </button>
           </div>
         ) : (
-          <p className="text-sm leading-relaxed whitespace-pre-wrap text-foreground">
-            {renderContextLinks(text)}
-          </p>
+          <MarkdownText
+            text={text}
+            className="text-sm leading-relaxed text-foreground"
+          />
         )
       ) : null}
       {showsAttachments ? (

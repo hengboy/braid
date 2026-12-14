@@ -402,7 +402,7 @@ async fn start_turn_streams_text_and_propagates_effort() {
     }
 
     let delta = next_until(&mut rx, Duration::from_secs(10), |event| {
-        matches!(event, NormalizedAgentEvent::TextDelta { text } if text.contains("hello from fake"))
+        matches!(event, NormalizedAgentEvent::TextDelta { text, .. } if text.contains("hello from fake"))
     })
     .await
     .expect("TextDelta with fake output should arrive");
@@ -1109,7 +1109,7 @@ async fn steer_turn_forwards_text_to_the_provider() {
     assert!(ack.accepted, "provider should accept the steer");
     assert!(
         next_until(&mut rx, Duration::from_secs(10), |event| {
-            matches!(event, NormalizedAgentEvent::TextDelta { text } if text.contains("adjust"))
+            matches!(event, NormalizedAgentEvent::TextDelta { text, .. } if text.contains("adjust"))
         })
         .await
         .is_some(),
@@ -2200,7 +2200,7 @@ async fn ac022_collab_child_thread_frames_stream_subagent_items_and_completion()
     assert!(
         !events.iter().any(|event| matches!(
             event,
-            NormalizedAgentEvent::TextDelta { text } if text == "child answer"
+            NormalizedAgentEvent::TextDelta { text, .. } if text == "child answer"
         )),
         "child text must not leak into the parent answer: {events:?}"
     );

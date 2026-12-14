@@ -229,14 +229,14 @@ async fn acp_streams_text_reasoning_tools_and_permission() {
     assert!(
         events.iter().any(|event| matches!(
             event,
-            NormalizedAgentEvent::TextDelta { text } if text.as_str() == "hello from acp"
+            NormalizedAgentEvent::TextDelta { text, .. } if text.as_str() == "hello from acp"
         )),
         "streamed text chunk is missing: {events:?}"
     );
     assert!(
         events.iter().any(|event| matches!(
             event,
-            NormalizedAgentEvent::ReasoningDelta { text } if text.as_str() == "thinking"
+            NormalizedAgentEvent::ReasoningDelta { text, .. } if text.as_str() == "thinking"
         )),
         "streamed reasoning chunk is missing: {events:?}"
     );
@@ -1087,7 +1087,7 @@ async fn ac023_acp_is_read_only_for_subagents_and_never_fabricates_child_items()
     assert!(
         events.iter().any(|event| matches!(
             event,
-            NormalizedAgentEvent::TextDelta { text } if text == "hello from acp"
+            NormalizedAgentEvent::TextDelta { text, .. } if text == "hello from acp"
         )),
         "the ACP turn still streams its own text: {events:?}"
     );

@@ -20,10 +20,10 @@ use braid_protocol::domain::{
     SubagentStatus, SubagentSummary, Thread, ThreadStatus, ToolCallCategory, ToolCallMetadata,
     ToolCallProgress, ToolCallStatus, ToolCompactionMetadata, ToolFileChange, ToolSearchMetadata,
     ToolSkillMetadata, ToolTodoItem, ToolTodoStatus, ToolWebMetadata, ToolWebResult, TrustWarning,
-    Turn, TurnStatus, TurnUsage, UserMessage, Workspace, WorkspaceCleanResult,
-    WorkspaceFinishResult, WorkspaceKind, WorkspaceMergeResult, WorkspaceMode,
-    WorkspaceReopenResult, WorkspaceStatus, WorktreeSetupAction, WorktreeSetupPayload,
-    WorktreeSetupStatus,
+    Turn, TurnItem, TurnItemKind, TurnStatus, TurnUsage, UserMessage, Workspace,
+    WorkspaceCleanResult, WorkspaceFinishResult, WorkspaceKind, WorkspaceMergeResult,
+    WorkspaceMode, WorkspaceReopenResult, WorkspaceStatus, WorktreeSetupAction,
+    WorktreeSetupPayload, WorktreeSetupStatus,
 };
 use braid_protocol::error::ErrorCode;
 use braid_protocol::host::{
@@ -178,6 +178,8 @@ fn domain_module(cfg: &Config) -> String {
         chunk::<ToolWebResult>(cfg),
         chunk::<TrustWarning>(cfg),
         chunk::<Turn>(cfg),
+        chunk::<TurnItem>(cfg),
+        chunk::<TurnItemKind>(cfg),
         chunk::<TurnStatus>(cfg),
         chunk::<TurnUsage>(cfg),
         chunk::<UserMessage>(cfg),

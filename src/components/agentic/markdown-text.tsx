@@ -1,6 +1,7 @@
 import {
   AlertCircle,
   AlertTriangle,
+  ChevronRight,
   Info,
   Lightbulb,
   Link2,
@@ -17,7 +18,13 @@ import type { Components } from "react-markdown";
 import Markdown from "react-markdown";
 import remarkGfm from "remark-gfm";
 import { cn } from "../../lib/utils";
+import { CommitFileListCard } from "./changed-files-summary";
 import { CodeBlock } from "./code-block";
+import {
+  type CompletionReport,
+  parseCommitFileList,
+  splitCompletionReport,
+} from "./completion-report";
 import {
   type FilePathSegment,
   scanFilePathSegments,
@@ -518,13 +525,20 @@ function buildComponents(handlers: PillHandlers): Components {
         meta,
       );
       const title = titleMatch?.[1] ?? titleMatch?.[2] ?? titleMatch?.[3];
-      return (
-        <CodeBlock
-          code={textOf(props?.children ?? children)}
-          language={language}
-          title={title}
-        />
-      );
+      const rawCode = textOf(props?.children ?? children);
+      if (!language && !title) {
+        const commitFiles = parseCommitFileList(rawCode);
+        if (commitFiles) {
+          return (
+            <CommitFileListCard
+              files={commitFiles}
+              onOpenFile={handlers.onOpenFile}
+              onOpenDiff={handlers.onOpenDiff}
+            />
+          );
+        }
+      }
+      return <CodeBlock code={rawCode} language={language} title={title} />;
     },
     code: ({ className, children }) => {
       const isBlock =
@@ -621,16 +635,103 @@ function ChangedFilesBlock({
  * every byte renders exactly as before. The container wraps an unbroken token
  * instead of widening the timeline.
  */
+function CompletionReportBlock({
+  report,
+  onOpenFile,
+  onOpenDiff,
+}: {
+  report: CompletionReport;
+  onOpenFile?: OpenFileHandler;
+  onOpenDiff?: (path?: string | null) => void;
+}) {
+  const [evidenceOpen, setEvidenceOpen] = useState(false);
+  return (
+    <div
+      data-completion-report
+      className="mt-3 flex flex-col gap-2.5 border-t border-border/50 pt-3"
+    >
+      <div className="flex flex-wrap items-baseline gap-2 text-xs">
+        <span className="inline-flex shrink-0 items-center gap-1.5 rounded-full border border-success/35 bg-success-surface px-2 py-0.5 font-medium text-success">
+          <span
+            aria-hidden="true"
+            className="size-1.5 rounded-full bg-success"
+          />
+          <span>Done</span>
+        </span>
+        <span className="min-w-0 flex-1 text-sm font-medium text-foreground">
+          {report.statusText}
+        </span>
+      </div>
+      {report.summary ? (
+        <MarkdownText
+          text={report.summary}
+          onOpenFile={onOpenFile}
+          onOpenDiff={onOpenDiff}
+        />
+      ) : null}
+      {report.openItems ? (
+        <div className="rounded-lg border border-warning/35 bg-warning-surface/50 px-3 py-2">
+          <p className="mb-1 text-xs font-medium text-warning">Open items</p>
+          <MarkdownText
+            text={report.openItems}
+            className="text-xs"
+            onOpenFile={onOpenFile}
+            onOpenDiff={onOpenDiff}
+          />
+        </div>
+      ) : null}
+      {report.evidence ? (
+        <div className="flex flex-col gap-1.5">
+          <button
+            type="button"
+            aria-expanded={evidenceOpen}
+            onClick={() => setEvidenceOpen((current) => !current)}
+            className="inline-flex self-start items-center gap-1.5 rounded-md border border-border/70 bg-surface/70 px-2.5 py-1 text-xs font-medium text-muted-foreground transition-colors hover:border-border-strong hover:text-foreground"
+          >
+            <ChevronRight
+              aria-hidden="true"
+              className={cn(
+                "size-3.5 transition-transform duration-200",
+                evidenceOpen && "rotate-90",
+              )}
+            />
+            <span>
+              Verification details ({report.evidenceCount}{" "}
+              {report.evidenceCount === 1 ? "item" : "items"})
+            </span>
+          </button>
+          {evidenceOpen ? (
+            <div className="rounded-lg border border-border/60 bg-surface/65 px-3 py-2">
+              <MarkdownText
+                text={report.evidence}
+                className="text-xs text-muted-foreground"
+                onOpenFile={onOpenFile}
+                onOpenDiff={onOpenDiff}
+              />
+            </div>
+          ) : null}
+        </div>
+      ) : null}
+    </div>
+  );
+}
+
 export function MarkdownText({
   text,
   className,
   inline = false,
+  enhanceCompletionReport = false,
   onOpenFile,
   onOpenDiff,
 }: {
   text: string;
   className?: string;
   inline?: boolean;
+  /**
+   * When true, separates legacy glued `Status` headings and renders structured
+   * completion reports with scannable summary + folded verification details.
+   */
+  enhanceCompletionReport?: boolean;
   onOpenFile?: OpenFileHandler;
   onOpenDiff?: (path?: string | null) => void;
 }) {
@@ -649,13 +750,18 @@ export function MarkdownText({
         : components,
     [components, inline],
   );
-  const segments = splitDetailsSegments(text).flatMap<RenderSegment>(
-    (segment) =>
-      segment.kind === "details"
-        ? [{ kind: "details", segment }]
-        : scanning
-          ? scanFilePathSegments(segment.text)
-          : [{ kind: "markdown", markdown: segment.text }],
+  const split =
+    !inline && enhanceCompletionReport
+      ? splitCompletionReport(text)
+      : { leadMarkdown: text, report: null };
+  const segments = splitDetailsSegments(
+    split.leadMarkdown,
+  ).flatMap<RenderSegment>((segment) =>
+    segment.kind === "details"
+      ? [{ kind: "details", segment }]
+      : scanning
+        ? scanFilePathSegments(segment.text)
+        : [{ kind: "markdown", markdown: segment.text }],
   );
   const Root = inline ? "span" : "div";
   return (
@@ -692,6 +798,13 @@ export function MarkdownText({
           </Markdown>
         ),
       )}
+      {split.report ? (
+        <CompletionReportBlock
+          report={split.report}
+          onOpenFile={onOpenFile}
+          onOpenDiff={onOpenDiff}
+        />
+      ) : null}
     </Root>
   );
 }

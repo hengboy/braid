@@ -5,33 +5,42 @@ import type {
   AttachmentInfo,
   CheckpointRestoreResult,
   RestoreMode,
+  SubagentSummary,
   ToolCallProgress,
   Turn,
   TurnHotSnapshot,
   Workspace,
 } from "@braid/protocol-ts";
 import { useVirtualizer } from "@tanstack/react-virtual";
-import { ChevronRight, GitFork, Lightbulb, Minimize2 } from "lucide-react";
+import { GitFork, Minimize2 } from "lucide-react";
 import { useEffect, useRef, useState } from "react";
 import {
   ApprovalCard,
   approvalFailureMessage,
 } from "@/components/agentic/approval-card";
 import { BlobOutput } from "@/components/agentic/blob-output";
-import { CopyButton } from "@/components/agentic/copy-button";
+import { ChangedFilesSummaryCard } from "@/components/agentic/changed-files-summary";
 import { FilePreviewProvider } from "@/components/agentic/file-preview";
-import { MarkdownText } from "@/components/agentic/markdown-text";
-import {
-  formatMessageTime,
-  MessageBubble,
-} from "@/components/agentic/message-bubble";
+import { MessageBubble } from "@/components/agentic/message-bubble";
 import type { OpenFileHandler } from "@/components/agentic/open-file";
-import { WorkLog } from "@/components/agentic/work-log";
+import { SubagentDelegationRow } from "@/components/agentic/subagent-delegation-row";
+import { ThoughtRow } from "@/components/agentic/thought-row";
+import { aggregateChangedFiles } from "@/components/agentic/tool-diff";
+import {
+  UserInputAnsweredRow,
+  UserInputPendingRow,
+} from "@/components/agentic/user-input-row";
+import { ToolGroupRow, WorkLog } from "@/components/agentic/work-log";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import { Dialog } from "@/components/ui/dialog";
 import { useFollowLatest } from "@/lib/use-follow-latest";
 import { cn } from "@/lib/utils";
+import {
+  buildHotTurnSegments,
+  buildPersistedTurnSegments,
+  type RenderSegment,
+} from "./turn-segments";
 import { UserInputHistoryRail } from "./UserInputHistoryRail";
 import { WorktreeSetupCard } from "./WorktreeSetupCard";
 
@@ -64,8 +73,14 @@ export type VirtualTimelineProps = {
   workspaceExclusive?: boolean;
   /** Committed warning activities surfaced beside the turns. */
   activities?: Activity[];
-  /** Opens the review tab focused on one changed path. */
-  onOpenDiff?: (path: string) => void;
+  /** Child subagent runs launched by this thread. */
+  subagents?: SubagentSummary[];
+  /** Opens a child subagent run trace in the right-pane tab. */
+  onOpenSubagent?: (subagentId: string) => void;
+  /** Focuses the sticky pending question panel above the composer. */
+  onFocusPendingQuestion?: () => void;
+  /** Opens the review tab, optionally focused on one changed path. */
+  onOpenDiff?: (path?: string | null) => void;
   /** Opens a workspace file in a dedicated file viewer tab. */
   onOpenFile?: OpenFileHandler;
   /** Opens a tool call inspector in a dedicated right-pane tab. */
@@ -105,15 +120,22 @@ type TurnRow = {
   turn: Turn;
   /** Activities linked to this turn by `turn_id`. */
   activities: Activity[];
-  /** Approvals linked to this turn by `turn_id`. */
+  /** Tool approvals linked to this turn by `turn_id`. */
   approvals: Approval[];
+  /** Pending `user_input_question` approvals linked to this turn. */
+  pendingQuestions: Approval[];
 };
 type TimelineRow =
   | TurnRow
   | { type: "activity"; activity: Activity }
   | { type: "approval"; approval: Approval }
+  | { type: "pending-question"; approval: Approval }
   | { type: "model-switch"; previous: Turn; next: Turn }
-  | { type: "hot" }
+  | {
+      type: "hot";
+      questionActivities: Activity[];
+      pendingQuestions: Approval[];
+    }
   | RolledBackGroup;
 
 function turnKey(row: TimelineRow): string {
@@ -125,6 +147,9 @@ function turnKey(row: TimelineRow): string {
   }
   if (row.type === "approval") {
     return `approval-${row.approval.approval_id}`;
+  }
+  if (row.type === "pending-question") {
+    return `pending-question-${row.approval.approval_id}`;
   }
   if (row.type === "model-switch") {
     return `model-switch-${row.previous.turn_id}-${row.next.turn_id}`;
@@ -187,7 +212,26 @@ function asHandoffPayload(payload: unknown): HandoffPayload {
   };
 }
 
-/** Whether a persisted turn carries anything beyond the user prompt. */
+function isTurnLive(
+  turn: Turn,
+  hot: TurnHotSnapshot | null | undefined,
+): boolean {
+  return Boolean(
+    hot &&
+      hot.turn_id === turn.turn_id &&
+      (turn.status === "running" || turn.status === "unknown"),
+  );
+}
+
+function hasHotContent(hot: TurnHotSnapshot): boolean {
+  return Boolean(
+    hot.text ||
+      hot.reasoning ||
+      hot.active_tools.length > 0 ||
+      (hot.items && hot.items.length > 0) ||
+      hot.overflow_blob_sha256,
+  );
+}
 function hasAssistantOutput(turn: Turn): boolean {
   return Boolean(
     turn.assistant_message ||
@@ -303,14 +347,17 @@ function buildRows(
       turn,
       activities: [],
       approvals: [],
+      pendingQuestions: [],
     };
     previousTurn = turn;
     byTurn.set(turn.turn_id, row);
     pending.push({ createdAt: turn.created_at, row });
   }
   flush();
-  /** Answers of the running turn, rendered under its live output. */
+  /** Answers of the running turn, woven into or placed at the end of its live row. */
   const liveAnswers: Activity[] = [];
+  /** Pending user-input questions belonging to the running live turn. */
+  const livePendingQuestions: Approval[] = [];
   for (const activity of activities) {
     if (
       !surfacesActivity(activity) ||
@@ -321,10 +368,6 @@ function buildRows(
     seenActivityIds.add(activity.activity_id);
     const target = activity.turn_id ? byTurn.get(activity.turn_id) : undefined;
     if (target) {
-      // The live output of this turn renders in its own row below every
-      // committed turn. An answer given while it is still running therefore
-      // belongs after that output: above it the reply would sit over the work
-      // log, away from where the reader just answered.
       if (
         hot &&
         activity.kind === "user_question" &&
@@ -336,16 +379,37 @@ function buildRows(
       target.activities.push(activity);
       continue;
     }
+    if (
+      hot &&
+      activity.kind === "user_question" &&
+      activity.turn_id === hot.turn_id
+    ) {
+      liveAnswers.push(activity);
+      continue;
+    }
     pending.push({
       createdAt: activity.created_at,
       row: { type: "activity", activity },
     });
   }
   for (const approval of approvals) {
-    // A user-input question is answered from the sticky panel above the
-    // composer and leaves a question-history activity; only tool approvals
-    // belong to the inline timeline.
     if (approval.kind === "user_input_question") {
+      if (approval.status !== "pending") {
+        continue;
+      }
+      if (hot && approval.turn_id === hot.turn_id) {
+        livePendingQuestions.push(approval);
+        continue;
+      }
+      const target = byTurn.get(approval.turn_id);
+      if (target) {
+        target.pendingQuestions.push(approval);
+        continue;
+      }
+      pending.push({
+        createdAt: approval.created_at,
+        row: { type: "pending-question", approval },
+      });
       continue;
     }
     const target = byTurn.get(approval.turn_id);
@@ -361,15 +425,22 @@ function buildRows(
   pending.sort((left, right) => left.createdAt - right.createdAt);
   const rows = pending.map((entry) => entry.row);
   if (hot) {
-    rows.push({ type: "hot" });
+    const matchedTurn = byTurn.get(hot.turn_id)?.turn;
+    const staleEmptyHot =
+      matchedTurn &&
+      matchedTurn.status !== "running" &&
+      matchedTurn.status !== "unknown" &&
+      !hasHotContent(hot) &&
+      liveAnswers.length === 0 &&
+      livePendingQuestions.length === 0;
+    if (!staleEmptyHot) {
+      rows.push({
+        type: "hot",
+        questionActivities: liveAnswers,
+        pendingQuestions: livePendingQuestions,
+      });
+    }
   }
-  // The running turn owns the newest row, so an answer it received stays the
-  // last thing the reader sees right after submitting it.
-  rows.push(
-    ...liveAnswers.map(
-      (activity): TimelineRow => ({ type: "activity", activity }),
-    ),
-  );
   return rows;
 }
 
@@ -426,90 +497,6 @@ function HandoffCard({
         <p className="mt-1 whitespace-pre-wrap text-foreground">{details}</p>
       ) : null}
     </div>
-  );
-}
-
-/** One resolved question and the answer the reader submitted for it. */
-type QuestionAnswer = { text: string; answer: string | null };
-
-/**
- * Reads a resolved question payload. The host persists the question list with
- * each submitted answer, plus the ordered answer list; an entry's own answer
- * wins and a positional fallback covers a host that only wrote the flat list.
- */
-function asQuestionHistory(payload: unknown): QuestionAnswer[] {
-  if (typeof payload !== "object" || payload === null) {
-    return [];
-  }
-  const record = payload as Record<string, unknown>;
-  const listed = Array.isArray(record.answers) ? record.answers : [];
-  const entries = Array.isArray(record.questions) ? record.questions : [];
-  const rows: QuestionAnswer[] = [];
-  entries.forEach((entry, index) => {
-    const item =
-      typeof entry === "object" && entry !== null
-        ? (entry as Record<string, unknown>)
-        : null;
-    const questionText =
-      item && typeof item.text === "string" && item.text.trim()
-        ? item.text
-        : item && typeof item.question === "string" && item.question.trim()
-          ? item.question
-          : null;
-    const inlineAnswer =
-      item && typeof item.answer === "string" && item.answer.trim()
-        ? item.answer
-        : null;
-    const fallback = listed[index];
-    const answer =
-      inlineAnswer ??
-      (typeof fallback === "string" && fallback.trim() ? fallback : null);
-    if (!questionText && !answer) {
-      return;
-    }
-    rows.push({ text: questionText ?? `Question ${index + 1}`, answer });
-  });
-  return rows;
-}
-
-/**
- * One answered question rendered on the reader's own side of the
- * conversation. The answer is the reader's reply, so it is a user bubble in
- * the timeline; the question it answers stays as a muted line above the reply,
- * because the pending panel is gone by the time the answer arrives.
- */
-function QuestionReply({ activity }: { activity: Activity }) {
-  const rows = asQuestionHistory(activity.payload);
-  if (rows.length === 0) {
-    return null;
-  }
-  const answers = rows.map((row) => row.answer ?? "No answer").join("\n");
-  const timeLabel = formatMessageTime(activity.created_at);
-  return (
-    <article
-      data-message-author="user"
-      data-question-reply
-      aria-label="Answer to the agent's question"
-      className="group/user relative ml-auto flex max-w-[80%] flex-col gap-1.5 rounded-2xl rounded-tr-md border border-border/50 bg-surface-muted/90 px-3.5 py-2.5"
-    >
-      <span className="sr-only">You answered the agent</span>
-      {rows.map((row, index) => (
-        <div key={`${row.text}:${index}`} className="flex flex-col gap-0.5">
-          <span className="text-2xs text-muted-foreground">{row.text}</span>
-          <span className="text-sm leading-relaxed whitespace-pre-wrap text-foreground">
-            {row.answer ?? "No answer"}
-          </span>
-        </div>
-      ))}
-      <div className="absolute top-1/2 right-full flex -translate-y-1/2 items-center gap-1 pr-1.5 opacity-0 transition-opacity duration-150 group-hover/user:opacity-100 focus-within:opacity-100">
-        <CopyButton text={answers} label="Copy your answer" iconOnly />
-        {timeLabel ? (
-          <time className="text-2xs whitespace-nowrap text-muted-foreground">
-            {timeLabel}
-          </time>
-        ) : null}
-      </div>
-    </article>
   );
 }
 
@@ -636,50 +623,6 @@ function ForkDivider({
   );
 }
 
-/**
- * Streaming reasoning of the active turn. Collapsed by default into a single
- * subtle t3code-style "Thinking" row with a shimmer sweep; clicking expands
- * the full live reasoning rendered as Markdown without duplicating content.
- */
-function LiveThinking({ reasoning }: { reasoning: string }) {
-  const [expanded, setExpanded] = useState(false);
-  return (
-    <div data-live-thinking className="flex flex-col gap-1 px-1">
-      <button
-        type="button"
-        aria-expanded={expanded}
-        aria-label={expanded ? "Hide full reasoning" : "Show full reasoning"}
-        onClick={() => setExpanded((current) => !current)}
-        className="group/thinking flex min-h-7 w-full items-center gap-1.5 rounded-md px-1 py-0.5 text-left text-sm leading-relaxed text-muted-foreground transition-colors hover:bg-surface-muted/45 hover:text-foreground"
-      >
-        <span className="flex w-6 shrink-0 items-center justify-center">
-          <Lightbulb
-            aria-hidden="true"
-            className="size-3.5 text-muted-foreground/80"
-          />
-        </span>
-        <span className="braid-thinking-shimmer font-normal">Thinking</span>
-        <span className="sr-only">Live</span>
-        <ChevronRight
-          aria-hidden="true"
-          className={cn(
-            "ml-auto size-3.5 shrink-0 text-muted-foreground/60 transition-transform",
-            expanded && "rotate-90 text-muted-foreground",
-          )}
-        />
-      </button>
-      {expanded ? (
-        <div className="ms-7 max-h-80 overflow-auto border-l border-border/50 py-1 pl-3 select-text">
-          <MarkdownText
-            text={reasoning}
-            className="text-xs leading-relaxed text-muted-foreground"
-          />
-        </div>
-      ) : null}
-    </div>
-  );
-}
-
 /** Warning that a checkpoint left files out of its snapshot. */
 function CheckpointSkippedFilesWarning({ summary }: { summary: string }) {
   return (
@@ -736,6 +679,9 @@ export function VirtualTimeline({
   workspace,
   workspaceExclusive = false,
   activities = [],
+  subagents = [],
+  onOpenSubagent,
+  onFocusPendingQuestion,
   onOpenDiff,
   onOpenFile,
   onOpenToolCall,
@@ -956,7 +902,12 @@ export function VirtualTimeline({
       );
     }
     if (activity.kind === "user_question") {
-      return <QuestionReply activity={activity} />;
+      return (
+        <UserInputAnsweredRow
+          payload={activity.payload}
+          timestamp={activity.created_at}
+        />
+      );
     }
     if (activity.kind === "worktree_setup") {
       return (
@@ -1044,13 +995,134 @@ export function VirtualTimeline({
     />
   );
 
+  /** Renders one timeline segment shared by persisted and streaming turns. */
+  const renderSegment = (
+    segment: RenderSegment,
+    options: {
+      startedAt?: number | null;
+      finishedAt?: number | null;
+      finalTimestamp?: number | null;
+      finalBlobSha256?: string | null;
+      bindLiveFold?: boolean;
+      liveKey?: string;
+    },
+  ) => {
+    const openDiffPath = onOpenDiff
+      ? (path: string) => onOpenDiff(path)
+      : undefined;
+    switch (segment.kind) {
+      case "thinking":
+        return (
+          <ThoughtRow
+            key={segment.id}
+            reasoning={segment.text}
+            live={segment.live}
+            timestamp={segment.timestamp}
+            variant="timeline"
+          />
+        );
+      case "assistant_text":
+        return (
+          <MessageBubble
+            key={segment.id}
+            author="assistant"
+            text={segment.text}
+            enhanceCompletionReport={segment.isFinal}
+            timestamp={
+              segment.isFinal
+                ? (options.finalTimestamp ?? segment.timestamp)
+                : segment.timestamp
+            }
+            blobSha256={segment.isFinal ? options.finalBlobSha256 : null}
+            getBlob={onGetBlob ?? unavailableBlob}
+            onOpenDiff={openDiffPath}
+            onOpenFile={onOpenFile}
+            onOpenToolCall={onOpenToolCall}
+            onOpenBlob={onOpenBlob}
+          />
+        );
+      case "tool_group":
+        return (
+          <ToolGroupRow
+            key={
+              options.bindLiveFold && options.liveKey
+                ? options.liveKey
+                : segment.id
+            }
+            tools={segment.tools}
+            editOnly={segment.editOnly}
+            live={segment.live}
+            startedAt={options.startedAt}
+            finishedAt={options.finishedAt}
+            timestamp={segment.timestamp}
+            defaultExpanded={
+              options.bindLiveFold ? (liveWorkFoldExpanded ?? false) : false
+            }
+            onExpandedChange={
+              options.bindLiveFold ? onLiveWorkFoldExpandedChange : undefined
+            }
+            getBlob={onGetBlob ?? unavailableBlob}
+            onOpenDiff={openDiffPath}
+            onOpenFile={onOpenFile}
+            onOpenToolCall={onOpenToolCall}
+            onOpenBlob={onOpenBlob}
+          />
+        );
+      case "user_input_pending":
+        return (
+          <UserInputPendingRow
+            key={segment.id}
+            approval={segment.approval}
+            onFocusPanel={onFocusPendingQuestion}
+          />
+        );
+      case "user_input_answered":
+        return (
+          <UserInputAnsweredRow
+            key={segment.id}
+            payload={segment.payload}
+            timestamp={segment.timestamp}
+          />
+        );
+      case "subagent":
+        return (
+          <SubagentDelegationRow
+            key={segment.id}
+            run={segment.run}
+            roleHint={segment.roleHint}
+            promptFallback={segment.promptFallback}
+            onOpenSubagent={onOpenSubagent}
+          />
+        );
+    }
+  };
+
   const renderTurn = (row: TurnRow) => {
     const turn = row.turn;
+    const isLiveTurn = isTurnLive(turn, hot);
     const turnAttachments = turn.user_message.attachments
       .map((id) => knownAttachments.get(id))
       .filter(
         (attachment): attachment is AttachmentInfo => attachment !== undefined,
       );
+    const segments = isLiveTurn
+      ? []
+      : buildPersistedTurnSegments({
+          turn,
+          activities: row.activities,
+          pendingQuestions: row.pendingQuestions,
+          subagents,
+        });
+    const otherActivities = row.activities.filter(
+      (activity) => activity.kind !== "user_question",
+    );
+    const hasAssistantTextSegment = segments.some(
+      (segment) => segment.kind === "assistant_text",
+    );
+    const changedFiles =
+      !isLiveTurn && turn.status !== "running"
+        ? aggregateChangedFiles(turn.tool_calls, workspace?.worktree_path)
+        : [];
     // The checkpoint restore entry stays in one muted action row instead of
     // adding another card to the turn.
     const checkpointEntry =
@@ -1076,27 +1148,47 @@ export function VirtualTimeline({
             timestamp={turn.created_at}
           />
         </div>
-        {hasAssistantOutput(turn) ? (
-          <MessageBubble
-            author="assistant"
-            text={turn.assistant_message ?? ""}
-            reasoning={turn.reasoning_summary}
-            tools={turn.tool_calls}
-            startedAt={turn.started_at}
-            finishedAt={turn.finished_at}
-            timestamp={turn.finished_at ?? turn.started_at}
-            status={turn.status}
-            blobSha256={turn.assistant_blob_sha256}
+        {segments.length > 0 ? (
+          <div className="flex min-w-0 flex-col gap-2">
+            {segments.map((segment) =>
+              renderSegment(segment, {
+                startedAt: turn.started_at,
+                finishedAt: turn.finished_at,
+                finalTimestamp: turn.finished_at ?? turn.started_at,
+                finalBlobSha256: turn.assistant_blob_sha256,
+              }),
+            )}
+          </div>
+        ) : !isLiveTurn &&
+          hasAssistantOutput(turn) &&
+          turn.assistant_blob_sha256 ? (
+          <BlobOutput
+            sha256={turn.assistant_blob_sha256}
+            label="Show full output"
             getBlob={onGetBlob ?? unavailableBlob}
-            onOpenDiff={onOpenDiff}
-            onOpenFile={onOpenFile}
-            onOpenToolCall={onOpenToolCall}
             onOpenBlob={onOpenBlob}
           />
         ) : null}
-        {row.activities.length > 0 ? (
+        {!hasAssistantTextSegment &&
+        !isLiveTurn &&
+        segments.length > 0 &&
+        turn.assistant_blob_sha256 ? (
+          <BlobOutput
+            sha256={turn.assistant_blob_sha256}
+            label="Show full output"
+            getBlob={onGetBlob ?? unavailableBlob}
+            onOpenBlob={onOpenBlob}
+          />
+        ) : null}
+        {changedFiles.length > 0 ? (
+          <ChangedFilesSummaryCard
+            files={changedFiles}
+            onOpenDiff={onOpenDiff}
+          />
+        ) : null}
+        {otherActivities.length > 0 ? (
           <div className="flex flex-col gap-1.5">
-            {row.activities.map((activity) => (
+            {otherActivities.map((activity) => (
               <div key={activity.activity_id}>{renderActivity(activity)}</div>
             ))}
           </div>
@@ -1130,6 +1222,16 @@ export function VirtualTimeline({
     if (row.type === "approval") {
       return <div className="py-1">{renderApproval(row.approval)}</div>;
     }
+    if (row.type === "pending-question") {
+      return (
+        <div className="py-1">
+          <UserInputPendingRow
+            approval={row.approval}
+            onFocusPanel={onFocusPendingQuestion}
+          />
+        </div>
+      );
+    }
     if (row.type === "model-switch") {
       return (
         <div className="py-1">
@@ -1142,26 +1244,50 @@ export function VirtualTimeline({
         return null;
       }
       const runningTurn = turns.find((turn) => turn.turn_id === hot.turn_id);
+      const hotSegments = buildHotTurnSegments({
+        threadId: threadId ?? runningTurn?.thread_id ?? "",
+        hot,
+        activities: row.questionActivities,
+        pendingQuestions: row.pendingQuestions,
+        subagents,
+      });
+      const lastToolGroupIndex = hotSegments.reduce(
+        (lastIndex, segment, index) =>
+          segment.kind === "tool_group" ? index : lastIndex,
+        -1,
+      );
+      const openDiffPath = onOpenDiff
+        ? (path: string) => onOpenDiff(path)
+        : undefined;
       return (
         <div className="flex flex-col gap-2 py-2">
-          {hot.reasoning ? <LiveThinking reasoning={hot.reasoning} /> : null}
-          <WorkLog
-            key={hot.turn_id}
-            tools={hot.active_tools}
-            getBlob={onGetBlob}
-            onOpenDiff={onOpenDiff}
-            onOpenFile={onOpenFile}
-            onOpenToolCall={onOpenToolCall}
-            onOpenBlob={onOpenBlob}
-            startedAt={runningTurn?.started_at ?? null}
-            // Starts collapsed; only a remembered "expanded" choice from the
-            // reader reopens it when this conversation is entered again.
-            defaultExpanded={liveWorkFoldExpanded ?? false}
-            onExpandedChange={onLiveWorkFoldExpandedChange}
-            live
-          />
-          {hot.text ? (
-            <MessageBubble author="assistant" text={hot.text} />
+          {hotSegments.map((segment, index) =>
+            renderSegment(
+              index === lastToolGroupIndex && segment.kind === "tool_group"
+                ? { ...segment, live: true }
+                : segment,
+              {
+                startedAt: runningTurn?.started_at ?? null,
+                finishedAt: null,
+                bindLiveFold: index === lastToolGroupIndex,
+                liveKey: `${hot.turn_id}:live-tools`,
+              },
+            ),
+          )}
+          {lastToolGroupIndex < 0 ? (
+            <WorkLog
+              key={hot.turn_id}
+              tools={[]}
+              getBlob={onGetBlob}
+              onOpenDiff={openDiffPath}
+              onOpenFile={onOpenFile}
+              onOpenToolCall={onOpenToolCall}
+              onOpenBlob={onOpenBlob}
+              startedAt={runningTurn?.started_at ?? null}
+              defaultExpanded={liveWorkFoldExpanded ?? false}
+              onExpandedChange={onLiveWorkFoldExpandedChange}
+              live
+            />
           ) : null}
           {hot.overflow_blob_sha256 && onGetBlob ? (
             <BlobOutput
@@ -1197,6 +1323,7 @@ export function VirtualTimeline({
                   turn,
                   activities: [],
                   approvals: [],
+                  pendingQuestions: [],
                 })}
               </div>
             ))

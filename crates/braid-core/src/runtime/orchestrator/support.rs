@@ -1,3 +1,5 @@
+use braid_protocol::domain::TurnItem;
+
 use super::*;
 
 /// Durable outputs read from a turn's hot buffer at its terminal transition.
@@ -7,6 +9,7 @@ pub(super) struct BufferedOutputs {
     pub(super) reasoning_summary: Option<String>,
     pub(super) assistant_blob_sha256: Option<String>,
     pub(super) tool_calls: Vec<ToolCallProgress>,
+    pub(super) items: Vec<TurnItem>,
 }
 
 pub(super) fn non_empty(text: &str) -> Option<String> {
@@ -384,7 +387,11 @@ pub(super) fn user_question_activity(
         turn_id: Some(approval.turn_id.clone()),
         kind: ActivityKind::UserQuestion,
         summary,
-        payload: json!({ "questions": questions, "answers": submission.answers }),
+        payload: json!({
+            "approval_id": approval.approval_id,
+            "questions": questions,
+            "answers": submission.answers,
+        }),
         created_at: now,
     }
 }
@@ -659,6 +666,7 @@ pub(super) fn build_turn(
         assistant_blob_sha256: None,
         checkpoint_id: None,
         tool_calls: Vec::new(),
+        items: None,
         rolled_back_at: None,
         rolled_back_by_checkpoint_id: None,
     }
@@ -756,13 +764,14 @@ pub(super) async fn insert_forked_turn(
         .map(serde_json::to_string)
         .transpose()?;
     let tool_calls_json = serde_json::to_string(&source.tool_calls)?;
+    let items_json = serde_json::to_string(source.items.as_deref().unwrap_or(&[]))?;
     sqlx::query(
         "INSERT INTO proj_turns \
          (turn_id, thread_id, ordinal, status, queue_position, steer_when_ready_turn_id, provider, \
           model, reasoning_effort, user_message_json, usage_json, error_code, created_at, started_at, \
           finished_at, checkpoint_id, assistant_message, reasoning_summary, assistant_blob_sha256, \
-          tool_calls_json, rolled_back_at, rolled_back_by_checkpoint_id) \
-         VALUES (?, ?, ?, 'completed', NULL, NULL, ?, ?, ?, ?, ?, ?, ?, ?, ?, NULL, ?, ?, ?, ?, ?, ?)",
+          tool_calls_json, items_json, rolled_back_at, rolled_back_by_checkpoint_id) \
+         VALUES (?, ?, ?, 'completed', NULL, NULL, ?, ?, ?, ?, ?, ?, ?, ?, ?, NULL, ?, ?, ?, ?, ?, ?, ?)",
     )
     .bind(uuid::Uuid::now_v7().to_string())
     .bind(thread_id)
@@ -780,6 +789,7 @@ pub(super) async fn insert_forked_turn(
     .bind(source.reasoning_summary.as_deref())
     .bind(source.assistant_blob_sha256.as_deref())
     .bind(tool_calls_json)
+    .bind(items_json)
     .bind(source.rolled_back_at)
     .bind(source.rolled_back_by_checkpoint_id.as_deref())
     .execute(&mut **transaction)

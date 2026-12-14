@@ -273,12 +273,29 @@ pub fn translate(frame: &Value, session_id: &str) -> Option<NormalizedAgentEvent
     if event_session != Some(session_id) {
         return None;
     }
+    let segment_id = {
+        let msg = data
+            .get("assistantMessageID")
+            .or_else(|| data.get("messageID"))
+            .and_then(Value::as_str);
+        let ordinal = data.get("ordinal").and_then(Value::as_i64);
+        let part_id = data.get("partID").and_then(Value::as_str);
+        match (msg, ordinal, part_id) {
+            (Some(msg), Some(ordinal), _) => Some(format!("{msg}:{ordinal}")),
+            (Some(msg), None, Some(part_id)) => Some(format!("{msg}:{part_id}")),
+            (Some(msg), None, None) => Some(msg.to_owned()),
+            (None, None, Some(part_id)) => Some(part_id.to_owned()),
+            _ => None,
+        }
+    };
     Some(match kind {
         "session.text.delta" => NormalizedAgentEvent::TextDelta {
             text: non_empty(data, "delta")?,
+            segment_id,
         },
         "session.reasoning.delta" => NormalizedAgentEvent::ReasoningDelta {
             text: non_empty(data, "delta")?,
+            segment_id,
         },
         "session.tool.input.started" => NormalizedAgentEvent::ToolStarted {
             tool_call_id: text_field(data, "id"),
@@ -450,13 +467,16 @@ pub struct TaskLaunch {
     pub prompt: String,
 }
 
-/// Reads a parent `session.tool.input.started` frame that launches a child task.
+/// Reads a parent `session.tool.input.started` or `session.tool.called` frame that launches a child task.
 ///
-/// The native subagent tool carries the child's prompt and description in its input; OpenCode v2
-/// names it `subagent` while older builds used `task`. A follow-up call names an existing child in
-/// `sessionID` and never announces a new session, so it must not consume a launch slot.
+/// OpenCode v2 emits `session.tool.input.started` first (without `input`) and `session.tool.called`
+/// next (with full `input.prompt` / `input.description`). Both frames carry the same tool `id` so
+/// the tracker can record the launch on start and enrich its title/prompt once `tool.called` arrives.
+/// A follow-up call names an existing child in `sessionID` and never announces a new session, so it
+/// must not consume a launch slot.
 pub fn task_launch(frame: &Value) -> Option<TaskLaunch> {
-    if frame.get("type").and_then(Value::as_str) != Some("session.tool.input.started") {
+    let frame_type = frame.get("type").and_then(Value::as_str)?;
+    if frame_type != "session.tool.input.started" && frame_type != "session.tool.called" {
         return None;
     }
     let data = frame.get("data")?;

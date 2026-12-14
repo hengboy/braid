@@ -7,7 +7,8 @@ use ts_rs::TS;
 use crate::domain::{
     ActionApproval, ActionApprovalOutcome, Approval, ApprovalDecision, DeliveryIntent,
     DispatchMode, InteractionMode, PermissionMode, RestoreMode, ServerEvent, SubagentItem,
-    SubagentRun, SubagentSummary, Thread, ToolCallProgress, Turn, UserMessage, WorkspaceMode,
+    SubagentRun, SubagentSummary, Thread, ToolCallProgress, Turn, TurnItem, UserMessage,
+    WorkspaceMode,
 };
 use crate::host::{HostDescriptor, ProviderSummary};
 use crate::http::{AttachmentInfo, ErrorBody};
@@ -715,6 +716,9 @@ pub struct TurnHotSnapshot {
     pub text: String,
     pub reasoning: String,
     pub active_tools: Vec<ToolCallProgress>,
+    #[serde(default)]
+    #[ts(optional = nullable)]
+    pub items: Option<Vec<TurnItem>>,
     pub approx_bytes: u64,
     pub overflow_blob_sha256: Option<String>,
     pub overflow_truncated: bool,

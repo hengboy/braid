@@ -29,11 +29,13 @@ impl Actor {
                 self.rename_thread(thread_id.clone(), title, true, None)
                     .await
             }
-            NormalizedAgentEvent::TextDelta { text } => {
-                self.push_delta(&thread_id, &text, false, now).await
+            NormalizedAgentEvent::TextDelta { text, segment_id } => {
+                self.push_delta(&thread_id, &text, segment_id.as_deref(), false, now)
+                    .await
             }
-            NormalizedAgentEvent::ReasoningDelta { text } => {
-                self.push_delta(&thread_id, &text, true, now).await
+            NormalizedAgentEvent::ReasoningDelta { text, segment_id } => {
+                self.push_delta(&thread_id, &text, segment_id.as_deref(), true, now)
+                    .await
             }
             NormalizedAgentEvent::ToolStarted {
                 tool_call_id,
@@ -283,6 +285,7 @@ impl Actor {
         &self,
         thread_id: &str,
         text: &str,
+        segment_id: Option<&str>,
         reasoning: bool,
         now: i64,
     ) -> Result<(), CoreError> {
@@ -292,9 +295,9 @@ impl Actor {
         let (event, checkpoint) = {
             let mut guard = buffer.lock().await;
             let event = if reasoning {
-                guard.push_reasoning(text).await?
+                guard.push_reasoning_segment(text, segment_id, now).await?
             } else {
-                guard.push_text(text).await?
+                guard.push_text_segment(text, segment_id, now).await?
             };
             let checkpoint = guard.checkpoint_if_due(now).await?;
             (event, checkpoint)
@@ -566,6 +569,14 @@ impl Actor {
         )
         .await?;
         self.bus.insert_pending_approval(&approval);
+        if approval.kind == ApprovalKind::UserInputQuestion
+            && let Some(buffer) = self.bus.buffer_for(thread_id)
+        {
+            let mut guard = buffer.lock().await;
+            if guard.turn_id() == turn_id {
+                guard.record_user_question_requested(&approval, now);
+            }
+        }
         Ok(())
     }
     #[allow(clippy::too_many_arguments)]
@@ -628,6 +639,12 @@ impl Actor {
             now,
         )
         .await?;
+        if let Some(buffer) = self.bus.buffer_for(&run.thread_id) {
+            let mut guard = buffer.lock().await;
+            if guard.turn_id() == turn.turn_id {
+                guard.record_subagent_started(&run.subagent_id, now);
+            }
+        }
         Ok(())
     }
     pub(super) async fn agent_subagent_progress(
@@ -721,9 +738,42 @@ impl Actor {
         if subagents::run_is_terminal(run.status) {
             return Ok(());
         }
+        let resolved_preview = if let Some(preview) = result_preview
+            .map(|text| text.trim().to_owned())
+            .filter(|text| !text.is_empty())
+        {
+            Some(preview)
+        } else if status == SubagentStatus::Completed {
+            let rows = sqlx::query_scalar::<_, String>(
+                "SELECT text FROM proj_subagent_items \
+                 WHERE subagent_id = ? AND kind = 'message' \
+                 ORDER BY ordinal ASC",
+            )
+            .bind(subagent_id)
+            .fetch_all(&mut *transaction)
+            .await?;
+            let joined = rows.concat();
+            let trimmed = joined.trim();
+            if trimmed.is_empty() {
+                None
+            } else {
+                const MAX_PREVIEW_BYTES: usize = 1600;
+                if trimmed.len() <= MAX_PREVIEW_BYTES {
+                    Some(trimmed.to_owned())
+                } else {
+                    let mut end = MAX_PREVIEW_BYTES;
+                    while end > 0 && !trimmed.is_char_boundary(end) {
+                        end -= 1;
+                    }
+                    Some(format!("{}…", &trimmed[..end]))
+                }
+            }
+        } else {
+            None
+        };
         run.status = status;
         run.progress = None;
-        run.result_preview = result_preview;
+        run.result_preview = resolved_preview;
         run.error_code = error_code;
         run.finished_at = Some(now);
         Storage::update_subagent_run_in_tx(&mut transaction, &run).await?;
@@ -798,6 +848,14 @@ impl Actor {
         )
         .await?;
         self.bus.insert_pending_approval(&approval);
+        if approval.kind == ApprovalKind::UserInputQuestion
+            && let Some(buffer) = self.bus.buffer_for(thread_id)
+        {
+            let mut guard = buffer.lock().await;
+            if guard.turn_id() == turn_id {
+                guard.record_user_question_requested(&approval, now);
+            }
+        }
         Ok(())
     }
     /// Persist one provider context compaction as a timeline divider.
@@ -873,6 +931,7 @@ impl Actor {
             outputs.reasoning_summary.as_deref(),
             outputs.assistant_blob_sha256.as_deref(),
             &outputs.tool_calls,
+            &outputs.items,
             usage.as_ref(),
             None,
             now,
@@ -1100,6 +1159,7 @@ impl Actor {
             outputs.reasoning_summary.as_deref(),
             outputs.assistant_blob_sha256.as_deref(),
             &outputs.tool_calls,
+            &outputs.items,
             None,
             Some(&error_code),
             now,
@@ -1262,6 +1322,7 @@ impl Actor {
             outputs.reasoning_summary.as_deref(),
             outputs.assistant_blob_sha256.as_deref(),
             &outputs.tool_calls,
+            &outputs.items,
             None,
             Some("auth_required"),
             now,
@@ -1378,6 +1439,7 @@ impl Actor {
             reasoning_summary: non_empty(guard.reasoning_text()),
             assistant_blob_sha256: guard.overflow_blob_sha256().map(str::to_owned),
             tool_calls: guard.tool_calls(),
+            items: guard.items(),
         }
     }
     /// Digest addressing a completed turn's whole assistant answer.

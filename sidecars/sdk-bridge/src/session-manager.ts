@@ -454,11 +454,23 @@ function mapStreamEvent(event: unknown, turnId: string): TurnEvent | null {
   if (record?.type !== "content_block_delta") return null;
   const delta = asRecord(record.delta);
   if (!delta) return null;
+  const segmentId =
+    typeof record.index === "number" ? `block:${record.index}` : undefined;
   if (delta.type === "text_delta" && typeof delta.text === "string") {
-    return { type: "text.delta", turn_id: turnId, text: delta.text };
+    return {
+      type: "text.delta",
+      turn_id: turnId,
+      text: delta.text,
+      ...(segmentId ? { segment_id: segmentId } : {}),
+    };
   }
   if (delta.type === "thinking_delta" && typeof delta.thinking === "string") {
-    return { type: "reasoning.delta", turn_id: turnId, text: delta.thinking };
+    return {
+      type: "reasoning.delta",
+      turn_id: turnId,
+      text: delta.thinking,
+      ...(segmentId ? { segment_id: segmentId } : {}),
+    };
   }
   return null;
 }
@@ -472,19 +484,27 @@ function mapAssistantMessage(
   const message = asRecord(record.message);
   const content = message?.content;
   if (!Array.isArray(content)) return [];
+  const msgId = typeof message?.id === "string" ? message.id : "msg";
   const parent = parentToolUseId(record);
   const run = parent ? tracker.get(parent) : undefined;
   if (parent && !run) return [];
   const events: TurnEvent[] = [];
-  for (const block of content) {
+  for (let index = 0; index < content.length; index++) {
+    const block = content[index];
     const entry = asRecord(block);
     if (!entry) continue;
     if (run) {
       pushChildBlock(events, run, entry, turnId);
       continue;
     }
+    const segmentId = `${msgId}:${index}`;
     if (entry.type === "text" && typeof entry.text === "string") {
-      events.push({ type: "text.delta", turn_id: turnId, text: entry.text });
+      events.push({
+        type: "text.delta",
+        turn_id: turnId,
+        text: entry.text,
+        segment_id: segmentId,
+      });
     } else if (
       entry.type === "thinking" &&
       typeof entry.thinking === "string"
@@ -493,6 +513,7 @@ function mapAssistantMessage(
         type: "reasoning.delta",
         turn_id: turnId,
         text: entry.thinking,
+        segment_id: segmentId,
       });
     } else if (entry.type === "tool_use") {
       const started: ToolStartedEvent = {

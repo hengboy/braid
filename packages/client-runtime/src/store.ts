@@ -20,6 +20,8 @@ import type {
   ThreadSubscribeResult,
   Turn,
   TurnHotSnapshot,
+  TurnItem,
+  TurnItemKind,
   Workspace,
 } from "@braid/protocol-ts";
 import { createStore, type StoreApi } from "zustand/vanilla";
@@ -1308,6 +1310,220 @@ function groupActionApprovals(
   return grouped;
 }
 
+function appendHotTextItem(
+  existing: TurnItem[] | null | undefined,
+  turnId: string,
+  kind: Extract<TurnItemKind, "assistant_text" | "reasoning">,
+  text: string,
+  segmentId: string | null | undefined,
+  now: number,
+): { items: TurnItem[]; startedNew: boolean } {
+  const items = existing ? [...existing] : [];
+  const last = items[items.length - 1];
+  const normalizedSegment = segmentId ?? null;
+  if (
+    last &&
+    last.kind === kind &&
+    (normalizedSegment === null ||
+      (last.segment_id ?? null) === normalizedSegment)
+  ) {
+    items[items.length - 1] = {
+      ...last,
+      text: (last.text ?? "") + text,
+      finished_at: now,
+    };
+    return { items, startedNew: false };
+  }
+  const ordinal = items.length;
+  items.push({
+    item_id: `${turnId}:item:${ordinal}`,
+    ordinal,
+    kind,
+    segment_id: normalizedSegment,
+    text,
+    tool_call_id: null,
+    approval_id: null,
+    subagent_id: null,
+    payload: null,
+    created_at: now,
+    finished_at: now,
+  });
+  return { items, startedNew: true };
+}
+
+function appendHotToolItem(
+  existing: TurnItem[] | null | undefined,
+  turnId: string,
+  toolCallId: string,
+  startedAt: number,
+): TurnItem[] {
+  const items = existing ? [...existing] : [];
+  if (
+    items.some(
+      (item) => item.kind === "tool_call" && item.tool_call_id === toolCallId,
+    )
+  ) {
+    return items;
+  }
+  const ordinal = items.length;
+  items.push({
+    item_id: `${turnId}:item:${ordinal}`,
+    ordinal,
+    kind: "tool_call",
+    segment_id: null,
+    text: null,
+    tool_call_id: toolCallId,
+    approval_id: null,
+    subagent_id: null,
+    payload: null,
+    created_at: startedAt,
+    finished_at: null,
+  });
+  return items;
+}
+
+function upsertHotQuestionItem(host: HostState, approval: Approval): HostState {
+  if (approval.kind !== "user_input_question") {
+    return host;
+  }
+  const threadId = normalizeThreadKey(approval.thread_id);
+  const existing = host.hotByThread[threadId];
+  if (!existing || existing.turn_id !== approval.turn_id) {
+    return host;
+  }
+  const items = existing.items ? [...existing.items] : [];
+  const index = items.findIndex(
+    (item) =>
+      item.kind === "user_question" &&
+      item.approval_id === approval.approval_id,
+  );
+  if (approval.status === "pending") {
+    if (index >= 0) {
+      return host;
+    }
+    const ordinal = items.length;
+    items.push({
+      item_id: `${existing.turn_id}:item:${ordinal}`,
+      ordinal,
+      kind: "user_question",
+      segment_id: null,
+      text: null,
+      tool_call_id: null,
+      approval_id: approval.approval_id,
+      subagent_id: null,
+      payload: { status: "pending", request: approval.request.payload },
+      created_at: approval.created_at,
+      finished_at: null,
+    });
+  } else if (index >= 0) {
+    items[index] = {
+      ...items[index],
+      finished_at: approval.resolved_at ?? Date.now(),
+    };
+  }
+  return {
+    ...host,
+    hotByThread: {
+      ...host.hotByThread,
+      [threadId]: { ...existing, items },
+    },
+  };
+}
+
+function resolveHotQuestionFromActivity(
+  host: HostState,
+  activity: Activity,
+): HostState {
+  if (activity.kind !== "user_question" || !activity.turn_id) {
+    return host;
+  }
+  const threadId = normalizeThreadKey(activity.thread_id);
+  const existing = host.hotByThread[threadId];
+  if (!existing || existing.turn_id !== activity.turn_id) {
+    return host;
+  }
+  const items = existing.items ? [...existing.items] : [];
+  // Match the earliest unresolved user_question item in this turn, or append a new one.
+  const payloadRecord = isRecord(activity.payload) ? activity.payload : null;
+  const pendingIdx = items.findIndex(
+    (item) =>
+      item.kind === "user_question" &&
+      (item.payload === null ||
+        item.payload === undefined ||
+        (isRecord(item.payload) && item.payload.status === "pending")),
+  );
+  if (pendingIdx >= 0) {
+    items[pendingIdx] = {
+      ...items[pendingIdx],
+      payload: payloadRecord,
+      finished_at: activity.created_at,
+    };
+  } else {
+    const ordinal = items.length;
+    items.push({
+      item_id: `${existing.turn_id}:item:${ordinal}`,
+      ordinal,
+      kind: "user_question",
+      segment_id: null,
+      text: null,
+      tool_call_id: null,
+      approval_id: null,
+      subagent_id: null,
+      payload: payloadRecord,
+      created_at: activity.created_at,
+      finished_at: activity.created_at,
+    });
+  }
+  return {
+    ...host,
+    hotByThread: {
+      ...host.hotByThread,
+      [threadId]: { ...existing, items },
+    },
+  };
+}
+
+function appendHotSubagentItem(host: HostState, run: SubagentRun): HostState {
+  if (!run.parent_turn_id) {
+    return host;
+  }
+  const threadId = normalizeThreadKey(run.thread_id);
+  const existing = host.hotByThread[threadId];
+  if (!existing || existing.turn_id !== run.parent_turn_id) {
+    return host;
+  }
+  const items = existing.items ? [...existing.items] : [];
+  if (
+    items.some(
+      (item) =>
+        item.kind === "subagent" && item.subagent_id === run.subagent_id,
+    )
+  ) {
+    return host;
+  }
+  const ordinal = items.length;
+  items.push({
+    item_id: `${existing.turn_id}:item:${ordinal}`,
+    ordinal,
+    kind: "subagent",
+    segment_id: null,
+    text: null,
+    tool_call_id: null,
+    approval_id: null,
+    subagent_id: run.subagent_id,
+    payload: null,
+    created_at: run.started_at,
+    finished_at: run.finished_at ?? null,
+  });
+  return {
+    ...host,
+    hotByThread: {
+      ...host.hotByThread,
+      [threadId]: { ...existing, items },
+    },
+  };
+}
+
 function applyHotDelta(
   host: HostState,
   threadId: string,
@@ -1315,6 +1531,7 @@ function applyHotDelta(
   deltaSeq: number,
   text: string,
   kind: "text" | "reasoning",
+  segmentId?: string | null,
 ): HostState | null {
   const existing = host.hotByThread[threadId];
   const base: TurnHotSnapshot =
@@ -1324,18 +1541,57 @@ function applyHotDelta(
   if (deltaSeq <= base.delta_seq) {
     return null;
   }
+  const itemKind = kind === "text" ? "assistant_text" : "reasoning";
+  const seedText = kind === "text" ? base.text : base.reasoning;
+  const seedItems: TurnItem[] =
+    base.items && base.items.length > 0
+      ? base.items
+      : seedText.length > 0
+        ? [
+            {
+              item_id: `${turnId}:item:0`,
+              ordinal: 0,
+              kind: itemKind,
+              segment_id: segmentId ?? null,
+              text: seedText,
+              tool_call_id: null,
+              approval_id: null,
+              subagent_id: null,
+              payload: null,
+              created_at: Date.now(),
+              finished_at: Date.now(),
+            },
+          ]
+        : [];
+  const { items, startedNew } = appendHotTextItem(
+    seedItems,
+    turnId,
+    itemKind,
+    text,
+    segmentId,
+    Date.now(),
+  );
+  const joinFlat = (current: string, delta: string) =>
+    startedNew &&
+    current.length > 0 &&
+    !current.endsWith("\n") &&
+    !delta.startsWith("\n")
+      ? `${current}\n\n${delta}`
+      : current + delta;
   const next: TurnHotSnapshot =
     kind === "text"
       ? {
           ...base,
           delta_seq: deltaSeq,
-          text: base.text + text,
+          text: joinFlat(base.text, text),
+          items,
           approx_bytes: base.approx_bytes + text.length,
         }
       : {
           ...base,
           delta_seq: deltaSeq,
-          reasoning: base.reasoning + text,
+          reasoning: joinFlat(base.reasoning, text),
+          items,
           approx_bytes: base.approx_bytes + text.length,
         };
   return { ...host, hotByThread: { ...host.hotByThread, [threadId]: next } };
@@ -1355,6 +1611,7 @@ function reduceEvent(
       event.delta_seq,
       event.text,
       "text",
+      event.segment_id,
     );
   }
   if (event.type === "reasoning_delta") {
@@ -1365,6 +1622,7 @@ function reduceEvent(
       event.delta_seq,
       event.text,
       "reasoning",
+      event.segment_id,
     );
   }
   const streamThreadId = normalizeThreadKey(streamId);
@@ -1386,11 +1644,12 @@ function reduceEvent(
     return null;
   }
   if (event.type === "subagent_started") {
-    return withSubagentSummary(
+    const withSummary = withSubagentSummary(
       host,
       event.run.thread_id,
       subagentSummaryOf(event.run),
     );
+    return appendHotSubagentItem(withSummary, event.run);
   }
   if (event.type === "subagent_delta") {
     return withSubagentItem(host, event.subagent_id, event.item);
@@ -1478,13 +1737,19 @@ function reduceEvent(
               event.progress,
               (item) => item.tool_call_id,
             ),
+            items: appendHotToolItem(
+              base.items,
+              event.turn_id,
+              event.progress.tool_call_id,
+              event.progress.started_at ?? Date.now(),
+            ),
           },
         },
       };
     }
     case "activity": {
       const threadId = normalizeThreadKey(event.activity.thread_id);
-      return {
+      const withAct: HostState = {
         ...applied,
         activitiesByThread: {
           ...applied.activitiesByThread,
@@ -1495,6 +1760,7 @@ function reduceEvent(
           ),
         },
       };
+      return resolveHotQuestionFromActivity(withAct, event.activity);
     }
     case "pull_requests_updated": {
       const threadId = normalizeThreadKey(event.thread_id);
@@ -1522,7 +1788,10 @@ function reduceEvent(
     }
     case "approval_requested":
     case "approval_resolved":
-      return withApproval(applied, event.approval);
+      return upsertHotQuestionItem(
+        withApproval(applied, event.approval),
+        event.approval,
+      );
     case "queue_changed":
       return withQueueState(
         applied,

@@ -10,7 +10,7 @@ use braid_protocol::domain::{
     ApprovalKind, ApprovalRequest, ApprovalStatus, CheckpointKind, InteractionMode, PermissionMode,
     Project, QuickActionCommand, ServerEvent, SubagentCapabilities, SubagentItem, SubagentItemKind,
     SubagentRun, SubagentStatus, SubagentSummary, Thread, ThreadStatus, ToolCallProgress, Turn,
-    TurnStatus, TurnUsage, UserMessage, Workspace, WorkspaceKind, WorkspaceStatus,
+    TurnItem, TurnStatus, TurnUsage, UserMessage, Workspace, WorkspaceKind, WorkspaceStatus,
 };
 use braid_protocol::http::{
     AttachmentInfo, ThreadMatchKind, ThreadSearchResponse, ThreadSearchResult, UsageGroup,
@@ -48,7 +48,7 @@ pub(crate) const THREAD_COLUMNS: &str = "thread_id, project_id, workspace_id, ti
 pub(crate) const TURN_COLUMNS: &str = "turn_id, thread_id, ordinal, status, queue_position, \
      steer_when_ready_turn_id, provider, model, reasoning_effort, user_message_json, usage_json, \
      error_code, created_at, started_at, finished_at, checkpoint_id, assistant_message, \
-     reasoning_summary, assistant_blob_sha256, tool_calls_json, rolled_back_at, \
+     reasoning_summary, assistant_blob_sha256, tool_calls_json, items_json, rolled_back_at, \
      rolled_back_by_checkpoint_id";
 
 /// Selected columns of a persisted approval, in the order [`approval_from_row`] reads them.
@@ -1969,25 +1969,28 @@ impl Storage {
         reasoning_summary: Option<&str>,
         assistant_blob_sha256: Option<&str>,
         tool_calls: &[ToolCallProgress],
+        items: &[TurnItem],
         usage: Option<&TurnUsage>,
         error_code: Option<&str>,
         finished_at: i64,
     ) -> Result<Turn, CoreError> {
         let tool_calls_json = serde_json::to_string(tool_calls)?;
+        let items_json = serde_json::to_string(items)?;
         let usage_json = match usage {
             Some(usage) => Some(serde_json::to_string(usage)?),
             None => None,
         };
         sqlx::query(
             "UPDATE proj_turns SET status = ?, assistant_message = ?, reasoning_summary = ?, \
-             assistant_blob_sha256 = ?, tool_calls_json = ?, usage_json = ?, error_code = ?, \
-             finished_at = ? WHERE turn_id = ?",
+             assistant_blob_sha256 = ?, tool_calls_json = ?, items_json = ?, usage_json = ?, \
+             error_code = ?, finished_at = ? WHERE turn_id = ?",
         )
         .bind(status.as_str())
         .bind(assistant_message)
         .bind(reasoning_summary)
         .bind(assistant_blob_sha256)
         .bind(&tool_calls_json)
+        .bind(&items_json)
         .bind(usage_json)
         .bind(error_code)
         .bind(finished_at)
@@ -2432,6 +2435,14 @@ pub(crate) fn turn_from_row(row: &SqliteRow) -> Result<Turn, CoreError> {
         Some(raw) if !raw.trim().is_empty() => serde_json::from_str::<Vec<ToolCallProgress>>(raw)?,
         _ => Vec::new(),
     };
+    let items_json: Option<String> = row.try_get("items_json").ok().flatten();
+    let items = match items_json.as_deref() {
+        Some(raw) if !raw.trim().is_empty() => {
+            let parsed = serde_json::from_str::<Vec<TurnItem>>(raw)?;
+            (!parsed.is_empty()).then_some(parsed)
+        }
+        _ => None,
+    };
     Ok(Turn {
         turn_id: row.try_get("turn_id")?,
         thread_id: row.try_get("thread_id")?,
@@ -2457,6 +2468,7 @@ pub(crate) fn turn_from_row(row: &SqliteRow) -> Result<Turn, CoreError> {
         assistant_blob_sha256: row.try_get("assistant_blob_sha256")?,
         checkpoint_id: row.try_get("checkpoint_id")?,
         tool_calls,
+        items,
         rolled_back_at: row.try_get("rolled_back_at")?,
         rolled_back_by_checkpoint_id: row.try_get("rolled_back_by_checkpoint_id")?,
     })

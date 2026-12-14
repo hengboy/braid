@@ -1113,8 +1113,8 @@ async fn legacy_turn_outputs_decode_as_empty_and_migration_survives_reopen() {
         .await
         .expect("applied migration count");
     assert_eq!(
-        applied, 9,
-        "all nine additive migrations must be recorded once"
+        applied, 10,
+        "all ten additive migrations must be recorded once"
     );
     let versions = second
         .read_string_column("SELECT version FROM _sqlx_migrations ORDER BY version")
@@ -1131,9 +1131,10 @@ async fn legacy_turn_outputs_decode_as_empty_and_migration_survives_reopen() {
             "6".to_string(),
             "7".to_string(),
             "8".to_string(),
-            "9".to_string()
+            "9".to_string(),
+            "10".to_string()
         ],
-        "all nine additive migrations must be recorded once"
+        "all ten additive migrations must be recorded once"
     );
 
     let decoded = second
@@ -1559,13 +1560,19 @@ async fn migration_0003_adds_all_phase2_schema_objects() {
         .await
         .expect("table list");
     assert!(tables.iter().any(|name| name == "proj_action_approvals"));
+    assert!(
+        columns_of(&storage, "proj_turns")
+            .await
+            .contains(&"items_json".to_string()),
+        "proj_turns must expose items_json"
+    );
     assert_eq!(
         storage
             .read_scalar_i64("SELECT COUNT(*) FROM _sqlx_migrations WHERE success = 1")
             .await
             .expect("migration count"),
-        9,
-        "all nine additive migrations must be recorded"
+        10,
+        "all ten additive migrations must be recorded"
     );
 }
 

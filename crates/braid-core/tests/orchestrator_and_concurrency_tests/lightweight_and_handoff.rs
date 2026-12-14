@@ -341,6 +341,7 @@ fn assistant_script(text: &str) -> MockTurnScript {
     MockTurnScript {
         events: vec![NormalizedAgentEvent::TextDelta {
             text: text.to_owned(),
+            segment_id: None,
         }],
         ..Default::default()
     }

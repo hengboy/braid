@@ -1080,6 +1080,10 @@ async fn handle_frame(
             // Partial frames carry the live text and thinking of the current content block; only
             // the inner `content_block_delta` events are meaningful here.
             let delta = frame.pointer("/event/delta");
+            let segment_id = frame
+                .pointer("/event/index")
+                .and_then(Value::as_u64)
+                .map(|index| format!("block:{index}"));
             match delta
                 .and_then(|delta| delta.get("type"))
                 .and_then(Value::as_str)
@@ -1096,6 +1100,7 @@ async fn handle_frame(
                             tx,
                             NormalizedAgentEvent::TextDelta {
                                 text: text.to_owned(),
+                                segment_id,
                             },
                         )
                         .await;
@@ -1113,6 +1118,7 @@ async fn handle_frame(
                             tx,
                             NormalizedAgentEvent::ReasoningDelta {
                                 text: text.to_owned(),
+                                segment_id,
                             },
                         )
                         .await;
@@ -1123,8 +1129,13 @@ async fn handle_frame(
             false
         }
         "assistant" => {
+            let msg_id = frame
+                .pointer("/message/id")
+                .and_then(Value::as_str)
+                .unwrap_or("msg");
             if let Some(content) = frame.pointer("/message/content").and_then(Value::as_array) {
-                for part in content {
+                for (index, part) in content.iter().enumerate() {
+                    let segment_id = Some(format!("{msg_id}:{index}"));
                     match part.get("type").and_then(Value::as_str) {
                         Some("text") => {
                             if let Some(text) = part
@@ -1140,6 +1151,7 @@ async fn handle_frame(
                                     tx,
                                     NormalizedAgentEvent::TextDelta {
                                         text: text.to_owned(),
+                                        segment_id,
                                     },
                                 )
                                 .await;
@@ -1159,6 +1171,7 @@ async fn handle_frame(
                                     tx,
                                     NormalizedAgentEvent::ReasoningDelta {
                                         text: text.to_owned(),
+                                        segment_id,
                                     },
                                 )
                                 .await;

@@ -915,6 +915,7 @@ async fn ws_subscribe_replays_committed_events_and_hot_snapshot() {
         MockTurnScript {
             events: vec![NormalizedAgentEvent::TextDelta {
                 text: "live text".to_owned(),
+                segment_id: None,
             }],
             hold_until_cancel: true,
             ..Default::default()
@@ -1509,6 +1510,7 @@ async fn spilled_turn_output_is_retrievable_over_http() {
         events: (0..5)
             .map(|index| NormalizedAgentEvent::TextDelta {
                 text: format!("{chunk}{index}"),
+                segment_id: None,
             })
             .collect(),
         ..Default::default()

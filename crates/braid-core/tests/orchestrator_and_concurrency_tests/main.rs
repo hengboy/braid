@@ -894,6 +894,7 @@ fn buffered_cleanup_events() -> Vec<NormalizedAgentEvent> {
         },
         NormalizedAgentEvent::TextDelta {
             text: PARTIAL_TEXT.to_owned(),
+            segment_id: None,
         },
         NormalizedAgentEvent::ApprovalRequested {
             request_id: REQUEST_ID.to_owned(),

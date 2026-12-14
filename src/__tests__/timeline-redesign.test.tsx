@@ -1,0 +1,529 @@
+import type {
+  Activity,
+  Approval,
+  SubagentSummary,
+  ToolCallProgress,
+  Turn,
+  TurnItem,
+} from "@braid/protocol-ts";
+import { render, screen, within } from "@testing-library/react";
+import userEvent from "@testing-library/user-event";
+import { describe, expect, it, vi } from "vitest";
+import { MarkdownText } from "@/components/agentic/markdown-text";
+import { MessageBubble } from "@/components/agentic/message-bubble";
+import { VirtualTimeline } from "@/features/thread/VirtualTimeline";
+
+function makeTurn(overrides: Partial<Turn> = {}): Turn {
+  return {
+    turn_id: "turn-1",
+    thread_id: "thread-1",
+    ordinal: 1,
+    status: "completed",
+    queue_position: null,
+    steer_when_ready_turn_id: null,
+    provider: "opencode",
+    model: "claude-sonnet-4",
+    reasoning_effort: "high",
+    user_message: { text: "Implement the timeline redesign", attachments: [] },
+    usage: null,
+    error_code: null,
+    created_at: 1_700_000_000_000,
+    started_at: 1_700_000_001_000,
+    finished_at: 1_700_000_012_000,
+    assistant_message: "Done.",
+    reasoning_summary: null,
+    assistant_blob_sha256: null,
+    checkpoint_id: null,
+    tool_calls: [],
+    items: [],
+    rolled_back_at: null,
+    rolled_back_by_checkpoint_id: null,
+    ...overrides,
+  };
+}
+
+function makeSubagent(
+  overrides: Partial<SubagentSummary> = {},
+): SubagentSummary {
+  return {
+    subagent_id: "sa-1",
+    thread_id: "thread-1",
+    parent_turn_id: "turn-1",
+    parent_tool_call_id: null,
+    provider: "opencode",
+    model: "claude-sonnet-4",
+    title: "Implement timeline diff view",
+    status: "completed",
+    progress: null,
+    result_preview: "Updated diff view and verified unit tests.",
+    error_code: null,
+    started_at: 1_700_000_002_000,
+    finished_at: 1_700_000_005_200,
+    capabilities: {
+      native_child_events: true,
+      steer: false,
+      cancel: false,
+      child_approval: false,
+      session_fork: false,
+    },
+    item_count: 4,
+    last_sequence: 4,
+    ...overrides,
+  };
+}
+
+describe("session detail timeline redesign", () => {
+  it("renders separate Lightbulb thinking rows per reasoning item and expandable Q&A + delegation rows", async () => {
+    const user = userEvent.setup();
+    const onOpenSubagent = vi.fn();
+
+    const items: TurnItem[] = [
+      {
+        item_id: "i-1",
+        ordinal: 0,
+        kind: "reasoning",
+        text: "First check the existing layout constraints.",
+        created_at: 1_700_000_001_000,
+      },
+      {
+        item_id: "i-2",
+        ordinal: 1,
+        kind: "user_question",
+        approval_id: "app-q1",
+        payload: {
+          questions: [
+            {
+              id: "q1",
+              text: "Which icon should Thinking use?",
+              answer: "Keep Braid lightbulb",
+            },
+          ],
+          answers: ["Keep Braid lightbulb"],
+        },
+        created_at: 1_700_000_002_000,
+      },
+      {
+        item_id: "i-3",
+        ordinal: 2,
+        kind: "reasoning",
+        text: "Confirmed lightbulb icon; delegating implementation next.",
+        created_at: 1_700_000_003_000,
+      },
+      {
+        item_id: "i-4",
+        ordinal: 3,
+        kind: "subagent",
+        subagent_id: "sa-1",
+        text: "Implement timeline diff view",
+        created_at: 1_700_000_004_000,
+      },
+      {
+        item_id: "i-5",
+        ordinal: 4,
+        kind: "assistant_text",
+        text: "All steps completed.",
+        created_at: 1_700_000_006_000,
+      },
+    ];
+
+    const turn = makeTurn({ items, assistant_message: "All steps completed." });
+
+    const { container } = render(
+      <VirtualTimeline
+        turns={[turn]}
+        subagents={[makeSubagent()]}
+        onOpenSubagent={onOpenSubagent}
+      />,
+    );
+
+    // Every reasoning segment produces its own independent ThoughtRow with Lightbulb icon.
+    const thoughts = container.querySelectorAll("details[data-work-reasoning]");
+    expect(thoughts).toHaveLength(2);
+    expect(thoughts[0]?.querySelector(".lucide-lightbulb")).not.toBeNull();
+    expect(thoughts[1]?.querySelector(".lucide-lightbulb")).not.toBeNull();
+
+    // Answered user input renders as a left-aligned expandable row.
+    const questionRow = container.querySelector("[data-question-reply]");
+    expect(questionRow).not.toBeNull();
+    expect(questionRow?.textContent).toContain(
+      "Which icon should Thinking use?",
+    );
+    expect(questionRow?.textContent).toContain("Keep Braid lightbulb");
+
+    const toggleQuestion = within(questionRow as HTMLElement).getAllByRole(
+      "button",
+    )[0]!;
+    await user.click(toggleQuestion);
+    expect(toggleQuestion).toHaveAttribute("aria-expanded", "true");
+
+    // Subagent delegation row uses English UI copy and opens the trace tab on click.
+    const delegationRow = container.querySelector(
+      '[data-subagent-delegation="sa-1"]',
+    );
+    expect(delegationRow).not.toBeNull();
+    expect(delegationRow?.textContent).toContain("Delegated implementation");
+    expect(delegationRow?.textContent).toContain("Done");
+    await user.click(
+      within(delegationRow as HTMLElement).getByRole("button", {
+        name: "Open trace",
+      }),
+    );
+    expect(onOpenSubagent).toHaveBeenCalledWith("sa-1");
+  });
+
+  it("renders a read-only Waiting for your input row in the timeline for pending questions", async () => {
+    const user = userEvent.setup();
+    const onFocusPendingQuestion = vi.fn();
+
+    const pending: Approval = {
+      approval_id: "app-pending",
+      thread_id: "thread-1",
+      turn_id: "turn-1",
+      kind: "user_input_question",
+      status: "pending",
+      request: {
+        tool_name: null,
+        command: null,
+        payload: {
+          questions: [
+            {
+              id: "q1",
+              text: "Should commit file lists hide git diff counts?",
+              options: [{ label: "Yes, hide diff counts", value: "yes" }],
+            },
+          ],
+        },
+      },
+      created_at: 1_700_000_002_000,
+      decision: null,
+      resolved_by_client: null,
+      resolved_at: null,
+    };
+
+    const { container } = render(
+      <VirtualTimeline
+        turns={[makeTurn({ status: "running", assistant_message: null })]}
+        approvals={[pending]}
+        onFocusPendingQuestion={onFocusPendingQuestion}
+      />,
+    );
+
+    const row = container.querySelector("[data-user-input-pending]");
+    expect(row).not.toBeNull();
+    expect(row?.textContent).toContain("Waiting for your input");
+    expect(row?.textContent).toContain(
+      "Should commit file lists hide git diff counts?",
+    );
+
+    await user.click(
+      within(row as HTMLElement).getByRole("button", { name: /^Waiting · 1$/ }),
+    );
+    expect(onFocusPendingQuestion).toHaveBeenCalledTimes(1);
+
+    // Expanding shows the read-only preview of options without a submit form.
+    await user.click(
+      within(row as HTMLElement).getByRole("button", {
+        name: "Preview pending questions",
+      }),
+    );
+    expect(row?.textContent).toContain("Yes, hide diff counts");
+  });
+
+  it("expands edit tool groups to file diffs (including input fallback) and appends Changed files summary", async () => {
+    const user = userEvent.setup();
+    const onOpenDiff = vi.fn();
+
+    const editTool: ToolCallProgress = {
+      tool_call_id: "tc-edit-1",
+      name: "edit",
+      category: "file_change",
+      title: "",
+      status: "completed",
+      input: JSON.stringify({
+        file_path: "src/app/example.ts",
+        oldString: "const value = 1;",
+        newString: "const value = 2;\nconst next = 3;",
+      }),
+      output_preview: null,
+      blob_sha256: null,
+      metadata: {
+        files: [
+          {
+            path: "src/app/example.ts",
+            additions: null,
+            deletions: null,
+            diff: null,
+          },
+        ],
+        todos: [],
+      },
+    };
+    const skillTool: ToolCallProgress = {
+      tool_call_id: "tc-skill-1",
+      name: "skill",
+      category: "skill",
+      title: "",
+      status: "completed",
+      input: JSON.stringify({ id: "git-commit" }),
+      output_preview:
+        '<skill_content name="git-commit">\n# Git Commit Skill\nCreate a scoped commit.\n</skill_content>',
+      blob_sha256: null,
+      metadata: { files: [], todos: [] },
+    };
+
+    const turn = makeTurn({ tool_calls: [skillTool, editTool] });
+    const { container } = render(
+      <VirtualTimeline turns={[turn]} onOpenDiff={onOpenDiff} />,
+    );
+
+    // Skill tool never degrades to bare "skill"; expanding reveals its skill name and brief.
+    const workGroup = container.querySelector('[data-tool-group="work"]');
+    expect(workGroup).not.toBeNull();
+    await user.click(
+      within(workGroup as HTMLElement).getByRole("button", {
+        name: /used 1 skill/i,
+      }),
+    );
+    expect(workGroup?.textContent).toContain("Skill · git-commit");
+    expect(workGroup?.textContent).toContain("Git Commit Skill");
+
+    // Edit group expands to the file list with computed +2 / -1 and inline unified diff.
+    const editGroup = container.querySelector('[data-tool-group="edit"]');
+    expect(editGroup).not.toBeNull();
+    expect(editGroup?.textContent).toContain("Edited 1 file");
+    expect(editGroup?.textContent).toContain("+2");
+    expect(editGroup?.textContent).toContain("-1");
+
+    await user.click(
+      within(editGroup as HTMLElement).getByRole("button", {
+        name: /Edited 1 file/i,
+      }),
+    );
+    const fileRowBtn = editGroup
+      ?.querySelector('[title="src/app/example.ts"]')
+      ?.closest("button");
+    expect(fileRowBtn).not.toBeNull();
+    await user.click(fileRowBtn as HTMLElement);
+    expect(editGroup?.textContent).toContain("-const value = 1;");
+    expect(editGroup?.textContent).toContain("+const value = 2;");
+
+    // Turn-end Changed files summary card is appended automatically.
+    const summaryCard = container.querySelector("[data-changed-files-summary]");
+    expect(summaryCard).not.toBeNull();
+    await user.click(
+      within(summaryCard as HTMLElement).getByRole("button", {
+        name: "Open Review",
+      }),
+    );
+    expect(onOpenDiff).toHaveBeenCalledTimes(1);
+  });
+
+  it("separates glued Status headings, folds Verification details, and renders user Markdown commit file lists without diff stats", async () => {
+    const user = userEvent.setup();
+    const glued = [
+      "Implementation finished cleanly.## Status",
+      "Completed",
+      "## Summary",
+      "Redesigned the conversation timeline layout.",
+      "## Evidence",
+      "- `pnpm typecheck` passed",
+      "- `pnpm test` passed",
+      "## Open items",
+      "- Follow up on desktop smoke check.",
+    ].join("\n");
+
+    const { container } = render(
+      <MarkdownText text={glued} enhanceCompletionReport />,
+    );
+
+    expect(container.textContent).toContain("Implementation finished cleanly.");
+    const report = container.querySelector("[data-completion-report]");
+    expect(report).not.toBeNull();
+    expect(report?.textContent).toContain("Done");
+    expect(report?.textContent).toContain(
+      "Redesigned the conversation timeline layout.",
+    );
+    expect(report?.textContent).toContain("Open items");
+
+    // Verification details start folded and expand on click.
+    expect(report?.textContent).not.toContain("pnpm typecheck");
+    const toggle = within(report as HTMLElement).getByRole("button", {
+      name: /Verification details \(2 items\)/i,
+    });
+    await user.click(toggle);
+    expect(report?.textContent).toContain("pnpm typecheck");
+
+    // User commit prompt renders Markdown preview and commit file list without +A / -D stats.
+    const commitPrompt = [
+      "## Commit scope",
+      "",
+      "Please commit these **verified** files:",
+      "",
+      "```",
+      "src/components/agentic/thought-row.tsx",
+      "src/features/thread/turn-segments.ts (NEW)",
+      "```",
+    ].join("\n");
+    const { container: userContainer } = render(
+      <MessageBubble author="user" text={commitPrompt} />,
+    );
+
+    expect(
+      within(userContainer).getByRole("heading", {
+        level: 2,
+        name: "Commit scope",
+      }),
+    ).toBeInTheDocument();
+    expect(within(userContainer).getByText("verified").tagName).toBe("STRONG");
+    const commitCard = userContainer.querySelector(
+      "[data-commit-files-summary]",
+    );
+    expect(commitCard).not.toBeNull();
+    expect(commitCard?.textContent).toContain("Changed files");
+    expect(commitCard?.textContent).toContain("2 files");
+    expect(commitCard?.textContent).toContain("NEW");
+    // Must not fabricate git diff line stats on commit file lists.
+    expect(commitCard?.textContent).not.toMatch(/\+\d+\s*-\d+/);
+  });
+
+  it("places an answered question activity inside the turn when legacy turn.items is empty", () => {
+    const activity: Activity = {
+      activity_id: "act-q1",
+      thread_id: "thread-1",
+      turn_id: "turn-1",
+      kind: "user_question",
+      summary: "Answered question",
+      payload: {
+        questions: [{ text: "Deploy now?", answer: "Yes" }],
+        answers: ["Yes"],
+      },
+      created_at: 1_700_000_005_000,
+    };
+
+    const { container } = render(
+      <VirtualTimeline
+        turns={[makeTurn({ items: [] })]}
+        activities={[activity]}
+      />,
+    );
+
+    expect(container.querySelector("[data-question-reply]")).not.toBeNull();
+    expect(screen.getByText("Deploy now?")).toBeInTheDocument();
+    expect(screen.getByText("Yes")).toBeInTheDocument();
+  });
+
+  it("deduplicates user_question item vs activity, suppresses raw question tool, and hydrates subagent Task from launcher tool", async () => {
+    const user = userEvent.setup();
+    const questionTool: ToolCallProgress = {
+      tool_call_id: "tc-q",
+      name: "question",
+      category: "unknown",
+      title: null,
+      status: "completed",
+      input: JSON.stringify({
+        questions: [{ header: "enableBanner", question: "Enable banner?" }],
+      }),
+      output_preview: null,
+      blob_sha256: null,
+      metadata: null,
+    };
+    const launcherTool: ToolCallProgress = {
+      tool_call_id: "tc-sa",
+      name: "subagent",
+      category: "subagent",
+      title: "Subagent",
+      status: "completed",
+      input: JSON.stringify({
+        agent: "scout",
+        description: "Review greeting, suggest banner",
+        prompt: "Read-only: inspect src/greeting.ts and suggest one banner.",
+      }),
+      output_preview: null,
+      blob_sha256: null,
+      metadata: null,
+    };
+    const items: TurnItem[] = [
+      {
+        item_id: "i-qtool",
+        ordinal: 0,
+        kind: "tool_call",
+        tool_call_id: "tc-q",
+        created_at: 1_700_000_001_000,
+      },
+      {
+        item_id: "i-q",
+        ordinal: 1,
+        kind: "user_question",
+        approval_id: "app-q1",
+        payload: {
+          questions: [
+            { id: "q0", text: "enableBanner", answer: "Enable banner" },
+          ],
+          answers: ["Enable banner"],
+        },
+        created_at: 1_700_000_002_000,
+      },
+      {
+        item_id: "i-sa",
+        ordinal: 2,
+        kind: "subagent",
+        subagent_id: "sa-1",
+        created_at: 1_700_000_003_000,
+      },
+    ];
+    const duplicateActivity: Activity = {
+      activity_id: "act-q1",
+      thread_id: "thread-1",
+      turn_id: "turn-1",
+      kind: "user_question",
+      summary: "enableBanner",
+      payload: {
+        questions: [
+          { id: "q0", text: "enableBanner", answer: "Enable banner" },
+        ],
+        answers: ["Enable banner"],
+      },
+      created_at: 1_700_000_002_500,
+    };
+
+    const { container } = render(
+      <VirtualTimeline
+        turns={[makeTurn({ items, tool_calls: [questionTool, launcherTool] })]}
+        activities={[duplicateActivity]}
+        subagents={[
+          makeSubagent({
+            parent_tool_call_id: "tc-sa",
+            title: "Review greeting, suggest banner",
+          }),
+        ]}
+        onOpenSubagent={vi.fn()}
+      />,
+    );
+
+    // Must render exactly one answered question row (no duplicate) and no raw question tool group.
+    expect(container.querySelectorAll("[data-question-reply]")).toHaveLength(1);
+    expect(container.querySelector('[data-tool-group="work"]')).toBeNull();
+
+    // Subagent row resolves `agent: "scout"` -> "Delegated research" and shows Task + Result when expanded.
+    const delegation = container.querySelector(
+      '[data-subagent-delegation="sa-1"]',
+    );
+    expect(delegation).not.toBeNull();
+    expect(delegation?.textContent).toContain("Delegated research");
+    await user.click(
+      within(delegation as HTMLElement).getByRole("button", {
+        name: /Delegated research/i,
+      }),
+    );
+    expect(delegation?.textContent).toContain("Task");
+    expect(delegation?.textContent).toContain(
+      "Read-only: inspect src/greeting.ts and suggest one banner.",
+    );
+    expect(delegation?.textContent).toContain("Result");
+    expect(
+      within(delegation as HTMLElement).getByRole("button", {
+        name: "Open trace",
+      }),
+    ).toBeVisible();
+  });
+});

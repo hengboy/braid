@@ -112,7 +112,7 @@ async fn collect_turn<A: ProviderAdapter>(
                 } => {
                     panic!("{provider} turn failed: code={error_code} message={message}")
                 }
-                NormalizedAgentEvent::TextDelta { text } => evidence.text_len += text.len(),
+                NormalizedAgentEvent::TextDelta { text, .. } => evidence.text_len += text.len(),
                 NormalizedAgentEvent::ToolStarted { tool_call_id, .. }
                 | NormalizedAgentEvent::ToolOutput { tool_call_id, .. }
                 | NormalizedAgentEvent::ToolCompleted { tool_call_id, .. } => {

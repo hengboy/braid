@@ -280,20 +280,23 @@ describe("session detail work log and tool evidence", () => {
     ]);
 
     const root = turnRoot("turn-detail");
+    // Consecutive non-edit tools and file_change edits partition into distinct
+    // inline work/edit groups aligned on the timeline axis.
     const summaries = within(root).getAllByRole("button", {
       name: WORK_LOG_NAME,
     });
-    expect(summaries, "exactly one work-log summary").toHaveLength(1);
-    const summaryText = summaries[0]?.textContent ?? "";
-    const summaryLabel = summaries[0]?.getAttribute("aria-label") ?? "";
-    expect(summaryText).toMatch(/worked for/i);
-    expect(hasDuration(summaryText), "elapsed duration").toBe(true);
-    expect(mentions(summaryLabel, 2, /read/i), "two reads").toBe(true);
-    expect(mentions(summaryLabel, 1, /(change|edit)/i), "one edit").toBe(true);
-    expect(mentions(summaryLabel, 1, /(command|shell)/i), "one command").toBe(
+    expect(summaries, "reads, edit, and command/web groups").toHaveLength(3);
+    const combinedLabels = summaries
+      .map((button) => button.getAttribute("aria-label") ?? "")
+      .join(" ");
+    expect(mentions(combinedLabels, 2, /read/i), "two reads").toBe(true);
+    expect(mentions(combinedLabels, 1, /(change|edit)/i), "one edit").toBe(
       true,
     );
-    expect(mentions(summaryLabel, 1, /web/i), "one web search").toBe(true);
+    expect(mentions(combinedLabels, 1, /(command|shell)/i), "one command").toBe(
+      true,
+    );
+    expect(mentions(combinedLabels, 1, /web/i), "one web search").toBe(true);
 
     const titles = [
       "Read auth module",
@@ -309,11 +312,13 @@ describe("session detail work log and tool evidence", () => {
       ).not.toBeInTheDocument();
     }
 
-    await user.click(summaries[0]!);
+    for (const button of summaries) {
+      await user.click(button);
+    }
 
     const nodes = titles.map((title) => {
       const node = screen.queryByText(title);
-      expect(node, `${title} entry after expanding work log`).not.toBeNull();
+      expect(node, `${title} entry after expanding work groups`).not.toBeNull();
       return node as HTMLElement;
     });
     for (let index = 1; index < nodes.length; index += 1) {

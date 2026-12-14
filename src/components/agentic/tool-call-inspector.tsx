@@ -1,8 +1,4 @@
-import type {
-  ToolCallCategory,
-  ToolCallProgress,
-  ToolFileChange,
-} from "@braid/protocol-ts";
+import type { ToolCallCategory, ToolCallProgress } from "@braid/protocol-ts";
 import {
   Check,
   CheckCircle2,
@@ -17,6 +13,7 @@ import { isHttpUrl } from "@/lib/url";
 import { Badge } from "../ui/badge";
 import { Button } from "../ui/button";
 import { BlobOutput } from "./blob-output";
+import { UnifiedDiffView } from "./changed-files-summary";
 import { HighlightedCode } from "./code-block";
 import {
   FilePreview,
@@ -25,6 +22,7 @@ import {
   useWorkspaceRoot,
 } from "./file-preview";
 import type { OpenFileHandler } from "./open-file";
+import { extractToolFileDiffs, type FileDiffEntry } from "./tool-diff";
 import { prettyToolInput, toolInputField, toolInputObject } from "./tool-input";
 
 export type ToolCallInspectorProps = {
@@ -230,22 +228,23 @@ function FileChangeRow({
   file,
   onOpenDiff,
 }: {
-  file: ToolFileChange;
+  file: FileDiffEntry;
   onOpenDiff?: (path: string) => void;
 }) {
-  const workspaceRoot = useWorkspaceRoot();
-  const path = normalizeWorkspacePath(file.path, workspaceRoot) ?? file.path;
+  const path = file.path;
   return (
     <div className="flex flex-col gap-1.5 rounded-lg border border-border/50 bg-surface/50 p-2.5">
       <div className="flex flex-wrap items-center gap-2">
         <EvidenceCode text={path} />
         <span className="inline-flex items-center gap-1.5 font-mono text-xs tabular-nums">
-          <Badge tone="success">+{file.additions ?? 0}</Badge>
-          <Badge tone="danger">-{file.deletions ?? 0}</Badge>
+          <Badge tone="success">+{file.additions}</Badge>
+          <Badge tone="danger">-{file.deletions}</Badge>
         </span>
       </div>
       {file.diff ? (
-        <EvidenceCode text={file.diff} language="diff" />
+        <div className="overflow-hidden rounded-md border border-border/45">
+          <UnifiedDiffView diff={file.diff} />
+        </div>
       ) : (
         <EmptyNote text="No diff text available." />
       )}
@@ -270,7 +269,8 @@ function FileChangeEvidence({
   tool: ToolCallProgress;
   onOpenDiff?: (path: string) => void;
 }) {
-  const files = tool.metadata?.files ?? [];
+  const workspaceRoot = useWorkspaceRoot();
+  const files = extractToolFileDiffs(tool, workspaceRoot);
   return (
     <Section label="Changed files">
       {files.length === 0 ? (
@@ -505,11 +505,16 @@ function SubagentEvidence({ tool }: { tool: ToolCallProgress }) {
 
 function SkillEvidence({ tool }: { tool: ToolCallProgress }) {
   const skill = tool.metadata?.skill;
-  const args = skill?.arguments ?? tool.input;
+  const inputName = toolInputField(tool.input, ["id", "name", "skill"]);
+  const outputName =
+    tool.output_preview?.match(/<skill_content[^>]*\bname="([^"]+)"/)?.[1] ??
+    null;
+  const resolvedName = skill?.name ?? inputName ?? outputName ?? tool.name;
+  const args = skill?.arguments ?? prettyToolInput(tool.input);
   return (
     <>
       <Section label="Skill">
-        <EvidenceCode text={valueOr(skill?.name ?? tool.name, NOT_PROVIDED)} />
+        <EvidenceCode text={valueOr(resolvedName, NOT_PROVIDED)} />
       </Section>
       <Section label="Arguments">
         {args ? (
@@ -572,6 +577,7 @@ const PREVIEW_CATEGORIES: ReadonlySet<ToolCallCategory> = new Set([
   "web_search",
   "web_fetch",
   "todo_list",
+  "skill",
   "dynamic",
   "unknown",
 ]);

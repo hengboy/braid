@@ -452,6 +452,7 @@ async fn subscribe_before_snapshot_replays_gap_and_dedupes() {
             turn_id: "turn-1".into(),
             delta_seq: 1,
             text: "dup".into(),
+            segment_id: None,
         },
     };
     bus.broadcast(duplicate.clone());
@@ -495,6 +496,7 @@ async fn subscribe_before_snapshot_replays_gap_and_dedupes() {
             turn_id: "turn-1".into(),
             delta_seq: 2,
             text: "next".into(),
+            segment_id: None,
         },
         ..transient.clone()
     };
@@ -1248,6 +1250,7 @@ async fn global_subscription_delivers_only_host_wide_summary_events() {
                 turn_id: "turn-1".into(),
                 delta_seq: 1,
                 text: "x".into(),
+                segment_id: None,
             },
             thread_stream_id("t-1"),
         ),
@@ -1387,6 +1390,7 @@ async fn global_summary_survives_a_delta_flood() {
                 turn_id: "turn-1".into(),
                 delta_seq,
                 text: "x".into(),
+                segment_id: None,
             },
         });
     }
@@ -1527,4 +1531,73 @@ async fn hot_snapshot_preserves_tool_start_order_and_enriched_fields() {
         let _ = tool.exit_code;
         let _ = tool.input_truncated;
     }
+}
+
+#[tokio::test]
+async fn hot_buffer_records_interleaved_turn_items_and_separates_text_segments() {
+    let dir = tempfile::tempdir().expect("temp dir");
+    let mut buf = buffer(dir.path(), "t-seg", "turn-seg");
+
+    buf.push_reasoning_segment("First thought.", Some("r-1"), 100)
+        .await
+        .expect("reasoning 1");
+    buf.push_reasoning_segment(" More detail.", Some("r-1"), 110)
+        .await
+        .expect("reasoning 1 cont");
+    let mut question_approval = pending_approval("t-seg", "app-q1");
+    question_approval.kind = braid_protocol::ApprovalKind::UserInputQuestion;
+    question_approval.request.payload =
+        serde_json::json!({ "questions": [{ "id": "q1", "text": "Which target?" }] });
+    buf.record_user_question_requested(&question_approval, 120);
+    buf.record_user_question_resolved(
+        "app-q1",
+        serde_json::json!({
+            "questions": [{ "id": "q1", "text": "Which target?", "answer": "prod" }],
+            "answers": ["prod"]
+        }),
+        130,
+    );
+    buf.push_reasoning_segment("Second thought after answer.", Some("r-2"), 140)
+        .await
+        .expect("reasoning 2");
+    buf.push_text_segment("Received your answer.", Some("m-1"), 150)
+        .await
+        .expect("text 1");
+    buf.record_subagent_started("sa-1", 160);
+    buf.tool_started("tc-1", "read");
+    buf.tool_completed("tc-1", ToolCallStatus::Completed);
+    buf.push_text_segment("## Status\nDone.", Some("m-2"), 170)
+        .await
+        .expect("text 2");
+
+    let items = buf.items();
+    let kinds: Vec<braid_protocol::TurnItemKind> = items.iter().map(|item| item.kind).collect();
+    assert_eq!(
+        kinds,
+        vec![
+            braid_protocol::TurnItemKind::Reasoning,
+            braid_protocol::TurnItemKind::UserQuestion,
+            braid_protocol::TurnItemKind::Reasoning,
+            braid_protocol::TurnItemKind::AssistantText,
+            braid_protocol::TurnItemKind::Subagent,
+            braid_protocol::TurnItemKind::ToolCall,
+            braid_protocol::TurnItemKind::AssistantText,
+        ]
+    );
+    assert_eq!(
+        items[0].text.as_deref(),
+        Some("First thought. More detail.")
+    );
+    assert_eq!(
+        items[2].text.as_deref(),
+        Some("Second thought after answer.")
+    );
+    assert_eq!(
+        buf.assistant_text(),
+        "Received your answer.\n\n## Status\nDone.",
+        "switching assistant text segment must insert a paragraph break so headings never glue"
+    );
+
+    let snapshot = buf.snapshot();
+    assert_eq!(snapshot.items.as_ref().map(Vec::len), Some(7));
 }

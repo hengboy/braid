@@ -455,6 +455,7 @@ async fn first_prompt_schedules_title_generation_without_becoming_title() {
     let script = MockTurnScript {
         events: vec![NormalizedAgentEvent::TextDelta {
             text: "Assistant reply for the title".to_owned(),
+            segment_id: None,
         }],
         ..Default::default()
     };

@@ -19,10 +19,18 @@ import { useEffect, useState } from "react";
 import { cn } from "../../lib/utils";
 import { Button } from "../ui/button";
 import { BlobOutput } from "./blob-output";
+import { ExpandableFileDiffRow } from "./changed-files-summary";
+import { normalizeWorkspacePath, useWorkspaceRoot } from "./file-preview";
+import { formatMessageTime } from "./message-bubble";
 import type { OpenFileHandler } from "./open-file";
 import { ThoughtRow } from "./thought-row";
 import { ToolCallInspector } from "./tool-call-inspector";
-import { compactToolInput } from "./tool-input";
+import { aggregateChangedFiles, extractToolFileDiffs } from "./tool-diff";
+import {
+  compactToolInput,
+  toolInputField,
+  toolInputObject,
+} from "./tool-input";
 
 export type WorkLogProps = {
   tools: ToolCallProgress[];
@@ -266,47 +274,319 @@ function chronological(tools: ToolCallProgress[]): ToolCallProgress[] {
     .map((entry) => entry.tool);
 }
 
-function entryTitle(tool: ToolCallProgress): string {
-  return tool.title?.trim() || tool.name?.trim() || "Tool call";
+function basenameOf(path: string): string {
+  const cleaned = path.replace(/\/+$/, "");
+  const index = cleaned.lastIndexOf("/");
+  return index >= 0 ? cleaned.slice(index + 1) : cleaned;
+}
+
+function resolveSkillName(tool: ToolCallProgress): string | null {
+  const fromMeta = tool.metadata?.skill?.name?.trim();
+  if (fromMeta) {
+    return fromMeta;
+  }
+  const fromInput = toolInputField(tool.input, ["id", "name", "skill"]);
+  if (fromInput) {
+    return fromInput;
+  }
+  const fromOutput = tool.output_preview?.match(
+    /<skill_content[^>]*\bname="([^"]+)"/,
+  )?.[1];
+  return fromOutput?.trim() || null;
+}
+
+function firstSkillSummaryLine(
+  output: string | null | undefined,
+): string | null {
+  if (!output) {
+    return null;
+  }
+  const stripped = output
+    .replace(/<skill_content[^>]*>/gi, "")
+    .replace(/<\/skill_content>/gi, "")
+    .replace(/^---[\s\S]*?---/, "");
+  for (const rawLine of stripped.split("\n")) {
+    const line = rawLine.replace(/^#+\s*/, "").trim();
+    if (line && !line.startsWith("<")) {
+      return line.length > 72 ? `${line.slice(0, 72)}…` : line;
+    }
+  }
+  return null;
+}
+
+function isBareToolName(title: string, name: string): boolean {
+  if (!title) {
+    return true;
+  }
+  const lowerTitle = title.toLowerCase();
+  const lowerName = name.toLowerCase();
+  return (
+    lowerTitle === lowerName ||
+    lowerTitle === "read" ||
+    lowerTitle === "grep" ||
+    lowerTitle === "glob" ||
+    lowerTitle === "edit" ||
+    lowerTitle === "write" ||
+    lowerTitle === "bash" ||
+    lowerTitle === "skill" ||
+    lowerTitle === "search"
+  );
+}
+
+function stripWorkspaceFromText(
+  text: string,
+  workspaceRoot?: string | null,
+): string {
+  if (!workspaceRoot || !text) {
+    return text;
+  }
+  const root = workspaceRoot.replace(/\/+$/, "");
+  if (!root) {
+    return text;
+  }
+  return text.split(`${root}/`).join("").split(root).join(".");
+}
+
+function questionPromptFromInput(
+  input: string | null | undefined,
+): string | null {
+  const obj = toolInputObject(input);
+  const questions = Array.isArray(obj?.questions) ? obj.questions : null;
+  if (!questions || questions.length === 0) {
+    return null;
+  }
+  const first = questions[0];
+  if (typeof first !== "object" || first === null) {
+    return null;
+  }
+  const record = first as Record<string, unknown>;
+  const text =
+    (typeof record.question === "string" && record.question.trim()) ||
+    (typeof record.text === "string" && record.text.trim()) ||
+    (typeof record.header === "string" && record.header.trim()) ||
+    null;
+  return text ? (text.length > 72 ? `${text.slice(0, 72)}…` : text) : null;
+}
+
+function entryTitle(
+  tool: ToolCallProgress,
+  workspaceRoot?: string | null,
+): string {
+  const category = tool.category ?? "unknown";
+  const rawTitle = stripWorkspaceFromText(
+    tool.title?.trim() ?? "",
+    workspaceRoot,
+  );
+  const rawName = tool.name?.trim() ?? "";
+
+  if (category === "skill") {
+    const skillName = resolveSkillName(tool);
+    if (rawTitle && !isBareToolName(rawTitle, rawName)) {
+      return rawTitle;
+    }
+    return skillName ? `Skill · ${skillName}` : rawTitle || rawName || "Skill";
+  }
+
+  if (rawTitle && !isBareToolName(rawTitle, rawName)) {
+    return rawTitle;
+  }
+
+  if (
+    rawName.toLowerCase() === "question" ||
+    rawName.toLowerCase() === "askuserquestion"
+  ) {
+    const prompt = questionPromptFromInput(tool.input);
+    return prompt ? `Ask · ${prompt}` : "Ask user";
+  }
+
+  switch (category) {
+    case "file_read": {
+      const path =
+        tool.metadata?.files?.[0]?.path?.trim() ||
+        toolInputField(tool.input, ["path", "filePath", "file_path"]);
+      const rel = path
+        ? (normalizeWorkspacePath(path, workspaceRoot) ?? path)
+        : null;
+      return rel
+        ? `Read ${basenameOf(rel)}`
+        : rawTitle || rawName || "Read file";
+    }
+    case "file_change": {
+      const firstPath = extractToolFileDiffs(tool, workspaceRoot)[0]?.path;
+      if (firstPath) {
+        const verb = rawName.toLowerCase() === "write" ? "Write" : "Edit";
+        return `${verb} ${basenameOf(firstPath)}`;
+      }
+      return rawTitle || rawName || "Edit file";
+    }
+    case "file_search": {
+      const pattern =
+        tool.metadata?.search?.pattern?.trim() ||
+        toolInputField(tool.input, ["pattern", "query", "include"]);
+      return pattern
+        ? `Search "${pattern}"`
+        : rawTitle || rawName || "Search code";
+    }
+    case "command": {
+      const desc = toolInputField(tool.input, ["description"]);
+      if (desc) {
+        return desc;
+      }
+      const cmd =
+        toolInputField(tool.input, ["command", "cmd"]) ?? tool.input?.trim();
+      if (cmd) {
+        const firstLine = cmd.split("\n")[0]?.trim() ?? cmd;
+        return firstLine.length > 72 ? `${firstLine.slice(0, 72)}…` : firstLine;
+      }
+      return rawTitle || rawName || "Run command";
+    }
+    case "web_search": {
+      const query =
+        tool.metadata?.web?.query?.trim() ||
+        toolInputField(tool.input, ["query", "q"]);
+      return query
+        ? `Web search "${query}"`
+        : rawTitle || rawName || "Web search";
+    }
+    case "web_fetch": {
+      const url =
+        tool.metadata?.web?.url?.trim() || toolInputField(tool.input, ["url"]);
+      return url ? `Fetch ${url}` : rawTitle || rawName || "Web fetch";
+    }
+    case "todo_list":
+      return tool.metadata?.todos?.length
+        ? `Update tasks (${tool.metadata.todos.length})`
+        : rawTitle || "Update tasks";
+    default:
+      return rawTitle || rawName || "Tool call";
+  }
 }
 
 /**
- * One-line detail of a tool whose row has no derived title, so a generic provider name such as
- * `execute` still tells the reader what the call touched. A skill row always names its skill, even
- * when the provider title does not already contain it.
+ * One-line secondary brief for every tool category so rows never collapse to
+ * bare tool names like `read` / `grep` / `skill`.
  */
-function entryDetail(tool: ToolCallProgress): string | null {
+function entryDetail(
+  tool: ToolCallProgress,
+  workspaceRoot?: string | null,
+): string | null {
   const category = tool.category ?? "unknown";
-  const title = tool.title?.trim();
-  const skillName = tool.metadata?.skill?.name?.trim();
-  if (
-    category === "skill" &&
-    skillName &&
-    !title?.toLowerCase().includes(skillName.toLowerCase())
-  ) {
-    return skillName;
-  }
-  if (title) {
-    return null;
-  }
+  const title = entryTitle(tool, workspaceRoot);
+  const lowerTitle = title.toLowerCase();
+  const inputObj = toolInputObject(tool.input);
+
   switch (category) {
-    case "file_read":
-    case "file_change":
-      return tool.metadata?.files?.[0]?.path?.trim() || null;
-    case "file_search":
-      return tool.metadata?.search?.pattern?.trim() || null;
-    case "web_search":
-      return tool.metadata?.web?.query?.trim() || null;
-    case "web_fetch":
-      return tool.metadata?.web?.url?.trim() || null;
-    case "skill":
+    case "skill": {
+      const skillName = resolveSkillName(tool);
+      if (skillName && !lowerTitle.includes(skillName.toLowerCase())) {
+        return skillName;
+      }
+      const args = tool.metadata?.skill?.arguments?.trim();
+      if (args) {
+        return args.length > 72 ? `${args.slice(0, 72)}…` : args;
+      }
+      return firstSkillSummaryLine(tool.output_preview);
+    }
+    case "file_read": {
+      const rawPath =
+        tool.metadata?.files?.[0]?.path?.trim() ||
+        toolInputField(tool.input, ["path", "filePath", "file_path"]);
+      const rel = rawPath
+        ? (normalizeWorkspacePath(rawPath, workspaceRoot) ?? rawPath)
+        : null;
+      const offset =
+        typeof inputObj?.offset === "number"
+          ? inputObj.offset
+          : typeof inputObj?.startLine === "number"
+            ? inputObj.startLine
+            : null;
+      const limit =
+        typeof inputObj?.limit === "number"
+          ? inputObj.limit
+          : typeof inputObj?.endLine === "number" && offset !== null
+            ? Math.max(1, inputObj.endLine - offset + 1)
+            : null;
+      const range =
+        offset !== null
+          ? limit !== null
+            ? `L${offset}–${offset + limit - 1}`
+            : `L${offset}+`
+          : null;
+      const parts: string[] = [];
+      if (rel && !lowerTitle.includes(rel.toLowerCase())) {
+        parts.push(rel);
+      }
+      if (range) {
+        parts.push(range);
+      }
+      return parts.length > 0 ? parts.join(" · ") : null;
+    }
+    case "file_change": {
+      const firstPath = extractToolFileDiffs(tool, workspaceRoot)[0]?.path;
+      if (firstPath && !lowerTitle.includes(firstPath.toLowerCase())) {
+        return firstPath;
+      }
       return null;
+    }
+    case "file_search": {
+      const parts: string[] = [];
+      const pattern = tool.metadata?.search?.pattern?.trim();
+      if (pattern && !lowerTitle.includes(pattern.toLowerCase())) {
+        parts.push(pattern);
+      }
+      const scope = toolInputField(tool.input, ["path", "include", "glob"]);
+      const relScope = scope
+        ? (normalizeWorkspacePath(scope, workspaceRoot) ??
+          stripWorkspaceFromText(scope, workspaceRoot))
+        : null;
+      if (relScope && !lowerTitle.includes(relScope.toLowerCase())) {
+        parts.push(relScope);
+      }
+      const matchCount = tool.metadata?.search?.matches?.length ?? 0;
+      if (matchCount > 0) {
+        parts.push(`${matchCount} ${matchCount === 1 ? "match" : "matches"}`);
+      }
+      return parts.length > 0 ? parts.join(" · ") : null;
+    }
+    case "command": {
+      const cmd =
+        toolInputField(tool.input, ["command", "cmd"]) ?? tool.input?.trim();
+      if (cmd) {
+        const line = cmd.split("\n")[0]?.trim() ?? cmd;
+        if (line && !lowerTitle.includes(line.slice(0, 24).toLowerCase())) {
+          return line.length > 64 ? `${line.slice(0, 64)}…` : line;
+        }
+      }
+      return null;
+    }
+    case "web_search": {
+      const query = tool.metadata?.web?.query?.trim();
+      if (query && !lowerTitle.includes(query.toLowerCase())) {
+        return query;
+      }
+      const count = tool.metadata?.web?.results?.length ?? 0;
+      return count > 0 ? `${count} results` : null;
+    }
+    case "web_fetch": {
+      const url = tool.metadata?.web?.url?.trim();
+      return url && !lowerTitle.includes(url.toLowerCase()) ? url : null;
+    }
     case "todo_list":
       return tool.metadata?.todos?.length
         ? `${tool.metadata.todos.length} steps`
         : null;
-    default:
-      return compactToolInput(tool.input);
+    default: {
+      if (
+        tool.name.toLowerCase() === "question" ||
+        tool.name.toLowerCase() === "askuserquestion"
+      ) {
+        return null;
+      }
+      const compact = compactToolInput(tool.input);
+      return compact && !lowerTitle.includes(compact.toLowerCase())
+        ? stripWorkspaceFromText(compact, workspaceRoot)
+        : null;
+    }
   }
 }
 
@@ -392,16 +672,17 @@ function ToolCategoryIcon({
 
 function fileDiffTotals(
   tool: ToolCallProgress,
+  workspaceRoot?: string | null,
 ): { additions: number; deletions: number } | null {
-  const files = tool.metadata?.files;
-  if (!files || files.length === 0) {
+  const entries = extractToolFileDiffs(tool, workspaceRoot);
+  if (entries.length === 0) {
     return null;
   }
   let additions = 0;
   let deletions = 0;
-  for (const file of files) {
-    additions += file.additions ?? 0;
-    deletions += file.deletions ?? 0;
+  for (const entry of entries) {
+    additions += entry.additions;
+    deletions += entry.deletions;
   }
   return { additions, deletions };
 }
@@ -422,14 +703,16 @@ function EntryRow({
   onOpenBlob?: (sha256: string, label: string) => void;
 }) {
   const [open, setOpen] = useState(false);
+  const workspaceRoot = useWorkspaceRoot();
   const category = tool.category ?? "unknown";
   // A row written before the classified vocabulary has neither category nor
   // structured input/metadata, so its preview stays visible without a second click.
   const legacy = !tool.category && !tool.input && !tool.metadata;
   const failed = tool.status === "failed";
-  const diffTotals = category === "file_change" ? fileDiffTotals(tool) : null;
-  const title = entryTitle(tool);
-  const detail = entryDetail(tool);
+  const diffTotals =
+    category === "file_change" ? fileDiffTotals(tool, workspaceRoot) : null;
+  const title = entryTitle(tool, workspaceRoot);
+  const detail = entryDetail(tool, workspaceRoot);
 
   return (
     <li data-tool-call-id={tool.tool_call_id} className="min-w-0">
@@ -678,6 +961,234 @@ export function WorkLog({
               ))}
             </ul>
           ) : null}
+        </div>
+      ) : null}
+    </div>
+  );
+}
+
+export type ToolGroupRowProps = {
+  tools: ToolCallProgress[];
+  /** True when every call in this group is a `file_change` edit. */
+  editOnly?: boolean;
+  /** True while one or more calls in this group are actively streaming. */
+  live?: boolean;
+  startedAt?: number | null;
+  finishedAt?: number | null;
+  timestamp?: number | null;
+  defaultExpanded?: boolean;
+  onExpandedChange?: (expanded: boolean) => void;
+  getBlob?: (sha256: string) => Promise<Blob>;
+  onOpenDiff?: (path: string) => void;
+  onOpenFile?: OpenFileHandler;
+  onOpenToolCall?: (tool: ToolCallProgress, title?: string) => void;
+  onOpenBlob?: (sha256: string, label: string) => void;
+};
+
+/**
+ * Inline tool-group row aligned to the shared 30px work-row axis.
+ * - Pure `file_change` groups expand to the deduplicated file list with
+ *   per-file `+additions / -deletions` and inline unified git diff.
+ * - All other groups expand to Braid's rich per-tool `EntryRow` list, keeping
+ *   brief context on every row and detailed inspection on click.
+ */
+export function ToolGroupRow({
+  tools,
+  editOnly = false,
+  live = false,
+  startedAt,
+  finishedAt,
+  timestamp,
+  defaultExpanded = false,
+  onExpandedChange,
+  getBlob,
+  onOpenDiff,
+  onOpenFile,
+  onOpenToolCall,
+  onOpenBlob,
+}: ToolGroupRowProps) {
+  const [expanded, setExpanded] = useState(defaultExpanded);
+  const [windowStart, setWindowStart] = useState<number | null>(null);
+  const [liveNow, setLiveNow] = useState(() => Date.now());
+  const workspaceRoot = useWorkspaceRoot();
+
+  const hasRunning = live || tools.some((tool) => tool.status === "running");
+
+  useEffect(() => {
+    if (!hasRunning) {
+      return;
+    }
+    setLiveNow(Date.now());
+    const timer = window.setInterval(() => setLiveNow(Date.now()), 1000);
+    return () => window.clearInterval(timer);
+  }, [hasRunning]);
+
+  if (tools.length === 0) {
+    return null;
+  }
+
+  const isEditGroup =
+    editOnly || tools.every((tool) => tool.category === "file_change");
+  const changedFiles = isEditGroup
+    ? aggregateChangedFiles(tools, workspaceRoot)
+    : [];
+  const totalAdditions = changedFiles.reduce(
+    (sum, item) => sum + item.additions,
+    0,
+  );
+  const totalDeletions = changedFiles.reduce(
+    (sum, item) => sum + item.deletions,
+    0,
+  );
+
+  const ordered = chronological(tools);
+  const counts = collectCounts(ordered);
+  const parts = summaryParts(counts).join(" · ");
+  const duration = elapsedDuration(
+    ordered,
+    startedAt,
+    finishedAt ?? (hasRunning ? liveNow : null),
+  );
+  const liveDuration = duration && !duration.endsWith("ms") ? duration : null;
+  const liveLabel = hasRunning ? liveActivityLabel(ordered) : null;
+  const livePrefix = liveDuration ? `Working for ${liveDuration}` : "Working";
+
+  const headerLabel = isEditGroup
+    ? hasRunning
+      ? liveLabel
+        ? `${livePrefix} · ${liveLabel}`
+        : livePrefix
+      : changedFiles.length > 0
+        ? `Edited ${changedFiles.length} ${changedFiles.length === 1 ? "file" : "files"}`
+        : `Edited ${ordered.length} ${ordered.length === 1 ? "file" : "files"}`
+    : hasRunning
+      ? liveLabel
+        ? `${livePrefix} · ${liveLabel}`
+        : livePrefix
+      : naturalSummary(counts, false) || `Used ${ordered.length} tools`;
+
+  const rowTimestamp =
+    timestamp ??
+    ordered[ordered.length - 1]?.finished_at ??
+    ordered[0]?.started_at ??
+    null;
+  const timeLabel = formatMessageTime(rowTimestamp);
+
+  const total = ordered.length;
+  const initialStart = Math.max(0, total - PAGE_SIZE);
+  const start =
+    windowStart === null ? initialStart : Math.min(windowStart, initialStart);
+  const windowSize = Math.min(MAX_WINDOW, total);
+  const entries = ordered.slice(start, start + windowSize);
+  const ariaLabel = `${headerLabel}. Work log: ${parts || "tool calls"}. Elapsed ${duration ?? "no duration"}.`;
+
+  return (
+    <div
+      data-work-fold
+      data-tool-group={isEditGroup ? "edit" : "work"}
+      className="group/tool-group min-w-0 px-0.5 py-0.5"
+    >
+      <button
+        type="button"
+        data-work-log-summary
+        aria-expanded={expanded}
+        aria-label={ariaLabel}
+        onClick={() => {
+          const next = !expanded;
+          setExpanded(next);
+          onExpandedChange?.(next);
+        }}
+        className="flex min-h-6 w-full items-center gap-1.5 rounded-md py-0.5 text-left text-sm leading-relaxed text-muted-foreground select-none transition-colors hover:text-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-focus/70"
+      >
+        <span className="flex w-6 shrink-0 items-center justify-center">
+          {hasRunning ? (
+            <Loader2
+              aria-hidden="true"
+              className="size-4 animate-spin text-accent"
+            />
+          ) : isEditGroup ? (
+            <FilePenLine
+              aria-hidden="true"
+              className="size-4 text-warning/90"
+            />
+          ) : (
+            <Wrench
+              aria-hidden="true"
+              className="size-4 text-muted-foreground/75"
+            />
+          )}
+        </span>
+        <span
+          className={cn(
+            "min-w-0 flex-1 truncate",
+            hasRunning
+              ? "braid-thinking-shimmer font-medium"
+              : "font-normal text-muted-foreground group-hover/tool-group:text-foreground",
+          )}
+        >
+          {headerLabel}
+        </span>
+        <span className="flex shrink-0 items-center gap-2 pl-2">
+          {isEditGroup && changedFiles.length > 0 ? (
+            <span className="inline-flex items-center gap-1 font-mono text-2xs tabular-nums">
+              <span className="text-success">+{totalAdditions}</span>
+              <span className="text-danger">-{totalDeletions}</span>
+            </span>
+          ) : null}
+          {timeLabel ? (
+            <time className="text-xs tabular-nums whitespace-nowrap text-muted-foreground/70 opacity-0 transition-opacity duration-150 group-hover/tool-group:opacity-100 group-focus-within/tool-group:opacity-100">
+              {timeLabel}
+            </time>
+          ) : null}
+          <ChevronRight
+            aria-hidden="true"
+            className={cn(
+              "size-3 shrink-0 text-muted-foreground/55 transition-transform duration-200",
+              expanded && "rotate-90 text-muted-foreground",
+            )}
+          />
+        </span>
+      </button>
+
+      {expanded ? (
+        <div className="ms-7.5 mt-1 mb-1 flex flex-col gap-1 border-l border-border/50 py-1 pl-2.5">
+          {isEditGroup && changedFiles.length > 0 ? (
+            <div className="flex flex-col gap-0.5">
+              {changedFiles.map((entry) => (
+                <ExpandableFileDiffRow
+                  key={entry.path}
+                  entry={entry}
+                  onOpenDiff={onOpenDiff}
+                />
+              ))}
+            </div>
+          ) : (
+            <>
+              {start > 0 ? (
+                <Button
+                  size="sm"
+                  variant="ghost"
+                  className="h-6 self-start px-2 text-xs text-muted-foreground hover:text-foreground"
+                  onClick={() => setWindowStart(Math.max(0, start - PAGE_SIZE))}
+                >
+                  Show earlier entries
+                </Button>
+              ) : null}
+              <ul className="flex min-w-0 flex-col gap-0.5">
+                {entries.map((tool) => (
+                  <EntryRow
+                    key={tool.tool_call_id}
+                    tool={tool}
+                    getBlob={getBlob}
+                    onOpenDiff={onOpenDiff}
+                    onOpenFile={onOpenFile}
+                    onOpenToolCall={onOpenToolCall}
+                    onOpenBlob={onOpenBlob}
+                  />
+                ))}
+              </ul>
+            </>
+          )}
         </div>
       ) : null}
     </div>

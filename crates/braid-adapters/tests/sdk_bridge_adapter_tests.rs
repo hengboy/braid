@@ -313,7 +313,8 @@ async fn bridge_runs_concurrent_turns_and_cancels_one() {
     assert_eq!(
         next_event(&mut rx_b, "B").await,
         NormalizedAgentEvent::TextDelta {
-            text: "B done".to_owned()
+            text: "B done".to_owned(),
+            segment_id: None,
         }
     );
     assert!(matches!(
@@ -963,7 +964,7 @@ rl.on("line", (line) => {{
     assert!(
         !events.iter().any(|event| matches!(
             event,
-            NormalizedAgentEvent::TextDelta { text } if text == "child answer"
+            NormalizedAgentEvent::TextDelta { text, .. } if text == "child answer"
         )),
         "child text must not leak into the parent answer: {events:?}"
     );

@@ -265,7 +265,7 @@ async fn start_turn_spawns_stream_json_with_required_flags_and_isolated_config_d
     assert!(
         events.iter().any(|event| matches!(
             event,
-            NormalizedAgentEvent::TextDelta { text } if text.contains("hello from claude fake")
+            NormalizedAgentEvent::TextDelta { text, .. } if text.contains("hello from claude fake")
         )),
         "fake text missing: {events:?}"
     );
@@ -732,7 +732,7 @@ async fn steer_injects_a_second_user_frame_and_streams_text() {
     tokio::time::timeout(Duration::from_secs(5), async {
         while !(saw_steered && completions >= 1) {
             match rx.recv().await {
-                Some(NormalizedAgentEvent::TextDelta { text }) if text.contains("adjust") => {
+                Some(NormalizedAgentEvent::TextDelta { text, .. }) if text.contains("adjust") => {
                     saw_steered = true;
                 }
                 Some(NormalizedAgentEvent::TurnCompleted { .. }) => completions += 1,
@@ -792,7 +792,7 @@ async fn steer_turn_inlines_png_as_base64_and_forwards_text_path_metadata() {
     tokio::time::timeout(Duration::from_secs(5), async {
         while !(saw_steered && completions >= 1) {
             match rx.recv().await {
-                Some(NormalizedAgentEvent::TextDelta { text })
+                Some(NormalizedAgentEvent::TextDelta { text, .. })
                     if text.contains("look at these") =>
                 {
                     saw_steered = true;
@@ -1172,7 +1172,7 @@ async fn thinking_blocks_and_partial_deltas_stream_without_duplicate_final_text(
     let reasoning_chunks = events
         .iter()
         .filter_map(|event| match event {
-            NormalizedAgentEvent::ReasoningDelta { text } => Some(text.as_str()),
+            NormalizedAgentEvent::ReasoningDelta { text, .. } => Some(text.as_str()),
             _ => None,
         })
         .collect::<Vec<_>>();
@@ -1180,7 +1180,7 @@ async fn thinking_blocks_and_partial_deltas_stream_without_duplicate_final_text(
     let chunks = events
         .iter()
         .filter_map(|event| match event {
-            NormalizedAgentEvent::TextDelta { text } => Some(text.as_str()),
+            NormalizedAgentEvent::TextDelta { text, .. } => Some(text.as_str()),
             _ => None,
         })
         .collect::<Vec<_>>();
@@ -1233,7 +1233,7 @@ async fn assistant_message_with_two_text_parts_keeps_both_without_duplicating_th
     let chunks = events
         .iter()
         .filter_map(|event| match event {
-            NormalizedAgentEvent::TextDelta { text } => Some(text.as_str()),
+            NormalizedAgentEvent::TextDelta { text, .. } => Some(text.as_str()),
             _ => None,
         })
         .collect::<Vec<_>>();
@@ -1909,7 +1909,7 @@ async fn ac022_parent_tool_use_id_messages_stream_child_items_once() {
     assert!(
         !events.iter().any(|event| matches!(
             event,
-            NormalizedAgentEvent::TextDelta { text } | NormalizedAgentEvent::ReasoningDelta { text }
+            NormalizedAgentEvent::TextDelta { text, .. } | NormalizedAgentEvent::ReasoningDelta { text, .. }
                 if text == "child answer" || text == "child reasoning"
         )),
         "child text must not be published as parent deltas: {events:?}"
