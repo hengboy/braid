@@ -47,6 +47,7 @@ import { resolveComposerDefaults } from "./composerDefaults";
 import { QueueBar } from "./QueueBar";
 import { SessionContextPanel } from "./SessionContextPanel";
 import { SubagentPanel } from "./SubagentPanel";
+import { latestSessionArtifacts } from "./session-artifacts";
 import { latestSessionTodos } from "./session-todos";
 import { ProjectBadge, ScratchProjectIcon } from "./thread-card-meta";
 import { isUnstartedThread } from "./thread-sections";
@@ -630,6 +631,12 @@ export function ThreadWorkspace({
   const sessionTodos = useMemo(
     () => latestSessionTodos(turns, hot),
     [turns, hot],
+  );
+
+  /** The conversation's markdown deliverables, newest first. */
+  const sessionArtifacts = useMemo(
+    () => latestSessionArtifacts(turns, hot, workspace?.worktree_path ?? null),
+    [turns, hot, workspace?.worktree_path],
   );
 
   /** Pending questions answer from the panel above the composer only. */
@@ -1276,6 +1283,8 @@ export function ThreadWorkspace({
                 remoteUrl={hiddenSpace ? null : remoteUrl}
                 push={hiddenSpace ? null : sessionPush}
                 todos={sessionTodos}
+                artifacts={hiddenSpace ? undefined : sessionArtifacts}
+                onOpenArtifact={(path) => onOpenFile?.(path)}
                 subagents={subagents}
                 onOpenSubagent={openSubagentFromPanel}
               />

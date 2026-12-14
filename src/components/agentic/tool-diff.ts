@@ -89,7 +89,7 @@ function buildNewFileDiff(
   return { diff: lines.join("\n"), additions: contentLines.length };
 }
 
-function stripWorkspacePrefix(
+export function stripWorkspacePrefix(
   rawPath: string,
   workspaceRoot?: string | null,
 ): string {
