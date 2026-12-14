@@ -1,3 +1,5 @@
+export type { AgentFilesRailProps } from "./AgentFilesRail";
+export { AgentFilesRail } from "./AgentFilesRail";
 export type {
   DiffViewerProps,
   DiffViewSettings,

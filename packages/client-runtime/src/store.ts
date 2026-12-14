@@ -76,6 +76,12 @@ export type DrawerPreferences = {
 export type DiffPreferences = {
   view?: "unified" | "split";
   wrap?: boolean;
+  /**
+   * Persisted "Agent Edit Files" rail width. A finite positive number is a
+   * stored pixel width; `null` is meaningful and resets to the responsive
+   * default (never collapsed into `undefined`); `undefined` means never chosen.
+   */
+  railWidth?: number | null;
 };
 
 /** One saved model choice, identified by its provider and model ids. */
@@ -303,6 +309,15 @@ function readDiff(value: unknown): DiffPreferences | undefined {
   }
   if (typeof value.wrap === "boolean") {
     diff.wrap = value.wrap;
+  }
+  if (value.railWidth === null) {
+    diff.railWidth = null;
+  } else if (
+    typeof value.railWidth === "number" &&
+    Number.isFinite(value.railWidth) &&
+    value.railWidth > 0
+  ) {
+    diff.railWidth = value.railWidth;
   }
   return Object.keys(diff).length > 0 ? diff : undefined;
 }

@@ -14,7 +14,7 @@ type PreferencesState = {
       threadPercent?: unknown;
     };
     drawer?: { open?: unknown; tab?: unknown };
-    diff?: { view?: unknown; wrap?: unknown };
+    diff?: { view?: unknown; wrap?: unknown; railWidth?: unknown };
     favoriteModels?: unknown;
   };
 };
@@ -187,5 +187,51 @@ describe("persisted preferences without the removed sidebar group", () => {
     expect(
       Object.keys(storedPreferences()).every((key) => recognized.has(key)),
     ).toBe(true);
+  });
+
+  it("stored_finite_rail_width_restores", () => {
+    window.localStorage.setItem(
+      PREFERENCES_KEY,
+      JSON.stringify({ diff: { view: "split", railWidth: 312 } }),
+    );
+    const store = createBraidStore();
+
+    expect(preferencesOf(store).diff).toEqual({
+      view: "split",
+      railWidth: 312,
+    });
+  });
+
+  it("null_rail_width_round_trips_as_a_reset_marker", () => {
+    const store = createBraidStore() as PreferencesStore;
+    store.setPreferences({ diff: { railWidth: null } });
+
+    const second = createBraidStore();
+    expect(preferencesOf(second).diff?.railWidth).toBeNull();
+    expect(storedPreferences().diff).toHaveProperty("railWidth", null);
+  });
+
+  it("invalid_rail_width_is_dropped", () => {
+    window.localStorage.setItem(
+      PREFERENCES_KEY,
+      JSON.stringify({ diff: { view: "unified", railWidth: "312" } }),
+    );
+    const store = createBraidStore();
+
+    expect(preferencesOf(store).diff).toEqual({ view: "unified" });
+  });
+
+  it("non_positive_rail_width_is_dropped", () => {
+    window.localStorage.setItem(
+      PREFERENCES_KEY,
+      JSON.stringify({ diff: { view: "unified", railWidth: 0 } }),
+    );
+    expect(preferencesOf(createBraidStore()).diff).toEqual({ view: "unified" });
+
+    window.localStorage.setItem(
+      PREFERENCES_KEY,
+      JSON.stringify({ diff: { view: "unified", railWidth: -100 } }),
+    );
+    expect(preferencesOf(createBraidStore()).diff).toEqual({ view: "unified" });
   });
 });

@@ -6,12 +6,15 @@ import {
 } from "@braid/client-runtime";
 import type {
   CheckpointRecord,
+  DiffFileSummary,
   PaginatedDiffResponse,
   Workspace,
 } from "@braid/protocol-ts";
 import { parsePatchFiles } from "@pierre/diffs";
 import { useQuery } from "@tanstack/react-query";
 import {
+  type KeyboardEvent,
+  type PointerEvent,
   useEffect,
   useMemo,
   useRef,
@@ -25,6 +28,7 @@ import { type HighlightToken, requestHighlight } from "@/lib/code-highlight";
 import { describeError } from "@/lib/errors";
 import { useResolvedTheme } from "@/lib/theme";
 import { cn } from "@/lib/utils";
+import { AgentFilesRail } from "./AgentFilesRail";
 
 /** Structural host client the review surfaces depend on. */
 export type ReviewClient = {
@@ -41,6 +45,13 @@ export type ReviewClient = {
 };
 
 export type DiffViewSettings = "unified" | "split";
+
+/** Narrowest rail width a drag or arrow key can reach. */
+const RAIL_MIN_WIDTH = 160;
+/** Responsive rail share of the two-column row when no width was stored. */
+const RAIL_MAX_RATIO = 0.6;
+const RAIL_KEY_STEP = 16;
+const RAIL_DEFAULT_WIDTH = "clamp(180px, 28%, 340px)";
 
 const noopSubscribe = () => () => {};
 
@@ -520,7 +531,20 @@ export function DiffViewer({
   const [forceClean, setForceClean] = useState(false);
   const [skippedRestore, setSkippedRestore] =
     useState<PendingSkippedRestore | null>(null);
+  const [railWidth, setRailWidth] = useState<number | null>(() => {
+    const stored = client.store?.getState().preferences.diff?.railWidth;
+    return typeof stored === "number" && Number.isFinite(stored) && stored > 0
+      ? stored
+      : null;
+  });
+  const [activeIndex, setActiveIndex] = useState(0);
   const focusRowRef = useRef<HTMLDivElement | null>(null);
+  const diffScrollRef = useRef<HTMLDivElement | null>(null);
+  const diffRowRef = useRef<HTMLDivElement | null>(null);
+  const draggingRailRef = useRef(false);
+  const draggedRailWidthRef = useRef<number | null>(null);
+  const programmaticScrollIndexRef = useRef<number | null>(null);
+  const scrollSyncTimerRef = useRef<number | null>(null);
 
   const hostId = client.hostId ?? "";
   const store = client.store;
@@ -664,6 +688,35 @@ export function DiffViewer({
       })),
     [page],
   );
+  // The rail indexes the same patch array, so a row index always addresses the
+  // matching diff section; per-file counts still come from the page summaries.
+  const railFiles = useMemo<DiffFileSummary[]>(
+    () =>
+      files.map(({ patch }) => {
+        const summary = page?.files.find((file) => file.path === patch.path);
+        return {
+          path: patch.path,
+          additions: summary?.additions ?? 0,
+          deletions: summary?.deletions ?? 0,
+        };
+      }),
+    [files, page],
+  );
+  const shownPage = useRef(page);
+  useEffect(() => {
+    if (shownPage.current === page) {
+      return;
+    }
+    shownPage.current = page;
+    // A page swap renumbers the rows, so a hold from the previous page must not
+    // survive and re-assert a now-unrelated index.
+    programmaticScrollIndexRef.current = null;
+    if (scrollSyncTimerRef.current !== null) {
+      window.clearTimeout(scrollSyncTimerRef.current);
+      scrollSyncTimerRef.current = null;
+    }
+    setActiveIndex(0);
+  }, [page]);
   const focusPresent =
     focusPath !== null &&
     (page?.files ?? []).some((file) => file.path === focusPath);
@@ -675,10 +728,44 @@ export function DiffViewer({
     !focusPresent &&
     !diffQuery.isPending;
 
+  /**
+   * Keeps an explicit selection current while its own scrollIntoView settles;
+   * otherwise the scroll-derived row can override a clicked or focused file
+   * whose target cannot reach the column's top edge. The window assumes the
+   * instant `scrollIntoView` used here; widen it if smooth scrolling is added.
+   */
+  const holdActiveThroughScroll = (index: number) => {
+    programmaticScrollIndexRef.current = index;
+    if (scrollSyncTimerRef.current !== null) {
+      window.clearTimeout(scrollSyncTimerRef.current);
+    }
+    scrollSyncTimerRef.current = window.setTimeout(() => {
+      programmaticScrollIndexRef.current = null;
+      scrollSyncTimerRef.current = null;
+    }, 200);
+  };
+
+  useEffect(
+    () => () => {
+      if (scrollSyncTimerRef.current !== null) {
+        window.clearTimeout(scrollSyncTimerRef.current);
+      }
+    },
+    [],
+  );
+
   useEffect(() => {
     void focusNonce;
+    if (!focusPath) {
+      return;
+    }
+    const index = files.findIndex(({ patch }) => patch.path === focusPath);
+    if (index >= 0) {
+      holdActiveThroughScroll(index);
+      setActiveIndex(index);
+    }
     const node = focusRowRef.current;
-    if (!focusPath || !node) {
+    if (!node) {
       return;
     }
     if (typeof node.scrollIntoView === "function") {
@@ -693,6 +780,133 @@ export function DiffViewer({
   const goBack = () => {
     const previous = paging.history[paging.history.length - 1] ?? null;
     updatePaging({ history: paging.history.slice(0, -1), cursor: previous });
+  };
+
+  /** Responsive fallback a fresh rail uses before any width is stored. */
+  const responsiveRailWidth = () => {
+    const width = diffRowRef.current?.getBoundingClientRect().width ?? 0;
+    if (width <= 0) {
+      return 280;
+    }
+    return Math.min(Math.max(width * 0.28, 180), 340);
+  };
+
+  /** Keeps any drag, arrow key or stored width inside the row's own bounds. */
+  const clampRailWidth = (value: number) => {
+    const width = diffRowRef.current?.getBoundingClientRect().width ?? 0;
+    const upper =
+      width > 0 ? Math.max(RAIL_MIN_WIDTH, width * RAIL_MAX_RATIO) : Infinity;
+    return Math.round(Math.min(Math.max(value, RAIL_MIN_WIDTH), upper));
+  };
+
+  const persistRailWidth = (value: number | null) => {
+    setRailWidth(value);
+    store?.setPreferences({ diff: { railWidth: value } });
+  };
+
+  const handleRailPointerDown = (event: PointerEvent<HTMLHRElement>) => {
+    if (event.button !== 0) {
+      return;
+    }
+    event.preventDefault();
+    event.currentTarget.focus({ preventScroll: true });
+    draggingRailRef.current = true;
+    draggedRailWidthRef.current = railWidth;
+    if (typeof event.currentTarget.setPointerCapture === "function") {
+      event.currentTarget.setPointerCapture(event.pointerId);
+    }
+  };
+
+  const handleRailPointerMove = (event: PointerEvent<HTMLHRElement>) => {
+    if (!draggingRailRef.current) {
+      return;
+    }
+    const rect = diffRowRef.current?.getBoundingClientRect();
+    if (!rect) {
+      return;
+    }
+    const next = clampRailWidth(rect.right - event.clientX);
+    if (!Number.isFinite(next)) {
+      return;
+    }
+    draggedRailWidthRef.current = next;
+    setRailWidth(next);
+  };
+
+  const handleRailPointerUp = (event: PointerEvent<HTMLHRElement>) => {
+    if (!draggingRailRef.current) {
+      return;
+    }
+    draggingRailRef.current = false;
+    if (typeof event.currentTarget.releasePointerCapture === "function") {
+      event.currentTarget.releasePointerCapture(event.pointerId);
+    }
+    const next = draggedRailWidthRef.current;
+    if (next !== null && Number.isFinite(next)) {
+      store?.setPreferences({ diff: { railWidth: next } });
+    }
+  };
+
+  const handleRailKeyDown = (event: KeyboardEvent<HTMLHRElement>) => {
+    if (event.key === "Home") {
+      event.preventDefault();
+      persistRailWidth(null);
+      return;
+    }
+    if (event.key !== "ArrowLeft" && event.key !== "ArrowRight") {
+      return;
+    }
+    event.preventDefault();
+    const base = railWidth ?? responsiveRailWidth();
+    const step = event.key === "ArrowLeft" ? RAIL_KEY_STEP : -RAIL_KEY_STEP;
+    persistRailWidth(clampRailWidth(base + step));
+  };
+
+  const selectRailFile = (index: number) => {
+    holdActiveThroughScroll(index);
+    setActiveIndex(index);
+    const node = diffScrollRef.current?.querySelector<HTMLElement>(
+      `[data-diff-file-index="${index}"]`,
+    );
+    if (node && typeof node.scrollIntoView === "function") {
+      node.scrollIntoView({ block: "start" });
+    }
+  };
+
+  /** Marks the last file whose top reached the scroll column's own top edge. */
+  const handleDiffScroll = () => {
+    const container = diffScrollRef.current;
+    if (!container) {
+      return;
+    }
+    const held = programmaticScrollIndexRef.current;
+    if (held !== null) {
+      setActiveIndex((previous) => (previous === held ? previous : held));
+      return;
+    }
+    const edge = container.scrollTop + 8;
+    const sections = container.querySelectorAll<HTMLElement>(
+      "[data-diff-file-index]",
+    );
+    let current = 0;
+    sections.forEach((node) => {
+      const index = Number(node.dataset.diffFileIndex);
+      if (Number.isFinite(index) && node.offsetTop <= edge) {
+        current = index;
+      }
+    });
+    // At the bottom the last file's top can never reach the column's top edge,
+    // so its row is the current one even though an earlier file passed `edge`.
+    const atBottom =
+      container.scrollHeight - container.scrollTop - container.clientHeight <=
+      2;
+    const lastIndex = Number(
+      sections[sections.length - 1]?.dataset.diffFileIndex,
+    );
+    if (atBottom && Number.isFinite(lastIndex)) {
+      current = lastIndex;
+    }
+    setActiveIndex((previous) => (previous === current ? previous : current));
   };
 
   const reportFailure = (message: string) => {
@@ -992,78 +1206,92 @@ export function DiffViewer({
         </Button>
       </div>
 
-      {page && page.files.length > 0 ? (
-        <nav aria-label="Changed files" className="flex flex-wrap gap-1">
-          {page.files.map((file, index) => (
-            <Button
-              key={file.path}
-              size="sm"
-              variant="ghost"
-              aria-label={`Go to ${file.path}`}
-              title={file.path}
-              onClick={() => {
-                const element = document.getElementById(`diff-file-${index}`);
-                element?.scrollIntoView({ block: "nearest" });
-              }}
+      <div ref={diffRowRef} className="flex min-h-0 flex-1 overflow-hidden">
+        <div
+          ref={diffScrollRef}
+          data-diff-scroll=""
+          onScroll={handleDiffScroll}
+          className="chat-code-scroll relative flex min-h-0 min-w-0 flex-1 flex-col gap-2 overflow-y-auto"
+        >
+          {queriesEnabled && diffQuery.isPending && !page ? (
+            <p className="text-xs text-muted-foreground">
+              {focusPath ? `Opening ${focusPath}…` : "Loading diff…"}
+            </p>
+          ) : null}
+          {focusMissing ? (
+            <p
+              role="status"
+              className="rounded-md border border-border bg-surface-muted px-2 py-1 text-xs text-muted-foreground"
             >
-              {file.path.split("/").pop() ?? file.path}
-            </Button>
-          ))}
-        </nav>
-      ) : null}
-
-      <div className="flex min-h-0 flex-1 flex-col gap-2 overflow-y-auto">
-        {queriesEnabled && diffQuery.isPending && !page ? (
-          <p className="text-xs text-muted-foreground">
-            {focusPath ? `Opening ${focusPath}…` : "Loading diff…"}
-          </p>
-        ) : null}
-        {focusMissing ? (
-          <p
-            role="status"
-            className="rounded-md border border-border bg-surface-muted px-2 py-1 text-xs text-muted-foreground"
-          >
-            {focusPath} is not in the current diff.
-          </p>
-        ) : null}
-        {queriesEnabled && page && files.length === 0 ? (
-          <p className="text-xs text-muted-foreground">
-            No changes in this workspace.
-          </p>
-        ) : null}
-        {files.map(({ patch, file }, index) => {
-          const focused = focusPath === patch.path;
-          return (
-            <div
-              key={patch.path}
-              id={`diff-file-${index}`}
-              ref={focused ? focusRowRef : undefined}
-              tabIndex={focused ? -1 : undefined}
-              aria-current={focused ? "true" : undefined}
-              className="scroll-mt-2 outline-none"
-            >
-              <FileSection
-                path={patch.path}
-                language={languageFor(patch.path)}
-                additionCount={
-                  page?.files.find((summary) => summary.path === patch.path)
-                    ?.additions ?? 0
-                }
-                deletionCount={
-                  page?.files.find((summary) => summary.path === patch.path)
-                    ?.deletions ?? 0
-                }
-                hunks={file.hunks}
-                view={view}
-              />
-            </div>
-          );
-        })}
-        {page?.has_more ? (
-          <p className="text-xs text-muted-foreground">
-            More files are available on the next page.
-          </p>
-        ) : null}
+              {focusPath} is not in the current diff.
+            </p>
+          ) : null}
+          {queriesEnabled && page && files.length === 0 ? (
+            <p className="text-xs text-muted-foreground">
+              No changes in this workspace.
+            </p>
+          ) : null}
+          {files.map(({ patch, file }, index) => {
+            const focused = focusPath === patch.path;
+            return (
+              <div
+                key={patch.path}
+                data-diff-file-index={index}
+                data-active={index === activeIndex ? "true" : undefined}
+                ref={focused ? focusRowRef : undefined}
+                tabIndex={focused ? -1 : undefined}
+                aria-current={focused ? "true" : undefined}
+                className="scroll-mt-2 outline-none"
+              >
+                <FileSection
+                  path={patch.path}
+                  language={languageFor(patch.path)}
+                  additionCount={
+                    page?.files.find((summary) => summary.path === patch.path)
+                      ?.additions ?? 0
+                  }
+                  deletionCount={
+                    page?.files.find((summary) => summary.path === patch.path)
+                      ?.deletions ?? 0
+                  }
+                  hunks={file.hunks}
+                  view={view}
+                />
+              </div>
+            );
+          })}
+          {page?.has_more ? (
+            <p className="text-xs text-muted-foreground">
+              More files are available on the next page.
+            </p>
+          ) : null}
+        </div>
+        <hr
+          tabIndex={0}
+          aria-orientation="vertical"
+          aria-label="Resize Agent Edit Files"
+          className="m-0 w-1.5 shrink-0 cursor-col-resize border-y-0 border-r-0 border-l border-border bg-transparent p-0 transition-colors hover:border-accent focus-visible:border-accent focus-visible:outline-none"
+          onPointerDown={handleRailPointerDown}
+          onPointerMove={handleRailPointerMove}
+          onPointerUp={handleRailPointerUp}
+          onPointerCancel={handleRailPointerUp}
+          onDoubleClick={() => persistRailWidth(null)}
+          onKeyDown={handleRailKeyDown}
+        />
+        <AgentFilesRail
+          files={railFiles}
+          activeIndex={activeIndex}
+          loading={Boolean(queriesEnabled && diffQuery.isPending && !page)}
+          onSelect={selectRailFile}
+          totalFiles={page?.total_files}
+          totalAdditions={page?.total_additions}
+          totalDeletions={page?.total_deletions}
+          style={{
+            width: railWidth ?? RAIL_DEFAULT_WIDTH,
+            minWidth: RAIL_MIN_WIDTH,
+            maxWidth: "60%",
+          }}
+        />
       </div>
 
       <Dialog

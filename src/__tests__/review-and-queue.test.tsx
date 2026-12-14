@@ -3387,16 +3387,116 @@ describe("review drawer diff behavior", () => {
     ]);
   });
 
-  it("diff file navigation shows recognizable filenames with full-path tooltips", async () => {
+  it("the diff rail lists recognizable filenames with full-path tooltips", async () => {
     const client = createFakeClient();
     renderHarness(client, { tab: "diff" });
 
-    const nav = await screen.findByRole("navigation", {
-      name: /changed files/i,
+    const rail = await screen.findByRole("complementary", {
+      name: "Agent Edit Files",
     });
-    const entry = within(nav).getByRole("button", { name: /src\/a\.ts/i });
-    expect(entry).toHaveTextContent(/a\.ts/i);
+    const entry = await within(rail).findByRole("button", { name: /a\.ts/ });
+    expect(entry).toHaveTextContent(/a\.ts/);
     expect(entry).toHaveAttribute("title", "src/a.ts");
+    expect(entry).toHaveAttribute("data-rail-file", "src/a.ts");
+    expect(
+      screen.queryByRole("navigation", { name: /changed files/i }),
+    ).not.toBeInTheDocument();
+  });
+
+  it("clicking a rail row marks its diff file current", async () => {
+    const client = createFakeClient();
+    client.http.getDiff.mockResolvedValue({
+      files: [
+        { path: "src/a.ts", additions: 2, deletions: 1 },
+        { path: "src/b.ts", additions: 3, deletions: 0 },
+      ],
+      patches: [
+        { path: "src/a.ts", patch: "@@ -1 +1 @@\n-old-a\n+new-a" },
+        { path: "src/b.ts", patch: "@@ -1 +1 @@\n-old-b\n+new-b" },
+      ],
+      next_cursor: null,
+      has_more: false,
+    });
+    const user = userEvent.setup();
+    renderHarness(client, { tab: "diff" });
+
+    const rail = await screen.findByRole("complementary", {
+      name: "Agent Edit Files",
+    });
+    const rowB = await within(rail).findByRole("button", { name: /b\.ts/ });
+    await user.click(rowB);
+
+    expect(rowB).toHaveAttribute("aria-current", "true");
+    expect(
+      within(rail).getByRole("button", { name: /a\.ts/ }),
+    ).not.toHaveAttribute("aria-current");
+    expect(
+      document.querySelector('[data-diff-file-index="1"]'),
+    ).toHaveAttribute("data-active", "true");
+    expect(
+      document.querySelector('[data-diff-file-index="0"]'),
+    ).not.toHaveAttribute("data-active");
+  });
+
+  it("a rail click stays current when its scroll settles at the column bottom", async () => {
+    const client = createFakeClient();
+    client.http.getDiff.mockResolvedValue({
+      files: [
+        { path: "src/a.ts", additions: 1, deletions: 0 },
+        { path: "src/b.ts", additions: 1, deletions: 0 },
+        { path: "src/c.ts", additions: 1, deletions: 0 },
+      ],
+      patches: [
+        { path: "src/a.ts", patch: "@@ -1 +1 @@\n-old-a\n+new-a" },
+        { path: "src/b.ts", patch: "@@ -1 +1 @@\n-old-b\n+new-b" },
+        { path: "src/c.ts", patch: "@@ -1 +1 @@\n-old-c\n+new-c" },
+      ],
+      next_cursor: null,
+      has_more: false,
+    });
+    const user = userEvent.setup();
+    renderHarness(client, { tab: "diff" });
+
+    const rail = await screen.findByRole("complementary", {
+      name: "Agent Edit Files",
+    });
+    const rowB = await within(rail).findByRole("button", { name: /b\.ts/ });
+    await user.click(rowB);
+    const scrollColumn = document.querySelector("[data-diff-scroll]");
+    if (!scrollColumn) {
+      throw new Error("the diff scroll column is missing");
+    }
+    fireEvent.scroll(scrollColumn);
+
+    expect(rowB).toHaveAttribute("aria-current", "true");
+    expect(
+      within(rail).getByRole("button", { name: /c\.ts/ }),
+    ).not.toHaveAttribute("aria-current");
+    expect(
+      document.querySelector('[data-diff-file-index="1"]'),
+    ).toHaveAttribute("data-active", "true");
+    expect(
+      document.querySelector('[data-diff-file-index="2"]'),
+    ).not.toHaveAttribute("data-active");
+  });
+
+  it("a stored rail width restores and double-click resets it", async () => {
+    localStorage.setItem(
+      "braid.preferences",
+      JSON.stringify({ diff: { railWidth: 312 } }),
+    );
+    const client = createFakeClient();
+    renderHarness(client, { tab: "diff" });
+
+    const rail = await screen.findByRole("complementary", {
+      name: "Agent Edit Files",
+    });
+    expect(rail.style.width).toBe("312px");
+    fireEvent.doubleClick(
+      screen.getByRole("separator", { name: /resize agent edit files/i }),
+    );
+    expect(preferences().diff).toEqual({ railWidth: null });
+    expect(rail.style.width).toBe("clamp(180px, 28%, 340px)");
   });
 
   it("patch lines live in a horizontally scrollable container", async () => {
