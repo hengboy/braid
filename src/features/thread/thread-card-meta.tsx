@@ -5,6 +5,7 @@ import type {
   ThreadStatus,
 } from "@braid/protocol-ts";
 import { Folder } from "lucide-react";
+import type { ComponentProps } from "react";
 import { providerFallbackName } from "@/lib/providers";
 import { cn } from "@/lib/utils";
 
@@ -89,9 +90,31 @@ export function projectBadgeTone(
 }
 
 /**
+ * The one dashed folder that marks the hidden No Project scratch space on every
+ * surface: a 16px badge, a picker row, the composer control and a search result.
+ * The dash pattern and stroke are stronger than lucide's defaults because at
+ * 16px a 2px stroke with a 3 2 dash reads as a faint grey edge.
+ */
+export function ScratchProjectIcon({
+  className,
+  ...props
+}: ComponentProps<typeof Folder>) {
+  return (
+    <Folder
+      aria-hidden="true"
+      data-scratch="true"
+      strokeWidth={2.25}
+      strokeDasharray="4 3"
+      className={cn("size-4 shrink-0 text-foreground/80", className)}
+      {...props}
+    />
+  );
+}
+
+/**
  * Compact square project badge shared by sidebar cards and hover previews. The
- * hidden No Project space renders a dashed folder outline instead of a monogram
- * so the scratch space never claims a project identity.
+ * hidden No Project space renders `ScratchProjectIcon` instead of a monogram so
+ * the scratch space never claims a project identity.
  */
 export function ProjectBadge({
   projectId,
@@ -104,11 +127,9 @@ export function ProjectBadge({
 }) {
   if (projectId === NO_PROJECT_ID) {
     return (
-      <Folder
-        aria-hidden="true"
+      <ScratchProjectIcon
+        className={className}
         data-project-badge={projectId}
-        strokeDasharray="3 2"
-        className={cn("size-4 shrink-0 text-muted-foreground", className)}
       />
     );
   }

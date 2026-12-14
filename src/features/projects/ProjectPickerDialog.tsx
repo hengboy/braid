@@ -1,10 +1,10 @@
 import type { Project } from "@braid/protocol-ts";
-import { Check, Plus, SquareDashed } from "lucide-react";
+import { Check, Plus } from "lucide-react";
 import { type KeyboardEvent, type ReactNode, useEffect, useState } from "react";
 import { Dialog } from "@/components/ui/dialog";
 import { Input } from "@/components/ui/input";
 import { cn } from "@/lib/utils";
-import { ProjectBadge } from "../thread";
+import { ProjectBadge, ScratchProjectIcon } from "../thread";
 
 export type ProjectPickerDialogProps = {
   open: boolean;
@@ -214,10 +214,7 @@ export function ProjectPickerDialog({
               onMouseDown={(event) => event.preventDefault()}
               onClick={selectNoProject}
             >
-              <SquareDashed
-                aria-hidden="true"
-                className="size-4 shrink-0 text-muted-foreground"
-              />
+              <ScratchProjectIcon className="size-4" />
               <span className="flex min-w-0 flex-1 flex-col">
                 <span className="truncate text-sm text-foreground">
                   {NO_PROJECT_LABEL}

@@ -46,7 +46,7 @@ import { resolveComposerDefaults } from "./composerDefaults";
 import { QueueBar } from "./QueueBar";
 import { SessionContextPanel } from "./SessionContextPanel";
 import { SubagentPanel } from "./SubagentPanel";
-import { ProjectBadge } from "./thread-card-meta";
+import { ProjectBadge, ScratchProjectIcon } from "./thread-card-meta";
 import { type PushPreviewSource, usePushPreview } from "./usePushPreview";
 import {
   type SessionChangesSource,
@@ -744,6 +744,7 @@ export function ThreadWorkspace({
                     aria-label="No Project"
                     onClick={() => void startInNoProject()}
                   >
+                    <ScratchProjectIcon className="size-4" />
                     No Project
                   </Button>
                 ) : null}

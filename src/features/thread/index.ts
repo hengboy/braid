@@ -12,7 +12,7 @@ export {
   ThreadSearchDialog,
   type ThreadSearchDialogProps,
 } from "./ThreadSearchDialog";
-export { ProjectBadge } from "./thread-card-meta";
+export { ProjectBadge, ScratchProjectIcon } from "./thread-card-meta";
 export {
   type ThreadSearchHttp,
   type ThreadSearchMode,
