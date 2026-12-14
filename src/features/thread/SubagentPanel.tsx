@@ -45,7 +45,6 @@ import {
 } from "@/components/agentic/work-log";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
-import { useFollowLatest } from "@/lib/use-follow-latest";
 import { cn } from "@/lib/utils";
 import {
   buildSubagentSegments,
@@ -85,6 +84,8 @@ export type SubagentPanelProps = {
 const SEGMENT_ESTIMATE = 88;
 /** Items painted before the scroll element reports a viewport height. */
 const INITIAL_ITEMS = 8;
+/** Distance from the newest segment still counted as "the reader is at the bottom". */
+const FOLLOW_END_THRESHOLD = 4;
 
 const ACTIVE_STATUSES: ReadonlySet<SubagentSummary["status"]> = new Set([
   "running",
@@ -375,10 +376,6 @@ export function SubagentPanel({
   }, [loadedFor, onLoadHistory, subagentId, threadId]);
 
   const segments = useMemo(() => buildSubagentSegments(items), [items]);
-  const followLatestOnScroll = useFollowLatest(
-    scrollRef,
-    `${subagentId}:${run?.status ?? ""}`,
-  );
   const virtualizer = useVirtualizer({
     count: segments.length,
     getScrollElement: () => scrollRef.current,
@@ -386,7 +383,26 @@ export function SubagentPanel({
     getItemKey: (index) => segments[index]?.key ?? index,
     overscan: 6,
     initialRect: { width: 800, height: 600 },
+    // The virtualizer owns following, so a render that arrives while the
+    // reader scrolled up cannot write the scroll position back to the bottom.
+    anchorTo: "end",
+    followOnAppend: "auto",
+    scrollEndThreshold: FOLLOW_END_THRESHOLD,
+    useAnimationFrameWithResizeObserver: true,
   });
+
+  // Reveal the newest segment once per selected run and status, mirroring the
+  // parent timeline's reveal; later growth is the virtualizer's job.
+  const revealKey = `${subagentId}:${run?.status ?? ""}`;
+  const lastRevealKeyRef = useRef<string | null>(null);
+  useEffect(() => {
+    if (segments.length === 0 || lastRevealKeyRef.current === revealKey) {
+      return;
+    }
+    lastRevealKeyRef.current = revealKey;
+    virtualizer.scrollToEnd();
+  }, [virtualizer, revealKey, segments.length]);
+
   const measured = virtualizer.getVirtualItems();
   const mountedItems =
     measured.length > 0
@@ -662,7 +678,6 @@ export function SubagentPanel({
           }
           data-primary-scroll={embedded ? undefined : "true"}
           className="min-h-0 flex-1 overflow-y-auto overscroll-y-none px-3 py-3 sm:px-4"
-          onScroll={followLatestOnScroll}
         >
           <div className="mx-auto flex w-full max-w-3xl flex-col gap-3">
             {promptText ? (

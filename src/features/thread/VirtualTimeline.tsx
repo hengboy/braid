@@ -13,7 +13,7 @@ import type {
 } from "@braid/protocol-ts";
 import { useVirtualizer } from "@tanstack/react-virtual";
 import { GitFork, Minimize2 } from "lucide-react";
-import { useEffect, useRef, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import {
   ApprovalCard,
   approvalFailureMessage,
@@ -34,7 +34,6 @@ import { ToolGroupRow, WorkLog } from "@/components/agentic/work-log";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import { Dialog } from "@/components/ui/dialog";
-import { useFollowLatest } from "@/lib/use-follow-latest";
 import { cn } from "@/lib/utils";
 import {
   buildHotTurnSegments,
@@ -104,6 +103,12 @@ export type VirtualTimelineProps = {
 const ROW_ESTIMATE = 120;
 /** Rows painted before the scroll element reports a viewport height. */
 const INITIAL_ROWS = 8;
+/**
+ * Distance from the newest row still counted as "the reader is at the bottom".
+ * The virtualizer's own end threshold uses it, so a reader who scrolled up past
+ * this band is never dragged back down by a later render.
+ */
+const FOLLOW_END_THRESHOLD = 4;
 
 /**
  * Blob reader for a timeline rendered without a host blob client. Tool rows
@@ -711,14 +716,6 @@ export function VirtualTimeline({
   const [approvalErrors, setApprovalErrors] = useState<Record<string, string>>(
     {},
   );
-  /**
-   * Committed prompts whose own user bubble overlaps the timeline viewport; the
-   * rail follows them.
-   */
-  const [visiblePromptTurnIds, setVisiblePromptTurnIds] = useState<string[]>(
-    [],
-  );
-
   const workspaceStatus = workspace?.status ?? "active";
   // Restoring files rewrites the checkout, so it needs an exclusive active
   // worktree: a shared, main, inactive or non-Git workspace stays read-only for
@@ -728,7 +725,12 @@ export function VirtualTimeline({
     workspace?.kind === "worktree" &&
     workspaceStatus === "active";
 
-  const rows = buildRows(turns, approvals, hot, activities);
+  // Rebuilding the row list is pure, so keep one array per content change. A
+  // scroll-triggered render must not invalidate the virtualizer's measurements.
+  const rows = useMemo(
+    () => buildRows(turns, approvals, hot, activities),
+    [turns, approvals, hot, activities],
+  );
   const watchedAttachmentIds = new Set(
     turns.flatMap((turn) => turn.user_message.attachments),
   );
@@ -740,20 +742,37 @@ export function VirtualTimeline({
       .map((attachment) => [attachment.attachment_id, attachment] as const),
   );
 
+  // Measurements belong to the row they were taken from, so switching to
+  // another thread never replays the previous thread's row heights into the
+  // new scroll range. The thread id keeps the single live row (and any other
+  // repeated key) distinct per conversation. The callback is stable while the
+  // row list is unchanged, so a render that does not change content keeps the
+  // virtualizer's measurement cache valid instead of rebuilding it.
+  const getItemKey = useCallback(
+    (index: number) => {
+      const row = rows[index];
+      return row ? `${threadId ?? ""}:${turnKey(row)}` : index;
+    },
+    [rows, threadId],
+  );
+
   const virtualizer = useVirtualizer({
     count: rows.length,
     getScrollElement: () => scrollRef.current,
     estimateSize: () => ROW_ESTIMATE,
-    // Measurements belong to the row they were taken from, so switching to
-    // another thread never replays the previous thread's row heights into the
-    // new scroll range. The thread id keeps the single live row (and any other
-    // repeated key) distinct per conversation.
-    getItemKey: (index) => {
-      const row = rows[index];
-      return row ? `${threadId ?? ""}:${turnKey(row)}` : index;
-    },
+    getItemKey,
     overscan: 6,
     initialRect: { width: 800, height: 600 },
+    // The virtualizer is the only scroll authority. While the reader is within
+    // the end threshold, a growing last row or an appended turn keeps the
+    // viewport pinned through its own scroll machine; once the reader scrolls
+    // farther up, no render can write the position back. A second scroll writer
+    // (the old per-render `scrollTop = scrollHeight`) raced these measurement
+    // corrections and read as the timeline shaking while output streamed.
+    anchorTo: "end",
+    followOnAppend: "auto",
+    scrollEndThreshold: FOLLOW_END_THRESHOLD,
+    useAnimationFrameWithResizeObserver: true,
   });
 
   // Before the scroll element reports a height (first paint and test
@@ -770,51 +789,6 @@ export function VirtualTimeline({
         }));
   const totalSize = virtualizer.getTotalSize() || rows.length * ROW_ESTIMATE;
 
-  /**
-   * Prompts whose own user bubble overlaps the timeline viewport, in DOM order.
-   * Reading the real rects keeps wrapped, collapsed and attachment-bearing
-   * prompts exact; a zero-height viewport (first paint or a test environment)
-   * reports nothing visible rather than guessing.
-   */
-  const readVisiblePromptTurnIds = (): string[] => {
-    const element = scrollRef.current;
-    if (!element) {
-      return [];
-    }
-    const viewport = element.getBoundingClientRect();
-    if (viewport.height === 0) {
-      return [];
-    }
-    const ids: string[] = [];
-    const prompts = element.querySelectorAll<HTMLElement>(
-      "[data-prompt-turn-id]",
-    );
-    prompts.forEach((prompt) => {
-      const rect = prompt.getBoundingClientRect();
-      const turnId = prompt.dataset.promptTurnId;
-      if (
-        turnId &&
-        rect.height > 0 &&
-        rect.top < viewport.bottom &&
-        rect.bottom > viewport.top
-      ) {
-        ids.push(turnId);
-      }
-    });
-    return ids;
-  };
-
-  /** Stores the visible prompts only when the rendered list actually changed. */
-  const trackVisiblePrompts = () => {
-    const next = readVisiblePromptTurnIds();
-    setVisiblePromptTurnIds((current) =>
-      current.length === next.length &&
-      current.every((turnId, index) => turnId === next[index])
-        ? current
-        : next,
-    );
-  };
-
   /** Brings one user turn's row to the top of the timeline. */
   const scrollToTurn = (turnId: string) => {
     const index = rows.findIndex(
@@ -826,30 +800,23 @@ export function VirtualTimeline({
     virtualizer.scrollToIndex(index, { align: "start" });
   };
 
-  /** Keeps the newest row in view while the reader stays at the bottom. */
-  const followLatestOnScroll = useFollowLatest(
-    scrollRef,
-    `${threadId ?? ""}:${scrollToBottomRequest}`,
-  );
-
-  /** Tracks the reader's follow position and the prompts inside the viewport. */
-  const handleScroll = () => {
-    followLatestOnScroll();
-    if (!scrollRef.current) {
-      return;
-    }
-    trackVisiblePrompts();
-  };
-
-  // A thread switch, a new row or a corrected row height moves the prompts under
-  // a static offset, so visibility is re-read after every render; an unchanged
-  // list does not re-render.
+  /**
+   * Reveals the newest row once per scroll target — a thread switch or an
+   * accepted send. This is the only place the component asks for the bottom;
+   * every later follow decision belongs to the virtualizer's own scroll state,
+   * so a render arriving while the reader scrolled up cannot move the viewport.
+   * The ref deduplicates the effect when rows hydrate or a new turn lands on a
+   * target that was already revealed.
+   */
+  const revealKey = `${threadId ?? ""}:${scrollToBottomRequest}`;
+  const lastRevealKeyRef = useRef<string | null>(null);
   useEffect(() => {
-    if (!scrollRef.current) {
+    if (rows.length === 0 || lastRevealKeyRef.current === revealKey) {
       return;
     }
-    trackVisiblePrompts();
-  });
+    lastRevealKeyRef.current = revealKey;
+    virtualizer.scrollToEnd();
+  }, [virtualizer, revealKey, rows.length]);
 
   /**
    * Restores one turn: a files-and-conversation restore names that turn's own
@@ -1348,13 +1315,13 @@ export function VirtualTimeline({
       <div className="flex min-h-0 flex-1">
         <UserInputHistoryRail
           turns={turns}
-          visibleTurnIds={visiblePromptTurnIds}
+          scrollRef={scrollRef}
+          resetKey={threadId}
           onSelect={scrollToTurn}
         />
         <div
           ref={scrollRef}
           data-testid="virtual-timeline-scroll"
-          onScroll={handleScroll}
           className="min-h-0 flex-1 overflow-y-auto overscroll-y-none px-3 sm:px-4"
         >
           <div

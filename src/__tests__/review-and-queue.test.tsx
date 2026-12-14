@@ -325,6 +325,42 @@ function stubPromptGeometry({
   };
 }
 
+/**
+ * jsdom does not scroll, so emulate the browser's own `scrollTo`: apply the
+ * requested offset and record each call. The virtualizer's end-follow goes
+ * through this method, so a test can observe the follow without a real viewport.
+ */
+function stubScrollTo(): {
+  calls: ScrollToOptions[];
+  restore: () => void;
+} {
+  const original = Object.getOwnPropertyDescriptor(
+    HTMLElement.prototype,
+    "scrollTo",
+  );
+  const calls: ScrollToOptions[] = [];
+  Object.defineProperty(HTMLElement.prototype, "scrollTo", {
+    configurable: true,
+    writable: true,
+    value(this: HTMLElement, options?: ScrollToOptions) {
+      calls.push(options ?? {});
+      if (typeof options?.top === "number") {
+        this.scrollTop = options.top;
+      }
+    },
+  });
+  return {
+    calls,
+    restore: () => {
+      if (original) {
+        Object.defineProperty(HTMLElement.prototype, "scrollTo", original);
+      } else {
+        Reflect.deleteProperty(HTMLElement.prototype, "scrollTo");
+      }
+    },
+  };
+}
+
 function turnFixture(overrides: Partial<Turn> = {}): Turn {
   return {
     turn_id: "turn-1",
@@ -966,6 +1002,24 @@ describe("review workbench, queue and attachments", () => {
     ).toContain("overscroll-y-none");
   });
 
+  it("delegates following to the virtualizer instead of writing scrollTop", () => {
+    const sources = import.meta.glob("../features/thread/VirtualTimeline.tsx", {
+      query: "?raw",
+      import: "default",
+      eager: true,
+    }) as Record<string, string>;
+    const source = Object.values(sources)[0] ?? "";
+    // The virtualizer is the only scroll authority: it follows while the
+    // reader is at the end and leaves a reader who scrolled up alone. A second
+    // per-render `scrollTop` writer raced these corrections and made the
+    // timeline shake while output streamed.
+    expect(source).toContain('anchorTo: "end"');
+    expect(source).toContain("followOnAppend");
+    expect(source).toContain("scrollToEnd");
+    expect(source).not.toContain("useFollowLatest");
+    expect(source).not.toMatch(/\.scrollTop\s*=/);
+  });
+
   it("indexes user prompts in a rail, previews them and scrolls to the message", async () => {
     const user = userEvent.setup();
     // jsdom has no layout, so the browser's own `scrollTo` is emulated: it
@@ -1103,7 +1157,9 @@ describe("review workbench, queue and attachments", () => {
         scroller.scrollTop = 240;
         fireEvent.scroll(scroller);
       });
-      expect(dots[2]).toHaveAttribute("data-active", "true");
+      await waitFor(() =>
+        expect(dots[2]).toHaveAttribute("data-active", "true"),
+      );
       expect(dots[1]).not.toHaveAttribute("data-active");
       expect(dots[0]).toHaveAttribute("data-muted", "true");
 
@@ -1113,10 +1169,12 @@ describe("review workbench, queue and attachments", () => {
         scroller.scrollTop = 300;
         fireEvent.scroll(scroller);
       });
-      expect(
-        rail.querySelectorAll('[data-active="true"]'),
-        "a viewport without any prompt bubble leaves the strip muted",
-      ).toHaveLength(0);
+      await waitFor(() =>
+        expect(
+          rail.querySelectorAll('[data-active="true"]'),
+          "a viewport without any prompt bubble leaves the strip muted",
+        ).toHaveLength(0),
+      );
 
       // The strip is its own scroll area, so the last visible dot below it is
       // brought back into view without touching the conversation.
@@ -1128,8 +1186,10 @@ describe("review workbench, queue and attachments", () => {
         scroller.scrollTop = 0;
         fireEvent.scroll(scroller);
       });
-      expect(dots[1]).toHaveAttribute("data-active", "true");
-      expect(rail.scrollTop).toBe(64);
+      await waitFor(() =>
+        expect(dots[1]).toHaveAttribute("data-active", "true"),
+      );
+      await waitFor(() => expect(rail.scrollTop).toBe(64));
     } finally {
       restoreHeights();
       restoreGeometry();
@@ -1261,64 +1321,90 @@ describe("review workbench, queue and attachments", () => {
   });
 
   it("reveals the newest row on a thread switch or an accepted send", () => {
-    const turns = [
-      turnFixture({
-        turn_id: "scroll-1",
-        user_message: { text: "first scroll prompt", attachments: [] },
-      }),
-      turnFixture({
-        turn_id: "scroll-2",
-        ordinal: 2,
-        created_at: 2,
-        user_message: { text: "second scroll prompt", attachments: [] },
-      }),
-    ];
-    const { rerender } = render(
-      <Timeline threadId="thread-a" scrollToBottomRequest={0} turns={turns} />,
-    );
-    const timeline = screen.getByTestId("virtual-timeline-scroll");
-    Object.defineProperty(timeline, "scrollHeight", {
-      configurable: true,
-      value: 1000,
-    });
-    Object.defineProperty(timeline, "clientHeight", {
-      configurable: true,
-      value: 300,
-    });
+    const { calls, restore } = stubScrollTo();
+    try {
+      const turns = [
+        turnFixture({
+          turn_id: "scroll-1",
+          user_message: { text: "first scroll prompt", attachments: [] },
+        }),
+        turnFixture({
+          turn_id: "scroll-2",
+          ordinal: 2,
+          created_at: 2,
+          user_message: { text: "second scroll prompt", attachments: [] },
+        }),
+      ];
+      const { rerender } = render(
+        <Timeline
+          threadId="thread-a"
+          scrollToBottomRequest={0}
+          turns={turns}
+        />,
+      );
+      const timeline = screen.getByTestId("virtual-timeline-scroll");
+      Object.defineProperty(timeline, "scrollHeight", {
+        configurable: true,
+        value: 1000,
+      });
+      Object.defineProperty(timeline, "clientHeight", {
+        configurable: true,
+        value: 300,
+      });
 
-    // A reader who scrolled up keeps their position when output arrives.
-    timeline.scrollTop = 300;
-    fireEvent.scroll(timeline);
-    rerender(
-      <Timeline
-        threadId="thread-a"
-        scrollToBottomRequest={0}
-        turns={[
-          ...turns,
-          turnFixture({
-            turn_id: "scroll-3",
-            ordinal: 3,
-            created_at: 3,
-            user_message: { text: "third scroll prompt", attachments: [] },
-          }),
-        ]}
-      />,
-    );
-    expect(timeline.scrollTop).toBe(300);
+      // A reader who scrolled up keeps their position when output arrives.
+      timeline.scrollTop = 300;
+      fireEvent.scroll(timeline);
+      rerender(
+        <Timeline
+          threadId="thread-a"
+          scrollToBottomRequest={0}
+          turns={[
+            ...turns,
+            turnFixture({
+              turn_id: "scroll-3",
+              ordinal: 3,
+              created_at: 3,
+              user_message: { text: "third scroll prompt", attachments: [] },
+            }),
+          ]}
+        />,
+      );
+      expect(timeline.scrollTop).toBe(300);
 
-    // Selecting another thread lands on its newest row.
-    rerender(
-      <Timeline threadId="thread-b" scrollToBottomRequest={0} turns={turns} />,
-    );
-    expect(timeline.scrollTop).toBe(1000);
+      // Selecting another thread lands on its newest row through the
+      // virtualizer's own scroll machine: the maximum offset, not the raw
+      // scroll height.
+      calls.length = 0;
+      rerender(
+        <Timeline
+          threadId="thread-b"
+          scrollToBottomRequest={0}
+          turns={turns}
+        />,
+      );
+      expect(
+        calls.length,
+        "the reveal goes through the virtualizer, not a raw scrollTop write",
+      ).toBeGreaterThan(0);
+      expect(timeline.scrollTop).toBe(700);
 
-    // A send lands on the newest row even after the reader scrolled up.
-    timeline.scrollTop = 300;
-    fireEvent.scroll(timeline);
-    rerender(
-      <Timeline threadId="thread-b" scrollToBottomRequest={1} turns={turns} />,
-    );
-    expect(timeline.scrollTop).toBe(1000);
+      // A send lands on the newest row even after the reader scrolled up.
+      timeline.scrollTop = 300;
+      fireEvent.scroll(timeline);
+      calls.length = 0;
+      rerender(
+        <Timeline
+          threadId="thread-b"
+          scrollToBottomRequest={1}
+          turns={turns}
+        />,
+      );
+      expect(calls.length).toBeGreaterThan(0);
+      expect(timeline.scrollTop).toBe(700);
+    } finally {
+      restore();
+    }
   });
 
   it("rebuilds the scroll range from the selected thread's row heights", () => {
@@ -1378,64 +1464,139 @@ describe("review workbench, queue and attachments", () => {
   });
 
   it("keeps a reader who stopped near the bottom in place across renders", () => {
-    const turns = [
-      turnFixture({
-        turn_id: "near-1",
-        user_message: { text: "first near prompt", attachments: [] },
-      }),
-      turnFixture({
-        turn_id: "near-2",
-        ordinal: 2,
-        created_at: 2,
-        user_message: { text: "second near prompt", attachments: [] },
-      }),
-    ];
-    const { rerender } = render(
-      <Timeline
-        threadId="thread-near"
-        scrollToBottomRequest={0}
-        turns={turns}
-      />,
-    );
-    const timeline = screen.getByTestId("virtual-timeline-scroll");
-    Object.defineProperty(timeline, "scrollHeight", {
-      configurable: true,
-      value: 1000,
-    });
-    Object.defineProperty(timeline, "clientHeight", {
-      configurable: true,
-      value: 300,
-    });
+    const { calls, restore } = stubScrollTo();
+    try {
+      const turns = [
+        turnFixture({
+          turn_id: "near-1",
+          user_message: { text: "first near prompt", attachments: [] },
+        }),
+        turnFixture({
+          turn_id: "near-2",
+          ordinal: 2,
+          created_at: 2,
+          user_message: { text: "second near prompt", attachments: [] },
+        }),
+      ];
+      const { rerender } = render(
+        <Timeline
+          threadId="thread-near"
+          scrollToBottomRequest={0}
+          turns={turns}
+        />,
+      );
+      const timeline = screen.getByTestId("virtual-timeline-scroll");
+      Object.defineProperty(timeline, "scrollHeight", {
+        configurable: true,
+        value: 1000,
+      });
+      Object.defineProperty(timeline, "clientHeight", {
+        configurable: true,
+        value: 300,
+      });
 
-    // The reader stops 60px above the bottom, inside the old 120px band.
-    timeline.scrollTop = 637;
-    fireEvent.scroll(timeline);
-    // A render triggered by the virtualizer settling its scroll state must not
-    // pull the viewport back down.
-    rerender(
-      <Timeline
-        threadId="thread-near"
-        scrollToBottomRequest={0}
-        turns={turns}
-      />,
-    );
-    expect(timeline.scrollTop).toBe(637);
+      // The reader stops 60px above the bottom, outside the end band.
+      timeline.scrollTop = 637;
+      fireEvent.scroll(timeline);
+      calls.length = 0;
+      // A render triggered by the virtualizer settling its scroll state must
+      // not pull the viewport back down.
+      rerender(
+        <Timeline
+          threadId="thread-near"
+          scrollToBottomRequest={0}
+          turns={turns}
+        />,
+      );
+      expect(timeline.scrollTop).toBe(637);
+      expect(
+        calls.length,
+        "no scroll write while the reader is outside the end band",
+      ).toBe(0);
+    } finally {
+      restore();
+    }
+  });
 
-    // At the true bottom the timeline still follows new content.
-    timeline.scrollTop = 700;
-    fireEvent.scroll(timeline);
-    Object.defineProperty(timeline, "scrollHeight", {
-      configurable: true,
-      value: 1200,
-    });
-    rerender(
-      <Timeline
-        threadId="thread-near"
-        scrollToBottomRequest={0}
-        turns={turns}
-      />,
-    );
-    expect(timeline.scrollTop).toBe(1200);
+  it("lets the virtualizer follow an append only while the reader is at the bottom", () => {
+    const { calls, restore } = stubScrollTo();
+    try {
+      const turns = [
+        turnFixture({
+          turn_id: "follow-1",
+          user_message: { text: "first follow prompt", attachments: [] },
+        }),
+        turnFixture({
+          turn_id: "follow-2",
+          ordinal: 2,
+          created_at: 2,
+          user_message: { text: "second follow prompt", attachments: [] },
+        }),
+      ];
+      const appended = turnFixture({
+        turn_id: "follow-3",
+        ordinal: 3,
+        created_at: 3,
+        user_message: { text: "third follow prompt", attachments: [] },
+      });
+      const appendedAgain = turnFixture({
+        turn_id: "follow-4",
+        ordinal: 4,
+        created_at: 4,
+        user_message: { text: "fourth follow prompt", attachments: [] },
+      });
+      const { rerender } = render(
+        <Timeline
+          threadId="thread-follow"
+          scrollToBottomRequest={0}
+          turns={turns}
+        />,
+      );
+      const timeline = screen.getByTestId("virtual-timeline-scroll");
+      Object.defineProperty(timeline, "scrollHeight", {
+        configurable: true,
+        value: 1000,
+      });
+      Object.defineProperty(timeline, "clientHeight", {
+        configurable: true,
+        value: 300,
+      });
+
+      // At the true bottom, an appended turn follows through the virtualizer.
+      timeline.scrollTop = 700;
+      fireEvent.scroll(timeline);
+      calls.length = 0;
+      rerender(
+        <Timeline
+          threadId="thread-follow"
+          scrollToBottomRequest={0}
+          turns={[...turns, appended]}
+        />,
+      );
+      expect(
+        calls.length,
+        "followOnAppend moved the viewport through the virtualizer",
+      ).toBeGreaterThan(0);
+      expect(timeline.scrollTop).toBe(700);
+
+      // After the reader moves up, a later append leaves them where they are.
+      timeline.scrollTop = 300;
+      fireEvent.scroll(timeline);
+      calls.length = 0;
+      rerender(
+        <Timeline
+          threadId="thread-follow"
+          scrollToBottomRequest={0}
+          turns={[...turns, appended, appendedAgain]}
+        />,
+      );
+      expect(timeline.scrollTop).toBe(300);
+      expect(calls.length, "an append cannot drag a reader who moved up").toBe(
+        0,
+      );
+    } finally {
+      restore();
+    }
   });
 
   it("keeps the top of a barely scrollable conversation in place", () => {
@@ -1477,43 +1638,48 @@ describe("review workbench, queue and attachments", () => {
 
   it("an accepted send reveals the newest row of the thread", async () => {
     const user = userEvent.setup();
-    const onSubmit = vi.fn(() => Promise.resolve(true));
-    render(
-      <ThreadWorkspace
-        thread={threadFixture()}
-        turns={[
-          turnFixture({
-            turn_id: "send-1",
-            user_message: { text: "first send prompt", attachments: [] },
-          }),
-        ]}
-        queuedTurns={[]}
-        approvals={[]}
-        onComposerSubmit={onSubmit}
-        onCommand={() => undefined}
-        onGetBlob={async () => new Blob()}
-        reviewOpen={false}
-        onToggleReview={() => undefined}
-      />,
-    );
-    const timeline = screen.getByTestId("virtual-timeline-scroll");
-    Object.defineProperty(timeline, "scrollHeight", {
-      configurable: true,
-      value: 1000,
-    });
-    Object.defineProperty(timeline, "clientHeight", {
-      configurable: true,
-      value: 300,
-    });
-    timeline.scrollTop = 300;
-    fireEvent.scroll(timeline);
+    const { restore } = stubScrollTo();
+    try {
+      const onSubmit = vi.fn(() => Promise.resolve(true));
+      render(
+        <ThreadWorkspace
+          thread={threadFixture()}
+          turns={[
+            turnFixture({
+              turn_id: "send-1",
+              user_message: { text: "first send prompt", attachments: [] },
+            }),
+          ]}
+          queuedTurns={[]}
+          approvals={[]}
+          onComposerSubmit={onSubmit}
+          onCommand={() => undefined}
+          onGetBlob={async () => new Blob()}
+          reviewOpen={false}
+          onToggleReview={() => undefined}
+        />,
+      );
+      const timeline = screen.getByTestId("virtual-timeline-scroll");
+      Object.defineProperty(timeline, "scrollHeight", {
+        configurable: true,
+        value: 1000,
+      });
+      Object.defineProperty(timeline, "clientHeight", {
+        configurable: true,
+        value: 300,
+      });
+      timeline.scrollTop = 300;
+      fireEvent.scroll(timeline);
 
-    const composer = screen.getByPlaceholderText(
-      "Ask anything, @ to mention, / for actions",
-    );
-    await user.type(composer, "follow up{Enter}");
-    await waitFor(() => expect(onSubmit).toHaveBeenCalledTimes(1));
-    await waitFor(() => expect(timeline.scrollTop).toBe(1000));
+      const composer = screen.getByPlaceholderText(
+        "Ask anything, @ to mention, / for actions",
+      );
+      await user.type(composer, "follow up{Enter}");
+      await waitFor(() => expect(onSubmit).toHaveBeenCalledTimes(1));
+      await waitFor(() => expect(timeline.scrollTop).toBe(700));
+    } finally {
+      restore();
+    }
   });
 
   it("a cleaned workspace explains auto reopen and offers an explicit action", async () => {

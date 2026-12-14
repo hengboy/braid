@@ -1,5 +1,12 @@
 import type { Turn } from "@braid/protocol-ts";
-import { useEffect, useMemo, useRef } from "react";
+import {
+  type RefObject,
+  useCallback,
+  useEffect,
+  useMemo,
+  useRef,
+  useState,
+} from "react";
 import { PreviewCard } from "@/components/ui/preview-card";
 import { cn } from "@/lib/utils";
 
@@ -7,11 +14,13 @@ export type UserInputHistoryRailProps = {
   /** Committed turns of the selected thread, in conversation order. */
   turns: Turn[];
   /**
-   * Turns whose own prompt bubble overlaps the timeline viewport. Every listed
-   * turn keeps the strongest dot style at once; an empty list mutes the whole
-   * strip, so a full-screen reply leaves no dot highlighted.
+   * Timeline scroll element the strip mirrors. The rail owns its own
+   * subscription so a scroll re-renders this strip only, never the
+   * conversation.
    */
-  visibleTurnIds: readonly string[];
+  scrollRef: RefObject<HTMLElement | null>;
+  /** Conversation identity; a new value re-reads visibility after a switch. */
+  resetKey?: string;
   /** Scrolls the timeline to the selected user message. */
   onSelect: (turnId: string) => void;
 };
@@ -34,6 +43,46 @@ function formatMessageTime(createdAt: number): string | null {
 }
 
 /**
+ * Prompts whose own user bubble overlaps the timeline viewport, in DOM order.
+ * Reading the real rects keeps wrapped, collapsed and attachment-bearing
+ * prompts exact; a zero-height viewport (first paint or a test environment)
+ * reports nothing visible rather than guessing.
+ */
+function readVisiblePromptTurnIds(element: HTMLElement | null): string[] {
+  if (!element) {
+    return [];
+  }
+  const viewport = element.getBoundingClientRect();
+  if (viewport.height === 0) {
+    return [];
+  }
+  const ids: string[] = [];
+  const prompts = element.querySelectorAll<HTMLElement>(
+    "[data-prompt-turn-id]",
+  );
+  prompts.forEach((prompt) => {
+    const rect = prompt.getBoundingClientRect();
+    const turnId = prompt.dataset.promptTurnId;
+    if (
+      turnId &&
+      rect.height > 0 &&
+      rect.top < viewport.bottom &&
+      rect.bottom > viewport.top
+    ) {
+      ids.push(turnId);
+    }
+  });
+  return ids;
+}
+
+function sameTurnIds(left: readonly string[], right: readonly string[]) {
+  return (
+    left.length === right.length &&
+    left.every((turnId, index) => turnId === right[index])
+  );
+}
+
+/**
  * Vertical quick-navigation strip for the thread's user messages. One dot per
  * committed prompt sits beside the sidebar; every dot whose prompt bubble
  * overlaps the timeline viewport keeps the strongest contrast while the rest
@@ -42,10 +91,15 @@ function formatMessageTime(createdAt: number): string | null {
  * timeline to that turn. A thread with a single committed prompt hides its dots
  * while that prompt is on screen, keeping an empty gutter so the timeline keeps
  * its width.
+ *
+ * The strip observes the timeline scroll element directly and coalesces every
+ * scroll or measurement burst into one layout read per frame, so the
+ * conversation never re-renders just to keep this 32px strip current.
  */
 export function UserInputHistoryRail({
   turns,
-  visibleTurnIds,
+  scrollRef,
+  resetKey,
   onSelect,
 }: UserInputHistoryRailProps) {
   const messages = useMemo(
@@ -57,6 +111,72 @@ export function UserInputHistoryRail({
   );
   const navRef = useRef<HTMLElement | null>(null);
   const dotRefs = useRef<(HTMLButtonElement | null)[]>([]);
+  /** Committed prompts whose own bubble overlaps the timeline viewport. */
+  const [visibleTurnIds, setVisibleTurnIds] = useState<string[]>([]);
+
+  const syncVisiblePrompts = useCallback(() => {
+    const next = readVisiblePromptTurnIds(scrollRef.current);
+    setVisibleTurnIds((current) =>
+      sameTurnIds(current, next) ? current : next,
+    );
+  }, [scrollRef]);
+
+  // Subscribe to the timeline scroller itself. A reader who scrolls the
+  // conversation updates only this strip; the timeline never re-renders for it.
+  useEffect(() => {
+    const element = scrollRef.current;
+    if (!element) {
+      return;
+    }
+    let frame: number | null = null;
+    const schedule = () => {
+      if (frame !== null) {
+        return;
+      }
+      frame =
+        typeof window.requestAnimationFrame === "function"
+          ? window.requestAnimationFrame(() => {
+              frame = null;
+              syncVisiblePrompts();
+            })
+          : window.setTimeout(() => {
+              frame = null;
+              syncVisiblePrompts();
+            }, 0);
+    };
+    syncVisiblePrompts();
+    element.addEventListener("scroll", schedule, { passive: true });
+    // Row measurement and appended turns move the prompts under a static scroll
+    // offset, so re-read when the scroller or its content changes size.
+    const observer =
+      typeof ResizeObserver === "undefined"
+        ? null
+        : new ResizeObserver(schedule);
+    observer?.observe(element);
+    const content = element.firstElementChild;
+    if (content) {
+      observer?.observe(content);
+    }
+    return () => {
+      element.removeEventListener("scroll", schedule);
+      if (frame !== null) {
+        if (typeof window.cancelAnimationFrame === "function") {
+          window.cancelAnimationFrame(frame);
+        } else {
+          window.clearTimeout(frame);
+        }
+      }
+      observer?.disconnect();
+    };
+  }, [scrollRef, syncVisiblePrompts]);
+
+  // A conversation switch or a new committed turn changes which dots exist;
+  // re-read once after that commit. Scroll and measurement bursts are already
+  // covered by the subscription above.
+  useEffect(() => {
+    syncVisiblePrompts();
+  }, [resetKey, turns.length, syncVisiblePrompts]);
+
   /** Deepest visible prompt: the dot the strip keeps in its own view. */
   const lastVisibleIndex = useMemo(() => {
     for (let index = messages.length - 1; index >= 0; index -= 1) {
