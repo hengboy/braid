@@ -30,6 +30,7 @@ import {
   useState,
 } from "react";
 import { approvalFailureMessage } from "@/components/agentic/approval-card";
+import type { OpenFileHandler } from "@/components/agentic/open-file";
 import { PendingQuestionPanel } from "@/components/agentic/pending-question-panel";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
@@ -183,7 +184,7 @@ export type ThreadWorkspaceProps = {
   /** Opens the review tab, optionally focused on one changed file path. */
   onOpenDiff?: (path?: string | null) => void;
   /** Opens a workspace file in a dedicated right-pane file tab. */
-  onOpenFile?: (path: string) => void;
+  onOpenFile?: OpenFileHandler;
   /** Opens a child subagent run in a right-pane tab without replacing the timeline. */
   onOpenSubagent?: (subagentId: string, title?: string) => void;
   /** Opens a tool call inspector in a dedicated right-pane tab. */

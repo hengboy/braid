@@ -64,6 +64,10 @@ import {
   useSyncExternalStore,
 } from "react";
 import { Group, Panel, Separator, usePanelRef } from "react-resizable-panels";
+import {
+  externalFilePath,
+  type OpenFileHandler,
+} from "../components/agentic/open-file";
 import { Button } from "../components/ui/button";
 import { Dialog } from "../components/ui/dialog";
 import { useEscapeDismiss } from "../components/ui/escape-layer";
@@ -865,6 +869,11 @@ export function App({ client, manager }: AppProps) {
       ).length === 1,
   );
 
+  // The native folder picker is reachable only from the local desktop host;
+  // browser and remote hosts register through the modal's path or browser.
+  const localDesktopHost =
+    platformMode === "tauri" && descriptor?.kind === "local_embedded";
+
   const {
     tabs: workbenchTabs,
     activeTabId,
@@ -884,7 +893,7 @@ export function App({ client, manager }: AppProps) {
     toggleFilesTab,
     openDiff,
     openFiles,
-    openFile,
+    openFile: openFileInTab,
     openSubagent,
     openToolCall,
     openBlob,
@@ -902,6 +911,28 @@ export function App({ client, manager }: AppProps) {
     expandedDrawerPercent: DRAWER_EXPANDED_PERCENT,
     drawerPanelRef,
   });
+
+  // A Cmd/Ctrl click on a timeline path asks the desktop shell to hand the file
+  // to the OS default handler, which is how an `.html` file reaches its
+  // browser; every other click keeps the right-pane file tab, and a browser,
+  // remote host, unresolved path or native failure falls back to that tab.
+  const openFile = useCallback<OpenFileHandler>(
+    (path, line, options) => {
+      if (!options?.external) {
+        openFileInTab(path, line);
+        return;
+      }
+      const target = externalFilePath(drawerFiles?.root ?? "", path);
+      if (!target || !localDesktopHost) {
+        openFileInTab(path, line);
+        return;
+      }
+      void getPlatform()
+        .then((platform) => platform.openInExternalEditor(target))
+        .catch(() => openFileInTab(path, line));
+    },
+    [drawerFiles?.root, localDesktopHost, openFileInTab],
+  );
 
   const checkpointsQuery = useQuery({
     queryKey: checkpointKeys.list(client.hostId, selectedThreadId ?? "")
@@ -1620,11 +1651,6 @@ export function App({ client, manager }: AppProps) {
       onRemove={(hostId) => setHostDialog({ mode: "remove", hostId })}
     />
   ) : undefined;
-
-  // The native folder picker is reachable only from the local desktop host;
-  // browser and remote hosts register through the modal's path or browser.
-  const localDesktopHost =
-    platformMode === "tauri" && descriptor?.kind === "local_embedded";
 
   const updateCenter = useUpdateCenter(client, descriptor);
 

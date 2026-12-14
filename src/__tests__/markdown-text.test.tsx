@@ -621,8 +621,42 @@ describe("file path pills", () => {
     expect(pill).toHaveAttribute("title", "src/features/review/tabs.ts");
 
     fireEvent.click(pill);
-    expect(onOpenFile).toHaveBeenCalledWith("src/features/review/tabs.ts");
+    expect(onOpenFile).toHaveBeenCalledWith(
+      "src/features/review/tabs.ts",
+      null,
+      { external: false },
+    );
     expect(onOpenDiff).not.toHaveBeenCalled();
+  });
+
+  it("asks for the external handler on a Cmd click", () => {
+    const { onOpenFile } = renderWithHandlers(
+      "See src/features/review/tabs.ts for details.",
+    );
+
+    const pill = screen.getByRole("button", {
+      name: "Open src/features/review/tabs.ts in a tab",
+    });
+    fireEvent.click(pill, { metaKey: true });
+    expect(onOpenFile).toHaveBeenCalledWith(
+      "src/features/review/tabs.ts",
+      null,
+      { external: true },
+    );
+  });
+
+  it("asks for the external handler on a Ctrl click", () => {
+    const { onOpenFile } = renderWithHandlers(
+      "The crash is at src/app/App.tsx:412 in the run.",
+    );
+
+    const pill = screen.getByRole("button", {
+      name: "Open src/app/App.tsx in a tab",
+    });
+    fireEvent.click(pill, { ctrlKey: true });
+    expect(onOpenFile).toHaveBeenCalledWith("src/app/App.tsx", 412, {
+      external: true,
+    });
   });
 
   it("opens a path with a line suffix at that line", () => {
@@ -635,7 +669,9 @@ describe("file path pills", () => {
     });
     expect(pill.textContent).toBe("App.tsx");
     fireEvent.click(pill);
-    expect(onOpenFile).toHaveBeenCalledWith("src/app/App.tsx", 412);
+    expect(onOpenFile).toHaveBeenCalledWith("src/app/App.tsx", 412, {
+      external: false,
+    });
   });
 
   it("turns a path-only inline code span into a pill and leaves other code spans", () => {

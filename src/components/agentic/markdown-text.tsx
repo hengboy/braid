@@ -23,6 +23,7 @@ import {
   scanFilePathSegments,
 } from "./file-path-segments";
 import { ImageLightbox } from "./image-lightbox";
+import type { OpenFileHandler } from "./open-file";
 import { type DetailsSegment, splitDetailsSegments } from "./rehype-details";
 
 /** Schemes Braid navigation supports, plus relative and anchor targets. */
@@ -164,7 +165,7 @@ type DetailsBlock = Extract<DetailsSegment, { kind: "details" }>;
 
 /** Handlers a file-path pill may call. */
 type PillHandlers = {
-  onOpenFile?: (path: string, line?: number | null) => void;
+  onOpenFile?: OpenFileHandler;
   onOpenDiff?: (path?: string | null) => void;
 };
 
@@ -179,7 +180,7 @@ function SafeDetails({
   onOpenDiff,
 }: {
   segment: DetailsBlock;
-  onOpenFile?: (path: string, line?: number | null) => void;
+  onOpenFile?: OpenFileHandler;
   onOpenDiff?: (path?: string | null) => void;
 }) {
   // The native disclosure owns the open state: the browser toggles it on the
@@ -421,10 +422,10 @@ function FilePill({
       title={target.path}
       aria-label={`Open ${target.path} in a tab`}
       className={PILL_CLASS}
-      onClick={() =>
-        target.line === null
-          ? openFile(target.path)
-          : openFile(target.path, target.line)
+      onClick={(event) =>
+        openFile(target.path, target.line, {
+          external: event.metaKey || event.ctrlKey,
+        })
       }
     >
       {label}
@@ -630,7 +631,7 @@ export function MarkdownText({
   text: string;
   className?: string;
   inline?: boolean;
-  onOpenFile?: (path: string, line?: number | null) => void;
+  onOpenFile?: OpenFileHandler;
   onOpenDiff?: (path?: string | null) => void;
 }) {
   const scanning = Boolean(onOpenFile || onOpenDiff);

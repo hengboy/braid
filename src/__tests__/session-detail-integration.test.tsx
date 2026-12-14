@@ -22,7 +22,14 @@ import type {
   Turn,
   Workspace,
 } from "@braid/protocol-ts";
-import { act, render, screen, waitFor, within } from "@testing-library/react";
+import {
+  act,
+  fireEvent,
+  render,
+  screen,
+  waitFor,
+  within,
+} from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { beforeEach, describe, expect, it, type Mock, vi } from "vitest";
 import { App } from "../app/App";
@@ -35,19 +42,24 @@ import { makeHostDescriptor } from "./host-fixtures";
  * isolation and no second harness is introduced.
  */
 const platformHarness = vi.hoisted(() => ({
+  /** Switched to `tauri` only by the external-open case, restored afterwards. */
+  mode: "web" as "tauri" | "web",
   pickDirectory: vi.fn(async (): Promise<string | null> => null),
+  openInExternalEditor: vi.fn(async (): Promise<void> => undefined),
 }));
 
 vi.mock("../platform", () => ({
-  platformMode: "web",
+  get platformMode() {
+    return platformHarness.mode;
+  },
   getPlatform: vi.fn(async () => ({
-    mode: "web",
+    mode: platformHarness.mode,
     getLocalHostEndpoint: vi.fn(async () => ({
       base_url: "http://127.0.0.1:1",
       ws_url: "ws://127.0.0.1:1/ws/rpc",
     })),
     pickDirectory: platformHarness.pickDirectory,
-    openInExternalEditor: vi.fn(async () => undefined),
+    openInExternalEditor: platformHarness.openInExternalEditor,
     revealInFileManager: vi.fn(async () => undefined),
     windowControl: vi.fn(async () => undefined),
     updateTrayBadge: vi.fn(async () => undefined),
@@ -362,6 +374,7 @@ type FakeClient = {
     listThreads: ReturnType<typeof vi.fn>;
     listWorkspaces: ReturnType<typeof vi.fn>;
     listTurns: ReturnType<typeof vi.fn>;
+    listFs: ReturnType<typeof vi.fn>;
     listCheckpoints: ReturnType<typeof vi.fn>;
     listPtySessions: ReturnType<typeof vi.fn>;
     closePtySession: ReturnType<typeof vi.fn>;
@@ -477,6 +490,12 @@ function createFakeClient(turns: Turn[]): FakeClient {
       listThreads: vi.fn(async () => [thread()]),
       listWorkspaces: vi.fn(async () => [workspace()]),
       listTurns: vi.fn(async () => turns),
+      listFs: vi.fn(async (path?: string) => ({
+        current_path: path ?? "/work/braid",
+        parent_path: null,
+        roots: ["/work/braid"],
+        entries: [],
+      })),
       listCheckpoints: vi.fn(async () => [] as CheckpointRecord[]),
       listPtySessions: vi.fn(async () => [] as PtySessionInfo[]),
       closePtySession: vi.fn(async () => undefined),
@@ -833,5 +852,49 @@ describe("session detail integration", () => {
     expect(await screen.findByText("legacy preview body")).toBeInTheDocument();
     expect(client.http.getWorkspaceFile).not.toHaveBeenCalled();
     expect(screen.queryByText(/file preview/i)).toBeNull();
+  });
+
+  it("opens a path externally on Cmd click and keeps the tab on a plain click", async () => {
+    const user = userEvent.setup();
+    const turns = [
+      turn({ assistant_message: "See src/app/App.tsx for details." }),
+    ];
+    const client = createFakeClient(turns);
+    client.store.setHostDescriptor(client.hostId, hostDescriptor());
+    seedThread(client, turns, [], []);
+    platformHarness.openInExternalEditor.mockClear();
+    platformHarness.mode = "tauri";
+
+    try {
+      renderApp(client);
+      await openSeededThread(user, "Session detail thread");
+      const pill = await screen.findByRole("button", {
+        name: "Open src/app/App.tsx in a tab",
+      });
+
+      fireEvent.click(pill, { metaKey: true });
+      await waitFor(() =>
+        expect(platformHarness.openInExternalEditor).toHaveBeenCalledWith(
+          "/work/braid/src/app/App.tsx",
+        ),
+      );
+      expect(
+        document.querySelector('[data-workbench-tab-id^="file:"]'),
+        "a Cmd click must not open the file tab",
+      ).toBeNull();
+
+      fireEvent.click(pill);
+      await waitFor(() =>
+        expect(
+          document.querySelector(
+            '[data-workbench-tab-id="file:workspace:ws-detail:src/app/App.tsx"]',
+          ),
+          "a plain click still opens the file tab",
+        ).not.toBeNull(),
+      );
+      expect(platformHarness.openInExternalEditor).toHaveBeenCalledTimes(1);
+    } finally {
+      platformHarness.mode = "web";
+    }
   });
 });
