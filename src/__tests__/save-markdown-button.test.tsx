@@ -138,6 +138,14 @@ describe("SaveMarkdownButton", () => {
     expect(container.querySelector(".lucide-download")).not.toBeNull();
   });
 
+  it("centres its icon in the footer row like the copy button", () => {
+    render(<SaveMarkdownButton content={CONTENT} promptText={PROMPT} />);
+
+    expect(
+      screen.getByRole("button", { name: "Save as Markdown file" }),
+    ).toHaveClass("items-center", "h-6", "w-6");
+  });
+
   it("is disabled while the save is pending", async () => {
     const pending = deferredSave();
     platformHarness.saveTextFile.mockReturnValue(pending.promise);

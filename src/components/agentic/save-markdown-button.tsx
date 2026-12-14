@@ -19,7 +19,7 @@ const ERROR_FEEDBACK_MS = 5000;
 const FALLBACK_ERROR = "the file could not be written";
 /** Same 24px icon control as the copy button, so the footer stays one row. */
 const BUTTON_CLASS =
-  "inline-flex h-6 w-6 justify-center rounded-md text-2xs text-muted-foreground transition-colors hover:bg-surface-muted/60 hover:text-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-focus/70";
+  "inline-flex h-6 w-6 items-center justify-center rounded-md text-2xs text-muted-foreground transition-colors hover:bg-surface-muted/60 hover:text-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-focus/70";
 
 /**
  * Saves one assistant reply through the host's save panel. The suggested name
