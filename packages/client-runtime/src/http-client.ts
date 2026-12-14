@@ -29,6 +29,7 @@ import type {
   PtySessionsResponse,
   PullRequestRecord,
   PullRequestsResponse,
+  PushPreviewResponse,
   QuickActionsResponse,
   RemoteHostCredentialsResponse,
   RemoteHostSummary,
@@ -306,6 +307,14 @@ export class HttpClient {
     return this.send<ProjectRepositoryResponse>(
       "GET",
       `/api/projects/${encodeURIComponent(projectId)}/repository`,
+    );
+  }
+
+  /** Commits `HEAD` would push to the workspace's origin, read from local refs only. */
+  async getPushPreview(workspaceId: string): Promise<PushPreviewResponse> {
+    return this.send<PushPreviewResponse>(
+      "GET",
+      `/api/workspaces/${encodeURIComponent(workspaceId)}/push`,
     );
   }
 

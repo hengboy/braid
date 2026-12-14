@@ -14,7 +14,7 @@ use braid_core::ports::{PortError, PullRequestPort, PullRequestSyncRequest};
 use braid_protocol::http::PullRequestRecord;
 use serde_json::Value;
 
-use crate::{args, git_text, wire_state};
+use crate::{origin_remote_url, wire_state};
 
 /// Fields of one `gh pr list --json` entry this adapter consumes.
 struct GhPullRequest {
@@ -100,8 +100,7 @@ fn sync_blocking(gh: &Path, root: &Path) -> Vec<PullRequestRecord> {
 
 /// Whether the repository's `origin` remote points at GitHub.
 fn origin_is_github(root: &Path) -> bool {
-    git_text(root, &args(&["remote", "get-url", "origin"]))
-        .is_ok_and(|url| url.to_ascii_lowercase().contains("github.com"))
+    origin_remote_url(root).is_some_and(|url| url.to_ascii_lowercase().contains("github.com"))
 }
 
 /// Parse one `gh pr list` document, rejecting the whole read when any entry is unusable.

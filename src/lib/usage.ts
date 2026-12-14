@@ -1,8 +1,6 @@
 /**
- * Token-count formatting shared by the host usage page and the per-thread
- * session context panel. One spelling keeps the two surfaces from drifting
- * apart: the usage page renders `<number> tokens` and the compact panel reuses
- * the same number with its own unit and layout.
+ * Token-count formatting for the usage page. One spelling keeps a total and
+ * its `<number> tokens` label from drifting apart.
  */
 
 /** A finite token count without exponent notation, else `0`. */

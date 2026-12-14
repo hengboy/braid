@@ -211,6 +211,10 @@ pub fn build_router(state: Arc<ServerState>) -> Router {
         )
         .route("/workspaces/{workspace_id}/file", get(api_files::preview))
         .route(
+            "/workspaces/{workspace_id}/push",
+            get(api_git::push_preview),
+        )
+        .route(
             "/workspaces/{workspace_id}/files/search",
             get(api_files::search),
         )

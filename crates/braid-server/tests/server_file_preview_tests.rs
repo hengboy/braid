@@ -729,7 +729,7 @@ struct WorktreeRig {
     data_secret: PathBuf,
 }
 
-fn git_ok(root: &Path, home: &Path, args: &[&str]) {
+fn git_ok(root: &Path, home: &Path, args: &[&str]) -> std::process::Output {
     let output = std::process::Command::new("git")
         .args([
             "-c",
@@ -750,6 +750,15 @@ fn git_ok(root: &Path, home: &Path, args: &[&str]) {
         "git {args:?} failed: {}",
         String::from_utf8_lossy(&output.stderr)
     );
+    output
+}
+
+/// Run Git and return its trimmed stdout.
+fn git_stdout(root: &Path, home: &Path, args: &[&str]) -> String {
+    String::from_utf8(git_ok(root, home, args).stdout)
+        .expect("utf8 git output")
+        .trim()
+        .to_owned()
 }
 
 async fn new_worktree_rig() -> WorktreeRig {
@@ -1156,25 +1165,159 @@ async fn project_file_route_refuses_escape_invalid_targets_and_bad_requests() {
 }
 
 /// The repository probe follows the working tree: a plain directory answers false, `git init`
-/// flips it to true without re-registering the project, and an unknown id is not found.
+/// flips it to true without re-registering the project, a configured `origin` remote is reported,
+/// and an unknown id is not found.
 #[tokio::test]
 async fn repository_route_reports_git_roots_and_plain_directories() {
     let rig = new_rig().await;
 
     let plain = repository_get_on(&rig.state, &rig.project_id).await;
     assert_eq!(plain.status, StatusCode::OK);
-    assert_eq!(plain.json, json!({ "is_repository": false }));
+    assert_eq!(
+        plain.json,
+        json!({ "is_repository": false, "remote_url": null })
+    );
 
     let home = TempDir::new().expect("git home");
     git_ok(&rig.project_root, home.path(), &["init", "-b", "main"]);
 
     let repository = repository_get_on(&rig.state, &rig.project_id).await;
     assert_eq!(repository.status, StatusCode::OK);
-    assert_eq!(repository.json, json!({ "is_repository": true }));
+    assert_eq!(
+        repository.json,
+        json!({ "is_repository": true, "remote_url": null })
+    );
+
+    git_ok(
+        &rig.project_root,
+        home.path(),
+        &["remote", "add", "origin", "https://github.com/o/r.git"],
+    );
+
+    let remoted = repository_get_on(&rig.state, &rig.project_id).await;
+    assert_eq!(remoted.status, StatusCode::OK);
+    assert_eq!(
+        remoted.json,
+        json!({
+            "is_repository": true,
+            "remote_url": "https://github.com/o/r.git",
+        })
+    );
 
     let unknown = repository_get_on(&rig.state, "project-that-does-not-exist").await;
     assert_eq!(unknown.status, StatusCode::NOT_FOUND);
     assert_eq!(unknown.json["code"].as_str(), Some("not_found"));
+}
+
+async fn push_get_on(state: &Arc<ServerState>, workspace_id: &str) -> FileResponse {
+    let mut request = Request::builder()
+        .method("GET")
+        .uri(format!("/api/workspaces/{workspace_id}/push"))
+        .body(Body::empty())
+        .expect("push request");
+    request.headers_mut().insert(
+        "authorization",
+        HeaderValue::from_str(&format!("Bearer {TOKEN}")).expect("bearer header"),
+    );
+    request
+        .extensions_mut()
+        .insert(ConnectInfo::<SocketAddr>(SocketAddr::from((
+            [127, 0, 0, 1],
+            51_515,
+        ))));
+    let response = build_router(state.clone())
+        .oneshot(request)
+        .await
+        .expect("router responds");
+    let status = response.status();
+    let headers = response.headers().clone();
+    let bytes = to_bytes(response.into_body(), usize::MAX)
+        .await
+        .expect("push body")
+        .to_vec();
+    let json = serde_json::from_slice(&bytes).unwrap_or(Value::Null);
+    FileResponse {
+        status,
+        headers,
+        bytes,
+        json,
+    }
+}
+
+/// The push preview compares `HEAD` with the checkout's local `origin` ref, so seeded refs report
+/// the commits, subjects and bounded page without a network fetch; an unknown workspace is 404.
+#[tokio::test]
+async fn push_route_reports_the_commits_ahead_of_origin() {
+    let rig = new_rig().await;
+    let home = TempDir::new().expect("git home");
+    git_ok(
+        &rig.project_root,
+        home.path(),
+        &["init", "-q", "-b", "main"],
+    );
+    git_ok(
+        &rig.project_root,
+        home.path(),
+        &["config", "commit.gpgsign", "false"],
+    );
+    std::fs::write(rig.project_root.join("README.md"), "base\n").expect("write base file");
+    git_ok(&rig.project_root, home.path(), &["add", "-A"]);
+    git_ok(
+        &rig.project_root,
+        home.path(),
+        &["commit", "-q", "-m", "base commit"],
+    );
+    let base = git_stdout(&rig.project_root, home.path(), &["rev-parse", "HEAD"]);
+    git_ok(
+        &rig.project_root,
+        home.path(),
+        &["update-ref", "refs/remotes/origin/main", &base],
+    );
+    std::fs::write(rig.project_root.join("README.md"), "next\n").expect("write next file");
+    git_ok(&rig.project_root, home.path(), &["add", "-A"]);
+    git_ok(
+        &rig.project_root,
+        home.path(),
+        &["commit", "-q", "-m", "second change"],
+    );
+
+    let preview = push_get_on(&rig.state, &rig.workspace_id).await;
+    assert_eq!(
+        preview.status,
+        StatusCode::OK,
+        "push preview body: {}",
+        String::from_utf8_lossy(&preview.bytes)
+    );
+    assert_eq!(preview.json["branch"], json!("main"));
+    assert_eq!(preview.json["ahead"], json!(1));
+    assert_eq!(preview.json["has_more"], json!(false));
+    assert_eq!(
+        preview.json["commits"][0]["subject"],
+        json!("second change")
+    );
+    assert!(
+        preview.json["commits"][0]["committed_at"]
+            .as_i64()
+            .is_some_and(|millis| millis > 1_000_000_000_000),
+        "commit time is reported in milliseconds: {}",
+        preview.json["commits"][0]["committed_at"]
+    );
+
+    let unknown = push_get_on(&rig.state, "workspace-that-does-not-exist").await;
+    assert_eq!(unknown.status, StatusCode::NOT_FOUND);
+    assert_eq!(unknown.json["code"].as_str(), Some("not_found"));
+
+    rig.state
+        .storage
+        .execute_write(&format!(
+            "UPDATE proj_workspaces SET status = 'cleaned' WHERE workspace_id = '{}'",
+            rig.workspace_id
+        ))
+        .await
+        .expect("mark workspace cleaned");
+    let cleaned = push_get_on(&rig.state, &rig.workspace_id).await;
+    assert_eq!(cleaned.status, StatusCode::CONFLICT);
+    assert_eq!(cleaned.json["code"].as_str(), Some("invalid_state"));
 }
 
 struct SearchResponse {

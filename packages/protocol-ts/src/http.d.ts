@@ -204,9 +204,10 @@ export type ProjectPullRequests = { project_id: string, pull_requests: Array<Pul
  * Whether one project's root is a Git repository this host can isolate worktrees from.
  *
  * Returned by `GET /api/projects/:id/repository`. The answer follows the working tree, so a
- * project becomes isolatable as soon as `git init` runs in its root.
+ * project becomes isolatable as soon as `git init` runs in its root. `remote_url` reports the
+ * repository's `origin` remote and is absent when none is configured.
  */
-export type ProjectRepositoryResponse = { is_repository: boolean, };
+export type ProjectRepositoryResponse = { is_repository: boolean, remote_url?: string | null, };
 
 /**
  * Project listing returned by `GET /api/projects`.
@@ -273,6 +274,28 @@ export type PullRequestSummary = { number: number, title: string, state: PullReq
  * Pull request listing for one thread.
  */
 export type PullRequestsResponse = { pull_requests: Array<PullRequestRecord>, };
+
+/**
+ * One local commit a checkout would push to its origin remote.
+ */
+export type PushCommit = { sha: string, subject: string, 
+/**
+ * Commit time in unix milliseconds.
+ */
+committed_at: number, };
+
+/**
+ * Commits one checkout would push to its origin, bounded to one page.
+ *
+ * Returned by `GET /api/workspaces/:id/push`. The compare base is a local ref only — the
+ * configured upstream, then the local `origin/<branch>` and `origin/HEAD` tracking refs — so the
+ * answer never performs a network fetch and may lag a remote that moved since the last fetch.
+ */
+export type PushPreviewResponse = { branch: string, ahead: number, commits: Array<PushCommit>, 
+/**
+ * More commits are ahead than the returned page lists.
+ */
+has_more: boolean, };
 
 /**
  * Declared Quick Actions, trust warnings and pending approvals of one workspace.

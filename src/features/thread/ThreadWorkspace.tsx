@@ -47,6 +47,7 @@ import { QueueBar } from "./QueueBar";
 import { SessionContextPanel } from "./SessionContextPanel";
 import { SubagentPanel } from "./SubagentPanel";
 import { ProjectBadge } from "./thread-card-meta";
+import { type PushPreviewSource, usePushPreview } from "./usePushPreview";
 import {
   type SessionChangesSource,
   useSessionChanges,
@@ -75,6 +76,13 @@ export type ThreadWorkspaceProps = {
    * omitted keeps the card's Changes section hidden.
    */
   changesSource?: SessionChangesSource;
+  /** Project origin remote URL shown in the session card; absent hides it. */
+  remoteUrl?: string | null;
+  /**
+   * Read-only source of the checkout's commits to push for the session card;
+   * omitted keeps the Push Repository row hidden.
+   */
+  pushSource?: PushPreviewSource;
   /** Current branch of the draft's target project before a thread binds one. */
   draftBranch?: string;
   /** Whether the target project is a Git repository the host can isolate worktrees from. */
@@ -317,6 +325,8 @@ export function ThreadWorkspace({
   onGetWorkspaceFile,
   workspace,
   changesSource,
+  remoteUrl,
+  pushSource,
   draftBranch,
   workspaceExclusive,
   activities,
@@ -421,6 +431,11 @@ export function ThreadWorkspace({
     source: changesSource,
     workspace: hiddenSpace ? null : workspace,
     enabled: descriptor?.capabilities.supports_paginated_diff !== false,
+  });
+  const sessionPush = usePushPreview({
+    source: pushSource,
+    workspace: hiddenSpace ? null : workspace,
+    enabled: Boolean(remoteUrl),
   });
   /** Bumped after an accepted send so the timeline reveals the newest row. */
   const [timelineBottomRequest, setTimelineBottomRequest] = useState(0);
@@ -1075,7 +1090,8 @@ export function ThreadWorkspace({
                 workspace={hiddenSpace ? null : workspace}
                 changes={sessionChanges}
                 onOpenChanges={openChangesFromPanel}
-                turns={turns}
+                remoteUrl={hiddenSpace ? null : remoteUrl}
+                push={hiddenSpace ? null : sessionPush}
                 subagents={subagents}
                 onOpenSubagent={openSubagentFromPanel}
               />

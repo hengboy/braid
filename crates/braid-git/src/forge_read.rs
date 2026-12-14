@@ -17,8 +17,7 @@ use braid_protocol::http::{IssueSummary, PullRequestState, PullRequestSummary};
 use serde_json::Value;
 use tokio::process::Command;
 
-use crate::args;
-use crate::git_text;
+use crate::origin_remote_url;
 use crate::wire_state;
 
 /// Largest number of rows one forge read returns.
@@ -182,22 +181,16 @@ async fn run_command(gh: &Path, root: &Path, kind: ForgeKind) -> Result<Vec<Valu
 
 /// Refuse a repository whose `origin` remote is not a GitHub URL.
 fn ensure_github_origin(root: &Path, kind: ForgeKind) -> Result<(), PortError> {
-    let origin = git_text(root, &args(&["remote", "get-url", "origin"])).map_err(|error| {
-        PortError::new(
-            ErrorCode::GitUnavailable,
-            format!(
-                "{} could not read the origin remote: {error}",
-                kind.context()
-            ),
-        )
-    })?;
-    if origin.to_ascii_lowercase().contains("github.com") {
-        Ok(())
-    } else {
-        Err(PortError::new(
+    match origin_remote_url(root) {
+        Some(origin) if origin.to_ascii_lowercase().contains("github.com") => Ok(()),
+        Some(_) => Err(PortError::new(
             ErrorCode::GitUnavailable,
             format!("{} needs a GitHub origin remote", kind.context()),
-        ))
+        )),
+        None => Err(PortError::new(
+            ErrorCode::GitUnavailable,
+            format!("{} could not read the origin remote", kind.context()),
+        )),
     }
 }
 
