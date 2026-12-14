@@ -92,6 +92,32 @@ function handleTurnStart(id, params) {
     : "hello from fake";
   notify("turn/started", { threadId: THREAD_ID });
   notify("item/started", { item: { id: ITEM_ID, type: "agentMessage" } });
+  if (env.FAKE_CODEX_LONG === "1") {
+    // A slow, chunked answer long enough to overflow the conversation and keep
+    // growing while the reader scrolls, so the follow behavior is observable.
+    const text = Array.from(
+      { length: 240 },
+      (_, index) => `- streamed line ${index} ${"x".repeat(56)}`,
+    ).join("\n");
+    turnText = text;
+    let offset = 0;
+    const timer = setInterval(() => {
+      const delta = text.slice(offset, offset + 250);
+      offset += 250;
+      if (delta) {
+        notify("item/agentMessage/delta", {
+          threadId: THREAD_ID,
+          itemId: ITEM_ID,
+          delta,
+        });
+      }
+      if (offset >= text.length) {
+        clearInterval(timer);
+        completeTurn();
+      }
+    }, 60);
+    return;
+  }
   notify("item/agentMessage/delta", {
     threadId: THREAD_ID,
     itemId: ITEM_ID,

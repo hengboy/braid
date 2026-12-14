@@ -1601,6 +1601,96 @@ describe("review workbench, queue and attachments", () => {
     }
   });
 
+  it("resumes following once the reader returns to the bottom", () => {
+    const { calls, restore } = stubScrollTo();
+    try {
+      const turns = [
+        turnFixture({
+          turn_id: "resume-1",
+          user_message: { text: "first resume prompt", attachments: [] },
+        }),
+        turnFixture({
+          turn_id: "resume-2",
+          ordinal: 2,
+          created_at: 2,
+          user_message: { text: "second resume prompt", attachments: [] },
+        }),
+      ];
+      const appended = turnFixture({
+        turn_id: "resume-3",
+        ordinal: 3,
+        created_at: 3,
+        user_message: { text: "third resume prompt", attachments: [] },
+      });
+      const resumed = turnFixture({
+        turn_id: "resume-4",
+        ordinal: 4,
+        created_at: 4,
+        user_message: { text: "fourth resume prompt", attachments: [] },
+      });
+      const { rerender } = render(
+        <Timeline
+          threadId="thread-resume"
+          scrollToBottomRequest={0}
+          turns={turns}
+        />,
+      );
+      const timeline = screen.getByTestId("virtual-timeline-scroll");
+      Object.defineProperty(timeline, "scrollHeight", {
+        configurable: true,
+        value: 1000,
+      });
+      Object.defineProperty(timeline, "clientHeight", {
+        configurable: true,
+        value: 300,
+      });
+
+      // The reader is at the bottom, then leaves it: the next append must not
+      // drag them back down.
+      timeline.scrollTop = 700;
+      fireEvent.scroll(timeline);
+      timeline.scrollTop = 300;
+      fireEvent.scroll(timeline);
+      calls.length = 0;
+      Object.defineProperty(timeline, "scrollHeight", {
+        configurable: true,
+        value: 1200,
+      });
+      rerender(
+        <Timeline
+          threadId="thread-resume"
+          scrollToBottomRequest={0}
+          turns={[...turns, appended]}
+        />,
+      );
+      expect(
+        timeline.scrollTop,
+        "a scrolled-up reader keeps their position",
+      ).toBe(300);
+      expect(calls.length, "the paused append writes no scroll").toBe(0);
+
+      // Returning to the bottom resumes following, so the next append lands on
+      // the newest row again.
+      timeline.scrollTop = 900;
+      fireEvent.scroll(timeline);
+      calls.length = 0;
+      rerender(
+        <Timeline
+          threadId="thread-resume"
+          scrollToBottomRequest={0}
+          turns={[...turns, appended, resumed]}
+        />,
+      );
+      expect(
+        calls.length,
+        "reaching the bottom resumes followOnAppend",
+      ).toBeGreaterThan(0);
+      expect(timeline.scrollTop, "following lands on the newest row").toBe(900);
+    } finally {
+      restore();
+    }
+  });
+
   it("keeps the top of a barely scrollable conversation in place", () => {
     const turns = [
       turnFixture({

@@ -287,6 +287,7 @@ function createFakeCliEnvironment(repoRoot, useLiveCli) {
     `  slow-approval) sleep 0.4; export FAKE_CODEX_APPROVAL=1; exec node ${delayed} "$@" ;;`,
     `  slow) sleep 0.4; exec node ${codex} "$@" ;;`,
     `  auth) export FAKE_CODEX_AUTH_ERROR=1; exec node ${codex} "$@" ;;`,
+    `  long) export FAKE_CODEX_LONG=1; exec node ${codex} "$@" ;;`,
     `  *) exec node ${codex} "$@" ;;`,
     "esac",
   ];
@@ -2629,6 +2630,93 @@ async function runPureBrowserProfile({
       .waitFor({ state: "visible", timeout: DEFAULT_TIMEOUT });
     await screenshot(page, screenshotDir, "sd3-subagent-child-view");
     console.log("PASS pure-browser-session-detail");
+
+    // ---------------------------------------------------------------- follow latest
+    // A long streamed answer overflows the timeline: wheeling up pauses
+    // following, and wheeling back to the bottom resumes it while the answer
+    // keeps arriving.
+    const followTimelineSelector = '[data-testid="virtual-timeline-scroll"]';
+    const readTimelineScroll = () =>
+      page.evaluate((selector) => {
+        const element = document.querySelector(selector);
+        if (!element) return null;
+        return {
+          top: element.scrollTop,
+          max: element.scrollHeight - element.clientHeight,
+          distance:
+            element.scrollHeight - element.clientHeight - element.scrollTop,
+        };
+      }, followTimelineSelector);
+    setCodexMode("long");
+    // Measure the seeded conversation first: it can already overflow, so only
+    // growth beyond that baseline proves the long turn is streaming.
+    const overflowBaseline = (await readTimelineScroll())?.max ?? 0;
+    await submitViaForm(page, "long streaming follow probe");
+    await page.waitForFunction(
+      ({ selector, baseline }) => {
+        const element = document.querySelector(selector);
+        return (
+          element !== null &&
+          element.scrollHeight - element.clientHeight > baseline + 600
+        );
+      },
+      { selector: followTimelineSelector, baseline: overflowBaseline },
+      { timeout: LONG_TIMEOUT },
+    );
+    const followBox = await page.locator(followTimelineSelector).boundingBox();
+    check(followBox !== null, "Timeline bounding box missing.");
+    await page.mouse.move(
+      followBox.x + followBox.width / 2,
+      followBox.y + followBox.height / 2,
+    );
+    // Wheel up until the viewport is clearly above the bottom.
+    for (let step = 0; step < 20; step += 1) {
+      await page.mouse.wheel(0, -1200);
+      await delay(40);
+      const scroll = await readTimelineScroll();
+      check(scroll !== null, "Timeline scroller disappeared.");
+      if (scroll.distance > 400) break;
+    }
+    const pausedBefore = await readTimelineScroll();
+    await delay(450);
+    const pausedAfter = await readTimelineScroll();
+    check(
+      pausedAfter.max > pausedBefore.max,
+      "The long answer stopped streaming before the pause check.",
+    );
+    check(
+      pausedAfter.distance > 400,
+      `Scrolling up did not pause following: ${JSON.stringify(pausedAfter)}.`,
+    );
+    // Wheel back to the bottom; a bounded loop avoids assuming a wheel scale.
+    // Only the virtualizer's own `scrollEndThreshold` (4px) counts as reaching
+    // the bottom, so the loop aims inside that band.
+    for (let step = 0; step < 40; step += 1) {
+      await page.mouse.wheel(0, 4000);
+      await delay(40);
+      const scroll = await readTimelineScroll();
+      check(scroll !== null, "Timeline scroller disappeared.");
+      if (scroll.distance <= 4) break;
+    }
+    const resumedBefore = await readTimelineScroll();
+    await delay(500);
+    const resumedAfter = await readTimelineScroll();
+    check(
+      resumedAfter.max > resumedBefore.max,
+      "The long answer stopped streaming before the resume check.",
+    );
+    check(
+      resumedAfter.distance <= 80,
+      `Returning to the bottom did not resume following: ${JSON.stringify(resumedAfter)}.`,
+    );
+    check(
+      resumedAfter.top >
+        resumedBefore.top + (resumedAfter.max - resumedBefore.max) * 0.5,
+      `Following resumed but did not keep up: before=${JSON.stringify(resumedBefore)} after=${JSON.stringify(resumedAfter)}.`,
+    );
+    await screenshot(page, screenshotDir, "sd4-follow-latest-resume");
+    setCodexMode("fast");
+    console.log("PASS pure-browser-follow-latest-on-scroll");
 
     check(pageErrors.length === 0, `Page errors: ${pageErrors.join("\n")}`);
     await context.close();
