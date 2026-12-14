@@ -67,6 +67,7 @@ import {
   type SupportedPermissionMode,
   supportedPermissionModes,
 } from "./permissionModes";
+import { ScratchProjectIcon } from "./thread-card-meta";
 import {
   hasThreadDrag,
   readThreadDragIds,
@@ -1511,7 +1512,11 @@ export function Composer({
                   }
                 }}
               >
-                <Folder aria-hidden="true" className="size-3.5" />
+                {selectedProjectId === NO_PROJECT_ID ? (
+                  <ScratchProjectIcon className="size-3.5" />
+                ) : (
+                  <Folder aria-hidden="true" className="size-3.5" />
+                )}
                 <span className="max-w-40 truncate">{selectedProjectName}</span>
                 {projectInteractive ? (
                   <ChevronDown aria-hidden="true" className="size-3" />
@@ -1584,7 +1589,7 @@ export function Composer({
                         }
                       }}
                     >
-                      <Folder aria-hidden="true" className="size-3" />
+                      <ScratchProjectIcon className="size-3" />
                       <span className="truncate">No Project</span>
                     </div>
                   </div>

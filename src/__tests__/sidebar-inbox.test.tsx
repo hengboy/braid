@@ -1548,7 +1548,7 @@ describe("project groups, sections and row interactions", () => {
       `[data-project-badge="${NO_PROJECT_ID}"]`,
     );
     expect(scratchBadge?.tagName.toLowerCase()).toBe("svg");
-    expect(scratchBadge).toHaveAttribute("stroke-dasharray", "3 2");
+    expect(scratchBadge).toHaveAttribute("data-scratch", "true");
     expect(
       headers[0]
         ?.querySelector('[data-project-badge="proj-a"]')

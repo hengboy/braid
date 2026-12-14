@@ -1041,7 +1041,7 @@ describe("home and thread shell", () => {
     ).toBeNull();
     expect(
       projectEntry.querySelector(`[data-project-badge="${NO_PROJECT_ID}"]`),
-    ).toHaveAttribute("stroke-dasharray", "3 2");
+    ).toHaveAttribute("data-scratch", "true");
   });
 
   it("AC-014: a sidebar project header click moves the draft top bar to that project", async () => {
@@ -1105,7 +1105,7 @@ describe("home and thread shell", () => {
       `[data-project-badge="${NO_PROJECT_ID}"]`,
     );
     expect(badge?.tagName.toLowerCase()).toBe("svg");
-    expect(badge).toHaveAttribute("stroke-dasharray", "3 2");
+    expect(badge).toHaveAttribute("data-scratch", "true");
 
     // The project name is the sidebar project-group New Thread action.
     await user.click(projectEntry);

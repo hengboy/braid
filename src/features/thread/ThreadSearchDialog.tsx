@@ -1,3 +1,4 @@
+import { NO_PROJECT_ID } from "@braid/client-runtime";
 import type { Project, Thread, ThreadSearchResult } from "@braid/protocol-ts";
 import { Folder, MessageSquare, Search, X } from "lucide-react";
 import { useEffect, useMemo, useRef, useState } from "react";
@@ -6,6 +7,7 @@ import { Input } from "@/components/ui/input";
 import { projectLabel } from "@/lib/projects";
 import { cn } from "@/lib/utils";
 import { formatRelativeActivity } from "./ThreadRow";
+import { ScratchProjectIcon } from "./thread-card-meta";
 import { type ThreadSearchHttp, useThreadSearch } from "./useThreadSearch";
 
 const RECENT_LIMIT = 50;
@@ -229,7 +231,11 @@ export function ThreadSearchDialog({
                   {row.title.trim() || "New thread"}
                 </span>
                 <span className="flex max-w-[45%] shrink-0 items-center gap-1 truncate text-xs text-muted-foreground">
-                  <Folder aria-hidden="true" className="size-3.5 shrink-0" />
+                  {row.project_id === NO_PROJECT_ID ? (
+                    <ScratchProjectIcon className="size-3.5" />
+                  ) : (
+                    <Folder aria-hidden="true" className="size-3.5 shrink-0" />
+                  )}
                   <span className="truncate">
                     {projectLabel(row.project_id, projects, noProjectLabel)}
                   </span>
