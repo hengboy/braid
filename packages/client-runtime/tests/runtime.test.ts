@@ -4869,6 +4869,62 @@ describe("subagent projection and history", () => {
     expect(asSubagentHost(store, "hostB").subagentRunsByThread).toBeUndefined();
   });
 
+  it("subagent_replay_below_the_snapshot_watermark_keeps_a_finished_run_finished", () => {
+    const store = createBraidStore();
+    store.applySnapshot("hostA", "thread-1", {
+      thread: thread("thread-1"),
+      turns: [turn("turn-1", "thread-1")],
+      queued_turns: [],
+      approvals: [],
+      action_approvals: [],
+      attachments: [],
+      committed_seq: 20,
+      hot: null,
+      subagents: [
+        subagentSummary({
+          subagent_id: "sa-1",
+          status: "completed",
+          finished_at: 9_000,
+          progress: null,
+        }),
+      ],
+    });
+    const run = () =>
+      asSubagentHost(store, "hostA").subagentRunsByThread?.["thread-1"]?.find(
+        (summary) => summary.subagent_id === "sa-1",
+      );
+
+    // A subscription replays committed frames after the authoritative
+    // snapshot. These frames predate it, so neither may override it.
+    store.applyEvent(
+      "hostA",
+      subagentEvent(8, "thread-1", {
+        type: "subagent_started",
+        run: subagentRun({ status: "running", finished_at: null }),
+      }),
+    );
+    store.applyEvent(
+      "hostA",
+      subagentEvent(9, "thread-1", {
+        type: "subagent_completed",
+        thread_id: "thread-1",
+        run: subagentRun({ status: "cancelled", finished_at: 9_500 }),
+      }),
+    );
+    expect(run()).toMatchObject({ status: "completed", finished_at: 9_000 });
+
+    // A live follow-up round carries a sequence past the watermark and is
+    // allowed to reopen the same run.
+    store.applyEvent(
+      "hostA",
+      subagentEvent(21, "thread-1", {
+        type: "subagent_started",
+        run: subagentRun({ status: "running", finished_at: null }),
+      }),
+    );
+    expect(run()).toMatchObject({ status: "running", finished_at: null });
+  });
+
   it("subagent_history_orders_by_ordinal_and_applies_a_snapshot_item_once", () => {
     const store = createBraidStore();
     applySubagentHistory(store, "hostA", "thread-1", {

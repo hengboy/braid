@@ -1367,9 +1367,24 @@ function reduceEvent(
       "reasoning",
     );
   }
+  const streamThreadId = normalizeThreadKey(streamId);
+  const lastSeq = host.lastSeqByThread[streamThreadId] ?? 0;
   // Child evidence lives in its own sequence space, so these frames never
   // advance the parent thread's committed watermark. Item sequence dedupe
-  // makes a replayed child delta harmless.
+  // makes a replayed child delta harmless. A lifecycle frame is not harmless:
+  // a subscription replays committed frames after the authoritative snapshot,
+  // so an old `subagent_started` below the watermark must not resurrect a run
+  // the snapshot already finished, and an old completion must not close a run
+  // the snapshot reopened. A live frame always carries a sequence past the
+  // watermark, so a genuine follow-up round still applies.
+  if (
+    (event.type === "subagent_started" ||
+      event.type === "subagent_completed") &&
+    seq > 0 &&
+    seq <= lastSeq
+  ) {
+    return null;
+  }
   if (event.type === "subagent_started") {
     return withSubagentSummary(
       host,
@@ -1388,8 +1403,6 @@ function reduceEvent(
     );
   }
 
-  const streamThreadId = normalizeThreadKey(streamId);
-  const lastSeq = host.lastSeqByThread[streamThreadId] ?? 0;
   if (seq > 0 && seq <= lastSeq) {
     return null;
   }
