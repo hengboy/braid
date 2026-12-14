@@ -505,9 +505,9 @@ export function ThreadRow({
         className={cn(
           "group relative rounded-lg transition-colors",
           multiSelected
-            ? "bg-accent/15 ring-1 ring-accent/40"
+            ? "bg-accent/15 ring-1 ring-inset ring-accent/40"
             : selected
-              ? "bg-surface-raised ring-1 ring-border-strong"
+              ? "bg-surface-raised ring-1 ring-inset ring-border-strong"
               : "hover:bg-surface-muted/55",
         )}
       >
