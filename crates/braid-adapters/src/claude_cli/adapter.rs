@@ -1498,8 +1498,11 @@ async fn handle_child_frame(
                                 .and_then(Value::as_str)
                                 .filter(|name| !name.is_empty())
                                 .unwrap_or("tool");
-                            let input = part.get("input").cloned().unwrap_or(Value::Null);
-                            Some((SubagentItemKind::Tool, format!("{name} {input}")))
+                            let text = match part.get("input").filter(|input| !input.is_null()) {
+                                Some(input) => format!("{name} {input}"),
+                                None => name.to_owned(),
+                            };
+                            Some((SubagentItemKind::Tool, text))
                         }
                         _ => None,
                     };

@@ -118,6 +118,19 @@ impl Actor {
         self.supervisor
             .steer_subagent(&turn_id, subagent_id, text)
             .await?;
+        let trimmed = text.trim();
+        if !trimmed.is_empty() {
+            let _ = self
+                .agent_subagent_item(
+                    thread_id,
+                    subagent_id,
+                    braid_protocol::SubagentItemKind::User,
+                    trimmed.to_owned(),
+                    None,
+                    crate::now_ms(),
+                )
+                .await;
+        }
         self.storage
             .get_subagent(subagent_id)
             .await?

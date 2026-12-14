@@ -2054,6 +2054,23 @@ export function App({ client, manager }: AppProps) {
           (candidate) => candidate.subagent_id === tab.subagentId,
         );
         const items = subagentItemsByRun[tab.subagentId] ?? [];
+        const launcherTool = run?.parent_tool_call_id
+          ? resolveOpenTool(run.parent_tool_call_id)
+          : undefined;
+        let promptFallback: string | null = null;
+        if (!run?.prompt && launcherTool?.input) {
+          try {
+            const parsed = JSON.parse(launcherTool.input) as Record<
+              string,
+              unknown
+            >;
+            if (typeof parsed.prompt === "string" && parsed.prompt.trim()) {
+              promptFallback = parsed.prompt.trim();
+            }
+          } catch {
+            // Ignore non-JSON tool input.
+          }
+        }
         return (
           <SubagentPanel
             key={tab.subagentId}
@@ -2061,11 +2078,23 @@ export function App({ client, manager }: AppProps) {
             threadId={tab.threadId}
             subagentId={tab.subagentId}
             run={run}
+            promptFallback={promptFallback}
             items={items}
             approvals={approvals}
             onCommand={runCommand}
             onLoadHistory={loadSubagentHistory}
             onGetBlob={(sha256) => client.http.getBlob(sha256)}
+            workspace={workspace}
+            onGetWorkspaceFile={
+              client.http.getWorkspaceFile
+                ? (workspaceId, path) =>
+                    client.http.getWorkspaceFile?.(workspaceId, path) ??
+                    Promise.reject(new Error("Workspace file read unavailable"))
+                : undefined
+            }
+            onOpenFile={openFile}
+            onOpenDiff={openDiff}
+            onOpenBlob={openBlob}
           />
         );
       }}

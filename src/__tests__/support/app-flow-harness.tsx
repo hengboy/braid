@@ -911,10 +911,11 @@ function subagentRun(overrides: Partial<SubagentRun> = {}): SubagentRun {
 function subagentSummary(
   overrides: Partial<SubagentSummary> = {},
 ): SubagentSummary {
-  const summary: SubagentSummary & { prompt?: string } = {
-    ...subagentRun(overrides),
+  const { prompt, ...rest } = overrides;
+  const summary: SubagentSummary = {
+    ...subagentRun(rest),
+    prompt: prompt ?? null,
   };
-  delete summary.prompt;
   return summary;
 }
 

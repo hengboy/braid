@@ -87,7 +87,7 @@ export function SubagentDelegationRow({
   const running = run.status === "running";
   const failed = run.status === "failed";
   const cancelled = run.status === "cancelled";
-  const prompt = (promptFallback || "").trim();
+  const prompt = (run.prompt || promptFallback || "").trim();
   const role = inferDelegationRole(run.title, prompt, roleHint);
   const verb = delegationVerb(role, running);
   const duration = formatRunDuration(run.started_at, run.finished_at);
@@ -221,6 +221,7 @@ export function SubagentDelegationRow({
               <div className="max-h-44 overflow-auto">
                 <MarkdownText
                   text={resultPreview}
+                  enhanceCompletionReport
                   className="text-xs leading-relaxed"
                 />
               </div>

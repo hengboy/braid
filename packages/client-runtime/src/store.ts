@@ -882,16 +882,18 @@ function withApproval(host: HostState, approval: Approval): HostState {
   };
 }
 
-/** Drops the launch prompt a live run carries; the summary projection lacks it. */
+/** Converts a live run into its summary projection, keeping a bounded launch prompt. */
 function subagentSummaryOf(run: SubagentRun): SubagentSummary {
-  const summary: SubagentSummary & { prompt?: string } = { ...run };
-  delete summary.prompt;
-  return summary;
+  const prompt = run.prompt?.trim() ? run.prompt.trim() : null;
+  return {
+    ...run,
+    prompt,
+  };
 }
 
 /**
- * Merges a newer child-run projection without losing parent links the older
- * summary already supplied. A completion frame may omit them.
+ * Merges a newer child-run projection without losing parent links or launch
+ * prompt the older summary already supplied. A completion frame may omit them.
  */
 function mergeSubagentSummary(
   existing: SubagentSummary | undefined,
@@ -903,6 +905,7 @@ function mergeSubagentSummary(
   return {
     ...existing,
     ...incoming,
+    prompt: incoming.prompt ?? existing.prompt ?? null,
     parent_turn_id: incoming.parent_turn_id ?? existing.parent_turn_id,
     parent_tool_call_id:
       incoming.parent_tool_call_id ?? existing.parent_tool_call_id,

@@ -126,6 +126,9 @@ struct ChildRun {
 struct SubagentTracker {
     launches: VecDeque<PendingLaunch>,
     children: HashMap<String, ChildRun>,
+    /// Tool names observed on `session.tool.input.started`, keyed by tool call id, so
+    /// subsequent `session.tool.called` frames (which omit `name`) recover the tool name.
+    tool_names: HashMap<String, String>,
 }
 
 /// What a newly registered child run reports to the parent stream.
@@ -145,6 +148,14 @@ struct FinishedChild {
 }
 
 impl SubagentTracker {
+    fn record_tool_name(&mut self, tool_call_id: String, name: String) {
+        self.tool_names.insert(tool_call_id, name);
+    }
+
+    fn tool_name(&self, tool_call_id: &str) -> Option<String> {
+        self.tool_names.get(tool_call_id).cloned()
+    }
+
     /// Remembers a parent task tool call until its child session is announced, or enriches an
     /// already-recorded launch when `session.tool.called` arrives with the full `input`.
     fn record_launch(&mut self, launch: PendingLaunch) {
@@ -1832,7 +1843,15 @@ async fn ingest(
             .await;
         return false;
     }
-    if let Some(launch) = protocol::task_launch(&frame) {
+    if let Some((tool_id, tool_name)) = protocol::tool_started_name(&frame) {
+        runtime.subagents(|tracker| tracker.record_tool_name(tool_id, tool_name));
+    }
+    let known_tool_name = frame
+        .get("data")
+        .and_then(|data| data.get("id"))
+        .and_then(Value::as_str)
+        .and_then(|id| runtime.subagents(|tracker| tracker.tool_name(id)));
+    if let Some(launch) = protocol::task_launch_with_name(&frame, known_tool_name.as_deref()) {
         runtime.subagents(|tracker| {
             tracker.record_launch(PendingLaunch {
                 tool_call_id: launch.tool_call_id,
@@ -1977,12 +1996,24 @@ async fn ingest_child(
         runtime.disarm_wake_grace();
         return false;
     }
-    if let Some(item) = protocol::child_item(frame, child_session) {
+    if let Some((tool_id, tool_name)) = protocol::tool_started_name(frame) {
+        runtime.subagents(|tracker| tracker.record_tool_name(tool_id, tool_name));
+    }
+    let known_tool_name = frame
+        .get("data")
+        .and_then(|data| data.get("id"))
+        .and_then(Value::as_str)
+        .and_then(|id| runtime.subagents(|tracker| tracker.tool_name(id)));
+    if let Some(item) =
+        protocol::child_item_with_tool_name(frame, child_session, known_tool_name.as_deref())
+    {
         if runtime.subagents(|tracker| tracker.accepts_items(child_session)) {
             runtime.monitor.set_stage(match item.kind {
                 SubagentItemKind::Reasoning => ActivityStage::Reasoning,
                 SubagentItemKind::Tool => ActivityStage::ToolRunning,
-                SubagentItemKind::Message | SubagentItemKind::Unknown => ActivityStage::Streaming,
+                SubagentItemKind::Message | SubagentItemKind::User | SubagentItemKind::Unknown => {
+                    ActivityStage::Streaming
+                }
             });
             let _ = tx
                 .send(NormalizedAgentEvent::SubagentItem {

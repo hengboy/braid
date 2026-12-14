@@ -4,28 +4,52 @@ import type {
   ApprovalOutcome,
   SubagentItem,
   SubagentSummary,
+  Workspace,
 } from "@braid/protocol-ts";
 import { useVirtualizer } from "@tanstack/react-virtual";
-import { ArrowLeft, ChevronRight, Wrench } from "lucide-react";
-import { useEffect, useMemo, useRef, useState } from "react";
+import { ArrowLeft, ArrowUp, ChevronRight, Square } from "lucide-react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { AgentLogo } from "@/components/agentic/agent-logo";
 import {
   ApprovalCard,
   approvalFailureMessage,
 } from "@/components/agentic/approval-card";
-import { MarkdownText } from "@/components/agentic/markdown-text";
-import { QuestionnaireCard } from "@/components/agentic/questionnaire-card";
+import { ChangedFilesSummaryCard } from "@/components/agentic/changed-files-summary";
+import {
+  FilePreviewProvider,
+  useWorkspaceRoot,
+} from "@/components/agentic/file-preview";
+import {
+  formatMessageTime,
+  MessageBubble,
+} from "@/components/agentic/message-bubble";
+import type { OpenFileHandler } from "@/components/agentic/open-file";
+import { PendingQuestionPanel } from "@/components/agentic/pending-question-panel";
+import { readQuestionnaire } from "@/components/agentic/questionnaire-card";
 import {
   formatElapsed,
   SubagentStatusDot,
 } from "@/components/agentic/subagent-row";
 import { ThoughtRow } from "@/components/agentic/thought-row";
+import { ToolCallInspector } from "@/components/agentic/tool-call-inspector";
+import { aggregateChangedFiles } from "@/components/agentic/tool-diff";
+import {
+  UserInputAnsweredRow,
+  UserInputPendingRow,
+} from "@/components/agentic/user-input-row";
+import {
+  entryDetail,
+  entryTitle,
+  fileDiffTotals,
+  ToolCategoryIcon,
+} from "@/components/agentic/work-log";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import { useFollowLatest } from "@/lib/use-follow-latest";
 import { cn } from "@/lib/utils";
 import {
   buildSubagentSegments,
+  parseSubagentToolItem,
   type SubagentSegment,
 } from "./subagent-segments";
 
@@ -43,6 +67,18 @@ export type SubagentPanelProps = {
   onLoadHistory?: (threadId: string, subagentId: string) => Promise<unknown>;
   /** Reads a blob the host spilled a long child item into. */
   onGetBlob?: (sha256: string) => Promise<Blob>;
+  /** Optional launch prompt fallback extracted from the parent launcher tool call. */
+  promptFallback?: string | null;
+  /** Parent thread workspace used for relative paths and file previews. */
+  workspace?: Workspace | null;
+  /** Reads one file of the workspace for inline tool previews. */
+  onGetWorkspaceFile?: (workspaceId: string, path: string) => Promise<Blob>;
+  /** Opens a referenced file in a workbench tab. */
+  onOpenFile?: OpenFileHandler;
+  /** Opens the Review diff tab, optionally focused on one changed path. */
+  onOpenDiff?: (path?: string | null) => void;
+  /** Opens spilled output in a dedicated blob tab. */
+  onOpenBlob?: (sha256: string, title: string) => void;
 };
 
 /** Row height used before a child segment reports its measured size. */
@@ -77,6 +113,43 @@ function isFullyLoaded(
     0,
   );
   return highest >= run.last_sequence;
+}
+
+function readPromptFromHistoryResult(value: unknown): string | null {
+  if (typeof value !== "object" || value === null) {
+    return null;
+  }
+  const record = value as Record<string, unknown>;
+  const run =
+    typeof record.run === "object" && record.run !== null
+      ? (record.run as Record<string, unknown>)
+      : null;
+  return typeof run?.prompt === "string" && run.prompt.trim()
+    ? run.prompt.trim()
+    : null;
+}
+
+function buildResolvedQuestionPayload(approval: Approval): unknown | null {
+  const { fields } = readQuestionnaire(approval);
+  const decision = approval.decision;
+  const answers =
+    decision?.answers && decision.answers.length > 0
+      ? decision.answers
+      : decision?.answer?.trim()
+        ? [decision.answer.trim()]
+        : [];
+  if (fields.length === 0 && answers.length === 0) {
+    return null;
+  }
+  return {
+    approval_id: approval.approval_id,
+    questions: fields.map((field, index) => ({
+      id: field.id ?? `q${index}`,
+      text: field.text,
+      answer: answers[index] ?? null,
+    })),
+    answers,
+  };
 }
 
 /** One item's host-blob read, keyed by `item_id`. */
@@ -121,66 +194,82 @@ function TruncationControl({
 }
 
 /**
- * Splits one tool item's text into its leading name and the remaining detail:
- * the name is the text before the first whitespace, and the detail is whatever
- * follows it.
- */
-function splitToolText(text: string): { name: string; detail: string } {
-  const trimmed = text.trim();
-  const match = /^(\S+)([\s\S]*)$/.exec(trimmed);
-  if (!match) {
-    return { name: "tool", detail: "" };
-  }
-  return { name: match[1], detail: match[2].trim() };
-}
-
-/**
- * One tool item as a single icon-led row, matching the main work log entries:
- * the leading name is visible, and opening the row reveals the raw text.
+ * One child tool item aligned on the main timeline's 30px work-row axis:
+ * category icon, workspace-relative semantic title/detail, diff stats when
+ * applicable, and the shared `ToolCallInspector` when expanded.
  */
 function ToolSegmentRow({
   segment,
   expansion,
   onExpand,
+  getBlob,
+  onOpenDiff,
+  onOpenFile,
+  onOpenBlob,
 }: {
   segment: Extract<SubagentSegment, { kind: "tool" }>;
   expansion: Expansion | undefined;
   onExpand: () => void;
+  getBlob?: (sha256: string) => Promise<Blob>;
+  onOpenDiff?: (path: string) => void;
+  onOpenFile?: OpenFileHandler;
+  onOpenBlob?: (sha256: string, label: string) => void;
 }) {
   const [open, setOpen] = useState(false);
-  const { name, detail } = splitToolText(segment.item.text);
+  const workspaceRoot = useWorkspaceRoot();
+  const tool = useMemo(
+    () => parseSubagentToolItem(segment.item, expansion?.text),
+    [segment.item, expansion?.text],
+  );
+  const category = tool.category ?? "unknown";
+  const title = entryTitle(tool, workspaceRoot);
+  const detail = entryDetail(tool, workspaceRoot);
+  const diffTotals =
+    category === "file_change" ? fileDiffTotals(tool, workspaceRoot) : null;
+  const timeLabel = formatMessageTime(segment.item.created_at);
+
   return (
-    <div className="min-w-0">
+    <div className="group/sub-tool min-w-0 px-0.5 py-0.5">
       <button
         type="button"
         aria-expanded={open}
-        className="flex min-h-7 w-full min-w-0 items-center gap-1.5 rounded-md px-1 py-0.5 text-left transition-colors hover:bg-surface-muted/45"
+        className="flex min-h-6 w-full min-w-0 items-center gap-1.5 rounded-md py-0.5 text-left text-sm leading-relaxed text-muted-foreground transition-colors hover:text-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-focus/70"
         onClick={() => setOpen((current) => !current)}
       >
         <span className="flex w-6 shrink-0 items-center justify-center">
-          <Wrench
-            aria-hidden="true"
-            className="size-3.5 shrink-0 text-muted-foreground/75"
-          />
+          <ToolCategoryIcon category={category} status={tool.status} />
         </span>
-        <span className="min-w-0 flex-1 truncate text-[13px] text-muted-foreground">
-          {name}
+        <span className="min-w-0 flex-1 truncate text-[13px] leading-relaxed text-muted-foreground group-hover/sub-tool:text-foreground">
+          {title}
         </span>
         {detail ? (
           <span className="max-w-[45%] min-w-0 shrink-0 truncate text-xs text-muted-foreground/60">
             · {detail}
           </span>
         ) : null}
-        <ChevronRight
-          aria-hidden="true"
-          className={cn(
-            "size-3.5 shrink-0 text-muted-foreground/60 transition-transform",
-            open && "rotate-90 text-muted-foreground",
-          )}
-        />
+        {diffTotals ? (
+          <span className="inline-flex shrink-0 items-center gap-1 font-mono text-2xs tabular-nums">
+            <span className="text-success">+{diffTotals.additions}</span>
+            <span className="text-danger">-{diffTotals.deletions}</span>
+          </span>
+        ) : null}
+        <span className="flex shrink-0 items-center gap-2 pl-1">
+          {timeLabel ? (
+            <time className="text-xs tabular-nums whitespace-nowrap text-muted-foreground/70 opacity-0 transition-opacity duration-150 group-hover/sub-tool:opacity-100 group-focus-within/sub-tool:opacity-100">
+              {timeLabel}
+            </time>
+          ) : null}
+          <ChevronRight
+            aria-hidden="true"
+            className={cn(
+              "size-3 shrink-0 text-muted-foreground/55 transition-transform duration-200",
+              open && "rotate-90 text-muted-foreground",
+            )}
+          />
+        </span>
       </button>
       {segment.item.text_truncated ? (
-        <div className="ms-7">
+        <div className="ms-7.5">
           <TruncationControl
             truncated
             digest={segment.item.blob_sha256}
@@ -190,18 +279,26 @@ function ToolSegmentRow({
         </div>
       ) : null}
       {open ? (
-        <pre className="chat-code-scroll ms-7 mt-1 max-h-40 overflow-auto break-all whitespace-pre-wrap border-l border-border/50 py-1 pl-3 font-mono text-xs text-muted-foreground">
-          {expansion?.text ?? segment.item.text}
-        </pre>
+        <div className="ms-7.5 mt-1.5 mb-1 max-h-80 overflow-auto border-l border-border/50 py-1.5 pl-3">
+          <ToolCallInspector
+            tool={tool}
+            getBlob={getBlob}
+            onOpenDiff={onOpenDiff}
+            onOpenFile={onOpenFile}
+            onOpenBlob={onOpenBlob}
+          />
+        </div>
       ) : null}
     </div>
   );
 }
 
 /**
- * Child run pane. It replaces the thread's timeline while keeping the parent
- * subscription untouched, renders the run's own bounded evidence list, its
- * child approvals and only the controls the adapter advertises.
+ * Child run conversation pane. Uses the same conversation model and visual
+ * language as the main thread timeline: initial task prompt bubble, per-block
+ * `Lightbulb` thinking rows, semantic tool rows with inspector/diff, assistant
+ * Markdown bubbles with completion formatting, inline waiting + bottom question
+ * panel, and a Composer-styled follow-up input bar when actionable.
  */
 export function SubagentPanel({
   threadId,
@@ -214,13 +311,22 @@ export function SubagentPanel({
   onCommand,
   onLoadHistory,
   onGetBlob,
+  promptFallback,
+  workspace,
+  onGetWorkspaceFile,
+  onOpenFile,
+  onOpenDiff,
+  onOpenBlob,
 }: SubagentPanelProps) {
   "use no memo";
   const scrollRef = useRef<HTMLDivElement | null>(null);
+  const pendingQuestionContainerRef = useRef<HTMLDivElement | null>(null);
+  const textareaRef = useRef<HTMLTextAreaElement | null>(null);
   const satisfied = isFullyLoaded(run, items);
   const [loadedFor, setLoadedFor] = useState<string | null>(
     satisfied ? subagentId : null,
   );
+  const [loadedPrompt, setLoadedPrompt] = useState<string | null>(null);
   const [loadError, setLoadError] = useState<string | null>(null);
   const [expanded, setExpanded] = useState<Record<string, Expansion>>({});
   const [draft, setDraft] = useState("");
@@ -241,6 +347,14 @@ export function SubagentPanel({
     let active = true;
     const request = onLoadHistory?.(threadId, subagentId) ?? Promise.resolve();
     void request
+      .then((result) => {
+        if (active) {
+          const prompt = readPromptFromHistoryResult(result);
+          if (prompt) {
+            setLoadedPrompt(prompt);
+          }
+        }
+      })
       .catch((error: unknown) => {
         if (active) {
           setLoadError(
@@ -269,6 +383,7 @@ export function SubagentPanel({
     count: segments.length,
     getScrollElement: () => scrollRef.current,
     estimateSize: () => SEGMENT_ESTIMATE,
+    getItemKey: (index) => segments[index]?.key ?? index,
     overscan: 6,
     initialRect: { width: 800, height: 600 },
   });
@@ -284,55 +399,152 @@ export function SubagentPanel({
   const totalSize =
     virtualizer.getTotalSize() || segments.length * SEGMENT_ESTIMATE;
 
-  if (!satisfied && loadedFor !== subagentId) {
-    return (
-      <div className="flex min-h-0 flex-1 items-center justify-center px-6 text-sm text-muted-foreground">
-        Loading child run…
-      </div>
-    );
-  }
-
+  const isRunning = run ? ACTIVE_STATUSES.has(run.status) : false;
+  const ended = run ? ENDED_STATUSES.has(run.status) : false;
   const nativeEvents = run?.capabilities.native_child_events !== false;
-  const active = run ? ACTIVE_STATUSES.has(run.status) : false;
-  const actionable = Boolean(run) && nativeEvents && active;
-  const childApproval = Boolean(run?.capabilities.child_approval);
+  const actionable = isRunning && nativeEvents;
+  const childApproval = run?.capabilities.child_approval === true;
   const childApprovals = approvals.filter(
     (approval) => approval.subagent_id === subagentId,
   );
-  const ended = run ? ENDED_STATUSES.has(run.status) : false;
+  const pendingChildQuestions = actionable
+    ? childApprovals.filter(
+        (approval) =>
+          approval.kind === "user_input_question" &&
+          approval.status === "pending",
+      )
+    : [];
+  const resolvedChildQuestions = childApprovals.filter(
+    (approval) =>
+      approval.kind === "user_input_question" && approval.status !== "pending",
+  );
+  const childToolApprovals = childApprovals.filter(
+    (approval) =>
+      approval.kind !== "user_input_question" &&
+      (approval.status !== "pending" || actionable),
+  );
+
+  const promptText =
+    run?.prompt?.trim() || loadedPrompt?.trim() || promptFallback?.trim() || "";
+  const lastMessageIndex = useMemo(() => {
+    for (let index = segments.length - 1; index >= 0; index -= 1) {
+      if (segments[index]?.kind === "message") {
+        return index;
+      }
+    }
+    return -1;
+  }, [segments]);
+
+  const parsedTools = useMemo(
+    () =>
+      segments
+        .filter(
+          (segment): segment is Extract<SubagentSegment, { kind: "tool" }> =>
+            segment.kind === "tool",
+        )
+        .map((segment) =>
+          parseSubagentToolItem(
+            segment.item,
+            expanded[segment.item.item_id]?.text,
+          ),
+        ),
+    [segments, expanded],
+  );
+  const changedFiles = useMemo(
+    () =>
+      ended ? aggregateChangedFiles(parsedTools, workspace?.worktree_path) : [],
+    [ended, parsedTools, workspace?.worktree_path],
+  );
+
+  const focusPendingQuestion = useCallback(() => {
+    const container = pendingQuestionContainerRef.current;
+    if (!container) {
+      return;
+    }
+    container.scrollIntoView?.({ behavior: "smooth", block: "nearest" });
+    const focusable = container.querySelector<HTMLElement>(
+      "textarea, input, button:not([disabled])",
+    );
+    focusable?.focus();
+  }, []);
+
+  const expandItem = (item: SubagentItem) => {
+    if (!item.blob_sha256 || !onGetBlob) {
+      return;
+    }
+    setExpanded((current) => ({
+      ...current,
+      [item.item_id]: { loading: true },
+    }));
+    void onGetBlob(item.blob_sha256)
+      .then((blob) => blob.text())
+      .then((text) => {
+        setExpanded((current) => ({
+          ...current,
+          [item.item_id]: { text },
+        }));
+      })
+      .catch((error: unknown) => {
+        setExpanded((current) => ({
+          ...current,
+          [item.item_id]: {
+            error:
+              error instanceof Error && error.message
+                ? error.message
+                : "Could not load the full item.",
+          },
+        }));
+      });
+  };
 
   const respondToApproval = (
     approval: Approval,
     decision: ApprovalDecision,
   ) => {
+    if (!actionable) {
+      return;
+    }
     void (async () => {
-      const result = await onCommand?.({
-        method: "approval_respond",
-        thread_id: approval.thread_id,
-        approval_id: approval.approval_id,
-        decision,
-      });
-      const message = approvalFailureMessage(result);
-      setApprovalErrors((current) => {
-        if (message === null) {
-          if (!(approval.approval_id in current)) {
-            return current;
+      try {
+        const result = await onCommand?.({
+          method: "approval_respond",
+          thread_id: approval.thread_id,
+          approval_id: approval.approval_id,
+          decision,
+        });
+        const message = approvalFailureMessage(result);
+        setApprovalErrors((current) => {
+          if (message === null) {
+            if (!(approval.approval_id in current)) {
+              return current;
+            }
+            const next = { ...current };
+            delete next[approval.approval_id];
+            return next;
           }
-          const next = { ...current };
-          delete next[approval.approval_id];
-          return next;
-        }
-        return { ...current, [approval.approval_id]: message };
-      });
+          return { ...current, [approval.approval_id]: message };
+        });
+      } catch (error) {
+        setApprovalErrors((current) => ({
+          ...current,
+          [approval.approval_id]:
+            error instanceof Error && error.message
+              ? error.message
+              : "The decision could not be sent.",
+        }));
+      }
     })();
   };
 
   const sendSteer = () => {
     const text = draft.trim();
-    if (!text) {
+    if (!text || !actionable || !run?.capabilities.steer) {
       return;
     }
     setDraft("");
+    if (textareaRef.current) {
+      textareaRef.current.style.height = "auto";
+    }
     void onCommand?.({
       method: "subagent_steer",
       thread_id: threadId,
@@ -342,6 +554,9 @@ export function SubagentPanel({
   };
 
   const cancelRun = () => {
+    if (!actionable || !run?.capabilities.cancel) {
+      return;
+    }
     void onCommand?.({
       method: "subagent_cancel",
       thread_id: threadId,
@@ -349,263 +564,407 @@ export function SubagentPanel({
     });
   };
 
-  /** Expands a truncated item through the host's blob reader. */
-  const expandItem = (item: SubagentItem) => {
-    const sha256 = item.blob_sha256;
-    if (!sha256 || expanded[item.item_id]?.text !== undefined) {
-      return;
-    }
-    setExpanded((current) => ({
-      ...current,
-      [item.item_id]: { loading: true },
-    }));
-    void (async () => {
-      try {
-        if (!onGetBlob) {
-          throw new Error("The full child text is unavailable here.");
-        }
-        const blob = await onGetBlob(sha256);
-        const text = await blob.text();
-        setExpanded((current) => ({
-          ...current,
-          [item.item_id]: { text },
-        }));
-      } catch (error) {
-        setExpanded((current) => ({
-          ...current,
-          [item.item_id]: {
-            error:
-              error instanceof Error && error.message
-                ? error.message
-                : "The full child text could not be read.",
-          },
-        }));
-      }
-    })();
-  };
+  const workspaceFileFetcher =
+    onGetWorkspaceFile && workspace?.workspace_id
+      ? (path: string) => onGetWorkspaceFile(workspace.workspace_id, path)
+      : undefined;
+  const openDiffPath = onOpenDiff
+    ? (path: string) => onOpenDiff(path)
+    : undefined;
+  const canSendSteer = Boolean(draft.trim());
 
   return (
-    <div
-      data-subagent-view={subagentId}
-      className="flex min-h-0 min-w-0 flex-1 flex-col"
+    <FilePreviewProvider
+      fetcher={workspaceFileFetcher}
+      workspaceRoot={workspace?.worktree_path ?? null}
+      onOpenFile={onOpenFile}
     >
-      <div className="flex min-w-0 flex-wrap items-center gap-2 border-b border-border px-4 py-2">
-        {!embedded && onClose ? (
-          <Button
-            size="sm"
-            variant="ghost"
-            aria-label="Back to thread timeline"
-            onClick={onClose}
-          >
-            <ArrowLeft aria-hidden="true" className="size-3.5" />
-            Back
-          </Button>
-        ) : null}
-        <AgentLogo
-          providerId={run?.provider ?? ""}
-          className="size-4 shrink-0 text-muted-foreground"
-        />
-        <span className="min-w-0 flex-1 truncate text-sm font-semibold">
-          {run?.title.trim() || subagentId}
-        </span>
-        {run ? <SubagentStatusDot run={run} /> : null}
-        {run ? (
-          <Badge tone={active ? "info" : "neutral"}>
-            {run.status === "running"
-              ? "Running"
-              : run.status === "completed"
-                ? "Completed"
-                : run.status === "failed"
-                  ? "Failed"
-                  : run.status === "cancelled"
-                    ? "Stopped"
-                    : "Unknown"}
-          </Badge>
-        ) : null}
-        <span data-subagent-elapsed className="text-xs text-muted-foreground">
-          {run ? formatElapsed(run.started_at, run.finished_at) : "0s"}
-        </span>
-      </div>
+      <div
+        data-subagent-view={subagentId}
+        className="flex min-h-0 min-w-0 flex-1 flex-col"
+      >
+        <div className="flex min-w-0 flex-wrap items-center gap-2 border-b border-border px-4 py-2">
+          {!embedded && onClose ? (
+            <Button
+              size="sm"
+              variant="ghost"
+              aria-label="Back to thread"
+              onClick={onClose}
+            >
+              <ArrowLeft aria-hidden="true" className="size-3.5" />
+              Back
+            </Button>
+          ) : null}
+          {run?.provider ? (
+            <AgentLogo providerId={run.provider} className="size-4 shrink-0" />
+          ) : null}
+          <h2 className="min-w-0 flex-1 truncate text-sm font-semibold text-foreground">
+            {run?.title || subagentId}
+          </h2>
+          {run?.model ? (
+            <span className="hidden max-w-44 truncate font-mono text-2xs text-muted-foreground sm:inline">
+              {run.model}
+            </span>
+          ) : null}
+          {run ? <SubagentStatusDot run={run} /> : null}
+          {run ? (
+            <Badge
+              tone={
+                run.status === "completed"
+                  ? "success"
+                  : run.status === "failed"
+                    ? "danger"
+                    : run.status === "cancelled"
+                      ? "warning"
+                      : "info"
+              }
+            >
+              {run.status === "running"
+                ? "Running"
+                : run.status === "completed"
+                  ? "Completed"
+                  : run.status === "failed"
+                    ? "Failed"
+                    : run.status === "cancelled"
+                      ? "Stopped"
+                      : "Unknown"}
+            </Badge>
+          ) : null}
+          <span data-subagent-elapsed className="text-xs text-muted-foreground">
+            {run ? formatElapsed(run.started_at, run.finished_at) : "0s"}
+          </span>
+        </div>
 
-      {loadError ? (
-        <p role="alert" className="mx-4 mt-2 text-xs text-danger">
-          {loadError}
-        </p>
-      ) : null}
-      {!nativeEvents ? (
-        <p className="mx-4 mt-2 rounded-md border border-border bg-surface-muted px-2 py-1 text-xs text-muted-foreground">
-          Read-only run: this provider does not stream child events, so only the
-          launch record and final result are available.
-        </p>
-      ) : ended ? (
-        <p className="mx-4 mt-2 rounded-md border border-border bg-surface-muted px-2 py-1 text-xs text-muted-foreground">
-          This run has ended and is no longer actionable.
-        </p>
-      ) : !childApproval ? (
-        <p className="mx-4 mt-2 rounded-md border border-border bg-surface-muted px-2 py-1 text-xs text-muted-foreground">
-          No child approval is available for this run.
-        </p>
-      ) : null}
+        {loadError ? (
+          <p role="alert" className="mx-4 mt-2 text-xs text-danger">
+            {loadError}
+          </p>
+        ) : null}
+        {!nativeEvents ? (
+          <p className="mx-4 mt-2 rounded-md border border-border bg-surface-muted px-2 py-1 text-xs text-muted-foreground">
+            Read-only run: this provider does not stream child events, so only
+            the launch record and final result are available.
+          </p>
+        ) : ended ? (
+          <p className="mx-4 mt-2 rounded-md border border-border bg-surface-muted px-2 py-1 text-xs text-muted-foreground">
+            This run has ended and is no longer actionable.
+          </p>
+        ) : !childApproval ? (
+          <p className="mx-4 mt-2 rounded-md border border-border bg-surface-muted px-2 py-1 text-xs text-muted-foreground">
+            No child approval is available for this run.
+          </p>
+        ) : null}
 
-      {childApprovals.length > 0 ? (
-        <div className="mx-4 mt-2 flex flex-col gap-1.5">
-          {childApprovals
-            .filter((approval) => approval.status !== "pending" || actionable)
-            .map((approval) =>
-              approval.status === "pending" ? (
-                approval.kind === "user_input_question" ? (
-                  <QuestionnaireCard
+        <div
+          ref={scrollRef}
+          data-testid={
+            embedded ? "subagent-tab-scroll" : "virtual-timeline-scroll"
+          }
+          data-primary-scroll={embedded ? undefined : "true"}
+          className="min-h-0 flex-1 overflow-y-auto overscroll-y-none px-3 py-3 sm:px-4"
+          onScroll={followLatestOnScroll}
+        >
+          <div className="mx-auto flex w-full max-w-3xl flex-col gap-3">
+            {promptText ? (
+              <div data-subagent-prompt className="flex flex-col">
+                <MessageBubble
+                  author="user"
+                  text={promptText}
+                  timestamp={run?.started_at ?? null}
+                />
+              </div>
+            ) : null}
+
+            {segments.length === 0 ? (
+              run?.result_preview && ended ? (
+                <MessageBubble
+                  author="assistant"
+                  text={run.result_preview}
+                  enhanceCompletionReport
+                  timestamp={run.finished_at ?? run.started_at}
+                  getBlob={onGetBlob}
+                  onOpenFile={onOpenFile}
+                  onOpenDiff={openDiffPath}
+                  onOpenBlob={onOpenBlob}
+                />
+              ) : !promptText ? (
+                <p className="py-4 text-xs text-muted-foreground">
+                  No child evidence yet.
+                </p>
+              ) : null
+            ) : (
+              <div
+                className="relative w-full"
+                style={{ height: `${totalSize}px` }}
+              >
+                {mountedItems.map((row) => {
+                  const segment = segments[row.index];
+                  if (!segment) {
+                    return null;
+                  }
+                  const expansion = expanded[segment.item.item_id];
+                  const expand = () => expandItem(segment.item);
+                  const isLiveLastReasoning =
+                    isRunning &&
+                    segment.kind === "reasoning" &&
+                    row.index === segments.length - 1;
+                  return (
+                    <div
+                      key={segment.key}
+                      data-subagent-item
+                      data-subagent-segment={segment.kind}
+                      data-index={row.index}
+                      ref={virtualizer.measureElement}
+                      className="absolute top-0 left-0 w-full py-1"
+                      style={{ transform: `translateY(${row.start}px)` }}
+                    >
+                      {segment.kind === "user" ? (
+                        <div className="flex flex-col py-1">
+                          <MessageBubble
+                            author="user"
+                            text={expansion?.text ?? segment.text}
+                            timestamp={segment.item.created_at}
+                          />
+                        </div>
+                      ) : segment.kind === "message" ? (
+                        <div className="min-w-0">
+                          <MessageBubble
+                            author="assistant"
+                            text={expansion?.text ?? segment.text}
+                            enhanceCompletionReport={
+                              row.index === lastMessageIndex
+                            }
+                            timestamp={segment.item.created_at}
+                            getBlob={onGetBlob}
+                            onOpenFile={onOpenFile}
+                            onOpenDiff={openDiffPath}
+                            onOpenBlob={onOpenBlob}
+                          />
+                          <TruncationControl
+                            truncated={segment.item.text_truncated}
+                            digest={segment.item.blob_sha256}
+                            expansion={expansion}
+                            onExpand={expand}
+                          />
+                        </div>
+                      ) : segment.kind === "reasoning" ? (
+                        <div className="min-w-0">
+                          <ThoughtRow
+                            variant="timeline"
+                            live={isLiveLastReasoning}
+                            timestamp={segment.item.created_at}
+                            reasoning={expansion?.text ?? segment.text}
+                          />
+                          <TruncationControl
+                            truncated={segment.item.text_truncated}
+                            digest={segment.item.blob_sha256}
+                            expansion={expansion}
+                            onExpand={expand}
+                          />
+                        </div>
+                      ) : segment.kind === "tool" ? (
+                        <ToolSegmentRow
+                          segment={segment}
+                          expansion={expansion}
+                          onExpand={expand}
+                          getBlob={onGetBlob}
+                          onOpenDiff={openDiffPath}
+                          onOpenFile={onOpenFile}
+                          onOpenBlob={onOpenBlob}
+                        />
+                      ) : (
+                        <div className="rounded-md border border-border bg-surface-muted px-2 py-1">
+                          <span className="text-[0.7rem] font-medium tracking-wide text-muted-foreground uppercase">
+                            {segment.item.kind}
+                          </span>
+                          <p className="mt-0.5 text-xs whitespace-pre-wrap break-words text-foreground">
+                            {expansion?.text ?? segment.item.text}
+                          </p>
+                          <TruncationControl
+                            truncated={segment.item.text_truncated}
+                            digest={segment.item.blob_sha256}
+                            expansion={expansion}
+                            onExpand={expand}
+                          />
+                        </div>
+                      )}
+                    </div>
+                  );
+                })}
+              </div>
+            )}
+
+            {resolvedChildQuestions.length > 0 ? (
+              <div className="flex flex-col gap-1.5">
+                {resolvedChildQuestions.map((approval) => {
+                  const payload = buildResolvedQuestionPayload(approval);
+                  return payload ? (
+                    <UserInputAnsweredRow
+                      key={approval.approval_id}
+                      payload={payload}
+                      timestamp={approval.resolved_at ?? approval.created_at}
+                    />
+                  ) : (
+                    <p
+                      key={approval.approval_id}
+                      className="rounded-md border border-border bg-surface-muted px-2 py-1 text-xs text-muted-foreground"
+                    >
+                      {approval.approval_id} · {approval.status}
+                    </p>
+                  );
+                })}
+              </div>
+            ) : null}
+
+            {pendingChildQuestions.length > 0 ? (
+              <div className="flex flex-col gap-1.5">
+                {pendingChildQuestions.map((approval) => (
+                  <UserInputPendingRow
                     key={approval.approval_id}
                     approval={approval}
+                    onFocusPanel={focusPendingQuestion}
+                  />
+                ))}
+              </div>
+            ) : null}
+
+            {childToolApprovals.length > 0 ? (
+              <div className="flex flex-col gap-1.5">
+                {childToolApprovals.map((approval) =>
+                  approval.status === "pending" ? (
+                    <ApprovalCard
+                      key={approval.approval_id}
+                      approval={approval}
+                      error={approvalErrors[approval.approval_id] ?? null}
+                      onRespond={(outcome: ApprovalOutcome) =>
+                        respondToApproval(approval, {
+                          outcome,
+                          modified_input: null,
+                          answer: null,
+                        })
+                      }
+                    />
+                  ) : (
+                    <p
+                      key={approval.approval_id}
+                      className="rounded-md border border-border bg-surface-muted px-2 py-1 text-xs text-muted-foreground"
+                    >
+                      {approval.approval_id} · {approval.status}
+                    </p>
+                  ),
+                )}
+              </div>
+            ) : null}
+
+            {changedFiles.length > 0 ? (
+              <ChangedFilesSummaryCard
+                files={changedFiles}
+                onOpenDiff={onOpenDiff}
+              />
+            ) : null}
+          </div>
+        </div>
+
+        {actionable &&
+        (pendingChildQuestions.length > 0 ||
+          run?.capabilities.steer ||
+          run?.capabilities.cancel) ? (
+          <div className="shrink-0 px-3 pt-2 pb-3 sm:px-4">
+            {pendingChildQuestions.length > 0 ? (
+              <div ref={pendingQuestionContainerRef}>
+                {pendingChildQuestions.map((approval) => (
+                  <PendingQuestionPanel
+                    key={approval.approval_id}
+                    approval={approval}
+                    error={approvalErrors[approval.approval_id] ?? null}
                     onRespond={(decision) =>
                       respondToApproval(approval, decision)
                     }
                   />
-                ) : (
-                  <ApprovalCard
-                    key={approval.approval_id}
-                    approval={approval}
-                    error={approvalErrors[approval.approval_id] ?? null}
-                    onRespond={(outcome: ApprovalOutcome) =>
-                      respondToApproval(approval, {
-                        outcome,
-                        modified_input: null,
-                        answer: null,
-                      })
-                    }
+                ))}
+              </div>
+            ) : null}
+
+            {run?.capabilities.steer || run?.capabilities.cancel ? (
+              <form
+                className="mx-auto flex w-full max-w-3xl flex-col rounded-2xl border border-border/80 bg-surface-raised/95 px-3 py-2 shadow-sm transition-colors focus-within:border-border-strong"
+                onSubmit={(event) => {
+                  event.preventDefault();
+                  sendSteer();
+                }}
+              >
+                {run?.capabilities.steer ? (
+                  <textarea
+                    ref={textareaRef}
+                    rows={1}
+                    aria-label="Steer subagent"
+                    placeholder="Steer this subagent…"
+                    value={draft}
+                    onChange={(event) => {
+                      setDraft(event.target.value);
+                      event.currentTarget.style.height = "auto";
+                      event.currentTarget.style.height = `${Math.min(
+                        event.currentTarget.scrollHeight,
+                        160,
+                      )}px`;
+                    }}
+                    onKeyDown={(event) => {
+                      if (
+                        event.key === "Enter" &&
+                        !event.shiftKey &&
+                        !event.nativeEvent.isComposing
+                      ) {
+                        event.preventDefault();
+                        sendSteer();
+                      }
+                    }}
+                    className="max-h-40 min-h-7 w-full resize-none bg-transparent py-1 text-sm leading-relaxed text-foreground placeholder:text-muted-foreground/75 focus:outline-none"
                   />
-                )
-              ) : (
-                <p
-                  key={approval.approval_id}
-                  className="rounded-md border border-border bg-surface-muted px-2 py-1 text-xs text-muted-foreground"
-                >
-                  {approval.approval_id} · {approval.status}
-                </p>
-              ),
-            )}
-        </div>
-      ) : null}
-
-      <div
-        ref={scrollRef}
-        data-testid={
-          embedded ? "subagent-tab-scroll" : "virtual-timeline-scroll"
-        }
-        data-primary-scroll={embedded ? undefined : "true"}
-        className="min-h-0 flex-1 overflow-y-auto overscroll-y-none px-4 py-2"
-        onScroll={followLatestOnScroll}
-      >
-        {segments.length === 0 ? (
-          <p className="py-4 text-xs text-muted-foreground">
-            No child evidence yet.
-          </p>
-        ) : (
-          <div className="relative w-full" style={{ height: `${totalSize}px` }}>
-            {mountedItems.map((row) => {
-              const segment = segments[row.index];
-              if (!segment) {
-                return null;
-              }
-              const expansion = expanded[segment.key];
-              const expand = () => expandItem(segment.item);
-              return (
-                <div
-                  key={segment.key}
-                  data-subagent-item
-                  data-subagent-segment={segment.kind}
-                  data-index={row.index}
-                  ref={virtualizer.measureElement}
-                  className="absolute top-0 left-0 w-full py-1"
-                  style={{ transform: `translateY(${row.start}px)` }}
-                >
-                  {segment.kind === "message" ? (
-                    <div className="min-w-0">
-                      <MarkdownText
-                        text={expansion?.text ?? segment.text}
-                        enhanceCompletionReport
-                        className="text-[13px] leading-relaxed text-foreground"
-                      />
-                      <TruncationControl
-                        truncated={segment.item.text_truncated}
-                        digest={segment.item.blob_sha256}
-                        expansion={expansion}
-                        onExpand={expand}
-                      />
-                    </div>
-                  ) : segment.kind === "reasoning" ? (
-                    <div className="min-w-0">
-                      <ThoughtRow reasoning={expansion?.text ?? segment.text} />
-                      <TruncationControl
-                        truncated={segment.item.text_truncated}
-                        digest={segment.item.blob_sha256}
-                        expansion={expansion}
-                        onExpand={expand}
-                      />
-                    </div>
-                  ) : segment.kind === "tool" ? (
-                    <ToolSegmentRow
-                      segment={segment}
-                      expansion={expansion}
-                      onExpand={expand}
-                    />
-                  ) : (
-                    <div className="rounded-md border border-border bg-surface-muted px-2 py-1">
-                      <span className="text-[0.7rem] font-medium tracking-wide text-muted-foreground uppercase">
-                        {segment.item.kind}
-                      </span>
-                      <p className="mt-0.5 text-xs whitespace-pre-wrap break-words text-foreground">
-                        {expansion?.text ?? segment.item.text}
-                      </p>
-                      <TruncationControl
-                        truncated={segment.item.text_truncated}
-                        digest={segment.item.blob_sha256}
-                        expansion={expansion}
-                        onExpand={expand}
-                      />
-                    </div>
-                  )}
+                ) : null}
+                <div className="flex items-center justify-between gap-2 pt-1">
+                  <span className="truncate text-2xs text-muted-foreground/75">
+                    {run?.capabilities.steer
+                      ? "Enter to steer · Shift+Enter for newline"
+                      : "Subagent is running"}
+                  </span>
+                  <div className="flex shrink-0 items-center gap-1.5">
+                    {run?.capabilities.cancel ? (
+                      <button
+                        type="button"
+                        aria-label="Cancel subagent"
+                        title="Stop subagent"
+                        onClick={cancelRun}
+                        className="inline-flex size-7 items-center justify-center rounded-full bg-danger/90 text-white transition-colors hover:bg-danger focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-focus"
+                      >
+                        <Square
+                          aria-hidden="true"
+                          className="size-3 fill-current"
+                        />
+                      </button>
+                    ) : null}
+                    {run?.capabilities.steer ? (
+                      <button
+                        type="submit"
+                        aria-label="Send steer"
+                        title="Send steer"
+                        disabled={!canSendSteer}
+                        className={cn(
+                          "inline-flex size-7 items-center justify-center rounded-full transition-colors focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-focus",
+                          canSendSteer
+                            ? "bg-foreground text-background hover:bg-foreground/90"
+                            : "bg-surface-muted text-muted-foreground/60",
+                        )}
+                      >
+                        <ArrowUp aria-hidden="true" className="size-3.5" />
+                      </button>
+                    ) : null}
+                  </div>
                 </div>
-              );
-            })}
+              </form>
+            ) : null}
           </div>
-        )}
+        ) : null}
       </div>
-
-      {actionable && (run?.capabilities.steer || run?.capabilities.cancel) ? (
-        <div className="flex shrink-0 flex-wrap items-center gap-2 border-t border-border px-4 py-2">
-          {run?.capabilities.steer ? (
-            <form
-              className="flex min-w-0 flex-1 items-center gap-2"
-              onSubmit={(event) => {
-                event.preventDefault();
-                sendSteer();
-              }}
-            >
-              <input
-                aria-label="Steer subagent"
-                placeholder="Steer this subagent"
-                value={draft}
-                onChange={(event) => setDraft(event.target.value)}
-                className="h-8 min-w-0 flex-1 rounded-md border border-border bg-surface px-2 text-xs text-foreground focus-visible:border-accent focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-focus"
-              />
-              <Button size="sm" type="submit" aria-label="Send steer">
-                Steer
-              </Button>
-            </form>
-          ) : null}
-          {run?.capabilities.cancel ? (
-            <Button
-              size="sm"
-              variant="outline"
-              aria-label="Cancel subagent"
-              onClick={cancelRun}
-            >
-              Cancel
-            </Button>
-          ) : null}
-        </div>
-      ) : null}
-    </div>
+    </FilePreviewProvider>
   );
 }

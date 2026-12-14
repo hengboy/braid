@@ -1094,6 +1094,11 @@ export function ThreadWorkspace({
                   onCommand={onCommand}
                   onLoadHistory={onLoadSubagentHistory}
                   onGetBlob={onGetBlob}
+                  workspace={workspace}
+                  onGetWorkspaceFile={onGetWorkspaceFile}
+                  onOpenFile={onOpenFile}
+                  onOpenDiff={onOpenDiff}
+                  onOpenBlob={onOpenBlob}
                 />
               ) : turns.length === 0 &&
                 !hot &&

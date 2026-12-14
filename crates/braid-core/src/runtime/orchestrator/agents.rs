@@ -744,15 +744,31 @@ impl Actor {
         {
             Some(preview)
         } else if status == SubagentStatus::Completed {
-            let rows = sqlx::query_scalar::<_, String>(
-                "SELECT text FROM proj_subagent_items \
-                 WHERE subagent_id = ? AND kind = 'message' \
-                 ORDER BY ordinal ASC",
+            let rows: Vec<(String, String)> = sqlx::query_as(
+                "SELECT kind, text FROM proj_subagent_items \
+                 WHERE subagent_id = ? \
+                 ORDER BY ordinal ASC, sequence ASC",
             )
             .bind(subagent_id)
             .fetch_all(&mut *transaction)
             .await?;
-            let joined = rows.concat();
+            let mut joined = String::new();
+            let mut prev_was_message = false;
+            for (kind, text) in rows {
+                if kind == "message" {
+                    if !joined.is_empty()
+                        && !prev_was_message
+                        && !joined.ends_with('\n')
+                        && !text.starts_with('\n')
+                    {
+                        joined.push_str("\n\n");
+                    }
+                    joined.push_str(&text);
+                    prev_was_message = true;
+                } else {
+                    prev_was_message = false;
+                }
+            }
             let trimmed = joined.trim();
             if trimmed.is_empty() {
                 None

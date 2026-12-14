@@ -368,7 +368,7 @@ function questionPromptFromInput(
   return text ? (text.length > 72 ? `${text.slice(0, 72)}…` : text) : null;
 }
 
-function entryTitle(
+export function entryTitle(
   tool: ToolCallProgress,
   workspaceRoot?: string | null,
 ): string {
@@ -466,7 +466,7 @@ function entryTitle(
  * One-line secondary brief for every tool category so rows never collapse to
  * bare tool names like `read` / `grep` / `skill`.
  */
-function entryDetail(
+export function entryDetail(
   tool: ToolCallProgress,
   workspaceRoot?: string | null,
 ): string | null {
@@ -625,7 +625,7 @@ function liveActivityLabel(tools: ToolCallProgress[]): string | null {
   return toolActivityLabel(newest(running.length > 0 ? running : tools));
 }
 
-function ToolCategoryIcon({
+export function ToolCategoryIcon({
   category,
   status,
 }: {
@@ -670,7 +670,7 @@ function ToolCategoryIcon({
   }
 }
 
-function fileDiffTotals(
+export function fileDiffTotals(
   tool: ToolCallProgress,
   workspaceRoot?: string | null,
 ): { additions: number; deletions: number } | null {

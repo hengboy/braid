@@ -275,6 +275,7 @@ wire_enum! {
     /// Kind of evidence one subagent item carries.
     #[ts(export_to = "../../packages/protocol-ts/src/domain.d.ts")]
     SubagentItemKind {
+        User => "user",
         Message => "message",
         Reasoning => "reasoning",
         Tool => "tool",
@@ -729,6 +730,9 @@ pub struct SubagentSummary {
     pub provider: String,
     pub model: String,
     pub title: String,
+    #[serde(default)]
+    #[ts(optional = nullable)]
+    pub prompt: Option<String>,
     pub status: SubagentStatus,
     #[serde(default)]
     #[ts(optional = nullable)]
@@ -758,6 +762,23 @@ impl From<SubagentRun> for SubagentSummary {
             provider: run.provider,
             model: run.model,
             title: run.title,
+            prompt: {
+                let trimmed = run.prompt.trim();
+                if trimmed.is_empty() {
+                    None
+                } else {
+                    const MAX_PROMPT_BYTES: usize = 4096;
+                    if trimmed.len() <= MAX_PROMPT_BYTES {
+                        Some(trimmed.to_owned())
+                    } else {
+                        let mut end = MAX_PROMPT_BYTES;
+                        while end > 0 && !trimmed.is_char_boundary(end) {
+                            end -= 1;
+                        }
+                        Some(format!("{}…", &trimmed[..end]))
+                    }
+                }
+            },
             status: run.status,
             progress: run.progress,
             result_preview: run.result_preview,

@@ -202,7 +202,7 @@ export type SubagentItem = { item_id: string, ordinal: number, sequence: number,
 /**
  * Kind of evidence one subagent item carries.
  */
-export type SubagentItemKind = "message" | "reasoning" | "tool" | "unknown";
+export type SubagentItemKind = "user" | "message" | "reasoning" | "tool" | "unknown";
 
 /**
  * One provider-native subagent run attached to a parent thread and turn.
@@ -217,7 +217,7 @@ export type SubagentStatus = "running" | "completed" | "failed" | "cancelled" | 
 /**
  * The bounded run summary carried by a parent thread snapshot.
  */
-export type SubagentSummary = { subagent_id: string, thread_id: string, parent_turn_id?: string | null, parent_tool_call_id?: string | null, provider: string, model: string, title: string, status: SubagentStatus, progress?: string | null, result_preview?: string | null, error_code?: string | null, started_at: number, finished_at?: number | null, capabilities: SubagentCapabilities, item_count: number, last_sequence: number, };
+export type SubagentSummary = { subagent_id: string, thread_id: string, parent_turn_id?: string | null, parent_tool_call_id?: string | null, provider: string, model: string, title: string, prompt?: string | null, status: SubagentStatus, progress?: string | null, result_preview?: string | null, error_code?: string | null, started_at: number, finished_at?: number | null, capabilities: SubagentCapabilities, item_count: number, last_sequence: number, };
 
 /**
  * A durable conversation that outlives any single agent subprocess.

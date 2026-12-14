@@ -117,14 +117,16 @@ describe("subagent panel rendering", () => {
 
     const thought = thoughts[0] as HTMLDetailsElement;
     expect(thought.open).toBe(false);
-    // A closed native disclosure keeps its body mounted but hidden, so the
-    // reader never sees the joined sentence until they open the thought.
-    const body = thought.querySelector(".chat-markdown");
-    expect(body?.textContent).toBe("Let me check the reasoning here.");
-    expect(body).not.toBeVisible();
+    // Collapsed timeline-variant thoughts show a single-line preview and mount
+    // their Markdown body on demand when expanded.
+    expect(thought.querySelector("summary")?.textContent).toContain(
+      "Let me check the reasoning here.",
+    );
+    expect(thought.querySelector(".chat-markdown")).toBeNull();
 
     await user.click(thought.querySelector("summary") as HTMLElement);
     await waitFor(() => expect(thought.open).toBe(true));
+    const body = thought.querySelector(".chat-markdown");
     expect(body).toBeVisible();
     expect(body?.textContent).toBe("Let me check the reasoning here.");
   });
@@ -141,7 +143,7 @@ describe("subagent panel rendering", () => {
     expect(container.querySelector(".whitespace-pre-wrap")).toBeNull();
   });
 
-  it("renders a tool item as one name row that expands to its raw text", async () => {
+  it("renders a tool item with semantic summary and expands the shared ToolCallInspector", async () => {
     const user = userEvent.setup();
     const { container } = renderPanel([
       item({ item_id: "m1", ordinal: 0, sequence: 1, text: "Before the tool" }),
@@ -161,20 +163,17 @@ describe("subagent panel rendering", () => {
     expect(
       rows.map((row) => row.getAttribute("data-subagent-segment")),
     ).toEqual(["message", "tool", "message"]);
-    expect(rows[0]?.textContent).toBe("Before the tool");
-    expect(rows[2]?.textContent).toBe("After the tool");
+    expect(rows[0]?.textContent).toContain("Before the tool");
+    expect(rows[2]?.textContent).toContain("After the tool");
 
-    const toggle = screen.getByRole("button", { name: /bash/ });
+    const toggle = screen.getByRole("button", { name: /ls -la/ });
     expect(toggle).toHaveAttribute("aria-expanded", "false");
-    expect(toggle.textContent).toContain("bash");
     expect(toggle.textContent).toContain("ls -la");
     expect(container.querySelector("pre")).toBeNull();
 
     await user.click(toggle);
     expect(toggle).toHaveAttribute("aria-expanded", "true");
-    expect(container.querySelector("pre")?.textContent).toBe(
-      'bash {"command":"ls -la"}',
-    );
+    expect(container.querySelector("pre")?.textContent).toContain("ls -la");
   });
 
   it("keeps a host-truncated message as its own blob-expandable segment", async () => {
@@ -255,7 +254,7 @@ describe("subagent panel rendering", () => {
     ]);
     const texts = rows.map((row) => row.textContent ?? "");
     expect(texts[0]).toContain("first thought");
-    expect(texts[1]).toContain("bash");
+    expect(texts[1]).toContain("ls");
     expect(texts[2]).toContain("second thought");
     expect(texts[3]).toContain("tail note");
   });
@@ -301,5 +300,120 @@ describe("subagent panel rendering", () => {
     );
     expect(container.querySelector("[data-running-marker]")).toBeNull();
     expect(container.querySelector("[data-subagent-status]")).not.toBeNull();
+  });
+
+  it("aligns child conversation layout with main thread: prompt bubble, follow-up user bubble, edit diff, and pending question flow", async () => {
+    const user = userEvent.setup();
+    const onCommand = vi.fn(async () => undefined);
+    const pendingQuestion = {
+      approval_id: "child-q-1",
+      thread_id: THREAD_ID,
+      turn_id: "turn-1",
+      subagent_id: SUBAGENT_ID,
+      kind: "user_input_question" as const,
+      status: "pending" as const,
+      request: {
+        tool_name: null,
+        command: null,
+        payload: {
+          questions: [
+            {
+              id: "q1",
+              text: "Keep strict types?",
+              options: [{ label: "Yes, strict", value: "strict" }],
+            },
+          ],
+        },
+      },
+      decision: null,
+      resolved_by_client: null,
+      created_at: 1_700_000_005_000,
+      resolved_at: null,
+    };
+
+    const { container } = render(
+      <SubagentPanel
+        threadId={THREAD_ID}
+        subagentId={SUBAGENT_ID}
+        run={run({
+          status: "running",
+          prompt: "Inspect `src/greeting.ts` and suggest a banner.",
+          item_count: 3,
+          last_sequence: 3,
+          capabilities: {
+            native_child_events: true,
+            steer: true,
+            cancel: true,
+            child_approval: true,
+            session_fork: false,
+          },
+        })}
+        items={[
+          item({
+            item_id: "t-edit",
+            ordinal: 0,
+            sequence: 1,
+            kind: "tool",
+            text: `edit ${JSON.stringify({
+              file_path: "src/greeting.ts",
+              oldString: "return 'hi';",
+              newString: "return 'hello';",
+            })}`,
+          }),
+          item({
+            item_id: "u-steer",
+            ordinal: 1,
+            sequence: 2,
+            kind: "user",
+            text: "Also check `src/config.ts`.",
+          }),
+          item({
+            item_id: "m-reply",
+            ordinal: 2,
+            sequence: 3,
+            kind: "message",
+            text: "Checking `src/config.ts` next.",
+          }),
+        ]}
+        approvals={[pendingQuestion]}
+        onCommand={onCommand}
+      />,
+    );
+
+    // Initial launch prompt renders as a right-aligned user bubble.
+    const promptEl = container.querySelector("[data-subagent-prompt]");
+    expect(promptEl).not.toBeNull();
+    expect(
+      promptEl?.querySelector('[data-message-author="user"]'),
+    ).not.toBeNull();
+    expect(promptEl?.textContent).toContain("src/greeting.ts");
+
+    // Follow-up steer user item renders as its own user bubble.
+    expect(
+      container.querySelectorAll('[data-message-author="user"]'),
+    ).toHaveLength(2);
+    expect(container.textContent).toContain("Also check src/config.ts.");
+
+    // Pending child question shows both inline waiting row and bottom PendingQuestionPanel.
+    const waitingRow = container.querySelector("[data-user-input-pending]");
+    expect(waitingRow).not.toBeNull();
+    expect(waitingRow?.textContent).toContain("Waiting for your input");
+    expect(container.querySelector("[data-questionnaire]")).not.toBeNull();
+
+    // Edit tool row shows computed +1/-1 and expands inline unified diff.
+    const editBtn = screen.getByRole("button", { name: /Edit greeting\.ts/i });
+    await user.click(editBtn);
+    expect(container.textContent).toContain("-return 'hi';");
+    expect(container.textContent).toContain("+return 'hello';");
+
+    // Composer-style steer textarea submits on Enter.
+    const textarea = screen.getByRole("textbox", { name: "Steer subagent" });
+    await user.type(textarea, "Focus on types{Enter}");
+    expect(onCommand).toHaveBeenCalledWith({
+      method: "subagent_steer",
+      thread_id: THREAD_ID,
+      subagent_id: SUBAGENT_ID,
+      text: "Focus on types",
+    });
   });
 });

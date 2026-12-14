@@ -467,20 +467,30 @@ pub struct TaskLaunch {
     pub prompt: String,
 }
 
+/// Extracts `(tool_call_id, tool_name)` from a `session.tool.input.started` frame so a subsequent
+/// `session.tool.called` frame (which omits `name` in OpenCode v2) can recover its tool name.
+pub fn tool_started_name(frame: &Value) -> Option<(String, String)> {
+    if frame.get("type").and_then(Value::as_str) != Some("session.tool.input.started") {
+        return None;
+    }
+    let data = frame.get("data")?;
+    let id = non_blank(data.get("id"))?.to_owned();
+    let name = non_blank(data.get("name"))?.to_owned();
+    Some((id, name))
+}
+
 /// Reads a parent `session.tool.input.started` or `session.tool.called` frame that launches a child task.
 ///
-/// OpenCode v2 emits `session.tool.input.started` first (without `input`) and `session.tool.called`
-/// next (with full `input.prompt` / `input.description`). Both frames carry the same tool `id` so
-/// the tracker can record the launch on start and enrich its title/prompt once `tool.called` arrives.
-/// A follow-up call names an existing child in `sessionID` and never announces a new session, so it
-/// must not consume a launch slot.
-pub fn task_launch(frame: &Value) -> Option<TaskLaunch> {
+/// OpenCode v2 emits `session.tool.input.started` first (with `name`, without `input`) and
+/// `session.tool.called` next (with `input`, without `name`). Supplying `known_name` from the
+/// earlier `input.started` frame lets `tool.called` enrich the launch with its full prompt/title.
+pub fn task_launch_with_name(frame: &Value, known_name: Option<&str>) -> Option<TaskLaunch> {
     let frame_type = frame.get("type").and_then(Value::as_str)?;
     if frame_type != "session.tool.input.started" && frame_type != "session.tool.called" {
         return None;
     }
     let data = frame.get("data")?;
-    let name = non_blank(data.get("name"))?;
+    let name = non_blank(data.get("name")).or(known_name)?;
     if !name.eq_ignore_ascii_case("task") && !name.eq_ignore_ascii_case("subagent") {
         return None;
     }
@@ -507,18 +517,24 @@ pub fn task_launch(frame: &Value) -> Option<TaskLaunch> {
     })
 }
 
+/// Convenience wrapper without a prior `tool_started_name` lookup.
+pub fn task_launch(frame: &Value) -> Option<TaskLaunch> {
+    task_launch_with_name(frame, None)
+}
+
 /// One child-session frame normalised into a parent-stream item.
 pub struct ChildItem {
     pub kind: SubagentItemKind,
     pub text: String,
 }
 
-/// Reads one child-session frame as a bounded subagent item.
-///
-/// Child text and reasoning deltas become message and reasoning items, and a child tool start
-/// becomes a tool item carrying the provider's tool evidence. Only a frame that names the given
-/// child session is considered, so parent and sibling frames never leak into the child run.
-pub fn child_item(frame: &Value, child_session: &str) -> Option<ChildItem> {
+/// Reads one child-session frame as a bounded subagent item, recovering the tool name recorded at
+/// `session.tool.input.started` when OpenCode v2 emits `session.tool.called` without `data.name`.
+pub fn child_item_with_tool_name(
+    frame: &Value,
+    child_session: &str,
+    known_name: Option<&str>,
+) -> Option<ChildItem> {
     if frame.get("data")?.get("sessionID").and_then(Value::as_str) != Some(child_session) {
         return None;
     }
@@ -531,9 +547,9 @@ pub fn child_item(frame: &Value, child_session: &str) -> Option<ChildItem> {
             kind: SubagentItemKind::Message,
             text: non_empty(frame.get("data")?, "delta")?,
         }),
-        "session.tool.input.started" => {
+        "session.tool.called" => {
             let data = frame.get("data")?;
-            let name = non_blank(data.get("name")).unwrap_or("tool");
+            let name = non_blank(data.get("name")).or(known_name).unwrap_or("tool");
             let text = match data.get("input").filter(|input| !input.is_null()) {
                 Some(input) => format!("{name} {input}"),
                 None => name.to_owned(),
@@ -543,8 +559,24 @@ pub fn child_item(frame: &Value, child_session: &str) -> Option<ChildItem> {
                 text,
             })
         }
+        // Older fixtures attached `input` directly on `session.tool.input.started`; real
+        // OpenCode v2 omits `input` here and sends it on `session.tool.called` right after.
+        "session.tool.input.started" => {
+            let data = frame.get("data")?;
+            let input = data.get("input").filter(|input| !input.is_null())?;
+            let name = non_blank(data.get("name")).or(known_name).unwrap_or("tool");
+            Some(ChildItem {
+                kind: SubagentItemKind::Tool,
+                text: format!("{name} {input}"),
+            })
+        }
         _ => None,
     }
+}
+
+/// Convenience wrapper without a prior `tool_started_name` lookup.
+pub fn child_item(frame: &Value, child_session: &str) -> Option<ChildItem> {
+    child_item_with_tool_name(frame, child_session, None)
 }
 
 /// Reads a child-session permission request into the provider-neutral approval shape.
