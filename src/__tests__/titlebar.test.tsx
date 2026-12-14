@@ -231,6 +231,8 @@ describe("macOS titlebar row", () => {
     const bar = hostActionBar(sidebarSync());
     expect(bar).toHaveAttribute("data-tauri-drag-region", "deep");
     expect(hasTrafficLightInset(bar)).toBe(true);
+    // The brand mark anchors the header without becoming a control.
+    expect(bar.querySelector("[data-brand-mark]")).not.toBeNull();
     // AC-003 no host capsule/readiness dot/badge/switcher in header
     expect(within(bar).queryByText("Local Host")).not.toBeInTheDocument();
     expect(

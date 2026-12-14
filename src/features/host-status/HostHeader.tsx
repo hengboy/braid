@@ -1,5 +1,6 @@
 import { ChevronLeft, ChevronRight, PanelLeft, Search } from "lucide-react";
 import { cn } from "@/lib/utils";
+import { BrandMark } from "./BrandMark";
 
 export type HostHeaderProps = {
   /**
@@ -24,10 +25,10 @@ const iconControlClass =
   "inline-flex size-6 shrink-0 items-center justify-center rounded-md text-muted-foreground transition-colors hover:bg-surface-muted hover:text-foreground focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-focus disabled:pointer-events-none disabled:opacity-40";
 
 /**
- * Sidebar navigation row. The collapse control leads, the bounded history
- * controls follow, and host status and switching live in the composer. The
- * right edge opens the conversation search dialog instead of carrying a
- * persistent search field; the New Thread toolbar button owns the home action.
+ * Sidebar navigation row. The brand mark anchors the left edge, the collapse
+ * and bounded history controls group on the right, and the search control
+ * stays at the trailing edge; the New Thread toolbar button owns the home
+ * action.
  */
 export function HostHeader({
   macTitlebar = false,
@@ -48,12 +49,13 @@ export function HostHeader({
       data-traffic-light-inset={macTitlebar ? "" : undefined}
       style={macTitlebar ? { paddingLeft: "88px" } : undefined}
     >
+      <BrandMark className="pointer-events-none size-5 shrink-0 select-none text-foreground/90" />
       <button
         type="button"
         aria-label="Collapse sidebar"
         title="Collapse sidebar"
         onClick={onCollapse}
-        className={iconControlClass}
+        className={cn(iconControlClass, "ml-auto")}
       >
         <PanelLeft aria-hidden="true" className="size-4" />
       </button>
@@ -84,7 +86,7 @@ export function HostHeader({
         aria-label="Search threads"
         title="Search threads"
         onClick={onSearch}
-        className={cn(iconControlClass, "ml-auto")}
+        className={iconControlClass}
       >
         <Search aria-hidden="true" className="size-4" />
       </button>
