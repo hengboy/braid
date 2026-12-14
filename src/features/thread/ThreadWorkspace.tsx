@@ -73,7 +73,7 @@ export type ThreadWorkspaceProps = {
   workspace?: Workspace | null;
   /**
    * Read-only source of the checkout's live diff totals for the session card;
-   * omitted keeps the card's Changes section hidden.
+   * omitted renders zero totals on a reported Git checkout.
    */
   changesSource?: SessionChangesSource;
   /** Project origin remote URL shown in the session card; absent hides it. */

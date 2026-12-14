@@ -428,6 +428,18 @@ pub(crate) async fn diff(
             ApiError::bad_request(ErrorCode::ValidationFailed, "cursor must be a file offset")
         })?,
     };
+    // The session card only reads the whole-diff totals, so it asks for no patches; the response
+    // then skips one Git invocation per page file and stays small.
+    let include_patches = match query.get("include_patches").map(String::as_str) {
+        None | Some("1" | "true") => true,
+        Some("0" | "false") => false,
+        Some(other) => {
+            return Err(ApiError::bad_request(
+                ErrorCode::ValidationFailed,
+                format!("include_patches must be true or false, got `{other}`"),
+            ));
+        }
+    };
 
     let thread_id = query
         .get("thread_id")
@@ -470,6 +482,7 @@ pub(crate) async fn diff(
         file_path,
         limit,
         cursor,
+        include_patches,
     };
     let page = state.diff.diff(request).await.map_err(git_error)?;
     Ok(Json(page))
@@ -514,6 +527,7 @@ pub(crate) async fn commit_message(
             file_path: None,
             limit: MAX_DIFF_LIMIT,
             cursor: 0,
+            include_patches: true,
         })
         .await
         .map_err(git_error)?;

@@ -36,7 +36,7 @@ const PAGE_LIMIT = 100;
 /** Bound on followed pages so a misbehaving host cannot loop forever. */
 const MAX_PAGES = 20;
 /** Delay that folds a burst of file-change events into one diff read. */
-const REFRESH_DELAY_MS = 500;
+const REFRESH_DELAY_MS = 200;
 
 function noopSubscribe() {
   return () => {};
@@ -51,13 +51,15 @@ export const sessionStandaloneClient = new QueryClient();
 /**
  * Read-only uncommitted totals of the conversation's checkout. The live diff
  * compares the worktree with `HEAD`, untracked files included, so a parent and
- * its subagents both count with no per-agent attribution. One diff page carries
- * the host-reported whole-diff totals, so the card reads a single page; only
- * when an older host omits them does it fall back to following pages. It stays
- * disabled unless the workspace is an active Git checkout with a diff reader,
- * and refreshes on the host's file-change signal so a burst of writes costs one
- * request. A failed read yields `null`, which hides the section instead of
- * surfacing an error.
+ * its subagents both count with no per-agent attribution. The card only needs
+ * the whole-diff totals, so every read asks for no patches: the host then skips
+ * one Git invocation per page file and the response stays a few kilobytes. One
+ * diff page carries the host-reported whole-diff totals, so the card reads a
+ * single page; only when an older host omits them does it fall back to
+ * following pages. It stays disabled unless the workspace is an active Git
+ * checkout with a diff reader, and refreshes on the host's file-change signal
+ * so a burst of writes costs one request. A failed read yields `null`, which
+ * the card shows as zero instead of surfacing an error.
  */
 export function useSessionChanges({
   source,
@@ -106,6 +108,7 @@ export function useSessionChanges({
         let response = await getDiff(projectId, {
           workspace_id: workspaceId,
           limit: PAGE_LIMIT,
+          include_patches: false,
         });
         // The host totals the whole diff on every page, so one page suffices
         // even past the page-following bound. An older host omits them.
@@ -136,6 +139,7 @@ export function useSessionChanges({
             workspace_id: workspaceId,
             limit: PAGE_LIMIT,
             cursor,
+            include_patches: false,
           });
         }
         return { files, additions, deletions };

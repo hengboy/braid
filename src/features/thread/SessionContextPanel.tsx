@@ -28,8 +28,9 @@ export type SessionContextPanelProps = {
   /** Checkout the selected thread bound; absent hides the Workspace section. */
   workspace?: Workspace | null;
   /**
-   * Live uncommitted totals of that checkout; absent, `null` or a zero-file
-   * diff hides the `Changes` section.
+   * Live uncommitted totals of that checkout; absent or `null` renders zero
+   * totals. The row itself stays visible for any reported Git checkout so the
+   * card's layout does not jump when a session has no changes.
    */
   changes?: SessionChangeTotals | null;
   /** Opens or focuses the checkout's diff tab in the right-hand workbench. */
@@ -97,14 +98,14 @@ function historyTime(run: SubagentSummary): number {
 /**
  * Read-only session context card pinned above the conversation. Every row is
  * one line: it names the host and its status, shows the checkout's live
- * uncommitted `Changes` label, status badge and totals whenever that diff has
- * any file, folds the project's origin URL and the commits the checkout would
- * push behind a `Push Repository` disclosure, names the bound checkout by its
- * branch (or by the branch an isolated worktree grew from), and surfaces the
- * child runs: running ones stay listed while every finished run folds into a
- * collapsed `History (N)` disclosure. The card never scrolls the conversation
- * and never owns `data-primary-scroll`; only its expanded history and commit
- * list are bounded.
+ * uncommitted `Changes` label, status badge and totals for every reported Git
+ * checkout (zero when nothing is uncommitted), folds the project's origin URL
+ * and the commits the checkout would push behind a `Push Repository`
+ * disclosure, names the bound checkout by its branch (or by the branch an
+ * isolated worktree grew from), and surfaces the child runs: running ones stay
+ * listed while every finished run folds into a collapsed `History (N)`
+ * disclosure. The card never scrolls the conversation and never owns
+ * `data-primary-scroll`; only its expanded history and commit list are bounded.
  */
 export function SessionContextPanel({
   hostName,
@@ -139,6 +140,11 @@ export function SessionContextPanel({
       ? workspace.base_branch?.trim() || branchName
       : "";
   const badge = workspace ? workspaceBadge(workspace) : null;
+  // A reported Git checkout keeps the row even with nothing uncommitted, so a
+  // clean session and a just-merged one do not change the card's height.
+  const showsChanges =
+    workspace?.kind === "worktree" || workspace?.kind === "main";
+  const changeTotals = changes ?? { files: 0, additions: 0, deletions: 0 };
 
   return (
     <div
@@ -165,7 +171,7 @@ export function SessionContextPanel({
         />
       </div>
 
-      {changes && changes.files > 0 ? (
+      {showsChanges ? (
         <div
           className="border-t border-border"
           data-testid="session-context-changes"
@@ -190,23 +196,25 @@ export function SessionContextPanel({
               Uncommitted
             </Badge>
             <span
-              title={`${changes.files} ${changes.files === 1 ? "file" : "files"}`}
+              title={`${changeTotals.files} ${changeTotals.files === 1 ? "file" : "files"}`}
               className="min-w-0 truncate text-[11px] text-muted-foreground"
             >
-              {changes.files === 1 ? "1 file" : `${changes.files} files`}
+              {changeTotals.files === 1
+                ? "1 file"
+                : `${changeTotals.files} files`}
             </span>
             <span className="ml-auto flex shrink-0 items-center gap-1.5 tabular-nums">
               <span
                 data-testid="session-context-changes-additions"
                 className="text-success"
               >
-                +{changes.additions}
+                +{changeTotals.additions}
               </span>
               <span
                 data-testid="session-context-changes-deletions"
                 className="text-danger"
               >
-                -{changes.deletions}
+                -{changeTotals.deletions}
               </span>
             </span>
           </button>

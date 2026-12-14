@@ -32,6 +32,10 @@ pub struct DiffRequest {
     pub limit: u32,
     /// Zero-based file offset of the page.
     pub cursor: u64,
+    /// Whether to render each page file's unified patch. Callers that only need the totals and
+    /// file summaries (the session card's uncommitted line) set this to `false`, which skips the
+    /// per-file Git invocation and keeps the response tiny.
+    pub include_patches: bool,
 }
 
 /// Stateless diff service.
@@ -45,45 +49,62 @@ impl GitDiffService {
     }
 
     /// Produce one page of a unified diff.
+    ///
+    /// Every Git read is blocking, so the page is built on the blocking pool instead of holding
+    /// an async worker: a page over a large checkout can take far longer than a reactor tick.
     pub async fn diff(&self, request: DiffRequest) -> Result<PaginatedDiffResponse, GitError> {
-        let limit = request.limit.clamp(1, MAX_LIMIT) as usize;
-        if let Some(file_path) = &request.file_path {
-            validate_file_path(file_path)?;
-        }
-        if let Some(base_ref) = &request.base_ref {
-            validate_ref_like(base_ref)?;
-        }
-        if request.base_ref.is_some() && request.checkpoint_ref.is_some() {
-            return Err(GitError::validation(
-                "base_ref and checkpoint_ref are mutually exclusive",
-            ));
-        }
+        tokio::task::spawn_blocking(move || diff_page(&request))
+            .await
+            .map_err(|error| {
+                GitError::new(
+                    braid_protocol::error::ErrorCode::Internal,
+                    format!("diff worker failed: {error}"),
+                )
+            })?
+    }
+}
 
-        let mut files;
-        let mut patches = Vec::new();
-        let total;
-        let total_additions;
-        let total_deletions;
-        if let Some(checkpoint_ref) = &request.checkpoint_ref {
-            validate_checkpoint_ref(checkpoint_ref)?;
-            let repository = canonical_repository(&request.project_root)?;
-            let commit = resolve_checkpoint(&repository, checkpoint_ref)?;
-            let parent = git_text(
-                &repository,
-                &args(&["rev-parse", "--verify", &format!("{commit}^")]),
-            )
-            .unwrap_or_else(|_| EMPTY_TREE.to_owned());
-            files = numstat(
-                &repository,
-                &args(&["diff", "--numstat", "-z", &parent, &commit]),
-            )?;
-            if let Some(file_path) = &request.file_path {
-                files.retain(|file| &file.path == file_path);
-            }
-            sort_and_dedupe(&mut files);
-            total = files.len();
-            (total_additions, total_deletions) = line_totals(&files);
-            let page = paginate(&files, limit, request.cursor);
+/// Build one page synchronously; callers reach it through the blocking pool.
+fn diff_page(request: &DiffRequest) -> Result<PaginatedDiffResponse, GitError> {
+    let limit = request.limit.clamp(1, MAX_LIMIT) as usize;
+    if let Some(file_path) = &request.file_path {
+        validate_file_path(file_path)?;
+    }
+    if let Some(base_ref) = &request.base_ref {
+        validate_ref_like(base_ref)?;
+    }
+    if request.base_ref.is_some() && request.checkpoint_ref.is_some() {
+        return Err(GitError::validation(
+            "base_ref and checkpoint_ref are mutually exclusive",
+        ));
+    }
+
+    let mut files;
+    let mut patches = Vec::new();
+    let total;
+    let total_additions;
+    let total_deletions;
+    if let Some(checkpoint_ref) = &request.checkpoint_ref {
+        validate_checkpoint_ref(checkpoint_ref)?;
+        let repository = canonical_repository(&request.project_root)?;
+        let commit = resolve_checkpoint(&repository, checkpoint_ref)?;
+        let parent = git_text(
+            &repository,
+            &args(&["rev-parse", "--verify", &format!("{commit}^")]),
+        )
+        .unwrap_or_else(|_| EMPTY_TREE.to_owned());
+        files = numstat(
+            &repository,
+            &args(&["diff", "--numstat", "-z", &parent, &commit]),
+        )?;
+        if let Some(file_path) = &request.file_path {
+            files.retain(|file| &file.path == file_path);
+        }
+        sort_and_dedupe(&mut files);
+        total = files.len();
+        (total_additions, total_deletions) = line_totals(&files);
+        let page = paginate(&files, limit, request.cursor);
+        if request.include_patches {
             for file in page {
                 let patch = git_capture(
                     &repository,
@@ -102,51 +123,53 @@ impl GitDiffService {
                     patch: String::from_utf8_lossy(&patch.stdout).into_owned(),
                 });
             }
-            files = page.to_vec();
-        } else {
-            let worktree = request
-                .worktree_path
-                .clone()
-                .unwrap_or_else(|| request.project_root.clone());
-            let worktree = canonical_repository(&worktree)?;
-            let base = match &request.base_ref {
-                Some(base_ref) => resolve_commit(&worktree, base_ref)?,
-                None => git_text(&worktree, &args(&["rev-parse", "--verify", "HEAD"]))
-                    .unwrap_or_else(|_| EMPTY_TREE.to_owned()),
-            };
-            files = numstat(&worktree, &args(&["diff", "--numstat", "-z", &base]))?;
+        }
+        files = page.to_vec();
+    } else {
+        let worktree = request
+            .worktree_path
+            .clone()
+            .unwrap_or_else(|| request.project_root.clone());
+        let worktree = canonical_repository(&worktree)?;
+        let base = match &request.base_ref {
+            Some(base_ref) => resolve_commit(&worktree, base_ref)?,
+            None => git_text(&worktree, &args(&["rev-parse", "--verify", "HEAD"]))
+                .unwrap_or_else(|_| EMPTY_TREE.to_owned()),
+        };
+        files = numstat(&worktree, &args(&["diff", "--numstat", "-z", &base]))?;
 
-            let mut untracked = Vec::new();
-            if request.base_ref.is_none() {
-                for path in zlist(&git_capture(
-                    &worktree,
-                    &args(&["ls-files", "--others", "--exclude-standard", "-z"]),
-                )?)? {
-                    if let Some(file_path) = &request.file_path
-                        && &path != file_path
-                    {
-                        continue;
-                    }
-                    untracked.push(path);
+        let mut untracked = Vec::new();
+        if request.base_ref.is_none() {
+            for path in zlist(&git_capture(
+                &worktree,
+                &args(&["ls-files", "--others", "--exclude-standard", "-z"]),
+            )?)? {
+                if let Some(file_path) = &request.file_path
+                    && &path != file_path
+                {
+                    continue;
                 }
+                untracked.push(path);
             }
-            if let Some(file_path) = &request.file_path {
-                files.retain(|file| &file.path == file_path);
-            }
-            let untracked = untracked.into_iter().collect::<Vec<_>>();
-            for path in &untracked {
-                let absolute = worktree.join(path);
-                let content = std::fs::read_to_string(&absolute).unwrap_or_default();
-                files.push(ChangedFile {
-                    path: path.clone(),
-                    additions: content.lines().count() as u32,
-                    deletions: 0,
-                });
-            }
-            sort_and_dedupe(&mut files);
-            total = files.len();
-            (total_additions, total_deletions) = line_totals(&files);
-            let page = paginate(&files, limit, request.cursor);
+        }
+        if let Some(file_path) = &request.file_path {
+            files.retain(|file| &file.path == file_path);
+        }
+        let untracked = untracked.into_iter().collect::<Vec<_>>();
+        for path in &untracked {
+            let absolute = worktree.join(path);
+            let content = std::fs::read_to_string(&absolute).unwrap_or_default();
+            files.push(ChangedFile {
+                path: path.clone(),
+                additions: content.lines().count() as u32,
+                deletions: 0,
+            });
+        }
+        sort_and_dedupe(&mut files);
+        total = files.len();
+        (total_additions, total_deletions) = line_totals(&files);
+        let page = paginate(&files, limit, request.cursor);
+        if request.include_patches {
             for file in page {
                 let patch = if untracked.contains(&file.path) {
                     new_file_patch(&file.path, &worktree.join(&file.path))
@@ -162,21 +185,21 @@ impl GitDiffService {
                     patch,
                 });
             }
-            files = page.to_vec();
         }
-
-        let end = request.cursor as usize + files.len();
-        let has_more = end < total;
-        Ok(PaginatedDiffResponse {
-            files: files.iter().map(ChangedFile::summary).collect(),
-            patches,
-            next_cursor: has_more.then(|| end.to_string()),
-            has_more,
-            total_files: Some(total as u32),
-            total_additions: Some(total_additions),
-            total_deletions: Some(total_deletions),
-        })
+        files = page.to_vec();
     }
+
+    let end = request.cursor as usize + files.len();
+    let has_more = end < total;
+    Ok(PaginatedDiffResponse {
+        files: files.iter().map(ChangedFile::summary).collect(),
+        patches,
+        next_cursor: has_more.then(|| end.to_string()),
+        has_more,
+        total_files: Some(total as u32),
+        total_additions: Some(total_additions),
+        total_deletions: Some(total_deletions),
+    })
 }
 
 #[derive(Clone, Debug)]

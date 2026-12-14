@@ -140,6 +140,7 @@ fn diff_request(
         file_path: None,
         limit,
         cursor,
+        include_patches: true,
     }
 }
 
@@ -273,6 +274,75 @@ async fn diff_totals_cover_the_whole_diff_on_every_page() {
         );
     }
     assert_eq!(first.next_cursor.as_deref(), Some("5"));
+}
+
+#[tokio::test]
+async fn summary_only_diff_skips_patches_and_keeps_whole_diff_totals() {
+    let repo = large_repo("summary", 12, 1000);
+    let wt = checkout(&repo, "ws-summary", "summary").await;
+    append_lines(&wt, 12, 2);
+    repo.write_at(&wt, "fresh.txt", "alpha\nbeta\n");
+    let mut request = diff_request(&repo.root, Some(&wt), 5, 0);
+    request.include_patches = false;
+
+    let page = GitDiffService::new()
+        .diff(request)
+        .await
+        .expect("summary page");
+
+    assert!(page.patches.is_empty(), "a summary read renders no patch");
+    assert_eq!(page.files.len(), 5, "the page still carries file summaries");
+    assert_eq!(page.files[0].additions, 2);
+    assert_eq!(page.total_files, Some(13));
+    assert_eq!(page.total_additions, Some(26));
+}
+
+#[tokio::test]
+async fn checkpoint_summary_only_diff_skips_patches() {
+    let repo = Repo::init("cp-summary");
+    repo.write_at(&repo.root, "f.txt", "base\n");
+    repo.commit("base");
+    let ws = GitWorkspace::new(GitWorkspaceConfig {
+        worktrees_root: root_for("cp-summary"),
+        previous_worktrees_roots: Vec::new(),
+    });
+    let wt = ws
+        .create_worktree(braid_core::ports::WorktreeRequest {
+            project_id: "project-ws-cp-summary".to_owned(),
+            repository_root: repo.root.clone(),
+            base_branch: "main".to_owned(),
+            thread_id: "wscpsummary-0000-4000-8000-000000000000".to_owned(),
+            branch_prefix: "cpsummary".to_owned(),
+            workspace_id: "ws-cp-summary".to_owned(),
+        })
+        .await
+        .expect("create worktree")
+        .worktree_path;
+    repo.write_at(&wt, "f.txt", "checkpointed\n");
+    ws.create_checkpoint(CheckpointRequest {
+        project_id: "project-ws-cp-summary".to_owned(),
+        thread_id: "thread-cp-summary".to_owned(),
+        checkpoint_id: "cp-summary".to_owned(),
+        worktree_path: wt.clone(),
+        kind: CheckpointKind::Turn,
+        max_file_bytes: 10 * 1024 * 1024,
+        max_untracked: 5000,
+    })
+    .await
+    .expect("checkpoint succeeds");
+
+    let mut request = diff_request(&repo.root, None, 100, 0);
+    request.checkpoint_ref = Some("cp-summary".to_owned());
+    request.include_patches = false;
+
+    let page = GitDiffService::new()
+        .diff(request)
+        .await
+        .expect("checkpoint summary page");
+
+    assert!(page.patches.is_empty());
+    assert_eq!(page.total_files, Some(1));
+    assert_eq!(page.total_additions, Some(1));
 }
 
 #[tokio::test]
