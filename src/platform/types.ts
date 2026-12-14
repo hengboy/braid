@@ -106,6 +106,12 @@ export type AppUpdateProgress = {
   contentLength: number | null;
 };
 
+/** One text file the operator wants to save, named by the workbench. */
+export type SaveTextFileRequest = {
+  suggestedName: string;
+  content: string;
+};
+
 /**
  * Platform boundary between the workbench and its host environment. Native
  * desktop IPC stays behind the Tauri adapter.
@@ -114,6 +120,8 @@ export interface Platform {
   readonly mode: PlatformMode;
   getLocalHostEndpoint(): Promise<LocalHostEndpoint>;
   pickDirectory(): Promise<string | null>;
+  /** Saves text through the host; `null` means the operator cancelled. */
+  saveTextFile(request: SaveTextFileRequest): Promise<string | null>;
   openInExternalEditor(path: string): Promise<void>;
   /** Shows a path in the operating system's file manager. */
   revealInFileManager(path: string): Promise<void>;

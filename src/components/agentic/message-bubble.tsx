@@ -6,6 +6,7 @@ import { BlobOutput } from "./blob-output";
 import { CopyButton } from "./copy-button";
 import { MarkdownText } from "./markdown-text";
 import type { OpenFileHandler } from "./open-file";
+import { SaveMarkdownButton } from "./save-markdown-button";
 import { WorkLog } from "./work-log";
 
 export type MessageAuthor = "user" | "assistant";
@@ -44,6 +45,11 @@ export type MessageBubbleProps = {
   onRestoreCheckpoint?: () => void;
   /** Message clock time shown beside the copy action; omitted when unknown. */
   timestamp?: number | null;
+  /**
+   * The turn's user prompt, used to name a saved reply. Absent on callers that
+   * never offer the save action.
+   */
+  promptText?: string | null;
   /**
    * When true (default on assistant messages), separates glued `Status` blocks
    * and formats structured completion reports with folded verification details.
@@ -100,6 +106,7 @@ export function MessageBubble({
   checkpointId,
   onRestoreCheckpoint,
   timestamp,
+  promptText,
   enhanceCompletionReport = true,
 }: MessageBubbleProps) {
   const isAssistant = author === "assistant";
@@ -232,6 +239,9 @@ export function MessageBubble({
       {isAssistant && text ? (
         <div className="flex items-center gap-1 pt-0.5 opacity-0 transition-opacity duration-150 group-hover/assistant:opacity-100 focus-within:opacity-100">
           <CopyButton text={text} iconOnly />
+          {promptText !== undefined ? (
+            <SaveMarkdownButton content={text} promptText={promptText} />
+          ) : null}
           {timeLabel ? (
             <time className="text-2xs whitespace-nowrap text-muted-foreground">
               {timeLabel}

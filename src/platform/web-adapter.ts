@@ -27,6 +27,27 @@ export function createWebAdapter(): Platform {
     async pickDirectory() {
       return null;
     },
+    async saveTextFile(request) {
+      try {
+        const blob = new Blob([request.content], {
+          type: "text/markdown;charset=utf-8",
+        });
+        const url = URL.createObjectURL(blob);
+        const anchor = document.createElement("a");
+        anchor.href = url;
+        anchor.download = request.suggestedName;
+        // Firefox only follows the click when the anchor is in the document.
+        document.body.append(anchor);
+        anchor.click();
+        anchor.remove();
+        URL.revokeObjectURL(url);
+        return request.suggestedName;
+      } catch {
+        // The browser cannot fail a save the way the native panel can, but a
+        // blocked download still must not surface as an unhandled rejection.
+        return null;
+      }
+    },
     async openInExternalEditor() {
       throw new Error(
         "opening an external editor is not available in browser mode",

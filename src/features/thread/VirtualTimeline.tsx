@@ -1005,6 +1005,8 @@ export function VirtualTimeline({
       finalBlobSha256?: string | null;
       bindLiveFold?: boolean;
       liveKey?: string;
+      /** The turn's user prompt, used to name a saved reply. */
+      promptText?: string | null;
     },
   ) => {
     const openDiffPath = onOpenDiff
@@ -1028,6 +1030,7 @@ export function VirtualTimeline({
             author="assistant"
             text={segment.text}
             enhanceCompletionReport={segment.isFinal}
+            promptText={options.promptText}
             timestamp={
               segment.isFinal
                 ? (options.finalTimestamp ?? segment.timestamp)
@@ -1156,6 +1159,7 @@ export function VirtualTimeline({
                 finishedAt: turn.finished_at,
                 finalTimestamp: turn.finished_at ?? turn.started_at,
                 finalBlobSha256: turn.assistant_blob_sha256,
+                promptText: turn.user_message.text,
               }),
             )}
           </div>
@@ -1271,6 +1275,7 @@ export function VirtualTimeline({
                 finishedAt: null,
                 bindLiveFold: index === lastToolGroupIndex,
                 liveKey: `${hot.turn_id}:live-tools`,
+                promptText: runningTurn?.user_message.text ?? null,
               },
             ),
           )}

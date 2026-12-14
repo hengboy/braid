@@ -636,6 +636,7 @@ pub fn run() {
         .invoke_handler(tauri::generate_handler![
             commands::get_local_host_endpoint,
             commands::pick_directory,
+            commands::save_text_file,
             commands::open_in_external_editor,
             commands::reveal_in_file_manager,
             commands::window_control,

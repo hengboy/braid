@@ -6,12 +6,28 @@ import type {
   Turn,
   TurnItem,
 } from "@braid/protocol-ts";
-import { render, screen, within } from "@testing-library/react";
+import { render, screen, waitFor, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { describe, expect, it, vi } from "vitest";
 import { MarkdownText } from "@/components/agentic/markdown-text";
 import { MessageBubble } from "@/components/agentic/message-bubble";
 import { VirtualTimeline } from "@/features/thread/VirtualTimeline";
+
+const platformHarness = vi.hoisted(() => ({
+  saveTextFile: vi.fn(
+    async (_request: {
+      suggestedName: string;
+      content: string;
+    }): Promise<string | null> => "/tmp/reply.md",
+  ),
+}));
+
+vi.mock("@/platform", () => ({
+  platformMode: "web",
+  getPlatform: vi.fn(async () => ({
+    saveTextFile: platformHarness.saveTextFile,
+  })),
+}));
 
 function makeTurn(overrides: Partial<Turn> = {}): Turn {
   return {
@@ -134,6 +150,26 @@ describe("session detail timeline redesign", () => {
         subagents={[makeSubagent()]}
         onOpenSubagent={onOpenSubagent}
       />,
+    );
+
+    // The finished reply offers the save control; the user's own prompt never does.
+    const saveButtons = screen.getAllByRole("button", {
+      name: "Save as Markdown file",
+    });
+    expect(saveButtons).toHaveLength(1);
+    expect(
+      saveButtons[0]?.closest('[data-message-author="assistant"]'),
+    ).not.toBeNull();
+
+    // The saved name comes from the turn's prompt, and the body is the reply text.
+    await user.click(saveButtons[0] as HTMLElement);
+    await waitFor(() =>
+      expect(platformHarness.saveTextFile).toHaveBeenCalledWith(
+        expect.objectContaining({
+          suggestedName: expect.stringMatching(/^Implement-the-/),
+          content: "All steps completed.",
+        }),
+      ),
     );
 
     // Every reasoning segment produces its own independent ThoughtRow with Lightbulb icon.
