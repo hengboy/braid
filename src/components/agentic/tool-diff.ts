@@ -106,6 +106,42 @@ function stripWorkspacePrefix(
   return trimmed;
 }
 
+const WINDOWS_DRIVE = /^[A-Za-z]:[\\/]/;
+
+/**
+ * True when a stripped tool path still names a location outside the thread
+ * workspace: an absolute path the workspace prefix could not strip, or a
+ * relative path whose `..` segments climb past the workspace root.
+ */
+function escapesWorkspace(path: string): boolean {
+  const trimmed = path.trim();
+  if (!trimmed) {
+    return false;
+  }
+  if (
+    trimmed.startsWith("/") ||
+    trimmed.startsWith("\\\\") ||
+    WINDOWS_DRIVE.test(trimmed)
+  ) {
+    return true;
+  }
+  let depth = 0;
+  for (const segment of trimmed.split(/[\\/]/)) {
+    if (!segment || segment === ".") {
+      continue;
+    }
+    if (segment === "..") {
+      depth -= 1;
+      if (depth < 0) {
+        return true;
+      }
+    } else {
+      depth += 1;
+    }
+  }
+  return false;
+}
+
 function looksLikeFilePath(value: string): boolean {
   const trimmed = value.trim();
   if (!trimmed || /\s/.test(trimmed)) {
@@ -231,7 +267,9 @@ export function extractToolFileDiffs(
 
 /**
  * Deduplicates and merges all `file_change` tool calls of a turn by path,
- * summing additions/deletions and joining their unified diff hunks.
+ * summing additions/deletions and joining their unified diff hunks. When the
+ * workspace root is known, paths outside it (temporary files an agent edited
+ * elsewhere) are left out of the summary.
  */
 export function aggregateChangedFiles(
   tools: ToolCallProgress[],
@@ -243,6 +281,9 @@ export function aggregateChangedFiles(
       continue;
     }
     for (const entry of extractToolFileDiffs(tool, workspaceRoot)) {
+      if (workspaceRoot && escapesWorkspace(entry.path)) {
+        continue;
+      }
       const existing = byPath.get(entry.path);
       if (!existing) {
         byPath.set(entry.path, { ...entry });
