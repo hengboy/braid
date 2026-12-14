@@ -21,7 +21,10 @@ import { BlobOutput } from "@/components/agentic/blob-output";
 import { CopyButton } from "@/components/agentic/copy-button";
 import { FilePreviewProvider } from "@/components/agentic/file-preview";
 import { MarkdownText } from "@/components/agentic/markdown-text";
-import { MessageBubble } from "@/components/agentic/message-bubble";
+import {
+  formatMessageTime,
+  MessageBubble,
+} from "@/components/agentic/message-bubble";
 import { WorkLog } from "@/components/agentic/work-log";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
@@ -480,6 +483,7 @@ function QuestionReply({ activity }: { activity: Activity }) {
     return null;
   }
   const answers = rows.map((row) => row.answer ?? "No answer").join("\n");
+  const timeLabel = formatMessageTime(activity.created_at);
   return (
     <article
       data-message-author="user"
@@ -496,8 +500,13 @@ function QuestionReply({ activity }: { activity: Activity }) {
           </span>
         </div>
       ))}
-      <div className="absolute top-1/2 right-full flex -translate-y-1/2 pr-1.5 opacity-0 transition-opacity duration-150 group-hover/user:opacity-100 focus-within:opacity-100">
+      <div className="absolute top-1/2 right-full flex -translate-y-1/2 items-center gap-1 pr-1.5 opacity-0 transition-opacity duration-150 group-hover/user:opacity-100 focus-within:opacity-100">
         <CopyButton text={answers} label="Copy your answer" iconOnly />
+        {timeLabel ? (
+          <time className="text-2xs whitespace-nowrap text-muted-foreground">
+            {timeLabel}
+          </time>
+        ) : null}
       </div>
     </article>
   );
@@ -1055,6 +1064,7 @@ export function VirtualTimeline({
           attachments={turnAttachments}
           getAttachment={onGetAttachment}
           onOpenAttachment={onOpenAttachment}
+          timestamp={turn.created_at}
         />
         {hasAssistantOutput(turn) ? (
           <MessageBubble
@@ -1064,6 +1074,7 @@ export function VirtualTimeline({
             tools={turn.tool_calls}
             startedAt={turn.started_at}
             finishedAt={turn.finished_at}
+            timestamp={turn.finished_at ?? turn.started_at}
             status={turn.status}
             blobSha256={turn.assistant_blob_sha256}
             getBlob={onGetBlob ?? unavailableBlob}

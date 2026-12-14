@@ -42,6 +42,8 @@ export type MessageBubbleProps = {
   /** Checkpoint captured after this turn, when one exists. */
   checkpointId?: string | null;
   onRestoreCheckpoint?: () => void;
+  /** Message clock time shown beside the copy action; omitted when unknown. */
+  timestamp?: number | null;
 };
 
 const CONTEXT_LINK = /\[([^\]]+)\]\((braid-ctx:\/\/[^\s)]+)\)/g;
@@ -51,6 +53,23 @@ const CONTEXT_LINK = /\[([^\]]+)\]\((braid-ctx:\/\/[^\s)]+)\)/g;
  * always render in full, so only genuinely long pastes gain the control.
  */
 const LONG_MESSAGE_THRESHOLD = 800;
+
+/** Clock label for a message footer ("14:05"), or null when there is no time. */
+export function formatMessageTime(
+  timestamp: number | null | undefined,
+): string | null {
+  if (timestamp === null || timestamp === undefined) {
+    return null;
+  }
+  if (!Number.isFinite(timestamp)) {
+    return null;
+  }
+  return new Date(timestamp).toLocaleTimeString(undefined, {
+    hour: "2-digit",
+    minute: "2-digit",
+    hourCycle: "h23",
+  });
+}
 
 /**
  * Renders Braid context references inside plain message text. Only the
@@ -110,9 +129,11 @@ export function MessageBubble({
   getAttachment,
   checkpointId,
   onRestoreCheckpoint,
+  timestamp,
 }: MessageBubbleProps) {
   const isAssistant = author === "assistant";
   const [messageExpanded, setMessageExpanded] = useState(false);
+  const timeLabel = formatMessageTime(timestamp);
   const collapsible = !isAssistant && text.length > LONG_MESSAGE_THRESHOLD;
   const showsAttachments =
     !isAssistant && attachments && attachments.length > 0 && getAttachment;
@@ -225,13 +246,23 @@ export function MessageBubble({
         />
       ) : null}
       {!isAssistant && text ? (
-        <div className="absolute top-1/2 right-full flex -translate-y-1/2 pr-1.5 opacity-0 transition-opacity duration-150 group-hover/user:opacity-100 focus-within:opacity-100">
+        <div className="absolute top-1/2 right-full flex -translate-y-1/2 items-center gap-1 pr-1.5 opacity-0 transition-opacity duration-150 group-hover/user:opacity-100 focus-within:opacity-100">
           <CopyButton text={text} label="Copy your message" iconOnly />
+          {timeLabel ? (
+            <time className="text-2xs whitespace-nowrap text-muted-foreground">
+              {timeLabel}
+            </time>
+          ) : null}
         </div>
       ) : null}
       {isAssistant && text ? (
         <div className="flex items-center gap-1 pt-0.5 opacity-0 transition-opacity duration-150 group-hover/assistant:opacity-100 focus-within:opacity-100">
-          <CopyButton text={text} />
+          <CopyButton text={text} iconOnly />
+          {timeLabel ? (
+            <time className="text-2xs whitespace-nowrap text-muted-foreground">
+              {timeLabel}
+            </time>
+          ) : null}
         </div>
       ) : null}
     </article>
