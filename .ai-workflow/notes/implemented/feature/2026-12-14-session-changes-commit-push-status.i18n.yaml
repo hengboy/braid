@@ -1,0 +1,6 @@
+# Bilingual-pair consistency record (.ai-workflow/notes/README.md): the git blob hash of each
+# side as of the last confirmed-consistent state. Both languages carry equal authority;
+# after editing either side, bring the other along and re-record with:
+# ai-workflow notes pairing --project <project-root> --write .ai-workflow/notes/implemented/feature/2026-12-14-session-changes-commit-push-status.md
+2026-12-14-session-changes-commit-push-status.md: ec172b21013f57c7dcf36a72948a089ec5d80724
+2026-12-14-session-changes-commit-push-status.zh.md: 8f44117d8dab46fd9af7ccea04422dbeb34511a1

@@ -542,8 +542,10 @@ Host 和外部自动化；桌面应用已经发送原生通知，把其中的 `o
 
 - 事件覆盖 `thread.started`、`thread.idle`、`thread.archived`、`thread.deleted`、
   `thread.status_changed`、`prompt.submitted`、`turn.started`、`turn.ended`、
-  `approval.waiting/resolved`、`question.waiting/resolved`、`action_approval.waiting/resolved`
-  与 `auth.required`；等待审批和等待选择是两条独立事件。
+  `approval.waiting/resolved`、`question.waiting/resolved`、`action_approval.waiting/resolved`、
+  `changes.committed/pushed` 与 `auth.required`；等待审批和等待选择是两条独立事件。会话检出中观察到
+  的提交或推送以 `changes.committed` / `changes.pushed` 送达，携带 `workspace_id`、`branch`、
+  `head`，提交事件另带 `subject`。
 - 每条 Hook 在宿主事务内以 `run_hook` outbox 任务入队，由独立 worker 执行；命令从标准输入读取
   `braid.hook.v1` JSON，`BRAID_EVENT` 等变量描述事件，`cwd = "thread"` 在会话工作区运行，
   `cwd = "host"` 在数据目录运行。

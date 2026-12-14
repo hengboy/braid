@@ -14,6 +14,7 @@
 #   prompt.submitted, turn.started, turn.ended
 #   approval.waiting, approval.resolved, question.waiting, question.resolved
 #   action_approval.waiting, action_approval.resolved, auth.required
+#   changes.committed, changes.pushed
 #
 # The desktop app already posts native notifications for its local host. The osascript examples
 # below are for headless hosts and external automation; copying them into a desktop host would
@@ -41,6 +42,23 @@ timeout_secs = 10
 [[hooks]]
 id = "webhook-turn-ended"
 event = "turn.ended"
+command = "/usr/bin/curl"
+args = [
+  "-sS",
+  "-X", "POST",
+  "-H", "Content-Type: application/json",
+  "--data-binary", "@-",
+  "https://example.invalid/braid/hooks",
+]
+cwd = "host"
+timeout_secs = 10
+enabled = false
+
+# Forward every observed session checkout push to an external webhook. The payload is the same JSON
+# event, with the pushed `branch` and `head` under `data`.
+[[hooks]]
+id = "webhook-changes-pushed"
+event = "changes.pushed"
 command = "/usr/bin/curl"
 args = [
   "-sS",

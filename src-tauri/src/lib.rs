@@ -461,7 +461,8 @@ async fn start_host(
 
     // The embedded host mirrors disk changes onto every thread bound to the changed workspace.
     // Shutdown aborts the bridge before the runtime it publishes to stops.
-    let bridge = assembly::spawn_workspace_bridge(storage.clone(), runtime_handle.bus(), &watcher);
+    let bridge =
+        assembly::spawn_workspace_bridge(storage.clone(), runtime_handle.clone(), &watcher);
 
     let origins = merge_origins(&config.allowed_origins);
     let descriptor = host_descriptor(

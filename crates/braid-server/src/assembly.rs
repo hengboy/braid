@@ -8,7 +8,8 @@
 //! address, credential source, secret store, peer registry, static assets,
 //! startup output and shutdown trigger.
 
-use std::path::Path;
+use std::collections::HashMap;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -24,12 +25,13 @@ use braid_core::error::CoreError;
 use braid_core::host_identity::HostIdentity;
 use braid_core::ports::{ProviderAdapter, ProviderMaintenance, ProviderRegistry};
 use braid_core::runtime::hooks::HookSpec;
-use braid_core::runtime::{EventBus, RuntimeConfig, RuntimePorts};
+use braid_core::runtime::{RuntimeConfig, RuntimeHandle, RuntimePorts};
 use braid_core::storage::{Storage, StorageConfig};
 use braid_git::{
     GitForgeReadService, GitPullRequestService, GitWorkspace, GitWorkspaceConfig, WorkspaceWatcher,
-    WorkspaceWatcherConfig,
+    WorkspaceWatcherConfig, checkout_progress,
 };
+use braid_protocol::domain::{WorkspaceKind, WorkspaceStatus};
 use braid_pty::{PtyManager, PtyManagerConfig};
 
 /// Upper bound on provider probing before the host is announced.
@@ -354,16 +356,22 @@ pub fn runtime_ports(
     }
 }
 
-/// Mirror workspace changes onto every thread bound to the changed workspace.
+/// Mirror workspace changes onto every thread bound to the changed workspace and report the
+/// commits and pushes those changes reveal to the host's session hooks.
 ///
-/// The bridge stops with the host, before the runtime it publishes to stops.
+/// A commit or a push writes only `.git` metadata, so the file change that announces it never
+/// touches a content path; the bridge therefore reads the checkout's Git progress when a change
+/// carries `git_metadata` and reports the resulting transition. The bridge stops with the host,
+/// before the runtime it publishes to stops.
 pub fn spawn_workspace_bridge(
     storage: Storage,
-    bus: Arc<EventBus>,
+    runtime: RuntimeHandle,
     watcher: &WorkspaceWatcher,
 ) -> tokio::task::JoinHandle<()> {
     let mut changes = watcher.subscribe();
+    let bus = runtime.bus();
     tokio::spawn(async move {
+        let mut observed: HashMap<String, CheckoutObservation> = HashMap::new();
         loop {
             match changes.recv().await {
                 Ok(change) => {
@@ -372,7 +380,17 @@ pub fn spawn_workspace_bridge(
                         .await
                     {
                         Ok(thread_ids) => {
-                            bus.publish_workspace_files_changed(&change.workspace_id, &thread_ids)
+                            bus.publish_workspace_files_changed(&change.workspace_id, &thread_ids);
+                            if change.git_metadata {
+                                observe_checkout(
+                                    &storage,
+                                    &runtime,
+                                    &change.workspace_id,
+                                    thread_ids.first().map(String::as_str),
+                                    &mut observed,
+                                )
+                                .await;
+                            }
                         }
                         Err(error) => tracing::debug!(
                             %error,
@@ -388,4 +406,190 @@ pub fn spawn_workspace_bridge(
             }
         }
     })
+}
+
+/// One checkout observation, reduced to the fields that reveal a commit or a push.
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct CheckoutObservation {
+    /// Full `HEAD` sha, `None` for an unborn checkout.
+    head: Option<String>,
+    /// Commits ahead of the ref `branch` would push to.
+    ahead: u32,
+    /// `HEAD` commit subject, `None` when `HEAD` is unborn.
+    subject: Option<String>,
+}
+
+/// The session event that a change in its checkout reveals.
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum CheckoutTransition {
+    /// `HEAD` moved to a new commit.
+    Committed,
+    /// The commits ahead of the push base dropped from a positive count to zero.
+    Pushed,
+}
+
+/// Compare two observations; the first sighting of a workspace records only.
+///
+/// A head change is a commit, and commits ahead falling to zero is a push. Both can happen in one
+/// observation — a commit that is already pushed — so `Committed` precedes `Pushed`.
+fn checkout_transitions(
+    previous: Option<&CheckoutObservation>,
+    current: &CheckoutObservation,
+) -> Vec<CheckoutTransition> {
+    let Some(previous) = previous else {
+        return Vec::new();
+    };
+    let mut transitions = Vec::new();
+    if let Some(head) = &current.head
+        && previous.head.as_ref() != Some(head)
+    {
+        transitions.push(CheckoutTransition::Committed);
+    }
+    if current.ahead == 0 && previous.ahead > 0 {
+        transitions.push(CheckoutTransition::Pushed);
+    }
+    transitions
+}
+
+/// Read one session checkout and report a commit or a push to the host's session hooks.
+///
+/// Only an active main checkout or worktree with a branch has a session history to report. A Git
+/// read or join failure is logged and dropped: an observation is an observer and never stops the
+/// bridge.
+async fn observe_checkout(
+    storage: &Storage,
+    runtime: &RuntimeHandle,
+    workspace_id: &str,
+    thread_id: Option<&str>,
+    observed: &mut HashMap<String, CheckoutObservation>,
+) {
+    let workspace = match storage.get_workspace(workspace_id).await {
+        Ok(Some(workspace)) => workspace,
+        Ok(None) => return,
+        Err(error) => {
+            tracing::debug!(
+                %error,
+                workspace_id,
+                "reading a workspace for its checkout progress failed"
+            );
+            return;
+        }
+    };
+    if workspace.status != WorkspaceStatus::Active
+        || !matches!(
+            workspace.kind,
+            WorkspaceKind::Main | WorkspaceKind::Worktree
+        )
+        || workspace.branch_name.is_empty()
+    {
+        return;
+    }
+    let root = PathBuf::from(&workspace.worktree_path);
+    let branch = workspace.branch_name.clone();
+    let progress = tokio::task::spawn_blocking(move || checkout_progress(&root, &branch)).await;
+    let progress = match progress {
+        Ok(Ok(progress)) => progress,
+        Ok(Err(error)) => {
+            tracing::debug!(
+                %error,
+                workspace_id,
+                "reading a checkout's progress failed"
+            );
+            return;
+        }
+        Err(error) => {
+            tracing::debug!(
+                %error,
+                workspace_id,
+                "the checkout progress read did not finish"
+            );
+            return;
+        }
+    };
+    let current = CheckoutObservation {
+        head: progress.head,
+        ahead: progress.ahead,
+        subject: progress.subject,
+    };
+    let transitions = checkout_transitions(observed.get(workspace_id), &current);
+    observed.insert(workspace_id.to_owned(), current.clone());
+    for transition in transitions {
+        let Some(head) = current.head.as_deref() else {
+            continue;
+        };
+        match transition {
+            CheckoutTransition::Committed => {
+                runtime
+                    .notify_checkout_committed(
+                        workspace_id,
+                        thread_id,
+                        &workspace.branch_name,
+                        head,
+                        current.subject.as_deref(),
+                    )
+                    .await;
+            }
+            CheckoutTransition::Pushed => {
+                runtime
+                    .notify_checkout_pushed(workspace_id, thread_id, &workspace.branch_name, head)
+                    .await;
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{CheckoutObservation, CheckoutTransition, checkout_transitions};
+
+    fn observation(head: Option<&str>, ahead: u32) -> CheckoutObservation {
+        CheckoutObservation {
+            head: head.map(str::to_owned),
+            ahead,
+            subject: None,
+        }
+    }
+
+    #[test]
+    fn first_sighting_only_records() {
+        let current = observation(Some("aaa"), 2);
+        assert_eq!(checkout_transitions(None, &current), Vec::new());
+    }
+
+    #[test]
+    fn a_changed_head_is_a_commit() {
+        let previous = observation(Some("aaa"), 2);
+        let current = observation(Some("bbb"), 2);
+        assert_eq!(
+            checkout_transitions(Some(&previous), &current),
+            vec![CheckoutTransition::Committed]
+        );
+    }
+
+    #[test]
+    fn commits_ahead_reaching_zero_is_a_push() {
+        let previous = observation(Some("aaa"), 2);
+        let current = observation(Some("aaa"), 0);
+        assert_eq!(
+            checkout_transitions(Some(&previous), &current),
+            vec![CheckoutTransition::Pushed]
+        );
+    }
+
+    #[test]
+    fn a_commit_that_is_already_pushed_reports_both() {
+        let previous = observation(Some("aaa"), 2);
+        let current = observation(Some("bbb"), 0);
+        assert_eq!(
+            checkout_transitions(Some(&previous), &current),
+            vec![CheckoutTransition::Committed, CheckoutTransition::Pushed]
+        );
+    }
+
+    #[test]
+    fn an_unchanged_observation_reports_nothing() {
+        let previous = observation(Some("aaa"), 2);
+        let current = observation(Some("aaa"), 2);
+        assert_eq!(checkout_transitions(Some(&previous), &current), Vec::new());
+    }
 }

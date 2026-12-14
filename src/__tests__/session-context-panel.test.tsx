@@ -934,6 +934,145 @@ describe("session context panel", () => {
     expect(within(panel).getByText("2 files")).toBeInTheDocument();
   });
 
+  it("labels a clean checkout with no origin as committed", async () => {
+    const client = createFakeClient();
+    client.store.setHostDescriptor(client.hostId, hostDescriptor());
+    seedOpenThread(client, { turns: [usageTurn()] });
+    renderApp(client);
+    await openThread("Auth refactor");
+
+    const panel = contextPanel();
+    await waitFor(() =>
+      expect(
+        within(panel).getByTestId("session-context-changes-status"),
+      ).toHaveTextContent("Committed"),
+    );
+    // No origin means no push preview to read, so the checkpoint is committed.
+    expect(client.http.getPushPreview).not.toHaveBeenCalled();
+  });
+
+  it("switches a clean checkout to pushed when a host file change lands the commit", async () => {
+    const client = createFakeClient();
+    client.store.setHostDescriptor(
+      client.hostId,
+      makeHostDescriptor({
+        host_id: client.hostId,
+        capabilities: { supports_paginated_diff: true },
+      }),
+    );
+    client.http.getProjectRepository.mockResolvedValue({
+      is_repository: true,
+      remote_url: "git@github.com:o/r.git",
+    });
+    client.http.getPushPreview
+      .mockResolvedValueOnce({
+        branch: "braid/review",
+        ahead: 5,
+        commits: [],
+        has_more: false,
+      })
+      .mockResolvedValue({
+        branch: "braid/review",
+        ahead: 0,
+        commits: [],
+        has_more: false,
+      });
+    seedOpenThread(client, { turns: [usageTurn()] });
+    renderApp(client);
+    await openThread("Auth refactor");
+
+    const panel = contextPanel();
+    await waitFor(() =>
+      expect(
+        within(panel).getByTestId("session-context-changes-status"),
+      ).toHaveTextContent("Committed"),
+    );
+
+    // The operator pushes outside Braid; the host announces the checkout
+    // changed and the card re-reads the preview instead of staying stale.
+    act(() => {
+      client.emit({
+        seq: 0,
+        stream_id: client.hostId,
+        event: { type: "workspace_files_changed", workspace_id: "ws-1" },
+      });
+    });
+
+    await waitFor(() =>
+      expect(
+        within(panel).getByTestId("session-context-changes-status"),
+      ).toHaveTextContent("Pushed"),
+    );
+    expect(
+      client.http.getPushPreview.mock.calls.length,
+      "the preview was read again after the file change",
+    ).toBeGreaterThan(1);
+  });
+
+  it("labels a clean, fully pushed checkout as pushed with a success tone", async () => {
+    const client = createFakeClient();
+    client.store.setHostDescriptor(
+      client.hostId,
+      makeHostDescriptor({
+        host_id: client.hostId,
+        capabilities: { supports_paginated_diff: true },
+      }),
+    );
+    client.http.getProjectRepository.mockResolvedValue({
+      is_repository: true,
+      remote_url: "git@github.com:o/r.git",
+    });
+    client.http.getPushPreview.mockResolvedValue({
+      branch: "braid/review",
+      ahead: 0,
+      commits: [],
+      has_more: false,
+    });
+    seedOpenThread(client, { turns: [usageTurn()] });
+    renderApp(client);
+    await openThread("Auth refactor");
+
+    const panel = contextPanel();
+    const badge = within(panel).getByTestId("session-context-changes-status");
+    await waitFor(() => expect(badge).toHaveTextContent("Pushed"));
+    expect(badge).toHaveClass("text-success");
+  });
+
+  it("does not claim pushed before the diff totals arrive", async () => {
+    const client = createFakeClient();
+    client.store.setHostDescriptor(
+      client.hostId,
+      makeHostDescriptor({
+        host_id: client.hostId,
+        capabilities: { supports_paginated_diff: true },
+      }),
+    );
+    client.http.getProjectRepository.mockResolvedValue({
+      is_repository: true,
+      remote_url: "git@github.com:o/r.git",
+    });
+    // The push preview answers first; the diff read stays pending, so the card
+    // cannot yet know whether the checkout is clean.
+    client.http.getDiff.mockImplementation(() => new Promise<never>(() => {}));
+    client.http.getPushPreview.mockResolvedValue({
+      branch: "braid/review",
+      ahead: 0,
+      commits: [],
+      has_more: false,
+    });
+    seedOpenThread(client, { turns: [usageTurn()] });
+    renderApp(client);
+    await openThread("Auth refactor");
+
+    const panel = contextPanel();
+    await waitFor(() =>
+      expect(client.http.getPushPreview).toHaveBeenCalledWith("ws-1"),
+    );
+    expect(
+      within(panel).getByTestId("session-context-changes-status"),
+    ).toHaveTextContent("Committed");
+  });
+
   it("keeps the Changes row at zero when the checkout has an empty diff", async () => {
     let settled = false;
     const client = createFakeClient();

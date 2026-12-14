@@ -217,7 +217,7 @@ async fn run_serve(args: ServeArgs, data_dir: PathBuf) -> Result<()> {
 
     // A disk edit reaches the workbench as a transient workspace event on every thread bound to
     // the changed workspace.
-    let bridge = assembly::spawn_workspace_bridge(storage.clone(), runtime.bus(), &watcher);
+    let bridge = assembly::spawn_workspace_bridge(storage.clone(), runtime.clone(), &watcher);
 
     // Without an explicit directory the compiled-in client is served, so a standalone binary needs
     // no `dist/` on disk; an explicit `--web-dist` keeps its override priority in the router.

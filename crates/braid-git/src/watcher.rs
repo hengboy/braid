@@ -36,6 +36,12 @@ pub struct WorkspaceWatcherConfig {
 pub struct WorkspaceFileChange {
     /// Workspace that owns the changed files.
     pub workspace_id: String,
+    /// Whether any accepted event path lives under a `.git` directory.
+    ///
+    /// A commit or a push rewrites `HEAD`, the index or a ref under `.git` and nothing in the
+    /// checkout, so this flag tells the host that a Git-metadata change is worth inspecting.
+    /// Object writes under `.git/objects` stay filtered, so they never set it.
+    pub git_metadata: bool,
 }
 
 /// Git-backed workspace watcher.
@@ -94,11 +100,20 @@ impl WorkspaceWatcher {
             let Ok(events) = result else {
                 return;
             };
-            if events.iter().any(|event| {
-                !is_git_internal_path(&event.path) && !is_attached_directory(&existing, &event.path)
-            }) {
+            let accepted: Vec<_> = events
+                .iter()
+                .filter(|event| {
+                    !is_git_internal_path(&event.path)
+                        && !is_attached_directory(&existing, &event.path)
+                })
+                .collect();
+            if !accepted.is_empty() {
+                let git_metadata = accepted
+                    .iter()
+                    .any(|event| is_git_metadata_path(&event.path));
                 let _ = sender.send(WorkspaceFileChange {
                     workspace_id: owner.clone(),
+                    git_metadata,
                 });
             }
         })
@@ -241,6 +256,17 @@ fn existing_directories(root: &Path) -> HashSet<PathBuf> {
         }
     }
     directories
+}
+
+/// Whether an event path lives under a `.git` directory.
+///
+/// A shared checkout writes its `HEAD`, index and refs under `.git/...` inside the watched tree; an
+/// isolated worktree writes the same files under the main repository's `.git/worktrees/<name>/...`,
+/// which is watched separately. Either way a `.git` path component marks Git metadata rather than
+/// a content change.
+fn is_git_metadata_path(path: &Path) -> bool {
+    path.components()
+        .any(|component| component.as_os_str().to_string_lossy() == ".git")
 }
 
 /// Whether an event path is Git's internal object store.
