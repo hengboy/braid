@@ -139,6 +139,19 @@ pub const NO_PROJECT_ID: &str = "no-project";
 /// Display name of the hidden "No Project" scratch space.
 const NO_PROJECT_NAME: &str = "No Project";
 
+/// Directory under the host data directory that holds one folder per No Project thread.
+pub const NO_PROJECT_DIRECTORY: &str = "loose";
+
+/// Root of the hidden "No Project" space under the host data directory.
+pub fn no_project_root(data_dir: &Path) -> PathBuf {
+    data_dir.join(NO_PROJECT_DIRECTORY)
+}
+
+/// Folder one No Project thread owns beneath [`no_project_root`].
+pub fn no_project_thread_directory(data_dir: &Path, thread_id: &str) -> PathBuf {
+    no_project_root(data_dir).join(thread_id)
+}
+
 /// Outcome of a background maintenance pass.
 #[derive(Debug, Clone)]
 pub struct MaintenanceReport {
@@ -475,56 +488,23 @@ impl Storage {
         Ok(project)
     }
 
-    /// Ensure the hidden "No Project" scratch space exists and return it.
+    /// Ensure the hidden "No Project" space exists and return it.
     ///
-    /// The canonical `home` directory becomes the hidden root when it resolves to a directory that
-    /// no registered project already owns; otherwise `scratch` is created recursively and becomes
-    /// the root. A `home` that is not a directory, or a pair of roots that are both already
-    /// registered, fails closed with [`CoreError::InvalidState`] before anything is written.
+    /// The hidden root is always `<data dir>/loose`. A hidden project created before that root
+    /// existed is re-pointed there without touching its workspaces, so old threads keep their
+    /// original checkout while new threads receive their own folder beneath the same root.
     ///
-    /// The space is idempotent: an existing hidden project is returned unchanged, and the root
-    /// conflict is re-checked inside the write transaction so two concurrent ensures cannot both
-    /// insert one.
-    pub async fn ensure_no_project_space(
-        &self,
-        home: &Path,
-        scratch: &Path,
-    ) -> Result<Project, CoreError> {
-        if let Some(existing) = self.get_no_project_space().await? {
-            return Ok(existing);
-        }
+    /// The space is idempotent: an existing hidden project is updated in place only when its root
+    /// changed, and the root conflict is re-checked inside the write transaction so two concurrent
+    /// ensures cannot both insert one.
+    pub async fn ensure_no_project_space(&self) -> Result<Project, CoreError> {
+        let root = no_project_root(&self.data_dir);
+        ensure_private_dir(&root)?;
+        let root = root.canonicalize()?;
 
-        let registered = self.registered_project_roots().await?;
-        let root = match home.canonicalize() {
-            Ok(canonical) if canonical.is_dir() && !root_is_registered(&registered, &canonical) => {
-                canonical
-            }
-            Ok(canonical) if !canonical.is_dir() => {
-                return Err(CoreError::InvalidState(format!(
-                    "the {NO_PROJECT_NAME} space needs an existing directory, but {} is not one",
-                    home.display()
-                )));
-            }
-            Ok(_) => {
-                std::fs::create_dir_all(scratch)?;
-                let canonical = scratch.canonicalize()?;
-                if root_is_registered(&registered, &canonical) {
-                    return Err(CoreError::InvalidState(format!(
-                        "no directory is free for the {NO_PROJECT_NAME} space: {} and {} are \
-                         already registered projects",
-                        home.display(),
-                        scratch.display()
-                    )));
-                }
-                canonical
-            }
-            Err(_) => {
-                return Err(CoreError::InvalidState(format!(
-                    "the {NO_PROJECT_NAME} space needs an existing directory, but {} is not one",
-                    home.display()
-                )));
-            }
-        };
+        if let Some(existing) = self.get_no_project_space().await? {
+            return self.adopt_no_project_root(existing, &root).await;
+        }
 
         let root_path = root.to_string_lossy().to_string();
         let timestamp = crate::now_ms();
@@ -542,11 +522,10 @@ impl Storage {
         // Both the hidden row and the root conflict are re-read here so two concurrent ensures
         // cannot both pass the pre-check above.
         if let Some(existing) = no_project_in_tx(&mut transaction).await? {
-            return Ok(existing);
+            transaction.commit().await?;
+            return self.adopt_no_project_root(existing, &root).await;
         }
-        let stored_roots: Vec<String> = sqlx::query_scalar("SELECT root_path FROM proj_projects")
-            .fetch_all(&mut *transaction)
-            .await?;
+        let stored_roots = registered_project_roots_except(&mut transaction, NO_PROJECT_ID).await?;
         if root_is_registered(&stored_roots, &root) {
             return Err(CoreError::InvalidState(format!(
                 "a project is already registered at {root_path}"
@@ -585,6 +564,46 @@ impl Storage {
         Ok(project)
     }
 
+    /// Point an existing hidden project at `root` while leaving every workspace untouched.
+    ///
+    /// Old No Project threads keep their original checkout path; only the project row moves. A
+    /// visible project already registered at the new root refuses the move before any write.
+    async fn adopt_no_project_root(
+        &self,
+        mut project: Project,
+        root: &Path,
+    ) -> Result<Project, CoreError> {
+        let root_path = root.to_string_lossy().to_string();
+        if project.root_path == root_path {
+            return Ok(project);
+        }
+        let rows = self
+            .fetch_all_read(
+                sqlx::query("SELECT root_path FROM proj_projects WHERE project_id <> ?")
+                    .bind(NO_PROJECT_ID),
+            )
+            .await?;
+        let stored_roots: Vec<String> = rows
+            .iter()
+            .filter_map(|row| row.try_get("root_path").ok())
+            .collect();
+        if root_is_registered(&stored_roots, root) {
+            return Err(CoreError::InvalidState(format!(
+                "a project is already registered at {root_path}"
+            )));
+        }
+        let timestamp = crate::now_ms();
+        sqlx::query("UPDATE proj_projects SET root_path = ?, updated_at = ? WHERE project_id = ?")
+            .bind(&root_path)
+            .bind(timestamp)
+            .bind(NO_PROJECT_ID)
+            .execute(&self.write_pool)
+            .await?;
+        project.root_path = root_path;
+        project.updated_at = timestamp;
+        Ok(project)
+    }
+
     /// The hidden "No Project" scratch space, when it has been ensured.
     pub async fn get_no_project_space(&self) -> Result<Option<Project>, CoreError> {
         let sql = format!("SELECT {PROJECT_COLUMNS} FROM proj_projects WHERE project_id = ?");
@@ -607,12 +626,6 @@ impl Storage {
             .transpose()
             .map(Option::unwrap_or_default)
             .map_err(CoreError::from)
-    }
-
-    /// Root paths of every registered project, including the hidden space.
-    async fn registered_project_roots(&self) -> Result<Vec<String>, CoreError> {
-        self.read_string_column("SELECT root_path FROM proj_projects")
-            .await
     }
 
     /// List the workspaces of a project ordered by creation.
@@ -2293,6 +2306,19 @@ fn root_is_registered(stored_roots: &[String], candidate: &Path) -> bool {
         stored_path == candidate
             || std::fs::canonicalize(stored_path).is_ok_and(|path| path == candidate)
     })
+}
+
+/// Stored roots of every project other than `project_id`, read inside a write transaction.
+async fn registered_project_roots_except(
+    transaction: &mut Transaction<'_, Sqlite>,
+    project_id: &str,
+) -> Result<Vec<String>, CoreError> {
+    Ok(
+        sqlx::query_scalar("SELECT root_path FROM proj_projects WHERE project_id <> ?")
+            .bind(project_id)
+            .fetch_all(&mut **transaction)
+            .await?,
+    )
 }
 
 /// The hidden "No Project" row, read inside an open write transaction.

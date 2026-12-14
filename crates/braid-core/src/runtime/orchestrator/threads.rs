@@ -303,9 +303,17 @@ impl Actor {
         let default_branch: String = project.try_get("default_branch")?;
         let auto_worktree: i64 = project.try_get("auto_worktree")?;
         let hidden: i64 = project.try_get("hidden")?;
-        let main_workspace = main_workspace_id(transaction, &params.project_id)
-            .await?
-            .ok_or_else(|| CoreError::InvalidState("project has no main workspace".to_owned()))?;
+        let main_workspace = if hidden == 0 {
+            Some(
+                main_workspace_id(transaction, &params.project_id)
+                    .await?
+                    .ok_or_else(|| {
+                        CoreError::InvalidState("project has no main workspace".to_owned())
+                    })?,
+            )
+        } else {
+            None
+        };
 
         // A project whose root directory is not present cannot host a worktree; an explicit
         // worktree request then fails closed instead of silently creating the thread on `main`.
@@ -328,8 +336,9 @@ impl Actor {
             }
             WorkspaceMode::Auto | WorkspaceMode::Unknown => root_usable && auto_worktree != 0,
         };
-        // The hidden space always binds its single main workspace: its root is a shared scratch
-        // directory, so an explicit worktree request never forks or fails a checkout there.
+        // No Project threads each receive their own folder under the hidden root, so an explicit
+        // worktree request never forks or fails a checkout there. Older No Project threads keep
+        // the shared main workspace they were created with.
         let use_worktree = requested_worktree && hidden == 0;
 
         let thread_id = uuid::Uuid::now_v7().to_string();
@@ -341,7 +350,31 @@ impl Actor {
             params.title.clone()
         };
         let mut created_workspace: Option<Workspace> = None;
-        let workspace_id = if use_worktree {
+        let workspace_id = if hidden != 0 {
+            let workspace_id = uuid::Uuid::now_v7().to_string();
+            let thread_directory =
+                crate::storage::no_project_thread_directory(self.storage.data_dir(), &thread_id);
+            if let Err(error) = std::fs::create_dir_all(&thread_directory) {
+                return Ok(Outcome::rejected_with(
+                    "",
+                    ErrorCode::Internal,
+                    format!("could not create the No Project folder: {error}"),
+                ));
+            }
+            let workspace = Workspace {
+                workspace_id: workspace_id.clone(),
+                project_id: params.project_id.clone(),
+                kind: WorkspaceKind::Main,
+                status: WorkspaceStatus::Active,
+                branch_name: default_branch.clone(),
+                worktree_path: thread_directory.to_string_lossy().to_string(),
+                created_at: now,
+                updated_at: now,
+                base_branch: None,
+            };
+            insert_workspace(transaction, &workspace).await?;
+            workspace_id
+        } else if use_worktree {
             let workspace_id = uuid::Uuid::now_v7().to_string();
             let checkout = match self
                 .ports
@@ -372,27 +405,11 @@ impl Actor {
                 updated_at: now,
                 base_branch: Some(default_branch.clone()),
             };
-            sqlx::query(
-                "INSERT INTO proj_workspaces \
-                 (workspace_id, project_id, kind, status, branch_name, worktree_path, \
-                  created_at, updated_at, base_branch) \
-                 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
-            )
-            .bind(&workspace.workspace_id)
-            .bind(&workspace.project_id)
-            .bind(workspace.kind.as_str())
-            .bind(workspace.status.as_str())
-            .bind(&workspace.branch_name)
-            .bind(&workspace.worktree_path)
-            .bind(workspace.created_at)
-            .bind(workspace.updated_at)
-            .bind(&workspace.base_branch)
-            .execute(&mut **transaction)
-            .await?;
+            insert_workspace(transaction, &workspace).await?;
             created_workspace = Some(workspace.clone());
             workspace.workspace_id
         } else {
-            main_workspace
+            main_workspace.expect("a visible project has a main workspace")
         };
 
         let thread = Thread {
@@ -494,7 +511,7 @@ impl Actor {
         let project_root: String = project.try_get("root_path")?;
         let default_branch: String = project.try_get("default_branch")?;
         let hidden: i64 = project.try_get("hidden")?;
-        // The hidden space binds its single main workspace, so it has no checkout to isolate.
+        // No Project threads already own a per-thread folder, so there is no checkout to isolate.
         if hidden != 0 {
             return Ok(Outcome::rejected_with(
                 thread_id,

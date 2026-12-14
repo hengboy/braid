@@ -1211,17 +1211,15 @@ async fn thread_fork_refuses_running_queued_and_approval_waiting_sources() {
 
 // Portable Handoff, fast-model titles and commit-message generation (AC-016/AC-017).
 
-// Hidden "No Project" space: an explicit worktree mode must stay on the existing main workspace,
-// and a completed turn must skip checkpoints and pull-request sync entirely.
+// Hidden "No Project" space: each new thread gets its own loose folder even when it explicitly
+// asks for a worktree, and a completed turn must skip checkpoints and pull-request sync entirely.
 #[tokio::test]
-async fn hidden_space_worktree_thread_skips_worktrees_checkpoints_and_pr_sync() {
+async fn hidden_space_thread_gets_a_loose_workspace_and_skips_checkpoints_and_pr_sync() {
     let dir = tempfile::tempdir().expect("temp dir");
-    let home = dir.path().join("home");
-    std::fs::create_dir_all(&home).expect("home directory");
-    let scratch = dir.path().join("no-project-scratch");
-    let storage = open_storage(&dir.path().join("db")).await;
+    let data_dir = dir.path().join("db");
+    let storage = open_storage(&data_dir).await;
     let space = storage
-        .ensure_no_project_space(&home, &scratch)
+        .ensure_no_project_space()
         .await
         .expect("hidden space");
     assert_eq!(space.project_id, NO_PROJECT_ID);
@@ -1235,6 +1233,10 @@ async fn hidden_space_worktree_thread_skips_worktrees_checkpoints_and_pr_sync() 
         "hidden space starts with one main workspace"
     );
     let main_ws = &mains[0];
+    assert_eq!(
+        main_ws.worktree_path, space.root_path,
+        "the initial main workspace is the loose root"
+    );
 
     let provider = Arc::new(MockProvider::new("codex", caps(true, true, true)));
     let registry: Arc<dyn ProviderRegistry> = Arc::new(MockRegistry::new(vec![provider]));
@@ -1274,9 +1276,9 @@ async fn hidden_space_worktree_thread_skips_worktrees_checkpoints_and_pr_sync() 
         .await
         .expect("get hidden thread")
         .expect("hidden thread persisted");
-    assert_eq!(
+    assert_ne!(
         thread.workspace_id, main_ws.workspace_id,
-        "a hidden thread stays bound to the existing main workspace"
+        "a new hidden thread must not share the loose root workspace"
     );
     let workspaces = storage
         .list_workspaces(NO_PROJECT_ID)
@@ -1284,8 +1286,82 @@ async fn hidden_space_worktree_thread_skips_worktrees_checkpoints_and_pr_sync() 
         .expect("workspaces after create");
     assert_eq!(
         workspaces.len(),
-        1,
+        2,
+        "the hidden thread adds one loose workspace row"
+    );
+    let loose_workspace = workspaces
+        .iter()
+        .find(|workspace| workspace.workspace_id == thread.workspace_id)
+        .expect("the thread's loose workspace");
+    let expected = data_dir.join("loose").join(&tid);
+    assert_eq!(
+        loose_workspace.worktree_path,
+        expected.to_string_lossy(),
+        "the thread workspace is its own loose folder"
+    );
+    assert!(
+        expected.is_dir(),
+        "the thread's loose folder must be created"
+    );
+    assert_eq!(
+        loose_workspace.kind,
+        braid_protocol::domain::WorkspaceKind::Main,
+        "a No Project folder is a main workspace, not a Git worktree"
+    );
+    assert!(
+        workspaces
+            .iter()
+            .all(|workspace| workspace.kind != braid_protocol::domain::WorkspaceKind::Worktree),
         "no worktree workspace row may be created for the hidden space"
+    );
+
+    let second_response = handle
+        .submit(envelope(
+            "hidden-thread-create-2",
+            Command::ThreadCreate(ThreadCreateParams {
+                project_id: NO_PROJECT_ID.to_owned(),
+                title: "Scratch 2".to_owned(),
+                provider: "codex".to_owned(),
+                model: "model-a".to_owned(),
+                reasoning_effort: None,
+                permission_mode: PermissionMode::Supervised,
+                interaction_mode: InteractionMode::Normal,
+                workspace_mode: Some(WorkspaceMode::Worktree),
+            }),
+        ))
+        .await
+        .expect("submit second hidden thread create");
+    assert_eq!(
+        second_response.status,
+        CommandStatus::Accepted,
+        "{second_response:?}"
+    );
+    let second_tid = second_response.data["thread_id"]
+        .as_str()
+        .expect("second thread id")
+        .to_owned();
+    let second_thread = storage
+        .get_thread(&second_tid)
+        .await
+        .expect("get second hidden thread")
+        .expect("second hidden thread persisted");
+    assert_ne!(
+        second_thread.workspace_id, thread.workspace_id,
+        "two No Project threads must not share a loose folder"
+    );
+    let second_workspace = storage
+        .get_workspace(&second_thread.workspace_id)
+        .await
+        .expect("get second loose workspace")
+        .expect("second loose workspace exists");
+    assert_eq!(
+        second_workspace.worktree_path,
+        data_dir.join("loose").join(&second_tid).to_string_lossy(),
+        "the second thread gets its own loose folder"
+    );
+    assert!(
+        data_dir.join("loose").join(&second_tid).is_dir(),
+        "the second thread's loose folder must be created"
     );
 
     let turn = handle
@@ -1342,6 +1418,20 @@ async fn hidden_space_worktree_thread_skips_worktrees_checkpoints_and_pr_sync() 
     assert_eq!(
         pr_effects, 0,
         "a hidden turn must enqueue no pull-request sync effect"
+    );
+    let deleted = handle
+        .submit(envelope(
+            "hidden-thread-delete",
+            Command::ThreadDelete {
+                thread_id: tid.clone(),
+            },
+        ))
+        .await
+        .expect("delete hidden thread");
+    assert_eq!(deleted.status, CommandStatus::Accepted, "{deleted:?}");
+    assert!(
+        expected.is_dir(),
+        "deleting a No Project thread must keep its loose folder"
     );
     handle.shutdown().await;
 }

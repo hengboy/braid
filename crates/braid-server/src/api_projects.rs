@@ -59,25 +59,12 @@ pub(crate) async fn get_no_project(
 
 /// Ensure the hidden "No Project" scratch space and return it.
 ///
-/// The canonical home directory becomes the hidden root when no project already owns it, and a
-/// `Braid Scratch` directory beside it otherwise. A host whose platform reports no home directory
-/// answers an actionable invalid-state error instead of guessing a location.
+/// The host data directory's `loose` folder is the hidden root, so the space never depends on the
+/// operator's home directory or falls back to a folder beside it.
 pub(crate) async fn create_no_project(
     State(state): State<Arc<ServerState>>,
 ) -> Result<Json<Project>, ApiError> {
-    let home = braid_core::storage::default_home_directory().ok_or_else(|| {
-        ApiError::new(
-            StatusCode::CONFLICT,
-            ErrorCode::InvalidState,
-            "this host reports no home directory; register a project instead of using the No \
-             Project space",
-        )
-    })?;
-    let scratch = home.join("Braid Scratch");
-    let project = state
-        .storage
-        .ensure_no_project_space(&home, &scratch)
-        .await?;
+    let project = state.storage.ensure_no_project_space().await?;
     Ok(Json(project))
 }
 
