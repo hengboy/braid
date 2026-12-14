@@ -2882,13 +2882,10 @@ async fn migration_adds_defaulted_hidden_project_and_nullable_archived_thread_co
 }
 
 #[tokio::test]
-async fn ensure_no_project_space_is_idempotent_and_stays_out_of_listings() {
+async fn ensure_no_project_space_uses_the_loose_root_and_stays_out_of_listings() {
     let root = tempfile::tempdir().expect("temp root");
-    let home = root.path().join("home");
-    std::fs::create_dir_all(&home).expect("existing home directory");
-    let scratch = root.path().join("no-project-scratch");
-    assert!(!scratch.exists(), "scratch path must start absent");
-    let storage = open_storage(&root.path().join("db")).await;
+    let data_dir = root.path().join("db");
+    let storage = open_storage(&data_dir).await;
 
     assert!(
         storage
@@ -2900,7 +2897,7 @@ async fn ensure_no_project_space_is_idempotent_and_stays_out_of_listings() {
     );
 
     let first = storage
-        .ensure_no_project_space(&home, &scratch)
+        .ensure_no_project_space()
         .await
         .expect("first ensure");
     assert_eq!(
@@ -2908,11 +2905,18 @@ async fn ensure_no_project_space_is_idempotent_and_stays_out_of_listings() {
         "the hidden id must be stable"
     );
     assert_eq!(first.name, "No Project");
-    let canonical_home = home.canonicalize().expect("canonical home");
+    let loose = data_dir
+        .join("loose")
+        .canonicalize()
+        .expect("canonical loose root");
+    assert!(
+        loose.is_dir(),
+        "the hidden root must be a created directory"
+    );
     assert_eq!(
         first.root_path,
-        canonical_home.to_string_lossy(),
-        "the hidden root must be the canonical home when it is free"
+        loose.to_string_lossy(),
+        "the hidden root must be the data directory's loose folder"
     );
     let workspaces = storage
         .list_workspaces(NO_PROJECT_ID)
@@ -2929,7 +2933,7 @@ async fn ensure_no_project_space_is_idempotent_and_stays_out_of_listings() {
     assert_eq!(fetched.project_id, NO_PROJECT_ID);
 
     let second = storage
-        .ensure_no_project_space(&home, &scratch)
+        .ensure_no_project_space()
         .await
         .expect("second ensure");
     assert_eq!(second, first, "ensure must be idempotent");
@@ -2960,63 +2964,109 @@ async fn ensure_no_project_space_is_idempotent_and_stays_out_of_listings() {
 }
 
 #[tokio::test]
-async fn ensure_no_project_space_falls_back_to_a_created_scratch_root() {
+async fn ensure_no_project_space_reroots_an_existing_hidden_space_without_moving_workspaces() {
     let root = tempfile::tempdir().expect("temp root");
+    let data_dir = root.path().join("db");
     let home = root.path().join("home");
     std::fs::create_dir_all(&home).expect("home directory");
-    let scratch = root.path().join("no-project-scratch");
-    let storage = open_storage(&root.path().join("db")).await;
+    let canonical_home = home.canonicalize().expect("canonical home");
+    let storage = open_storage(&data_dir).await;
+
     storage
-        .create_project("Home", home.to_str().expect("utf8 home"), "main")
+        .execute_write(&format!(
+            "INSERT INTO proj_projects \
+             (project_id, name, root_path, default_branch, created_at, updated_at, auto_worktree, \
+              hidden) VALUES ({}, 'No Project', {}, 'main', 1, 1, 0, 1)",
+            sql_text(NO_PROJECT_ID),
+            sql_text(&canonical_home.to_string_lossy()),
+        ))
         .await
-        .expect("register home as a normal project");
+        .expect("insert legacy hidden project");
+    storage
+        .execute_write(&format!(
+            "INSERT INTO proj_workspaces \
+             (workspace_id, project_id, kind, status, branch_name, worktree_path, created_at, \
+              updated_at) VALUES ('ws-legacy', {}, 'main', 'active', 'main', {}, 1, 1)",
+            sql_text(NO_PROJECT_ID),
+            sql_text(&canonical_home.to_string_lossy()),
+        ))
+        .await
+        .expect("insert legacy workspace");
+    insert_thread_row(
+        &storage,
+        "t-legacy",
+        NO_PROJECT_ID,
+        "ws-legacy",
+        "Legacy",
+        "idle",
+        1,
+    )
+    .await;
 
     let space = storage
-        .ensure_no_project_space(&home, &scratch)
+        .ensure_no_project_space()
         .await
-        .expect("fallback ensure");
-    assert_eq!(space.project_id, NO_PROJECT_ID);
-    assert!(
-        scratch.is_dir(),
-        "the scratch directory must be created by ensure"
-    );
+        .expect("reroot legacy hidden space");
+    let loose = data_dir
+        .join("loose")
+        .canonicalize()
+        .expect("canonical loose root");
     assert_eq!(
         space.root_path,
-        scratch
-            .canonicalize()
-            .expect("canonical scratch")
-            .to_string_lossy(),
-        "the hidden root must fall back to the scratch path"
+        loose.to_string_lossy(),
+        "the hidden project must move to the loose root"
     );
+
     let workspaces = storage
         .list_workspaces(NO_PROJECT_ID)
         .await
         .expect("hidden workspaces");
-    assert_eq!(workspaces.len(), 1);
-    assert_eq!(workspaces[0].worktree_path, space.root_path);
+    assert_eq!(
+        workspaces.len(),
+        1,
+        "rerooting must not create or remove a workspace"
+    );
+    assert_eq!(
+        workspaces[0].worktree_path,
+        canonical_home.to_string_lossy(),
+        "the legacy workspace must keep its original checkout"
+    );
+    let legacy = storage
+        .get_thread("t-legacy")
+        .await
+        .expect("legacy thread")
+        .expect("legacy thread exists");
+    assert_eq!(
+        legacy.workspace_id, "ws-legacy",
+        "the legacy thread must keep its workspace"
+    );
+
+    let second = storage
+        .ensure_no_project_space()
+        .await
+        .expect("second ensure");
+    assert_eq!(second, space, "ensure must be idempotent");
 }
 
 #[tokio::test]
-async fn ensure_no_project_space_rejects_taken_roots_and_a_non_directory_home() {
+async fn ensure_no_project_space_rejects_a_registered_loose_root() {
     let root = tempfile::tempdir().expect("temp root");
-    let home = root.path().join("home");
-    std::fs::create_dir_all(&home).expect("home directory");
-    let scratch = root.path().join("scratch");
-    std::fs::create_dir_all(&scratch).expect("scratch directory");
-    let storage = open_storage(&root.path().join("db")).await;
+    let data_dir = root.path().join("db");
+    std::fs::create_dir_all(data_dir.join("loose")).expect("loose directory");
+    let loose = data_dir
+        .join("loose")
+        .canonicalize()
+        .expect("canonical loose root");
+    let storage = open_storage(&data_dir).await;
     storage
-        .create_project("Home", home.to_str().expect("utf8 home"), "main")
+        .create_project("Loose", loose.to_str().expect("utf8 loose"), "main")
         .await
-        .expect("register home");
-    storage
-        .create_project("Scratch", scratch.to_str().expect("utf8 scratch"), "main")
-        .await
-        .expect("register scratch");
+        .expect("register loose as a normal project");
 
     let conflict = storage
-        .ensure_no_project_space(&home, &scratch)
+        .ensure_no_project_space()
         .await
-        .expect_err("both candidate roots are already registered");
+        .expect_err("the loose root is already registered");
     assert!(
         matches!(&conflict, CoreError::InvalidState(_)),
         "a root conflict must be InvalidState: {conflict}"
@@ -3028,17 +3078,6 @@ async fn ensure_no_project_space_rejects_taken_roots_and_a_non_directory_home() 
             .expect("get after failure")
             .is_none(),
         "a failed ensure must not leave a hidden project behind"
-    );
-
-    let file_home = root.path().join("home-file");
-    std::fs::write(&file_home, b"not a directory").expect("home file");
-    let error = storage
-        .ensure_no_project_space(&file_home, &scratch)
-        .await
-        .expect_err("home is not a directory");
-    assert!(
-        matches!(&error, CoreError::InvalidState(_)),
-        "a non-directory home must be InvalidState: {error}"
     );
 }
 

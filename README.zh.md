@@ -569,6 +569,7 @@ Host 和外部自动化；桌面应用已经发送原生通知，把其中的 `o
 | `hooks.toml` | 可选的宿主级会话 Hook 命令；缺失表示不启用 |
 | `logs/` | 脱敏的轮转日志与有上限的诊断尾部 |
 | `worktrees/` | 默认的隔离 worktree 根目录 |
+| `loose/` | 每个 No Project 会话一个文件夹；删除会话会保留文件夹 |
 | `tools/` | 已安装的注册表工具，每个都经校验并原子解包 |
 | `trusted_actions.json` | `0600` 的 action 摘要，加锁并原子替换 |
 

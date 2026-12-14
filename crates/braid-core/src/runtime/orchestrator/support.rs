@@ -693,6 +693,30 @@ pub(super) async fn append_event(
     Ok(result.last_insert_rowid())
 }
 
+pub(super) async fn insert_workspace(
+    transaction: &mut Transaction<'_, Sqlite>,
+    workspace: &Workspace,
+) -> Result<(), CoreError> {
+    sqlx::query(
+        "INSERT INTO proj_workspaces \
+         (workspace_id, project_id, kind, status, branch_name, worktree_path, created_at, \
+          updated_at, base_branch) \
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
+    )
+    .bind(&workspace.workspace_id)
+    .bind(&workspace.project_id)
+    .bind(workspace.kind.as_str())
+    .bind(workspace.status.as_str())
+    .bind(&workspace.branch_name)
+    .bind(&workspace.worktree_path)
+    .bind(workspace.created_at)
+    .bind(workspace.updated_at)
+    .bind(&workspace.base_branch)
+    .execute(&mut **transaction)
+    .await?;
+    Ok(())
+}
+
 pub(super) async fn insert_thread(
     transaction: &mut Transaction<'_, Sqlite>,
     thread: &Thread,

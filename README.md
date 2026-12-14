@@ -674,6 +674,7 @@ Everything a host persists lives under `~/.braid` (created with owner-only permi
 | `hooks.toml` | optional host-level session hook commands; absent means disabled |
 | `logs/` | redacted rotating logs and the bounded diagnostics tail |
 | `worktrees/` | default isolated worktree root |
+| `loose/` | one folder per No Project thread; deleting a thread keeps its folder |
 | `tools/` | installed registry tools, each verified and extracted atomically |
 | `trusted_actions.json` | `0600` action digests, locked and replaced atomically |
 
