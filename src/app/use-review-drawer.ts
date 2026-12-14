@@ -195,22 +195,37 @@ export function useReviewDrawer(input: {
   const drawerTargetVisible = toolPage === null && drawerOpen;
 
   // Every false→true transition of drawer visibility opens the drawer wide.
-  // A ref remembers the previous state so later re-renders, sidebar changes or
-  // tab switches while open never reset a width the user dragged. The Panel
-  // unmounts whenever the drawer is hidden — with the last tab, or while a host
-  // tool page covers the workspace — and remounts at its computed 60% default,
-  // so this only has to restore the toggle's expanded state; an imperative
-  // resize here would run before the group has a layout.
-  const wasDrawerVisibleRef = useRef(false);
+  // The Panel unmounts whenever the drawer is hidden — with the last tab, or
+  // while a host tool page covers the workspace — so the transition also
+  // restores the toggle's expanded state. Its percentage default is normalized
+  // against the other panels when it mounts, so a group-relative resize after
+  // the layout settles is what actually puts it at the region's 60%; the ref
+  // keeps the latest converter without re-running this on sidebar changes.
+  const drawerSizeRef = useRef(drawerSizeForRegion);
   useEffect(() => {
-    const justBecameVisible =
-      drawerTargetVisible && !wasDrawerVisibleRef.current;
-    wasDrawerVisibleRef.current = drawerTargetVisible;
-    if (!justBecameVisible) {
+    drawerSizeRef.current = drawerSizeForRegion;
+  }, [drawerSizeForRegion]);
+  useEffect(() => {
+    if (!drawerTargetVisible) {
       return;
     }
     setDrawerExpanded(true);
-  }, [drawerTargetVisible]);
+    if (typeof window.requestAnimationFrame !== "function") {
+      return;
+    }
+    const frame = window.requestAnimationFrame(() => {
+      const target = drawerSizeRef.current(DRAWER_WIDE_REGION_PERCENT);
+      if (!target) {
+        return;
+      }
+      try {
+        drawerPanelRef.current?.resize(target);
+      } catch {
+        // A host without a settled group layout keeps the panel's default.
+      }
+    });
+    return () => window.cancelAnimationFrame(frame);
+  }, [drawerTargetVisible, drawerPanelRef]);
 
   const drawerFilesRoot = hasRealProject
     ? workspace?.worktree_path ||
