@@ -58,6 +58,7 @@ import {
   isComposingKey,
 } from "./ComposerInput";
 import type { ResolvedComposerDefaults } from "./composerDefaults";
+import { continueListPrefix } from "./composerListContinuation";
 import {
   isSupportedPermissionMode,
   normalizePermissionMode,
@@ -181,6 +182,8 @@ export type ComposerProps = {
   initialInput?: ComposerInputState;
   /** Captures local input so an unsent draft survives a remount. */
   onInputChange?: (input: ComposerInputState) => void;
+  /** Focuses the message field once on mount for an unstarted conversation. */
+  focusOnMount?: boolean;
 };
 
 /** One selectable model of an agent provider in the composer cascade. */
@@ -470,6 +473,7 @@ export function Composer({
   onDefaultsChange,
   initialInput,
   onInputChange,
+  focusOnMount = false,
 }: ComposerProps) {
   const [providerId, setProviderId] = useState(
     initialInput?.providerId ?? defaults?.providerId ?? thread.provider,
@@ -1865,6 +1869,7 @@ export function Composer({
               caret={sync.caret}
               placeholder="Ask anything, @ to mention, / for actions"
               disabled={readOnly}
+              focusOnMount={focusOnMount}
               onChange={(next, nextCaret) => {
                 setText(next);
                 setCaret(nextCaret);
@@ -1929,6 +1934,19 @@ export function Composer({
                 if (!event.shiftKey) {
                   event.preventDefault();
                   send();
+                  return;
+                }
+                // A selected range keeps the browser's replace-with-newline
+                // gesture; only a collapsed caret takes over the list rule.
+                const selection =
+                  event.currentTarget.ownerDocument.getSelection();
+                if (selection && !selection.isCollapsed) {
+                  return;
+                }
+                const continuation = continueListPrefix(text, caret);
+                if (continuation) {
+                  event.preventDefault();
+                  rewrite(continuation.text, continuation.caret);
                 }
               }}
             />

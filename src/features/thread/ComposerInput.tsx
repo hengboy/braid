@@ -9,6 +9,7 @@ import {
   type HTMLAttributes,
   type KeyboardEvent,
   type SyntheticEvent,
+  useEffect,
   useLayoutEffect,
   useRef,
   useState,
@@ -38,6 +39,8 @@ export type ComposerInputProps = {
   caret: ComposerInputCaret | null;
   placeholder: string;
   disabled?: boolean;
+  /** Focuses the field once on mount, with the caret after any restored text. */
+  focusOnMount?: boolean;
   onChange: (value: string, caret: number) => void;
   onCaretChange: (caret: number) => void;
   onKeyDown?: (event: KeyboardEvent<HTMLDivElement>) => void;
@@ -122,6 +125,9 @@ function serializeComposerInput(root: HTMLElement): string {
         return;
       }
       if (child.tagName === "BR") {
+        if (child.hasAttribute("data-composer-placeholder")) {
+          return;
+        }
         text += "\n";
         return;
       }
@@ -169,6 +175,9 @@ function offsetOfPoint(
       return;
     }
     if (node.tagName === "BR") {
+      if (node.hasAttribute("data-composer-placeholder")) {
+        return;
+      }
       text += "\n";
       return;
     }
@@ -189,7 +198,10 @@ function offsetOfPoint(
           text += node.getAttribute("data-token") ?? "";
         }
       } else if (isElement(node) && node.tagName === "BR") {
-        if (targetOffset > 0) {
+        if (
+          targetOffset > 0 &&
+          !node.hasAttribute("data-composer-placeholder")
+        ) {
           text += "\n";
         }
       } else if (isElement(node)) {
@@ -267,6 +279,13 @@ function pointAtOffset(root: HTMLElement, target: number): CaretPoint {
       return false;
     }
     if (node.tagName === "BR") {
+      if (node.hasAttribute("data-composer-placeholder")) {
+        if (target === position) {
+          found = before(node);
+          return true;
+        }
+        return false;
+      }
       if (target === position) {
         found = before(node);
         return true;
@@ -439,6 +458,7 @@ export function ComposerInput({
   caret,
   placeholder,
   disabled = false,
+  focusOnMount = false,
   onChange,
   onCaretChange,
   onKeyDown,
@@ -469,6 +489,17 @@ export function ComposerInput({
       }
     }
 
+    // A trailing newline needs one break more than its own, because a
+    // contenteditable folds a caret that sits after the last break back onto
+    // the line above: the next keystroke would edit that line while the caret
+    // looks like it is on the empty one. This break carries no content — the
+    // serializer and every offset walk skip it.
+    if (value.endsWith("\n")) {
+      const placeholder = root.ownerDocument.createElement("br");
+      placeholder.setAttribute("data-composer-placeholder", "");
+      root.appendChild(placeholder);
+    }
+
     builtRevision.current = revision;
     setPillHosts(hosts);
     autosize(root);
@@ -478,6 +509,17 @@ export function ComposerInput({
       appliedNonce.current = caret.nonce;
     }
   });
+
+  useEffect(() => {
+    const root = rootRef.current;
+    if (!focusOnMount || disabled || !root) {
+      return;
+    }
+    // Mount only: a later re-render must never move the caret.
+    const end = serializeComposerInput(root).length;
+    placeCaret(root, end);
+    onCaretChange(end);
+  }, []);
 
   function handleInput(event: FormEvent<HTMLDivElement>): void {
     const root = event.currentTarget;
