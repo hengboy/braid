@@ -1786,6 +1786,42 @@ describe("project groups, sections and row interactions", () => {
     );
   });
 
+  it("marks a running archived conversation on its compact card", async () => {
+    const { client } = createFakeClient();
+    client.store.setHostDescriptor(HOST_ID, descriptor());
+    const archived = [
+      arranged({
+        thread_id: "archived-running",
+        title: "Running archive",
+        archived_at: BASE + 20,
+        status: "working",
+        updated_at: BASE + 20,
+      }),
+      arranged({
+        thread_id: "archived-idle",
+        title: "Idle archive",
+        archived_at: BASE + 10,
+        updated_at: BASE + 10,
+      }),
+    ];
+    seedRows(client, archived);
+    client.http.listArchivedThreads.mockResolvedValue(archived);
+
+    renderApp(client);
+    expandArchived();
+    await waitFor(() => expect(card("archived-running")).not.toBeNull());
+
+    // An archived conversation keeps running, so its compact card carries the
+    // breathing bars rather than dropping the run signal.
+    const runMarker = card("archived-running").querySelector(
+      "[data-running-marker]",
+    );
+    expect(runMarker?.querySelectorAll(".braid-running-bar")).toHaveLength(3);
+    expect(
+      card("archived-idle").querySelector("[data-running-marker]"),
+    ).toBeNull();
+  });
+
   it("orders cross-project flat cards newest-first with project badges and agent marks", async () => {
     const { client } = createFakeClient();
     client.store.setHostDescriptor(HOST_ID, descriptor());
@@ -2254,7 +2290,12 @@ describe("project groups, sections and row interactions", () => {
     expect(card("ar").getAttribute("aria-label")).toBe("ar");
     expect(card("ar").querySelector("[data-project-badge]")).toBeNull();
     expect(card("ar").querySelector("[data-thread-host]")).toBeNull();
-    expect(card("ar").querySelector("[data-status-signal]")).toBeNull();
+    // The archived row stays compact but never drops a live run signal.
+    expect(
+      card("ar")
+        .querySelector("[data-running-marker]")
+        ?.querySelectorAll(".braid-running-bar"),
+    ).toHaveLength(3);
     expect(within(card("ar")).queryByText("Alpha")).toBeNull();
     expect(card("ar").querySelector("[data-agent-logo]")).not.toBeNull();
     expect(card("ar").textContent).not.toMatch(/\bArchived\b/);

@@ -176,8 +176,9 @@ function SectionHeader({ title, count, dot }: SectionHeaderProps) {
  * interrupted by a restart stays in the list the reader was watching.
  * Grouped cards omit the redundant project label while cross-project Pinned and
  * Working cards retain full three-row cards and Archived rows collapse to one
- * compact title-and-agent-mark row; every card's hover detail card shows its
- * project, host, branch and separate Model and Reasoning effort rows.
+ * compact title row that still carries the in-flight running mark beside the
+ * agent marks; every card's hover detail card shows its project, host, branch
+ * and separate Model and Reasoning effort rows.
  */
 export function ThreadListColumn({
   projects = [],

@@ -149,7 +149,7 @@ export type ThreadRowProps = {
   reasoningEffortLabel?: string;
   /** Hides the redundant top project row when rendered under a project header. */
   hideProjectBadge?: boolean;
-  /** Renders the archived one-row card: title and agent marks only. */
+  /** Renders the archived one-row card: title, running mark and agent marks. */
   compact?: boolean;
   /** Previous provider id when a handoff activity has been observed. */
   handedOffFromProvider?: string | null;
@@ -187,8 +187,9 @@ export type ThreadRowProps = {
 /**
  * One sidebar conversation card. Two rows frame the project identity and quick
  * actions, then the conversation subject with provider marks; the compact
- * archived variant keeps only the subject and agent marks. Hovering reveals a
- * floating detail card to the right with full metadata, including the host.
+ * archived variant keeps only the subject, an in-flight running mark and the
+ * agent marks. Hovering reveals a floating detail card to the right with full
+ * metadata, including the host.
  */
 export function ThreadRow({
   thread,
@@ -556,6 +557,9 @@ export function ThreadRow({
                 >
                   {title}
                 </span>
+                {/* An archived conversation keeps running, so its compact card
+                    still marks the in-flight run instead of hiding it. */}
+                {statusDot === "accent" ? <RunningActivity /> : null}
                 {agentMarks}
               </>
             ) : (
