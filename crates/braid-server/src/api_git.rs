@@ -29,8 +29,8 @@ use braid_protocol::error::ErrorCode;
 use braid_protocol::http::{
     CheckpointsResponse, CommitMessageRequest, CommitMessageResponse, PaginatedDiffResponse,
     ProjectRepositoryResponse, PtyCreateRequest, PtySessionInfo, PtySessionsResponse,
-    PullRequestRecord, PullRequestState, PullRequestsResponse, QuickActionsResponse,
-    WorkspacesResponse,
+    PullRequestRecord, PullRequestState, PullRequestsResponse, PushPreviewResponse,
+    QuickActionsResponse, WorkspacesResponse,
 };
 use braid_pty::PtyError;
 
@@ -45,6 +45,8 @@ const MAX_DIFF_LIMIT: u32 = 100;
 const DEFAULT_PTY_COLS: u16 = 80;
 /// Terminal height used when a create request omits `rows`.
 const DEFAULT_PTY_ROWS: u16 = 24;
+/// Commits returned by one push preview page.
+const PUSH_PREVIEW_LIMIT: usize = 20;
 /// Outbox effect type that refreshes one thread's pull request stack.
 const SYNC_PR_EFFECT: &str = "sync_pr";
 /// Lease the enqueued effect is claimed under, matching the runtime's own outbox lease.
@@ -70,17 +72,26 @@ pub(crate) async fn list_workspaces(
 /// Report whether one project's root is a Git repository this host can isolate worktrees from.
 ///
 /// The probe reads the working tree instead of a stored flag, so a directory that gains a
-/// repository later starts answering `true` without re-registering the project.
+/// repository later starts answering `true` without re-registering the project. The same probe
+/// reports the repository's `origin` remote when one is configured.
 pub(crate) async fn project_repository(
     State(state): State<Arc<ServerState>>,
     UrlPath(project_id): UrlPath<String>,
 ) -> Result<Json<ProjectRepositoryResponse>, ApiError> {
     let project = require_project(&state, &project_id).await?;
     let root = PathBuf::from(&project.root_path);
-    let is_repository = tokio::task::spawn_blocking(move || braid_git::is_repository(&root))
-        .await
-        .unwrap_or(false);
-    Ok(Json(ProjectRepositoryResponse { is_repository }))
+    let (is_repository, remote_url) = tokio::task::spawn_blocking(move || {
+        (
+            braid_git::is_repository(&root),
+            braid_git::origin_remote_url(&root),
+        )
+    })
+    .await
+    .unwrap_or((false, None));
+    Ok(Json(ProjectRepositoryResponse {
+        is_repository,
+        remote_url,
+    }))
 }
 
 /// Replace the main workspace's stored branch with the checkout's current branch when readable.
@@ -96,6 +107,45 @@ async fn refresh_main_branch(workspaces: &mut [Workspace], root_path: &str) {
     if let Ok(Ok(branch)) = branch {
         main.branch_name = branch;
     }
+}
+
+/// List the commits one checkout's `HEAD` would push to its origin remote.
+///
+/// The branch follows the working tree when it still answers, so a checkout that moved since the
+/// workspace row was written reports its real branch; the probe only reads local refs, so the
+/// answer never waits on the network.
+pub(crate) async fn push_preview(
+    State(state): State<Arc<ServerState>>,
+    UrlPath(workspace_id): UrlPath<String>,
+) -> Result<Json<PushPreviewResponse>, ApiError> {
+    let workspace = state
+        .storage
+        .get_workspace(&workspace_id)
+        .await?
+        .ok_or_else(|| ApiError::not_found("workspace not found"))?;
+    if workspace.status != WorkspaceStatus::Active {
+        return Err(ApiError::new(
+            StatusCode::CONFLICT,
+            ErrorCode::InvalidState,
+            "a push preview requires an active workspace",
+        ));
+    }
+    let root = PathBuf::from(&workspace.worktree_path);
+    let stored_branch = workspace.branch_name;
+    let preview = tokio::task::spawn_blocking(move || {
+        let branch = braid_git::current_branch(&root).unwrap_or(stored_branch);
+        braid_git::push_preview(&root, &branch, PUSH_PREVIEW_LIMIT)
+    })
+    .await
+    .map_err(|_| {
+        ApiError::new(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            ErrorCode::Internal,
+            "push preview did not complete",
+        )
+    })?
+    .map_err(git_error)?;
+    Ok(Json(preview))
 }
 
 /// List the checkpoints a thread can restore or diff against.

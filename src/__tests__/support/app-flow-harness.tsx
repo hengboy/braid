@@ -431,6 +431,7 @@ type FakeClient = {
     listThreads: ReturnType<typeof vi.fn>;
     listWorkspaces: ReturnType<typeof vi.fn>;
     getProjectRepository: ReturnType<typeof vi.fn>;
+    getPushPreview: ReturnType<typeof vi.fn>;
     listTurns: ReturnType<typeof vi.fn>;
     listCheckpoints: ReturnType<typeof vi.fn>;
     listPtySessions: ReturnType<typeof vi.fn>;
@@ -633,6 +634,12 @@ function createFakeClient(): FakeClient {
       listThreads: vi.fn(async () => [] as Thread[]),
       listWorkspaces: vi.fn(async () => [workspaceFixture()]),
       getProjectRepository: vi.fn(async () => ({ is_repository: true })),
+      getPushPreview: vi.fn(async () => ({
+        branch: "braid/review",
+        ahead: 0,
+        commits: [],
+        has_more: false,
+      })),
       listTurns: vi.fn(async () => [] as Turn[]),
       listCheckpoints: vi.fn(async () => [] as CheckpointRecord[]),
       listPtySessions: vi.fn(async () => [] as PtySessionInfo[]),

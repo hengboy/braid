@@ -94,12 +94,43 @@ pub struct ProjectDefaultsResponse {
 /// Whether one project's root is a Git repository this host can isolate worktrees from.
 ///
 /// Returned by `GET /api/projects/:id/repository`. The answer follows the working tree, so a
-/// project becomes isolatable as soon as `git init` runs in its root.
+/// project becomes isolatable as soon as `git init` runs in its root. `remote_url` reports the
+/// repository's `origin` remote and is absent when none is configured.
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Default, TS)]
 #[serde(default)]
 #[ts(export_to = "../../packages/protocol-ts/src/http.d.ts")]
 pub struct ProjectRepositoryResponse {
     pub is_repository: bool,
+    #[serde(default)]
+    #[ts(optional = nullable)]
+    pub remote_url: Option<String>,
+}
+
+/// One local commit a checkout would push to its origin remote.
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Default, TS)]
+#[serde(default)]
+#[ts(export_to = "../../packages/protocol-ts/src/http.d.ts")]
+pub struct PushCommit {
+    pub sha: String,
+    pub subject: String,
+    /// Commit time in unix milliseconds.
+    pub committed_at: i64,
+}
+
+/// Commits one checkout would push to its origin, bounded to one page.
+///
+/// Returned by `GET /api/workspaces/:id/push`. The compare base is a local ref only — the
+/// configured upstream, then the local `origin/<branch>` and `origin/HEAD` tracking refs — so the
+/// answer never performs a network fetch and may lag a remote that moved since the last fetch.
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Default, TS)]
+#[serde(default)]
+#[ts(export_to = "../../packages/protocol-ts/src/http.d.ts")]
+pub struct PushPreviewResponse {
+    pub branch: String,
+    pub ahead: u32,
+    pub commits: Vec<PushCommit>,
+    /// More commits are ahead than the returned page lists.
+    pub has_more: bool,
 }
 
 /// Request body for initializing a new local Git project.

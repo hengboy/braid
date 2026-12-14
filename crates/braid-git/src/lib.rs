@@ -16,6 +16,7 @@ mod error;
 mod forge_read;
 mod lock;
 mod pr_sync;
+mod push;
 mod watcher;
 mod worktree;
 
@@ -23,6 +24,7 @@ pub use diff::{DiffRequest, GitDiffService};
 pub use error::GitError;
 pub use forge_read::GitForgeReadService;
 pub use pr_sync::GitPullRequestService;
+pub use push::push_preview;
 pub use watcher::{WorkspaceFileChange, WorkspaceWatcher, WorkspaceWatcherConfig};
 pub use worktree::{GitWorkspace, GitWorkspaceConfig};
 
@@ -183,6 +185,15 @@ pub fn current_branch(root: &Path) -> Result<String, GitError> {
 /// repository, and a failed probe is reported as `false` rather than surfacing an error.
 pub fn is_repository(root: &Path) -> bool {
     root.is_dir() && git_succeeds(root, &args(&["rev-parse", "--git-dir"]))
+}
+
+/// Read the URL of the repository's `origin` remote in `root`.
+///
+/// A missing remote, a directory Git cannot read or an empty answer is reported as `None` so
+/// callers simply hide the remote instead of surfacing an error.
+pub fn origin_remote_url(root: &Path) -> Option<String> {
+    let url = git_text(root, &args(&["remote", "get-url", "origin"])).ok()?;
+    (!url.is_empty()).then_some(url)
 }
 
 /// Initialize a Git repository at `root` whose `HEAD` starts on `default_branch`.

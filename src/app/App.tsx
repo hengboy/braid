@@ -37,6 +37,7 @@ import type {
   ProjectPullRequests,
   ProjectRepositoryResponse,
   ProviderSummary,
+  PushPreviewResponse,
   SubagentHistoryResult,
   SubagentItem,
   SubagentSummary,
@@ -167,6 +168,8 @@ export type AppHttp = {
   getProjectRepository?: (
     projectId: string,
   ) => Promise<ProjectRepositoryResponse>;
+  /** Commits `HEAD` would push to the workspace's origin. */
+  getPushPreview?: (workspaceId: string) => Promise<PushPreviewResponse>;
   getDiff?: (
     projectId: string,
     params?: DiffQueryParams,
@@ -1857,6 +1860,11 @@ export function App({ client, manager }: AppProps) {
           hostId: client.hostId,
           store: client.store,
           getDiff: client.http.getDiff,
+        }}
+        remoteUrl={repositoryQuery.data?.remote_url ?? null}
+        pushSource={{
+          hostId: client.hostId,
+          getPushPreview: client.http.getPushPreview,
         }}
         workspace={workspace}
         draftBranch={draftBranch}

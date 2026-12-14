@@ -46,7 +46,7 @@ function noopSubscribe() {
  * A standalone card rendered without `AppProviders` has no shared client. This
  * keeps the hook legal there instead of throwing; the gate keeps it unqueried.
  */
-const standaloneClient = new QueryClient();
+export const sessionStandaloneClient = new QueryClient();
 
 /**
  * Read-only uncommitted totals of the conversation's checkout. The live diff
@@ -91,7 +91,7 @@ export function useSessionChanges({
     () => 0,
   );
 
-  const queryClient = useContext(QueryClientContext) ?? standaloneClient;
+  const queryClient = useContext(QueryClientContext) ?? sessionStandaloneClient;
   const totalsQuery = useQuery(
     {
       queryKey: diffKeys.list(hostId, projectId, workspaceId, {
@@ -153,6 +153,6 @@ export function useSessionChanges({
 
   // A disabled query keeps its last successful page in the cache, so the gate
   // also has to drop the display: a checkout cleaned after its totals loaded
-  // must not keep a stale Uncommitted row.
+  // must not keep stale uncommitted totals.
   return active ? (totalsQuery.data ?? null) : null;
 }

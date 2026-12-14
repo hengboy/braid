@@ -1,22 +1,23 @@
-import type { SubagentSummary, Turn, Workspace } from "@braid/protocol-ts";
+import type { SubagentSummary, Workspace } from "@braid/protocol-ts";
 import {
   ChevronDown,
   ChevronRight,
-  Coins,
   FileDiff,
   GitBranch,
+  GitFork,
   Laptop,
-  type LucideIcon,
 } from "lucide-react";
 import { useState } from "react";
+import { CopyButton } from "@/components/agentic/copy-button";
 import {
   formatElapsed,
   SubagentStatusDot,
 } from "@/components/agentic/subagent-row";
 import { Badge } from "@/components/ui/badge";
-import { formatTokenNumber } from "@/lib/usage";
 import { cn } from "@/lib/utils";
 import type { HostConnectionStatus } from "../hosts";
+import { formatRelativeActivity } from "./ThreadRow";
+import type { SessionPushPreview } from "./usePushPreview";
 import type { SessionChangeTotals } from "./useSessionChanges";
 
 export type SessionContextPanelProps = {
@@ -33,8 +34,13 @@ export type SessionContextPanelProps = {
   changes?: SessionChangeTotals | null;
   /** Opens or focuses the checkout's diff tab in the right-hand workbench. */
   onOpenChanges?: () => void;
-  /** Turns of the selected conversation whose usage rolls into the total. */
-  turns: Turn[];
+  /** Origin remote URL of the project; absent hides the Push Repository row. */
+  remoteUrl?: string | null;
+  /**
+   * Commits the checkout would push to its origin; absent hides the Push
+   * Repository row.
+   */
+  push?: SessionPushPreview | null;
   /** Child runs the selected thread launched. */
   subagents: SubagentSummary[];
   /** Opens or focuses one child run in the right-hand workbench panel. */
@@ -57,61 +63,6 @@ const HOST_STATUS_LABEL: Record<HostConnectionStatus, string> = {
   incompatible: "Incompatible",
   offline: "Offline",
 };
-
-type TokenTotals = {
-  input: number;
-  output: number;
-  total: number;
-};
-
-function tokenTotals(turns: Turn[]): TokenTotals {
-  return turns.reduce<TokenTotals>(
-    (sum, turn) => {
-      const usage = turn.usage;
-      if (!usage) {
-        return sum;
-      }
-      return {
-        input: sum.input + (usage.input_tokens ?? 0),
-        output: sum.output + (usage.output_tokens ?? 0),
-        total: sum.total + (usage.total_tokens ?? 0),
-      };
-    },
-    { input: 0, output: 0, total: 0 },
-  );
-}
-
-/** One icon-led row of the card; the value sits at the numeric right edge. */
-function ContextRow({
-  icon: Icon,
-  label,
-  value,
-  title,
-  testId,
-}: {
-  icon: LucideIcon;
-  label: string;
-  value: string;
-  title?: string;
-  testId?: string;
-}) {
-  return (
-    <div className="flex min-w-0 items-center gap-1.5 px-2.5 py-2 text-xs">
-      <Icon
-        aria-hidden="true"
-        className="size-3.5 shrink-0 text-muted-foreground"
-      />
-      <span className="text-muted-foreground">{label}</span>
-      <span
-        data-testid={testId}
-        title={title}
-        className="ml-auto min-w-0 truncate text-foreground tabular-nums"
-      >
-        {value}
-      </span>
-    </div>
-  );
-}
 
 /** Badge copy and tone of the checkout the conversation is bound to. */
 function workspaceBadge(workspace: Workspace): {
@@ -144,14 +95,16 @@ function historyTime(run: SubagentSummary): number {
 }
 
 /**
- * Read-only session context card pinned above the conversation. It names the
- * host and its status, names the bound checkout by its branch (or by the
- * branch an isolated worktree grew from), totals the conversation's token
- * usage, shows the checkout's live uncommitted `Changes` totals whenever that
- * diff has any file, and surfaces the child runs: running ones stay listed
- * while every finished run folds into a collapsed `History (N)` disclosure. The card never
- * scrolls the conversation and never owns `data-primary-scroll`; only its
- * expanded history is bounded.
+ * Read-only session context card pinned above the conversation. Every row is
+ * one line: it names the host and its status, shows the checkout's live
+ * uncommitted `Changes` label, status badge and totals whenever that diff has
+ * any file, folds the project's origin URL and the commits the checkout would
+ * push behind a `Push Repository` disclosure, names the bound checkout by its
+ * branch (or by the branch an isolated worktree grew from), and surfaces the
+ * child runs: running ones stay listed while every finished run folds into a
+ * collapsed `History (N)` disclosure. The card never scrolls the conversation
+ * and never owns `data-primary-scroll`; only its expanded history and commit
+ * list are bounded.
  */
 export function SessionContextPanel({
   hostName,
@@ -159,12 +112,14 @@ export function SessionContextPanel({
   workspace,
   changes,
   onOpenChanges,
-  turns,
+  remoteUrl,
+  push,
   subagents,
   onOpenSubagent,
 }: SessionContextPanelProps) {
   const [historyOpen, setHistoryOpen] = useState(false);
-  const totals = tokenTotals(turns);
+  const [pushOpen, setPushOpen] = useState(false);
+  const remote = remoteUrl?.trim() ?? "";
   const running = subagents.filter((run) => run.status === "running");
   const history = subagents
     .filter((run) => run.status !== "running")
@@ -210,16 +165,6 @@ export function SessionContextPanel({
         />
       </div>
 
-      <div className="border-t border-border">
-        <ContextRow
-          icon={Coins}
-          label="Tokens"
-          value={formatTokenNumber(totals.total)}
-          title={`Input ${formatTokenNumber(totals.input)} · Output ${formatTokenNumber(totals.output)} · Total ${formatTokenNumber(totals.total)}`}
-          testId="session-context-tokens"
-        />
-      </div>
-
       {changes && changes.files > 0 ? (
         <div
           className="border-t border-border"
@@ -230,44 +175,155 @@ export function SessionContextPanel({
             data-testid="session-context-changes-open"
             title="Open in Review"
             onClick={onOpenChanges}
-            className="flex w-full cursor-pointer flex-col text-left transition-colors hover:bg-surface-muted focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-focus"
+            className="flex w-full cursor-pointer items-center gap-1 px-2.5 py-2 text-left text-xs transition-colors hover:bg-surface-muted focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-focus"
           >
-            <div className="flex min-w-0 items-center gap-1.5 px-2.5 py-2">
-              <span className="text-xs font-semibold text-foreground">
-                Changes
-              </span>
-              <Badge
-                tone="warning"
-                data-testid="session-context-changes-status"
-                className="ml-auto px-1.5 py-0 text-[0.6rem]"
+            <FileDiff
+              aria-hidden="true"
+              className="size-3.5 shrink-0 text-muted-foreground"
+            />
+            <span className="text-muted-foreground">Changes</span>
+            <Badge
+              tone="warning"
+              data-testid="session-context-changes-status"
+              className="px-1 text-[0.575rem] leading-[13px]"
+            >
+              Uncommitted
+            </Badge>
+            <span
+              title={`${changes.files} ${changes.files === 1 ? "file" : "files"}`}
+              className="min-w-0 truncate text-[11px] text-muted-foreground"
+            >
+              {changes.files === 1 ? "1 file" : `${changes.files} files`}
+            </span>
+            <span className="ml-auto flex shrink-0 items-center gap-1.5 tabular-nums">
+              <span
+                data-testid="session-context-changes-additions"
+                className="text-success"
               >
-                Uncommitted
-              </Badge>
-            </div>
-            <div className="flex min-w-0 items-center gap-1.5 px-2.5 pb-2 text-xs">
-              <FileDiff
-                aria-hidden="true"
-                className="size-3.5 shrink-0 text-muted-foreground"
-              />
-              <span className="text-muted-foreground">
-                {changes.files === 1 ? "1 file" : `${changes.files} files`}
+                +{changes.additions}
               </span>
-              <span className="ml-auto flex shrink-0 items-center gap-1.5 tabular-nums">
-                <span
-                  data-testid="session-context-changes-additions"
-                  className="text-success"
-                >
-                  +{changes.additions}
-                </span>
-                <span
-                  data-testid="session-context-changes-deletions"
-                  className="text-danger"
-                >
-                  -{changes.deletions}
-                </span>
+              <span
+                data-testid="session-context-changes-deletions"
+                className="text-danger"
+              >
+                -{changes.deletions}
               </span>
-            </div>
+            </span>
           </button>
+        </div>
+      ) : null}
+
+      {remote && push ? (
+        <div
+          className="border-t border-border"
+          data-testid="session-context-push"
+        >
+          <button
+            type="button"
+            aria-expanded={pushOpen}
+            data-testid="session-context-push-toggle"
+            onClick={() => setPushOpen((open) => !open)}
+            className="flex w-full cursor-pointer items-center gap-1.5 px-2.5 py-2 text-left text-xs transition-colors hover:bg-surface-muted focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-focus"
+          >
+            <GitFork
+              aria-hidden="true"
+              className="size-3.5 shrink-0 text-muted-foreground"
+            />
+            <span className="min-w-0 truncate text-xs text-foreground">
+              Push Repository
+            </span>
+            <span
+              data-testid="session-context-push-ahead"
+              className="ml-auto shrink-0 text-[0.7rem] text-muted-foreground tabular-nums"
+            >
+              {push.state === "ready"
+                ? `${push.ahead} ahead`
+                : push.state === "error"
+                  ? "—"
+                  : "…"}
+            </span>
+            <ChevronRight
+              aria-hidden="true"
+              className={cn(
+                "size-3 shrink-0 text-muted-foreground transition-transform",
+                pushOpen && "rotate-90",
+              )}
+            />
+          </button>
+          {pushOpen ? (
+            <div
+              data-testid="session-context-push-panel"
+              className="mx-2 mb-2 mt-0.5 overflow-hidden rounded-[9px] border border-border bg-surface"
+            >
+              <div className="flex min-w-0 items-center gap-1.5 px-2.5 pt-2 pb-1.5">
+                <span
+                  data-testid="session-context-push-url"
+                  title={remote}
+                  className="min-w-0 truncate font-mono text-[0.7rem] text-foreground"
+                >
+                  {remote}
+                </span>
+                <CopyButton
+                  text={remote}
+                  label="Copy remote URL"
+                  iconOnly
+                  className="ml-auto shrink-0"
+                />
+              </div>
+              {push.state === "loading" ? (
+                <p className="px-2.5 pb-2 text-[0.7rem] text-muted-foreground">
+                  Reading commits…
+                </p>
+              ) : push.state === "error" ? (
+                <p className="px-2.5 pb-2 text-[0.7rem] text-muted-foreground">
+                  Could not read the push preview.
+                </p>
+              ) : push.ahead === 0 ? (
+                <p className="px-2.5 pb-2 text-[0.7rem] text-muted-foreground">
+                  Everything up to date.
+                </p>
+              ) : (
+                <>
+                  <p className="px-2.5 pb-1 text-[0.625rem] tracking-wide text-muted-foreground uppercase">
+                    {`To push · ${push.ahead} commits`}
+                  </p>
+                  <ul
+                    aria-label="Commits to push"
+                    data-testid="session-context-push-commits"
+                    className="max-h-[148px] overflow-y-auto overscroll-y-none pb-1.5"
+                  >
+                    {push.commits.map((commit) => (
+                      <li
+                        key={commit.sha}
+                        className="flex min-w-0 items-center gap-1.5 px-2.5 py-1"
+                      >
+                        <span className="shrink-0 font-mono text-[0.65rem] text-muted-foreground">
+                          {commit.sha}
+                        </span>
+                        <span
+                          title={commit.subject}
+                          className="min-w-0 flex-1 truncate text-[0.7rem] text-foreground"
+                        >
+                          {commit.subject}
+                        </span>
+                        <span className="shrink-0 text-[0.65rem] text-muted-foreground tabular-nums">
+                          {formatRelativeActivity(
+                            commit.committed_at,
+                            Date.now(),
+                          )}
+                        </span>
+                      </li>
+                    ))}
+                  </ul>
+                  {push.has_more && push.ahead > push.commits.length ? (
+                    <p className="px-2.5 pb-1.5 text-[0.65rem] text-muted-foreground">
+                      {`+${push.ahead - push.commits.length} more`}
+                    </p>
+                  ) : null}
+                </>
+              )}
+            </div>
+          ) : null}
         </div>
       ) : null}
 
@@ -276,24 +332,12 @@ export function SessionContextPanel({
           className="border-t border-border"
           data-testid="session-context-workspace"
         >
-          <div className="flex min-w-0 items-center gap-1.5 px-2.5 py-2">
-            <span className="text-xs font-semibold text-foreground">
-              Workspace
-            </span>
-            <Badge
-              tone={badge.tone}
-              data-testid="session-context-workspace-kind"
-              className="ml-auto px-1.5 py-0 text-[0.6rem]"
-            >
-              {badge.label}
-            </Badge>
-          </div>
-          {worktreeBase ? (
-            <div className="flex min-w-0 items-center gap-1.5 px-2.5 pb-2 text-xs">
-              <GitBranch
-                aria-hidden="true"
-                className="size-3.5 shrink-0 text-muted-foreground"
-              />
+          <div className="flex min-w-0 items-center gap-1.5 px-2.5 py-2 text-xs">
+            <GitBranch
+              aria-hidden="true"
+              className="size-3.5 shrink-0 text-muted-foreground"
+            />
+            {worktreeBase ? (
               <span
                 data-testid="session-context-worktree"
                 title={`${branchName || "No branch"} · ${workspace.worktree_path}`}
@@ -302,13 +346,7 @@ export function SessionContextPanel({
                 {`From ${worktreeBase}`}
                 <span className="text-muted-foreground"> (worktree)</span>
               </span>
-            </div>
-          ) : (
-            <div className="flex min-w-0 items-center gap-1.5 px-2.5 pb-2 text-xs">
-              <GitBranch
-                aria-hidden="true"
-                className="size-3.5 shrink-0 text-muted-foreground"
-              />
+            ) : (
               <span
                 data-testid="session-context-branch"
                 title={branchName || undefined}
@@ -316,8 +354,15 @@ export function SessionContextPanel({
               >
                 {branchName || "No branch"}
               </span>
-            </div>
-          )}
+            )}
+            <Badge
+              tone={badge.tone}
+              data-testid="session-context-workspace-kind"
+              className="ml-auto shrink-0 px-1.5 py-0 text-[0.6rem]"
+            >
+              {badge.label}
+            </Badge>
+          </div>
         </div>
       ) : null}
 
