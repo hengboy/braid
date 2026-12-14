@@ -18,6 +18,7 @@ import {
   hotSnapshot,
   openThread,
   persistedTurn,
+  pickProjectRow,
   project,
   renderApp,
   seedThread,
@@ -778,6 +779,81 @@ describe("Braid workbench app flow — part 2", () => {
         .map(([command]) => String(asRecord(command)?.method ?? ""))
         .filter((method) => method.startsWith("workspace_")),
     ).toHaveLength(0);
+  });
+
+  it("keeps the draft visible while an isolated worktree thread is created", async () => {
+    const user = userEvent.setup();
+    const client = createFakeClient();
+    client.store.setHostDescriptor(client.hostId, hostDescriptor());
+    const existing = seedThread(
+      client,
+      {
+        thread_id: "thread-old",
+        title: "Old session",
+        updated_at: 10,
+      },
+      {
+        turns: [
+          persistedTurn({
+            thread_id: "thread-old",
+            user_message: {
+              text: "OLD SESSION MARKER",
+              attachments: [],
+            },
+          }),
+        ],
+      },
+    );
+    client.http.listProjects.mockResolvedValue([project()]);
+    client.http.listThreads.mockResolvedValue([existing]);
+    client.http.listWorkspaces.mockResolvedValue([
+      workspaceFixture({ kind: "main", branch_name: "main" }),
+    ]);
+
+    const originalSubmit = client.submit.getMockImplementation();
+    expect(originalSubmit).toBeTruthy();
+    let releaseCreate: () => void = () => {};
+    const createGate = new Promise<void>((resolve) => {
+      releaseCreate = resolve;
+    });
+    client.submit.mockImplementation(async (command) => {
+      if (asRecord(command)?.method === "thread_create") {
+        await createGate;
+      }
+      return originalSubmit?.(command);
+    });
+
+    renderApp(client);
+    await user.click(await screen.findByRole("button", { name: "New Thread" }));
+    await pickProjectRow(user, "braid");
+    await waitFor(() =>
+      expect(
+        screen.getByText("What should we build in braid?"),
+      ).toBeInTheDocument(),
+    );
+
+    const branch = await screen.findByLabelText("Branch");
+    branch.focus();
+    await user.keyboard("{Enter}");
+    await clickActionEntry(user, /start new thread in isolated worktree/i);
+    await waitFor(() =>
+      expect(dispatched(client, "thread_create")).toHaveLength(1),
+    );
+
+    // The create command is still pending, so the draft keeps the pane. The
+    // project's newest conversation must not take over the timeline.
+    expect(
+      screen.getByText("What should we build in braid?"),
+    ).toBeInTheDocument();
+    expect(screen.queryByText("OLD SESSION MARKER")).toBeNull();
+
+    releaseCreate();
+    await waitFor(() =>
+      expect(
+        screen.getByRole("heading", { name: "Auth refactor" }),
+      ).toBeInTheDocument(),
+    );
+    expect(screen.queryByText("OLD SESSION MARKER")).toBeNull();
   });
 
   it("switches an unstarted conversation to an isolated worktree in place", async () => {
