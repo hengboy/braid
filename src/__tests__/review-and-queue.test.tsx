@@ -1555,6 +1555,53 @@ describe("review workbench, queue and attachments", () => {
     }
   });
 
+  it("user and agent messages reveal a clock beside an icon-only copy action", () => {
+    const at = Date.UTC(2026, 0, 2, 9, 5);
+    render(
+      <Timeline
+        turns={[
+          turnFixture({
+            user_message: { text: "prompt with a clock", attachments: [] },
+            assistant_message: "answer with a clock",
+            created_at: at,
+            started_at: at,
+            finished_at: at + 60_000,
+          }),
+        ]}
+      />,
+    );
+
+    const userArticle = screen
+      .getByText("prompt with a clock")
+      .closest("article");
+    const assistantArticle = screen
+      .getByText("answer with a clock")
+      .closest("article");
+    expect(userArticle, "user article").not.toBeNull();
+    expect(assistantArticle, "assistant article").not.toBeNull();
+
+    const userCopy = within(userArticle as HTMLElement).getByRole("button", {
+      name: "Copy your message",
+    });
+    const assistantCopy = within(assistantArticle as HTMLElement).getByRole(
+      "button",
+      { name: "Copy message" },
+    );
+    // Both bubbles use the same icon-only control, so neither spends its row
+    // on a visible "Copy" label.
+    expect(userCopy.textContent).toBe("");
+    expect(assistantCopy.textContent).toBe("");
+
+    const userTime = within(userArticle as HTMLElement).getByText(
+      /^\d{2}:\d{2}$/,
+    );
+    const assistantTime = within(assistantArticle as HTMLElement).getByText(
+      /^\d{2}:\d{2}$/,
+    );
+    expect(userTime.tagName).toBe("TIME");
+    expect(assistantTime.tagName).toBe("TIME");
+  });
+
   it("attachment chips render a compact type pill without preview or download controls", async () => {
     const user = userEvent.setup();
     const getBlob = vi.fn(async () => new Blob(["preview body"]));
