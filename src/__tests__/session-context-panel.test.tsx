@@ -788,6 +788,7 @@ describe("session context panel", () => {
     expect(client.http.getDiff.mock.calls[0]?.[1]).toEqual({
       workspace_id: "ws-1",
       limit: 100,
+      include_patches: false,
     });
   });
 
@@ -925,7 +926,7 @@ describe("session context panel", () => {
     expect(within(panel).getByText("2 files")).toBeInTheDocument();
   });
 
-  it("hides the Changes section when the checkout has an empty diff", async () => {
+  it("keeps the Changes row at zero when the checkout has an empty diff", async () => {
     let settled = false;
     const client = createFakeClient();
     client.store.setHostDescriptor(
@@ -951,10 +952,19 @@ describe("session context panel", () => {
     const panel = contextPanel();
     await waitFor(() => expect(settled).toBe(true));
     await act(async () => {});
-    expect(within(panel).queryByTestId("session-context-changes")).toBeNull();
+    expect(
+      within(panel).getByTestId("session-context-changes"),
+    ).toBeInTheDocument();
+    expect(within(panel).getByText("0 files")).toBeInTheDocument();
+    expect(
+      within(panel).getByTestId("session-context-changes-additions"),
+    ).toHaveTextContent("+0");
+    expect(
+      within(panel).getByTestId("session-context-changes-deletions"),
+    ).toHaveTextContent("-0");
   });
 
-  it("hides changes for a cleaned workspace and issues no diff call", async () => {
+  it("keeps a zeroed Changes row for a cleaned workspace and issues no diff call", async () => {
     const client = createFakeClient();
     client.store.setHostDescriptor(
       client.hostId,
@@ -970,13 +980,17 @@ describe("session context panel", () => {
     renderApp(client);
     await openThread("Auth refactor");
 
+    const panel = contextPanel();
     expect(
-      within(contextPanel()).queryByTestId("session-context-changes"),
-    ).toBeNull();
+      within(panel).getByTestId("session-context-changes"),
+    ).toBeInTheDocument();
+    expect(
+      within(panel).getByTestId("session-context-changes-additions"),
+    ).toHaveTextContent("+0");
     expect(client.http.getDiff).not.toHaveBeenCalled();
   });
 
-  it("drops the totals when the checkout is cleaned after they load", async () => {
+  it("drops the totals to zero when the checkout is cleaned after they load", async () => {
     const client = createFakeClient();
     client.store.setHostDescriptor(
       client.hostId,
@@ -1014,8 +1028,11 @@ describe("session context panel", () => {
 
     await waitFor(() =>
       expect(
-        within(contextPanel()).queryByTestId("session-context-changes"),
-      ).toBeNull(),
+        within(contextPanel()).getByTestId("session-context-changes-additions"),
+      ).toHaveTextContent("+0"),
     );
+    expect(
+      within(contextPanel()).getByTestId("session-context-changes-deletions"),
+    ).toHaveTextContent("-0");
   });
 });

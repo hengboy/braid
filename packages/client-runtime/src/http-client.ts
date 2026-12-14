@@ -57,6 +57,8 @@ export type DiffQueryParams = {
   file_path?: string;
   limit?: number;
   cursor?: string;
+  /** Set `false` to read only totals and file summaries, without per-file patches. */
+  include_patches?: boolean;
 };
 
 /** Terminal dimensions requested when opening a PTY session. */
@@ -86,7 +88,7 @@ export class HttpError extends Error {
 
 /** Serializes only the supplied parameters, keeping absent ones out of the URL. */
 function queryString(
-  params: Record<string, string | number | undefined>,
+  params: Record<string, string | number | boolean | undefined>,
 ): string {
   const search = new URLSearchParams();
   for (const [key, value] of Object.entries(params)) {

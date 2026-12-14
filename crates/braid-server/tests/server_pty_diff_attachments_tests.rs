@@ -693,6 +693,25 @@ async fn diff_is_compressed_paginated_and_validates_every_parameter() {
         "a final page carries no continuation cursor"
     );
 
+    // The session card reads only totals and asks for no patches: the same page then keeps its
+    // whole-diff totals and file summaries while rendering no patch body at all.
+    let (_, _, summary) = response_json(
+        http(
+            &rig.state,
+            bearer(req("GET", &format!("{base}&include_patches=false")), TOKEN),
+        )
+        .await,
+    )
+    .await;
+    assert!(
+        summary["patches"].as_array().is_some_and(Vec::is_empty),
+        "include_patches=false must render no patch body: {summary}"
+    );
+    assert_eq!(summary["files"].as_array().map(Vec::len), Some(3));
+    assert_eq!(summary["total_files"], first["total_files"]);
+    assert_eq!(summary["total_additions"], first["total_additions"]);
+    assert_eq!(summary["total_deletions"], first["total_deletions"]);
+
     // A two-file limit makes the file-based pagination observable over the same wire surface.
     let paged = format!(
         "/api/projects/{}/diff?workspace_id={workspace_id}&limit=2",
@@ -760,6 +779,7 @@ async fn diff_is_compressed_paginated_and_validates_every_parameter() {
         ("cursor", "not-a-number", "validation_failed"),
         ("limit", "0", "validation_failed"),
         ("limit", "101", "validation_failed"),
+        ("include_patches", "sometimes", "validation_failed"),
     ] {
         let (status, _, body) = response_json(
             http(
