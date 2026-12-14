@@ -125,6 +125,9 @@ function serializeComposerInput(root: HTMLElement): string {
         return;
       }
       if (child.tagName === "BR") {
+        if (child.hasAttribute("data-composer-placeholder")) {
+          return;
+        }
         text += "\n";
         return;
       }
@@ -172,6 +175,9 @@ function offsetOfPoint(
       return;
     }
     if (node.tagName === "BR") {
+      if (node.hasAttribute("data-composer-placeholder")) {
+        return;
+      }
       text += "\n";
       return;
     }
@@ -192,7 +198,10 @@ function offsetOfPoint(
           text += node.getAttribute("data-token") ?? "";
         }
       } else if (isElement(node) && node.tagName === "BR") {
-        if (targetOffset > 0) {
+        if (
+          targetOffset > 0 &&
+          !node.hasAttribute("data-composer-placeholder")
+        ) {
           text += "\n";
         }
       } else if (isElement(node)) {
@@ -270,6 +279,13 @@ function pointAtOffset(root: HTMLElement, target: number): CaretPoint {
       return false;
     }
     if (node.tagName === "BR") {
+      if (node.hasAttribute("data-composer-placeholder")) {
+        if (target === position) {
+          found = before(node);
+          return true;
+        }
+        return false;
+      }
       if (target === position) {
         found = before(node);
         return true;
@@ -471,6 +487,17 @@ export function ComposerInput({
         root.appendChild(host);
         hosts.push({ node: host, entry: segment.entry });
       }
+    }
+
+    // A trailing newline needs one break more than its own, because a
+    // contenteditable folds a caret that sits after the last break back onto
+    // the line above: the next keystroke would edit that line while the caret
+    // looks like it is on the empty one. This break carries no content — the
+    // serializer and every offset walk skip it.
+    if (value.endsWith("\n")) {
+      const placeholder = root.ownerDocument.createElement("br");
+      placeholder.setAttribute("data-composer-placeholder", "");
+      root.appendChild(placeholder);
     }
 
     builtRevision.current = revision;

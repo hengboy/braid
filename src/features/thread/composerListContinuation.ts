@@ -78,7 +78,9 @@ export function continueListPrefix(
   const breakIndex = text.indexOf("\n", position);
   const lineEnd = breakIndex === -1 ? text.length : breakIndex;
   // An item holding only its marker exits the list: delete the marker itself
-  // and keep the line break that already exists, so no blank line appears.
+  // and keep the line break that already ends the line, so no blank line
+  // appears. The rebuilt field adds a placeholder break for a trailing newline,
+  // which is what lets the caret and the next keystroke stay on that line.
   if (lineEnd === position && marker.end === line.length) {
     const markerStart = lineStart + marker.start;
     return {

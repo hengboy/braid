@@ -842,7 +842,9 @@ export function ThreadWorkspace({
           {showDraftComposer ? (
             <div className="shrink-0 px-3 pt-2 pb-3 sm:px-4">
               <Composer
-                key="no-project-draft"
+                // Re-targeting the draft (the New Thread picker) remounts it, so
+                // the new conversation still opens with the caret in the field.
+                key={`draft:${draftThread.project_id}`}
                 thread={draftThread}
                 descriptor={descriptor}
                 running={false}

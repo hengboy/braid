@@ -51,6 +51,11 @@ function fieldText(field: HTMLElement): string {
       continue;
     }
     if ((node as HTMLElement).tagName === "BR") {
+      // The rebuilt field ends a trailing newline with a caret-only break that
+      // carries no content, exactly as `serializeComposerInput` treats it.
+      if ((node as HTMLElement).hasAttribute("data-composer-placeholder")) {
+        continue;
+      }
       text += "\n";
     }
   }
