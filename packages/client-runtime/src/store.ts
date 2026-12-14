@@ -60,8 +60,13 @@ export type ThreadCheckpointList = {
   };
 };
 
-/** Persisted pane sizes and desktop collapsed state, in percent. */
+/**
+ * Persisted pane sizes and desktop collapsed state. The sidebar is stored in
+ * pixels so it keeps its width when the window resizes; the percent fields are
+ * the older relative format and stay readable for migration.
+ */
 export type LayoutPreferences = {
+  sidebarWidth?: number;
   sidebarPercent?: number;
   threadPercent?: number;
   /** Desktop sidebar collapse; browser mode keeps the overlay instead. */
@@ -275,11 +280,18 @@ function isPercent(value: unknown): value is number {
   return typeof value === "number" && Number.isFinite(value);
 }
 
+function isPixelWidth(value: unknown): value is number {
+  return typeof value === "number" && Number.isFinite(value) && value > 0;
+}
+
 function readLayout(value: unknown): LayoutPreferences | undefined {
   if (!isRecord(value)) {
     return undefined;
   }
   const layout: LayoutPreferences = {};
+  if (isPixelWidth(value.sidebarWidth)) {
+    layout.sidebarWidth = value.sidebarWidth;
+  }
   if (isPercent(value.sidebarPercent)) {
     layout.sidebarPercent = value.sidebarPercent;
   }
@@ -547,7 +559,8 @@ function writePreferences(preferences: StoredPreferences): void {
   const layout = preferences.layout;
   if (
     layout &&
-    (layout.sidebarPercent !== undefined ||
+    (layout.sidebarWidth !== undefined ||
+      layout.sidebarPercent !== undefined ||
       layout.threadPercent !== undefined ||
       layout.sidebarCollapsed === true)
   ) {
