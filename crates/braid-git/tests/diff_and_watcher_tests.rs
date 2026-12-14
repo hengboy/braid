@@ -469,7 +469,10 @@ async fn checkpoint_diff_survives_worktree_removal() {
     );
 }
 
-async fn expect_change(rx: &mut Receiver<WorkspaceFileChange>, workspace_id: &str) {
+async fn expect_change(
+    rx: &mut Receiver<WorkspaceFileChange>,
+    workspace_id: &str,
+) -> WorkspaceFileChange {
     let event = timeout(EVENT_WAIT, rx.recv())
         .await
         .expect("timely file change")
@@ -478,6 +481,7 @@ async fn expect_change(rx: &mut Receiver<WorkspaceFileChange>, workspace_id: &st
         event.workspace_id, workspace_id,
         "event names the workspace"
     );
+    event
 }
 
 async fn expect_silence(rx: &mut Receiver<WorkspaceFileChange>, workspace_id: &str) {
@@ -561,13 +565,21 @@ async fn watcher_debounces_src_and_ignores_git_internals() {
 
     // A tracked build directory is a real diff change, so writing there must notify.
     repo.write_at(&repo.root, "dist/artifact.txt", "built\n");
-    expect_change(&mut rx, "ws-filter").await;
+    let built = expect_change(&mut rx, "ws-filter").await;
+    assert!(
+        !built.git_metadata,
+        "a tracked build directory is a content change, not Git metadata"
+    );
 
     // A single write burst may emit more than one transient event because the debouncer works per
     // path; what matters is that src changes emit while Git internals stay silent.
     repo.write_at(&repo.root, "src/one.txt", "one\n");
     repo.write_at(&repo.root, "src/two.txt", "two\n");
-    expect_change(&mut rx, "ws-filter").await;
+    let src = expect_change(&mut rx, "ws-filter").await;
+    assert!(
+        !src.git_metadata,
+        "a src change is a content change, not Git metadata"
+    );
 }
 
 #[tokio::test]
@@ -592,7 +604,11 @@ async fn watcher_reports_a_commit_made_inside_an_isolated_worktree() {
 
     // The commit leaves the checkout's files untouched, so only the Git directory informs the
     // host that the checkout's diff is now empty.
-    expect_change(&mut rx, "ws-wt-commit").await;
+    let commit = expect_change(&mut rx, "ws-wt-commit").await;
+    assert!(
+        commit.git_metadata,
+        "a commit writes Git metadata under the main repository"
+    );
     let page = GitDiffService::new()
         .diff(diff_request(&repo.root, Some(&wt), 100, 0))
         .await

@@ -24,7 +24,7 @@ pub use diff::{DiffRequest, GitDiffService};
 pub use error::GitError;
 pub use forge_read::GitForgeReadService;
 pub use pr_sync::GitPullRequestService;
-pub use push::push_preview;
+pub use push::{CheckoutProgress, checkout_progress, push_preview};
 pub use watcher::{WorkspaceFileChange, WorkspaceWatcher, WorkspaceWatcherConfig};
 pub use worktree::{GitWorkspace, GitWorkspaceConfig};
 

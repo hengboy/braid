@@ -48,7 +48,7 @@ use crate::runtime::approval_router::ApprovalRouter;
 use crate::runtime::dispatch_policy::{self, ActiveTurn, DispatchRequest};
 use crate::runtime::event_bus::{EventBus, thread_stream_id};
 use crate::runtime::handoff;
-use crate::runtime::hooks::{HookRegistry, RunHookHandler};
+use crate::runtime::hooks::{HookEventKind, HookRegistry, RunHookHandler};
 use crate::runtime::subagents::{self, SubagentCursor};
 use crate::runtime::supervisor::{
     ActiveRunSupervisor, QuestionSubmission, ReconcileReport, question_submission,
@@ -213,7 +213,7 @@ impl Runtime {
             supervisor: supervisor.clone(),
             outbox: outbox.clone(),
             hook_outbox: hook_outbox.clone(),
-            hooks,
+            hooks: hooks.clone(),
             blobs,
             ports,
             trust: crate::trust::TrustStore::new(config.trust_store_path.clone()),
@@ -254,6 +254,7 @@ impl Runtime {
             supervisor,
             outbox,
             hook_outbox,
+            hooks,
             background,
         })
     }
@@ -357,6 +358,7 @@ pub struct RuntimeHandle {
     supervisor: Arc<ActiveRunSupervisor>,
     outbox: OutboxWorker,
     hook_outbox: OutboxWorker,
+    hooks: Arc<HookRegistry>,
     background: Arc<BackgroundTasks>,
 }
 
@@ -444,6 +446,79 @@ impl RuntimeHandle {
     /// Claim and run at most one external hook, returning the hook effect's id.
     pub async fn run_hook_once(&self) -> Result<Option<String>, CoreError> {
         self.hook_outbox.run_once(crate::now_ms()).await
+    }
+
+    /// Report an observed session checkout commit to the host's session hooks.
+    ///
+    /// A checkout commit is observed by the workspace bridge, outside the actor, so this never
+    /// propagates an enqueue failure: a hook is an observer and must not fail the commit.
+    pub async fn notify_checkout_committed(
+        &self,
+        workspace_id: &str,
+        thread_id: Option<&str>,
+        branch: &str,
+        head: &str,
+        subject: Option<&str>,
+    ) {
+        let data = json!({
+            "workspace_id": workspace_id,
+            "branch": branch,
+            "head": head,
+            "subject": subject,
+        });
+        if let Err(error) = self
+            .hooks
+            .enqueue_detached_kind(
+                &self.hook_outbox,
+                HookEventKind::ChangesCommitted,
+                thread_id,
+                data,
+                crate::now_ms(),
+            )
+            .await
+        {
+            tracing::warn!(
+                %error,
+                workspace_id,
+                branch,
+                "changes.committed hook could not be enqueued"
+            );
+        }
+    }
+
+    /// Report an observed session checkout push to the host's session hooks.
+    ///
+    /// Like [`Self::notify_checkout_committed`] this never propagates an enqueue failure.
+    pub async fn notify_checkout_pushed(
+        &self,
+        workspace_id: &str,
+        thread_id: Option<&str>,
+        branch: &str,
+        head: &str,
+    ) {
+        let data = json!({
+            "workspace_id": workspace_id,
+            "branch": branch,
+            "head": head,
+        });
+        if let Err(error) = self
+            .hooks
+            .enqueue_detached_kind(
+                &self.hook_outbox,
+                HookEventKind::ChangesPushed,
+                thread_id,
+                data,
+                crate::now_ms(),
+            )
+            .await
+        {
+            tracing::warn!(
+                %error,
+                workspace_id,
+                branch,
+                "changes.pushed hook could not be enqueued"
+            );
+        }
     }
 
     /// Stop the actor, cancel every supervised provider turn and join the background loops.

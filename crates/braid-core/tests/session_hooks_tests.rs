@@ -91,3 +91,104 @@ async fn thread_started_reaches_a_host_hook() {
 
     runtime.shutdown().await;
 }
+
+#[tokio::test]
+async fn checkout_hooks_reach_a_host_hook() {
+    let dir = tempfile::tempdir().expect("temp dir");
+    let storage = Storage::open(StorageConfig {
+        data_dir: dir.path().to_path_buf(),
+        ..StorageConfig::default()
+    })
+    .await
+    .expect("storage");
+    let provider = Arc::new(MockProvider::new("codex", ProviderCapabilities::default()));
+    let registry: Arc<dyn ProviderRegistry> = Arc::new(MockRegistry::new(vec![provider]));
+    let specs = vec![
+        HookSpec {
+            id: "capture-committed".to_owned(),
+            event: HookEventKind::ChangesCommitted,
+            command: "/bin/sh".to_owned(),
+            args: vec!["-c".to_owned(), "cat > committed.json".to_owned()],
+            cwd: HookCwd::Host,
+            timeout: std::time::Duration::from_secs(5),
+            env: BTreeMap::new(),
+            enabled: true,
+        },
+        HookSpec {
+            id: "capture-pushed".to_owned(),
+            event: HookEventKind::ChangesPushed,
+            command: "/bin/sh".to_owned(),
+            args: vec!["-c".to_owned(), "cat > pushed.json".to_owned()],
+            cwd: HookCwd::Host,
+            timeout: std::time::Duration::from_secs(5),
+            env: BTreeMap::new(),
+            enabled: true,
+        },
+    ];
+    let runtime = Runtime::spawn(
+        storage.clone(),
+        registry,
+        BlobStore::new(dir.path().join("blobs")),
+        RuntimeConfig {
+            hooks: specs,
+            data_dir: dir.path().to_path_buf(),
+            host_id: Some("test-host".to_owned()),
+            outbox_poll_interval: std::time::Duration::from_millis(10),
+            ..RuntimeConfig::default()
+        },
+    )
+    .await
+    .expect("runtime");
+
+    runtime
+        .notify_checkout_committed(
+            "ws-1",
+            Some("thread-1"),
+            "braid/thread-1",
+            "abc123",
+            Some("Tighten the hook payload"),
+        )
+        .await;
+    runtime
+        .notify_checkout_pushed("ws-1", Some("thread-1"), "braid/thread-1", "abc123")
+        .await;
+
+    let committed_path = dir.path().join("committed.json");
+    let pushed_path = dir.path().join("pushed.json");
+    let mut committed = None;
+    let mut pushed = None;
+    for _ in 0..200 {
+        if committed.is_none() && committed_path.exists() {
+            committed = Some(std::fs::read_to_string(&committed_path).expect("committed output"));
+        }
+        if pushed.is_none() && pushed_path.exists() {
+            pushed = Some(std::fs::read_to_string(&pushed_path).expect("pushed output"));
+        }
+        if committed.is_some() && pushed.is_some() {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+    }
+
+    let committed: serde_json::Value =
+        serde_json::from_str(&committed.expect("committed hook output")).expect("committed JSON");
+    assert_eq!(committed["event"], "changes.committed");
+    assert_eq!(committed["hook_version"], "braid.hook.v1");
+    assert_eq!(committed["thread_id"], "thread-1");
+    assert_eq!(committed["data"]["workspace_id"], "ws-1");
+    assert_eq!(committed["data"]["branch"], "braid/thread-1");
+    assert_eq!(committed["data"]["head"], "abc123");
+    assert_eq!(committed["data"]["subject"], "Tighten the hook payload");
+
+    let pushed: serde_json::Value =
+        serde_json::from_str(&pushed.expect("pushed hook output")).expect("pushed JSON");
+    assert_eq!(pushed["event"], "changes.pushed");
+    assert_eq!(pushed["hook_version"], "braid.hook.v1");
+    assert_eq!(pushed["thread_id"], "thread-1");
+    assert_eq!(pushed["data"]["workspace_id"], "ws-1");
+    assert_eq!(pushed["data"]["branch"], "braid/thread-1");
+    assert_eq!(pushed["data"]["head"], "abc123");
+    assert!(pushed["data"].get("subject").is_none());
+
+    runtime.shutdown().await;
+}

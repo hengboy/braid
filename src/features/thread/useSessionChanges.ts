@@ -49,6 +49,51 @@ function noopSubscribe() {
 export const sessionStandaloneClient = new QueryClient();
 
 /**
+ * Refetch `refetch` shortly after the host reports a file change in one
+ * workspace; a short delay coalesces a burst into one request.
+ */
+export function useWorkspaceChangeRefetch(
+  source: { hostId?: string; store?: BraidStoreApi } | undefined,
+  workspaceId: string,
+  active: boolean,
+  refetch: () => void,
+): void {
+  const hostId = source?.hostId ?? "";
+  const store = source?.store;
+  const fileChangeVersion = useSyncExternalStore(
+    store ? store.subscribe : noopSubscribe,
+    () =>
+      store
+        ? (store.getState().hosts[hostId]?.fileChangesVersionByWorkspace[
+            workspaceId
+          ] ?? 0)
+        : 0,
+    () => 0,
+  );
+
+  // The store bumps one counter per workspace on every file-change event; a
+  // short delay coalesces a burst into one read. The counter is scoped to the
+  // workspace so switching checkouts cannot compare two unrelated counts.
+  const lastVersion = useRef({ workspaceId, version: fileChangeVersion });
+  useEffect(() => {
+    const previous = lastVersion.current;
+    if (previous.workspaceId !== workspaceId) {
+      lastVersion.current = { workspaceId, version: fileChangeVersion };
+      return;
+    }
+    if (previous.version === fileChangeVersion) {
+      return;
+    }
+    lastVersion.current = { workspaceId, version: fileChangeVersion };
+    if (!active) {
+      return;
+    }
+    const timer = setTimeout(refetch, REFRESH_DELAY_MS);
+    return () => clearTimeout(timer);
+  }, [active, fileChangeVersion, refetch, workspaceId]);
+}
+
+/**
  * Read-only uncommitted totals of the conversation's checkout. The live diff
  * compares the worktree with `HEAD`, untracked files included, so a parent and
  * its subagents both count with no per-agent attribution. The card only needs
@@ -71,7 +116,6 @@ export function useSessionChanges({
   enabled?: boolean;
 }): SessionChangeTotals | null {
   const hostId = source?.hostId ?? "";
-  const store = source?.store;
   const getDiff = source?.getDiff;
   const projectId = workspace?.project_id ?? "";
   const workspaceId = workspace?.workspace_id ?? "";
@@ -83,17 +127,6 @@ export function useSessionChanges({
     Boolean(getDiff) &&
     Boolean(workspace.project_id) &&
     Boolean(workspace.workspace_id);
-
-  const fileChangeVersion = useSyncExternalStore(
-    store ? store.subscribe : noopSubscribe,
-    () =>
-      store
-        ? (store.getState().hosts[hostId]?.fileChangesVersionByWorkspace[
-            workspaceId
-          ] ?? 0)
-        : 0,
-    () => 0,
-  );
 
   const queryClient = useContext(QueryClientContext) ?? sessionStandaloneClient;
   const totalsQuery = useQuery(
@@ -149,28 +182,9 @@ export function useSessionChanges({
     queryClient,
   );
 
-  // The store bumps one counter per workspace on every file-change event; a
-  // short delay coalesces a burst into one diff read. The counter is scoped to
-  // the workspace so switching checkouts cannot compare two unrelated counts.
-  const lastVersion = useRef({ workspaceId, version: fileChangeVersion });
-  useEffect(() => {
-    const previous = lastVersion.current;
-    if (previous.workspaceId !== workspaceId) {
-      lastVersion.current = { workspaceId, version: fileChangeVersion };
-      return;
-    }
-    if (previous.version === fileChangeVersion) {
-      return;
-    }
-    lastVersion.current = { workspaceId, version: fileChangeVersion };
-    if (!active) {
-      return;
-    }
-    const timer = setTimeout(() => {
-      void totalsQuery.refetch();
-    }, REFRESH_DELAY_MS);
-    return () => clearTimeout(timer);
-  }, [active, fileChangeVersion, totalsQuery.refetch, workspaceId]);
+  // A file-change event for this checkout refreshes the totals; the helper
+  // folds a burst into one diff read.
+  useWorkspaceChangeRefetch(source, workspaceId, active, totalsQuery.refetch);
 
   // A disabled query keeps its last successful page in the cache, so the gate
   // also has to drop the display: a checkout cleaned after its totals loaded

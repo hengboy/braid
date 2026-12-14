@@ -1882,6 +1882,7 @@ export function App({ client, manager }: AppProps) {
         remoteUrl={repositoryQuery.data?.remote_url ?? null}
         pushSource={{
           hostId: client.hostId,
+          store: client.store,
           getPushPreview: client.http.getPushPreview,
         }}
         workspace={workspace}

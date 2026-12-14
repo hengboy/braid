@@ -1,13 +1,13 @@
-//! Behavior tests for the read-only push preview.
+//! Behavior tests for the read-only push observation.
 //!
-//! Every case drives `braid_git::push_preview` against a real temporary Git repository whose
-//! remote refs are seeded with `git update-ref`, so the compare base is exercised without any
-//! network access.
+//! Every case drives `braid_git::push_preview` or `braid_git::checkout_progress` against a real
+//! temporary Git repository whose remote refs are seeded with `git update-ref`, so the compare
+//! base is exercised without any network access.
 
 use std::path::PathBuf;
 use std::process::{Command, Output};
 
-use braid_git::push_preview;
+use braid_git::{CheckoutProgress, checkout_progress, push_preview};
 
 struct Repo {
     _dir: tempfile::TempDir,
@@ -212,4 +212,45 @@ fn preview_prefers_the_configured_upstream_over_origin_branch() {
     );
     assert_eq!(preview.commits.len(), 1);
     assert_eq!(preview.commits[0].subject, "head commit");
+}
+
+#[test]
+fn progress_reports_the_head_base_and_commits_ahead() {
+    let repo = Repo::init();
+    let base = repo.commit("a.txt", "base\n", "base commit");
+    repo.track("refs/remotes/origin/main", &base);
+    let head = repo.commit("b.txt", "next\n", "second commit");
+
+    let progress = checkout_progress(&repo.root, "main").expect("checkout progress");
+    assert_eq!(progress.head.as_deref(), Some(head.as_str()));
+    assert_eq!(progress.base.as_deref(), Some(base.as_str()));
+    assert_eq!(progress.ahead, 1);
+    assert_eq!(progress.subject.as_deref(), Some("second commit"));
+}
+
+#[test]
+fn progress_reports_an_empty_repository_as_absent() {
+    let repo = Repo::init();
+
+    let progress = checkout_progress(&repo.root, "main").expect("checkout progress");
+    assert_eq!(progress, CheckoutProgress::default());
+    assert!(progress.head.is_none());
+    assert!(progress.base.is_none());
+    assert!(progress.subject.is_none());
+    assert_eq!(progress.ahead, 0);
+}
+
+#[test]
+fn progress_reports_nothing_ahead_once_the_remote_ref_matches_head() {
+    let repo = Repo::init();
+    let base = repo.commit("a.txt", "base\n", "base commit");
+    repo.track("refs/remotes/origin/main", &base);
+    let head = repo.commit("b.txt", "next\n", "second commit");
+    // Advancing the remote-tracking ref to `HEAD` is what a push leaves behind.
+    repo.track("refs/remotes/origin/main", &head);
+
+    let progress = checkout_progress(&repo.root, "main").expect("checkout progress");
+    assert_eq!(progress.ahead, 0);
+    assert_eq!(progress.base, progress.head);
+    assert_eq!(progress.base.as_deref(), Some(head.as_str()));
 }

@@ -98,14 +98,16 @@ function historyTime(run: SubagentSummary): number {
 /**
  * Read-only session context card pinned above the conversation. Every row is
  * one line: it names the host and its status, shows the checkout's live
- * uncommitted `Changes` label, status badge and totals for every reported Git
- * checkout (zero when nothing is uncommitted), folds the project's origin URL
- * and the commits the checkout would push behind a `Push Repository`
- * disclosure, names the bound checkout by its branch (or by the branch an
- * isolated worktree grew from), and surfaces the child runs: running ones stay
- * listed while every finished run folds into a collapsed `History (N)`
- * disclosure. The card never scrolls the conversation and never owns
- * `data-primary-scroll`; only its expanded history and commit list are bounded.
+ * uncommitted `Changes` label and totals for every reported Git checkout, with
+ * one status badge that reads `Uncommitted` while the worktree has changes,
+ * `Committed` once they are in but still ahead of the origin, and `Pushed`
+ * when nothing is left to push, folds the project's origin URL and the commits
+ * the checkout would push behind a `Push Repository` disclosure, names the
+ * bound checkout by its branch (or by the branch an isolated worktree grew
+ * from), and surfaces the child runs: running ones stay listed while every
+ * finished run folds into a collapsed `History (N)` disclosure. The card never
+ * scrolls the conversation and never owns `data-primary-scroll`; only its
+ * expanded history and commit list are bounded.
  */
 export function SessionContextPanel({
   hostName,
@@ -145,6 +147,18 @@ export function SessionContextPanel({
   const showsChanges =
     workspace?.kind === "worktree" || workspace?.kind === "main";
   const changeTotals = changes ?? { files: 0, additions: 0, deletions: 0 };
+  // One badge tracks where the checkout's work sits: still in the worktree,
+  // committed but ahead of the origin, or already pushed.
+  const changeBadge: {
+    label: string;
+    tone: "info" | "success" | "warning";
+  } =
+    changeTotals.files > 0
+      ? { label: "Uncommitted", tone: "warning" }
+      : // A pending or failed diff read is not proof that the checkout is clean.
+        changes != null && push?.state === "ready" && push.ahead === 0
+        ? { label: "Pushed", tone: "success" }
+        : { label: "Committed", tone: "info" };
 
   return (
     <div
@@ -189,11 +203,11 @@ export function SessionContextPanel({
             />
             <span className="text-muted-foreground">Changes</span>
             <Badge
-              tone="warning"
+              tone={changeBadge.tone}
               data-testid="session-context-changes-status"
               className="px-1 text-[0.575rem] leading-[13px]"
             >
-              Uncommitted
+              {changeBadge.label}
             </Badge>
             <span
               title={`${changeTotals.files} ${changeTotals.files === 1 ? "file" : "files"}`}

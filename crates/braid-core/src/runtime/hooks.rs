@@ -85,11 +85,15 @@ pub enum HookEventKind {
     ActionApprovalResolved,
     #[serde(rename = "auth.required")]
     AuthRequired,
+    #[serde(rename = "changes.committed")]
+    ChangesCommitted,
+    #[serde(rename = "changes.pushed")]
+    ChangesPushed,
 }
 
 impl HookEventKind {
     /// Every event this build accepts in `hooks.toml`.
-    pub const ALL: [HookEventKind; 15] = [
+    pub const ALL: [HookEventKind; 17] = [
         Self::ThreadStarted,
         Self::ThreadIdle,
         Self::ThreadArchived,
@@ -105,6 +109,8 @@ impl HookEventKind {
         Self::ActionApprovalWaiting,
         Self::ActionApprovalResolved,
         Self::AuthRequired,
+        Self::ChangesCommitted,
+        Self::ChangesPushed,
     ];
 
     /// Canonical dotted name used in configuration and payloads.
@@ -125,6 +131,8 @@ impl HookEventKind {
             Self::ActionApprovalWaiting => "action_approval.waiting",
             Self::ActionApprovalResolved => "action_approval.resolved",
             Self::AuthRequired => "auth.required",
+            Self::ChangesCommitted => "changes.committed",
+            Self::ChangesPushed => "changes.pushed",
         }
     }
 }
@@ -530,7 +538,36 @@ impl HookRegistry {
         }
         let event_id = format!("detached:{}", uuid::Uuid::now_v7());
         let derived = self.derive_events(&event_id, event, now);
-        for hook_event in derived {
+        self.enqueue_detached_events(outbox, derived).await
+    }
+
+    /// Enqueue a detached event of one kind that no [`ServerEvent`] derives.
+    ///
+    /// Session checkout commits and pushes happen outside the actor, so they use the same
+    /// workspace-scoped delivery as [`Self::enqueue_detached`] with an explicitly built event.
+    pub(crate) async fn enqueue_detached_kind(
+        &self,
+        outbox: &OutboxWorker,
+        kind: HookEventKind,
+        thread_id: Option<&str>,
+        data: Value,
+        now: i64,
+    ) -> Result<(), CoreError> {
+        if self.specs.is_empty() {
+            return Ok(());
+        }
+        let event_id = format!("detached:{}", uuid::Uuid::now_v7());
+        let event = self.event(kind, &event_id, thread_id, None, data, now);
+        self.enqueue_detached_events(outbox, vec![event]).await
+    }
+
+    /// Enqueue one deduplicated `run_hook` effect per enabled matching spec.
+    async fn enqueue_detached_events(
+        &self,
+        outbox: &OutboxWorker,
+        events: Vec<HookEvent>,
+    ) -> Result<(), CoreError> {
+        for hook_event in events {
             for spec in self
                 .specs
                 .iter()

@@ -645,8 +645,11 @@ host would produce duplicate banners.
 
 - Events cover `thread.started`, `thread.idle`, `thread.archived`, `thread.deleted`,
   `thread.status_changed`, `prompt.submitted`, `turn.started`, `turn.ended`,
-  `approval.waiting/resolved`, `question.waiting/resolved`, `action_approval.waiting/resolved` and
-  `auth.required`; waiting for an approval and waiting for a selection are separate events.
+  `approval.waiting/resolved`, `question.waiting/resolved`, `action_approval.waiting/resolved`,
+  `changes.committed/pushed` and `auth.required`; waiting for an approval and waiting for a
+  selection are separate events. A commit or push observed in a session checkout arrives as
+  `changes.committed` or `changes.pushed` with `workspace_id`, `branch`, `head` and, for a commit,
+  `subject`.
 - Each matching hook is enqueued as a `run_hook` outbox effect inside the host transaction and runs
   on a dedicated worker. The command reads a `braid.hook.v1` JSON envelope from standard input,
   receives event identity through `BRAID_*` variables, and runs in the thread workspace for

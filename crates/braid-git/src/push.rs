@@ -1,4 +1,4 @@
-//! Read-only push preview: the commits a checkout's `HEAD` would push to its origin remote.
+//! Read-only push observation: the commits a checkout's `HEAD` would push to its origin remote.
 
 use std::path::Path;
 
@@ -10,6 +10,88 @@ use crate::{GitError, args, git_succeeds, git_text};
 ///
 /// Git commit messages cannot contain NUL, so the separator survives an arbitrary subject.
 const FIELD_SEPARATOR: char = '\0';
+
+/// `HEAD` and commits-ahead observation of one checkout.
+#[derive(Clone, Debug, PartialEq, Eq, Default)]
+pub struct CheckoutProgress {
+    /// Full `HEAD` sha, `None` for an unborn checkout.
+    pub head: Option<String>,
+    /// Full sha of the push compare base, `None` when no base resolves.
+    pub base: Option<String>,
+    /// `HEAD` commit subject, `None` when `HEAD` is unborn.
+    pub subject: Option<String>,
+    /// Commits in `base..HEAD`.
+    pub ahead: u32,
+}
+
+/// Resolve a single ref in `root` to its full sha.
+///
+/// A ref Git cannot resolve reports `None`, so an unborn checkout or a missing remote ref reads as
+/// absent instead of failing.
+fn resolve_sha(root: &Path, reference: &str) -> Option<String> {
+    let sha = git_text(
+        root,
+        &args(&["rev-parse", "--verify", "--quiet", reference]),
+    )
+    .ok()?;
+    (!sha.is_empty()).then_some(sha)
+}
+
+/// Resolve the ref `branch` would push to, as a full sha.
+///
+/// The compare base is the branch's configured upstream, then `origin/<branch>`, then
+/// `origin/HEAD`; the first ref that resolves wins. Only local refs are read, so the answer never
+/// waits on the network.
+fn resolve_base(root: &Path, branch: &str) -> Option<String> {
+    let mut candidates = Vec::new();
+    if !branch.is_empty() {
+        candidates.push(format!("{branch}@{{upstream}}"));
+        candidates.push(format!("origin/{branch}"));
+    }
+    candidates.push("origin/HEAD".to_owned());
+    candidates
+        .into_iter()
+        .find_map(|candidate| resolve_sha(root, &candidate))
+}
+
+/// Count the commits in `base..HEAD`, saturating at the wire type's bound.
+///
+/// A count Git cannot parse is reported as nothing ahead instead of failing the read; an absurdly
+/// large repository saturates at `u32::MAX`.
+fn count_ahead(root: &Path, base: &str) -> u32 {
+    git_text(
+        root,
+        &args(&["rev-list", "--count", &format!("{base}..HEAD")]),
+    )
+    .ok()
+    .and_then(|text| text.parse::<u64>().ok())
+    .map(|count| count.min(u64::from(u32::MAX)) as u32)
+    .unwrap_or(0)
+}
+
+/// Observe `HEAD` and the commits ahead of the ref `branch` would push to.
+///
+/// The result is a stable, cheap snapshot built from local refs only. A checkout without `HEAD`
+/// reports every field absent with nothing ahead.
+pub fn checkout_progress(root: &Path, branch: &str) -> Result<CheckoutProgress, GitError> {
+    let Some(head) = resolve_sha(root, "HEAD") else {
+        return Ok(CheckoutProgress::default());
+    };
+    let base = resolve_base(root, branch);
+    let subject = git_text(root, &args(&["log", "-1", "--format=%s", "HEAD"]))
+        .ok()
+        .filter(|subject| !subject.is_empty());
+    let ahead = base
+        .as_deref()
+        .map(|base| count_ahead(root, base))
+        .unwrap_or(0);
+    Ok(CheckoutProgress {
+        head: Some(head),
+        base,
+        subject,
+        ahead,
+    })
+}
 
 /// Compare `HEAD` in `root` with the ref `branch` would push to and return the commits ahead.
 ///
@@ -30,31 +112,10 @@ pub fn push_preview(
     if !git_succeeds(root, &args(&["rev-parse", "--verify", "--quiet", "HEAD"])) {
         return Ok(empty());
     }
-    let mut candidates = Vec::new();
-    if !branch.is_empty() {
-        candidates.push(format!("{branch}@{{upstream}}"));
-        candidates.push(format!("origin/{branch}"));
-    }
-    candidates.push("origin/HEAD".to_owned());
-    let Some(base) = candidates.into_iter().find(|candidate| {
-        git_succeeds(
-            root,
-            &args(&["rev-parse", "--verify", "--quiet", candidate]),
-        )
-    }) else {
+    let Some(base) = resolve_base(root, branch) else {
         return Ok(empty());
     };
-
-    // A count Git cannot parse is reported as nothing ahead instead of failing the read; an
-    // absurdly large repository saturates at the wire type's bound.
-    let ahead = git_text(
-        root,
-        &args(&["rev-list", "--count", &format!("{base}..HEAD")]),
-    )
-    .ok()
-    .and_then(|text| text.parse::<u64>().ok())
-    .map(|count| count.min(u64::from(u32::MAX)) as u32)
-    .unwrap_or(0);
+    let ahead = count_ahead(root, &base);
 
     // One extra row is requested so the response can report that more commits are ahead than the
     // page lists.
