@@ -48,6 +48,7 @@ import { QueueBar } from "./QueueBar";
 import { SessionContextPanel } from "./SessionContextPanel";
 import { SubagentPanel } from "./SubagentPanel";
 import { ProjectBadge, ScratchProjectIcon } from "./thread-card-meta";
+import { isUnstartedThread } from "./thread-sections";
 import { type PushPreviewSource, usePushPreview } from "./usePushPreview";
 import {
   type SessionChangesSource,
@@ -845,6 +846,7 @@ export function ThreadWorkspace({
                 thread={draftThread}
                 descriptor={descriptor}
                 running={false}
+                focusOnMount
                 branchName={draftBranch}
                 repositoryAvailable={repositoryAvailable}
                 onSubmit={onComposerSubmit}
@@ -1313,6 +1315,7 @@ export function ThreadWorkspace({
               thread={thread}
               descriptor={descriptor}
               running={running}
+              focusOnMount={isUnstartedThread(thread, turns)}
               onStop={activeTurn ? stopActiveTurn : undefined}
               stopping={stoppingActiveTurn}
               onHoldQueue={activeTurn ? () => cancelCommand(true) : undefined}

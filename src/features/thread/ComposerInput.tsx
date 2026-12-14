@@ -9,6 +9,7 @@ import {
   type HTMLAttributes,
   type KeyboardEvent,
   type SyntheticEvent,
+  useEffect,
   useLayoutEffect,
   useRef,
   useState,
@@ -38,6 +39,8 @@ export type ComposerInputProps = {
   caret: ComposerInputCaret | null;
   placeholder: string;
   disabled?: boolean;
+  /** Focuses the field once on mount, with the caret after any restored text. */
+  focusOnMount?: boolean;
   onChange: (value: string, caret: number) => void;
   onCaretChange: (caret: number) => void;
   onKeyDown?: (event: KeyboardEvent<HTMLDivElement>) => void;
@@ -439,6 +442,7 @@ export function ComposerInput({
   caret,
   placeholder,
   disabled = false,
+  focusOnMount = false,
   onChange,
   onCaretChange,
   onKeyDown,
@@ -478,6 +482,17 @@ export function ComposerInput({
       appliedNonce.current = caret.nonce;
     }
   });
+
+  useEffect(() => {
+    const root = rootRef.current;
+    if (!focusOnMount || disabled || !root) {
+      return;
+    }
+    // Mount only: a later re-render must never move the caret.
+    const end = serializeComposerInput(root).length;
+    placeCaret(root, end);
+    onCaretChange(end);
+  }, []);
 
   function handleInput(event: FormEvent<HTMLDivElement>): void {
     const root = event.currentTarget;

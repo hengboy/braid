@@ -721,6 +721,8 @@ describe("Braid workbench app flow — part 1", () => {
       await within(sidebar).findByText("Alpha thread"),
     ).toBeInTheDocument();
     await openThread("Alpha thread");
+    // A conversation that already has history never takes focus on open.
+    expect(screen.getByRole("textbox", { name: "Message" })).not.toHaveFocus();
 
     await user.click(
       within(sidebar).getByRole("button", { name: "Beta thread" }),
@@ -764,6 +766,7 @@ describe("Braid workbench app flow — part 1", () => {
     expect(
       screen.getByText("Hey, what should we build today?"),
     ).toBeInTheDocument();
+    expect(screen.getByRole("textbox", { name: "Message" })).toHaveFocus();
     expect(back).toBeEnabled();
   });
 
