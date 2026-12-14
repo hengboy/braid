@@ -671,6 +671,39 @@ describe("session context panel", () => {
     expect(column.className.split(/\s+/)).not.toContain("order-1");
   });
 
+  it("yields the wide context column and composer gutter to the workbench drawer", async () => {
+    const user = userEvent.setup();
+    const client = createFakeClient();
+    client.store.setHostDescriptor(client.hostId, hostDescriptor());
+    seedOpenThread(client, { turns: [usageTurn()] });
+    renderApp(client);
+    await openThread("Auth refactor");
+
+    const column = contextPanel().parentElement as HTMLElement;
+    expect(column.className.split(/\s+/)).toContain("@min-[720px]:block");
+    expect(column.className.split(/\s+/)).not.toContain("@min-[720px]:hidden");
+
+    await user.click(screen.getByRole("button", { name: "Review" }));
+    await screen.findByRole("region", { name: "Workbench panel" });
+
+    expect(column.className.split(/\s+/)).toContain("@min-[720px]:hidden");
+    expect(column.className.split(/\s+/)).not.toContain("@min-[720px]:block");
+    expect(
+      document.querySelector('[class~="@min-[720px]:pr-[17rem]"]'),
+      "the composer drops the context column reservation while the drawer is open",
+    ).toBeNull();
+
+    await user.click(
+      within(
+        await screen.findByRole("region", { name: "Workbench panel" }),
+      ).getByRole("button", { name: "Close panel" }),
+    );
+    await waitFor(() =>
+      expect(column.className.split(/\s+/)).toContain("@min-[720px]:block"),
+    );
+    expect(column.className.split(/\s+/)).not.toContain("@min-[720px]:hidden");
+  });
+
   it("opens the single context card as a narrow overlay and dismisses it", async () => {
     const user = userEvent.setup();
     const client = createFakeClient();

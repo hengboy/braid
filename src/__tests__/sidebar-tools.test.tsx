@@ -1715,15 +1715,15 @@ describe("WorkbenchPanel files wiring in the sidebar flow", () => {
     const panel = await screen.findByRole("region", {
       name: "Workbench panel",
     });
-    expect(panel).toHaveAttribute("data-width", "compact");
-    await user.click(
-      within(panel).getByRole("button", { name: "Expand panel" }),
-    );
     expect(panel).toHaveAttribute("data-width", "expanded");
     await user.click(
       within(panel).getByRole("button", { name: "Restore panel" }),
     );
     expect(panel).toHaveAttribute("data-width", "compact");
+    await user.click(
+      within(panel).getByRole("button", { name: "Expand panel" }),
+    );
+    expect(panel).toHaveAttribute("data-width", "expanded");
     await within(panel).findByText("notes.md");
 
     await user.type(
@@ -1750,6 +1750,40 @@ describe("WorkbenchPanel files wiring in the sidebar flow", () => {
     ).toHaveAttribute("aria-selected", "true");
     expect(
       await within(panel).findByText("sidebar deep preview"),
+    ).toBeInTheDocument();
+  });
+
+  it("restores the expanded drawer width after visiting a host tool page", async () => {
+    const user = userEvent.setup();
+    const client = createFakeClient();
+    withRestoredDrawer(client);
+
+    renderApp(client);
+    const rootSidebar = await sidebar();
+    await openThreadRow(user, rootSidebar, "Auth refactor");
+    await user.click(await screen.findByRole("button", { name: "Files" }));
+    const panel = await screen.findByRole("region", {
+      name: "Workbench panel",
+    });
+    expect(panel).toHaveAttribute("data-width", "expanded");
+    await user.click(
+      within(panel).getByRole("button", { name: "Restore panel" }),
+    );
+    expect(panel).toHaveAttribute("data-width", "compact");
+
+    await user.click(
+      within(rootSidebar).getByRole("button", { name: "Usage" }),
+    );
+    await screen.findByRole("region", { name: "Usage" });
+    await user.click(screen.getByRole("button", { name: "Back" }));
+
+    const remounted = await screen.findByRole("region", {
+      name: "Workbench panel",
+    });
+    expect(remounted).not.toBe(panel);
+    expect(remounted).toHaveAttribute("data-width", "expanded");
+    expect(
+      within(remounted).getByRole("button", { name: "Restore panel" }),
     ).toBeInTheDocument();
   });
 

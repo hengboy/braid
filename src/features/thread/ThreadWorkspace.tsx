@@ -119,6 +119,12 @@ export type ThreadWorkspaceProps = {
   onLoadAgentExtensions?: (providerId: string) => Promise<AgentExtensionList>;
   reviewOpen: boolean;
   onToggleReview: () => void;
+  /**
+   * Whether the right-hand dynamic tab drawer holds at least one tab. The
+   * wide context column and the composer gutter yield to it; standalone
+   * renders without a drawer keep the card.
+   */
+  drawerOpen?: boolean;
   /** Whether the Files dynamic tab is currently active. */
   filesOpen?: boolean;
   /** Opens or toggles the Files dynamic tab. */
@@ -352,6 +358,7 @@ export function ThreadWorkspace({
   onLoadAgentExtensions,
   reviewOpen,
   onToggleReview,
+  drawerOpen = false,
   filesOpen = false,
   onToggleFiles,
   projectName,
@@ -1263,7 +1270,12 @@ export function ThreadWorkspace({
                 contextOpen
                   ? "absolute top-2 right-3 z-30 w-72 max-w-[calc(100%-1.5rem)] shadow-2xl"
                   : "hidden",
-                "@min-[720px]:static @min-[720px]:z-auto @min-[720px]:block @min-[720px]:w-[256px] @min-[720px]:max-w-none @min-[720px]:shadow-none @min-[720px]:pt-3 @min-[720px]:pr-3",
+                // The wide card yields to the dynamic tab drawer so the drawer
+                // owns the conversation's right edge; it stays mounted below
+                // 720px for the narrow overlay and its disclosure state.
+                !drawerOpen &&
+                  "@min-[720px]:static @min-[720px]:z-auto @min-[720px]:block @min-[720px]:w-[256px] @min-[720px]:max-w-none @min-[720px]:shadow-none @min-[720px]:pt-3 @min-[720px]:pr-3",
+                drawerOpen && "@min-[720px]:hidden",
               )}
             >
               <SessionContextPanel
@@ -1291,7 +1303,9 @@ export function ThreadWorkspace({
               // The session context column owns 256px on the right from the
               // 720px container width up, so the composer keeps that space to
               // stay centred on the message column rather than the full row.
-              "@min-[720px]:pr-[17rem]",
+              // The column yields to the dynamic tab drawer, so that reservation
+              // drops and the composer fills the workspace while it is open.
+              !drawerOpen && "@min-[720px]:pr-[17rem]",
             )}
           >
             {pendingQuestions.length > 0 ? (
