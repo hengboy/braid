@@ -240,20 +240,10 @@ export function SessionContextPanel({
             <span className="min-w-0 truncate text-xs text-foreground">
               Push Repository
             </span>
-            <span
-              data-testid="session-context-push-ahead"
-              className="ml-auto shrink-0 text-[0.7rem] text-muted-foreground tabular-nums"
-            >
-              {push.state === "ready"
-                ? `${push.ahead} ahead`
-                : push.state === "error"
-                  ? "—"
-                  : "…"}
-            </span>
             <ChevronRight
               aria-hidden="true"
               className={cn(
-                "size-3 shrink-0 text-muted-foreground transition-transform",
+                "ml-auto size-3 shrink-0 text-muted-foreground transition-transform",
                 pushOpen && "rotate-90",
               )}
             />

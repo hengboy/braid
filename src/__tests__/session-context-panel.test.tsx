@@ -178,14 +178,14 @@ describe("session context panel", () => {
 
     const panel = contextPanel();
     await waitFor(() =>
-      expect(
-        within(panel).getByTestId("session-context-push-ahead"),
-      ).toHaveTextContent("5 ahead"),
+      expect(client.http.getPushPreview).toHaveBeenCalledWith("ws-1"),
     );
+    expect(
+      within(panel).queryByTestId("session-context-push-ahead"),
+    ).toBeNull();
     expect(
       within(panel).queryByTestId("session-context-push-panel"),
     ).toBeNull();
-    expect(client.http.getPushPreview).toHaveBeenCalledWith("ws-1");
 
     await user.click(within(panel).getByTestId("session-context-push-toggle"));
 
@@ -195,7 +195,11 @@ describe("session context panel", () => {
     expect(
       within(panel).getByRole("button", { name: "Copy remote URL" }),
     ).toBeInTheDocument();
-    expect(within(panel).getByText("To push · 5 commits")).toBeInTheDocument();
+    await waitFor(() =>
+      expect(
+        within(panel).getByText("To push · 5 commits"),
+      ).toBeInTheDocument(),
+    );
     const commits = within(panel).getByTestId("session-context-push-commits");
     expect(within(commits).getByText("a1b2c3d")).toBeInTheDocument();
     expect(
@@ -231,15 +235,17 @@ describe("session context panel", () => {
     const panel = contextPanel();
     await waitFor(() =>
       expect(
-        within(panel).getByTestId("session-context-push-ahead"),
-      ).toHaveTextContent("0 ahead"),
+        within(panel).getByTestId("session-context-push-toggle"),
+      ).toBeInTheDocument(),
     );
 
     await user.click(within(panel).getByTestId("session-context-push-toggle"));
 
-    expect(
-      within(panel).getByText("Everything up to date."),
-    ).toBeInTheDocument();
+    await waitFor(() =>
+      expect(
+        within(panel).getByText("Everything up to date."),
+      ).toBeInTheDocument(),
+    );
     expect(
       within(panel).queryByTestId("session-context-push-commits"),
     ).toBeNull();
@@ -261,15 +267,17 @@ describe("session context panel", () => {
     const panel = contextPanel();
     await waitFor(() =>
       expect(
-        within(panel).getByTestId("session-context-push-ahead"),
-      ).toHaveTextContent("—"),
+        within(panel).getByTestId("session-context-push-toggle"),
+      ).toBeInTheDocument(),
     );
 
     await user.click(within(panel).getByTestId("session-context-push-toggle"));
 
-    expect(
-      within(panel).getByText("Could not read the push preview."),
-    ).toBeInTheDocument();
+    await waitFor(() =>
+      expect(
+        within(panel).getByText("Could not read the push preview."),
+      ).toBeInTheDocument(),
+    );
     expect(
       within(panel).queryByTestId("session-context-push-commits"),
     ).toBeNull();
