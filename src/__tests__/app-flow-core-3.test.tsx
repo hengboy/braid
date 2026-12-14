@@ -714,10 +714,10 @@ describe("Braid workbench app flow — part 3", () => {
     const trigger = screen.getByRole("button", { name: "Local Permissions" });
     await openPermissions(user);
 
-    expect(screen.getByText("Permissions")).toBeInTheDocument();
-    // Every mode keeps its detail mounted in the shared cell, so hovering a
-    // slot never changes the panel's height and cannot shift the slots out
-    // from under the pointer.
+    expect(screen.getByText("Local Permissions")).toBeInTheDocument();
+    // Every mode keeps its own row with its icon, name and description, so the
+    // list carries all four explanations at once and a row never changes the
+    // panel's height.
     for (const name of PERMISSION_MODE_NAMES) {
       expect(permissionsPopover()).toHaveTextContent(
         PERMISSION_DESCRIPTIONS[name],
@@ -737,20 +737,16 @@ describe("Braid workbench app flow — part 3", () => {
     expectSelectedMode("Supervised");
     expectDetail("Supervised", PERMISSION_DESCRIPTIONS.Supervised);
 
-    await user.hover(segments[1]);
-    expectDetail(
-      "Auto-Accept Edits",
-      PERMISSION_DESCRIPTIONS["Auto-Accept Edits"],
-    );
-    await user.unhover(segments[1]);
     segments[2].focus();
     expect(document.activeElement).toBe(segments[2]);
-    expectDetail("Auto", PERMISSION_DESCRIPTIONS.Auto);
+    // Every row keeps its own description, so focusing another row neither
+    // hides that copy nor changes which mode is selected.
+    expectSelectedMode("Supervised");
     expect(screen.queryByText(/Plan mode|· Plan/)).not.toBeInTheDocument();
 
     await user.click(segments[1]);
     expect(trigger).toHaveTextContent("Auto-Accept Edits");
-    expect(screen.queryByText("Permissions")).not.toBeInTheDocument();
+    expect(screen.queryByText("Local Permissions")).not.toBeInTheDocument();
     await openPermissions(user);
     expectSelectedMode("Auto-Accept Edits");
     await user.type(

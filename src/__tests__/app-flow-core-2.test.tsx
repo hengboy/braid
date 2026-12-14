@@ -140,7 +140,7 @@ describe("Braid workbench app flow — part 2", () => {
     expect(permissionsTrigger).toHaveTextContent("Supervised");
     await choosePermissions(user, "Full Access");
     expect(permissionsTrigger).toHaveTextContent("Full Access");
-    expect(screen.queryByText("Permissions")).not.toBeInTheDocument();
+    expect(screen.queryByText("Local Permissions")).not.toBeInTheDocument();
     expect(screen.queryByText(/Plan mode|· Plan/)).not.toBeInTheDocument();
     await user.type(
       screen.getByPlaceholderText("Ask anything, @ to mention, / for actions"),
