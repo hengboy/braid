@@ -1,7 +1,9 @@
 //! Debounced file watching for active Git workspaces.
 //!
 //! At most `max_watchers` workspaces stay attached; the least recently used one is evicted when a
-//! new workspace arrives, and selecting an evicted workspace attaches it again.
+//! new workspace arrives, and selecting an evicted workspace attaches it again. A checkout and,
+//! when the checkout is an isolated worktree, its Git directory are watched together, because a
+//! commit there rewrites only files outside the checkout.
 
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::fs;
@@ -15,7 +17,7 @@ use notify_debouncer_mini::{DebounceEventResult, Debouncer, new_debouncer};
 use tokio::sync::{Mutex, broadcast};
 
 use crate::error::GitError;
-use crate::{args, git_succeeds};
+use crate::{args, git_succeeds, git_text};
 
 /// Debounce window applied to raw filesystem events.
 const DEBOUNCE: Duration = Duration::from_millis(300);
@@ -50,8 +52,10 @@ struct State {
 }
 
 struct WatchEntry {
-    _debouncer: Debouncer<RecommendedWatcher>,
-    _path: std::path::PathBuf,
+    /// One debouncer per watched root: the checkout and, when it lies outside
+    /// the checkout, the Git directory a commit writes to.
+    _debouncers: Vec<Debouncer<RecommendedWatcher>>,
+    _paths: Vec<PathBuf>,
 }
 
 impl WorkspaceWatcher {
@@ -124,6 +128,10 @@ impl WorkspaceWatcherPort for WorkspaceWatcher {
         if !git_succeeds(path, &args(&["rev-parse", "--git-dir"])) {
             return Ok(());
         }
+        // An isolated worktree keeps `.git` as a pointer file and writes its index, HEAD and
+        // reflog under the main repository's `.git/worktrees/<name>`, so resolving the Git
+        // directory before taking the lock keeps that extra process work out of it.
+        let git_dir = external_git_dir(path);
         let mut state = self.state.lock().await;
         state.recency.retain(|entry| entry != workspace_id);
         state.watchers.remove(workspace_id);
@@ -137,12 +145,30 @@ impl WorkspaceWatcherPort for WorkspaceWatcher {
             }
         }
 
-        let debouncer = self.attach(workspace_id, path).map_err(PortError::from)?;
+        let mut debouncers = vec![self.attach(workspace_id, path).map_err(PortError::from)?];
+        let mut paths = vec![path.to_path_buf()];
+        if let Some(git_dir) = git_dir {
+            match self.attach(workspace_id, &git_dir) {
+                Ok(debouncer) => {
+                    debouncers.push(debouncer);
+                    paths.push(git_dir);
+                }
+                // The checkout watch still reports every content edit, so a Git directory that
+                // cannot be attached degrades commits to the next edit instead of failing a
+                // subscription outright.
+                Err(error) => tracing::warn!(
+                    %error,
+                    workspace_id = %workspace_id,
+                    git_dir = %git_dir.display(),
+                    "attaching the workspace Git directory watch failed"
+                ),
+            }
+        }
         state.watchers.insert(
             workspace_id.to_owned(),
             WatchEntry {
-                _debouncer: debouncer,
-                _path: path.to_path_buf(),
+                _debouncers: debouncers,
+                _paths: paths,
             },
         );
         state.recency.push_front(workspace_id.to_owned());
@@ -165,6 +191,30 @@ impl WorkspaceWatcherPort for WorkspaceWatcher {
         state.recency.push_front(workspace_id.to_owned());
         Ok(())
     }
+}
+
+/// The checkout's Git directory when it lives outside the watched tree.
+///
+/// A shared checkout keeps `.git` inside the watched tree, so its commits already notify and
+/// watching the directory twice would only duplicate events. An isolated worktree stores its
+/// index, HEAD and reflog in the main repository instead, so that directory has to be watched for
+/// a commit, a reset or a stash to register as a change.
+fn external_git_dir(root: &Path) -> Option<PathBuf> {
+    let root = root.canonicalize().ok()?;
+    let resolved = git_text(&root, &args(&["rev-parse", "--absolute-git-dir"]))
+        .or_else(|_| git_text(&root, &args(&["rev-parse", "--git-dir"])))
+        .ok()?;
+    let git_dir = PathBuf::from(resolved);
+    let git_dir = if git_dir.is_absolute() {
+        git_dir
+    } else {
+        root.join(git_dir)
+    };
+    let git_dir = git_dir.canonicalize().ok()?;
+    if git_dir.starts_with(&root) {
+        return None;
+    }
+    Some(git_dir)
 }
 
 /// Whether an event path is a directory that was already present when the watch attached.
