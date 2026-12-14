@@ -8,7 +8,8 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use braid_core::ports::{
     CheckpointDeletion, CheckpointRequest, CheckpointRestoreRequest, GitWorkspacePort, PortError,
-    WorktreeCheckout, WorktreeFinishRequest, WorktreeMergeRequest, WorktreeRequest,
+    WorktreeCheckout, WorktreeFinishRequest, WorktreeMergeRequest, WorktreeReopenRequest,
+    WorktreeRequest,
 };
 use braid_git::{GitWorkspace, GitWorkspaceConfig};
 use braid_protocol::domain::CheckpointKind;
@@ -1537,4 +1538,153 @@ fn init_repository_uses_the_requested_branch_and_is_safe_on_an_existing_repo() {
         "develop",
         "the existing repository keeps its branch"
     );
+}
+
+fn reopen_request(repo: &Repo, wt: &WorktreeCheckout, workspace_id: &str) -> WorktreeReopenRequest {
+    WorktreeReopenRequest {
+        project_id: format!("project-{workspace_id}"),
+        workspace_id: workspace_id.to_owned(),
+        repository_root: repo.root.clone(),
+        worktree_path: wt.worktree_path.clone(),
+        branch_name: wt.branch_name.clone(),
+        base_branch: Some("main".to_owned()),
+    }
+}
+
+#[tokio::test]
+async fn reopen_restores_the_recorded_branch_and_keeps_its_commits() {
+    let repo = Repo::init("reopen-branch");
+    repo.write("f.txt", "base\n");
+    repo.commit("base");
+    let ws = git_workspace(&root_for("reopen-branch"));
+    let wt = checkout(&ws, &repo, "ws-reopen-branch", "reopen").await;
+    repo.write_at(&wt.worktree_path, "f.txt", "branch work\n");
+    let head = repo.commit_at(&wt.worktree_path, "branch work");
+
+    ws.remove_worktree("project-ws-reopen-branch", &wt.worktree_path, false)
+        .await
+        .expect("remove the checkout");
+    assert!(!wt.worktree_path.exists(), "the clean removed the checkout");
+
+    let reopened = ws
+        .reopen_worktree(reopen_request(&repo, &wt, "ws-reopen-branch"))
+        .await
+        .expect("reopen succeeds");
+    assert!(reopened.created, "the checkout had to be created again");
+    assert!(
+        !reopened.branch_recreated,
+        "the recorded branch still existed"
+    );
+    assert_eq!(
+        repo.stdout_at(&wt.worktree_path, &["rev-parse", "HEAD"]),
+        head,
+        "reopen never resets the branch to the base"
+    );
+    assert!(
+        repo.stdout(&["worktree", "list", "--porcelain"])
+            .contains("locked"),
+        "the restored checkout is locked again"
+    );
+}
+
+#[tokio::test]
+async fn reopen_recreates_a_missing_branch_from_the_base() {
+    let repo = Repo::init("reopen-missing-branch");
+    repo.write("f.txt", "base\n");
+    let base = repo.commit("base");
+    let ws = git_workspace(&root_for("reopen-missing-branch"));
+    let wt = checkout(&ws, &repo, "ws-reopen-missing", "missing").await;
+    repo.write_at(&wt.worktree_path, "f.txt", "branch work\n");
+    repo.commit_at(&wt.worktree_path, "branch work");
+    ws.remove_worktree("project-ws-reopen-missing", &wt.worktree_path, false)
+        .await
+        .expect("remove the checkout");
+    repo.git(&["branch", "-D", &wt.branch_name]);
+
+    let reopened = ws
+        .reopen_worktree(reopen_request(&repo, &wt, "ws-reopen-missing"))
+        .await
+        .expect("reopen recreates the branch");
+    assert!(reopened.created);
+    assert!(
+        reopened.branch_recreated,
+        "a deleted branch is reported as recreated"
+    );
+    assert_eq!(
+        repo.stdout_at(&wt.worktree_path, &["rev-parse", "HEAD"]),
+        base,
+        "a recreated branch starts at the recorded base"
+    );
+}
+
+#[tokio::test]
+async fn reopen_refuses_a_foreign_directory_without_deleting_it() {
+    let repo = Repo::init("reopen-occupied");
+    repo.write("f.txt", "base\n");
+    repo.commit("base");
+    let ws = git_workspace(&root_for("reopen-occupied"));
+    let wt = checkout(&ws, &repo, "ws-reopen-occupied", "occupied").await;
+    ws.remove_worktree("project-ws-reopen-occupied", &wt.worktree_path, false)
+        .await
+        .expect("remove the checkout");
+    repo.write_at(&wt.worktree_path, "left.txt", "operator file\n");
+
+    let error = ws
+        .reopen_worktree(reopen_request(&repo, &wt, "ws-reopen-occupied"))
+        .await
+        .expect_err("an occupied path is refused");
+    assert_eq!(error.code, ErrorCode::WorktreeConflict);
+    assert_eq!(
+        std::fs::read_to_string(wt.worktree_path.join("left.txt")).expect("operator file survives"),
+        "operator file\n",
+        "reopen never deletes foreign files"
+    );
+}
+
+#[tokio::test]
+async fn reopen_adopts_an_existing_valid_checkout_idempotently() {
+    let repo = Repo::init("reopen-adopt");
+    repo.write("f.txt", "base\n");
+    repo.commit("base");
+    let ws = git_workspace(&root_for("reopen-adopt"));
+    let wt = checkout(&ws, &repo, "ws-reopen-adopt", "adopt").await;
+    repo.write_at(&wt.worktree_path, "f.txt", "branch work\n");
+    let head = repo.commit_at(&wt.worktree_path, "branch work");
+
+    let adopted = ws
+        .reopen_worktree(reopen_request(&repo, &wt, "ws-reopen-adopt"))
+        .await
+        .expect("an existing checkout is adopted");
+    assert!(!adopted.created, "no second checkout is created");
+    assert!(!adopted.branch_recreated);
+    assert_eq!(
+        repo.stdout_at(&wt.worktree_path, &["rev-parse", "HEAD"]),
+        head
+    );
+}
+
+#[tokio::test]
+async fn reopen_refuses_a_branch_checked_out_in_another_worktree() {
+    let repo = Repo::init("reopen-held");
+    repo.write("f.txt", "base\n");
+    repo.commit("base");
+    let ws = git_workspace(&root_for("reopen-held"));
+    let wt = checkout(&ws, &repo, "ws-reopen-held", "held").await;
+    repo.write_at(&wt.worktree_path, "f.txt", "branch work\n");
+    repo.commit_at(&wt.worktree_path, "branch work");
+    ws.remove_worktree("project-ws-reopen-held", &wt.worktree_path, false)
+        .await
+        .expect("remove the checkout");
+    repo.git(&["checkout", &wt.branch_name]);
+
+    let error = ws
+        .reopen_worktree(reopen_request(&repo, &wt, "ws-reopen-held"))
+        .await
+        .expect_err("a branch held by the main checkout is refused");
+    assert_eq!(error.code, ErrorCode::WorktreeConflict);
+    assert!(
+        !wt.worktree_path.exists(),
+        "a refused reopen leaves no partial checkout"
+    );
+    repo.git(&["checkout", "main"]);
 }

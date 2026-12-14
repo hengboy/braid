@@ -87,12 +87,59 @@ impl Actor {
         let thread = load_thread(transaction, &params.thread_id)
             .await?
             .ok_or(CoreError::NotFound)?;
-        if !workspace_is_active(transaction, &thread.workspace_id).await? {
+        let workspace = load_workspace(transaction, &thread.workspace_id)
+            .await?
+            .ok_or(CoreError::NotFound)?;
+        let mut reopened_notices = Vec::new();
+        let mut reopened_actions = Vec::new();
+        let mut reopen_activity = None;
+        if workspace.status == WorkspaceStatus::Cleaned {
+            // A send is the operator's intent to continue, so restore the recorded checkout before
+            // the turn is inserted. A rejected restore leaves no message and no turn behind.
+            match self
+                .reopen_workspace(transaction, &workspace.project_id, &workspace, now)
+                .await
+            {
+                Ok(reopened) => {
+                    reopen_activity = Some(Activity {
+                        activity_id: uuid::Uuid::now_v7().to_string(),
+                        thread_id: thread.thread_id.clone(),
+                        turn_id: None,
+                        kind: ActivityKind::System,
+                        summary: "Worktree reopened to continue this conversation.".to_owned(),
+                        payload: json!({
+                            "workspace_id": reopened.workspace.workspace_id,
+                            "branch_name": reopened.workspace.branch_name,
+                            "branch_recreated": reopened.branch_recreated,
+                        }),
+                        created_at: now,
+                    });
+                    reopened_notices = reopened.notices;
+                    reopened_actions = reopened.actions;
+                }
+                Err(super::workspaces::ReopenFailure::Port(error)) => {
+                    return Ok(Outcome::rejected_with(
+                        thread.thread_id,
+                        error.code,
+                        error.message,
+                    ));
+                }
+                Err(super::workspaces::ReopenFailure::Core(error)) => return Err(error),
+            }
+        } else if workspace.status != WorkspaceStatus::Active {
             return Ok(Outcome::rejected_with(
                 thread.thread_id,
                 ErrorCode::InvalidState,
                 "a message cannot be submitted to a workspace that is no longer active",
             ));
+        }
+        let mut outcome = Outcome::accepted(thread.thread_id.clone());
+        outcome.notices = reopened_notices;
+        outcome.actions = reopened_actions;
+        if let Some(activity) = reopen_activity {
+            outcome
+                .events
+                .push(("activity", ServerEvent::Activity { activity }));
         }
         let mut thread_after = thread.clone();
         // Each override touches only its own column, so a client that changes one axis never
@@ -192,7 +239,6 @@ impl Actor {
             .reasoning_effort
             .clone()
             .or_else(|| thread.reasoning_effort.clone());
-        let mut outcome = Outcome::accepted(thread.thread_id.clone());
         if let Some((provider, session_id)) = replaced_session {
             // Runs before any dispatch of the new provider's turn.
             outcome.actions.push(Action::CloseProviderSession {

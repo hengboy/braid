@@ -1012,6 +1012,20 @@ pub struct WorkspaceFinishResult {
     pub cancelled_approval_ids: Vec<String>,
 }
 
+/// The checkout a reopen request restored and what it had to reconstruct.
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Default, TS)]
+#[serde(default)]
+#[ts(export_to = "../../packages/protocol-ts/src/domain.d.ts")]
+pub struct WorkspaceReopenResult {
+    pub workspace: Workspace,
+    /// The recorded branch was gone and was created again from `base_branch`.
+    pub branch_recreated: bool,
+    /// The existing branch head was already contained in the base before this reopen.
+    ///
+    /// A recreated branch reports false: no prior work was integrated.
+    pub branch_integrated: bool,
+}
+
 /// The workspace left behind by a clean request and the approvals it cancelled.
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Default, TS)]
 #[serde(default)]

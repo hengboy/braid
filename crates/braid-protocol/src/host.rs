@@ -110,6 +110,7 @@ pub struct HostCapabilities {
     pub supports_pr_sync: bool,
     pub supports_issue_sync: bool,
     pub supports_handoff: bool,
+    pub supports_workspace_reopen: bool,
 }
 
 /// A model offered by a provider, with its supported reasoning levels.

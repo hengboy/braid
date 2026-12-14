@@ -21,8 +21,9 @@ use braid_protocol::domain::{
     ToolCallProgress, ToolCallStatus, ToolCompactionMetadata, ToolFileChange, ToolSearchMetadata,
     ToolSkillMetadata, ToolTodoItem, ToolTodoStatus, ToolWebMetadata, ToolWebResult, TrustWarning,
     Turn, TurnStatus, TurnUsage, UserMessage, Workspace, WorkspaceCleanResult,
-    WorkspaceFinishResult, WorkspaceKind, WorkspaceMergeResult, WorkspaceMode, WorkspaceStatus,
-    WorktreeSetupAction, WorktreeSetupPayload, WorktreeSetupStatus,
+    WorkspaceFinishResult, WorkspaceKind, WorkspaceMergeResult, WorkspaceMode,
+    WorkspaceReopenResult, WorkspaceStatus, WorktreeSetupAction, WorktreeSetupPayload,
+    WorktreeSetupStatus,
 };
 use braid_protocol::error::ErrorCode;
 use braid_protocol::host::{
@@ -186,6 +187,7 @@ fn domain_module(cfg: &Config) -> String {
         chunk::<WorkspaceKind>(cfg),
         chunk::<WorkspaceMergeResult>(cfg),
         chunk::<WorkspaceMode>(cfg),
+        chunk::<WorkspaceReopenResult>(cfg),
         chunk::<WorkspaceStatus>(cfg),
         chunk::<WorktreeSetupAction>(cfg),
         chunk::<WorktreeSetupPayload>(cfg),

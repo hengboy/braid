@@ -10,7 +10,8 @@ use braid_core::ports::{
     CheckpointDeletion, CheckpointRequest, CheckpointRestoreOutcome, CheckpointRestoreRequest,
     GitWorkspacePort, PortError, QuickActionRunnerPort, QuickActionSpawnRequest,
     WorkspaceWatcherPort, WorktreeCheckout, WorktreeFinishOutcome, WorktreeFinishRequest,
-    WorktreeMergeOutcome, WorktreeMergeRequest, WorktreeRequest,
+    WorktreeMergeOutcome, WorktreeMergeRequest, WorktreeReopenOutcome, WorktreeReopenRequest,
+    WorktreeRequest,
 };
 
 use braid_core::runtime::RuntimePorts;
@@ -22,7 +23,7 @@ use braid_core::storage::ActionApprovalRecord;
 use braid_protocol::domain::{
     ActionApprovalStatus, PromoteDispatchOutcome, PromoteToSteerResult, QueueReorderResult,
     RestoreMode, Turn, WorkspaceCleanResult, WorkspaceFinishResult, WorkspaceKind,
-    WorkspaceMergeResult, WorkspaceMode, WorkspaceStatus,
+    WorkspaceMergeResult, WorkspaceMode, WorkspaceReopenResult, WorkspaceStatus,
 };
 
 use braid_protocol::error::ErrorCode;
@@ -48,6 +49,13 @@ enum RemoveBehavior {
     Dirty,
 }
 
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+enum ReopenBehavior {
+    #[default]
+    Success,
+    Conflict,
+}
+
 #[derive(Clone, Default)]
 pub(super) struct PortCalls {
     pub(super) watched: Vec<(String, PathBuf)>,
@@ -56,6 +64,7 @@ pub(super) struct PortCalls {
     pub(super) merged: Vec<WorktreeMergeRequest>,
     pub(super) finished: Vec<WorktreeFinishRequest>,
     pub(super) removed: Vec<(String, PathBuf, bool)>,
+    pub(super) reopened: Vec<WorktreeReopenRequest>,
     pub(super) worktrees: Vec<WorktreeRequest>,
     pub(super) spawned: Vec<QuickActionSpawnRequest>,
     pub(super) closed: Vec<String>,
@@ -69,6 +78,7 @@ pub(super) struct FakePorts {
     calls: Arc<Mutex<PortCalls>>,
     merge_behavior: Arc<Mutex<MergeBehavior>>,
     remove_behavior: Arc<Mutex<RemoveBehavior>>,
+    reopen_behavior: Arc<Mutex<ReopenBehavior>>,
     finish_clean: Arc<Mutex<bool>>,
     b2: Arc<Mutex<B2Calls>>,
     b2_behavior: Arc<Mutex<B2Behavior>>,
@@ -81,6 +91,9 @@ impl FakePorts {
     }
     fn set_remove(&self, behavior: RemoveBehavior) {
         *self.remove_behavior.lock().unwrap() = behavior;
+    }
+    fn set_reopen(&self, behavior: ReopenBehavior) {
+        *self.reopen_behavior.lock().unwrap() = behavior;
     }
     fn set_finish_clean(&self, clean: bool) {
         *self.finish_clean.lock().unwrap() = clean;
@@ -141,6 +154,26 @@ impl GitWorkspacePort for FakePorts {
         _reason: &str,
     ) -> Result<(), PortError> {
         Ok(())
+    }
+
+    async fn reopen_worktree(
+        &self,
+        request: WorktreeReopenRequest,
+    ) -> Result<WorktreeReopenOutcome, PortError> {
+        self.calls.lock().unwrap().reopened.push(request.clone());
+        if *self.reopen_behavior.lock().unwrap() == ReopenBehavior::Conflict {
+            return Err(PortError::new(
+                ErrorCode::WorktreeConflict,
+                "branch is checked out in another worktree",
+            ));
+        }
+        Ok(WorktreeReopenOutcome {
+            branch_name: request.branch_name,
+            worktree_path: request.worktree_path,
+            branch_recreated: false,
+            branch_integrated: true,
+            created: true,
+        })
     }
 
     async fn merge_worktree(
@@ -1283,3 +1316,4 @@ async fn setup_card_activities(storage: &Storage, thread_id: &str) -> Vec<Value>
 mod b1;
 mod b2;
 mod b3;
+mod workspace_reopen;

@@ -1807,6 +1807,11 @@ async fn ws_hello_advertises_pty_diff_and_attachment_capabilities() {
         "{capabilities}"
     );
     assert_eq!(
+        capabilities["supports_workspace_reopen"],
+        json!(true),
+        "{capabilities}"
+    );
+    assert_eq!(
         capabilities["max_attachment_bytes"],
         json!(10 * 1024 * 1024),
         "{capabilities}"

@@ -30,7 +30,7 @@ use braid_protocol::{
     QuickActionSummary, QuickActionTrustStatus, QuickActionsResponse, RestoreMode,
     ThreadCreateParams, ThreadSubscribeResult, TrustWarning, UpdateProjectRequest, Workspace,
     WorkspaceCleanResult, WorkspaceFinishResult, WorkspaceMergeResult, WorkspaceMode,
-    WorkspacesResponse,
+    WorkspaceReopenResult, WorkspacesResponse,
 };
 use braid_protocol::{
     CommitMessageRequest, CommitMessageResponse, CreateRemoteHostRequest, DiagnosticsBundle,
@@ -692,6 +692,23 @@ fn workspaces_response_round_trips_collection_and_ignores_unknown_extras() {
 }
 
 #[test]
+fn workspace_reopen_result_round_trips_branch_truth_and_ignores_extras() {
+    let reopened: WorkspaceReopenResult = serde_json::from_value(json!({
+        "workspace": { "workspace_id": "ws-1", "status": "active" },
+        "branch_recreated": false,
+        "branch_integrated": true,
+        "future": true
+    }))
+    .unwrap();
+    let value = serde_json::to_value(&reopened).unwrap();
+    assert_eq!(value["workspace"]["workspace_id"], json!("ws-1"));
+    assert_eq!(value["workspace"]["status"], json!("active"));
+    assert_eq!(value["branch_recreated"], json!(false));
+    assert_eq!(value["branch_integrated"], json!(true));
+    assert!(value.get("future").is_none());
+}
+
+#[test]
 fn workspace_finish_result_round_trips_commit_and_cleanup_fields() {
     let finished: WorkspaceFinishResult = serde_json::from_value(json!({
         "workspace": { "workspace_id": "ws-1", "status": "cleaned" },
@@ -1307,6 +1324,7 @@ fn additive_commands_are_recognized_instead_of_falling_back_to_unknown() {
         "workspace_merge",
         "workspace_clean",
         "workspace_finish",
+        "workspace_reopen",
         "checkpoint_restore",
         "checkpoint_undo_restore",
         "quick_action_run",

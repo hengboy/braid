@@ -349,6 +349,21 @@ export type WorkspaceMergeResult = { workspace: Workspace, target_branch: string
 export type WorkspaceMode = "auto" | "main" | "worktree" | "unknown";
 
 /**
+ * The checkout a reopen request restored and what it had to reconstruct.
+ */
+export type WorkspaceReopenResult = { workspace: Workspace, 
+/**
+ * The recorded branch was gone and was created again from `base_branch`.
+ */
+branch_recreated: boolean, 
+/**
+ * The existing branch head was already contained in the base before this reopen.
+ *
+ * A recreated branch reports false: no prior work was integrated.
+ */
+branch_integrated: boolean, };
+
+/**
  * Lifecycle of a workspace checkout.
  */
 export type WorkspaceStatus = "active" | "archived" | "cleaned" | "unknown";

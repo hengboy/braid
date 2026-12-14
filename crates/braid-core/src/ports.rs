@@ -589,6 +589,38 @@ pub fn worktree_lock_reason(workspace_id: &str) -> String {
     format!("braid workspace {workspace_id}")
 }
 
+/// A recorded checkout the host asks Git to restore in place.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct WorktreeReopenRequest {
+    /// Project the worktree belongs to.
+    pub project_id: String,
+    /// Workspace that owns the recorded checkout and its lock reason.
+    pub workspace_id: String,
+    /// Repository root that owns the shared object database.
+    pub repository_root: PathBuf,
+    /// Exact managed directory the workspace recorded.
+    pub worktree_path: PathBuf,
+    /// Branch the checkout must sit on.
+    pub branch_name: String,
+    /// Branch recorded as the source the workspace was cut from.
+    pub base_branch: Option<String>,
+}
+
+/// A managed checkout restored in place.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct WorktreeReopenOutcome {
+    /// Branch checked out in the restored worktree.
+    pub branch_name: String,
+    /// Directory holding the working tree.
+    pub worktree_path: PathBuf,
+    /// The recorded branch was missing and was created again from the base.
+    pub branch_recreated: bool,
+    /// The existing branch head was already contained in the base before this reopen.
+    pub branch_integrated: bool,
+    /// Whether this call created the checkout instead of adopting an existing one.
+    pub created: bool,
+}
+
 /// A created isolated worktree.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct WorktreeCheckout {
@@ -729,6 +761,15 @@ pub trait GitWorkspacePort: Send + Sync {
         worktree_path: &Path,
         force: bool,
     ) -> Result<(), PortError>;
+
+    /// Restore a recorded managed checkout in place, or adopt one that already exists.
+    ///
+    /// The implementation must never reset an existing branch: a reopen continues the branch the
+    /// thread already owns, and only a missing branch is created again from `base_branch`.
+    async fn reopen_worktree(
+        &self,
+        request: WorktreeReopenRequest,
+    ) -> Result<WorktreeReopenOutcome, PortError>;
 
     /// Lock a managed checkout under its workspace, answering success when it is already locked.
     ///
