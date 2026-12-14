@@ -172,12 +172,21 @@ fn editor_fixture() -> EditorFixture {
 fn editor_launch_spec_rejects_unapproved_editors_and_unsafe_paths() {
     let fixture = editor_fixture();
     let roots = [fixture.allowed_root.clone()];
+    // No worktrees checkout exists here, so the data-directory guard grants no exception.
+    let worktrees = fixture.data_dir.join("worktrees");
     let valid = fixture.directory.to_string_lossy().into_owned();
 
     // The helper only builds a spec: rejecting a request cannot have spawned a process.
     for editor in ["/bin/sh", "powershell", "code --eval"] {
         assert!(
-            commands::editor_launch_spec(&valid, Some(editor), &roots, &fixture.data_dir).is_err(),
+            commands::editor_launch_spec(
+                &valid,
+                Some(editor),
+                &roots,
+                &fixture.data_dir,
+                &worktrees
+            )
+            .is_err(),
             "unapproved editor {editor:?} must be rejected before any process launch"
         );
     }
@@ -194,7 +203,8 @@ fn editor_launch_spec_rejects_unapproved_editors_and_unsafe_paths() {
     ];
     for path in &unsafe_paths {
         assert!(
-            commands::editor_launch_spec(path, None, &roots, &fixture.data_dir).is_err(),
+            commands::editor_launch_spec(path, None, &roots, &fixture.data_dir, &worktrees)
+                .is_err(),
             "unsafe path {path:?} must be rejected before any process launch"
         );
     }
@@ -204,13 +214,20 @@ fn editor_launch_spec_rejects_unapproved_editors_and_unsafe_paths() {
 fn editor_launch_spec_builds_shell_free_platform_command() {
     let fixture = editor_fixture();
     let roots = [fixture.allowed_root.clone()];
+    let worktrees = fixture.data_dir.join("worktrees");
 
     for target in [&fixture.directory, &fixture.file] {
         let canonical = target.to_string_lossy().into_owned();
         for editor in [None, Some("vscode"), Some("cursor"), Some("zed")] {
             let label = format!("{} with {editor:?}", target.display());
-            let spec = commands::editor_launch_spec(&canonical, editor, &roots, &fixture.data_dir)
-                .unwrap_or_else(|error| panic!("{label} must be accepted: {error}"));
+            let spec = commands::editor_launch_spec(
+                &canonical,
+                editor,
+                &roots,
+                &fixture.data_dir,
+                &worktrees,
+            )
+            .unwrap_or_else(|error| panic!("{label} must be accepted: {error}"));
             assert!(spec.non_blocking, "{label} must use non-blocking spawn()");
             assert_ne!(spec.program, "cmd", "{label} must never use cmd /C");
             let args: Vec<&str> = spec.args.iter().map(String::as_str).collect();
@@ -270,6 +287,8 @@ struct RevealFixture {
     allowed_root: PathBuf,
     data_dir: PathBuf,
     project_file: PathBuf,
+    worktrees_directory: PathBuf,
+    worktree_file: PathBuf,
 }
 
 fn reveal_fixture() -> RevealFixture {
@@ -280,10 +299,19 @@ fn reveal_fixture() -> RevealFixture {
     fs::create_dir_all(&project).expect("project directory");
     let project_file = project.join("note.txt");
     fs::write(&project_file, "hello\n").expect("project file");
+    // A managed worktree checkout lives under the data directory, like the real host layout.
+    let worktrees_directory = data_dir.join("worktrees");
+    let worktree_checkout = worktrees_directory.join("repo");
+    fs::create_dir_all(&worktree_checkout).expect("worktree checkout");
+    let worktree_file = worktree_checkout.join("notes.txt");
+    fs::write(&worktree_file, "worktree\n").expect("worktree file");
     RevealFixture {
         allowed_root: fs::canonicalize(root.path()).expect("canonical allowed root"),
         data_dir: fs::canonicalize(&data_dir).expect("canonical data dir"),
         project_file: fs::canonicalize(&project_file).expect("canonical project file"),
+        worktrees_directory: fs::canonicalize(&worktrees_directory)
+            .expect("canonical worktrees directory"),
+        worktree_file: fs::canonicalize(&worktree_file).expect("canonical worktree file"),
         _root: root,
     }
 }
@@ -312,6 +340,7 @@ fn reveal_in_file_manager_spec_rejects_unsafe_or_out_of_scope_paths() {
             &path.to_string_lossy(),
             &roots,
             &fixture.data_dir,
+            &fixture.worktrees_directory,
         )
         .expect_err(&format!("path {} must be rejected", path.to_string_lossy()));
         assert!(
@@ -326,8 +355,13 @@ fn reveal_in_file_manager_spec_rejects_unsafe_or_out_of_scope_paths() {
         "file:///tmp/note.txt",
         "https://example.com",
     ] {
-        let err = commands::reveal_in_file_manager_spec(path, &roots, &fixture.data_dir)
-            .expect_err(&format!("unsafe path {path:?} must be rejected"));
+        let err = commands::reveal_in_file_manager_spec(
+            path,
+            &roots,
+            &fixture.data_dir,
+            &fixture.worktrees_directory,
+        )
+        .expect_err(&format!("unsafe path {path:?} must be rejected"));
         assert!(
             !err.to_lowercase().contains("spawn"),
             "rejection must happen before launch: {err}"
@@ -336,13 +370,92 @@ fn reveal_in_file_manager_spec_rejects_unsafe_or_out_of_scope_paths() {
 }
 
 #[test]
+fn reveal_and_editor_specs_accept_files_inside_the_worktrees_directory() {
+    let fixture = reveal_fixture();
+    let roots = [fixture.allowed_root.clone()];
+
+    // The worktree checkout sits under the data directory, so the data-dir guard must let it
+    // through: both the root itself and a file below it stay openable and revealable.
+    for target in [&fixture.worktrees_directory, &fixture.worktree_file] {
+        let canonical = target.to_string_lossy().into_owned();
+        let (_program, args) = commands::reveal_in_file_manager_spec(
+            &canonical,
+            &roots,
+            &fixture.data_dir,
+            &fixture.worktrees_directory,
+        )
+        .unwrap_or_else(|error| panic!("{} must be revealable: {error}", target.display()));
+        assert_eq!(args, vec![canonical.clone()], "reveal passes one path arg");
+
+        let spec = commands::editor_launch_spec(
+            &canonical,
+            None,
+            &roots,
+            &fixture.data_dir,
+            &fixture.worktrees_directory,
+        )
+        .unwrap_or_else(|error| panic!("{} must be openable: {error}", target.display()));
+        assert_eq!(
+            spec.args.last().map(String::as_str),
+            Some(canonical.as_str()),
+            "editor launch passes the canonical path"
+        );
+    }
+
+    // A data-dir entry outside the worktrees directory keeps its refusal, so the exception cannot
+    // be widened to the database, blobs, logs or credentials next to it.
+    let data_sibling = fixture.data_dir.join("braid.sqlite3");
+    fs::write(&data_sibling, "db\n").expect("data-dir sibling");
+    let data_sibling = fs::canonicalize(&data_sibling).expect("canonical data-dir sibling");
+    let err = commands::reveal_in_file_manager_spec(
+        &data_sibling.to_string_lossy(),
+        &roots,
+        &fixture.data_dir,
+        &fixture.worktrees_directory,
+    )
+    .expect_err("a data-dir file outside the worktrees directory must stay rejected");
+    assert!(
+        err.contains("host data directory"),
+        "rejection must name the data-directory guard: {err}"
+    );
+}
+
+#[test]
+fn a_worktrees_directory_that_encloses_the_data_directory_grants_no_exception() {
+    let fixture = reveal_fixture();
+    let roots = [fixture.allowed_root.clone()];
+    // A misconfigured worktrees root above the data directory must not widen the guard into a
+    // blanket pass for the database and credentials beside the checkouts.
+    let enclosing = fixture.allowed_root.clone();
+    let secret = fixture.data_dir.join("secret.txt");
+    fs::write(&secret, "secret\n").expect("data-dir file");
+    let secret = fs::canonicalize(secret).expect("canonical data-dir file");
+
+    let err = commands::reveal_in_file_manager_spec(
+        &secret.to_string_lossy(),
+        &roots,
+        &fixture.data_dir,
+        &enclosing,
+    )
+    .expect_err("an enclosing worktrees root must not admit a data-dir file");
+    assert!(
+        err.contains("host data directory"),
+        "rejection must name the data-directory guard: {err}"
+    );
+}
+
+#[test]
 fn reveal_in_file_manager_spec_builds_shell_free_platform_command() {
     let fixture = reveal_fixture();
     let roots = [fixture.allowed_root.clone()];
     let canonical = fixture.project_file.to_string_lossy().into_owned();
-    let (program, args) =
-        commands::reveal_in_file_manager_spec(&canonical, &roots, &fixture.data_dir)
-            .expect("canonical in-scope file must be revealable");
+    let (program, args) = commands::reveal_in_file_manager_spec(
+        &canonical,
+        &roots,
+        &fixture.data_dir,
+        &fixture.worktrees_directory,
+    )
+    .expect("canonical in-scope file must be revealable");
     assert_ne!(program, "cmd", "reveal must never use cmd /C");
     assert_eq!(
         args.len(),

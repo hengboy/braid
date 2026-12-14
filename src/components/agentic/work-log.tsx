@@ -19,6 +19,7 @@ import { useEffect, useState } from "react";
 import { cn } from "../../lib/utils";
 import { Button } from "../ui/button";
 import { BlobOutput } from "./blob-output";
+import type { OpenFileHandler } from "./open-file";
 import { ThoughtRow } from "./thought-row";
 import { ToolCallInspector } from "./tool-call-inspector";
 import { compactToolInput } from "./tool-input";
@@ -31,7 +32,7 @@ export type WorkLogProps = {
   /** Opens the review tab focused on one changed path. */
   onOpenDiff?: (path: string) => void;
   /** Opens a referenced file in a dedicated file tab. */
-  onOpenFile?: (path: string) => void;
+  onOpenFile?: OpenFileHandler;
   /** Opens a tool call's full evidence in a dedicated right-pane tab. */
   onOpenToolCall?: (tool: ToolCallProgress, title?: string) => void;
   /** Opens spilled output in a dedicated blob viewer tab. */
@@ -416,7 +417,7 @@ function EntryRow({
   tool: ToolCallProgress;
   getBlob?: (sha256: string) => Promise<Blob>;
   onOpenDiff?: (path: string) => void;
-  onOpenFile?: (path: string) => void;
+  onOpenFile?: OpenFileHandler;
   onOpenToolCall?: (tool: ToolCallProgress, title?: string) => void;
   onOpenBlob?: (sha256: string, label: string) => void;
 }) {

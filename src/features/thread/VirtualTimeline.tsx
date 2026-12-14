@@ -25,6 +25,7 @@ import {
   formatMessageTime,
   MessageBubble,
 } from "@/components/agentic/message-bubble";
+import type { OpenFileHandler } from "@/components/agentic/open-file";
 import { WorkLog } from "@/components/agentic/work-log";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
@@ -66,7 +67,7 @@ export type VirtualTimelineProps = {
   /** Opens the review tab focused on one changed path. */
   onOpenDiff?: (path: string) => void;
   /** Opens a workspace file in a dedicated file viewer tab. */
-  onOpenFile?: (path: string) => void;
+  onOpenFile?: OpenFileHandler;
   /** Opens a tool call inspector in a dedicated right-pane tab. */
   onOpenToolCall?: (tool: ToolCallProgress, title?: string) => void;
   /** Opens spilled output in a dedicated blob viewer tab. */

@@ -6,6 +6,7 @@ import { AttachmentChip } from "./attachment-chip";
 import { BlobOutput } from "./blob-output";
 import { CopyButton } from "./copy-button";
 import { MarkdownText } from "./markdown-text";
+import type { OpenFileHandler } from "./open-file";
 import { WorkLog } from "./work-log";
 
 export type MessageAuthor = "user" | "assistant";
@@ -26,7 +27,7 @@ export type MessageBubbleProps = {
   /** Opens the review tab focused on one changed path. */
   onOpenDiff?: (path: string) => void;
   /** Opens a workspace file in a dedicated file tab, optionally at a line. */
-  onOpenFile?: (path: string, line?: number | null) => void;
+  onOpenFile?: OpenFileHandler;
   /** Opens a tool call inspector in a dedicated right-pane tab. */
   onOpenToolCall?: (tool: ToolCallProgress, title?: string) => void;
   /** Opens spilled output in a dedicated blob viewer tab. */

@@ -9,13 +9,14 @@ import {
 } from "react";
 import { Button } from "../ui/button";
 import { ImageLightbox } from "./image-lightbox";
+import type { OpenFileHandler } from "./open-file";
 
 /** Reads one workspace file as raw bytes; the host decides the media type. */
 export type WorkspaceFileFetcher = (path: string) => Promise<Blob>;
 
 const WorkspaceFileContext = createContext<WorkspaceFileFetcher | null>(null);
 const WorkspaceRootContext = createContext<string | null>(null);
-const OpenFileContext = createContext<((path: string) => void) | null>(null);
+const OpenFileContext = createContext<OpenFileHandler | null>(null);
 
 /**
  * Supplies the selected thread's workspace file reader to every preview in the
@@ -32,7 +33,7 @@ export function FilePreviewProvider({
   /** Absolute checkout the thread's tools ran in, used to relativize paths. */
   workspaceRoot?: string | null;
   /** Opens a workspace file in the right-hand dynamic tab panel. */
-  onOpenFile?: (path: string) => void;
+  onOpenFile?: OpenFileHandler;
   children: ReactNode;
 }) {
   return (
@@ -52,7 +53,7 @@ export function useWorkspaceRoot(): string | null {
 }
 
 /** Callback that opens a workspace file in the right-hand dynamic tab panel. */
-export function useOpenFile(): ((path: string) => void) | null {
+export function useOpenFile(): OpenFileHandler | null {
   return useContext(OpenFileContext);
 }
 
@@ -322,7 +323,11 @@ export function FilePreview({ path: rawPath }: { path: string | null }) {
               variant="ghost"
               aria-label={`Open ${name} in tab`}
               className="self-start"
-              onClick={() => openFile(path)}
+              onClick={(event) =>
+                openFile(path, null, {
+                  external: event.metaKey || event.ctrlKey,
+                })
+              }
             >
               Open in tab
             </Button>
@@ -334,7 +339,11 @@ export function FilePreview({ path: rawPath }: { path: string | null }) {
           variant="ghost"
           aria-label={`Open ${name} in tab`}
           className="h-6 self-start px-2 text-2xs text-muted-foreground hover:text-foreground"
-          onClick={() => openFile(path)}
+          onClick={(event) =>
+            openFile(path, null, {
+              external: event.metaKey || event.ctrlKey,
+            })
+          }
         >
           Open in tab
         </Button>

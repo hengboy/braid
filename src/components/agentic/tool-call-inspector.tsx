@@ -24,6 +24,7 @@ import {
   toolFilePath,
   useWorkspaceRoot,
 } from "./file-preview";
+import type { OpenFileHandler } from "./open-file";
 import { prettyToolInput, toolInputField, toolInputObject } from "./tool-input";
 
 export type ToolCallInspectorProps = {
@@ -32,7 +33,7 @@ export type ToolCallInspectorProps = {
   /** Opens the review tab focused on one changed path. */
   onOpenDiff?: (path: string) => void;
   /** Opens a referenced workspace file in a dedicated file tab. */
-  onOpenFile?: (path: string) => void;
+  onOpenFile?: OpenFileHandler;
   /** Opens spilled output in a dedicated blob viewer tab. */
   onOpenBlob?: (sha256: string, label: string) => void;
 };
@@ -294,7 +295,7 @@ function FileSearchEvidence({
   onOpenFile,
 }: {
   tool: ToolCallProgress;
-  onOpenFile?: (path: string) => void;
+  onOpenFile?: OpenFileHandler;
 }) {
   const workspaceRoot = useWorkspaceRoot();
   const search = tool.metadata?.search;
@@ -317,7 +318,11 @@ function FileSearchEvidence({
                     <button
                       type="button"
                       className="text-left text-accent hover:underline"
-                      onClick={() => onOpenFile(normalized)}
+                      onClick={(event) =>
+                        onOpenFile(normalized, null, {
+                          external: event.metaKey || event.ctrlKey,
+                        })
+                      }
                     >
                       {match}
                     </button>

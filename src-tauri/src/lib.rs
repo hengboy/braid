@@ -171,6 +171,7 @@ struct StartedHost {
     runtime: RuntimeHandle,
     allowed_project_roots: Vec<PathBuf>,
     data_dir: PathBuf,
+    worktrees_directory: PathBuf,
 }
 
 /// Handle to the embedded local host started for this process.
@@ -185,6 +186,7 @@ pub struct LocalHostHandle {
     secret_store: Arc<dyn SecretStore>,
     allowed_project_roots: Vec<PathBuf>,
     data_dir: PathBuf,
+    worktrees_directory: PathBuf,
     runtime_shutdown: AtomicBool,
     service: Mutex<Option<HostService>>,
 }
@@ -227,12 +229,18 @@ impl LocalHostHandle {
         self.storage.clone()
     }
 
-    /// Project roots and data directory that bound native editor launches.
+    /// Project roots, data directory and worktrees directory that bound native editor launches.
     ///
     /// The native editor command resolves a requested path against this sandbox, so the webview
-    /// can only hand the host paths it would also be allowed to browse and register.
-    pub fn editor_sandbox(&self) -> (Vec<PathBuf>, PathBuf) {
-        (self.allowed_project_roots.clone(), self.data_dir.clone())
+    /// can only hand the host paths it would also be allowed to browse and register. The worktrees
+    /// directory is passed separately because it lives under the data directory yet holds this
+    /// host's own checkouts, which the workbench is allowed to browse.
+    pub fn editor_sandbox(&self) -> (Vec<PathBuf>, PathBuf, PathBuf) {
+        (
+            self.allowed_project_roots.clone(),
+            self.data_dir.clone(),
+            self.worktrees_directory.clone(),
+        )
     }
 
     /// Whether the turn runtime has been shut down.
@@ -371,6 +379,7 @@ pub fn start_local_host_with_secret_store(
             secret_store,
             allowed_project_roots: started.allowed_project_roots,
             data_dir: started.data_dir,
+            worktrees_directory: started.worktrees_directory,
             runtime_shutdown: AtomicBool::new(false),
             service: Mutex::new(Some(HostService {
                 shutdown: Some(shutdown_tx),
@@ -412,6 +421,7 @@ async fn start_host(
     let limits = HostLimits::from_config(&config);
     let max_attachment_bytes = config.max_attachment_bytes;
     let allowed_project_roots = config.allowed_project_roots.clone();
+    let worktrees_directory = config.worktrees_directory.clone();
     let default_projects_dir = config.projects_directory.clone();
     let lightweight_generation_timeout =
         Duration::from_secs(config.lightweight_generation_timeout_secs);
@@ -521,6 +531,7 @@ async fn start_host(
         runtime: runtime_handle.clone(),
         allowed_project_roots,
         data_dir,
+        worktrees_directory,
     };
     Ok((started, server, runtime_handle, pty, watcher, bridge))
 }
