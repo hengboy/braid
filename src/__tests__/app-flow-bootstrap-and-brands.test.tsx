@@ -24,6 +24,7 @@ import {
   seedThread,
   snapshotFor,
   startNewProject,
+  startNoProjectDraft,
   thread,
   turn,
 } from "./support/app-flow-harness";
@@ -452,7 +453,7 @@ describe("Step 4 unified Add Project modal entries and Sources navigation", () =
     const user = userEvent.setup();
     const client = projectClient();
     renderApp(client);
-    await user.click(screen.getByRole("button", { name: "New Thread" }));
+    await startNoProjectDraft(user);
     const trigger = await screen.findByRole("button", { name: /^project$/i });
     await user.click(trigger);
     const listbox = await screen.findByRole("listbox");

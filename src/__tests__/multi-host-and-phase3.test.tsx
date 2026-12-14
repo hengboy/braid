@@ -105,7 +105,16 @@ function callIdentifies(call: unknown[] | undefined, needle: string): boolean {
 /** Opens the composer Host popover from the No Project draft. */
 async function openHostPopover(): Promise<void> {
   const newThread = screen.queryByRole("button", { name: "New Thread" });
-  if (newThread) fireEvent.click(newThread);
+  if (newThread) {
+    fireEvent.click(newThread);
+    // New Thread asks for a project first; No Project is the draft here.
+    const picker = await screen.findByRole("dialog", {
+      name: "Choose project",
+    });
+    fireEvent.click(
+      within(picker).getByRole("option", { name: /no project/i }),
+    );
+  }
   const trigger = await screen.findByRole("button", { name: /switch host:/i });
   fireEvent.click(trigger);
 }
@@ -1558,6 +1567,12 @@ describe("real App workbench wiring", () => {
     const h = createWiredHarness("thread-2");
     renderWiredApp(h);
     fireEvent.click(screen.getByRole("button", { name: "New Thread" }));
+    const picker = await screen.findByRole("dialog", {
+      name: "Choose project",
+    });
+    fireEvent.click(
+      within(picker).getByRole("option", { name: /no project/i }),
+    );
     const pane = await screen.findByRole("region", {
       name: "Thread workspace",
     });

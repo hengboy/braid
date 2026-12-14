@@ -754,7 +754,8 @@ describe("home and thread shell", () => {
       name: "Search projects",
     });
     await waitFor(() => expect(search).toHaveFocus());
-    await user.keyboard("{Enter}");
+    // The scratch No Project row leads the list, so the project is one down.
+    await user.keyboard("{ArrowDown}{Enter}");
 
     await waitFor(() =>
       expect(

@@ -747,6 +747,34 @@ async function openThread(title: string) {
   await screen.findByRole("heading", { name: title });
 }
 
+/** The picker the New Thread control and its chord open before composing. */
+function projectPicker(): Promise<HTMLElement> {
+  return screen.findByRole("dialog", { name: "Choose project" });
+}
+
+/**
+ * Clicks the sidebar New Thread control and picks the No Project row, the port
+ * of the scratch draft that control used to open directly.
+ */
+async function startNoProjectDraft(
+  user: ReturnType<typeof userEvent.setup>,
+): Promise<void> {
+  await user.click(await screen.findByRole("button", { name: "New Thread" }));
+  const picker = await projectPicker();
+  await user.click(within(picker).getByRole("option", { name: /no project/i }));
+}
+
+/** Picks one project row from the open New Thread picker. */
+async function pickProjectRow(
+  user: ReturnType<typeof userEvent.setup>,
+  name: string,
+): Promise<void> {
+  const picker = await projectPicker();
+  await user.click(
+    within(picker).getByRole("option", { name: new RegExp(name, "i") }),
+  );
+}
+
 const SOURCES_FOOTER = [
   "↑ ↓ Navigate",
   "Enter Select",
@@ -1505,8 +1533,10 @@ export {
   permissionSegments,
   permissionsPopover,
   persistedTurn,
+  pickProjectRow,
   platformHarness,
   project,
+  projectPicker,
   providerSummary,
   questionHistoryActivity,
   questionnairePanel,
@@ -1517,6 +1547,7 @@ export {
   selectOptionWithKeyboard,
   snapshotFor,
   startNewProject,
+  startNoProjectDraft,
   subagentCapabilities,
   subagentHistoryResult,
   subagentItem,

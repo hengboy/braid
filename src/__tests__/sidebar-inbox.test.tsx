@@ -320,6 +320,20 @@ function newThreadButton(): HTMLElement {
   return screen.getByRole("button", { name: "New Thread" });
 }
 
+/**
+ * Clicks New Thread and picks the No Project row, the scratch draft that
+ * control opened directly before it asked for a project.
+ */
+async function startNoProjectDraft(
+  user: ReturnType<typeof userEvent.setup>,
+): Promise<void> {
+  await user.click(newThreadButton());
+  const picker = await screen.findByRole("dialog", {
+    name: "Choose project",
+  });
+  await user.click(within(picker).getByRole("option", { name: /no project/i }));
+}
+
 function sidebar(): Promise<HTMLElement> {
   return screen.findByRole("complementary", { name: /projects/i });
 }
@@ -1252,6 +1266,12 @@ describe("project-grouped sidebar search and filter", () => {
       name: "New Thread",
     });
     await user.click(newThread);
+    const picker = await screen.findByRole("dialog", {
+      name: "Choose project",
+    });
+    await user.click(
+      within(picker).getByRole("option", { name: /no project/i }),
+    );
     const workspace = screen.getByRole("region", {
       name: /thread workspace/i,
     });
@@ -2617,7 +2637,7 @@ describe("project groups, sections and row interactions", () => {
     renderApp(client);
     await sidebar();
     await waitFor(() => expect(card(beta.thread_id)).not.toBeNull());
-    await user.click(newThreadButton());
+    await startNoProjectDraft(user);
     expect(
       within(threadWorkspace()).getByText("Hey, what should we build today?"),
     ).toBeInTheDocument();
