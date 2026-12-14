@@ -1,4 +1,4 @@
-import type { Thread, Turn } from "@braid/protocol-ts";
+import type { Thread, ToolTodoItem, Turn } from "@braid/protocol-ts";
 import { act, screen, waitFor, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { beforeEach, describe, expect, it } from "vitest";
@@ -38,6 +38,24 @@ function usageTurn(overrides: Partial<Turn> = {}): Turn {
       total_tokens: 200,
       cost_usd: null,
     },
+    ...overrides,
+  });
+}
+
+/** A persisted turn whose planning tool wrote one todo list. */
+function todoTurn(todos: ToolTodoItem[], overrides: Partial<Turn> = {}): Turn {
+  return usageTurn({
+    tool_calls: [
+      {
+        tool_call_id: "tool-todo",
+        name: "todo_write",
+        status: "completed",
+        output_preview: null,
+        blob_sha256: null,
+        category: "todo_list",
+        metadata: { files: [], todos },
+      },
+    ],
     ...overrides,
   });
 }
@@ -424,6 +442,87 @@ describe("session context panel", () => {
     expect(
       within(contextPanel()).getByText("No subagents"),
     ).toBeInTheDocument();
+  });
+
+  it("renders the latest todo list with a progress count and per-step status", async () => {
+    const client = createFakeClient();
+    client.store.setHostDescriptor(client.hostId, hostDescriptor());
+    seedOpenThread(client, {
+      turns: [
+        usageTurn({ tool_calls: [] }),
+        todoTurn([
+          { text: "Read the projection", status: "completed" },
+          { text: "Add the Tasks section", status: "in_progress" },
+          { text: "Cover the selector", status: "pending" },
+        ]),
+        usageTurn({
+          tool_calls: [
+            {
+              tool_call_id: "tool-later",
+              name: "shell",
+              status: "completed",
+              output_preview: null,
+              blob_sha256: null,
+              category: "command",
+            },
+          ],
+        }),
+      ],
+    });
+    renderApp(client);
+    await openThread("Auth refactor");
+
+    const panel = contextPanel();
+    const section = within(panel).getByTestId("session-context-tasks");
+    expect(within(section).getByText("Tasks")).toBeInTheDocument();
+    expect(
+      within(panel).getByTestId("session-context-tasks-count"),
+    ).toHaveTextContent("1/3");
+    expect(
+      within(panel).getByTestId("session-context-tasks-progress"),
+    ).toHaveStyle({ width: "33%" });
+    const list = within(panel).getByTestId("session-context-tasks-list");
+    expect(list).toHaveClass("max-h-[176px]");
+    expect(
+      within(section).getByText("Read the projection"),
+    ).toBeInTheDocument();
+    expect(within(section).getByText("in progress")).toBeInTheDocument();
+    expect(within(section).getByText("pending")).toBeInTheDocument();
+  });
+
+  it("keeps a completed list in the card with a finished progress bar", async () => {
+    const client = createFakeClient();
+    client.store.setHostDescriptor(client.hostId, hostDescriptor());
+    seedOpenThread(client, {
+      turns: [
+        todoTurn([
+          { text: "Read the projection", status: "completed" },
+          { text: "Add the Tasks section", status: "completed" },
+        ]),
+      ],
+    });
+    renderApp(client);
+    await openThread("Auth refactor");
+
+    const panel = contextPanel();
+    expect(
+      within(panel).getByTestId("session-context-tasks-count"),
+    ).toHaveTextContent("2/2");
+    expect(
+      within(panel).getByTestId("session-context-tasks-progress"),
+    ).toHaveClass("bg-success");
+  });
+
+  it("hides the Tasks section until a planning tool writes a list", async () => {
+    const client = createFakeClient();
+    client.store.setHostDescriptor(client.hostId, hostDescriptor());
+    seedOpenThread(client, { turns: [usageTurn()] });
+    renderApp(client);
+    await openThread("Auth refactor");
+
+    expect(
+      within(contextPanel()).queryByTestId("session-context-tasks"),
+    ).toBeNull();
   });
 
   it("opens a running subagent in the right-hand workbench tab on click", async () => {

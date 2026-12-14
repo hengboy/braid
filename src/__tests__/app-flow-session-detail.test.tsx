@@ -579,8 +579,16 @@ describe("session detail work log and tool evidence", () => {
     ).toBe(true);
 
     await expandEntry(user, "Plan steps");
+    // The session context card also lists the current plan, so read the steps
+    // from this tool's own evidence instead of the whole document.
+    const planRow = expandControlFor("Plan steps")?.closest(
+      "[data-tool-call-id], li",
+    ) as HTMLElement | null;
+    expect(planRow).not.toBeNull();
     for (const text of ["Write tests", "Refactor parser", "Ship release"]) {
-      expect(await screen.findByText(text)).toBeInTheDocument();
+      expect(
+        await within(planRow as HTMLElement).findByText(text),
+      ).toBeInTheDocument();
     }
     const planText = entryText("Plan steps");
     expect(planText).toMatch(/completed|done/i);

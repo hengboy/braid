@@ -47,6 +47,7 @@ import { resolveComposerDefaults } from "./composerDefaults";
 import { QueueBar } from "./QueueBar";
 import { SessionContextPanel } from "./SessionContextPanel";
 import { SubagentPanel } from "./SubagentPanel";
+import { latestSessionTodos } from "./session-todos";
 import { ProjectBadge, ScratchProjectIcon } from "./thread-card-meta";
 import { type PushPreviewSource, usePushPreview } from "./usePushPreview";
 import {
@@ -622,6 +623,12 @@ export function ThreadWorkspace({
   const parentApprovals = useMemo(
     () => timelineApprovals.filter((approval) => !approval.subagent_id),
     [timelineApprovals],
+  );
+
+  /** The conversation's current todo list, written by its planning tool. */
+  const sessionTodos = useMemo(
+    () => latestSessionTodos(turns, hot),
+    [turns, hot],
   );
 
   /** Pending questions answer from the panel above the composer only. */
@@ -1258,6 +1265,7 @@ export function ThreadWorkspace({
                 onOpenChanges={openChangesFromPanel}
                 remoteUrl={hiddenSpace ? null : remoteUrl}
                 push={hiddenSpace ? null : sessionPush}
+                todos={sessionTodos}
                 subagents={subagents}
                 onOpenSubagent={openSubagentFromPanel}
               />
