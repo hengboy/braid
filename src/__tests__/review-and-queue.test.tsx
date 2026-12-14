@@ -2274,6 +2274,56 @@ describe("review workbench, queue and attachments", () => {
     expect(screen.queryByRole("combobox", { name: /host/i })).toBeNull();
   });
 
+  it("marks the isolated worktree entry as the default only when the project opted in", async () => {
+    const user = userEvent.setup();
+    const base = {
+      thread: threadFixture(),
+      descriptor: descriptor(),
+      running: false,
+      onSubmit: () => {},
+      onStartThread: () => {},
+      workspace: workspaceFixture(),
+    };
+    const openBranchMenu = async () => {
+      await user.click(screen.getByLabelText("Branch"));
+      return screen.findByRole("menu", { name: "Branch actions" });
+    };
+
+    const mounted = render(
+      <ComposerWithContext
+        {...base}
+        projects={[projectFixture({ auto_worktree: true })]}
+        selectedProjectId="proj-1"
+      />,
+    );
+    const optedIn = await openBranchMenu();
+    expect(
+      within(optedIn).getByRole("menuitem", {
+        name: "Start new thread in isolated worktree",
+      }),
+    ).toHaveAttribute("aria-current", "true");
+    expect(
+      within(optedIn).getByRole("menuitem", {
+        name: "Start new thread in project default",
+      }),
+    ).not.toHaveAttribute("aria-current");
+
+    mounted.unmount();
+    render(
+      <ComposerWithContext
+        {...base}
+        projects={[projectFixture({ auto_worktree: false })]}
+        selectedProjectId="proj-1"
+      />,
+    );
+    const optedOut = await openBranchMenu();
+    expect(
+      within(optedOut).getByRole("menuitem", {
+        name: "Start new thread in isolated worktree",
+      }),
+    ).not.toHaveAttribute("aria-current");
+  });
+
   it("composer sends on Enter and inserts a newline on Shift+Enter", async () => {
     const user = userEvent.setup();
     const onSubmit = vi.fn();

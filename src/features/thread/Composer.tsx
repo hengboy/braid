@@ -851,6 +851,13 @@ export function Composer({
   // The host can only cut a worktree from a Git repository; a probe that says
   // otherwise disables the start entry instead of letting the click fail later.
   const worktreeDisabled = repositoryAvailable === false;
+  // `auto_worktree` makes the project default resolve to an isolated worktree,
+  // so the worktree entry is what a plain New Thread lands on and the menu names
+  // it instead of leaving the effective default implicit.
+  const autoWorktreeDefault =
+    !worktreeDisabled &&
+    projectRows.find((row) => row.project_id === selectedProjectId)
+      ?.auto_worktree === true;
 
   const requestFocus = (column: "agent" | "model" | "effort") => {
     setFocusRequest({ column, nonce: Date.now() });
@@ -1652,6 +1659,9 @@ export function Composer({
                           </div>
                           <div
                             role="menuitem"
+                            aria-current={
+                              autoWorktreeDefault ? "true" : undefined
+                            }
                             aria-disabled={
                               worktreeDisabled ? "true" : undefined
                             }
@@ -1690,6 +1700,13 @@ export function Composer({
                             {worktreeDisabled ? (
                               <span className="text-[0.65rem] text-muted-foreground">
                                 Requires Git
+                              </span>
+                            ) : autoWorktreeDefault ? (
+                              <span
+                                aria-hidden="true"
+                                className="text-[0.65rem] text-muted-foreground"
+                              >
+                                Default
                               </span>
                             ) : null}
                           </div>
