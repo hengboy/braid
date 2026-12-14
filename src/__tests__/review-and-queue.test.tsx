@@ -1385,6 +1385,38 @@ describe("review workbench, queue and attachments", () => {
     await waitFor(() => expect(timeline.scrollTop).toBe(1000));
   });
 
+  it("a cleaned workspace explains auto reopen and offers an explicit action", async () => {
+    const user = userEvent.setup();
+    const onCommand = vi.fn();
+    const capable = descriptor();
+    capable.capabilities.supports_workspace_reopen = true;
+    render(
+      <ThreadWorkspace
+        thread={threadFixture()}
+        turns={[]}
+        queuedTurns={[]}
+        approvals={[]}
+        workspace={workspaceFixture("worktree", "cleaned")}
+        descriptor={capable}
+        projectId="proj-1"
+        onComposerSubmit={vi.fn()}
+        onCommand={onCommand}
+        onGetBlob={async () => new Blob()}
+        reviewOpen={false}
+        onToggleReview={() => undefined}
+      />,
+    );
+    expect(
+      screen.getByText(/reopens on the next message/i),
+    ).toBeInTheDocument();
+    await user.click(screen.getByRole("button", { name: /reopen worktree/i }));
+    expect(onCommand).toHaveBeenCalledWith({
+      method: "workspace_reopen",
+      project_id: "proj-1",
+      workspace_id: "ws-1",
+    });
+  });
+
   it("timeline collapses rolled-back turns", async () => {
     render(
       <Timeline
@@ -1748,6 +1780,28 @@ describe("review workbench, queue and attachments", () => {
       ),
     );
     expect(await screen.findByText(/new-a/)).toBeInTheDocument();
+  });
+
+  it("reopen is capability-gated and dispatches the exact command payload", async () => {
+    const user = userEvent.setup();
+    const client = createFakeClient();
+    const cleaned = workspaceFixture("worktree", "cleaned");
+    const withoutCapability = renderDrawer(client, { workspace: cleaned });
+    expect(screen.getByRole("button", { name: /^reopen$/i })).toBeDisabled();
+    withoutCapability.unmount();
+
+    const capable = descriptor();
+    capable.capabilities.supports_workspace_reopen = true;
+    client.store.setHostDescriptor(HOST, capable);
+    renderDrawer(client, { workspace: cleaned });
+    await user.click(screen.getByRole("button", { name: /^reopen$/i }));
+    expect(dispatched(client, "workspace_reopen")).toEqual([
+      {
+        method: "workspace_reopen",
+        project_id: "proj-1",
+        workspace_id: "ws-1",
+      },
+    ]);
   });
 
   it("diff and worktree controls dispatch the exact command payloads", async () => {
@@ -2347,7 +2401,26 @@ describe("review workbench, queue and attachments", () => {
     );
   });
 
-  it("composer blocks submission on a read-only workspace", async () => {
+  it("composer blocks submission on an archived workspace", async () => {
+    const user = userEvent.setup();
+    const onSubmit = vi.fn();
+    render(
+      <ComposerWithContext
+        thread={threadFixture()}
+        running={false}
+        onSubmit={onSubmit}
+        workspace={workspaceFixture("worktree", "archived")}
+      />,
+    );
+    expect(screen.getByRole("button", { name: "Send" })).toBeDisabled();
+    const composer = screen.getByPlaceholderText(
+      "Ask anything, @ to mention, / for actions",
+    );
+    fireEvent.keyDown(composer, { key: "Enter" });
+    expect(onSubmit).not.toHaveBeenCalled();
+  });
+
+  it("composer lets a cleaned workspace send, because the host reopens it", async () => {
     const user = userEvent.setup();
     const onSubmit = vi.fn();
     render(
@@ -2358,12 +2431,28 @@ describe("review workbench, queue and attachments", () => {
         workspace={workspaceFixture("worktree", "cleaned")}
       />,
     );
-    expect(screen.getByRole("button", { name: "Send" })).toBeDisabled();
+    expect(screen.getByRole("button", { name: "Send" })).toBeEnabled();
     const composer = screen.getByPlaceholderText(
       "Ask anything, @ to mention, / for actions",
     );
-    fireEvent.keyDown(composer, { key: "Enter" });
-    expect(onSubmit).not.toHaveBeenCalled();
+    await user.type(composer, "continue after finish{Enter}");
+    expect(onSubmit).toHaveBeenCalledTimes(1);
+    expect(onSubmit).toHaveBeenCalledWith(
+      expect.objectContaining({ text: "continue after finish" }),
+    );
+  });
+
+  it("keeps a cleaned workspace read-only when the host cannot reopen it", () => {
+    render(
+      <ComposerWithContext
+        thread={threadFixture()}
+        descriptor={descriptor()}
+        running={false}
+        onSubmit={vi.fn()}
+        workspace={workspaceFixture("worktree", "cleaned")}
+      />,
+    );
+    expect(screen.getByRole("button", { name: "Send" })).toBeDisabled();
   });
 
   it("AC-005/AC-007: standalone Composer keeps context bar and uses not-allowed (not pointer-events-none) attach label when read-only", async () => {
@@ -2404,7 +2493,7 @@ describe("review workbench, queue and attachments", () => {
         running={false}
         onSubmit={vi.fn()}
         onUploadAttachment={onUpload}
-        workspace={workspaceFixture("worktree", "cleaned")}
+        workspace={workspaceFixture("worktree", "archived")}
         hosts={[{ hostId: "local-host", displayName: "Local host" }]}
         activeHostId="local-host"
         projects={[projectFixture()]}

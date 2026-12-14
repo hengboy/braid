@@ -38,7 +38,7 @@ use crate::ports::{
     ForgeReadPort, GitWorkspacePort, NormalizedAgentEvent, PortError, PullRequestPort,
     QuickActionRunnerPort, QuickActionSpawnRequest, WorkspaceWatcherPort, WorktreeCheckout,
     WorktreeFinishOutcome, WorktreeFinishRequest, WorktreeMergeOutcome, WorktreeMergeRequest,
-    WorktreeRequest,
+    WorktreeReopenOutcome, WorktreeReopenRequest, WorktreeRequest,
 };
 
 /// Externally owned capabilities the runtime invokes on behalf of a command.
@@ -105,6 +105,13 @@ impl GitWorkspacePort for UnavailablePorts {
         _worktree_path: &Path,
         _force: bool,
     ) -> Result<(), PortError> {
+        Err(Self::git_unavailable())
+    }
+
+    async fn reopen_worktree(
+        &self,
+        _request: WorktreeReopenRequest,
+    ) -> Result<WorktreeReopenOutcome, PortError> {
         Err(Self::git_unavailable())
     }
 

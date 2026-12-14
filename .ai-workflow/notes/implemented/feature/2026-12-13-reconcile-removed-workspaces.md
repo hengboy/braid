@@ -24,7 +24,7 @@ An agent asked to finish its own isolated worktree removed that checkout while i
 
 ## Consequences
 
-- The thread ends read-only with a failed turn plus a system activity explaining the removal, while the operator inspects Git to learn what the removed checkout contained.
+- The thread ends read-only with a failed turn plus a system activity explaining the removal, until the next send or an explicit reopen restores the committed branch content; the operator still inspects Git to learn what the removed checkout contained. See [Reopen a cleaned workspace to continue its conversation](2026-12-14-reopen-cleaned-workspace.md).
 - Braid changes only its own state: it never touches the branch, the main checkout or the remaining Git objects, so any commit or merge that already happened survives untouched.
 - No active workspace points at a missing directory, and queued messages cannot loop against a workspace that will never dispatch them.
 - Startup repairs rows written by older builds, so a host upgraded after such an incident converges on the same terminal state instead of keeping a stale `error` thread.

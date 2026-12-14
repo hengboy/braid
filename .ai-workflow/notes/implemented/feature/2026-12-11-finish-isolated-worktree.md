@@ -25,6 +25,6 @@ Work in an isolated worktree ends with uncommitted files. Merging refuses a dirt
 
 ## Consequences
 
-- A finished conversation becomes read-only because its workspace is cleaned; further file work needs a new checkout rather than another turn in the same thread.
+- A finished conversation becomes read-only until the next send or an explicit `workspace_reopen`, which restores the same checkout; only committed branch content returns. See [Reopen a cleaned workspace to continue its conversation](2026-12-14-reopen-cleaned-workspace.md).
 - Finishing requires the main checkout to be on the recorded base branch and clean, so an operator who switched branches or has local edits gets an error and keeps the commit and checkout for a later retry.
 - A conflicted finish leaves both sides intact and a retry repeats the commit-then-merge path; a clean tree merges without creating an empty commit.

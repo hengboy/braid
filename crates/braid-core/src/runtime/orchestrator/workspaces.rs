@@ -15,7 +15,213 @@ pub(super) struct RemovedWorkspaceCleanup {
     pub(super) actions: Vec<Action>,
 }
 
+/// A checkout restored by a reopen request or by the automatic path in message submit.
+pub(super) struct ReopenedWorkspace {
+    pub(super) workspace: Workspace,
+    pub(super) branch_recreated: bool,
+    pub(super) branch_integrated: bool,
+    pub(super) notices: Vec<WorkspaceNotice>,
+    pub(super) actions: Vec<Action>,
+}
+
+/// A reopen failure that either belongs to the Git port or to storage.
+///
+/// Keeping the two apart lets the command layer surface the Git wire code while a storage failure
+/// still aborts the command instead of being flattened into a generic rejection.
+pub(super) enum ReopenFailure {
+    Port(PortError),
+    Core(CoreError),
+}
+
+impl From<PortError> for ReopenFailure {
+    fn from(error: PortError) -> Self {
+        Self::Port(error)
+    }
+}
+
+impl From<CoreError> for ReopenFailure {
+    fn from(error: CoreError) -> Self {
+        Self::Core(error)
+    }
+}
+
+impl From<sqlx::Error> for ReopenFailure {
+    fn from(error: sqlx::Error) -> Self {
+        Self::Core(CoreError::Storage(error))
+    }
+}
+
 impl Actor {
+    /// Reopen a cleaned isolated workspace or adopt the checkout an earlier attempt created.
+    ///
+    /// The caller owns the transaction. The checkout is restored before any turn is inserted, so a
+    /// rejected reopen leaves no message, no turn and no state change. An existing active checkout
+    /// is returned unchanged, which makes retries and double clicks harmless.
+    pub(super) async fn reopen_workspace(
+        &self,
+        transaction: &mut Transaction<'_, Sqlite>,
+        project_id: &str,
+        workspace: &Workspace,
+        now: i64,
+    ) -> Result<ReopenedWorkspace, ReopenFailure> {
+        if workspace.project_id != project_id {
+            return Err(PortError::validation_failed(
+                "workspace does not belong to the requested project",
+            )
+            .into());
+        }
+        if workspace.kind != WorkspaceKind::Worktree {
+            return Err(
+                PortError::invalid_state("only an isolated worktree can be reopened").into(),
+            );
+        }
+        match workspace.status {
+            WorkspaceStatus::Active if Path::new(&workspace.worktree_path).is_dir() => {
+                return Ok(ReopenedWorkspace {
+                    workspace: workspace.clone(),
+                    branch_recreated: false,
+                    branch_integrated: false,
+                    notices: Vec::new(),
+                    actions: Vec::new(),
+                });
+            }
+            WorkspaceStatus::Active | WorkspaceStatus::Cleaned => {}
+            WorkspaceStatus::Archived | WorkspaceStatus::Unknown => {
+                return Err(PortError::invalid_state(
+                    "an archived or unknown workspace cannot be reopened",
+                )
+                .into());
+            }
+        }
+        if turns_busy(transaction, &[workspace.workspace_id.as_str()]).await? {
+            return Err(PortError::invalid_state(
+                "a workspace with active or queued turns cannot be reopened",
+            )
+            .into());
+        }
+        if self
+            .ports
+            .quick_action
+            .has_running_pty(&workspace.workspace_id)
+            .await?
+        {
+            return Err(PortError::invalid_state(
+                "a workspace with a running terminal session cannot be reopened",
+            )
+            .into());
+        }
+        let project =
+            sqlx::query("SELECT root_path, default_branch FROM proj_projects WHERE project_id = ?")
+                .bind(project_id)
+                .fetch_optional(&mut **transaction)
+                .await?;
+        let Some(project) = project else {
+            return Err(
+                PortError::not_found(format!("project `{project_id}` does not exist")).into(),
+            );
+        };
+        let repository_root: String = project.try_get("root_path")?;
+        let default_branch: String = project.try_get("default_branch")?;
+
+        let reopened = self
+            .ports
+            .git
+            .reopen_worktree(WorktreeReopenRequest {
+                project_id: project_id.to_owned(),
+                workspace_id: workspace.workspace_id.clone(),
+                repository_root: PathBuf::from(repository_root),
+                worktree_path: PathBuf::from(&workspace.worktree_path),
+                branch_name: workspace.branch_name.clone(),
+                base_branch: workspace
+                    .base_branch
+                    .clone()
+                    .filter(|branch| !branch.is_empty())
+                    .or(Some(default_branch)),
+            })
+            .await?;
+
+        sqlx::query(
+            "UPDATE proj_workspaces SET status = 'active', branch_name = ?, worktree_path = ?, \
+             updated_at = ? WHERE workspace_id = ?",
+        )
+        .bind(&reopened.branch_name)
+        .bind(reopened.worktree_path.to_string_lossy().into_owned())
+        .bind(now)
+        .bind(&workspace.workspace_id)
+        .execute(&mut **transaction)
+        .await?;
+
+        let mut active = workspace.clone();
+        active.status = WorkspaceStatus::Active;
+        active.branch_name = reopened.branch_name;
+        active.worktree_path = reopened.worktree_path.to_string_lossy().into_owned();
+        active.updated_at = now;
+
+        let notices = vec![WorkspaceNotice {
+            workspace_id: active.workspace_id.clone(),
+            event: ServerEvent::WorkspaceUpdated {
+                workspace: active.clone(),
+            },
+        }];
+        let actions = vec![Action::WatchWorkspace {
+            workspace_id: active.workspace_id.clone(),
+            path: PathBuf::from(&active.worktree_path),
+        }];
+        Ok(ReopenedWorkspace {
+            workspace: active,
+            branch_recreated: reopened.branch_recreated,
+            branch_integrated: reopened.branch_integrated,
+            notices,
+            actions,
+        })
+    }
+
+    /// Restore a cleaned workspace through the explicit command.
+    pub(super) async fn plan_workspace_reopen(
+        &self,
+        transaction: &mut Transaction<'_, Sqlite>,
+        project_id: &str,
+        workspace_id: &str,
+        now: i64,
+    ) -> Result<Outcome, CoreError> {
+        let Some(workspace) = load_workspace(transaction, workspace_id).await? else {
+            return Ok(Outcome::rejected_with(
+                workspace_id,
+                ErrorCode::NotFound,
+                format!("workspace `{workspace_id}` does not exist"),
+            ));
+        };
+        if workspace.project_id != project_id {
+            return Ok(Outcome::rejected_with(
+                workspace_id,
+                ErrorCode::ValidationFailed,
+                "workspace does not belong to the requested project",
+            ));
+        }
+        match self
+            .reopen_workspace(transaction, project_id, &workspace, now)
+            .await
+        {
+            Ok(reopened) => {
+                let mut outcome = Outcome::accepted(workspace_id);
+                outcome.notices = reopened.notices;
+                outcome.actions = reopened.actions;
+                outcome.data = serde_json::to_value(WorkspaceReopenResult {
+                    workspace: reopened.workspace,
+                    branch_recreated: reopened.branch_recreated,
+                    branch_integrated: reopened.branch_integrated,
+                })?;
+                Ok(outcome)
+            }
+            Err(ReopenFailure::Port(error)) => Ok(Outcome::rejected_with(
+                workspace_id,
+                error.code,
+                error.message,
+            )),
+            Err(ReopenFailure::Core(error)) => Err(error),
+        }
+    }
+
     /// Merge an isolated worktree into a target branch after every lifecycle guard passed.
     pub(super) async fn plan_workspace_merge(
         &self,

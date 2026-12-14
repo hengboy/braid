@@ -22,8 +22,9 @@ use braid_protocol::domain::{
     RestoreMode, ServerEvent, SubagentCapabilities, SubagentItem, SubagentItemKind, SubagentRun,
     SubagentStatus, Thread, ThreadStatus, ToolCallMetadata, ToolCallProgress, ToolCallStatus,
     TrustWarning, Turn, TurnStatus, UserMessage, Workspace, WorkspaceCleanResult,
-    WorkspaceFinishResult, WorkspaceKind, WorkspaceMergeResult, WorkspaceMode, WorkspaceStatus,
-    WorktreeSetupAction, WorktreeSetupPayload, WorktreeSetupStatus,
+    WorkspaceFinishResult, WorkspaceKind, WorkspaceMergeResult, WorkspaceMode,
+    WorkspaceReopenResult, WorkspaceStatus, WorktreeSetupAction, WorktreeSetupPayload,
+    WorktreeSetupStatus,
 };
 use braid_protocol::error::ErrorCode;
 use braid_protocol::http::{ErrorBody, PullRequestRecord, TextGenerationSource};
@@ -39,9 +40,9 @@ use crate::blob_store::BlobStore;
 use crate::error::CoreError;
 use crate::ports::{
     AdapterError, CheckpointDeletion, CheckpointRequest, CheckpointRestoreRequest,
-    CheckpointSnapshot, GitWorkspacePort, NormalizedAgentEvent, ProviderRegistry, PullRequestPort,
-    PullRequestSyncRequest, QuickActionSpawnRequest, SteerInput, WorktreeRequest,
-    worktree_lock_reason,
+    CheckpointSnapshot, GitWorkspacePort, NormalizedAgentEvent, PortError, ProviderRegistry,
+    PullRequestPort, PullRequestSyncRequest, QuickActionSpawnRequest, SteerInput,
+    WorktreeReopenRequest, WorktreeRequest, worktree_lock_reason,
 };
 use crate::runtime::approval_router::ApprovalRouter;
 use crate::runtime::dispatch_policy::{self, ActiveTurn, DispatchRequest};
@@ -636,6 +637,11 @@ enum Action {
     UnwatchWorkspace {
         workspace_id: String,
     },
+    /// Start or restore watching a workspace whose checkout the committed command reopened.
+    WatchWorkspace {
+        workspace_id: String,
+        path: PathBuf,
+    },
     /// Drop the exited terminal replay buffers of a released workspace.
     PurgeExitedSessions {
         workspace_id: String,
@@ -1108,6 +1114,13 @@ impl Actor {
                 workspace_id,
             } => {
                 self.plan_workspace_finish(&mut transaction, &project_id, &workspace_id, now)
+                    .await?
+            }
+            Command::WorkspaceReopen {
+                project_id,
+                workspace_id,
+            } => {
+                self.plan_workspace_reopen(&mut transaction, &project_id, &workspace_id, now)
                     .await?
             }
             Command::CheckpointRestore {
@@ -1626,6 +1639,16 @@ impl Actor {
                 Action::UnwatchWorkspace { workspace_id } => {
                     if let Err(error) = self.ports.watcher.unwatch(&workspace_id).await {
                         tracing::warn!(%workspace_id, %error, "stopping a workspace watcher failed");
+                    }
+                }
+                Action::WatchWorkspace { workspace_id, path } => {
+                    if let Err(error) = self.ports.watcher.watch(&workspace_id, &path).await {
+                        tracing::warn!(
+                            %workspace_id,
+                            path = %path.display(),
+                            %error,
+                            "restarting a workspace watcher failed"
+                        );
                     }
                 }
                 Action::PurgeExitedSessions { workspace_id } => {

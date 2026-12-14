@@ -685,10 +685,15 @@ export function Composer({
   const permissionFallback =
     requestedOption !== null && permissionMode !== effectivePermissionMode;
   const detailMode = permissionDetailMode ?? effectivePermissionMode;
+  const canReopen =
+    descriptor === undefined ||
+    descriptor.capabilities.supports_workspace_reopen === true;
   const readOnly =
     workspace !== undefined &&
     workspace !== null &&
-    workspace.status !== "active";
+    (workspace.status === "archived" ||
+      workspace.status === "unknown" ||
+      (workspace.status === "cleaned" && !canReopen));
   const attachmentsSupported =
     descriptor?.capabilities.supports_attachments !== false;
   const maxAttachmentBytes = descriptor?.capabilities.max_attachment_bytes;
