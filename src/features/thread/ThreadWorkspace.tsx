@@ -380,8 +380,20 @@ export function ThreadWorkspace({
   composerDefaults,
   onComposerDefaultsChange,
 }: ThreadWorkspaceProps) {
-  /** Turn whose stop was already requested from the primary cancel action. */
-  const [stoppingTurnId, setStoppingTurnId] = useState<string | null>(null);
+  /**
+   * The primary stop this workspace requested, bound to the thread that made
+   * the request so a thread switch can never attribute it to another
+   * conversation.
+   */
+  const [stopRequest, setStopRequest] = useState<{
+    threadId: string;
+    turnId: string;
+  } | null>(null);
+  /**
+   * Whether the reader's own stop ended the last turn, so a one-line
+   * `Run interrupted` notice sits above the composer until the next send.
+   */
+  const [stopNotice, setStopNotice] = useState(false);
   /** In-progress inline title edit; `null` keeps the title as a heading. */
   const [titleDraft, setTitleDraft] = useState<string | null>(null);
   /** Child run whose pane replaces the parent timeline. */
@@ -448,6 +460,7 @@ export function ThreadWorkspace({
   ): ReturnType<typeof onComposerSubmit> => {
     const reveal = (accepted: Awaited<ReturnType<typeof onComposerSubmit>>) => {
       if (accepted !== false) {
+        setStopNotice(false);
         setTimelineBottomRequest((current) => current + 1);
       }
       return accepted;
@@ -479,7 +492,8 @@ export function ThreadWorkspace({
   // title edit, the in-flight stop and the resolution history reset with the
   // selected thread.
   useEffect(() => {
-    setStoppingTurnId(null);
+    setStopRequest(null);
+    setStopNotice(false);
     setTitleDraft(null);
     setOpenSubagentId(null);
     setResolvedApprovals([]);
@@ -594,6 +608,47 @@ export function ThreadWorkspace({
     last_event_seq: 0,
     updated_at: 0,
   };
+
+  // A turn is in flight while the thread reports one or carries a live turn.
+  // Computed before the draft branch so the stop-notice effects below share it.
+  const running = Boolean(
+    activeTurn ||
+      thread?.status === "working" ||
+      thread?.status === "preparing" ||
+      thread?.status === "waiting_approval",
+  );
+
+  // The primary stop is the reader's own outcome: once the cancelled turn is
+  // gone and nothing runs any more, one line above the composer says so until
+  // the next accepted send. A hold-queue cancel never records a stop request.
+  useEffect(() => {
+    if (!stopRequest || stopRequest.threadId !== thread?.thread_id) {
+      return;
+    }
+    // Still stopping the requested turn.
+    if (activeTurn && activeTurn.turn_id === stopRequest.turnId) {
+      return;
+    }
+    // The queue already started another turn, so the stop has landed and that
+    // turn's own outcome owns whatever comes next.
+    if (activeTurn) {
+      setStopRequest(null);
+      return;
+    }
+    if (running) {
+      return;
+    }
+    setStopNotice(true);
+    setStopRequest(null);
+  }, [activeTurn, running, stopRequest, thread?.thread_id]);
+
+  // A notice describes one finished turn, so it never sits above a thread that
+  // is running again.
+  useEffect(() => {
+    if (running) {
+      setStopNotice(false);
+    }
+  }, [running]);
 
   if (!thread) {
     const showDraftComposer = selectedProjectId !== null;
@@ -737,12 +792,6 @@ export function ThreadWorkspace({
     );
   }
 
-  const running = Boolean(
-    activeTurn ||
-      thread.status === "working" ||
-      thread.status === "preparing" ||
-      thread.status === "waiting_approval",
-  );
   const welcomeProjectName = resolveWelcomeProjectName(
     thread.project_id,
     projectName,
@@ -781,13 +830,13 @@ export function ThreadWorkspace({
   // The composer's merged send/stop control owns the primary stop; the live
   // bar only keeps the hold-queue option once that stop is in flight.
   const stoppingActiveTurn = Boolean(
-    activeTurn && stoppingTurnId === activeTurn.turn_id,
+    activeTurn && stopRequest?.turnId === activeTurn.turn_id,
   );
   const stopActiveTurn = () => {
     if (!activeTurn) {
       return;
     }
-    setStoppingTurnId(activeTurn.turn_id);
+    setStopRequest({ threadId: thread.thread_id, turnId: activeTurn.turn_id });
     cancelCommand(false);
   };
 
@@ -1142,6 +1191,20 @@ export function ThreadWorkspace({
                 onOpenAttachment={onOpenAttachment}
                 attachments={attachments}
               />
+            ) : null}
+            {stopNotice ? (
+              <div
+                role="status"
+                className="mx-auto flex w-full max-w-3xl items-center justify-center gap-1.5 pb-2.5 text-xs text-muted-foreground"
+              >
+                <span className="font-medium text-foreground">
+                  Run interrupted
+                </span>
+                <span aria-hidden="true" className="text-border-strong">
+                  ·
+                </span>
+                <span>Stopped by user</span>
+              </div>
             ) : null}
             <Composer
               key={thread.thread_id}

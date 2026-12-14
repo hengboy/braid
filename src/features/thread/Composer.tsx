@@ -39,7 +39,6 @@ import {
   useRef,
   useState,
 } from "react";
-import { flushSync } from "react-dom";
 import { AgentLogo } from "@/components/agentic/agent-logo";
 import { AttachmentChip } from "@/components/agentic/attachment-chip";
 import { Badge } from "@/components/ui/badge";
@@ -413,6 +412,12 @@ const CONTEXT_BUTTON =
 const CONTEXT_POPUP =
   "absolute bottom-full left-0 z-30 mb-1 min-w-48 rounded-md border border-border-strong bg-surface-raised p-1 shadow-2xl";
 
+// The permission trigger sits at the composer's right edge, so its panel is
+// anchored to that edge instead of to `left-0`, which would over-constrain it
+// and let the listed rows overflow the window.
+const PERMISSIONS_POPUP =
+  "absolute bottom-full right-0 z-30 mb-1 w-[22.5rem] max-w-[calc(100vw-2rem)] rounded-md border border-border-strong bg-surface-raised p-1 shadow-2xl";
+
 const CONTEXT_OPTION =
   "flex w-full cursor-pointer items-center gap-1.5 rounded-sm px-2 py-1 text-left text-xs text-foreground hover:bg-surface-muted focus-visible:bg-surface-muted focus-visible:outline-none";
 
@@ -509,10 +514,6 @@ export function Composer({
   >(initialInput?.selectedExtensions ?? []);
   const [modelOpen, setModelOpen] = useState(false);
   const [permissionsOpen, setPermissionsOpen] = useState(false);
-  // The slot whose name and description the popover's detail block shows;
-  // `null` falls back to the effective mode.
-  const [permissionDetailMode, setPermissionDetailMode] =
-    useState<SupportedPermissionMode | null>(null);
   const [menu, setMenu] = useState<ContextMenu>(null);
   const [uploadError, setUploadError] = useState<string | null>(null);
   const [modelGroup, setModelGroup] = useState(thread.provider);
@@ -543,6 +544,7 @@ export function Composer({
   const effortsRef = useRef<HTMLDivElement | null>(null);
   const extensionMenuRef = useRef<HTMLDivElement | null>(null);
   const extensionListRef = useRef<HTMLDivElement | null>(null);
+  const permissionsListRef = useRef<HTMLDivElement | null>(null);
   // The provider whose extension list is already requested or loaded.
   const extensionRequestRef = useRef<string | null>(null);
   const providerIdRef = useRef(providerId);
@@ -684,7 +686,6 @@ export function Composer({
     : null;
   const permissionFallback =
     requestedOption !== null && permissionMode !== effectivePermissionMode;
-  const detailMode = permissionDetailMode ?? effectivePermissionMode;
   const canReopen =
     descriptor === undefined ||
     descriptor.capabilities.supports_workspace_reopen === true;
@@ -1106,7 +1107,6 @@ export function Composer({
 
   const selectPermissions = (next: SupportedPermissionMode) => {
     setPermissionMode(next);
-    setPermissionDetailMode(next);
     setPermissionsOpen(false);
     onDefaultsChange?.({
       providerId,
@@ -1120,8 +1120,6 @@ export function Composer({
   const togglePermissions = () => {
     const next = !permissionsOpen;
     setPermissionsOpen(next);
-    // Every open starts on the active mode; hover and focus then preview a slot.
-    setPermissionDetailMode(null);
     if (next) {
       setModelOpen(false);
       setEffortModel(null);
@@ -2089,133 +2087,6 @@ export function Composer({
             ) : null}
           </div>
 
-          <div className="relative" ref={permissionsMenuRef}>
-            <button
-              type="button"
-              aria-label="Local Permissions"
-              title="Local Permissions"
-              aria-haspopup="dialog"
-              aria-expanded={permissionsOpen}
-              className={cn(CONTEXT_BUTTON, "cursor-pointer")}
-              onClick={togglePermissions}
-              onKeyDown={(event) => {
-                if (event.key === "Enter" || event.key === " ") {
-                  event.preventDefault();
-                  togglePermissions();
-                }
-              }}
-            >
-              <permissionOption.icon
-                aria-hidden="true"
-                className="size-3.5 shrink-0"
-              />
-              <span className="max-w-40 truncate">
-                {permissionOption.label}
-              </span>
-              <ChevronDown aria-hidden="true" className="size-3" />
-            </button>
-            {permissionsOpen ? (
-              <div
-                role="dialog"
-                aria-label="Permissions"
-                className={cn(CONTEXT_POPUP, "w-72")}
-              >
-                <div className={CASCADE_HEADING}>Permissions</div>
-                <fieldset
-                  aria-label="Permission modes"
-                  className="m-0 mt-1.5 flex items-stretch gap-1 rounded-md border border-border p-1"
-                >
-                  {PERMISSION_MODE_OPTIONS.map((option) => {
-                    const disabled = !supportedModes.includes(option.value);
-                    const selected = effectivePermissionMode === option.value;
-                    return (
-                      <button
-                        key={option.value}
-                        type="button"
-                        aria-label={option.label}
-                        aria-pressed={selected}
-                        aria-disabled={disabled ? "true" : undefined}
-                        tabIndex={0}
-                        className={cn(
-                          "flex min-w-0 flex-1 items-center justify-center rounded-sm p-1.5 text-muted-foreground transition-colors",
-                          "focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-focus",
-                          selected && "bg-surface-muted text-foreground",
-                          disabled
-                            ? "cursor-not-allowed opacity-45"
-                            : "cursor-pointer hover:bg-surface-muted hover:text-foreground",
-                        )}
-                        onMouseEnter={() =>
-                          setPermissionDetailMode(option.value)
-                        }
-                        onFocus={() =>
-                          // Focus is a discrete keyboard boundary; render the
-                          // focused slot's detail before the next key repeats.
-                          flushSync(() => setPermissionDetailMode(option.value))
-                        }
-                        onMouseLeave={() => setPermissionDetailMode(null)}
-                        onClick={() => {
-                          if (!disabled) {
-                            selectPermissions(option.value);
-                          }
-                        }}
-                        onKeyDown={(event) => {
-                          if (event.key !== "Enter" && event.key !== " ") {
-                            return;
-                          }
-                          event.preventDefault();
-                          if (!disabled) {
-                            selectPermissions(option.value);
-                          }
-                        }}
-                      >
-                        <option.icon
-                          aria-hidden="true"
-                          className="size-3.5 shrink-0"
-                        />
-                      </button>
-                    );
-                  })}
-                </fieldset>
-                {permissionFallback && requestedOption ? (
-                  <p className="mt-1.5 px-1 text-[11px] leading-snug text-muted-foreground">
-                    This agent does not support {requestedOption.label}. Using{" "}
-                    {permissionOption.label} instead.
-                  </p>
-                ) : null}
-                {/* Every mode's copy shares one grid cell, so the popover
-                    keeps the tallest height while only the hovered, focused
-                    or selected one is visible. A wrapping description can
-                    then never resize the upward-anchored panel and shift the
-                    slots out from under the pointer. */}
-                <div className="mt-1.5 grid px-1">
-                  {PERMISSION_MODE_OPTIONS.map((option) => {
-                    const detail = option.value === detailMode;
-                    return (
-                      <div
-                        key={option.value}
-                        aria-hidden={detail ? undefined : true}
-                        className={cn(
-                          "col-start-1 row-start-1",
-                          !detail && "invisible",
-                        )}
-                      >
-                        <p className="text-xs font-medium text-foreground">
-                          {option.label}
-                        </p>
-                        <p className="text-[11px] leading-snug text-muted-foreground">
-                          {permissionModeDisabledReason(
-                            option.value,
-                            supportedModes,
-                          ) ?? option.description}
-                        </p>
-                      </div>
-                    );
-                  })}
-                </div>
-              </div>
-            ) : null}
-          </div>
-
           <div className="ml-auto flex items-center gap-1">
             {running && stopping && onHoldQueue ? (
               <Button
@@ -2228,6 +2099,139 @@ export function Composer({
                 Stop &amp; hold queue
               </Button>
             ) : null}
+            <div className="relative" ref={permissionsMenuRef}>
+              <button
+                type="button"
+                aria-label="Local Permissions"
+                title="Local Permissions"
+                aria-haspopup="dialog"
+                aria-expanded={permissionsOpen}
+                className={cn(CONTEXT_BUTTON, "cursor-pointer")}
+                onClick={togglePermissions}
+                onKeyDown={(event) => {
+                  if (event.key === "Enter" || event.key === " ") {
+                    event.preventDefault();
+                    togglePermissions();
+                  }
+                }}
+              >
+                <permissionOption.icon
+                  aria-hidden="true"
+                  className="size-3.5 shrink-0"
+                />
+                <span className="max-w-40 truncate">
+                  {permissionOption.label}
+                </span>
+                <ChevronDown aria-hidden="true" className="size-3" />
+              </button>
+              {permissionsOpen ? (
+                <div
+                  role="dialog"
+                  aria-label="Permissions"
+                  className={PERMISSIONS_POPUP}
+                >
+                  <div className="mb-1 border-b border-border px-2 pt-1 pb-1.5 text-[11px] text-muted-foreground">
+                    Local Permissions
+                  </div>
+                  <div
+                    ref={permissionsListRef}
+                    className="flex flex-col gap-0.5"
+                  >
+                    {PERMISSION_MODE_OPTIONS.map((option) => {
+                      const disabled = !supportedModes.includes(option.value);
+                      const selected = effectivePermissionMode === option.value;
+                      return (
+                        <button
+                          key={option.value}
+                          type="button"
+                          aria-label={option.label}
+                          aria-pressed={selected}
+                          aria-disabled={disabled ? "true" : undefined}
+                          tabIndex={0}
+                          className={cn(
+                            "flex w-full items-start gap-2 rounded-sm px-2 py-1.5 text-left transition-colors",
+                            "focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-focus",
+                            selected && "bg-surface-muted",
+                            disabled
+                              ? "cursor-not-allowed opacity-45"
+                              : "cursor-pointer hover:bg-surface-muted",
+                          )}
+                          onClick={() => {
+                            if (!disabled) {
+                              selectPermissions(option.value);
+                            }
+                          }}
+                          onKeyDown={(event) => {
+                            if (
+                              event.key === "ArrowDown" ||
+                              event.key === "ArrowUp"
+                            ) {
+                              event.preventDefault();
+                              const rows = Array.from(
+                                permissionsListRef.current?.querySelectorAll<HTMLButtonElement>(
+                                  "button:not([aria-disabled='true'])",
+                                ) ?? [],
+                              );
+                              if (rows.length === 0) {
+                                return;
+                              }
+                              const step = event.key === "ArrowDown" ? 1 : -1;
+                              const index = rows.indexOf(event.currentTarget);
+                              // A disabled row is not in `rows`, so start above
+                              // the head for ArrowUp and before it for
+                              // ArrowDown instead of landing on the wrong end.
+                              const start =
+                                index === -1 ? (step > 0 ? -1 : 0) : index;
+                              const next =
+                                rows[
+                                  (start + step + rows.length) % rows.length
+                                ];
+                              next?.focus();
+                              return;
+                            }
+                            if (event.key !== "Enter" && event.key !== " ") {
+                              return;
+                            }
+                            event.preventDefault();
+                            if (!disabled) {
+                              selectPermissions(option.value);
+                            }
+                          }}
+                        >
+                          <option.icon
+                            aria-hidden="true"
+                            className="mt-0.5 size-3.5 shrink-0 text-muted-foreground"
+                          />
+                          <span className="flex min-w-0 flex-1 flex-col">
+                            <span className="text-xs font-medium text-foreground">
+                              {option.label}
+                            </span>
+                            <span className="text-[11px] leading-snug text-muted-foreground">
+                              {permissionModeDisabledReason(
+                                option.value,
+                                supportedModes,
+                              ) ?? option.description}
+                            </span>
+                          </span>
+                          {selected ? (
+                            <Check
+                              aria-hidden="true"
+                              className="mt-0.5 size-3.5 shrink-0 text-foreground"
+                            />
+                          ) : null}
+                        </button>
+                      );
+                    })}
+                  </div>
+                  {permissionFallback && requestedOption ? (
+                    <p className="mt-1.5 px-2 text-[11px] leading-snug text-muted-foreground">
+                      This agent does not support {requestedOption.label}. Using{" "}
+                      {permissionOption.label} instead.
+                    </p>
+                  ) : null}
+                </div>
+              ) : null}
+            </div>
             <Button
               type={running ? "button" : "submit"}
               size="sm"

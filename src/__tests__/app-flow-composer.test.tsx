@@ -162,7 +162,7 @@ describe("composer model cascade", () => {
     expect(screen.queryByText("Agents")).not.toBeInTheDocument();
 
     await user.click(permissionsTrigger());
-    expect(screen.getByText("Permissions")).toBeInTheDocument();
+    expect(screen.getByText("Local Permissions")).toBeInTheDocument();
     await user.keyboard("{Escape}");
 
     await choosePermissions(user, "Full Access");

@@ -130,6 +130,149 @@ describe("Braid workbench app flow — part 4", () => {
     );
   });
 
+  it("shows an interrupted notice after the primary stop and clears it on the next send", async () => {
+    const user = userEvent.setup();
+    const client = createFakeClient();
+    client.store.setHostDescriptor(client.hostId, hostDescriptor());
+    const seeded = seedThread(
+      client,
+      { status: "working" },
+      { turns: [turn()] },
+    );
+    client.http.listThreads.mockResolvedValue([thread({ status: "working" })]);
+
+    renderApp(client);
+
+    await openThread("Auth refactor");
+    await user.click(screen.getByRole("button", { name: "Stop" }));
+    await waitFor(() =>
+      expect(dispatched(client, "turn_cancel")).toHaveLength(1),
+    );
+    // The notice is an outcome, not a running status: the cancelled turn's
+    // snapshot has to land first.
+    expect(screen.queryByText("Run interrupted")).not.toBeInTheDocument();
+
+    act(() => {
+      client.store.applySnapshot(client.hostId, seeded.thread_id, {
+        thread: thread({ status: "idle" }),
+        turns: [turn({ status: "cancelled" })],
+        queued_turns: [],
+        approvals: [],
+        action_approvals: [],
+        attachments: [],
+        subagents: [],
+        committed_seq: 2,
+        hot: null,
+      });
+    });
+
+    expect(await screen.findByText("Run interrupted")).toBeInTheDocument();
+    expect(screen.getByText("Stopped by user")).toBeInTheDocument();
+
+    await user.type(
+      screen.getByPlaceholderText("Ask anything, @ to mention, / for actions"),
+      "carry on",
+    );
+    await user.click(screen.getByRole("button", { name: "Send" }));
+    await waitFor(() =>
+      expect(dispatched(client, "message_submit")).toHaveLength(1),
+    );
+    await waitFor(() =>
+      expect(screen.queryByText("Run interrupted")).not.toBeInTheDocument(),
+    );
+  });
+
+  it("clears the interrupted notice when the queue starts the next turn", async () => {
+    const user = userEvent.setup();
+    const client = createFakeClient();
+    client.store.setHostDescriptor(client.hostId, hostDescriptor());
+    const seeded = seedThread(
+      client,
+      { status: "working" },
+      { turns: [turn()] },
+    );
+    client.http.listThreads.mockResolvedValue([thread({ status: "working" })]);
+
+    renderApp(client);
+
+    await openThread("Auth refactor");
+    await user.click(screen.getByRole("button", { name: "Stop" }));
+    await waitFor(() =>
+      expect(dispatched(client, "turn_cancel")).toHaveLength(1),
+    );
+
+    act(() => {
+      client.store.applySnapshot(client.hostId, seeded.thread_id, {
+        thread: thread({ status: "idle" }),
+        turns: [turn({ status: "cancelled" })],
+        queued_turns: [],
+        approvals: [],
+        action_approvals: [],
+        attachments: [],
+        subagents: [],
+        committed_seq: 2,
+        hot: null,
+      });
+    });
+    expect(await screen.findByText("Run interrupted")).toBeInTheDocument();
+
+    // The host dispatches the queued follow-up the moment the cancelled turn
+    // ends; the stale notice must not describe a conversation that runs again.
+    act(() => {
+      client.store.applySnapshot(client.hostId, seeded.thread_id, {
+        thread: thread({ status: "working" }),
+        turns: [
+          turn({ status: "cancelled" }),
+          turn({ turn_id: "turn-2", status: "running" }),
+        ],
+        queued_turns: [],
+        approvals: [],
+        action_approvals: [],
+        attachments: [],
+        subagents: [],
+        committed_seq: 3,
+        hot: null,
+      });
+    });
+
+    await waitFor(() =>
+      expect(screen.queryByText("Run interrupted")).not.toBeInTheDocument(),
+    );
+    // The cleared notice comes from the new running turn, not from an empty
+    // workspace: the merged control is the stop control again.
+    expect(screen.getByRole("button", { name: "Stop" })).toBeVisible();
+  });
+
+  it("never attributes a stop to the thread the reader switched to", async () => {
+    const user = userEvent.setup();
+    const client = createFakeClient();
+    client.store.setHostDescriptor(client.hostId, hostDescriptor());
+    seedThread(client, { status: "working" }, { turns: [turn()] });
+    seedThread(client, {
+      thread_id: "thread-2",
+      title: "Other thread",
+      status: "idle",
+    });
+    client.http.listThreads.mockResolvedValue([
+      thread({ status: "working" }),
+      thread({ thread_id: "thread-2", title: "Other thread", status: "idle" }),
+    ]);
+
+    renderApp(client);
+
+    await openThread("Auth refactor");
+    await user.click(screen.getByRole("button", { name: "Stop" }));
+    await waitFor(() =>
+      expect(dispatched(client, "turn_cancel")).toHaveLength(1),
+    );
+
+    // The stopped turn's thread is left before its outcome arrives, so the
+    // idle thread that takes its place must not inherit the notice.
+    await openThread("Other thread");
+    expect(screen.queryByText("Run interrupted")).not.toBeInTheDocument();
+    expect(screen.queryByText("Stopped by user")).not.toBeInTheDocument();
+  });
+
   it("reconnects after pairing without persisting a token", async () => {
     const user = userEvent.setup();
     const client = createFakeClient();

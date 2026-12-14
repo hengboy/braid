@@ -1035,8 +1035,7 @@ function permissionSegments(): HTMLElement[] {
 }
 
 function permissionsPopover(): HTMLElement {
-  const heading = screen.getByText("Permissions");
-  return (heading.parentElement ?? heading) as HTMLElement;
+  return screen.getByRole("dialog", { name: "Permissions" });
 }
 
 function expectSelectedMode(name: string): void {

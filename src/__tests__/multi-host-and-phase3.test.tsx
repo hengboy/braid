@@ -1064,7 +1064,7 @@ describe("remote filesystem browsing and capability degradation", () => {
     ).not.toBeInTheDocument();
     expect(screen.queryByLabelText(/thinking effort/i)).not.toBeInTheDocument();
     await openPermissions(user);
-    expect(screen.getByText("Permissions")).toBeInTheDocument();
+    expect(screen.getByText("Local Permissions")).toBeInTheDocument();
     expect(permissionSegments()).toHaveLength(4);
     const auto = permissionSegments()[2];
     expect(auto).toHaveAttribute("aria-disabled", "true");
@@ -1108,7 +1108,7 @@ describe("remote filesystem browsing and capability degradation", () => {
     const trigger = screen.getByRole("button", { name: /permissions/i });
     expect(trigger).toHaveTextContent("Supervised");
     await openPermissions(user);
-    expect(screen.getByText("Permissions")).toBeInTheDocument();
+    expect(screen.getByText("Local Permissions")).toBeInTheDocument();
     const segments = permissionSegments();
     expect(segments).toHaveLength(4);
     for (const index of [1, 2]) {
@@ -3155,7 +3155,7 @@ describe("provider refresh across hosts", () => {
     expect(segments[2]).toHaveAttribute("aria-disabled", "true");
     expect(segments[3]).not.toHaveAttribute("aria-disabled", "true");
     expect(segments[0]).toHaveAttribute("aria-pressed", "true");
-    expect(screen.getByText("Permissions")).toBeInTheDocument();
+    expect(screen.getByText("Local Permissions")).toBeInTheDocument();
   });
 });
 
