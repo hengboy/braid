@@ -764,8 +764,13 @@ export function VirtualTimeline({
   const [approvalErrors, setApprovalErrors] = useState<Record<string, string>>(
     {},
   );
-  /** Turn whose prompt sits at the top of the timeline; the rail follows it. */
-  const [activeTurnId, setActiveTurnId] = useState<string | null>(null);
+  /**
+   * Committed prompts whose own user bubble overlaps the timeline viewport; the
+   * rail follows them.
+   */
+  const [visiblePromptTurnIds, setVisiblePromptTurnIds] = useState<string[]>(
+    [],
+  );
 
   const workspaceStatus = workspace?.status ?? "active";
   // Restoring files rewrites the checkout, so it needs an exclusive active
@@ -777,14 +782,6 @@ export function VirtualTimeline({
     workspaceStatus === "active";
 
   const rows = buildRows(turns, approvals, hot, activities);
-  /**
-   * Turn rows in render order. `buildRows` already drops queued prompts and
-   * folds rolled-back ones into their own group, so these are exactly the
-   * prompts the history rail lists.
-   */
-  const turnAnchors = rows.flatMap((row, index) =>
-    row.type === "turn" ? [{ index, turnId: row.turn.turn_id }] : [],
-  );
   const watchedAttachmentIds = new Set(
     turns.flatMap((turn) => turn.user_message.attachments),
   );
@@ -827,34 +824,48 @@ export function VirtualTimeline({
   const totalSize = virtualizer.getTotalSize() || rows.length * ROW_ESTIMATE;
 
   /**
-   * The prompt covering the top of the viewport: the last turn row that starts
-   * at or above the scroll offset. A long reply keeps its own prompt active,
-   * and a rolled-back group or an unassigned activity keeps the prompt above
-   * it. Row starts come from the virtualizer, which also knows the rows above
-   * the viewport that are too tall to stay mounted.
+   * Prompts whose own user bubble overlaps the timeline viewport, in DOM order.
+   * Reading the real rects keeps wrapped, collapsed and attachment-bearing
+   * prompts exact; a zero-height viewport (first paint or a test environment)
+   * reports nothing visible rather than guessing.
    */
-  const activeTurnAt = (offset: number): string | null => {
-    const { measurementsCache } = virtualizer;
-    let low = 0;
-    let high = turnAnchors.length - 1;
-    let found = -1;
-    while (low <= high) {
-      const middle = (low + high) >> 1;
-      const anchor = turnAnchors[middle];
-      const start = anchor ? measurementsCache[anchor.index]?.start : undefined;
-      if (start === undefined) {
-        break;
-      }
-      if (start <= offset) {
-        found = middle;
-        low = middle + 1;
-      } else {
-        high = middle - 1;
-      }
+  const readVisiblePromptTurnIds = (): string[] => {
+    const element = scrollRef.current;
+    if (!element) {
+      return [];
     }
-    return found >= 0
-      ? (turnAnchors[found]?.turnId ?? null)
-      : (turnAnchors[0]?.turnId ?? null);
+    const viewport = element.getBoundingClientRect();
+    if (viewport.height === 0) {
+      return [];
+    }
+    const ids: string[] = [];
+    const prompts = element.querySelectorAll<HTMLElement>(
+      "[data-prompt-turn-id]",
+    );
+    prompts.forEach((prompt) => {
+      const rect = prompt.getBoundingClientRect();
+      const turnId = prompt.dataset.promptTurnId;
+      if (
+        turnId &&
+        rect.height > 0 &&
+        rect.top < viewport.bottom &&
+        rect.bottom > viewport.top
+      ) {
+        ids.push(turnId);
+      }
+    });
+    return ids;
+  };
+
+  /** Stores the visible prompts only when the rendered list actually changed. */
+  const trackVisiblePrompts = () => {
+    const next = readVisiblePromptTurnIds();
+    setVisiblePromptTurnIds((current) =>
+      current.length === next.length &&
+      current.every((turnId, index) => turnId === next[index])
+        ? current
+        : next,
+    );
   };
 
   /** Brings one user turn's row to the top of the timeline. */
@@ -874,27 +885,23 @@ export function VirtualTimeline({
     `${threadId ?? ""}:${scrollToBottomRequest}`,
   );
 
-  /** Tracks the reader's follow position and the prompt under the viewport top. */
+  /** Tracks the reader's follow position and the prompts inside the viewport. */
   const handleScroll = () => {
     followLatestOnScroll();
-    const element = scrollRef.current;
-    if (!element) {
+    if (!scrollRef.current) {
       return;
     }
-    const next = activeTurnAt(element.scrollTop);
-    setActiveTurnId((current) => (current === next ? current : next));
+    trackVisiblePrompts();
   };
 
-  // A thread switch, a new row or a corrected row height moves the row starts
-  // under a static offset, so the active prompt is re-derived after every
-  // render; an unchanged value does not re-render.
+  // A thread switch, a new row or a corrected row height moves the prompts under
+  // a static offset, so visibility is re-read after every render; an unchanged
+  // list does not re-render.
   useEffect(() => {
-    const element = scrollRef.current;
-    if (!element) {
+    if (!scrollRef.current) {
       return;
     }
-    const next = activeTurnAt(element.scrollTop);
-    setActiveTurnId((current) => (current === next ? current : next));
+    trackVisiblePrompts();
   });
 
   /**
@@ -1058,14 +1065,16 @@ export function VirtualTimeline({
       ) : null;
     return (
       <div data-turn-id={turn.turn_id} className="flex flex-col gap-3 py-3">
-        <MessageBubble
-          author="user"
-          text={turn.user_message.text}
-          attachments={turnAttachments}
-          getAttachment={onGetAttachment}
-          onOpenAttachment={onOpenAttachment}
-          timestamp={turn.created_at}
-        />
+        <div data-prompt-turn-id={turn.turn_id} className="flex flex-col">
+          <MessageBubble
+            author="user"
+            text={turn.user_message.text}
+            attachments={turnAttachments}
+            getAttachment={onGetAttachment}
+            onOpenAttachment={onOpenAttachment}
+            timestamp={turn.created_at}
+          />
+        </div>
         {hasAssistantOutput(turn) ? (
           <MessageBubble
             author="assistant"
@@ -1211,7 +1220,7 @@ export function VirtualTimeline({
       <div className="flex min-h-0 flex-1">
         <UserInputHistoryRail
           turns={turns}
-          activeTurnId={activeTurnId}
+          visibleTurnIds={visiblePromptTurnIds}
           onSelect={scrollToTurn}
         />
         <div

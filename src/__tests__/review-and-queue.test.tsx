@@ -261,6 +261,70 @@ function stubRowHeights(height = 120): () => void {
   };
 }
 
+/**
+ * jsdom reports no element rects either, so the rail would read an empty
+ * viewport. Report the timeline scroll container as a `viewportHeight` viewport
+ * and every prompt bubble as a `promptHeight` band that starts at its row's
+ * virtual offset (row index times `rowHeight`) less the live `scrollTop`, so a
+ * scroll event moves the bubbles the way a laid-out conversation would.
+ */
+function stubPromptGeometry({
+  viewportHeight = 120,
+  promptHeight = 32,
+  rowHeight = 120,
+}: {
+  viewportHeight?: number;
+  promptHeight?: number;
+  rowHeight?: number;
+} = {}): () => void {
+  const original = Object.getOwnPropertyDescriptor(
+    HTMLElement.prototype,
+    "getBoundingClientRect",
+  );
+  const rect = (top: number, height: number) =>
+    ({
+      top,
+      bottom: top + height,
+      height,
+      left: 0,
+      right: 0,
+      width: 0,
+      x: 0,
+      y: top,
+      toJSON: () => ({}),
+    }) as DOMRect;
+  Object.defineProperty(HTMLElement.prototype, "getBoundingClientRect", {
+    configurable: true,
+    writable: true,
+    value(this: HTMLElement) {
+      if (this.getAttribute("data-testid") === "virtual-timeline-scroll") {
+        return rect(0, viewportHeight);
+      }
+      if (!this.hasAttribute("data-prompt-turn-id")) {
+        return rect(0, 0);
+      }
+      const row = this.closest("[data-index]");
+      const rowIndex = Number(row?.getAttribute("data-index") ?? 0);
+      const scroller = this.closest(
+        '[data-testid="virtual-timeline-scroll"]',
+      ) as HTMLElement | null;
+      return rect(
+        rowIndex * rowHeight - (scroller?.scrollTop ?? 0),
+        promptHeight,
+      );
+    },
+  });
+  return () => {
+    if (original) {
+      Object.defineProperty(
+        HTMLElement.prototype,
+        "getBoundingClientRect",
+        original,
+      );
+    }
+  };
+}
+
 function turnFixture(overrides: Partial<Turn> = {}): Turn {
   return {
     turn_id: "turn-1",
@@ -917,6 +981,7 @@ describe("review workbench, queue and attachments", () => {
       }
     });
     const restoreHeights = stubRowHeights();
+    const restoreGeometry = stubPromptGeometry();
     Object.defineProperty(HTMLElement.prototype, "scrollTo", {
       configurable: true,
       writable: true,
@@ -995,12 +1060,16 @@ describe("review workbench, queue and attachments", () => {
       );
     } finally {
       restoreHeights();
+      restoreGeometry();
       delete (HTMLElement.prototype as { scrollTo?: unknown }).scrollTo;
     }
   });
 
-  it("highlights the prompt at the top of the timeline and follows scrolling", async () => {
+  it("highlights every prompt bubble in view and none once they all scroll away", async () => {
     const restoreHeights = stubRowHeights();
+    // A 200px viewport covers the first two 120px rows' prompt bubbles but not
+    // the third.
+    const restoreGeometry = stubPromptGeometry({ viewportHeight: 200 });
     try {
       const turns = ["one", "two", "three"].map((name, index) =>
         turnFixture({
@@ -1020,34 +1089,96 @@ describe("review workbench, queue and attachments", () => {
       });
       expect(
         dots[0],
-        "an unscrolled conversation highlights its first prompt",
+        "an unscrolled conversation highlights the prompts it shows",
       ).toHaveAttribute("data-active", "true");
-      expect(dots[2]).toHaveAttribute("data-muted", "true");
+      expect(dots[1]).toHaveAttribute("data-active", "true");
+      expect(
+        dots[2],
+        "a prompt below the viewport stays muted",
+      ).toHaveAttribute("data-muted", "true");
 
-      // Two 120px rows down, the viewport top reaches the third prompt.
+      // Two 120px rows down, only the third prompt bubble still overlaps.
       const scroller = screen.getByTestId("virtual-timeline-scroll");
       await act(async () => {
         scroller.scrollTop = 240;
         fireEvent.scroll(scroller);
       });
       expect(dots[2]).toHaveAttribute("data-active", "true");
+      expect(dots[1]).not.toHaveAttribute("data-active");
       expect(dots[0]).toHaveAttribute("data-muted", "true");
-      expect(dots[0]).not.toHaveAttribute("data-active");
 
-      // The strip is its own scroll area, so an active dot below it is brought
-      // back into view without touching the conversation.
+      // Past the last prompt: every bubble sits above the viewport, as when a
+      // long final reply fills the screen, so no dot is highlighted at all.
+      await act(async () => {
+        scroller.scrollTop = 300;
+        fireEvent.scroll(scroller);
+      });
+      expect(
+        rail.querySelectorAll('[data-active="true"]'),
+        "a viewport without any prompt bubble leaves the strip muted",
+      ).toHaveLength(0);
+
+      // The strip is its own scroll area, so the last visible dot below it is
+      // brought back into view without touching the conversation.
       rail.getBoundingClientRect = () =>
         ({ top: 0, bottom: 32 }) as unknown as DOMRect;
-      dots[0].getBoundingClientRect = () =>
+      dots[1].getBoundingClientRect = () =>
         ({ top: 80, bottom: 96 }) as unknown as DOMRect;
       await act(async () => {
         scroller.scrollTop = 0;
         fireEvent.scroll(scroller);
       });
-      expect(dots[0]).toHaveAttribute("data-active", "true");
+      expect(dots[1]).toHaveAttribute("data-active", "true");
       expect(rail.scrollTop).toBe(64);
     } finally {
       restoreHeights();
+      restoreGeometry();
+    }
+  });
+
+  it("hides the dot strip for a single visible prompt and restores it once scrolled away", async () => {
+    const restoreHeights = stubRowHeights();
+    const restoreGeometry = stubPromptGeometry({ viewportHeight: 120 });
+    try {
+      const turns = [
+        turnFixture({
+          turn_id: "rail-solo",
+          user_message: { text: "solo rail prompt", attachments: [] },
+        }),
+      ];
+
+      render(<Timeline turns={turns} />);
+      await screen.findByText("solo rail prompt");
+      await waitFor(() =>
+        expect(
+          screen.queryByRole("navigation", { name: /user message history/i }),
+          "a single visible prompt has nothing to navigate",
+        ).toBeNull(),
+      );
+      expect(
+        document.querySelector("div.w-8.shrink-0[aria-hidden='true']"),
+        "the hidden strip keeps its gutter so the timeline cannot reflow",
+      ).not.toBeNull();
+
+      const scroller = screen.getByTestId("virtual-timeline-scroll");
+      await act(async () => {
+        scroller.scrollTop = 240;
+        fireEvent.scroll(scroller);
+      });
+      const rail = await screen.findByRole("navigation", {
+        name: /user message history/i,
+      });
+      const dots = within(rail).getAllByRole("button", {
+        name: /jump to message/i,
+      });
+      expect(dots).toHaveLength(1);
+      expect(
+        dots[0],
+        "a prompt scrolled out of view is reachable but not highlighted",
+      ).toHaveAttribute("data-muted", "true");
+    } finally {
+      restoreHeights();
+      restoreGeometry();
     }
   });
 
