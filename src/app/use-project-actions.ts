@@ -291,6 +291,9 @@ export function useProjectActions(input: {
     }
     setExplicitProjectId(projectId);
     setExplicitThreadId(created.thread_id);
+    // The draft owns the pane until the created row exists, so a slow isolated
+    // worktree can never fall back to the project's newest conversation.
+    setAtHome(false);
     // `thread_created` is committed to the new thread's own stream, which this
     // client subscribes to only after selecting the thread. Merging the command
     // result shows the row now, and this mutation refresh reconciles it with the
@@ -393,7 +396,6 @@ export function useProjectActions(input: {
     if (projectId === NO_PROJECT_ID && !(await ensureNoProjectSpace())) {
       return;
     }
-    setAtHome(false);
     await createThreadInProject(projectId, workspaceMode);
   };
 
@@ -431,7 +433,6 @@ export function useProjectActions(input: {
         return;
       }
     }
-    setAtHome(false);
     await createThreadInProject(target, workspaceMode);
   };
 
