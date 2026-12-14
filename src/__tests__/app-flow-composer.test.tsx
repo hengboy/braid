@@ -32,6 +32,7 @@ import {
   providerSummary,
   renderApp,
   seedThread,
+  startNoProjectDraft,
   thread,
   useFolderView,
 } from "./support/app-flow-harness";
@@ -831,7 +832,7 @@ describe("composer model cascade", () => {
     );
 
     await screen.findByRole("heading", { name: "Auth refactor" });
-    await user.click(screen.getByRole("button", { name: "New Thread" }));
+    await startNoProjectDraft(user);
 
     // The level annotated Default still selects itself: the trigger reads
     // Medium and the submit carries the raw lowercase value.
@@ -1243,7 +1244,7 @@ describe("composer project registration and No Project context", () => {
     });
     await useFolderView(user, sidebar);
 
-    await user.click(screen.getByRole("button", { name: "New Thread" }));
+    await startNoProjectDraft(user);
     const listbox = await composerProjectOptions(user);
     const optionNames = within(listbox)
       .queryAllByRole("option")
@@ -1264,7 +1265,7 @@ describe("composer project registration and No Project context", () => {
       expect(client.http.ensureNoProject).toHaveBeenCalledTimes(1),
     );
     expect(client.http.getNoProject).toHaveBeenCalled();
-    await user.click(screen.getByRole("button", { name: "New Thread" }));
+    await startNoProjectDraft(user);
     await waitFor(() => expect(projectTriggerText()).toContain("No Project"));
 
     await waitFor(() =>
@@ -1294,7 +1295,7 @@ describe("composer project registration and No Project context", () => {
     );
     renderApp(client);
 
-    await user.click(screen.getByRole("button", { name: "New Thread" }));
+    await startNoProjectDraft(user);
     await selectNoProject(user);
     await waitFor(() =>
       expect(client.http.ensureNoProject).toHaveBeenCalledTimes(1),
@@ -1343,7 +1344,7 @@ describe("composer project registration and No Project context", () => {
     });
     const mounted = renderApp(client);
 
-    await user.click(screen.getByRole("button", { name: "New Thread" }));
+    await startNoProjectDraft(user);
     const listbox = await composerProjectOptions(user);
     await user.click(
       within(listbox).getByRole("option", { name: /^New Project$/i }),
@@ -1386,7 +1387,7 @@ describe("composer project registration and No Project context", () => {
     const rejected = fixtureClient();
     rejected.http.createProject.mockRejectedValue(new Error("403 Forbidden"));
     renderApp(rejected);
-    await user.click(screen.getByRole("button", { name: "New Thread" }));
+    await startNoProjectDraft(user);
     const rejectedListbox = await composerProjectOptions(user);
     await user.click(
       within(rejectedListbox).getByRole("option", { name: /^New Project$/i }),
@@ -1433,7 +1434,7 @@ describe("composer project registration and No Project context", () => {
     });
 
     const mounted = renderApp(client);
-    await user.click(screen.getByRole("button", { name: "New Thread" }));
+    await startNoProjectDraft(user);
     const listbox = await composerProjectOptions(user);
     await user.click(
       within(listbox).getByRole("option", { name: /^New Project$/i }),
@@ -1479,7 +1480,7 @@ describe("composer project registration and No Project context", () => {
         expect.objectContaining({ project_id: "proj-1", name: "braid" }),
       ]),
     );
-    await user.click(await screen.findByRole("button", { name: "New Thread" }));
+    await startNoProjectDraft(user);
     const cancelledListbox = await composerProjectOptions(user);
     await user.click(
       within(cancelledListbox).getByRole("option", { name: /^New Project$/i }),
@@ -1570,7 +1571,7 @@ describe("Step 3 draft landing and composer context", () => {
     expect(
       await screen.findByRole("heading", { name: "Open thread" }),
     ).toBeInTheDocument();
-    await user.click(screen.getByRole("button", { name: "New Thread" }));
+    await startNoProjectDraft(user);
     const workspace = screen.getByRole("region", { name: /thread workspace/i });
     await waitFor(() =>
       expect(
@@ -2414,7 +2415,7 @@ describe("per-conversation composer retention", () => {
     await user.type(draft, "unsent home draft");
 
     await openThread("Auth refactor");
-    await user.click(screen.getByRole("button", { name: "New Thread" }));
+    await startNoProjectDraft(user);
 
     const restored = await screen.findByPlaceholderText(
       "Ask anything, @ to mention, / for actions",

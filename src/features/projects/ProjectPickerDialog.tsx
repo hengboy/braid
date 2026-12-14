@@ -1,5 +1,5 @@
 import type { Project } from "@braid/protocol-ts";
-import { Check, Plus } from "lucide-react";
+import { Check, Plus, SquareDashed } from "lucide-react";
 import { type KeyboardEvent, type ReactNode, useEffect, useState } from "react";
 import { Dialog } from "@/components/ui/dialog";
 import { Input } from "@/components/ui/input";
@@ -12,12 +12,23 @@ export type ProjectPickerDialogProps = {
   projects: readonly Project[];
   selectedProjectId?: string | null;
   onSelectProject: (projectId: string) => void;
+  /** Starts the scratch draft the No Project row stands for. */
+  onSelectNoProject: () => void;
   /** Opens the unified Add project flow after the picker closes. */
   onCreateProject: () => void;
 };
 
+/** One row of the picker list, in display order. */
+type PickerRow =
+  | { kind: "no-project" }
+  | { kind: "project"; project: Project }
+  | { kind: "create" };
+
 const OPTIONS_LIST_ID = "project-picker-options";
+const NO_PROJECT_OPTION_ID = "project-picker-option-no-project";
 const NEW_PROJECT_OPTION_ID = "project-picker-option-new";
+
+const NO_PROJECT_LABEL = "No Project";
 
 const KEYBOARD_HINTS = ["↑ ↓ Navigate", "Enter Select", "Esc Close"] as const;
 
@@ -26,11 +37,22 @@ function projectOptionId(projectId: string): string {
   return `project-picker-option-${projectId}`;
 }
 
+/** Option element id for any picker row. */
+function rowOptionId(row: PickerRow): string {
+  if (row.kind === "no-project") {
+    return NO_PROJECT_OPTION_ID;
+  }
+  if (row.kind === "project") {
+    return projectOptionId(row.project.project_id);
+  }
+  return NEW_PROJECT_OPTION_ID;
+}
+
 /**
  * Centered project picker for the workbench welcome page. The search input
- * filters projects by name or root path while a bottom `New project` row keeps
- * project creation reachable; keyboard and pointer share one highlight over
- * the combined rows.
+ * filters projects by name or root path while `No Project` and a bottom
+ * `New project` row stay reachable; keyboard and pointer share one highlight
+ * over the combined rows.
  */
 export function ProjectPickerDialog({
   open,
@@ -38,6 +60,7 @@ export function ProjectPickerDialog({
   projects,
   selectedProjectId,
   onSelectProject,
+  onSelectNoProject,
   onCreateProject,
 }: ProjectPickerDialogProps): ReactNode {
   const [query, setQuery] = useState("");
@@ -59,18 +82,35 @@ export function ProjectPickerDialog({
       project.name.toLowerCase().includes(normalizedQuery) ||
       project.root_path.toLowerCase().includes(normalizedQuery),
   );
-  const rowCount = visibleProjects.length + 1;
+  // The scratch space answers only to its own name, so searching for a project
+  // does not leave an unrelated row above the results.
+  const showNoProject =
+    NO_PROJECT_LABEL.toLowerCase().includes(normalizedQuery);
+  const rows: PickerRow[] = [
+    ...(showNoProject ? [{ kind: "no-project" } as const] : []),
+    ...visibleProjects.map(
+      (project) => ({ kind: "project", project }) as const,
+    ),
+    { kind: "create" },
+  ];
+  const rowCount = rows.length;
   const activeIndex = Math.min(highlighted, rowCount - 1);
-  const activeProject =
-    activeIndex < visibleProjects.length
-      ? visibleProjects[activeIndex]
-      : undefined;
-  const activeDescendant = activeProject
-    ? projectOptionId(activeProject.project_id)
-    : NEW_PROJECT_OPTION_ID;
+  const activeRow = rows[activeIndex];
+  const projectOffset = showNoProject ? 1 : 0;
+  const createIndex = rowCount - 1;
+  const rowClass = (index: number) =>
+    cn(
+      "flex w-full cursor-pointer items-center gap-2 rounded-md px-2 py-1.5 text-left",
+      index === activeIndex ? "bg-surface-muted" : "hover:bg-surface-muted",
+    );
 
   const selectProject = (projectId: string) => {
     onSelectProject(projectId);
+    onOpenChange(false);
+  };
+
+  const selectNoProject = () => {
+    onSelectNoProject();
     onOpenChange(false);
   };
 
@@ -80,11 +120,13 @@ export function ProjectPickerDialog({
   };
 
   const activateRow = (index: number) => {
-    if (index < visibleProjects.length) {
-      const project = visibleProjects[index];
-      if (project) {
-        selectProject(project.project_id);
-      }
+    const row = rows[Math.min(index, rowCount - 1)];
+    if (row?.kind === "no-project") {
+      selectNoProject();
+      return;
+    }
+    if (row?.kind === "project") {
+      selectProject(row.project.project_id);
       return;
     }
     createProject();
@@ -135,7 +177,7 @@ export function ProjectPickerDialog({
           aria-autocomplete="list"
           aria-expanded
           aria-controls={OPTIONS_LIST_ID}
-          aria-activedescendant={activeDescendant}
+          aria-activedescendant={activeRow ? rowOptionId(activeRow) : undefined}
           autoComplete="off"
           spellCheck={false}
           autoFocus
@@ -146,13 +188,48 @@ export function ProjectPickerDialog({
           }}
           onKeyDown={onSearchKeyDown}
         />
+        <div className="flex items-center justify-between px-2">
+          <span className="text-[0.65rem] font-semibold tracking-widest text-muted-foreground uppercase">
+            Projects
+          </span>
+          <span className="text-xs text-muted-foreground">
+            {visibleProjects.length}
+          </span>
+        </div>
         <div
           id={OPTIONS_LIST_ID}
           role="listbox"
           aria-label="Projects"
           className="max-h-[50vh] overflow-y-auto"
         >
-          {visibleProjects.map((project, index) => {
+          {showNoProject ? (
+            <button
+              id={NO_PROJECT_OPTION_ID}
+              type="button"
+              role="option"
+              aria-selected={activeIndex === 0}
+              tabIndex={-1}
+              className={rowClass(0)}
+              onMouseMove={() => setHighlighted(0)}
+              onMouseDown={(event) => event.preventDefault()}
+              onClick={selectNoProject}
+            >
+              <SquareDashed
+                aria-hidden="true"
+                className="size-4 shrink-0 text-muted-foreground"
+              />
+              <span className="flex min-w-0 flex-1 flex-col">
+                <span className="truncate text-sm text-foreground">
+                  {NO_PROJECT_LABEL}
+                </span>
+                <span className="truncate text-xs text-muted-foreground">
+                  Scratch workspace without a project
+                </span>
+              </span>
+            </button>
+          ) : null}
+          {visibleProjects.map((project, offset) => {
+            const index = projectOffset + offset;
             const selected = project.project_id === selectedProjectId;
             return (
               <button
@@ -162,12 +239,7 @@ export function ProjectPickerDialog({
                 role="option"
                 aria-selected={index === activeIndex}
                 tabIndex={-1}
-                className={cn(
-                  "flex w-full cursor-pointer items-center gap-2 rounded-md px-2 py-1.5 text-left",
-                  index === activeIndex
-                    ? "bg-surface-muted"
-                    : "hover:bg-surface-muted",
-                )}
+                className={rowClass(index)}
                 onMouseMove={() => setHighlighted(index)}
                 onMouseDown={(event) => event.preventDefault()}
                 onClick={() => selectProject(project.project_id)}
@@ -193,25 +265,22 @@ export function ProjectPickerDialog({
               </button>
             );
           })}
-          <div className="my-1 border-t border-border" />
-          {projects.length === 0 ? (
+          {visibleProjects.length === 0 ? (
             <p className="px-2 py-1 text-xs text-muted-foreground">
-              No projects yet.
+              {projects.length === 0
+                ? "No projects yet."
+                : "No matching projects."}
             </p>
           ) : null}
+          <div className="my-1 border-t border-border" />
           <button
             id={NEW_PROJECT_OPTION_ID}
             type="button"
             role="option"
-            aria-selected={activeIndex === visibleProjects.length}
+            aria-selected={activeIndex === createIndex}
             tabIndex={-1}
-            className={cn(
-              "flex w-full cursor-pointer items-center gap-2 rounded-md px-2 py-1.5 text-left text-sm text-foreground",
-              activeIndex === visibleProjects.length
-                ? "bg-surface-muted"
-                : "hover:bg-surface-muted",
-            )}
-            onMouseMove={() => setHighlighted(visibleProjects.length)}
+            className={cn(rowClass(createIndex), "text-sm text-foreground")}
+            onMouseMove={() => setHighlighted(createIndex)}
             onMouseDown={(event) => event.preventDefault()}
             onClick={createProject}
           >

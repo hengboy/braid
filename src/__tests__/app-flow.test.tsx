@@ -20,6 +20,7 @@ import {
   project,
   renderApp,
   seedThread,
+  startNoProjectDraft,
   thread,
   turn,
   useFolderView,
@@ -751,7 +752,15 @@ describe("Braid workbench app flow — part 1", () => {
       await within(await threadPane()).findByText("Alpha thread"),
     ).toBeInTheDocument();
 
+    // The control asks for a project before composing; No Project is the
+    // scratch draft it used to open directly.
     await user.click(newThread);
+    const picker = await screen.findByRole("dialog", {
+      name: "Choose project",
+    });
+    await user.click(
+      within(picker).getByRole("option", { name: /no project/i }),
+    );
     expect(
       screen.getByText("Hey, what should we build today?"),
     ).toBeInTheDocument();

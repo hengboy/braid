@@ -1077,36 +1077,29 @@ export function App({ client, manager }: AppProps) {
   });
 
   /**
-   * The New Thread chord targets the project the sidebar highlights, and the
-   * New Thread draft when the host offers no project at all. Both the blocking
-   * surfaces and the resolved chord are read through a ref so the document
-   * listener never re-registers as settings or the draft change.
+   * New Thread always asks where to compose first: both the sidebar control
+   * and the chord open the project picker and leave the current surface in
+   * place, so dismissing the picker changes nothing. The chosen row moves the
+   * workspace to the draft it names.
+   */
+  const openNewThreadPicker = useCallback(() => {
+    setProjectPickerOpen(true);
+  }, [setProjectPickerOpen]);
+
+  /**
+   * The New Thread chord opens the same picker as the sidebar control. Both
+   * the blocking surfaces and the resolved chord are read through a ref so the
+   * document listener never re-registers as settings or the picker change.
    */
   const newThreadShortcutHandlers = useRef<{
     run: () => void;
     stored: string;
     blocked: boolean;
   }>({ run: () => {}, stored: "", blocked: true });
-  // The hidden space is not a real project, so it falls back to the same draft
-  // the sidebar's own New Thread control opens. The visible filter narrows the
-  // sidebar, so a highlighted project outside it is not highlighted anywhere.
-  const newThreadShortcutTarget =
-    selectedProjectId &&
-    selectedProjectId !== NO_PROJECT_ID &&
-    sidebarProjects.some((project) => project.project_id === selectedProjectId)
-      ? selectedProjectId
-      : null;
   useEffect(() => {
     newThreadShortcutHandlers.current = {
       run: () => {
-        // A host-wide tool page owns the workspace pane, so the new conversation
-        // has to replace it the way the sidebar's own New Thread control does.
-        setToolPage(null);
-        if (newThreadShortcutTarget) {
-          void newThreadInProject("auto", newThreadShortcutTarget);
-          return;
-        }
-        goToHome();
+        openNewThreadPicker();
       },
       stored: resolvedNewThreadShortcut(preferences.shortcuts?.newThread),
       // A dialog that owns the keyboard also owns this chord.
@@ -1120,11 +1113,9 @@ export function App({ client, manager }: AppProps) {
         pendingProjectDelete !== null,
     };
   }, [
-    goToHome,
     hostDialog,
-    newThreadInProject,
-    newThreadShortcutTarget,
     newProjectOpen,
+    openNewThreadPicker,
     paletteOpen,
     pendingProjectDelete,
     preferences.shortcuts?.newThread,
@@ -1675,7 +1666,7 @@ export function App({ client, manager }: AppProps) {
           size="sm"
           variant="secondary"
           title="New thread"
-          onClick={goToHome}
+          onClick={openNewThreadPicker}
           className="w-full shrink-0 justify-start gap-1.5"
         >
           <SquarePen aria-hidden="true" className="size-3.5 shrink-0" />
@@ -2349,12 +2340,22 @@ export function App({ client, manager }: AppProps) {
         projects={knownProjects}
         selectedProjectId={newThreadProjectTarget}
         onSelectProject={(projectId) => {
+          // A host-wide tool page must be replaced by the draft it targets.
+          setToolPage(null);
           setNewThreadProjectId(projectId);
           setExplicitProjectId(projectId);
           setAtHome(true);
           setProjectPickerOpen(false);
         }}
+        onSelectNoProject={() => {
+          goToHome();
+          setProjectPickerOpen(false);
+        }}
         onCreateProject={() => {
+          // Creating a project is the one path with nothing to return to, so
+          // the workspace waits on the welcome draft for the new target.
+          setToolPage(null);
+          setAtHome(true);
           setProjectPickerOpen(false);
           openNewProject();
         }}

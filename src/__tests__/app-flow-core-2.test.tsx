@@ -21,6 +21,7 @@ import {
   project,
   renderApp,
   seedThread,
+  startNoProjectDraft,
   thread,
   turn,
   useFolderView,
@@ -562,7 +563,7 @@ describe("Braid workbench app flow — part 2", () => {
     };
 
     // The project control belongs to the home draft composer (AC-007).
-    await user.click(screen.getByRole("button", { name: "New Thread" }));
+    await startNoProjectDraft(user);
     await chooseLabelledOption(user, /^project$/i, /other/i);
     expect(await within(sidebar).findByText("Beta thread")).toBeInTheDocument();
     expect(within(sidebar).getByText("Alpha thread")).toBeInTheDocument();
@@ -758,7 +759,7 @@ describe("Braid workbench app flow — part 2", () => {
     ]);
 
     renderApp(client);
-    await user.click(await screen.findByRole("button", { name: "New Thread" }));
+    await startNoProjectDraft(user);
     await chooseLabelledOption(user, /^project$/i, /braid/i);
     const branch = await screen.findByLabelText("Branch");
     branch.focus();
@@ -865,7 +866,7 @@ describe("Braid workbench app flow — part 2", () => {
     ]);
 
     renderApp(client);
-    await user.click(await screen.findByRole("button", { name: "New Thread" }));
+    await startNoProjectDraft(user);
     await chooseLabelledOption(user, /^project$/i, /braid/i);
     const branch = await screen.findByLabelText("Branch");
     await waitFor(() => expect(branch).toHaveTextContent("feature/current"));

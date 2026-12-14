@@ -69,7 +69,8 @@ describe("App new thread shortcut", () => {
 
   afterEach(() => cleanupDom());
 
-  it("Mod+N creates or resumes a conversation in the highlighted project", async () => {
+  it("Mod+N opens the project picker and the chosen project receives the draft", async () => {
+    const user = userEvent.setup();
     const client = createFakeClient();
     client.store.setHostDescriptor(client.hostId, hostDescriptor());
     client.http.listProjects.mockResolvedValue([project()]);
@@ -80,6 +81,30 @@ describe("App new thread shortcut", () => {
 
     act(() => pressChord("n", { meta: true }));
 
+    // The chord asks for a project first, with focus in the search field.
+    const picker = await screen.findByRole("dialog", {
+      name: "Choose project",
+    });
+    await waitFor(() =>
+      expect(
+        within(picker).getByRole("combobox", { name: "Search projects" }),
+      ).toHaveFocus(),
+    );
+    expect(dispatched(client, "thread_create")).toHaveLength(0);
+
+    await user.click(within(picker).getByRole("option", { name: /braid/i }));
+    await waitFor(() =>
+      expect(
+        screen.queryByRole("dialog", { name: "Choose project" }),
+      ).toBeNull(),
+    );
+
+    await user.type(
+      screen.getByPlaceholderText("Ask anything, @ to mention, / for actions"),
+      "shortcut draft",
+    );
+    await user.click(screen.getByRole("button", { name: "Send" }));
+
     await waitFor(() =>
       expect(dispatched(client, "thread_create")).toEqual([
         expect.objectContaining({ project_id: "proj-1" }),
@@ -88,7 +113,8 @@ describe("App new thread shortcut", () => {
     expect(dispatched(client, "thread_create")[0]?.workspace_mode).toBe("auto");
   });
 
-  it("Mod+N on a host without projects keeps the No Project draft", async () => {
+  it("Mod+N on a host without projects offers the No Project row", async () => {
+    const user = userEvent.setup();
     const client = createFakeClient();
     client.store.setHostDescriptor(client.hostId, hostDescriptor());
     client.http.listProjects.mockResolvedValue([]);
@@ -101,7 +127,14 @@ describe("App new thread shortcut", () => {
 
     act(() => pressChord("n", { meta: true }));
 
-    // No project row exists, so the draft stays and no create is refused.
+    // No project row exists, but the scratch draft is still on offer.
+    const picker = await screen.findByRole("dialog", {
+      name: "Choose project",
+    });
+    await user.click(
+      within(picker).getByRole("option", { name: /no project/i }),
+    );
+
     expect(dispatched(client, "thread_create")).toHaveLength(0);
     expect(
       within(workspace).getByRole("button", { name: /^project$/i }),
@@ -109,6 +142,7 @@ describe("App new thread shortcut", () => {
   });
 
   it("Mod+N returns to the draft when the highlighted space is No Project", async () => {
+    const user = userEvent.setup();
     const client = createFakeClient();
     client.store.setHostDescriptor(client.hostId, hostDescriptor());
     client.http.listProjects.mockResolvedValue([project()]);
@@ -131,8 +165,14 @@ describe("App new thread shortcut", () => {
 
     act(() => pressChord("n", { meta: true }));
 
-    // The sidebar's own New Thread control opens the No Project draft; the
-    // chord must not stack a thread in a space that is not a real project.
+    // The chord asks for a project like the sidebar control does; No Project
+    // must not stack a thread in a space that is not a real project.
+    const picker = await screen.findByRole("dialog", {
+      name: "Choose project",
+    });
+    await user.click(
+      within(picker).getByRole("option", { name: /no project/i }),
+    );
     expect(dispatched(client, "thread_create")).toHaveLength(0);
     const workspace = screen.getByRole("region", {
       name: /thread workspace/i,
@@ -183,13 +223,15 @@ describe("App new thread shortcut", () => {
       ).not.toBeInTheDocument(),
     );
 
-    // The replaced default is inert and the recorded chord runs.
+    // The replaced default is inert and the recorded chord opens the picker.
     act(() => pressChord("n", { meta: true }));
-    expect(dispatched(client, "thread_create")).toHaveLength(0);
+    expect(
+      screen.queryByRole("dialog", { name: "Choose project" }),
+    ).not.toBeInTheDocument();
     act(() => pressChord("j", { meta: true, shift: true }));
-    await waitFor(() =>
-      expect(dispatched(client, "thread_create")).toHaveLength(1),
-    );
+    expect(
+      await screen.findByRole("dialog", { name: "Choose project" }),
+    ).toBeInTheDocument();
   });
 
   it("refuses a modifier-less recording, cancels on Escape and resets to the default", async () => {
@@ -376,9 +418,9 @@ describe("App new thread shortcut", () => {
       ).not.toBeInTheDocument(),
     );
     act(() => pressChord("j", { alt: true }));
-    await waitFor(() =>
-      expect(dispatched(client, "thread_create")).toHaveLength(1),
-    );
+    expect(
+      await screen.findByRole("dialog", { name: "Choose project" }),
+    ).toBeInTheDocument();
   });
 
   it("refuses a Shifted symbol the binding could never rebuild", async () => {

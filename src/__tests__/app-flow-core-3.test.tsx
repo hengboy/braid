@@ -30,6 +30,7 @@ import {
   seedThread,
   selectOptionWithKeyboard,
   snapshotFor,
+  startNoProjectDraft,
   thread,
   tryActivate,
   turn,
@@ -680,7 +681,7 @@ describe("Braid workbench app flow — part 3", () => {
     // draft before submitting the second message. Plan mode is absent from the
     // combined composer, so mode changes keep interaction_mode normal.
     await screen.findByRole("heading", { name: "Auth refactor" });
-    await user.click(screen.getByRole("button", { name: "New Thread" }));
+    await startNoProjectDraft(user);
 
     await choosePermissions(user, "Supervised");
     expect(
@@ -768,7 +769,7 @@ describe("Braid workbench app flow — part 3", () => {
     );
 
     await screen.findByRole("heading", { name: "Auth refactor" });
-    await user.click(screen.getByRole("button", { name: "New Thread" }));
+    await startNoProjectDraft(user);
 
     await choosePermissions(user, "Auto");
     expect(trigger).toHaveTextContent("Auto");
