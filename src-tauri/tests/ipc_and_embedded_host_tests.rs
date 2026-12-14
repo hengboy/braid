@@ -488,6 +488,16 @@ fn desktop_invoke_handler_registers_reveal_in_file_manager() {
     );
 }
 
+#[test]
+fn desktop_invoke_handler_registers_save_text_file() {
+    let lib = Path::new(env!("CARGO_MANIFEST_DIR")).join("src/lib.rs");
+    let contents = fs::read_to_string(&lib).expect("read src-tauri/src/lib.rs");
+    assert!(
+        contents.contains("commands::save_text_file"),
+        "src-tauri/src/lib.rs invoke handler must register save_text_file"
+    );
+}
+
 // --- AC-012 boundary 1: absent config uses defaults and keeps HostKind::LocalEmbedded. ---
 
 #[tokio::test]

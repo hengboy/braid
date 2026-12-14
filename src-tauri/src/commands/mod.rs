@@ -154,6 +154,32 @@ pub async fn pick_directory() -> Option<String> {
     directory_selection(selected)
 }
 
+/// Ask the operator where to save one Markdown document and write it there.
+///
+/// `Ok(None)` means the panel was cancelled and nothing was written. The panel owns the overwrite
+/// confirmation; a write that fails reports the OS error instead of a partial success.
+#[tauri::command]
+pub async fn save_text_file(
+    suggested_name: String,
+    content: String,
+) -> Result<Option<String>, String> {
+    let file_name = markdown_file_name(&suggested_name);
+    let selected = tokio::task::spawn_blocking(move || {
+        rfd::FileDialog::new()
+            .set_file_name(file_name)
+            .add_filter("Markdown", &["md"])
+            .save_file()
+    })
+    .await
+    .ok()
+    .flatten();
+    let Some(path) = selected else {
+        return Ok(None);
+    };
+    std::fs::write(&path, content.as_bytes()).map_err(|error| error.to_string())?;
+    Ok(Some(path.to_string_lossy().into_owned()))
+}
+
 /// Open `path` in an external editor, or in the platform default handler when none is named.
 ///
 /// The launch is confined to the project roots and data directory this host was started with, with
@@ -252,6 +278,18 @@ pub fn endpoint_snapshot(handle: &LocalHostHandle) -> crate::LocalHostEndpoint {
 /// Normalize a picked directory into the string the webview expects.
 pub fn directory_selection(path: Option<PathBuf>) -> Option<String> {
     path.map(|path| path.to_string_lossy().into_owned())
+}
+
+/// Give the save panel a Markdown file name, adding `.md` only when the caller passed a bare name.
+///
+/// The workbench suggests a topic and a date; a name that already carries an extension is left
+/// alone, so the operator can still save the document under another file type from the same panel.
+pub fn markdown_file_name(suggested_name: &str) -> String {
+    if Path::new(suggested_name).extension().is_some() {
+        suggested_name.to_owned()
+    } else {
+        format!("{suggested_name}.md")
+    }
 }
 
 /// Parse the title-bar action names used by the frontend adapter.
@@ -619,6 +657,19 @@ pub fn open_in_editor(path: &str, editor: Option<&str>) -> Result<(), String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn markdown_file_name_adds_the_extension_only_to_a_bare_name() {
+        assert_eq!(
+            markdown_file_name("braid-save-20261214"),
+            "braid-save-20261214.md"
+        );
+        assert_eq!(
+            markdown_file_name("braid-save-20261214.md"),
+            "braid-save-20261214.md"
+        );
+        assert_eq!(markdown_file_name("notes.txt"), "notes.txt");
+    }
 
     #[test]
     fn dock_badge_mirrors_the_tray_count_and_clears_at_zero() {
