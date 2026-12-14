@@ -1954,9 +1954,7 @@ export function App({ client, manager }: AppProps) {
         onSelectNoProject={selectNoProject}
         onNewProject={() => void openNewProject()}
         onOpenProjectPicker={() => setProjectPickerOpen(true)}
-        onStartThread={(mode, projectId) =>
-          void newThreadInProject(mode, projectId)
-        }
+        onStartThread={(mode, projectId) => newThreadInProject(mode, projectId)}
         favoriteModels={preferences.favoriteModels}
         onToggleFavoriteModel={toggleFavoriteModel}
         onRefreshProviders={() => void refreshProviders()}

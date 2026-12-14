@@ -2422,4 +2422,87 @@ describe("per-conversation composer retention", () => {
     );
     expect(restored.textContent).toBe("unsent home draft");
   });
+
+  it("moves a typed home draft into the branch thread the Branch menu creates", async () => {
+    const user = userEvent.setup();
+    const client = createFakeClient();
+    client.store.setHostDescriptor(client.hostId, hostDescriptor());
+    client.http.listProjects.mockResolvedValue([project()]);
+    client.http.listThreads.mockResolvedValue([]);
+    renderApp(client);
+
+    await screen.findByLabelText("Project");
+    await chooseLabelledOption(user, /^project$/i, /braid/i);
+    const draft = await screen.findByPlaceholderText(
+      "Ask anything, @ to mention, / for actions",
+    );
+    await user.type(draft, "unsent branch draft");
+
+    await user.click(await screen.findByLabelText("Branch"));
+    const branchMenu = await screen.findByRole("menu", {
+      name: "Branch actions",
+    });
+    await user.click(
+      within(branchMenu).getByRole("menuitem", {
+        name: "Start new thread in isolated worktree",
+      }),
+    );
+
+    await waitFor(() =>
+      expect(dispatched(client, "thread_create")).toHaveLength(1),
+    );
+    await screen.findByRole("heading", { name: "Auth refactor" });
+    const moved = await screen.findByPlaceholderText(
+      "Ask anything, @ to mention, / for actions",
+    );
+    await waitFor(() => expect(moved.textContent).toBe("unsent branch draft"));
+  });
+
+  it("moves an empty conversation's typed input into the main-checkout thread", async () => {
+    const user = userEvent.setup();
+    const client = createFakeClient();
+    client.store.setHostDescriptor(client.hostId, hostDescriptor());
+    client.http.listProjects.mockResolvedValue([project()]);
+    const empty = thread({
+      thread_id: "thread-empty",
+      title: "Empty draft",
+      project_id: "proj-1",
+    });
+    client.http.listThreads.mockResolvedValue([empty]);
+    seedThread(client, empty);
+    renderApp(client);
+
+    await openThread("Empty draft");
+    const composer = await screen.findByPlaceholderText(
+      "Ask anything, @ to mention, / for actions",
+    );
+    await user.type(composer, "unsent empty thread");
+
+    await user.click(await screen.findByLabelText("Branch"));
+    const branchMenu = await screen.findByRole("menu", {
+      name: "Branch actions",
+    });
+    await user.click(
+      within(branchMenu).getByRole("menuitem", {
+        name: "Start new thread in main checkout",
+      }),
+    );
+
+    await waitFor(() =>
+      expect(dispatched(client, "thread_create")).toHaveLength(1),
+    );
+    await screen.findByRole("heading", { name: "Auth refactor" });
+    const moved = await screen.findByPlaceholderText(
+      "Ask anything, @ to mention, / for actions",
+    );
+    await waitFor(() => expect(moved.textContent).toBe("unsent empty thread"));
+
+    await user.click(
+      await screen.findByRole("button", { name: "Empty draft" }),
+    );
+    const emptied = await screen.findByPlaceholderText(
+      "Ask anything, @ to mention, / for actions",
+    );
+    await waitFor(() => expect(emptied.textContent).toBe(""));
+  });
 });

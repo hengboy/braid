@@ -55,6 +55,15 @@ import {
 } from "./useSessionChanges";
 import { VirtualTimeline } from "./VirtualTimeline";
 
+/** Whether the composer holds something the operator would notice losing. */
+function hasComposerContent(input: ComposerInputState): boolean {
+  return (
+    input.text.trim() !== "" ||
+    input.attachments.length > 0 ||
+    input.selectedExtensions.length > 0
+  );
+}
+
 export type ThreadWorkspaceProps = {
   descriptor?: HostDescriptor;
   thread?: Thread;
@@ -173,7 +182,7 @@ export type ThreadWorkspaceProps = {
   onStartThread?: (
     mode: "auto" | "worktree" | "main",
     projectId?: string,
-  ) => void;
+  ) => void | Promise<void>;
   /** Persisted favorite model pairs forwarded to the composer cascade. */
   favoriteModels?: FavoriteModelPreference[];
   onToggleFavoriteModel?: (providerId: string, modelId: string) => void;
@@ -488,9 +497,25 @@ export function ThreadWorkspace({
   const draftComposerInputRef = useRef<ComposerInputState | undefined>(
     undefined,
   );
+  /** Latest edit of the composer on screen, read when a Branch action moves it. */
+  const latestComposerInputRef = useRef<ComposerInputState | undefined>(
+    undefined,
+  );
+  /**
+   * The Branch menu starts or resumes a thread asynchronously, and a threadless
+   * draft may auto-select the new row as soon as the store receives it. Keep
+   * the edit pending until a different thread renders, then move it there.
+   */
+  const branchDraftTransferRef = useRef<{
+    sourceThreadId: string | null;
+    input: ComposerInputState;
+  } | null>(null);
+  const threadIdRef = useRef(threadId);
+  threadIdRef.current = threadId;
   const rememberComposerInput = useCallback(
     (input: ComposerInputState) => {
-      if (!threadId) {
+      latestComposerInputRef.current = input;
+      if (threadId === null) {
         draftComposerInputRef.current = input;
         return;
       }
@@ -498,10 +523,58 @@ export function ThreadWorkspace({
     },
     [threadId],
   );
+  const branchTransfer = branchDraftTransferRef.current;
   const initialComposerInput =
     threadId === null
       ? draftComposerInputRef.current
-      : composerInputsRef.current.get(threadId);
+      : branchTransfer && threadId !== branchTransfer.sourceThreadId
+        ? branchTransfer.input
+        : composerInputsRef.current.get(threadId);
+  /**
+   * A Branch action moves the unsent draft into the thread it starts or resumes,
+   * so the composer never mounts empty after the operator picked a checkout.
+   */
+  const startThreadWithDraft = useCallback(
+    (mode: "auto" | "worktree" | "main") => {
+      const sourceThreadId = threadId;
+      const input = latestComposerInputRef.current;
+      if (input && hasComposerContent(input)) {
+        branchDraftTransferRef.current = { sourceThreadId, input };
+      }
+      const outcome = onStartThread?.(mode);
+      const clearIfUnmoved = () => {
+        // The new selection can render after the command promise settles, so
+        // clear the pending edit on the next task rather than inline.
+        window.setTimeout(() => {
+          if (threadIdRef.current === sourceThreadId) {
+            branchDraftTransferRef.current = null;
+          }
+        }, 0);
+      };
+      if (outcome) {
+        void outcome.then(clearIfUnmoved, clearIfUnmoved);
+      } else {
+        clearIfUnmoved();
+      }
+    },
+    [onStartThread, threadId],
+  );
+  useEffect(() => {
+    const transfer = branchDraftTransferRef.current;
+    if (!transfer) {
+      return;
+    }
+    if (threadId === null || threadId === transfer.sourceThreadId) {
+      return;
+    }
+    composerInputsRef.current.set(threadId, transfer.input);
+    if (transfer.sourceThreadId === null) {
+      draftComposerInputRef.current = undefined;
+    } else {
+      composerInputsRef.current.delete(transfer.sourceThreadId);
+    }
+    branchDraftTransferRef.current = null;
+  }, [threadId]);
   // The workspace stays mounted across a host's thread switch, so the inline
   // title edit, the in-flight stop and the resolution history reset with the
   // selected thread.
@@ -790,7 +863,7 @@ export function ThreadWorkspace({
                 onSelectProject={onSelectProject}
                 onSelectNoProject={onSelectNoProject}
                 onNewProject={onNewProject}
-                onStartThread={onStartThread}
+                onStartThread={startThreadWithDraft}
                 favoriteModels={favoriteModels}
                 onToggleFavoriteModel={onToggleFavoriteModel}
                 onRefreshProviders={onRefreshProviders}
@@ -1262,7 +1335,7 @@ export function ThreadWorkspace({
               onSelectProject={onSelectProject}
               onSelectNoProject={onSelectNoProject}
               onNewProject={onNewProject}
-              onStartThread={onStartThread}
+              onStartThread={startThreadWithDraft}
               favoriteModels={favoriteModels}
               onToggleFavoriteModel={onToggleFavoriteModel}
               onRefreshProviders={onRefreshProviders}
