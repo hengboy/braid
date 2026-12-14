@@ -963,6 +963,14 @@ export function DiffViewer({
     }).then((result) => handleWorkspaceResult(result, !force));
   };
 
+  const reopenWorkspace = () => {
+    void runCommand({
+      method: "workspace_reopen",
+      project_id: projectId,
+      workspace_id: workspace.workspace_id,
+    }).then((result) => handleWorkspaceResult(result, false));
+  };
+
   const forceCleanWorkspace = () => {
     setForceClean(false);
     cleanWorkspace(true);
@@ -1059,6 +1067,10 @@ export function DiffViewer({
     workspace.status === "active";
   const canManageWorktree =
     workspace.kind === "worktree" && workspace.status === "active";
+  const reopenAvailable =
+    workspace.kind === "worktree" &&
+    workspace.status === "cleaned" &&
+    descriptor?.capabilities.supports_workspace_reopen === true;
 
   return (
     <div className="flex min-h-0 flex-1 flex-col gap-2 p-2">
@@ -1132,6 +1144,9 @@ export function DiffViewer({
         <p className="rounded-md border border-border bg-surface-muted px-2 py-1 text-xs text-muted-foreground">
           This workspace is read-only. Historical checkpoint diffs stay
           readable.
+          {workspace.status === "cleaned"
+            ? " Sending a message reopens its worktree."
+            : null}
         </p>
       ) : null}
       {inactive && !effectiveCheckpointId ? (
@@ -1185,6 +1200,14 @@ export function DiffViewer({
           onClick={() => cleanWorkspace(false)}
         >
           Clean
+        </Button>
+        <Button
+          size="sm"
+          variant="outline"
+          disabled={!reopenAvailable}
+          onClick={reopenWorkspace}
+        >
+          Reopen
         </Button>
         <Button
           size="sm"

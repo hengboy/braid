@@ -556,6 +556,7 @@ fn host_descriptor(
             supports_pr_sync: true,
             supports_issue_sync: true,
             supports_handoff: true,
+            supports_workspace_reopen: true,
         },
     }
 }

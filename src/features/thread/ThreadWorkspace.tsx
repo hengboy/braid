@@ -992,10 +992,31 @@ export function ThreadWorkspace({
                 </Card>
               ) : null}
               {cleaned ? (
-                <p className="mx-4 mt-2 rounded-md border border-border bg-surface-muted px-2 py-1 text-xs text-muted-foreground">
-                  This cleaned workspace is read-only. Its history and
-                  conversation-only rollback stay available.
-                </p>
+                <div className="mx-4 mt-2 flex flex-wrap items-center gap-2 rounded-md border border-border bg-surface-muted px-2 py-1 text-xs text-muted-foreground">
+                  <p className="min-w-0 flex-1">
+                    {descriptor?.capabilities.supports_workspace_reopen === true
+                      ? "This cleaned workspace reopens on the next message. Its branch and conversation are kept; files left uncommitted when the checkout was removed are not restored."
+                      : "This cleaned workspace is read-only. Its history and conversation-only rollback stay available."}
+                  </p>
+                  {projectId &&
+                  workspace &&
+                  descriptor?.capabilities.supports_workspace_reopen ===
+                    true ? (
+                    <Button
+                      size="sm"
+                      variant="outline"
+                      onClick={() => {
+                        void onCommand({
+                          method: "workspace_reopen",
+                          project_id: projectId,
+                          workspace_id: workspace.workspace_id,
+                        });
+                      }}
+                    >
+                      Reopen worktree
+                    </Button>
+                  ) : null}
+                </div>
               ) : null}
 
               {!onOpenSubagent && openSubagentId ? (

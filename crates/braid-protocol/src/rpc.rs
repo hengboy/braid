@@ -207,6 +207,10 @@ pub enum Command {
         project_id: String,
         workspace_id: String,
     },
+    WorkspaceReopen {
+        project_id: String,
+        workspace_id: String,
+    },
     CheckpointRestore {
         thread_id: String,
         target_turn_id: String,
@@ -303,6 +307,7 @@ const KNOWN_COMMAND_METHODS: &[&str] = &[
     "workspace_merge",
     "workspace_clean",
     "workspace_finish",
+    "workspace_reopen",
     "checkpoint_restore",
     "checkpoint_undo_restore",
     "quick_action_run",
@@ -375,6 +380,10 @@ enum KnownCommand {
         force: bool,
     },
     WorkspaceFinish {
+        project_id: String,
+        workspace_id: String,
+    },
+    WorkspaceReopen {
         project_id: String,
         workspace_id: String,
     },
@@ -520,6 +529,13 @@ impl From<KnownCommand> for Command {
                 project_id,
                 workspace_id,
             } => Self::WorkspaceFinish {
+                project_id,
+                workspace_id,
+            },
+            KnownCommand::WorkspaceReopen {
+                project_id,
+                workspace_id,
+            } => Self::WorkspaceReopen {
                 project_id,
                 workspace_id,
             },

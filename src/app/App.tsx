@@ -973,7 +973,8 @@ export function App({ client, manager }: AppProps) {
   const refreshWorkspaceProjection = (command: Record<string, unknown>) => {
     if (
       command.method !== "workspace_clean" &&
-      command.method !== "workspace_merge"
+      command.method !== "workspace_merge" &&
+      command.method !== "workspace_reopen"
     ) {
       return;
     }

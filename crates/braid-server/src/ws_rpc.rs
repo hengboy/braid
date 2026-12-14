@@ -53,6 +53,7 @@ const RESULT_DTO_METHODS: &[&str] = &[
     "workspace_merge",
     "workspace_clean",
     "workspace_finish",
+    "workspace_reopen",
     "checkpoint_restore",
     "checkpoint_undo_restore",
     "quick_action_run",
@@ -751,6 +752,7 @@ pub(crate) fn host_descriptor(state: &ServerState) -> HostDescriptor {
             supports_pr_sync: true,
             supports_issue_sync: true,
             supports_handoff: true,
+            supports_workspace_reopen: true,
         },
     }
 }

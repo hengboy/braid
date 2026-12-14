@@ -501,6 +501,40 @@ async fn watcher_debounces_src_and_ignores_git_internals() {
 }
 
 #[tokio::test]
+async fn watcher_reports_a_commit_made_inside_an_isolated_worktree() {
+    let _guard = WATCHER_SERIAL.lock().await;
+    let repo = large_repo("watch-worktree-commit", 1, 1);
+    let wt = checkout(&repo, "ws-wt-commit", "committed").await;
+    // Stage before the watch attaches, so the only remaining writes are the commit's own updates
+    // to the worktree's Git directory under the main repository.
+    repo.write_at(&wt, "f00.txt", "committed change\n");
+    repo.git_at(&wt, &["add", "-A"]);
+
+    let watcher = WorkspaceWatcher::new(WorkspaceWatcherConfig { max_watchers: 2 });
+    let mut rx = watcher.subscribe();
+    watcher
+        .watch("ws-wt-commit", &wt)
+        .await
+        .expect("watch worktree");
+    expect_silence(&mut rx, "ws-wt-commit").await;
+
+    repo.git_at(&wt, &["commit", "-q", "-m", "commit inside the worktree"]);
+
+    // The commit leaves the checkout's files untouched, so only the Git directory informs the
+    // host that the checkout's diff is now empty.
+    expect_change(&mut rx, "ws-wt-commit").await;
+    let page = GitDiffService::new()
+        .diff(diff_request(&repo.root, Some(&wt), 100, 0))
+        .await
+        .expect("diff the worktree");
+    assert_eq!(
+        page.total_files,
+        Some(0),
+        "the commit left no uncommitted file"
+    );
+}
+
+#[tokio::test]
 async fn watcher_attach_to_an_existing_tree_emits_nothing() {
     let _guard = WATCHER_SERIAL.lock().await;
     let repo = Repo::init("watch-attach");

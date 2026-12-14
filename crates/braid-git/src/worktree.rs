@@ -16,7 +16,8 @@ use async_trait::async_trait;
 use braid_core::ports::{
     CheckpointDeletion, CheckpointRequest, CheckpointRestoreOutcome, CheckpointRestoreRequest,
     CheckpointSnapshot, GitWorkspacePort, PortError, WorktreeCheckout, WorktreeFinishOutcome,
-    WorktreeFinishRequest, WorktreeMergeOutcome, WorktreeMergeRequest, WorktreeRequest,
+    WorktreeFinishRequest, WorktreeMergeOutcome, WorktreeMergeRequest, WorktreeReopenOutcome,
+    WorktreeReopenRequest, WorktreeRequest,
 };
 use sha2::{Digest, Sha256};
 
@@ -119,6 +120,88 @@ impl GitWorkspace {
         Err(GitError::forbidden(format!(
             "worktree path escapes its managed root: {}",
             canonical.display()
+        )))
+    }
+
+    /// Validate a managed checkout location whose leaf may not exist yet.
+    ///
+    /// `managed_guard` canonicalizes the target, which cannot work after a clean removed it. This
+    /// guard validates the parent instead, creates a missing repository directory, and refuses a
+    /// symlinked leaf so a reopen never writes through a link that escaped the managed root.
+    fn managed_target_guard(&self, candidate: &Path) -> Result<PathBuf, GitError> {
+        if !candidate.is_absolute() {
+            return Err(GitError::forbidden(format!(
+                "worktree path must be absolute: {}",
+                candidate.display()
+            )));
+        }
+        if candidate.components().any(|component| {
+            matches!(
+                component,
+                Component::ParentDir | Component::CurDir | Component::Prefix(_)
+            )
+        }) {
+            return Err(GitError::forbidden(format!(
+                "worktree path contains a non-normal component: {}",
+                candidate.display()
+            )));
+        }
+        let leaf = candidate
+            .file_name()
+            .ok_or_else(|| GitError::forbidden("worktree path has no final component"))?;
+        let parent = candidate
+            .parent()
+            .ok_or_else(|| GitError::forbidden("worktree path has no parent"))?;
+        if let Ok(metadata) = std::fs::symlink_metadata(candidate)
+            && metadata.file_type().is_symlink()
+        {
+            return Err(GitError::forbidden(format!(
+                "worktree path is a symbolic link: {}",
+                candidate.display()
+            )));
+        }
+        match std::fs::symlink_metadata(parent) {
+            Ok(metadata) => {
+                if metadata.file_type().is_symlink() {
+                    return Err(GitError::forbidden(format!(
+                        "worktree parent is a symbolic link: {}",
+                        parent.display()
+                    )));
+                }
+                if !metadata.is_dir() {
+                    return Err(GitError::worktree_conflict(format!(
+                        "worktree parent is not a directory: {}",
+                        parent.display()
+                    )));
+                }
+            }
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                std::fs::create_dir_all(parent)?;
+            }
+            Err(error) => return Err(error.into()),
+        }
+        // Compare canonical paths: on macOS the configured root may live under `/var`, whose real
+        // path is `/private/var`, and a lexical prefix check would reject a perfectly valid path.
+        let canonical_parent = parent.canonicalize()?;
+        for root in self.managed_roots() {
+            let Ok(root) = root.canonicalize() else {
+                continue;
+            };
+            let Ok(relative) = canonical_parent.strip_prefix(&root) else {
+                continue;
+            };
+            let components: Vec<Component<'_>> = relative.components().collect();
+            if components.len() == 1
+                && components
+                    .iter()
+                    .all(|component| matches!(component, Component::Normal(_)))
+            {
+                return Ok(canonical_parent.join(leaf));
+            }
+        }
+        Err(GitError::forbidden(format!(
+            "worktree path is outside every managed root: {}",
+            candidate.display()
         )))
     }
 
@@ -255,6 +338,162 @@ impl GitWorkspace {
         Ok(WorktreeCheckout {
             branch_name,
             worktree_path,
+        })
+    }
+
+    /// Restore the recorded checkout without resetting its branch.
+    ///
+    /// A reopen differs from creation in one load-bearing way: the branch is the thread's existing
+    /// history, so an existing branch is checked out as-is and never moved with `-B`. Only a branch
+    /// that no longer exists is created from the recorded base.
+    async fn reopen_worktree_inner(
+        &self,
+        request: WorktreeReopenRequest,
+    ) -> Result<WorktreeReopenOutcome, GitError> {
+        let _guard = self.locks.acquire(&request.project_id).await;
+        self.validate_roots()?;
+        validate_branch_name(&request.branch_name)?;
+        if let Some(base) = &request.base_branch {
+            validate_branch_name(base)?;
+        }
+
+        let repository_root = request.repository_root.canonicalize().map_err(|error| {
+            GitError::git_unavailable(format!(
+                "repository root is not usable: {} ({error})",
+                request.repository_root.display()
+            ))
+        })?;
+        if !crate::is_repository(&repository_root) {
+            return Err(GitError::git_unavailable(format!(
+                "project root is not a Git repository: {}",
+                repository_root.display()
+            )));
+        }
+        let common = common_dir(&repository_root)?;
+        // The leaf normally does not exist after a clean, so validate the managed location instead
+        // of canonicalizing the target itself.
+        let worktree_path = self.managed_target_guard(&request.worktree_path)?;
+        // Drop registrations for checkouts removed outside Braid before deciding what is present.
+        let _ = git_capture(&repository_root, &args(&["worktree", "prune"]));
+
+        let branch_exists = git_succeeds(
+            &repository_root,
+            &args(&[
+                "show-ref",
+                "--verify",
+                "--quiet",
+                &format!("refs/heads/{}", request.branch_name),
+            ]),
+        );
+        // Ground truth for the explicit response: was the existing branch already in the base?
+        // A branch that has to be recreated reports false because no prior work was integrated.
+        let branch_integrated = branch_exists
+            && request.base_branch.as_deref().is_some_and(|base| {
+                git_succeeds(
+                    &repository_root,
+                    &args(&["merge-base", "--is-ancestor", &request.branch_name, base]),
+                )
+            });
+
+        if let Ok(metadata) = std::fs::symlink_metadata(&worktree_path) {
+            if metadata.file_type().is_symlink() {
+                return Err(GitError::forbidden(format!(
+                    "worktree path is a symbolic link: {}",
+                    worktree_path.display()
+                )));
+            }
+            if !metadata.is_dir() {
+                return Err(GitError::worktree_conflict(format!(
+                    "worktree path is not a directory: {}",
+                    worktree_path.display()
+                )));
+            }
+            // Adopt a checkout a previous attempt already created; a retry must not create a
+            // second registration or a second lock.
+            let existing_common = common_dir(&worktree_path).ok();
+            let existing_branch = checkout_branch(&worktree_path);
+            if existing_common.as_deref() == Some(common.as_path())
+                && existing_branch.as_deref() == Some(request.branch_name.as_str())
+            {
+                self.lock_checkout(
+                    &repository_root,
+                    &worktree_path,
+                    &braid_core::ports::worktree_lock_reason(&request.workspace_id),
+                )?;
+                self.remember_repository(&request.project_id, &repository_root);
+                return Ok(WorktreeReopenOutcome {
+                    branch_name: request.branch_name,
+                    worktree_path,
+                    branch_recreated: false,
+                    branch_integrated,
+                    created: false,
+                });
+            }
+            if existing_branch.is_some() {
+                return Err(GitError::worktree_conflict(format!(
+                    "worktree path is already a Git checkout: {}",
+                    worktree_path.display()
+                )));
+            }
+            let mut entries = std::fs::read_dir(&worktree_path)?;
+            if entries.next().is_some() {
+                return Err(GitError::worktree_conflict(format!(
+                    "worktree path is not empty: {}",
+                    worktree_path.display()
+                )));
+            }
+            std::fs::remove_dir(&worktree_path)?;
+            // A crashed add can leave a registration pointing at this now-removed empty leaf.
+            let _ = git_capture(&repository_root, &args(&["worktree", "prune"]));
+        }
+
+        let mut add = args(&["worktree", "add"]);
+        if branch_exists {
+            add.push(worktree_path.to_string_lossy().into_owned());
+            add.push(request.branch_name.clone());
+        } else {
+            let Some(base) = request.base_branch.as_deref() else {
+                return Err(GitError::validation(format!(
+                    "branch `{}` is missing and the workspace has no base branch",
+                    request.branch_name
+                )));
+            };
+            add.push("-b".to_owned());
+            add.push(request.branch_name.clone());
+            add.push(worktree_path.to_string_lossy().into_owned());
+            add.push(base.to_owned());
+        }
+        let output = git_capture(&repository_root, &add)?;
+        if !output.status.success() {
+            let message = git_failure_message(&add, &output);
+            if message.contains("already checked out")
+                || message.contains("is already used by worktree")
+                || message.contains("already registered")
+                || message.contains("is a missing but already registered")
+            {
+                return Err(GitError::worktree_conflict(message));
+            }
+            return Err(GitError::git_unavailable(message));
+        }
+        // Lock before announcing the checkout, exactly like creation.
+        if let Err(error) = self.lock_checkout(
+            &repository_root,
+            &worktree_path,
+            &braid_core::ports::worktree_lock_reason(&request.workspace_id),
+        ) {
+            let mut discard = args(&["worktree", "remove", "--force"]);
+            discard.push(worktree_path.to_string_lossy().into_owned());
+            let _ = git_capture(&repository_root, &discard);
+            return Err(error);
+        }
+        self.remember_repository(&request.project_id, &repository_root);
+
+        Ok(WorktreeReopenOutcome {
+            branch_name: request.branch_name,
+            worktree_path,
+            branch_recreated: !branch_exists,
+            branch_integrated,
+            created: true,
         })
     }
 
@@ -470,6 +709,13 @@ impl GitWorkspacePort for GitWorkspace {
         Ok(self.create_worktree_inner(request).await?)
     }
 
+    async fn reopen_worktree(
+        &self,
+        request: WorktreeReopenRequest,
+    ) -> Result<WorktreeReopenOutcome, PortError> {
+        Ok(self.reopen_worktree_inner(request).await?)
+    }
+
     async fn remove_worktree(
         &self,
         project_id: &str,
@@ -530,6 +776,18 @@ impl GitWorkspacePort for GitWorkspace {
 /// The question is answered from `git worktree list --porcelain` instead of the failure text of
 /// `git worktree lock`, because that text is localized by Git and would make the idempotent path
 /// depend on the operator's locale.
+fn checkout_branch(path: &Path) -> Option<String> {
+    if !path.join(".git").exists() {
+        return None;
+    }
+    let output = git_capture(path, &args(&["symbolic-ref", "--quiet", "--short", "HEAD"])).ok()?;
+    if !output.status.success() {
+        return None;
+    }
+    let branch = String::from_utf8_lossy(&output.stdout).trim().to_owned();
+    (!branch.is_empty()).then_some(branch)
+}
+
 fn checkout_is_locked(runner: &Path, worktree_path: &Path) -> Result<bool, GitError> {
     let listing = git_text(runner, &args(&["worktree", "list", "--porcelain"]))?;
     let target =

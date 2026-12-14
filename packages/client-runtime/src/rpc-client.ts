@@ -22,6 +22,7 @@ import type {
   UserMessage,
   WorkspaceCleanResult,
   WorkspaceMergeResult,
+  WorkspaceReopenResult,
 } from "@braid/protocol-ts";
 import { bindInstanceMethods } from "./bind-methods";
 import { isRecord } from "./record";
@@ -426,6 +427,17 @@ export class RpcClient {
       project_id: projectId,
       workspace_id: workspaceId,
       force,
+    });
+  }
+
+  /** Restores a cleaned workspace's checkout so the thread can continue. */
+  reopenWorkspace(
+    projectId: string,
+    workspaceId: string,
+  ): Promise<WorkspaceReopenResult> {
+    return this.request("workspace_reopen", {
+      project_id: projectId,
+      workspace_id: workspaceId,
     });
   }
 
