@@ -1,11 +1,19 @@
-import type { SubagentSummary, Workspace } from "@braid/protocol-ts";
+import type {
+  SubagentSummary,
+  ToolTodoItem,
+  Workspace,
+} from "@braid/protocol-ts";
 import {
+  CheckCircle2,
   ChevronDown,
   ChevronRight,
+  Circle,
   FileDiff,
   GitBranch,
   GitFork,
   Laptop,
+  ListTodo,
+  Loader2,
 } from "lucide-react";
 import { useState } from "react";
 import { CopyButton } from "@/components/agentic/copy-button";
@@ -42,6 +50,12 @@ export type SessionContextPanelProps = {
    * Repository row.
    */
   push?: SessionPushPreview | null;
+  /**
+   * Todo steps the conversation's planning tool last wrote; absent or empty
+   * hides the Tasks section, and a non-empty one keeps it for the rest of the
+   * session even after every step completed.
+   */
+  todos?: ToolTodoItem[] | null;
   /** Child runs the selected thread launched. */
   subagents: SubagentSummary[];
   /** Opens or focuses one child run in the right-hand workbench panel. */
@@ -91,6 +105,17 @@ function runningProgress(run: SubagentSummary): string | null {
   return progress ? progress : null;
 }
 
+/** Badge copy and tone of one todo step. */
+const TODO_STATUS_BADGE: Record<
+  ToolTodoItem["status"],
+  { label: string; tone: "neutral" | "info" | "success" }
+> = {
+  pending: { label: "pending", tone: "neutral" },
+  in_progress: { label: "in progress", tone: "info" },
+  completed: { label: "completed", tone: "success" },
+  unknown: { label: "unknown", tone: "neutral" },
+};
+
 function historyTime(run: SubagentSummary): number {
   return run.finished_at ?? run.started_at;
 }
@@ -104,10 +129,13 @@ function historyTime(run: SubagentSummary): number {
  * when nothing is left to push, folds the project's origin URL and the commits
  * the checkout would push behind a `Push Repository` disclosure, names the
  * bound checkout by its branch (or by the branch an isolated worktree grew
- * from), and surfaces the child runs: running ones stay listed while every
- * finished run folds into a collapsed `History (N)` disclosure. The card never
- * scrolls the conversation and never owns `data-primary-scroll`; only its
- * expanded history and commit list are bounded.
+ * from), keeps the conversation's current todo list in a read-only `Tasks`
+ * section (confirmed steps, a progress count and bar, hidden until the planning
+ * tool first writes one, bounded in height once long), and surfaces the child
+ * runs: running ones stay listed while every finished run folds into a
+ * collapsed `History (N)` disclosure. The card never scrolls the conversation
+ * and never owns `data-primary-scroll`; only its expanded history, commit list
+ * and task list are bounded.
  */
 export function SessionContextPanel({
   hostName,
@@ -117,6 +145,7 @@ export function SessionContextPanel({
   onOpenChanges,
   remoteUrl,
   push,
+  todos,
   subagents,
   onOpenSubagent,
 }: SessionContextPanelProps) {
@@ -159,6 +188,14 @@ export function SessionContextPanel({
         changes != null && push?.state === "ready" && push.ahead === 0
         ? { label: "Pushed", tone: "success" }
         : { label: "Committed", tone: "info" };
+  const taskSteps = todos ?? [];
+  const completedSteps = taskSteps.filter(
+    (step) => step.status === "completed",
+  ).length;
+  const tasksDone = taskSteps.length > 0 && completedSteps === taskSteps.length;
+  const taskPercent = taskSteps.length
+    ? Math.round((completedSteps / taskSteps.length) * 100)
+    : 0;
 
   return (
     <div
@@ -375,6 +412,85 @@ export function SessionContextPanel({
               {badge.label}
             </Badge>
           </div>
+        </div>
+      ) : null}
+
+      {taskSteps.length > 0 ? (
+        <div
+          className="border-t border-border"
+          data-testid="session-context-tasks"
+        >
+          <div className="flex min-w-0 items-center gap-1.5 px-2.5 pt-2 pb-1.5">
+            <ListTodo
+              aria-hidden="true"
+              className="size-3.5 shrink-0 text-muted-foreground"
+            />
+            <span className="text-xs font-semibold text-foreground">Tasks</span>
+            <span
+              data-testid="session-context-tasks-count"
+              className="ml-auto shrink-0 text-[0.7rem] text-muted-foreground tabular-nums"
+            >
+              {`${completedSteps}/${taskSteps.length}`}
+            </span>
+          </div>
+          <div className="mx-2.5 mb-1.5 h-[3px] overflow-hidden rounded-full bg-surface-muted">
+            <div
+              data-testid="session-context-tasks-progress"
+              className={cn(
+                "h-full rounded-full transition-[width] duration-200",
+                tasksDone ? "bg-success" : "bg-accent",
+              )}
+              style={{ width: `${taskPercent}%` }}
+            />
+          </div>
+          <ul
+            aria-label="Tasks"
+            data-testid="session-context-tasks-list"
+            className="max-h-[176px] overflow-y-auto overscroll-y-none px-1.5 pb-2"
+          >
+            {taskSteps.map((step, index) => {
+              const stepBadge = TODO_STATUS_BADGE[step.status];
+              return (
+                <li
+                  key={`${index}-${step.text}`}
+                  className="flex min-w-0 items-start gap-1.5 rounded-sm px-1 py-1"
+                >
+                  {step.status === "completed" ? (
+                    <CheckCircle2
+                      aria-hidden="true"
+                      className="mt-px size-3.5 shrink-0 text-success"
+                    />
+                  ) : step.status === "in_progress" ? (
+                    <Loader2
+                      aria-hidden="true"
+                      className="mt-px size-3.5 shrink-0 text-accent"
+                    />
+                  ) : (
+                    <Circle
+                      aria-hidden="true"
+                      className="mt-px size-3.5 shrink-0 text-muted-foreground/70"
+                    />
+                  )}
+                  <span
+                    className={cn(
+                      "min-w-0 flex-1 text-xs break-words",
+                      step.status === "completed"
+                        ? "text-muted-foreground line-through"
+                        : "text-foreground",
+                    )}
+                  >
+                    {step.text}
+                  </span>
+                  <Badge
+                    tone={stepBadge.tone}
+                    className="shrink-0 px-1 text-[0.575rem] leading-[13px]"
+                  >
+                    {stepBadge.label}
+                  </Badge>
+                </li>
+              );
+            })}
+          </ul>
         </div>
       ) : null}
 

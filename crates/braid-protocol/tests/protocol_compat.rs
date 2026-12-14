@@ -2540,6 +2540,35 @@ fn tool_metadata_supports_todos_compaction_skill_and_web_fetch() {
 }
 
 #[test]
+fn todo_steps_accept_provider_field_names() {
+    // The OpenCode adapter forwards the provider's `todos` metadata verbatim,
+    // where a step's label is `content`; without the alias the text would
+    // decode as empty and the Tasks card would render blank rows.
+    let metadata: ToolCallMetadata = serde_json::from_value(json!({
+        "todos": [
+            { "content": "Inspect the session card", "status": "completed" },
+            { "content": "Add the tasks block", "status": "in_progress" },
+            { "step": "Verify in the browser", "status": "pending" }
+        ]
+    }))
+    .expect("provider todo metadata must decode");
+    let texts: Vec<&str> = metadata
+        .todos
+        .iter()
+        .map(|todo| todo.text.as_str())
+        .collect();
+    assert_eq!(
+        texts,
+        [
+            "Inspect the session card",
+            "Add the tasks block",
+            "Verify in the browser"
+        ]
+    );
+    assert_eq!(metadata.todos[1].status, ToolTodoStatus::InProgress);
+}
+
+#[test]
 fn oversized_inline_input_marker_round_trips_on_the_wire() {
     // AC-002 counterexample: the truncation marker is explicit in the persisted field.
     let preview = "x".repeat(8 * 1024);

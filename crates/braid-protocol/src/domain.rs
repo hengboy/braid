@@ -610,6 +610,10 @@ pub struct ToolWebMetadata {
 #[serde(default)]
 #[ts(export_to = "../../packages/protocol-ts/src/domain.d.ts")]
 pub struct ToolTodoItem {
+    // Providers that name the field `content` or `step` are accepted, because
+    // the OpenCode adapter forwards the provider's own `todos` metadata
+    // unchanged; without the aliases the text decodes as empty.
+    #[serde(alias = "content", alias = "step")]
     pub text: String,
     pub status: ToolTodoStatus,
 }
