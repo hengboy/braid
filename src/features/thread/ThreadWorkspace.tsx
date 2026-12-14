@@ -902,6 +902,12 @@ export function ThreadWorkspace({
   const selectedItems = openSubagentId
     ? (subagentItemsByRun[openSubagentId] ?? [])
     : [];
+  // The timeline's 32px user-message rail renders only alongside committed
+  // turns, so the composer reserves that same gutter only then and stays flush
+  // with the message column in every other state.
+  const hasCommittedTurns = turns.some(
+    (turn) => turn.status !== "queued" && turn.rolled_back_at == null,
+  );
 
   const cancelCommand = (holdQueue: boolean) => {
     if (!activeTurn) {
@@ -1266,7 +1272,16 @@ export function ThreadWorkspace({
         </div>
 
         {!onOpenSubagent && openSubagentId ? null : (
-          <div className="shrink-0 px-3 pt-2 pb-3 sm:px-4">
+          <div
+            className={cn(
+              "shrink-0 px-3 pt-2 pb-3 sm:px-4",
+              hasCommittedTurns && "pl-[2.75rem] sm:pl-12",
+              // The session context column owns 256px on the right from the
+              // 720px container width up, so the composer keeps that space to
+              // stay centred on the message column rather than the full row.
+              "@min-[720px]:pr-[17rem]",
+            )}
+          >
             {pendingQuestions.length > 0 ? (
               <div ref={pendingQuestionContainerRef}>
                 {pendingQuestions.map((approval) => (
