@@ -640,18 +640,43 @@ describe("dynamic multi-tab right workbench integration", () => {
     expect(within(panel).queryByRole("button", { name: /back/i })).toBeNull();
     expect(panel.querySelector('[data-primary-scroll="true"]')).toBeNull();
 
-    // Open second subagent -> two concurrent subagent tabs.
+    // The wide session-context column yields to the open drawer: jsdom does not
+    // apply the container query, so the class tokens are the contract.
+    const contextColumn = card.parentElement;
+    expect(contextColumn).not.toBeNull();
+    expect(contextColumn?.className).toContain("@min-[720px]:hidden");
+    expect(contextColumn?.className).not.toContain("@min-[720px]:block");
+
+    // With the card hidden, a second tab opens through the timeline delegation row.
+    const subB = document.querySelector(
+      '[data-subagent-delegation="sub-b"]',
+    ) as HTMLElement | null;
+    expect(subB).not.toBeNull();
     await user.click(
-      within(card).getByRole("button", { name: /Check security/i }),
+      within(subB as HTMLElement).getByRole("button", {
+        name: "Expand delegation details",
+      }),
+    );
+    await user.click(
+      within(subB as HTMLElement).getByRole("button", { name: "Open trace" }),
     );
     expect(within(panel).getAllByRole("tab")).toHaveLength(2);
     expect(
       within(panel).getByRole("tab", { name: "Check security" }),
     ).toHaveAttribute("aria-selected", "true");
 
-    // Re-clicking first subagent in the session card reuses and activates its existing tab (still 2 tabs).
+    // Re-activating the first subagent from its timeline row reuses the tab (still 2 tabs).
+    const subA = document.querySelector(
+      '[data-subagent-delegation="sub-a"]',
+    ) as HTMLElement | null;
+    expect(subA).not.toBeNull();
     await user.click(
-      within(card).getByRole("button", { name: /Audit routes/i }),
+      within(subA as HTMLElement).getByRole("button", {
+        name: "Expand delegation details",
+      }),
+    );
+    await user.click(
+      within(subA as HTMLElement).getByRole("button", { name: "Open trace" }),
     );
     expect(within(panel).getAllByRole("tab")).toHaveLength(2);
     expect(

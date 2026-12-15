@@ -768,18 +768,18 @@ export function SessionContextPanel({
                   onClick={() => setHistoryOpen((open) => !open)}
                   className="flex w-full cursor-pointer items-center gap-1.5 px-2.5 py-1.5 text-left text-xs text-muted-foreground transition-colors hover:bg-surface-muted hover:text-foreground focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-focus"
                 >
+                  History ({history.length})
                   {historyOpen ? (
                     <ChevronDown
                       aria-hidden="true"
-                      className="size-3 shrink-0"
+                      className="ml-auto size-3 shrink-0"
                     />
                   ) : (
                     <ChevronRight
                       aria-hidden="true"
-                      className="size-3 shrink-0"
+                      className="ml-auto size-3 shrink-0"
                     />
                   )}
-                  History ({history.length})
                 </button>
                 {historyOpen ? (
                   <ul

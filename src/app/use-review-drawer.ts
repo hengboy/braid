@@ -8,7 +8,7 @@ import type {
   ToolCallProgress,
   Workspace,
 } from "@braid/protocol-ts";
-import { useCallback, useMemo, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import {
   attachmentTabId,
   backgroundTaskTabId,
@@ -30,6 +30,41 @@ import {
   upsertTab,
   type WorkbenchTab,
 } from "../features/review";
+
+/**
+ * The drawer is sized against the horizontal area left of it (the group minus
+ * the sidebar), so a wide sidebar cannot squeeze the "60%" target: these
+ * percentages are converted to group percentages by `drawerGroupPercent`.
+ */
+export const DRAWER_WIDE_REGION_PERCENT = 60;
+export const DRAWER_COMPACT_REGION_PERCENT = 30;
+export const DRAWER_MIN_REGION_PERCENT = 30;
+export const DRAWER_MAX_REGION_PERCENT = 70;
+
+/**
+ * Converts a percentage of the region right of the sidebar into a percentage
+ * of the whole resize group. Returns null when the group or region has no
+ * usable extent, so the caller can keep its static fallback.
+ */
+export function drawerGroupPercent(
+  regionPercent: number,
+  groupWidth: number,
+  sidebarWidth: number,
+): number | null {
+  if (!Number.isFinite(groupWidth) || groupWidth <= 0) {
+    return null;
+  }
+  const sidebar = Math.min(groupWidth, Math.max(0, sidebarWidth));
+  const region = groupWidth - sidebar;
+  if (region <= 0) {
+    return null;
+  }
+  const percent = (regionPercent * region) / groupWidth;
+  if (!Number.isFinite(percent) || percent <= 0) {
+    return null;
+  }
+  return Math.min(100, percent);
+}
 
 type DrawerClient = {
   hostId?: string;
@@ -111,17 +146,16 @@ export function useReviewDrawer(input: {
   selectedProjectId: string | null;
   workspace: Workspace | null | undefined;
   knownProjects: Project[];
-  defaultDrawerPercent: number;
-  expandedDrawerPercent: number;
+  /** Converts a percentage of the region right of the sidebar to a group size. */
+  drawerSizeForRegion: (regionPercent: number) => string | null;
   drawerPanelRef: {
     current?: { resize: (size: string) => void } | null;
   };
 }): ReviewDrawer {
   const {
     client,
-    defaultDrawerPercent,
     drawerPanelRef,
-    expandedDrawerPercent,
+    drawerSizeForRegion,
     knownProjects,
     selectedProjectId,
     selectedThread,
@@ -162,6 +196,39 @@ export function useReviewDrawer(input: {
 
   const drawerOpen = tabs.length > 0;
   const drawerTargetVisible = toolPage === null && drawerOpen;
+
+  // Every false→true transition of drawer visibility opens the drawer wide.
+  // The Panel unmounts whenever the drawer is hidden — with the last tab, or
+  // while a host tool page covers the workspace — so the transition also
+  // restores the toggle's expanded state. Its percentage default is normalized
+  // against the other panels when it mounts, so a group-relative resize after
+  // the layout settles is what actually puts it at the region's 60%; the ref
+  // keeps the latest converter without re-running this on sidebar changes.
+  const drawerSizeRef = useRef(drawerSizeForRegion);
+  useEffect(() => {
+    drawerSizeRef.current = drawerSizeForRegion;
+  }, [drawerSizeForRegion]);
+  useEffect(() => {
+    if (!drawerTargetVisible) {
+      return;
+    }
+    setDrawerExpanded(true);
+    if (typeof window.requestAnimationFrame !== "function") {
+      return;
+    }
+    const frame = window.requestAnimationFrame(() => {
+      const target = drawerSizeRef.current(DRAWER_WIDE_REGION_PERCENT);
+      if (!target) {
+        return;
+      }
+      try {
+        drawerPanelRef.current?.resize(target);
+      } catch {
+        // A host without a settled group layout keeps the panel's default.
+      }
+    });
+    return () => window.cancelAnimationFrame(frame);
+  }, [drawerTargetVisible, drawerPanelRef]);
 
   const drawerFilesRoot = hasRealProject
     ? workspace?.worktree_path ||
@@ -493,12 +560,15 @@ export function useReviewDrawer(input: {
   const toggleDrawerWidth = useCallback(() => {
     setDrawerExpanded((current) => {
       const next = !current;
+      const regionPercent = next
+        ? DRAWER_WIDE_REGION_PERCENT
+        : DRAWER_COMPACT_REGION_PERCENT;
       drawerPanelRef.current?.resize(
-        `${next ? expandedDrawerPercent : defaultDrawerPercent}%`,
+        drawerSizeForRegion(regionPercent) ?? `${regionPercent}%`,
       );
       return next;
     });
-  }, [defaultDrawerPercent, drawerPanelRef, expandedDrawerPercent]);
+  }, [drawerPanelRef, drawerSizeForRegion]);
 
   const diffActive = drawerTargetVisible && activeTab?.kind === "diff";
   const filesActive = drawerTargetVisible && activeTab?.kind === "files";

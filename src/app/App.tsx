@@ -123,7 +123,13 @@ import {
   useSidebarWorkspaces,
 } from "./use-host-projections";
 import { useProjectActions } from "./use-project-actions";
-import { useReviewDrawer } from "./use-review-drawer";
+import {
+  DRAWER_MAX_REGION_PERCENT,
+  DRAWER_MIN_REGION_PERCENT,
+  DRAWER_WIDE_REGION_PERCENT,
+  drawerGroupPercent,
+  useReviewDrawer,
+} from "./use-review-drawer";
 import { useThreadArrangements } from "./use-thread-arrangements";
 import { useThreadNavigation } from "./use-thread-navigation";
 import { useTrayMenu } from "./use-tray-menu";
@@ -316,8 +322,6 @@ const DEFAULT_SIDEBAR_PERCENT = 19;
 const MIN_SIDEBAR_WIDTH = 240;
 const MAX_SIDEBAR_WIDTH = 480;
 const DEFAULT_WORKSPACE_PERCENT = 76;
-const DEFAULT_DRAWER_PERCENT = 30;
-const DRAWER_EXPANDED_PERCENT = 60;
 
 function clampSidebarWidth(width: number): number {
   return Math.min(
@@ -704,6 +708,33 @@ export function App({ client, manager }: AppProps) {
   const sidebarWidth = preferences.layout?.sidebarWidth;
   const sidebarPercent = preferences.layout?.sidebarPercent;
 
+  // react-resizable-panels sizes are percentages of the whole group, so the
+  // region right of the sidebar is converted back to a group size here; a
+  // hidden sidebar contributes no pixels.
+  const drawerSizeForRegion = useCallback(
+    (regionPercent: number): string | null => {
+      const groupWidth =
+        groupElementRef.current?.getBoundingClientRect().width ?? 0;
+      const panelPixels = sidebarPanelRef.current?.getSize()?.inPixels;
+      const sidebarPixels = sidebarVisible
+        ? panelPixels !== undefined && panelPixels > 0
+          ? panelPixels
+          : (sidebarWidth ??
+            (groupWidth * (sidebarPercent ?? DEFAULT_SIDEBAR_PERCENT)) / 100)
+        : 0;
+      const percent = drawerGroupPercent(
+        regionPercent,
+        groupWidth,
+        sidebarPixels,
+      );
+      if (percent === null) {
+        return null;
+      }
+      return `${Math.round(percent * 100) / 100}%`;
+    },
+    [sidebarPercent, sidebarVisible, sidebarWidth],
+  );
+
   const {
     projectsQuery,
     threadsQuery,
@@ -952,8 +983,7 @@ export function App({ client, manager }: AppProps) {
     selectedProjectId,
     workspace,
     knownProjects,
-    defaultDrawerPercent: DEFAULT_DRAWER_PERCENT,
-    expandedDrawerPercent: DRAWER_EXPANDED_PERCENT,
+    drawerSizeForRegion,
     drawerPanelRef,
   });
 
@@ -2053,6 +2083,7 @@ export function App({ client, manager }: AppProps) {
         onOpenFork={openForkThread}
         reviewOpen={diffActive}
         onToggleReview={toggleReviewTab}
+        drawerOpen={drawerTargetVisible}
         filesOpen={filesActive}
         onToggleFiles={toggleFilesTab}
         projectId={headerProject?.projectId}
@@ -2402,7 +2433,11 @@ export function App({ client, manager }: AppProps) {
           ) : null}
           <Panel
             id="workspace"
-            minSize="30%"
+            minSize={
+              drawerBody
+                ? (drawerSizeForRegion(DRAWER_MIN_REGION_PERCENT) ?? "30%")
+                : "30%"
+            }
             defaultSize={`${DEFAULT_WORKSPACE_PERCENT}%`}
           >
             {workspaceBody}
@@ -2413,9 +2448,15 @@ export function App({ client, manager }: AppProps) {
               <Panel
                 id="review"
                 panelRef={drawerPanelRef}
-                minSize="15%"
-                maxSize={`${DRAWER_EXPANDED_PERCENT}%`}
-                defaultSize={`${DEFAULT_DRAWER_PERCENT}%`}
+                minSize={
+                  drawerSizeForRegion(DRAWER_MIN_REGION_PERCENT) ?? "30%"
+                }
+                maxSize={
+                  drawerSizeForRegion(DRAWER_MAX_REGION_PERCENT) ?? "70%"
+                }
+                defaultSize={
+                  drawerSizeForRegion(DRAWER_WIDE_REGION_PERCENT) ?? "60%"
+                }
               >
                 {drawerBody}
               </Panel>

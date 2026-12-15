@@ -1161,15 +1161,15 @@ describe("WorkbenchPanel width and file-search wiring", () => {
     const panel = await screen.findByRole("region", {
       name: "Workbench panel",
     });
-    expect(panel).toHaveAttribute("data-width", "compact");
-    await user.click(
-      within(panel).getByRole("button", { name: "Expand panel" }),
-    );
     expect(panel).toHaveAttribute("data-width", "expanded");
     await user.click(
       within(panel).getByRole("button", { name: "Restore panel" }),
     );
     expect(panel).toHaveAttribute("data-width", "compact");
+    await user.click(
+      within(panel).getByRole("button", { name: "Expand panel" }),
+    );
+    expect(panel).toHaveAttribute("data-width", "expanded");
   });
 
   it("draft searchProjectFiles wiring", async () => {
