@@ -1,5 +1,65 @@
 use super::*;
 
+/// Why an active turn was interrupted; chooses the system-activity copy and payload reason.
+#[derive(Clone, Copy)]
+enum TurnInterruptReason {
+    UserStopped,
+    RestartActive,
+}
+
+impl TurnInterruptReason {
+    fn as_str(self) -> &'static str {
+        match self {
+            Self::UserStopped => "turn_cancelled",
+            Self::RestartActive => "restart_active",
+        }
+    }
+
+    fn summary_prefix(self) -> &'static str {
+        match self {
+            Self::UserStopped => "Turn stopped by user",
+            Self::RestartActive => "Turn interrupted to run the next message",
+        }
+    }
+}
+
+/// System timeline notice for an active turn stopped by its operator or superseded by a restart.
+///
+/// The activity stays bound to the interrupted turn so the timeline renders it at that turn's
+/// bottom, and its payload carries the closed child runs the same transaction cancelled.
+fn turn_interrupt_activity(
+    thread_id: &str,
+    turn_id: &str,
+    closed_runs: &[SubagentRun],
+    reason: TurnInterruptReason,
+    now: i64,
+) -> Activity {
+    let stopped = closed_runs.len();
+    let prefix = reason.summary_prefix();
+    let summary = match stopped {
+        0 => format!("{prefix}."),
+        1 => format!("{prefix}; stopped 1 running subagent."),
+        count => format!("{prefix}; stopped {count} running subagents."),
+    };
+    let stopped_subagent_ids: Vec<&str> = closed_runs
+        .iter()
+        .map(|run| run.subagent_id.as_str())
+        .collect();
+    Activity {
+        activity_id: uuid::Uuid::now_v7().to_string(),
+        thread_id: thread_id.to_owned(),
+        turn_id: Some(turn_id.to_owned()),
+        kind: ActivityKind::System,
+        summary,
+        payload: json!({
+            "reason": reason.as_str(),
+            "stopped_subagents": stopped,
+            "stopped_subagent_ids": stopped_subagent_ids,
+        }),
+        created_at: now,
+    }
+}
+
 impl Actor {
     /// Generate the portable handoff for a cross-provider message before its transaction opens.
     ///
@@ -634,6 +694,13 @@ impl Actor {
                 now,
             )
             .await?;
+            let activity = turn_interrupt_activity(
+                thread_id,
+                turn_id,
+                &closed_children,
+                TurnInterruptReason::UserStopped,
+                now,
+            );
             for run in closed_children {
                 outcome.events.push((
                     "subagent_completed",
@@ -643,6 +710,9 @@ impl Actor {
                     },
                 ));
             }
+            outcome
+                .events
+                .push(("activity", ServerEvent::Activity { activity }));
 
             let mut dequeued = None;
             if !hold_queue {
@@ -1387,6 +1457,13 @@ impl Actor {
             now,
         )
         .await?;
+        let activity = turn_interrupt_activity(
+            thread_id,
+            &target.turn_id,
+            &closed_children,
+            TurnInterruptReason::RestartActive,
+            now,
+        );
         outcome
             .events
             .push(("turn_updated", ServerEvent::TurnUpdated { turn: cancelled }));
@@ -1399,6 +1476,9 @@ impl Actor {
                 },
             ));
         }
+        outcome
+            .events
+            .push(("activity", ServerEvent::Activity { activity }));
         for approval in &approvals {
             outcome.events.push((
                 "approval_resolved",
@@ -1412,5 +1492,86 @@ impl Actor {
             cancelled_approvals: approvals,
         });
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn child(id: &str) -> SubagentRun {
+        SubagentRun {
+            subagent_id: id.to_owned(),
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn turn_interrupt_activity_words_zero_one_and_many_stopped_subagents() {
+        let stopped = turn_interrupt_activity(
+            "thread-1",
+            "turn-1",
+            &[],
+            TurnInterruptReason::UserStopped,
+            7,
+        );
+        assert!(matches!(stopped.kind, ActivityKind::System));
+        assert_eq!(stopped.turn_id.as_deref(), Some("turn-1"));
+        assert_eq!(stopped.created_at, 7);
+        assert_eq!(stopped.summary, "Turn stopped by user.");
+        assert_eq!(
+            stopped.payload,
+            json!({
+                "reason": "turn_cancelled",
+                "stopped_subagents": 0,
+                "stopped_subagent_ids": [],
+            })
+        );
+
+        let one = turn_interrupt_activity(
+            "thread-1",
+            "turn-1",
+            &[child("ses_a")],
+            TurnInterruptReason::UserStopped,
+            8,
+        );
+        assert_eq!(
+            one.summary,
+            "Turn stopped by user; stopped 1 running subagent."
+        );
+        assert_eq!(one.payload["stopped_subagents"], json!(1));
+        assert_eq!(one.payload["stopped_subagent_ids"], json!(["ses_a"]));
+
+        let many = turn_interrupt_activity(
+            "thread-1",
+            "turn-2",
+            &[child("ses_a"), child("ses_b")],
+            TurnInterruptReason::RestartActive,
+            9,
+        );
+        assert_eq!(
+            many.summary,
+            "Turn interrupted to run the next message; stopped 2 running subagents."
+        );
+        assert_eq!(
+            many.payload,
+            json!({
+                "reason": "restart_active",
+                "stopped_subagents": 2,
+                "stopped_subagent_ids": ["ses_a", "ses_b"],
+            })
+        );
+
+        let restart_without_children = turn_interrupt_activity(
+            "thread-1",
+            "turn-3",
+            &[],
+            TurnInterruptReason::RestartActive,
+            10,
+        );
+        assert_eq!(
+            restart_without_children.summary,
+            "Turn interrupted to run the next message."
+        );
     }
 }

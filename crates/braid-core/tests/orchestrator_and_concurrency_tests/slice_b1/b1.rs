@@ -2403,6 +2403,31 @@ async fn b1_promote_restart_active_snapshots_outputs_and_cancels_approvals() {
     );
     assert_eq!(completed[0]["run"]["subagent_id"], json!("child-restart"));
     assert_eq!(completed[0]["run"]["status"], json!("cancelled"));
+    let activities = committed_payloads(&rig.storage, &rig.tid, "activity").await;
+    let restart_activities: Vec<&Value> = activities
+        .iter()
+        .filter(|event| event["activity"]["payload"]["reason"] == json!("restart_active"))
+        .collect();
+    assert_eq!(
+        restart_activities.len(),
+        1,
+        "RestartActive commits one system activity for the interrupted turn: {activities:?}"
+    );
+    let activity = &restart_activities[0]["activity"];
+    assert_eq!(activity["kind"], json!("system"));
+    assert_eq!(activity["turn_id"], json!(first_id));
+    assert_eq!(
+        activity["summary"],
+        json!("Turn interrupted to run the next message; stopped 1 running subagent.")
+    );
+    assert_eq!(
+        activity["payload"],
+        json!({
+            "reason": "restart_active",
+            "stopped_subagents": 1,
+            "stopped_subagent_ids": ["child-restart"],
+        })
+    );
     assert!(wait_status(&rig.storage, "r-snap-q1", TurnStatus::Completed).await);
     rig.handle.shutdown().await;
 }

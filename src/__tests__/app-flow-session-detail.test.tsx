@@ -1084,6 +1084,124 @@ describe("session detail work log and tool evidence", () => {
       "unassigned activity precedes the later turn",
     ).toBe(true);
   });
+
+  it("renders a RestartActive system notice at the bottom of the interrupted turn before the next turn", async () => {
+    const client = createFakeClient();
+    client.store.setHostDescriptor(client.hostId, hostDescriptor());
+    const stopped = persistedTurn({
+      turn_id: "turn-stopped",
+      created_at: 10,
+      finished_at: 20,
+      status: "cancelled",
+      user_message: { text: "interrupted prompt", attachments: [] },
+      assistant_message: "partial work before restart",
+    });
+    const next = persistedTurn({
+      turn_id: "turn-next",
+      ordinal: 2,
+      created_at: 30,
+      user_message: { text: "next prompt", attachments: [] },
+      assistant_message: "next done",
+    });
+    seedThread(client, { title: "Restart notice" }, { turns: [stopped, next] });
+    client.http.listThreads.mockResolvedValue([
+      thread({ title: "Restart notice" }),
+    ]);
+    renderApp(client);
+    await openThread("Restart notice");
+    expect(await screen.findByText("interrupted prompt")).toBeInTheDocument();
+
+    const summary =
+      "Turn interrupted to run the next message; stopped 2 running subagents.";
+    act(() => {
+      client.emit({
+        seq: 20,
+        stream_id: "thread:thread-1",
+        event: {
+          type: "activity",
+          activity: {
+            activity_id: "act-restart",
+            thread_id: "thread-1",
+            turn_id: "turn-stopped",
+            kind: "system",
+            summary,
+            payload: {
+              reason: "restart_active",
+              stopped_subagents: 2,
+              stopped_subagent_ids: ["ses_a", "ses_b"],
+            },
+            created_at: 21,
+          },
+        },
+      });
+    });
+
+    const notice = await screen.findByText(summary);
+    const stoppedRoot = turnRoot("turn-stopped");
+    const nextRoot = turnRoot("turn-next");
+    expect(stoppedRoot.contains(notice)).toBe(true);
+    expect(nextRoot.contains(notice)).toBe(false);
+    expect(
+      precedes(
+        within(stoppedRoot).getByText(/partial work before restart/),
+        notice,
+      ),
+      "the notice sits at the bottom of the interrupted turn after its output",
+    ).toBe(true);
+    expect(
+      precedes(stoppedRoot, nextRoot),
+      "the notice precedes the replacement turn",
+    ).toBe(true);
+  });
+
+  it("renders a stop notice for a cancelled turn without any assistant output", async () => {
+    const client = createFakeClient();
+    client.store.setHostDescriptor(client.hostId, hostDescriptor());
+    const stopped = persistedTurn({
+      turn_id: "turn-silent-stop",
+      created_at: 10,
+      finished_at: 20,
+      status: "cancelled",
+      user_message: { text: "stopped before output", attachments: [] },
+      assistant_message: "",
+    });
+    seedThread(client, { title: "Silent cancel" }, { turns: [stopped] });
+    client.http.listThreads.mockResolvedValue([
+      thread({ title: "Silent cancel" }),
+    ]);
+    renderApp(client);
+    await openThread("Silent cancel");
+    expect(
+      await screen.findByText("stopped before output"),
+    ).toBeInTheDocument();
+
+    const summary = "Turn stopped by user.";
+    act(() => {
+      client.emit({
+        seq: 20,
+        stream_id: "thread:thread-1",
+        event: {
+          type: "activity",
+          activity: {
+            activity_id: "act-silent-stop",
+            thread_id: "thread-1",
+            turn_id: "turn-silent-stop",
+            kind: "system",
+            summary,
+            payload: {
+              reason: "turn_cancelled",
+              stopped_subagents: 0,
+              stopped_subagent_ids: [],
+            },
+            created_at: 21,
+          },
+        },
+      });
+    });
+
+    const notice = await screen.findByText(summary);
+    expect(turnRoot("turn-silent-stop").contains(notice)).toBe(true);
+  });
 });
 
 describe("session detail live state and assistant output", () => {

@@ -2045,6 +2045,28 @@ async fn cancelling_a_turn_closes_its_nonterminal_subagent_runs() {
     assert_eq!(completed[0]["run"]["subagent_id"], json!(CHILD_ID));
     assert!(!completed[0]["run"]["finished_at"].is_null());
 
+    let activities = committed_payloads(&rig.storage, &rig.thread_id, "activity").await;
+    assert_eq!(
+        activities.len(),
+        1,
+        "the cancel commits one system activity for the stopped turn"
+    );
+    let activity = &activities[0]["activity"];
+    assert_eq!(activity["kind"], json!("system"));
+    assert_eq!(activity["turn_id"], json!(turn_id));
+    assert_eq!(
+        activity["summary"],
+        json!("Turn stopped by user; stopped 1 running subagent.")
+    );
+    assert_eq!(
+        activity["payload"],
+        json!({
+            "reason": "turn_cancelled",
+            "stopped_subagents": 1,
+            "stopped_subagent_ids": [CHILD_ID],
+        })
+    );
+
     let snapshot = rig
         .storage
         .list_subagent_summaries(&rig.thread_id)
@@ -2055,6 +2077,55 @@ async fn cancelling_a_turn_closes_its_nonterminal_subagent_runs() {
             .iter()
             .all(|summary| summary.status != SubagentStatus::Running),
         "a fresh snapshot no longer reports the cancelled run as running: {snapshot:?}"
+    );
+    rig.handle.shutdown().await;
+}
+
+#[tokio::test]
+async fn cancelling_a_turn_without_subagents_records_a_system_activity() {
+    let script = MockTurnScript {
+        hold_until_cancel: true,
+        ..Default::default()
+    };
+    let rig = Rig::new(caps(false, false, false), Some(script)).await;
+    let submitted = rig.send("cancel-no-children", "work").await;
+    assert_eq!(submitted.status, CommandStatus::Accepted, "{submitted:?}");
+    let turn_id = submitted.data["turn_id"]
+        .as_str()
+        .expect("turn id")
+        .to_owned();
+    assert!(rig.status(&turn_id, TurnStatus::Running).await);
+
+    let cancelled = rig
+        .submit(
+            "cancel-no-children-turn",
+            Command::TurnCancel {
+                thread_id: rig.tid.clone(),
+                turn_id: turn_id.clone(),
+                hold_queue: false,
+            },
+        )
+        .await;
+    assert_eq!(cancelled.status, CommandStatus::Accepted, "{cancelled:?}");
+    assert!(rig.status(&turn_id, TurnStatus::Cancelled).await);
+
+    let activities = committed_payloads(&rig.storage, &rig.tid, "activity").await;
+    assert_eq!(
+        activities.len(),
+        1,
+        "a cancel without children still records one system activity"
+    );
+    let activity = &activities[0]["activity"];
+    assert_eq!(activity["kind"], json!("system"));
+    assert_eq!(activity["turn_id"], json!(turn_id));
+    assert_eq!(activity["summary"], json!("Turn stopped by user."));
+    assert_eq!(
+        activity["payload"],
+        json!({
+            "reason": "turn_cancelled",
+            "stopped_subagents": 0,
+            "stopped_subagent_ids": [],
+        })
     );
     rig.handle.shutdown().await;
 }
