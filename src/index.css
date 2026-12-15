@@ -390,27 +390,33 @@
     }
   }
 
+  /*
+   * Live thinking / working label shimmer. The background tile is 125% of the
+   * label so one 250% → -250% position sweep moves the pattern exactly one
+   * period: the loop wraps with zero phase jump, and the highlight band is
+   * always partially over the text instead of pausing between passes.
+   */
   @keyframes braid-shimmer-sweep {
     0% {
-      background-position: 180% 50%;
+      background-position: 250% 50%;
     }
     100% {
-      background-position: -80% 50%;
+      background-position: -250% 50%;
     }
   }
 
   .braid-thinking-shimmer {
     background-image: linear-gradient(
       110deg,
-      var(--color-muted-foreground) 35%,
+      var(--color-muted-foreground) 30%,
       var(--color-foreground) 50%,
-      var(--color-muted-foreground) 65%
+      var(--color-muted-foreground) 70%
     );
-    background-size: 260% 100%;
+    background-size: 125% 100%;
     -webkit-background-clip: text;
     background-clip: text;
     color: transparent;
-    animation: braid-shimmer-sweep 2.2s linear infinite;
+    animation: braid-shimmer-sweep 2.6s linear infinite;
   }
 
   @media (prefers-reduced-motion: reduce) {
