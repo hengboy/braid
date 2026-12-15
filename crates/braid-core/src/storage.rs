@@ -803,8 +803,8 @@ impl Storage {
         Ok(referenced)
     }
 
-    /// Delete blob files whose digest no attachment row, no persisted assistant answer and no
-    /// persisted tool-call output addresses.
+    /// Delete blob files whose digest no attachment row, no persisted assistant answer, no
+    /// persisted tool-call output and no background task output addresses.
     ///
     /// While a turn is still live, output it spilled to a blob has no row to reference it yet, so a
     /// blob modified inside the grace window is kept; once no turn can be writing spill output, any
@@ -831,6 +831,15 @@ impl Storage {
             .await?;
         for row in &answers {
             referenced.insert(row.try_get::<String, _>("assistant_blob_sha256")?);
+        }
+        let background_outputs = self
+            .fetch_all_read(sqlx::query(
+                "SELECT DISTINCT output_blob_sha256 FROM proj_background_tasks \
+                 WHERE output_blob_sha256 IS NOT NULL",
+            ))
+            .await?;
+        for row in &background_outputs {
+            referenced.insert(row.try_get::<String, _>("output_blob_sha256")?);
         }
         let tool_calls = self
             .fetch_all_read(sqlx::query(

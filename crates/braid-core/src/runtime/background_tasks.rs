@@ -1,20 +1,17 @@
-//! Classification and bounded projection of long-running work as background tasks.
+//! Classification and bounded projection of background work as background tasks.
 //!
 //! A provider only reports tool calls and, sometimes, its own background jobs; whether a call is a
-//! delegated CLI, a script, a verification gate or just a command that has been running for a while
+//! delegated CLI, a local service or a command the provider explicitly started in the background
 //! is decided here, once, from the shared [`ToolCallCategory`] vocabulary and the structured input.
 //! The module never guesses from text outside a command tool, and every persisted string is bounded
 //! before it can reach SQLite or the wire.
 
 use braid_protocol::domain::{
-    BackgroundTaskKind, BackgroundTaskStatus, ToolCallCategory, ToolCallProgress, ToolCallStatus,
+    BackgroundTaskKind, BackgroundTaskStatus, ToolCallCategory, ToolCallStatus,
 };
 use serde_json::Value;
 
 use crate::runtime::tool_activity;
-
-/// A command that has run this long is promoted even when no specific rule matched it.
-pub const LONG_RUNNING_THRESHOLD_MS: i64 = 5_000;
 
 /// Bytes of tool output kept inline in a background task summary.
 pub const INLINE_OUTPUT_CAP_BYTES: usize = 16 * 1024;
@@ -71,7 +68,7 @@ pub fn classify_tool_call(name: &str, input: &Value) -> Option<TaskCandidate> {
         Some((kind, title)) => Some(task_candidate(kind, title, None, &facts)),
         None if facts.run_in_background => Some(task_candidate(
             BackgroundTaskKind::ProviderJob,
-            &derived_title(&facts.command),
+            &shell_title(&executable),
             Some("Background"),
             &facts,
         )),
@@ -79,42 +76,13 @@ pub fn classify_tool_call(name: &str, input: &Value) -> Option<TaskCandidate> {
     }
 }
 
-/// Build the promotion candidate for a command that crossed the long-running threshold.
-///
-/// A call that already matched a specific rule keeps its own classification: the caller only asks
-/// for this candidate when no row exists yet, and a non-command category is never promoted.
-pub fn long_running_candidate(progress: &ToolCallProgress) -> Option<TaskCandidate> {
-    if progress.category != Some(ToolCallCategory::Command) {
-        return None;
+/// Semantic title of an explicitly backgrounded plain command, named by its executable.
+fn shell_title(executable: &str) -> String {
+    if executable.is_empty() {
+        "Shell".to_owned()
+    } else {
+        format!("Shell · {executable}")
     }
-    let title = progress
-        .title
-        .as_deref()
-        .map(str::trim)
-        .filter(|title| !title.is_empty())
-        .map(bounded_title)
-        .or_else(|| {
-            progress
-                .input
-                .as_deref()
-                .map(str::trim)
-                .filter(|command| !command.is_empty())
-                .map(derived_title)
-        })
-        .or_else(|| {
-            let name = progress.name.trim();
-            (!name.is_empty()).then(|| bounded_title(name))
-        })?;
-    Some(TaskCandidate {
-        kind: BackgroundTaskKind::LongRunningCommand,
-        badge: Some("Shell".to_owned()),
-        title,
-        command: progress
-            .input
-            .as_deref()
-            .map(|command| bounded_command(command).0),
-        cwd: None,
-    })
 }
 
 /// Build the title of a provider-reported background job.
@@ -131,11 +99,6 @@ pub fn job_title(title: Option<&str>, command: Option<&str>) -> String {
                 .map(derived_title)
         })
         .unwrap_or_else(|| "Background job".to_owned())
-}
-
-/// Whether `started_at` has reached the long-running threshold by `now`.
-pub fn is_long_running(started_at: Option<i64>, now: i64) -> bool {
-    started_at.is_some_and(|started| now.saturating_sub(started) >= LONG_RUNNING_THRESHOLD_MS)
 }
 
 /// Project a tool status onto the background task lifecycle.
@@ -216,8 +179,7 @@ fn task_candidate(
     }
 }
 
-/// The specific family a core command belongs to, or `None` when only the long-running fallback
-/// could apply.
+/// The specific family a core command belongs to, or `None` when no specific rule applies.
 fn specific_class(
     first_word: &str,
     executable: &str,
@@ -229,18 +191,7 @@ fn specific_class(
     if let Some(title) = local_service(first_word, executable, args) {
         return Some((BackgroundTaskKind::LocalService, title));
     }
-    if let Some(title) = verification(executable, args) {
-        return Some((BackgroundTaskKind::Verification, title));
-    }
-    if is_relative_shell_script(first_word) {
-        return Some((BackgroundTaskKind::Script, "Script · sh"));
-    }
-    script(executable, args).map(|title| (BackgroundTaskKind::Script, title))
-}
-
-/// Whether a command directly executes a relative `.sh` script such as `./scripts/build.sh`.
-fn is_relative_shell_script(word: &str) -> bool {
-    word.starts_with("./") && word.ends_with(".sh")
+    None
 }
 
 fn cli_delegation(executable: &str, args: &[String]) -> Option<&'static str> {
@@ -466,48 +417,8 @@ fn local_infrastructure(executable: &str, args: &[String]) -> Option<&'static st
     }
 }
 
-fn verification(executable: &str, args: &[String]) -> Option<&'static str> {
-    let first = args.first().map(String::as_str);
-    match executable {
-        "cargo" if matches!(first, Some("test" | "build" | "check" | "clippy" | "bench")) => {
-            Some("Verify · cargo")
-        }
-        "pnpm" | "npm" | "yarn" | "bun"
-            if matches!(
-                first,
-                Some("test" | "build" | "verify" | "lint" | "typecheck" | "check" | "e2e")
-            ) =>
-        {
-            Some("Verify · pkg")
-        }
-        "pytest" | "vitest" | "jest" | "playwright" => Some("Verify · build"),
-        "go" if matches!(first, Some("test" | "build")) => Some("Verify · build"),
-        "make" | "cmake" | "mvn" | "gradle" | "gradlew" => Some("Verify · build"),
-        "docker" if first == Some("build") => Some("Verify · build"),
-        _ => None,
-    }
-}
-
-fn script(executable: &str, args: &[String]) -> Option<&'static str> {
-    match executable {
-        "python" | "python3" if !has_flag(args, &["--version", "-V"]) => Some("Script · py"),
-        "uv" | "poetry" if args.first().map(String::as_str) == Some("run") => Some("Script · py"),
-        "node" | "bun" | "tsx" | "ts-node" | "tsnode" | "deno" if !pure_version(args) => {
-            Some("Script · js")
-        }
-        "bash" | "sh" | "zsh" if args.first().is_some_and(|arg| arg.ends_with(".sh")) => {
-            Some("Script · sh")
-        }
-        _ => None,
-    }
-}
-
 fn has_flag(args: &[String], flags: &[&str]) -> bool {
     args.iter().any(|arg| flags.contains(&arg.as_str()))
-}
-
-fn pure_version(args: &[String]) -> bool {
-    matches!(args, [only] if only == "-v" || only == "--version")
 }
 
 /// The executable name of one shell word, without any directory prefix, lowercased.
@@ -768,54 +679,48 @@ mod tests {
     }
 
     #[test]
-    fn scripts_are_recognized_and_version_probes_are_excluded() {
-        assert_eq!(classify("python3 app.py").unwrap().title, "Script · py");
-        assert_eq!(
-            classify("uv run python app.py").unwrap().title,
-            "Script · py"
-        );
-        assert_eq!(classify("poetry run pytest").unwrap().title, "Script · py");
-        assert_eq!(classify("node server.js").unwrap().title, "Script · js");
-        assert_eq!(classify("ts-node src/cli.ts").unwrap().title, "Script · js");
-        assert_eq!(classify("./scripts/build.sh").unwrap().title, "Script · sh");
-        assert_eq!(
-            classify("bash ./scripts/build.sh").unwrap().title,
-            "Script · sh"
-        );
-        assert!(classify("python --version").is_none());
-        assert!(classify("python3 -V").is_none());
-        assert!(classify("node -v").is_none());
-        assert!(classify("node --version").is_none());
-        assert!(classify("bun -v").is_none());
-    }
-
-    #[test]
-    fn verification_covers_cargo_package_and_build_gates() {
-        assert_eq!(
-            classify("cargo test -p braid-core").unwrap().title,
-            "Verify · cargo"
-        );
-        assert_eq!(
-            classify("cargo clippy --all-targets").unwrap().title,
-            "Verify · cargo"
-        );
-        assert_eq!(classify("pnpm test").unwrap().title, "Verify · pkg");
-        assert!(classify("npm run build").is_none());
-        assert_eq!(classify("yarn typecheck").unwrap().title, "Verify · pkg");
-        assert_eq!(classify("bun test").unwrap().title, "Verify · pkg");
-        assert_eq!(classify("pytest -q").unwrap().title, "Verify · build");
-        assert_eq!(classify("go test ./...").unwrap().title, "Verify · build");
-        assert_eq!(classify("docker build .").unwrap().title, "Verify · build");
-        assert_eq!(classify("make release").unwrap().title, "Verify · build");
+    fn synchronous_commands_scripts_and_verification_create_no_task() {
+        for command in [
+            "cargo test -p braid-core",
+            "cargo clippy --all-targets",
+            "cargo build",
+            "pnpm test",
+            "pnpm build",
+            "yarn typecheck",
+            "bun test",
+            "pytest -q",
+            "go test ./...",
+            "docker build .",
+            "make release",
+            "python3 app.py",
+            "node server.js",
+            "ts-node src/cli.ts",
+            "bash ./scripts/build.sh",
+            "./scripts/build.sh",
+            "uv run python app.py",
+            "poetry run pytest",
+            "git commit -m x",
+            "git push",
+            "sed -i s/a/b/ file",
+            "grep foo",
+            "npm install",
+            "python --version",
+            "python3 -V",
+            "node -v",
+            "node --version",
+            "bun -v",
+        ] {
+            assert!(classify(command).is_none(), "{command} must not classify");
+        }
     }
 
     #[test]
     fn shell_wrappers_and_leading_environment_are_stripped() {
         assert_eq!(
-            classify("bash -lc 'cd /repo && FOO=bar pytest -q'")
+            classify("bash -lc 'cd /repo && FOO=bar pnpm dev'")
                 .unwrap()
                 .title,
-            "Verify · build"
+            "Service · dev"
         );
         assert_eq!(
             classify("FOO=1 BAR='two words' codex exec hi")
@@ -823,14 +728,8 @@ mod tests {
                 .title,
             "CLI · codex"
         );
-        assert_eq!(
-            classify("cd \"/tmp/a b\" && python3 app.py").unwrap().title,
-            "Script · py"
-        );
-        assert_eq!(
-            classify("sh -c 'zsh -c \"node app.js\"'").unwrap().title,
-            "Script · js"
-        );
+        assert!(classify("cd \"/tmp/a b\" && python3 app.py").is_none());
+        assert!(classify("sh -c 'zsh -c \"node app.js\"'").is_none());
     }
 
     #[test]
@@ -851,7 +750,18 @@ mod tests {
         .unwrap();
         assert_eq!(plain.kind, BackgroundTaskKind::ProviderJob);
         assert_eq!(plain.badge.as_deref(), Some("Background"));
-        assert_eq!(plain.title, "sleep 600");
+        assert_eq!(plain.title, "Shell · sleep");
+        assert_eq!(plain.command.as_deref(), Some("sleep 600"));
+
+        let python = classify_tool_call(
+            "bash",
+            &json!({ "command": "python3 app.py", "run_in_background": true }),
+        )
+        .unwrap();
+        assert_eq!(python.kind, BackgroundTaskKind::ProviderJob);
+        assert_eq!(python.badge.as_deref(), Some("Background"));
+        assert_eq!(python.title, "Shell · python3");
+        assert_eq!(python.command.as_deref(), Some("python3 app.py"));
 
         let specific = classify_tool_call(
             "bash",
@@ -862,31 +772,9 @@ mod tests {
     }
 
     #[test]
-    fn long_running_candidate_requires_a_command_and_respects_the_threshold() {
-        let progress = ToolCallProgress {
-            tool_call_id: "tool-1".to_owned(),
-            name: "Bash".to_owned(),
-            status: ToolCallStatus::Running,
-            output_preview: None,
-            blob_sha256: None,
-            category: Some(ToolCallCategory::Command),
-            title: Some("sleep 30".to_owned()),
-            input: Some("sleep 30".to_owned()),
-            input_truncated: Some(false),
-            started_at: Some(1_000),
-            finished_at: None,
-            exit_code: None,
-            metadata: None,
-        };
-        let candidate = long_running_candidate(&progress).unwrap();
-        assert_eq!(candidate.kind, BackgroundTaskKind::LongRunningCommand);
-        assert_eq!(candidate.badge.as_deref(), Some("Shell"));
-        assert!(!is_long_running(progress.started_at, 5_999));
-        assert!(is_long_running(progress.started_at, 6_000));
-
-        let mut other = progress;
-        other.category = Some(ToolCallCategory::Subagent);
-        assert!(long_running_candidate(&other).is_none());
+    fn shell_title_falls_back_without_an_executable() {
+        assert_eq!(shell_title(""), "Shell");
+        assert_eq!(shell_title("sleep"), "Shell · sleep");
     }
 
     #[test]
@@ -1032,10 +920,8 @@ mod tests {
         let opencode_run = classify("opencode run fix").unwrap();
         assert_eq!(opencode_run.kind, BackgroundTaskKind::CliDelegation);
         assert_eq!(opencode_run.title, "CLI · opencode");
-        let pnpm_test = classify("pnpm test").unwrap();
-        assert_eq!(pnpm_test.kind, BackgroundTaskKind::Verification);
-        let mvn_test = classify("mvn test").unwrap();
-        assert_eq!(mvn_test.kind, BackgroundTaskKind::Verification);
+        assert!(classify("pnpm test").is_none());
+        assert!(classify("mvn test").is_none());
     }
 
     #[test]
