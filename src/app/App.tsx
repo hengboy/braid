@@ -9,6 +9,7 @@ import {
   HttpError,
   NO_PROJECT_ID,
   type PendingHostApproval,
+  projectBranchesKeys,
   projectKeys,
   workspaceKeys,
 } from "@braid/client-runtime";
@@ -33,6 +34,7 @@ import type {
   PairRequest,
   PairResponse,
   Project,
+  ProjectBranchesResponse,
   ProjectDefaultsResponse,
   ProjectIssues,
   ProjectPullRequests,
@@ -180,6 +182,8 @@ export type AppHttp = {
   getProjectRepository?: (
     projectId: string,
   ) => Promise<ProjectRepositoryResponse>;
+  /** Local branches of one project, with their last-checkout recency. */
+  getProjectBranches?: (projectId: string) => Promise<ProjectBranchesResponse>;
   /** Commits `HEAD` would push to the workspace's origin. */
   getPushPreview?: (workspaceId: string) => Promise<PushPreviewResponse>;
   getDiff?: (
@@ -942,6 +946,24 @@ export function App({ client, manager }: AppProps) {
     ),
   });
   const repositoryAvailable = repositoryQuery.data?.is_repository;
+  // The draft branch picker lists the target project's local branches. A host
+  // that already says the root is not a repository skips the read entirely.
+  const projectBranchesQuery = useQuery({
+    queryKey: projectBranchesKeys.byProject(
+      client.hostId,
+      newThreadProjectTarget ?? "",
+    ).queryKey,
+    queryFn: () =>
+      client.http.getProjectBranches?.(newThreadProjectTarget ?? "") ??
+      Promise.resolve(null),
+    enabled: Boolean(
+      newThreadProjectTarget &&
+        newThreadProjectTarget !== NO_PROJECT_ID &&
+        repositoryAvailable !== false &&
+        client.http.getProjectBranches,
+    ),
+    staleTime: 15_000,
+  });
 
   const workspaceFor = (thread: Thread): Workspace => {
     const projectId = thread.project_id || selectedProjectId || "";
@@ -2097,6 +2119,10 @@ export function App({ client, manager }: AppProps) {
         workspace={workspace}
         draftBranch={draftBranch}
         repositoryAvailable={repositoryAvailable}
+        projectBranches={projectBranchesQuery.data ?? null}
+        projectBranchesFetching={projectBranchesQuery.isFetching}
+        projectBranchesError={projectBranchesQuery.isError}
+        onRefreshProjectBranches={projectBranchesQuery.refetch}
         attachments={attachments}
         activities={activities}
         workspaceExclusive={workspaceExclusive}
@@ -2154,7 +2180,9 @@ export function App({ client, manager }: AppProps) {
         onSelectNoProject={selectNoProject}
         onNewProject={() => void openNewProject()}
         onOpenProjectPicker={() => setProjectPickerOpen(true)}
-        onStartThread={(mode, projectId) => newThreadInProject(mode, projectId)}
+        onStartThread={(mode, projectId, worktreeBaseBranch) =>
+          newThreadInProject(mode, projectId, worktreeBaseBranch)
+        }
         favoriteModels={preferences.favoriteModels}
         onToggleFavoriteModel={toggleFavoriteModel}
         onRefreshProviders={() => void refreshProviders()}

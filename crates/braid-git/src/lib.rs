@@ -10,6 +10,7 @@ use std::process::{Command, Output, Stdio};
 
 use braid_protocol::http::PullRequestState;
 
+mod branches;
 mod checkpoint;
 mod diff;
 mod error;
@@ -20,6 +21,7 @@ mod push;
 mod watcher;
 mod worktree;
 
+pub use branches::{LocalBranch, list_local_branches};
 pub use diff::{DiffRequest, GitDiffService};
 pub use error::GitError;
 pub use forge_read::GitForgeReadService;

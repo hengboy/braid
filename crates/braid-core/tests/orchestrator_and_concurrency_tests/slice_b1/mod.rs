@@ -1289,6 +1289,7 @@ fn b3_thread_create(_id: &str, project_id: &str, mode: Option<WorkspaceMode>) ->
         permission_mode: PermissionMode::Supervised,
         interaction_mode: InteractionMode::Normal,
         workspace_mode: mode,
+        worktree_base_branch: None,
     })
 }
 

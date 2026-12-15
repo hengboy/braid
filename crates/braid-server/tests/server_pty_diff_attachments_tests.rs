@@ -118,6 +118,7 @@ async fn create_thread(
                 permission_mode: PermissionMode::Supervised,
                 interaction_mode: InteractionMode::Normal,
                 workspace_mode: mode,
+                worktree_base_branch: None,
             }),
         ))
         .await

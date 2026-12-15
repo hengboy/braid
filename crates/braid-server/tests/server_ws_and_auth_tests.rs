@@ -212,6 +212,7 @@ async fn create_thread(runtime: &RuntimeHandle, project_id: &str) -> String {
                 permission_mode: PermissionMode::Supervised,
                 interaction_mode: InteractionMode::Normal,
                 workspace_mode: None,
+                worktree_base_branch: None,
             }),
         ))
         .await
@@ -3973,6 +3974,128 @@ async fn project_defaults_endpoint_requires_auth_and_returns_a_nullable_director
     let req = with_cookie(request("GET", "/api/projects/defaults"), MEMORY_TOKEN);
     let cookie = http(build_router(rig.state.clone()), req).await;
     assert_eq!(cookie.status(), StatusCode::OK);
+}
+
+fn git_in(root: &std::path::Path, home: &std::path::Path, args: &[&str]) {
+    let output = std::process::Command::new("git")
+        .args([
+            "-c",
+            "user.name=Braid Test",
+            "-c",
+            "user.email=test@braid.local",
+        ])
+        .arg("-C")
+        .arg(root)
+        .args(args)
+        .env("GIT_CONFIG_NOSYSTEM", "1")
+        .env("GIT_CONFIG_GLOBAL", home.join("global.gitconfig"))
+        .env("HOME", home)
+        .output()
+        .expect("spawn git");
+    assert!(
+        output.status.success(),
+        "git {args:?} failed: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+}
+
+#[tokio::test]
+async fn project_branches_route_requires_auth_and_lists_local_branches() {
+    let rig = project_flow_rig().await;
+    let root = rig.home.join("branch-project");
+    std::fs::create_dir_all(&root).expect("create project root");
+    let project = rig
+        .storage
+        .create_project(
+            "Branches",
+            root.to_str().expect("utf8 root"),
+            "main-registered",
+        )
+        .await
+        .expect("project created");
+    let path = format!("/api/projects/{}/branches", project.project_id);
+
+    let (unauthenticated, _) = api_get(&rig, &path, None).await;
+    assert_eq!(unauthenticated, StatusCode::UNAUTHORIZED);
+
+    let (status, body) = api_get(&rig, &path, Some(MEMORY_TOKEN)).await;
+    assert_eq!(status, StatusCode::OK, "plain project branches: {body}");
+    assert_eq!(
+        body,
+        json!({
+            "is_repository": false,
+            "default_branch": "main-registered",
+            "branches": [],
+        })
+    );
+
+    git_in(&root, &rig.home, &["init", "-b", "main"]);
+    std::fs::write(root.join("README.md"), "hello\n").expect("write file");
+    git_in(&root, &rig.home, &["add", "README.md"]);
+    git_in(&root, &rig.home, &["commit", "-m", "initial"]);
+    git_in(&root, &rig.home, &["branch", "feature-x"]);
+    git_in(&root, &rig.home, &["checkout", "feature-x"]);
+
+    let (status, body) = api_get(&rig, &path, Some(MEMORY_TOKEN)).await;
+    assert_eq!(status, StatusCode::OK, "git project branches: {body}");
+    assert_eq!(body["is_repository"], json!(true));
+    assert_eq!(body["default_branch"], json!("main"));
+    let branches = body["branches"].as_array().expect("branch array");
+    let mut names: Vec<&str> = branches
+        .iter()
+        .map(|branch| branch["name"].as_str().expect("branch name"))
+        .collect();
+    names.sort_unstable();
+    assert_eq!(names, vec!["feature-x", "main"]);
+    let main = branches
+        .iter()
+        .find(|branch| branch["name"] == json!("main"))
+        .expect("main branch");
+    assert_eq!(main["is_default"], json!(true));
+    let feature = branches
+        .iter()
+        .find(|branch| branch["name"] == json!("feature-x"))
+        .expect("feature branch");
+    assert_eq!(feature["is_default"], json!(false));
+    assert_eq!(feature["last_used_source"], json!("reflog"));
+    assert!(
+        feature["last_used_at"].as_i64().is_some(),
+        "reflog branch carries a timestamp: {body}"
+    );
+}
+
+#[tokio::test]
+async fn project_branches_marks_the_registered_default_branch_when_git_names_none() {
+    let rig = project_flow_rig().await;
+    let root = rig.home.join("trunk-project");
+    std::fs::create_dir_all(&root).expect("create project root");
+    git_in(&root, &rig.home, &["init", "-b", "trunk"]);
+    std::fs::write(root.join("README.md"), "hello\n").expect("write file");
+    git_in(&root, &rig.home, &["add", "README.md"]);
+    git_in(&root, &rig.home, &["commit", "-m", "initial"]);
+    git_in(&root, &rig.home, &["branch", "topic"]);
+    let project = rig
+        .storage
+        .create_project("Trunk", root.to_str().expect("utf8 root"), "trunk")
+        .await
+        .expect("project created");
+    let path = format!("/api/projects/{}/branches", project.project_id);
+
+    let (status, body) = api_get(&rig, &path, Some(MEMORY_TOKEN)).await;
+    assert_eq!(status, StatusCode::OK, "trunk project branches: {body}");
+    assert_eq!(body["is_repository"], json!(true));
+    assert_eq!(body["default_branch"], json!("trunk"));
+    let branches = body["branches"].as_array().expect("branch array");
+    let trunk = branches
+        .iter()
+        .find(|branch| branch["name"] == json!("trunk"))
+        .expect("trunk branch");
+    assert_eq!(trunk["is_default"], json!(true));
+    let topic = branches
+        .iter()
+        .find(|branch| branch["name"] == json!("topic"))
+        .expect("topic branch");
+    assert_eq!(topic["is_default"], json!(false));
 }
 
 #[tokio::test]

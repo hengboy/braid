@@ -107,6 +107,7 @@ async fn create_thread(handle: &RuntimeHandle, command_id: &str, project_id: &st
                 permission_mode: PermissionMode::Supervised,
                 interaction_mode: InteractionMode::Normal,
                 workspace_mode: None,
+                worktree_base_branch: None,
             }),
         ))
         .await

@@ -65,6 +65,7 @@ async fn thread_started_reaches_a_host_hook() {
                 permission_mode: PermissionMode::Supervised,
                 interaction_mode: InteractionMode::Normal,
                 workspace_mode: None,
+                worktree_base_branch: None,
             }),
         })
         .await

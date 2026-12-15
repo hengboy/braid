@@ -1266,6 +1266,7 @@ async fn hidden_space_thread_gets_a_loose_workspace_and_skips_checkpoints_and_pr
                 permission_mode: PermissionMode::Supervised,
                 interaction_mode: InteractionMode::Normal,
                 workspace_mode: Some(WorkspaceMode::Worktree),
+                worktree_base_branch: None,
             }),
         ))
         .await
@@ -1331,6 +1332,7 @@ async fn hidden_space_thread_gets_a_loose_workspace_and_skips_checkpoints_and_pr
                 permission_mode: PermissionMode::Supervised,
                 interaction_mode: InteractionMode::Normal,
                 workspace_mode: Some(WorkspaceMode::Worktree),
+                worktree_base_branch: None,
             }),
         ))
         .await

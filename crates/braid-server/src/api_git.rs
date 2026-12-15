@@ -28,9 +28,9 @@ use braid_protocol::domain::{
 use braid_protocol::error::ErrorCode;
 use braid_protocol::http::{
     CheckpointsResponse, CommitMessageRequest, CommitMessageResponse, PaginatedDiffResponse,
-    ProjectRepositoryResponse, PtyCreateRequest, PtySessionInfo, PtySessionsResponse,
-    PullRequestRecord, PullRequestState, PullRequestsResponse, PushPreviewResponse,
-    QuickActionsResponse, WorkspacesResponse,
+    ProjectBranch, ProjectBranchesResponse, ProjectRepositoryResponse, PtyCreateRequest,
+    PtySessionInfo, PtySessionsResponse, PullRequestRecord, PullRequestState, PullRequestsResponse,
+    PushPreviewResponse, QuickActionsResponse, WorkspacesResponse,
 };
 use braid_pty::PtyError;
 
@@ -87,6 +87,69 @@ pub(crate) async fn project_repository(
     Ok(Json(ProjectRepositoryResponse {
         is_repository,
         remote_url,
+    }))
+}
+
+/// Read-only snapshot of one project's local branches and their last usage hints.
+///
+/// The listing reads local refs and the `HEAD` reflog only, so the answer never waits on the
+/// network. A project whose root is not a Git repository answers `is_repository: false` with an
+/// empty branch list and its registered default branch.
+pub(crate) async fn project_branches(
+    State(state): State<Arc<ServerState>>,
+    UrlPath(project_id): UrlPath<String>,
+) -> Result<Json<ProjectBranchesResponse>, ApiError> {
+    let project = require_project(&state, &project_id).await?;
+    let root = PathBuf::from(&project.root_path);
+    let branches = tokio::task::spawn_blocking(move || {
+        if !braid_git::is_repository(&root) {
+            return Ok(None);
+        }
+        braid_git::list_local_branches(&root).map(Some)
+    })
+    .await
+    .map_err(|_| {
+        ApiError::new(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            ErrorCode::Internal,
+            "branch listing did not complete",
+        )
+    })?
+    .map_err(git_error)?;
+    let Some(mut branches) = branches else {
+        return Ok(Json(ProjectBranchesResponse {
+            is_repository: false,
+            default_branch: project.default_branch,
+            branches: Vec::new(),
+        }));
+    };
+    // A repository whose refs name no conventional default (HEAD on `trunk`, for example) leaves
+    // every row unmarked; the registered project branch then names the default when it exists.
+    if !branches.iter().any(|branch| branch.is_default)
+        && let Some(branch) = branches
+            .iter_mut()
+            .find(|branch| branch.name == project.default_branch)
+    {
+        branch.is_default = true;
+    }
+    let default_branch = branches
+        .iter()
+        .find(|branch| branch.is_default)
+        .map(|branch| branch.name.clone())
+        .unwrap_or_else(|| project.default_branch.clone());
+    let branches = branches
+        .into_iter()
+        .map(|branch| ProjectBranch {
+            name: branch.name,
+            is_default: branch.is_default,
+            last_used_at: branch.last_used_at,
+            last_used_source: Some(branch.last_used_source.to_owned()),
+        })
+        .collect();
+    Ok(Json(ProjectBranchesResponse {
+        is_repository: true,
+        default_branch,
+        branches,
     }))
 }
 

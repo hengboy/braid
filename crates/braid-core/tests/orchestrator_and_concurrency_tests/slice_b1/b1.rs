@@ -42,6 +42,7 @@ async fn b1_worktree_thread_create_passes_thread_id_title_and_persists_branch() 
                 permission_mode: PermissionMode::Supervised,
                 interaction_mode: InteractionMode::Normal,
                 workspace_mode: Some(WorkspaceMode::Worktree),
+                worktree_base_branch: None,
             }),
         ))
         .await
@@ -74,6 +75,272 @@ async fn b1_worktree_thread_create_passes_thread_id_title_and_persists_branch() 
     assert_eq!(
         workspace.branch_name, "Review the branch",
         "the composed path persists exactly the branch returned by the Git port"
+    );
+    handle.shutdown().await;
+}
+
+// REQ-001 / AC-001: an explicit worktree base branch becomes the checkout base while the branch
+// name stays derived from the title.
+#[tokio::test]
+async fn b1_thread_create_worktree_uses_selected_base_branch() {
+    let dir = tempfile::tempdir().expect("temp dir");
+    let root = dir.path().join("repo-root");
+    std::fs::create_dir_all(&root).expect("usable project root");
+    let storage = open_storage(dir.path()).await;
+    let provider = Arc::new(MockProvider::new("codex", caps(true, true, true)));
+    let registry: Arc<dyn ProviderRegistry> = Arc::new(MockRegistry::new(vec![provider]));
+    let ports = Arc::new(FakePorts::default());
+    let handle = Runtime::spawn_with_ports(
+        storage.clone(),
+        registry,
+        BlobStore::new(dir.path().join("blobs")),
+        RuntimeConfig::default(),
+        RuntimePorts {
+            git: ports.clone() as Arc<dyn GitWorkspacePort>,
+            watcher: ports.clone() as Arc<dyn WorkspaceWatcherPort>,
+            quick_action: ports.clone() as Arc<dyn QuickActionRunnerPort>,
+            ..RuntimePorts::default()
+        },
+    )
+    .await
+    .expect("runtime with injected ports");
+    let pid = storage
+        .create_project("Demo", root.to_str().expect("utf8 root"), "main")
+        .await
+        .expect("project")
+        .project_id;
+    let response = handle
+        .submit(envelope(
+            "create-worktree-base",
+            Command::ThreadCreate(ThreadCreateParams {
+                project_id: pid.clone(),
+                title: "Feature work".to_owned(),
+                provider: "codex".to_owned(),
+                model: "model-a".to_owned(),
+                reasoning_effort: None,
+                permission_mode: PermissionMode::Supervised,
+                interaction_mode: InteractionMode::Normal,
+                workspace_mode: Some(WorkspaceMode::Worktree),
+                worktree_base_branch: Some("release".to_owned()),
+            }),
+        ))
+        .await
+        .expect("submit thread create");
+    assert_eq!(response.status, CommandStatus::Accepted, "{response:?}");
+    let created = ports.calls().worktrees;
+    assert_eq!(created.len(), 1);
+    assert_eq!(created[0].base_branch, "release");
+    assert_eq!(created[0].branch_prefix, "Feature work");
+    let tid = response.data["thread_id"]
+        .as_str()
+        .expect("thread id")
+        .to_owned();
+    let thread = storage
+        .get_thread(&tid)
+        .await
+        .expect("thread")
+        .expect("persisted thread");
+    let workspace = storage
+        .get_workspace(&thread.workspace_id)
+        .await
+        .expect("workspace")
+        .expect("persisted workspace");
+    assert_eq!(workspace.kind, WorkspaceKind::Worktree);
+    assert_eq!(workspace.base_branch.as_deref(), Some("release"));
+    assert_eq!(workspace.branch_name, "Feature work");
+    assert_ne!(workspace.branch_name, "release");
+    handle.shutdown().await;
+}
+
+// REQ-001 / AC-001: an invalid worktree base branch rejects the whole command and creates no
+// thread or checkout.
+#[tokio::test]
+async fn b1_thread_create_rejects_invalid_worktree_base_branch() {
+    let dir = tempfile::tempdir().expect("temp dir");
+    let root = dir.path().join("repo-root");
+    std::fs::create_dir_all(&root).expect("usable project root");
+    let storage = open_storage(dir.path()).await;
+    let provider = Arc::new(MockProvider::new("codex", caps(true, true, true)));
+    let registry: Arc<dyn ProviderRegistry> = Arc::new(MockRegistry::new(vec![provider]));
+    let ports = Arc::new(FakePorts::default());
+    let handle = Runtime::spawn_with_ports(
+        storage.clone(),
+        registry,
+        BlobStore::new(dir.path().join("blobs")),
+        RuntimeConfig::default(),
+        RuntimePorts {
+            git: ports.clone() as Arc<dyn GitWorkspacePort>,
+            watcher: ports.clone() as Arc<dyn WorkspaceWatcherPort>,
+            quick_action: ports.clone() as Arc<dyn QuickActionRunnerPort>,
+            ..RuntimePorts::default()
+        },
+    )
+    .await
+    .expect("runtime with injected ports");
+    let pid = storage
+        .create_project("Demo", root.to_str().expect("utf8 root"), "main")
+        .await
+        .expect("project")
+        .project_id;
+    for (index, base) in ["-x", "a..b"].into_iter().enumerate() {
+        let response = handle
+            .submit(envelope(
+                &format!("create-invalid-base-{index}"),
+                Command::ThreadCreate(ThreadCreateParams {
+                    project_id: pid.clone(),
+                    title: "Feature work".to_owned(),
+                    provider: "codex".to_owned(),
+                    model: "model-a".to_owned(),
+                    reasoning_effort: None,
+                    permission_mode: PermissionMode::Supervised,
+                    interaction_mode: InteractionMode::Normal,
+                    workspace_mode: Some(WorkspaceMode::Worktree),
+                    worktree_base_branch: Some(base.to_owned()),
+                }),
+            ))
+            .await
+            .expect("submit thread create");
+        assert_code(&response, ErrorCode::ValidationFailed);
+    }
+    assert!(
+        storage
+            .list_threads(&pid)
+            .await
+            .expect("threads")
+            .is_empty(),
+        "rejected base branches must not create a thread"
+    );
+    assert!(
+        ports.calls().worktrees.is_empty(),
+        "invalid base branches must never reach the Git port"
+    );
+    handle.shutdown().await;
+}
+
+// REQ-001 / AC-001: a worktree base branch without a new isolated worktree is rejected instead of
+// silently ignoring the selection.
+#[tokio::test]
+async fn b1_thread_create_rejects_worktree_base_branch_without_worktree() {
+    let dir = tempfile::tempdir().expect("temp dir");
+    let root = dir.path().join("repo-root");
+    std::fs::create_dir_all(&root).expect("usable project root");
+    let storage = open_storage(dir.path()).await;
+    let provider = Arc::new(MockProvider::new("codex", caps(true, true, true)));
+    let registry: Arc<dyn ProviderRegistry> = Arc::new(MockRegistry::new(vec![provider]));
+    let ports = Arc::new(FakePorts::default());
+    let handle = Runtime::spawn_with_ports(
+        storage.clone(),
+        registry,
+        BlobStore::new(dir.path().join("blobs")),
+        RuntimeConfig::default(),
+        RuntimePorts {
+            git: ports.clone() as Arc<dyn GitWorkspacePort>,
+            watcher: ports.clone() as Arc<dyn WorkspaceWatcherPort>,
+            quick_action: ports.clone() as Arc<dyn QuickActionRunnerPort>,
+            ..RuntimePorts::default()
+        },
+    )
+    .await
+    .expect("runtime with injected ports");
+    let pid = storage
+        .create_project("Demo", root.to_str().expect("utf8 root"), "main")
+        .await
+        .expect("project")
+        .project_id;
+    for (index, mode) in [Some(WorkspaceMode::Main), Some(WorkspaceMode::Auto)]
+        .into_iter()
+        .enumerate()
+    {
+        let response = handle
+            .submit(envelope(
+                &format!("create-base-without-worktree-{index}"),
+                Command::ThreadCreate(ThreadCreateParams {
+                    project_id: pid.clone(),
+                    title: "Feature work".to_owned(),
+                    provider: "codex".to_owned(),
+                    model: "model-a".to_owned(),
+                    reasoning_effort: None,
+                    permission_mode: PermissionMode::Supervised,
+                    interaction_mode: InteractionMode::Normal,
+                    workspace_mode: mode,
+                    worktree_base_branch: Some("release".to_owned()),
+                }),
+            ))
+            .await
+            .expect("submit thread create");
+        assert_code(&response, ErrorCode::ValidationFailed);
+    }
+    assert!(
+        storage
+            .list_threads(&pid)
+            .await
+            .expect("threads")
+            .is_empty(),
+        "fail-closed rejection must not create a thread"
+    );
+    assert!(
+        ports.calls().worktrees.is_empty(),
+        "no worktree may be requested when the mode does not isolate"
+    );
+    handle.shutdown().await;
+}
+
+// REQ-001 / AC-001: hidden No Project threads never isolate, so a worktree base branch there is
+// rejected instead of creating a loose folder.
+#[tokio::test]
+async fn b1_thread_create_rejects_worktree_base_branch_in_hidden_space() {
+    let dir = tempfile::tempdir().expect("temp dir");
+    let storage = open_storage(dir.path()).await;
+    storage
+        .ensure_no_project_space()
+        .await
+        .expect("hidden space");
+    let provider = Arc::new(MockProvider::new("codex", caps(true, true, true)));
+    let registry: Arc<dyn ProviderRegistry> = Arc::new(MockRegistry::new(vec![provider]));
+    let ports = Arc::new(FakePorts::default());
+    let handle = Runtime::spawn_with_ports(
+        storage.clone(),
+        registry,
+        BlobStore::new(dir.path().join("blobs")),
+        RuntimeConfig::default(),
+        RuntimePorts {
+            git: ports.clone() as Arc<dyn GitWorkspacePort>,
+            watcher: ports.clone() as Arc<dyn WorkspaceWatcherPort>,
+            quick_action: ports.clone() as Arc<dyn QuickActionRunnerPort>,
+            ..RuntimePorts::default()
+        },
+    )
+    .await
+    .expect("runtime with injected ports");
+    let response = handle
+        .submit(envelope(
+            "create-base-in-hidden-space",
+            Command::ThreadCreate(ThreadCreateParams {
+                project_id: NO_PROJECT_ID.to_owned(),
+                title: "Scratch".to_owned(),
+                provider: "codex".to_owned(),
+                model: "model-a".to_owned(),
+                reasoning_effort: None,
+                permission_mode: PermissionMode::Supervised,
+                interaction_mode: InteractionMode::Normal,
+                workspace_mode: Some(WorkspaceMode::Worktree),
+                worktree_base_branch: Some("release".to_owned()),
+            }),
+        ))
+        .await
+        .expect("submit thread create");
+    assert_code(&response, ErrorCode::ValidationFailed);
+    assert!(
+        storage
+            .list_threads(NO_PROJECT_ID)
+            .await
+            .expect("hidden threads")
+            .is_empty(),
+        "fail-closed rejection must not create a hidden-space thread"
+    );
+    assert!(
+        ports.calls().worktrees.is_empty(),
+        "the hidden space must never request a worktree"
     );
     handle.shutdown().await;
 }
@@ -120,6 +387,7 @@ async fn b1_thread_isolate_binds_an_unstarted_thread_to_a_new_worktree() {
                 permission_mode: PermissionMode::Supervised,
                 interaction_mode: InteractionMode::Normal,
                 workspace_mode: Some(WorkspaceMode::Main),
+                worktree_base_branch: None,
             }),
         ))
         .await
@@ -226,6 +494,7 @@ async fn b1_thread_isolate_rejects_a_thread_that_already_has_a_turn() {
                 permission_mode: PermissionMode::Supervised,
                 interaction_mode: InteractionMode::Normal,
                 workspace_mode: Some(WorkspaceMode::Main),
+                worktree_base_branch: None,
             }),
         ))
         .await

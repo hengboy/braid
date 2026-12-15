@@ -6,6 +6,7 @@ import type {
   FsListResponse,
   PaginatedDiffResponse,
   Project,
+  ProjectBranchesResponse,
   ProjectDefaultsResponse,
   ProjectIssues,
   ProjectPullRequests,
@@ -167,6 +168,20 @@ export const workspaceKeys = {
   ): QueryDescriptor<Workspace[]> =>
     descriptor([hostId, "workspace", "list", projectId], async () =>
       requireClient(client).listWorkspaces(projectId),
+    ),
+};
+
+/** Local branch list queries of one project on one host. */
+export const projectBranchesKeys = {
+  all: (hostId: HostId, projectId?: string): BraidQueryKey =>
+    listPrefix(hostId, "project_branches", projectId),
+  byProject: (
+    hostId: HostId,
+    projectId: string,
+    client?: HttpClient,
+  ): QueryDescriptor<ProjectBranchesResponse> =>
+    descriptor([hostId, "project_branches", "list", projectId], async () =>
+      requireClient(client).getProjectBranches(projectId),
     ),
 };
 

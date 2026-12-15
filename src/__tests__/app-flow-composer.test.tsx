@@ -2020,7 +2020,7 @@ describe("Step 3 draft landing and composer context", () => {
       within(dialog).getByRole("option", { name: "New thread" }),
     ).toBeInTheDocument();
     await user.keyboard("{Escape}");
-    await chooseLabelledOption(user, /^project$/i, /braid/i);
+    await openThread("Auth refactor");
     const branch = await screen.findByLabelText("Branch");
     await user.click(branch);
     const branchMenu = await screen.findByRole("menu", {
@@ -2732,7 +2732,7 @@ describe("per-conversation composer retention", () => {
     expect(restored.textContent).toBe("unsent home draft");
   });
 
-  it("moves a typed home draft into the branch thread the Branch menu creates", async () => {
+  it("starts a home draft's first message in the worktree branched from a picked branch", async () => {
     const user = userEvent.setup();
     const client = createFakeClient();
     client.store.setHostDescriptor(client.hostId, hostDescriptor());
@@ -2748,23 +2748,43 @@ describe("per-conversation composer retention", () => {
     await user.type(draft, "unsent branch draft");
 
     await user.click(await screen.findByLabelText("Branch"));
-    const branchMenu = await screen.findByRole("menu", {
-      name: "Branch actions",
+    const picker = await screen.findByRole("dialog", {
+      name: "Branch picker",
     });
     await user.click(
-      within(branchMenu).getByRole("menuitem", {
-        name: "Start new thread in isolated worktree",
+      within(picker).getByRole("option", { name: /feature\/auth/i }),
+    );
+    await user.click(await screen.findByLabelText("Branch"));
+    const reopened = await screen.findByRole("dialog", {
+      name: "Branch picker",
+    });
+    await user.click(
+      within(reopened).getByRole("menuitemcheckbox", {
+        name: /start in a new isolated worktree/i,
       }),
     );
 
+    await user.click(
+      screen.getByRole("button", { name: "Start in New Worktree" }),
+    );
     await waitFor(() =>
       expect(dispatched(client, "thread_create")).toHaveLength(1),
     );
-    await screen.findByRole("heading", { name: "Auth refactor" });
-    const moved = await screen.findByPlaceholderText(
-      "Ask anything, @ to mention, / for actions",
+    expect(dispatched(client, "thread_create")[0]).toEqual(
+      expect.objectContaining({
+        workspace_mode: "worktree",
+        worktree_base_branch: "feature/auth",
+      }),
     );
-    await waitFor(() => expect(moved.textContent).toBe("unsent branch draft"));
+    await waitFor(() =>
+      expect(dispatched(client, "message_submit")).toHaveLength(1),
+    );
+    expect(dispatched(client, "message_submit")[0]).toEqual(
+      expect.objectContaining({
+        message: expect.objectContaining({ text: "unsent branch draft" }),
+      }),
+    );
+    await screen.findByRole("heading", { name: "Auth refactor" });
   });
 
   it("moves an empty conversation's typed input into the main-checkout thread", async () => {

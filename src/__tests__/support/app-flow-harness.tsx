@@ -433,6 +433,7 @@ type FakeClient = {
     listThreads: ReturnType<typeof vi.fn>;
     listWorkspaces: ReturnType<typeof vi.fn>;
     getProjectRepository: ReturnType<typeof vi.fn>;
+    getProjectBranches: ReturnType<typeof vi.fn>;
     getPushPreview: ReturnType<typeof vi.fn>;
     listTurns: ReturnType<typeof vi.fn>;
     listCheckpoints: ReturnType<typeof vi.fn>;
@@ -636,6 +637,24 @@ function createFakeClient(): FakeClient {
       listThreads: vi.fn(async () => [] as Thread[]),
       listWorkspaces: vi.fn(async () => [workspaceFixture()]),
       getProjectRepository: vi.fn(async () => ({ is_repository: true })),
+      getProjectBranches: vi.fn(async () => ({
+        is_repository: true,
+        default_branch: "main",
+        branches: [
+          {
+            name: "main",
+            is_default: true,
+            last_used_at: 1_000,
+            last_used_source: "reflog",
+          },
+          {
+            name: "feature/auth",
+            is_default: false,
+            last_used_at: 2_000,
+            last_used_source: "reflog",
+          },
+        ],
+      })),
       getPushPreview: vi.fn(async () => ({
         branch: "braid/review",
         ahead: 0,
@@ -1154,21 +1173,6 @@ async function clickProjectNewThread(
   );
 }
 
-function checkedCurrentBranch(): HTMLElement | null {
-  return (
-    screen.queryByRole("menuitemcheckbox", {
-      name: /current branch/i,
-      checked: true,
-    }) ??
-    screen.queryByRole("menuitemradio", {
-      name: /current branch/i,
-      checked: true,
-    }) ??
-    screen.queryByRole("option", { name: /current branch/i, selected: true }) ??
-    null
-  );
-}
-
 function enclosingElement(nodes: Array<Element | null>): HTMLElement {
   let candidate = nodes[0] as HTMLElement | null;
   while (candidate) {
@@ -1545,7 +1549,6 @@ export {
   backgroundTaskSummary,
   bareResult,
   cascadeDescriptor,
-  checkedCurrentBranch,
   chooseLabelledOption,
   choosePermissions,
   chooseSource,

@@ -12,6 +12,7 @@ import type {
   BackgroundTaskSummary,
   HostDescriptor,
   Project,
+  ProjectBranchesResponse,
   SubagentItem,
   SubagentSummary,
   Thread,
@@ -117,6 +118,14 @@ export type ThreadWorkspaceProps = {
   draftBranch?: string;
   /** Whether the target project is a Git repository the host can isolate worktrees from. */
   repositoryAvailable?: boolean;
+  /** Local branches of the draft's target project for the draft branch picker. */
+  projectBranches?: ProjectBranchesResponse | null;
+  /** Whether the draft branch list is loading. */
+  projectBranchesFetching?: boolean;
+  /** Whether the draft branch list failed; the picker offers a retry. */
+  projectBranchesError?: boolean;
+  /** Re-reads the draft branch list when the picker opens or retries. */
+  onRefreshProjectBranches?: () => void;
   /** Whether this thread solely owns an active isolated worktree. */
   workspaceExclusive?: boolean;
   /** Committed warning activities of the selected thread. */
@@ -208,6 +217,7 @@ export type ThreadWorkspaceProps = {
   onStartThread?: (
     mode: "auto" | "worktree" | "main",
     projectId?: string,
+    worktreeBaseBranch?: string,
   ) => void | Promise<void>;
   /** Persisted favorite model pairs forwarded to the composer cascade. */
   favoriteModels?: FavoriteModelPreference[];
@@ -370,6 +380,10 @@ export function ThreadWorkspace({
   remoteUrl,
   pushSource,
   draftBranch,
+  projectBranches = null,
+  projectBranchesFetching = false,
+  projectBranchesError = false,
+  onRefreshProjectBranches,
   workspaceExclusive,
   activities,
   subagents = [],
@@ -578,13 +592,13 @@ export function ThreadWorkspace({
    * so the composer never mounts empty after the operator picked a checkout.
    */
   const startThreadWithDraft = useCallback(
-    (mode: "auto" | "worktree" | "main") => {
+    (mode: "auto" | "worktree" | "main", worktreeBaseBranch?: string) => {
       const sourceThreadId = threadId;
       const input = latestComposerInputRef.current;
       if (input && hasComposerContent(input)) {
         branchDraftTransferRef.current = { sourceThreadId, input };
       }
-      const outcome = onStartThread?.(mode);
+      const outcome = onStartThread?.(mode, undefined, worktreeBaseBranch);
       const clearIfUnmoved = () => {
         // The new selection can render after the command promise settles, so
         // clear the pending edit on the next task rather than inline.
@@ -908,6 +922,10 @@ export function ThreadWorkspace({
                 focusOnMount
                 branchName={draftBranch}
                 repositoryAvailable={repositoryAvailable}
+                projectBranches={projectBranches}
+                projectBranchesFetching={projectBranchesFetching}
+                projectBranchesError={projectBranchesError}
+                onRefreshProjectBranches={onRefreshProjectBranches}
                 onSubmit={onComposerSubmit}
                 onUploadAttachment={onUploadAttachment}
                 onGetAttachment={onGetAttachment}

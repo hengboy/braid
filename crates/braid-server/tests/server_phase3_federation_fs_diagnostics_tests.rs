@@ -177,6 +177,7 @@ async fn create_thread(runtime: &RuntimeHandle, project_id: &str) -> String {
                 permission_mode: PermissionMode::Supervised,
                 interaction_mode: InteractionMode::Normal,
                 workspace_mode: None,
+                worktree_base_branch: None,
             }),
         })
         .await

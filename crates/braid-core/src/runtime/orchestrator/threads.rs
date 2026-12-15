@@ -340,6 +340,28 @@ impl Actor {
         // worktree request never forks or fails a checkout there. Older No Project threads keep
         // the shared main workspace they were created with.
         let use_worktree = requested_worktree && hidden == 0;
+        // An explicit starting branch only applies to a fresh isolated worktree. A request that
+        // cannot honor it is rejected instead of silently falling back to the default branch.
+        let selected_base_branch = match params.worktree_base_branch.as_deref() {
+            Some(base) => {
+                if !use_worktree {
+                    return Ok(Outcome::rejected_with(
+                        "",
+                        ErrorCode::ValidationFailed,
+                        "worktree_base_branch requires a new isolated worktree",
+                    ));
+                }
+                if !valid_branch_name(base) {
+                    return Ok(Outcome::rejected_with(
+                        "",
+                        ErrorCode::ValidationFailed,
+                        format!("invalid worktree base branch `{base}`"),
+                    ));
+                }
+                Some(base.to_owned())
+            }
+            None => None,
+        };
 
         let thread_id = uuid::Uuid::now_v7().to_string();
         // A provider title or a locally derived reply title replaces this placeholder; until one
@@ -377,13 +399,14 @@ impl Actor {
             workspace_id
         } else if use_worktree {
             let workspace_id = uuid::Uuid::now_v7().to_string();
+            let base_branch = selected_base_branch.unwrap_or_else(|| default_branch.clone());
             let checkout = match self
                 .ports
                 .git
                 .create_worktree(WorktreeRequest {
                     project_id: params.project_id.clone(),
                     repository_root: PathBuf::from(&project_root),
-                    base_branch: default_branch.clone(),
+                    base_branch: base_branch.clone(),
                     thread_id: thread_id.clone(),
                     branch_prefix: params.title.clone(),
                     workspace_id: workspace_id.clone(),
@@ -404,7 +427,7 @@ impl Actor {
                 worktree_path: checkout.worktree_path.to_string_lossy().to_string(),
                 created_at: now,
                 updated_at: now,
-                base_branch: Some(default_branch.clone()),
+                base_branch: Some(base_branch),
                 merge_conflict: None,
             };
             insert_workspace(transaction, &workspace).await?;
