@@ -2005,6 +2005,19 @@ async fn b1_promote_restart_active_snapshots_outputs_and_cancels_approvals() {
                 text: "partial work before steer".to_owned(),
                 segment_id: None,
             },
+            NormalizedAgentEvent::SubagentStarted {
+                subagent_id: "child-restart".to_owned(),
+                parent_tool_call_id: Some("call-restart".to_owned()),
+                title: "Pending child".to_owned(),
+                prompt: "inspect".to_owned(),
+                capabilities: SubagentCapabilities {
+                    native_child_events: true,
+                    steer: false,
+                    cancel: false,
+                    child_approval: false,
+                    session_fork: false,
+                },
+            },
             NormalizedAgentEvent::ApprovalRequested {
                 request_id: "req-restart-approval".to_owned(),
                 kind: ApprovalKind::ToolApproval,
@@ -2037,6 +2050,22 @@ async fn b1_promote_restart_active_snapshots_outputs_and_cancels_approvals() {
     let first_id = first.data["turn_id"].as_str().expect("turn id").to_owned();
     assert!(wait_status(&rig.storage, &first_id, TurnStatus::WaitingApproval).await);
     assert_eq!(pending_approvals(&rig.storage, &rig.tid).await.len(), 1);
+    let wait_storage = rig.storage.clone();
+    assert!(
+        wait_until(move || {
+            let storage = wait_storage.clone();
+            async move {
+                storage
+                    .get_subagent("child-restart")
+                    .await
+                    .ok()
+                    .flatten()
+                    .is_some_and(|run| run.status == SubagentStatus::Running)
+            }
+        })
+        .await,
+        "the superseded turn must own a live child run before restart"
+    );
 
     insert_turn(
         &rig.storage,
@@ -2081,6 +2110,30 @@ async fn b1_promote_restart_active_snapshots_outputs_and_cancels_approvals() {
         pending_approvals(&rig.storage, &rig.tid).await.is_empty(),
         "RestartActive must cancel the superseded turn's pending approvals"
     );
+    let child = rig
+        .storage
+        .get_subagent("child-restart")
+        .await
+        .expect("child lookup")
+        .expect("the superseded turn kept its child run");
+    assert_eq!(
+        child.status,
+        SubagentStatus::Cancelled,
+        "RestartActive closes each nonterminal child run"
+    );
+    assert!(
+        child.finished_at.is_some(),
+        "a closed child run records its finish time: {child:?}"
+    );
+    assert_eq!(child.progress, None);
+    let completed = committed_payloads(&rig.storage, &rig.tid, "subagent_completed").await;
+    assert_eq!(
+        completed.len(),
+        1,
+        "RestartActive commits exactly one subagent_completed event for the closed child"
+    );
+    assert_eq!(completed[0]["run"]["subagent_id"], json!("child-restart"));
+    assert_eq!(completed[0]["run"]["status"], json!("cancelled"));
     assert!(wait_status(&rig.storage, "r-snap-q1", TurnStatus::Completed).await);
     rig.handle.shutdown().await;
 }

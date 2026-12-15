@@ -652,6 +652,8 @@ type QueueProps = {
   onCommand: (command: AnyRecord) => void;
   onUploadAttachment?: (file: File) => Promise<AttachmentInfo>;
   onGetAttachment?: (id: string) => Promise<Blob>;
+  supportsActiveSteering?: boolean;
+  runningSubagents?: number;
 };
 type AttachmentProps = {
   attachment: AttachmentInfo;
@@ -2442,6 +2444,68 @@ describe("review workbench, queue and attachments", () => {
     expect(
       screen.queryByText(/file restore needs|file restore is not available/i),
     ).toBeNull();
+  });
+
+  it("names the interrupt effect when the provider cannot steer into the running turn", async () => {
+    const user = userEvent.setup();
+    const client = createFakeClient();
+    const queued = turnFixture({
+      turn_id: "q1",
+      status: "queued",
+      queue_position: 1,
+      user_message: { text: "queued behind turn", attachments: [] },
+    });
+    render(
+      <Queue
+        thread={threadFixture({ queue_held: true })}
+        queuedTurns={[queued]}
+        onCommand={(command) => void client.submit(command)}
+        supportsActiveSteering={false}
+        runningSubagents={2}
+      />,
+    );
+
+    const promote = screen.getByRole("button", {
+      name: /interrupt & run now/i,
+    });
+    expect(promote).toHaveAttribute(
+      "title",
+      expect.stringMatching(/stops the current turn and 2 running subagents/i),
+    );
+    expect(
+      screen.queryByRole("button", { name: /promote to steer/i }),
+    ).toBeNull();
+    await user.click(promote);
+    expect(dispatched(client, "queued_turn_promote_to_steer")[0]).toEqual(
+      expect.objectContaining({ turn_id: "q1" }),
+    );
+  });
+
+  it("interrupt-and-run copy mentions only the current turn when no subagent runs", () => {
+    render(
+      <Queue
+        thread={threadFixture({ queue_held: true })}
+        queuedTurns={[
+          turnFixture({
+            turn_id: "q1",
+            status: "queued",
+            queue_position: 1,
+            user_message: { text: "queued behind turn", attachments: [] },
+          }),
+        ]}
+        onCommand={() => {}}
+        supportsActiveSteering={false}
+        runningSubagents={0}
+      />,
+    );
+
+    const promote = screen.getByRole("button", {
+      name: /interrupt & run now/i,
+    });
+    expect(promote).toHaveAttribute(
+      "title",
+      "Interrupt & run now: stops the current turn",
+    );
   });
 
   it("every queued turn offers promote to steer, including later positions", async () => {

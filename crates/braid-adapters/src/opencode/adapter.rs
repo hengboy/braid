@@ -72,6 +72,9 @@ const CONNECT_TIMEOUT: Duration = Duration::from_secs(15);
 /// delay the terminal event.
 const TITLE_TIMEOUT: Duration = Duration::from_secs(2);
 
+/// Longest time one best-effort session interrupt may spend before cancel moves on.
+const INTERRUPT_TIMEOUT: Duration = Duration::from_secs(3);
+
 /// Longest time discovery keeps polling a model catalog the server still reports as empty.
 const CATALOG_TIMEOUT: Duration = Duration::from_secs(4);
 
@@ -112,11 +115,11 @@ struct ManagedServer {
     _stdin: ChildStdin,
 }
 
-/// One parent tool call that launched a child session and has not been matched yet.
-struct PendingLaunch {
+/// One child tool result that arrived before its child session (or its follow-up round) was known.
+struct PendingToolResult {
     tool_call_id: String,
-    title: String,
-    prompt: String,
+    background: bool,
+    result_preview: Option<String>,
 }
 
 /// Live state of one child session under the parent turn.
@@ -131,6 +134,8 @@ struct ChildRun {
     completed: bool,
     /// The launching tool call already returned, so its success can no longer close the run.
     tool_finished: bool,
+    /// The launcher returned a background acknowledgement instead of a blocking result.
+    background: bool,
     /// Result preview a parent task tool call reported while the child was still running.
     result_preview: Option<String>,
 }
@@ -138,11 +143,17 @@ struct ChildRun {
 /// Child sessions and their launching tool calls for one turn.
 #[derive(Default)]
 struct SubagentTracker {
-    launches: VecDeque<PendingLaunch>,
+    launches: VecDeque<protocol::PendingLaunch>,
     children: HashMap<String, ChildRun>,
     /// Tool names observed on `session.tool.input.started`, keyed by tool call id, so
     /// subsequent `session.tool.called` frames (which omit `name`) recover the tool name.
     tool_names: HashMap<String, String>,
+    /// Follow-up tool calls that named an existing child session, keyed by tool call id.
+    tool_call_to_child: HashMap<String, String>,
+    /// Tool call ids that continued an existing child instead of creating one.
+    follow_up_calls: HashSet<String>,
+    /// Tool results that arrived before their child session was created or reopened.
+    pending_tool_results: HashMap<String, PendingToolResult>,
 }
 
 /// What a newly registered child run reports to the parent stream.
@@ -161,6 +172,13 @@ struct FinishedChild {
     error_code: Option<String>,
 }
 
+/// One launcher tool completion applied to the child tracker.
+struct ToolResultOutcome {
+    finished: Option<FinishedChild>,
+    /// A start event that repairs the run's parent tool call after an exact child identity.
+    calibrated: Option<StartedChild>,
+}
+
 impl SubagentTracker {
     fn record_tool_name(&mut self, tool_call_id: String, name: String) {
         self.tool_names.insert(tool_call_id, name);
@@ -170,10 +188,19 @@ impl SubagentTracker {
         self.tool_names.get(tool_call_id).cloned()
     }
 
+    /// Drops a queued launch placeholder by tool call id.
+    fn remove_launch(&mut self, tool_call_id: &str) {
+        self.launches
+            .retain(|entry| entry.tool_call_id != tool_call_id);
+    }
+
     /// Remembers a parent task tool call until its child session is announced, or enriches an
     /// already-recorded launch when `session.tool.called` arrives with the full `input`.
-    fn record_launch(&mut self, launch: PendingLaunch) {
+    fn record_launch(&mut self, launch: protocol::PendingLaunch) {
         if !launch.tool_call_id.is_empty() {
+            if self.tool_call_to_child.contains_key(&launch.tool_call_id) {
+                return;
+            }
             if let Some(existing) = self
                 .launches
                 .iter_mut()
@@ -205,9 +232,60 @@ impl SubagentTracker {
         self.launches.push_back(launch);
     }
 
-    /// Registers a child session and pairs it with the oldest unmatched launch.
+    /// Records a follow-up call that continues an existing child session.
+    ///
+    /// The call never takes a launch slot: any placeholder for it is dropped, the explicit
+    /// call-to-child mapping is remembered, and a known child is relinked to the new call id.
+    fn record_follow_up(&mut self, tool_call_id: &str, target_session_id: &str) {
+        self.remove_launch(tool_call_id);
+        self.follow_up_calls.insert(tool_call_id.to_owned());
+        self.tool_call_to_child
+            .insert(tool_call_id.to_owned(), target_session_id.to_owned());
+        if let Some(child) = self.children.get_mut(target_session_id) {
+            child.parent_tool_call_id = Some(tool_call_id.to_owned());
+        }
+    }
+
+    /// Takes the launch that best matches a newly announced child session.
+    ///
+    /// A provider names the child session with the launch description as its title, so an exact
+    /// non-generic title wins even when two launches were announced within a millisecond and the
+    /// provider reports their `session.created` frames out of order. FIFO remains the fallback for
+    /// a title-less provider or a title that cannot be matched.
+    fn take_launch_for(&mut self, title: &str) -> Option<protocol::PendingLaunch> {
+        let wanted = title.trim();
+        if !wanted.is_empty()
+            && let Some(index) = self.launches.iter().position(|launch| {
+                let candidate = launch.title.trim();
+                !candidate.is_empty()
+                    && !candidate.eq_ignore_ascii_case("subagent")
+                    && !candidate.eq_ignore_ascii_case("task")
+                    && candidate.eq_ignore_ascii_case(wanted)
+            })
+        {
+            return self.launches.remove(index);
+        }
+        self.launches.pop_front()
+    }
+
+    /// Registers a child session, preferring an explicit tool result or mapping over FIFO pairing.
     fn start_child(&mut self, session_id: &str, title: &str) -> StartedChild {
-        let launch = self.launches.pop_front();
+        let pending = self.pending_tool_results.remove(session_id);
+        let known_call = self
+            .tool_call_to_child
+            .iter()
+            .find(|(_, child)| child.as_str() == session_id)
+            .map(|(tool_call_id, _)| tool_call_id.clone());
+        let launch = if pending.is_some() || known_call.is_some() {
+            None
+        } else {
+            self.take_launch_for(title)
+        };
+        let parent_tool_call_id = pending
+            .as_ref()
+            .map(|result| result.tool_call_id.clone())
+            .or(known_call)
+            .or_else(|| launch.as_ref().map(|launch| launch.tool_call_id.clone()));
         let title = if title.is_empty() {
             launch
                 .as_ref()
@@ -220,7 +298,23 @@ impl SubagentTracker {
             .as_ref()
             .map(|launch| launch.prompt.clone())
             .unwrap_or_default();
-        let parent_tool_call_id = launch.map(|launch| launch.tool_call_id);
+        if let Some(tool_call_id) = &parent_tool_call_id {
+            self.remove_launch(tool_call_id);
+            self.tool_call_to_child
+                .insert(tool_call_id.clone(), session_id.to_owned());
+        }
+        let (tool_finished, background, result_preview) = match pending {
+            Some(result) => (
+                true,
+                result.background,
+                if result.background {
+                    None
+                } else {
+                    result.result_preview
+                },
+            ),
+            None => (false, false, None),
+        };
         self.children.insert(
             session_id.to_owned(),
             ChildRun {
@@ -229,8 +323,9 @@ impl SubagentTracker {
                 prompt: prompt.clone(),
                 ended: false,
                 completed: false,
-                tool_finished: false,
-                result_preview: None,
+                tool_finished,
+                background,
+                result_preview,
             },
         );
         StartedChild {
@@ -275,13 +370,42 @@ impl SubagentTracker {
     /// Returns a child to the live state when its session starts another execution.
     ///
     /// A provider-native child session can be reused by a follow-up launch after it went idle.
-    /// Reopening a completed run reports its launch again so the parent stream sees the new round.
+    /// Reopening a completed (or ended) run reports its launch again so the parent stream sees the
+    /// new round and starts with a clean tool-result state. A child's own first
+    /// `session.execution.started` arrives after its launcher acknowledgement, so it must keep the
+    /// background/tool-finished state that acknowledgement recorded instead of rebinding it to a
+    /// blocking launcher.
     fn mark_started(&mut self, session_id: &str) -> Option<StartedChild> {
-        let run = self.children.get_mut(session_id)?;
-        let resumed = run.completed;
-        run.ended = false;
-        run.completed = false;
-        resumed.then(|| StartedChild {
+        let resumed = {
+            let run = self.children.get_mut(session_id)?;
+            let resumed = run.completed || run.ended;
+            run.ended = false;
+            run.completed = false;
+            if resumed {
+                run.tool_finished = false;
+                run.background = false;
+                run.result_preview = None;
+            }
+            resumed
+        };
+        if !resumed {
+            return None;
+        }
+        if let Some(pending) = self.pending_tool_results.remove(session_id) {
+            self.remove_launch(&pending.tool_call_id);
+            self.tool_call_to_child
+                .insert(pending.tool_call_id.clone(), session_id.to_owned());
+            if let Some(run) = self.children.get_mut(session_id) {
+                run.parent_tool_call_id = Some(pending.tool_call_id);
+                run.tool_finished = true;
+                run.background = pending.background;
+                if !pending.background {
+                    run.result_preview = pending.result_preview;
+                }
+            }
+        }
+        let run = self.children.get(session_id)?;
+        Some(StartedChild {
             subagent_id: session_id.to_owned(),
             parent_tool_call_id: run.parent_tool_call_id.clone(),
             title: run.title.clone(),
@@ -294,6 +418,18 @@ impl SubagentTracker {
         self.children
             .values()
             .any(|run| !run.ended && !run.completed)
+    }
+
+    /// Identifiers of every child run that has not published its completion yet.
+    fn live_child_ids(&self) -> Vec<String> {
+        let mut ids: Vec<String> = self
+            .children
+            .iter()
+            .filter(|(_, run)| !run.completed)
+            .map(|(session_id, _)| session_id.clone())
+            .collect();
+        ids.sort();
+        ids
     }
 
     /// Completes one child exactly once.
@@ -321,52 +457,124 @@ impl SubagentTracker {
         })
     }
 
-    /// Completes the child launched by one parent task tool call, when it is already ended.
+    /// Applies one launcher tool completion to its child run.
     ///
     /// A background launcher returns while its child is still running, so the call only records
-    /// that the launch finished and keeps a real result preview; the run closes at the child's own
-    /// terminal. A blocking launcher reports the child's final result, so it stores the preview
-    /// until the child terminal lets this call close the run.
+    /// that the launch finished in the background and never stores its acknowledgement text as a
+    /// result preview; the run closes at the child's own terminal. A blocking launcher reports the
+    /// child's final result, so it stores the preview until the child terminal lets this call close
+    /// the run. The child is resolved by explicit `metadata.sessionID` first, then by a recorded
+    /// follow-up mapping, and only then by the parent tool call link. A result that arrives before
+    /// its child exists (or while a completed child waits for a follow-up round) is remembered so
+    /// the later `session.created` or `mark_started` consumes it.
+    ///
+    /// When an exact child identity corrects a wrong FIFO pairing, the returned `calibrated` start
+    /// event lets the parent stream persist the corrected tool call before the child finishes.
+    /// A failed follow-up call never closes the previous round: the provider rejected the new
+    /// launch before it ran, so the child's own terminal remains authoritative.
     fn finish_for_tool(
         &mut self,
         tool_call_id: &str,
+        child_session_id: Option<&str>,
         failed: bool,
         background: bool,
         result_preview: Option<String>,
-    ) -> Option<FinishedChild> {
-        let session_id = self
-            .children
-            .iter()
-            .find(|(_, run)| {
-                run.parent_tool_call_id.as_deref() == Some(tool_call_id) && !run.completed
-            })
-            .map(|(session_id, _)| session_id.clone())?;
-        if !self.children.get(&session_id)?.ended {
-            let run = self.children.get_mut(&session_id)?;
-            run.tool_finished = true;
-            if !background {
-                run.result_preview = result_preview;
-            }
-            return None;
-        }
-        let status = if failed {
-            SubagentStatus::Failed
+    ) -> ToolResultOutcome {
+        let Some(session_id) = (if let Some(session_id) = child_session_id {
+            Some(session_id.to_owned())
+        } else if let Some(session_id) = self.tool_call_to_child.get(tool_call_id).cloned() {
+            Some(session_id)
         } else {
-            SubagentStatus::Completed
+            self.children
+                .iter()
+                .find(|(_, run)| {
+                    run.parent_tool_call_id.as_deref() == Some(tool_call_id) && !run.completed
+                })
+                .map(|(session_id, _)| session_id.clone())
+        }) else {
+            return ToolResultOutcome {
+                finished: None,
+                calibrated: None,
+            };
         };
-        self.finish(
-            &session_id,
-            status,
-            if background { None } else { result_preview },
-            None,
-        )
+        self.remove_launch(tool_call_id);
+        self.tool_call_to_child
+            .insert(tool_call_id.to_owned(), session_id.clone());
+        if failed && self.follow_up_calls.contains(tool_call_id) {
+            return ToolResultOutcome {
+                finished: None,
+                calibrated: None,
+            };
+        }
+        let active = self
+            .children
+            .get(&session_id)
+            .is_some_and(|run| !run.completed);
+        if !active {
+            self.pending_tool_results.insert(
+                session_id.clone(),
+                PendingToolResult {
+                    tool_call_id: tool_call_id.to_owned(),
+                    background,
+                    result_preview,
+                },
+            );
+            if let Some(run) = self.children.get_mut(&session_id) {
+                run.parent_tool_call_id = Some(tool_call_id.to_owned());
+            }
+            return ToolResultOutcome {
+                finished: None,
+                calibrated: None,
+            };
+        }
+        let mut calibrated = None;
+        let ended = {
+            let Some(run) = self.children.get_mut(&session_id) else {
+                return ToolResultOutcome {
+                    finished: None,
+                    calibrated: None,
+                };
+            };
+            let previous = run.parent_tool_call_id.clone();
+            run.parent_tool_call_id = Some(tool_call_id.to_owned());
+            run.tool_finished = true;
+            if background {
+                run.background = true;
+            } else if result_preview.is_some() {
+                run.result_preview = result_preview.clone();
+            }
+            if previous.as_deref() != Some(tool_call_id) && !run.completed {
+                calibrated = Some(StartedChild {
+                    subagent_id: session_id.clone(),
+                    parent_tool_call_id: Some(tool_call_id.to_owned()),
+                    title: run.title.clone(),
+                    prompt: run.prompt.clone(),
+                });
+            }
+            run.ended
+        };
+        let finished = if ended {
+            let status = if failed {
+                SubagentStatus::Failed
+            } else {
+                SubagentStatus::Completed
+            };
+            self.finish(&session_id, status, None, None)
+        } else {
+            None
+        };
+        ToolResultOutcome {
+            finished,
+            calibrated,
+        }
     }
 
     /// Completes an ended child whose launching tool call can no longer close it.
     ///
-    /// A blocking launcher reports the child's result on its own success frame, so a successful
-    /// terminal only records the end until that frame arrives. A background launcher already
-    /// returned while the child ran, so the child's own terminal is the only remaining close.
+    /// A failed or cancelled terminal always completes at once. A completed terminal closes at
+    /// once when the launcher already finished, was a background acknowledgement, or has no linked
+    /// call at all; only an explicitly linked blocking launcher waits for its tool result so the
+    /// final preview and a tool-level failure correction are preserved.
     fn finish_ended(
         &mut self,
         session_id: &str,
@@ -374,8 +582,11 @@ impl SubagentTracker {
         result_preview: Option<String>,
         error_code: Option<String>,
     ) -> Option<FinishedChild> {
-        if status == SubagentStatus::Completed && !self.children.get(session_id)?.tool_finished {
-            return None;
+        if status == SubagentStatus::Completed {
+            let run = self.children.get(session_id)?;
+            if !run.tool_finished && !run.background && run.parent_tool_call_id.is_some() {
+                return None;
+            }
         }
         self.finish(session_id, status, result_preview, error_code)
     }
@@ -1320,6 +1531,58 @@ impl OpenCodeAdapter {
         }
         catalog
     }
+
+    /// Posts one best-effort session interrupt with a short timeout.
+    ///
+    /// A 404/409 means the session already finished or is gone, which is idempotent for a cancel;
+    /// any other transport or status failure is logged and never blocks the rest of the cancel.
+    async fn interrupt_session_best_effort(
+        &self,
+        endpoint: &Arc<ServerEndpoint>,
+        session_id: &str,
+        context: &str,
+    ) -> Option<Value> {
+        let path = format!("/api/session/{session_id}/interrupt");
+        let outcome = tokio::time::timeout(INTERRUPT_TIMEOUT, async {
+            let response = self
+                .request(endpoint, reqwest::Method::POST, &path)
+                .send()
+                .await?;
+            let status = response.status();
+            let text = response.text().await.unwrap_or_default();
+            Ok::<_, reqwest::Error>((status, text))
+        })
+        .await;
+        let (status, text) = match outcome {
+            Ok(Ok(result)) => result,
+            Ok(Err(error)) => {
+                tracing::warn!(%session_id, context, %error, "opencode interrupt failed");
+                return None;
+            }
+            Err(_) => {
+                tracing::warn!(%session_id, context, "opencode interrupt timed out");
+                return None;
+            }
+        };
+        if status == reqwest::StatusCode::NOT_FOUND || status == reqwest::StatusCode::CONFLICT {
+            tracing::debug!(%session_id, context, %status, "opencode session already settled");
+            return None;
+        }
+        if !status.is_success() {
+            tracing::warn!(%session_id, context, %status, "opencode interrupt was refused");
+            return None;
+        }
+        if text.trim().is_empty() {
+            return Some(Value::Null);
+        }
+        match serde_json::from_str(&text) {
+            Ok(value) => Some(value),
+            Err(error) => {
+                tracing::warn!(%session_id, context, %error, "opencode interrupt answered non-JSON");
+                None
+            }
+        }
+    }
 }
 
 #[async_trait]
@@ -1560,6 +1823,7 @@ impl ProviderAdapter for OpenCodeAdapter {
         let Some(runtime) = self.turns.remove(&handle.turn_id) else {
             return Ok(());
         };
+        let child_ids = runtime.subagents(|tracker| tracker.live_child_ids());
         runtime.monitor.cancel();
         if let Some(abort) = runtime
             .abort
@@ -1576,18 +1840,25 @@ impl ProviderAdapter for OpenCodeAdapter {
         else {
             return Ok(());
         };
-        let path = format!("/api/session/{session}/interrupt");
-        let response = self
-            .call(
-                &runtime.endpoint,
-                reqwest::Method::POST,
-                &path,
-                None,
-                "interrupt",
-            )
-            .await?;
-        if protocol::interrupt_acknowledged(&response) {
+        let endpoint = Arc::clone(&runtime.endpoint);
+        if let Some(response) = self
+            .interrupt_session_best_effort(&endpoint, &session, "parent interrupt")
+            .await
+            && protocol::interrupt_acknowledged(&response)
+        {
             self.mark_pending_interrupt(&session);
+        }
+        if !child_ids.is_empty() {
+            // Every live child is interrupted concurrently so one slow or already-settled child
+            // cannot delay or block the others.
+            let interrupts = child_ids.iter().map(|child| {
+                let endpoint = Arc::clone(&endpoint);
+                async move {
+                    self.interrupt_session_best_effort(&endpoint, child, "child interrupt")
+                        .await;
+                }
+            });
+            futures_util::future::join_all(interrupts).await;
         }
         Ok(())
     }
@@ -2061,6 +2332,14 @@ async fn ingest(
     {
         return ingest_child(runtime, frame_session, &frame, text, tx).await;
     }
+    // Every remaining parent-side handler assumes the frame belongs to this turn's parent or
+    // one of its children. The shared event stream broadcasts other sessions too, so a foreign
+    // frame must not reach title, tool bookkeeping, launch pairing or translation.
+    if let Some(owner) = owner
+        && owner != session_id
+    {
+        return false;
+    }
     // A rename of this turn's own session is the title the provider generated; a child rename was
     // already routed to its child run and a foreign rename is dropped like every foreign frame.
     if let Some((renamed_session, title)) = protocol::title_updated(&frame)
@@ -2071,7 +2350,7 @@ async fn ingest(
             .await;
         return false;
     }
-    if let Some((tool_id, tool_name)) = protocol::tool_started_name(&frame) {
+    if let Some((tool_id, tool_name)) = protocol::tool_started_name(&frame, session_id) {
         runtime.subagents(|tracker| tracker.record_tool_name(tool_id, tool_name));
     }
     let known_tool_name = frame
@@ -2079,27 +2358,45 @@ async fn ingest(
         .and_then(|data| data.get("id"))
         .and_then(Value::as_str)
         .and_then(|id| runtime.subagents(|tracker| tracker.tool_name(id)));
-    if let Some(launch) = protocol::task_launch_with_name(&frame, known_tool_name.as_deref()) {
-        runtime.subagents(|tracker| {
-            tracker.record_launch(PendingLaunch {
-                tool_call_id: launch.tool_call_id,
-                title: launch.title,
-                prompt: launch.prompt,
+    match protocol::task_launch_with_name(&frame, session_id, known_tool_name.as_deref()) {
+        Some(protocol::TaskLaunch::New(launch)) => {
+            runtime.subagents(|tracker| tracker.record_launch(launch));
+        }
+        Some(protocol::TaskLaunch::FollowUp {
+            tool_call_id,
+            target_session_id,
+        }) => {
+            runtime.subagents(|tracker| {
+                tracker.record_follow_up(&tool_call_id, &target_session_id);
             });
-        });
+        }
+        None => {}
     }
-    if let Some(result) = protocol::task_result(&frame, session_id)
-        && let Some(finished) = runtime.subagents(|tracker| {
+    if let Some(result) = protocol::task_result(&frame, session_id) {
+        let outcome = runtime.subagents(|tracker| {
             tracker.finish_for_tool(
                 &result.tool_call_id,
+                result.child_session_id.as_deref(),
                 result.failed,
                 result.background,
                 result.result_preview,
             )
-        })
-    {
+        });
         flush_subagent_text(text, tx).await;
-        publish_finished(tx, finished).await;
+        if let Some(started) = outcome.calibrated {
+            let _ = tx
+                .send(NormalizedAgentEvent::SubagentStarted {
+                    subagent_id: started.subagent_id,
+                    parent_tool_call_id: started.parent_tool_call_id,
+                    title: started.title,
+                    prompt: started.prompt,
+                    capabilities: subagent_capabilities(),
+                })
+                .await;
+        }
+        if let Some(finished) = outcome.finished {
+            publish_finished(tx, finished).await;
+        }
     }
     let Some(mut event) = protocol::translate(&frame, session_id) else {
         return false;
@@ -2228,7 +2525,7 @@ async fn ingest_child(
         runtime.disarm_wake_grace();
         return false;
     }
-    if let Some((tool_id, tool_name)) = protocol::tool_started_name(frame) {
+    if let Some((tool_id, tool_name)) = protocol::tool_started_name(frame, child_session) {
         runtime.subagents(|tracker| tracker.record_tool_name(tool_id, tool_name));
     }
     let known_tool_name = frame

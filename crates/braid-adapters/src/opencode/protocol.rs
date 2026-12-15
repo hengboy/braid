@@ -460,17 +460,38 @@ pub fn child_session(frame: &Value, parent_session: &str) -> Option<ChildSession
     })
 }
 
-/// The launching task tool call a parent tool-start frame carries.
-pub struct TaskLaunch {
+/// The launching task tool call a fresh child session will be paired with.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PendingLaunch {
     pub tool_call_id: String,
     pub title: String,
     pub prompt: String,
 }
 
+/// What a parent tool frame says about a child session launch.
+///
+/// A real OpenCode v2 stream first announces the tool name on `session.tool.input.started`
+/// (without `input`) and only publishes the parsed arguments on `session.tool.called`. A call that
+/// names an existing `sessionID` continues that child session instead of creating a new one, so it
+/// must never occupy a launch slot.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum TaskLaunch {
+    /// A fresh child session will be created and paired with this launch.
+    New(PendingLaunch),
+    /// A follow-up call continues an existing child session.
+    FollowUp {
+        tool_call_id: String,
+        target_session_id: String,
+    },
+}
+
 /// Extracts `(tool_call_id, tool_name)` from a `session.tool.input.started` frame so a subsequent
 /// `session.tool.called` frame (which omits `name` in OpenCode v2) can recover its tool name.
-pub fn tool_started_name(frame: &Value) -> Option<(String, String)> {
+pub fn tool_started_name(frame: &Value, session_id: &str) -> Option<(String, String)> {
     if frame.get("type").and_then(Value::as_str) != Some("session.tool.input.started") {
+        return None;
+    }
+    if frame_session(frame) != Some(session_id) {
         return None;
     }
     let data = frame.get("data")?;
@@ -484,9 +505,19 @@ pub fn tool_started_name(frame: &Value) -> Option<(String, String)> {
 /// OpenCode v2 emits `session.tool.input.started` first (with `name`, without `input`) and
 /// `session.tool.called` next (with `input`, without `name`). Supplying `known_name` from the
 /// earlier `input.started` frame lets `tool.called` enrich the launch with its full prompt/title.
-pub fn task_launch_with_name(frame: &Value, known_name: Option<&str>) -> Option<TaskLaunch> {
+/// An `input.started` frame without `input` carries no launch decision at all: the caller has
+/// already cached its tool name and must not enqueue a placeholder launch. A follow-up that names
+/// an existing child in `input.sessionID` is reported as [`TaskLaunch::FollowUp`] instead.
+pub fn task_launch_with_name(
+    frame: &Value,
+    session_id: &str,
+    known_name: Option<&str>,
+) -> Option<TaskLaunch> {
     let frame_type = frame.get("type").and_then(Value::as_str)?;
     if frame_type != "session.tool.input.started" && frame_type != "session.tool.called" {
+        return None;
+    }
+    if frame_session(frame) != Some(session_id) {
         return None;
     }
     let data = frame.get("data")?;
@@ -494,12 +525,30 @@ pub fn task_launch_with_name(frame: &Value, known_name: Option<&str>) -> Option<
     if !name.eq_ignore_ascii_case("task") && !name.eq_ignore_ascii_case("subagent") {
         return None;
     }
-    let input = data.get("input");
-    if input
-        .and_then(|input| non_blank(input.get("sessionID")))
-        .is_some()
-    {
-        return None;
+    let tool_call_id = non_blank(data.get("id")).unwrap_or_default().to_owned();
+    let input = data.get("input").filter(|input| !input.is_null());
+    if let Some(target) = input.and_then(|input| non_blank(input.get("sessionID"))) {
+        return Some(TaskLaunch::FollowUp {
+            tool_call_id,
+            target_session_id: target.to_owned(),
+        });
+    }
+    if frame_type == "session.tool.input.started" {
+        // Real v2 sends the name first with no input; only the later `called` frame can decide
+        // whether this call creates or continues a child session.
+        let input = input?;
+        let prompt = non_blank(input.get("prompt"))
+            .unwrap_or_default()
+            .to_owned();
+        let title = non_blank(input.get("description"))
+            .or_else(|| non_blank(input.get("title")))
+            .unwrap_or(name)
+            .to_owned();
+        return Some(TaskLaunch::New(PendingLaunch {
+            tool_call_id,
+            title,
+            prompt,
+        }));
     }
     let prompt = input
         .and_then(|input| non_blank(input.get("prompt")))
@@ -510,11 +559,11 @@ pub fn task_launch_with_name(frame: &Value, known_name: Option<&str>) -> Option<
         .or_else(|| input.and_then(|input| non_blank(input.get("title"))))
         .unwrap_or(name)
         .to_owned();
-    Some(TaskLaunch {
-        tool_call_id: non_blank(data.get("id")).unwrap_or_default().to_owned(),
+    Some(TaskLaunch::New(PendingLaunch {
+        tool_call_id,
         title,
         prompt,
-    })
+    }))
 }
 
 /// One child-session frame normalised into a parent-stream item.
@@ -668,6 +717,8 @@ pub struct TaskResult {
     pub failed: bool,
     /// The tool returned while its child kept running in the background.
     pub background: bool,
+    /// The child session the tool result names in `metadata.sessionID`, when the provider sent it.
+    pub child_session_id: Option<String>,
 }
 
 /// Reads the parent tool completion that ends a launched child task.
@@ -676,6 +727,8 @@ pub struct TaskResult {
 /// is the result preview of the child run; a failure frame keeps its error text as the preview. A
 /// background launch reports `metadata.status = "running"`: its text only acknowledges the launch,
 /// so it is never the child's result and the run closes at the child's own terminal instead.
+/// `metadata.sessionID` names the child session directly, which pairs the result even when the
+/// launch and announcement frames arrived out of order.
 pub fn task_result(frame: &Value, parent_session: &str) -> Option<TaskResult> {
     let kind = frame.get("type").and_then(Value::as_str)?;
     let failed = match kind {
@@ -688,11 +741,22 @@ pub fn task_result(frame: &Value, parent_session: &str) -> Option<TaskResult> {
         return None;
     }
     let tool_call_id = non_blank(data.get("id"))?.to_owned();
-    let background = data
+    let metadata = data
         .get("metadata")
+        .filter(|value| !value.is_null())
+        .or_else(|| {
+            data.get("state")
+                .and_then(|state| state.get("metadata"))
+                .filter(|value| !value.is_null())
+        })
+        .or_else(|| {
+            data.get("provider")
+                .and_then(|provider| provider.get("metadata"))
+                .filter(|value| !value.is_null())
+        });
+    let metadata_status = metadata
         .and_then(|metadata| metadata.get("status"))
-        .and_then(Value::as_str)
-        == Some("running");
+        .and_then(Value::as_str);
     let preview = first_text_content(data).or_else(|| {
         data.get("error")
             .and_then(|error| error.get("message"))
@@ -700,12 +764,33 @@ pub fn task_result(frame: &Value, parent_session: &str) -> Option<TaskResult> {
             .filter(|message| !message.is_empty())
             .map(str::to_owned)
     });
+    // The acknowledgement text is the stable fallback when a build omits metadata: it names the
+    // child session and proves the launcher returned while that child stayed in the background.
+    let acknowledged = preview
+        .as_deref()
+        .and_then(background_ack_session_id)
+        .map(str::to_owned);
+    let background =
+        metadata_status == Some("running") || (metadata_status.is_none() && acknowledged.is_some());
+    let child_session_id = metadata
+        .and_then(|metadata| non_blank(metadata.get("sessionID")))
+        .map(str::to_owned)
+        .or(acknowledged);
     Some(TaskResult {
         tool_call_id,
         result_preview: preview,
         failed,
         background,
+        child_session_id,
     })
+}
+
+/// Extracts the child session id from the native background acknowledgement text.
+fn background_ack_session_id(text: &str) -> Option<&str> {
+    let rest = text.strip_prefix("The subagent is working in the background (sessionID: ")?;
+    let end = rest.find(')')?;
+    let session_id = rest[..end].trim();
+    (!session_id.is_empty() && session_id.starts_with("ses_")).then_some(session_id)
 }
 
 /// Parses the running token accounting a `session.usage.updated` frame carries.
@@ -1183,5 +1268,93 @@ mod tests {
             .is_none(),
             "another session's job is never this turn's task"
         );
+    }
+
+    #[test]
+    fn task_result_reads_the_real_v2_background_acknowledgement() {
+        let frame = json!({
+            "type": "session.tool.success",
+            "data": {
+                "sessionID": "ses-parent",
+                "id": "call_00_9ge8u1yq1fkg7053kys1kkp0",
+                "content": [{
+                    "type": "text",
+                    "text": "The subagent is working in the background (sessionID: ses-child).",
+                }],
+                "metadata": {
+                    "sessionID": "ses-child",
+                    "status": "running",
+                    "truncated": false,
+                },
+                "executed": true,
+            },
+        });
+        let result =
+            task_result(&frame, "ses-parent").expect("a background subagent acknowledgement");
+        assert_eq!(result.tool_call_id, "call_00_9ge8u1yq1fkg7053kys1kkp0");
+        assert_eq!(result.child_session_id.as_deref(), Some("ses-child"));
+        assert!(
+            result.background,
+            "metadata.status=running is a background ack"
+        );
+        assert!(!result.failed);
+    }
+
+    #[test]
+    fn task_result_keeps_a_blocking_result_preview_without_background_metadata() {
+        let frame = json!({
+            "type": "session.tool.success",
+            "data": {
+                "sessionID": "ses-parent",
+                "id": "call-blocking",
+                "content": [{ "type": "text", "text": "child finished" }],
+                "executed": true,
+            },
+        });
+        let result = task_result(&frame, "ses-parent").expect("a blocking subagent result");
+        assert_eq!(result.result_preview.as_deref(), Some("child finished"));
+        assert!(!result.background);
+        assert!(result.child_session_id.is_none());
+    }
+
+    #[test]
+    fn task_result_falls_back_to_the_acknowledgement_text_without_metadata() {
+        let frame = json!({
+            "type": "session.tool.success",
+            "data": {
+                "sessionID": "ses-parent",
+                "id": "call-ack",
+                "content": [{
+                    "type": "text",
+                    "text": "The subagent is working in the background (sessionID: ses_child_123). You will receive a result.",
+                }],
+                "executed": true,
+            },
+        });
+        let result = task_result(&frame, "ses-parent").expect("ack text fallback");
+        assert_eq!(result.child_session_id.as_deref(), Some("ses_child_123"));
+        assert!(result.background);
+    }
+
+    #[test]
+    fn task_result_reads_metadata_under_a_state_envelope() {
+        let frame = json!({
+            "type": "session.tool.success",
+            "data": {
+                "sessionID": "ses-parent",
+                "id": "call-state",
+                "content": [{ "type": "text", "text": "ack" }],
+                "state": {
+                    "metadata": {
+                        "sessionID": "ses-child-state",
+                        "status": "running",
+                    }
+                },
+                "executed": true,
+            },
+        });
+        let result = task_result(&frame, "ses-parent").expect("state metadata");
+        assert_eq!(result.child_session_id.as_deref(), Some("ses-child-state"));
+        assert!(result.background);
     }
 }

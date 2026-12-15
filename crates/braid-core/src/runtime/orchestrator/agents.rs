@@ -782,6 +782,9 @@ impl Actor {
         let run = match Storage::get_subagent_in_tx(&mut transaction, &subagent_id).await? {
             Some(mut run) => {
                 run.status = SubagentStatus::Running;
+                // A follow-up round or an exact child-identity calibration can name a different
+                // launching tool call than the FIFO pairing first recorded.
+                run.parent_tool_call_id = parent_tool_call_id.clone();
                 run.progress = None;
                 run.result_preview = None;
                 run.error_code = None;

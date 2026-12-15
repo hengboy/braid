@@ -1,6 +1,6 @@
 //! Behavior tests for the native OpenCode v2 adapter against an offline HTTP+SSE mock server.
 
-use std::collections::VecDeque;
+use std::collections::{HashMap, VecDeque};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
@@ -108,6 +108,8 @@ struct MockState {
     prompt_responses: Arc<Mutex<VecDeque<Value>>>,
     /// Optional sequence of custom `POST /api/session/{id}/interrupt` JSON responses.
     interrupt_responses: Arc<Mutex<VecDeque<Value>>>,
+    /// Per-session status overrides for `POST /api/session/{id}/interrupt`.
+    interrupt_failures: Arc<Mutex<HashMap<String, StatusCode>>>,
     /// Title a `GET /api/session/{id}` answers with; absent until configured, so the route 404s.
     session_title: Arc<Mutex<Option<String>>>,
 }
@@ -358,6 +360,9 @@ async fn interrupt(
         String::new(),
     )
     .await;
+    if let Some(status) = state.interrupt_failures.lock().await.get(&id).copied() {
+        return status.into_response();
+    }
     if let Some(response) = state.interrupt_responses.lock().await.pop_front() {
         return Json(response).into_response();
     }
@@ -499,6 +504,15 @@ impl MockServer {
     fn send(&self, event: String) {
         let _ = self.state.events.send(event);
     }
+
+    /// Makes one session's interrupt endpoint answer the given failure status.
+    async fn fail_interrupt(&self, session_id: &str, status: StatusCode) {
+        self.state
+            .interrupt_failures
+            .lock()
+            .await
+            .insert(session_id.to_owned(), status);
+    }
 }
 
 impl Drop for MockServer {
@@ -524,6 +538,7 @@ async fn start_mock(password: &str, script: Vec<String>, recovered: &str) -> Moc
         provider_after_model_reads: Arc::new(Mutex::new(None)),
         prompt_responses: Arc::new(Mutex::new(VecDeque::new())),
         interrupt_responses: Arc::new(Mutex::new(VecDeque::new())),
+        interrupt_failures: Arc::new(Mutex::new(HashMap::new())),
         session_title: Arc::new(Mutex::new(None)),
     };
     let app = Router::new()
@@ -1293,9 +1308,9 @@ async fn child_form_surfaces_as_a_child_question_and_replies_to_the_child_sessio
     let server = start_mock(
         "secret",
         vec![
-            parent_tool_started(
+            parent_tool_started("tool-task-1", "task"),
+            parent_tool_called(
                 "tool-task-1",
-                "task",
                 json!({ "prompt": "Inspect the repo", "description": "Explore the repo" }),
             ),
             child_session_created(),
@@ -3380,6 +3395,19 @@ fn child_session_created() -> String {
     .to_string()
 }
 
+/// One provider child-session announcement with an explicit id and title.
+fn child_session_created_as(session_id: &str, title: &str) -> String {
+    json!({
+        "type": "session.created",
+        "data": {
+            "sessionID": session_id,
+            "parentID": "session-1",
+            "title": title,
+        },
+    })
+    .to_string()
+}
+
 fn child_frame(kind: &str, data: Value) -> String {
     json!({ "type": kind, "data": data }).to_string()
 }
@@ -3450,10 +3478,19 @@ fn background_subagent_succeeded(id: &str, session_id: &str) -> String {
     )
 }
 
-fn parent_tool_started(id: &str, name: &str, input: Value) -> String {
+/// The launch announcement OpenCode v2 emits first: the tool name without any `input`.
+fn parent_tool_started(id: &str, name: &str) -> String {
     child_frame(
         "session.tool.input.started",
-        json!({ "sessionID": "session-1", "id": id, "name": name, "input": input }),
+        json!({ "sessionID": "session-1", "id": id, "name": name }),
+    )
+}
+
+/// The parsed arguments OpenCode v2 emits after `input.started`: `input` without a `name`.
+fn parent_tool_called(id: &str, input: Value) -> String {
+    child_frame(
+        "session.tool.called",
+        json!({ "sessionID": "session-1", "id": id, "input": input }),
     )
 }
 
@@ -3560,9 +3597,9 @@ async fn ac022_child_session_frames_stream_ordered_subagent_items_and_completion
     let server = start_mock(
         "secret",
         vec![
-            parent_tool_started(
+            parent_tool_started("tool-task-1", "task"),
+            parent_tool_called(
                 "tool-task-1",
-                "task",
                 json!({ "prompt": "Inspect the repo", "description": "Explore the repo" }),
             ),
             child_session_created(),
@@ -3722,11 +3759,8 @@ async fn ac023_child_approval_replies_to_the_child_session_transport() {
     let server = start_mock(
         "secret",
         vec![
-            parent_tool_started(
-                "tool-task-1",
-                "task",
-                json!({ "prompt": "Inspect the repo" }),
-            ),
+            parent_tool_started("tool-task-1", "task"),
+            parent_tool_called("tool-task-1", json!({ "prompt": "Inspect the repo" })),
             child_session_created(),
             child_text("child answer"),
             child_frame(
@@ -3835,11 +3869,8 @@ async fn ac033_late_child_approval_is_not_routed_to_the_live_transport() {
     let server = start_mock(
         "secret",
         vec![
-            parent_tool_started(
-                "tool-task-1",
-                "task",
-                json!({ "prompt": "Inspect the repo" }),
-            ),
+            parent_tool_started("tool-task-1", "task"),
+            parent_tool_called("tool-task-1", json!({ "prompt": "Inspect the repo" })),
             child_session_created(),
             child_execution_succeeded(),
             child_frame(
@@ -3897,11 +3928,8 @@ async fn ac023_child_steer_and_cancel_post_to_the_child_session_endpoints() {
     let server = start_mock(
         "secret",
         vec![
-            parent_tool_started(
-                "tool-task-1",
-                "task",
-                json!({ "prompt": "Inspect the repo" }),
-            ),
+            parent_tool_started("tool-task-1", "task"),
+            parent_tool_called("tool-task-1", json!({ "prompt": "Inspect the repo" })),
             child_session_created(),
         ],
         "recovered final",
@@ -4829,9 +4857,9 @@ async fn task_success_does_not_complete_a_running_child() {
     let server = start_mock(
         "secret",
         vec![
-            parent_tool_started(
+            parent_tool_started("tool-task-1", "task"),
+            parent_tool_called(
                 "tool-task-1",
-                "task",
                 json!({ "prompt": "Inspect the repo", "description": "Explore the repo" }),
             ),
             child_session_created(),
@@ -4911,9 +4939,9 @@ async fn background_subagent_terminal_completes_the_run_before_the_parent_contin
     let server = start_mock(
         "secret",
         vec![
-            parent_tool_started(
+            parent_tool_started("call-bg-1", "subagent"),
+            parent_tool_called(
                 "call-bg-1",
-                "subagent",
                 json!({ "prompt": "Inspect the repo", "description": "Explore the repo" }),
             ),
             child_session_created(),
@@ -5005,18 +5033,18 @@ async fn follow_up_round_reopens_the_completed_child_run() {
     let server = start_mock(
         "secret",
         vec![
-            parent_tool_started(
+            parent_tool_started("call-bg-1", "subagent"),
+            parent_tool_called(
                 "call-bg-1",
-                "subagent",
                 json!({ "prompt": "Inspect the repo", "description": "Explore the repo" }),
             ),
             child_session_created(),
             background_subagent_succeeded("call-bg-1", "session-child"),
             child_text("round one"),
             child_execution_succeeded(),
-            parent_tool_started(
+            parent_tool_started("call-bg-2", "subagent"),
+            parent_tool_called(
                 "call-bg-2",
-                "subagent",
                 json!({
                     "sessionID": "session-child",
                     "prompt": "Round two",
@@ -5071,6 +5099,22 @@ async fn follow_up_round_reopens_the_completed_child_run() {
         2,
         "the follow-up starts a new round: {events:?}"
     );
+    let started_calls: Vec<Option<String>> = events
+        .iter()
+        .filter_map(|event| match event {
+            NormalizedAgentEvent::SubagentStarted {
+                subagent_id,
+                parent_tool_call_id,
+                ..
+            } if subagent_id == "session-child" => Some(parent_tool_call_id.clone()),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(
+        started_calls,
+        vec![Some("call-bg-1".to_owned()), Some("call-bg-2".to_owned())],
+        "each round reports its own launching tool call: {events:?}"
+    );
     assert_eq!(
         completions.len(),
         2,
@@ -5078,6 +5122,14 @@ async fn follow_up_round_reopens_the_completed_child_run() {
     );
     assert!(starts[0] < completions[0].0 && completions[0].0 < starts[1]);
     assert!(starts[1] < completions[1].0);
+    let turn_complete = events
+        .iter()
+        .position(|event| matches!(event, NormalizedAgentEvent::TurnCompleted { .. }))
+        .expect("turn completes");
+    assert!(
+        completions[1].0 < turn_complete,
+        "the follow-up ack that arrives before execution.started must close round two before the turn ends: {events:?}"
+    );
     assert!(
         completions
             .iter()
@@ -5105,18 +5157,18 @@ async fn follow_up_launch_does_not_pair_the_next_child_session() {
     let server = start_mock(
         "secret",
         vec![
-            parent_tool_started(
+            parent_tool_started("call-follow", "subagent"),
+            parent_tool_called(
                 "call-follow",
-                "subagent",
                 json!({
                     "sessionID": "session-existing",
                     "prompt": "More work",
                     "description": "More work",
                 }),
             ),
-            parent_tool_started(
+            parent_tool_started("call-new", "subagent"),
+            parent_tool_called(
                 "call-new",
-                "subagent",
                 json!({ "prompt": "Inspect the repo", "description": "Explore the repo" }),
             ),
             child_session_created(),
@@ -5430,9 +5482,9 @@ async fn foreign_session_frames_do_not_postpone_the_wake_grace() {
 async fn twenty_short_child_reasoning_fragments_coalesce_into_one_item() {
     let dir = tempfile::tempdir().expect("tempdir");
     let mut script = vec![
-        parent_tool_started(
+        parent_tool_started("tool-task-1", "task"),
+        parent_tool_called(
             "tool-task-1",
-            "task",
             json!({ "prompt": "Inspect the repo", "description": "Explore the repo" }),
         ),
         child_session_created(),
@@ -5502,7 +5554,8 @@ async fn a_full_kilobyte_child_text_batch_is_published_immediately() {
     let server = start_mock(
         "secret",
         vec![
-            parent_tool_started("tool-task-1", "task", json!({ "prompt": "Inspect" })),
+            parent_tool_started("tool-task-1", "task"),
+            parent_tool_called("tool-task-1", json!({ "prompt": "Inspect" })),
             child_session_created(),
             child_reasoning(&big),
             child_reasoning("tail"),
@@ -5557,7 +5610,8 @@ async fn a_child_tool_item_flushes_buffered_text_first() {
     let server = start_mock(
         "secret",
         vec![
-            parent_tool_started("tool-task-1", "task", json!({ "prompt": "Inspect" })),
+            parent_tool_started("tool-task-1", "task"),
+            parent_tool_called("tool-task-1", json!({ "prompt": "Inspect" })),
             child_session_created(),
             child_reasoning("thinking"),
             child_tool_started("child-tool-1", "shell"),
@@ -5608,7 +5662,8 @@ async fn a_closed_stream_flushes_buffered_child_text_before_completion() {
     let server = start_mock(
         "secret",
         vec![
-            parent_tool_started("tool-task-1", "task", json!({ "prompt": "Inspect" })),
+            parent_tool_started("tool-task-1", "task"),
+            parent_tool_called("tool-task-1", json!({ "prompt": "Inspect" })),
             child_session_created(),
             child_reasoning("buffered child work"),
             "__close__".to_owned(),
@@ -5654,7 +5709,8 @@ async fn an_idle_stream_publishes_the_buffered_child_text_at_the_window_deadline
     let server = start_mock(
         "secret",
         vec![
-            parent_tool_started("tool-task-1", "task", json!({ "prompt": "Inspect" })),
+            parent_tool_started("tool-task-1", "task"),
+            parent_tool_called("tool-task-1", json!({ "prompt": "Inspect" })),
             child_session_created(),
             child_reasoning("windowed child text"),
         ],
@@ -5848,4 +5904,887 @@ async fn session_instructions_append_to_plain_prompt_and_none_stays_unchanged() 
             "OpenCode prompt has no system field"
         );
     }
+}
+
+// Real OpenCode v2 ordering: the tool result names its child in `metadata.sessionID` before the
+// child session announcement arrives. The result is remembered and binds the child on creation.
+#[tokio::test]
+async fn metadata_session_id_binds_child_when_tool_success_precedes_session_created() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let server = start_mock(
+        "secret",
+        vec![
+            parent_tool_started("call-early", "subagent"),
+            parent_tool_called(
+                "call-early",
+                json!({ "prompt": "Inspect early", "description": "Early child" }),
+            ),
+            background_subagent_succeeded("call-early", "session-child"),
+            child_session_created(),
+            child_text("early work"),
+            child_execution_succeeded(),
+            parent_execution_succeeded(),
+        ],
+        "recovered final",
+    )
+    .await;
+    let adapter = OpenCodeAdapter::new()
+        .with_server_url(server.url.clone())
+        .with_password("secret".to_owned());
+    let (tx, mut rx) = mpsc::channel(64);
+    adapter
+        .start_turn(ctx(dir.path(), None), tx)
+        .await
+        .expect("start early-result turn");
+    let events = collect_to_completion(&mut rx).await;
+
+    let started: Vec<_> = events
+        .iter()
+        .filter_map(|event| match event {
+            NormalizedAgentEvent::SubagentStarted {
+                subagent_id,
+                parent_tool_call_id,
+                ..
+            } if subagent_id == "session-child" => Some(parent_tool_call_id.clone()),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(started.len(), 1, "one child starts: {events:?}");
+    assert_eq!(
+        started[0].as_deref(),
+        Some("call-early"),
+        "a tool result that arrives first must still bind its child: {events:?}"
+    );
+    let completed: Vec<_> = events
+        .iter()
+        .filter_map(|event| match event {
+            NormalizedAgentEvent::SubagentCompleted {
+                subagent_id,
+                status,
+                ..
+            } if subagent_id == "session-child" => Some(*status),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(
+        completed,
+        vec![SubagentStatus::Completed],
+        "the child closes at its own terminal: {events:?}"
+    );
+}
+
+// The ordinary ordering: the child session exists first and the `metadata.sessionID` result
+// arrives after it; the explicit identity still names the same linked run.
+#[tokio::test]
+async fn metadata_session_id_binds_child_when_tool_success_follows_session_created() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let server = start_mock(
+        "secret",
+        vec![
+            parent_tool_started("call-late", "subagent"),
+            parent_tool_called(
+                "call-late",
+                json!({ "prompt": "Inspect late", "description": "Late child" }),
+            ),
+            child_session_created(),
+            child_text("late work"),
+            background_subagent_succeeded("call-late", "session-child"),
+            child_execution_succeeded(),
+            parent_execution_succeeded(),
+        ],
+        "recovered final",
+    )
+    .await;
+    let adapter = OpenCodeAdapter::new()
+        .with_server_url(server.url.clone())
+        .with_password("secret".to_owned());
+    let (tx, mut rx) = mpsc::channel(64);
+    adapter
+        .start_turn(ctx(dir.path(), None), tx)
+        .await
+        .expect("start late-result turn");
+    let events = collect_to_completion(&mut rx).await;
+
+    let started: Vec<_> = events
+        .iter()
+        .filter_map(|event| match event {
+            NormalizedAgentEvent::SubagentStarted {
+                parent_tool_call_id,
+                title,
+                prompt,
+                ..
+            } => Some((parent_tool_call_id.clone(), title.clone(), prompt.clone())),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(started.len(), 1, "one child starts: {events:?}");
+    assert_eq!(started[0].0.as_deref(), Some("call-late"));
+    assert_eq!(started[0].1, "Explore the repo");
+    assert_eq!(started[0].2, "Inspect late");
+    assert_eq!(
+        events
+            .iter()
+            .filter(|event| matches!(
+                event,
+                NormalizedAgentEvent::SubagentCompleted { status, .. }
+                    if *status == SubagentStatus::Completed
+            ))
+            .count(),
+        1,
+        "the child completes exactly once: {events:?}"
+    );
+}
+
+// Frames of another parent session on the shared event stream never enter this turn's tool
+// bookkeeping or launch pairing, and they do not starve the turn's own heartbeat/completion.
+#[tokio::test]
+async fn foreign_session_tool_frames_do_not_pollute_launch_pairing() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let server = start_mock(
+        "secret",
+        vec![
+            child_frame(
+                "session.tool.input.started",
+                json!({ "sessionID": "session-2", "id": "foreign-call", "name": "subagent" }),
+            ),
+            child_frame(
+                "session.tool.called",
+                json!({
+                    "sessionID": "session-2",
+                    "id": "foreign-call",
+                    "input": { "prompt": "Foreign", "description": "Foreign child" },
+                }),
+            ),
+            child_frame(
+                "session.tool.success",
+                json!({
+                    "sessionID": "session-2",
+                    "id": "foreign-call",
+                    "content": [{"type": "text", "text": "foreign result"}],
+                    "metadata": { "sessionID": "session-foreign", "status": "running", "truncated": false },
+                    "executed": true,
+                }),
+            ),
+            parent_tool_started("call-own", "subagent"),
+            parent_tool_called(
+                "call-own",
+                json!({ "prompt": "Own work", "description": "Own child" }),
+            ),
+            child_session_created(),
+            background_subagent_succeeded("call-own", "session-child"),
+            child_text("own work"),
+            child_execution_succeeded(),
+            parent_execution_succeeded(),
+        ],
+        "recovered final",
+    )
+    .await;
+    let adapter = OpenCodeAdapter::new()
+        .with_server_url(server.url.clone())
+        .with_password("secret".to_owned());
+    let (tx, mut rx) = mpsc::channel(64);
+    adapter
+        .start_turn(ctx(dir.path(), None), tx)
+        .await
+        .expect("start foreign-frame turn");
+    let events = collect_to_completion(&mut rx).await;
+
+    let started: Vec<_> = events
+        .iter()
+        .filter_map(|event| match event {
+            NormalizedAgentEvent::SubagentStarted {
+                subagent_id,
+                parent_tool_call_id,
+                title,
+                prompt,
+                ..
+            } => Some((
+                subagent_id.clone(),
+                parent_tool_call_id.clone(),
+                title.clone(),
+                prompt.clone(),
+            )),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(started.len(), 1, "only the own child starts: {events:?}");
+    assert_eq!(started[0].0, "session-child");
+    assert_eq!(
+        started[0].1.as_deref(),
+        Some("call-own"),
+        "a foreign launch must not consume the own launch slot: {events:?}"
+    );
+    assert_eq!(started[0].2, "Explore the repo");
+    assert_eq!(started[0].3, "Own work");
+    assert_eq!(
+        events
+            .iter()
+            .filter(|event| matches!(event, NormalizedAgentEvent::TurnCompleted { .. }))
+            .count(),
+        1,
+        "the turn still completes despite foreign frames on the stream: {events:?}"
+    );
+}
+
+// A background launch whose acknowledgement arrives only after the child's terminal still closes
+// promptly from the late acknowledgement.
+#[tokio::test]
+async fn late_background_ack_closes_an_already_ended_child() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let server = start_mock(
+        "secret",
+        vec![
+            parent_tool_started("call-bg-late", "subagent"),
+            parent_tool_called(
+                "call-bg-late",
+                json!({ "prompt": "Inspect", "description": "Background child" }),
+            ),
+            child_session_created(),
+            child_text("background answer"),
+            child_execution_succeeded(),
+            background_subagent_succeeded("call-bg-late", "session-child"),
+            child_frame(
+                "session.text.delta",
+                json!({ "sessionID": "session-1", "delta": "parent continued" }),
+            ),
+            parent_execution_succeeded(),
+        ],
+        "recovered final",
+    )
+    .await;
+    let adapter = OpenCodeAdapter::new()
+        .with_server_url(server.url.clone())
+        .with_password("secret".to_owned());
+    let (tx, mut rx) = mpsc::channel(64);
+    adapter
+        .start_turn(ctx(dir.path(), None), tx)
+        .await
+        .expect("start late-ack turn");
+    let events = collect_to_completion(&mut rx).await;
+
+    let completed: Vec<(usize, SubagentStatus)> = events
+        .iter()
+        .enumerate()
+        .filter_map(|(index, event)| match event {
+            NormalizedAgentEvent::SubagentCompleted {
+                subagent_id,
+                status,
+                ..
+            } if subagent_id == "session-child" => Some((index, *status)),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(completed.len(), 1, "child completes once: {events:?}");
+    assert_eq!(completed[0].1, SubagentStatus::Completed);
+    let parent_continued = events
+        .iter()
+        .position(|event| {
+            matches!(
+                event,
+                NormalizedAgentEvent::TextDelta { text, .. } if text == "parent continued"
+            )
+        })
+        .expect("parent continuation present");
+    assert!(
+        completed[0].0 < parent_continued,
+        "the late background ack must close the run before the parent continues: {events:?}"
+    );
+}
+
+// A background child with no launcher acknowledgement at all is not left running when the parent
+// turn finishes; the turn-end close emits its completion.
+#[tokio::test]
+async fn background_child_without_launcher_ack_is_completed_at_turn_end() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let server = start_mock(
+        "secret",
+        vec![
+            parent_tool_started("call-bg-missing", "subagent"),
+            parent_tool_called(
+                "call-bg-missing",
+                json!({ "prompt": "Inspect", "description": "Missing ack child" }),
+            ),
+            child_session_created(),
+            child_text("background answer"),
+            child_execution_succeeded(),
+            parent_execution_succeeded(),
+        ],
+        "recovered final",
+    )
+    .await;
+    let adapter = OpenCodeAdapter::new()
+        .with_server_url(server.url.clone())
+        .with_password("secret".to_owned());
+    let (tx, mut rx) = mpsc::channel(64);
+    adapter
+        .start_turn(ctx(dir.path(), None), tx)
+        .await
+        .expect("start missing-ack turn");
+    let events = collect_to_completion(&mut rx).await;
+
+    let completed: Vec<SubagentStatus> = events
+        .iter()
+        .filter_map(|event| match event {
+            NormalizedAgentEvent::SubagentCompleted {
+                subagent_id,
+                status,
+                ..
+            } if subagent_id == "session-child" => Some(*status),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(
+        completed,
+        vec![SubagentStatus::Completed],
+        "a background child without a launcher ack must still complete: {events:?}"
+    );
+    assert_eq!(
+        events
+            .iter()
+            .filter(|event| matches!(event, NormalizedAgentEvent::TurnCompleted { .. }))
+            .count(),
+        1,
+        "the parent turn still completes: {events:?}"
+    );
+}
+
+// A blocking launcher keeps its tool-result failure correction: the child's own terminal success
+// is held until the launcher's tool failure arrives, which closes the run as Failed.
+#[tokio::test]
+async fn blocking_launcher_failure_corrects_a_completed_child_terminal() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let server = start_mock(
+        "secret",
+        vec![
+            parent_tool_started("call-blocking", "task"),
+            parent_tool_called(
+                "call-blocking",
+                json!({ "prompt": "Inspect", "description": "Blocking child" }),
+            ),
+            child_session_created(),
+            child_text("child answer"),
+            child_execution_succeeded(),
+            child_frame(
+                "session.tool.failed",
+                json!({
+                    "sessionID": "session-1",
+                    "id": "call-blocking",
+                    "error": { "type": "tool_error", "message": "launcher failed" },
+                    "executed": true,
+                }),
+            ),
+            parent_execution_succeeded(),
+        ],
+        "recovered final",
+    )
+    .await;
+    let adapter = OpenCodeAdapter::new()
+        .with_server_url(server.url.clone())
+        .with_password("secret".to_owned());
+    let (tx, mut rx) = mpsc::channel(64);
+    adapter
+        .start_turn(ctx(dir.path(), None), tx)
+        .await
+        .expect("start blocking-failure turn");
+    let events = collect_to_completion(&mut rx).await;
+    let completed: Vec<_> = events
+        .iter()
+        .filter_map(|event| match event {
+            NormalizedAgentEvent::SubagentCompleted {
+                subagent_id,
+                status,
+                result_preview,
+                ..
+            } if subagent_id == "session-child" => Some((*status, result_preview.clone())),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(completed.len(), 1, "child completes once: {events:?}");
+    assert_eq!(completed[0].0, SubagentStatus::Failed);
+    assert!(
+        completed[0]
+            .1
+            .as_deref()
+            .is_some_and(|preview| preview.contains("launcher failed")),
+        "the launcher failure text is the preview: {completed:?}"
+    );
+}
+
+// A follow-up round resets `tool_finished`: a blocking follow-up waits for its own tool result
+// instead of closing at the child terminal with round one's state.
+#[tokio::test]
+async fn follow_up_round_resets_tool_finished_for_blocking_launcher() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let server = start_mock(
+        "secret",
+        vec![
+            parent_tool_started("call-one", "task"),
+            parent_tool_called(
+                "call-one",
+                json!({ "prompt": "Round one", "description": "Blocking child" }),
+            ),
+            child_session_created(),
+            child_text("round one"),
+            child_execution_succeeded(),
+            child_frame(
+                "session.tool.success",
+                json!({
+                    "sessionID": "session-1",
+                    "id": "call-one",
+                    "content": [{"type": "text", "text": "round one done"}],
+                    "executed": true,
+                }),
+            ),
+            parent_tool_started("call-two", "task"),
+            parent_tool_called(
+                "call-two",
+                json!({
+                    "sessionID": "session-child",
+                    "prompt": "Round two",
+                    "description": "Blocking child again",
+                }),
+            ),
+            child_execution_started(),
+            child_text("round two"),
+            child_execution_succeeded(),
+            child_frame(
+                "session.tool.success",
+                json!({
+                    "sessionID": "session-1",
+                    "id": "call-two",
+                    "content": [{"type": "text", "text": "round two done"}],
+                    "executed": true,
+                }),
+            ),
+            parent_execution_succeeded(),
+        ],
+        "recovered final",
+    )
+    .await;
+    let adapter = OpenCodeAdapter::new()
+        .with_server_url(server.url.clone())
+        .with_password("secret".to_owned());
+    let (tx, mut rx) = mpsc::channel(64);
+    adapter
+        .start_turn(ctx(dir.path(), None), tx)
+        .await
+        .expect("start blocking follow-up turn");
+    let events = collect_to_completion(&mut rx).await;
+    let completions: Vec<_> = events
+        .iter()
+        .filter_map(|event| match event {
+            NormalizedAgentEvent::SubagentCompleted {
+                subagent_id,
+                status,
+                result_preview,
+                ..
+            } if subagent_id == "session-child" => Some((*status, result_preview.clone())),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(completions.len(), 2, "both rounds complete: {events:?}");
+    assert_eq!(completions[0].0, SubagentStatus::Completed);
+    assert_eq!(completions[1].0, SubagentStatus::Completed);
+    assert!(
+        completions[0]
+            .1
+            .as_deref()
+            .is_some_and(|preview| preview.contains("round one done")),
+        "round one keeps its preview: {completions:?}"
+    );
+    assert!(
+        completions[1]
+            .1
+            .as_deref()
+            .is_some_and(|preview| preview.contains("round two done")),
+        "the reopened blocking round must wait for its own tool result: {completions:?}"
+    );
+}
+
+// Cancelling a turn interrupts the parent and every still-open child session concurrently; one
+// child that answers 404 or 500 never blocks the remaining interrupts.
+#[tokio::test]
+async fn cancel_cascades_interrupt_to_live_children_and_tolerates_failures() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let server = start_mock(
+        "secret",
+        vec![
+            parent_tool_started("call-a", "subagent"),
+            parent_tool_called("call-a", json!({ "prompt": "A", "description": "Child A" })),
+            child_frame(
+                "session.created",
+                json!({ "sessionID": "child-a", "parentID": "session-1", "title": "Child A" }),
+            ),
+            parent_tool_started("call-b", "subagent"),
+            parent_tool_called("call-b", json!({ "prompt": "B", "description": "Child B" })),
+            child_frame(
+                "session.created",
+                json!({ "sessionID": "child-b", "parentID": "session-1", "title": "Child B" }),
+            ),
+            parent_tool_started("call-c", "subagent"),
+            parent_tool_called("call-c", json!({ "prompt": "C", "description": "Child C" })),
+            child_frame(
+                "session.created",
+                json!({ "sessionID": "child-c", "parentID": "session-1", "title": "Child C" }),
+            ),
+        ],
+        "recovered final",
+    )
+    .await;
+    server
+        .fail_interrupt("child-a", StatusCode::NOT_FOUND)
+        .await;
+    server
+        .fail_interrupt("child-b", StatusCode::INTERNAL_SERVER_ERROR)
+        .await;
+    let adapter = OpenCodeAdapter::new()
+        .with_server_url(server.url.clone())
+        .with_password("secret".to_owned());
+    let (tx, mut rx) = mpsc::channel(64);
+    let handle = adapter
+        .start_turn(ctx(dir.path(), None), tx)
+        .await
+        .expect("start cascade cancel turn");
+    tokio::time::timeout(Duration::from_secs(5), async {
+        let mut started = 0;
+        while started < 3 {
+            match rx.recv().await {
+                Some(NormalizedAgentEvent::SubagentStarted { .. }) => started += 1,
+                Some(_) => {}
+                None => panic!("event stream closed before all children started"),
+            }
+        }
+    })
+    .await
+    .expect("all three children must be announced");
+
+    adapter.cancel(&handle).await.expect("cancel turn");
+    let requests = server.state.requests.lock().await;
+    let paths: Vec<&str> = requests.iter().map(|entry| entry.path.as_str()).collect();
+    let parent = paths
+        .iter()
+        .position(|path| *path == "/api/session/session-1/interrupt")
+        .unwrap_or_else(|| panic!("parent interrupt was not posted: {paths:?}"));
+    for child in ["child-a", "child-b", "child-c"] {
+        let index = paths
+            .iter()
+            .position(|path| *path == format!("/api/session/{child}/interrupt"))
+            .unwrap_or_else(|| panic!("child {child} interrupt was not posted: {paths:?}"));
+        assert!(
+            parent < index,
+            "the parent interrupt must be posted before the children: {paths:?}"
+        );
+    }
+}
+
+// Two children launched within one millisecond can announce their `session.created` frames in the
+// opposite order. The announcement carries the launch description as its title, so the tracker
+// must pair by title instead of consuming the launch queue in FIFO order.
+#[tokio::test]
+async fn concurrent_session_created_matches_launches_by_title() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let server = start_mock(
+        "secret",
+        vec![
+            parent_tool_started("call-a", "subagent"),
+            parent_tool_called(
+                "call-a",
+                json!({ "description": "Task-A list directory", "prompt": "Task-A prompt" }),
+            ),
+            parent_tool_started("call-b", "subagent"),
+            parent_tool_called(
+                "call-b",
+                json!({ "description": "Task-B read a.txt", "prompt": "Task-B prompt" }),
+            ),
+            child_session_created_as("child-b", "Task-B read a.txt"),
+            child_session_created_as("child-a", "Task-A list directory"),
+            background_subagent_succeeded("call-a", "child-a"),
+            background_subagent_succeeded("call-b", "child-b"),
+            child_frame(
+                "session.execution.succeeded",
+                json!({ "sessionID": "child-a" }),
+            ),
+            child_frame(
+                "session.execution.succeeded",
+                json!({ "sessionID": "child-b" }),
+            ),
+            parent_execution_succeeded(),
+        ],
+        "recovered final",
+    )
+    .await;
+    let adapter = OpenCodeAdapter::new()
+        .with_server_url(server.url.clone())
+        .with_password("secret".to_owned());
+    let (tx, mut rx) = mpsc::channel(64);
+    adapter
+        .start_turn(ctx(dir.path(), None), tx)
+        .await
+        .expect("start concurrent children turn");
+    let events = collect_to_completion(&mut rx).await;
+
+    let started: Vec<_> = events
+        .iter()
+        .filter_map(|event| match event {
+            NormalizedAgentEvent::SubagentStarted {
+                subagent_id,
+                parent_tool_call_id,
+                title,
+                prompt,
+                ..
+            } => Some((
+                subagent_id.clone(),
+                parent_tool_call_id.clone(),
+                title.clone(),
+                prompt.clone(),
+            )),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(
+        started.len(),
+        2,
+        "each child starts once without a calibration event: {events:?}"
+    );
+    let task_a = started
+        .iter()
+        .find(|(subagent_id, ..)| subagent_id == "child-a")
+        .unwrap_or_else(|| panic!("Task-A child missing: {events:?}"));
+    let task_b = started
+        .iter()
+        .find(|(subagent_id, ..)| subagent_id == "child-b")
+        .unwrap_or_else(|| panic!("Task-B child missing: {events:?}"));
+    assert_eq!(task_a.1.as_deref(), Some("call-a"));
+    assert_eq!(task_a.2, "Task-A list directory");
+    assert_eq!(task_a.3, "Task-A prompt");
+    assert_eq!(task_b.1.as_deref(), Some("call-b"));
+    assert_eq!(task_b.2, "Task-B read a.txt");
+    assert_eq!(task_b.3, "Task-B prompt");
+}
+
+// The real v2 background acknowledgement arrives before the child's own first
+// `session.execution.started`; that first start must not clear the background/tool-finished state,
+// so the child's terminal closes immediately instead of waiting for the parent turn to end.
+#[tokio::test]
+async fn background_ack_survives_the_child_first_execution_started() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let server = start_mock(
+        "secret",
+        vec![
+            parent_tool_started("call-bg", "subagent"),
+            parent_tool_called(
+                "call-bg",
+                json!({ "prompt": "Inspect", "description": "Background child" }),
+            ),
+            child_session_created(),
+            background_subagent_succeeded("call-bg", "session-child"),
+            child_execution_started(),
+            child_text("background answer"),
+            child_execution_succeeded(),
+            child_frame(
+                "session.text.delta",
+                json!({ "sessionID": "session-1", "delta": "parent continued" }),
+            ),
+            parent_execution_succeeded(),
+        ],
+        "recovered final",
+    )
+    .await;
+    let adapter = OpenCodeAdapter::new()
+        .with_server_url(server.url.clone())
+        .with_password("secret".to_owned());
+    let (tx, mut rx) = mpsc::channel(64);
+    adapter
+        .start_turn(ctx(dir.path(), None), tx)
+        .await
+        .expect("start first-start background turn");
+    let events = collect_to_completion(&mut rx).await;
+
+    let completed: Vec<(usize, Option<String>)> = events
+        .iter()
+        .enumerate()
+        .filter_map(|(index, event)| match event {
+            NormalizedAgentEvent::SubagentCompleted {
+                subagent_id,
+                status,
+                result_preview,
+                ..
+            } if subagent_id == "session-child" && *status == SubagentStatus::Completed => {
+                Some((index, result_preview.clone()))
+            }
+            _ => None,
+        })
+        .collect();
+    assert_eq!(completed.len(), 1, "the child completes once: {events:?}");
+    let parent_continued = events
+        .iter()
+        .position(|event| {
+            matches!(
+                event,
+                NormalizedAgentEvent::TextDelta { text, .. } if text == "parent continued"
+            )
+        })
+        .expect("parent continuation present");
+    assert!(
+        completed[0].0 < parent_continued,
+        "the child's own terminal must close the run before the parent continues: {events:?}"
+    );
+    assert!(
+        !completed[0]
+            .1
+            .as_deref()
+            .is_some_and(|preview| preview.contains("working in the background")),
+        "the background acknowledgement is never the result preview: {completed:?}"
+    );
+}
+
+// When two concurrent launches share one title, FIFO first pairs them in the wrong order; the
+// exact `metadata.sessionID` on each background acknowledgement must emit a calibration start with
+// the corrected tool call, and the children then close at their own terminals.
+#[tokio::test]
+async fn exact_tool_success_identity_calibrates_a_swapped_fifo_pairing() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let server = start_mock(
+        "secret",
+        vec![
+            parent_tool_started("call-a", "subagent"),
+            parent_tool_called(
+                "call-a",
+                json!({ "description": "Same title", "prompt": "A prompt" }),
+            ),
+            parent_tool_started("call-b", "subagent"),
+            parent_tool_called(
+                "call-b",
+                json!({ "description": "Same title", "prompt": "B prompt" }),
+            ),
+            child_session_created_as("child-b", "Same title"),
+            child_session_created_as("child-a", "Same title"),
+            background_subagent_succeeded("call-a", "child-a"),
+            background_subagent_succeeded("call-b", "child-b"),
+            child_frame(
+                "session.execution.succeeded",
+                json!({ "sessionID": "child-a" }),
+            ),
+            child_frame(
+                "session.execution.succeeded",
+                json!({ "sessionID": "child-b" }),
+            ),
+            parent_execution_succeeded(),
+        ],
+        "recovered final",
+    )
+    .await;
+    let adapter = OpenCodeAdapter::new()
+        .with_server_url(server.url.clone())
+        .with_password("secret".to_owned());
+    let (tx, mut rx) = mpsc::channel(64);
+    adapter
+        .start_turn(ctx(dir.path(), None), tx)
+        .await
+        .expect("start swapped children turn");
+    let events = collect_to_completion(&mut rx).await;
+
+    let mut latest: std::collections::HashMap<String, Option<String>> =
+        std::collections::HashMap::new();
+    for event in &events {
+        if let NormalizedAgentEvent::SubagentStarted {
+            subagent_id,
+            parent_tool_call_id,
+            ..
+        } = event
+        {
+            latest.insert(subagent_id.clone(), parent_tool_call_id.clone());
+        }
+    }
+    assert_eq!(
+        latest.get("child-a").cloned().flatten().as_deref(),
+        Some("call-a"),
+        "the exact child identity repairs the swapped launch pairing: {events:?}"
+    );
+    assert_eq!(
+        latest.get("child-b").cloned().flatten().as_deref(),
+        Some("call-b"),
+        "the exact child identity repairs the swapped launch pairing: {events:?}"
+    );
+    assert_eq!(
+        events
+            .iter()
+            .filter(|event| matches!(
+                event,
+                NormalizedAgentEvent::SubagentCompleted { status, .. }
+                    if *status == SubagentStatus::Completed
+            ))
+            .count(),
+        2,
+        "both children complete: {events:?}"
+    );
+}
+
+// A follow-up tool call rejected before it ran (for example a missing argument) must not close the
+// child's previous successful round as failed; the child's own terminal stays authoritative.
+#[tokio::test]
+async fn failed_follow_up_launcher_does_not_close_the_previous_round() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let server = start_mock(
+        "secret",
+        vec![
+            parent_tool_started("call-one", "subagent"),
+            parent_tool_called(
+                "call-one",
+                json!({ "prompt": "Inspect", "description": "Background child" }),
+            ),
+            child_session_created(),
+            background_subagent_succeeded("call-one", "session-child"),
+            child_execution_started(),
+            child_text("round one"),
+            child_execution_succeeded(),
+            parent_tool_started("call-bad", "subagent"),
+            parent_tool_called(
+                "call-bad",
+                json!({
+                    "sessionID": "session-child",
+                    "description": "Bad follow-up",
+                    "prompt": "Bad follow-up",
+                }),
+            ),
+            child_frame(
+                "session.tool.failed",
+                json!({
+                    "sessionID": "session-1",
+                    "id": "call-bad",
+                    "error": { "type": "tool_error", "message": "agent: Missing key" },
+                    "executed": true,
+                }),
+            ),
+            parent_execution_succeeded(),
+        ],
+        "recovered final",
+    )
+    .await;
+    let adapter = OpenCodeAdapter::new()
+        .with_server_url(server.url.clone())
+        .with_password("secret".to_owned());
+    let (tx, mut rx) = mpsc::channel(64);
+    adapter
+        .start_turn(ctx(dir.path(), None), tx)
+        .await
+        .expect("start failed follow-up turn");
+    let events = collect_to_completion(&mut rx).await;
+
+    let completions: Vec<SubagentStatus> = events
+        .iter()
+        .filter_map(|event| match event {
+            NormalizedAgentEvent::SubagentCompleted {
+                subagent_id,
+                status,
+                ..
+            } if subagent_id == "session-child" => Some(*status),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(
+        completions,
+        vec![SubagentStatus::Completed],
+        "a rejected follow-up must not rewrite the previous successful round: {events:?}"
+    );
 }

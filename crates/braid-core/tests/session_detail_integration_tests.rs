@@ -562,7 +562,7 @@ async fn a_follow_up_round_reopens_the_same_child_run() {
             },
             NormalizedAgentEvent::SubagentStarted {
                 subagent_id: CHILD_ID.to_owned(),
-                parent_tool_call_id: Some("call-child".to_owned()),
+                parent_tool_call_id: Some("call-child-2".to_owned()),
                 title: "Explore the parser".to_owned(),
                 prompt: "Inspect the parser boundaries".to_owned(),
                 capabilities: CHILD_CAPABILITIES,
@@ -604,6 +604,11 @@ async fn a_follow_up_round_reopens_the_same_child_run() {
         .expect("run lookup")
         .expect("run exists");
     assert!(run.finished_at.is_none(), "a reopened run is live again");
+    assert_eq!(
+        run.parent_tool_call_id.as_deref(),
+        Some("call-child-2"),
+        "a follow-up round must persist its own launching tool call"
+    );
     assert!(
         run.result_preview.is_none(),
         "the previous round's result must not survive the reopen"

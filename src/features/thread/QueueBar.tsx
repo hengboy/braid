@@ -29,6 +29,13 @@ export type QueueBarProps = {
   onOpenAttachment?: (attachment: AttachmentInfo) => void;
   /** Attachment metadata already known for the queued turns. */
   attachments?: AttachmentInfo[];
+  /**
+   * Whether the active provider merges a queued message into the running turn.
+   * When false the promote action interrupts and restarts the current turn.
+   */
+  supportsActiveSteering?: boolean;
+  /** Live child runs an interrupt-and-run action also stops. */
+  runningSubagents?: number;
 };
 
 type Draft = { text: string; attachments: AttachmentInfo[] };
@@ -66,6 +73,8 @@ export function QueueBar({
   onGetAttachment,
   onOpenAttachment,
   attachments,
+  supportsActiveSteering = true,
+  runningSubagents = 0,
 }: QueueBarProps) {
   const [editingTurnId, setEditingTurnId] = useState<string | null>(null);
   const [draft, setDraft] = useState<Draft>({ text: "", attachments: [] });
@@ -84,6 +93,15 @@ export function QueueBar({
       (attachment) => [attachment.attachment_id, attachment] as const,
     ),
   );
+  const interruptAndRun = supportsActiveSteering === false;
+  const promoteLabel = interruptAndRun
+    ? "Interrupt & run now"
+    : "Promote to steer";
+  const promoteTitle = interruptAndRun
+    ? runningSubagents > 0
+      ? `Interrupt & run now: stops the current turn and ${runningSubagents} running ${runningSubagents === 1 ? "subagent" : "subagents"}`
+      : "Interrupt & run now: stops the current turn"
+    : "Promote to steer";
 
   const startEditing = (turn: Turn) => {
     setUploadError(null);
@@ -416,8 +434,8 @@ export function QueueBar({
                       size="sm"
                       variant="ghost"
                       className={ROW_ACTION}
-                      aria-label="Promote to steer"
-                      title="Promote to steer"
+                      aria-label={promoteLabel}
+                      title={promoteTitle}
                       onClick={() =>
                         onCommand({
                           method: "queued_turn_promote_to_steer",

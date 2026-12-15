@@ -1882,11 +1882,12 @@ impl Storage {
         run: &SubagentRun,
     ) -> Result<(), CoreError> {
         let affected = sqlx::query(
-            "UPDATE proj_subagents SET status = ?, progress = ?, result_preview = ?, \
-             error_code = ?, finished_at = ?, item_count = ?, last_sequence = ? \
+            "UPDATE proj_subagents SET status = ?, parent_tool_call_id = ?, progress = ?, \
+             result_preview = ?, error_code = ?, finished_at = ?, item_count = ?, last_sequence = ? \
              WHERE subagent_id = ?",
         )
         .bind(run.status.as_str())
+        .bind(&run.parent_tool_call_id)
         .bind(&run.progress)
         .bind(&run.result_preview)
         .bind(&run.error_code)

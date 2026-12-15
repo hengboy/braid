@@ -762,6 +762,14 @@ export function ThreadWorkspace({
       thread?.status === "preparing" ||
       thread?.status === "waiting_approval",
   );
+  // A provider without in-turn steering turns promotion into an interrupt and restart, so the
+  // queue action names that destructive effect instead of advertising a send-into-turn merge.
+  const activeProviderSupportsSteering = descriptor?.available_providers.find(
+    (provider) => provider.provider_id === thread?.provider,
+  )?.capabilities.supports_active_steering;
+  const runningSubagents = subagents.filter(
+    (run) => run.status === "running",
+  ).length;
 
   // The primary stop is the reader's own outcome: once the cancelled turn is
   // gone and nothing runs any more, one line above the composer says so until
@@ -1387,6 +1395,8 @@ export function ThreadWorkspace({
                 onGetAttachment={onGetAttachment}
                 onOpenAttachment={onOpenAttachment}
                 attachments={attachments}
+                supportsActiveSteering={activeProviderSupportsSteering}
+                runningSubagents={runningSubagents}
               />
             ) : null}
             {stopNotice ? (
