@@ -20,6 +20,7 @@ import type {
   Thread,
   Turn,
   UserMessage,
+  Workspace,
   WorkspaceCleanResult,
   WorkspaceMergeResult,
   WorkspaceReopenResult,
@@ -427,6 +428,17 @@ export class RpcClient {
       project_id: projectId,
       workspace_id: workspaceId,
       force,
+    });
+  }
+
+  /** Clears a recorded merge conflict mark from a workspace. */
+  dismissMergeConflict(
+    projectId: string,
+    workspaceId: string,
+  ): Promise<Workspace> {
+    return this.request<Workspace>("workspace_dismiss_merge_conflict", {
+      project_id: projectId,
+      workspace_id: workspaceId,
     });
   }
 

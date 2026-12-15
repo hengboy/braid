@@ -99,6 +99,10 @@ export type ThreadListColumnProps = {
   storedArchivedThreads?: Thread[];
   /** Thread ids whose last run finished and whose card has not been opened. */
   doneThreadIds?: ReadonlySet<string>;
+  /** Thread ids carrying browser-local unsent composer text. */
+  draftThreadIds?: ReadonlySet<string>;
+  /** Clears a recorded workspace merge conflict from its thread's card. */
+  onDismissMergeConflict?: (threadId: string) => void;
   onPinThread?: (threadId: string) => void;
   onUnpinThread?: (threadId: string) => void;
   onArchiveThread?: (threadId: string) => void;
@@ -204,6 +208,8 @@ export function ThreadListColumn({
   archivedThreads,
   storedArchivedThreads,
   doneThreadIds,
+  draftThreadIds,
+  onDismissMergeConflict,
   onPinThread,
   onUnpinThread,
   onArchiveThread,
@@ -286,6 +292,16 @@ export function ThreadListColumn({
     }
     return [...byId.values()];
   }, [threadsByProject, threads, noProjectThreads]);
+
+  const conflictedThreadIds = useMemo(() => {
+    const ids = new Set<string>();
+    for (const thread of flatThreads) {
+      if (workspacesById?.[thread.workspace_id]?.merge_conflict) {
+        ids.add(thread.thread_id);
+      }
+    }
+    return ids;
+  }, [flatThreads, workspacesById]);
 
   const projectGroups = useMemo(
     () => buildProjectGroups(displayProjects, flatThreads),
@@ -399,6 +415,8 @@ export function ThreadListColumn({
         nowMs={nowMs}
         statusDot={statusDot(thread)}
         done={doneThreadIds?.has(thread.thread_id) ?? false}
+        hasDraft={draftThreadIds?.has(thread.thread_id) ?? false}
+        mergeConflict={workspace?.merge_conflict ?? null}
         renameRequest={
           renameRequest?.threadId === thread.thread_id
             ? renameRequest.nonce
@@ -800,6 +818,8 @@ export function ThreadListColumn({
         x={context?.x ?? 0}
         y={context?.y ?? 0}
         threads={contextThreads}
+        conflictThreadIds={conflictedThreadIds}
+        onDismissMergeConflict={onDismissMergeConflict}
         onClose={() => setContext(null)}
         onRename={(threadId) =>
           setRenameRequest((current) => ({

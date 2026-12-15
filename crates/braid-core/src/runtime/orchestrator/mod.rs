@@ -17,14 +17,14 @@ use braid_protocol::domain::{
     ActionApprovalOutcome, ActionApprovalRespondResult, ActionApprovalStatus, Activity,
     ActivityKind, Approval, ApprovalDecision, ApprovalKind, ApprovalOutcome, ApprovalRequest,
     ApprovalStatus, CheckpointKind, CheckpointRecord, CheckpointRestoreResult,
-    CheckpointUndoResult, ContextCompactionPayload, PromoteDispatchOutcome, PromoteToSteerResult,
-    QueueReorderResult, QuickActionCommand, QuickActionRunResult, QuickActionTrustStatus,
-    RestoreMode, ServerEvent, SubagentCapabilities, SubagentItem, SubagentItemKind, SubagentRun,
-    SubagentStatus, Thread, ThreadStatus, ToolCallMetadata, ToolCallProgress, ToolCallStatus,
-    TrustWarning, Turn, TurnStatus, UserMessage, Workspace, WorkspaceCleanResult,
-    WorkspaceFinishResult, WorkspaceKind, WorkspaceMergeResult, WorkspaceMode,
-    WorkspaceReopenResult, WorkspaceStatus, WorktreeSetupAction, WorktreeSetupPayload,
-    WorktreeSetupStatus,
+    CheckpointUndoResult, ContextCompactionPayload, MergeConflict, PromoteDispatchOutcome,
+    PromoteToSteerResult, QueueReorderResult, QuickActionCommand, QuickActionRunResult,
+    QuickActionTrustStatus, RestoreMode, ServerEvent, SubagentCapabilities, SubagentItem,
+    SubagentItemKind, SubagentRun, SubagentStatus, Thread, ThreadStatus, ToolCallMetadata,
+    ToolCallProgress, ToolCallStatus, TrustWarning, Turn, TurnStatus, UserMessage, Workspace,
+    WorkspaceCleanResult, WorkspaceFinishResult, WorkspaceKind, WorkspaceMergeResult,
+    WorkspaceMode, WorkspaceReopenResult, WorkspaceStatus, WorktreeSetupAction,
+    WorktreeSetupPayload, WorktreeSetupStatus,
 };
 use braid_protocol::error::ErrorCode;
 use braid_protocol::http::{ErrorBody, PullRequestRecord, TextGenerationSource};
@@ -1209,6 +1209,18 @@ impl Actor {
             } => {
                 self.plan_workspace_reopen(&mut transaction, &project_id, &workspace_id, now)
                     .await?
+            }
+            Command::WorkspaceDismissMergeConflict {
+                project_id,
+                workspace_id,
+            } => {
+                self.plan_workspace_dismiss_merge_conflict(
+                    &mut transaction,
+                    &project_id,
+                    &workspace_id,
+                    now,
+                )
+                .await?
             }
             Command::CheckpointRestore {
                 thread_id,

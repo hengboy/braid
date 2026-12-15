@@ -124,9 +124,10 @@ function historyTime(run: SubagentSummary): number {
  * Read-only session context card pinned above the conversation. Every row is
  * one line: it names the host and its status, shows the checkout's live
  * uncommitted `Changes` label and totals for every reported Git checkout, with
- * one status badge that reads `Uncommitted` while the worktree has changes,
- * `Committed` once they are in but still ahead of the origin, and `Pushed`
- * when nothing is left to push, folds the project's origin URL and the commits
+ * one status badge that reads `Conflict` once a merge on that checkout was
+ * rejected, `Uncommitted` while the worktree has changes, `Committed` once they
+ * are in but still ahead of the origin, and `Pushed` when nothing is left to
+ * push, folds the project's origin URL and the commits
  * the checkout would push behind a `Push Repository` disclosure, names the
  * bound checkout by its branch (or by the branch an isolated worktree grew
  * from), keeps the conversation's current todo list in a read-only `Tasks`
@@ -176,13 +177,16 @@ export function SessionContextPanel({
   const showsChanges =
     workspace?.kind === "worktree" || workspace?.kind === "main";
   const changeTotals = changes ?? { files: 0, additions: 0, deletions: 0 };
-  // One badge tracks where the checkout's work sits: still in the worktree,
+  const mergeConflict = workspace?.merge_conflict ?? null;
+  // One badge tracks where the checkout's work sits: a rejected merge marks the
+  // workspace until it is retried or ignored, otherwise still in the worktree,
   // committed but ahead of the origin, or already pushed.
   const changeBadge: {
     label: string;
-    tone: "info" | "success" | "warning";
-  } =
-    changeTotals.files > 0
+    tone: "info" | "success" | "warning" | "danger";
+  } = mergeConflict
+    ? { label: "Conflict", tone: "danger" }
+    : changeTotals.files > 0
       ? { label: "Uncommitted", tone: "warning" }
       : // A pending or failed diff read is not proof that the checkout is clean.
         changes != null && push?.state === "ready" && push.ahead === 0
@@ -247,12 +251,18 @@ export function SessionContextPanel({
               {changeBadge.label}
             </Badge>
             <span
-              title={`${changeTotals.files} ${changeTotals.files === 1 ? "file" : "files"}`}
+              title={
+                mergeConflict
+                  ? `Merge conflict on ${mergeConflict.target_branch}`
+                  : `${changeTotals.files} ${changeTotals.files === 1 ? "file" : "files"}`
+              }
               className="min-w-0 truncate text-[11px] text-muted-foreground"
             >
-              {changeTotals.files === 1
-                ? "1 file"
-                : `${changeTotals.files} files`}
+              {mergeConflict
+                ? `conflict on ${mergeConflict.target_branch}`
+                : changeTotals.files === 1
+                  ? "1 file"
+                  : `${changeTotals.files} files`}
             </span>
             <span className="ml-auto flex shrink-0 items-center gap-1.5 tabular-nums">
               <span

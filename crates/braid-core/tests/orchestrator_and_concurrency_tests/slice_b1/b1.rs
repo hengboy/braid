@@ -908,6 +908,122 @@ async fn b1_merge_success_returns_result_broadcasts_and_keeps_source_active() {
     rig.handle.shutdown().await;
 }
 
+// REQ-001 / AC-003: a rejected merge records the conflict mark, broadcasts it, and dismissal
+// clears both the row and the published workspace.
+#[tokio::test]
+async fn b1_merge_conflict_persists_mark_and_dismiss_clears_it() {
+    let rig = PortsRig::new(caps(true, true, true), None).await;
+    let mut events = rig.handle.events();
+    rig.ports.set_merge(MergeBehavior::Conflict);
+    assert_code(
+        &rig.submit("m-conflict", rig.merge(Some("release"))).await,
+        ErrorCode::WorktreeConflict,
+    );
+    let mark: MergeConflict = rig
+        .storage
+        .list_workspaces(&rig.pid)
+        .await
+        .expect("workspaces")
+        .into_iter()
+        .find(|workspace| workspace.workspace_id == rig.wt_ws)
+        .expect("source workspace")
+        .merge_conflict
+        .expect("conflict mark");
+    assert_eq!(mark.target_branch, "release");
+    assert!(mark.at > 0, "the conflict mark keeps the time it failed");
+
+    let conflict_event = recv_event(&mut events, |event| {
+        matches!(
+            &event.event,
+            ServerEvent::WorkspaceUpdated { workspace }
+                if workspace.workspace_id == rig.wt_ws && workspace.merge_conflict.is_some()
+        )
+    })
+    .await;
+    let ServerEvent::WorkspaceUpdated { workspace } = conflict_event.event else {
+        unreachable!("the receiver filtered for a workspace update");
+    };
+    assert_eq!(workspace.merge_conflict, Some(mark));
+
+    let response = rig
+        .submit(
+            "dismiss-conflict",
+            Command::WorkspaceDismissMergeConflict {
+                project_id: rig.pid.clone(),
+                workspace_id: rig.wt_ws.clone(),
+            },
+        )
+        .await;
+    assert_eq!(response.status, CommandStatus::Accepted);
+    let dismissed: Workspace = serde_json::from_value(response.data).expect("workspace DTO");
+    assert_eq!(dismissed.workspace_id, rig.wt_ws);
+    assert_eq!(dismissed.merge_conflict, None);
+    let stored = rig
+        .storage
+        .list_workspaces(&rig.pid)
+        .await
+        .expect("workspaces")
+        .into_iter()
+        .find(|workspace| workspace.workspace_id == rig.wt_ws)
+        .expect("source workspace");
+    assert_eq!(stored.merge_conflict, None);
+
+    let cleared_event = recv_event(&mut events, |event| {
+        matches!(
+            &event.event,
+            ServerEvent::WorkspaceUpdated { workspace }
+                if workspace.workspace_id == rig.wt_ws && workspace.merge_conflict.is_none()
+        )
+    })
+    .await;
+    let ServerEvent::WorkspaceUpdated { workspace } = cleared_event.event else {
+        unreachable!("the receiver filtered for a workspace update");
+    };
+    assert_eq!(workspace.merge_conflict, None);
+    rig.handle.shutdown().await;
+}
+
+// REQ-001 / AC-003: a merge that succeeds after a rejected attempt clears its conflict mark.
+#[tokio::test]
+async fn b1_merge_success_clears_a_prior_conflict_mark() {
+    let rig = PortsRig::new(caps(true, true, true), None).await;
+    rig.ports.set_merge(MergeBehavior::Conflict);
+    assert_code(
+        &rig.submit("m-first-conflict", rig.merge(Some("release")))
+            .await,
+        ErrorCode::WorktreeConflict,
+    );
+    let marked = rig
+        .storage
+        .list_workspaces(&rig.pid)
+        .await
+        .expect("workspaces")
+        .into_iter()
+        .find(|workspace| workspace.workspace_id == rig.wt_ws)
+        .expect("source workspace");
+    assert!(
+        marked.merge_conflict.is_some(),
+        "the rejected merge records a conflict mark"
+    );
+
+    rig.ports.set_merge(MergeBehavior::Success);
+    let response = rig.submit("m-retry", rig.merge(Some("release"))).await;
+    assert_eq!(response.status, CommandStatus::Accepted);
+    let result: WorkspaceMergeResult =
+        serde_json::from_value(response.data).expect("merge result DTO");
+    assert_eq!(result.workspace.merge_conflict, None);
+    let stored = rig
+        .storage
+        .list_workspaces(&rig.pid)
+        .await
+        .expect("workspaces")
+        .into_iter()
+        .find(|workspace| workspace.workspace_id == rig.wt_ws)
+        .expect("source workspace");
+    assert_eq!(stored.merge_conflict, None);
+    rig.handle.shutdown().await;
+}
+
 // REQ-001 / AC-002: clean rejects missing, foreign, main, inactive and busy workspaces.
 #[tokio::test]
 async fn b1_clean_rejects_missing_foreign_main_inactive_and_busy_workspaces() {
@@ -1139,6 +1255,47 @@ async fn b1_clean_unwatches_purges_removes_cancels_and_preserves_threads() {
         assert_eq!(value["workspace_id"], rig.wt_ws);
         cancelled += 1;
     }
+    rig.handle.shutdown().await;
+}
+
+// REQ-001 / AC-003: cleaning a workspace also drops its recorded conflict mark.
+#[tokio::test]
+async fn b1_clean_clears_merge_conflict_mark() {
+    let rig = PortsRig::new(caps(true, true, true), None).await;
+    rig.ports.set_merge(MergeBehavior::Conflict);
+    assert_code(
+        &rig.submit("m-conflict-before-clean", rig.merge(Some("release")))
+            .await,
+        ErrorCode::WorktreeConflict,
+    );
+    let marked = rig
+        .storage
+        .list_workspaces(&rig.pid)
+        .await
+        .expect("workspaces")
+        .into_iter()
+        .find(|workspace| workspace.workspace_id == rig.wt_ws)
+        .expect("source workspace");
+    assert!(
+        marked.merge_conflict.is_some(),
+        "the rejected merge records a conflict mark"
+    );
+
+    let response = rig.submit("c-after-conflict", rig.clean(false)).await;
+    assert_eq!(response.status, CommandStatus::Accepted);
+    let result: WorkspaceCleanResult =
+        serde_json::from_value(response.data).expect("clean result DTO");
+    assert_eq!(result.workspace.status, WorkspaceStatus::Cleaned);
+    assert_eq!(result.workspace.merge_conflict, None);
+    let stored = rig
+        .storage
+        .list_workspaces(&rig.pid)
+        .await
+        .expect("workspaces")
+        .into_iter()
+        .find(|workspace| workspace.workspace_id == rig.wt_ws)
+        .expect("source workspace");
+    assert_eq!(stored.merge_conflict, None);
     rig.handle.shutdown().await;
 }
 
@@ -2235,10 +2392,11 @@ async fn b1_finish_commits_merges_and_cleans_in_one_command() {
 }
 
 // REQ-002 / AC-003: a conflict keeps both sides intact: the commit survives, the merged checkout
-// stays on main and the worktree remains active.
+// stays on main, the worktree remains active and the rejected finish is recorded as a mark.
 #[tokio::test]
 async fn b1_finish_conflict_keeps_commit_and_active_worktree() {
     let rig = PortsRig::new(caps(true, true, true), None).await;
+    let mut events = rig.handle.events();
     rig.ports.set_merge(MergeBehavior::Conflict);
     assert_code(
         &rig.submit("f-conflict", rig.finish()).await,
@@ -2255,13 +2413,69 @@ async fn b1_finish_conflict_keeps_commit_and_active_worktree() {
         .list_workspaces(&rig.pid)
         .await
         .expect("workspaces");
+    let source = stored
+        .iter()
+        .find(|ws| ws.workspace_id == rig.wt_ws)
+        .expect("source");
+    assert_eq!(source.status, WorkspaceStatus::Active);
+    let mark = source
+        .merge_conflict
+        .clone()
+        .expect("a conflicted finish records a mark");
+    assert_eq!(mark.target_branch, "main");
+    assert!(mark.at > 0, "the conflict mark keeps the time it failed");
+
+    let envelope = recv_event(&mut events, |event| {
+        matches!(
+            &event.event,
+            ServerEvent::WorkspaceUpdated { workspace }
+                if workspace.workspace_id == rig.wt_ws && workspace.merge_conflict.is_some()
+        )
+    })
+    .await;
+    let ServerEvent::WorkspaceUpdated { workspace } = envelope.event else {
+        unreachable!("the receiver filtered for a workspace update");
+    };
+    assert_eq!(workspace.merge_conflict, Some(mark));
+    rig.handle.shutdown().await;
+}
+
+// REQ-002 / AC-003: dismissing clears the mark a conflicted finish left behind.
+#[tokio::test]
+async fn b1_finish_conflict_mark_is_dismissable() {
+    let rig = PortsRig::new(caps(true, true, true), None).await;
+    rig.ports.set_merge(MergeBehavior::Conflict);
+    assert_code(
+        &rig.submit("f-conflict", rig.finish()).await,
+        ErrorCode::WorktreeConflict,
+    );
+
+    let response = rig
+        .submit(
+            "dismiss-finish-conflict",
+            Command::WorkspaceDismissMergeConflict {
+                project_id: rig.pid.clone(),
+                workspace_id: rig.wt_ws.clone(),
+            },
+        )
+        .await;
+    assert_eq!(response.status, CommandStatus::Accepted, "{response:?}");
+    let dismissed: Workspace = serde_json::from_value(response.data).expect("workspace DTO");
+    assert_eq!(dismissed.workspace_id, rig.wt_ws);
+    assert_eq!(dismissed.merge_conflict, None);
+    let stored = rig
+        .storage
+        .list_workspaces(&rig.pid)
+        .await
+        .expect("workspaces")
+        .into_iter()
+        .find(|workspace| workspace.workspace_id == rig.wt_ws)
+        .expect("source workspace");
+    assert_eq!(stored.merge_conflict, None);
     assert_eq!(
-        stored
-            .iter()
-            .find(|ws| ws.workspace_id == rig.wt_ws)
-            .expect("source")
-            .status,
-        WorkspaceStatus::Active
+        stored.status,
+        WorkspaceStatus::Active,
+        "dismissing the mark leaves the surviving checkout active"
     );
     rig.handle.shutdown().await;
 }

@@ -21,9 +21,9 @@ use braid_core::runtime::event_bus::thread_stream_id;
 use braid_core::storage::ActionApprovalRecord;
 
 use braid_protocol::domain::{
-    ActionApprovalStatus, PromoteDispatchOutcome, PromoteToSteerResult, QueueReorderResult,
-    RestoreMode, Turn, WorkspaceCleanResult, WorkspaceFinishResult, WorkspaceKind,
-    WorkspaceMergeResult, WorkspaceMode, WorkspaceReopenResult, WorkspaceStatus,
+    ActionApprovalStatus, MergeConflict, PromoteDispatchOutcome, PromoteToSteerResult,
+    QueueReorderResult, RestoreMode, Turn, Workspace, WorkspaceCleanResult, WorkspaceFinishResult,
+    WorkspaceKind, WorkspaceMergeResult, WorkspaceMode, WorkspaceReopenResult, WorkspaceStatus,
 };
 
 use braid_protocol::error::ErrorCode;

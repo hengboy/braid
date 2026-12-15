@@ -229,7 +229,7 @@ impl Actor {
         project_id: &str,
         workspace_id: &str,
         merge_target_branch: Option<String>,
-        _now: i64,
+        now: i64,
     ) -> Result<Outcome, CoreError> {
         let Some(workspace) = load_workspace(transaction, workspace_id).await? else {
             return Ok(Outcome::rejected_with(
@@ -300,15 +300,55 @@ impl Actor {
         let merged = match outcome {
             Ok(merged) => merged,
             Err(error) => {
-                return Ok(Outcome::rejected_with(
-                    workspace_id,
-                    error.code,
-                    error.message,
-                ));
+                if error.code != ErrorCode::WorktreeConflict {
+                    return Ok(Outcome::rejected_with(
+                        workspace_id,
+                        error.code,
+                        error.message,
+                    ));
+                }
+                // The merge stays aborted, so the rejected attempt leaves no conflict in the
+                // repository. Recording the target branch and its time on the source workspace
+                // lets clients show the conflict the operator still has to resolve.
+                sqlx::query(
+                    "UPDATE proj_workspaces SET merge_conflict_target_branch = ?, \
+                     merge_conflict_at = ? WHERE workspace_id = ?",
+                )
+                .bind(&target_branch)
+                .bind(now)
+                .bind(workspace_id)
+                .execute(&mut **transaction)
+                .await?;
+                let mut conflicted = workspace.clone();
+                conflicted.merge_conflict = Some(MergeConflict {
+                    target_branch: target_branch.clone(),
+                    at: now,
+                });
+                let mut outcome = Outcome::rejected_with(workspace_id, error.code, error.message);
+                outcome.notices.push(WorkspaceNotice {
+                    workspace_id: workspace_id.to_owned(),
+                    event: ServerEvent::WorkspaceUpdated {
+                        workspace: conflicted,
+                    },
+                });
+                return Ok(outcome);
             }
         };
+        let mut merged_workspace = workspace.clone();
+        if workspace.merge_conflict.is_some() {
+            sqlx::query(
+                "UPDATE proj_workspaces SET merge_conflict_target_branch = NULL, \
+                 merge_conflict_at = NULL, updated_at = ? WHERE workspace_id = ?",
+            )
+            .bind(now)
+            .bind(workspace_id)
+            .execute(&mut **transaction)
+            .await?;
+            merged_workspace.updated_at = now;
+            merged_workspace.merge_conflict = None;
+        }
         let result = WorkspaceMergeResult {
-            workspace: workspace.clone(),
+            workspace: merged_workspace.clone(),
             target_branch,
             merged_commit_sha: merged.merged_commit_sha,
         };
@@ -316,7 +356,7 @@ impl Actor {
         outcome.notices.push(WorkspaceNotice {
             workspace_id: workspace_id.to_owned(),
             event: ServerEvent::WorkspaceUpdated {
-                workspace: workspace.clone(),
+                workspace: merged_workspace,
             },
         });
         outcome.data = serde_json::to_value(result)?;
@@ -342,6 +382,56 @@ impl Actor {
         }
         Ok(outcome)
     }
+
+    /// Clear a recorded merge-conflict mark without touching the workspace lifecycle.
+    ///
+    /// The mark only says the last merge attempt was rejected, so dismissing it is idempotent: a
+    /// workspace with no mark is returned unchanged and still answers as accepted.
+    pub(super) async fn plan_workspace_dismiss_merge_conflict(
+        &self,
+        transaction: &mut Transaction<'_, Sqlite>,
+        project_id: &str,
+        workspace_id: &str,
+        now: i64,
+    ) -> Result<Outcome, CoreError> {
+        let Some(workspace) = load_workspace(transaction, workspace_id).await? else {
+            return Ok(Outcome::rejected_with(
+                workspace_id,
+                ErrorCode::NotFound,
+                format!("workspace `{workspace_id}` does not exist"),
+            ));
+        };
+        if workspace.project_id != project_id {
+            return Ok(Outcome::rejected_with(
+                workspace_id,
+                ErrorCode::ValidationFailed,
+                "workspace does not belong to the requested project",
+            ));
+        }
+        let mut cleared = workspace.clone();
+        if workspace.merge_conflict.is_some() {
+            sqlx::query(
+                "UPDATE proj_workspaces SET merge_conflict_target_branch = NULL, \
+                 merge_conflict_at = NULL, updated_at = ? WHERE workspace_id = ?",
+            )
+            .bind(now)
+            .bind(workspace_id)
+            .execute(&mut **transaction)
+            .await?;
+            cleared.updated_at = now;
+        }
+        cleared.merge_conflict = None;
+        let mut outcome = Outcome::accepted(workspace_id);
+        outcome.notices.push(WorkspaceNotice {
+            workspace_id: workspace_id.to_owned(),
+            event: ServerEvent::WorkspaceUpdated {
+                workspace: cleared.clone(),
+            },
+        });
+        outcome.data = serde_json::to_value(cleared)?;
+        Ok(outcome)
+    }
+
     /// Commit every change in an isolated worktree, merge it into its base branch and clean up.
     ///
     /// Every guard that can fail without touching disk runs before the Git port commits anything,
@@ -489,11 +579,38 @@ impl Actor {
         {
             Ok(finished) => finished,
             Err(error) => {
-                return Ok(Outcome::rejected_with(
-                    workspace_id,
-                    error.code,
-                    error.message,
-                ));
+                if error.code != ErrorCode::WorktreeConflict {
+                    return Ok(Outcome::rejected_with(
+                        workspace_id,
+                        error.code,
+                        error.message,
+                    ));
+                }
+                // Finishing commits and then merges, and the conflicting merge stays aborted, so
+                // the commit and the checkout survive. The rejected attempt is recorded on the
+                // still-active workspace exactly like a rejected standalone merge.
+                sqlx::query(
+                    "UPDATE proj_workspaces SET merge_conflict_target_branch = ?, \
+                     merge_conflict_at = ? WHERE workspace_id = ?",
+                )
+                .bind(&target_branch)
+                .bind(now)
+                .bind(workspace_id)
+                .execute(&mut **transaction)
+                .await?;
+                let mut conflicted = workspace.clone();
+                conflicted.merge_conflict = Some(MergeConflict {
+                    target_branch: target_branch.clone(),
+                    at: now,
+                });
+                let mut outcome = Outcome::rejected_with(workspace_id, error.code, error.message);
+                outcome.notices.push(WorkspaceNotice {
+                    workspace_id: workspace_id.to_owned(),
+                    event: ServerEvent::WorkspaceUpdated {
+                        workspace: conflicted,
+                    },
+                });
+                return Ok(outcome);
             }
         };
 
@@ -633,7 +750,8 @@ impl Actor {
     ) -> Result<(Outcome, Workspace, Vec<String>), CoreError> {
         let workspace_id = workspace.workspace_id.as_str();
         sqlx::query(
-            "UPDATE proj_workspaces SET status = 'cleaned', updated_at = ? \
+            "UPDATE proj_workspaces SET status = 'cleaned', updated_at = ?, \
+                     merge_conflict_target_branch = NULL, merge_conflict_at = NULL \
                      WHERE workspace_id = ?",
         )
         .bind(now)
@@ -643,6 +761,7 @@ impl Actor {
         let mut cleaned = workspace.clone();
         cleaned.status = WorkspaceStatus::Cleaned;
         cleaned.updated_at = now;
+        cleaned.merge_conflict = None;
 
         let sql = format!(
             "SELECT {ACTION_APPROVAL_COLUMNS} FROM proj_action_approvals \

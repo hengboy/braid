@@ -93,6 +93,7 @@ import {
 } from "../features/projects/SidebarFooter";
 import { SidebarProjectFilter } from "../features/projects/SidebarProjectFilter";
 import { WorkbenchPanel } from "../features/review";
+import { useThreadDraftIds } from "../features/thread/composer-drafts";
 import { resolveComposerDefaults } from "../features/thread/composerDefaults";
 import { SubagentPanel } from "../features/thread/SubagentPanel";
 import { ThreadSearchDialog } from "../features/thread/ThreadSearchDialog";
@@ -398,6 +399,8 @@ export function App({ client, manager }: AppProps) {
     () => new Set(Object.keys(hostCompletionMarks ?? {})),
     [hostCompletionMarks],
   );
+  // Conversations with browser-local unsent text keep a Draft card mark.
+  const draftThreadIds = useThreadDraftIds();
   /** Chosen project ids; an empty list keeps every project in view. */
   const [filterProjectIds, setFilterProjectIds] = useState<string[]>([]);
   const archivedRows = useMemo(
@@ -1050,7 +1053,8 @@ export function App({ client, manager }: AppProps) {
     if (
       command.method !== "workspace_clean" &&
       command.method !== "workspace_merge" &&
-      command.method !== "workspace_reopen"
+      command.method !== "workspace_reopen" &&
+      command.method !== "workspace_dismiss_merge_conflict"
     ) {
       return;
     }
@@ -1232,6 +1236,22 @@ export function App({ client, manager }: AppProps) {
 
   const deleteThread = (threadId: string) => {
     void runCommand({ method: "thread_delete", thread_id: threadId });
+  };
+
+  /**
+   * Clears a recorded merge conflict from the workspace a sidebar row binds, so
+   * the Conflict mark leaves both the card and the session context panel.
+   */
+  const dismissMergeConflict = (threadId: string) => {
+    const thread = knownThreadRows.find((row) => row.thread_id === threadId);
+    if (!thread) {
+      return;
+    }
+    void runCommand({
+      method: "workspace_dismiss_merge_conflict",
+      project_id: thread.project_id,
+      workspace_id: thread.workspace_id,
+    });
   };
 
   /**
@@ -1827,6 +1847,8 @@ export function App({ client, manager }: AppProps) {
           archivedThreads={sidebarArchivedThreads}
           storedArchivedThreads={sidebarStoredArchivedThreads}
           doneThreadIds={doneThreadIds}
+          draftThreadIds={draftThreadIds}
+          onDismissMergeConflict={dismissMergeConflict}
           onArchiveThread={archiveThread}
           onUnarchiveThread={unarchiveThread}
           onRenameThread={renameThread}

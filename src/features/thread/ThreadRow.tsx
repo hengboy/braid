@@ -1,4 +1,4 @@
-import type { Thread } from "@braid/protocol-ts";
+import type { MergeConflict, Thread } from "@braid/protocol-ts";
 import {
   Archive,
   ArchiveRestore,
@@ -9,7 +9,10 @@ import {
   Clock,
   GitBranch,
   GitFork,
+  GitMerge,
   Laptop,
+  ListOrdered,
+  PenLine,
   Pin,
 } from "lucide-react";
 import {
@@ -58,44 +61,87 @@ const DOT_CLASS: Record<Exclude<StatusDot, "none">, string> = {
   accent: "bg-accent",
 };
 
-type RunState = "waiting_approval" | "interrupted" | "done";
+type CardMark =
+  | "conflict"
+  | "waiting_approval"
+  | "queued"
+  | "draft"
+  | "done"
+  | "interrupted";
 
-const RUN_STATE_LABELS: Record<RunState, string> = {
+const MARK_LABELS: Record<CardMark, string> = {
+  conflict: "Conflict",
   waiting_approval: "Waiting approval",
-  interrupted: "Interrupted",
+  queued: "Queued",
+  draft: "Draft",
   done: "Done",
+  interrupted: "Interrupted",
 };
 
+const MARK_TONES: Record<CardMark, string> = {
+  conflict: "bg-danger-surface text-danger",
+  waiting_approval: "bg-warning-surface text-warning",
+  queued: "bg-accent/15 text-accent",
+  draft: "bg-surface-raised text-muted-foreground",
+  done: "bg-success-surface text-success",
+  interrupted: "bg-surface-raised text-muted-foreground",
+};
+
+/** The chip label of one mark; only a queue carries a count. */
+function cardMarkLabel(mark: CardMark, queuedCount: number): string {
+  return mark === "queued" ? `Queued ${queuedCount}` : MARK_LABELS[mark];
+}
+
 /**
- * Compact run-state chip: an orange clock while the host waits for an approval
- * answer, a muted pause mark for a run a host restart ended, and a green check
- * once a finished run has not been opened yet.
+ * Compact card mark: a red merge conflict, an orange clock while the host waits
+ * for an approval, an accent queue count, a neutral unsent draft, a green check
+ * once a finished run has not been opened yet, and a muted pause mark for a run
+ * a host restart ended.
  */
-function RunStateChip({ state }: { state: RunState }) {
-  const done = state === "done";
-  const interrupted = state === "interrupted";
-  const Icon = done ? Check : interrupted ? CirclePause : Clock;
+function CardMarkChip({
+  mark,
+  queuedCount,
+  targetBranch,
+}: {
+  mark: CardMark;
+  queuedCount: number;
+  targetBranch: string;
+}) {
+  const Icon =
+    mark === "conflict"
+      ? GitMerge
+      : mark === "waiting_approval"
+        ? Clock
+        : mark === "queued"
+          ? ListOrdered
+          : mark === "draft"
+            ? PenLine
+            : mark === "done"
+              ? Check
+              : CirclePause;
+  const title =
+    mark === "conflict"
+      ? `Merge conflict on ${targetBranch}`
+      : mark === "waiting_approval"
+        ? "Waiting for approval"
+        : mark === "queued"
+          ? `${queuedCount} queued turn${queuedCount === 1 ? "" : "s"}`
+          : mark === "draft"
+            ? "Unsent draft"
+            : mark === "done"
+              ? "Run finished"
+              : "Host restarted during this run";
   return (
     <span
-      data-thread-run-state={state}
-      title={
-        done
-          ? "Run finished"
-          : interrupted
-            ? "Host restarted during this run"
-            : "Waiting for approval"
-      }
+      data-thread-run-state={mark}
+      title={title}
       className={cn(
         "inline-flex shrink-0 items-center gap-0.5 rounded-sm px-1 py-0.5 text-[10px] font-medium leading-none",
-        done
-          ? "bg-success-surface text-success"
-          : interrupted
-            ? "bg-surface-raised text-muted-foreground"
-            : "bg-warning-surface text-warning",
+        MARK_TONES[mark],
       )}
     >
       <Icon aria-hidden="true" className="size-3" />
-      <span>{RUN_STATE_LABELS[state]}</span>
+      <span>{cardMarkLabel(mark, queuedCount)}</span>
     </span>
   );
 }
@@ -167,6 +213,10 @@ export type ThreadRowProps = {
   statusDot?: StatusDot;
   /** Whether the thread's finished run has not been opened yet. */
   done?: boolean;
+  /** Whether the conversation holds browser-local unsent text. */
+  hasDraft?: boolean;
+  /** Recorded merge conflict of the workspace the thread binds, if any. */
+  mergeConflict?: MergeConflict | null;
   /** A changing number asks the row to open its inline title editor. */
   renameRequest?: number;
   onSelect?: (threadId: string, projectId: string) => void;
@@ -210,6 +260,8 @@ export function ThreadRow({
   nowMs,
   statusDot = "none",
   done = false,
+  hasDraft = false,
+  mergeConflict = null,
   renameRequest,
   onSelect,
   onRowClick,
@@ -261,15 +313,34 @@ export function ThreadRow({
   const effectiveReasoningEffort = reasoningEffortLabel?.trim() || null;
   const showHandoffMark =
     Boolean(handedOffFromProvider) && handedOffFromProvider !== thread.provider;
-  const runState: RunState | null =
-    thread.status === "waiting_approval"
+  const queuedCount = thread.queued_count ?? 0;
+  // One mark per card, highest priority first: a workspace conflict suppresses
+  // the Done mark of the run that left it, and a queued follow-up outranks an
+  // unsent draft the reader can still edit.
+  const mark: CardMark | null = mergeConflict
+    ? "conflict"
+    : thread.status === "waiting_approval"
       ? "waiting_approval"
-      : thread.status === "interrupted"
-        ? "interrupted"
-        : done && thread.status === "idle"
-          ? "done"
-          : null;
-  const showStatusInPreview = thread.status !== "idle" || runState === "done";
+      : queuedCount > 0
+        ? "queued"
+        : hasDraft
+          ? "draft"
+          : done && thread.status === "idle"
+            ? "done"
+            : thread.status === "interrupted"
+              ? "interrupted"
+              : null;
+  const showStatusInPreview = mark !== null || thread.status !== "idle";
+  const previewStatusLabel =
+    mark === null
+      ? threadStatusLabel(thread.status)
+      : mark === "conflict"
+        ? "Merge conflict"
+        : cardMarkLabel(mark, queuedCount);
+  // A queued or drafted conversation may still be working, so those marks keep
+  // the breathing dot beside them; every other mark replaces it.
+  const showsLeadingStatusDot =
+    mark === null || mark === "queued" || mark === "draft";
   // A running row breathes instead of painting a static accent dot.
   const statusSignal =
     statusDot === "none" ? null : statusDot === "accent" ? (
@@ -394,9 +465,7 @@ export function ThreadRow({
                 )}
               />
             )}
-            <dd className="min-w-0 truncate">
-              {runState === "done" ? "Done" : threadStatusLabel(thread.status)}
-            </dd>
+            <dd className="min-w-0 truncate">{previewStatusLabel}</dd>
           </div>
         ) : null}
       </dl>
@@ -419,8 +488,14 @@ export function ThreadRow({
           className="size-3 shrink-0 text-muted-foreground/75"
         />
       ) : null}
-      {runState === null ? null : <RunStateChip state={runState} />}
-      {runState === null && activity ? (
+      {mark === null ? null : (
+        <CardMarkChip
+          mark={mark}
+          queuedCount={queuedCount}
+          targetBranch={mergeConflict?.target_branch ?? ""}
+        />
+      )}
+      {mark === null && activity ? (
         <span
           className="shrink-0 text-[11px] leading-none tabular-nums text-muted-foreground/80"
           title={new Date(thread.updated_at).toLocaleString()}
@@ -438,7 +513,7 @@ export function ThreadRow({
       aria-hidden="true"
       className="flex w-2 shrink-0 items-center justify-center"
     >
-      {runState === null ? statusSignal : null}
+      {showsLeadingStatusDot ? statusSignal : null}
     </span>
   );
 
@@ -562,7 +637,7 @@ export function ThreadRow({
               <>
                 {headerMetaRow}
                 <div className="relative flex w-full items-center gap-1.5">
-                  {hideProjectBadge && runState === null && statusSignal ? (
+                  {hideProjectBadge && showsLeadingStatusDot && statusSignal ? (
                     <span className="absolute top-1/2 -left-2.5 flex w-2 -translate-y-1/2 justify-center">
                       {statusSignal}
                     </span>

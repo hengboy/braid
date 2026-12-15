@@ -122,6 +122,14 @@ export type DispatchMode = "start_immediately" | "steer_active" | "queue_after_a
 export type InteractionMode = "normal" | "plan" | "unknown";
 
 /**
+ * A rejected workspace merge recorded on the workspace that requested it.
+ *
+ * This is not a live Git conflict: the conflicting merge is still aborted, and the record only
+ * keeps the target branch and the time the attempt failed so clients can show a `Conflict` mark.
+ */
+export type MergeConflict = { target_branch: string, at: number, };
+
+/**
  * Whether tool execution always pauses for human approval.
  */
 export type PermissionMode = "supervised" | "auto_accept_edits" | "auto" | "full_access" | "unknown";
@@ -226,7 +234,11 @@ export type Thread = { thread_id: string, project_id: string, workspace_id: stri
 /**
  * Thread this conversation was forked from, when it was created by a fork.
  */
-forked_from_thread_id?: string | null, };
+forked_from_thread_id?: string | null, 
+/**
+ * Queued turns waiting behind the active run.
+ */
+queued_count: number, };
 
 /**
  * Persisted conversation lifecycle state.
@@ -334,7 +346,7 @@ export type UserMessage = { text: string, attachments: Array<string>, };
 /**
  * A checkout of a project, either the main tree or an isolated worktree.
  */
-export type Workspace = { workspace_id: string, project_id: string, kind: WorkspaceKind, status: WorkspaceStatus, branch_name: string, worktree_path: string, created_at: number, updated_at: number, base_branch?: string | null, };
+export type Workspace = { workspace_id: string, project_id: string, kind: WorkspaceKind, status: WorkspaceStatus, branch_name: string, worktree_path: string, created_at: number, updated_at: number, base_branch?: string | null, merge_conflict?: MergeConflict | null, };
 
 /**
  * The workspace left behind by a clean request and the approvals it cancelled.

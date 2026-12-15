@@ -57,6 +57,10 @@ export type ProjectSidebarProps = {
   storedArchivedThreads?: Thread[];
   /** Thread ids whose last run finished and whose card has not been opened. */
   doneThreadIds?: ReadonlySet<string>;
+  /** Thread ids carrying browser-local unsent composer text. */
+  draftThreadIds?: ReadonlySet<string>;
+  /** Clears a recorded workspace merge conflict from its thread's card. */
+  onDismissMergeConflict?: (threadId: string) => void;
   /** Flat thread list used when `threadsByProject` is not supplied. */
   threads?: Thread[];
   selectedProjectId: string | null;
@@ -109,6 +113,8 @@ export function ProjectSidebar({
   archivedThreads,
   storedArchivedThreads,
   doneThreadIds,
+  draftThreadIds,
+  onDismissMergeConflict,
   selectedProjectId,
   selectedThreadId,
   onSelectThread,
@@ -316,6 +322,8 @@ export function ProjectSidebar({
         archivedThreads={archivedThreads}
         storedArchivedThreads={storedArchivedThreads}
         doneThreadIds={doneThreadIds}
+        draftThreadIds={draftThreadIds}
+        onDismissMergeConflict={onDismissMergeConflict}
         onArchiveThread={onArchiveThread}
         onUnarchiveThread={onUnarchiveThread}
         onRenameThread={onRenameThread}

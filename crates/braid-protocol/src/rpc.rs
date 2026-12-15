@@ -212,6 +212,10 @@ pub enum Command {
         project_id: String,
         workspace_id: String,
     },
+    WorkspaceDismissMergeConflict {
+        project_id: String,
+        workspace_id: String,
+    },
     CheckpointRestore {
         thread_id: String,
         target_turn_id: String,
@@ -388,6 +392,10 @@ enum KnownCommand {
         project_id: String,
         workspace_id: String,
     },
+    WorkspaceDismissMergeConflict {
+        project_id: String,
+        workspace_id: String,
+    },
     CheckpointRestore {
         thread_id: String,
         target_turn_id: String,
@@ -537,6 +545,13 @@ impl From<KnownCommand> for Command {
                 project_id,
                 workspace_id,
             } => Self::WorkspaceReopen {
+                project_id,
+                workspace_id,
+            },
+            KnownCommand::WorkspaceDismissMergeConflict {
+                project_id,
+                workspace_id,
+            } => Self::WorkspaceDismissMergeConflict {
                 project_id,
                 workspace_id,
             },

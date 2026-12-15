@@ -179,7 +179,7 @@ export type ComposerProps = {
   /** Records an explicit selection so the next draft starts from it. */
   onDefaultsChange?: (defaults: ComposerDefaultPreferences) => void;
   /** Restores the local input captured for this conversation. */
-  initialInput?: ComposerInputState;
+  initialInput?: Partial<ComposerInputState>;
   /** Captures local input so an unsent draft survives a remount. */
   onInputChange?: (input: ComposerInputState) => void;
   /** Focuses the message field once on mount for an unstarted conversation. */

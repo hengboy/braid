@@ -147,6 +147,7 @@ impl Actor {
             archived_at: None,
             pinned_at: None,
             forked_from_thread_id: Some(current.thread_id.clone()),
+            queued_count: 0,
         };
         insert_thread(&mut transaction, &target).await?;
         // Every attachment the copied turns reference keeps its source row untouched; the fork

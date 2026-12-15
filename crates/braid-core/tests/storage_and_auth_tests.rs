@@ -1202,8 +1202,8 @@ async fn legacy_turn_outputs_decode_as_empty_and_migration_survives_reopen() {
         .await
         .expect("applied migration count");
     assert_eq!(
-        applied, 10,
-        "all ten additive migrations must be recorded once"
+        applied, 11,
+        "all eleven additive migrations must be recorded once"
     );
     let versions = second
         .read_string_column("SELECT version FROM _sqlx_migrations ORDER BY version")
@@ -1221,9 +1221,10 @@ async fn legacy_turn_outputs_decode_as_empty_and_migration_survives_reopen() {
             "7".to_string(),
             "8".to_string(),
             "9".to_string(),
-            "10".to_string()
+            "10".to_string(),
+            "11".to_string()
         ],
-        "all ten additive migrations must be recorded once"
+        "all eleven additive migrations must be recorded once"
     );
 
     let decoded = second
@@ -1660,8 +1661,8 @@ async fn migration_0003_adds_all_phase2_schema_objects() {
             .read_scalar_i64("SELECT COUNT(*) FROM _sqlx_migrations WHERE success = 1")
             .await
             .expect("migration count"),
-        10,
-        "all ten additive migrations must be recorded"
+        11,
+        "all eleven additive migrations must be recorded"
     );
 }
 

@@ -8,7 +8,7 @@ use async_trait::async_trait;
 use braid_protocol::domain::{
     ActionApproval, ActionApprovalOutcome, ActionApprovalStatus, Activity, Approval,
     ApprovalDecision, ApprovalKind, ApprovalRequest, ApprovalStatus, CheckpointKind,
-    InteractionMode, PermissionMode, Project, QuickActionCommand, ServerEvent,
+    InteractionMode, MergeConflict, PermissionMode, Project, QuickActionCommand, ServerEvent,
     SubagentCapabilities, SubagentItem, SubagentItemKind, SubagentRun, SubagentStatus,
     SubagentSummary, Thread, ThreadStatus, ToolCallProgress, Turn, TurnItem, TurnStatus, TurnUsage,
     UserMessage, Workspace, WorkspaceKind, WorkspaceStatus,
@@ -37,13 +37,19 @@ pub(crate) const PROJECT_COLUMNS: &str =
 
 /// Selected columns of a persisted workspace, in the order [`workspace_from_row`] reads them.
 pub(crate) const WORKSPACE_COLUMNS: &str = "workspace_id, project_id, kind, status, branch_name, \
-     worktree_path, created_at, updated_at, base_branch";
+     worktree_path, created_at, updated_at, base_branch, merge_conflict_target_branch, \
+     merge_conflict_at";
 
 /// Selected columns of a persisted thread, in the order [`thread_from_row`] reads them.
+///
+/// The trailing `queued_count` is a correlated subquery, so every query interpolating this list
+/// must select `FROM proj_threads` unaliased for `proj_threads.thread_id` to resolve.
 pub(crate) const THREAD_COLUMNS: &str = "thread_id, project_id, workspace_id, title, status, \
      provider, provider_session_id, model, reasoning_effort, permission_mode, interaction_mode, \
      queue_held, last_event_seq, updated_at, archived_at, pinned_at, \
-     forked_from_thread_id";
+     forked_from_thread_id, \
+     (SELECT COUNT(*) FROM proj_turns qt WHERE qt.thread_id = proj_threads.thread_id \
+     AND qt.status = 'queued') AS queued_count";
 
 /// Selected columns of a persisted turn, in the order [`turn_from_row`] reads them.
 pub(crate) const TURN_COLUMNS: &str = "turn_id, thread_id, ordinal, status, queue_position, \
@@ -443,6 +449,7 @@ impl Storage {
             created_at: timestamp,
             updated_at: timestamp,
             base_branch: None,
+            merge_conflict: None,
         };
 
         let mut transaction = self.write_pool.begin().await?;
@@ -2410,6 +2417,9 @@ pub(crate) fn thread_from_row(row: &SqliteRow) -> Result<Thread, CoreError> {
         archived_at: row.try_get("archived_at")?,
         pinned_at: row.try_get("pinned_at")?,
         forked_from_thread_id: row.try_get("forked_from_thread_id")?,
+        queued_count: u32::try_from(row.try_get::<i64, _>("queued_count")?).map_err(|_| {
+            CoreError::Internal("queued turn count must not be negative".to_owned())
+        })?,
     })
 }
 
@@ -2475,6 +2485,15 @@ pub(crate) fn workspace_from_row(row: &SqliteRow) -> Result<Workspace, CoreError
         created_at: row.try_get("created_at")?,
         updated_at: row.try_get("updated_at")?,
         base_branch: row.try_get("base_branch")?,
+        merge_conflict: match (
+            row.try_get::<Option<String>, _>("merge_conflict_target_branch")?,
+            row.try_get::<Option<i64>, _>("merge_conflict_at")?,
+        ) {
+            (Some(target_branch), Some(at)) if !target_branch.is_empty() => {
+                Some(MergeConflict { target_branch, at })
+            }
+            _ => None,
+        },
     })
 }
 
