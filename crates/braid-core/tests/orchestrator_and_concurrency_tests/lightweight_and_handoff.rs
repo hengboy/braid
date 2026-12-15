@@ -405,6 +405,7 @@ async fn local_derivation_fills_the_new_thread_placeholder() {
                 permission_mode: PermissionMode::Supervised,
                 interaction_mode: InteractionMode::Normal,
                 workspace_mode: None,
+                worktree_base_branch: None,
             }),
         ))
         .await
@@ -616,6 +617,7 @@ async fn untitled_thread_keeps_new_thread_placeholder() {
                 permission_mode: PermissionMode::Supervised,
                 interaction_mode: InteractionMode::Normal,
                 workspace_mode: None,
+                worktree_base_branch: None,
             }),
         ))
         .await

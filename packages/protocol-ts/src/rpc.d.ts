@@ -136,7 +136,11 @@ export type SubagentHistoryResult = { run: SubagentRun, items: Array<SubagentIte
 /**
  * Parameters for creating a thread inside a project.
  */
-export type ThreadCreateParams = { project_id: string, title: string, provider: string, model: string, reasoning_effort: string | null, permission_mode: PermissionMode, interaction_mode: InteractionMode, workspace_mode?: WorkspaceMode | null, };
+export type ThreadCreateParams = { project_id: string, title: string, provider: string, model: string, reasoning_effort: string | null, permission_mode: PermissionMode, interaction_mode: InteractionMode, workspace_mode?: WorkspaceMode | null, 
+/**
+ * Starting local branch for a new isolated worktree; rejected when no worktree is created.
+ */
+worktree_base_branch?: string | null, };
 
 /**
  * Parameters for subscribing to a thread from a committed sequence number.

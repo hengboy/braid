@@ -651,7 +651,10 @@ describe("Braid workbench app flow — part 4", () => {
     const branch = await screen.findByLabelText("Branch");
     branch.focus();
     await user.keyboard("{Enter}");
-    const worktree = await screen.findByRole("menuitem", {
+    const picker = await screen.findByRole("dialog", {
+      name: "Branch picker",
+    });
+    const worktree = within(picker).getByRole("menuitemcheckbox", {
       name: /isolated worktree/i,
     });
     await waitFor(() =>
@@ -659,6 +662,7 @@ describe("Braid workbench app flow — part 4", () => {
     );
     expect(worktree).toHaveTextContent(/requires git/i);
     await user.click(worktree);
+    expect(worktree).toHaveAttribute("aria-checked", "false");
     expect(dispatched(client, "thread_create")).toHaveLength(0);
   });
 

@@ -7,7 +7,6 @@ import {
   approvalCard,
   asRecord,
   cascadeDescriptor,
-  checkedCurrentBranch,
   chooseLabelledOption,
   choosePermissions,
   clickActionEntry,
@@ -740,12 +739,32 @@ describe("Braid workbench app flow — part 2", () => {
     const branch = screen.getByLabelText("Branch");
     branch.focus();
     await user.keyboard("{Enter}");
-    await clickActionEntry(user, /start new thread in isolated worktree/i);
+    const branchPicker = await screen.findByRole("dialog", {
+      name: "Branch picker",
+    });
+    expect(
+      within(branchPicker).getByRole("listbox", { name: "Branches" }),
+    ).toBeInTheDocument();
+    await user.click(
+      within(branchPicker).getByRole("menuitemcheckbox", {
+        name: /start in a new isolated worktree/i,
+      }),
+    );
+    const draft = await screen.findByPlaceholderText(
+      "Ask anything, @ to mention, / for actions",
+    );
+    await user.type(draft, "start in a worktree");
+    await user.click(
+      screen.getByRole("button", { name: "Start in New Worktree" }),
+    );
     await waitFor(() =>
       expect(dispatched(client, "thread_create")).toHaveLength(1),
     );
     expect(dispatched(client, "thread_create")[0]).toEqual(
-      expect.objectContaining({ workspace_mode: "worktree" }),
+      expect.objectContaining({
+        workspace_mode: "worktree",
+        worktree_base_branch: "main",
+      }),
     );
   });
 
@@ -765,14 +784,37 @@ describe("Braid workbench app flow — part 2", () => {
     const branch = await screen.findByLabelText("Branch");
     branch.focus();
     await user.keyboard("{Enter}");
-    expect(checkedCurrentBranch()).not.toBeNull();
-    await clickActionEntry(user, /start new thread in isolated worktree/i);
+    const picker = await screen.findByRole("dialog", {
+      name: "Branch picker",
+    });
+    await user.click(
+      within(picker).getByRole("option", { name: /feature\/auth/i }),
+    );
+    await user.click(await screen.findByLabelText("Branch"));
+    const reopened = await screen.findByRole("dialog", {
+      name: "Branch picker",
+    });
+    await user.click(
+      within(reopened).getByRole("menuitemcheckbox", {
+        name: /start in a new isolated worktree/i,
+      }),
+    );
+    const draft = await screen.findByPlaceholderText(
+      "Ask anything, @ to mention, / for actions",
+    );
+    await user.type(draft, "start from a feature branch");
+    await user.click(
+      screen.getByRole("button", { name: "Start in New Worktree" }),
+    );
 
     await waitFor(() =>
       expect(dispatched(client, "thread_create")).toHaveLength(1),
     );
     expect(dispatched(client, "thread_create")[0]).toEqual(
-      expect.objectContaining({ workspace_mode: "worktree" }),
+      expect.objectContaining({
+        workspace_mode: "worktree",
+        worktree_base_branch: "feature/auth",
+      }),
     );
     expect(
       client.submit.mock.calls
@@ -835,7 +877,21 @@ describe("Braid workbench app flow — part 2", () => {
     const branch = await screen.findByLabelText("Branch");
     branch.focus();
     await user.keyboard("{Enter}");
-    await clickActionEntry(user, /start new thread in isolated worktree/i);
+    const picker = await screen.findByRole("dialog", {
+      name: "Branch picker",
+    });
+    await user.click(
+      within(picker).getByRole("menuitemcheckbox", {
+        name: /start in a new isolated worktree/i,
+      }),
+    );
+    const draft = await screen.findByPlaceholderText(
+      "Ask anything, @ to mention, / for actions",
+    );
+    await user.type(draft, "still drafting");
+    await user.click(
+      screen.getByRole("button", { name: "Start in New Worktree" }),
+    );
     await waitFor(() =>
       expect(dispatched(client, "thread_create")).toHaveLength(1),
     );
@@ -947,14 +1003,17 @@ describe("Braid workbench app flow — part 2", () => {
     const branch = await screen.findByLabelText("Branch");
     await waitFor(() => expect(branch).toHaveTextContent("feature/current"));
     await user.click(branch);
-    const branchMenu = await screen.findByRole("menu", {
-      name: "Branch actions",
+    const branchPicker = await screen.findByRole("dialog", {
+      name: "Branch picker",
     });
     expect(
-      within(branchMenu).getByRole("menuitemradio", {
-        name: /current branch/i,
+      within(branchPicker).getByRole("listbox", { name: "Branches" }),
+    ).toBeInTheDocument();
+    expect(
+      within(branchPicker).getByRole("menuitemcheckbox", {
+        name: /start in a new isolated worktree/i,
       }),
-    ).toHaveTextContent("feature/current");
+    ).toHaveAttribute("aria-checked", "false");
   });
 
   it("running_turn_queues_enter_and_ctrl_enter_follow_ups", async () => {

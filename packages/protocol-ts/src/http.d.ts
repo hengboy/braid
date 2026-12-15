@@ -183,6 +183,23 @@ export type PairRequest = { pairing_code: string, device_name: string, };
 export type PairResponse = { token: string, token_id: string, device_name: string, };
 
 /**
+ * One local branch of a project's Git repository together with its last usage hint.
+ *
+ * `last_used_at` is a unix timestamp in seconds and is absent when neither the `HEAD` reflog nor
+ * the branch's committer date yields a time. `last_used_source` names where that timestamp came
+ * from: `"reflog"` for a recorded `checkout`, or `"commit"` for the fallback committer date.
+ */
+export type ProjectBranch = { name: string, is_default: boolean, last_used_at?: number | null, last_used_source?: string | null, };
+
+/**
+ * Local branches of one project, with the repository's default branch named when known.
+ *
+ * Returned by `GET /api/projects/:id/branches`. A project whose root is not a Git repository
+ * reports `is_repository: false` with an empty branch list.
+ */
+export type ProjectBranchesResponse = { is_repository: boolean, default_branch: string, branches: Array<ProjectBranch>, };
+
+/**
  * Live issue listing for one project, or its explicit unavailable state.
  */
 export type ProjectIssues = { project_id: string, issues: Array<IssueSummary>, unavailable: boolean, };

@@ -388,6 +388,7 @@ async fn duplicate_command_id_emits_once() {
             permission_mode: PermissionMode::Supervised,
             interaction_mode: InteractionMode::Normal,
             workspace_mode: None,
+            worktree_base_branch: None,
         }),
     );
     let first = rig

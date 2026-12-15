@@ -13,6 +13,7 @@ import type {
   InteractionMode,
   PermissionMode,
   Project,
+  ProjectBranchesResponse,
   Thread,
   Workspace,
 } from "@braid/protocol-ts";
@@ -86,6 +87,10 @@ export type ComposerDraft = {
   deliveryIntent: DeliveryIntent;
   /** Persisted attachment ids carried by this submission. */
   attachments: string[];
+  /** Starts the new conversation on an isolated worktree instead of `auto`. */
+  worktree?: boolean;
+  /** Local branch the new worktree forks from; only sent with `worktree`. */
+  worktreeBaseBranch?: string;
 };
 
 /**
@@ -128,6 +133,17 @@ export type ComposerProps = {
    * absent value keeps it available for hosts without the repository probe.
    */
   repositoryAvailable?: boolean;
+  /**
+   * Local branches of the draft's target project, listed by the draft branch
+   * picker. A null or absent value leaves the picker loading its own state.
+   */
+  projectBranches?: ProjectBranchesResponse | null;
+  /** Whether the branch read is in flight; the picker disables itself. */
+  projectBranchesFetching?: boolean;
+  /** Whether the branch read failed; the picker offers a retry. */
+  projectBranchesError?: boolean;
+  /** Re-reads the branch list when the draft picker opens or a retry is asked. */
+  onRefreshProjectBranches?: () => void;
   onUploadAttachment?: (file: File) => Promise<AttachmentInfo>;
   onGetAttachment?: (attachmentId: string) => Promise<Blob>;
   /** Known hosts; more than one with `onSelectHost` makes the control interactive. */
@@ -156,7 +172,10 @@ export type ComposerProps = {
   /** Opens the unified Add Project modal on its Sources view. */
   onNewProject?: () => void;
   /** Creates a thread for the selected project in the requested checkout mode. */
-  onStartThread?: (mode: "auto" | "worktree" | "main") => void;
+  onStartThread?: (
+    mode: "auto" | "worktree" | "main",
+    worktreeBaseBranch?: string,
+  ) => void;
   /** Persisted favorite model pairs, complete rather than host-filtered. */
   favoriteModels?: FavoriteModelPreference[];
   /** Adds or removes one favorite pair without selecting the model. */
@@ -441,6 +460,30 @@ const CONTEXT_OPTION =
 const HOST_PANEL =
   "absolute bottom-full left-0 z-30 mb-1 w-[22rem] max-w-[calc(100vw-2rem)] max-h-[70vh] overflow-y-auto rounded-card border border-border-strong bg-surface-raised shadow-2xl";
 
+/** Compact relative age of a branch's last checkout, in whole seconds. */
+function formatBranchAge(lastUsedAt: number | null | undefined): string | null {
+  if (lastUsedAt === null || lastUsedAt === undefined) {
+    return null;
+  }
+  const seconds = Math.max(0, Math.floor(Date.now() / 1000) - lastUsedAt);
+  if (seconds < 60) {
+    return "just now";
+  }
+  const minutes = Math.floor(seconds / 60);
+  if (minutes < 60) {
+    return `${minutes} min ago`;
+  }
+  const hours = Math.floor(minutes / 60);
+  if (hours < 24) {
+    return `${hours} h ago`;
+  }
+  const days = Math.floor(hours / 24);
+  if (days < 30) {
+    return `${days} d ago`;
+  }
+  return `${Math.floor(days / 30)} mo ago`;
+}
+
 /**
  * Composer for a thread: context chips, a borderless message field and one
  * grouped model list, effort and permission controls; its circular send
@@ -459,6 +502,10 @@ export function Composer({
   workspace,
   branchName,
   repositoryAvailable,
+  projectBranches = null,
+  projectBranchesFetching = false,
+  projectBranchesError = false,
+  onRefreshProjectBranches,
   onUploadAttachment,
   onGetAttachment,
   hosts,
@@ -542,6 +589,11 @@ export function Composer({
   const [modelOpen, setModelOpen] = useState(false);
   const [permissionsOpen, setPermissionsOpen] = useState(false);
   const [menu, setMenu] = useState<ContextMenu>(null);
+  // Draft-only worktree posture: the selected local branch is the fork point,
+  // never a switch of the project's main checkout.
+  const [worktreeOn, setWorktreeOn] = useState(false);
+  const [selectedBase, setSelectedBase] = useState("");
+  const [branchQuery, setBranchQuery] = useState("");
   const [uploadError, setUploadError] = useState<string | null>(null);
   const [modelGroup, setModelGroup] = useState(thread.provider);
   // The model whose effort list the third column shows. Only a click (or a
@@ -925,6 +977,82 @@ export function Composer({
     !worktreeDisabled &&
     projectRows.find((row) => row.project_id === selectedProjectId)
       ?.auto_worktree === true;
+  // A threadless draft with a visible project replaces the branch menu with a
+  // selector: the chosen branch only seeds a worktree, and sending the first
+  // message is the create entry. A bound thread keeps the existing menu.
+  const draftBranchPicker =
+    !workspace && Boolean(onStartThread) && !hiddenSpace;
+  const projectDefaultBranch =
+    projectBranches?.default_branch?.trim() ||
+    projectRows
+      .find((row) => row.project_id === selectedProjectId)
+      ?.default_branch?.trim() ||
+    "";
+  // The hint only matters when the pick names neither the main checkout's
+  // current branch nor the project's default branch.
+  const mainCheckoutBranch = branchName?.trim() || "";
+  const orderedBranches = [...(projectBranches?.branches ?? [])].sort(
+    (left, right) => {
+      if (left.is_default !== right.is_default) {
+        return left.is_default ? -1 : 1;
+      }
+      const leftUsed = left.last_used_at ?? null;
+      const rightUsed = right.last_used_at ?? null;
+      if (leftUsed !== rightUsed) {
+        if (leftUsed === null) {
+          return 1;
+        }
+        if (rightUsed === null) {
+          return -1;
+        }
+        return rightUsed - leftUsed;
+      }
+      return left.name.localeCompare(right.name);
+    },
+  );
+  const visibleBranches = branchQuery.trim()
+    ? orderedBranches.filter((branch) =>
+        branch.name.toLowerCase().includes(branchQuery.trim().toLowerCase()),
+      )
+    : orderedBranches;
+  // A disabled check names the one reason the operator can act on, preferring
+  // a non-repository over a transient load state.
+  const branchPickerDisabledReason =
+    repositoryAvailable === false || projectBranches?.is_repository === false
+      ? "Requires Git"
+      : projectBranchesFetching ||
+          (projectBranches === null && !projectBranchesError)
+        ? "Loading…"
+        : projectBranchesError
+          ? "Branch list unavailable"
+          : orderedBranches.length === 0
+            ? "No branches yet"
+            : null;
+  const branchPickerDisabled = branchPickerDisabledReason !== null;
+  const showWorktreeTag = draftBranchPicker && worktreeOn;
+  const showMainCheckoutHint =
+    draftBranchPicker &&
+    !worktreeOn &&
+    selectedBase !== "" &&
+    selectedBase !== mainCheckoutBranch &&
+    selectedBase !== projectDefaultBranch;
+
+  // The base starts on the project's default branch once the list (or the
+  // project row) names one, and a later refresh never overwrites a pick.
+  useEffect(() => {
+    if (!draftBranchPicker || projectDefaultBranch === "") {
+      return;
+    }
+    setSelectedBase((current) => current || projectDefaultBranch);
+  }, [draftBranchPicker, projectDefaultBranch]);
+
+  // Opening the draft selector re-reads the local branches so a branch created
+  // after mount is selectable.
+  useEffect(() => {
+    if (draftBranchPicker && menu === "branch") {
+      onRefreshProjectBranches?.();
+    }
+  }, [draftBranchPicker, menu, onRefreshProjectBranches]);
 
   const requestFocus = (column: "agent" | "model" | "effort") => {
     setFocusRequest({ column, nonce: Date.now() });
@@ -1137,6 +1265,11 @@ export function Composer({
         dispatchMode,
         deliveryIntent,
         attachments: attachments.map((attachment) => attachment.attachment_id),
+        // Only a draft selector pick carries a worktree posture; every other
+        // composer keeps the plain draft shape the host already accepts.
+        ...(draftBranchPicker && worktreeOn
+          ? { worktree: true, worktreeBaseBranch: selectedBase || undefined }
+          : {}),
       });
     } catch {
       // A synchronous rejection leaves the draft intact for a retry.
@@ -1161,7 +1294,8 @@ export function Composer({
     clearDraft();
   };
 
-  const submitLabel = "Send";
+  const submitLabel =
+    draftBranchPicker && worktreeOn ? "Start in New Worktree" : "Send";
 
   const toggleMenu = (next: Exclude<ContextMenu, null>) => {
     setMenu((current) => (current === next ? null : next));
@@ -1679,135 +1813,342 @@ export function Composer({
                   <span className="max-w-48 truncate font-mono">
                     {branchLabel}
                   </span>
+                  {showWorktreeTag ? (
+                    <span
+                      data-testid="draft-worktree-tag"
+                      className="shrink-0 text-[0.65rem] text-muted-foreground"
+                    >
+                      new worktree
+                    </span>
+                  ) : null}
                   <ChevronDown aria-hidden="true" className="size-3" />
                 </button>
                 {menu === "branch" ? (
-                  <div
-                    className={cn(
-                      CONTEXT_POPUP,
-                      "w-max max-w-[calc(100vw-2rem)] whitespace-nowrap",
-                    )}
-                  >
-                    <div role="menu" aria-label="Branch actions">
+                  draftBranchPicker ? (
+                    <div
+                      className={cn(
+                        CONTEXT_POPUP,
+                        "w-[19rem] max-w-[calc(100vw-2rem)] p-1",
+                      )}
+                    >
                       <div
-                        role="menuitemradio"
-                        aria-checked="true"
-                        tabIndex={0}
-                        className={CONTEXT_OPTION}
-                        onClick={() => setMenu(null)}
-                        onKeyDown={(event) => {
-                          if (event.key === "Enter" || event.key === " ") {
-                            event.preventDefault();
-                            setMenu(null);
-                          }
-                        }}
+                        role="dialog"
+                        aria-label="Branch picker"
+                        className="flex flex-col gap-1"
                       >
-                        <span className="flex-1 truncate">Current branch</span>
-                        <span className="max-w-60 truncate font-mono text-[0.65rem] text-muted-foreground">
-                          {branchLabel}
-                        </span>
-                      </div>
-                      {onStartThread ? (
-                        <>
-                          <div
-                            role="menuitem"
-                            tabIndex={0}
-                            className={CONTEXT_OPTION}
-                            onClick={() => {
+                        <input
+                          type="search"
+                          aria-label="Search branches"
+                          placeholder="Search branches"
+                          value={branchQuery}
+                          onChange={(event) =>
+                            setBranchQuery(event.target.value)
+                          }
+                          onKeyDown={(event) => {
+                            // Enter inside the filter must not submit the
+                            // composer's first message.
+                            if (event.key === "Enter") {
+                              event.preventDefault();
+                              event.stopPropagation();
+                            }
+                          }}
+                          className="w-full rounded-sm border border-border bg-surface-raised px-2 py-1 text-xs text-foreground placeholder:text-muted-foreground focus-visible:outline-2 focus-visible:outline-offset-1 focus-visible:outline-focus"
+                        />
+                        {projectBranchesFetching &&
+                        orderedBranches.length === 0 ? (
+                          <p className="px-2 py-1 text-[11px] text-muted-foreground">
+                            Loading branches…
+                          </p>
+                        ) : null}
+                        <div
+                          role="listbox"
+                          aria-label="Branches"
+                          className="max-h-60 overflow-y-auto overscroll-y-none"
+                        >
+                          {visibleBranches.map((branch) => {
+                            const age = formatBranchAge(branch.last_used_at);
+                            const active = selectedBase === branch.name;
+                            return (
+                              <div
+                                key={branch.name}
+                                role="option"
+                                aria-selected={active}
+                                tabIndex={0}
+                                className={CONTEXT_OPTION}
+                                onClick={() => {
+                                  setSelectedBase(branch.name);
+                                  setMenu(null);
+                                }}
+                                onKeyDown={(event) => {
+                                  if (
+                                    event.key === "Enter" ||
+                                    event.key === " "
+                                  ) {
+                                    event.preventDefault();
+                                    setSelectedBase(branch.name);
+                                    setMenu(null);
+                                  }
+                                }}
+                              >
+                                <span className="min-w-0 flex-1 truncate font-mono">
+                                  {branch.name}
+                                </span>
+                                {branch.is_default ? (
+                                  <span className="shrink-0 text-[0.65rem] text-muted-foreground">
+                                    default
+                                  </span>
+                                ) : null}
+                                {age ? (
+                                  <span className="shrink-0 text-[0.65rem] text-muted-foreground">
+                                    {age}
+                                  </span>
+                                ) : null}
+                                {active ? (
+                                  <Check
+                                    aria-hidden="true"
+                                    className="size-3 shrink-0 text-accent"
+                                  />
+                                ) : null}
+                              </div>
+                            );
+                          })}
+                        </div>
+                        {orderedBranches.length === 0 &&
+                        !projectBranchesError &&
+                        !projectBranchesFetching &&
+                        repositoryAvailable !== false &&
+                        projectBranches?.is_repository !== false ? (
+                          <p className="px-2 py-1 text-[11px] text-muted-foreground">
+                            No branches yet
+                          </p>
+                        ) : null}
+                        {projectBranchesError ? (
+                          <div className="flex items-center gap-2 px-2 py-1 text-[11px] text-muted-foreground">
+                            <span className="flex-1">
+                              Could not load branches.
+                            </span>
+                            <button
+                              type="button"
+                              className="rounded-sm border border-border px-1.5 py-0.5 text-[11px] text-foreground hover:bg-surface-muted focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-focus"
+                              onClick={() => onRefreshProjectBranches?.()}
+                            >
+                              Retry
+                            </button>
+                          </div>
+                        ) : null}
+                        <div
+                          role="menuitemcheckbox"
+                          aria-checked={worktreeOn}
+                          aria-disabled={
+                            branchPickerDisabled ? "true" : undefined
+                          }
+                          tabIndex={branchPickerDisabled ? -1 : 0}
+                          className={cn(
+                            CONTEXT_OPTION,
+                            branchPickerDisabled &&
+                              "cursor-not-allowed opacity-45 hover:bg-transparent",
+                          )}
+                          onClick={() => {
+                            if (branchPickerDisabled) {
+                              return;
+                            }
+                            setWorktreeOn((current) => !current);
+                            setSelectedBase(
+                              (current) =>
+                                current ||
+                                projectDefaultBranch ||
+                                orderedBranches[0]?.name ||
+                                "",
+                            );
+                            setMenu(null);
+                          }}
+                          onKeyDown={(event) => {
+                            if (branchPickerDisabled) {
+                              return;
+                            }
+                            if (event.key === "Enter" || event.key === " ") {
+                              event.preventDefault();
+                              setWorktreeOn((current) => !current);
+                              setSelectedBase(
+                                (current) =>
+                                  current ||
+                                  projectDefaultBranch ||
+                                  orderedBranches[0]?.name ||
+                                  "",
+                              );
                               setMenu(null);
-                              onStartThread("auto");
-                            }}
-                            onKeyDown={(event) => {
-                              if (event.key === "Enter" || event.key === " ") {
-                                event.preventDefault();
+                            }
+                          }}
+                        >
+                          <span
+                            aria-hidden="true"
+                            className={cn(
+                              "flex size-3.5 shrink-0 items-center justify-center rounded-sm border border-border-strong",
+                              worktreeOn && "bg-foreground text-background",
+                            )}
+                          >
+                            {worktreeOn ? <Check className="size-2.5" /> : null}
+                          </span>
+                          <span className="flex-1">
+                            Start in a New Isolated Worktree
+                          </span>
+                          {branchPickerDisabledReason ? (
+                            <span className="text-[0.65rem] text-muted-foreground">
+                              {branchPickerDisabledReason}
+                            </span>
+                          ) : null}
+                        </div>
+                      </div>
+                    </div>
+                  ) : (
+                    <div
+                      className={cn(
+                        CONTEXT_POPUP,
+                        "w-max max-w-[calc(100vw-2rem)] whitespace-nowrap",
+                      )}
+                    >
+                      <div role="menu" aria-label="Branch actions">
+                        <div
+                          role="menuitemradio"
+                          aria-checked="true"
+                          tabIndex={0}
+                          className={CONTEXT_OPTION}
+                          onClick={() => setMenu(null)}
+                          onKeyDown={(event) => {
+                            if (event.key === "Enter" || event.key === " ") {
+                              event.preventDefault();
+                              setMenu(null);
+                            }
+                          }}
+                        >
+                          <span className="flex-1 truncate">
+                            Current branch
+                          </span>
+                          <span className="max-w-60 truncate font-mono text-[0.65rem] text-muted-foreground">
+                            {branchLabel}
+                          </span>
+                        </div>
+                        {onStartThread ? (
+                          <>
+                            <div
+                              role="menuitem"
+                              tabIndex={0}
+                              className={CONTEXT_OPTION}
+                              onClick={() => {
                                 setMenu(null);
                                 onStartThread("auto");
+                              }}
+                              onKeyDown={(event) => {
+                                if (
+                                  event.key === "Enter" ||
+                                  event.key === " "
+                                ) {
+                                  event.preventDefault();
+                                  setMenu(null);
+                                  onStartThread("auto");
+                                }
+                              }}
+                            >
+                              Start new thread in project default
+                            </div>
+                            <div
+                              role="menuitem"
+                              aria-current={
+                                autoWorktreeDefault ? "true" : undefined
                               }
-                            }}
-                          >
-                            Start new thread in project default
-                          </div>
-                          <div
-                            role="menuitem"
-                            aria-current={
-                              autoWorktreeDefault ? "true" : undefined
-                            }
-                            aria-disabled={
-                              worktreeDisabled ? "true" : undefined
-                            }
-                            tabIndex={worktreeDisabled ? -1 : 0}
-                            title={
-                              worktreeDisabled
-                                ? "This project is not a Git repository"
-                                : undefined
-                            }
-                            className={cn(
-                              CONTEXT_OPTION,
-                              worktreeDisabled &&
-                                "cursor-not-allowed opacity-45 hover:bg-transparent",
-                            )}
-                            onClick={() => {
-                              if (worktreeDisabled) {
-                                return;
+                              aria-disabled={
+                                worktreeDisabled ? "true" : undefined
                               }
-                              setMenu(null);
-                              onStartThread("worktree");
-                            }}
-                            onKeyDown={(event) => {
-                              if (worktreeDisabled) {
-                                return;
+                              tabIndex={worktreeDisabled ? -1 : 0}
+                              title={
+                                worktreeDisabled
+                                  ? "This project is not a Git repository"
+                                  : undefined
                               }
-                              if (event.key === "Enter" || event.key === " ") {
-                                event.preventDefault();
+                              className={cn(
+                                CONTEXT_OPTION,
+                                worktreeDisabled &&
+                                  "cursor-not-allowed opacity-45 hover:bg-transparent",
+                              )}
+                              onClick={() => {
+                                if (worktreeDisabled) {
+                                  return;
+                                }
                                 setMenu(null);
                                 onStartThread("worktree");
-                              }
-                            }}
-                          >
-                            <span className="flex-1">
-                              Start new thread in isolated worktree
-                            </span>
-                            {worktreeDisabled ? (
-                              <span className="text-[0.65rem] text-muted-foreground">
-                                Requires Git
+                              }}
+                              onKeyDown={(event) => {
+                                if (worktreeDisabled) {
+                                  return;
+                                }
+                                if (
+                                  event.key === "Enter" ||
+                                  event.key === " "
+                                ) {
+                                  event.preventDefault();
+                                  setMenu(null);
+                                  onStartThread("worktree");
+                                }
+                              }}
+                            >
+                              <span className="flex-1">
+                                Start new thread in isolated worktree
                               </span>
-                            ) : autoWorktreeDefault ? (
-                              <span
-                                aria-hidden="true"
-                                className="text-[0.65rem] text-muted-foreground"
-                              >
-                                Default
-                              </span>
-                            ) : null}
-                          </div>
-                          <div
-                            role="menuitem"
-                            tabIndex={0}
-                            className={CONTEXT_OPTION}
-                            onClick={() => {
-                              setMenu(null);
-                              onStartThread("main");
-                            }}
-                            onKeyDown={(event) => {
-                              if (event.key === "Enter" || event.key === " ") {
-                                event.preventDefault();
+                              {worktreeDisabled ? (
+                                <span className="text-[0.65rem] text-muted-foreground">
+                                  Requires Git
+                                </span>
+                              ) : autoWorktreeDefault ? (
+                                <span
+                                  aria-hidden="true"
+                                  className="text-[0.65rem] text-muted-foreground"
+                                >
+                                  Default
+                                </span>
+                              ) : null}
+                            </div>
+                            <div
+                              role="menuitem"
+                              tabIndex={0}
+                              className={CONTEXT_OPTION}
+                              onClick={() => {
                                 setMenu(null);
                                 onStartThread("main");
-                              }
-                            }}
-                          >
-                            Start new thread in main checkout
-                          </div>
-                        </>
-                      ) : null}
+                              }}
+                              onKeyDown={(event) => {
+                                if (
+                                  event.key === "Enter" ||
+                                  event.key === " "
+                                ) {
+                                  event.preventDefault();
+                                  setMenu(null);
+                                  onStartThread("main");
+                                }
+                              }}
+                            >
+                              Start new thread in main checkout
+                            </div>
+                          </>
+                        ) : null}
+                      </div>
                     </div>
-                  </div>
+                  )
                 ) : null}
               </div>
             )}
           </div>
         )}
 
+        {showMainCheckoutHint ? (
+          <p
+            data-testid="draft-branch-hint"
+            className="text-[11px] leading-snug text-muted-foreground"
+          >
+            <span className="font-mono">{selectedBase}</span> is only the base
+            for a new worktree; the conversation still starts in the main
+            workspace.
+          </p>
+        ) : null}
         {attachments.length > 0 ? (
           <div className="flex flex-wrap items-center gap-2">
             {attachments.map((attachment) => (

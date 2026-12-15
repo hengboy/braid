@@ -113,6 +113,10 @@ pub struct ThreadCreateParams {
     #[serde(default)]
     #[ts(optional = nullable)]
     pub workspace_mode: Option<WorkspaceMode>,
+    /// Starting local branch for a new isolated worktree; rejected when no worktree is created.
+    #[serde(default)]
+    #[ts(optional = nullable)]
+    pub worktree_base_branch: Option<String>,
 }
 
 /// Parameters for subscribing to a thread from a committed sequence number.

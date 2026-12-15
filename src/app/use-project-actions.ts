@@ -42,15 +42,21 @@ export type ProjectActions = {
   createThreadInProject: (
     projectId: string,
     workspaceMode: "auto" | "worktree" | "main",
+    worktreeBaseBranch?: string,
   ) => Promise<void>;
   newThreadForProject: (
     projectId: string,
     workspaceMode: "auto" | "worktree" | "main",
+    worktreeBaseBranch?: string,
   ) => Promise<void>;
-  newThread: (workspaceMode: "auto" | "worktree" | "main") => Promise<void>;
+  newThread: (
+    workspaceMode: "auto" | "worktree" | "main",
+    worktreeBaseBranch?: string,
+  ) => Promise<void>;
   newThreadInProject: (
     workspaceMode: "auto" | "worktree" | "main",
     projectId?: string,
+    worktreeBaseBranch?: string,
   ) => Promise<void>;
   deleteProject: (projectId: string) => Promise<void>;
   pendingProjectDelete: PendingProjectDelete | null;
@@ -256,6 +262,7 @@ export function useProjectActions(input: {
   const createThreadInProject = async (
     projectId: string,
     workspaceMode: "auto" | "worktree" | "main",
+    worktreeBaseBranch?: string,
   ) => {
     let result: unknown;
     try {
@@ -268,6 +275,12 @@ export function useProjectActions(input: {
         permission_mode: resolvedComposerDefaults.permissionMode,
         interaction_mode: "normal",
         workspace_mode: workspaceMode,
+        // The start branch only belongs to an isolated worktree; every other
+        // mode keeps the field off the wire so the host's fail-closed check
+        // never sees a base it would reject.
+        ...(workspaceMode === "worktree" && worktreeBaseBranch
+          ? { worktree_base_branch: worktreeBaseBranch }
+          : {}),
         command_id: nextCommandId(),
       });
     } catch (error) {
@@ -372,12 +385,17 @@ export function useProjectActions(input: {
   const newThreadForProject = async (
     projectId: string,
     workspaceMode: "auto" | "worktree" | "main",
+    worktreeBaseBranch?: string,
   ) => {
     revealProject(projectId);
     setNewThreadProjectId(projectId);
+    // An explicit start branch makes a different empty conversation, so it must
+    // never be folded into an existing draft or moved in place.
+    const reusable = !worktreeBaseBranch;
     // A worktree pick on a conversation that has not started moves that
     // conversation instead of opening a second empty one beside it.
     if (
+      reusable &&
       workspaceMode === "worktree" &&
       (await isolateUnstartedThread(projectId))
     ) {
@@ -386,7 +404,7 @@ export function useProjectActions(input: {
     }
     // Only the mode-agnostic entry points resume a draft; an explicit worktree
     // or main-checkout request always creates the conversation it asked for.
-    if (workspaceMode === "auto") {
+    if (reusable && workspaceMode === "auto") {
       const existing = unstartedThreadInProject(projectId);
       if (existing) {
         selectThread(existing.thread_id, projectId);
@@ -396,14 +414,21 @@ export function useProjectActions(input: {
     if (projectId === NO_PROJECT_ID && !(await ensureNoProjectSpace())) {
       return;
     }
-    await createThreadInProject(projectId, workspaceMode);
+    await createThreadInProject(projectId, workspaceMode, worktreeBaseBranch);
   };
 
-  const newThread = async (workspaceMode: "auto" | "worktree" | "main") => {
+  const newThread = async (
+    workspaceMode: "auto" | "worktree" | "main",
+    worktreeBaseBranch?: string,
+  ) => {
     if (!newThreadProjectTarget) {
       return;
     }
-    await newThreadForProject(newThreadProjectTarget, workspaceMode);
+    await newThreadForProject(
+      newThreadProjectTarget,
+      workspaceMode,
+      worktreeBaseBranch,
+    );
   };
 
   /**
@@ -415,25 +440,26 @@ export function useProjectActions(input: {
   const newThreadInProject = async (
     workspaceMode: "auto" | "worktree" | "main",
     projectId?: string,
+    worktreeBaseBranch?: string,
   ) => {
     const target = projectId ?? newThreadProjectTarget;
     if (!target) {
       return;
     }
     if (projectId === undefined) {
-      await newThreadForProject(target, workspaceMode);
+      await newThreadForProject(target, workspaceMode, worktreeBaseBranch);
       return;
     }
     revealProject(target);
     setNewThreadProjectId(target);
-    if (workspaceMode === "auto") {
+    if (!worktreeBaseBranch && workspaceMode === "auto") {
       const existing = unstartedThreadInProject(target);
       if (existing) {
         selectThread(existing.thread_id, target);
         return;
       }
     }
-    await createThreadInProject(target, workspaceMode);
+    await createThreadInProject(target, workspaceMode, worktreeBaseBranch);
   };
 
   /** Deletes a project; its committed event drops the rows and their threads. */
@@ -511,7 +537,12 @@ export function useProjectActions(input: {
         reasoning_effort: draft.reasoningEffort,
         permission_mode: draft.permissionMode,
         interaction_mode: draft.interactionMode,
-        workspace_mode: "auto",
+        workspace_mode: draft.worktree ? "worktree" : "auto",
+        // The base travels only with an isolated worktree request; the default
+        // draft path stays byte-for-byte the old `workspace_mode: "auto"`.
+        ...(draft.worktree && draft.worktreeBaseBranch
+          ? { worktree_base_branch: draft.worktreeBaseBranch }
+          : {}),
       });
       if (asRecord(result)?.ok === false) {
         return false;

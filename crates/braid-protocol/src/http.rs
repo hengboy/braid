@@ -106,6 +106,38 @@ pub struct ProjectRepositoryResponse {
     pub remote_url: Option<String>,
 }
 
+/// One local branch of a project's Git repository together with its last usage hint.
+///
+/// `last_used_at` is a unix timestamp in seconds and is absent when neither the `HEAD` reflog nor
+/// the branch's committer date yields a time. `last_used_source` names where that timestamp came
+/// from: `"reflog"` for a recorded `checkout`, or `"commit"` for the fallback committer date.
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Default, TS)]
+#[serde(default)]
+#[ts(export_to = "../../packages/protocol-ts/src/http.d.ts")]
+pub struct ProjectBranch {
+    pub name: String,
+    pub is_default: bool,
+    #[serde(default)]
+    #[ts(optional = nullable)]
+    pub last_used_at: Option<i64>,
+    #[serde(default)]
+    #[ts(optional = nullable)]
+    pub last_used_source: Option<String>,
+}
+
+/// Local branches of one project, with the repository's default branch named when known.
+///
+/// Returned by `GET /api/projects/:id/branches`. A project whose root is not a Git repository
+/// reports `is_repository: false` with an empty branch list.
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Default, TS)]
+#[serde(default)]
+#[ts(export_to = "../../packages/protocol-ts/src/http.d.ts")]
+pub struct ProjectBranchesResponse {
+    pub is_repository: bool,
+    pub default_branch: String,
+    pub branches: Vec<ProjectBranch>,
+}
+
 /// One local commit a checkout would push to its origin remote.
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Default, TS)]
 #[serde(default)]

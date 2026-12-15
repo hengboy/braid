@@ -1618,6 +1618,7 @@ impl RemovedCheckoutRig {
                     permission_mode: PermissionMode::Supervised,
                     interaction_mode: InteractionMode::Normal,
                     workspace_mode: Some(WorkspaceMode::Worktree),
+                    worktree_base_branch: None,
                 }),
             ))
             .await
@@ -1733,6 +1734,7 @@ impl RemovedCheckoutRig {
                     permission_mode: PermissionMode::Supervised,
                     interaction_mode: InteractionMode::Normal,
                     workspace_mode: Some(WorkspaceMode::Worktree),
+                    worktree_base_branch: None,
                 }),
             )
             .await;

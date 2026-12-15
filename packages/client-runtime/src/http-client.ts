@@ -20,6 +20,7 @@ import type {
   PairRequest,
   PairResponse,
   Project,
+  ProjectBranchesResponse,
   ProjectDefaultsResponse,
   ProjectIssues,
   ProjectPullRequests,
@@ -309,6 +310,21 @@ export class HttpClient {
     return this.send<ProjectRepositoryResponse>(
       "GET",
       `/api/projects/${encodeURIComponent(projectId)}/repository`,
+    );
+  }
+
+  /**
+   * Local branches of one project with their last usage hints.
+   *
+   * The host reads local refs and the `HEAD` reflog only, so the answer never waits
+   * on the network; a non-Git project reports an empty branch list.
+   */
+  async getProjectBranches(
+    projectId: string,
+  ): Promise<ProjectBranchesResponse> {
+    return this.send<ProjectBranchesResponse>(
+      "GET",
+      `/api/projects/${encodeURIComponent(projectId)}/branches`,
     );
   }
 

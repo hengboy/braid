@@ -3482,6 +3482,27 @@ describe("client runtime federation bindings", () => {
     });
   });
 
+  it("http_client_get_project_branches_reads_the_project_branch_route", async () => {
+    const response = {
+      is_repository: true,
+      default_branch: "main",
+      branches: [
+        {
+          name: "main",
+          is_default: true,
+          last_used_at: 10,
+          last_used_source: "commit",
+        },
+      ],
+    };
+    const call = captureHttp(response);
+    await expect(call.client.getProjectBranches("p1")).resolves.toEqual(
+      response,
+    );
+    expect(pathOf(call.calls[0]?.url)).toBe("/api/projects/p1/branches");
+    expect(call.calls[0]?.init.method).toBe("GET");
+  });
+
   it("http_client_binds_fs_pr_and_commit_message_routes", async () => {
     const noPath = captureHttp({ roots: ["/repo"] });
     await noPath.client.listFs();

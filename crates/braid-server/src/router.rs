@@ -172,6 +172,10 @@ pub fn build_router(state: Arc<ServerState>) -> Router {
             "/projects/{project_id}/repository",
             get(api_git::project_repository),
         )
+        .route(
+            "/projects/{project_id}/branches",
+            get(api_git::project_branches),
+        )
         .route("/projects/{project_id}/diff", get(api_git::diff))
         .route(
             "/projects/{project_id}/commit-message",

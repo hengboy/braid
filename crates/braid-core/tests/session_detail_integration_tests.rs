@@ -137,6 +137,7 @@ impl Rig {
                     permission_mode: PermissionMode::Supervised,
                     interaction_mode: InteractionMode::Normal,
                     workspace_mode: None,
+                    worktree_base_branch: None,
                 }),
             ))
             .await
