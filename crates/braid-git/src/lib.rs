@@ -28,12 +28,10 @@ pub use push::{CheckoutProgress, checkout_progress, push_preview};
 pub use watcher::{WorkspaceFileChange, WorkspaceWatcher, WorkspaceWatcherConfig};
 pub use worktree::{GitWorkspace, GitWorkspaceConfig};
 
-/// Collect owned Git arguments from string literals.
 pub(crate) fn args(items: &[&str]) -> Vec<String> {
     items.iter().map(|item| (*item).to_owned()).collect()
 }
 
-/// Build a `git` command bound to a working directory.
 pub(crate) fn git_command(dir: &Path) -> Command {
     let mut command = Command::new("git");
     command.arg("-C").arg(dir);
@@ -84,7 +82,6 @@ pub(crate) fn zlist(output: &Output) -> Result<Vec<String>, GitError> {
         .collect())
 }
 
-/// Run Git, rejecting a non-zero exit status with the stderr text.
 pub(crate) fn git_success(dir: &Path, arguments: &[String]) -> Result<Output, GitError> {
     let output = git_capture(dir, arguments)?;
     if output.status.success() {
@@ -96,13 +93,11 @@ pub(crate) fn git_success(dir: &Path, arguments: &[String]) -> Result<Output, Gi
     }
 }
 
-/// Run Git and return trimmed UTF-8 stdout.
 pub(crate) fn git_text(dir: &Path, arguments: &[String]) -> Result<String, GitError> {
     let output = git_success(dir, arguments)?;
     Ok(String::from_utf8_lossy(&output.stdout).trim().to_owned())
 }
 
-/// Run Git with extra environment entries and return its raw output.
 pub(crate) fn git_capture_env(
     dir: &Path,
     arguments: &[String],
@@ -116,7 +111,6 @@ pub(crate) fn git_capture_env(
     Ok(output)
 }
 
-/// Run Git with extra environment entries and bounded stdin, returning raw output.
 pub(crate) fn git_capture_input(
     dir: &Path,
     arguments: &[String],
@@ -138,7 +132,6 @@ pub(crate) fn git_capture_input(
     Ok(child.wait_with_output()?)
 }
 
-/// Whether a successful Git invocation produced a non-empty stdout.
 pub(crate) fn git_succeeds(dir: &Path, arguments: &[String]) -> bool {
     git_capture(dir, arguments).is_ok_and(|output| output.status.success())
 }

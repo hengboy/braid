@@ -30,7 +30,6 @@ pub(crate) fn parse_version(text: &str) -> Option<String> {
     Some(first_line.to_owned())
 }
 
-/// Reports whether `agy` probe output indicates missing or expired authentication.
 pub(crate) fn mentions_antigravity_auth_failure(text: &str) -> bool {
     let lowered = text.to_lowercase();
     lowered.contains("authentication required")
@@ -142,7 +141,6 @@ pub(crate) fn resolve_model_and_effort(
     (Some(trimmed_model.to_owned()), explicit_effort)
 }
 
-/// Builds the argument list for launching `agy acp` under `permission_mode`.
 pub(crate) fn acp_launch_args(
     base_args: &[String],
     permission_mode: PermissionMode,

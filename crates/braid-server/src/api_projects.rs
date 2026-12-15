@@ -37,7 +37,6 @@ const MIN_RECENT_THREADS: i64 = 1;
 /// Largest row count the recent-thread listing will read.
 const MAX_RECENT_THREADS: i64 = 20;
 
-/// List every registered project.
 pub(crate) async fn list_projects(
     State(state): State<Arc<ServerState>>,
 ) -> Result<Json<ProjectsResponse>, ApiError> {
@@ -365,7 +364,6 @@ fn is_project_identifier(value: &str) -> bool {
             .all(|byte| byte.is_ascii_alphanumeric() || byte == b'-' || byte == b'_')
 }
 
-/// List the turns of one thread.
 pub(crate) async fn list_turns(
     State(state): State<Arc<ServerState>>,
     Path(thread_id): Path<String>,

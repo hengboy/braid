@@ -30,7 +30,6 @@ const MIN_ROWS: u16 = 1;
 /// Largest accepted terminal height in rows.
 const MAX_ROWS: u16 = 200;
 
-/// Authenticate and attach one `/ws/pty/:session_id` request.
 pub(crate) async fn handler(
     mut ws: WebSocketUpgrade,
     State(state): State<Arc<ServerState>>,

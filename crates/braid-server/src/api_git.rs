@@ -648,7 +648,6 @@ pub(crate) async fn create_pty_session(
     Ok(Json(session))
 }
 
-/// Terminate one retained terminal session.
 pub(crate) async fn close_pty_session(
     State(state): State<Arc<ServerState>>,
     UrlPath(session_id): UrlPath<String>,

@@ -143,7 +143,6 @@ pub(crate) async fn upload(
     }))
 }
 
-/// List the attachments attributed to one thread.
 pub(crate) async fn list(
     State(state): State<Arc<ServerState>>,
     Path(thread_id): Path<String>,

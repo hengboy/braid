@@ -9,11 +9,8 @@ export const EVENT_BATCH_WINDOW_MS = 16;
 
 /** Buffers host event frames and delivers them in ordered batches. */
 export type EventBatcher = {
-  /** Enqueues one frame for the next batched flush. Ignored after `dispose()`. */
   push(envelope: EventEnvelope): void;
-  /** Synchronously delivers all buffered frames and cancels the pending timer. */
   flush(): void;
-  /** Cancels any pending timer, drops queued frames, and ignores future pushes. */
   dispose(): void;
 };
 

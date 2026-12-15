@@ -42,7 +42,6 @@ const PAIR_PATH: &str = "/api/auth/pair";
 /// Upper bound on one pairing redemption, covering connect, request and body read.
 const REDEMPTION_TIMEOUT: Duration = Duration::from_secs(5);
 
-/// List the registered peer hosts.
 pub(crate) async fn list_hosts(
     State(state): State<Arc<ServerState>>,
 ) -> Result<Json<RemoteHostsResponse>, ApiError> {

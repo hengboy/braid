@@ -194,7 +194,6 @@ pub(crate) async fn list_tokens(
     Ok(Json(AuthTokensResponse { tokens }))
 }
 
-/// Revoke one persisted device token.
 pub(crate) async fn revoke_token(
     State(state): State<Arc<ServerState>>,
     Path(token_id): Path<String>,
