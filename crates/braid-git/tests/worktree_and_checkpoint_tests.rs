@@ -143,7 +143,7 @@ fn git_workspace(root: &Path) -> GitWorkspace {
     })
 }
 
-/// A deterministic thread id derived from the workspace id, so composed branch names stay stable.
+/// A deterministic thread id derived from the workspace id, so composed names stay stable.
 fn thread_id_for(workspace_id: &str) -> String {
     let mut short: String = workspace_id
         .chars()
@@ -157,88 +157,28 @@ fn thread_id_for(workspace_id: &str) -> String {
     format!("{short}-0000-4000-8000-000000000000")
 }
 
-/// Shard identifier the implementation derives from the full thread id.
-fn short_id(thread_id: &str) -> String {
-    use sha2::{Digest, Sha256};
-    let digest = Sha256::digest(thread_id.as_bytes());
-    digest
-        .iter()
-        .take(4)
-        .map(|byte| format!("{byte:02x}"))
-        .collect()
-}
-
-/// Managed directory prefix derived from a branch name, truncated on a UTF-8 boundary.
-fn expected_dir_prefix(branch_name: &str) -> String {
-    let replaced = branch_name.replace('/', "-");
-    let mut end = replaced.len().min(23);
-    while end > 0 && !replaced.is_char_boundary(end) {
-        end -= 1;
-    }
-    let prefix = replaced[..end].trim_end_matches(['-', '.']).to_owned();
-    if prefix.is_empty() {
-        "thread".to_owned()
-    } else {
-        prefix
-    }
-}
-
-/// Git-ref slug the implementation derives from a raw title for the titles used below.
-fn sanitized_title(title: &str) -> String {
-    let mut out = String::new();
-    let mut pending_separator = false;
-    for character in title.chars() {
-        if character.is_alphanumeric() || character == '_' {
-            if pending_separator && !out.is_empty() {
-                out.push('-');
-            }
-            pending_separator = false;
-            out.extend(character.to_lowercase());
-        } else {
-            pending_separator = true;
-        }
-    }
-    let trimmed = out.trim_matches('-').to_owned();
-    if trimmed.is_empty() {
-        "thread".to_owned()
-    } else {
-        trimmed
-    }
-}
-
-fn request(repo: &Repo, workspace_id: &str, title: &str) -> WorktreeRequest {
+fn request(repo: &Repo, workspace_id: &str) -> WorktreeRequest {
     WorktreeRequest {
         project_id: format!("project-{workspace_id}"),
         repository_root: repo.root.clone(),
         base_branch: "main".to_owned(),
         thread_id: thread_id_for(workspace_id),
-        branch_prefix: title.to_owned(),
         workspace_id: workspace_id.to_owned(),
     }
 }
 
-async fn checkout(ws: &GitWorkspace, repo: &Repo, id: &str, prefix: &str) -> WorktreeCheckout {
-    ws.create_worktree(request(repo, id, prefix))
+async fn checkout(ws: &GitWorkspace, repo: &Repo, id: &str) -> WorktreeCheckout {
+    ws.create_worktree(request(repo, id))
         .await
         .expect("create worktree")
 }
 
-fn assert_layout(repo: &Repo, root: &Path, wt: &WorktreeCheckout, title: &str, workspace_id: &str) {
-    let suffix = short_id(&thread_id_for(workspace_id));
-    let expected_branch = format!("braid/{}-{suffix}", sanitized_title(title));
+fn assert_layout(repo: &Repo, root: &Path, wt: &WorktreeCheckout, workspace_id: &str) {
+    let thread_id = thread_id_for(workspace_id);
     assert_eq!(
-        wt.branch_name, expected_branch,
-        "branch is exactly one braid slug plus one thread-id suffix"
-    );
-    assert_eq!(
-        wt.branch_name.matches("braid/").count(),
-        1,
-        "branch has exactly one braid namespace"
-    );
-    assert_eq!(
-        wt.branch_name.matches(&format!("-{suffix}")).count(),
-        1,
-        "branch has exactly one short-id suffix"
+        wt.branch_name,
+        format!("braid/thread-{thread_id}"),
+        "branch is the braid namespace plus the full thread id"
     );
     assert!(
         repo.git_result_at(
@@ -260,28 +200,18 @@ fn assert_layout(repo: &Repo, root: &Path, wt: &WorktreeCheckout, title: &str, w
         repo.root.file_name(),
         "second-level directory is the repo basename"
     );
+    let expected_directory = wt.branch_name.replace('/', "-");
     let name = path.file_name().expect("worktree name").to_string_lossy();
-    let (dir_prefix, hash) = name.rsplit_once('-').expect("directory has hash");
     assert_eq!(
-        dir_prefix,
-        expected_dir_prefix(&wt.branch_name),
-        "directory prefix derives from the branch name"
-    );
-    assert!(
-        dir_prefix.starts_with("braid-"),
-        "managed directories keep the braid namespace"
-    );
-    assert_eq!(hash.len(), 16, "hash is 16 characters");
-    assert!(
-        hash.chars()
-            .all(|c| c.is_ascii_digit() || ('a'..='f').contains(&c)),
-        "hash is lowercase hex"
+        name,
+        expected_directory.as_str(),
+        "directory name is the branch name with `/` replaced by `-`"
     );
 }
 
 fn assert_port_error<T: std::fmt::Debug>(result: Result<T, PortError>, expected: ErrorCode) {
     let err = result.unwrap_err();
-    assert_eq!(err.code, expected);
+    assert_eq!(err.code, expected, "unexpected message: {}", err.message);
 }
 
 fn checkpoint_request(wt: &Path, thread: &str, id: &str) -> CheckpointRequest {
@@ -304,8 +234,8 @@ async fn worktree_is_external_named_and_leaves_main_clean() {
     let root = root_for("layout");
     let ws = git_workspace(&root);
 
-    let wt = checkout(&ws, &repo, "ws-1", "feature").await;
-    assert_layout(&repo, &root, &wt, "feature", "ws-1");
+    let wt = checkout(&ws, &repo, "ws-1").await;
+    assert_layout(&repo, &root, &wt, "ws-1");
     assert!(
         wt.worktree_path.join("f.txt").exists(),
         "worktree has files"
@@ -314,7 +244,7 @@ async fn worktree_is_external_named_and_leaves_main_clean() {
 }
 
 #[tokio::test]
-async fn same_basename_at_different_paths_hashes_differently() {
+async fn same_basename_repositories_get_distinct_directories() {
     let first = Repo::init("same-a");
     let second = Repo::init("same-b");
     for repo in [&first, &second] {
@@ -325,15 +255,15 @@ async fn same_basename_at_different_paths_hashes_differently() {
     let root = root_for("same");
     let ws = git_workspace(&root);
 
-    let a = checkout(&ws, &first, "ws-a", "feature").await;
-    let b = checkout(&ws, &second, "ws-b", "feature").await;
-    assert_layout(&first, &root, &a, "feature", "ws-a");
-    assert_layout(&second, &root, &b, "feature", "ws-b");
+    let a = checkout(&ws, &first, "ws-a").await;
+    let b = checkout(&ws, &second, "ws-b").await;
+    assert_layout(&first, &root, &a, "ws-a");
+    assert_layout(&second, &root, &b, "ws-b");
     assert_ne!(a.worktree_path, b.worktree_path, "distinct absolute repos");
     assert_ne!(
         a.worktree_path.file_name(),
         b.worktree_path.file_name(),
-        "hash16 differs for equal basenames"
+        "equal repo basenames get distinct directories because their thread ids differ"
     );
 }
 
@@ -344,12 +274,22 @@ async fn directory_collision_appends_numeric_suffixes() {
     repo.commit("base");
     let root = root_for("collision");
     let ws = git_workspace(&root);
-    let req = request(&repo, "ws-dup", "dup");
+    let req = request(&repo, "ws-dup");
 
     let first = ws
         .create_worktree(req.clone())
         .await
         .expect("first worktree");
+    let expected_directory = first.branch_name.replace('/', "-");
+    assert_eq!(
+        first
+            .worktree_path
+            .file_name()
+            .expect("worktree name")
+            .to_string_lossy(),
+        expected_directory.as_str(),
+        "an uncollided name is exactly the branch with `/` replaced by `-`"
+    );
     let base = first.worktree_path.clone();
     ws.remove_worktree(&req.project_id, &base, false)
         .await
@@ -360,6 +300,10 @@ async fn directory_collision_appends_numeric_suffixes() {
         .create_worktree(req.clone())
         .await
         .expect("second worktree");
+    assert_eq!(
+        second.branch_name, first.branch_name,
+        "a directory collision keeps the branch name stable"
+    );
     assert!(second.worktree_path.to_string_lossy().ends_with("-2"));
     ws.remove_worktree(&req.project_id, &second.worktree_path, false)
         .await
@@ -370,23 +314,25 @@ async fn directory_collision_appends_numeric_suffixes() {
     assert!(third.worktree_path.to_string_lossy().ends_with("-3"));
 }
 
+// AC-001: the branch and the directory embed the full thread id verbatim and map 1:1 onto each
+// other, with no slug, digest or truncation in between.
 #[tokio::test]
-async fn multibyte_prefix_truncates_on_a_character_boundary() {
-    let repo = Repo::init("utf8");
+async fn branch_and_directory_embed_the_full_thread_id_verbatim() {
+    let repo = Repo::init("full-id");
     repo.write("f.txt", "base\n");
     repo.commit("base");
-    let root = root_for("utf8");
+    let root = root_for("full-id");
     let ws = git_workspace(&root);
-    let title = "分支标题".repeat(10);
-    let lowered = title.to_lowercase();
-    let sanitized = lowered.trim_matches(['-', '.']);
+    let thread_id = "01912a3b-4c5d-7e8f-9a0b-1c2d3e4f5a6b";
+    let mut req = request(&repo, "ws-full-id");
+    req.thread_id = thread_id.to_owned();
 
-    let wt = checkout(&ws, &repo, "ws-utf8", &title).await;
-    assert!(wt.branch_name.starts_with("braid/"), "branch is namespaced");
-    assert_eq!(
-        wt.branch_name,
-        format!("braid/{sanitized}-{}", short_id(&thread_id_for("ws-utf8"))),
-        "branch is exactly one braid slug plus one thread-id suffix"
+    let wt = ws.create_worktree(req).await.expect("create worktree");
+    let expected_branch = format!("braid/thread-{thread_id}");
+    assert_eq!(wt.branch_name, expected_branch);
+    assert!(
+        wt.branch_name.contains(thread_id),
+        "branch embeds the full thread id"
     );
     assert!(
         repo.git_result_at(
@@ -395,59 +341,29 @@ async fn multibyte_prefix_truncates_on_a_character_boundary() {
         )
         .status
         .success(),
-        "branch is a valid Git ref"
-    );
-    let tail = wt.branch_name.trim_start_matches("braid/");
-    let (slug, short_id) = tail.rsplit_once('-').expect("branch has short id");
-    assert_eq!(short_id.chars().count(), 8, "short id has 8 characters");
-    assert!(
-        short_id.chars().all(|c| c.is_ascii_alphanumeric()),
-        "short id is alphanumeric"
-    );
-    assert!(
-        slug.starts_with(sanitized),
-        "branch slug keeps the full sanitized title without truncation"
+        "the full thread id is a valid Git ref component"
     );
 
+    let expected_directory = format!("braid-thread-{thread_id}");
     let name = wt
         .worktree_path
         .file_name()
         .expect("worktree name")
         .to_string_lossy();
-    let (dir_prefix, hash) = name.rsplit_once('-').expect("directory has hash");
-    assert_eq!(hash.len(), 16, "hash is 16 characters");
+    assert_eq!(name, expected_directory.as_str());
     assert!(
-        hash.chars()
-            .all(|c| c.is_ascii_digit() || ('a'..='f').contains(&c)),
-        "hash is lowercase hex"
-    );
-    assert!(!dir_prefix.is_empty(), "directory prefix is non-empty");
-    assert!(
-        dir_prefix.len() <= 23,
-        "prefix stays within 23 bytes, got {}",
-        dir_prefix.len()
-    );
-    assert!(
-        std::str::from_utf8(dir_prefix.as_bytes()).is_ok(),
-        "prefix is valid UTF-8"
-    );
-    assert!(
-        dir_prefix.starts_with("braid-"),
-        "the branch namespace survives UTF-8 truncation"
+        name.contains(thread_id),
+        "directory embeds the full thread id"
     );
     assert_eq!(
-        dir_prefix,
-        expected_dir_prefix(&wt.branch_name),
-        "prefix is derived from the branch name on a character boundary"
-    );
-    let branch_dir = wt.branch_name.replace('/', "-");
-    assert!(
-        branch_dir.is_char_boundary(dir_prefix.len()),
-        "prefix ends on a character boundary of the branch-derived name"
+        name,
+        wt.branch_name.replace('/', "-").as_str(),
+        "directory is exactly the branch name with `/` replaced by `-`"
     );
 }
 
-// AC-002: concurrent worktrees with empty or identical titles must not share a short id or directory.
+// AC-002: worktrees created at the same instant keep distinct branches and directories because
+// each of their names carries its own full thread id.
 #[tokio::test]
 async fn concurrent_untitled_worktrees_get_distinct_branches_and_directories() {
     let repo = Repo::init("untitled");
@@ -456,16 +372,16 @@ async fn concurrent_untitled_worktrees_get_distinct_branches_and_directories() {
     let root = root_for("untitled");
     let ws = git_workspace(&root);
 
-    // Two UUIDv7-shaped ids minted in the same instant share their first eight characters,
-    // so a prefix-based short id would collide even though the full ids are distinct.
-    let mut first = request(&repo, "ws-untitled-a", "");
-    first.thread_id = "01912a3b4c5d7e8f9a0b1c2d3e4f5a6b".to_owned();
-    let mut second = request(&repo, "ws-untitled-b", "");
-    second.thread_id = "01912a3b4c5d7e81112233445566778899".to_owned();
-    let mut third = request(&repo, "ws-untitled-c", "identical title");
-    third.thread_id = "01912a3b4c5d7e9abcdefabcdefabcdefab".to_owned();
-    let mut fourth = request(&repo, "ws-untitled-d", "identical title");
-    fourth.thread_id = "01912a3b4c5d7eafedcba9876543210fedcba".to_owned();
+    // Four UUIDv7-shaped ids minted in the same instant share their timestamp prefix; only the
+    // full ids differ.
+    let mut first = request(&repo, "ws-untitled-a");
+    first.thread_id = "01912a3b-4c5d-7e8f-9a0b-1c2d3e4f5a6b".to_owned();
+    let mut second = request(&repo, "ws-untitled-b");
+    second.thread_id = "01912a3b-4c5d-7e81-9122-334455667788".to_owned();
+    let mut third = request(&repo, "ws-untitled-c");
+    third.thread_id = "01912a3b-4c5d-7e9a-bcde-fabcdefabcdefa".to_owned();
+    let mut fourth = request(&repo, "ws-untitled-d");
+    fourth.thread_id = "01912a3b-4c5d-7eaf-edcb-a9876543210f".to_owned();
     let ids = [
         first.thread_id.clone(),
         second.thread_id.clone(),
@@ -500,27 +416,10 @@ async fn concurrent_untitled_worktrees_get_distinct_branches_and_directories() {
     );
 
     for (checkout, thread_id) in checkouts.iter().zip(ids.iter()) {
-        let suffix = short_id(thread_id);
+        let expected_branch = format!("braid/thread-{thread_id}");
         assert_eq!(
-            suffix.len(),
-            8,
-            "short id has eight lowercase hex characters"
-        );
-        assert!(
-            suffix
-                .chars()
-                .all(|c| c.is_ascii_digit() || ('a'..='f').contains(&c)),
-            "short id is lowercase hex: {suffix}"
-        );
-        let expected_slug = if checkout.branch_name.contains("identical-title") {
-            "identical-title"
-        } else {
-            "thread"
-        };
-        assert_eq!(
-            checkout.branch_name,
-            format!("braid/{expected_slug}-{suffix}"),
-            "branch combines one slug with the thread-id digest"
+            checkout.branch_name, expected_branch,
+            "branch is the braid namespace plus the full thread id"
         );
         assert!(
             repo.git_result_at(
@@ -536,10 +435,11 @@ async fn concurrent_untitled_worktrees_get_distinct_branches_and_directories() {
             .file_name()
             .expect("worktree name")
             .to_string_lossy();
-        let (dir_prefix, hash) = name.rsplit_once('-').expect("directory has hash");
-        assert_eq!(dir_prefix, expected_dir_prefix(&checkout.branch_name));
-        assert!(dir_prefix.starts_with("braid-"));
-        assert_eq!(hash.len(), 16);
+        assert_eq!(
+            name,
+            format!("braid-thread-{thread_id}").as_str(),
+            "directory is exactly the branch name with `/` replaced by `-`"
+        );
     }
     let paths: std::collections::BTreeSet<&Path> = checkouts
         .iter()
@@ -558,12 +458,42 @@ async fn unsafe_worktrees_roots_fail_closed() {
             worktrees_root: bad,
             previous_worktrees_roots: Vec::new(),
         });
-        let result = ws
-            .create_worktree(request(&repo, "ws-bad", "feature"))
-            .await;
+        let result = ws.create_worktree(request(&repo, "ws-bad")).await;
         assert!(result.is_err(), "unsafe root must not create a worktree");
     }
     assert!(repo.is_clean(), "rejected roots leave the repo untouched");
+}
+
+// AC-001: both names embed the thread id verbatim, so an id that is not already a legal ref and
+// path component is refused before Git is invoked.
+#[tokio::test]
+async fn invalid_thread_ids_are_rejected_before_any_change() {
+    let repo = Repo::init("invalid-id");
+    repo.write("f.txt", "base\n");
+    repo.commit("base");
+    let root = root_for("invalid-id");
+    let ws = git_workspace(&root);
+
+    for bad in [
+        "../escape",
+        "bad/id",
+        "",
+        "-leading",
+        ".leading",
+        "a..b",
+        "trailing.",
+        "name.lock",
+    ] {
+        let mut req = request(&repo, "ws-invalid");
+        req.thread_id = bad.to_owned();
+        assert_port_error(ws.create_worktree(req).await, ErrorCode::ValidationFailed);
+    }
+    assert!(repo.is_clean(), "rejected ids leave the repo untouched");
+    assert_eq!(
+        std::fs::read_dir(&root).expect("read root").count(),
+        0,
+        "no managed directory is created for a rejected id"
+    );
 }
 
 #[cfg(unix)]
@@ -574,7 +504,7 @@ async fn symlink_escape_is_forbidden_and_link_target_survives_removal() {
     repo.commit("base");
     let root = root_for("symlink");
     let ws = git_workspace(&root);
-    let req = request(&repo, "ws-link", "linked");
+    let req = request(&repo, "ws-link");
 
     let wt = ws
         .create_worktree(req.clone())
@@ -602,7 +532,7 @@ async fn merge_rejects_a_dirty_source_worktree() {
     repo.write("f.txt", "base\n");
     repo.commit("base");
     let ws = git_workspace(&root_for("dirty-source"));
-    let wt = checkout(&ws, &repo, "ws-dirty-src", "dirty").await;
+    let wt = checkout(&ws, &repo, "ws-dirty-src").await;
     repo.write_at(&wt.worktree_path, "f.txt", "uncommitted\n");
 
     assert_port_error(
@@ -622,7 +552,7 @@ async fn merge_rejects_injection_and_missing_target_branches() {
     repo.write("f.txt", "base\n");
     repo.commit("base");
     let ws = git_workspace(&root_for("merge-validation"));
-    let wt = checkout(&ws, &repo, "ws-valid", "valid").await;
+    let wt = checkout(&ws, &repo, "ws-valid").await;
 
     for target in ["", "-x", "a..b", "bad\nbranch"] {
         assert_port_error(
@@ -654,7 +584,7 @@ async fn merge_rejects_wrong_or_detached_main_checkout() {
         repo.write("f.txt", "base\n");
         repo.commit("base");
         let ws = git_workspace(&root_for(tag));
-        let wt = checkout(&ws, &repo, "ws-main-state", "mainstate").await;
+        let wt = checkout(&ws, &repo, "ws-main-state").await;
         if detached {
             repo.git(&["checkout", "-q", "--detach"]);
         } else {
@@ -678,7 +608,7 @@ async fn merge_rejects_a_dirty_main_checkout() {
     repo.write("f.txt", "base\n");
     repo.commit("base");
     let ws = git_workspace(&root_for("dirty-main"));
-    let wt = checkout(&ws, &repo, "ws-dirty-main", "dirtymain").await;
+    let wt = checkout(&ws, &repo, "ws-dirty-main").await;
     repo.write("f.txt", "dirty-main\n");
 
     assert_port_error(
@@ -698,7 +628,7 @@ async fn conflicting_merge_aborts_cleanly_without_touching_target() {
     repo.write("f.txt", "base\n");
     repo.commit("base");
     let ws = git_workspace(&root_for("conflict"));
-    let wt = checkout(&ws, &repo, "ws-conflict", "conflict").await;
+    let wt = checkout(&ws, &repo, "ws-conflict").await;
     repo.write_at(&wt.worktree_path, "f.txt", "source\n");
     repo.commit_at(&wt.worktree_path, "source edit");
     repo.write("f.txt", "main\n");
@@ -734,7 +664,7 @@ async fn successful_merge_returns_the_new_commit_sha() {
     repo.write("f.txt", "base\n");
     repo.commit("base");
     let ws = git_workspace(&root_for("merge-ok"));
-    let wt = checkout(&ws, &repo, "ws-merge-ok", "merged").await;
+    let wt = checkout(&ws, &repo, "ws-merge-ok").await;
     repo.write_at(&wt.worktree_path, "f.txt", "source\n");
     repo.commit_at(&wt.worktree_path, "source edit");
 
@@ -765,7 +695,7 @@ async fn finish_commits_a_dirty_tree_and_merges_it_into_the_target() {
     repo.write("f.txt", "base\n");
     repo.commit("base");
     let ws = git_workspace(&root_for("finish"));
-    let wt = checkout(&ws, &repo, "ws-finish", "finish me").await;
+    let wt = checkout(&ws, &repo, "ws-finish").await;
     repo.write_at(&wt.worktree_path, "f.txt", "uncommitted\n");
     repo.write_at(&wt.worktree_path, "added.txt", "untracked\n");
 
@@ -808,7 +738,7 @@ async fn finish_skips_the_commit_for_a_clean_tree() {
     repo.write("f.txt", "base\n");
     repo.commit("base");
     let ws = git_workspace(&root_for("finish-clean"));
-    let wt = checkout(&ws, &repo, "ws-finish-clean", "clean").await;
+    let wt = checkout(&ws, &repo, "ws-finish-clean").await;
 
     let outcome = ws
         .finish_worktree(WorktreeFinishRequest {
@@ -829,7 +759,7 @@ async fn finish_keeps_the_commit_when_the_merge_conflicts() {
     repo.write("f.txt", "base\n");
     repo.commit("base");
     let ws = git_workspace(&root_for("finish-conflict"));
-    let wt = checkout(&ws, &repo, "ws-finish-conflict", "conflict").await;
+    let wt = checkout(&ws, &repo, "ws-finish-conflict").await;
     repo.write_at(&wt.worktree_path, "f.txt", "source\n");
     repo.commit_at(&wt.worktree_path, "source edit");
     repo.write_at(&wt.worktree_path, "f.txt", "source uncommitted\n");
@@ -870,7 +800,7 @@ async fn forced_removal_drops_the_directory_but_keeps_the_branch() {
     repo.commit("base");
     let root = root_for("remove");
     let ws = git_workspace(&root);
-    let wt = checkout(&ws, &repo, "ws-remove", "removable").await;
+    let wt = checkout(&ws, &repo, "ws-remove").await;
     repo.write_at(&wt.worktree_path, "f.txt", "dirty\n");
 
     let id = "project-ws-remove";
@@ -903,7 +833,7 @@ async fn checkpoint_leaves_the_real_index_and_temporary_index_intact() {
     repo.write("f.txt", "base\n");
     repo.commit("base");
     let ws = git_workspace(&root_for("checkpoint"));
-    let wt = checkout(&ws, &repo, "ws-cp", "checkpointed").await;
+    let wt = checkout(&ws, &repo, "ws-cp").await;
     repo.write_at(&wt.worktree_path, "f.txt", "staged\n");
     repo.git_at(&wt.worktree_path, &["add", "f.txt"]);
     repo.write_at(&wt.worktree_path, "loose.txt", "untracked\n");
@@ -984,7 +914,7 @@ async fn circuit_breakers_skip_oversized_excess_and_nested_git_paths() {
     repo.write("f.txt", "base\n");
     repo.commit("base");
     let ws = git_workspace(&root_for("breakers"));
-    let wt = checkout(&ws, &repo, "ws-breakers", "breakers").await;
+    let wt = checkout(&ws, &repo, "ws-breakers").await;
     let dir = &wt.worktree_path;
     repo.write_at(dir, "big.bin", &"x".repeat(65));
     for n in 1..=3 {
@@ -1043,8 +973,8 @@ async fn concurrent_checkpoint_and_merge_leave_no_index_lock() {
     repo.write("f.txt", "base\n");
     repo.commit("base");
     let ws = git_workspace(&root_for("concurrent"));
-    let cp_wt = checkout(&ws, &repo, "ws-cp-concurrent", "cpc").await;
-    let merge_wt = checkout(&ws, &repo, "ws-merge-concurrent", "mergec").await;
+    let cp_wt = checkout(&ws, &repo, "ws-cp-concurrent").await;
+    let merge_wt = checkout(&ws, &repo, "ws-merge-concurrent").await;
     repo.write_at(&cp_wt.worktree_path, "f.txt", "staged\n");
     repo.git_at(&cp_wt.worktree_path, &["add", "f.txt"]);
     repo.write_at(&merge_wt.worktree_path, "f.txt", "merged\n");
@@ -1077,7 +1007,7 @@ async fn delete_checkpoint_removes_the_snapshot_ref() {
     repo.commit("base");
     let root = root_for("delete-cp");
     let ws = git_workspace(&root);
-    let wt = checkout(&ws, &repo, "ws-delete-cp", "deletecp").await;
+    let wt = checkout(&ws, &repo, "ws-delete-cp").await;
     let snapshot = ws
         .create_checkpoint(checkpoint_request(&wt.worktree_path, "thread-d", "cp-d"))
         .await
@@ -1117,7 +1047,7 @@ async fn restore_without_affected_skipped_files_is_index_clean_and_preserves_pro
     repo.write(".gitignore", "ignored.log\n");
     repo.commit("turn one");
     let ws = git_workspace(&root_for("restore-clean"));
-    let wt = checkout(&ws, &repo, "ws-restore-clean", "restoreclean").await;
+    let wt = checkout(&ws, &repo, "ws-restore-clean").await;
     let dir = &wt.worktree_path;
     repo.write_at(dir, "ignored.log", "ignored baseline\n");
     repo.write_at(dir, "vendor/nested/.git/config", "[core]\n");
@@ -1218,7 +1148,7 @@ async fn restore_confirmation_excludes_protected_paths_and_preserves_uncaptured_
     repo.write(".gitignore", "ignored.log\n");
     repo.commit("turn one");
     let ws = git_workspace(&root_for("restore-confirm"));
-    let wt = checkout(&ws, &repo, "ws-restore-confirm", "restoreconfirm").await;
+    let wt = checkout(&ws, &repo, "ws-restore-confirm").await;
     let dir = &wt.worktree_path;
     repo.write_at(dir, "ignored.log", "ignored baseline\n");
     repo.write_at(dir, "vendor/nested/.git/config", "[core]\n");
@@ -1340,7 +1270,7 @@ async fn checkpoint_skips_unignored_build_directories_under_the_untracked_cap() 
     repo.write("f.txt", "base\n");
     repo.commit("base");
     let ws = git_workspace(&root_for("skip-dirs"));
-    let wt = checkout(&ws, &repo, "ws-skip-dirs", "skipdirs").await;
+    let wt = checkout(&ws, &repo, "ws-skip-dirs").await;
     let dir = &wt.worktree_path;
     repo.write_at(dir, "target/debug/out.bin", "build output\n");
     repo.write_at(dir, "node_modules/pkg/index.js", "module\n");
@@ -1378,7 +1308,7 @@ async fn clean_removal_succeeds_without_force_and_dirty_removal_is_refused() {
     repo.write("f.txt", "base\n");
     repo.commit("base");
     let ws = git_workspace(&root_for("remove-contract"));
-    let clean = checkout(&ws, &repo, "ws-clean-remove", "cleanremove").await;
+    let clean = checkout(&ws, &repo, "ws-clean-remove").await;
     let id = "project-ws-clean-remove";
     ws.remove_worktree(id, &clean.worktree_path, false)
         .await
@@ -1398,7 +1328,7 @@ async fn clean_removal_succeeds_without_force_and_dirty_removal_is_refused() {
         "removal leaves the branch usable"
     );
 
-    let dirty = checkout(&ws, &repo, "ws-dirty-remove", "dirtyremove").await;
+    let dirty = checkout(&ws, &repo, "ws-dirty-remove").await;
     repo.write_at(&dirty.worktree_path, "f.txt", "dirty\n");
     assert_port_error(
         ws.remove_worktree("project-ws-dirty-remove", &dirty.worktree_path, false)
@@ -1423,7 +1353,7 @@ async fn managed_checkout_is_locked_against_external_removal() {
     repo.write("f.txt", "base\n");
     repo.commit("base");
     let ws = git_workspace(&root_for("lock-contract"));
-    let wt = checkout(&ws, &repo, "ws-locked", "locked").await;
+    let wt = checkout(&ws, &repo, "ws-locked").await;
     let path = wt
         .worktree_path
         .to_str()
@@ -1468,7 +1398,7 @@ async fn ensure_worktree_locked_restores_and_tolerates_an_existing_lock() {
     repo.write("f.txt", "base\n");
     repo.commit("base");
     let ws = git_workspace(&root_for("lock-idempotent"));
-    let wt = checkout(&ws, &repo, "ws-relock", "relock").await;
+    let wt = checkout(&ws, &repo, "ws-relock").await;
     let path = wt
         .worktree_path
         .to_str()
@@ -1557,7 +1487,7 @@ async fn reopen_restores_the_recorded_branch_and_keeps_its_commits() {
     repo.write("f.txt", "base\n");
     repo.commit("base");
     let ws = git_workspace(&root_for("reopen-branch"));
-    let wt = checkout(&ws, &repo, "ws-reopen-branch", "reopen").await;
+    let wt = checkout(&ws, &repo, "ws-reopen-branch").await;
     repo.write_at(&wt.worktree_path, "f.txt", "branch work\n");
     let head = repo.commit_at(&wt.worktree_path, "branch work");
 
@@ -1593,7 +1523,7 @@ async fn reopen_recreates_a_missing_branch_from_the_base() {
     repo.write("f.txt", "base\n");
     let base = repo.commit("base");
     let ws = git_workspace(&root_for("reopen-missing-branch"));
-    let wt = checkout(&ws, &repo, "ws-reopen-missing", "missing").await;
+    let wt = checkout(&ws, &repo, "ws-reopen-missing").await;
     repo.write_at(&wt.worktree_path, "f.txt", "branch work\n");
     repo.commit_at(&wt.worktree_path, "branch work");
     ws.remove_worktree("project-ws-reopen-missing", &wt.worktree_path, false)
@@ -1623,7 +1553,7 @@ async fn reopen_refuses_a_foreign_directory_without_deleting_it() {
     repo.write("f.txt", "base\n");
     repo.commit("base");
     let ws = git_workspace(&root_for("reopen-occupied"));
-    let wt = checkout(&ws, &repo, "ws-reopen-occupied", "occupied").await;
+    let wt = checkout(&ws, &repo, "ws-reopen-occupied").await;
     ws.remove_worktree("project-ws-reopen-occupied", &wt.worktree_path, false)
         .await
         .expect("remove the checkout");
@@ -1647,7 +1577,7 @@ async fn reopen_adopts_an_existing_valid_checkout_idempotently() {
     repo.write("f.txt", "base\n");
     repo.commit("base");
     let ws = git_workspace(&root_for("reopen-adopt"));
-    let wt = checkout(&ws, &repo, "ws-reopen-adopt", "adopt").await;
+    let wt = checkout(&ws, &repo, "ws-reopen-adopt").await;
     repo.write_at(&wt.worktree_path, "f.txt", "branch work\n");
     let head = repo.commit_at(&wt.worktree_path, "branch work");
 
@@ -1669,7 +1599,7 @@ async fn reopen_refuses_a_branch_checked_out_in_another_worktree() {
     repo.write("f.txt", "base\n");
     repo.commit("base");
     let ws = git_workspace(&root_for("reopen-held"));
-    let wt = checkout(&ws, &repo, "ws-reopen-held", "held").await;
+    let wt = checkout(&ws, &repo, "ws-reopen-held").await;
     repo.write_at(&wt.worktree_path, "f.txt", "branch work\n");
     repo.commit_at(&wt.worktree_path, "branch work");
     ws.remove_worktree("project-ws-reopen-held", &wt.worktree_path, false)

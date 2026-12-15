@@ -29,7 +29,7 @@
       "id": "git-worktree",
       "path": "crates/braid-git",
       "owner_role": "backend",
-      "responsibility": "Digest-identified isolated Git worktrees, temporary-index checkpoints and index-clean restores, working-tree diff, bounded read-only per-project forge reads and workspace file watching.",
+      "responsibility": "Thread-id-identified isolated Git worktrees, temporary-index checkpoints and index-clean restores, working-tree diff, bounded read-only per-project forge reads and workspace file watching.",
       "language": "rust",
       "entry_kinds": ["file"]
     },
@@ -725,7 +725,7 @@
       "depends_on": ["protocol", "core-runtime"],
       "relations": [],
       "owner_role": "backend",
-      "responsibility": "Creates and removes digest-identified managed worktrees, captures temporary-index checkpoints, restores the working tree through a temporary index without writing `.git/index`, computes paginated diffs, reads open pull requests and issues read-only for one project through the bounded `gh` adapter and watches workspace files without writing host state into the repository.",
+      "responsibility": "Creates and removes thread-id-identified worktrees, captures temporary-index checkpoints, and restores the working tree through a temporary index without writing `.git/index`, computes paginated diffs, reads open pull requests and issues read-only for one project through the bounded `gh` adapter and watches workspace files without writing host state into the repository.",
       "read_scope": [
         "crates/braid-core/src/ports.rs",
         "crates/braid-git/src/checkpoint.rs",

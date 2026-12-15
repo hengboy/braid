@@ -125,7 +125,7 @@ impl GitWorkspacePort for FakePorts {
     ) -> Result<WorktreeCheckout, PortError> {
         self.calls.lock().unwrap().worktrees.push(request.clone());
         Ok(WorktreeCheckout {
-            branch_name: request.branch_prefix,
+            branch_name: format!("braid/thread-{}", request.thread_id),
             worktree_path: request.repository_root.join("worktree"),
         })
     }

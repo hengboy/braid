@@ -830,7 +830,10 @@ async fn b3_thread_create_emits_one_worktree_setup_card_with_statuses_and_pty_id
         "a new worktree must emit exactly one persisted setup card: {cards:?}"
     );
     let payload = &cards[0]["activity"]["payload"];
-    assert_eq!(payload["branch"], json!("B3 setup"));
+    assert_eq!(
+        payload["branch"],
+        json!(format!("braid/thread-{thread_id}"))
+    );
     assert_eq!(payload["base_branch"], json!("main"));
     assert_eq!(
         payload["path"],

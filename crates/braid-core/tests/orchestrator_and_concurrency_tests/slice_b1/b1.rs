@@ -1,9 +1,9 @@
 use super::*;
 
-// REQ-001 / AC-001: the orchestrator passes the persisted thread id and raw title to Git and
-// stores the branch the Git port actually returned.
+// REQ-001 / AC-001: the orchestrator passes the persisted thread id to Git and stores the branch
+// the Git port actually returned.
 #[tokio::test]
-async fn b1_worktree_thread_create_passes_thread_id_title_and_persists_branch() {
+async fn b1_worktree_thread_create_passes_thread_id_and_persists_branch() {
     let dir = tempfile::tempdir().expect("temp dir");
     let root = dir.path().join("repo-root");
     std::fs::create_dir_all(&root).expect("usable project root");
@@ -57,10 +57,6 @@ async fn b1_worktree_thread_create_passes_thread_id_title_and_persists_branch() 
         created[0].thread_id, tid,
         "the Git port receives the persisted thread id"
     );
-    assert_eq!(
-        created[0].branch_prefix, "Review the branch",
-        "the Git port receives the raw title without a braid/ prefix or short id"
-    );
     let thread = storage
         .get_thread(&tid)
         .await
@@ -72,7 +68,8 @@ async fn b1_worktree_thread_create_passes_thread_id_title_and_persists_branch() 
         .expect("workspace")
         .expect("persisted workspace");
     assert_eq!(
-        workspace.branch_name, "Review the branch",
+        workspace.branch_name,
+        format!("braid/thread-{tid}"),
         "the composed path persists exactly the branch returned by the Git port"
     );
     handle.shutdown().await;
@@ -154,10 +151,6 @@ async fn b1_thread_isolate_binds_an_unstarted_thread_to_a_new_worktree() {
     let requested = ports.calls().worktrees;
     assert_eq!(requested.len(), 1, "exactly one worktree must be requested");
     assert_eq!(requested[0].thread_id, tid);
-    assert_eq!(
-        requested[0].branch_prefix, "New Thread",
-        "the placeholder title supplies the branch slug"
-    );
     let after = storage
         .get_thread(&tid)
         .await
@@ -174,7 +167,7 @@ async fn b1_thread_isolate_binds_an_unstarted_thread_to_a_new_worktree() {
         .expect("persisted workspace");
     assert_eq!(workspace.kind, WorkspaceKind::Worktree);
     assert_eq!(workspace.status, WorkspaceStatus::Active);
-    assert_eq!(workspace.branch_name, "New Thread");
+    assert_eq!(workspace.branch_name, format!("braid/thread-{tid}"));
     assert_eq!(workspace.base_branch.as_deref(), Some("main"));
     assert_eq!(
         storage.list_threads(&pid).await.expect("threads").len(),

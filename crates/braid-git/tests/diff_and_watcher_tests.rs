@@ -118,7 +118,6 @@ async fn checkout(repo: &Repo, id: &str, prefix: &str) -> PathBuf {
         repository_root: repo.root.clone(),
         base_branch: "main".to_owned(),
         thread_id: format!("{id}-0000-4000-8000-000000000000"),
-        branch_prefix: prefix.to_owned(),
         workspace_id: id.to_owned(),
     })
     .await
@@ -337,7 +336,6 @@ async fn checkpoint_summary_only_diff_skips_patches() {
             repository_root: repo.root.clone(),
             base_branch: "main".to_owned(),
             thread_id: "wscpsummary-0000-4000-8000-000000000000".to_owned(),
-            branch_prefix: "cpsummary".to_owned(),
             workspace_id: "ws-cp-summary".to_owned(),
         })
         .await
@@ -449,7 +447,6 @@ async fn checkpoint_diff_survives_worktree_removal() {
             repository_root: repo.root.clone(),
             base_branch: "main".to_owned(),
             thread_id: "wscpdiff-0000-4000-8000-000000000000".to_owned(),
-            branch_prefix: "cpdiff".to_owned(),
             workspace_id: "ws-cp-diff".to_owned(),
         })
         .await
