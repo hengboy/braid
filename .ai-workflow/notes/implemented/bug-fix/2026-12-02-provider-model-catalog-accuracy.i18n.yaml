@@ -2,5 +2,5 @@
 # side as of the last confirmed-consistent state. Both languages carry equal authority;
 # after editing either side, bring the other along and re-record with:
 # ai-workflow notes pairing --project <project-root> --write .ai-workflow/notes/implemented/bug-fix/2026-12-02-provider-model-catalog-accuracy.md
-2026-12-02-provider-model-catalog-accuracy.md: ad309d59f005ecdf628de4eec582438fb0c8e049
-2026-12-02-provider-model-catalog-accuracy.zh.md: bfab94fe241c731110d7612ebdccfd544292a745
+2026-12-02-provider-model-catalog-accuracy.md: f0fd679998ba6d224abec8b8600a9e325eb22b35
+2026-12-02-provider-model-catalog-accuracy.zh.md: 486c6d13b0bd3f2cfb6ea74d2197a0301f854cd6

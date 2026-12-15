@@ -205,6 +205,10 @@ impl ProviderAdapter for AntigravityAdapter {
         PROVIDER_ID
     }
 
+    fn placeholder_model_id(&self) -> Option<&'static str> {
+        Some("antigravity/default")
+    }
+
     fn capabilities(&self) -> ProviderCapabilities {
         ProviderCapabilities {
             supports_active_steering: true,

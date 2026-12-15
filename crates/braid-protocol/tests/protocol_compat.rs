@@ -10,6 +10,7 @@ use braid_protocol::domain::{
 use braid_protocol::error::ErrorCode;
 use braid_protocol::host::{
     HostCapabilities, HostDescriptor, HostKind, ProviderCapabilities, ProviderHealthStatus,
+    ProviderSummary,
 };
 use braid_protocol::http::{
     ErrorBody, FileSearchEntry, FileSearchResponse, InitProjectRequest, IssueSummary,
@@ -1967,6 +1968,77 @@ fn federation_events_are_recognized_and_round_trip() {
     let future: ServerEvent =
         serde_json::from_value(json!({ "type": "future_federation_event", "x": 1 })).unwrap();
     assert!(matches!(future, ServerEvent::Unknown));
+}
+
+#[test]
+fn provider_summary_omitting_the_authority_flag_decodes_as_authoritative() {
+    let summary: ProviderSummary = serde_json::from_value(json!({
+        "provider_id": "opencode",
+        "display_name": "OpenCode",
+        "health": { "status": "ready" },
+        "models": [{ "model_id": "opencode/default" }]
+    }))
+    .unwrap();
+
+    assert!(
+        summary.catalog_is_authoritative,
+        "a peer that predates the flag must decode as authoritative, as it always behaved"
+    );
+    let value = serde_json::to_value(&summary).unwrap();
+    assert_eq!(value["catalog_is_authoritative"], json!(true));
+}
+
+#[test]
+fn provider_summary_authority_flag_survives_the_round_trip() {
+    let summary: ProviderSummary = serde_json::from_value(json!({
+        "provider_id": "gateway",
+        "display_name": "Gateway",
+        "health": { "status": "ready" },
+        "models": [],
+        "catalog_is_authoritative": false
+    }))
+    .unwrap();
+
+    assert!(!summary.catalog_is_authoritative);
+    let value = serde_json::to_value(&summary).unwrap();
+    assert_eq!(value["catalog_is_authoritative"], json!(false));
+    let back: ProviderSummary = serde_json::from_value(value).unwrap();
+    assert!(!back.catalog_is_authoritative);
+}
+
+#[test]
+fn providers_updated_is_a_known_server_event_and_round_trips() {
+    let event: ServerEvent = serde_json::from_value(json!({
+        "type": "providers_updated",
+        "providers": [{
+            "provider_id": "gateway",
+            "display_name": "Gateway",
+            "health": { "status": "ready" },
+            "models": [{
+                "model_id": "gateway/deepseek-v4.1-flash",
+                "display_name": "DeepSeek V4.1 Flash"
+            }],
+            "catalog_is_authoritative": true
+        }],
+        "future": true
+    }))
+    .unwrap();
+
+    let ServerEvent::ProvidersUpdated { providers } = &event else {
+        panic!("providers_updated must decode to its known variant, not Unknown");
+    };
+    assert_eq!(providers.len(), 1);
+    assert_eq!(providers[0].provider_id, "gateway");
+    assert!(providers[0].catalog_is_authoritative);
+    assert_eq!(
+        providers[0].models[0].model_id,
+        "gateway/deepseek-v4.1-flash"
+    );
+
+    let value = serde_json::to_value(&event).unwrap();
+    assert_eq!(value["type"], json!("providers_updated"));
+    assert_eq!(value["providers"][0]["provider_id"], json!("gateway"));
+    assert!(value.get("future").is_none());
 }
 
 #[test]

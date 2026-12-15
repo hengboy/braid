@@ -168,6 +168,7 @@ impl ProviderRegistry for FakeRegistry {
             .map(|provider| ProviderSummary {
                 provider_id: provider.provider_id().to_owned(),
                 display_name: provider.provider_id().to_owned(),
+                catalog_is_authoritative: true,
                 ..ProviderSummary::default()
             })
             .collect()
@@ -183,6 +184,7 @@ impl ProviderRegistry for FakeRegistry {
                     display_name: provider.provider_id().to_owned(),
                     version: health.detail.clone(),
                     health,
+                    catalog_is_authoritative: true,
                     ..ProviderSummary::default()
                 });
             }

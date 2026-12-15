@@ -923,6 +923,8 @@ export function ThreadWorkspace({
                 onRefreshProviders={onRefreshProviders}
                 onLoadAgentExtensions={onLoadAgentExtensions}
                 defaults={resolvedDefaults}
+                adoptDefaultsOnChange
+                restorePosture={false}
                 onDefaultsChange={onComposerDefaultsChange}
                 initialInput={initialComposerInput}
                 onInputChange={rememberComposerInput}

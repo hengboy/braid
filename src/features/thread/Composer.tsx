@@ -178,6 +178,17 @@ export type ComposerProps = {
   defaults?: ResolvedComposerDefaults;
   /** Records an explicit selection so the next draft starts from it. */
   onDefaultsChange?: (defaults: ComposerDefaultPreferences) => void;
+  /**
+   * Adopts a later resolved posture while the operator has not changed it here, so a
+   * provider catalog that arrives after mount still reaches a fresh draft.
+   */
+  adoptDefaultsOnChange?: boolean;
+  /**
+   * Whether `initialInput` restores the model, effort and permission posture. A threadless
+   * New Thread draft keeps its text and attachments but always starts from the remembered
+   * posture instead of the one an earlier draft used.
+   */
+  restorePosture?: boolean;
   /** Restores the local input captured for this conversation. */
   initialInput?: Partial<ComposerInputState>;
   /** Captures local input so an unsent draft survives a remount. */
@@ -471,24 +482,30 @@ export function Composer({
   hideContextBar = false,
   defaults,
   onDefaultsChange,
+  adoptDefaultsOnChange = false,
+  restorePosture = true,
   initialInput,
   onInputChange,
   focusOnMount = false,
 }: ComposerProps) {
   const [providerId, setProviderId] = useState(
-    initialInput?.providerId ?? defaults?.providerId ?? thread.provider,
+    (restorePosture ? initialInput?.providerId : undefined) ??
+      defaults?.providerId ??
+      thread.provider,
   );
   const [modelId, setModelId] = useState(
-    initialInput?.modelId ?? defaults?.modelId ?? thread.model,
+    (restorePosture ? initialInput?.modelId : undefined) ??
+      defaults?.modelId ??
+      thread.model,
   );
   const [reasoning, setReasoning] = useState(
-    initialInput?.reasoningEffort ??
+    (restorePosture ? initialInput?.reasoningEffort : undefined) ??
       (defaults
         ? (defaults.reasoningEffort ?? "")
         : (thread.reasoning_effort ?? "")),
   );
   const [permissionMode, setPermissionMode] = useState<PermissionMode>(
-    initialInput?.permissionMode ??
+    (restorePosture ? initialInput?.permissionMode : undefined) ??
       defaults?.permissionMode ??
       (isSupportedPermissionMode(thread.permission_mode)
         ? thread.permission_mode
@@ -513,10 +530,15 @@ export function Composer({
   const [extensionActive, setExtensionActive] = useState(0);
   const [extensionLoading, setExtensionLoading] = useState(false);
   // Skills and commands picked for this draft; each contributes its agent-native
-  // invocation when the message is sent.
+  // invocation when the message is sent. A snapshot captured under a different
+  // provider is dropped, because its invocations belong to that provider.
   const [selectedExtensions, setSelectedExtensions] = useState<
     AgentExtensionEntry[]
-  >(initialInput?.selectedExtensions ?? []);
+  >(
+    initialInput?.selectedExtensions && initialInput.providerId === providerId
+      ? initialInput.selectedExtensions
+      : [],
+  );
   const [modelOpen, setModelOpen] = useState(false);
   const [permissionsOpen, setPermissionsOpen] = useState(false);
   const [menu, setMenu] = useState<ContextMenu>(null);
@@ -554,6 +576,9 @@ export function Composer({
   const extensionRequestRef = useRef<string | null>(null);
   const providerIdRef = useRef(providerId);
   providerIdRef.current = providerId;
+  // Whether the operator changed the posture in this composer, so a later resolved
+  // default never overrides a choice made here.
+  const postureTouched = useRef(false);
   // The provider of the previous render, so a restored draft is not cleared by
   // the mount-time run of the provider-change effect below.
   const extensionProviderRef = useRef(providerId);
@@ -674,8 +699,11 @@ export function Composer({
     ?.models.find((model) => model.id === modelId);
   const capabilities = providerCapabilities(descriptor, providerId);
   const reasoningSupported = capabilities?.supports_reasoning_effort !== false;
+  // A remembered effort stays visible even while the catalog cannot resolve the active
+  // model, so a degraded provider list never hides the posture the draft will submit.
   const showEffort =
-    reasoningSupported && (activeModel?.efforts.length ?? 0) > 0;
+    reasoningSupported &&
+    (reasoning !== "" || (activeModel?.efforts.length ?? 0) > 0);
   // The provider re-derives its modes whenever the selected agent changes, so a
   // stored mode that the new provider does not honour never reaches the draft.
   const supportedModes = supportedPermissionModes(
@@ -763,6 +791,34 @@ export function Composer({
     reasoning,
     selectedExtensions,
     text,
+  ]);
+
+  // A provider catalog can arrive after this composer mounted, so a fresh draft adopts
+  // the repaired posture unless the operator already chose one here.
+  const defaultProviderId = defaults?.providerId;
+  const defaultModelId = defaults?.modelId;
+  const defaultReasoningEffort = defaults?.reasoningEffort;
+  const defaultPermissionMode = defaults?.permissionMode;
+  useEffect(() => {
+    if (
+      !adoptDefaultsOnChange ||
+      defaultProviderId === undefined ||
+      postureTouched.current
+    ) {
+      return;
+    }
+    setProviderId(defaultProviderId);
+    setModelId(defaultModelId ?? "");
+    setReasoning(defaultReasoningEffort ?? "");
+    if (defaultPermissionMode !== undefined) {
+      setPermissionMode(defaultPermissionMode);
+    }
+  }, [
+    adoptDefaultsOnChange,
+    defaultModelId,
+    defaultPermissionMode,
+    defaultProviderId,
+    defaultReasoningEffort,
   ]);
 
   // A slash token at the caret opens the menu and asks the host once per
@@ -892,6 +948,7 @@ export function Composer({
   ) => {
     const nextReasoning =
       effort !== undefined ? effort : (model.defaultEffort ?? "");
+    postureTouched.current = true;
     setProviderId(nextProviderId);
     setModelId(model.id);
     setReasoning(nextReasoning);
@@ -1111,6 +1168,7 @@ export function Composer({
   };
 
   const selectPermissions = (next: SupportedPermissionMode) => {
+    postureTouched.current = true;
     setPermissionMode(next);
     setPermissionsOpen(false);
     onDefaultsChange?.({

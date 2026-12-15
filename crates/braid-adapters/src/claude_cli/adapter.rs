@@ -763,6 +763,10 @@ impl ProviderAdapter for ClaudeCliAdapter {
         "claude"
     }
 
+    fn placeholder_model_id(&self) -> Option<&'static str> {
+        Some("default")
+    }
+
     fn capabilities(&self) -> ProviderCapabilities {
         ProviderCapabilities {
             supports_active_steering: true,
@@ -1557,5 +1561,19 @@ fn claude_child_capabilities() -> SubagentCapabilities {
         cancel: false,
         child_approval: false,
         session_fork: false,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn neutral_claude_fallback_is_declared_as_the_placeholder() {
+        let fallback = default_models();
+        assert_eq!(fallback.len(), 1);
+        assert_eq!(fallback[0].model_id, "default");
+        let adapter = ClaudeCliAdapter::new();
+        assert_eq!(adapter.placeholder_model_id(), Some("default"));
     }
 }

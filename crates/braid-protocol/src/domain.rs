@@ -6,6 +6,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use ts_rs::TS;
 
+use crate::host::ProviderSummary;
 use crate::http::{PullRequestRecord, RemoteHostSummary};
 use crate::rpc::TurnHotSnapshot;
 
@@ -1393,6 +1394,10 @@ pub enum ServerEvent {
     BackgroundTaskUpdated {
         task: BackgroundTaskSummary,
     },
+    /// A freshly discovered provider catalog replaced the one a client last saw.
+    ProvidersUpdated {
+        providers: Vec<ProviderSummary>,
+    },
     /// Forward-compatibility fallback for event types introduced by a newer peer.
     #[default]
     Unknown,
@@ -1434,6 +1439,7 @@ const KNOWN_SERVER_EVENT_TAGS: &[&str] = &[
     "pull_requests_updated",
     "remote_hosts_updated",
     "background_task_updated",
+    "providers_updated",
 ];
 
 /// Decodable mirror of the known [`ServerEvent`] variants.
@@ -1578,6 +1584,9 @@ enum KnownServerEvent {
     },
     BackgroundTaskUpdated {
         task: BackgroundTaskSummary,
+    },
+    ProvidersUpdated {
+        providers: Vec<ProviderSummary>,
     },
 }
 
@@ -1739,6 +1748,9 @@ impl From<KnownServerEvent> for ServerEvent {
             KnownServerEvent::RemoteHostsUpdated { hosts } => Self::RemoteHostsUpdated { hosts },
             KnownServerEvent::BackgroundTaskUpdated { task } => {
                 Self::BackgroundTaskUpdated { task }
+            }
+            KnownServerEvent::ProvidersUpdated { providers } => {
+                Self::ProvidersUpdated { providers }
             }
         }
     }
