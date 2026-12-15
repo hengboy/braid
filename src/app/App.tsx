@@ -491,6 +491,12 @@ export function App({ client, manager }: AppProps) {
       ),
     [preferences.composerDefaults, descriptor],
   );
+  // The seasonal composer effect defaults on, so a first launch decorates the
+  // composer without writing a preference first.
+  const seasonalEffects = preferences.appearance?.seasonalEffects ?? true;
+  const setSeasonalEffects = (enabled: boolean) => {
+    client.store.setPreferences({ appearance: { seasonalEffects: enabled } });
+  };
 
   // The multi-host manager owns its rows outside the single-client store, so a
   // version counter re-reads them whenever the manager reports a change.
@@ -2190,6 +2196,8 @@ export function App({ client, manager }: AppProps) {
         onRefreshProviders={() => void refreshProviders()}
         composerDefaults={preferences.composerDefaults}
         onComposerDefaultsChange={updateComposerDefaults}
+        seasonalEffects={seasonalEffects}
+        onDisableSeasonalEffects={() => setSeasonalEffects(false)}
       />
     ) : (
       <section
@@ -2609,6 +2617,8 @@ export function App({ client, manager }: AppProps) {
         onChangeNewThreadShortcut={(shortcut) =>
           client.store.setPreferences({ shortcuts: { newThread: shortcut } })
         }
+        seasonalEffects={seasonalEffects}
+        onSeasonalEffectsChange={setSeasonalEffects}
         onClose={() => {
           setSettingsOpen(false);
           setFocusedProjectId(null);

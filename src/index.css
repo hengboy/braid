@@ -469,4 +469,150 @@
       opacity: 1;
     }
   }
+
+  /*
+   * Composer seasonal effect. The snowfall and the snow cap sit outside the
+   * composer card while the frost is clipped inside it, so the card keeps its
+   * overflowing z-30 menus. The dismissal control reveals itself only while the
+   * composer is hovered or focused, and it stays strictly below those menus.
+   * Every transition is decorative and collapses under reduced motion.
+   */
+  .composer-seasonal-stage {
+    opacity: 1;
+    transition:
+      opacity 320ms cubic-bezier(0.22, 1, 0.36, 1),
+      transform 320ms cubic-bezier(0.22, 1, 0.36, 1);
+    will-change: opacity;
+  }
+
+  .composer-seasonal-stage[data-hidden="true"] {
+    opacity: 0;
+    transform: translateY(4px);
+  }
+
+  .composer-seasonal-cap {
+    opacity: 1;
+    transform-origin: bottom center;
+    filter: drop-shadow(0 1px 4px rgb(170 210 255 / 0.22));
+    transition:
+      opacity 320ms cubic-bezier(0.22, 1, 0.36, 1),
+      transform 320ms cubic-bezier(0.22, 1, 0.36, 1);
+  }
+
+  :root[data-theme="light"] .composer-seasonal-cap {
+    filter: drop-shadow(0 2px 3px rgb(62 124 202 / 0.16));
+  }
+
+  .composer-seasonal-cap[data-hidden="true"] {
+    opacity: 0;
+    transform: scaleY(0.5);
+  }
+
+  .composer-frost {
+    opacity: 0.92;
+    transition: opacity 320ms cubic-bezier(0.22, 1, 0.36, 1);
+  }
+
+  :root[data-theme="light"] .composer-frost {
+    opacity: 0.95;
+  }
+
+  .composer-frost[data-hidden="true"] {
+    opacity: 0;
+  }
+
+  .composer-seasonal-dismiss {
+    opacity: 0;
+    pointer-events: none;
+    transform: translateY(3px);
+    transition:
+      opacity 200ms ease,
+      transform 200ms ease;
+  }
+
+  .composer-seasonal-dismiss:focus-within,
+  .composer-seasonal:hover .composer-seasonal-dismiss,
+  .composer-seasonal:focus-within .composer-seasonal-dismiss {
+    opacity: 1;
+    pointer-events: auto;
+    transform: translateY(0);
+  }
+
+  .composer-seasonal .composer-seasonal-dismiss[data-hidden="true"] {
+    opacity: 0;
+    pointer-events: none;
+    transform: translateY(4px);
+  }
+
+  .composer-seasonal-dismiss-btn {
+    border-color: color-mix(
+      in oklab,
+      var(--color-border-strong) 55%,
+      transparent
+    );
+    background: color-mix(
+      in oklab,
+      var(--color-surface-raised) 86%,
+      transparent
+    );
+    color: var(--color-muted-foreground);
+    backdrop-filter: blur(8px);
+    transition:
+      background-color 140ms ease,
+      color 140ms ease,
+      border-color 140ms ease,
+      transform 140ms ease;
+  }
+
+  .composer-seasonal-dismiss-btn:hover {
+    background: var(--color-surface-raised);
+    color: var(--color-foreground);
+    transform: scale(1.06);
+  }
+
+  .composer-seasonal-dismiss-btn:focus-visible {
+    outline: 2px solid var(--color-focus);
+    outline-offset: 2px;
+  }
+
+  .composer-seasonal-tooltip {
+    padding: 4px 10px;
+    border: 1px solid
+      color-mix(in oklab, var(--color-border-strong) 60%, transparent);
+    border-radius: 999px;
+    background: color-mix(
+      in oklab,
+      var(--color-surface-raised) 94%,
+      transparent
+    );
+    color: var(--color-foreground);
+    font-size: var(--text-2xs);
+    font-weight: 500;
+    line-height: 1.2;
+    white-space: nowrap;
+    opacity: 0;
+    pointer-events: none;
+    transform: translateY(4px) scale(0.97);
+    backdrop-filter: blur(10px);
+    box-shadow: 0 6px 18px rgb(0 0 0 / 0.18);
+    transition:
+      opacity 160ms ease,
+      transform 160ms cubic-bezier(0.22, 1, 0.36, 1);
+  }
+
+  .composer-seasonal-dismiss-btn:hover + .composer-seasonal-tooltip,
+  .composer-seasonal-dismiss-btn:focus-visible + .composer-seasonal-tooltip {
+    opacity: 1;
+    transform: translateY(0) scale(1);
+  }
+
+  @media (prefers-reduced-motion: reduce) {
+    .composer-seasonal-stage,
+    .composer-seasonal-cap,
+    .composer-frost,
+    .composer-seasonal-dismiss,
+    .composer-seasonal-tooltip {
+      transition-duration: 0.01ms;
+    }
+  }
 }
