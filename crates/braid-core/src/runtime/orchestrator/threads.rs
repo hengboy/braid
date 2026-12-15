@@ -408,7 +408,6 @@ impl Actor {
                     repository_root: PathBuf::from(&project_root),
                     base_branch: base_branch.clone(),
                     thread_id: thread_id.clone(),
-                    branch_prefix: params.title.clone(),
                     workspace_id: workspace_id.clone(),
                 })
                 .await
@@ -576,7 +575,6 @@ impl Actor {
                 repository_root: PathBuf::from(&project_root),
                 base_branch: default_branch.clone(),
                 thread_id: thread_id.to_owned(),
-                branch_prefix: thread.title.clone(),
                 workspace_id: workspace_id.clone(),
             })
             .await

@@ -1,8 +1,11 @@
 //! External worktree creation, removal and merge lifecycle.
 //!
-//! A workspace lives at `{worktrees_root}/{repo_name}/{directory_prefix}-{hash16}`. The hash binds
-//! the directory to the repository's canonical common Git directory and the generated branch, so
-//! two repositories that share a basename still receive distinct managed directories.
+//! A managed workspace lives at `{worktrees_root}/{repo_name}/braid-thread-{thread_id}` and sits
+//! on the branch `braid/thread-{thread_id}`. The directory name is exactly the branch name with
+//! `/` replaced by `-`, so the two names carry the same full thread id and neither a title slug,
+//! a digest, nor a truncation takes part in either. Two repositories that share a basename still
+//! receive distinct managed directories because their thread ids differ. A taken directory name
+//! gains a `-2`, `-3`, ... suffix; the branch name never changes for a collision.
 //!
 //! Every managed checkout is `git worktree lock`ed for as long as Braid owns it. Git then refuses
 //! an external `git worktree remove`, even with `--force`, and only `remove_worktree` releases the
@@ -12,6 +15,10 @@ use std::collections::HashMap;
 use std::path::{Component, Path, PathBuf};
 use std::sync::Mutex;
 
+use crate::checkpoint;
+use crate::error::GitError;
+use crate::lock::{RepoLock, with_lock_retry};
+use crate::{args, git_capture, git_failure_message, git_succeeds, git_text, identity_overrides};
 use async_trait::async_trait;
 use braid_core::ports::{
     CheckpointDeletion, CheckpointRequest, CheckpointRestoreOutcome, CheckpointRestoreRequest,
@@ -19,12 +26,6 @@ use braid_core::ports::{
     WorktreeFinishRequest, WorktreeMergeOutcome, WorktreeMergeRequest, WorktreeReopenOutcome,
     WorktreeReopenRequest, WorktreeRequest,
 };
-use sha2::{Digest, Sha256};
-
-use crate::checkpoint;
-use crate::error::GitError;
-use crate::lock::{RepoLock, with_lock_retry};
-use crate::{args, git_capture, git_failure_message, git_succeeds, git_text, identity_overrides};
 
 /// Configuration for the managed worktree root.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -271,25 +272,19 @@ impl GitWorkspace {
                 repository_root.display()
             )));
         }
-        let common_dir = common_dir(&repository_root)?;
-        // The branch carries one `braid/` namespace and one short thread identifier; the title
-        // only supplies the human-readable slug, so a raw title never breaks the ref name.
-        let branch_name = format!(
-            "braid/{}-{}",
-            sanitize_slug(&request.branch_prefix),
-            short_id(&request.thread_id)
-        );
-        let hash = hash16(&common_dir, &branch_name);
-        let directory_prefix = directory_prefix(&branch_name);
+        // Both names embed the full thread id verbatim: the branch under the one `braid/`
+        // namespace, the directory as that branch with `/` replaced by `-`.
+        let branch_name = format!("braid/thread-{}", thread_ref_component(&request.thread_id)?);
+        let directory_base = branch_name.replace('/', "-");
         let parent = self.config.worktrees_root.join(&repo_name);
         std::fs::create_dir_all(&parent)?;
 
         let mut suffix = 1u32;
         let worktree_path = loop {
             let name = if suffix == 1 {
-                format!("{directory_prefix}-{hash}")
+                directory_base.clone()
             } else {
-                format!("{directory_prefix}-{hash}-{suffix}")
+                format!("{directory_base}-{suffix}")
             };
             let candidate = parent.join(name);
             match std::fs::symlink_metadata(&candidate) {
@@ -623,8 +618,15 @@ impl GitWorkspace {
             if output.status.success() {
                 return Ok(());
             }
-            let message = git_failure_message(&merge, &output);
-            if looks_like_conflict(&message) {
+            // Git reports a conflicted merge on stdout and leaves stderr empty, so both the
+            // classification and the surfaced detail read both streams.
+            let mut message = git_failure_message(&merge, &output);
+            let stdout = String::from_utf8_lossy(&output.stdout);
+            let stdout = stdout.trim();
+            if looks_like_conflict(&message) || looks_like_conflict(stdout) {
+                if !stdout.is_empty() {
+                    message = format!("{message}: {stdout}");
+                }
                 Err(GitError::worktree_conflict(message))
             } else {
                 Err(GitError::git_unavailable(message))
@@ -903,91 +905,26 @@ fn looks_like_conflict(message: &str) -> bool {
         || message.contains("would be overwritten")
 }
 
-/// Short, collision-resistant suffix that binds a branch to one full thread identifier.
+/// Validate a raw thread id and return it as the ref component shared by every derived name.
 ///
-/// A UUIDv7 minted in the same instant shares a long prefix with its siblings, so a prefix-based
-/// identifier would collapse concurrent threads onto the same branch. The digest depends on the
-/// whole identifier and keeps the suffix lowercase hex.
-fn short_id(thread_id: &str) -> String {
-    let digest = Sha256::digest(thread_id.as_bytes());
-    hex_lower(&digest).chars().take(8).collect()
-}
-
-/// Managed directory prefix derived from the branch name it belongs to.
-///
-/// The branch namespace survives because the `braid-` prefix is disclosed by the replacement, and
-/// truncation is applied on a UTF-8 boundary so a multi-byte title never yields an invalid name.
-fn directory_prefix(branch_name: &str) -> String {
-    truncate_edge(&truncate_utf8(&branch_name.replace('/', "-"), 23))
-}
-
-fn hash16(common_dir: &Path, branch_name: &str) -> String {
-    let mut hasher = Sha256::new();
-    hasher.update(common_dir.to_string_lossy().as_bytes());
-    hasher.update([0u8]);
-    hasher.update(branch_name.as_bytes());
-    hex_lower(&hasher.finalize()).chars().take(16).collect()
-}
-
-fn hex_lower(bytes: &[u8]) -> String {
-    let mut output = String::with_capacity(bytes.len() * 2);
-    for byte in bytes {
-        output.push_str(&format!("{byte:02x}"));
+/// The id is embedded verbatim in both the branch and the managed directory, so it must already
+/// be a safe Git-ref and path component: a value that needs sanitizing, truncation or a digest is
+/// rejected instead of silently renamed.
+fn thread_ref_component(thread_id: &str) -> Result<&str, GitError> {
+    let valid = !thread_id.is_empty()
+        && thread_id.len() <= 128
+        && !thread_id.starts_with('-')
+        && !thread_id.starts_with('.')
+        && !thread_id.ends_with('.')
+        && !thread_id.ends_with(".lock")
+        && !thread_id.contains("..")
+        && thread_id.chars().all(|character| {
+            character.is_ascii_alphanumeric() || matches!(character, '-' | '_' | '.')
+        });
+    if !valid {
+        return Err(GitError::validation(format!(
+            "invalid thread id for a managed worktree name: {thread_id:?}"
+        )));
     }
-    output
-}
-
-/// Turn a user-supplied prefix into a Git-ref-safe slug.
-fn sanitize_slug(input: &str) -> String {
-    let lowered = input.to_lowercase();
-    let mut output = String::with_capacity(lowered.len());
-    let mut previous_dash = false;
-    for character in lowered.chars() {
-        let kept =
-            character.is_alphanumeric() || character == '-' || character == '_' || character == '.';
-        let character = if kept { character } else { '-' };
-        if character == '-' {
-            if previous_dash {
-                continue;
-            }
-            previous_dash = true;
-        } else {
-            previous_dash = false;
-        }
-        output.push(character);
-    }
-    while output.contains("..") {
-        output = output.replace("..", "-");
-    }
-    let trimmed = output.trim_matches(|character| character == '-' || character == '.');
-    let mut trimmed = trimmed.to_owned();
-    while trimmed.ends_with(".lock") {
-        trimmed.truncate(trimmed.len() - ".lock".len());
-        trimmed = trimmed.trim_end_matches(['-', '.']).to_owned();
-    }
-    if trimmed.is_empty() {
-        "thread".to_owned()
-    } else {
-        trimmed
-    }
-}
-
-fn truncate_utf8(value: &str, max_bytes: usize) -> String {
-    if value.len() <= max_bytes {
-        return value.to_owned();
-    }
-    let mut end = max_bytes;
-    while end > 0 && !value.is_char_boundary(end) {
-        end -= 1;
-    }
-    value[..end].to_owned()
-}
-
-fn truncate_edge(value: &str) -> String {
-    let trimmed = value.trim_end_matches(['-', '.']);
-    if trimmed.is_empty() {
-        "thread".to_owned()
-    } else {
-        trimmed.to_owned()
-    }
+    Ok(thread_id)
 }
