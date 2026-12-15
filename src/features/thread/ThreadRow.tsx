@@ -30,6 +30,7 @@ import { Dialog } from "@/components/ui/dialog";
 import { PreviewCard } from "@/components/ui/preview-card";
 import { cn } from "@/lib/utils";
 import { ThreadActionsMenu, type ThreadCopyTarget } from "./ThreadActionsMenu";
+import { type ThreadErrorHint, ThreadErrorPeek } from "./ThreadErrorPeek";
 import { ProjectBadge, threadStatusLabel } from "./thread-card-meta";
 import type { StatusDot } from "./thread-sections";
 
@@ -211,6 +212,8 @@ export type ThreadRowProps = {
   multiSelected?: boolean;
   nowMs: number;
   statusDot?: StatusDot;
+  /** Latest failed turn of an error-state thread; absent hides the peek affordance. */
+  errorHint?: ThreadErrorHint | null;
   /** Whether the thread's finished run has not been opened yet. */
   done?: boolean;
   /** Whether the conversation holds browser-local unsent text. */
@@ -260,6 +263,7 @@ export function ThreadRow({
   multiSelected = false,
   nowMs,
   statusDot = "none",
+  errorHint = null,
   done = false,
   hasDraft = false,
   mergeConflict = null,
@@ -280,8 +284,22 @@ export function ThreadRow({
   const [copyError, setCopyError] = useState<string | null>(null);
   const [confirmingDelete, setConfirmingDelete] = useState(false);
   const [menuOpen, setMenuOpen] = useState(false);
+  const [peekOpen, setPeekOpen] = useState(false);
   const renameInputRef = useRef<HTMLInputElement>(null);
+  const errorDotRef = useRef<HTMLButtonElement>(null);
   const seenRenameRequest = useRef(renameRequest);
+  const canPeekError =
+    !compact &&
+    !editing &&
+    thread.status === "error" &&
+    statusDot === "danger" &&
+    errorHint !== null;
+
+  useEffect(() => {
+    if (!canPeekError) {
+      setPeekOpen(false);
+    }
+  }, [canPeekError]);
 
   useEffect(() => {
     if (editing) {
@@ -353,6 +371,9 @@ export function ThreadRow({
         className={cn("size-1.5 shrink-0 rounded-full", DOT_CLASS[statusDot])}
       />
     );
+  // The error peek renders its dot as a sibling button instead of nesting it
+  // inside the card's select button.
+  const inlineStatusSignal = canPeekError ? null : statusSignal;
 
   const beginRename = () => {
     setDraft(title);
@@ -514,7 +535,7 @@ export function ThreadRow({
       aria-hidden="true"
       className="flex w-2 shrink-0 items-center justify-center"
     >
-      {showsLeadingStatusDot ? statusSignal : null}
+      {showsLeadingStatusDot ? inlineStatusSignal : null}
     </span>
   );
 
@@ -549,7 +570,9 @@ export function ThreadRow({
   return (
     <PreviewCard
       content={previewContent}
-      disabled={editing || confirmingDelete || menuOpen || previewDisabled}
+      disabled={
+        editing || confirmingDelete || menuOpen || peekOpen || previewDisabled
+      }
     >
       <article
         data-thread-card
@@ -564,6 +587,13 @@ export function ThreadRow({
         draggable
         onDragStart={(event) => onDragStart?.(thread, event)}
         onClick={(event) => {
+          // A modified click inside the peek popover belongs to the popover.
+          if (
+            event.target instanceof Element &&
+            event.target.closest('[data-testid="thread-error-peek"]')
+          ) {
+            return;
+          }
           if (event.metaKey || event.ctrlKey || event.shiftKey) {
             onRowClick?.(thread, event);
           }
@@ -641,9 +671,11 @@ export function ThreadRow({
               <>
                 {headerMetaRow}
                 <div className="relative flex w-full items-center gap-1.5">
-                  {hideProjectBadge && showsLeadingStatusDot && statusSignal ? (
+                  {hideProjectBadge &&
+                  showsLeadingStatusDot &&
+                  inlineStatusSignal ? (
                     <span className="absolute top-1/2 -left-2.5 flex w-2 -translate-y-1/2 justify-center">
-                      {statusSignal}
+                      {inlineStatusSignal}
                     </span>
                   ) : null}
                   {leadingStatusSlot}
@@ -662,6 +694,48 @@ export function ThreadRow({
             )}
           </button>
         )}
+
+        {canPeekError && errorHint ? (
+          <button
+            ref={errorDotRef}
+            type="button"
+            aria-label="查看失败原因"
+            title="查看失败原因"
+            data-testid="thread-error-dot"
+            data-status-signal={statusDot}
+            aria-expanded={peekOpen}
+            onClick={(event) => {
+              event.stopPropagation();
+              setPeekOpen((open) => !open);
+            }}
+            className={cn(
+              "absolute z-10 flex size-2 items-center justify-center rounded-full",
+              hideProjectBadge
+                ? "top-1/2 left-0 -translate-y-1/2"
+                : "bottom-[13px] left-2.5",
+              "focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-focus",
+            )}
+          >
+            <span
+              aria-hidden="true"
+              className="size-1.5 rounded-full bg-danger"
+            />
+          </button>
+        ) : null}
+
+        {canPeekError && errorHint ? (
+          <ThreadErrorPeek
+            open={peekOpen}
+            threadTitle={title}
+            hint={errorHint}
+            triggerRef={errorDotRef}
+            onClose={() => setPeekOpen(false)}
+            onEnter={() => {
+              setPeekOpen(false);
+              onSelect?.(thread.thread_id, projectId);
+            }}
+          />
+        ) : null}
 
         {editing ? null : (
           <div

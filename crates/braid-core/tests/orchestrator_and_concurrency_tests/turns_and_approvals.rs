@@ -1478,7 +1478,7 @@ async fn provider_title_is_broadcast_on_the_thread_stream() {
 }
 
 /// Point the thread's workspace at a directory that does not exist.
-async fn detach_workspace_path(rig: &CleanupRig, name: &str) {
+async fn detach_workspace_path(rig: &CleanupRig, name: &str) -> std::path::PathBuf {
     let thread = rig
         .storage
         .get_thread(&rig.tid)
@@ -1495,6 +1495,7 @@ async fn detach_workspace_path(rig: &CleanupRig, name: &str) {
         ))
         .await
         .expect("point the workspace at a missing directory");
+    gone
 }
 
 // A turn is dispatched into its workspace, so a checkout that is already gone fails on that state
@@ -1502,21 +1503,20 @@ async fn detach_workspace_path(rig: &CleanupRig, name: &str) {
 #[tokio::test]
 async fn dispatch_fails_a_turn_whose_workspace_is_gone() {
     let rig = CleanupRig::new(buffered_cleanup_script()).await;
-    detach_workspace_path(&rig, "gone-at-dispatch").await;
+    let gone = detach_workspace_path(&rig, "gone-at-dispatch").await;
 
     let turn_id = rig.send("missing-workspace-submit").await;
     rig.wait_turn(&turn_id, TurnStatus::Failed).await;
 
-    assert_eq!(
-        rig.storage
-            .get_turn(&turn_id)
-            .await
-            .expect("turn lookup")
-            .expect("turn exists")
-            .error_code
-            .as_deref(),
-        Some("workspace_missing")
-    );
+    let failed = rig
+        .storage
+        .get_turn(&turn_id)
+        .await
+        .expect("turn lookup")
+        .expect("turn exists");
+    assert_eq!(failed.error_code.as_deref(), Some("workspace_missing"));
+    let expected = format!("workspace directory does not exist: {}", gone.display());
+    assert_eq!(failed.error_message.as_deref(), Some(expected.as_str()));
     rig.handle.shutdown().await;
 }
 
@@ -1545,15 +1545,16 @@ async fn a_missing_workspace_renames_a_mid_turn_provider_failure() {
         .await;
     rig.wait_turn(&turn_id, TurnStatus::Failed).await;
 
+    let failed = rig
+        .storage
+        .get_turn(&turn_id)
+        .await
+        .expect("turn lookup")
+        .expect("turn exists");
+    assert_eq!(failed.error_code.as_deref(), Some("workspace_missing"));
     assert_eq!(
-        rig.storage
-            .get_turn(&turn_id)
-            .await
-            .expect("turn lookup")
-            .expect("turn exists")
-            .error_code
-            .as_deref(),
-        Some("workspace_missing")
+        failed.error_message.as_deref(),
+        Some("ENOENT: workspace directory is gone")
     );
     rig.handle.shutdown().await;
 }
@@ -2352,4 +2353,178 @@ async fn provider_switch_injects_steps_instructions_for_the_new_session() {
         beta_contexts[0].user_message.text
     );
     handle.shutdown().await;
+}
+
+// AC-4: a provider-reported failure persists its message on the failed turn and emits it.
+#[tokio::test]
+async fn provider_failure_persists_and_emits_error_message() {
+    let rig = Rig::new(
+        caps(true, true, true),
+        Some(MockTurnScript {
+            fail: Some((
+                "provider_error".to_owned(),
+                "child process exited unexpectedly".to_owned(),
+            )),
+            ..Default::default()
+        }),
+    )
+    .await;
+    let response = rig.send("error-message-scripted", "fail this turn").await;
+    let turn_id = response.data["turn_id"]
+        .as_str()
+        .expect("turn id")
+        .to_owned();
+    assert!(rig.status(&turn_id, TurnStatus::Failed).await);
+
+    let turn = rig
+        .storage
+        .get_turn(&turn_id)
+        .await
+        .expect("turn lookup")
+        .expect("turn exists");
+    assert_eq!(turn.status, TurnStatus::Failed);
+    assert_eq!(turn.error_code.as_deref(), Some("provider_error"));
+    assert_eq!(
+        turn.error_message.as_deref(),
+        Some("child process exited unexpectedly")
+    );
+    assert!(
+        committed_payloads(&rig.storage, &rig.tid, "turn_updated")
+            .await
+            .iter()
+            .any(|payload| {
+                payload["turn"]["turn_id"].as_str() == Some(turn_id.as_str())
+                    && payload["turn"]["error_code"].as_str() == Some("provider_error")
+                    && payload["turn"]["error_message"].as_str()
+                        == Some("child process exited unexpectedly")
+            }),
+        "the TurnUpdated event must carry the persisted failure message"
+    );
+    rig.handle.shutdown().await;
+}
+
+// REQ-2: an auth abort records its message on the failed turn alongside the auth_required code.
+#[tokio::test]
+async fn auth_required_failure_persists_and_emits_error_message() {
+    let rig = Rig::new(
+        caps(true, true, true),
+        Some(MockTurnScript {
+            events: vec![NormalizedAgentEvent::AuthRequired {
+                message: "login expired".to_owned(),
+            }],
+            ..Default::default()
+        }),
+    )
+    .await;
+    let response = rig.send("error-message-auth", "needs credentials").await;
+    let turn_id = response.data["turn_id"]
+        .as_str()
+        .expect("turn id")
+        .to_owned();
+    assert!(rig.status(&turn_id, TurnStatus::Failed).await);
+
+    let turn = rig
+        .storage
+        .get_turn(&turn_id)
+        .await
+        .expect("turn lookup")
+        .expect("turn exists");
+    assert_eq!(turn.error_code.as_deref(), Some("auth_required"));
+    assert_eq!(turn.error_message.as_deref(), Some("login expired"));
+    assert!(
+        committed_payloads(&rig.storage, &rig.tid, "turn_updated")
+            .await
+            .iter()
+            .any(|payload| {
+                payload["turn"]["turn_id"].as_str() == Some(turn_id.as_str())
+                    && payload["turn"]["error_code"].as_str() == Some("auth_required")
+                    && payload["turn"]["error_message"].as_str() == Some("login expired")
+            }),
+        "the TurnUpdated event must carry the persisted auth failure message"
+    );
+    rig.handle.shutdown().await;
+}
+
+// AC-4: a synthesized supervisor failure persists the human message it reports.
+#[tokio::test]
+async fn provider_not_found_failure_persists_its_message() {
+    let rig = Rig::new(caps(true, true, true), None).await;
+    rig.storage
+        .execute_write(&format!(
+            "UPDATE proj_threads SET provider = 'ghost' WHERE thread_id = '{}'",
+            rig.tid.replace('\'', "''")
+        ))
+        .await
+        .expect("point the thread at an unregistered provider");
+    let response = rig
+        .send("error-message-provider-not-found", "fail this turn")
+        .await;
+    let turn_id = response.data["turn_id"]
+        .as_str()
+        .expect("turn id")
+        .to_owned();
+    assert!(rig.status(&turn_id, TurnStatus::Failed).await);
+
+    let turn = rig
+        .storage
+        .get_turn(&turn_id)
+        .await
+        .expect("turn lookup")
+        .expect("turn exists");
+    assert_eq!(turn.error_code.as_deref(), Some("provider_not_found"));
+    assert_eq!(
+        turn.error_message.as_deref(),
+        Some("no adapter registered for provider `ghost`")
+    );
+    rig.handle.shutdown().await;
+}
+
+// AC-5: an oversized multibyte message is truncated to the largest UTF-8 boundary under 8192 bytes.
+#[tokio::test]
+async fn oversized_multibyte_error_message_truncates_on_a_char_boundary() {
+    let message = "失".repeat(2731);
+    assert_eq!(
+        message.len(),
+        8193,
+        "the fixture must cross the 8192-byte cut"
+    );
+    let rig = Rig::new(
+        caps(true, true, true),
+        Some(MockTurnScript {
+            fail: Some(("provider_error".to_owned(), message)),
+            ..Default::default()
+        }),
+    )
+    .await;
+    let response = rig.send("error-message-multibyte", "fail this turn").await;
+    let turn_id = response.data["turn_id"]
+        .as_str()
+        .expect("turn id")
+        .to_owned();
+    assert!(rig.status(&turn_id, TurnStatus::Failed).await);
+
+    let turn = rig
+        .storage
+        .get_turn(&turn_id)
+        .await
+        .expect("turn lookup")
+        .expect("turn exists");
+    let persisted = turn
+        .error_message
+        .expect("the truncated failure message must be persisted");
+    assert!(persisted.len() <= 8192);
+    assert_eq!(persisted.len(), 8190);
+    assert_eq!(persisted, "失".repeat(2730));
+    assert!(std::str::from_utf8(persisted.as_bytes()).is_ok());
+    assert!(
+        committed_payloads(&rig.storage, &rig.tid, "turn_updated")
+            .await
+            .iter()
+            .any(|payload| {
+                payload["turn"]["turn_id"].as_str() == Some(turn_id.as_str())
+                    && payload["turn"]["error_message"].as_str() == Some(persisted.as_str())
+            }),
+        "the TurnUpdated event must carry the truncated message"
+    );
+    rig.handle.shutdown().await;
 }

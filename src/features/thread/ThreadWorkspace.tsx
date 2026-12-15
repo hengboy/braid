@@ -1032,6 +1032,25 @@ export function ThreadWorkspace({
     });
   };
 
+  /**
+   * Re-sends a failed turn's original prompt (text and attachments) as a new
+   * turn through the composer's submission path, leaving the failed record
+   * untouched.
+   */
+  const retryTurn = (turn: Turn) => {
+    void submitAndRevealLatest({
+      text: turn.user_message.text,
+      provider: turn.provider,
+      model: turn.model,
+      reasoningEffort: turn.reasoning_effort ?? null,
+      interactionMode: "normal",
+      permissionMode: thread.permission_mode,
+      dispatchMode: running ? "queue_after_active" : "start_immediately",
+      deliveryIntent: running ? "explicit" : "auto",
+      attachments: turn.user_message.attachments,
+    });
+  };
+
   // The composer's merged send/stop control owns the primary stop; the live
   // bar only keeps the hold-queue option once that stop is in flight.
   const stoppingActiveTurn = Boolean(
@@ -1319,6 +1338,7 @@ export function ThreadWorkspace({
               ) : (
                 <VirtualTimeline
                   threadId={thread.thread_id}
+                  threadTitle={thread.title}
                   scrollToBottomRequest={timelineBottomRequest}
                   turns={turns}
                   approvals={parentApprovals}
@@ -1351,6 +1371,7 @@ export function ThreadWorkspace({
                   onCloseTerminal={onCloseTerminal}
                   onWatchTail={onWatchSetupTail}
                   onOpenFork={onOpenFork}
+                  onRetryTurn={retryTurn}
                 />
               )}
             </div>

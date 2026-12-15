@@ -55,9 +55,9 @@ pub(crate) const THREAD_COLUMNS: &str = "thread_id, project_id, workspace_id, ti
 /// Selected columns of a persisted turn, in the order [`turn_from_row`] reads them.
 pub(crate) const TURN_COLUMNS: &str = "turn_id, thread_id, ordinal, status, queue_position, \
      steer_when_ready_turn_id, provider, model, reasoning_effort, user_message_json, usage_json, \
-     error_code, created_at, started_at, finished_at, checkpoint_id, assistant_message, \
-     reasoning_summary, assistant_blob_sha256, tool_calls_json, items_json, rolled_back_at, \
-     rolled_back_by_checkpoint_id";
+     error_code, error_message, created_at, started_at, finished_at, checkpoint_id, \
+     assistant_message, reasoning_summary, assistant_blob_sha256, tool_calls_json, items_json, \
+     rolled_back_at, rolled_back_by_checkpoint_id";
 
 /// Selected columns of a persisted approval, in the order [`approval_from_row`] reads them.
 pub(crate) const APPROVAL_COLUMNS: &str = "approval_id, thread_id, turn_id, kind, status, \
@@ -2307,6 +2307,30 @@ impl Storage {
         turn_from_row(&row)
     }
 
+    /// Record or clear a turn's human-readable failure message inside `transaction`.
+    ///
+    /// The refreshed row is read back inside the transaction and returned so the caller can
+    /// publish exactly the persisted turn.
+    pub async fn set_turn_error_message_in_tx(
+        transaction: &mut Transaction<'_, Sqlite>,
+        turn_id: &str,
+        error_message: Option<&str>,
+    ) -> Result<Turn, CoreError> {
+        sqlx::query("UPDATE proj_turns SET error_message = ?2 WHERE turn_id = ?1")
+            .bind(turn_id)
+            .bind(error_message)
+            .execute(&mut **transaction)
+            .await?;
+
+        let sql = format!("SELECT {TURN_COLUMNS} FROM proj_turns WHERE turn_id = ?");
+        let row = sqlx::query(AssertSqlSafe(sql))
+            .bind(turn_id)
+            .fetch_optional(&mut **transaction)
+            .await?
+            .ok_or(CoreError::NotFound)?;
+        turn_from_row(&row)
+    }
+
     /// Turns still waiting in a thread's queue, in dequeue order.
     pub async fn list_queued_turns(&self, thread_id: &str) -> Result<Vec<Turn>, CoreError> {
         let sql = format!(
@@ -2867,6 +2891,7 @@ pub(crate) fn turn_from_row(row: &SqliteRow) -> Result<Turn, CoreError> {
         )?,
         usage,
         error_code: row.try_get("error_code")?,
+        error_message: row.try_get("error_message")?,
         created_at: row.try_get("created_at")?,
         started_at: row.try_get("started_at")?,
         finished_at: row.try_get("finished_at")?,

@@ -356,7 +356,11 @@ export type TrustWarning = { action_id: string, message: string, };
 /**
  * One user-agent exchange, including first-class queued turns.
  */
-export type Turn = { turn_id: string, thread_id: string, ordinal: number, status: TurnStatus, queue_position: number | null, steer_when_ready_turn_id: string | null, provider: string, model: string, reasoning_effort: string | null, user_message: UserMessage, usage: TurnUsage | null, error_code: string | null, created_at: number, started_at: number | null, finished_at: number | null, assistant_message?: string | null, reasoning_summary?: string | null, assistant_blob_sha256?: string | null, checkpoint_id?: string | null, tool_calls: Array<ToolCallProgress>, items?: Array<TurnItem> | null, rolled_back_at?: number | null, rolled_back_by_checkpoint_id?: string | null, };
+export type Turn = { turn_id: string, thread_id: string, ordinal: number, status: TurnStatus, queue_position: number | null, steer_when_ready_turn_id: string | null, provider: string, model: string, reasoning_effort: string | null, user_message: UserMessage, usage: TurnUsage | null, error_code: string | null, 
+/**
+ * Human-readable failure message recorded when the turn failed.
+ */
+error_message?: string | null, created_at: number, started_at: number | null, finished_at: number | null, assistant_message?: string | null, reasoning_summary?: string | null, assistant_blob_sha256?: string | null, checkpoint_id?: string | null, tool_calls: Array<ToolCallProgress>, items?: Array<TurnItem> | null, rolled_back_at?: number | null, rolled_back_by_checkpoint_id?: string | null, };
 
 /**
  * One ordered timeline segment emitted during a turn.

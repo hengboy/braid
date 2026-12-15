@@ -99,10 +99,13 @@ import { WorkbenchPanel } from "../features/review";
 import { useThreadDraftIds } from "../features/thread/composer-drafts";
 import { resolveComposerDefaults } from "../features/thread/composerDefaults";
 import { SubagentPanel } from "../features/thread/SubagentPanel";
+import type { ThreadErrorHint } from "../features/thread/ThreadErrorPeek";
+import { ThreadErrorHintsProvider } from "../features/thread/ThreadListColumn";
 import { ThreadSearchDialog } from "../features/thread/ThreadSearchDialog";
 import { ThreadWorkspace } from "../features/thread/ThreadWorkspace";
 import { useThreadCompletion } from "../features/thread/thread-completion";
 import { groupThreadsByProject } from "../features/thread/thread-sections";
+import { turnErrorReason } from "../features/thread/turn-error";
 import { IssuesPanel, PullRequestsPanel, UsagePanel } from "../features/tools";
 import { describeError } from "../lib/errors";
 import { useTheme } from "../lib/theme";
@@ -447,6 +450,37 @@ export function App({ client, manager }: AppProps) {
   );
   // Conversations with browser-local unsent text keep a Draft card mark.
   const draftThreadIds = useThreadDraftIds();
+  // One failure hint per thread for the sidebar peek, reduced from the latest
+  // failed turn of the active host's per-thread turn list.
+  const threadErrorHints = useMemo<Record<string, ThreadErrorHint>>(() => {
+    const hints: Record<string, ThreadErrorHint> = {};
+    for (const [threadId, turns] of Object.entries(host?.turnsByThread ?? {})) {
+      let latest: Turn | null = null;
+      for (const turn of turns) {
+        if (turn.status !== "failed") {
+          continue;
+        }
+        if (
+          latest === null ||
+          turn.ordinal > latest.ordinal ||
+          (turn.ordinal === latest.ordinal &&
+            (turn.finished_at ?? 0) > (latest.finished_at ?? 0))
+        ) {
+          latest = turn;
+        }
+      }
+      if (latest === null) {
+        continue;
+      }
+      hints[threadId] = {
+        reason: turnErrorReason(latest),
+        code: latest.error_code ?? null,
+        ordinal: latest.ordinal,
+        finishedAt: latest.finished_at ?? null,
+      };
+    }
+    return hints;
+  }, [host?.turnsByThread]);
   /** Chosen project ids; an empty list keeps every project in view. */
   const [filterProjectIds, setFilterProjectIds] = useState<string[]>([]);
   const archivedRows = useMemo(
@@ -1940,59 +1974,61 @@ export function App({ client, manager }: AppProps) {
         </Button>
       </div>
       <div className="flex min-h-0 flex-1 flex-col">
-        <ProjectSidebar
-          // A host switch replaces the pane so drafts and any open
-          // directory browser belong to the host that owns them.
-          key={client.hostId}
-          projects={sidebarProjects}
-          selectedProjectId={selectedProjectId}
-          selectedThreadId={selectedThreadId}
-          threadsByProject={sidebarThreadsByProject}
-          onSelectProject={(projectId) => {
-            // A header click only names the next New Thread and composer
-            // target; it never opens, navigates or closes a conversation.
-            setNewThreadProjectId(projectId);
-          }}
-          onSelectThread={selectThread}
-          onCreateThread={(projectId) =>
-            void newThreadForProject(projectId, "auto")
-          }
-          onOpenProjectSettings={openProjectSettings}
-          onDeleteProject={requestProjectDelete}
-          onRevealProject={(project) =>
-            void revealProjectInFileManager(project)
-          }
-          collapsedProjectIds={collapsedProjectIds}
-          onToggleProjectCollapsed={toggleProjectCollapsed}
-          projectsHeading={projectsHeading}
-          onCreateProject={createProject}
-          onAddProject={() => setNewProjectOpen(true)}
-          mode={platformMode}
-          hostKind={descriptor?.kind}
-          hostName={activeHostName}
-          providers={descriptor?.available_providers}
-          workspacesById={sidebarWorkspacesById}
-          activitiesByThread={host?.activitiesByThread}
-          capabilities={descriptor?.capabilities}
-          remoteFs={remoteFs}
-          noProjectThreads={
-            noProjectProject && noProjectVisible
-              ? (sidebarThreadsByProject[NO_PROJECT_ID] ?? [])
-              : undefined
-          }
-          noProjectProject={noProjectProject}
-          archivedThreads={sidebarArchivedThreads}
-          storedArchivedThreads={sidebarStoredArchivedThreads}
-          doneThreadIds={doneThreadIds}
-          draftThreadIds={draftThreadIds}
-          onDismissMergeConflict={dismissMergeConflict}
-          onArchiveThread={archiveThread}
-          onUnarchiveThread={unarchiveThread}
-          onRenameThread={renameThread}
-          onDeleteThread={deleteThread}
-          onPinThread={pinThread}
-          onUnpinThread={unpinThread}
-        />
+        <ThreadErrorHintsProvider hints={threadErrorHints}>
+          <ProjectSidebar
+            // A host switch replaces the pane so drafts and any open
+            // directory browser belong to the host that owns them.
+            key={client.hostId}
+            projects={sidebarProjects}
+            selectedProjectId={selectedProjectId}
+            selectedThreadId={selectedThreadId}
+            threadsByProject={sidebarThreadsByProject}
+            onSelectProject={(projectId) => {
+              // A header click only names the next New Thread and composer
+              // target; it never opens, navigates or closes a conversation.
+              setNewThreadProjectId(projectId);
+            }}
+            onSelectThread={selectThread}
+            onCreateThread={(projectId) =>
+              void newThreadForProject(projectId, "auto")
+            }
+            onOpenProjectSettings={openProjectSettings}
+            onDeleteProject={requestProjectDelete}
+            onRevealProject={(project) =>
+              void revealProjectInFileManager(project)
+            }
+            collapsedProjectIds={collapsedProjectIds}
+            onToggleProjectCollapsed={toggleProjectCollapsed}
+            projectsHeading={projectsHeading}
+            onCreateProject={createProject}
+            onAddProject={() => setNewProjectOpen(true)}
+            mode={platformMode}
+            hostKind={descriptor?.kind}
+            hostName={activeHostName}
+            providers={descriptor?.available_providers}
+            workspacesById={sidebarWorkspacesById}
+            activitiesByThread={host?.activitiesByThread}
+            capabilities={descriptor?.capabilities}
+            remoteFs={remoteFs}
+            noProjectThreads={
+              noProjectProject && noProjectVisible
+                ? (sidebarThreadsByProject[NO_PROJECT_ID] ?? [])
+                : undefined
+            }
+            noProjectProject={noProjectProject}
+            archivedThreads={sidebarArchivedThreads}
+            storedArchivedThreads={sidebarStoredArchivedThreads}
+            doneThreadIds={doneThreadIds}
+            draftThreadIds={draftThreadIds}
+            onDismissMergeConflict={dismissMergeConflict}
+            onArchiveThread={archiveThread}
+            onUnarchiveThread={unarchiveThread}
+            onRenameThread={renameThread}
+            onDeleteThread={deleteThread}
+            onPinThread={pinThread}
+            onUnpinThread={unpinThread}
+          />
+        </ThreadErrorHintsProvider>
       </div>
       <SidebarFooter
         capabilities={descriptor?.capabilities}

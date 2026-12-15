@@ -430,6 +430,10 @@ pub struct Turn {
     pub user_message: UserMessage,
     pub usage: Option<TurnUsage>,
     pub error_code: Option<String>,
+    /// Human-readable failure message recorded when the turn failed.
+    #[serde(default)]
+    #[ts(optional = nullable)]
+    pub error_message: Option<String>,
     pub created_at: i64,
     pub started_at: Option<i64>,
     pub finished_at: Option<i64>,

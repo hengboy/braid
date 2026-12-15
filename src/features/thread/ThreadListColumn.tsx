@@ -8,9 +8,11 @@ import type {
 } from "@braid/protocol-ts";
 import { ChevronDown, ChevronRight, SquarePen } from "lucide-react";
 import {
+  createContext,
   type DragEvent,
   type MouseEvent,
   type ReactNode,
+  useContext,
   useEffect,
   useMemo,
   useState,
@@ -20,6 +22,7 @@ import { Button } from "@/components/ui/button";
 import { cn } from "@/lib/utils";
 import { ProjectActionsMenu } from "./ProjectActionsMenu";
 import { ThreadContextMenu } from "./ThreadContextMenu";
+import type { ThreadErrorHint } from "./ThreadErrorPeek";
 import { ThreadRow } from "./ThreadRow";
 import {
   extractHandoffFromProvider,
@@ -46,6 +49,29 @@ import {
 } from "./thread-sections";
 
 export { formatRelativeActivity } from "./ThreadRow";
+
+const ThreadErrorHintsContext = createContext<
+  Readonly<Record<string, ThreadErrorHint>>
+>({});
+
+/**
+ * Supplies per-thread failure hints derived from the active host's turns to
+ * every row rendered under the sidebar, including through wrapper surfaces
+ * that forward their own prop list.
+ */
+export function ThreadErrorHintsProvider({
+  hints,
+  children,
+}: {
+  hints: Readonly<Record<string, ThreadErrorHint>>;
+  children: ReactNode;
+}) {
+  return (
+    <ThreadErrorHintsContext.Provider value={hints}>
+      {children}
+    </ThreadErrorHintsContext.Provider>
+  );
+}
 
 const MINUTE_MS = 60_000;
 
@@ -224,6 +250,7 @@ export function ThreadListColumn({
   onDeleteThread,
 }: ThreadListColumnProps) {
   const grouped = threadsByProject ?? groupThreadsByProject(threads ?? []);
+  const errorHints = useContext(ThreadErrorHintsContext);
   const [nowMs, setNowMs] = useState(() => Date.now());
   useEffect(() => {
     const timer = setInterval(() => {
@@ -420,6 +447,7 @@ export function ThreadListColumn({
         multiSelected={selection.has(thread.thread_id)}
         nowMs={nowMs}
         statusDot={statusDot(thread)}
+        errorHint={errorHints[thread.thread_id] ?? null}
         done={doneThreadIds?.has(thread.thread_id) ?? false}
         hasDraft={draftThreadIds?.has(thread.thread_id) ?? false}
         mergeConflict={workspace?.merge_conflict ?? null}

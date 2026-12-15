@@ -26,6 +26,19 @@ struct ToolTaskProjection<'a> {
     output_blob_sha256: Option<String>,
 }
 
+/// Truncate a turn failure message to at most 8192 bytes without splitting a UTF-8 character.
+fn truncate_error_message(message: &str) -> &str {
+    const MAX_BYTES: usize = 8192;
+    if message.len() <= MAX_BYTES {
+        return message;
+    }
+    let mut end = MAX_BYTES;
+    while !message.is_char_boundary(end) {
+        end -= 1;
+    }
+    &message[..end]
+}
+
 impl Actor {
     pub(super) async fn handle_agent(
         &self,
@@ -1358,7 +1371,7 @@ impl Actor {
         let outputs = self.snapshot_outputs(&thread_id, &turn_id).await;
 
         let mut transaction = self.storage.write_pool().begin().await?;
-        let failed = Storage::update_turn_outputs_in_tx(
+        Storage::update_turn_outputs_in_tx(
             &mut transaction,
             &turn_id,
             TurnStatus::Failed,
@@ -1370,6 +1383,12 @@ impl Actor {
             None,
             Some(&error_code),
             now,
+        )
+        .await?;
+        let failed = Storage::set_turn_error_message_in_tx(
+            &mut transaction,
+            &turn_id,
+            Some(truncate_error_message(&message)),
         )
         .await?;
         let approvals =
@@ -1535,7 +1554,7 @@ impl Actor {
         let outputs = self.snapshot_outputs(&thread_id, &turn_id).await;
 
         let mut transaction = self.storage.write_pool().begin().await?;
-        let failed = Storage::update_turn_outputs_in_tx(
+        Storage::update_turn_outputs_in_tx(
             &mut transaction,
             &turn_id,
             TurnStatus::Failed,
@@ -1547,6 +1566,12 @@ impl Actor {
             None,
             Some("auth_required"),
             now,
+        )
+        .await?;
+        let failed = Storage::set_turn_error_message_in_tx(
+            &mut transaction,
+            &turn_id,
+            Some(truncate_error_message(&message)),
         )
         .await?;
         sqlx::query(

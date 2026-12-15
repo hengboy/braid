@@ -660,6 +660,7 @@ pub(super) fn build_turn(
         user_message,
         usage: None,
         error_code: None,
+        error_message: None,
         created_at: now,
         started_at: None,
         finished_at: None,

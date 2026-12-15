@@ -52,6 +52,8 @@ import {
   finalCompletedTurn,
   turnChangedFiles,
 } from "./session-changes";
+import { TurnErrorCard } from "./TurnErrorCard";
+import { shouldShowTurnError } from "./turn-error";
 import {
   buildHotTurnSegments,
   buildPersistedTurnSegments,
@@ -64,6 +66,8 @@ export type VirtualTimelineProps = {
   turns: Turn[];
   /** Thread owning the timeline; selecting another one reveals its newest row. */
   threadId?: string;
+  /** Thread title included in copied failed-turn reports. */
+  threadTitle?: string;
   /** Bumped on each accepted send so the timeline reveals the newest row. */
   scrollToBottomRequest?: number;
   approvals?: Approval[];
@@ -118,6 +122,8 @@ export type VirtualTimelineProps = {
   ) => () => void;
   /** Selects the target of a fork divider. */
   onOpenFork?: (threadId: string) => void;
+  /** Resends the original prompt of a failed turn as a new turn. */
+  onRetryTurn?: (turn: Turn) => void;
 };
 
 /** Estimated row height used before a row reports its measured size. */
@@ -692,6 +698,7 @@ function SystemNotice({
 export function VirtualTimeline({
   turns,
   threadId,
+  threadTitle,
   scrollToBottomRequest = 0,
   approvals = [],
   hot,
@@ -718,6 +725,7 @@ export function VirtualTimeline({
   onCloseTerminal,
   onWatchTail,
   onOpenFork,
+  onRetryTurn,
 }: VirtualTimelineProps) {
   "use no memo";
   const scrollRef = useRef<HTMLDivElement | null>(null);
@@ -1313,6 +1321,13 @@ export function VirtualTimeline({
               <div key={approval.approval_id}>{renderApproval(approval)}</div>
             ))}
           </div>
+        ) : null}
+        {shouldShowTurnError(turn) ? (
+          <TurnErrorCard
+            turn={turn}
+            threadTitle={threadTitle}
+            onRetry={onRetryTurn}
+          />
         ) : null}
         {checkpointEntry ? (
           <div

@@ -411,6 +411,45 @@ fn legacy_turn_payload_defaults_persisted_outputs() {
 }
 
 #[test]
+fn legacy_turn_payload_leaves_error_message_unset() {
+    let turn: Turn = serde_json::from_value(json!({
+        "turn_id": "u-14",
+        "thread_id": "t-14",
+        "status": "failed",
+        "error_code": "provider_unavailable"
+    }))
+    .unwrap();
+
+    assert!(turn.error_message.is_none());
+    let back = serde_json::to_value(&turn).unwrap();
+    assert_eq!(back["error_message"], json!(null));
+}
+
+#[test]
+fn turn_round_trips_error_message() {
+    let turn: Turn = serde_json::from_value(json!({
+        "turn_id": "u-14",
+        "thread_id": "t-14",
+        "status": "failed",
+        "error_code": "provider_failed",
+        "error_message": "provider stream ended unexpectedly"
+    }))
+    .unwrap();
+
+    assert_eq!(
+        turn.error_message.as_deref(),
+        Some("provider stream ended unexpectedly")
+    );
+    let back = serde_json::to_value(&turn).unwrap();
+    assert_eq!(
+        back["error_message"],
+        json!("provider stream ended unexpectedly")
+    );
+    let decoded: Turn = serde_json::from_value(back).unwrap();
+    assert_eq!(decoded.error_message, turn.error_message);
+}
+
+#[test]
 fn hot_snapshot_without_base_seq_starts_at_zero() {
     let snapshot: TurnHotSnapshot = serde_json::from_value(json!({
         "turn_id": "u-15",
