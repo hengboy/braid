@@ -412,24 +412,36 @@ function workspaceFixture(
   };
 }
 
-function diffPage(after: string | null): PaginatedDiffResponse {
-  const second = after !== null;
+/** One whole-diff response: a current host never pages the review panel. */
+function diffPage(): PaginatedDiffResponse {
   return {
-    files: [
-      {
-        path: second ? "src/b.ts" : "src/a.ts",
-        additions: 2,
-        deletions: 1,
-      },
-    ],
+    files: [{ path: "src/a.ts", additions: 2, deletions: 1 }],
+    patches: [{ path: "src/a.ts", patch: "@@ -1 +1 @@\n-old-a\n+new-a" }],
+    next_cursor: null,
+    has_more: false,
+    total_files: 1,
+    total_additions: 2,
+    total_deletions: 1,
+  };
+}
+
+/** An older host that still pages; each response names the next file offset. */
+function legacyDiffPage(cursor: string | null): PaginatedDiffResponse {
+  const first = cursor === null;
+  const name = first ? "a" : "b";
+  return {
+    files: [{ path: `src/${name}.ts`, additions: 2, deletions: 1 }],
     patches: [
       {
-        path: second ? "src/b.ts" : "src/a.ts",
-        patch: `@@ -1 +1 @@\n-${second ? "old-b" : "old-a"}\n+${second ? "new-b" : "new-a"}`,
+        path: `src/${name}.ts`,
+        patch: `@@ -1 +1 @@\n-old-${name}\n+new-${name}`,
       },
     ],
-    next_cursor: second ? null : "2",
-    has_more: !second,
+    next_cursor: first ? "1" : null,
+    has_more: first,
+    total_files: 2,
+    total_additions: 4,
+    total_deletions: 2,
   };
 }
 
@@ -549,7 +561,7 @@ function createFakeClient(store = createBraidStore()): FakeClient {
         device_name: "browser",
       })),
       getDiff: vi.fn(async (_projectId: string, _params?: AnyRecord) =>
-        diffPage(null),
+        diffPage(),
       ),
       listQuickActions: vi.fn(
         async (_projectId: string, _workspaceId?: string) => quickActions(),
@@ -2063,23 +2075,37 @@ describe("review workbench, queue and attachments", () => {
     expect(link.getAttribute("href")).toBe("braid-ctx://v1/ctx-1");
   });
 
-  it("diff tab paginates, toggles view and refreshes on file changes", async () => {
+  it("diff tab shows every changed file without paging controls", async () => {
     const user = userEvent.setup();
     const client = createFakeClient();
-    client.http.getDiff
-      .mockResolvedValueOnce(diffPage(null))
-      .mockResolvedValueOnce(diffPage("2"));
+    client.http.getDiff.mockResolvedValue({
+      files: [
+        { path: "src/a.ts", additions: 2, deletions: 1 },
+        { path: "src/b.ts", additions: 3, deletions: 0 },
+      ],
+      patches: [
+        { path: "src/a.ts", patch: "@@ -1 +1 @@\n-old-a\n+new-a" },
+        { path: "src/b.ts", patch: "@@ -1 +1 @@\n-old-b\n+new-b" },
+      ],
+      next_cursor: null,
+      has_more: false,
+      total_files: 2,
+      total_additions: 5,
+      total_deletions: 1,
+    });
     renderDrawer(client);
 
-    expect(await screen.findByText("src/a.ts")).toBeInTheDocument();
-    await user.click(screen.getByRole("button", { name: /next page/i }));
-    await waitFor(() =>
-      expect(client.http.getDiff).toHaveBeenCalledWith(
-        "proj-1",
-        expect.objectContaining({ cursor: "2" }),
-      ),
-    );
-    expect(await screen.findByText("src/b.ts")).toBeInTheDocument();
+    expect(await screen.findByText("new-a")).toBeInTheDocument();
+    expect(await screen.findByText("new-b")).toBeInTheDocument();
+    expect(
+      screen.queryByRole("button", { name: /next page/i }),
+    ).not.toBeInTheDocument();
+    expect(
+      screen.queryByRole("button", { name: /previous page/i }),
+    ).not.toBeInTheDocument();
+    expect(screen.getAllByText("2 files").length).toBeGreaterThan(0);
+    expect(client.http.getDiff).toHaveBeenCalledTimes(1);
+    expect(client.http.getDiff.mock.calls[0]?.[1]).not.toHaveProperty("cursor");
 
     await user.click(screen.getByRole("button", { name: /split/i }));
     expect(preferences().diff).toEqual(
@@ -2098,6 +2124,30 @@ describe("review workbench, queue and attachments", () => {
       expect(client.http.getDiff.mock.calls.length).toBeGreaterThan(before),
     );
     expect(screen.getByText(/the diff was refreshed/i)).toBeInTheDocument();
+  });
+
+  it("an older paged host is followed and merged in order", async () => {
+    const client = createFakeClient();
+    client.http.getDiff.mockImplementation(
+      async (_projectId: string, params?: { cursor?: string }) =>
+        legacyDiffPage(params?.cursor ?? null),
+    );
+    renderDrawer(client);
+
+    expect(await screen.findByText("new-a")).toBeInTheDocument();
+    expect(await screen.findByText("new-b")).toBeInTheDocument();
+    expect(client.http.getDiff).toHaveBeenCalledTimes(2);
+    expect(client.http.getDiff.mock.calls[1]?.[1]).toEqual(
+      expect.objectContaining({ cursor: "1" }),
+    );
+    const rail = screen.getByRole("complementary", {
+      name: "Agent Edit Files",
+    });
+    expect(
+      within(rail)
+        .getAllByRole("button")
+        .map((row) => row.getAttribute("data-rail-file")),
+    ).toEqual(["src/a.ts", "src/b.ts"]);
   });
 
   it("diff controls and rollback guards keep conversation-only available", async () => {
@@ -3645,7 +3695,7 @@ describe("review drawer diff behavior", () => {
       workspaceFixture("worktree", "cleaned"),
     ]);
     client.http.listCheckpoints.mockResolvedValue(checkpointList());
-    client.http.getDiff.mockResolvedValue(diffPage(null));
+    client.http.getDiff.mockResolvedValue(diffPage());
     renderApp(client);
     await openThread(user, "Queue audit");
 
@@ -3716,24 +3766,15 @@ describe("review drawer diff behavior", () => {
     }
   });
 
-  it("switching checkpoint resets paging state and starts from the first page", async () => {
+  it("switching checkpoint reloads the whole diff from scratch", async () => {
     const client = createFakeClient();
-    const user = userEvent.setup();
-    client.http.getDiff
-      .mockResolvedValueOnce(diffPage(null))
-      .mockResolvedValueOnce(diffPage("2"));
     const mounted = renderHarness(client, {
       tab: "diff",
       checkpoints: checkpointList(),
     });
 
     expect(await screen.findByText("src/a.ts")).toBeInTheDocument();
-    await user.click(screen.getByRole("button", { name: /next page/i }));
-    await waitFor(() =>
-      expect(client.http.getDiff.mock.calls.at(-1)?.[1]).toEqual(
-        expect.objectContaining({ cursor: "2" }),
-      ),
-    );
+    expect(client.http.getDiff.mock.calls[0]?.[1]).not.toHaveProperty("limit");
     act(() => {
       client.emit({
         seq: 2,
@@ -3757,13 +3798,110 @@ describe("review drawer diff behavior", () => {
         expect.objectContaining({ checkpoint_id: "cp-latest" }),
       ),
     );
-    expect(client.http.getDiff.mock.calls.at(-1)?.[1]).not.toHaveProperty(
-      "cursor",
-    );
+    const params = client.http.getDiff.mock.calls.at(-1)?.[1];
+    expect(params).not.toHaveProperty("cursor");
+    expect(params).not.toHaveProperty("limit");
     expect(screen.queryByText(/diff was refreshed/i)).not.toBeInTheDocument();
     expect(
-      screen.getByRole("button", { name: /previous page/i }),
-    ).toBeDisabled();
+      screen.queryByRole("button", { name: /previous page/i }),
+    ).not.toBeInTheDocument();
+    expect(await screen.findByText("src/a.ts")).toBeInTheDocument();
+  });
+
+  it("file sections fold one at a time and all at once", async () => {
+    const client = createFakeClient();
+    const user = userEvent.setup();
+    client.http.getDiff.mockResolvedValue({
+      files: [
+        { path: "src/a.ts", additions: 2, deletions: 1 },
+        { path: "src/b.ts", additions: 3, deletions: 0 },
+      ],
+      patches: [
+        { path: "src/a.ts", patch: "@@ -1 +1 @@\n-old-a\n+new-a" },
+        { path: "src/b.ts", patch: "@@ -1 +1 @@\n-old-b\n+new-b" },
+      ],
+      next_cursor: null,
+      has_more: false,
+      total_files: 2,
+    });
+    renderHarness(client, { tab: "diff" });
+
+    expect(await screen.findByText("new-a")).toBeInTheDocument();
+    expect(await screen.findByText("new-b")).toBeInTheDocument();
+
+    await user.click(
+      screen.getByRole("button", { name: "Toggle diff for src/a.ts" }),
+    );
+    expect(screen.queryByText("new-a")).not.toBeInTheDocument();
+    expect(screen.getByText("new-b")).toBeInTheDocument();
+    expect(
+      screen.getByRole("button", { name: "Toggle diff for src/a.ts" }),
+    ).toHaveAttribute("aria-expanded", "false");
+
+    await user.click(
+      screen.getByRole("button", { name: "Toggle diff for src/a.ts" }),
+    );
+    expect(await screen.findByText("new-a")).toBeInTheDocument();
+
+    await user.click(screen.getByRole("button", { name: "Collapse all" }));
+    expect(screen.queryByText("new-a")).not.toBeInTheDocument();
+    expect(screen.queryByText("new-b")).not.toBeInTheDocument();
+
+    await user.click(screen.getByRole("button", { name: "Expand all" }));
+    expect(await screen.findByText("new-a")).toBeInTheDocument();
+    expect(await screen.findByText("new-b")).toBeInTheDocument();
+  });
+
+  it("the rail filters paths and opens a folded file when selected", async () => {
+    const client = createFakeClient();
+    const user = userEvent.setup();
+    client.http.getDiff.mockResolvedValue({
+      files: [
+        { path: "src/a.ts", additions: 2, deletions: 1 },
+        { path: "src/b.ts", additions: 3, deletions: 0 },
+      ],
+      patches: [
+        { path: "src/a.ts", patch: "@@ -1 +1 @@\n-old-a\n+new-a" },
+        { path: "src/b.ts", patch: "@@ -1 +1 @@\n-old-b\n+new-b" },
+      ],
+      next_cursor: null,
+      has_more: false,
+      total_files: 2,
+    });
+    renderHarness(client, { tab: "diff" });
+
+    const rail = await screen.findByRole("complementary", {
+      name: "Agent Edit Files",
+    });
+    const filter = within(rail).getByRole("searchbox", {
+      name: "Filter Agent Edit Files",
+    });
+    await user.type(filter, "b.ts");
+    expect(
+      within(rail).queryByRole("button", { name: /a\.ts/ }),
+    ).not.toBeInTheDocument();
+    expect(
+      within(rail).getByRole("button", { name: /b\.ts/ }),
+    ).toBeInTheDocument();
+    expect(within(rail).getByText("1/2")).toBeInTheDocument();
+
+    await user.click(
+      screen.getByRole("button", { name: "Toggle diff for src/b.ts" }),
+    );
+    expect(screen.queryByText("new-b")).not.toBeInTheDocument();
+    await user.click(within(rail).getByRole("button", { name: /b\.ts/ }));
+    expect(await screen.findByText("new-b")).toBeInTheDocument();
+    expect(
+      document.querySelector('[data-diff-file-index="1"]'),
+    ).toHaveAttribute("data-active", "true");
+
+    await user.click(
+      within(rail).getByRole("button", { name: /clear filter/i }),
+    );
+    expect(
+      within(rail).getByRole("button", { name: /a\.ts/ }),
+    ).toBeInTheDocument();
+    expect(within(rail).getAllByText("2 files")).toHaveLength(2);
   });
 
   it("the diff drawer confirms affected skipped files and repeats the restore", async () => {
@@ -4465,7 +4603,7 @@ describe("session detail file-change evidence and Open diff", () => {
 
   /** Adapts the shared diff fixture so the focused path is present. */
   function diffIncluding(path: string): PaginatedDiffResponse {
-    const base = diffPage(null);
+    const base = diffPage();
     return {
       ...base,
       files: base.files.map((file) => ({ ...file, path })),
@@ -4658,7 +4796,7 @@ describe("session detail file-change evidence and Open diff", () => {
         },
       }),
     ]);
-    client.http.getDiff.mockResolvedValue(diffPage(null));
+    client.http.getDiff.mockResolvedValue(diffPage());
 
     renderApp(client);
 

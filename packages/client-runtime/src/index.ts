@@ -1,3 +1,4 @@
+export * from "./diff-pages";
 export * from "./host-manager";
 export * from "./http-client";
 export * from "./pty-client";

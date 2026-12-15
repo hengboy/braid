@@ -1,13 +1,16 @@
 import type { DiffFileSummary } from "@braid/protocol-ts";
-import type { CSSProperties } from "react";
+import { X } from "lucide-react";
+import { type CSSProperties, useMemo, useState } from "react";
+import { Badge } from "@/components/ui/badge";
 import { cn } from "@/lib/utils";
 import { FileKindIcon, fileKind } from "./fileIcons";
 
 /**
- * Fixed rail beside the stacked diff. It lists the changed files of the loaded
- * page, marks the file currently in view and reports the whole-diff totals when
- * the host supplied them, while the owning viewer keeps every width decision
- * (the rail only receives the resulting `style`).
+ * Fixed rail beside the stacked diff. It lists every changed file of the whole
+ * diff, filters its own rows by path, marks the file currently in view and
+ * reports the whole-diff totals when the host supplied them, while the owning
+ * viewer keeps every width decision (the rail only receives the resulting
+ * `style`).
  */
 export type AgentFilesRailProps = {
   files: DiffFileSummary[];
@@ -47,11 +50,24 @@ export function AgentFilesRail({
   totalDeletions,
   style,
 }: AgentFilesRailProps) {
+  const [filter, setFilter] = useState("");
   const additions =
     totalAdditions ?? files.reduce((sum, file) => sum + file.additions, 0);
   const deletions =
     totalDeletions ?? files.reduce((sum, file) => sum + file.deletions, 0);
   const count = totalFiles ?? files.length;
+  const query = filter.trim().toLowerCase();
+  // The index a row reports stays the original one, because the diff column is
+  // indexed by the unfiltered list.
+  const rows = useMemo(() => {
+    const indexed = files.map((file, index) => ({ file, index }));
+    if (!query) {
+      return indexed;
+    }
+    return indexed.filter(({ file }) =>
+      file.path.toLowerCase().includes(query),
+    );
+  }, [files, query]);
 
   return (
     <aside
@@ -63,19 +79,53 @@ export function AgentFilesRail({
         <span className="text-xs font-semibold text-foreground">
           Agent Edit Files
         </span>
-        <span className="text-[11px] text-muted-foreground">
-          {loading ? "—" : fileCountLabel(files.length)}
-        </span>
+        <Badge
+          tone="neutral"
+          className="px-1.5 py-0 font-mono text-[11px] tabular-nums"
+        >
+          {loading
+            ? "—"
+            : query
+              ? `${rows.length}/${files.length}`
+              : fileCountLabel(files.length)}
+        </Badge>
       </header>
-      {loading || files.length === 0 ? (
+      <div className="flex items-center gap-1 border-b border-border px-2 py-1">
+        <input
+          type="search"
+          aria-label="Filter Agent Edit Files"
+          placeholder="Filter files…"
+          value={filter}
+          onChange={(event) => setFilter(event.target.value)}
+          className="min-w-0 flex-1 rounded border border-border bg-surface px-1.5 py-0.5 text-xs text-foreground placeholder:text-muted-foreground focus-visible:border-accent focus-visible:outline-none"
+        />
+        {filter ? (
+          <button
+            type="button"
+            aria-label="Clear filter"
+            title="Clear filter"
+            onClick={() => setFilter("")}
+            className="flex size-4 shrink-0 items-center justify-center rounded-sm text-muted-foreground transition-colors hover:bg-surface-muted hover:text-foreground focus-visible:outline-2 focus-visible:outline-offset-1 focus-visible:outline-accent"
+          >
+            <X aria-hidden="true" className="size-3" />
+          </button>
+        ) : null}
+      </div>
+      {loading ? (
         <div className="min-h-0 flex-1 overflow-y-auto px-2 py-1">
-          <p className="text-xs text-muted-foreground">
-            {loading ? "Reading diff…" : "No changed files."}
-          </p>
+          <p className="text-xs text-muted-foreground">Reading diff…</p>
+        </div>
+      ) : files.length === 0 ? (
+        <div className="min-h-0 flex-1 overflow-y-auto px-2 py-1">
+          <p className="text-xs text-muted-foreground">No changed files.</p>
+        </div>
+      ) : rows.length === 0 ? (
+        <div className="min-h-0 flex-1 overflow-y-auto px-2 py-1">
+          <p className="text-xs text-muted-foreground">No matching files.</p>
         </div>
       ) : (
         <ul className="min-h-0 flex-1 overflow-y-auto py-1">
-          {files.map((file, index) => {
+          {rows.map(({ file, index }) => {
             const active = index === activeIndex;
             const directory = directoryName(file.path);
             return (
@@ -87,33 +137,47 @@ export function AgentFilesRail({
                   aria-current={active ? "true" : undefined}
                   onClick={() => onSelect?.(index)}
                   className={cn(
-                    "flex w-full items-center gap-2 px-2 py-1 text-left",
+                    "relative flex w-full items-center gap-2 py-1 pr-2 pl-2.5 text-left transition-colors",
                     active
                       ? "bg-surface-muted text-foreground"
                       : "text-muted-foreground hover:bg-surface-muted/60",
                   )}
                 >
+                  <span
+                    aria-hidden="true"
+                    className={cn(
+                      "absolute inset-y-0.5 left-0 w-0.5 rounded-full",
+                      active ? "bg-accent" : "bg-transparent",
+                    )}
+                  />
                   <FileKindIcon
                     kind={fileKind(file.path)}
                     className="size-3.5 shrink-0"
                   />
                   <span className="flex min-w-0 flex-1 flex-col">
-                    <span className="truncate font-mono text-xs text-foreground">
+                    <span
+                      className={cn(
+                        "truncate font-mono text-xs",
+                        active
+                          ? "font-medium text-foreground"
+                          : "text-foreground/85",
+                      )}
+                    >
                       {baseName(file.path)}
                     </span>
                     {directory ? (
-                      <span className="truncate font-mono text-[11px] text-muted-foreground">
+                      <span className="truncate font-mono text-[11px] text-muted-foreground/80">
                         {directory}
                       </span>
                     ) : null}
                   </span>
                   {file.additions > 0 ? (
-                    <span className="shrink-0 text-[11px] text-success">
+                    <span className="shrink-0 font-mono text-[11px] tabular-nums text-success">
                       +{file.additions}
                     </span>
                   ) : null}
                   {file.deletions > 0 ? (
-                    <span className="shrink-0 text-[11px] text-danger">
+                    <span className="shrink-0 font-mono text-[11px] tabular-nums text-danger">
                       −{file.deletions}
                     </span>
                   ) : null}
@@ -131,7 +195,7 @@ export function AgentFilesRail({
         ) : (
           <>
             <span>{fileCountLabel(count)}</span>
-            <span className="flex items-center gap-1">
+            <span className="flex items-center gap-1 font-mono tabular-nums">
               <span className="text-success">+{additions}</span>
               <span className="text-danger">−{deletions}</span>
             </span>

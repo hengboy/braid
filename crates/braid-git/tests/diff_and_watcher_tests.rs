@@ -129,7 +129,7 @@ async fn checkout(repo: &Repo, id: &str, prefix: &str) -> PathBuf {
 fn diff_request(
     project_root: &Path,
     worktree_path: Option<&Path>,
-    limit: u32,
+    limit: Option<u32>,
     cursor: u64,
 ) -> DiffRequest {
     DiffRequest {
@@ -184,7 +184,7 @@ async fn large_diff_paginates_with_stable_cursors_and_matching_slices() {
     let mut cursor = 0u64;
     for _ in 0..20 {
         let page = service
-            .diff(diff_request(&repo.root, Some(&wt), 5, cursor))
+            .diff(diff_request(&repo.root, Some(&wt), Some(5), cursor))
             .await
             .expect("diff page");
         let has_more = page.has_more;
@@ -225,18 +225,43 @@ async fn large_diff_paginates_with_stable_cursors_and_matching_slices() {
     assert!(changed_lines > 10_000, "diff covers more than 10,000 lines");
 
     let replay = service
-        .diff(diff_request(&repo.root, Some(&wt), 5, cursors[1]))
+        .diff(diff_request(&repo.root, Some(&wt), Some(5), cursors[1]))
         .await
         .expect("replayed page");
     assert_eq!(replay.files, pages[1].files, "cursor is stable");
     assert_eq!(replay.patches, pages[1].patches, "patches are stable");
+}
 
-    let capped = service
-        .diff(diff_request(&repo.root, Some(&wt), 1000, 0))
-        .await
-        .expect("oversized limit is clamped");
-    assert!(!capped.files.is_empty());
-    assert!(capped.files.len() <= 100, "limit stays within 1..=100");
+#[tokio::test]
+async fn unlimited_diff_returns_every_file_without_a_hundred_file_cap() {
+    let repo = large_repo("unlimited", 130, 1);
+    let wt = checkout(&repo, "ws-unlimited", "unlimited").await;
+    append_lines(&wt, 130, 1);
+    let service = GitDiffService::new();
+
+    let mut whole_request = diff_request(&repo.root, Some(&wt), None, 0);
+    whole_request.include_patches = false;
+    let page = service.diff(whole_request).await.expect("whole diff");
+    assert_eq!(page.files.len(), 130, "no file is dropped past one hundred");
+    assert_eq!(page.total_files, Some(130));
+    assert!(!page.has_more, "a whole diff carries no continuation");
+    assert!(page.next_cursor.is_none());
+
+    let mut explicit_page = diff_request(&repo.root, Some(&wt), Some(100), 0);
+    explicit_page.include_patches = false;
+    let first = service.diff(explicit_page).await.expect("explicit page");
+    assert_eq!(first.files.len(), 100, "an explicit limit still pages");
+    assert!(first.has_more);
+    assert_eq!(first.next_cursor.as_deref(), Some("100"));
+
+    let mut oversized = diff_request(&repo.root, Some(&wt), Some(1000), 0);
+    oversized.include_patches = false;
+    let whole = service.diff(oversized).await.expect("oversized limit");
+    assert_eq!(
+        whole.files.len(),
+        130,
+        "an oversized explicit limit is not clamped"
+    );
 }
 
 #[tokio::test]
@@ -247,11 +272,11 @@ async fn diff_totals_cover_the_whole_diff_on_every_page() {
     let service = GitDiffService::new();
 
     let first = service
-        .diff(diff_request(&repo.root, Some(&wt), 5, 0))
+        .diff(diff_request(&repo.root, Some(&wt), Some(5), 0))
         .await
         .expect("first page");
     let second = service
-        .diff(diff_request(&repo.root, Some(&wt), 5, 5))
+        .diff(diff_request(&repo.root, Some(&wt), Some(5), 5))
         .await
         .expect("second page");
 
@@ -282,7 +307,7 @@ async fn summary_only_diff_skips_patches_and_keeps_whole_diff_totals() {
     let wt = checkout(&repo, "ws-summary", "summary").await;
     append_lines(&wt, 12, 2);
     repo.write_at(&wt, "fresh.txt", "alpha\nbeta\n");
-    let mut request = diff_request(&repo.root, Some(&wt), 5, 0);
+    let mut request = diff_request(&repo.root, Some(&wt), Some(5), 0);
     request.include_patches = false;
 
     let page = GitDiffService::new()
@@ -331,7 +356,7 @@ async fn checkpoint_summary_only_diff_skips_patches() {
     .await
     .expect("checkpoint succeeds");
 
-    let mut request = diff_request(&repo.root, None, 100, 0);
+    let mut request = diff_request(&repo.root, None, None, 0);
     request.checkpoint_ref = Some("cp-summary".to_owned());
     request.include_patches = false;
 
@@ -353,7 +378,7 @@ async fn diff_totals_count_untracked_and_deleted_files() {
     repo.write_at(&wt, "fresh.txt", "alpha\nbeta\ngamma\n");
 
     let page = GitDiffService::new()
-        .diff(diff_request(&repo.root, Some(&wt), 100, 0))
+        .diff(diff_request(&repo.root, Some(&wt), None, 0))
         .await
         .expect("mixed diff");
 
@@ -377,7 +402,7 @@ async fn file_path_restricts_the_diff_to_one_file() {
     let wt = checkout(&repo, "ws-onefile", "onefile").await;
     append_lines(&wt, 3, 1000);
     let service = GitDiffService::new();
-    let mut req = diff_request(&repo.root, Some(&wt), 100, 0);
+    let mut req = diff_request(&repo.root, Some(&wt), None, 0);
     req.file_path = Some("f01.txt".to_owned());
 
     let page = service.diff(req).await.expect("single-file diff");
@@ -394,16 +419,16 @@ async fn diff_rejects_injection_values() {
     let service = GitDiffService::new();
 
     for bad in ["-bad.txt", "../secret.txt", "/etc/passwd"] {
-        let mut req = diff_request(&repo.root, Some(&wt), 10, 0);
+        let mut req = diff_request(&repo.root, Some(&wt), Some(10), 0);
         req.file_path = Some(bad.to_owned());
         assert_diff_error(service.diff(req).await, ErrorCode::ValidationFailed);
     }
     for bad in ["", "-main", "bad\nref"] {
-        let mut req = diff_request(&repo.root, Some(&wt), 10, 0);
+        let mut req = diff_request(&repo.root, Some(&wt), Some(10), 0);
         req.base_ref = Some(bad.to_owned());
         assert_diff_error(service.diff(req).await, ErrorCode::ValidationFailed);
     }
-    let mut req = diff_request(&repo.root, Some(&wt), 10, 0);
+    let mut req = diff_request(&repo.root, Some(&wt), Some(10), 0);
     req.base_ref = Some("main".to_owned());
     req.checkpoint_ref = Some("cp-1".to_owned());
     assert_diff_error(service.diff(req).await, ErrorCode::ValidationFailed);
@@ -454,7 +479,7 @@ async fn checkpoint_diff_survives_worktree_removal() {
         "shared project ref remains"
     );
 
-    let mut req = diff_request(&repo.root, None, 100, 0);
+    let mut req = diff_request(&repo.root, None, None, 0);
     req.checkpoint_ref = Some("cp-historical".to_owned());
     let page = GitDiffService::new()
         .diff(req)
@@ -610,7 +635,7 @@ async fn watcher_reports_a_commit_made_inside_an_isolated_worktree() {
         "a commit writes Git metadata under the main repository"
     );
     let page = GitDiffService::new()
-        .diff(diff_request(&repo.root, Some(&wt), 100, 0))
+        .diff(diff_request(&repo.root, Some(&wt), None, 0))
         .await
         .expect("diff the worktree");
     assert_eq!(

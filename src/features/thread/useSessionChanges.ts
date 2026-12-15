@@ -2,6 +2,7 @@ import {
   type BraidStoreApi,
   type DiffQueryParams,
   diffKeys,
+  iterateDiffPages,
 } from "@braid/client-runtime";
 import type { PaginatedDiffResponse, Workspace } from "@braid/protocol-ts";
 import {
@@ -138,42 +139,39 @@ export function useSessionChanges({
         if (!getDiff) {
           throw new Error("This host does not expose diffs.");
         }
-        let response = await getDiff(projectId, {
-          workspace_id: workspaceId,
-          limit: PAGE_LIMIT,
-          include_patches: false,
-        });
-        // The host totals the whole diff on every page, so one page suffices
-        // even past the page-following bound. An older host omits them.
-        if (typeof response.total_files === "number") {
-          return {
-            files: response.total_files,
-            additions: response.total_additions ?? 0,
-            deletions: response.total_deletions ?? 0,
-          };
-        }
         let files = 0;
         let additions = 0;
         let deletions = 0;
-        let cursor: string | undefined;
-        // The first page is already in hand, so it spends one of the
-        // MAX_PAGES requests and the loop may follow at most MAX_PAGES - 1.
-        for (let page = 0; page < MAX_PAGES; page += 1) {
-          files += response.files.length;
-          for (const file of response.files) {
+        let first = true;
+        const pages = iterateDiffPages(
+          getDiff,
+          projectId,
+          { workspace_id: workspaceId },
+          {
+            limit: PAGE_LIMIT,
+            include_patches: false,
+            maxPages: MAX_PAGES,
+          },
+        );
+        for await (const page of pages) {
+          // The host totals the whole diff on every page, so one page suffices
+          // even past the page-following bound. An older host omits them, so
+          // only that host spends the remaining page budget.
+          if (first) {
+            first = false;
+            if (typeof page.total_files === "number") {
+              return {
+                files: page.total_files,
+                additions: page.total_additions ?? 0,
+                deletions: page.total_deletions ?? 0,
+              };
+            }
+          }
+          files += page.files.length;
+          for (const file of page.files) {
             additions += file.additions;
             deletions += file.deletions;
           }
-          cursor = response.next_cursor ?? undefined;
-          if (!response.has_more || !cursor || page + 1 >= MAX_PAGES) {
-            break;
-          }
-          response = await getDiff(projectId, {
-            workspace_id: workspaceId,
-            limit: PAGE_LIMIT,
-            cursor,
-            include_patches: false,
-          });
         }
         return { files, additions, deletions };
       },

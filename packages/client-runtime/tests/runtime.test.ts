@@ -30,7 +30,7 @@ import type {
   UsageSummary,
 } from "@braid/protocol-ts";
 import { beforeEach, describe, expect, it, vi } from "vitest";
-import { HttpClient } from "../src/http-client";
+import { type DiffQueryParams, HttpClient } from "../src/http-client";
 import { PtyClient } from "../src/pty-client";
 import { diffKeys, projectKeys, threadKeys, turnKeys } from "../src/queries";
 import {
@@ -1910,6 +1910,7 @@ import type {
   QuickActionsResponse,
   Workspace,
 } from "@braid/protocol-ts";
+import { collectAllDiffPages, iterateDiffPages } from "../src/diff-pages";
 import * as clientIndex from "../src/index";
 import * as clientQueries from "../src/queries";
 
@@ -5783,5 +5784,177 @@ describe("batched applyEvents", () => {
 
     unsubResync();
     unsubState();
+  });
+});
+
+describe("diff page walker", () => {
+  function page(
+    overrides: Partial<PaginatedDiffResponse> = {},
+  ): PaginatedDiffResponse {
+    return {
+      files: [],
+      patches: [],
+      has_more: false,
+      next_cursor: null,
+      ...overrides,
+    };
+  }
+
+  // REQ-007/AC-019: a host that answers the whole diff is read in one request
+  // and receives no cursor or limit the caller never asked for.
+  it("iterates_a_whole_diff_in_one_request", async () => {
+    const getDiff = vi.fn(async () =>
+      page({
+        files: [{ path: "src/a.ts", additions: 2, deletions: 1 }],
+        patches: [{ path: "src/a.ts", patch: "@@" }],
+        total_files: 1,
+      }),
+    );
+    const seen: PaginatedDiffResponse[] = [];
+    for await (const response of iterateDiffPages(getDiff, "p1", {
+      workspace_id: "ws1",
+    })) {
+      seen.push(response);
+    }
+
+    expect(seen).toHaveLength(1);
+    expect(getDiff).toHaveBeenCalledTimes(1);
+    expect(getDiff).toHaveBeenCalledWith("p1", { workspace_id: "ws1" });
+  });
+
+  // An older host pages; the walker follows every cursor in order and stops at
+  // the bound instead of trusting a host that always claims more.
+  it("iterates_follows_cursors_up_to_the_page_bound", async () => {
+    const getDiff = vi.fn(
+      async (_projectId: string, params?: DiffQueryParams) =>
+        page({
+          files: [
+            {
+              path: `f${params?.cursor ?? "0"}.ts`,
+              additions: 1,
+              deletions: 0,
+            },
+          ],
+          has_more: true,
+          next_cursor: String(Number(params?.cursor ?? 0) + 1),
+        }),
+    );
+
+    const cursors: (string | undefined)[] = [];
+    const responses: PaginatedDiffResponse[] = [];
+    for await (const response of iterateDiffPages(
+      getDiff,
+      "p1",
+      { workspace_id: "ws1" },
+      { limit: 2, include_patches: false, maxPages: 3 },
+    )) {
+      responses.push(response);
+      cursors.push(
+        getDiff.mock.calls[getDiff.mock.calls.length - 1]?.[1]?.cursor,
+      );
+    }
+
+    expect(responses).toHaveLength(3);
+    expect(getDiff).toHaveBeenCalledTimes(3);
+    expect(cursors).toEqual([undefined, "1", "2"]);
+    expect(getDiff).toHaveBeenCalledWith("p1", {
+      workspace_id: "ws1",
+      limit: 2,
+      include_patches: false,
+    });
+  });
+
+  it("iterates_abandons_an_aborted_walk", async () => {
+    const getDiff = vi.fn(async () => page());
+    const controller = new AbortController();
+    controller.abort();
+
+    const seen: PaginatedDiffResponse[] = [];
+    for await (const response of iterateDiffPages(
+      getDiff,
+      "p1",
+      {},
+      { signal: controller.signal },
+    )) {
+      seen.push(response);
+    }
+
+    expect(seen).toEqual([]);
+    expect(getDiff).not.toHaveBeenCalled();
+  });
+
+  // A paged host that repeats a path must not duplicate a review row.
+  it("collect_merges_pages_by_path_in_arrival_order", async () => {
+    const getDiff = vi
+      .fn()
+      .mockResolvedValueOnce(
+        page({
+          files: [
+            { path: "a.ts", additions: 1, deletions: 0 },
+            { path: "b.ts", additions: 2, deletions: 1 },
+          ],
+          patches: [{ path: "a.ts", patch: "@@ a" }],
+          has_more: true,
+          next_cursor: "2",
+          total_files: 3,
+          total_additions: 4,
+          total_deletions: 2,
+        }),
+      )
+      .mockResolvedValueOnce(
+        page({
+          files: [
+            { path: "b.ts", additions: 2, deletions: 1 },
+            { path: "c.ts", additions: 1, deletions: 1 },
+          ],
+          patches: [
+            { path: "b.ts", patch: "@@ b" },
+            { path: "c.ts", patch: "@@ c" },
+          ],
+        }),
+      );
+
+    const collected = await collectAllDiffPages(getDiff, "p1", {
+      workspace_id: "ws1",
+    });
+
+    expect(collected.files.map((file) => file.path)).toEqual([
+      "a.ts",
+      "b.ts",
+      "c.ts",
+    ]);
+    expect(collected.patches.map((patch) => patch.path)).toEqual([
+      "a.ts",
+      "b.ts",
+      "c.ts",
+    ]);
+    expect(collected.totalFiles).toBe(3);
+    expect(collected.totalAdditions).toBe(4);
+    expect(collected.totalDeletions).toBe(2);
+    expect(collected.pages).toBe(2);
+    expect(collected.truncated).toBe(false);
+    expect(getDiff).toHaveBeenCalledTimes(2);
+  });
+
+  it("collect_reports_a_walk_stopped_by_the_page_bound", async () => {
+    const getDiff = vi.fn(async () =>
+      page({
+        files: [{ path: "a.ts", additions: 1, deletions: 0 }],
+        has_more: true,
+        next_cursor: "1",
+      }),
+    );
+
+    const collected = await collectAllDiffPages(
+      getDiff,
+      "p1",
+      { workspace_id: "ws1" },
+      { maxPages: 2 },
+    );
+
+    expect(collected.pages).toBe(2);
+    expect(collected.truncated).toBe(true);
+    expect(collected.files.map((file) => file.path)).toEqual(["a.ts"]);
+    expect(getDiff).toHaveBeenCalledTimes(2);
   });
 });
