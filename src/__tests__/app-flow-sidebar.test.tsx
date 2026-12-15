@@ -1697,8 +1697,9 @@ describe("Step 8 arrangement handlers at App level", () => {
       stored?.threads.find((item) => item.thread_id === "arrange-one")
         ?.pinned_at,
     ).toBe(5);
-    expect(within(scroller).getByText("Arrange one")).toBeInTheDocument();
-    const pinnedRow = within(scroller)
+    const pinned = within(sidebar).getByRole("region", { name: "Pinned" });
+    expect(within(pinned).getByText("Arrange one")).toBeInTheDocument();
+    const pinnedRow = within(pinned)
       .getByText("Arrange one")
       .closest("[data-thread-card]") as HTMLElement;
     expect(pinnedRow).toHaveAttribute("data-pinned", "true");

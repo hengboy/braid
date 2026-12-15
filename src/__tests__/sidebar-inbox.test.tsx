@@ -1197,7 +1197,7 @@ describe("project-grouped sidebar search and filter", () => {
     projectsByThread.set("proj-a", ["thread-a"]);
 
     renderApp(client);
-    await sidebar();
+    const aside = await sidebar();
     const fixed = toolbar();
     const scroller = listScroller();
     expect(fixed).toHaveAttribute("data-fixed", "true");
@@ -1207,8 +1207,11 @@ describe("project-grouped sidebar search and filter", () => {
     ).toBeInTheDocument();
     expect(within(fixed).queryByRole("searchbox")).toBeNull();
     expect(
-      within(fixed).getByRole("button", { name: "Project filter" }),
+      within(aside).getByRole("button", { name: "Project filter" }),
     ).toBeInTheDocument();
+    expect(
+      within(scroller).queryByRole("button", { name: "Project filter" }),
+    ).toBeNull();
     expect(
       screen.getByRole("button", { name: "Search threads" }),
     ).toBeInTheDocument();
@@ -1678,10 +1681,18 @@ describe("project groups, sections and row interactions", () => {
     renderApp(client);
     await waitFor(() => expect(card("alpha-pinned")).not.toBeNull());
 
-    // Pinned is one fixed cross-project section at the top of the scroller.
+    // Pinned is one fixed cross-project section outside the scroller, above
+    // the Projects heading row.
     const pinned = section("Pinned");
     expect(pinned).toHaveAttribute("data-inbox-section", "pinned");
-    expect(listScroller().firstElementChild).toBe(pinned);
+    expect(listScroller()).not.toContainElement(pinned);
+    const projectsHeading = within(await sidebar()).getByRole("heading", {
+      name: "Projects",
+    });
+    expect(
+      pinned.compareDocumentPosition(projectsHeading) &
+        Node.DOCUMENT_POSITION_FOLLOWING,
+    ).toBeTruthy();
     expect(
       [...pinned.querySelectorAll("[data-thread-card]")].map((row) =>
         row.getAttribute("data-thread-id"),
@@ -2985,7 +2996,9 @@ describe("project groups, sections and row interactions", () => {
       expect(dispatched(client, "thread_pin")).toHaveLength(1),
     );
     await waitFor(() => expect(screen.queryByRole("menu")).toBeNull());
-    expect(within(listScroller()).getByText("row")).toBeInTheDocument();
+    expect(
+      within(screen.getByRole("region", { name: "Pinned" })).getByText("row"),
+    ).toBeInTheDocument();
 
     fireEvent.mouseEnter(card("row"));
     await user.click(
@@ -3267,8 +3280,7 @@ describe("sidebar project navigation polish", () => {
     client.http.listProjects.mockResolvedValue([project("proj-a", "Alpha")]);
 
     renderApp(client);
-    const bar = toolbar();
-    const add = within(bar).getByRole("button", {
+    const add = within(await sidebar()).getByRole("button", {
       name: "Add project",
     });
     const icon = add.querySelector("svg");
@@ -3354,9 +3366,11 @@ describe("overscroll containment", () => {
   });
 
   it("stops the thread list panes from bouncing at their edges", () => {
+    // The project list, the bounded Pinned block and the Archived list each
+    // own one scroll pane.
     expect(
       THREAD_LIST_SOURCE.match(/overflow-y-auto overscroll-y-none/g),
-    ).toHaveLength(2);
+    ).toHaveLength(3);
   });
 });
 

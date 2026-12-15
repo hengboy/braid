@@ -10,6 +10,7 @@ import { ChevronDown, ChevronRight, SquarePen } from "lucide-react";
 import {
   type DragEvent,
   type MouseEvent,
+  type ReactNode,
   useEffect,
   useMemo,
   useState,
@@ -89,6 +90,8 @@ export type ThreadListColumnProps = {
   hideHeading?: boolean;
   /** Hides the active thread list while keeping Archived and search. */
   projectsCollapsed?: boolean;
+  /** Heading row placed between the Pinned block and the project list. */
+  projectsHeading?: ReactNode;
   /** Threads of the hidden "No Project" space. */
   noProjectThreads?: Thread[];
   /** The hidden scratch project, supplying copy values for its rows. */
@@ -170,8 +173,9 @@ function SectionHeader({ title, count, dot }: SectionHeaderProps) {
 
 /**
  * Sidebar thread list. Pinned conversations of every project leave their group
- * for one fixed Pinned section at the top, newest pin first. Remaining active
- * conversations are grouped under collapsible project headers (with No Project
+ * for one fixed Pinned section outside the scroll area, above the projects
+ * heading, newest pin first. Remaining active conversations are grouped under
+ * collapsible project headers (with No Project
  * last only when non-empty) and ordered newest-first within each group.
  * In-flight conversations and the conversations a host restart interrupted
  * leave their project for one Working section below the groups, newest first
@@ -204,6 +208,7 @@ export function ThreadListColumn({
   collapsedProjectIds,
   onToggleProjectCollapsed,
   projectsCollapsed = false,
+  projectsHeading,
   noProjectThreads,
   noProjectProject,
   archivedThreads,
@@ -539,22 +544,18 @@ export function ThreadListColumn({
       aria-label="Threads"
       className="flex min-h-0 w-full flex-1 flex-col gap-1.5"
     >
-      <div
-        data-testid="thread-list-scroll"
-        data-scroll="true"
-        className="flex min-h-0 flex-1 flex-col gap-1.5 overflow-y-auto overscroll-y-none pr-0.5"
-      >
-        {projectGroups.pinned.length === 0 ? null : (
-          <section
-            aria-label="Pinned"
-            data-inbox-section="pinned"
-            className="flex flex-col gap-1.5"
-          >
-            <SectionHeader
-              title="Pinned"
-              count={projectGroups.pinned.length}
-              dot={highestPriorityDot(projectGroups.pinned)}
-            />
+      {projectGroups.pinned.length === 0 ? null : (
+        <section
+          aria-label="Pinned"
+          data-inbox-section="pinned"
+          className="flex shrink-0 flex-col gap-1.5"
+        >
+          <SectionHeader
+            title="Pinned"
+            count={projectGroups.pinned.length}
+            dot={highestPriorityDot(projectGroups.pinned)}
+          />
+          <div className="flex max-h-[45vh] flex-col gap-1.5 overflow-y-auto overscroll-y-none pr-0.5">
             {projectGroups.pinned.map((thread) =>
               renderThreadRow(
                 thread,
@@ -562,8 +563,15 @@ export function ThreadListColumn({
                 projectGroups.pinned,
               ),
             )}
-          </section>
-        )}
+          </div>
+        </section>
+      )}
+      {projectsCollapsed ? null : projectsHeading}
+      <div
+        data-testid="thread-list-scroll"
+        data-scroll="true"
+        className="flex min-h-0 flex-1 flex-col gap-1.5 overflow-y-auto overscroll-y-none pr-0.5"
+      >
         {projectsCollapsed ? null : (
           <div id="sidebar-threads-list" className="flex flex-col gap-2">
             {projectGroups.groups.length === 0 ? (

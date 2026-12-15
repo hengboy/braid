@@ -1826,6 +1826,45 @@ export function App({ client, manager }: AppProps) {
 
   const updateCenter = useUpdateCenter(client, descriptor);
 
+  const projectsHeading = (
+    <div className="flex shrink-0 items-center gap-1">
+      <h2 className="min-w-0 flex-1 truncate px-2 text-[0.65rem] font-semibold tracking-widest text-muted-foreground uppercase">
+        Projects
+      </h2>
+      <SidebarProjectFilter
+        projects={knownProjects}
+        selectedProjectIds={filterProjectIds}
+        showNoProject={threads.some(
+          (thread) => thread.project_id === NO_PROJECT_ID,
+        )}
+        noProjectLabel={noProjectProject?.name ?? "No Project"}
+        onSelectionChange={setFilterProjectIds}
+        onAddProject={() => setNewProjectOpen(true)}
+        onCreateThread={(projectId) =>
+          void newThreadForProject(projectId, "auto")
+        }
+        onOpenProjectSettings={openProjectSettings}
+        onRevealProject={(project) => void revealProjectInFileManager(project)}
+        onDeleteProject={requestProjectDelete}
+        showRevealInFinder={
+          platformMode === "tauri" && descriptor?.kind !== "remote_headless"
+        }
+        hosts={desktopHosts ? managedHosts : []}
+        activeHostId={desktopHosts?.activeHostId?.() ?? client.hostId}
+        onSelectHost={(hostId) => desktopHosts?.selectHost?.(hostId)}
+      />
+      <button
+        type="button"
+        aria-label="Add project"
+        title="Add project"
+        onClick={() => setNewProjectOpen(true)}
+        className="inline-flex size-7 shrink-0 items-center justify-center rounded-sm text-muted-foreground transition-colors hover:bg-surface-muted hover:text-foreground focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-focus"
+      >
+        <FolderPlus aria-hidden="true" className="size-3.5" />
+      </button>
+    </div>
+  );
+
   const sidebarBody = (
     <aside
       aria-label="Projects"
@@ -1871,44 +1910,6 @@ export function App({ client, manager }: AppProps) {
           <SquarePen aria-hidden="true" className="size-3.5 shrink-0" />
           New Thread
         </Button>
-        <div className="flex shrink-0 items-center gap-1">
-          <h2 className="min-w-0 flex-1 truncate px-1 text-[0.65rem] font-semibold tracking-widest text-muted-foreground uppercase">
-            Projects
-          </h2>
-          <SidebarProjectFilter
-            projects={knownProjects}
-            selectedProjectIds={filterProjectIds}
-            showNoProject={threads.some(
-              (thread) => thread.project_id === NO_PROJECT_ID,
-            )}
-            noProjectLabel={noProjectProject?.name ?? "No Project"}
-            onSelectionChange={setFilterProjectIds}
-            onAddProject={() => setNewProjectOpen(true)}
-            onCreateThread={(projectId) =>
-              void newThreadForProject(projectId, "auto")
-            }
-            onOpenProjectSettings={openProjectSettings}
-            onRevealProject={(project) =>
-              void revealProjectInFileManager(project)
-            }
-            onDeleteProject={requestProjectDelete}
-            showRevealInFinder={
-              platformMode === "tauri" && descriptor?.kind !== "remote_headless"
-            }
-            hosts={desktopHosts ? managedHosts : []}
-            activeHostId={desktopHosts?.activeHostId?.() ?? client.hostId}
-            onSelectHost={(hostId) => desktopHosts?.selectHost?.(hostId)}
-          />
-          <button
-            type="button"
-            aria-label="Add project"
-            title="Add project"
-            onClick={() => setNewProjectOpen(true)}
-            className="inline-flex size-7 shrink-0 items-center justify-center rounded-sm text-muted-foreground transition-colors hover:bg-surface-muted hover:text-foreground focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-focus"
-          >
-            <FolderPlus aria-hidden="true" className="size-3.5" />
-          </button>
-        </div>
       </div>
       <div className="flex min-h-0 flex-1 flex-col">
         <ProjectSidebar
@@ -1935,6 +1936,7 @@ export function App({ client, manager }: AppProps) {
           }
           collapsedProjectIds={collapsedProjectIds}
           onToggleProjectCollapsed={toggleProjectCollapsed}
+          projectsHeading={projectsHeading}
           onCreateProject={createProject}
           onAddProject={() => setNewProjectOpen(true)}
           mode={platformMode}

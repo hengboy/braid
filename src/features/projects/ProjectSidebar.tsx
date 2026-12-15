@@ -9,7 +9,7 @@ import type {
   Workspace,
 } from "@braid/protocol-ts";
 import { FolderPlus } from "lucide-react";
-import { type FormEvent, useEffect, useState } from "react";
+import { type FormEvent, type ReactNode, useEffect, useState } from "react";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
 import { failureOr } from "@/lib/errors";
@@ -77,6 +77,8 @@ export type ProjectSidebarProps = {
   onRevealProject?: (project: Project) => void;
   collapsedProjectIds?: Record<string, boolean>;
   onToggleProjectCollapsed?: (projectId: string, collapsed: boolean) => void;
+  /** Heading row placed between the Pinned block and the project list. */
+  projectsHeading?: ReactNode;
   onArchiveThread?: (threadId: string) => void;
   onUnarchiveThread?: (threadId: string) => void;
   onRenameThread?: (threadId: string, title: string) => void;
@@ -123,6 +125,7 @@ export function ProjectSidebar({
   onRevealProject,
   collapsedProjectIds,
   onToggleProjectCollapsed,
+  projectsHeading,
   onArchiveThread,
   onUnarchiveThread,
   onRenameThread,
@@ -315,6 +318,7 @@ export function ProjectSidebar({
         showRevealInFinder={mode === "tauri" && hostKind !== "remote_headless"}
         collapsedProjectIds={collapsedProjectIds}
         onToggleProjectCollapsed={onToggleProjectCollapsed}
+        projectsHeading={projectsHeading}
         noProjectThreads={noProjectThreads}
         noProjectProject={noProjectProject}
         archivedThreads={archivedThreads}
