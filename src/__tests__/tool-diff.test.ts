@@ -1,6 +1,9 @@
 import type { ToolCallProgress } from "@braid/protocol-ts";
 import { describe, expect, it } from "vitest";
-import { aggregateChangedFiles } from "@/components/agentic/tool-diff";
+import {
+  aggregateAttributedChangedFiles,
+  aggregateChangedFiles,
+} from "@/components/agentic/tool-diff";
 
 function fileChangeTool(path: string): ToolCallProgress {
   return {
@@ -44,6 +47,21 @@ describe("aggregateChangedFiles", () => {
     ]);
   });
 
+  it("falls back to the project root when the worktree path no longer matches", () => {
+    const files = aggregateChangedFiles(
+      [
+        fileChangeTool("/repo/src/app.ts"),
+        fileChangeTool("/work/braid/src/lib.ts"),
+      ],
+      ["/stale-worktree", "/repo", "/work/braid"],
+    );
+
+    expect(files.map((file) => file.path)).toEqual([
+      "src/app.ts",
+      "src/lib.ts",
+    ]);
+  });
+
   it("keeps absolute paths when the workspace root is unknown", () => {
     const files = aggregateChangedFiles(
       [fileChangeTool("/tmp/scratch.ts"), fileChangeTool("src/lib.ts")],
@@ -54,5 +72,30 @@ describe("aggregateChangedFiles", () => {
       "/tmp/scratch.ts",
       "src/lib.ts",
     ]);
+  });
+
+  it("treats an empty root list as an unknown workspace", () => {
+    const files = aggregateChangedFiles(
+      [fileChangeTool("/tmp/scratch.ts")],
+      [],
+    );
+
+    expect(files.map((file) => file.path)).toEqual(["/tmp/scratch.ts"]);
+  });
+});
+
+describe("aggregateAttributedChangedFiles", () => {
+  it("keeps per-contributor stats for one file", () => {
+    const files = aggregateAttributedChangedFiles(
+      [fileChangeTool("/repo/src/app.ts"), fileChangeTool("/repo/src/app.ts")],
+      ["/repo"],
+      { kind: "main", label: "Main", turnOrdinal: 2 },
+    );
+
+    expect(files).toHaveLength(1);
+    expect(files[0]?.contributors).toHaveLength(1);
+    expect(files[0]?.contributors[0]?.editCount).toBe(2);
+    expect(files[0]?.contributors[0]?.turnOrdinal).toBe(2);
+    expect(files[0]?.editCount).toBe(2);
   });
 });

@@ -1702,6 +1702,8 @@ async fn turn_persists_enriched_tool_evidence_and_bounds_large_input() {
                         additions: Some(2),
                         deletions: Some(1),
                         diff: Some("+new\n-old".to_owned()),
+                        is_new: None,
+                        edit_count: None,
                     }],
                     ..Default::default()
                 }),
@@ -1926,6 +1928,7 @@ async fn startup_reconciliation_closes_nonterminal_subagent_runs() {
         capabilities: child_capabilities(false, false),
         item_count: 0,
         last_sequence: 0,
+        changed_files: Vec::new(),
     };
     seed_running_child_run(&rig.storage, &run).await;
 

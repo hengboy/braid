@@ -5,6 +5,7 @@ import type {
   AttachmentInfo,
   CheckpointRestoreResult,
   RestoreMode,
+  SubagentItem,
   SubagentSummary,
   ToolCallProgress,
   Turn,
@@ -13,19 +14,30 @@ import type {
 } from "@braid/protocol-ts";
 import { useVirtualizer } from "@tanstack/react-virtual";
 import { GitFork, Minimize2 } from "lucide-react";
-import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import {
+  type ReactNode,
+  useCallback,
+  useEffect,
+  useMemo,
+  useRef,
+  useState,
+} from "react";
 import {
   ApprovalCard,
   approvalFailureMessage,
 } from "@/components/agentic/approval-card";
 import { BlobOutput } from "@/components/agentic/blob-output";
 import { ChangedFilesSummaryCard } from "@/components/agentic/changed-files-summary";
+import { splitCompletionReport } from "@/components/agentic/completion-report";
 import { FilePreviewProvider } from "@/components/agentic/file-preview";
-import { MessageBubble } from "@/components/agentic/message-bubble";
+import {
+  formatMessageTime,
+  MessageBubble,
+} from "@/components/agentic/message-bubble";
 import type { OpenFileHandler } from "@/components/agentic/open-file";
 import { SubagentDelegationRow } from "@/components/agentic/subagent-delegation-row";
+import { formatElapsed } from "@/components/agentic/subagent-row";
 import { ThoughtRow } from "@/components/agentic/thought-row";
-import { aggregateChangedFiles } from "@/components/agentic/tool-diff";
 import {
   UserInputAnsweredRow,
   UserInputPendingRow,
@@ -35,6 +47,11 @@ import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import { Dialog } from "@/components/ui/dialog";
 import { cn } from "@/lib/utils";
+import {
+  buildSessionChangedFilesIndex,
+  finalCompletedTurn,
+  turnChangedFiles,
+} from "./session-changes";
 import {
   buildHotTurnSegments,
   buildPersistedTurnSegments,
@@ -74,6 +91,10 @@ export type VirtualTimelineProps = {
   activities?: Activity[];
   /** Child subagent runs launched by this thread. */
   subagents?: SubagentSummary[];
+  /** Ordered child evidence already read for each run, used to fill a live projection. */
+  subagentItemsByRun?: Record<string, SubagentItem[]>;
+  /** Project checkout root, the fallback when the worktree path no longer exists. */
+  projectRootPath?: string | null;
   /** Opens a child subagent run trace in the right-pane tab. */
   onOpenSubagent?: (subagentId: string) => void;
   /** Focuses the sticky pending question panel above the composer. */
@@ -685,6 +706,8 @@ export function VirtualTimeline({
   workspaceExclusive = false,
   activities = [],
   subagents = [],
+  subagentItemsByRun = {},
+  projectRootPath = null,
   onOpenSubagent,
   onFocusPendingQuestion,
   onOpenDiff,
@@ -716,6 +739,30 @@ export function VirtualTimeline({
   const [approvalErrors, setApprovalErrors] = useState<Record<string, string>>(
     {},
   );
+  /** The changed-files card's subagent filter, focused from the delivery header. */
+  const [changedFilesFocus, setChangedFilesFocus] = useState<{
+    turnId: string;
+    seq: number;
+  }>({ turnId: "", seq: 0 });
+  const workspaceRoots = useMemo(
+    () =>
+      [workspace?.worktree_path, projectRootPath].filter(
+        (root): root is string =>
+          typeof root === "string" && root.trim() !== "",
+      ),
+    [workspace?.worktree_path, projectRootPath],
+  );
+  const changedFilesIndex = useMemo(
+    () =>
+      buildSessionChangedFilesIndex({
+        turns,
+        subagents,
+        subagentItemsByRun,
+        workspaceRoots,
+      }),
+    [turns, subagents, subagentItemsByRun, workspaceRoots],
+  );
+  const finalTurn = useMemo(() => finalCompletedTurn(turns), [turns]);
   const workspaceStatus = workspace?.status ?? "active";
   // Restoring files rewrites the checkout, so it needs an exclusive active
   // worktree: a shared, main, inactive or non-Git workspace stays read-only for
@@ -991,6 +1038,18 @@ export function VirtualTimeline({
       liveKey?: string;
       /** The turn's user prompt, used to name a saved reply. */
       promptText?: string | null;
+      /** Unified delivery card facts for the turn's final answer. */
+      completionMeta?: {
+        durationLabel: string | null;
+        finishedLabel: string | null;
+        subagentCount: number;
+        editedSubagentCount: number;
+        changedFileCount: number;
+      };
+      /** Content pinned under the final answer's completion report. */
+      completionFooter?: ReactNode;
+      /** Focuses the changed-files card's subagent filter. */
+      onFocusChangedFiles?: () => void;
     },
   ) => {
     const openDiffPath = onOpenDiff
@@ -1021,6 +1080,15 @@ export function VirtualTimeline({
                 : segment.timestamp
             }
             blobSha256={segment.isFinal ? options.finalBlobSha256 : null}
+            completionMeta={
+              segment.isFinal ? options.completionMeta : undefined
+            }
+            completionFooter={
+              segment.isFinal ? options.completionFooter : undefined
+            }
+            onFocusChangedFiles={
+              segment.isFinal ? options.onFocusChangedFiles : undefined
+            }
             getBlob={onGetBlob ?? unavailableBlob}
             onOpenDiff={openDiffPath}
             onOpenFile={onOpenFile}
@@ -1106,10 +1174,70 @@ export function VirtualTimeline({
     const hasAssistantTextSegment = segments.some(
       (segment) => segment.kind === "assistant_text",
     );
-    const changedFiles =
-      !isLiveTurn && turn.status !== "running"
-        ? aggregateChangedFiles(turn.tool_calls, workspace?.worktree_path)
-        : [];
+    const turnFiles = isLiveTurn
+      ? []
+      : turnChangedFiles(changedFilesIndex, turn.turn_id);
+    const isFinalTurn = finalTurn?.turn_id === turn.turn_id;
+    const turnPaths = new Set(turnFiles.map((file) => file.path));
+    const sessionFiles =
+      isFinalTurn &&
+      changedFilesIndex.session.some((file) => !turnPaths.has(file.path))
+        ? changedFilesIndex.session
+        : null;
+    const turnChildren = subagents.filter(
+      (run) => run.parent_turn_id === turn.turn_id,
+    );
+    const editedChildren = turnChildren.filter(
+      (run) => (run.changed_files?.length ?? 0) > 0,
+    );
+    const finalTextSegment = segments.find(
+      (segment) => segment.kind === "assistant_text" && segment.isFinal,
+    );
+    const hasReport =
+      finalTextSegment?.kind === "assistant_text" &&
+      splitCompletionReport(finalTextSegment.text).report !== null;
+    const showChangedFiles =
+      !isLiveTurn &&
+      turn.status !== "running" &&
+      (turnFiles.length > 0 || Boolean(sessionFiles?.length));
+    const embedChangedFiles = showChangedFiles && hasReport;
+    const changedFilesCard = showChangedFiles ? (
+      <ChangedFilesSummaryCard
+        files={turnFiles}
+        sessionFiles={sessionFiles}
+        subagents={turnChildren}
+        defaultScope={
+          turnFiles.length === 0 && (sessionFiles?.length ?? 0) > 0
+            ? "session"
+            : "turn"
+        }
+        embed={embedChangedFiles}
+        onOpenDiff={onOpenDiff}
+        onOpenSubagent={onOpenSubagent}
+        focusRequest={
+          changedFilesFocus.turnId === turn.turn_id
+            ? changedFilesFocus.seq
+            : undefined
+        }
+      />
+    ) : null;
+    const completionFooter = embedChangedFiles ? changedFilesCard : undefined;
+    const completionMeta = {
+      durationLabel:
+        turn.started_at != null
+          ? formatElapsed(turn.started_at, turn.finished_at)
+          : null,
+      finishedLabel: formatMessageTime(turn.finished_at ?? turn.started_at),
+      subagentCount: turnChildren.length,
+      editedSubagentCount: editedChildren.length,
+      changedFileCount:
+        turnFiles.length > 0 ? turnFiles.length : (sessionFiles?.length ?? 0),
+    };
+    const focusChangedFiles = () =>
+      setChangedFilesFocus((current) => ({
+        turnId: turn.turn_id,
+        seq: current.seq + 1,
+      }));
     // The checkpoint restore entry stays in one muted action row instead of
     // adding another card to the turn.
     const checkpointEntry =
@@ -1144,6 +1272,9 @@ export function VirtualTimeline({
                 finalTimestamp: turn.finished_at ?? turn.started_at,
                 finalBlobSha256: turn.assistant_blob_sha256,
                 promptText: turn.user_message.text,
+                completionMeta,
+                completionFooter,
+                onFocusChangedFiles: focusChangedFiles,
               }),
             )}
           </div>
@@ -1168,12 +1299,7 @@ export function VirtualTimeline({
             onOpenBlob={onOpenBlob}
           />
         ) : null}
-        {changedFiles.length > 0 ? (
-          <ChangedFilesSummaryCard
-            files={changedFiles}
-            onOpenDiff={onOpenDiff}
-          />
-        ) : null}
+        {changedFilesCard && !embedChangedFiles ? changedFilesCard : null}
         {otherActivities.length > 0 ? (
           <div className="flex flex-col gap-1.5">
             {otherActivities.map((activity) => (

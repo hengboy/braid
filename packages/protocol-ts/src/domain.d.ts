@@ -240,7 +240,11 @@ export type SubagentItemKind = "user" | "message" | "reasoning" | "tool" | "unkn
 /**
  * One provider-native subagent run attached to a parent thread and turn.
  */
-export type SubagentRun = { subagent_id: string, thread_id: string, parent_turn_id?: string | null, parent_tool_call_id?: string | null, provider: string, model: string, title: string, prompt: string, status: SubagentStatus, progress?: string | null, result_preview?: string | null, error_code?: string | null, started_at: number, finished_at?: number | null, capabilities: SubagentCapabilities, item_count: number, last_sequence: number, };
+export type SubagentRun = { subagent_id: string, thread_id: string, parent_turn_id?: string | null, parent_tool_call_id?: string | null, provider: string, model: string, title: string, prompt: string, status: SubagentStatus, progress?: string | null, result_preview?: string | null, error_code?: string | null, started_at: number, finished_at?: number | null, capabilities: SubagentCapabilities, item_count: number, last_sequence: number, 
+/**
+ * Files the child run wrote, projected by the host on completion.
+ */
+changed_files?: Array<ToolFileChange>, };
 
 /**
  * Lifecycle of one provider-native subagent run.
@@ -250,7 +254,13 @@ export type SubagentStatus = "running" | "completed" | "failed" | "cancelled" | 
 /**
  * The bounded run summary carried by a parent thread snapshot.
  */
-export type SubagentSummary = { subagent_id: string, thread_id: string, parent_turn_id?: string | null, parent_tool_call_id?: string | null, provider: string, model: string, title: string, prompt?: string | null, status: SubagentStatus, progress?: string | null, result_preview?: string | null, error_code?: string | null, started_at: number, finished_at?: number | null, capabilities: SubagentCapabilities, item_count: number, last_sequence: number, };
+export type SubagentSummary = { subagent_id: string, thread_id: string, parent_turn_id?: string | null, parent_tool_call_id?: string | null, provider: string, model: string, title: string, prompt?: string | null, status: SubagentStatus, progress?: string | null, result_preview?: string | null, error_code?: string | null, started_at: number, finished_at?: number | null, capabilities: SubagentCapabilities, item_count: number, last_sequence: number, 
+/**
+ * Files the child run wrote, aggregated by workspace path.
+ *
+ * Always serialized, so a read-only run answers an explicit empty array.
+ */
+changed_files?: Array<ToolFileChange>, };
 
 /**
  * A durable conversation that outlives any single agent subprocess.
@@ -298,7 +308,15 @@ export type ToolCompactionMetadata = { before_tokens?: number | null, after_toke
 /**
  * One changed file reported by a file-change tool.
  */
-export type ToolFileChange = { path: string, additions?: number | null, deletions?: number | null, diff?: string | null, };
+export type ToolFileChange = { path: string, additions?: number | null, deletions?: number | null, diff?: string | null, 
+/**
+ * True when the tool created the file rather than editing an existing one.
+ */
+is_new?: boolean | null, 
+/**
+ * Number of tool invocations that touched this path, when aggregated.
+ */
+edit_count?: number | null, };
 
 /**
  * Pattern and matches reported by a file-search tool.

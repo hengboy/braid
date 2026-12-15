@@ -68,6 +68,8 @@ fn typed_tool_metadata_round_trips_all_categories() {
             additions: Some(2),
             deletions: Some(1),
             diff: Some("+new\n-old".to_owned()),
+            is_new: None,
+            edit_count: None,
         }],
         search: Some(ToolSearchMetadata {
             pattern: "needle".to_owned(),
@@ -182,6 +184,8 @@ fn normalized_tool_completed_carries_exit_code_and_metadata() {
                 additions: None,
                 deletions: None,
                 diff: None,
+                is_new: None,
+                edit_count: None,
             }],
             ..Default::default()
         }),

@@ -584,6 +584,14 @@ pub struct ToolFileChange {
     #[serde(default)]
     #[ts(optional = nullable)]
     pub diff: Option<String>,
+    /// True when the tool created the file rather than editing an existing one.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional = nullable)]
+    pub is_new: Option<bool>,
+    /// Number of tool invocations that touched this path, when aggregated.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional = nullable)]
+    pub edit_count: Option<u32>,
 }
 
 /// Pattern and matches reported by a file-search tool.
@@ -735,6 +743,9 @@ pub struct SubagentRun {
     pub capabilities: SubagentCapabilities,
     pub item_count: i64,
     pub last_sequence: i64,
+    /// Files the child run wrote, projected by the host on completion.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub changed_files: Vec<ToolFileChange>,
 }
 
 /// The bounded run summary carried by a parent thread snapshot.
@@ -773,6 +784,12 @@ pub struct SubagentSummary {
     pub capabilities: SubagentCapabilities,
     pub item_count: i64,
     pub last_sequence: i64,
+    /// Files the child run wrote, aggregated by workspace path.
+    ///
+    /// Always serialized, so a read-only run answers an explicit empty array.
+    #[serde(default)]
+    #[ts(optional = nullable)]
+    pub changed_files: Vec<ToolFileChange>,
 }
 
 impl From<SubagentRun> for SubagentSummary {
@@ -811,6 +828,7 @@ impl From<SubagentRun> for SubagentSummary {
             capabilities: run.capabilities,
             item_count: run.item_count,
             last_sequence: run.last_sequence,
+            changed_files: run.changed_files,
         }
     }
 }

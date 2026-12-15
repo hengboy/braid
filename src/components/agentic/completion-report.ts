@@ -21,6 +21,22 @@ export type CompletionReport = {
   openItems: string | null;
 };
 
+/** Turn-level facts the unified delivery card shows beside the report. */
+export type CompletionReportMeta = {
+  /** Elapsed label of the turn, such as `12m 04s`. */
+  durationLabel?: string | null;
+  /** Local completion clock label. */
+  finishedLabel?: string | null;
+  /** Child runs launched by the turn. */
+  subagentCount?: number;
+  /** Child runs that recorded changed files. */
+  editedSubagentCount?: number;
+  /** Files attributed to the turn. */
+  changedFileCount?: number;
+  /** Short local commit SHA named by the report or the caller. */
+  commitSha?: string | null;
+};
+
 export type CommitFileEntry = {
   path: string;
   note: string;
@@ -184,4 +200,156 @@ export function parseCommitFileList(code: string): CommitFileEntry[] | null {
     });
   }
   return files;
+}
+
+/** One high-signal verification claim lifted out of the evidence block. */
+export type VerificationSignal = {
+  text: string;
+  ok: boolean;
+};
+
+/** Lines that name a verification command or result worth showing inline. */
+const VERIFICATION_SIGNAL =
+  /\b(?:verify(?::fast)?|VERIFIED|pnpm [\w:-]+|cargo (?:test|check|clippy|build)|typecheck|lint|build|worktree cleaned|tests? (?:pass|green)|all checks passed)\b/i;
+
+const FAILURE_SIGNAL = /(?:fail(?:ed|ure)?|error|broken|错误|失败|未通过)/i;
+
+/** Strips a list marker and inline Markdown emphasis from one line. */
+function plainLine(line: string): string {
+  return line
+    .replace(/^\s*(?:[-*+]|\d+\.)\s+/, "")
+    .replace(/[`*_]/g, "")
+    .replace(/\s+/g, " ")
+    .trim();
+}
+
+/** Short, high-signal label of one verification line. */
+function verificationSignalText(text: string): string {
+  const counts = /(\d+)\s*\/\s*(\d+)/.exec(text);
+  const withCounts = (label: string) =>
+    counts ? `${label} ${counts[1]}/${counts[2]}` : label;
+  if (/\bVERIFIED\b/i.test(text)) {
+    return "VERIFIED";
+  }
+  if (/worktree cleaned/i.test(text)) {
+    return "worktree cleaned";
+  }
+  if (/verify:fast/i.test(text)) {
+    return withCounts("verify:fast");
+  }
+  if (/\bverify\b/i.test(text)) {
+    return withCounts("verify");
+  }
+  if (/cargo\s+test/i.test(text)) {
+    return withCounts("cargo test");
+  }
+  if (/cargo\s+clippy|clippy/i.test(text)) {
+    return "clippy";
+  }
+  if (/cargo\s+check/i.test(text)) {
+    return "cargo check";
+  }
+  if (/pnpm\s+(?:run\s+)?test|\btests?\b/i.test(text)) {
+    return withCounts("pnpm test");
+  }
+  if (/typecheck/i.test(text)) {
+    return "typecheck";
+  }
+  if (/\blint\b/i.test(text)) {
+    return "lint";
+  }
+  if (/\bbuild\b/i.test(text)) {
+    return "build";
+  }
+  return text.slice(0, 48);
+}
+
+/**
+ * Up to `limit` inline verification chips from an evidence block, preserving
+ * the order the report listed and dropping blank or non-signal lines.
+ */
+export function extractVerificationSignals(
+  evidence: string | null | undefined,
+  limit = 4,
+): VerificationSignal[] {
+  if (!evidence) {
+    return [];
+  }
+  const seen = new Set<string>();
+  const signals: VerificationSignal[] = [];
+  for (const raw of evidence.replace(/\r\n/g, "\n").split("\n")) {
+    const line = plainLine(raw);
+    if (!line || !VERIFICATION_SIGNAL.test(line)) {
+      continue;
+    }
+    const text = verificationSignalText(line);
+    const key = text.toLowerCase();
+    if (seen.has(key)) {
+      continue;
+    }
+    seen.add(key);
+    signals.push({ text, ok: !FAILURE_SIGNAL.test(line) });
+    if (signals.length >= limit) {
+      break;
+    }
+  }
+  return signals;
+}
+
+/**
+ * The local short commit SHA a report names, when the status, summary or
+ * evidence mentions one. A bare hex token only counts beside a commit word.
+ */
+export function extractCommitSha(
+  ...sources: Array<string | null | undefined>
+): string | null {
+  for (const source of sources) {
+    if (!source) {
+      continue;
+    }
+    const match =
+      /(?:commit|提交|sha)[^\nA-Za-z0-9]{0,12}([0-9a-f]{7,40})\b/i.exec(source);
+    if (match?.[1]) {
+      return match[1].slice(0, 7);
+    }
+  }
+  return null;
+}
+
+const NON_BLOCKING_OPEN_ITEMS =
+  /^(?:无|暂无|无阻塞|暂无阻塞|无待办|无待跟进|无遗留|none|no blocking|no blockers|nothing blocking|no open items)(?:$|[\s,，。.;；:：])/i;
+
+/** The numbered items of an `Open items` body, or its prose when it has no list. */
+export function parseOpenItems(raw: string | null | undefined): string[] {
+  if (!raw) {
+    return [];
+  }
+  const entries = raw
+    .replace(/\r\n/g, "\n")
+    .split("\n")
+    .map((line) => ({
+      text: plainLine(line),
+      listed: /^\s*(?:[-*+]|\d+\.)\s+/.test(line),
+    }))
+    .filter((entry) => entry.text);
+  const items = entries
+    .filter((entry) => entry.listed)
+    .map((entry) => entry.text);
+  if (items.length > 0) {
+    return items;
+  }
+  return entries.length > 0
+    ? [entries.map((entry) => entry.text).join(" ")]
+    : [];
+}
+
+/** True when the only open item explicitly reports that nothing is blocking. */
+export function isNonBlockingOpenItems(
+  raw: string | null | undefined,
+): boolean {
+  const items = parseOpenItems(raw);
+  return (
+    items.length <= 1 &&
+    items.every((item) => NON_BLOCKING_OPEN_ITEMS.test(item))
+  );
 }

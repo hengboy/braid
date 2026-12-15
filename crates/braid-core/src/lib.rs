@@ -19,6 +19,7 @@ pub mod ports;
 pub mod redaction;
 pub mod runtime;
 pub mod storage;
+pub mod subagent_files;
 pub mod testing;
 pub mod trust;
 

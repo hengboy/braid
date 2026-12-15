@@ -107,9 +107,16 @@ fn category_for_name(name: &str) -> ToolCallCategory {
         | "editfile"
         | "multiedit"
         | "applypatch"
+        | "applydiff"
         | "filechange"
         | "writefile"
+        | "createfile"
         | "writetofile"
+        | "strreplace"
+        | "strreplacefile"
+        | "searchreplace"
+        | "replaceinfile"
+        | "patch"
         | "replacefilecontent"
         | "multireplacefilecontent"
         | "sedfile"
@@ -273,6 +280,8 @@ fn metadata_for(
                     additions: None,
                     deletions: None,
                     diff: None,
+                    is_new: None,
+                    edit_count: None,
                 });
             }
         }
@@ -285,6 +294,8 @@ fn metadata_for(
                     additions: unsigned_field(input, "additions"),
                     deletions: unsigned_field(input, "deletions"),
                     diff: string_field(input, &["diff"]).map(bounded_metadata),
+                    is_new: None,
+                    edit_count: None,
                 });
             }
         }
@@ -339,6 +350,12 @@ fn file_change(change: &Value) -> Option<ToolFileChange> {
         additions: unsigned_field(change, "additions"),
         deletions: unsigned_field(change, "deletions"),
         diff: string_field(change, &["diff"]).map(bounded_metadata),
+        is_new: matches!(
+            change.get("kind").and_then(Value::as_str),
+            Some("add" | "create" | "created" | "new")
+        )
+        .then_some(true),
+        edit_count: None,
     })
 }
 

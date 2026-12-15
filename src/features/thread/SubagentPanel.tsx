@@ -32,7 +32,10 @@ import {
 } from "@/components/agentic/subagent-row";
 import { ThoughtRow } from "@/components/agentic/thought-row";
 import { ToolCallInspector } from "@/components/agentic/tool-call-inspector";
-import { aggregateChangedFiles } from "@/components/agentic/tool-diff";
+import {
+  aggregateChangedFiles,
+  attributeFileDiffs,
+} from "@/components/agentic/tool-diff";
 import {
   UserInputAnsweredRow,
   UserInputPendingRow,
@@ -70,6 +73,8 @@ export type SubagentPanelProps = {
   promptFallback?: string | null;
   /** Parent thread workspace used for relative paths and file previews. */
   workspace?: Workspace | null;
+  /** Project checkout root, the fallback when the worktree path no longer exists. */
+  projectRootPath?: string | null;
   /** Reads one file of the workspace for inline tool previews. */
   onGetWorkspaceFile?: (workspaceId: string, path: string) => Promise<Blob>;
   /** Opens a referenced file in a workbench tab. */
@@ -314,6 +319,7 @@ export function SubagentPanel({
   onGetBlob,
   promptFallback,
   workspace,
+  projectRootPath,
   onGetWorkspaceFile,
   onOpenFile,
   onOpenDiff,
@@ -468,8 +474,22 @@ export function SubagentPanel({
   );
   const changedFiles = useMemo(
     () =>
-      ended ? aggregateChangedFiles(parsedTools, workspace?.worktree_path) : [],
-    [ended, parsedTools, workspace?.worktree_path],
+      ended
+        ? aggregateChangedFiles(parsedTools, [
+            workspace?.worktree_path,
+            projectRootPath,
+          ])
+        : [],
+    [ended, parsedTools, workspace?.worktree_path, projectRootPath],
+  );
+  const attributedChangedFiles = useMemo(
+    () =>
+      attributeFileDiffs(changedFiles, {
+        kind: "subagent",
+        subagentId,
+        label: run?.title.trim() || "Subagent",
+      }),
+    [changedFiles, run?.title, subagentId],
   );
 
   const focusPendingQuestion = useCallback(() => {
@@ -871,9 +891,9 @@ export function SubagentPanel({
               </div>
             ) : null}
 
-            {changedFiles.length > 0 ? (
+            {attributedChangedFiles.length > 0 ? (
               <ChangedFilesSummaryCard
-                files={changedFiles}
+                files={attributedChangedFiles}
                 onOpenDiff={onOpenDiff}
               />
             ) : null}

@@ -1,4 +1,5 @@
 import type {
+  SubagentSummary,
   ToolCallProgress,
   Turn,
   TurnHotSnapshot,
@@ -229,5 +230,67 @@ describe("latestSessionArtifacts", () => {
     latestSessionArtifacts(turns, hot([writeTool("tool-live", ["live.md"])]));
     expect(turns[0]?.tool_calls).toHaveLength(1);
     expect(tools[0]?.metadata?.files).toHaveLength(2);
+  });
+});
+
+function subagent(overrides: Partial<SubagentSummary> = {}): SubagentSummary {
+  return {
+    subagent_id: "sa-1",
+    thread_id: "thread-1",
+    parent_turn_id: "turn-1",
+    parent_tool_call_id: null,
+    provider: "opencode",
+    model: "claude-sonnet-4",
+    title: "Write docs",
+    status: "completed",
+    progress: null,
+    result_preview: null,
+    error_code: null,
+    started_at: 5,
+    finished_at: 9,
+    capabilities: {
+      native_child_events: true,
+      steer: false,
+      cancel: false,
+      child_approval: false,
+      session_fork: false,
+    },
+    item_count: 0,
+    last_sequence: 0,
+    ...overrides,
+  };
+}
+
+describe("latestSessionArtifacts subagent deliverables", () => {
+  it("includes markdown a subagent wrote, newest first and deduplicated", () => {
+    const turns = [
+      turn({
+        tool_calls: [
+          writeTool("tool-1", ["/project/docs/main.md"], { finished_at: 4 }),
+        ],
+      }),
+    ];
+    const agents = [
+      subagent({
+        changed_files: [
+          { path: "/project/docs/child.md", additions: 3, deletions: 0 },
+          { path: "/project/docs/main.md", additions: 1, deletions: 0 },
+          { path: "/project/src/child.ts", additions: 1, deletions: 0 },
+          { path: "/outside/leak.md", additions: 1, deletions: 0 },
+        ],
+      }),
+    ];
+
+    expect(
+      latestSessionArtifacts(
+        turns,
+        null,
+        ["/stale-worktree", "/project"],
+        agents,
+      ),
+    ).toEqual([
+      { path: "docs/child.md", updatedAt: 9 },
+      { path: "docs/main.md", updatedAt: 9 },
+    ]);
   });
 });

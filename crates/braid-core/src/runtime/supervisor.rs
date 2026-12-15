@@ -616,7 +616,16 @@ impl ActiveRunSupervisor {
                 now,
             )
             .await?;
-            for run in closed {
+            for mut run in closed {
+                // The completion frame carries the files this interrupted run wrote, computed from
+                // its own items before the transaction commits, so a resumed client never needs a
+                // follow-up history read to learn them.
+                run.changed_files = crate::subagent_files::changed_files_in_tx(
+                    &mut transaction,
+                    &storage.blob_store(),
+                    &run.subagent_id,
+                )
+                .await?;
                 let event = ServerEvent::SubagentCompleted {
                     thread_id: thread_id.clone(),
                     run,

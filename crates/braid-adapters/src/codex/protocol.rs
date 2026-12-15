@@ -598,6 +598,12 @@ fn file_change_row(change: &Value) -> Option<ToolFileChange> {
             .get("diff")
             .and_then(Value::as_str)
             .map(str::to_owned),
+        is_new: matches!(
+            change.get("kind").and_then(Value::as_str),
+            Some("add" | "create" | "created" | "new")
+        )
+        .then_some(true),
+        edit_count: None,
     })
 }
 

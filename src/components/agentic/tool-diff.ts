@@ -1,4 +1,4 @@
-import type { ToolCallProgress } from "@braid/protocol-ts";
+import type { ToolCallProgress, ToolFileChange } from "@braid/protocol-ts";
 import { toolInputObject } from "./tool-input";
 
 export type FileDiffEntry = {
@@ -9,6 +9,58 @@ export type FileDiffEntry = {
   isNew: boolean;
   editCount: number;
 };
+
+/**
+ * A contributor that wrote a file: the main conversation or one subagent run.
+ * `turnOrdinal` lets a caller keep per-turn attribution when it aggregates a
+ * whole session.
+ */
+export type FileContributor = {
+  kind: "main" | "subagent";
+  subagentId?: string;
+  label: string;
+  additions: number;
+  deletions: number;
+  editCount: number;
+  isNew: boolean;
+  diff: string;
+  turnOrdinal?: number;
+};
+
+/** One path merged from every contributor, still carrying each contributor's own stats. */
+export type AttributedFileDiff = {
+  path: string;
+  additions: number;
+  deletions: number;
+  diff: string;
+  isNew: boolean;
+  editCount: number;
+  contributors: FileContributor[];
+};
+
+/** Identifies who a batch of changes belongs to. */
+export type ContributorIdentity = {
+  kind: "main" | "subagent";
+  subagentId?: string;
+  label: string;
+  turnOrdinal?: number;
+};
+
+/** Roots a tool path may be relative to, tried in order. */
+export type WorkspaceRoots =
+  | string
+  | readonly (string | null | undefined)[]
+  | null
+  | undefined;
+
+/** Non-empty roots without a trailing separator, in caller order. */
+function normalizeRoots(roots?: WorkspaceRoots): string[] {
+  if (!roots) {
+    return [];
+  }
+  const list = typeof roots === "string" ? [roots] : roots;
+  return list.map((root) => root?.replace(/\/+$/, "") ?? "").filter(Boolean);
+}
 
 /**
  * Computes a concise unified diff from old/new strings when a provider did not
@@ -91,14 +143,13 @@ function buildNewFileDiff(
 
 export function stripWorkspacePrefix(
   rawPath: string,
-  workspaceRoot?: string | null,
+  workspaceRoot?: WorkspaceRoots,
 ): string {
   const trimmed = rawPath.trim();
   if (!trimmed) {
     return trimmed;
   }
-  if (workspaceRoot) {
-    const root = workspaceRoot.replace(/\/+$/, "");
+  for (const root of normalizeRoots(workspaceRoot)) {
     if (trimmed.startsWith(`${root}/`)) {
       return trimmed.slice(root.length + 1);
     }
@@ -113,7 +164,7 @@ const WINDOWS_DRIVE = /^[A-Za-z]:[\\/]/;
  * workspace: an absolute path the workspace prefix could not strip, or a
  * relative path whose `..` segments climb past the workspace root.
  */
-function escapesWorkspace(path: string): boolean {
+export function escapesWorkspace(path: string): boolean {
   const trimmed = path.trim();
   if (!trimmed) {
     return false;
@@ -157,7 +208,7 @@ function looksLikeFilePath(value: string): boolean {
  */
 export function extractToolFileDiffs(
   tool: ToolCallProgress,
-  workspaceRoot?: string | null,
+  workspaceRoot?: WorkspaceRoots,
 ): FileDiffEntry[] {
   const metaFiles = tool.metadata?.files ?? [];
   const inputObj = toolInputObject(tool.input);
@@ -215,8 +266,8 @@ export function extractToolFileDiffs(
         additions,
         deletions,
         diff,
-        isNew: isWrite && deletions === 0,
-        editCount: 1,
+        isNew: file.is_new ?? (isWrite && deletions === 0),
+        editCount: Math.max(1, file.edit_count ?? 1),
       };
     });
   }
@@ -273,17 +324,11 @@ export function extractToolFileDiffs(
  */
 export function aggregateChangedFiles(
   tools: ToolCallProgress[],
-  workspaceRoot?: string | null,
+  workspaceRoot?: WorkspaceRoots,
 ): FileDiffEntry[] {
   const byPath = new Map<string, FileDiffEntry>();
   for (const tool of tools) {
-    if (tool.category !== "file_change") {
-      continue;
-    }
-    for (const entry of extractToolFileDiffs(tool, workspaceRoot)) {
-      if (workspaceRoot && escapesWorkspace(entry.path)) {
-        continue;
-      }
+    for (const entry of toolFileDiffs(tool, workspaceRoot)) {
       const existing = byPath.get(entry.path);
       if (!existing) {
         byPath.set(entry.path, { ...entry });
@@ -291,6 +336,7 @@ export function aggregateChangedFiles(
         existing.additions += entry.additions;
         existing.deletions += entry.deletions;
         existing.editCount += entry.editCount;
+        existing.isNew ||= entry.isNew;
         if (entry.diff) {
           existing.diff = existing.diff
             ? `${existing.diff}\n\n${entry.diff}`
@@ -300,6 +346,150 @@ export function aggregateChangedFiles(
     }
   }
   return Array.from(byPath.values());
+}
+
+/** The write-tool file entries of one tool that stay inside a known root. */
+function toolFileDiffs(
+  tool: ToolCallProgress,
+  workspaceRoot?: WorkspaceRoots,
+): FileDiffEntry[] {
+  if (tool.category !== "file_change") {
+    return [];
+  }
+  const hasRoots = normalizeRoots(workspaceRoot).length > 0;
+  return extractToolFileDiffs(tool, workspaceRoot).filter(
+    (entry) => !hasRoots || !escapesWorkspace(entry.path),
+  );
+}
+
+/** One host-projected subagent change as a diff entry, or `null` when it escapes every root. */
+export function toolFileChangeEntry(
+  change: ToolFileChange,
+  workspaceRoot?: WorkspaceRoots,
+): FileDiffEntry | null {
+  const path = stripWorkspacePrefix(change.path, workspaceRoot).trim();
+  if (!path) {
+    return null;
+  }
+  if (normalizeRoots(workspaceRoot).length > 0 && escapesWorkspace(path)) {
+    return null;
+  }
+  return {
+    path,
+    additions: change.additions ?? 0,
+    deletions: change.deletions ?? 0,
+    diff: change.diff?.trim() ?? "",
+    isNew: change.is_new === true,
+    editCount: Math.max(1, change.edit_count ?? 1),
+  };
+}
+
+function contributorKey(identity: ContributorIdentity): string {
+  return `${identity.kind}:${identity.subagentId ?? ""}`;
+}
+
+/**
+ * Merges one entry into the attributed file map, keeping a per-contributor
+ * detail so a path two agents wrote shows both. File totals stay the sum of
+ * every contributor's own counters.
+ */
+export function mergeAttributedFile(
+  byPath: Map<string, AttributedFileDiff>,
+  entry: FileDiffEntry,
+  identity: ContributorIdentity,
+): void {
+  let file = byPath.get(entry.path);
+  if (!file) {
+    file = {
+      path: entry.path,
+      additions: 0,
+      deletions: 0,
+      diff: "",
+      isNew: false,
+      editCount: 0,
+      contributors: [],
+    };
+    byPath.set(entry.path, file);
+  }
+  const key = contributorKey(identity);
+  let contributor = file.contributors.find(
+    (candidate) => contributorKey(candidate) === key,
+  );
+  if (!contributor) {
+    contributor = {
+      kind: identity.kind,
+      subagentId: identity.subagentId,
+      label: identity.label,
+      additions: 0,
+      deletions: 0,
+      editCount: 0,
+      isNew: false,
+      diff: "",
+      turnOrdinal: identity.turnOrdinal,
+    };
+    file.contributors.push(contributor);
+  }
+  contributor.additions += entry.additions;
+  contributor.deletions += entry.deletions;
+  contributor.editCount += entry.editCount;
+  contributor.isNew ||= entry.isNew;
+  if (entry.diff) {
+    contributor.diff = contributor.diff
+      ? `${contributor.diff}\n\n${entry.diff}`
+      : entry.diff;
+  }
+  file.additions = file.contributors.reduce((sum, c) => sum + c.additions, 0);
+  file.deletions = file.contributors.reduce((sum, c) => sum + c.deletions, 0);
+  file.editCount = file.contributors.reduce((sum, c) => sum + c.editCount, 0);
+  file.isNew ||= entry.isNew;
+  if (entry.diff) {
+    file.diff = file.diff ? `${file.diff}\n\n${entry.diff}` : entry.diff;
+  }
+}
+
+/** Every entry of one `file_change` tool batch, attributed to one contributor. */
+export function aggregateAttributedChangedFiles(
+  tools: readonly ToolCallProgress[],
+  workspaceRoot: WorkspaceRoots,
+  identity: ContributorIdentity,
+): AttributedFileDiff[] {
+  const byPath = new Map<string, AttributedFileDiff>();
+  for (const tool of tools) {
+    for (const entry of toolFileDiffs(tool, workspaceRoot)) {
+      mergeAttributedFile(byPath, entry, identity);
+    }
+  }
+  return Array.from(byPath.values());
+}
+
+/** Wraps already aggregated entries with a single contributor. */
+export function attributeFileDiffs(
+  files: readonly FileDiffEntry[],
+  identity: ContributorIdentity,
+): AttributedFileDiff[] {
+  const byPath = new Map<string, AttributedFileDiff>();
+  for (const entry of files) {
+    mergeAttributedFile(byPath, entry, identity);
+  }
+  return Array.from(byPath.values());
+}
+
+/** Merges pre-attributed files into one attributed map. */
+export function mergeAttributedFiles(
+  into: Map<string, AttributedFileDiff>,
+  files: readonly AttributedFileDiff[],
+): void {
+  for (const file of files) {
+    for (const contributor of file.contributors) {
+      const { additions, deletions, editCount, diff, isNew, ...identity } =
+        contributor;
+      mergeAttributedFile(
+        into,
+        { path: file.path, additions, deletions, diff, isNew, editCount },
+        identity,
+      );
+    }
+  }
 }
 
 /** Splits a file path into its directory prefix and highlighted basename. */

@@ -1973,6 +1973,10 @@ impl Storage {
     }
 
     /// The bounded run summaries of a thread, oldest first.
+    ///
+    /// Each summary carries the files its own run wrote: the projection reads that run's `kind =
+    /// 'tool'` items keyed by `subagent_id`, never a parent tool-call link, so a read-only run
+    /// stays empty and a historical parent link cannot misattribute a file.
     pub async fn list_subagent_summaries(
         &self,
         thread_id: &str,
@@ -1984,9 +1988,50 @@ impl Storage {
         let rows = self
             .fetch_all_read(sqlx::query(AssertSqlSafe(sql)).bind(thread_id))
             .await?;
-        rows.iter()
-            .map(|row| subagent_from_row(row).map(SubagentSummary::from))
-            .collect()
+        let blobs = self.blob_store();
+        let mut summaries = Vec::with_capacity(rows.len());
+        for row in &rows {
+            let mut summary = SubagentSummary::from(subagent_from_row(row)?);
+            summary.changed_files = crate::subagent_files::changed_files_for_subagent(
+                self,
+                &blobs,
+                &summary.subagent_id,
+            )
+            .await?;
+            summaries.push(summary);
+        }
+        Ok(summaries)
+    }
+
+    /// Ordered `kind = 'tool'` items of one subagent.
+    pub async fn list_subagent_tool_items(
+        &self,
+        subagent_id: &str,
+    ) -> Result<Vec<SubagentItem>, CoreError> {
+        let sql = format!(
+            "SELECT {SUBAGENT_ITEM_COLUMNS} FROM proj_subagent_items \
+             WHERE subagent_id = ? AND kind = 'tool' ORDER BY ordinal, sequence"
+        );
+        let rows = self
+            .fetch_all_read(sqlx::query(AssertSqlSafe(sql)).bind(subagent_id))
+            .await?;
+        rows.iter().map(subagent_item_from_row).collect()
+    }
+
+    /// Ordered `kind = 'tool'` items of one subagent inside a command transaction.
+    pub(crate) async fn list_subagent_tool_items_in_tx(
+        transaction: &mut Transaction<'_, Sqlite>,
+        subagent_id: &str,
+    ) -> Result<Vec<SubagentItem>, CoreError> {
+        let sql = format!(
+            "SELECT {SUBAGENT_ITEM_COLUMNS} FROM proj_subagent_items \
+             WHERE subagent_id = ? AND kind = 'tool' ORDER BY ordinal, sequence"
+        );
+        let rows = sqlx::query(AssertSqlSafe(sql))
+            .bind(subagent_id)
+            .fetch_all(&mut **transaction)
+            .await?;
+        rows.iter().map(subagent_item_from_row).collect()
     }
 
     /// Ordered items of one subagent, optionally only those past `after_sequence`.
@@ -2863,6 +2908,7 @@ pub(crate) fn subagent_from_row(row: &SqliteRow) -> Result<SubagentRun, CoreErro
         capabilities,
         item_count: row.try_get("item_count")?,
         last_sequence: row.try_get("last_sequence")?,
+        changed_files: Vec::new(),
     })
 }
 

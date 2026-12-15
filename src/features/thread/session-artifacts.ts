@@ -1,9 +1,13 @@
 import type {
+  SubagentSummary,
   ToolCallProgress,
   Turn,
   TurnHotSnapshot,
 } from "@braid/protocol-ts";
-import { stripWorkspacePrefix } from "@/components/agentic/tool-diff";
+import {
+  escapesWorkspace,
+  stripWorkspacePrefix,
+} from "@/components/agentic/tool-diff";
 
 /** One markdown file the conversation wrote, keyed by its workspace-relative path. */
 export type SessionArtifact = {
@@ -13,19 +17,8 @@ export type SessionArtifact = {
   updatedAt: number;
 };
 
-const WINDOWS_PATH = /^(?:[A-Za-z]:[\\/]|\\\\)/;
-
-/**
- * True when a stripped path is still absolute, names a Windows drive or UNC
- * location, or climbs out of the workspace with a `..` segment. Such a file
- * cannot be opened in a workspace file tab.
- */
-function escapesWorkspace(path: string): boolean {
-  if (path.startsWith("/") || WINDOWS_PATH.test(path)) {
-    return true;
-  }
-  return path.split(/[\\/]/).includes("..");
-}
+/** Roots a tool path may be relative to, tried in order. */
+type WorkspaceRoots = string | readonly (string | null | undefined)[] | null;
 
 /** True when a workspace-relative path names a markdown file with a basename. */
 function isMarkdown(path: string): boolean {
@@ -48,7 +41,7 @@ function isMarkdown(path: string): boolean {
  */
 function artifactPath(
   rawPath: string,
-  workspaceRoot?: string | null,
+  workspaceRoot?: WorkspaceRoots,
 ): string | null {
   const path = stripWorkspacePrefix(rawPath, workspaceRoot).trim();
   if (!path || escapesWorkspace(path) || !isMarkdown(path)) {
@@ -77,7 +70,7 @@ function collectArtifacts(
   tools: readonly ToolCallProgress[],
   turn: Turn | null,
   into: Map<string, SessionArtifact>,
-  workspaceRoot?: string | null,
+  workspaceRoot?: WorkspaceRoots,
 ): void {
   for (const tool of tools) {
     if (tool.category !== "file_change" || tool.status !== "completed") {
@@ -111,7 +104,8 @@ function collectArtifacts(
 export function latestSessionArtifacts(
   turns: readonly Turn[],
   hot?: TurnHotSnapshot | null,
-  workspaceRoot?: string | null,
+  workspaceRoot?: WorkspaceRoots,
+  subagents?: readonly SubagentSummary[],
 ): SessionArtifact[] {
   const byPath = new Map<string, SessionArtifact>();
   if (hot) {
@@ -122,6 +116,20 @@ export function latestSessionArtifacts(
       continue;
     }
     collectArtifacts(turn.tool_calls ?? [], turn, byPath, workspaceRoot);
+  }
+  // A child run's own markdown deliverables count even when it wrote them through its own tools.
+  for (const run of subagents ?? []) {
+    const updatedAt = run.finished_at ?? run.started_at;
+    for (const file of run.changed_files ?? []) {
+      const path = artifactPath(file.path, workspaceRoot);
+      if (!path) {
+        continue;
+      }
+      const existing = byPath.get(path);
+      if (!existing || updatedAt > existing.updatedAt) {
+        byPath.set(path, { path, updatedAt });
+      }
+    }
   }
   return Array.from(byPath.values()).sort((a, b) => {
     if (a.updatedAt !== b.updatedAt) {

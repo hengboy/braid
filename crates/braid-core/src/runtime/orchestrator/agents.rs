@@ -811,6 +811,7 @@ impl Actor {
                     capabilities,
                     item_count: 0,
                     last_sequence: 0,
+                    changed_files: Vec::new(),
                 };
                 Storage::insert_subagent_run_in_tx(&mut transaction, &run).await?;
                 run

@@ -690,9 +690,23 @@ export function ThreadWorkspace({
   );
 
   /** The conversation's markdown deliverables, newest first. */
+  const projectRootPath = useMemo(
+    () =>
+      projectId && projectId !== NO_PROJECT_ID
+        ? (projects?.find((project) => project.project_id === projectId)
+            ?.root_path ?? null)
+        : null,
+    [projectId, projects],
+  );
+  const workspaceRoots = useMemo(() => {
+    const roots = [workspace?.worktree_path, projectRootPath].filter(
+      (root): root is string => typeof root === "string" && root.trim() !== "",
+    );
+    return roots;
+  }, [workspace?.worktree_path, projectRootPath]);
   const sessionArtifacts = useMemo(
-    () => latestSessionArtifacts(turns, hot, workspace?.worktree_path ?? null),
-    [turns, hot, workspace?.worktree_path],
+    () => latestSessionArtifacts(turns, hot, workspaceRoots, subagents),
+    [turns, hot, workspaceRoots, subagents],
   );
 
   /** Pending questions answer from the panel above the composer only. */
@@ -1267,6 +1281,7 @@ export function ThreadWorkspace({
                   onLoadHistory={onLoadSubagentHistory}
                   onGetBlob={onGetBlob}
                   workspace={workspace}
+                  projectRootPath={projectRootPath}
                   onGetWorkspaceFile={onGetWorkspaceFile}
                   onOpenFile={onOpenFile}
                   onOpenDiff={onOpenDiff}
@@ -1316,6 +1331,8 @@ export function ThreadWorkspace({
                   workspaceExclusive={workspaceExclusive}
                   activities={activities}
                   subagents={subagents}
+                  subagentItemsByRun={subagentItemsByRun}
+                  projectRootPath={projectRootPath}
                   onOpenSubagent={openSubagentFromPanel}
                   onFocusPendingQuestion={focusPendingQuestionPanel}
                   onOpenDiff={onOpenDiff}

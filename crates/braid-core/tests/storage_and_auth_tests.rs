@@ -3681,6 +3681,8 @@ async fn enriched_tool_calls_persist_with_metadata_and_exit_code() {
                     additions: None,
                     deletions: None,
                     diff: None,
+                    is_new: None,
+                    edit_count: None,
                 }],
                 search: Some(ToolSearchMetadata {
                     pattern: "braid".to_owned(),

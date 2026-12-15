@@ -334,6 +334,117 @@ async fn snapshot_lists_both_runs_with_parent_links_and_capabilities() {
     runtime.shutdown().await;
 }
 
+/// A snapshot projects each run's own write tools by `subagent_id`, ignoring non-write evidence and
+/// leaving a read-only run empty no matter what a parent tool-call link says.
+#[tokio::test]
+async fn snapshot_projects_each_runs_own_changed_files() {
+    let dir = tempfile::tempdir().expect("temp dir");
+    let storage = open_storage(dir.path()).await;
+    let (_project, _workspace, thread_id) = open_thread(&storage).await;
+    insert_turn(&storage, "turn-launch", &thread_id, 0).await;
+    insert_subagent_run(
+        &storage,
+        "sa-writer",
+        &thread_id,
+        "turn-launch",
+        "completed",
+        None,
+        None,
+        None,
+        2,
+        2,
+    )
+    .await;
+    insert_subagent_run(
+        &storage,
+        "sa-reviewer",
+        &thread_id,
+        "turn-launch",
+        "completed",
+        None,
+        None,
+        None,
+        1,
+        1,
+    )
+    .await;
+    insert_subagent_item(
+        &storage,
+        "item-write",
+        "sa-writer",
+        0,
+        1,
+        "tool",
+        r#"write {"file_path":"src/generated.rs","content":"one\ntwo"}"#,
+        false,
+        None,
+    )
+    .await;
+    insert_subagent_item(
+        &storage,
+        "item-edit",
+        "sa-writer",
+        1,
+        2,
+        "tool",
+        r#"edit {"file_path":"src/lib.rs","oldString":"old","newString":"new"}"#,
+        false,
+        None,
+    )
+    .await;
+    insert_subagent_item(
+        &storage,
+        "item-read",
+        "sa-reviewer",
+        0,
+        1,
+        "tool",
+        r#"read {"file_path":"src/lib.rs"}"#,
+        false,
+        None,
+    )
+    .await;
+
+    let runtime = spawn_runtime(&storage, dir.path()).await;
+    let snapshot = runtime
+        .subscribe_thread(&thread_id, 0)
+        .await
+        .expect("subscription should open");
+    let value = serde_json::to_value(&snapshot).expect("snapshot serializes");
+    let runs = value["subagents"].as_array().expect("subagent list");
+
+    let writer = runs
+        .iter()
+        .find(|run| run["subagent_id"] == json!("sa-writer"))
+        .expect("writer run");
+    let files = writer["changed_files"].as_array().expect("changed files");
+    assert_eq!(files.len(), 2, "both written paths must be projected");
+    assert!(
+        files
+            .iter()
+            .any(|file| file["path"] == json!("src/generated.rs") && file["is_new"] == json!(true)),
+        "a write projects a new file"
+    );
+    assert!(
+        files.iter().any(|file| file["path"] == json!("src/lib.rs")
+            && file["additions"] == json!(1)
+            && file["deletions"] == json!(1)),
+        "an edit projects its line counts"
+    );
+
+    let reviewer = runs
+        .iter()
+        .find(|run| run["subagent_id"] == json!("sa-reviewer"))
+        .expect("reviewer run");
+    assert_eq!(
+        reviewer["changed_files"].as_array().map(Vec::len),
+        Some(0),
+        "a read-only run answers an explicit empty file list"
+    );
+
+    runtime.shutdown().await;
+}
+
 /// REQ-015: history returns the authoritative run and its items in ordinal order, and an
 /// `after_sequence` selector returns the run summary plus only items missing from a client.
 #[tokio::test]

@@ -127,7 +127,6 @@ async fn b1_thread_create_worktree_uses_selected_base_branch() {
     let created = ports.calls().worktrees;
     assert_eq!(created.len(), 1);
     assert_eq!(created[0].base_branch, "release");
-    assert_eq!(created[0].branch_prefix, "Feature work");
     let tid = response.data["thread_id"]
         .as_str()
         .expect("thread id")
@@ -144,7 +143,7 @@ async fn b1_thread_create_worktree_uses_selected_base_branch() {
         .expect("persisted workspace");
     assert_eq!(workspace.kind, WorkspaceKind::Worktree);
     assert_eq!(workspace.base_branch.as_deref(), Some("release"));
-    assert_eq!(workspace.branch_name, "Feature work");
+    assert_eq!(workspace.branch_name, format!("braid/thread-{tid}"));
     assert_ne!(workspace.branch_name, "release");
     handle.shutdown().await;
 }

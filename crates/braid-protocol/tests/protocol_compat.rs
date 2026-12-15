@@ -2502,6 +2502,8 @@ fn enriched_tool_calls_round_trip_with_typed_metadata() {
                     additions: Some(2),
                     deletions: Some(1),
                     diff: Some("@@ -1 +1 @@\n-old\n+new\n+touched".to_owned()),
+                    is_new: None,
+                    edit_count: None,
                 }],
                 ..Default::default()
             }),

@@ -1,8 +1,9 @@
 import type { AttachmentInfo, ToolCallProgress } from "@braid/protocol-ts";
-import { memo, useCallback, useState } from "react";
+import { memo, type ReactNode, useCallback, useState } from "react";
 import { cn } from "../../lib/utils";
 import { AttachmentChip } from "./attachment-chip";
 import { BlobOutput } from "./blob-output";
+import type { CompletionReportMeta } from "./completion-report";
 import { CopyButton } from "./copy-button";
 import { MarkdownText } from "./markdown-text";
 import type { OpenFileHandler } from "./open-file";
@@ -55,6 +56,12 @@ export type MessageBubbleProps = {
    * and formats structured completion reports with folded verification details.
    */
   enhanceCompletionReport?: boolean;
+  /** Turn facts the unified delivery card shows beside a completion report. */
+  completionMeta?: CompletionReportMeta;
+  /** Content pinned under a completion report, such as the changed-files card. */
+  completionFooter?: ReactNode;
+  /** Focuses the changed-files card's subagent filter. */
+  onFocusChangedFiles?: () => void;
 };
 
 /**
@@ -108,6 +115,9 @@ export const MessageBubble = memo(function MessageBubble({
   timestamp,
   promptText,
   enhanceCompletionReport = true,
+  completionMeta,
+  completionFooter,
+  onFocusChangedFiles,
 }: MessageBubbleProps) {
   const isAssistant = author === "assistant";
   const [messageExpanded, setMessageExpanded] = useState(false);
@@ -159,6 +169,9 @@ export const MessageBubble = memo(function MessageBubble({
           <MarkdownText
             text={text}
             enhanceCompletionReport={enhanceCompletionReport}
+            completionMeta={completionMeta}
+            completionFooter={completionFooter}
+            onFocusChangedFiles={onFocusChangedFiles}
             onOpenFile={onOpenFile}
             onOpenDiff={onOpenDiff ? openDiffFromMarkdown : undefined}
           />

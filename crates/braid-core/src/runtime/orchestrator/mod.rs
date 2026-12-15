@@ -1400,13 +1400,32 @@ impl Actor {
     ) -> Result<(), CoreError> {
         let mut envelopes = Vec::with_capacity(events.len());
         for (event_type, event) in events {
-            let seq = append_event(&mut transaction, thread_id, event_type, event, now).await?;
-            self.enqueue_hooks_for_event(&mut transaction, thread_id, seq, event, now)
+            // A child run's completion carries the files that run wrote. The items are read inside
+            // the same transaction and keyed by `subagent_id`, so the persisted event replays with
+            // the same projection a later snapshot computes.
+            let event = match event {
+                ServerEvent::SubagentCompleted { thread_id, run } => {
+                    let mut run = run.clone();
+                    run.changed_files = crate::subagent_files::changed_files_in_tx(
+                        &mut transaction,
+                        &self.blobs,
+                        &run.subagent_id,
+                    )
+                    .await?;
+                    ServerEvent::SubagentCompleted {
+                        thread_id: thread_id.clone(),
+                        run,
+                    }
+                }
+                other => other.clone(),
+            };
+            let seq = append_event(&mut transaction, thread_id, event_type, &event, now).await?;
+            self.enqueue_hooks_for_event(&mut transaction, thread_id, seq, &event, now)
                 .await?;
             envelopes.push(EventEnvelope {
                 seq,
                 stream_id: thread_stream_id(thread_id),
-                event: event.clone(),
+                event,
             });
         }
         if let Some(envelope) = envelopes.last() {

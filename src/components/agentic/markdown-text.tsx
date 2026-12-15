@@ -1,7 +1,12 @@
 import {
   AlertCircle,
   AlertTriangle,
+  Check,
   ChevronRight,
+  Clock,
+  FileDiff,
+  GitBranch,
+  GitFork,
   Info,
   Lightbulb,
   Link2,
@@ -23,7 +28,12 @@ import { CommitFileListCard } from "./changed-files-summary";
 import { CodeBlock } from "./code-block";
 import {
   type CompletionReport,
+  type CompletionReportMeta,
+  extractCommitSha,
+  extractVerificationSignals,
+  isNonBlockingOpenItems,
   parseCommitFileList,
+  parseOpenItems,
   splitCompletionReport,
 } from "./completion-report";
 import {
@@ -729,69 +739,198 @@ function ChangedFilesBlock({
  */
 function CompletionReportBlock({
   report,
+  meta,
+  footer,
   onOpenFile,
   onOpenDiff,
+  onFocusChangedFiles,
 }: {
   report: CompletionReport;
+  meta?: CompletionReportMeta;
+  footer?: ReactNode;
   onOpenFile?: OpenFileHandler;
   onOpenDiff?: (path?: string | null) => void;
+  onFocusChangedFiles?: () => void;
 }) {
   const [evidenceOpen, setEvidenceOpen] = useState(false);
+  const signals = useMemo(
+    () => extractVerificationSignals(report.evidence),
+    [report.evidence],
+  );
+  const commitSha =
+    meta?.commitSha ??
+    extractCommitSha(report.statusText, report.summary, report.evidence);
+  const openItems = parseOpenItems(report.openItems);
+  const nonBlocking = isNonBlockingOpenItems(report.openItems);
   return (
     <div
       data-completion-report
-      className="mt-3 flex flex-col gap-2.5 border-t border-border/50 pt-3"
+      className="mt-3 overflow-hidden rounded-xl border border-border/80 bg-surface"
     >
-      <div className="flex flex-wrap items-baseline gap-2 text-xs">
-        <span className="inline-flex shrink-0 items-center gap-1.5 rounded-full border border-success/35 bg-success-surface px-2 py-0.5 font-medium text-success">
-          <span
-            aria-hidden="true"
-            className="size-1.5 rounded-full bg-success"
-          />
-          <span>Done</span>
-        </span>
-        <span className="min-w-0 flex-1 text-sm font-medium text-foreground">
-          {report.statusText}
-        </span>
-      </div>
-      {report.summary ? (
+      <div
+        aria-hidden="true"
+        className="h-[2.5px] w-full bg-gradient-to-r from-success via-accent/70 to-transparent"
+      />
+      <div className="flex flex-col gap-2 border-b border-border/60 bg-gradient-to-b from-success-surface/25 to-transparent px-3.5 pt-3 pb-2.5">
+        <div className="flex flex-wrap items-center justify-between gap-2">
+          <div className="flex flex-wrap items-center gap-2">
+            <span className="inline-flex shrink-0 items-center gap-1.5 rounded-md border border-success/40 bg-success-surface px-2 py-0.5 text-xs font-semibold text-success">
+              <Check aria-hidden="true" className="size-3" />
+              <span>Done</span>
+            </span>
+            {commitSha ? (
+              <span className="inline-flex items-center gap-1 rounded-md border border-border bg-surface-muted px-1.5 py-0.5 font-mono text-3xs text-muted-foreground">
+                <GitBranch aria-hidden="true" className="size-3" />
+                {commitSha}
+              </span>
+            ) : null}
+          </div>
+          <div className="flex flex-wrap items-center gap-2 text-3xs text-muted-foreground">
+            {meta?.durationLabel ? (
+              <span className="inline-flex items-center gap-1">
+                <Clock aria-hidden="true" className="size-3" />
+                {meta.durationLabel}
+              </span>
+            ) : null}
+            {meta?.subagentCount ? (
+              <button
+                type="button"
+                onClick={onFocusChangedFiles}
+                disabled={!onFocusChangedFiles}
+                title="Filter the changed files by subagent"
+                className="inline-flex items-center gap-1 rounded transition-colors enabled:hover:text-foreground disabled:cursor-default"
+              >
+                <GitFork aria-hidden="true" className="size-3" />
+                {meta.subagentCount} subagent
+                {meta.subagentCount === 1 ? "" : "s"} (
+                {meta.editedSubagentCount ?? 0} edited)
+              </button>
+            ) : null}
+            {meta?.changedFileCount ? (
+              <button
+                type="button"
+                onClick={onFocusChangedFiles}
+                disabled={!onFocusChangedFiles}
+                className="inline-flex items-center gap-1 rounded transition-colors enabled:hover:text-foreground disabled:cursor-default"
+              >
+                <FileDiff aria-hidden="true" className="size-3" />
+                {meta.changedFileCount} file
+                {meta.changedFileCount === 1 ? "" : "s"}
+              </button>
+            ) : null}
+            {meta?.finishedLabel ? (
+              <span className="font-mono">{meta.finishedLabel}</span>
+            ) : null}
+          </div>
+        </div>
         <MarkdownText
-          text={report.summary}
+          text={report.statusText}
+          className="text-sm font-semibold text-foreground"
           onOpenFile={onOpenFile}
           onOpenDiff={onOpenDiff}
         />
-      ) : null}
-      {report.openItems ? (
-        <div className="rounded-lg border border-warning/35 bg-warning-surface/50 px-3 py-2">
-          <p className="mb-1 text-xs font-medium text-warning">Open items</p>
+      </div>
+      {report.summary ? (
+        <section className="border-b border-border/60 px-3.5 py-2.5">
+          <p className="mb-1.5 text-3xs font-semibold tracking-[0.06em] text-muted-foreground uppercase">
+            Summary
+          </p>
           <MarkdownText
-            text={report.openItems}
-            className="text-xs"
+            text={report.summary}
+            className="text-sm"
             onOpenFile={onOpenFile}
             onOpenDiff={onOpenDiff}
           />
-        </div>
+        </section>
+      ) : null}
+      {openItems.length > 0 ? (
+        <section className="border-b border-border/60 px-3.5 py-2.5">
+          {nonBlocking ? (
+            <div className="flex items-center gap-2 rounded-md border border-border/70 bg-surface-muted/40 px-2.5 py-1.5 text-xs text-muted-foreground">
+              <Check
+                aria-hidden="true"
+                className="size-3.5 shrink-0 text-success"
+              />
+              <span className="font-medium text-foreground/85">
+                No blocking open items
+              </span>
+              <span className="min-w-0 truncate">· {openItems[0]}</span>
+            </div>
+          ) : (
+            <div className="rounded-lg border border-border/80 border-l-[3px] border-l-warning bg-warning-surface/20 px-3 py-2">
+              <div className="mb-1.5 flex items-center justify-between gap-2">
+                <span className="inline-flex items-center gap-1.5 text-xs font-semibold text-warning">
+                  <AlertCircle aria-hidden="true" className="size-3.5" />
+                  <span>Open items</span>
+                  <span className="rounded-full bg-warning/15 px-1.5 font-mono text-3xs">
+                    {openItems.length}
+                  </span>
+                </span>
+                <span className="text-3xs text-muted-foreground">
+                  Follow-ups / notes
+                </span>
+              </div>
+              <ol className="flex flex-col gap-1">
+                {openItems.map((item, index) => (
+                  <li
+                    key={`${index}:${item}`}
+                    className="flex items-start gap-2 text-xs text-foreground/90"
+                  >
+                    <span className="mt-px inline-flex size-4 shrink-0 items-center justify-center rounded-full bg-warning/15 font-mono text-3xs text-warning">
+                      {index + 1}
+                    </span>
+                    <MarkdownText
+                      text={item}
+                      inline
+                      className="min-w-0 text-xs"
+                      onOpenFile={onOpenFile}
+                      onOpenDiff={onOpenDiff}
+                    />
+                  </li>
+                ))}
+              </ol>
+            </div>
+          )}
+        </section>
       ) : null}
       {report.evidence ? (
-        <div className="flex flex-col gap-1.5">
-          <button
-            type="button"
-            aria-expanded={evidenceOpen}
-            onClick={() => setEvidenceOpen((current) => !current)}
-            className="inline-flex self-start items-center gap-1.5 rounded-md border border-border/70 bg-surface/70 px-2.5 py-1 text-xs font-medium text-muted-foreground transition-colors hover:border-border-strong hover:text-foreground"
-          >
-            <ChevronRight
-              aria-hidden="true"
-              className={cn(
-                "size-3.5 transition-transform duration-200",
-                evidenceOpen && "rotate-90",
-              )}
-            />
-            <span>
-              Verification details ({report.evidenceCount}{" "}
-              {report.evidenceCount === 1 ? "item" : "items"})
-            </span>
-          </button>
+        <section className="flex flex-col gap-1.5 px-3.5 py-2.5">
+          <div className="flex flex-wrap items-center justify-between gap-2">
+            <div className="flex flex-wrap items-center gap-1.5">
+              {signals.map((signal) => (
+                <span
+                  key={signal.text}
+                  className={cn(
+                    "inline-flex items-center gap-1 rounded border px-1.5 py-0.5 font-mono text-3xs",
+                    signal.ok
+                      ? "border-success/30 bg-success-surface/60 text-success"
+                      : "border-border bg-surface-muted text-muted-foreground",
+                  )}
+                >
+                  <Check aria-hidden="true" className="size-2.5" />
+                  {signal.text}
+                </span>
+              ))}
+            </div>
+            <button
+              type="button"
+              aria-expanded={evidenceOpen}
+              onClick={() => setEvidenceOpen((current) => !current)}
+              className="inline-flex self-start items-center gap-1.5 rounded-md border border-border/70 bg-surface/70 px-2.5 py-1 text-xs font-medium text-muted-foreground transition-colors hover:border-border-strong hover:text-foreground"
+            >
+              <ChevronRight
+                aria-hidden="true"
+                className={cn(
+                  "size-3.5 transition-transform duration-200",
+                  evidenceOpen && "rotate-90",
+                )}
+              />
+              <span>
+                Verification details ({report.evidenceCount}{" "}
+                {report.evidenceCount === 1 ? "item" : "items"})
+              </span>
+            </button>
+          </div>
           {evidenceOpen ? (
             <div className="rounded-lg border border-border/60 bg-surface/65 px-3 py-2">
               <MarkdownText
@@ -802,8 +941,9 @@ function CompletionReportBlock({
               />
             </div>
           ) : null}
-        </div>
+        </section>
       ) : null}
+      {footer ? <div className="bg-surface/40">{footer}</div> : null}
     </div>
   );
 }
@@ -925,6 +1065,9 @@ export const MarkdownText = memo(function MarkdownText({
   className,
   inline = false,
   enhanceCompletionReport = false,
+  completionMeta,
+  completionFooter,
+  onFocusChangedFiles,
   onOpenFile,
   onOpenDiff,
 }: {
@@ -936,6 +1079,12 @@ export const MarkdownText = memo(function MarkdownText({
    * completion reports with scannable summary + folded verification details.
    */
   enhanceCompletionReport?: boolean;
+  /** Turn facts the unified delivery card shows beside a report. */
+  completionMeta?: CompletionReportMeta;
+  /** Server content pinned to the bottom of the unified delivery card. */
+  completionFooter?: ReactNode;
+  /** Focuses the changed-files card's subagent filter. */
+  onFocusChangedFiles?: () => void;
   onOpenFile?: OpenFileHandler;
   onOpenDiff?: (path?: string | null) => void;
 }) {
@@ -993,6 +1142,9 @@ export const MarkdownText = memo(function MarkdownText({
       {prepared.report ? (
         <CompletionReportBlock
           report={prepared.report}
+          meta={completionMeta}
+          footer={completionFooter}
+          onFocusChangedFiles={onFocusChangedFiles}
           onOpenFile={onOpenFile}
           onOpenDiff={onOpenDiff}
         />
