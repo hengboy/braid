@@ -10,6 +10,7 @@ import {
   ChevronRight,
   Circle,
   FileDiff,
+  FileText,
   GitBranch,
   GitFork,
   Laptop,
@@ -28,6 +29,7 @@ import { Badge } from "@/components/ui/badge";
 import { backgroundTaskCategoryLabel } from "@/lib/background-tasks";
 import { cn } from "@/lib/utils";
 import type { HostConnectionStatus } from "../hosts";
+import type { SessionArtifact } from "./session-artifacts";
 import { formatRelativeActivity } from "./ThreadRow";
 import type { SessionPushPreview } from "./usePushPreview";
 import type { SessionChangeTotals } from "./useSessionChanges";
@@ -60,6 +62,13 @@ export type SessionContextPanelProps = {
    * session even after every step completed.
    */
   todos?: ToolTodoItem[] | null;
+  /**
+   * Markdown files the conversation's write tools produced, newest first;
+   * absent or empty hides the Artifacts section.
+   */
+  artifacts?: SessionArtifact[];
+  /** Opens or focuses one artifact in the right-hand workbench file tab. */
+  onOpenArtifact?: (path: string) => void;
   /** Child runs the selected thread launched. */
   subagents: SubagentSummary[];
   /** Opens or focuses one child run in the right-hand workbench panel. */
@@ -198,6 +207,14 @@ function BackgroundTaskRow({
   );
 }
 
+/** Basename and directory prefix of one artifact path. */
+function artifactPathParts(path: string): { name: string; directory: string } {
+  const slash = path.lastIndexOf("/");
+  return slash < 0
+    ? { name: path, directory: "" }
+    : { name: path.slice(slash + 1), directory: path.slice(0, slash) };
+}
+
 /**
  * Read-only session context card pinned above the conversation. Every row is
  * one line: it names the host and its status, shows the checkout's live
@@ -210,11 +227,13 @@ function BackgroundTaskRow({
  * bound checkout by its branch (or by the branch an isolated worktree grew
  * from), keeps the conversation's current todo list in a read-only `Tasks`
  * section (confirmed steps, a progress count and bar, hidden until the planning
- * tool first writes one, bounded in height once long), and surfaces the child
- * runs: running ones stay listed while every finished run folds into a
- * collapsed `History (N)` disclosure. The card never scrolls the conversation
- * and never owns `data-primary-scroll`; only its expanded history, commit list
- * and task list are bounded.
+ * tool first writes one, bounded in height once long), lists the markdown files
+ * its write tools produced behind a collapsed `Artifacts (N)` disclosure that
+ * opens one in the right-hand file tab, and surfaces the child runs: running
+ * ones stay listed while every finished run folds into a collapsed
+ * `History (N)` disclosure. The card never scrolls the conversation and never
+ * owns `data-primary-scroll`; only its expanded history, commit list, task list
+ * and artifact list are bounded.
  */
 export function SessionContextPanel({
   hostName,
@@ -225,6 +244,8 @@ export function SessionContextPanel({
   remoteUrl,
   push,
   todos,
+  artifacts,
+  onOpenArtifact,
   subagents,
   onOpenSubagent,
   backgroundTasks = [],
@@ -235,6 +256,7 @@ export function SessionContextPanel({
   const [pushOpen, setPushOpen] = useState(false);
   const [backgroundTasksOpen, setBackgroundTasksOpen] = useState(true);
   const [backgroundHistoryOpen, setBackgroundHistoryOpen] = useState(false);
+  const [artifactsOpen, setArtifactsOpen] = useState(false);
   const remote = remoteUrl?.trim() ?? "";
   const running = subagents.filter((run) => run.status === "running");
   const history = subagents
@@ -299,6 +321,9 @@ export function SessionContextPanel({
   const taskPercent = taskSteps.length
     ? Math.round((completedSteps / taskSteps.length) * 100)
     : 0;
+  // The conversation's markdown deliverables, newest first; the section stays
+  // absent until a write tool produced one.
+  const artifactRows = artifacts ?? [];
 
   return (
     <div
@@ -600,6 +625,80 @@ export function SessionContextPanel({
               );
             })}
           </ul>
+        </div>
+      ) : null}
+
+      {artifactRows.length > 0 ? (
+        <div
+          className="border-t border-border"
+          data-testid="session-context-artifacts"
+        >
+          <button
+            type="button"
+            aria-expanded={artifactsOpen}
+            data-testid="session-context-artifacts-toggle"
+            onClick={() => setArtifactsOpen((open) => !open)}
+            className="flex w-full cursor-pointer items-center gap-1.5 px-2.5 py-2 text-left text-xs transition-colors hover:bg-surface-muted focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-focus"
+          >
+            <FileText
+              aria-hidden="true"
+              className="size-3.5 shrink-0 text-muted-foreground"
+            />
+            <span className="text-xs font-semibold text-foreground">
+              Artifacts
+            </span>
+            <span
+              data-testid="session-context-artifacts-count"
+              className="ml-auto shrink-0 text-[11px] text-muted-foreground tabular-nums"
+            >
+              {`(${artifactRows.length})`}
+            </span>
+            <ChevronRight
+              aria-hidden="true"
+              className={cn(
+                "size-3 shrink-0 text-muted-foreground transition-transform",
+                artifactsOpen && "rotate-90",
+              )}
+            />
+          </button>
+          {artifactsOpen ? (
+            <ul
+              aria-label="Artifacts"
+              data-testid="session-context-artifacts-list"
+              className="max-h-[176px] overflow-y-auto overscroll-y-none px-1.5 pb-2"
+            >
+              {artifactRows.map((artifact) => {
+                const { name, directory } = artifactPathParts(artifact.path);
+                return (
+                  <li key={artifact.path}>
+                    <button
+                      type="button"
+                      data-session-context-artifact={artifact.path}
+                      title={artifact.path}
+                      onClick={() => onOpenArtifact?.(artifact.path)}
+                      className="flex w-full cursor-pointer items-center gap-1.5 rounded-sm px-1 py-1 text-left transition-colors hover:bg-surface-muted focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-focus"
+                    >
+                      <FileText
+                        aria-hidden="true"
+                        className="size-3.5 shrink-0 text-muted-foreground"
+                      />
+                      <span className="flex min-w-0 flex-1 flex-col">
+                        <span className="min-w-0 truncate text-xs font-medium text-foreground">
+                          {name}
+                        </span>
+                        <span className="min-w-0 truncate font-mono text-[0.65rem] text-muted-foreground">
+                          {directory}
+                        </span>
+                      </span>
+                      <span className="shrink-0 text-[0.7rem] text-muted-foreground tabular-nums">
+                        {formatRelativeActivity(artifact.updatedAt, Date.now())}
+                      </span>
+                    </button>
+                  </li>
+                );
+              })}
+            </ul>
+          ) : null}
         </div>
       ) : null}
 

@@ -66,6 +66,25 @@ function todoTurn(todos: ToolTodoItem[], overrides: Partial<Turn> = {}): Turn {
   });
 }
 
+/** A persisted turn whose completed write tool produced one markdown file. */
+function writeTurn(path: string, finishedAt: number): Turn {
+  return persistedTurn({
+    finished_at: finishedAt,
+    tool_calls: [
+      {
+        tool_call_id: `write-${path}`,
+        name: "write",
+        status: "completed",
+        output_preview: null,
+        blob_sha256: null,
+        category: "file_change",
+        finished_at: finishedAt,
+        metadata: { files: [{ path }], todos: [] },
+      },
+    ],
+  });
+}
+
 function seedOpenThread(
   client: ReturnType<typeof createFakeClient>,
   options: {
@@ -1595,5 +1614,140 @@ describe("session context panel", () => {
       within(scroll).getByTestId("background-task-category"),
     ).toHaveTextContent("Local service");
     expect(scroll).toHaveTextContent("$ pnpm dev");
+  });
+});
+
+describe("artifacts", () => {
+  beforeEach(() => {
+    localStorage.clear();
+  });
+
+  it("renders no Artifacts section when the conversation wrote no markdown", async () => {
+    const client = createFakeClient();
+    client.store.setHostDescriptor(client.hostId, hostDescriptor());
+    seedOpenThread(client, {
+      turns: [
+        usageTurn({
+          tool_calls: [
+            {
+              tool_call_id: "tool-code",
+              name: "edit",
+              status: "completed",
+              output_preview: null,
+              blob_sha256: null,
+              category: "file_change",
+              metadata: { files: [{ path: "src/app.ts" }], todos: [] },
+            },
+          ],
+        }),
+      ],
+    });
+    renderApp(client);
+    await openThread("Auth refactor");
+
+    expect(
+      within(contextPanel()).queryByTestId("session-context-artifacts"),
+    ).toBeNull();
+  });
+
+  it("lists the written markdown files collapsed, newest first once expanded", async () => {
+    const user = userEvent.setup();
+    const client = createFakeClient();
+    client.store.setHostDescriptor(client.hostId, hostDescriptor());
+    const now = Date.now();
+    seedOpenThread(client, {
+      // The older write leads the turns, so only the write time can order them.
+      turns: [
+        writeTurn("docs/a.md", now - 3 * 60_000),
+        writeTurn("docs/b.md", now - 2 * 60_000),
+      ],
+    });
+    renderApp(client);
+    await openThread("Auth refactor");
+
+    const section = within(contextPanel()).getByTestId(
+      "session-context-artifacts",
+    );
+    const toggle = within(section).getByTestId(
+      "session-context-artifacts-toggle",
+    );
+    expect(toggle).toHaveAttribute("aria-expanded", "false");
+    expect(
+      within(section).getByTestId("session-context-artifacts-count"),
+    ).toHaveTextContent("(2)");
+    expect(
+      within(section).queryByTestId("session-context-artifacts-list"),
+    ).toBeNull();
+
+    await user.click(toggle);
+
+    expect(toggle).toHaveAttribute("aria-expanded", "true");
+    const list = within(section).getByTestId("session-context-artifacts-list");
+    expect(list).toHaveClass(
+      "max-h-[176px]",
+      "overflow-y-auto",
+      "overscroll-y-none",
+    );
+    const rows = Array.from(
+      list.querySelectorAll("[data-session-context-artifact]"),
+    );
+    expect(
+      rows.map((row) => row.getAttribute("data-session-context-artifact")),
+    ).toEqual(["docs/b.md", "docs/a.md"]);
+
+    const older = list.querySelector(
+      '[data-session-context-artifact="docs/a.md"]',
+    ) as HTMLElement | null;
+    expect(older).not.toBeNull();
+    expect(older).toHaveAttribute("title", "docs/a.md");
+    expect(within(older as HTMLElement).getByText("a.md")).toBeInTheDocument();
+    expect(within(older as HTMLElement).getByText("docs")).toBeInTheDocument();
+    expect(
+      within(rows[0] as HTMLElement).getByText("2m"),
+      "the newest write carries a relative time",
+    ).toBeInTheDocument();
+  });
+
+  it("opens a clicked artifact in the right-hand workbench file tab", async () => {
+    const user = userEvent.setup();
+    const client = createFakeClient();
+    client.store.setHostDescriptor(client.hostId, hostDescriptor());
+    const now = Date.now();
+    seedOpenThread(client, {
+      turns: [
+        writeTurn("docs/a.md", now - 3 * 60_000),
+        writeTurn("docs/b.md", now - 2 * 60_000),
+      ],
+    });
+    renderApp(client);
+    await openThread("Auth refactor");
+
+    expect(
+      document.querySelector('[data-workbench-tab-id^="file:"]'),
+      "no file tab before a row is clicked",
+    ).toBeNull();
+
+    await user.click(
+      within(contextPanel()).getByTestId("session-context-artifacts-toggle"),
+    );
+    const row = contextPanel().querySelector(
+      '[data-session-context-artifact="docs/a.md"]',
+    );
+    expect(row).not.toBeNull();
+    await user.click(row as HTMLElement);
+
+    await waitFor(() =>
+      expect(
+        document.querySelector(
+          '[data-workbench-tab-id="file:workspace:ws-1:docs/a.md"]',
+        ),
+        "the clicked artifact opens its own file tab",
+      ).not.toBeNull(),
+    );
+    expect(
+      document.querySelector(
+        '[data-workbench-tab-id="file:workspace:ws-1:docs/a.md"]',
+      ),
+    ).toHaveAttribute("data-workbench-tab-kind", "file");
   });
 });
