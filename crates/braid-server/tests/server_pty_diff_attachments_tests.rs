@@ -584,8 +584,9 @@ impl GitRepo {
     }
 }
 
-// AC-012: a >10,000-line multi-file diff is compressed on the wire, paginates with stable
-// cursors, and rejects injection/conflict/pagination inputs with structured 4xx errors.
+// AC-012: a >10,000-line multi-file diff is compressed on the wire, returns whole without a
+// limit, still pages on an explicit limit with stable cursors, and rejects injection/conflict/
+// pagination inputs with structured 4xx errors.
 #[tokio::test]
 async fn diff_is_compressed_paginated_and_validates_every_parameter() {
     let repo = GitRepo::init("diff");
@@ -643,7 +644,7 @@ async fn diff_is_compressed_paginated_and_validates_every_parameter() {
     }
 
     let base = format!(
-        "/api/projects/{}/diff?workspace_id={workspace_id}&limit=100",
+        "/api/projects/{}/diff?workspace_id={workspace_id}",
         rig.project_id
     );
     let mut compressed = bearer(req("GET", &base), TOKEN);
@@ -686,12 +687,32 @@ async fn diff_is_compressed_paginated_and_validates_every_parameter() {
     assert_eq!(
         first["has_more"],
         json!(false),
-        "three changed files fit in one 100-file page"
+        "an omitted limit returns the whole diff in one response"
     );
     assert!(
         first["next_cursor"].is_null(),
-        "a final page carries no continuation cursor"
+        "a whole-diff response carries no continuation cursor"
     );
+    assert_eq!(
+        first["files"].as_array().map(Vec::len),
+        Some(3),
+        "the whole diff carries every changed file"
+    );
+    assert_eq!(first["total_files"], json!(3));
+
+    // An explicit limit above one hundred is a legal page size instead of a validation error, so
+    // a caller can still ask for a single large page.
+    let (status, _, large) = response_json(
+        http(
+            &rig.state,
+            bearer(req("GET", &format!("{base}&limit=101")), TOKEN),
+        )
+        .await,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "limit=101 stays a legal page size");
+    assert_eq!(large["files"].as_array().map(Vec::len), Some(3));
+    assert_eq!(large["has_more"], json!(false));
 
     // The session card reads only totals and asks for no patches: the same page then keeps its
     // whole-diff totals and file summaries while rendering no patch body at all.
@@ -778,7 +799,8 @@ async fn diff_is_compressed_paginated_and_validates_every_parameter() {
         ("file_path", "%00", "validation_failed"),
         ("cursor", "not-a-number", "validation_failed"),
         ("limit", "0", "validation_failed"),
-        ("limit", "101", "validation_failed"),
+        ("limit", "-1", "validation_failed"),
+        ("limit", "sometimes", "validation_failed"),
         ("include_patches", "sometimes", "validation_failed"),
     ] {
         let (status, _, body) = response_json(

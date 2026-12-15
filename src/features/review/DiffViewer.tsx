@@ -1,6 +1,7 @@
 import {
   asRecord,
   type BraidStoreApi,
+  collectAllDiffPages,
   type DiffQueryParams,
   diffKeys,
 } from "@braid/client-runtime";
@@ -12,6 +13,7 @@ import type {
 } from "@braid/protocol-ts";
 import { parsePatchFiles } from "@pierre/diffs";
 import { useQuery } from "@tanstack/react-query";
+import { ChevronDown, ChevronRight } from "lucide-react";
 import {
   type KeyboardEvent,
   type PointerEvent,
@@ -29,6 +31,7 @@ import { describeError } from "@/lib/errors";
 import { useResolvedTheme } from "@/lib/theme";
 import { cn } from "@/lib/utils";
 import { AgentFilesRail } from "./AgentFilesRail";
+import { FileKindIcon, fileKind } from "./fileIcons";
 
 /** Structural host client the review surfaces depend on. */
 export type ReviewClient = {
@@ -202,6 +205,11 @@ function toSplitRows(lines: DiffLine[]): SplitRow[] {
   return rows;
 }
 
+/** `1 file` / `N files`, shared by the header stat pill and the rail. */
+function fileCountLabel(count: number): string {
+  return count === 1 ? "1 file" : `${count} files`;
+}
+
 function languageFor(path: string): string {
   const extension = path.split(".").pop()?.toLowerCase() ?? "";
   const languages: Record<string, string> = {
@@ -357,6 +365,8 @@ function FileSection({
   deletionCount,
   hunks,
   view,
+  collapsed,
+  onToggle,
 }: {
   path: string;
   language: string;
@@ -364,30 +374,87 @@ function FileSection({
   deletionCount: number;
   hunks: DiffHunk[];
   view: DiffViewSettings;
+  collapsed: boolean;
+  onToggle: () => void;
 }) {
+  const [visible, setVisible] = useState(false);
+  const sectionRef = useRef<HTMLElement | null>(null);
   const lines = useMemo(
     () => hunks.flatMap((hunk) => hunk.lines.map((line) => line.text)),
     [hunks],
   );
-  const tokens = useHighlightedLines(language, lines);
+  // Only a section at or near the viewport spends a worker request; a host
+  // without IntersectionObserver degrades to highlighting immediately.
+  useEffect(() => {
+    if (visible) {
+      return;
+    }
+    const node = sectionRef.current;
+    if (!node || typeof IntersectionObserver === "undefined") {
+      setVisible(true);
+      return;
+    }
+    const observer = new IntersectionObserver(
+      (entries) => {
+        if (entries.some((entry) => entry.isIntersecting)) {
+          setVisible(true);
+          observer.disconnect();
+        }
+      },
+      { rootMargin: "300px 0px" },
+    );
+    observer.observe(node);
+    return () => observer.disconnect();
+  }, [visible]);
+  const tokens = useHighlightedLines(
+    language,
+    visible && !collapsed ? lines : NO_LINES,
+  );
   const file: DiffFile = { path, hunks };
   return (
     <section
+      ref={sectionRef}
       aria-label={`Diff for ${path}`}
-      className="overflow-hidden rounded-md border border-border"
+      className="rounded-md border border-border bg-surface"
     >
-      <div className="flex items-center gap-2 border-b border-border bg-surface px-2 py-1">
-        <span className="truncate font-mono text-xs text-foreground">
+      <button
+        type="button"
+        aria-expanded={!collapsed}
+        aria-label={`Toggle diff for ${path}`}
+        title={path}
+        onClick={onToggle}
+        className="sticky top-0 z-10 flex w-full items-center gap-2 rounded-t-md border-b border-border bg-surface px-2 py-1 text-left transition-colors hover:bg-surface-muted/60 focus-visible:outline-2 focus-visible:outline-offset-[-2px] focus-visible:outline-accent"
+      >
+        {collapsed ? (
+          <ChevronRight
+            aria-hidden="true"
+            className="size-3.5 shrink-0 text-muted-foreground"
+          />
+        ) : (
+          <ChevronDown
+            aria-hidden="true"
+            className="size-3.5 shrink-0 text-muted-foreground"
+          />
+        )}
+        <FileKindIcon
+          kind={fileKind(path)}
+          className="size-3.5 shrink-0 text-muted-foreground"
+        />
+        <span className="min-w-0 flex-1 truncate font-mono text-xs text-foreground">
           {path}
         </span>
         {additionCount > 0 ? (
-          <Badge tone="success">+{additionCount}</Badge>
+          <Badge tone="success" className="font-mono tabular-nums">
+            +{additionCount}
+          </Badge>
         ) : null}
         {deletionCount > 0 ? (
-          <Badge tone="danger">-{deletionCount}</Badge>
+          <Badge tone="danger" className="font-mono tabular-nums">
+            -{deletionCount}
+          </Badge>
         ) : null}
-      </div>
-      {view === "split" ? (
+      </button>
+      {collapsed ? null : view === "split" ? (
         <div className="overflow-x-auto">
           <SplitFile file={file} tokens={tokens} />
         </div>
@@ -479,26 +546,29 @@ export type DiffViewerProps = {
   onError?: (message: string) => void;
 };
 
-type PagingState = {
-  scope: string;
-  cursor: string | null;
-  history: (string | null)[];
-  note: string | null;
-};
-
 type PendingSkippedRestore = {
   command: RpcRecord;
   files: string[];
 };
 
+/** Stable empty highlight input, so a hidden section never re-requests tokens. */
+const NO_LINES: string[] = [];
+
+/** One changed file as the list renders it, parsed from its unified patch. */
+type DiffRow = {
+  patch: { path: string; patch: string };
+  file: DiffFile;
+};
+
 /**
- * Paginated workspace diff. Pierre parses each unified patch and Shiki (in a
- * worker) tokenizes it, while a failed worker degrades to plain monospace
- * lines. Pages live in the shared query cache keyed by workspace, checkpoint
- * and cursor, so two surfaces showing the same page share one request. An
- * inactive workspace waits for its checkpoints and then reads a historical
- * checkpoint diff instead of asking the host for a live one; only an active,
- * isolated worktree enables file restore, merge and clean.
+ * Whole workspace diff. Pierre parses each unified patch and Shiki (in a
+ * worker) tokenizes it on demand, while a failed worker degrades to plain
+ * monospace lines. A host that answers the whole diff is read in one request;
+ * an older host that still pages is followed by the shared page walker and
+ * merged by path, so the list always shows every changed file. An inactive
+ * workspace waits for its checkpoints and then reads a historical checkpoint
+ * diff instead of asking the host for a live one; only an active, isolated
+ * worktree enables file restore, merge and clean.
  */
 export function DiffViewer({
   client,
@@ -522,12 +592,11 @@ export function DiffViewer({
     scope: `${workspace.workspace_id}|${checkpointId ?? ""}`,
     id: null,
   }));
-  const [pagingState, setPagingState] = useState<PagingState>(() => ({
-    scope: "",
-    cursor: null,
-    history: [],
-    note: null,
-  }));
+  const [collapsed, setCollapsed] = useState<Set<string>>(() => new Set());
+  const [refreshNote, setRefreshNote] = useState<{
+    scope: string;
+    note: string | null;
+  }>({ scope: "", note: null });
   const [forceClean, setForceClean] = useState(false);
   const [skippedRestore, setSkippedRestore] =
     useState<PendingSkippedRestore | null>(null);
@@ -545,6 +614,7 @@ export function DiffViewer({
   const draggedRailWidthRef = useRef<number | null>(null);
   const programmaticScrollIndexRef = useRef<number | null>(null);
   const scrollSyncTimerRef = useRef<number | null>(null);
+  const scrollFrameRef = useRef<number | null>(null);
 
   const hostId = client.hostId ?? "";
   const store = client.store;
@@ -587,17 +657,7 @@ export function DiffViewer({
     checkpointId ?? selectedCheckpoint ?? (inactive ? latestCheckpoint : null);
 
   const scopeKey = `${workspace.workspace_id}|${effectiveCheckpointId ?? "live"}`;
-  const paging: PagingState =
-    pagingState.scope === scopeKey
-      ? pagingState
-      : { scope: scopeKey, cursor: null, history: [], note: null };
-  const updatePaging = (patch: Partial<Omit<PagingState, "scope">>) => {
-    const base =
-      pagingState.scope === scopeKey
-        ? pagingState
-        : { scope: scopeKey, cursor: null, history: [], note: null };
-    setPagingState({ ...base, ...patch });
-  };
+  const note = refreshNote.scope === scopeKey ? refreshNote.note : null;
 
   const live = workspace.status === "active";
   const queriesEnabled =
@@ -612,9 +672,6 @@ export function DiffViewer({
   if (effectiveCheckpointId) {
     diffParams.checkpoint_id = effectiveCheckpointId;
   }
-  if (paging.cursor) {
-    diffParams.cursor = paging.cursor;
-  }
   const diffDescriptor = diffKeys.list(
     hostId,
     projectId,
@@ -623,9 +680,9 @@ export function DiffViewer({
   );
   const diffQuery = useQuery({
     queryKey: diffDescriptor.queryKey,
-    queryFn: () =>
+    queryFn: ({ signal }) =>
       getDiff
-        ? getDiff(projectId, diffParams)
+        ? collectAllDiffPages(getDiff, projectId, diffParams, { signal })
         : Promise.reject(new Error("This host does not expose diffs.")),
     enabled: queriesEnabled,
   });
@@ -666,65 +723,67 @@ export function DiffViewer({
     if (!queriesEnabled) {
       return;
     }
-    setPagingState((current) => {
-      const base =
-        current.scope === scopeKey
-          ? current
-          : { scope: scopeKey, cursor: null, history: [], note: null };
-      return {
-        ...base,
-        note: "Workspace files changed. The diff was refreshed.",
-      };
+    setRefreshNote({
+      scope: scopeKey,
+      note: "Workspace files changed. The diff was refreshed.",
     });
     void diffQuery.refetch();
   }, [fileChangeVersion, queriesEnabled, scopeKey, diffQuery.refetch]);
 
-  const page = queriesEnabled ? (diffQuery.data ?? null) : null;
-  const files = useMemo(
+  const bundle = queriesEnabled ? (diffQuery.data ?? null) : null;
+  const files = useMemo<DiffRow[]>(
     () =>
-      (page?.patches ?? []).map((patch) => ({
+      (bundle?.patches ?? []).map((patch) => ({
         patch,
         file: toDiffFile(patch.path, patch.patch),
       })),
-    [page],
+    [bundle],
+  );
+  const summaryByPath = useMemo(
+    () => new Map((bundle?.files ?? []).map((file) => [file.path, file])),
+    [bundle],
   );
   // The rail indexes the same patch array, so a row index always addresses the
-  // matching diff section; per-file counts still come from the page summaries.
+  // matching diff section; per-file counts come from the summary map.
   const railFiles = useMemo<DiffFileSummary[]>(
     () =>
       files.map(({ patch }) => {
-        const summary = page?.files.find((file) => file.path === patch.path);
+        const summary = summaryByPath.get(patch.path);
         return {
           path: patch.path,
           additions: summary?.additions ?? 0,
           deletions: summary?.deletions ?? 0,
         };
       }),
-    [files, page],
+    [files, summaryByPath],
   );
-  const shownPage = useRef(page);
+  // A different workspace or checkpoint is a different diff, so its collapse
+  // state and current row must not leak across.
+  const lastScope = useRef(scopeKey);
   useEffect(() => {
-    if (shownPage.current === page) {
+    if (lastScope.current === scopeKey) {
       return;
     }
-    shownPage.current = page;
-    // A page swap renumbers the rows, so a hold from the previous page must not
-    // survive and re-assert a now-unrelated index.
+    lastScope.current = scopeKey;
     programmaticScrollIndexRef.current = null;
-    if (scrollSyncTimerRef.current !== null) {
-      window.clearTimeout(scrollSyncTimerRef.current);
-      scrollSyncTimerRef.current = null;
-    }
+    setCollapsed(new Set());
     setActiveIndex(0);
-  }, [page]);
+  }, [scopeKey]);
+  // A refresh may shrink the list past the current row; clamp instead of
+  // resetting the reader's place on every data update.
+  useEffect(() => {
+    setActiveIndex((current) =>
+      files.length === 0 ? 0 : Math.min(current, files.length - 1),
+    );
+  }, [files.length]);
   const focusPresent =
     focusPath !== null &&
-    (page?.files ?? []).some((file) => file.path === focusPath);
-  // A requested path absent from the loaded page gets an explicit notice
-  // instead of an unexplained empty drawer.
+    (bundle?.files ?? []).some((file) => file.path === focusPath);
+  // A requested path absent from the whole diff gets an explicit notice instead
+  // of an unexplained empty drawer.
   const focusMissing =
     focusPath !== null &&
-    page !== null &&
+    bundle !== null &&
     !focusPresent &&
     !diffQuery.isPending;
 
@@ -750,6 +809,10 @@ export function DiffViewer({
       if (scrollSyncTimerRef.current !== null) {
         window.clearTimeout(scrollSyncTimerRef.current);
       }
+      if (scrollFrameRef.current !== null) {
+        window.cancelAnimationFrame(scrollFrameRef.current);
+        scrollFrameRef.current = null;
+      }
     },
     [],
   );
@@ -761,6 +824,14 @@ export function DiffViewer({
     }
     const index = files.findIndex(({ patch }) => patch.path === focusPath);
     if (index >= 0) {
+      setCollapsed((current) => {
+        if (!current.has(focusPath)) {
+          return current;
+        }
+        const next = new Set(current);
+        next.delete(focusPath);
+        return next;
+      });
       holdActiveThroughScroll(index);
       setActiveIndex(index);
     }
@@ -773,14 +844,6 @@ export function DiffViewer({
     }
     node.focus({ preventScroll: true });
   }, [focusNonce, focusPath, files]);
-
-  const advance = (next: string | null) => {
-    updatePaging({ history: [...paging.history, paging.cursor], cursor: next });
-  };
-  const goBack = () => {
-    const previous = paging.history[paging.history.length - 1] ?? null;
-    updatePaging({ history: paging.history.slice(0, -1), cursor: previous });
-  };
 
   /** Responsive fallback a fresh rail uses before any width is stored. */
   const responsiveRailWidth = () => {
@@ -863,18 +926,38 @@ export function DiffViewer({
   };
 
   const selectRailFile = (index: number) => {
+    const row = files[index];
     holdActiveThroughScroll(index);
     setActiveIndex(index);
-    const node = diffScrollRef.current?.querySelector<HTMLElement>(
-      `[data-diff-file-index="${index}"]`,
-    );
-    if (node && typeof node.scrollIntoView === "function") {
-      node.scrollIntoView({ block: "start" });
+    if (row) {
+      // A folded file must open before its section can be scrolled to.
+      setCollapsed((current) => {
+        if (!current.has(row.patch.path)) {
+          return current;
+        }
+        const next = new Set(current);
+        next.delete(row.patch.path);
+        return next;
+      });
+    }
+    const scrollToRow = () => {
+      const node = diffScrollRef.current?.querySelector<HTMLElement>(
+        `[data-diff-file-index="${index}"]`,
+      );
+      if (node && typeof node.scrollIntoView === "function") {
+        node.scrollIntoView({ block: "start" });
+      }
+    };
+    // Expanding a row changes the layout, so the scroll runs after that paint.
+    if (typeof window.requestAnimationFrame === "function") {
+      window.requestAnimationFrame(scrollToRow);
+    } else {
+      scrollToRow();
     }
   };
 
   /** Marks the last file whose top reached the scroll column's own top edge. */
-  const handleDiffScroll = () => {
+  const syncActiveFromScroll = () => {
     const container = diffScrollRef.current;
     if (!container) {
       return;
@@ -907,6 +990,21 @@ export function DiffViewer({
       current = lastIndex;
     }
     setActiveIndex((previous) => (previous === current ? previous : current));
+  };
+
+  /** Coalesces a burst of scroll events into one frame of row detection. */
+  const handleDiffScroll = () => {
+    if (typeof window.requestAnimationFrame !== "function") {
+      syncActiveFromScroll();
+      return;
+    }
+    if (scrollFrameRef.current !== null) {
+      return;
+    }
+    scrollFrameRef.current = window.requestAnimationFrame(() => {
+      scrollFrameRef.current = null;
+      syncActiveFromScroll();
+    });
   };
 
   const reportFailure = (message: string) => {
@@ -1072,76 +1170,125 @@ export function DiffViewer({
     workspace.status === "cleaned" &&
     descriptor?.capabilities.supports_workspace_reopen === true;
 
+  const totalFiles = bundle?.totalFiles ?? railFiles.length;
+  const totalAdditions =
+    bundle?.totalAdditions ??
+    railFiles.reduce((sum, file) => sum + file.additions, 0);
+  const totalDeletions =
+    bundle?.totalDeletions ??
+    railFiles.reduce((sum, file) => sum + file.deletions, 0);
+  const allCollapsed =
+    railFiles.length > 0 && railFiles.every((file) => collapsed.has(file.path));
+  const toggleCollapsed = (path: string) => {
+    setCollapsed((current) => {
+      const next = new Set(current);
+      if (next.has(path)) {
+        next.delete(path);
+      } else {
+        next.add(path);
+      }
+      return next;
+    });
+  };
+  const collapseAll = () => {
+    setCollapsed(new Set(railFiles.map((file) => file.path)));
+  };
+  const expandAll = () => {
+    setCollapsed(new Set());
+  };
+
   return (
-    <div className="flex min-h-0 flex-1 flex-col gap-2 p-2">
-      <div className="flex flex-wrap items-center gap-2 rounded-lg border border-border bg-surface px-2 py-1.5">
+    <div className="flex min-h-0 flex-1 flex-col overflow-hidden">
+      <div className="flex flex-wrap items-center gap-2 border-b border-border bg-surface px-3 py-1.5">
         <span className="text-xs font-semibold text-foreground">
           Files changed
         </span>
-        <Button
-          size="sm"
-          variant={view === "unified" ? "secondary" : "outline"}
-          aria-pressed={view === "unified"}
-          onClick={() => onViewChange("unified")}
-        >
-          Unified
-        </Button>
-        <Button
-          size="sm"
-          variant={view === "split" ? "secondary" : "outline"}
-          aria-pressed={view === "split"}
-          onClick={() => onViewChange("split")}
-        >
-          Split
-        </Button>
-        {checkpoints.length > 0 ? (
-          <label className="flex items-center gap-1 text-xs text-muted-foreground">
-            Checkpoint
-            <select
-              aria-label="Checkpoint"
-              className="rounded-md border border-border bg-surface px-1 py-0.5 text-xs text-foreground"
-              value={effectiveCheckpointId ?? ""}
-              onChange={(event) =>
-                setSelection({
-                  scope: selectionScope,
-                  id: event.target.value || null,
-                })
-              }
+        <span className="inline-flex items-center gap-2 rounded-full border border-border bg-surface-muted px-2 py-0.5 text-[11px] text-muted-foreground">
+          <span>{fileCountLabel(totalFiles)}</span>
+          <span className="flex items-center gap-1 font-mono tabular-nums">
+            <span className="text-success">+{totalAdditions}</span>
+            <span className="text-danger">−{totalDeletions}</span>
+          </span>
+        </span>
+        <div className="ml-auto flex flex-wrap items-center gap-1">
+          <Button
+            size="sm"
+            variant="ghost"
+            disabled={railFiles.length === 0 || allCollapsed}
+            onClick={collapseAll}
+          >
+            Collapse all
+          </Button>
+          <Button
+            size="sm"
+            variant="ghost"
+            disabled={collapsed.size === 0}
+            onClick={expandAll}
+          >
+            Expand all
+          </Button>
+          <fieldset
+            aria-label="Diff view"
+            className="m-0 inline-flex min-w-0 items-center gap-0.5 rounded-md border border-border bg-surface-muted p-0"
+          >
+            <button
+              type="button"
+              aria-pressed={view === "unified"}
+              onClick={() => onViewChange("unified")}
+              className={cn(
+                "rounded px-2 py-0.5 text-xs transition-colors",
+                view === "unified"
+                  ? "bg-surface-raised text-foreground shadow-xs"
+                  : "text-muted-foreground hover:text-foreground",
+              )}
             >
-              {live ? <option value="">Live workspace</option> : null}
-              {checkpoints.map((checkpoint) => (
-                <option
-                  key={checkpoint.checkpoint_id}
-                  value={checkpoint.checkpoint_id}
-                >
-                  {checkpoint.checkpoint_id}
-                </option>
-              ))}
-            </select>
-          </label>
-        ) : null}
-        <div className="ml-auto flex items-center gap-1">
-          <Button
-            size="sm"
-            variant="outline"
-            disabled={paging.history.length === 0}
-            onClick={goBack}
-          >
-            Previous page
-          </Button>
-          <Button
-            size="sm"
-            variant="outline"
-            disabled={!queriesEnabled || !page?.has_more}
-            onClick={() => advance(page?.next_cursor ?? null)}
-          >
-            Next page
-          </Button>
+              Unified
+            </button>
+            <button
+              type="button"
+              aria-pressed={view === "split"}
+              onClick={() => onViewChange("split")}
+              className={cn(
+                "rounded px-2 py-0.5 text-xs transition-colors",
+                view === "split"
+                  ? "bg-surface-raised text-foreground shadow-xs"
+                  : "text-muted-foreground hover:text-foreground",
+              )}
+            >
+              Split
+            </button>
+          </fieldset>
+          {checkpoints.length > 0 ? (
+            <label className="flex items-center gap-1 text-xs text-muted-foreground">
+              Checkpoint
+              <select
+                aria-label="Checkpoint"
+                className="rounded-md border border-border bg-surface px-1 py-0.5 text-xs text-foreground"
+                value={effectiveCheckpointId ?? ""}
+                onChange={(event) =>
+                  setSelection({
+                    scope: selectionScope,
+                    id: event.target.value || null,
+                  })
+                }
+              >
+                {live ? <option value="">Live workspace</option> : null}
+                {checkpoints.map((checkpoint) => (
+                  <option
+                    key={checkpoint.checkpoint_id}
+                    value={checkpoint.checkpoint_id}
+                  >
+                    {checkpoint.checkpoint_id}
+                  </option>
+                ))}
+              </select>
+            </label>
+          ) : null}
         </div>
       </div>
 
       {inactive ? (
-        <p className="rounded-md border border-border bg-surface-muted px-2 py-1 text-xs text-muted-foreground">
+        <p className="border-b border-border bg-surface-muted px-3 py-1 text-xs text-muted-foreground">
           This workspace is read-only. Historical checkpoint diffs stay
           readable.
           {workspace.status === "cleaned"
@@ -1150,36 +1297,38 @@ export function DiffViewer({
         </p>
       ) : null}
       {inactive && !effectiveCheckpointId ? (
-        <p className="rounded-md border border-border bg-surface-muted px-2 py-1 text-xs text-muted-foreground">
+        <p className="border-b border-border bg-surface-muted px-3 py-1 text-xs text-muted-foreground">
           No checkpoints are available for this read-only workspace, so there is
           no historical diff to show.
         </p>
       ) : null}
       {!gitCheckout ? (
-        <p className="rounded-md border border-border bg-surface-muted px-2 py-1 text-xs text-muted-foreground">
+        <p className="border-b border-border bg-surface-muted px-3 py-1 text-xs text-muted-foreground">
           This project is not a Git checkout, so diffs, Merge and Clean are
           unavailable.
         </p>
       ) : null}
       {!supportsDiff ? (
-        <p className="rounded-md border border-border bg-surface-muted px-2 py-1 text-xs text-muted-foreground">
+        <p className="border-b border-border bg-surface-muted px-3 py-1 text-xs text-muted-foreground">
           Paginated diffs are unavailable on this host.
         </p>
       ) : null}
       {gitUnavailable ? (
-        <p className="rounded-md border border-border bg-surface-muted px-2 py-1 text-xs text-muted-foreground">
+        <p className="border-b border-border bg-surface-muted px-3 py-1 text-xs text-muted-foreground">
           Git is unavailable for this workspace, so diff history cannot be
           loaded.
         </p>
       ) : null}
-      {paging.note ? (
-        <p className="text-xs text-muted-foreground">{paging.note}</p>
+      {note ? (
+        <p className="border-b border-border bg-surface-muted px-3 py-1 text-xs text-muted-foreground">
+          {note}
+        </p>
       ) : null}
 
-      <div className="flex flex-wrap items-center gap-1 rounded-lg border border-border bg-surface px-2 py-1.5">
+      <div className="flex flex-wrap items-center gap-1 border-b border-border bg-surface/70 px-3 py-1">
         <Button
           size="sm"
-          variant="outline"
+          variant="ghost"
           disabled={!canManageWorktree}
           onClick={mergeWorkspace}
         >
@@ -1187,7 +1336,7 @@ export function DiffViewer({
         </Button>
         <Button
           size="sm"
-          variant="outline"
+          variant="ghost"
           disabled={!canManageWorktree}
           onClick={finishWorkspace}
         >
@@ -1195,7 +1344,7 @@ export function DiffViewer({
         </Button>
         <Button
           size="sm"
-          variant="outline"
+          variant="ghost"
           disabled={!canManageWorktree}
           onClick={() => cleanWorkspace(false)}
         >
@@ -1203,15 +1352,16 @@ export function DiffViewer({
         </Button>
         <Button
           size="sm"
-          variant="outline"
+          variant="ghost"
           disabled={!reopenAvailable}
           onClick={reopenWorkspace}
         >
           Reopen
         </Button>
+        <span aria-hidden="true" className="mx-1 h-4 w-px bg-border" />
         <Button
           size="sm"
-          variant="outline"
+          variant="ghost"
           disabled={!fileRestoreAvailable}
           onClick={() => requestRestore("files_and_conversation")}
         >
@@ -1219,12 +1369,12 @@ export function DiffViewer({
         </Button>
         <Button
           size="sm"
-          variant="outline"
+          variant="ghost"
           onClick={() => requestRestore("conversation_only")}
         >
           Restore conversation only
         </Button>
-        <Button size="sm" variant="outline" onClick={undoRestore}>
+        <Button size="sm" variant="ghost" onClick={undoRestore}>
           Undo
         </Button>
       </div>
@@ -1234,9 +1384,9 @@ export function DiffViewer({
           ref={diffScrollRef}
           data-diff-scroll=""
           onScroll={handleDiffScroll}
-          className="chat-code-scroll relative flex min-h-0 min-w-0 flex-1 flex-col gap-2 overflow-y-auto"
+          className="chat-code-scroll relative flex min-h-0 min-w-0 flex-1 flex-col gap-2.5 overflow-y-auto bg-surface-muted/25 p-2.5"
         >
-          {queriesEnabled && diffQuery.isPending && !page ? (
+          {queriesEnabled && diffQuery.isPending && !bundle ? (
             <p className="text-xs text-muted-foreground">
               {focusPath ? `Opening ${focusPath}…` : "Loading diff…"}
             </p>
@@ -1249,13 +1399,14 @@ export function DiffViewer({
               {focusPath} is not in the current diff.
             </p>
           ) : null}
-          {queriesEnabled && page && files.length === 0 ? (
+          {queriesEnabled && bundle && files.length === 0 ? (
             <p className="text-xs text-muted-foreground">
               No changes in this workspace.
             </p>
           ) : null}
           {files.map(({ patch, file }, index) => {
             const focused = focusPath === patch.path;
+            const summary = summaryByPath.get(patch.path);
             return (
               <div
                 key={patch.path}
@@ -1269,25 +1420,16 @@ export function DiffViewer({
                 <FileSection
                   path={patch.path}
                   language={languageFor(patch.path)}
-                  additionCount={
-                    page?.files.find((summary) => summary.path === patch.path)
-                      ?.additions ?? 0
-                  }
-                  deletionCount={
-                    page?.files.find((summary) => summary.path === patch.path)
-                      ?.deletions ?? 0
-                  }
+                  additionCount={summary?.additions ?? 0}
+                  deletionCount={summary?.deletions ?? 0}
                   hunks={file.hunks}
                   view={view}
+                  collapsed={collapsed.has(patch.path)}
+                  onToggle={() => toggleCollapsed(patch.path)}
                 />
               </div>
             );
           })}
-          {page?.has_more ? (
-            <p className="text-xs text-muted-foreground">
-              More files are available on the next page.
-            </p>
-          ) : null}
         </div>
         <hr
           tabIndex={0}
@@ -1304,11 +1446,11 @@ export function DiffViewer({
         <AgentFilesRail
           files={railFiles}
           activeIndex={activeIndex}
-          loading={Boolean(queriesEnabled && diffQuery.isPending && !page)}
+          loading={Boolean(queriesEnabled && diffQuery.isPending && !bundle)}
           onSelect={selectRailFile}
-          totalFiles={page?.total_files}
-          totalAdditions={page?.total_additions}
-          totalDeletions={page?.total_deletions}
+          totalFiles={bundle?.totalFiles}
+          totalAdditions={bundle?.totalAdditions}
+          totalDeletions={bundle?.totalDeletions}
           style={{
             width: railWidth ?? RAIL_DEFAULT_WIDTH,
             minWidth: RAIL_MIN_WIDTH,

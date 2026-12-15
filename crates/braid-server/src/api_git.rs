@@ -37,10 +37,6 @@ use braid_pty::PtyError;
 use crate::router::ApiError;
 use crate::state::ServerState;
 
-/// Default files per diff page when the caller supplies no limit.
-const DEFAULT_DIFF_LIMIT: u32 = 20;
-/// Upper bound on files returned by one diff page.
-const MAX_DIFF_LIMIT: u32 = 100;
 /// Terminal width used when a create request omits `cols`.
 const DEFAULT_PTY_COLS: u16 = 80;
 /// Terminal height used when a create request omits `rows`.
@@ -386,7 +382,10 @@ pub(crate) async fn quick_actions(
     }))
 }
 
-/// Produce one page of a workspace's working-tree diff or a checkpoint's historical diff.
+/// Produce a workspace's working-tree diff or a checkpoint's historical diff.
+///
+/// A request without `limit` returns every changed file in one response; an explicit `limit` of at
+/// least one keeps the file-offset pagination for callers that page on purpose.
 pub(crate) async fn diff(
     State(state): State<Arc<ServerState>>,
     UrlPath(project_id): UrlPath<String>,
@@ -413,14 +412,15 @@ pub(crate) async fn diff(
         .filter(|value| !value.is_empty())
         .cloned();
     let limit = match query.get("limit") {
-        None => DEFAULT_DIFF_LIMIT,
-        Some(raw) => raw
-            .parse::<u32>()
-            .ok()
-            .filter(|limit| (1..=MAX_DIFF_LIMIT).contains(limit))
-            .ok_or_else(|| {
-                ApiError::bad_request(ErrorCode::ValidationFailed, "limit must be 1..=100")
-            })?,
+        None => None,
+        Some(raw) => Some(
+            raw.parse::<u32>()
+                .ok()
+                .filter(|limit| *limit >= 1)
+                .ok_or_else(|| {
+                    ApiError::bad_request(ErrorCode::ValidationFailed, "limit must be >= 1")
+                })?,
+        ),
     };
     let cursor = match query.get("cursor") {
         None => 0,
@@ -525,7 +525,7 @@ pub(crate) async fn commit_message(
             base_ref: None,
             checkpoint_ref: None,
             file_path: None,
-            limit: MAX_DIFF_LIMIT,
+            limit: None,
             cursor: 0,
             include_patches: true,
         })

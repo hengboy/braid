@@ -1,4 +1,4 @@
-//! Paginated unified diffs for a live worktree or a historical checkpoint.
+//! Unified diffs for a live worktree or a historical checkpoint, returned whole or paged.
 //!
 //! Checkpoint diffs are resolved against the shared project repository, so a diff stays readable
 //! after the isolated worktree directory has been cleaned.
@@ -10,8 +10,6 @@ use braid_protocol::http::{DiffFilePatch, DiffFileSummary, PaginatedDiffResponse
 use crate::error::GitError;
 use crate::{args, git_capture, git_succeeds, git_text, zlist};
 
-/// Upper bound on files returned by one page.
-const MAX_LIMIT: u32 = 100;
 /// The empty tree object every Git repository already contains.
 const EMPTY_TREE: &str = "4b825dc642cb6eb9a060e54bf8d69288fbee4904";
 
@@ -28,9 +26,13 @@ pub struct DiffRequest {
     pub checkpoint_ref: Option<String>,
     /// Restrict the diff to one relative path.
     pub file_path: Option<String>,
-    /// Maximum files per page; clamped into `1..=100`.
-    pub limit: u32,
-    /// Zero-based file offset of the page.
+    /// Maximum files in one response, or `None` for every remaining file from `cursor`.
+    ///
+    /// A supplied limit is clamped to at least one file, so a caller that wants one page of at
+    /// most `n` files asks for `Some(n)` while the review surface omits it and reads the whole
+    /// diff in one response.
+    pub limit: Option<u32>,
+    /// Zero-based file offset of the response.
     pub cursor: u64,
     /// Whether to render each page file's unified patch. Callers that only need the totals and
     /// file summaries (the session card's uncommitted line) set this to `false`, which skips the
@@ -48,10 +50,11 @@ impl GitDiffService {
         Self
     }
 
-    /// Produce one page of a unified diff.
+    /// Produce one unified diff response.
     ///
-    /// Every Git read is blocking, so the page is built on the blocking pool instead of holding
-    /// an async worker: a page over a large checkout can take far longer than a reactor tick.
+    /// Every Git read is blocking, so the response is built on the blocking pool instead of
+    /// holding an async worker: a diff over a large checkout can take far longer than a reactor
+    /// tick.
     pub async fn diff(&self, request: DiffRequest) -> Result<PaginatedDiffResponse, GitError> {
         tokio::task::spawn_blocking(move || diff_page(&request))
             .await
@@ -64,9 +67,9 @@ impl GitDiffService {
     }
 }
 
-/// Build one page synchronously; callers reach it through the blocking pool.
+/// Build one diff response synchronously; callers reach it through the blocking pool.
 fn diff_page(request: &DiffRequest) -> Result<PaginatedDiffResponse, GitError> {
-    let limit = request.limit.clamp(1, MAX_LIMIT) as usize;
+    let limit = request.limit.map(|limit| limit.max(1) as usize);
     if let Some(file_path) = &request.file_path {
         validate_file_path(file_path)?;
     }
@@ -219,12 +222,15 @@ impl ChangedFile {
     }
 }
 
-fn paginate(files: &[ChangedFile], limit: usize, cursor: u64) -> &[ChangedFile] {
+fn paginate(files: &[ChangedFile], limit: Option<usize>, cursor: u64) -> &[ChangedFile] {
     let start = cursor as usize;
     if start >= files.len() {
         return &[];
     }
-    let end = start.saturating_add(limit).min(files.len());
+    let end = match limit {
+        Some(limit) => start.saturating_add(limit).min(files.len()),
+        None => files.len(),
+    };
     &files[start..end]
 }
 
