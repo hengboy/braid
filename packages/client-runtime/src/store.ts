@@ -124,6 +124,14 @@ export type ShortcutPreferences = {
 };
 
 /**
+ * Seasonal decoration of the composer. `undefined` means never chosen and
+ * renders as enabled, so a first launch shows the effect without a stored write.
+ */
+export type AppearancePreferences = {
+  seasonalEffects?: boolean;
+};
+
+/**
  * Non-sensitive display preferences. They never contain credentials, and the
  * store drops any field it does not recognize before persisting.
  */
@@ -135,6 +143,7 @@ export type UiPreferences = {
   shortcuts?: ShortcutPreferences;
   favoriteModels?: FavoriteModelPreference[];
   composerDefaults?: ComposerDefaultPreferences;
+  appearance?: AppearancePreferences;
 };
 
 const DEFAULT_SIDEBAR_COLLAPSED = false;
@@ -395,6 +404,21 @@ function readShortcuts(value: unknown): ShortcutPreferences | undefined {
   return Object.keys(shortcuts).length > 0 ? shortcuts : undefined;
 }
 
+/**
+ * Reads the stored appearance group, keeping only a boolean seasonal switch.
+ * A non-boolean or unknown field is dropped, and an empty group yields no value.
+ */
+function readAppearance(value: unknown): AppearancePreferences | undefined {
+  if (!isRecord(value)) {
+    return undefined;
+  }
+  const appearance: AppearancePreferences = {};
+  if (typeof value.seasonalEffects === "boolean") {
+    appearance.seasonalEffects = value.seasonalEffects;
+  }
+  return Object.keys(appearance).length > 0 ? appearance : undefined;
+}
+
 /** Upper bound on persisted favorite models, keeping the first seen. */
 const FAVORITE_MODELS_LIMIT = 100;
 
@@ -550,6 +574,10 @@ function readPreferences(): StoredPreferences {
   if (shortcuts) {
     preferences.shortcuts = shortcuts;
   }
+  const appearance = readAppearance(parsed.appearance);
+  if (appearance) {
+    preferences.appearance = appearance;
+  }
   return preferences;
 }
 
@@ -598,6 +626,11 @@ function writePreferences(preferences: StoredPreferences): void {
   if (shortcuts) {
     serialized.shortcuts = shortcuts;
   }
+  // Revalidate so a non-boolean or unknown appearance field never reaches storage.
+  const appearance = readAppearance(preferences.appearance);
+  if (appearance) {
+    serialized.appearance = appearance;
+  }
   storage.setItem(PREFERENCES_KEY, JSON.stringify(serialized));
 }
 
@@ -629,6 +662,9 @@ function mergePreferences(
     shortcuts: patch.shortcuts
       ? readShortcuts({ ...current.shortcuts, ...patch.shortcuts })
       : current.shortcuts,
+    appearance: patch.appearance
+      ? readAppearance({ ...current.appearance, ...patch.appearance })
+      : current.appearance,
   };
 }
 

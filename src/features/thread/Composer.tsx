@@ -58,6 +58,10 @@ import {
   type ComposerInputCaret,
   isComposingKey,
 } from "./ComposerInput";
+import {
+  ComposerFrostLayer,
+  ComposerSeasonalEffect,
+} from "./ComposerSeasonalEffect";
 import type { ResolvedComposerDefaults } from "./composerDefaults";
 import { continueListPrefix } from "./composerListContinuation";
 import {
@@ -214,6 +218,10 @@ export type ComposerProps = {
   onInputChange?: (input: ComposerInputState) => void;
   /** Focuses the message field once on mount for an unstarted conversation. */
   focusOnMount?: boolean;
+  /** Whether the seasonal snowfall, snow cap and frost decorate this composer. */
+  seasonalEffects?: boolean;
+  /** Persists the seasonal effect's dismissal from the corner control. */
+  onDisableSeasonalEffects?: () => void;
 };
 
 /** One selectable model of an agent provider in the composer cascade. */
@@ -534,6 +542,8 @@ export function Composer({
   initialInput,
   onInputChange,
   focusOnMount = false,
+  seasonalEffects = true,
+  onDisableSeasonalEffects,
 }: ComposerProps) {
   const [providerId, setProviderId] = useState(
     (restorePosture ? initialInput?.providerId : undefined) ??
@@ -1550,9 +1560,13 @@ export function Composer({
   };
 
   return (
-    <div className="mx-auto flex w-full max-w-3xl flex-col gap-1">
+    <div className="composer-seasonal relative mx-auto flex w-full max-w-3xl flex-col gap-1">
+      <ComposerSeasonalEffect
+        enabled={seasonalEffects}
+        onDisable={onDisableSeasonalEffects}
+      />
       <form
-        className="flex w-full flex-col gap-2 rounded-xl border border-border bg-surface-raised/95 px-3 py-2.5 shadow-2xl backdrop-blur"
+        className="relative flex w-full flex-col gap-2 rounded-xl border border-border bg-surface-raised/95 px-3 py-2.5 shadow-2xl backdrop-blur"
         onSubmit={(event) => {
           event.preventDefault();
           send();
@@ -1575,17 +1589,23 @@ export function Composer({
           }
         }}
       >
+        {/* The only clipped box is this frost layer, so the z-30 menus that
+            open upward from the form are never cut off by the card. The rows
+            below stay `relative` without a z-index of their own: giving them
+            one would trap those menus in a lower stacking context, beneath the
+            snow cap and the corner control. */}
+        <ComposerFrostLayer enabled={seasonalEffects} />
         {readOnly ? (
           <p
             role="status"
-            className="rounded-md border border-warning/60 bg-warning-surface px-2 py-1 text-xs text-warning"
+            className="relative rounded-md border border-warning/60 bg-warning-surface px-2 py-1 text-xs text-warning"
           >
             This workspace is read-only, so new messages are disabled.
           </p>
         ) : null}
 
         {hideContextBar ? null : (
-          <div className="flex flex-wrap items-center gap-0.5 text-xs text-muted-foreground">
+          <div className="relative flex flex-wrap items-center gap-0.5 text-xs text-muted-foreground">
             <div className="relative" ref={hostMenuRef}>
               {hostManaged ? (
                 <button
@@ -2142,7 +2162,7 @@ export function Composer({
         {showMainCheckoutHint ? (
           <p
             data-testid="draft-branch-hint"
-            className="text-[11px] leading-snug text-muted-foreground"
+            className="relative text-[11px] leading-snug text-muted-foreground"
           >
             <span className="font-mono">{selectedBase}</span> is only the base
             for a new worktree; the conversation still starts in the main
@@ -2150,7 +2170,7 @@ export function Composer({
           </p>
         ) : null}
         {attachments.length > 0 ? (
-          <div className="flex flex-wrap items-center gap-2">
+          <div className="relative flex flex-wrap items-center gap-2">
             {attachments.map((attachment) => (
               <AttachmentChip
                 key={attachment.attachment_id}
@@ -2169,7 +2189,7 @@ export function Composer({
           </div>
         ) : null}
         {uploadError ? (
-          <p className="text-xs text-danger" role="alert">
+          <p className="relative text-xs text-danger" role="alert">
             {uploadError}
           </p>
         ) : null}
@@ -2352,7 +2372,7 @@ export function Composer({
           </div>
         </div>
 
-        <div className="flex flex-wrap items-center gap-1.5">
+        <div className="relative flex flex-wrap items-center gap-1.5">
           <div className="flex items-center gap-0.5">
             {canAttach ? (
               <>

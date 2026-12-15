@@ -257,6 +257,10 @@ export type ThreadWorkspaceProps = {
   composerDefaults?: ComposerDefaultPreferences;
   /** Records an explicit composer selection for the next fresh draft. */
   onComposerDefaultsChange?: (defaults: ComposerDefaultPreferences) => void;
+  /** Whether the composer shows its seasonal snowfall, snow cap and frost. */
+  seasonalEffects?: boolean;
+  /** Persists the seasonal effect's dismissal from the composer corner control. */
+  onDisableSeasonalEffects?: () => void;
 };
 
 /**
@@ -439,6 +443,8 @@ export function ThreadWorkspace({
   onOpenFork,
   composerDefaults,
   onComposerDefaultsChange,
+  seasonalEffects,
+  onDisableSeasonalEffects,
 }: ThreadWorkspaceProps) {
   /**
    * The primary stop this workspace requested, bound to the thread that made
@@ -961,6 +967,8 @@ export function ThreadWorkspace({
                 onDefaultsChange={onComposerDefaultsChange}
                 initialInput={initialComposerInput}
                 onInputChange={rememberComposerInput}
+                seasonalEffects={seasonalEffects}
+                onDisableSeasonalEffects={onDisableSeasonalEffects}
               />
             </div>
           ) : null}
@@ -1467,6 +1475,8 @@ export function ThreadWorkspace({
               onDefaultsChange={onComposerDefaultsChange}
               initialInput={initialComposerInput}
               onInputChange={rememberComposerInput}
+              seasonalEffects={seasonalEffects}
+              onDisableSeasonalEffects={onDisableSeasonalEffects}
             />
           </div>
         )}

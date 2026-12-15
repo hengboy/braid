@@ -5,7 +5,7 @@ import type {
   ProviderUpdateCheck,
   UpdateJob,
 } from "@braid/protocol-ts";
-import { type LucideIcon, Monitor, Moon, Sun } from "lucide-react";
+import { type LucideIcon, Monitor, Moon, Snowflake, Sun } from "lucide-react";
 import { useCallback, useEffect, useRef, useState } from "react";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
@@ -62,6 +62,10 @@ export type HostSettingsDialogProps = {
   newThreadShortcut?: string;
   /** Applies a recorded New Thread chord. */
   onChangeNewThreadShortcut?: (shortcut: string) => void;
+  /** Persisted seasonal composer effect; omitted hides its Appearance switch. */
+  seasonalEffects?: boolean;
+  /** Applies the seasonal composer effect switch. */
+  onSeasonalEffectsChange?: (enabled: boolean) => void;
 };
 
 /** Appearance choices in display order, each with its decorative icon. */
@@ -134,6 +138,8 @@ export function HostSettingsDialog({
   onThemePreferenceChange,
   newThreadShortcut,
   onChangeNewThreadShortcut,
+  seasonalEffects = true,
+  onSeasonalEffectsChange,
 }: HostSettingsDialogProps) {
   const [loaded, setLoaded] = useState<AuthTokenInfo[] | null>(null);
   const [loading, setLoading] = useState(false);
@@ -361,6 +367,34 @@ export function HostSettingsDialog({
           <p className="text-[0.65rem] text-muted-foreground">
             System follows your computer's appearance setting.
           </p>
+          {onSeasonalEffectsChange ? (
+            <div className="flex items-center justify-between gap-3 rounded-md border border-border p-2">
+              <div className="flex min-w-0 items-start gap-2">
+                <Snowflake
+                  aria-hidden="true"
+                  className="mt-0.5 size-3.5 shrink-0 text-muted-foreground"
+                />
+                <div className="flex min-w-0 flex-col">
+                  <span className="text-sm font-medium text-foreground">
+                    Seasonal Effects
+                  </span>
+                  <span className="text-xs text-muted-foreground">
+                    Show gentle snowfall, a snow cap and corner frost in the
+                    composer.
+                  </span>
+                </div>
+              </div>
+              <button
+                type="button"
+                aria-label="Seasonal Effects"
+                aria-pressed={seasonalEffects}
+                className="inline-flex shrink-0 items-center justify-center rounded-sm border border-border px-2.5 py-1 text-xs font-medium text-muted-foreground transition-colors hover:bg-surface-muted hover:text-foreground focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-focus aria-pressed:border-border-strong aria-pressed:bg-surface-raised aria-pressed:text-foreground"
+                onClick={() => onSeasonalEffectsChange(!seasonalEffects)}
+              >
+                {seasonalEffects ? "On" : "Off"}
+              </button>
+            </div>
+          ) : null}
         </section>
         {newThreadShortcut !== undefined &&
         onChangeNewThreadShortcut !== undefined ? (
