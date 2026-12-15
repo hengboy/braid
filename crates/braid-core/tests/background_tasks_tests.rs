@@ -1,5 +1,5 @@
 //! Background-task projection coverage: classification boundaries, bounded persistence, output
-//! spill, long-running promotion, provider jobs and abnormal-turn convergence.
+//! spill, provider jobs, background-flagged commands and abnormal-turn convergence.
 
 use std::future::Future;
 use std::path::Path;
@@ -255,7 +255,7 @@ async fn verification_tool_is_projected_with_workspace_cwd_and_large_output_blob
             NormalizedAgentEvent::ToolStarted {
                 tool_call_id: "call-1".to_owned(),
                 name: "Bash".to_owned(),
-                input: json!({ "command": "cargo test" }),
+                input: json!({ "command": "pnpm dev" }),
             },
             NormalizedAgentEvent::ToolCompleted {
                 tool_call_id: "call-1".to_owned(),
@@ -290,10 +290,10 @@ async fn verification_tool_is_projected_with_workspace_cwd_and_large_output_blob
     let tasks = rig.tasks().await;
     assert_eq!(tasks.len(), 1, "one command is one task");
     let task = &tasks[0];
-    assert_eq!(task.kind, BackgroundTaskKind::Verification);
+    assert_eq!(task.kind, BackgroundTaskKind::LocalService);
     assert_eq!(task.source, BackgroundTaskSource::ProviderTool);
     assert_eq!(task.status, BackgroundTaskStatus::Completed);
-    assert_eq!(task.title, "Verify · cargo");
+    assert_eq!(task.title, "Service · dev");
     assert_eq!(task.cwd.as_deref(), Some(rig.workspace_path.as_str()));
     assert_eq!(task.exit_code, Some(0));
     assert!(task.returned_to_session);
@@ -328,7 +328,7 @@ async fn verification_tool_is_projected_with_workspace_cwd_and_large_output_blob
 }
 
 #[tokio::test]
-async fn plain_command_is_promoted_after_the_long_running_threshold() {
+async fn slow_synchronous_command_completes_without_creating_a_task() {
     let rig = Rig::new(Some(MockTurnScript {
         events: vec![
             NormalizedAgentEvent::ToolStarted {
@@ -367,14 +367,130 @@ async fn plain_command_is_promoted_after_the_long_running_threshold() {
         .await,
         "the slow command must complete"
     );
+    assert!(
+        rig.tasks().await.is_empty(),
+        "a slow synchronous command is not a background task"
+    );
+    rig.shutdown().await;
+}
+
+#[tokio::test]
+async fn synchronous_git_shell_and_verification_commands_create_no_tasks() {
+    let commands = [
+        "cargo test",
+        "pnpm test",
+        "make",
+        "docker build .",
+        "python3 app.py",
+        "node server.js",
+        "bash ./scripts/build.sh",
+        "./scripts/build.sh",
+        "uv run python app.py",
+        "poetry run pytest",
+        "git commit -m x",
+        "git push",
+        "sed -i s/a/b/ file",
+        "grep foo",
+        "npm install",
+    ];
+    let mut events = Vec::new();
+    for (index, command) in commands.iter().enumerate() {
+        let tool_call_id = format!("call-sync-{index}");
+        events.push(NormalizedAgentEvent::ToolStarted {
+            tool_call_id: tool_call_id.clone(),
+            name: "Bash".to_owned(),
+            input: json!({ "command": command }),
+        });
+        events.push(NormalizedAgentEvent::ToolCompleted {
+            tool_call_id,
+            status: ToolCallStatus::Completed,
+            output_preview: Some("done".to_owned()),
+            exit_code: Some(0),
+            metadata: None,
+        });
+    }
+    let rig = Rig::new(Some(MockTurnScript {
+        events,
+        ..Default::default()
+    }))
+    .await;
+    let turn_id = rig.send().await;
+    let storage = rig.storage.clone();
+    let turn = turn_id.clone();
+    assert!(
+        wait_until(|| {
+            let storage = storage.clone();
+            let turn = turn.clone();
+            async move {
+                storage
+                    .get_turn(&turn)
+                    .await
+                    .ok()
+                    .flatten()
+                    .is_some_and(|turn| turn.status == TurnStatus::Completed)
+            }
+        })
+        .await,
+        "the turn must complete"
+    );
+    assert!(
+        rig.tasks().await.is_empty(),
+        "synchronous commands must not create background tasks"
+    );
+    rig.shutdown().await;
+}
+
+#[tokio::test]
+async fn run_in_background_plain_command_projects_provider_job_with_semantic_title() {
+    let rig = Rig::new(Some(MockTurnScript {
+        events: vec![
+            NormalizedAgentEvent::ToolStarted {
+                tool_call_id: "call-bg".to_owned(),
+                name: "Bash".to_owned(),
+                input: json!({ "command": "sleep 600", "run_in_background": true }),
+            },
+            NormalizedAgentEvent::ToolCompleted {
+                tool_call_id: "call-bg".to_owned(),
+                status: ToolCallStatus::Completed,
+                output_preview: Some("done".to_owned()),
+                exit_code: Some(0),
+                metadata: None,
+            },
+        ],
+        ..Default::default()
+    }))
+    .await;
+    let turn_id = rig.send().await;
+    let storage = rig.storage.clone();
+    let turn = turn_id.clone();
+    assert!(
+        wait_until(|| {
+            let storage = storage.clone();
+            let turn = turn.clone();
+            async move {
+                storage
+                    .get_turn(&turn)
+                    .await
+                    .ok()
+                    .flatten()
+                    .is_some_and(|turn| turn.status == TurnStatus::Completed)
+            }
+        })
+        .await,
+        "the turn must complete"
+    );
     let tasks = rig.tasks().await;
     assert_eq!(tasks.len(), 1);
     let task = &tasks[0];
-    assert_eq!(task.kind, BackgroundTaskKind::LongRunningCommand);
-    assert_eq!(task.badge.as_deref(), Some("Shell"));
-    assert_eq!(task.title, "sleep 30");
+    assert_eq!(task.task_id, "call-bg");
+    assert_eq!(task.kind, BackgroundTaskKind::ProviderJob);
+    assert_eq!(task.source, BackgroundTaskSource::ProviderTool);
+    assert_eq!(task.title, "Shell · sleep");
+    assert_eq!(task.badge.as_deref(), Some("Background"));
+    assert_eq!(task.command.as_deref(), Some("sleep 600"));
     assert_eq!(task.status, BackgroundTaskStatus::Completed);
     assert!(task.returned_to_session);
+    assert!(task.finished_at.is_some());
     rig.shutdown().await;
 }
 
@@ -492,7 +608,7 @@ async fn cancelled_turn_closes_running_background_tasks() {
         events: vec![NormalizedAgentEvent::ToolStarted {
             tool_call_id: "call-cancel".to_owned(),
             name: "Bash".to_owned(),
-            input: json!({ "command": "python app.py" }),
+            input: json!({ "command": "pnpm dev" }),
         }],
         hold_until_cancel: true,
         ..Default::default()
@@ -737,7 +853,7 @@ async fn failed_turn_closes_running_background_tasks() {
         events: vec![NormalizedAgentEvent::ToolStarted {
             tool_call_id: "call-running".to_owned(),
             name: "Bash".to_owned(),
-            input: json!({ "command": "python app.py" }),
+            input: json!({ "command": "pnpm dev" }),
         }],
         fail: Some(("boom".to_owned(), "the provider failed".to_owned())),
         ..Default::default()
@@ -765,8 +881,48 @@ async fn failed_turn_closes_running_background_tasks() {
     let tasks = rig.tasks().await;
     assert_eq!(tasks.len(), 1);
     let task = &tasks[0];
-    assert_eq!(task.kind, BackgroundTaskKind::Script);
+    assert_eq!(task.kind, BackgroundTaskKind::LocalService);
     assert_eq!(task.status, BackgroundTaskStatus::Failed);
     assert!(task.finished_at.is_some(), "a failed turn closes its tasks");
     rig.shutdown().await;
+}
+
+#[tokio::test]
+async fn migration_0013_prunes_legacy_noisy_background_task_rows() {
+    let dir = tempfile::tempdir().expect("temp dir");
+    let storage = Storage::open(config(dir.path())).await.expect("storage");
+    assert_eq!(
+        storage
+            .read_scalar_i64(
+                "SELECT COUNT(*) FROM _sqlx_migrations WHERE version = 13 AND success = 1"
+            )
+            .await
+            .expect("migration row"),
+        1
+    );
+    for (task_id, kind) in [
+        ("legacy-long", BackgroundTaskKind::LongRunningCommand),
+        ("legacy-script", BackgroundTaskKind::Script),
+        ("legacy-verify", BackgroundTaskKind::Verification),
+        ("kept-service", BackgroundTaskKind::LocalService),
+    ] {
+        let mut task = task_summary(task_id, "thread-1", "turn-1");
+        task.kind = kind;
+        storage.upsert_background_task(&task).await.expect("insert");
+    }
+    storage
+        .execute_write("DELETE FROM _sqlx_migrations WHERE version = 13")
+        .await
+        .expect("forget migration application");
+    drop(storage);
+
+    let reopened = Storage::open(config(dir.path()))
+        .await
+        .expect("reopen applies migration 0013");
+    let remaining = reopened
+        .list_background_tasks_by_thread("thread-1")
+        .await
+        .expect("list tasks");
+    let ids: Vec<&str> = remaining.iter().map(|task| task.task_id.as_str()).collect();
+    assert_eq!(ids, vec!["kept-service"]);
 }

@@ -1750,9 +1750,8 @@ impl Actor {
 
     /// Persist and return the projection of one tool call as a background task.
     ///
-    /// A candidate on `started`/`input` creates or refreshes the row; a terminal frame promotes a
-    /// plain command that crossed [`background_tasks::LONG_RUNNING_THRESHOLD_MS`] and always writes
-    /// the final output, exit code and finish time.
+    /// A candidate on `started`/`input` creates or refreshes the row; an output or terminal frame
+    /// carries no candidate and only updates an existing row, never inserting one.
     async fn project_background_tool(
         &self,
         transaction: &mut Transaction<'_, Sqlite>,
@@ -1774,15 +1773,6 @@ impl Actor {
             output_blob_sha256,
         } = projection;
         let existing = Storage::get_background_task_in_tx(transaction, tool_call_id).await?;
-        let candidate = match candidate {
-            Some(candidate) => Some(candidate),
-            None if existing.is_none()
-                && background_tasks::is_long_running(progress.started_at, now) =>
-            {
-                background_tasks::long_running_candidate(progress)
-            }
-            None => None,
-        };
         if existing.is_none() && candidate.is_none() {
             return Ok(None);
         }
