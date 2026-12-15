@@ -620,6 +620,88 @@ async fn error_and_auth_required_terminal_states_commit_thread_updated() {
     auth.handle.shutdown().await;
 }
 
+// Regression: startup reconciliation rewrites a started workspace_missing failure to
+// workspace_removed while keeping the already-persisted failure message intact.
+#[tokio::test]
+async fn startup_reconciliation_keeps_error_message_when_rewriting_workspace_code() {
+    let rig = Rig::new(
+        caps(true, true, true),
+        Some(MockTurnScript {
+            fail: Some((
+                "provider_error".to_owned(),
+                "the provider stopped with the checkout still present".to_owned(),
+            )),
+            ..Default::default()
+        }),
+    )
+    .await;
+    let response = rig.send("workspace-removed-message", "do the work").await;
+    let turn_id = response.data["turn_id"]
+        .as_str()
+        .expect("turn id")
+        .to_owned();
+    assert!(rig.status(&turn_id, TurnStatus::Failed).await);
+
+    // Model a row persisted by a build that recorded the legacy pre-dispatch code even though the
+    // provider had already started.
+    rig.storage
+        .execute_write(&format!(
+            "UPDATE proj_turns SET error_code = 'workspace_missing' WHERE turn_id = '{}'",
+            turn_id.replace('\'', "''")
+        ))
+        .await
+        .expect("rewrite the legacy failure code");
+
+    let thread = rig
+        .storage
+        .get_thread(&rig.tid)
+        .await
+        .expect("thread lookup")
+        .expect("thread exists");
+    let gone = rig._dir.path().join("removed-checkout");
+    assert!(!gone.is_dir());
+    rig.storage
+        .execute_write(&format!(
+            "UPDATE proj_workspaces SET kind = 'worktree', worktree_path = '{}' \
+             WHERE workspace_id = '{}'",
+            gone.to_string_lossy(),
+            thread.workspace_id.replace('\'', "''")
+        ))
+        .await
+        .expect("make the workspace a removed worktree");
+
+    rig.handle
+        .reconcile_and_resume()
+        .await
+        .expect("startup reconciliation");
+
+    let failed = rig
+        .storage
+        .get_turn(&turn_id)
+        .await
+        .expect("turn lookup")
+        .expect("turn exists");
+    assert!(failed.started_at.is_some());
+    assert_eq!(failed.error_code.as_deref(), Some("workspace_removed"));
+    assert_eq!(
+        failed.error_message.as_deref(),
+        Some("the provider stopped with the checkout still present")
+    );
+    assert!(
+        committed_payloads(&rig.storage, &rig.tid, "turn_updated")
+            .await
+            .iter()
+            .any(|payload| {
+                payload["turn"]["turn_id"].as_str() == Some(turn_id.as_str())
+                    && payload["turn"]["error_code"].as_str() == Some("workspace_removed")
+                    && payload["turn"]["error_message"].as_str()
+                        == Some("the provider stopped with the checkout still present")
+            }),
+        "the repaired turn_updated must keep the persisted failure message"
+    );
+    rig.handle.shutdown().await;
+}
+
 #[tokio::test]
 async fn reconciliation_commits_thread_updated_for_interrupted_status() {
     let rig = Rig::new(caps(true, true, true), None).await;
