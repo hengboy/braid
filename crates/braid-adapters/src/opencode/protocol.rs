@@ -9,8 +9,8 @@ use std::path::Path;
 
 use braid_core::ports::{NormalizedAgentEvent, UserInputAnswers};
 use braid_protocol::domain::{
-    ApprovalDecision, ApprovalKind, ApprovalOutcome, ApprovalRequest, PermissionMode,
-    SubagentItemKind, SubagentStatus, ToolCallMetadata, ToolCallStatus, TurnUsage,
+    ApprovalDecision, ApprovalKind, ApprovalOutcome, ApprovalRequest, BackgroundTaskStatus,
+    PermissionMode, SubagentItemKind, SubagentStatus, ToolCallMetadata, ToolCallStatus, TurnUsage,
 };
 use braid_protocol::host::ModelDescriptor;
 use serde_json::{Value, json};
@@ -815,8 +815,14 @@ pub fn is_execution_started(frame: &Value, session_id: &str) -> bool {
 pub struct JobStatus {
     /// Identifier the job keeps across every status change.
     pub job_id: String,
-    /// Whether the job is still running; a finished job wakes the session with its result.
-    pub running: bool,
+    /// Provider-supplied job title, when the frame carries one.
+    pub title: Option<String>,
+    /// Command the job runs, which a shell job always names.
+    pub command: Option<String>,
+    /// Result or failure text the provider attached, when the frame carries any.
+    pub output_preview: Option<String>,
+    /// Lifecycle status projected onto the host's background-task vocabulary.
+    pub status: BackgroundTaskStatus,
 }
 
 /// Reads a background job status change that belongs to `session_id`.
@@ -824,7 +830,9 @@ pub struct JobStatus {
 /// OpenCode runs a tool call that outlives its execution as a background job and wakes the session
 /// with the result once it finishes, so a running job keeps the turn open exactly like a live child
 /// session. The nested `info.sessionID` names the owning session, the job kinds share one status
-/// vocabulary, and a subagent job is projected through the child-session tracker instead.
+/// vocabulary, and a subagent job is projected through the child-session tracker instead. The
+/// wire job carries a title and, for a shell job, its command; a result or error field is read only
+/// when a frame actually supplies one, so a missing field stays `None` instead of a guess.
 pub fn job_update(frame: &Value, session_id: &str) -> Option<JobStatus> {
     if frame.get("type").and_then(Value::as_str) != Some("experimental.job.updated") {
         return None;
@@ -835,10 +843,26 @@ pub fn job_update(frame: &Value, session_id: &str) -> Option<JobStatus> {
     {
         return None;
     }
+    let status = match info.get("status").and_then(Value::as_str) {
+        Some("running") => BackgroundTaskStatus::Running,
+        Some("error") => BackgroundTaskStatus::Failed,
+        Some("cancelled") => BackgroundTaskStatus::Cancelled,
+        _ => BackgroundTaskStatus::Completed,
+    };
     Some(JobStatus {
         job_id: non_blank(info.get("id"))?.to_owned(),
-        running: info.get("status").and_then(Value::as_str) == Some("running"),
+        title: first_field(info, &["title", "name", "label"]),
+        command: first_field(info, &["command"]),
+        output_preview: first_field(info, &["output", "output_preview", "result", "error"]),
+        status,
     })
+}
+
+/// First non-blank string among `keys`, so a renamed or additive job field still lands.
+fn first_field(value: &Value, keys: &[&str]) -> Option<String> {
+    keys.iter()
+        .find_map(|key| non_blank(value.get(*key)))
+        .map(str::to_owned)
 }
 
 /// Builds the permission reply body for one decision.
@@ -1067,4 +1091,97 @@ fn tool_metadata(data: &Value) -> Option<ToolCallMetadata> {
     data.get("metadata")
         .cloned()
         .and_then(|value| serde_json::from_value::<ToolCallMetadata>(value).ok())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn job_frame(info: Value) -> Value {
+        json!({ "type": "experimental.job.updated", "data": { "info": info } })
+    }
+
+    #[test]
+    fn job_update_reads_shell_fields_and_projects_the_status() {
+        let running = job_update(
+            &job_frame(json!({
+                "id": "job-1",
+                "kind": "shell",
+                "sessionID": "session-1",
+                "status": "running",
+                "title": " pnpm verify ",
+                "command": "pnpm verify",
+            })),
+            "session-1",
+        )
+        .expect("a running shell job");
+        assert_eq!(running.job_id, "job-1");
+        assert_eq!(running.title.as_deref(), Some("pnpm verify"));
+        assert_eq!(running.command.as_deref(), Some("pnpm verify"));
+        assert_eq!(running.output_preview, None);
+        assert_eq!(running.status, BackgroundTaskStatus::Running);
+
+        let failed = job_update(
+            &job_frame(json!({
+                "id": "job-1",
+                "kind": "shell",
+                "sessionID": "session-1",
+                "status": "error",
+                "title": "pnpm verify",
+                "command": "pnpm verify",
+                "error": "exit 1",
+            })),
+            "session-1",
+        )
+        .expect("a failed shell job");
+        assert_eq!(failed.status, BackgroundTaskStatus::Failed);
+        assert_eq!(failed.output_preview.as_deref(), Some("exit 1"));
+    }
+
+    #[test]
+    fn job_update_projects_a_cancelled_status() {
+        let cancelled = job_update(
+            &job_frame(json!({
+                "id": "job-1",
+                "kind": "shell",
+                "sessionID": "session-1",
+                "status": "cancelled",
+                "title": "pnpm verify",
+                "command": "pnpm verify",
+            })),
+            "session-1",
+        )
+        .expect("a cancelled shell job");
+        assert_eq!(cancelled.status, BackgroundTaskStatus::Cancelled);
+    }
+
+    #[test]
+    fn job_update_skips_subagent_and_foreign_session_frames() {
+        assert!(
+            job_update(
+                &job_frame(json!({
+                    "id": "job-sub",
+                    "kind": "subagent",
+                    "sessionID": "session-1",
+                    "status": "running",
+                })),
+                "session-1",
+            )
+            .is_none(),
+            "a subagent job belongs to the child-session tracker"
+        );
+        assert!(
+            job_update(
+                &job_frame(json!({
+                    "id": "job-2",
+                    "kind": "shell",
+                    "sessionID": "session-2",
+                    "status": "running",
+                })),
+                "session-1",
+            )
+            .is_none(),
+            "another session's job is never this turn's task"
+        );
+    }
 }

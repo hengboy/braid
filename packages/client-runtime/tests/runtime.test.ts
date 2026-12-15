@@ -3,6 +3,7 @@
 import type {
   Activity,
   Approval,
+  BackgroundTaskSummary,
   EventEnvelope,
   FileSearchResponse,
   HostDescriptor,
@@ -138,7 +139,10 @@ function hostDescriptor(hostId: string, minCompatible = 1): HostDescriptor {
       supports_remote_fs: false,
       supports_diagnostics: false,
       supports_pr_sync: false,
+      supports_issue_sync: false,
       supports_handoff: false,
+      supports_workspace_reopen: false,
+      supports_background_tasks: true,
     },
   };
 }
@@ -5287,6 +5291,159 @@ describe("new thread shortcut preference", () => {
     expect(reloaded.getState().preferences.shortcuts).toBeUndefined();
     reloaded.setPreferences({ diff: { view: "split" } });
     expect(rawShortcut()).toBeUndefined();
+  });
+});
+
+describe("background task projection", () => {
+  const backgroundTask = (
+    overrides: Partial<BackgroundTaskSummary> = {},
+  ): BackgroundTaskSummary => ({
+    task_id: "bg-1",
+    thread_id: "t1",
+    turn_id: "turn-1",
+    turn_ordinal: 1,
+    kind: "verification",
+    source: "provider_tool",
+    status: "running",
+    title: "Verify · pkg",
+    badge: "Verify · pkg",
+    command: "pnpm test",
+    cwd: "/work/braid",
+    output_preview: null,
+    output_blob_sha256: null,
+    output_truncated: false,
+    exit_code: null,
+    returned_to_session: false,
+    started_at: 1_000,
+    finished_at: null,
+    updated_at: 1_000,
+    ...overrides,
+  });
+
+  const subscribeSnapshot = (threadId: string): ThreadSubscribeResult => ({
+    thread: thread(threadId),
+    turns: [],
+    queued_turns: [],
+    approvals: [],
+    action_approvals: [],
+    attachments: [],
+    committed_seq: 0,
+    hot: null,
+    subagents: [],
+    activities: [],
+    background_tasks: [],
+    replay_truncated: false,
+  });
+
+  it("thread_subscribe_snapshot_writes_background_tasks_by_thread", () => {
+    const store = createBraidStore();
+    const snapshot = {
+      ...subscribeSnapshot("t1"),
+      background_tasks: [
+        backgroundTask({ task_id: "bg-1", started_at: 1_000 }),
+        backgroundTask({
+          task_id: "bg-2",
+          kind: "cli_delegation",
+          status: "completed",
+          started_at: 2_000,
+          finished_at: 3_000,
+        }),
+      ],
+    };
+    store.applySnapshot("hostA", "t1", snapshot);
+
+    const tasks = hostState(store, "hostA")?.backgroundTasksByThread.t1;
+    expect(tasks?.map((task) => task.task_id)).toEqual(["bg-1", "bg-2"]);
+    expect(tasks?.[1]?.status).toBe("completed");
+
+    // A snapshot without the additive field still yields an empty slice.
+    const legacy = {
+      ...subscribeSnapshot("t2"),
+    } as Partial<ThreadSubscribeResult>;
+    delete legacy.background_tasks;
+    store.applySnapshot("hostA", "t2", legacy as ThreadSubscribeResult);
+    expect(hostState(store, "hostA")?.backgroundTasksByThread.t2 ?? []).toEqual(
+      [],
+    );
+  });
+
+  it("background_task_updated_upserts_by_task_id_in_started_order", () => {
+    const store = createBraidStore();
+    store.applySnapshot("hostA", "t1", subscribeSnapshot("t1"));
+
+    store.applyEvent(
+      "hostA",
+      envelope(1, "t1", {
+        type: "background_task_updated",
+        task: backgroundTask({
+          task_id: "bg-late",
+          started_at: 2_000,
+          title: "Late task",
+        }),
+      }),
+    );
+    store.applyEvent(
+      "hostA",
+      envelope(2, "t1", {
+        type: "background_task_updated",
+        task: backgroundTask({
+          task_id: "bg-early",
+          started_at: 1_000,
+          title: "Early task",
+        }),
+      }),
+    );
+    expect(
+      hostState(store, "hostA")?.backgroundTasksByThread.t1?.map(
+        (task) => task.task_id,
+      ),
+    ).toEqual(["bg-early", "bg-late"]);
+
+    store.applyEvent(
+      "hostA",
+      envelope(3, "t1", {
+        type: "background_task_updated",
+        task: backgroundTask({
+          task_id: "bg-early",
+          started_at: 1_000,
+          status: "completed",
+          exit_code: 0,
+          title: "Early task done",
+          finished_at: 4_000,
+        }),
+      }),
+    );
+    const tasks = hostState(store, "hostA")?.backgroundTasksByThread.t1;
+    expect(tasks?.map((task) => task.task_id)).toEqual(["bg-early", "bg-late"]);
+    expect(tasks?.[0]).toMatchObject({
+      task_id: "bg-early",
+      status: "completed",
+      exit_code: 0,
+      title: "Early task done",
+    });
+  });
+
+  it("thread_deleted_removes_background_tasks_for_that_thread_only", () => {
+    const store = createBraidStore();
+    store.applySnapshot("hostA", "t1", {
+      ...subscribeSnapshot("t1"),
+      background_tasks: [backgroundTask({ task_id: "bg-1", thread_id: "t1" })],
+    });
+    store.applySnapshot("hostA", "t2", {
+      ...subscribeSnapshot("t2"),
+      background_tasks: [backgroundTask({ task_id: "bg-2", thread_id: "t2" })],
+    });
+
+    store.applyEvent(
+      "hostA",
+      envelope(1, "t1", { type: "thread_deleted", thread_id: "t1" }),
+    );
+
+    const host = hostState(store, "hostA");
+    expect(host?.backgroundTasksByThread.t1).toBeUndefined();
+    expect(
+      host?.backgroundTasksByThread.t2?.map((task) => task.task_id),
+    ).toEqual(["bg-2"]);
   });
 });
 

@@ -21,8 +21,8 @@ use braid_core::ports::{
     NormalizedAgentEvent, ProviderAdapter, ResolvedAttachment, TurnContext, UserInputAnswers,
 };
 use braid_protocol::domain::{
-    ApprovalDecision, ApprovalKind, ApprovalOutcome, InteractionMode, PermissionMode,
-    SubagentItemKind, SubagentStatus, ToolCallStatus, UserMessage,
+    ApprovalDecision, ApprovalKind, ApprovalOutcome, BackgroundTaskStatus, InteractionMode,
+    PermissionMode, SubagentItemKind, SubagentStatus, ToolCallStatus, UserMessage,
 };
 use futures_util::StreamExt;
 use serde_json::{Value, json};
@@ -45,6 +45,7 @@ fn ctx(dir: &Path, session: Option<&str>) -> TurnContext {
         cwd: dir.to_path_buf(),
         env: Vec::new(),
         resolved_attachments: vec![],
+        session_instructions: None,
     }
 }
 
@@ -3402,6 +3403,25 @@ fn parent_execution_started() -> String {
     )
 }
 
+/// One subagent background-job status change; it belongs to the child-session tracker, not a task.
+fn parent_subagent_job(job_id: &str, status: &str) -> String {
+    child_frame(
+        "experimental.job.updated",
+        json!({
+            "info": {
+                "id": job_id,
+                "kind": "subagent",
+                "sessionID": "session-1",
+                "status": status,
+                "title": "Explore the repo",
+                "childSessionID": "session-child",
+                "agent": "explore",
+                "time": { "started": 1 },
+            }
+        }),
+    )
+}
+
 fn subagent_items(events: &[NormalizedAgentEvent], subagent_id: &str) -> Vec<NormalizedAgentEvent> {
     events
         .iter()
@@ -3412,6 +3432,38 @@ fn subagent_items(events: &[NormalizedAgentEvent], subagent_id: &str) -> Vec<Nor
             )
         })
         .cloned()
+        .collect()
+}
+
+/// Fields one emitted background task update carries, for order-preserving assertions.
+#[derive(Debug, PartialEq)]
+struct TaskUpdate {
+    job_id: String,
+    title: Option<String>,
+    command: Option<String>,
+    output_preview: Option<String>,
+    status: BackgroundTaskStatus,
+}
+
+fn background_job_updates(events: &[NormalizedAgentEvent]) -> Vec<TaskUpdate> {
+    events
+        .iter()
+        .filter_map(|event| match event {
+            NormalizedAgentEvent::BackgroundJobUpdated {
+                job_id,
+                title,
+                command,
+                output_preview,
+                status,
+            } => Some(TaskUpdate {
+                job_id: job_id.clone(),
+                title: title.clone(),
+                command: command.clone(),
+                output_preview: output_preview.clone(),
+                status: *status,
+            }),
+            _ => None,
+        })
         .collect()
 }
 
@@ -4510,6 +4562,177 @@ async fn live_background_job_silence_outlives_the_streaming_budget() {
     );
 }
 
+// A provider background job reports one normalized task update per status change, carrying only the
+// fields the provider actually sent.
+#[tokio::test]
+async fn background_job_status_changes_emit_task_updates() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let server = start_mock(
+        "secret",
+        vec![
+            parent_job("job-1", "running"),
+            parent_job("job-1", "completed"),
+            parent_execution_succeeded(),
+        ],
+        "recovered final",
+    )
+    .await;
+    let adapter = OpenCodeAdapter::new()
+        .with_server_url(server.url.clone())
+        .with_password("secret".to_owned());
+    let (tx, mut rx) = mpsc::channel(64);
+    adapter
+        .start_turn(ctx(dir.path(), None), tx)
+        .await
+        .expect("start background-job update turn");
+    let events = collect_to_completion(&mut rx).await;
+
+    let updates = background_job_updates(&events);
+    assert_eq!(
+        updates.len(),
+        2,
+        "one task update per job status change: {events:?}"
+    );
+    let running = &updates[0];
+    assert_eq!(running.job_id, "job-1");
+    assert_eq!(running.title.as_deref(), Some("pnpm verify"));
+    assert_eq!(running.command.as_deref(), Some("pnpm verify"));
+    assert_eq!(
+        running.output_preview, None,
+        "the frame carries no output to invent"
+    );
+    assert_eq!(
+        running.status,
+        BackgroundTaskStatus::Running,
+        "the first frame reports the job running"
+    );
+
+    let completed = &updates[1];
+    assert_eq!(completed.job_id, "job-1");
+    assert_eq!(completed.title.as_deref(), Some("pnpm verify"));
+    assert_eq!(completed.command.as_deref(), Some("pnpm verify"));
+    assert_eq!(
+        completed.status,
+        BackgroundTaskStatus::Completed,
+        "the terminal frame completes the job"
+    );
+    assert_eq!(
+        events
+            .iter()
+            .filter(|event| matches!(event, NormalizedAgentEvent::TurnCompleted { .. }))
+            .count(),
+        1,
+        "the task updates must not disturb turn completion: {events:?}"
+    );
+}
+
+// A job the provider ended in its error state is a failed task, not a completed one.
+#[tokio::test]
+async fn failed_background_job_emits_a_failed_task_update() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let server = start_mock(
+        "secret",
+        vec![
+            parent_job("job-1", "running"),
+            parent_job("job-1", "error"),
+            parent_execution_succeeded(),
+        ],
+        "recovered final",
+    )
+    .await;
+    let adapter = OpenCodeAdapter::new()
+        .with_server_url(server.url.clone())
+        .with_password("secret".to_owned());
+    let (tx, mut rx) = mpsc::channel(64);
+    adapter
+        .start_turn(ctx(dir.path(), None), tx)
+        .await
+        .expect("start failed background-job turn");
+    let events = collect_to_completion(&mut rx).await;
+
+    let updates = background_job_updates(&events);
+    assert_eq!(updates.len(), 2, "running then failed: {events:?}");
+    assert_eq!(updates[0].status, BackgroundTaskStatus::Running);
+    assert_eq!(
+        updates[1].status,
+        BackgroundTaskStatus::Failed,
+        "the provider's error state is a failure"
+    );
+}
+
+// A job the provider cancelled is a cancelled task, not a completed one.
+#[tokio::test]
+async fn cancelled_background_job_emits_a_cancelled_task_update() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let server = start_mock(
+        "secret",
+        vec![
+            parent_job("job-1", "running"),
+            parent_job("job-1", "cancelled"),
+            parent_execution_succeeded(),
+        ],
+        "recovered final",
+    )
+    .await;
+    let adapter = OpenCodeAdapter::new()
+        .with_server_url(server.url.clone())
+        .with_password("secret".to_owned());
+    let (tx, mut rx) = mpsc::channel(64);
+    adapter
+        .start_turn(ctx(dir.path(), None), tx)
+        .await
+        .expect("start cancelled background-job turn");
+    let events = collect_to_completion(&mut rx).await;
+
+    let updates = background_job_updates(&events);
+    assert_eq!(updates.len(), 2, "running then cancelled: {events:?}");
+    assert_eq!(updates[0].status, BackgroundTaskStatus::Running);
+    assert_eq!(
+        updates[1].status,
+        BackgroundTaskStatus::Cancelled,
+        "the provider's cancelled state stays cancelled"
+    );
+}
+
+// A subagent job is projected through the child-session tracker and must never become a background
+// task of the parent turn.
+#[tokio::test]
+async fn subagent_job_status_changes_do_not_emit_task_updates() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let server = start_mock(
+        "secret",
+        vec![
+            parent_subagent_job("job-sub", "running"),
+            parent_subagent_job("job-sub", "completed"),
+            parent_execution_succeeded(),
+        ],
+        "recovered final",
+    )
+    .await;
+    let adapter = OpenCodeAdapter::new()
+        .with_server_url(server.url.clone())
+        .with_password("secret".to_owned());
+    let (tx, mut rx) = mpsc::channel(64);
+    adapter
+        .start_turn(ctx(dir.path(), None), tx)
+        .await
+        .expect("start subagent-job turn");
+    let events = collect_to_completion(&mut rx).await;
+
+    assert!(
+        background_job_updates(&events).is_empty(),
+        "a subagent job is not a parent background task: {events:?}"
+    );
+    assert_eq!(
+        events
+            .iter()
+            .filter(|event| matches!(event, NormalizedAgentEvent::TurnCompleted { .. }))
+            .count(),
+        1,
+        "the subagent job frames must not disturb turn completion: {events:?}"
+    );
+}
+
 // A successful parent task tool call says nothing about a child that is still running: it must not
 // complete the child run; the run closes once, at the child's own terminal, and keeps the result
 // preview the launch reported.
@@ -5493,4 +5716,49 @@ async fn managed_server_receives_the_configured_mcp_policy() {
         before,
         "the user's config file must never be modified"
     );
+}
+
+#[tokio::test]
+async fn session_instructions_append_to_plain_prompt_and_none_stays_unchanged() {
+    for (instructions, expected_text) in [
+        (None, "hello"),
+        (
+            Some("Use the native steps tool."),
+            "hello\n\nUse the native steps tool.",
+        ),
+    ] {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let server = start_mock(
+            "secret",
+            vec![
+                json!({"type":"session.execution.succeeded","data":{"sessionID":"session-1"}})
+                    .to_string(),
+            ],
+            "recovered final",
+        )
+        .await;
+        let adapter = OpenCodeAdapter::new()
+            .with_server_url(server.url.clone())
+            .with_password("secret".to_owned());
+        let mut turn_ctx = ctx(dir.path(), None);
+        turn_ctx.session_instructions = instructions.map(str::to_owned);
+        let (tx, mut rx) = mpsc::channel(64);
+        adapter
+            .start_turn(turn_ctx, tx)
+            .await
+            .expect("start instructions turn");
+        let _ = collect_to_completion(&mut rx).await;
+
+        let requests = server.state.requests.lock().await;
+        let prompt = requests
+            .iter()
+            .find(|request| request.path.ends_with("/prompt"))
+            .expect("prompt request recorded");
+        let body: Value = serde_json::from_str(&prompt.body).expect("prompt body json");
+        assert_eq!(body["text"], json!(expected_text));
+        assert!(
+            body.get("system").is_none(),
+            "OpenCode prompt has no system field"
+        );
+    }
 }

@@ -1142,6 +1142,87 @@ pub struct Activity {
     pub created_at: i64,
 }
 
+wire_enum! {
+    /// The family of work a background task represents.
+    #[ts(export_to = "../../packages/protocol-ts/src/domain.d.ts")]
+    BackgroundTaskKind {
+        CliDelegation => "cli_delegation",
+        Script => "script",
+        Verification => "verification",
+        ProviderJob => "provider_job",
+        LongRunningCommand => "long_running_command",
+        LocalService => "local_service",
+    }
+}
+
+wire_enum! {
+    /// Lifecycle of one background task.
+    #[ts(export_to = "../../packages/protocol-ts/src/domain.d.ts")]
+    BackgroundTaskStatus {
+        Running => "running",
+        Completed => "completed",
+        Failed => "failed",
+        Cancelled => "cancelled",
+    }
+}
+
+wire_enum! {
+    /// Where a background task was observed.
+    #[ts(export_to = "../../packages/protocol-ts/src/domain.d.ts")]
+    BackgroundTaskSource {
+        ProviderTool => "provider_tool",
+        ProviderJob => "provider_job",
+    }
+}
+
+/// One long-running piece of work observed under a thread's turn.
+///
+/// The summary is a projection of a provider tool call or provider-native background job, bounded
+/// for the wire: command and preview are truncated, while the complete output stays addressable
+/// through `output_blob_sha256`.
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq, Default, TS)]
+#[serde(default)]
+#[ts(export_to = "../../packages/protocol-ts/src/domain.d.ts")]
+pub struct BackgroundTaskSummary {
+    pub task_id: String,
+    pub thread_id: String,
+    pub turn_id: String,
+    #[serde(default)]
+    #[ts(optional = nullable)]
+    pub turn_ordinal: Option<i64>,
+    pub kind: BackgroundTaskKind,
+    pub source: BackgroundTaskSource,
+    pub status: BackgroundTaskStatus,
+    pub title: String,
+    #[serde(default)]
+    #[ts(optional = nullable)]
+    pub badge: Option<String>,
+    #[serde(default)]
+    #[ts(optional = nullable)]
+    pub command: Option<String>,
+    #[serde(default)]
+    #[ts(optional = nullable)]
+    pub cwd: Option<String>,
+    #[serde(default)]
+    #[ts(optional = nullable)]
+    pub output_preview: Option<String>,
+    #[serde(default)]
+    #[ts(optional = nullable)]
+    pub output_blob_sha256: Option<String>,
+    #[serde(default)]
+    pub output_truncated: bool,
+    #[serde(default)]
+    #[ts(optional = nullable)]
+    pub exit_code: Option<i32>,
+    #[serde(default)]
+    pub returned_to_session: bool,
+    pub started_at: i64,
+    #[serde(default)]
+    #[ts(optional = nullable)]
+    pub finished_at: Option<i64>,
+    pub updated_at: i64,
+}
+
 /// Everything a host pushes to subscribed clients over `/ws/rpc`.
 ///
 /// An unrecognized `type` degrades to the `Unknown` fallback, while a known type with a malformed
@@ -1291,6 +1372,9 @@ pub enum ServerEvent {
     RemoteHostsUpdated {
         hosts: Vec<RemoteHostSummary>,
     },
+    BackgroundTaskUpdated {
+        task: BackgroundTaskSummary,
+    },
     /// Forward-compatibility fallback for event types introduced by a newer peer.
     #[default]
     Unknown,
@@ -1331,6 +1415,7 @@ const KNOWN_SERVER_EVENT_TAGS: &[&str] = &[
     "project_deleted",
     "pull_requests_updated",
     "remote_hosts_updated",
+    "background_task_updated",
 ];
 
 /// Decodable mirror of the known [`ServerEvent`] variants.
@@ -1472,6 +1557,9 @@ enum KnownServerEvent {
     },
     RemoteHostsUpdated {
         hosts: Vec<RemoteHostSummary>,
+    },
+    BackgroundTaskUpdated {
+        task: BackgroundTaskSummary,
     },
 }
 
@@ -1631,6 +1719,9 @@ impl From<KnownServerEvent> for ServerEvent {
                 pull_requests,
             },
             KnownServerEvent::RemoteHostsUpdated { hosts } => Self::RemoteHostsUpdated { hosts },
+            KnownServerEvent::BackgroundTaskUpdated { task } => {
+                Self::BackgroundTaskUpdated { task }
+            }
         }
     }
 }

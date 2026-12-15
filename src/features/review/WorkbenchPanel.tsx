@@ -1,5 +1,6 @@
 import type {
   AttachmentInfo,
+  BackgroundTaskSummary,
   CheckpointRecord,
   CommitMessageResponse,
   SubagentStatus,
@@ -25,10 +26,12 @@ import {
   useState,
 } from "react";
 import { AgentLogo } from "@/components/agentic/agent-logo";
+import { BackgroundTaskStatusIcon } from "@/components/agentic/background-task-status-icon";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import { ContextMenu, ContextMenuItem } from "@/components/ui/context-menu";
 import { cn } from "@/lib/utils";
+import { BackgroundTaskPane } from "./BackgroundTaskPane";
 import {
   DiffViewer,
   type DiffViewSettings,
@@ -103,6 +106,8 @@ export type WorkbenchPanelProps = {
   resolveAttachment?: (attachmentId: string) => AttachmentInfo | undefined;
   /** Resolves live subagent header metadata (title, provider, status) for tab pills. */
   resolveSubagentMeta?: (subagentId: string) => SubagentTabMeta | undefined;
+  /** Resolves the latest background task projection for a tab. */
+  resolveBackgroundTask?: (taskId: string) => BackgroundTaskSummary | undefined;
   /** Renders the active subagent tab body (supplied by the app shell to avoid cross-feature imports). */
   renderSubagent?: (tab: SubagentTab) => ReactNode;
 };
@@ -137,9 +142,11 @@ function tabTooltip(tab: WorkbenchTab, resolvedTitle: string): string {
 function TabLeadingIcon({
   tab,
   subagentMeta,
+  backgroundTask,
 }: {
   tab: WorkbenchTab;
   subagentMeta?: SubagentTabMeta;
+  backgroundTask?: BackgroundTaskSummary;
 }) {
   switch (tab.kind) {
     case "diff":
@@ -173,6 +180,13 @@ function TabLeadingIcon({
         <Bot
           aria-hidden="true"
           className="size-3.5 shrink-0 text-muted-foreground"
+        />
+      );
+    case "background_task":
+      return (
+        <BackgroundTaskStatusIcon
+          status={backgroundTask?.status ?? "unknown"}
+          className="size-3.5 shrink-0"
         />
       );
     case "tool":
@@ -236,6 +250,7 @@ export function WorkbenchPanel({
   resolveTool,
   resolveAttachment,
   resolveSubagentMeta,
+  resolveBackgroundTask,
   renderSubagent,
 }: WorkbenchPanelProps) {
   const [view, setView] = useState<DiffViewSettings>(() =>
@@ -415,8 +430,14 @@ export function WorkbenchPanel({
               tab.kind === "subagent"
                 ? resolveSubagentMeta?.(tab.subagentId)
                 : undefined;
+            const backgroundTask =
+              tab.kind === "background_task"
+                ? resolveBackgroundTask?.(tab.taskId)
+                : undefined;
             const label =
               (tab.kind === "subagent" && subagentMeta?.title?.trim()) ||
+              (tab.kind === "background_task" &&
+                backgroundTask?.title.trim()) ||
               tab.title;
             const tooltip = tabTooltip(tab, label);
             const subagentRunning =
@@ -465,7 +486,11 @@ export function WorkbenchPanel({
                     });
                   }}
                 >
-                  <TabLeadingIcon tab={tab} subagentMeta={subagentMeta} />
+                  <TabLeadingIcon
+                    tab={tab}
+                    subagentMeta={subagentMeta}
+                    backgroundTask={backgroundTask}
+                  />
                   <span className="max-w-32 truncate">{label}</span>
                   {subagentApproval ? (
                     <span
@@ -635,6 +660,15 @@ export function WorkbenchPanel({
             Subagent view is unavailable here.
           </p>
         )
+      ) : null}
+
+      {activeTab.kind === "background_task" ? (
+        <BackgroundTaskPane
+          key={activeTab.id}
+          task={resolveBackgroundTask?.(activeTab.taskId) ?? null}
+          getBlob={getBlob}
+          onOpenBlob={onOpenBlob}
+        />
       ) : null}
 
       {activeTab.kind === "tool" ? (

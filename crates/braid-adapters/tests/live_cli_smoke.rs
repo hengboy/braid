@@ -152,6 +152,7 @@ async fn cancel_half<A: ProviderAdapter>(adapter: &A, provider: &str, model: &st
         cwd: dir.path().to_path_buf(),
         env: Vec::new(),
         resolved_attachments: vec![],
+        session_instructions: None,
     };
     let (tx, mut rx) = mpsc::channel::<NormalizedAgentEvent>(64);
     let handle = adapter
@@ -305,6 +306,7 @@ async fn run_suite<A: ProviderAdapter>(adapter: A, provider: &str, model: &str) 
         cwd: dir.path().to_path_buf(),
         env: Vec::new(),
         resolved_attachments: vec![],
+        session_instructions: None,
     };
     assert_eq!(
         ctx.permission_mode,
@@ -452,6 +454,7 @@ async fn claude_live_plan_and_supervised_flags_are_accepted() {
         cwd: dir.path().to_path_buf(),
         env: Vec::new(),
         resolved_attachments: vec![],
+        session_instructions: None,
     };
     assert_eq!(ctx.permission_mode, PermissionMode::Supervised);
     assert_eq!(ctx.interaction_mode, InteractionMode::Plan);

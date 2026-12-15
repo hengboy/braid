@@ -55,7 +55,10 @@ function descriptor(
       supports_remote_fs: true,
       supports_diagnostics: false,
       supports_pr_sync: false,
+      supports_issue_sync: false,
       supports_handoff: true,
+      supports_workspace_reopen: false,
+      supports_background_tasks: true,
     },
   };
 }

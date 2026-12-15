@@ -17,6 +17,7 @@ export const defaultHostCapabilities = {
   supports_handoff: false,
   supports_issue_sync: false,
   supports_workspace_reopen: false,
+  supports_background_tasks: true,
 } satisfies HostCapabilities;
 
 export type HostDescriptorOverrides = Omit<

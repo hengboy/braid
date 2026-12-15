@@ -39,6 +39,11 @@ pub struct MockTurnScript {
     pub block_start_call: bool,
     /// Events streamed in order after the turn reports that it started.
     pub events: Vec<NormalizedAgentEvent>,
+    /// Delay inserted before every scripted event after the first.
+    ///
+    /// The runtime timestamps a tool from its own processing clock, so a test that needs a
+    /// long-running tool can space a start and its completion without a provider-specific clock.
+    pub inter_event_delay: Option<Duration>,
     /// Wait for one approval decision per emitted approval request before completing.
     pub await_approval: bool,
     /// Wait for cancellation and never complete on its own.
@@ -391,9 +396,17 @@ async fn play_script(
         .iter()
         .filter(|event| matches!(event, NormalizedAgentEvent::ApprovalRequested { .. }))
         .count();
-    for event in &script.events {
+    for (index, event) in script.events.iter().enumerate() {
         if cancelled(&shared, &handle, &script).await {
             return;
+        }
+        if index > 0
+            && let Some(delay) = script.inter_event_delay
+        {
+            tokio::time::sleep(delay).await;
+            if cancelled(&shared, &handle, &script).await {
+                return;
+            }
         }
         if tx.send(event.clone()).await.is_err() {
             return;

@@ -280,6 +280,9 @@ export class SessionManager {
       },
     };
     if (params.hooks) options.hooks = normalizeHooks(params.hooks);
+    if (params.session_instructions?.trim()) {
+      options.appendSystemPrompt = params.session_instructions;
+    }
     const claudePath = params.claude_path ?? this.options.claudePath;
     if (params.use_bundled_cli !== true && claudePath) {
       options.pathToClaudeCodeExecutable = claudePath;

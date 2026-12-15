@@ -7,6 +7,7 @@
 //! side effects under a lease.
 
 pub mod approval_router;
+pub mod background_tasks;
 pub mod dispatch_policy;
 pub mod event_bus;
 pub mod handoff;

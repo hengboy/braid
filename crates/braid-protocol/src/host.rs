@@ -111,6 +111,9 @@ pub struct HostCapabilities {
     pub supports_issue_sync: bool,
     pub supports_handoff: bool,
     pub supports_workspace_reopen: bool,
+    /// Whether this host projects long-running work as background tasks.
+    #[serde(default)]
+    pub supports_background_tasks: bool,
 }
 
 /// A model offered by a provider, with its supported reasoning levels.

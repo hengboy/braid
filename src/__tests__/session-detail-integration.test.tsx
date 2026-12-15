@@ -567,6 +567,7 @@ function seedThread(
     committed_seq: 5,
     hot: null,
     subagents,
+    background_tasks: [],
     activities: [],
     replay_truncated: false,
   };

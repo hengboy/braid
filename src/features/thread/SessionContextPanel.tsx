@@ -1,4 +1,5 @@
 import type {
+  BackgroundTaskSummary,
   SubagentSummary,
   ToolTodoItem,
   Workspace,
@@ -16,12 +17,15 @@ import {
   Loader2,
 } from "lucide-react";
 import { useState } from "react";
+import { BackgroundTaskStatusIcon } from "@/components/agentic/background-task-status-icon";
 import { CopyButton } from "@/components/agentic/copy-button";
 import {
   formatElapsed,
   SubagentStatusDot,
 } from "@/components/agentic/subagent-row";
+import { TerminalRunningIcon } from "@/components/agentic/terminal-running-icon";
 import { Badge } from "@/components/ui/badge";
+import { backgroundTaskCategoryLabel } from "@/lib/background-tasks";
 import { cn } from "@/lib/utils";
 import type { HostConnectionStatus } from "../hosts";
 import { formatRelativeActivity } from "./ThreadRow";
@@ -52,7 +56,7 @@ export type SessionContextPanelProps = {
   push?: SessionPushPreview | null;
   /**
    * Todo steps the conversation's planning tool last wrote; absent or empty
-   * hides the Tasks section, and a non-empty one keeps it for the rest of the
+   * hides the Steps section, and a non-empty one keeps it for the rest of the
    * session even after every step completed.
    */
   todos?: ToolTodoItem[] | null;
@@ -60,6 +64,12 @@ export type SessionContextPanelProps = {
   subagents: SubagentSummary[];
   /** Opens or focuses one child run in the right-hand workbench panel. */
   onOpenSubagent: (subagentId: string, title?: string) => void;
+  /** Background tasks the selected thread projected. */
+  backgroundTasks?: BackgroundTaskSummary[];
+  /** Whether the host advertises background task projection. */
+  supportsBackgroundTasks?: boolean;
+  /** Opens or focuses one background task in the right-hand workbench panel. */
+  onOpenBackgroundTask?: (taskId: string) => void;
 };
 
 /** Tone of the read-only host status dot. */
@@ -120,6 +130,74 @@ function historyTime(run: SubagentSummary): number {
   return run.finished_at ?? run.started_at;
 }
 
+function backgroundTaskDuration(task: BackgroundTaskSummary): string {
+  const end =
+    task.status === "running"
+      ? task.finished_at
+      : (task.finished_at ?? task.updated_at);
+  return formatElapsed(task.started_at, end);
+}
+
+function backgroundTaskCommandPreview(
+  task: BackgroundTaskSummary,
+): string | null {
+  const command = task.command?.replace(/\s+/g, " ").trim();
+  return command ? command : null;
+}
+
+function BackgroundTaskRow({
+  task,
+  running,
+  onOpen,
+}: {
+  task: BackgroundTaskSummary;
+  running: boolean;
+  onOpen: (taskId: string) => void;
+}) {
+  const title = task.title.trim() || task.task_id;
+  const commandPreview = backgroundTaskCommandPreview(task);
+  return (
+    <button
+      type="button"
+      data-session-context-running-bg-task={running ? task.task_id : undefined}
+      data-session-context-history-bg-task={running ? undefined : task.task_id}
+      title={title}
+      onClick={() => onOpen(task.task_id)}
+      className="flex w-full cursor-pointer items-start gap-1.5 rounded-sm px-2.5 py-1.5 text-left transition-colors hover:bg-surface-muted focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-focus"
+    >
+      <span className="mt-0.5 flex shrink-0">
+        <BackgroundTaskStatusIcon
+          status={task.status}
+          className="size-3.5 shrink-0"
+        />
+      </span>
+      <span className="flex min-w-0 flex-1 flex-col gap-0.5">
+        <span className="flex min-w-0 items-center gap-1.5">
+          <span className="min-w-0 flex-1 truncate text-xs font-medium text-foreground">
+            {title}
+          </span>
+          <span className="shrink-0 text-[0.7rem] text-muted-foreground tabular-nums">
+            {backgroundTaskDuration(task)}
+          </span>
+        </span>
+        <span className="flex min-w-0 items-center gap-1.5">
+          <Badge
+            tone={running ? "info" : "neutral"}
+            className="shrink-0 px-1 text-[0.575rem] leading-[13px]"
+          >
+            {backgroundTaskCategoryLabel(task)}
+          </Badge>
+          {commandPreview ? (
+            <span className="min-w-0 flex-1 truncate font-mono text-[0.65rem] text-muted-foreground">
+              {commandPreview}
+            </span>
+          ) : null}
+        </span>
+      </span>
+    </button>
+  );
+}
+
 /**
  * Read-only session context card pinned above the conversation. Every row is
  * one line: it names the host and its status, shows the checkout's live
@@ -148,14 +226,35 @@ export function SessionContextPanel({
   todos,
   subagents,
   onOpenSubagent,
+  backgroundTasks = [],
+  supportsBackgroundTasks = false,
+  onOpenBackgroundTask,
 }: SessionContextPanelProps) {
   const [historyOpen, setHistoryOpen] = useState(false);
   const [pushOpen, setPushOpen] = useState(false);
+  const [backgroundTasksOpen, setBackgroundTasksOpen] = useState(true);
+  const [backgroundHistoryOpen, setBackgroundHistoryOpen] = useState(false);
   const remote = remoteUrl?.trim() ?? "";
   const running = subagents.filter((run) => run.status === "running");
   const history = subagents
     .filter((run) => run.status !== "running")
     .sort((a, b) => historyTime(b) - historyTime(a));
+  const runningBackgroundTasks = backgroundTasks
+    .filter((task) => task.status === "running")
+    .sort(
+      (a, b) =>
+        a.started_at - b.started_at || a.task_id.localeCompare(b.task_id),
+    );
+  const historyBackgroundTasks = backgroundTasks
+    .filter((task) => task.status !== "running")
+    .sort(
+      (a, b) =>
+        (b.finished_at ?? b.updated_at) - (a.finished_at ?? a.updated_at) ||
+        b.started_at - a.started_at ||
+        a.task_id.localeCompare(b.task_id),
+    );
+  const showsBackgroundTasks =
+    supportsBackgroundTasks || backgroundTasks.length > 0;
   const statusLabel = hostStatus ? HOST_STATUS_LABEL[hostStatus] : "Unknown";
   const statusTone = hostStatus
     ? HOST_STATUS_TONE[hostStatus]
@@ -425,7 +524,7 @@ export function SessionContextPanel({
               aria-hidden="true"
               className="size-3.5 shrink-0 text-muted-foreground"
             />
-            <span className="text-xs font-semibold text-foreground">Tasks</span>
+            <span className="text-xs font-semibold text-foreground">Steps</span>
             <span
               data-testid="session-context-tasks-count"
               className="ml-auto shrink-0 text-[0.7rem] text-muted-foreground tabular-nums"
@@ -444,7 +543,7 @@ export function SessionContextPanel({
             />
           </div>
           <ul
-            aria-label="Tasks"
+            aria-label="Steps"
             data-testid="session-context-tasks-list"
             className="max-h-[176px] overflow-y-auto overscroll-y-none px-1.5 pb-2"
           >
@@ -607,6 +706,128 @@ export function SessionContextPanel({
           </>
         )}
       </div>
+
+      {showsBackgroundTasks ? (
+        <div
+          className="border-t border-border"
+          data-testid="session-context-background-tasks"
+        >
+          <button
+            type="button"
+            aria-expanded={backgroundTasksOpen}
+            data-testid="session-context-background-tasks-toggle"
+            onClick={() => setBackgroundTasksOpen((open) => !open)}
+            className="flex w-full cursor-pointer items-center gap-1.5 px-2.5 py-2 text-left text-xs transition-colors hover:bg-surface-muted focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-focus"
+          >
+            <span className="min-w-0 flex-1 truncate text-xs font-semibold text-foreground">
+              Background Tasks
+            </span>
+            {runningBackgroundTasks.length > 0 ? (
+              <Badge
+                tone="info"
+                data-testid="session-context-background-tasks-running"
+                className="shrink-0 gap-1 px-1.5 py-0 text-[0.575rem] leading-[13px]"
+              >
+                <TerminalRunningIcon className="size-3" />
+                {`${runningBackgroundTasks.length} running`}
+              </Badge>
+            ) : (
+              <span
+                data-testid="session-context-background-tasks-summary"
+                className="shrink-0 text-2xs text-muted-foreground"
+              >
+                0 running
+              </span>
+            )}
+            <ChevronRight
+              aria-hidden="true"
+              className={cn(
+                "size-3 shrink-0 text-muted-foreground transition-transform",
+                backgroundTasksOpen && "rotate-90",
+              )}
+            />
+          </button>
+          {backgroundTasksOpen ? (
+            <div
+              data-testid="session-context-background-tasks-body"
+              className="max-h-[240px] overflow-y-auto overscroll-y-none pb-1.5"
+            >
+              {backgroundTasks.length === 0 ? (
+                <p className="px-2.5 pb-2 text-xs text-muted-foreground">
+                  No background tasks
+                </p>
+              ) : (
+                <>
+                  {runningBackgroundTasks.length > 0 ? (
+                    <ul
+                      aria-label="Running background tasks"
+                      className="flex flex-col"
+                    >
+                      {runningBackgroundTasks.map((task) => (
+                        <li key={task.task_id}>
+                          <BackgroundTaskRow
+                            task={task}
+                            running
+                            onOpen={(taskId) => onOpenBackgroundTask?.(taskId)}
+                          />
+                        </li>
+                      ))}
+                    </ul>
+                  ) : null}
+                  {historyBackgroundTasks.length > 0 ? (
+                    <div
+                      className={cn(
+                        runningBackgroundTasks.length > 0 &&
+                          "border-t border-border",
+                      )}
+                    >
+                      <button
+                        type="button"
+                        aria-expanded={backgroundHistoryOpen}
+                        data-session-context-bg-history-toggle
+                        onClick={() =>
+                          setBackgroundHistoryOpen((open) => !open)
+                        }
+                        className="flex w-full cursor-pointer items-center gap-1.5 px-2.5 py-1.5 text-left text-xs text-muted-foreground transition-colors hover:bg-surface-muted hover:text-foreground focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-focus"
+                      >
+                        <span className="min-w-0 flex-1 truncate">
+                          {`History (${historyBackgroundTasks.length})`}
+                        </span>
+                        <ChevronRight
+                          aria-hidden="true"
+                          className={cn(
+                            "size-3 shrink-0 transition-transform",
+                            backgroundHistoryOpen && "rotate-90",
+                          )}
+                        />
+                      </button>
+                      {backgroundHistoryOpen ? (
+                        <ul
+                          aria-label="Background task history"
+                          data-session-context-bg-history
+                          className="flex flex-col border-t border-border"
+                        >
+                          {historyBackgroundTasks.map((task) => (
+                            <li key={task.task_id}>
+                              <BackgroundTaskRow
+                                task={task}
+                                running={false}
+                                onOpen={(taskId) =>
+                                  onOpenBackgroundTask?.(taskId)
+                                }
+                              />
+                            </li>
+                          ))}
+                        </ul>
+                      ) : null}
+                    </div>
+                  ) : null}
+                </>
+              )}
+            </div>
+          ) : null}
+        </div>
+      ) : null}
     </div>
   );
 }

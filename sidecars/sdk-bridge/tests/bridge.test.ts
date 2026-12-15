@@ -1078,3 +1078,36 @@ test("child blocks forward as subagent items without parent deltas", async () =>
     ),
   ).toBe(true);
 });
+
+test("session instructions append to the SDK system prompt when present", async () => {
+  const captured: QueryOptions[] = [];
+  const manager = new SessionManager({
+    createMcpServer: () => ({}),
+    queryFn: ({ options }) => {
+      captured.push(options);
+      return (async function* () {
+        yield textDelta("hi");
+        yield successResult();
+      })();
+    },
+  });
+
+  await withTimeout(
+    runTurn(
+      manager,
+      paramsFor("turn-steps", "/a", {
+        session_instructions: "Use the native steps tool.",
+      }),
+    ),
+    2000,
+    "instructions turn",
+  );
+  expect(captured[0].appendSystemPrompt).toBe("Use the native steps tool.");
+
+  await withTimeout(
+    runTurn(manager, paramsFor("turn-plain", "/a")),
+    2000,
+    "plain turn",
+  );
+  expect("appendSystemPrompt" in captured[1]).toBe(false);
+});

@@ -39,6 +39,10 @@ impl Actor {
             .collect();
         let subagents = self.storage.list_subagent_summaries(thread_id).await?;
         let activities = self.storage.list_thread_activities(thread_id).await?;
+        let background_tasks = self
+            .storage
+            .list_background_tasks_by_thread(thread_id)
+            .await?;
         let replay_truncated = subscription.replay_truncated;
         let mut approvals = subscription.approvals;
         for approval in self.storage.list_pending_approvals(thread_id).await? {
@@ -60,6 +64,7 @@ impl Actor {
             attachments,
             subagents,
             activities,
+            background_tasks,
             replay_truncated,
         })
     }

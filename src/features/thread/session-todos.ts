@@ -30,7 +30,7 @@ function lastWrittenTodos(
  * and no history is kept. The live turn outranks persisted turns, so a running
  * turn that has not written yet keeps showing the previous turn's list, and a
  * conversation that never wrote one reports `null` (the card then renders no
- * Tasks section at all). Rolled-back turns are skipped because the timeline
+ * Steps section at all). Rolled-back turns are skipped because the timeline
  * no longer shows them.
  */
 export function latestSessionTodos(

@@ -18,7 +18,7 @@ use braid_core::ports::{
 };
 use braid_protocol::domain::{
     ApprovalDecision, ApprovalKind, ApprovalOutcome, ApprovalRequest, InteractionMode,
-    PermissionMode, SubagentCapabilities, SubagentItemKind, SubagentStatus,
+    PermissionMode, SubagentCapabilities, SubagentItemKind, SubagentStatus, ToolCallStatus,
 };
 use braid_protocol::host::{
     ModelDescriptor, ProviderCapabilities, ProviderHealth, ProviderHealthStatus,
@@ -522,6 +522,16 @@ fn thread_params(ctx: &TurnContext, session: Option<&str>) -> Value {
     }
     if let Some(session) = session {
         params["threadId"] = Value::String(session.to_owned());
+    }
+    // A new-session instruction uses the protocol's developer-instruction field; the provider
+    // applies it with its own system prompt instead of the user input list.
+    if session.is_none()
+        && let Some(instruction) = ctx
+            .session_instructions
+            .as_deref()
+            .filter(|instruction| !instruction.is_empty())
+    {
+        params["developerInstructions"] = json!(instruction);
     }
     params
 }
@@ -1174,6 +1184,44 @@ async fn handle_frame(
                 },
             )
             .await;
+            false
+        }
+        "turn/plan/updated" => {
+            let todos = protocol::plan_todos(&params);
+            if !todos.is_empty() {
+                let turn_id = params
+                    .get("turnId")
+                    .and_then(Value::as_str)
+                    .filter(|id| !id.is_empty())
+                    .unwrap_or("turn");
+                let tool_call_id = format!("plan:{turn_id}");
+                let input = json!({
+                    "plan": params.get("plan").cloned().unwrap_or_else(|| Value::Array(Vec::new())),
+                });
+                send(
+                    tx,
+                    NormalizedAgentEvent::ToolStarted {
+                        tool_call_id: tool_call_id.clone(),
+                        name: "update_plan".to_owned(),
+                        input,
+                    },
+                )
+                .await;
+                send(
+                    tx,
+                    NormalizedAgentEvent::ToolCompleted {
+                        tool_call_id,
+                        status: ToolCallStatus::Completed,
+                        output_preview: None,
+                        exit_code: None,
+                        metadata: Some(braid_protocol::domain::ToolCallMetadata {
+                            todos,
+                            ..Default::default()
+                        }),
+                    },
+                )
+                .await;
+            }
             false
         }
         "turn/completed" => {

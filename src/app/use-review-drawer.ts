@@ -11,6 +11,7 @@ import type {
 import { useCallback, useMemo, useState } from "react";
 import {
   attachmentTabId,
+  backgroundTaskTabId,
   blobTabId,
   diffTabId,
   EMPTY_TAB_STATE,
@@ -84,6 +85,8 @@ export type ReviewDrawer = {
   openFile: (path: string, line?: number | null) => void;
   /** Opens or focuses a subagent run tab without replacing the main timeline. */
   openSubagent: (subagentId: string, title?: string) => void;
+  /** Opens or focuses a background task detail tab. */
+  openBackgroundTask: (threadId: string, taskId: string, title: string) => void;
   /** Opens or focuses a tool-call inspector tab. */
   openToolCall: (tool: ToolCallProgress, title?: string) => void;
   /** Opens or focuses a spilled blob output tab. */
@@ -373,6 +376,24 @@ export function useReviewDrawer(input: {
     [selectedThread, updateCurrentScope],
   );
 
+  const openBackgroundTask = useCallback(
+    (threadId: string, taskId: string, title: string) => {
+      if (!threadId || !taskId) {
+        return;
+      }
+      updateCurrentScope((current) =>
+        upsertTab(current, {
+          id: backgroundTaskTabId(threadId, taskId),
+          kind: "background_task",
+          threadId,
+          taskId,
+          title: title.trim() || taskId,
+        }),
+      );
+    },
+    [updateCurrentScope],
+  );
+
   const openToolCall = useCallback(
     (tool: ToolCallProgress, title?: string) => {
       if (!selectedThread || !tool.tool_call_id) {
@@ -506,6 +527,7 @@ export function useReviewDrawer(input: {
     openFiles,
     openFile,
     openSubagent,
+    openBackgroundTask,
     openToolCall,
     openBlob,
     openAttachment,

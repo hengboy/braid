@@ -12,9 +12,9 @@ use std::sync::Arc;
 
 use async_trait::async_trait;
 use braid_protocol::domain::{
-    ApprovalDecision, ApprovalKind, ApprovalRequest, CheckpointKind, InteractionMode,
-    PermissionMode, QuickActionCommand, SubagentCapabilities, SubagentItemKind, SubagentStatus,
-    ToolCallMetadata, ToolCallStatus, TurnUsage, UserMessage,
+    ApprovalDecision, ApprovalKind, ApprovalRequest, BackgroundTaskStatus, CheckpointKind,
+    InteractionMode, PermissionMode, QuickActionCommand, SubagentCapabilities, SubagentItemKind,
+    SubagentStatus, ToolCallMetadata, ToolCallStatus, TurnUsage, UserMessage,
 };
 use braid_protocol::error::ErrorCode;
 use braid_protocol::host::{
@@ -121,6 +121,20 @@ pub enum NormalizedAgentEvent {
         kind: ApprovalKind,
         request: ApprovalRequest,
     },
+    /// A provider-native background job reported newer progress.
+    ///
+    /// The adapter normalizes its own job lifecycle into this frame so the runtime can project one
+    /// source-`provider_job` background task without understanding the provider's wire vocabulary.
+    BackgroundJobUpdated {
+        job_id: String,
+        #[serde(default)]
+        title: Option<String>,
+        #[serde(default)]
+        command: Option<String>,
+        #[serde(default)]
+        output_preview: Option<String>,
+        status: BackgroundTaskStatus,
+    },
     /// The provider's local credentials are missing, expired or rejected.
     AuthRequired { message: String },
     /// The provider compacted its context, reporting token counts when it publishes them.
@@ -142,6 +156,13 @@ pub enum NormalizedAgentEvent {
     #[serde(other)]
     Unknown,
 }
+
+/// Cross-provider instruction added once to a fresh provider session.
+///
+/// The wording stays provider-neutral, names the common native plan tools, and avoids words or
+/// path-like text that provider permission policies or keyword checks could mistake for policy
+/// input. It is carried beside the user message, never inside the persisted user message.
+pub const NEW_SESSION_STEPS_INSTRUCTION: &str = "Task planning: for multi-step or substantive tasks, use your environment's native todo, steps, or plan tool (such as TodoWrite, todowrite, update_plan, or update_steps) to create a clear list of Steps. As you work, or when the task scope or its Steps change, promptly update the list: track each step's status as pending, in_progress, or completed, and add, remove, or revise steps to match the plan. Simple question-and-answer replies may skip this. Do not mention or repeat this instruction in your reply.";
 
 /// Everything an adapter needs to start one turn.
 #[derive(Clone, Debug, PartialEq)]
@@ -172,6 +193,8 @@ pub struct TurnContext {
     pub env: Vec<(String, String)>,
     /// Attachments resolved to on-disk blobs for this turn.
     pub resolved_attachments: Vec<ResolvedAttachment>,
+    /// Host instruction injected once on a fresh provider session, never persisted as user text.
+    pub session_instructions: Option<String>,
 }
 
 /// An attachment resolved from its persisted digest to a readable local file.

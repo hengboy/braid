@@ -168,12 +168,16 @@ pub(crate) fn set_config_option_frame(
 }
 
 /// Builds the ordered ACP `ContentBlock` list for a user message and its resolved attachments.
+///
+/// A host instruction for a fresh session is appended as its own trailing text block, leaving the
+/// user text and attachment blocks unchanged.
 pub(crate) fn build_prompt_blocks(
     text: &str,
     attachments: &[ResolvedAttachment],
     supports_image: bool,
+    session_instructions: Option<&str>,
 ) -> Result<Vec<ContentBlock>, AdapterError> {
-    let mut blocks = Vec::with_capacity(attachments.len() + 1);
+    let mut blocks = Vec::with_capacity(attachments.len() + 2);
     for attachment in attachments {
         if supports_image && attachment.mime_type.starts_with("image/") {
             let encoded = attachment.encode_base64()?;
@@ -189,6 +193,9 @@ pub(crate) fn build_prompt_blocks(
     }
     if !text.is_empty() || blocks.is_empty() {
         blocks.push(ContentBlock::Text(TextContent::new(text.to_owned())));
+    }
+    if let Some(instruction) = session_instructions.filter(|instruction| !instruction.is_empty()) {
+        blocks.push(ContentBlock::Text(TextContent::new(instruction.to_owned())));
     }
     Ok(blocks)
 }

@@ -557,3 +557,122 @@ fn file_read_tools_expose_the_path_metadata() {
         );
     }
 }
+
+#[test]
+fn planning_tools_normalize_todos_steps_plans_and_status_aliases() {
+    use braid_core::runtime::tool_activity::classify;
+
+    let claude = classify(
+        "TodoWrite",
+        &json!({ "todos": [
+            { "content": "Inspect", "status": "completed" },
+            { "content": "Implement", "status": "in_progress" },
+            { "content": "Verify", "status": "pending" },
+        ] }),
+    );
+    assert_eq!(claude.category, ToolCallCategory::TodoList);
+    assert_eq!(claude.title.as_deref(), Some("Update todos"));
+    assert_eq!(
+        claude.metadata.expect("claude todos").todos,
+        vec![
+            ToolTodoItem {
+                text: "Inspect".into(),
+                status: ToolTodoStatus::Completed
+            },
+            ToolTodoItem {
+                text: "Implement".into(),
+                status: ToolTodoStatus::InProgress
+            },
+            ToolTodoItem {
+                text: "Verify".into(),
+                status: ToolTodoStatus::Pending
+            },
+        ]
+    );
+
+    let opencode = classify(
+        "todowrite",
+        &json!({ "todos": [ { "text": "Ship", "status": "finished" } ] }),
+    );
+    assert_eq!(opencode.category, ToolCallCategory::TodoList);
+    assert_eq!(
+        opencode.metadata.expect("opencode todos").todos[0],
+        ToolTodoItem {
+            text: "Ship".into(),
+            status: ToolTodoStatus::Completed
+        }
+    );
+
+    let codex = classify(
+        "update_plan",
+        &json!({ "plan": [
+            { "step": "Read code", "status": "completed" },
+            { "step": "Write patch", "status": "inProgress" },
+            { "step": "Run tests", "status": "pending" },
+        ] }),
+    );
+    assert_eq!(codex.category, ToolCallCategory::TodoList);
+    assert_eq!(
+        codex.metadata.expect("plan todos").todos,
+        vec![
+            ToolTodoItem {
+                text: "Read code".into(),
+                status: ToolTodoStatus::Completed
+            },
+            ToolTodoItem {
+                text: "Write patch".into(),
+                status: ToolTodoStatus::InProgress
+            },
+            ToolTodoItem {
+                text: "Run tests".into(),
+                status: ToolTodoStatus::Pending
+            },
+        ]
+    );
+
+    let steps = classify(
+        "update_steps",
+        &json!({ "steps": [
+            { "title": "Design", "status": "done" },
+            { "title": "Build", "status": "in-progress" },
+            { "title": "Review", "status": "todo" },
+        ] }),
+    );
+    assert_eq!(steps.category, ToolCallCategory::TodoList);
+    assert_eq!(
+        steps.metadata.expect("steps todos").todos,
+        vec![
+            ToolTodoItem {
+                text: "Design".into(),
+                status: ToolTodoStatus::Completed
+            },
+            ToolTodoItem {
+                text: "Build".into(),
+                status: ToolTodoStatus::InProgress
+            },
+            ToolTodoItem {
+                text: "Review".into(),
+                status: ToolTodoStatus::Pending
+            },
+        ]
+    );
+
+    let generic = classify(
+        "todo",
+        &json!({ "items": [ { "description": "One", "status": "running" }, { "description": "Two" } ] }),
+    );
+    assert_eq!(generic.category, ToolCallCategory::TodoList);
+    assert_eq!(
+        generic.metadata.expect("generic todos").todos,
+        vec![
+            ToolTodoItem {
+                text: "One".into(),
+                status: ToolTodoStatus::InProgress
+            },
+            ToolTodoItem {
+                text: "Two".into(),
+                status: ToolTodoStatus::Pending
+            },
+        ]
+    );
+}

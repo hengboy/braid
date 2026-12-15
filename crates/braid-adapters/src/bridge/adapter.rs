@@ -243,7 +243,7 @@ impl ClaudeSdkBridgeAdapter {
                 .map(|path| Value::String(path.to_string_lossy().into_owned()))
                 .unwrap_or(Value::Null)
         };
-        json!({
+        let mut params = json!({
             "turn_id": ctx.turn_id,
             "prompt": ctx.user_message.text,
             "cwd": ctx.cwd.to_string_lossy(),
@@ -251,7 +251,15 @@ impl ClaudeSdkBridgeAdapter {
             "permission_mode": ctx.permission_mode.as_str(),
             "use_bundled_cli": self.bundled_cli,
             "claude_path": claude_path,
-        })
+        });
+        if let Some(instruction) = ctx
+            .session_instructions
+            .as_deref()
+            .filter(|instruction| !instruction.is_empty())
+        {
+            params["session_instructions"] = json!(instruction);
+        }
+        params
     }
 }
 

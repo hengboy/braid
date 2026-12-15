@@ -569,6 +569,7 @@ fn host_descriptor(
             supports_issue_sync: true,
             supports_handoff: true,
             supports_workspace_reopen: true,
+            supports_background_tasks: true,
         },
     }
 }

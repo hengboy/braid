@@ -1,5 +1,31 @@
 use super::*;
 
+/// One provider-reported background-job update to project onto a provider-job task.
+pub(super) struct ProviderJobUpdate {
+    job_id: String,
+    title: Option<String>,
+    command: Option<String>,
+    output_preview: Option<String>,
+    status: BackgroundTaskStatus,
+}
+
+/// Target identifiers of one tool call projected as a background task.
+struct ToolTaskScope<'a> {
+    thread_id: &'a str,
+    turn_id: &'a str,
+    turn_ordinal: Option<i64>,
+    tool_call_id: &'a str,
+}
+
+/// Task fields carried by one projection of a tool call.
+struct ToolTaskProjection<'a> {
+    candidate: Option<TaskCandidate>,
+    progress: &'a ToolCallProgress,
+    status: BackgroundTaskStatus,
+    terminal: bool,
+    output_blob_sha256: Option<String>,
+}
+
 impl Actor {
     pub(super) async fn handle_agent(
         &self,
@@ -42,22 +68,36 @@ impl Actor {
                 name,
                 input,
             } => {
-                self.agent_tool_started(&thread_id, &turn_id, tool_call_id, name, input, now)
+                self.agent_tool_started(&turn, tool_call_id, name, input, now)
                     .await
             }
             NormalizedAgentEvent::ToolInput {
                 tool_call_id,
                 input,
             } => {
-                self.agent_tool_input(&thread_id, &turn_id, tool_call_id, input, now)
-                    .await
+                self.agent_tool_input(
+                    &thread_id,
+                    &turn_id,
+                    Some(turn.ordinal),
+                    tool_call_id,
+                    input,
+                    now,
+                )
+                .await
             }
             NormalizedAgentEvent::ToolOutput {
                 tool_call_id,
                 chunk,
             } => {
-                self.agent_tool_output(&thread_id, tool_call_id, chunk, now)
-                    .await
+                self.agent_tool_output(
+                    &thread_id,
+                    &turn_id,
+                    Some(turn.ordinal),
+                    tool_call_id,
+                    chunk,
+                    now,
+                )
+                .await
             }
             NormalizedAgentEvent::ToolCompleted {
                 tool_call_id,
@@ -72,8 +112,15 @@ impl Actor {
                     exit_code,
                     metadata,
                 };
-                self.agent_tool_completed(&thread_id, &turn_id, tool_call_id, completion, now)
-                    .await
+                self.agent_tool_completed(
+                    &thread_id,
+                    &turn_id,
+                    Some(turn.ordinal),
+                    tool_call_id,
+                    completion,
+                    now,
+                )
+                .await
             }
             NormalizedAgentEvent::ApprovalRequested {
                 request_id,
@@ -171,6 +218,26 @@ impl Actor {
             } => self.agent_turn_failed(turn, error_code, message, now).await,
             NormalizedAgentEvent::AuthRequired { message } => {
                 self.agent_auth_required(turn, message, now).await
+            }
+            NormalizedAgentEvent::BackgroundJobUpdated {
+                job_id,
+                title,
+                command,
+                output_preview,
+                status,
+            } => {
+                self.agent_background_job_updated(
+                    &turn,
+                    ProviderJobUpdate {
+                        job_id,
+                        title,
+                        command,
+                        output_preview,
+                        status,
+                    },
+                    now,
+                )
+                .await
             }
             NormalizedAgentEvent::Unknown => Ok(()),
         }
@@ -322,13 +389,15 @@ impl Actor {
     }
     pub(super) async fn agent_tool_started(
         &self,
-        thread_id: &str,
-        turn_id: &str,
+        turn: &Turn,
         tool_call_id: String,
         name: String,
         input: Value,
         now: i64,
     ) -> Result<(), CoreError> {
+        let thread_id = turn.thread_id.as_str();
+        let turn_id = turn.turn_id.as_str();
+        let turn_ordinal = Some(turn.ordinal);
         let progress = if let Some(buffer) = self.bus.buffer_for(thread_id) {
             let mut guard = buffer.lock().await;
             guard.tool_started_with_input(&tool_call_id, &name, &input, now)
@@ -350,25 +419,49 @@ impl Actor {
                 metadata: classified.metadata,
             }
         };
-        let event = ServerEvent::ToolProgress {
-            thread_id: thread_id.to_owned(),
-            turn_id: turn_id.to_owned(),
-            progress,
-        };
-        let transaction = self.storage.write_pool().begin().await?;
-        self.finalize(
-            transaction,
-            thread_id,
-            &[("tool_progress", event)],
-            None,
-            now,
-        )
-        .await
+        let candidate = background_tasks::classify_tool_call(&progress.name, &input);
+        let mut transaction = self.storage.write_pool().begin().await?;
+        let task = self
+            .project_background_tool(
+                &mut transaction,
+                ToolTaskScope {
+                    thread_id,
+                    turn_id,
+                    turn_ordinal,
+                    tool_call_id: &progress.tool_call_id,
+                },
+                ToolTaskProjection {
+                    candidate,
+                    progress: &progress,
+                    status: BackgroundTaskStatus::Running,
+                    terminal: false,
+                    output_blob_sha256: None,
+                },
+                now,
+            )
+            .await?;
+        let mut events = vec![(
+            "tool_progress",
+            ServerEvent::ToolProgress {
+                thread_id: thread_id.to_owned(),
+                turn_id: turn_id.to_owned(),
+                progress,
+            },
+        )];
+        if let Some(task) = task {
+            events.push((
+                "background_task_updated",
+                ServerEvent::BackgroundTaskUpdated { task },
+            ));
+        }
+        self.finalize(transaction, thread_id, &events, None, now)
+            .await
     }
     pub(super) async fn agent_tool_input(
         &self,
         thread_id: &str,
         turn_id: &str,
+        turn_ordinal: Option<i64>,
         tool_call_id: String,
         input: Value,
         now: i64,
@@ -383,24 +476,49 @@ impl Actor {
         let Some(progress) = progress else {
             return Ok(());
         };
-        let event = ServerEvent::ToolProgress {
-            thread_id: thread_id.to_owned(),
-            turn_id: turn_id.to_owned(),
-            progress,
-        };
-        let transaction = self.storage.write_pool().begin().await?;
-        self.finalize(
-            transaction,
-            thread_id,
-            &[("tool_progress", event)],
-            None,
-            now,
-        )
-        .await
+        let candidate = background_tasks::classify_tool_call(&progress.name, &input);
+        let mut transaction = self.storage.write_pool().begin().await?;
+        let task = self
+            .project_background_tool(
+                &mut transaction,
+                ToolTaskScope {
+                    thread_id,
+                    turn_id,
+                    turn_ordinal,
+                    tool_call_id: &progress.tool_call_id,
+                },
+                ToolTaskProjection {
+                    candidate,
+                    progress: &progress,
+                    status: BackgroundTaskStatus::Running,
+                    terminal: false,
+                    output_blob_sha256: None,
+                },
+                now,
+            )
+            .await?;
+        let mut events = vec![(
+            "tool_progress",
+            ServerEvent::ToolProgress {
+                thread_id: thread_id.to_owned(),
+                turn_id: turn_id.to_owned(),
+                progress,
+            },
+        )];
+        if let Some(task) = task {
+            events.push((
+                "background_task_updated",
+                ServerEvent::BackgroundTaskUpdated { task },
+            ));
+        }
+        self.finalize(transaction, thread_id, &events, None, now)
+            .await
     }
     pub(super) async fn agent_tool_output(
         &self,
         thread_id: &str,
+        turn_id: &str,
+        turn_ordinal: Option<i64>,
         tool_call_id: String,
         chunk: String,
         now: i64,
@@ -412,23 +530,52 @@ impl Actor {
             let mut guard = buffer.lock().await;
             guard.push_tool_output(&tool_call_id, &chunk).await?
         };
-        if let Some(event) = event {
-            let transaction = self.storage.write_pool().begin().await?;
-            self.finalize(
-                transaction,
-                thread_id,
-                &[("tool_progress", event)],
-                None,
-                now,
-            )
-            .await?;
+        let Some(event) = event else {
+            return Ok(());
+        };
+        let mut transaction = self.storage.write_pool().begin().await?;
+        let task = if self.background_update_due(&tool_call_id, now) {
+            match &event {
+                ServerEvent::ToolProgress { progress, .. } => {
+                    self.project_background_tool(
+                        &mut transaction,
+                        ToolTaskScope {
+                            thread_id,
+                            turn_id,
+                            turn_ordinal,
+                            tool_call_id: &progress.tool_call_id,
+                        },
+                        ToolTaskProjection {
+                            candidate: None,
+                            progress,
+                            status: BackgroundTaskStatus::Running,
+                            terminal: false,
+                            output_blob_sha256: None,
+                        },
+                        now,
+                    )
+                    .await?
+                }
+                _ => None,
+            }
+        } else {
+            None
+        };
+        let mut events = vec![("tool_progress", event)];
+        if let Some(task) = task {
+            events.push((
+                "background_task_updated",
+                ServerEvent::BackgroundTaskUpdated { task },
+            ));
         }
-        Ok(())
+        self.finalize(transaction, thread_id, &events, None, now)
+            .await
     }
     pub(super) async fn agent_tool_completed(
         &self,
         thread_id: &str,
         turn_id: &str,
+        turn_ordinal: Option<i64>,
         tool_call_id: String,
         completion: ToolCompletion,
         now: i64,
@@ -482,16 +629,54 @@ impl Actor {
             let checkpoint = guard.checkpoint_if_due(now).await?;
             (progress, checkpoint)
         };
-        let progress_event = ServerEvent::ToolProgress {
-            thread_id: thread_id.to_owned(),
-            turn_id: turn_id.to_owned(),
-            progress,
-        };
-        let mut events = vec![("tool_progress", progress_event)];
+        // A command result above the inline cap stays addressable through the blob store even when
+        // the hot buffer never spilled it; a spilled result already carries its digest.
+        let mut output_blob_sha256 = progress.blob_sha256.clone();
+        if output_blob_sha256.is_none()
+            && let Some(preview) = progress
+                .output_preview
+                .as_deref()
+                .filter(|preview| preview.len() > background_tasks::INLINE_OUTPUT_CAP_BYTES)
+        {
+            output_blob_sha256 = Some(self.blobs.put(preview.as_bytes()).await?);
+        }
+        let mut transaction = self.storage.write_pool().begin().await?;
+        let task = self
+            .project_background_tool(
+                &mut transaction,
+                ToolTaskScope {
+                    thread_id,
+                    turn_id,
+                    turn_ordinal,
+                    tool_call_id: &progress.tool_call_id,
+                },
+                ToolTaskProjection {
+                    candidate: None,
+                    progress: &progress,
+                    status: background_tasks::status_for_tool(status),
+                    terminal: true,
+                    output_blob_sha256,
+                },
+                now,
+            )
+            .await?;
+        let mut events = vec![(
+            "tool_progress",
+            ServerEvent::ToolProgress {
+                thread_id: thread_id.to_owned(),
+                turn_id: turn_id.to_owned(),
+                progress,
+            },
+        )];
         if let Some(checkpoint) = checkpoint {
             events.push(("checkpoint", checkpoint));
         }
-        let transaction = self.storage.write_pool().begin().await?;
+        if let Some(task) = task {
+            events.push((
+                "background_task_updated",
+                ServerEvent::BackgroundTaskUpdated { task },
+            ));
+        }
         self.finalize(transaction, thread_id, &events, None, now)
             .await
     }
@@ -1038,6 +1223,7 @@ impl Actor {
                 turn: Box::new(promoted),
                 cwd,
                 handoff: None,
+                host_restart_continuation: false,
             });
         } else if current_thread.status == ThreadStatus::AuthRequired {
             // A missing credential outlives the turn, so the thread stays actionable instead of
@@ -1062,6 +1248,7 @@ impl Actor {
                     turn: Box::new(next),
                     cwd,
                     handoff: None,
+                    host_restart_continuation: false,
                 });
             } else {
                 sqlx::query(
@@ -1184,6 +1371,20 @@ impl Actor {
         let approvals =
             cancel_pending_approvals(&mut transaction, &thread_id, &turn_id, now).await?;
         let mut events = vec![("turn_updated", ServerEvent::TurnUpdated { turn: failed })];
+        // A tool or provider job that was still live on a failed turn must not remain `running`.
+        for task in Storage::close_running_background_tasks_for_turn_in_tx(
+            &mut transaction,
+            &turn_id,
+            BackgroundTaskStatus::Failed,
+            now,
+        )
+        .await?
+        {
+            events.push((
+                "background_task_updated",
+                ServerEvent::BackgroundTaskUpdated { task },
+            ));
+        }
         let mut removed = None;
         if checkout_removed {
             // A checkout that disappeared outside Braid is terminal for its workspace: the failed
@@ -1364,6 +1565,20 @@ impl Actor {
         let queued_turn_ids = queued_ids(&mut transaction, &thread_id).await?;
 
         let mut events = vec![("turn_updated", ServerEvent::TurnUpdated { turn: failed })];
+        // Credentials are gone, so nothing running under the turn can finish on its own.
+        for task in Storage::close_running_background_tasks_for_turn_in_tx(
+            &mut transaction,
+            &turn_id,
+            BackgroundTaskStatus::Failed,
+            now,
+        )
+        .await?
+        {
+            events.push((
+                "background_task_updated",
+                ServerEvent::BackgroundTaskUpdated { task },
+            ));
+        }
         for turn in demoted {
             events.push(("turn_updated", ServerEvent::TurnUpdated { turn }));
         }
@@ -1436,6 +1651,256 @@ impl Actor {
         });
         Ok(())
     }
+    /// Project one provider-reported background job onto a `provider_job` task.
+    ///
+    /// A job that reports a status other than `Running` reaches a terminal status on the same
+    /// commit, so a subscriber never observes a live job under a finished turn.
+    pub(super) async fn agent_background_job_updated(
+        &self,
+        turn: &Turn,
+        update: ProviderJobUpdate,
+        now: i64,
+    ) -> Result<(), CoreError> {
+        let ProviderJobUpdate {
+            job_id,
+            title,
+            command,
+            output_preview,
+            status,
+        } = update;
+        let running = status == BackgroundTaskStatus::Running;
+        let thread_id = turn.thread_id.clone();
+        let mut transaction = self.storage.write_pool().begin().await?;
+        let existing = Storage::get_background_task_in_tx(&mut transaction, &job_id).await?;
+        let workspace_cwd = if existing.as_ref().is_none_or(|task| task.cwd.is_none()) {
+            self.background_workspace_cwd(&thread_id).await
+        } else {
+            None
+        };
+        let (preview, preview_cut) = match output_preview {
+            Some(preview) => {
+                let (bounded, cut) = background_tasks::bounded_output(&preview);
+                (Some(bounded), cut)
+            }
+            None => (
+                existing
+                    .as_ref()
+                    .and_then(|task| task.output_preview.clone()),
+                false,
+            ),
+        };
+        let title = if title.is_none() && command.is_none() {
+            existing
+                .as_ref()
+                .map(|task| task.title.clone())
+                .unwrap_or_else(|| background_tasks::job_title(None, None))
+        } else {
+            background_tasks::job_title(title.as_deref(), command.as_deref())
+        };
+        let command = command
+            .map(|command| background_tasks::bounded_command(&command).0)
+            .or_else(|| existing.as_ref().and_then(|task| task.command.clone()));
+        let task = BackgroundTaskSummary {
+            task_id: job_id,
+            thread_id: thread_id.clone(),
+            turn_id: turn.turn_id.clone(),
+            turn_ordinal: Some(turn.ordinal),
+            kind: BackgroundTaskKind::ProviderJob,
+            source: BackgroundTaskSource::ProviderJob,
+            status,
+            title,
+            badge: Some("Background".to_owned()),
+            command,
+            cwd: existing
+                .as_ref()
+                .and_then(|task| task.cwd.clone())
+                .or(workspace_cwd),
+            output_preview: preview,
+            output_blob_sha256: existing
+                .as_ref()
+                .and_then(|task| task.output_blob_sha256.clone()),
+            output_truncated: preview_cut
+                || existing.as_ref().is_some_and(|task| task.output_truncated),
+            exit_code: None,
+            returned_to_session: !running,
+            started_at: existing.as_ref().map_or(now, |task| task.started_at),
+            finished_at: if running {
+                existing.as_ref().and_then(|task| task.finished_at)
+            } else {
+                existing
+                    .as_ref()
+                    .and_then(|task| task.finished_at)
+                    .or(Some(now))
+            },
+            updated_at: now,
+        };
+        Storage::upsert_background_task_in_tx(&mut transaction, &task).await?;
+        self.finalize(
+            transaction,
+            &thread_id,
+            &[(
+                "background_task_updated",
+                ServerEvent::BackgroundTaskUpdated { task },
+            )],
+            None,
+            now,
+        )
+        .await
+    }
+
+    /// Persist and return the projection of one tool call as a background task.
+    ///
+    /// A candidate on `started`/`input` creates or refreshes the row; a terminal frame promotes a
+    /// plain command that crossed [`background_tasks::LONG_RUNNING_THRESHOLD_MS`] and always writes
+    /// the final output, exit code and finish time.
+    async fn project_background_tool(
+        &self,
+        transaction: &mut Transaction<'_, Sqlite>,
+        scope: ToolTaskScope<'_>,
+        projection: ToolTaskProjection<'_>,
+        now: i64,
+    ) -> Result<Option<BackgroundTaskSummary>, CoreError> {
+        let ToolTaskScope {
+            thread_id,
+            turn_id,
+            turn_ordinal,
+            tool_call_id,
+        } = scope;
+        let ToolTaskProjection {
+            candidate,
+            progress,
+            status,
+            terminal,
+            output_blob_sha256,
+        } = projection;
+        let existing = Storage::get_background_task_in_tx(transaction, tool_call_id).await?;
+        let candidate = match candidate {
+            Some(candidate) => Some(candidate),
+            None if existing.is_none()
+                && background_tasks::is_long_running(progress.started_at, now) =>
+            {
+                background_tasks::long_running_candidate(progress)
+            }
+            None => None,
+        };
+        if existing.is_none() && candidate.is_none() {
+            return Ok(None);
+        }
+        let candidate_cwd = candidate
+            .as_ref()
+            .and_then(|candidate| candidate.cwd.clone());
+        let workspace_cwd =
+            if candidate_cwd.is_none() && existing.as_ref().is_none_or(|task| task.cwd.is_none()) {
+                self.background_workspace_cwd(thread_id).await
+            } else {
+                None
+            };
+        let mut task = existing.unwrap_or_else(|| BackgroundTaskSummary {
+            task_id: tool_call_id.to_owned(),
+            thread_id: thread_id.to_owned(),
+            turn_id: turn_id.to_owned(),
+            turn_ordinal,
+            kind: BackgroundTaskKind::LongRunningCommand,
+            source: BackgroundTaskSource::ProviderTool,
+            status,
+            title: background_tasks::bounded_title(&progress.name),
+            badge: None,
+            command: None,
+            cwd: None,
+            output_preview: None,
+            output_blob_sha256: None,
+            output_truncated: false,
+            exit_code: None,
+            returned_to_session: false,
+            started_at: progress.started_at.unwrap_or(now),
+            finished_at: None,
+            updated_at: now,
+        });
+        if let Some(candidate) = candidate {
+            task.kind = candidate.kind;
+            task.badge = candidate.badge;
+            task.title = candidate.title;
+            if candidate.command.is_some() {
+                task.command = candidate.command;
+            }
+            if candidate.cwd.is_some() {
+                task.cwd = candidate.cwd;
+            }
+        }
+        if task.cwd.is_none() {
+            task.cwd = workspace_cwd;
+        }
+        if task.turn_ordinal.is_none() {
+            task.turn_ordinal = turn_ordinal;
+        }
+        if let Some(preview) = progress.output_preview.as_deref() {
+            let (bounded, cut) = background_tasks::bounded_output(preview);
+            task.output_preview = Some(bounded);
+            task.output_truncated |= cut;
+        }
+        if let Some(blob) = progress.blob_sha256.clone() {
+            task.output_blob_sha256 = Some(blob);
+            task.output_truncated = true;
+        }
+        if let Some(blob) = output_blob_sha256 {
+            task.output_blob_sha256 = Some(blob);
+            task.output_truncated = true;
+        }
+        task.status = status;
+        task.updated_at = now;
+        if terminal {
+            task.finished_at = Some(task.finished_at.unwrap_or(now));
+            task.returned_to_session = true;
+            task.exit_code = progress.exit_code.or(task.exit_code);
+        }
+        Storage::upsert_background_task_in_tx(transaction, &task).await?;
+        self.mark_background_task_update(&task.task_id, now, terminal);
+        Ok(Some(task))
+    }
+
+    /// Whether a streamed output update of `task_id` may be persisted at `now`.
+    fn background_update_due(&self, task_id: &str, now: i64) -> bool {
+        let mut updates = self
+            .background_task_updates
+            .lock()
+            .unwrap_or_else(|error| error.into_inner());
+        match updates.get(task_id) {
+            Some(last)
+                if now.saturating_sub(*last) < background_tasks::STREAM_UPDATE_THROTTLE_MS =>
+            {
+                false
+            }
+            _ => {
+                updates.insert(task_id.to_owned(), now);
+                true
+            }
+        }
+    }
+
+    /// Record the last write of a task, releasing a finished task from the throttle map.
+    fn mark_background_task_update(&self, task_id: &str, now: i64, terminal: bool) {
+        let mut updates = self
+            .background_task_updates
+            .lock()
+            .unwrap_or_else(|error| error.into_inner());
+        if terminal {
+            updates.remove(task_id);
+        } else {
+            updates.insert(task_id.to_owned(), now);
+        }
+    }
+
+    /// The checkout of a thread, used when a tool input declares no working directory.
+    async fn background_workspace_cwd(&self, thread_id: &str) -> Option<String> {
+        let thread = self.storage.get_thread(thread_id).await.ok().flatten()?;
+        self.storage
+            .get_workspace(&thread.workspace_id)
+            .await
+            .ok()
+            .flatten()
+            .map(|workspace| workspace.worktree_path)
+    }
+
     /// Capture the durable outputs of a thread's hot buffer before a terminal transaction opens.
     ///
     /// The snapshot is taken while the turn is still live so the transaction writes the same text,

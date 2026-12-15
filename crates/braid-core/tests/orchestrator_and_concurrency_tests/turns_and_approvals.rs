@@ -2080,3 +2080,274 @@ async fn startup_reconciliation_cleans_a_removed_workspace_before_resume() {
     assert_eq!(removed_updates().await, 1);
     rig.handle.shutdown().await;
 }
+
+// REQ-002: a fresh provider session receives the Steps instruction beside the user message, while
+// the persisted user message stays exactly what the operator typed.
+#[tokio::test]
+async fn new_session_injects_steps_instructions_without_mutating_user_message() {
+    let dir = tempfile::tempdir().expect("temp dir");
+    let provider = Arc::new(MockProvider::new("codex", caps(true, true, true)));
+    let (storage, handle) = runtime(dir.path(), vec![provider.clone()]).await;
+    let pid = project(&storage).await;
+    let tid = create_thread(
+        &handle,
+        "steps-thread-create",
+        &pid,
+        "codex",
+        PermissionMode::Supervised,
+        InteractionMode::Normal,
+    )
+    .await;
+
+    let original = "Plan the release steps";
+    let response = handle
+        .submit(envelope(
+            "steps-first",
+            message(
+                &tid,
+                original,
+                DispatchMode::StartImmediately,
+                DeliveryIntent::Auto,
+                None,
+                None,
+                None,
+            ),
+        ))
+        .await
+        .expect("first submit");
+    let turn_id = response.data["turn_id"]
+        .as_str()
+        .expect("turn id")
+        .to_owned();
+    let storage_done = storage.clone();
+    let turn_done = turn_id.clone();
+    assert!(
+        wait_until(move || {
+            let storage = storage_done.clone();
+            let turn_id = turn_done.clone();
+            async move { turn_status(&storage, &turn_id).await == Some(TurnStatus::Completed) }
+        })
+        .await,
+        "first turn should complete"
+    );
+
+    let contexts = provider.contexts();
+    assert_eq!(contexts.len(), 1);
+    let context = &contexts[0];
+    assert_eq!(
+        context.session_instructions.as_deref(),
+        Some(braid_core::ports::NEW_SESSION_STEPS_INSTRUCTION),
+        "a new provider session must receive the Steps instruction"
+    );
+    assert_eq!(
+        context.user_message.text, original,
+        "the provider user message stays the operator text"
+    );
+    let persisted = storage
+        .get_turn(&turn_id)
+        .await
+        .expect("turn lookup")
+        .expect("turn exists");
+    assert_eq!(persisted.user_message.text, original);
+    let raw = storage
+        .read_string_column(&format!(
+            "SELECT user_message_json FROM proj_turns WHERE turn_id = '{turn_id}'"
+        ))
+        .await
+        .expect("raw user message json");
+    let raw_message: Value = serde_json::from_str(&raw[0]).expect("user message json");
+    assert_eq!(raw_message["text"], json!(original));
+    assert!(
+        !raw[0].contains("Task planning"),
+        "the injected instruction must never persist in proj_turns.user_message_json: {raw:?}"
+    );
+    handle.shutdown().await;
+}
+
+// REQ-002: once the thread carries a provider session id, follow-up turns stay untouched.
+#[tokio::test]
+async fn resumed_provider_session_keeps_session_instructions_absent() {
+    let dir = tempfile::tempdir().expect("temp dir");
+    let provider = Arc::new(MockProvider::new("codex", caps(true, true, true)));
+    let (storage, handle) = runtime(dir.path(), vec![provider.clone()]).await;
+    let pid = project(&storage).await;
+    let tid = create_thread(
+        &handle,
+        "steps-resume-create",
+        &pid,
+        "codex",
+        PermissionMode::Supervised,
+        InteractionMode::Normal,
+    )
+    .await;
+
+    let first = handle
+        .submit(envelope(
+            "steps-resume-first",
+            message(
+                &tid,
+                "first turn",
+                DispatchMode::StartImmediately,
+                DeliveryIntent::Auto,
+                None,
+                None,
+                None,
+            ),
+        ))
+        .await
+        .expect("first submit");
+    let first_id = first.data["turn_id"].as_str().expect("turn id").to_owned();
+    let storage_done = storage.clone();
+    let first_done = first_id.clone();
+    assert!(
+        wait_until(move || {
+            let storage = storage_done.clone();
+            let turn_id = first_done.clone();
+            async move { turn_status(&storage, &turn_id).await == Some(TurnStatus::Completed) }
+        })
+        .await
+    );
+
+    let second = handle
+        .submit(envelope(
+            "steps-resume-second",
+            message(
+                &tid,
+                "follow up",
+                DispatchMode::StartImmediately,
+                DeliveryIntent::Auto,
+                None,
+                None,
+                None,
+            ),
+        ))
+        .await
+        .expect("second submit");
+    let second_id = second.data["turn_id"].as_str().expect("turn id").to_owned();
+    let storage_done = storage.clone();
+    let second_done = second_id.clone();
+    assert!(
+        wait_until(move || {
+            let storage = storage_done.clone();
+            let turn_id = second_done.clone();
+            async move { turn_status(&storage, &turn_id).await == Some(TurnStatus::Completed) }
+        })
+        .await
+    );
+
+    let contexts = provider.contexts();
+    assert_eq!(contexts.len(), 2);
+    assert_eq!(
+        contexts[1].provider_session_id.as_deref(),
+        Some(format!("mock-session-{first_id}").as_str())
+    );
+    assert_eq!(
+        contexts[1].session_instructions, None,
+        "a resumed provider session must not receive the instruction again"
+    );
+    assert_eq!(contexts[1].user_message.text, "follow up");
+    handle.shutdown().await;
+}
+
+// REQ-002: switching provider clears the session, so the new provider's first turn receives it.
+#[tokio::test]
+async fn provider_switch_injects_steps_instructions_for_the_new_session() {
+    let dir = tempfile::tempdir().expect("temp dir");
+    let alpha = Arc::new(MockProvider::new("alpha", caps(true, true, true)));
+    let beta = Arc::new(MockProvider::new("beta", caps(true, true, true)));
+    alpha.queue_lightweight(Ok("Portable handoff: prior work".to_owned()));
+    beta.queue_lightweight(Ok("Portable handoff: prior work".to_owned()));
+    let (storage, handle) = runtime(dir.path(), vec![alpha.clone(), beta.clone()]).await;
+    let pid = project(&storage).await;
+    let tid = create_thread(
+        &handle,
+        "steps-switch-create",
+        &pid,
+        "alpha",
+        PermissionMode::Supervised,
+        InteractionMode::Normal,
+    )
+    .await;
+
+    let first = handle
+        .submit(envelope(
+            "steps-switch-first",
+            message(
+                &tid,
+                "first turn",
+                DispatchMode::StartImmediately,
+                DeliveryIntent::Auto,
+                None,
+                None,
+                None,
+            ),
+        ))
+        .await
+        .expect("first submit");
+    let first_id = first.data["turn_id"].as_str().expect("turn id").to_owned();
+    let storage_done = storage.clone();
+    let first_done = first_id.clone();
+    assert!(
+        wait_until(move || {
+            let storage = storage_done.clone();
+            let turn_id = first_done.clone();
+            async move { turn_status(&storage, &turn_id).await == Some(TurnStatus::Completed) }
+        })
+        .await
+    );
+    assert_eq!(
+        alpha.contexts()[0].session_instructions.as_deref(),
+        Some(braid_core::ports::NEW_SESSION_STEPS_INSTRUCTION)
+    );
+
+    let switched = handle
+        .submit(envelope(
+            "steps-switch-second",
+            message(
+                &tid,
+                "continue on beta",
+                DispatchMode::StartImmediately,
+                DeliveryIntent::Auto,
+                Some("beta"),
+                None,
+                None,
+            ),
+        ))
+        .await
+        .expect("switch submit");
+    let second_id = switched.data["turn_id"]
+        .as_str()
+        .expect("turn id")
+        .to_owned();
+    let storage_done = storage.clone();
+    let second_done = second_id.clone();
+    assert!(
+        wait_until(move || {
+            let storage = storage_done.clone();
+            let turn_id = second_done.clone();
+            async move { turn_status(&storage, &turn_id).await == Some(TurnStatus::Completed) }
+        })
+        .await
+    );
+
+    let beta_contexts = beta.contexts();
+    assert_eq!(beta_contexts.len(), 1);
+    assert_eq!(
+        beta_contexts[0].provider_session_id, None,
+        "a switched provider starts from a fresh provider session"
+    );
+    assert_eq!(
+        beta_contexts[0].session_instructions.as_deref(),
+        Some(braid_core::ports::NEW_SESSION_STEPS_INSTRUCTION),
+        "the new provider session receives the Steps instruction once"
+    );
+    assert!(
+        beta_contexts[0]
+            .user_message
+            .text
+            .ends_with("continue on beta"),
+        "the provider context keeps the operator's message beside the handoff: {}",
+        beta_contexts[0].user_message.text
+    );
+    handle.shutdown().await;
+}

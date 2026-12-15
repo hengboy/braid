@@ -135,6 +135,10 @@ async fn started_turn_resumes_with_session_and_continuation_prompt() {
         Some(session.as_str()),
         "the resumed turn continues in the same provider session"
     );
+    assert_eq!(
+        context.session_instructions, None,
+        "a host-restart continuation of a started turn must not inject new-session instructions"
+    );
     assert_ne!(
         context.user_message.text, original_text,
         "a started turn must not replay the original request"

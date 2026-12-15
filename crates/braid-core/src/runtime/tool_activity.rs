@@ -121,7 +121,8 @@ fn category_for_name(name: &str) -> ToolCallCategory {
         "webfetch" | "readurlcontent" | "openbrowserurl" | "readbrowserpage" => {
             ToolCallCategory::WebFetch
         }
-        "todowrite" | "todolist" | "todos" | "updatesteps" => ToolCallCategory::TodoList,
+        "todowrite" | "todolist" | "todos" | "updatesteps" | "updateplan" | "todo"
+        | "updatetodos" | "writetodos" | "settodos" => ToolCallCategory::TodoList,
         "task" | "subagent" | "invokesubagent" | "definesubagent" | "managesubagents" => {
             ToolCallCategory::Subagent
         }
@@ -376,19 +377,15 @@ fn web_results(input: &Value) -> Vec<ToolWebResult> {
 
 /// Todo rows of a planning tool.
 fn todo_items(input: &Value) -> Vec<ToolTodoItem> {
-    input
-        .get("todos")
-        .and_then(Value::as_array)
+    ["todos", "steps", "plan", "items"]
+        .iter()
+        .find_map(|key| input.get(*key).and_then(Value::as_array))
         .map(|rows| {
             rows.iter()
                 .filter_map(|row| {
-                    let text = string_field(row, &["text", "content", "step"])?;
-                    let status = match string_field(row, &["status"]) {
-                        Some("in_progress" | "inProgress" | "active") => ToolTodoStatus::InProgress,
-                        Some("completed" | "done") => ToolTodoStatus::Completed,
-                        Some("pending") => ToolTodoStatus::Pending,
-                        _ => ToolTodoStatus::Pending,
-                    };
+                    let text =
+                        string_field(row, &["text", "content", "step", "title", "description"])?;
+                    let status = todo_status(string_field(row, &["status"]));
                     Some(ToolTodoItem {
                         text: bounded_metadata(text),
                         status,
@@ -397,6 +394,17 @@ fn todo_items(input: &Value) -> Vec<ToolTodoItem> {
                 .collect()
         })
         .unwrap_or_default()
+}
+
+/// Maps a provider step status onto the shared todo status vocabulary.
+fn todo_status(status: Option<&str>) -> ToolTodoStatus {
+    match status.map(str::to_ascii_lowercase).as_deref() {
+        Some("completed" | "done" | "finished") => ToolTodoStatus::Completed,
+        Some("in_progress" | "inprogress" | "in-progress" | "active" | "running") => {
+            ToolTodoStatus::InProgress
+        }
+        _ => ToolTodoStatus::Pending,
+    }
 }
 
 /// An unsigned numeric field, accepting a JSON integer.

@@ -36,6 +36,7 @@ fn ctx(dir: &Path, log: &Path) -> TurnContext {
             log.to_string_lossy().into_owned(),
         )],
         resolved_attachments: vec![],
+        session_instructions: None,
     }
 }
 
@@ -1305,4 +1306,46 @@ async fn acp_encodes_image_and_file_attachments_in_prompt_blocks() {
     );
     assert_eq!(blocks[2]["type"], json!("text"));
     assert_eq!(blocks[2]["text"], json!("hello"));
+}
+
+#[tokio::test]
+async fn acp_appends_session_instructions_as_a_trailing_text_block() {
+    for (index, (instructions, expected)) in [
+        (None, None),
+        (
+            Some("Use the native steps tool."),
+            Some("Use the native steps tool."),
+        ),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let log = dir.path().join(format!("instructions-{index}.log"));
+        let acp = adapter();
+        let mut turn_ctx = ctx(dir.path(), &log);
+        turn_ctx.session_instructions = instructions.map(str::to_owned);
+        let (_handle, events) = turn_with(&acp, turn_ctx, Some(approved())).await;
+        assert!(
+            events
+                .iter()
+                .any(|event| matches!(event, NormalizedAgentEvent::TurnCompleted { .. }))
+        );
+        let blocks = log_lines(&log)
+            .into_iter()
+            .find_map(|entry| {
+                entry
+                    .get("prompt_blocks")
+                    .and_then(Value::as_array)
+                    .cloned()
+            })
+            .expect("prompt blocks logged");
+        assert_eq!(blocks.len(), if expected.is_some() { 2 } else { 1 });
+        assert_eq!(blocks[0]["type"], json!("text"));
+        assert_eq!(blocks[0]["text"], json!("hello"));
+        if let Some(expected) = expected {
+            assert_eq!(blocks[1]["type"], json!("text"));
+            assert_eq!(blocks[1]["text"], json!(expected));
+        }
+    }
 }

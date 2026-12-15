@@ -53,11 +53,12 @@ pub trait StreamSnapshotReader: Send + Sync {
 
 /// Event types a bounded web subscription skips when it replays from the start of a thread.
 ///
-/// `thread.subscribe` already returns the authoritative `turns`, `subagents` and hot snapshot plus
-/// the per-run `subagent_history` read, so replaying the streaming noise of every past child run
-/// would only inflate one response. Lightweight metadata such as `thread_created`, `turn_started`
-/// and `activity` still replays.
-const STREAMING_NOISE_EVENT_TYPES: &[&str] = &["subagent_delta", "tool_progress"];
+/// `thread.subscribe` already returns the authoritative `turns`, `subagents`, `background_tasks`
+/// and hot snapshot plus the per-run `subagent_history` read, so replaying the streaming noise of
+/// every past child run or task update would only inflate one response. Lightweight metadata such
+/// as `thread_created`, `turn_started` and `activity` still replays.
+const STREAMING_NOISE_EVENT_TYPES: &[&str] =
+    &["subagent_delta", "tool_progress", "background_task_updated"];
 
 /// The durable stream every thread writes its events to.
 pub fn thread_stream_id(thread_id: &str) -> String {

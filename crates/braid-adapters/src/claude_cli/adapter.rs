@@ -487,6 +487,16 @@ impl ClaudeCliAdapter {
         // Partial frames are the only source of live text and thinking, so they are requested on
         // every turn; the final `assistant` message is then deduplicated against them.
         args.push("--include-partial-messages".to_owned());
+        // A host instruction for a fresh session travels as an appended system prompt flag, so
+        // the stream-json user frame and its attachment blocks stay untouched.
+        if let Some(instruction) = ctx
+            .session_instructions
+            .as_deref()
+            .filter(|instruction| !instruction.is_empty())
+        {
+            args.push("--append-system-prompt".to_owned());
+            args.push(instruction.to_owned());
+        }
         push_permission_args(&mut args, ctx.permission_mode, ctx.interaction_mode);
         args
     }

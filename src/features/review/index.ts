@@ -1,5 +1,7 @@
 export type { AgentFilesRailProps } from "./AgentFilesRail";
 export { AgentFilesRail } from "./AgentFilesRail";
+export type { BackgroundTaskPaneProps } from "./BackgroundTaskPane";
+export { BackgroundTaskPane } from "./BackgroundTaskPane";
 export type {
   DiffViewerProps,
   DiffViewSettings,
@@ -15,7 +17,9 @@ export { BlobViewerPane, ToolCallPane } from "./ToolCallPane";
 export {
   type AttachmentTab,
   attachmentTabId,
+  type BackgroundTaskTab,
   type BlobTab,
+  backgroundTaskTabId,
   blobTabId,
   type DiffTab,
   diffTabId,

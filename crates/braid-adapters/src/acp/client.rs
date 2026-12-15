@@ -294,6 +294,7 @@ impl AcpClientEngine {
             &ctx.user_message.text,
             &ctx.resolved_attachments,
             supports_image,
+            ctx.session_instructions.as_deref(),
         ) {
             Ok(blocks) => blocks,
             Err(error) => {
@@ -398,6 +399,7 @@ impl AcpClientEngine {
             &input.text,
             &input.resolved_attachments,
             runtime.supports_image,
+            None,
         )?;
         let new_id = runtime.next_request_id.fetch_add(1, Ordering::SeqCst);
         let previous_id = runtime.active_prompt_id.swap(new_id, Ordering::SeqCst);

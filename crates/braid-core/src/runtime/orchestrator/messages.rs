@@ -310,6 +310,7 @@ impl Actor {
                     turn: Box::new(turn.clone()),
                     cwd,
                     handoff: handoff.as_ref().map(|handoff| handoff.summary.clone()),
+                    host_restart_continuation: false,
                 });
                 outcome.data = json!({
                     "dispatch": "start_immediately",
@@ -534,6 +535,7 @@ impl Actor {
                     turn: Box::new(turn.clone()),
                     cwd,
                     handoff: handoff.as_ref().map(|handoff| handoff.summary.clone()),
+                    host_restart_continuation: false,
                 });
                 outcome.data = json!({
                     "dispatch": "restart_active",
@@ -610,6 +612,21 @@ impl Actor {
                 .events
                 .push(("turn_updated", ServerEvent::TurnUpdated { turn: cancelled }));
 
+            // A cancelled turn leaves no live background task behind.
+            for task in Storage::close_running_background_tasks_for_turn_in_tx(
+                transaction,
+                turn_id,
+                BackgroundTaskStatus::Cancelled,
+                now,
+            )
+            .await?
+            {
+                outcome.events.push((
+                    "background_task_updated",
+                    ServerEvent::BackgroundTaskUpdated { task },
+                ));
+            }
+
             let closed_children = subagents::close_turn_child_runs(
                 transaction,
                 turn_id,
@@ -676,6 +693,7 @@ impl Actor {
                     turn: Box::new(next),
                     cwd,
                     handoff: None,
+                    host_restart_continuation: false,
                 });
             }
 
@@ -848,6 +866,7 @@ impl Actor {
                 turn: Box::new(next),
                 cwd,
                 handoff: None,
+                host_restart_continuation: false,
             });
         }
         outcome.data = json!({ "queue_held": false });
@@ -1243,6 +1262,7 @@ impl Actor {
                     turn: Box::new(promoted.clone()),
                     cwd,
                     handoff: None,
+                    host_restart_continuation: false,
                 });
                 outcome.data = serde_json::to_value(PromoteToSteerResult {
                     turn: promoted,
@@ -1301,6 +1321,7 @@ impl Actor {
                     turn: Box::new(promoted.clone()),
                     cwd,
                     handoff: None,
+                    host_restart_continuation: false,
                 });
                 outcome.data = serde_json::to_value(PromoteToSteerResult {
                     turn: promoted,

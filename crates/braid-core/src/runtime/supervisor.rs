@@ -12,7 +12,7 @@ use std::sync::{Arc, Mutex, MutexGuard};
 
 use braid_protocol::domain::{
     Approval, ApprovalDecision, ApprovalKind, ApprovalOutcome, ApprovalRequest, ApprovalStatus,
-    ServerEvent, SubagentStatus, Thread, Turn, TurnStatus,
+    BackgroundTaskStatus, ServerEvent, SubagentStatus, Thread, Turn, TurnStatus,
 };
 use braid_protocol::rpc::EventEnvelope;
 use serde_json::Value;
@@ -23,8 +23,8 @@ use tokio::task::JoinHandle;
 use crate::blob_store::BlobStore;
 use crate::error::CoreError;
 use crate::ports::{
-    AdapterError, NormalizedAgentEvent, ProviderAdapter, ProviderRegistry, SteerAck, SteerInput,
-    TurnContext, UserInputAnswers,
+    AdapterError, NEW_SESSION_STEPS_INSTRUCTION, NormalizedAgentEvent, ProviderAdapter,
+    ProviderRegistry, SteerAck, SteerInput, TurnContext, UserInputAnswers,
 };
 use crate::runtime::RuntimeSink;
 use crate::runtime::approval_router::ApprovalRouter;
@@ -213,6 +213,7 @@ impl ActiveRunSupervisor {
         thread: &Thread,
         turn: &Turn,
         cwd: PathBuf,
+        host_restart_continuation: bool,
     ) -> Result<(), CoreError> {
         // A provider runs in the workspace directory, so a checkout that no longer exists can only
         // produce an opaque provider failure. Report the real state before contacting it.
@@ -256,6 +257,12 @@ impl ActiveRunSupervisor {
             }
         };
 
+        // The Steps instruction belongs only to a fresh provider session; a resumed session keeps
+        // its existing context, and a host-restart continuation of a started turn adds no system
+        // instruction beside its continuation prompt. The persisted user message stays untouched.
+        let session_instructions = (thread.provider_session_id.is_none()
+            && !host_restart_continuation)
+            .then(|| NEW_SESSION_STEPS_INSTRUCTION.to_owned());
         let context = TurnContext {
             thread_id: thread.thread_id.clone(),
             turn_id: turn.turn_id.clone(),
@@ -268,6 +275,7 @@ impl ActiveRunSupervisor {
             cwd,
             env: Vec::new(),
             resolved_attachments,
+            session_instructions,
         };
         let (events, mut received) = mpsc::channel(EVENT_CHANNEL_DEPTH);
         let handle = match adapter.start_turn(context, events).await {
@@ -617,6 +625,34 @@ impl ActiveRunSupervisor {
                     &mut transaction,
                     &thread_id,
                     "subagent_completed",
+                    &event,
+                    now,
+                )
+                .await?;
+                published.push((
+                    thread_id.clone(),
+                    EventEnvelope {
+                        seq,
+                        stream_id: stream_id.clone(),
+                        event,
+                    },
+                ));
+            }
+            // The same crash that interrupted the turn also froze its background tasks; each is
+            // closed with the interruption so a fresh snapshot never shows a live task.
+            let closed_tasks = Storage::close_running_background_tasks_for_turn_in_tx(
+                &mut transaction,
+                &turn_id,
+                BackgroundTaskStatus::Cancelled,
+                now,
+            )
+            .await?;
+            for task in closed_tasks {
+                let event = ServerEvent::BackgroundTaskUpdated { task };
+                let seq = insert_event(
+                    &mut transaction,
+                    &thread_id,
+                    "background_task_updated",
                     &event,
                     now,
                 )

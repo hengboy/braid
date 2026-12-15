@@ -17,6 +17,7 @@ import type {
   AgentExtensionList,
   AttachmentInfo,
   AuthTokenInfo,
+  BackgroundTaskSummary,
   CheckpointRecord,
   CommitMessageRequest,
   CommitMessageResponse,
@@ -770,6 +771,9 @@ export function App({ client, manager }: AppProps) {
   const subagents: SubagentSummary[] = selectedThreadId
     ? (host?.subagentRunsByThread?.[selectedThreadId] ?? [])
     : [];
+  const backgroundTasks: BackgroundTaskSummary[] = selectedThreadId
+    ? (host?.backgroundTasksByThread?.[selectedThreadId] ?? [])
+    : [];
   const subagentItemsByRun: Record<string, SubagentItem[]> =
     host?.subagentItemsByRun ?? {};
   const activeTurn =
@@ -932,6 +936,7 @@ export function App({ client, manager }: AppProps) {
     openFiles,
     openFile: openFileInTab,
     openSubagent,
+    openBackgroundTask,
     openToolCall,
     openBlob,
     openAttachment,
@@ -948,6 +953,21 @@ export function App({ client, manager }: AppProps) {
     expandedDrawerPercent: DRAWER_EXPANDED_PERCENT,
     drawerPanelRef,
   });
+
+  const handleOpenBackgroundTask = useCallback(
+    (taskId: string) => {
+      if (!selectedThread) {
+        return;
+      }
+      const task = backgroundTasks.find((item) => item.task_id === taskId);
+      openBackgroundTask(
+        selectedThread.thread_id,
+        taskId,
+        task?.title ?? taskId,
+      );
+    },
+    [backgroundTasks, openBackgroundTask, selectedThread],
+  );
 
   // A Cmd/Ctrl click on a timeline path asks the desktop shell to hand the file
   // to the OS default handler, which is how an `.html` file reaches its
@@ -981,13 +1001,23 @@ export function App({ client, manager }: AppProps) {
   });
 
   useEffect(() => {
-    if (!layoutMeasured) {
-      return;
-    }
     const layout = preferences.layout;
     // A stored pixel width is authoritative; only a legacy relative width
     // needs freezing at the size the pane currently occupies.
     if (layout?.sidebarWidth !== undefined) {
+      return;
+    }
+    if (!layoutMeasured) {
+      // Before the shell is measured (and in layout-less test environments),
+      // keep a relative default so the preference still records the layout.
+      if (
+        layout?.sidebarPercent === undefined &&
+        layout?.threadPercent === undefined
+      ) {
+        client.store.setPreferences({
+          layout: { sidebarPercent: DEFAULT_SIDEBAR_PERCENT },
+        });
+      }
       return;
     }
     const groupWidth =
@@ -1981,6 +2011,11 @@ export function App({ client, manager }: AppProps) {
         onOpenDiff={openDiff}
         onOpenFile={openFile}
         onOpenSubagent={openSubagent}
+        backgroundTasks={backgroundTasks}
+        supportsBackgroundTasks={
+          descriptor?.capabilities.supports_background_tasks === true
+        }
+        onOpenBackgroundTask={handleOpenBackgroundTask}
         onOpenToolCall={openToolCall}
         onOpenBlob={openBlob}
         onOpenAttachment={openAttachment}
@@ -2082,6 +2117,11 @@ export function App({ client, manager }: AppProps) {
     [approvals, subagents],
   );
 
+  const resolveBackgroundTask = useCallback(
+    (taskId: string) => backgroundTasks.find((task) => task.task_id === taskId),
+    [backgroundTasks],
+  );
+
   const drawerBody = drawerTargetVisible ? (
     <WorkbenchPanel
       open
@@ -2112,6 +2152,7 @@ export function App({ client, manager }: AppProps) {
       resolveTool={resolveOpenTool}
       resolveAttachment={resolveOpenAttachment}
       resolveSubagentMeta={resolveSubagentMeta}
+      resolveBackgroundTask={resolveBackgroundTask}
       renderSubagent={(tab) => {
         const run = subagents.find(
           (candidate) => candidate.subagent_id === tab.subagentId,

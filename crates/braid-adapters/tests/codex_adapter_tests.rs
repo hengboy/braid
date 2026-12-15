@@ -16,7 +16,7 @@ use braid_core::ports::{
 };
 use braid_protocol::domain::{
     ApprovalDecision, ApprovalKind, ApprovalOutcome, InteractionMode, PermissionMode,
-    SubagentItemKind, SubagentStatus, UserMessage,
+    SubagentItemKind, SubagentStatus, ToolTodoItem, ToolTodoStatus, UserMessage,
 };
 use braid_protocol::host::ProviderHealthStatus;
 use serde_json::{Value, json};
@@ -110,6 +110,7 @@ fn ctx(dir: &Path, session: Option<&str>) -> TurnContext {
         cwd: dir.to_path_buf(),
         env: vec![],
         resolved_attachments: vec![],
+        session_instructions: None,
     }
 }
 
@@ -2345,4 +2346,138 @@ async fn plan_interaction_keeps_read_only_sandbox_for_all_permission_modes() {
             "plan sandbox must stay read-only for {mode:?}: {params}"
         );
     }
+}
+
+#[tokio::test]
+async fn session_instructions_map_to_developer_instructions_only_on_new_threads() {
+    let cases = [
+        (
+            None,
+            Some("Use the native steps tool."),
+            Some("Use the native steps tool."),
+        ),
+        (None, None, None),
+        (
+            Some("session-existing"),
+            Some("Use the native steps tool."),
+            None,
+        ),
+    ];
+    for (index, (session, instructions, expected)) in cases.into_iter().enumerate() {
+        let dir = temp_dir(&format!("instructions-{index}"));
+        let log = dir.join("frames.log");
+        let adapter = adapter(&log);
+        let mut turn = ctx(&dir, session);
+        turn.session_instructions = instructions.map(str::to_owned);
+        let (tx, mut rx) = tokio::sync::mpsc::channel(64);
+        let _handle = adapter.start_turn(turn, tx).await.expect("start_turn");
+        assert!(
+            next_until(&mut rx, Duration::from_secs(10), |event| {
+                matches!(event, NormalizedAgentEvent::TurnCompleted { .. })
+            })
+            .await
+            .is_some(),
+            "turn should complete for case {index}"
+        );
+        let frames = log_frames(&log);
+        let method = if session.is_some() {
+            "thread/resume"
+        } else {
+            "thread/start"
+        };
+        let thread_frame = frame_for(&frames, method).expect("thread frame logged");
+        let params = thread_frame.get("params").unwrap_or(thread_frame);
+        assert_eq!(
+            params.get("developerInstructions").and_then(Value::as_str),
+            expected,
+            "{method} developerInstructions for case {index}: {params}"
+        );
+        if session.is_some() {
+            assert_eq!(
+                params.get("developerInstructions"),
+                None,
+                "a resumed thread must not receive developerInstructions"
+            );
+        }
+    }
+}
+
+#[tokio::test]
+async fn codex_plan_updates_project_to_todo_tool_events() {
+    let dir = temp_dir("plan-update");
+    let script = dir.join("fake-codex-plan.mjs");
+    std::fs::write(
+        &script,
+        r#"#!/usr/bin/env node
+import { createInterface } from "node:readline";
+const rl = createInterface({ input: process.stdin, crlfDelay: Infinity });
+function send(frame) { process.stdout.write(JSON.stringify(frame) + "\n"); }
+function notify(method, params) { send({ jsonrpc: "2.0", method, params }); }
+function reply(id, result) { send({ jsonrpc: "2.0", id, result }); }
+rl.on("line", (line) => {
+  const msg = JSON.parse(line);
+  if (msg.method === "initialize") return reply(msg.id, { userAgent: "fake-plan" });
+  if (msg.method === "thread/start") return reply(msg.id, { thread: { id: "t1" } });
+  if (msg.method !== "turn/start") return;
+  notify("turn/started", { threadId: "t1" });
+  notify("turn/plan/updated", {
+    threadId: "t1",
+    turnId: "turn-1",
+    explanation: null,
+    plan: [
+      { step: "Inspect", status: "completed" },
+      { step: "Patch", status: "inProgress" },
+      { step: "Verify", status: "pending" },
+    ],
+  });
+  notify("turn/completed", { threadId: "t1", usage: { inputTokens: 1, outputTokens: 1 } });
+});
+"#,
+    )
+    .expect("write plan fixture");
+    let adapter = CodexAdapter::with_command("node", vec![script.to_string_lossy().into_owned()]);
+    let (tx, mut rx) = tokio::sync::mpsc::channel(64);
+    let _handle = adapter
+        .start_turn(ctx(&dir, None), tx)
+        .await
+        .expect("start_turn");
+    let events = collect_until_completed(&mut rx).await;
+    assert!(
+        events.iter().any(|event| matches!(
+            event,
+            NormalizedAgentEvent::ToolStarted { tool_call_id, name, input }
+                if tool_call_id == "plan:turn-1"
+                    && name == "update_plan"
+                    && input["plan"].as_array().is_some_and(|rows| rows.len() == 3)
+        )),
+        "plan update must announce an update_plan tool: {events:?}"
+    );
+    let completed = events
+        .iter()
+        .find_map(|event| match event {
+            NormalizedAgentEvent::ToolCompleted {
+                tool_call_id,
+                metadata,
+                ..
+            } if tool_call_id == "plan:turn-1" => metadata.clone(),
+            _ => None,
+        })
+        .expect("plan tool completion");
+    assert_eq!(
+        completed.todos,
+        vec![
+            ToolTodoItem {
+                text: "Inspect".into(),
+                status: ToolTodoStatus::Completed,
+            },
+            ToolTodoItem {
+                text: "Patch".into(),
+                status: ToolTodoStatus::InProgress,
+            },
+            ToolTodoItem {
+                text: "Verify".into(),
+                status: ToolTodoStatus::Pending,
+            },
+        ]
+    );
 }

@@ -420,4 +420,47 @@
       color: var(--color-muted-foreground);
     }
   }
+
+  /*
+   * Running background-task terminal marker: a softly breathing frame and a
+   * stepped blinking cursor. Reduced motion freezes both at full opacity.
+   */
+  .braid-term-frame-pulse {
+    animation: braid-term-frame-pulse 2.1s ease-in-out infinite;
+  }
+
+  .braid-term-cursor-blink {
+    animation: braid-term-cursor-blink 1.05s steps(1, end) infinite;
+  }
+
+  @keyframes braid-term-frame-pulse {
+    0%,
+    100% {
+      opacity: 0.78;
+    }
+
+    50% {
+      opacity: 1;
+    }
+  }
+
+  @keyframes braid-term-cursor-blink {
+    0%,
+    49% {
+      opacity: 1;
+    }
+
+    50%,
+    100% {
+      opacity: 0;
+    }
+  }
+
+  @media (prefers-reduced-motion: reduce) {
+    .braid-term-frame-pulse,
+    .braid-term-cursor-blink {
+      animation: none;
+      opacity: 1;
+    }
+  }
 }

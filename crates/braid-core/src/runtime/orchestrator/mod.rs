@@ -16,7 +16,8 @@ use async_trait::async_trait;
 use braid_protocol::domain::{
     ActionApprovalOutcome, ActionApprovalRespondResult, ActionApprovalStatus, Activity,
     ActivityKind, Approval, ApprovalDecision, ApprovalKind, ApprovalOutcome, ApprovalRequest,
-    ApprovalStatus, CheckpointKind, CheckpointRecord, CheckpointRestoreResult,
+    ApprovalStatus, BackgroundTaskKind, BackgroundTaskSource, BackgroundTaskStatus,
+    BackgroundTaskSummary, CheckpointKind, CheckpointRecord, CheckpointRestoreResult,
     CheckpointUndoResult, ContextCompactionPayload, PromoteDispatchOutcome, PromoteToSteerResult,
     QueueReorderResult, QuickActionCommand, QuickActionRunResult, QuickActionTrustStatus,
     RestoreMode, ServerEvent, SubagentCapabilities, SubagentItem, SubagentItemKind, SubagentRun,
@@ -45,6 +46,7 @@ use crate::ports::{
     WorktreeReopenRequest, WorktreeRequest, worktree_lock_reason,
 };
 use crate::runtime::approval_router::ApprovalRouter;
+use crate::runtime::background_tasks::{self, TaskCandidate};
 use crate::runtime::dispatch_policy::{self, ActiveTurn, DispatchRequest};
 use crate::runtime::event_bus::{EventBus, thread_stream_id};
 use crate::runtime::handoff;
@@ -225,6 +227,7 @@ impl Runtime {
             )),
             resume_budget: config.resume_budget,
             resume_tasks: std::sync::Mutex::new(Vec::new()),
+            background_task_updates: std::sync::Mutex::new(HashMap::new()),
         };
         tokio::spawn(async move { actor.run(rx).await });
 
@@ -418,6 +421,10 @@ impl RuntimeHandle {
             .collect();
         let subagents = self.storage.list_subagent_summaries(thread_id).await?;
         let activities = self.storage.list_thread_activities(thread_id).await?;
+        let background_tasks = self
+            .storage
+            .list_background_tasks_by_thread(thread_id)
+            .await?;
         let replay_truncated = subscription.replay_truncated;
         let mut approvals = subscription.approvals;
         for approval in self.storage.list_pending_approvals(thread_id).await? {
@@ -439,6 +446,7 @@ impl RuntimeHandle {
             attachments,
             subagents,
             activities,
+            background_tasks,
             replay_truncated,
         })
     }
@@ -698,6 +706,8 @@ enum Action {
         cwd: PathBuf,
         /// Portable handoff summary prefixed to the provider context only.
         handoff: Option<String>,
+        /// Whether this dispatch continues a turn a host restart already started.
+        host_restart_continuation: bool,
     },
     Steer {
         turn_id: String,
@@ -848,6 +858,8 @@ struct Actor {
     resume_budget: usize,
     /// Background dispatches of startup-resumed turns, drained before shutdown replies.
     resume_tasks: std::sync::Mutex<Vec<tokio::task::JoinHandle<()>>>,
+    /// Last persisted stream update of each background task, keyed by task id.
+    background_task_updates: std::sync::Mutex<HashMap<String, i64>>,
 }
 
 impl Actor {
@@ -1638,6 +1650,7 @@ impl Actor {
                     turn,
                     cwd,
                     handoff,
+                    host_restart_continuation,
                 } = action
                 else {
                     continue;
@@ -1650,7 +1663,10 @@ impl Actor {
                     let Ok(_permit) = semaphore.acquire_owned().await else {
                         return;
                     };
-                    if let Err(error) = supervisor.dispatch(&thread, &turn, cwd).await {
+                    if let Err(error) = supervisor
+                        .dispatch(&thread, &turn, cwd, host_restart_continuation)
+                        .await
+                    {
                         tracing::warn!(
                             turn_id = %turn.turn_id,
                             %error,
@@ -1678,6 +1694,7 @@ impl Actor {
                     turn,
                     cwd,
                     handoff: summary,
+                    host_restart_continuation,
                 } => {
                     // The persisted turn keeps the operator's message; only the provider context
                     // carries the handoff, so a later read of the turn never shows injected text.
@@ -1686,7 +1703,10 @@ impl Actor {
                         dispatch_turn.user_message.text =
                             format!("{summary}\n\n{}", dispatch_turn.user_message.text);
                     }
-                    if let Err(error) = self.supervisor.dispatch(&thread, &dispatch_turn, cwd).await
+                    if let Err(error) = self
+                        .supervisor
+                        .dispatch(&thread, &dispatch_turn, cwd, host_restart_continuation)
+                        .await
                     {
                         tracing::warn!(turn_id = %dispatch_turn.turn_id, %error, "turn dispatch failed");
                     }

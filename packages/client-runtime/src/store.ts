@@ -3,6 +3,7 @@ import type {
   Activity,
   Approval,
   AttachmentInfo,
+  BackgroundTaskSummary,
   CheckpointRecord,
   EventEnvelope,
   HostDescriptor,
@@ -155,6 +156,8 @@ export type HostState = {
   approvalsByThread: Record<string, Approval[]>;
   /** Child runs the host projected for each thread, newest last. */
   subagentRunsByThread: Record<string, SubagentSummary[]>;
+  /** Background tasks the host projected for each thread. */
+  backgroundTasksByThread: Record<string, BackgroundTaskSummary[]>;
   /** Ordered child evidence items, keyed by subagent id. */
   subagentItemsByRun: Record<string, SubagentItem[]>;
   /** Timeline activities, appended in committed sequence order per thread. */
@@ -640,6 +643,7 @@ function emptyHostState(): HostState {
     approvalsByThread: {},
     activitiesByThread: {},
     subagentRunsByThread: {},
+    backgroundTasksByThread: {},
     subagentItemsByRun: {},
     checkpointByThread: {},
     hotByThread: {},
@@ -663,6 +667,7 @@ function emptyHostState(): HostState {
 const UNKNOWN_HOST_STATE: HostState = (() => {
   const legacy: Partial<HostState> = { ...emptyHostState() };
   delete legacy.subagentRunsByThread;
+  delete legacy.backgroundTasksByThread;
   delete legacy.subagentItemsByRun;
   return legacy as HostState;
 })();
@@ -760,6 +765,7 @@ function withoutThread(host: HostState, threadId: string): HostState {
     approvalsByThread: omit(host.approvalsByThread),
     activitiesByThread: omit(host.activitiesByThread),
     subagentRunsByThread: omit(host.subagentRunsByThread),
+    backgroundTasksByThread: omit(host.backgroundTasksByThread),
     subagentItemsByRun: items,
     checkpointByThread: omit(host.checkpointByThread),
     checkpointsByThread: omit(host.checkpointsByThread),
@@ -927,6 +933,30 @@ function mergeSubagentSummary(
     parent_turn_id: incoming.parent_turn_id ?? existing.parent_turn_id,
     parent_tool_call_id:
       incoming.parent_tool_call_id ?? existing.parent_tool_call_id,
+  };
+}
+
+/**
+ * Upserts one background task by id, keeping a deterministic started-at order
+ * so streamed updates never reshuffle existing rows.
+ */
+function withBackgroundTask(
+  host: HostState,
+  task: BackgroundTaskSummary,
+): HostState {
+  const key = normalizeThreadKey(task.thread_id);
+  const existing = host.backgroundTasksByThread[key] ?? [];
+  const incoming = existing.some((item) => item.task_id === task.task_id)
+    ? existing.map((item) => (item.task_id === task.task_id ? task : item))
+    : [...existing, task];
+  const next = [...incoming].sort(
+    (left, right) =>
+      left.started_at - right.started_at ||
+      left.task_id.localeCompare(right.task_id),
+  );
+  return {
+    ...host,
+    backgroundTasksByThread: { ...host.backgroundTasksByThread, [key]: next },
   };
 }
 
@@ -1722,6 +1752,8 @@ function reduceEvent(
       return withoutThread(applied, normalizeThreadKey(event.thread_id));
     case "project_deleted":
       return withoutProject(applied, event.project_id);
+    case "background_task_updated":
+      return withBackgroundTask(applied, event.task);
     case "turn_queued":
     case "turn_started":
       return syncTurnCollections(applied, event.turn.thread_id, event.turn);
@@ -1960,6 +1992,10 @@ function reduceSnapshot(
       next.actionApprovalsByWorkspace,
       snapshot.action_approvals ?? [],
     ),
+    backgroundTasksByThread: {
+      ...next.backgroundTasksByThread,
+      [threadId]: snapshot.background_tasks ?? [],
+    },
     hotByThread,
     lastSeqByThread: {
       ...next.lastSeqByThread,

@@ -33,6 +33,30 @@ export type Activity = { activity_id: string, thread_id: string, turn_id: string
 export type ActivityKind = "tool_call" | "file_change" | "approval" | "user_question" | "auth_required" | "checkpoint" | "checkpoint_skipped_files_warning" | "handoff" | "worktree_setup" | "context_compaction" | "fork" | "system" | "error" | "unknown";
 
 /**
+ * The family of work a background task represents.
+ */
+export type BackgroundTaskKind = "cli_delegation" | "script" | "verification" | "provider_job" | "long_running_command" | "local_service" | "unknown";
+
+/**
+ * Where a background task was observed.
+ */
+export type BackgroundTaskSource = "provider_tool" | "provider_job" | "unknown";
+
+/**
+ * Lifecycle of one background task.
+ */
+export type BackgroundTaskStatus = "running" | "completed" | "failed" | "cancelled" | "unknown";
+
+/**
+ * One long-running piece of work observed under a thread's turn.
+ *
+ * The summary is a projection of a provider tool call or provider-native background job, bounded
+ * for the wire: command and preview are truncated, while the complete output stays addressable
+ * through `output_blob_sha256`.
+ */
+export type BackgroundTaskSummary = { task_id: string, thread_id: string, turn_id: string, turn_ordinal?: number | null, kind: BackgroundTaskKind, source: BackgroundTaskSource, status: BackgroundTaskStatus, title: string, badge?: string | null, command?: string | null, cwd?: string | null, output_preview?: string | null, output_blob_sha256?: string | null, output_truncated: boolean, exit_code?: number | null, returned_to_session: boolean, started_at: number, finished_at?: number | null, updated_at: number, };
+
+/**
  * Provider-reported context compaction, persisted as a divider rather than tool work.
  */
 export type ContextCompactionPayload = { before_tokens?: number | null, after_tokens?: number | null, failed: boolean, reason?: string | null, };
@@ -180,7 +204,7 @@ export type RestoreMode = "files_and_conversation" | "conversation_only" | "unkn
  * An unrecognized `type` degrades to the `Unknown` fallback, while a known type with a malformed
  * payload is still rejected.
  */
-export type ServerEvent = { "type": "thread_created", thread: Thread, } | { "type": "thread_updated", thread: Thread, } | { "type": "turn_queued", turn: Turn, } | { "type": "turn_started", turn: Turn, } | { "type": "turn_updated", turn: Turn, } | { "type": "turn_completed", turn: Turn, } | { "type": "turn_interrupted", thread_id: string, turn_id: string, } | { "type": "text_delta", thread_id: string, turn_id: string, delta_seq: number, text: string, segment_id?: string | null, } | { "type": "reasoning_delta", thread_id: string, turn_id: string, delta_seq: number, text: string, segment_id?: string | null, } | { "type": "turn_hot_snapshot", thread_id: string, snapshot: TurnHotSnapshot, } | { "type": "tool_progress", thread_id: string, turn_id: string, progress: ToolCallProgress, } | { "type": "subagent_started", run: SubagentRun, } | { "type": "subagent_delta", thread_id: string, subagent_id: string, item: SubagentItem, } | { "type": "subagent_completed", thread_id: string, run: SubagentRun, } | { "type": "activity", activity: Activity, } | { "type": "approval_requested", approval: Approval, } | { "type": "approval_resolved", approval: Approval, } | { "type": "queue_changed", thread_id: string, queue_held: boolean, queued_turn_ids: Array<string>, } | { "type": "auth_required", thread_id: string, provider: string, message: string, } | { "type": "thread_resync_required", thread_id: string, } | { "type": "checkpoint", thread_id: string, turn_id: string, checkpoint_id: string, progress_summary?: string | null, } | { "type": "workspace_updated", workspace: Workspace, } | { "type": "workspace_files_changed", workspace_id: string, } | { "type": "checkpoint_created", checkpoint: CheckpointRecord, } | { "type": "checkpoint_restored", thread_id: string, restore_mode: RestoreMode, rolled_back_turn_ids: Array<string>, restored_turn_ids: Array<string>, } | { "type": "action_approval_requested", approval: ActionApproval, workspace_id: string, pty_session_id?: string | null, } | { "type": "action_approval_resolved", approval: ActionApproval, workspace_id: string, pty_session_id?: string | null, } | { "type": "quick_actions_updated", workspace_id: string, } | { "type": "thread_renamed", thread: Thread, } | { "type": "thread_deleted", thread_id: string, } | { "type": "project_deleted", project_id: string, } | { "type": "pull_requests_updated", thread_id: string, pull_requests: Array<PullRequestRecord>, } | { "type": "remote_hosts_updated", hosts: Array<RemoteHostSummary>, } | { "type": "unknown" };
+export type ServerEvent = { "type": "thread_created", thread: Thread, } | { "type": "thread_updated", thread: Thread, } | { "type": "turn_queued", turn: Turn, } | { "type": "turn_started", turn: Turn, } | { "type": "turn_updated", turn: Turn, } | { "type": "turn_completed", turn: Turn, } | { "type": "turn_interrupted", thread_id: string, turn_id: string, } | { "type": "text_delta", thread_id: string, turn_id: string, delta_seq: number, text: string, segment_id?: string | null, } | { "type": "reasoning_delta", thread_id: string, turn_id: string, delta_seq: number, text: string, segment_id?: string | null, } | { "type": "turn_hot_snapshot", thread_id: string, snapshot: TurnHotSnapshot, } | { "type": "tool_progress", thread_id: string, turn_id: string, progress: ToolCallProgress, } | { "type": "subagent_started", run: SubagentRun, } | { "type": "subagent_delta", thread_id: string, subagent_id: string, item: SubagentItem, } | { "type": "subagent_completed", thread_id: string, run: SubagentRun, } | { "type": "activity", activity: Activity, } | { "type": "approval_requested", approval: Approval, } | { "type": "approval_resolved", approval: Approval, } | { "type": "queue_changed", thread_id: string, queue_held: boolean, queued_turn_ids: Array<string>, } | { "type": "auth_required", thread_id: string, provider: string, message: string, } | { "type": "thread_resync_required", thread_id: string, } | { "type": "checkpoint", thread_id: string, turn_id: string, checkpoint_id: string, progress_summary?: string | null, } | { "type": "workspace_updated", workspace: Workspace, } | { "type": "workspace_files_changed", workspace_id: string, } | { "type": "checkpoint_created", checkpoint: CheckpointRecord, } | { "type": "checkpoint_restored", thread_id: string, restore_mode: RestoreMode, rolled_back_turn_ids: Array<string>, restored_turn_ids: Array<string>, } | { "type": "action_approval_requested", approval: ActionApproval, workspace_id: string, pty_session_id?: string | null, } | { "type": "action_approval_resolved", approval: ActionApproval, workspace_id: string, pty_session_id?: string | null, } | { "type": "quick_actions_updated", workspace_id: string, } | { "type": "thread_renamed", thread: Thread, } | { "type": "thread_deleted", thread_id: string, } | { "type": "project_deleted", project_id: string, } | { "type": "pull_requests_updated", thread_id: string, pull_requests: Array<PullRequestRecord>, } | { "type": "remote_hosts_updated", hosts: Array<RemoteHostSummary>, } | { "type": "background_task_updated", task: BackgroundTaskSummary, } | { "type": "unknown" };
 
 /**
  * Interaction capabilities one adapter reports for a native subagent run.

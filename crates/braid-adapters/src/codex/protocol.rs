@@ -8,7 +8,7 @@ use std::time::Duration;
 use braid_core::ports::{AdapterError, ResolvedAttachment, UserInputAnswers};
 use braid_protocol::domain::{
     ApprovalRequest, ToolCallMetadata, ToolCallStatus, ToolFileChange, ToolSearchMetadata,
-    ToolSkillMetadata, ToolWebMetadata, ToolWebResult, TurnUsage,
+    ToolSkillMetadata, ToolTodoItem, ToolTodoStatus, ToolWebMetadata, ToolWebResult, TurnUsage,
 };
 use braid_protocol::host::ModelDescriptor;
 use serde_json::{Value, json};
@@ -552,6 +552,40 @@ pub(crate) fn tool_metadata(item: &Value) -> Option<ToolCallMetadata> {
         _ => {}
     }
     (metadata != ToolCallMetadata::default()).then_some(metadata)
+}
+
+/// Projects one `turn/plan/updated` notification's ordered steps into shared todo evidence.
+///
+/// The provider sends `{ step, status }` rows with `pending`, `inProgress` or `completed` statuses;
+/// an unknown status stays pending and a row without step text is skipped.
+pub(crate) fn plan_todos(params: &Value) -> Vec<ToolTodoItem> {
+    let Some(rows) = params.get("plan").and_then(Value::as_array) else {
+        return Vec::new();
+    };
+    rows.iter()
+        .filter_map(|row| {
+            let text = ["step", "text", "content", "title", "description"]
+                .iter()
+                .find_map(|key| row.get(*key).and_then(Value::as_str))
+                .filter(|text| !text.is_empty())?;
+            let status = match row
+                .get("status")
+                .and_then(Value::as_str)
+                .map(str::to_ascii_lowercase)
+                .as_deref()
+            {
+                Some("completed" | "done" | "finished") => ToolTodoStatus::Completed,
+                Some("in_progress" | "inprogress" | "in-progress" | "active" | "running") => {
+                    ToolTodoStatus::InProgress
+                }
+                _ => ToolTodoStatus::Pending,
+            };
+            Some(ToolTodoItem {
+                text: text.to_owned(),
+                status,
+            })
+        })
+        .collect()
 }
 
 /// One `changes[]` row of a file-change item.

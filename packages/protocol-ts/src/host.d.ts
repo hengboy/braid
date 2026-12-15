@@ -4,7 +4,11 @@ import type { PermissionMode } from "./domain";
 /**
  * Host-wide capabilities advertised to clients.
  */
-export type HostCapabilities = { supports_pty: boolean, supports_steering: boolean, supports_queued_messages: boolean, supports_paginated_diff: boolean, supports_attachments: boolean, max_attachment_bytes: number, supports_sdk_bridge: boolean, supports_remote_fs: boolean, supports_diagnostics: boolean, supports_pr_sync: boolean, supports_issue_sync: boolean, supports_handoff: boolean, supports_workspace_reopen: boolean, };
+export type HostCapabilities = { supports_pty: boolean, supports_steering: boolean, supports_queued_messages: boolean, supports_paginated_diff: boolean, supports_attachments: boolean, max_attachment_bytes: number, supports_sdk_bridge: boolean, supports_remote_fs: boolean, supports_diagnostics: boolean, supports_pr_sync: boolean, supports_issue_sync: boolean, supports_handoff: boolean, supports_workspace_reopen: boolean, 
+/**
+ * Whether this host projects long-running work as background tasks.
+ */
+supports_background_tasks: boolean, };
 
 /**
  * Host identity and capabilities exchanged during `session.hello`.

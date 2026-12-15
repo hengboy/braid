@@ -9,6 +9,7 @@ import type {
   Approval,
   ApprovalOutcome,
   AttachmentInfo,
+  BackgroundTaskSummary,
   CheckpointRecord,
   CheckpointRestoreResult,
   CheckpointUndoResult,
@@ -717,6 +718,7 @@ function seedThread(
     hot?: TurnHotSnapshot | null;
     attachments?: AttachmentInfo[];
     subagents?: SubagentSummary[];
+    backgroundTasks?: BackgroundTaskSummary[];
   } = {},
 ): Thread {
   const seeded = thread(overrides);
@@ -730,6 +732,7 @@ function seedThread(
     committed_seq: 1,
     hot: extra.hot ?? null,
     subagents: extra.subagents ?? [],
+    background_tasks: extra.backgroundTasks ?? [],
     activities: [],
     replay_truncated: false,
   });
@@ -921,6 +924,33 @@ function subagentSummary(
   return summary;
 }
 
+function backgroundTaskSummary(
+  overrides: Partial<BackgroundTaskSummary> = {},
+): BackgroundTaskSummary {
+  return {
+    task_id: "bg-1",
+    thread_id: "thread-1",
+    turn_id: "turn-1",
+    turn_ordinal: 1,
+    kind: "verification",
+    source: "provider_tool",
+    status: "running",
+    title: "Verify · pkg",
+    badge: "Verify · pkg",
+    command: "pnpm test",
+    cwd: "/work/braid",
+    output_preview: null,
+    output_blob_sha256: null,
+    output_truncated: false,
+    exit_code: null,
+    returned_to_session: false,
+    started_at: 1_000,
+    finished_at: null,
+    updated_at: 1_000,
+    ...overrides,
+  };
+}
+
 function subagentItem(
   sequence: number,
   overrides: Partial<SubagentItem> = {},
@@ -980,6 +1010,7 @@ function snapshotFor(
     committed_seq: extra.committedSeq ?? 2,
     hot: extra.hot ?? null,
     subagents: [],
+    background_tasks: [],
     activities: [],
     replay_truncated: false,
   };
@@ -1510,6 +1541,7 @@ export {
   approval,
   approvalCard,
   asRecord,
+  backgroundTaskSummary,
   bareResult,
   cascadeDescriptor,
   checkedCurrentBranch,

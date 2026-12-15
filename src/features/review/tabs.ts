@@ -44,6 +44,15 @@ export type SubagentTab = {
   title: string;
 };
 
+/** Background task detail tab, unique per thread + task id. */
+export type BackgroundTaskTab = {
+  id: string;
+  kind: "background_task";
+  threadId: string;
+  taskId: string;
+  title: string;
+};
+
 /** Expanded tool-call inspector tab, unique per thread + tool call id. */
 export type ToolTab = {
   id: string;
@@ -79,6 +88,7 @@ export type WorkbenchTab =
   | FilesTab
   | FileTab
   | SubagentTab
+  | BackgroundTaskTab
   | ToolTab
   | BlobTab
   | AttachmentTab;
@@ -131,6 +141,10 @@ export function fileTabId(
 
 export function subagentTabId(threadId: string, subagentId: string): string {
   return `subagent:${threadId}:${subagentId}`;
+}
+
+export function backgroundTaskTabId(threadId: string, taskId: string): string {
+  return `background-task:${threadId}:${taskId}`;
 }
 
 export function toolTabId(threadId: string, toolCallId: string): string {

@@ -461,8 +461,9 @@ pub(super) async fn plan_resume_interrupted_turn(
 
     // A provider session that already received this request continues from one prompt without
     // re-uploading files; a turn the provider never started is replayed verbatim.
+    let host_restart_continuation = resumed.started_at.is_some();
     let mut dispatch_turn = resumed.clone();
-    if resumed.started_at.is_some() && thread.provider_session_id.is_some() {
+    if host_restart_continuation && thread.provider_session_id.is_some() {
         dispatch_turn.user_message.text = RESUMED_TURN_PROMPT.to_owned();
         dispatch_turn.user_message.attachments.clear();
     }
@@ -486,6 +487,7 @@ pub(super) async fn plan_resume_interrupted_turn(
         turn: Box::new(dispatch_turn),
         cwd,
         handoff: None,
+        host_restart_continuation,
     });
     Ok(Some(outcome))
 }

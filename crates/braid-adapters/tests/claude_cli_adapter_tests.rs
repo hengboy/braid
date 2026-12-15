@@ -48,6 +48,7 @@ fn ctx(dir: &Path, session: Option<&str>) -> TurnContext {
         cwd: dir.to_path_buf(),
         env: Vec::new(),
         resolved_attachments: vec![],
+        session_instructions: None,
     }
 }
 
@@ -1600,7 +1601,7 @@ rl.on("line", (line) => {
   // Claude stream-json: accept tool use/result and emit assistant blocks then result
   emit({ type: "system", session_id: "sess-1" });
   const tools = [
-    { id:"t1", name:"Bash", input:{ command:"cargo test" } },
+    { id:"t1", name:"Bash", input:{ command:"cargo test", run_in_background: true, timeout: 120000 } },
     { id:"t2", name:"Write", input:{ file_path:"src/a.ts", content:"x" } },
     { id:"t3", name:"Read", input:{ file_path:"src/a.ts" } },
     { id:"t4", name:"Grep", input:{ pattern:"needle" } },
@@ -1680,6 +1681,17 @@ rl.on("line", (line) => {
             "missing tool {expected} in {names:?}"
         );
     }
+    // The host classifies a command tool from its own input, so the provider's arguments must reach
+    // it byte-for-byte: a dropped `run_in_background` would hide a background job from the runtime.
+    let bash = started
+        .iter()
+        .find(|(_, name, _)| name == "Bash")
+        .expect("a Bash tool start");
+    assert_eq!(
+        bash.2,
+        json!({ "command": "cargo test", "run_in_background": true, "timeout": 120000 }),
+        "the provider's tool input must pass through unmodified"
+    );
     let completed: Vec<_> = events
         .iter()
         .filter_map(|e| match e {
@@ -2200,5 +2212,45 @@ async fn all_permission_modes_map_to_expected_claude_flags() {
                 "{label} must not request host prompts: {argv:?}"
             );
         }
+    }
+}
+
+#[tokio::test]
+async fn session_instructions_append_system_prompt_without_touching_user_frame() {
+    for (instructions, expected) in [
+        (
+            Some("Use the native steps tool."),
+            Some("Use the native steps tool."),
+        ),
+        (None, None),
+    ] {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let log = dir.path().join("instructions.log");
+        let mut turn_ctx = ctx(dir.path(), None);
+        turn_ctx.session_instructions = instructions.map(str::to_owned);
+
+        let (tx, mut rx) = mpsc::channel(64);
+        adapter(&log)
+            .start_turn(turn_ctx, tx)
+            .await
+            .expect("start instructions turn");
+        let _ = collect_to_completion(&mut rx, Duration::from_secs(5)).await;
+
+        let lines = log_lines(&log);
+        let argv = argv_of(&lines);
+        assert_eq!(
+            value_after(&argv, "--append-system-prompt").as_deref(),
+            expected,
+            "instruction flag mismatch: {argv:?}"
+        );
+        assert_eq!(
+            count_arg(&argv, "--append-system-prompt"),
+            usize::from(expected.is_some()),
+            "instruction flag count: {argv:?}"
+        );
+        let content = first_input_content(&lines);
+        assert_eq!(content.len(), 1, "the user frame stays one text block");
+        assert_eq!(content[0]["type"], json!("text"));
+        assert_eq!(content[0]["text"], json!("hello"));
     }
 }

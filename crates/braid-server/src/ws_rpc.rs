@@ -544,6 +544,10 @@ async fn open_subscription(
         .storage
         .list_subagent_summaries(&params.thread_id)
         .await?;
+    let background_tasks = state
+        .storage
+        .list_background_tasks_by_thread(&params.thread_id)
+        .await?;
     let mut approvals = live.approvals.clone();
     for approval in state
         .storage
@@ -568,6 +572,7 @@ async fn open_subscription(
         attachments,
         subagents,
         activities,
+        background_tasks,
         replay_truncated: live.replay_truncated,
     };
     // The hidden "No Project" space runs in a shared scratch root, so its threads never attach a
@@ -787,6 +792,7 @@ pub(crate) fn host_descriptor(state: &ServerState) -> HostDescriptor {
             supports_issue_sync: true,
             supports_handoff: true,
             supports_workspace_reopen: true,
+            supports_background_tasks: true,
         },
     }
 }

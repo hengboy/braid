@@ -1,9 +1,15 @@
-import type { Thread, ToolTodoItem, Turn } from "@braid/protocol-ts";
+import type {
+  BackgroundTaskSummary,
+  Thread,
+  ToolTodoItem,
+  Turn,
+} from "@braid/protocol-ts";
 import { act, screen, waitFor, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { beforeEach, describe, expect, it } from "vitest";
 import { makeHostDescriptor } from "./host-fixtures";
 import {
+  backgroundTaskSummary,
   createFakeClient,
   hostDescriptor,
   openThread,
@@ -66,11 +72,13 @@ function seedOpenThread(
     thread?: Partial<Thread>;
     turns?: Turn[];
     subagents?: ReturnType<typeof subagentSummary>[];
+    backgroundTasks?: BackgroundTaskSummary[];
   } = {},
 ): Thread {
   const seeded = seedThread(client, options.thread ?? {}, {
     turns: options.turns ?? [],
     subagents: options.subagents ?? [],
+    backgroundTasks: options.backgroundTasks ?? [],
   });
   client.http.listThreads.mockResolvedValue([seeded]);
   return seeded;
@@ -474,7 +482,7 @@ describe("session context panel", () => {
 
     const panel = contextPanel();
     const section = within(panel).getByTestId("session-context-tasks");
-    expect(within(section).getByText("Tasks")).toBeInTheDocument();
+    expect(within(section).getByText("Steps")).toBeInTheDocument();
     expect(
       within(panel).getByTestId("session-context-tasks-count"),
     ).toHaveTextContent("1/3");
@@ -513,7 +521,7 @@ describe("session context panel", () => {
     ).toHaveClass("bg-success");
   });
 
-  it("hides the Tasks section until a planning tool writes a list", async () => {
+  it("hides the Steps section until a planning tool writes a list", async () => {
     const client = createFakeClient();
     client.store.setHostDescriptor(client.hostId, hostDescriptor());
     seedOpenThread(client, { turns: [usageTurn()] });
@@ -1280,5 +1288,269 @@ describe("session context panel", () => {
     expect(
       within(contextPanel()).getByTestId("session-context-changes-deletions"),
     ).toHaveTextContent("-0");
+  });
+
+  it("shows background tasks with a running badge, folds history and opens task tabs", async () => {
+    const user = userEvent.setup();
+    const client = createFakeClient();
+    client.store.setHostDescriptor(client.hostId, hostDescriptor());
+    const now = Date.now();
+    const runningTask = backgroundTaskSummary({
+      task_id: "bg-run",
+      title: "Verify · pkg",
+      badge: "Verify · pkg",
+      command: "pnpm test",
+      status: "running",
+      started_at: now - 5_000,
+    });
+    const completedTask = backgroundTaskSummary({
+      task_id: "bg-review",
+      kind: "cli_delegation",
+      title: "Codex review",
+      badge: "CLI · codex",
+      command: "codex review --check",
+      cwd: "/worktrees/braid/review",
+      status: "completed",
+      exit_code: 0,
+      output_preview: "## Verdict\n\nLooks good to ship.",
+      returned_to_session: true,
+      turn_ordinal: 2,
+      started_at: now - 12_000,
+      finished_at: now - 7_000,
+    });
+    const failedTask = backgroundTaskSummary({
+      task_id: "bg-fail",
+      title: "Build script",
+      badge: "Script · sh",
+      command: "./scripts/build.sh",
+      status: "failed",
+      exit_code: 2,
+      started_at: now - 20_000,
+      finished_at: now - 1_000,
+    });
+    const cancelledTask = backgroundTaskSummary({
+      task_id: "bg-stop",
+      title: "Long task",
+      badge: "Shell",
+      command: "sleep 60",
+      status: "cancelled",
+      started_at: now - 30_000,
+      finished_at: now - 15_000,
+    });
+    seedOpenThread(client, {
+      turns: [usageTurn()],
+      backgroundTasks: [runningTask, completedTask, failedTask, cancelledTask],
+    });
+    renderApp(client);
+    await openThread("Auth refactor");
+
+    const panel = contextPanel();
+    const toggle = within(panel).getByTestId(
+      "session-context-background-tasks-toggle",
+    );
+    expect(toggle).toHaveAttribute("aria-expanded", "true");
+    expect(toggle).toHaveTextContent("Background Tasks");
+    const runningBadge = within(panel).getByTestId(
+      "session-context-background-tasks-running",
+    );
+    expect(runningBadge).toHaveTextContent("1 running");
+    expect(
+      runningBadge.querySelector("[data-terminal-running-icon]"),
+    ).not.toBeNull();
+
+    const body = within(panel).getByTestId(
+      "session-context-background-tasks-body",
+    );
+    expect(body).toHaveClass(
+      "max-h-[240px]",
+      "overflow-y-auto",
+      "overscroll-y-none",
+    );
+    const runningRow = panel.querySelector(
+      '[data-session-context-running-bg-task="bg-run"]',
+    ) as HTMLElement | null;
+    expect(runningRow).not.toBeNull();
+    expect(runningRow).toHaveTextContent("Verify · pkg");
+    expect(runningRow).toHaveTextContent("pnpm test");
+
+    const historyToggle = panel.querySelector(
+      "[data-session-context-bg-history-toggle]",
+    ) as HTMLElement | null;
+    expect(historyToggle).not.toBeNull();
+    expect(historyToggle).toHaveTextContent("History (3)");
+    expect(historyToggle).toHaveAttribute("aria-expanded", "false");
+    expect(
+      panel.querySelectorAll("[data-session-context-history-bg-task]"),
+    ).toHaveLength(0);
+
+    await user.click(historyToggle as HTMLElement);
+    expect(historyToggle).toHaveAttribute("aria-expanded", "true");
+    const historyIds = Array.from(
+      panel.querySelectorAll("[data-session-context-history-bg-task]"),
+    ).map((row) => row.getAttribute("data-session-context-history-bg-task"));
+    expect(historyIds).toEqual(["bg-fail", "bg-review", "bg-stop"]);
+
+    // Collapsing the section keeps the running badge visible in the header.
+    await user.click(toggle);
+    expect(toggle).toHaveAttribute("aria-expanded", "false");
+    expect(
+      within(panel).queryByTestId("session-context-background-tasks-body"),
+    ).toBeNull();
+    expect(
+      within(panel).getByTestId("session-context-background-tasks-running"),
+    ).toHaveTextContent("1 running");
+    await user.click(toggle);
+    const reopenedRunningRow = panel.querySelector(
+      '[data-session-context-running-bg-task="bg-run"]',
+    ) as HTMLElement | null;
+    expect(reopenedRunningRow).not.toBeNull();
+
+    await user.click(reopenedRunningRow as HTMLElement);
+    const workbench = await screen.findByRole("region", {
+      name: "Workbench panel",
+    });
+    expect(
+      within(workbench).getByRole("tab", { name: "Verify · pkg" }),
+    ).toHaveAttribute("aria-selected", "true");
+    const scroll = within(workbench).getByTestId("background-task-tab-scroll");
+    expect(scroll).toHaveClass("overflow-y-auto", "overscroll-y-none");
+    expect(scroll).not.toHaveAttribute("data-primary-scroll");
+    expect(
+      within(scroll).getByTestId("background-task-status"),
+    ).toHaveTextContent("Running");
+    expect(scroll.querySelector("[data-terminal-running-icon]")).not.toBeNull();
+    expect(scroll).toHaveTextContent("$ pnpm test");
+
+    // The completed CLI delegation defaults to the rendered Markdown view.
+    const reviewRow = panel.querySelector(
+      '[data-session-context-history-bg-task="bg-review"]',
+    ) as HTMLElement | null;
+    expect(reviewRow).not.toBeNull();
+    await user.click(reviewRow as HTMLElement);
+    expect(
+      await within(workbench).findByRole("tab", { name: "Codex review" }),
+    ).toHaveAttribute("aria-selected", "true");
+    const reviewScroll = within(workbench).getByTestId(
+      "background-task-tab-scroll",
+    );
+    expect(
+      within(reviewScroll).getByRole("button", { name: "Rendered" }),
+    ).toHaveAttribute("aria-pressed", "true");
+    expect(
+      within(reviewScroll).getByTestId("background-task-returned"),
+    ).toHaveTextContent("Returned to session · turn #2");
+    expect(
+      within(reviewScroll).getByTestId("background-task-status"),
+    ).toHaveTextContent("Completed · exit 0");
+    expect(reviewScroll).toHaveTextContent("$ codex review --check");
+    expect(reviewScroll).toHaveTextContent("/worktrees/braid/review");
+    expect(
+      within(reviewScroll).getByRole("heading", { name: "Verdict" }),
+    ).toBeInTheDocument();
+    expect(reviewScroll).toHaveTextContent("Looks good to ship.");
+
+    await user.click(
+      within(reviewScroll).getByRole("button", { name: "Raw Output" }),
+    );
+    expect(
+      within(reviewScroll).getByRole("button", { name: "Raw Output" }),
+    ).toHaveAttribute("aria-pressed", "true");
+    expect(
+      within(reviewScroll).getByTestId("background-task-output"),
+    ).toHaveTextContent("## Verdict");
+    expect(
+      within(reviewScroll).getByRole("button", { name: "Copy output" }),
+    ).toBeInTheDocument();
+  });
+
+  it("keeps truncated raw output behind the shared blob loader", async () => {
+    const user = userEvent.setup();
+    const client = createFakeClient();
+    client.store.setHostDescriptor(client.hostId, hostDescriptor());
+    const now = Date.now();
+    seedOpenThread(client, {
+      turns: [usageTurn()],
+      backgroundTasks: [
+        backgroundTaskSummary({
+          task_id: "bg-truncated",
+          title: "Long verification",
+          command: "pnpm test",
+          status: "completed",
+          exit_code: 0,
+          output_preview: "partial output",
+          output_blob_sha256: "a".repeat(64),
+          output_truncated: true,
+          started_at: now - 10_000,
+          finished_at: now - 2_000,
+        }),
+      ],
+    });
+    renderApp(client);
+    await openThread("Auth refactor");
+
+    const panel = contextPanel();
+    const historyToggle = panel.querySelector(
+      "[data-session-context-bg-history-toggle]",
+    ) as HTMLElement;
+    await user.click(historyToggle);
+    const row = panel.querySelector(
+      '[data-session-context-history-bg-task="bg-truncated"]',
+    ) as HTMLElement;
+    await user.click(row);
+
+    const workbench = await screen.findByRole("region", {
+      name: "Workbench panel",
+    });
+    const scroll = within(workbench).getByTestId("background-task-tab-scroll");
+    expect(
+      within(scroll).getByRole("button", { name: "Raw Output" }),
+    ).toHaveAttribute("aria-pressed", "true");
+    await user.click(
+      within(scroll).getByRole("button", { name: "Load full output" }),
+    );
+    expect(
+      await within(workbench).findByTestId("blob-viewer-pane"),
+    ).toBeInTheDocument();
+  });
+
+  it("labels local service background tasks through the kind fallback", async () => {
+    const user = userEvent.setup();
+    const client = createFakeClient();
+    client.store.setHostDescriptor(client.hostId, hostDescriptor());
+    const now = Date.now();
+    seedOpenThread(client, {
+      turns: [usageTurn()],
+      backgroundTasks: [
+        backgroundTaskSummary({
+          task_id: "bg-local",
+          kind: "local_service",
+          title: "Service · dev",
+          badge: null,
+          command: "pnpm dev",
+          status: "running",
+          started_at: now - 5_000,
+        }),
+      ],
+    });
+    renderApp(client);
+    await openThread("Auth refactor");
+
+    const row = contextPanel().querySelector(
+      '[data-session-context-running-bg-task="bg-local"]',
+    ) as HTMLElement | null;
+    expect(row).not.toBeNull();
+    expect(row).toHaveTextContent("Service · dev");
+    expect(row).toHaveTextContent("Local service");
+    expect(row).toHaveTextContent("pnpm dev");
+    await user.click(row as HTMLElement);
+
+    const workbench = await screen.findByRole("region", {
+      name: "Workbench panel",
+    });
+    const scroll = within(workbench).getByTestId("background-task-tab-scroll");
+    expect(
+      within(scroll).getByTestId("background-task-category"),
+    ).toHaveTextContent("Local service");
+    expect(scroll).toHaveTextContent("$ pnpm dev");
   });
 });

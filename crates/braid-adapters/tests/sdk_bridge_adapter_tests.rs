@@ -54,6 +54,7 @@ fn ctx(cwd: &Path, turn_id: &str, env: Vec<(String, String)>) -> TurnContext {
         cwd: cwd.to_path_buf(),
         env,
         resolved_attachments: vec![],
+        session_instructions: None,
     }
 }
 
@@ -1000,4 +1001,48 @@ fn ac023_bridge_capabilities_report_child_events_without_child_controls() {
     assert!(!capabilities.supports_subagent_cancel);
     assert!(!capabilities.supports_child_approval);
     assert!(!capabilities.supports_session_fork);
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn session_instructions_forward_to_sidecar_only_when_present() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let log = dir.path().join("instructions.log");
+    let marker = dir.path().join("instructions.exit");
+    let adapter = bridge_adapter(&log, &marker);
+
+    let mut with_instructions = ctx(dir.path(), "turn-steps-1", Vec::new());
+    with_instructions.session_instructions = Some("Use the native steps tool.".to_owned());
+    let (tx, mut rx) = mpsc::channel(32);
+    let handle = adapter
+        .start_turn(with_instructions, tx)
+        .await
+        .expect("start instructions turn");
+    drain_to_completion(&mut rx, "instructions").await;
+
+    let (tx, mut rx) = mpsc::channel(32);
+    let handle_none = adapter
+        .start_turn(ctx(dir.path(), "turn-none-2", Vec::new()), tx)
+        .await
+        .expect("start plain turn");
+    drain_to_completion(&mut rx, "plain").await;
+
+    let lines = log_lines(&log);
+    let with_instructions = start_params(&lines, "turn-steps-1");
+    assert_eq!(
+        with_instructions.pointer("/params/session_instructions"),
+        Some(&serde_json::json!("Use the native steps tool."))
+    );
+    assert_eq!(
+        with_instructions.pointer("/params/prompt"),
+        Some(&serde_json::json!("hello")),
+        "the user prompt stays untouched"
+    );
+    let plain = start_params(&lines, "turn-none-2");
+    assert_eq!(
+        plain.pointer("/params/session_instructions"),
+        None,
+        "a turn without instructions must not add the field: {plain:?}"
+    );
+    let _ = (handle, handle_none, marker);
 }

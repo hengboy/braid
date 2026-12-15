@@ -38,7 +38,8 @@ use braid_core::storage::{Storage, StorageConfig};
 use braid_core::testing::{MockProvider, MockRegistry, MockTurnScript};
 use braid_protocol::domain::{
     ApprovalDecision, ApprovalKind, ApprovalOutcome, ApprovalRequest, ApprovalStatus,
-    DeliveryIntent, DispatchMode, InteractionMode, PermissionMode, TurnStatus, UserMessage,
+    BackgroundTaskStatus, DeliveryIntent, DispatchMode, InteractionMode, PermissionMode,
+    TurnStatus, UserMessage,
 };
 use braid_protocol::host::HostKind;
 use braid_protocol::host::{
@@ -1776,6 +1777,113 @@ async fn patch_project_updates_auto_worktree_and_rejects_invalid_requests() {
     )
     .expect("missing json");
     assert_eq!(missing["code"], json!("not_found"));
+}
+
+// A host advertises background-task support, a thread subscription carries the task snapshot, and a
+// later status change arrives as one live background_task_updated event.
+#[tokio::test]
+async fn ws_background_task_subscribe_carries_snapshot_and_live_update() {
+    let r = rig_with(
+        RuntimeConfig::default().event_bus_capacity,
+        MockTurnScript {
+            events: vec![
+                NormalizedAgentEvent::BackgroundJobUpdated {
+                    job_id: "job-1".to_owned(),
+                    title: Some("pnpm verify".to_owned()),
+                    command: Some("pnpm verify".to_owned()),
+                    output_preview: None,
+                    status: BackgroundTaskStatus::Running,
+                },
+                NormalizedAgentEvent::BackgroundJobUpdated {
+                    job_id: "job-1".to_owned(),
+                    title: None,
+                    command: None,
+                    output_preview: Some("all checks passed".to_owned()),
+                    status: BackgroundTaskStatus::Completed,
+                },
+            ],
+            inter_event_delay: Some(Duration::from_secs(5)),
+            ..Default::default()
+        },
+    )
+    .await;
+    submit_message(&r.runtime, &r.thread_id, "run the checks").await;
+    let persisted = tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            let tasks = r
+                .storage
+                .list_background_tasks_by_thread(&r.thread_id)
+                .await
+                .unwrap_or_default();
+            if tasks
+                .iter()
+                .any(|task| task.task_id == "job-1" && task.status == BackgroundTaskStatus::Running)
+            {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await;
+    assert!(
+        persisted.is_ok(),
+        "the running background task should be persisted before subscribing"
+    );
+
+    let handle = serve(r.state.clone()).await.expect("serve");
+    let auth = auth_protocol(MEMORY_TOKEN);
+    let mut ws = ws_connect(
+        handle.addr(),
+        &r.origin,
+        &[PROTOCOL_V1, auth.as_str()],
+        None,
+    )
+    .await;
+    let hello = rpc(
+        &mut ws,
+        90,
+        "session.hello",
+        json!({
+            "client_name": "background-task-test",
+            "protocol_version": 1,
+            "min_compatible_protocol": 1,
+        }),
+    )
+    .await;
+    assert_eq!(
+        hello["host"]["capabilities"]["supports_background_tasks"],
+        json!(true),
+        "{hello}"
+    );
+
+    let snapshot = rpc(
+        &mut ws,
+        91,
+        "thread.subscribe",
+        json!({ "thread_id": r.thread_id, "last_seq": 0 }),
+    )
+    .await;
+    let tasks = snapshot["background_tasks"]
+        .as_array()
+        .unwrap_or_else(|| panic!("a background task list belongs in the snapshot: {snapshot}"));
+    let task = tasks
+        .iter()
+        .find(|task| task["task_id"] == json!("job-1"))
+        .unwrap_or_else(|| panic!("the running task must be in the snapshot: {snapshot}"));
+    assert_eq!(task["status"], json!("running"), "{task}");
+    assert_eq!(task["kind"], json!("provider_job"), "{task}");
+    assert_eq!(task["title"], json!("pnpm verify"), "{task}");
+
+    assert!(
+        ws.wait_for_event(Duration::from_secs(10), |frame| {
+            frame.pointer("/event/type").and_then(Value::as_str) == Some("background_task_updated")
+                && frame.pointer("/event/task/task_id").and_then(Value::as_str) == Some("job-1")
+                && frame.pointer("/event/task/status").and_then(Value::as_str) == Some("completed")
+        })
+        .await,
+        "the terminal task update must arrive on the live subscription"
+    );
+    handle.shutdown().await;
 }
 
 // AC-010/AC-012/AC-013: the control-plane hello advertises all three new channels and the

@@ -9,6 +9,7 @@ import type {
   Approval,
   ApprovalDecision,
   AttachmentInfo,
+  BackgroundTaskSummary,
   HostDescriptor,
   Project,
   SubagentItem,
@@ -198,6 +199,12 @@ export type ThreadWorkspaceProps = {
   onOpenFile?: OpenFileHandler;
   /** Opens a child subagent run in a right-pane tab without replacing the timeline. */
   onOpenSubagent?: (subagentId: string, title?: string) => void;
+  /** Background tasks the selected thread projected. */
+  backgroundTasks?: BackgroundTaskSummary[];
+  /** Whether the host advertises background task projection. */
+  supportsBackgroundTasks?: boolean;
+  /** Opens a background task in a right-pane tab without replacing the timeline. */
+  onOpenBackgroundTask?: (taskId: string) => void;
   /** Opens a tool call inspector in a dedicated right-pane tab. */
   onOpenToolCall?: (tool: ToolCallProgress, title?: string) => void;
   /** Opens spilled output in a dedicated blob viewer tab. */
@@ -345,6 +352,9 @@ export function ThreadWorkspace({
   subagents = [],
   subagentItemsByRun = {},
   onLoadSubagentHistory,
+  backgroundTasks = [],
+  supportsBackgroundTasks = false,
+  onOpenBackgroundTask,
   attachments,
   onUploadAttachment,
   onGetAttachment,
@@ -1002,6 +1012,10 @@ export function ThreadWorkspace({
         setContextOpen(false);
         setOpenSubagentId(subagentId);
       };
+  const openBackgroundTaskFromPanel = (taskId: string) => {
+    setContextOpen(false);
+    onOpenBackgroundTask?.(taskId);
+  };
   // The card's Changes block opens the same diff tab as the top-bar Review
   // toggle; closing the narrow popup keeps the right-hand panel visible.
   const openChangesFromPanel = () => {
@@ -1278,6 +1292,9 @@ export function ThreadWorkspace({
                 todos={sessionTodos}
                 subagents={subagents}
                 onOpenSubagent={openSubagentFromPanel}
+                backgroundTasks={backgroundTasks}
+                supportsBackgroundTasks={supportsBackgroundTasks}
+                onOpenBackgroundTask={openBackgroundTaskFromPanel}
               />
             </div>
           </div>

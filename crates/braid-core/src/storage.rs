@@ -7,7 +7,8 @@ use std::time::Duration;
 use async_trait::async_trait;
 use braid_protocol::domain::{
     ActionApproval, ActionApprovalOutcome, ActionApprovalStatus, Activity, Approval,
-    ApprovalDecision, ApprovalKind, ApprovalRequest, ApprovalStatus, CheckpointKind,
+    ApprovalDecision, ApprovalKind, ApprovalRequest, ApprovalStatus, BackgroundTaskKind,
+    BackgroundTaskSource, BackgroundTaskStatus, BackgroundTaskSummary, CheckpointKind,
     InteractionMode, PermissionMode, Project, QuickActionCommand, ServerEvent,
     SubagentCapabilities, SubagentItem, SubagentItemKind, SubagentRun, SubagentStatus,
     SubagentSummary, Thread, ThreadStatus, ToolCallProgress, Turn, TurnItem, TurnStatus, TurnUsage,
@@ -65,6 +66,12 @@ pub(crate) const SUBAGENT_COLUMNS: &str = "subagent_id, thread_id, parent_turn_i
 /// them.
 pub(crate) const SUBAGENT_ITEM_COLUMNS: &str = "item_id, ordinal, sequence, kind, text, \
      text_truncated, blob_sha256, created_at";
+
+/// Selected columns of a persisted background task, in the order
+/// [`background_task_from_row`] reads them.
+pub(crate) const BACKGROUND_TASK_COLUMNS: &str = "task_id, thread_id, turn_id, turn_ordinal, \
+     kind, source, status, title, badge, command, cwd, output_preview, output_blob_sha256, \
+     output_truncated, exit_code, returned_to_session, started_at, finished_at, updated_at";
 
 /// Selected columns of a persisted checkpoint, in the order [`checkpoint_from_row`] reads them.
 pub(crate) const CHECKPOINT_COLUMNS: &str = "checkpoint_id, thread_id, turn_id, kind, git_ref, \
@@ -1076,6 +1083,7 @@ impl Storage {
             "DELETE FROM proj_subagent_items WHERE subagent_id IN \
              (SELECT subagent_id FROM proj_subagents WHERE thread_id = ?)",
             "DELETE FROM proj_subagents WHERE thread_id = ?",
+            "DELETE FROM proj_background_tasks WHERE thread_id = ?",
             "DELETE FROM proj_turns WHERE thread_id = ?",
             "DELETE FROM checkpoints WHERE thread_id = ?",
             "DELETE FROM proj_pull_requests WHERE thread_id = ?",
@@ -1113,6 +1121,8 @@ impl Storage {
              (SELECT subagent_id FROM proj_subagents WHERE thread_id IN \
               (SELECT thread_id FROM proj_threads WHERE project_id = ?))",
             "DELETE FROM proj_subagents WHERE thread_id IN \
+             (SELECT thread_id FROM proj_threads WHERE project_id = ?)",
+            "DELETE FROM proj_background_tasks WHERE thread_id IN \
              (SELECT thread_id FROM proj_threads WHERE project_id = ?)",
             "DELETE FROM checkpoints WHERE thread_id IN \
              (SELECT thread_id FROM proj_threads WHERE project_id = ?)",
@@ -1991,6 +2001,176 @@ impl Storage {
         rows.iter().map(subagent_item_from_row).collect()
     }
 
+    /// Insert or replace one background task projection.
+    pub async fn upsert_background_task(
+        &self,
+        task: &BackgroundTaskSummary,
+    ) -> Result<(), CoreError> {
+        let mut transaction = self.write_pool.begin().await?;
+        Self::upsert_background_task_in_tx(&mut transaction, task).await?;
+        transaction.commit().await?;
+        Ok(())
+    }
+
+    /// Insert or replace one background task inside an existing transaction.
+    pub(crate) async fn upsert_background_task_in_tx(
+        transaction: &mut Transaction<'_, Sqlite>,
+        task: &BackgroundTaskSummary,
+    ) -> Result<(), CoreError> {
+        sqlx::query(
+            "INSERT OR REPLACE INTO proj_background_tasks \
+             (task_id, thread_id, turn_id, turn_ordinal, kind, source, status, title, badge, \
+              command, cwd, output_preview, output_blob_sha256, output_truncated, exit_code, \
+              returned_to_session, started_at, finished_at, updated_at) \
+             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+        )
+        .bind(&task.task_id)
+        .bind(&task.thread_id)
+        .bind(&task.turn_id)
+        .bind(task.turn_ordinal)
+        .bind(task.kind.as_str())
+        .bind(task.source.as_str())
+        .bind(task.status.as_str())
+        .bind(&task.title)
+        .bind(task.badge.as_deref())
+        .bind(task.command.as_deref())
+        .bind(task.cwd.as_deref())
+        .bind(task.output_preview.as_deref())
+        .bind(task.output_blob_sha256.as_deref())
+        .bind(i64::from(task.output_truncated))
+        .bind(task.exit_code)
+        .bind(i64::from(task.returned_to_session))
+        .bind(task.started_at)
+        .bind(task.finished_at)
+        .bind(task.updated_at)
+        .execute(&mut **transaction)
+        .await?;
+        Ok(())
+    }
+
+    /// Look up one background task by identifier.
+    pub async fn get_background_task(
+        &self,
+        task_id: &str,
+    ) -> Result<Option<BackgroundTaskSummary>, CoreError> {
+        let sql = format!(
+            "SELECT {BACKGROUND_TASK_COLUMNS} FROM proj_background_tasks WHERE task_id = ?"
+        );
+        let rows = self
+            .fetch_all_read(sqlx::query(AssertSqlSafe(sql)).bind(task_id))
+            .await?;
+        rows.first().map(background_task_from_row).transpose()
+    }
+
+    /// Look up one background task inside an existing transaction.
+    pub(crate) async fn get_background_task_in_tx(
+        transaction: &mut Transaction<'_, Sqlite>,
+        task_id: &str,
+    ) -> Result<Option<BackgroundTaskSummary>, CoreError> {
+        let sql = format!(
+            "SELECT {BACKGROUND_TASK_COLUMNS} FROM proj_background_tasks WHERE task_id = ?"
+        );
+        let row = sqlx::query(AssertSqlSafe(sql))
+            .bind(task_id)
+            .fetch_optional(&mut **transaction)
+            .await?;
+        row.as_ref().map(background_task_from_row).transpose()
+    }
+
+    /// The background tasks of a thread, most recently active first.
+    pub async fn list_background_tasks_by_thread(
+        &self,
+        thread_id: &str,
+    ) -> Result<Vec<BackgroundTaskSummary>, CoreError> {
+        let sql = format!(
+            "SELECT {BACKGROUND_TASK_COLUMNS} FROM proj_background_tasks WHERE thread_id = ? \
+             ORDER BY updated_at DESC, started_at DESC, task_id"
+        );
+        let rows = self
+            .fetch_all_read(sqlx::query(AssertSqlSafe(sql)).bind(thread_id))
+            .await?;
+        rows.iter().map(background_task_from_row).collect()
+    }
+
+    /// Converge every running background task of one turn to a terminal status.
+    ///
+    /// Returns the refreshed rows so the caller can publish them in the same commit. A row that
+    /// already reached a terminal status keeps its first outcome.
+    pub async fn close_running_background_tasks_for_turn(
+        &self,
+        turn_id: &str,
+        status: BackgroundTaskStatus,
+        now: i64,
+    ) -> Result<Vec<BackgroundTaskSummary>, CoreError> {
+        let mut transaction = self.write_pool.begin().await?;
+        let closed = Self::close_running_background_tasks_for_turn_in_tx(
+            &mut transaction,
+            turn_id,
+            status,
+            now,
+        )
+        .await?;
+        transaction.commit().await?;
+        Ok(closed)
+    }
+
+    /// Same as [`Self::close_running_background_tasks_for_turn`] inside an existing transaction.
+    pub(crate) async fn close_running_background_tasks_for_turn_in_tx(
+        transaction: &mut Transaction<'_, Sqlite>,
+        turn_id: &str,
+        status: BackgroundTaskStatus,
+        now: i64,
+    ) -> Result<Vec<BackgroundTaskSummary>, CoreError> {
+        let sql = format!(
+            "SELECT {BACKGROUND_TASK_COLUMNS} FROM proj_background_tasks \
+             WHERE turn_id = ? AND status = ?"
+        );
+        let rows = sqlx::query(AssertSqlSafe(sql))
+            .bind(turn_id)
+            .bind(BackgroundTaskStatus::Running.as_str())
+            .fetch_all(&mut **transaction)
+            .await?;
+        let mut closed = Vec::with_capacity(rows.len());
+        for row in rows.iter() {
+            let mut task = background_task_from_row(row)?;
+            task.status = status;
+            task.finished_at = Some(task.finished_at.unwrap_or(now));
+            task.updated_at = now;
+            Self::upsert_background_task_in_tx(transaction, &task).await?;
+            closed.push(task);
+        }
+        Ok(closed)
+    }
+
+    /// Remove every background task row of one thread.
+    pub async fn delete_background_tasks_for_thread(
+        &self,
+        thread_id: &str,
+    ) -> Result<u64, CoreError> {
+        let affected = sqlx::query("DELETE FROM proj_background_tasks WHERE thread_id = ?")
+            .bind(thread_id)
+            .execute(&self.write_pool)
+            .await?
+            .rows_affected();
+        Ok(affected)
+    }
+
+    /// Remove every background task row of one project's threads.
+    pub async fn delete_background_tasks_for_project(
+        &self,
+        project_id: &str,
+    ) -> Result<u64, CoreError> {
+        let affected = sqlx::query(
+            "DELETE FROM proj_background_tasks WHERE thread_id IN \
+             (SELECT thread_id FROM proj_threads WHERE project_id = ?)",
+        )
+        .bind(project_id)
+        .execute(&self.write_pool)
+        .await?
+        .rows_affected();
+        Ok(affected)
+    }
+
     async fn require_project(&self, project_id: &str) -> Result<Project, CoreError> {
         let sql = format!("SELECT {PROJECT_COLUMNS} FROM proj_projects WHERE project_id = ?");
         let rows = self
@@ -2674,6 +2854,33 @@ pub(crate) fn subagent_item_from_row(row: &SqliteRow) -> Result<SubagentItem, Co
         text_truncated: stored_truncated || cut_now,
         blob_sha256: row.try_get("blob_sha256")?,
         created_at: row.try_get("created_at")?,
+    })
+}
+
+/// Decode a background task row selected with [`BACKGROUND_TASK_COLUMNS`].
+pub(crate) fn background_task_from_row(
+    row: &SqliteRow,
+) -> Result<BackgroundTaskSummary, CoreError> {
+    Ok(BackgroundTaskSummary {
+        task_id: row.try_get("task_id")?,
+        thread_id: row.try_get("thread_id")?,
+        turn_id: row.try_get("turn_id")?,
+        turn_ordinal: row.try_get("turn_ordinal")?,
+        kind: decode_wire_enum::<BackgroundTaskKind>(&row.try_get::<String, _>("kind")?)?,
+        source: decode_wire_enum::<BackgroundTaskSource>(&row.try_get::<String, _>("source")?)?,
+        status: decode_wire_enum::<BackgroundTaskStatus>(&row.try_get::<String, _>("status")?)?,
+        title: row.try_get("title")?,
+        badge: row.try_get("badge")?,
+        command: row.try_get("command")?,
+        cwd: row.try_get("cwd")?,
+        output_preview: row.try_get("output_preview")?,
+        output_blob_sha256: row.try_get("output_blob_sha256")?,
+        output_truncated: row.try_get::<i64, _>("output_truncated")? != 0,
+        exit_code: row.try_get("exit_code")?,
+        returned_to_session: row.try_get::<i64, _>("returned_to_session")? != 0,
+        started_at: row.try_get("started_at")?,
+        finished_at: row.try_get("finished_at")?,
+        updated_at: row.try_get("updated_at")?,
     })
 }
 

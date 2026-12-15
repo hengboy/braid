@@ -329,6 +329,7 @@ function seedThread(client: FakeClient): void {
     action_approvals: [],
     attachments: [],
     subagents: [],
+    background_tasks: [],
     activities: [],
     replay_truncated: false,
     committed_seq: 1,

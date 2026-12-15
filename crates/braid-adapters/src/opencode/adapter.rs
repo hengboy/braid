@@ -27,8 +27,8 @@ use braid_core::ports::{
     TurnHandle, UserInputAnswers,
 };
 use braid_protocol::domain::{
-    ApprovalDecision, ApprovalKind, ApprovalRequest, PermissionMode, SubagentCapabilities,
-    SubagentItemKind, SubagentStatus, TurnUsage,
+    ApprovalDecision, ApprovalKind, ApprovalRequest, BackgroundTaskStatus, PermissionMode,
+    SubagentCapabilities, SubagentItemKind, SubagentStatus, TurnUsage,
 };
 use braid_protocol::host::{
     ModelDescriptor, ProviderCapabilities, ProviderHealth, ProviderHealthStatus,
@@ -1223,6 +1223,16 @@ impl OpenCodeAdapter {
                         .collect(),
                 );
             }
+            // OpenCode v2 rejects unknown prompt fields, so a new-session instruction joins the
+            // ordinary prompt text only after command routing and skill mentions were resolved
+            // from the original text, leaving every offset and the command payload unchanged.
+            if let Some(instruction) = ctx
+                .session_instructions
+                .as_deref()
+                .filter(|instruction| !instruction.is_empty())
+            {
+                body["text"] = json!(format!("{text}\n\n{instruction}"));
+            }
         }
         let (path, context) = if command.is_some() {
             (format!("/api/session/{session_id}/command"), "command")
@@ -1926,12 +1936,22 @@ async fn ingest(
         runtime.resume_parent();
     }
     if let Some(job) = protocol::job_update(&frame, session_id) {
-        runtime.record_job(&job.job_id, job.running);
-        if !job.running {
+        let running = job.status == BackgroundTaskStatus::Running;
+        runtime.record_job(&job.job_id, running);
+        if !running {
             // A finished background job wakes the session with its result, so a grace window covers
             // a wake that follows the job's terminal frame.
             runtime.arm_wake_grace(tx);
         }
+        let _ = tx
+            .send(NormalizedAgentEvent::BackgroundJobUpdated {
+                job_id: job.job_id,
+                title: job.title,
+                command: job.command,
+                output_preview: job.output_preview,
+                status: job.status,
+            })
+            .await;
     }
     if let Some(usage) = protocol::usage_update(&frame, session_id) {
         runtime.record_usage(&Some(usage));

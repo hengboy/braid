@@ -58,6 +58,7 @@ fn make_ctx(dir: &Path, log: &Path) -> TurnContext {
             log.to_string_lossy().into_owned(),
         )],
         resolved_attachments: Vec::new(),
+        session_instructions: None,
     }
 }
 

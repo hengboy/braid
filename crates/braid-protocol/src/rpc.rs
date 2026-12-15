@@ -5,10 +5,10 @@ use serde_json::Value;
 use ts_rs::TS;
 
 use crate::domain::{
-    ActionApproval, ActionApprovalOutcome, Activity, Approval, ApprovalDecision, DeliveryIntent,
-    DispatchMode, InteractionMode, PermissionMode, RestoreMode, ServerEvent, SubagentItem,
-    SubagentRun, SubagentSummary, Thread, ToolCallProgress, Turn, TurnItem, UserMessage,
-    WorkspaceMode,
+    ActionApproval, ActionApprovalOutcome, Activity, Approval, ApprovalDecision,
+    BackgroundTaskSummary, DeliveryIntent, DispatchMode, InteractionMode, PermissionMode,
+    RestoreMode, ServerEvent, SubagentItem, SubagentRun, SubagentSummary, Thread, ToolCallProgress,
+    Turn, TurnItem, UserMessage, WorkspaceMode,
 };
 use crate::host::{HostDescriptor, ProviderSummary};
 use crate::http::{AttachmentInfo, ErrorBody};
@@ -744,6 +744,9 @@ pub struct ThreadSubscribeResult {
     /// Persisted timeline cards of the thread, ordered by their stream sequence.
     #[serde(default)]
     pub activities: Vec<Activity>,
+    /// Persisted background tasks of the thread, ordered by most recent activity first.
+    #[serde(default)]
+    pub background_tasks: Vec<BackgroundTaskSummary>,
     /// Whether the replayed event window was cut on its oldest end by the transport's bound.
     #[serde(default)]
     pub replay_truncated: bool,
