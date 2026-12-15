@@ -79,6 +79,8 @@ Read this file first: it is the map. Layer ownership, boundaries, commands, conv
 | Optional SDK bridge | `pnpm --filter @braid/sdk-bridge typecheck`, `test` and `build` (Bun) |
 | Verification gate | `pnpm verify` |
 | Fast verification gate | `pnpm verify:fast` |
+| Runtime hot-path benchmark | `bash scripts/bench/hot-path.sh` |
+| Soak / chaos harness | `bash scripts/soak/soak.sh`, `bash scripts/soak/chaos.sh` |
 | Diff-scoped verification | `pnpm verify:diff` |
 | Git hook install (pre-commit) | `pnpm hooks:install` |
 | Browser E2E | `pnpm build && BRAID_REQUIRE_EMBEDDED_WEB_DIST=1 cargo build -p braid-cli --locked && pnpm test:e2e -- --screenshot-dir <dir>` |

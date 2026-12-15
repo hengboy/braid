@@ -6,14 +6,17 @@
 //! they resolve against the shared project repository rather than the removed working tree.
 
 use std::collections::{HashMap, HashSet};
+use std::net::SocketAddr;
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Duration;
 
+use axum::Extension;
 use axum::Json;
 use axum::extract::rejection::JsonRejection;
-use axum::extract::{Path as UrlPath, Query, State};
+use axum::extract::{ConnectInfo, Path as UrlPath, Query, State};
 use axum::http::StatusCode;
+use braid_core::auth::AuthContext;
 use braid_core::error::CoreError;
 use braid_core::runtime::handoff::generate_commit_message;
 use braid_core::runtime::worker::OutboxWorker;
@@ -34,7 +37,7 @@ use braid_protocol::http::{
 };
 use braid_pty::PtyError;
 
-use crate::router::ApiError;
+use crate::router::{ApiError, RateLimitClass, RateLimiter};
 use crate::state::ServerState;
 
 /// Terminal width used when a create request omits `cols`.
@@ -43,6 +46,11 @@ const DEFAULT_PTY_COLS: u16 = 80;
 const DEFAULT_PTY_ROWS: u16 = 24;
 /// Commits returned by one push preview page.
 const PUSH_PREVIEW_LIMIT: usize = 20;
+/// Largest number of changed files one diff response may carry, even when `limit` is omitted or
+/// larger. A caller that needs more pages past `next_cursor`.
+const MAX_DIFF_FILES: u32 = 200;
+/// Largest total patch bytes one diff response may carry before it is refused as too large.
+const MAX_DIFF_PATCH_BYTES: usize = 4 * 1024 * 1024;
 /// Outbox effect type that refreshes one thread's pull request stack.
 const SYNC_PR_EFFECT: &str = "sync_pr";
 /// Lease the enqueued effect is claimed under, matching the runtime's own outbox lease.
@@ -384,13 +392,18 @@ pub(crate) async fn quick_actions(
 
 /// Produce a workspace's working-tree diff or a checkpoint's historical diff.
 ///
-/// A request without `limit` returns every changed file in one response; an explicit `limit` of at
-/// least one keeps the file-offset pagination for callers that page on purpose.
+/// A request without `limit` returns every changed file up to [`MAX_DIFF_FILES`] in one response;
+/// an explicit `limit` of at least one keeps the file-offset pagination for callers that page on
+/// purpose and is clamped to the same ceiling. A response whose patches exceed
+/// [`MAX_DIFF_PATCH_BYTES`] is refused instead of being serialized without bound.
 pub(crate) async fn diff(
     State(state): State<Arc<ServerState>>,
+    Extension(context): Extension<AuthContext>,
+    Extension(limiter): Extension<Arc<RateLimiter>>,
     UrlPath(project_id): UrlPath<String>,
     Query(query): Query<HashMap<String, String>>,
 ) -> Result<Json<PaginatedDiffResponse>, ApiError> {
+    limiter.check(RateLimitClass::Diff, &context)?;
     let project = require_project(&state, &project_id).await?;
 
     let checkpoint_id = query
@@ -412,14 +425,15 @@ pub(crate) async fn diff(
         .filter(|value| !value.is_empty())
         .cloned();
     let limit = match query.get("limit") {
-        None => None,
+        None => Some(MAX_DIFF_FILES),
         Some(raw) => Some(
             raw.parse::<u32>()
                 .ok()
                 .filter(|limit| *limit >= 1)
                 .ok_or_else(|| {
                     ApiError::bad_request(ErrorCode::ValidationFailed, "limit must be >= 1")
-                })?,
+                })?
+                .min(MAX_DIFF_FILES),
         ),
     };
     let cursor = match query.get("cursor") {
@@ -485,7 +499,25 @@ pub(crate) async fn diff(
         include_patches,
     };
     let page = state.diff.diff(request).await.map_err(git_error)?;
+    ensure_diff_patch_bound(&page)?;
     Ok(Json(page))
+}
+
+/// Refuse one diff page whose rendered patches exceed the response-size ceiling.
+fn ensure_diff_patch_bound(page: &PaginatedDiffResponse) -> Result<(), ApiError> {
+    let patch_bytes = page.patches.iter().fold(0usize, |total, patch| {
+        total.saturating_add(patch.patch.len())
+    });
+    if patch_bytes > MAX_DIFF_PATCH_BYTES {
+        return Err(ApiError::new(
+            StatusCode::PAYLOAD_TOO_LARGE,
+            ErrorCode::PayloadTooLarge,
+            format!(
+                "diff response exceeds {MAX_DIFF_PATCH_BYTES} bytes; request a smaller file or page"
+            ),
+        ));
+    }
+    Ok(())
 }
 
 /// Draft a commit message for a workspace's uncommitted changes.
@@ -496,9 +528,12 @@ pub(crate) async fn diff(
 /// unavailable, so only a provider that cannot be reached at all fails the request.
 pub(crate) async fn commit_message(
     State(state): State<Arc<ServerState>>,
+    Extension(context): Extension<AuthContext>,
+    Extension(limiter): Extension<Arc<RateLimiter>>,
     UrlPath(project_id): UrlPath<String>,
     body: Result<Json<CommitMessageRequest>, JsonRejection>,
 ) -> Result<Json<CommitMessageResponse>, ApiError> {
+    limiter.check(RateLimitClass::CommitMessage, &context)?;
     let Json(body) = body.map_err(|rejection| {
         ApiError::bad_request(ErrorCode::ValidationFailed, rejection.body_text())
     })?;
@@ -525,12 +560,13 @@ pub(crate) async fn commit_message(
             base_ref: None,
             checkpoint_ref: None,
             file_path: None,
-            limit: None,
+            limit: Some(MAX_DIFF_FILES),
             cursor: 0,
             include_patches: true,
         })
         .await
         .map_err(git_error)?;
+    ensure_diff_patch_bound(&page)?;
     let diff = page
         .patches
         .iter()
@@ -648,17 +684,68 @@ pub(crate) async fn create_pty_session(
     Ok(Json(session))
 }
 
-/// Terminate one retained terminal session.
+/// Optional workspace scope supplied when closing a retained terminal session.
+#[derive(serde::Deserialize, Default)]
+pub(crate) struct ClosePtyQuery {
+    #[serde(default)]
+    workspace_id: Option<String>,
+}
+
+/// Terminate one retained terminal session owned by a known active workspace.
+///
+/// An optional `workspace_id` query parameter must name that same owner; a mismatch, an unknown
+/// session and an ownerless session all answer as an absent session so one workspace cannot delete
+/// another workspace's terminal. Repeated failures are throttled per source address.
 pub(crate) async fn close_pty_session(
     State(state): State<Arc<ServerState>>,
     UrlPath(session_id): UrlPath<String>,
+    Query(query): Query<ClosePtyQuery>,
+    peer: Option<Extension<ConnectInfo<SocketAddr>>>,
 ) -> Result<StatusCode, ApiError> {
-    state
+    let source = crate::ws_pty::peer_ip(peer);
+    if !state.pty_attach_throttle.allows(source) {
+        return Err(ApiError::new(
+            StatusCode::TOO_MANY_REQUESTS,
+            ErrorCode::RateLimited,
+            "too many failed terminal session attempts",
+        ));
+    }
+    let Some(owner) = crate::ws_pty::owned_workspace(&state, &session_id).await else {
+        state.pty_attach_throttle.record_failure(source);
+        return Err(pty_session_not_found());
+    };
+    let requested = query
+        .workspace_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|value| !value.is_empty());
+    if requested.is_some_and(|workspace_id| workspace_id != owner) {
+        state.pty_attach_throttle.record_failure(source);
+        return Err(pty_session_not_found());
+    }
+    match state
         .pty
-        .close_session(&session_id)
+        .close_session_in_workspace(&owner, &session_id)
         .await
-        .map_err(pty_error)?;
-    Ok(StatusCode::OK)
+    {
+        Ok(()) => {
+            state.pty_attach_throttle.clear(source);
+            Ok(StatusCode::OK)
+        }
+        Err(error) => {
+            state.pty_attach_throttle.record_failure(source);
+            Err(pty_error(error))
+        }
+    }
+}
+
+/// A terminal session identifier that does not resolve to an owned session.
+fn pty_session_not_found() -> ApiError {
+    ApiError::new(
+        StatusCode::NOT_FOUND,
+        ErrorCode::NotFound,
+        "terminal session not found",
+    )
 }
 
 /// Resolve the workspace a diff address refers to.

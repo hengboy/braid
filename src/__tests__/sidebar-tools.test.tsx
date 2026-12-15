@@ -333,6 +333,7 @@ function seedThread(client: FakeClient): void {
     background_tasks: [],
     activities: [],
     replay_truncated: false,
+    turns_truncated: false,
     committed_seq: 1,
     hot: null,
   });

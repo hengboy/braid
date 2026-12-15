@@ -515,7 +515,7 @@ async fn absent_config_starts_with_defaults_and_embedded_host_kind() {
     assert_eq!(limits.watchdog_streaming_timeout_secs, 120);
     assert_eq!(limits.watchdog_reasoning_timeout_secs, 300);
     assert_eq!(limits.watchdog_tool_timeout_secs, 600);
-    assert_eq!(limits.idle_process_reap_secs, 300);
+    assert_eq!(limits.idle_process_reap_secs, 60);
 
     let origins = handle.allowed_origins();
     assert!(origins.iter().any(|origin| origin == "tauri://localhost"));

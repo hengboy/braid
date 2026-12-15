@@ -86,7 +86,63 @@ export type DiagnosticsBundle = { generated_at: number, host: HostDescriptor, co
 /**
  * Bounded counters describing the running host.
  */
-export type DiagnosticsRuntimeSummary = { uptime_ms: number, thread_count: number, turn_count: number, pending_approval_count: number, device_token_count: number, };
+export type DiagnosticsRuntimeSummary = { uptime_ms: number, thread_count: number, turn_count: number, pending_approval_count: number, device_token_count: number, 
+/**
+ * Actor command queue wait p50 in milliseconds.
+ */
+actor_command_wait_p50_ms: number, 
+/**
+ * Actor command queue wait p95 in milliseconds.
+ */
+actor_command_wait_p95_ms: number, 
+/**
+ * Actor command queue wait p99 in milliseconds.
+ */
+actor_command_wait_p99_ms: number, 
+/**
+ * Commands currently waiting in the actor queue.
+ */
+actor_queue_depth: number, 
+/**
+ * SQLite reads executed on the streaming delta path.
+ */
+delta_sql_queries: number, 
+/**
+ * Persisted write transactions opened by the host core.
+ */
+persist_tx_count: number, 
+/**
+ * Bytes written to the content-addressed blob store.
+ */
+blob_bytes_written: number, 
+/**
+ * Written blob bytes divided by logical payload bytes.
+ */
+blob_write_amplification: number, 
+/**
+ * Provider subprocesses currently alive.
+ */
+provider_processes: number, 
+/**
+ * Thread subscription snapshot p50 in milliseconds.
+ */
+subscribe_p50_ms: number, 
+/**
+ * Thread subscription snapshot p95 in milliseconds.
+ */
+subscribe_p95_ms: number, 
+/**
+ * Thread subscription snapshot p99 in milliseconds.
+ */
+subscribe_p99_ms: number, 
+/**
+ * WebSocket frames written to clients.
+ */
+ws_frames_out: number, 
+/**
+ * Delta frames collapsed by server-side merging.
+ */
+delta_frames_merged: number, };
 
 /**
  * The unified patch of one changed file.

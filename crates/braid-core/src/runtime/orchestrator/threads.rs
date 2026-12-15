@@ -64,6 +64,10 @@ impl Actor {
         thread.archived_at = Some(now);
         thread.updated_at = now;
         let mut outcome = Outcome::accepted(thread_id);
+        if let Some(action) = workspace_unwatch_if_unused(transaction, &thread.workspace_id).await?
+        {
+            outcome.actions.push(action);
+        }
         outcome.events.push((
             "thread_updated",
             ServerEvent::ThreadUpdated {
@@ -96,6 +100,9 @@ impl Actor {
         thread.archived_at = None;
         thread.updated_at = now;
         let mut outcome = Outcome::accepted(thread_id);
+        if let Some(action) = workspace_watch_action(transaction, &thread.workspace_id).await? {
+            outcome.actions.push(action);
+        }
         outcome.events.push((
             "thread_updated",
             ServerEvent::ThreadUpdated {
@@ -160,9 +167,9 @@ impl Actor {
         transaction: &mut Transaction<'_, Sqlite>,
         thread_id: &str,
     ) -> Result<Outcome, CoreError> {
-        if load_thread(transaction, thread_id).await?.is_none() {
+        let Some(thread) = load_thread(transaction, thread_id).await? else {
             return Ok(thread_not_found(thread_id));
-        }
+        };
         if thread_has_active_turns(transaction, thread_id).await? {
             return Ok(thread_lifecycle_busy(thread_id, "deleted"));
         }
@@ -182,6 +189,10 @@ impl Actor {
             .execute(&mut **transaction)
             .await?;
         let mut outcome = Outcome::accepted(thread_id);
+        if let Some(action) = workspace_unwatch_if_unused(transaction, &thread.workspace_id).await?
+        {
+            outcome.actions.push(action);
+        }
         outcome.events.push((
             "thread_deleted",
             ServerEvent::ThreadDeleted {
@@ -191,45 +202,19 @@ impl Actor {
         outcome.data = json!({ "thread_id": thread_id });
         Ok(outcome)
     }
-    /// Close the provider session of a thread that is about to be deleted.
+    /// Snapshot the provider session of a thread that is about to be deleted.
     ///
-    /// Best-effort: the delete transaction decides whether the command is accepted, so a failure or
-    /// a busy thread here must not become a command error. A thread with an active or queued turn is
-    /// skipped so its delete rejection leaves a usable session behind.
-    pub(super) async fn close_thread_session_for_delete(&self, thread_id: &str) {
+    /// The close itself is dispatched detached only after the delete transaction commits; a
+    /// rejected delete therefore keeps its session and a slow provider never stalls the actor.
+    pub(super) async fn prepare_thread_session_close(
+        &self,
+        thread_id: &str,
+    ) -> Option<(String, String)> {
         let Ok(Some(thread)) = self.storage.get_thread(thread_id).await else {
-            return;
+            return None;
         };
-        let Some(session_id) = thread.provider_session_id.clone() else {
-            return;
-        };
-        let busy = sqlx::query_scalar::<_, i64>(
-            "SELECT COUNT(*) FROM proj_turns WHERE thread_id = ? \
-             AND status IN ('preparing', 'running', 'waiting_approval', 'queued')",
-        )
-        .bind(thread_id)
-        .fetch_one(self.storage.read_pool())
-        .await;
-        if !matches!(busy, Ok(0)) {
-            return;
-        }
-        match self.providers.get(&thread.provider) {
-            Some(adapter) => {
-                if let Err(error) = adapter.close_session(&session_id).await {
-                    tracing::warn!(
-                        provider = %thread.provider,
-                        %session_id,
-                        %error,
-                        "closing the deleted thread's provider session failed"
-                    );
-                }
-            }
-            None => tracing::warn!(
-                provider = %thread.provider,
-                %session_id,
-                "no adapter registered to close the deleted thread's provider session"
-            ),
-        }
+        let session_id = thread.provider_session_id?;
+        Some((thread.provider, session_id))
     }
     ///
     /// The reply is sent by the caller only after this returns, so a title change reaches the event
@@ -248,7 +233,7 @@ impl Actor {
     ) -> Result<(), CoreError> {
         let title = if auto { title.trim().to_owned() } else { title };
         let now = crate::now_ms();
-        let mut transaction = self.storage.write_pool().begin().await?;
+        let mut transaction = self.storage.begin_write().await?;
         let mut thread = load_thread(&mut transaction, &thread_id)
             .await?
             .ok_or(CoreError::NotFound)?;
@@ -280,12 +265,110 @@ impl Actor {
         )
         .await
     }
-    pub(super) async fn plan_thread_create(
+    pub(super) async fn handle_thread_create_command(
+        &self,
+        command_id: String,
+        params: ThreadCreateParams,
+        reply: oneshot::Sender<Result<CommandResponse, CoreError>>,
+    ) {
+        let now = crate::now_ms();
+        match self.receipt_response(&command_id).await {
+            Ok(Some(response)) => {
+                let _ = reply.send(Ok(response));
+                return;
+            }
+            Ok(None) => {}
+            Err(error) => {
+                let _ = reply.send(Err(error));
+                return;
+            }
+        }
+        if self.command_in_flight(&command_id) {
+            let _ = reply.send(Ok(CommandResponse {
+                command_id,
+                status: CommandStatus::Rejected,
+                data: Value::Null,
+                error: Some(ErrorBody {
+                    code: ErrorCode::InvalidState,
+                    message: "the command is still being applied".to_owned(),
+                    detail: None,
+                }),
+            }));
+            return;
+        }
+        let mut transaction = match self.storage.begin_write().await {
+            Ok(transaction) => transaction,
+            Err(error) => {
+                let _ = reply.send(Err(error));
+                return;
+            }
+        };
+        let preflight = match self
+            .preflight_thread_create(&mut transaction, params, now)
+            .await
+        {
+            Ok(preflight) => preflight,
+            Err(error) => {
+                let _ = reply.send(Err(error));
+                return;
+            }
+        };
+        match preflight {
+            Preflight::Complete(outcome) => {
+                let response = self
+                    .commit_command_outcome(&command_id, transaction, *outcome, now)
+                    .await;
+                let _ = reply.send(response);
+            }
+            Preflight::External(plan) => {
+                if let Err(error) = transaction.rollback().await {
+                    let _ = reply.send(Err(CoreError::Storage(error)));
+                    return;
+                }
+                let keys = if plan.use_worktree {
+                    vec![Self::project_operation_key(&plan.params.project_id)]
+                } else {
+                    Vec::new()
+                };
+                if !self.reserve_operation(&command_id, &keys) {
+                    let response = self
+                        .reject_command(
+                            &command_id,
+                            "",
+                            ErrorCode::InvalidState,
+                            "a workspace operation is already running for this project".to_owned(),
+                            now,
+                        )
+                        .await;
+                    let _ = reply.send(response);
+                    return;
+                }
+                let ports = self.ports.clone();
+                let trust = self.trust.clone();
+                let requests = self.requests.clone();
+                let task_command_id = command_id.clone();
+                let task_plan = plan.clone();
+                tokio::spawn(async move {
+                    let result = run_thread_create_external(ports, trust, task_plan.clone()).await;
+                    let _ = requests
+                        .send(RuntimeRequest::ThreadCreateReady {
+                            command_id: task_command_id,
+                            plan: task_plan,
+                            result,
+                            reply,
+                        })
+                        .await;
+                });
+            }
+        }
+    }
+
+    async fn preflight_thread_create(
         &self,
         transaction: &mut Transaction<'_, Sqlite>,
         params: ThreadCreateParams,
         now: i64,
-    ) -> Result<Outcome, CoreError> {
+    ) -> Result<Preflight<ThreadCreatePlan>, CoreError> {
         let project = sqlx::query(
             "SELECT root_path, default_branch, auto_worktree, hidden FROM proj_projects \
              WHERE project_id = ?",
@@ -304,8 +387,14 @@ impl Actor {
         let auto_worktree: i64 = project.try_get("auto_worktree")?;
         let hidden: i64 = project.try_get("hidden")?;
         let main_workspace = if hidden == 0 {
+            let Some(workspace_id) = main_workspace_id(transaction, &params.project_id).await?
+            else {
+                return Err(CoreError::InvalidState(
+                    "project has no main workspace".to_owned(),
+                ));
+            };
             Some(
-                main_workspace_id(transaction, &params.project_id)
+                load_workspace(transaction, &workspace_id)
                     .await?
                     .ok_or_else(|| {
                         CoreError::InvalidState("project has no main workspace".to_owned())
@@ -323,50 +412,107 @@ impl Actor {
             WorkspaceMode::Main => false,
             WorkspaceMode::Worktree => {
                 if !root_usable {
-                    return Ok(Outcome::rejected_with(
+                    return Ok(Preflight::complete(Outcome::rejected_with(
                         "",
                         ErrorCode::GitUnavailable,
                         format!(
                             "project `{}` is not a repository this host can isolate",
                             params.project_id
                         ),
-                    ));
+                    )));
                 }
                 true
             }
             WorkspaceMode::Auto | WorkspaceMode::Unknown => root_usable && auto_worktree != 0,
         };
-        // No Project threads each receive their own folder under the hidden root, so an explicit
-        // worktree request never forks or fails a checkout there. Older No Project threads keep
-        // the shared main workspace they were created with.
         let use_worktree = requested_worktree && hidden == 0;
-
         let thread_id = uuid::Uuid::now_v7().to_string();
-        // A provider title or a locally derived reply title replaces this placeholder; until one
-        // exists the thread keeps the literal placeholder instead of the user's first prompt.
         let title = if params.title.trim().is_empty() {
             super::NEW_THREAD_TITLE.to_owned()
         } else {
             params.title.clone()
         };
-        let mut created_workspace: Option<Workspace> = None;
-        let workspace_id = if hidden != 0 {
-            let workspace_id = uuid::Uuid::now_v7().to_string();
-            let thread_directory =
-                crate::storage::no_project_thread_directory(self.storage.data_dir(), &thread_id);
-            if let Err(error) = std::fs::create_dir_all(&thread_directory) {
-                return Ok(Outcome::rejected_with(
-                    "",
-                    ErrorCode::Internal,
-                    format!("could not create the No Project folder: {error}"),
-                ));
+        let thread_directory = (hidden != 0).then(|| {
+            crate::storage::no_project_thread_directory(self.storage.data_dir(), &thread_id)
+        });
+        let plan = ThreadCreatePlan {
+            params,
+            project_root,
+            default_branch,
+            hidden,
+            main_workspace,
+            use_worktree,
+            thread_id,
+            title,
+            thread_directory,
+            now,
+        };
+        if hidden != 0 || use_worktree {
+            return Ok(Preflight::External(plan));
+        }
+        let outcome = self
+            .apply_thread_create(
+                transaction,
+                plan,
+                ThreadCreateExecution::Ready(Box::new(ThreadCreateReadyData {
+                    workspace: None,
+                    setup: None,
+                })),
+                now,
+            )
+            .await?;
+        Ok(Preflight::complete(outcome))
+    }
+
+    pub(super) async fn finish_thread_create(
+        &self,
+        command_id: String,
+        plan: ThreadCreatePlan,
+        result: Result<ThreadCreateExecution, CoreError>,
+    ) -> Result<CommandResponse, CoreError> {
+        let execution = result?;
+        let now = plan.now;
+        let mut transaction = self.storage.begin_write().await?;
+        let outcome = self
+            .apply_thread_create(&mut transaction, plan, execution, now)
+            .await?;
+        self.commit_command_outcome(&command_id, transaction, outcome, now)
+            .await
+    }
+
+    async fn apply_thread_create(
+        &self,
+        transaction: &mut Transaction<'_, Sqlite>,
+        plan: ThreadCreatePlan,
+        execution: ThreadCreateExecution,
+        now: i64,
+    ) -> Result<Outcome, CoreError> {
+        let (workspace, setup) = match execution {
+            ThreadCreateExecution::Ready(data) => (data.workspace, data.setup),
+            ThreadCreateExecution::Rejected { code, message } => {
+                return Ok(Outcome::rejected_with("", code, message));
             }
+        };
+        let (workspace_id, created_workspace, watch_workspace) = if let Some(workspace) = workspace
+        {
+            insert_workspace(transaction, &workspace).await?;
+            (
+                workspace.workspace_id.clone(),
+                Some(workspace.clone()),
+                Some(workspace),
+            )
+        } else if plan.hidden != 0 {
+            let workspace_id = uuid::Uuid::now_v7().to_string();
+            let thread_directory = plan
+                .thread_directory
+                .clone()
+                .expect("a hidden thread carries its own directory");
             let workspace = Workspace {
-                workspace_id: workspace_id.clone(),
-                project_id: params.project_id.clone(),
+                workspace_id,
+                project_id: plan.params.project_id.clone(),
                 kind: WorkspaceKind::Main,
                 status: WorkspaceStatus::Active,
-                branch_name: default_branch.clone(),
+                branch_name: plan.default_branch.clone(),
                 worktree_path: thread_directory.to_string_lossy().to_string(),
                 created_at: now,
                 updated_at: now,
@@ -374,68 +520,17 @@ impl Actor {
                 merge_conflict: None,
             };
             insert_workspace(transaction, &workspace).await?;
-            workspace_id
-        } else if use_worktree {
-            let workspace_id = uuid::Uuid::now_v7().to_string();
-            let checkout = match self
-                .ports
-                .git
-                .create_worktree(WorktreeRequest {
-                    project_id: params.project_id.clone(),
-                    repository_root: PathBuf::from(&project_root),
-                    base_branch: default_branch.clone(),
-                    thread_id: thread_id.clone(),
-                    branch_prefix: params.title.clone(),
-                    workspace_id: workspace_id.clone(),
-                })
-                .await
-            {
-                Ok(checkout) => checkout,
-                Err(error) => {
-                    return Ok(Outcome::rejected_with("", error.code, error.message));
-                }
-            };
-            let workspace = Workspace {
-                workspace_id,
-                project_id: params.project_id.clone(),
-                kind: WorkspaceKind::Worktree,
-                status: WorkspaceStatus::Active,
-                branch_name: checkout.branch_name,
-                worktree_path: checkout.worktree_path.to_string_lossy().to_string(),
-                created_at: now,
-                updated_at: now,
-                base_branch: Some(default_branch.clone()),
-                merge_conflict: None,
-            };
-            insert_workspace(transaction, &workspace).await?;
-            created_workspace = Some(workspace.clone());
-            workspace.workspace_id
+            (workspace.workspace_id.clone(), None, None)
         } else {
-            main_workspace.expect("a visible project has a main workspace")
+            let main = plan
+                .main_workspace
+                .as_ref()
+                .expect("a visible project has a main workspace");
+            (main.workspace_id.clone(), None, Some(main.clone()))
         };
 
-        let thread = Thread {
-            thread_id,
-            project_id: params.project_id,
-            workspace_id,
-            title,
-            status: ThreadStatus::Idle,
-            provider: params.provider,
-            provider_session_id: None,
-            model: params.model,
-            reasoning_effort: params.reasoning_effort,
-            permission_mode: params.permission_mode,
-            interaction_mode: params.interaction_mode,
-            queue_held: false,
-            last_event_seq: 0,
-            updated_at: now,
-            archived_at: None,
-            pinned_at: None,
-            forked_from_thread_id: None,
-            queued_count: 0,
-        };
+        let thread = created_thread(&plan, &workspace_id, now);
         insert_thread(transaction, &thread).await?;
-
         let data = serde_json::to_value(&thread)?;
         let mut outcome = Outcome::accepted(thread.thread_id.clone());
         outcome.events.push((
@@ -446,20 +541,18 @@ impl Actor {
         ));
         outcome.data = data;
 
-        // Setup actions belong to the isolated checkout that was just created; a thread created on
-        // `main` or attached to an existing worktree never re-triggers them.
         if let Some(workspace) = &created_workspace {
-            self.apply_setup_actions(
-                transaction,
-                &thread,
-                workspace,
-                &project_root,
-                &mut outcome,
-                now,
-            )
-            .await?;
-            // A fresh checkout starts with no pull request stack of its own, so the first read is
-            // scheduled with the checkout instead of waiting for the first completed turn.
+            if let Some(setup) = setup {
+                apply_prepared_setup_actions(
+                    transaction,
+                    &thread,
+                    workspace,
+                    setup,
+                    &mut outcome,
+                    now,
+                )
+                .await?;
+            }
             self.outbox
                 .enqueue_in_tx(
                     transaction,
@@ -470,34 +563,130 @@ impl Actor {
                 )
                 .await?;
         }
+        if let Some(workspace) = watch_workspace
+            && plan.hidden == 0
+        {
+            outcome.actions.push(Action::WatchWorkspace {
+                workspace_id: workspace.workspace_id,
+                path: PathBuf::from(workspace.worktree_path),
+            });
+        }
         Ok(outcome)
     }
-    /// Move an unstarted thread into a fresh isolated worktree in place.
-    ///
-    /// A worktree chosen for a conversation that has not started belongs to that conversation, so
-    /// the thread keeps its id, draft and provider posture instead of leaving an empty row behind.
-    /// Only a thread without any turn may move: a started conversation's provider session and
-    /// checkpoints belong to the checkout it ran in. A thread already on an active worktree is
-    /// returned unchanged, so a repeated request cannot orphan a second checkout.
-    pub(super) async fn plan_thread_isolate(
+
+    pub(super) async fn handle_thread_isolate_command(
+        &self,
+        command_id: String,
+        thread_id: String,
+        reply: oneshot::Sender<Result<CommandResponse, CoreError>>,
+    ) {
+        let now = crate::now_ms();
+        match self.receipt_response(&command_id).await {
+            Ok(Some(response)) => {
+                let _ = reply.send(Ok(response));
+                return;
+            }
+            Ok(None) => {}
+            Err(error) => {
+                let _ = reply.send(Err(error));
+                return;
+            }
+        }
+        if self.command_in_flight(&command_id) {
+            let _ = reply.send(Ok(CommandResponse {
+                command_id,
+                status: CommandStatus::Rejected,
+                data: Value::Null,
+                error: Some(ErrorBody {
+                    code: ErrorCode::InvalidState,
+                    message: "the command is still being applied".to_owned(),
+                    detail: None,
+                }),
+            }));
+            return;
+        }
+        let mut transaction = match self.storage.begin_write().await {
+            Ok(transaction) => transaction,
+            Err(error) => {
+                let _ = reply.send(Err(error));
+                return;
+            }
+        };
+        let preflight = match self
+            .preflight_thread_isolate(&mut transaction, &thread_id, now)
+            .await
+        {
+            Ok(preflight) => preflight,
+            Err(error) => {
+                let _ = reply.send(Err(error));
+                return;
+            }
+        };
+        match preflight {
+            Preflight::Complete(outcome) => {
+                let response = self
+                    .commit_command_outcome(&command_id, transaction, *outcome, now)
+                    .await;
+                let _ = reply.send(response);
+            }
+            Preflight::External(plan) => {
+                if let Err(error) = transaction.rollback().await {
+                    let _ = reply.send(Err(CoreError::Storage(error)));
+                    return;
+                }
+                let keys = vec![Self::project_operation_key(&plan.project_id)];
+                if !self.reserve_operation(&command_id, &keys) {
+                    let response = self
+                        .reject_command(
+                            &command_id,
+                            &thread_id,
+                            ErrorCode::InvalidState,
+                            "a workspace operation is already running for this project".to_owned(),
+                            now,
+                        )
+                        .await;
+                    let _ = reply.send(response);
+                    return;
+                }
+                let ports = self.ports.clone();
+                let trust = self.trust.clone();
+                let requests = self.requests.clone();
+                let task_command_id = command_id.clone();
+                let task_plan = plan.clone();
+                tokio::spawn(async move {
+                    let result = run_thread_isolate_external(ports, trust, task_plan.clone()).await;
+                    let _ = requests
+                        .send(RuntimeRequest::ThreadIsolateReady {
+                            command_id: task_command_id,
+                            plan: task_plan,
+                            result,
+                            reply,
+                        })
+                        .await;
+                });
+            }
+        }
+    }
+
+    async fn preflight_thread_isolate(
         &self,
         transaction: &mut Transaction<'_, Sqlite>,
         thread_id: &str,
         now: i64,
-    ) -> Result<Outcome, CoreError> {
-        let Some(mut thread) = load_thread(transaction, thread_id).await? else {
-            return Ok(thread_not_found(thread_id));
+    ) -> Result<Preflight<ThreadIsolatePlan>, CoreError> {
+        let Some(thread) = load_thread(transaction, thread_id).await? else {
+            return Ok(Preflight::complete(thread_not_found(thread_id)));
         };
         let turns: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM proj_turns WHERE thread_id = ?")
             .bind(thread_id)
             .fetch_one(&mut **transaction)
             .await?;
         if turns > 0 {
-            return Ok(Outcome::rejected_with(
+            return Ok(Preflight::complete(Outcome::rejected_with(
                 thread_id,
                 ErrorCode::InvalidState,
                 "only a thread without turns can move into an isolated worktree",
-            ));
+            )));
         }
         let project = sqlx::query(
             "SELECT root_path, default_branch, hidden FROM proj_projects WHERE project_id = ?",
@@ -514,13 +703,12 @@ impl Actor {
         let project_root: String = project.try_get("root_path")?;
         let default_branch: String = project.try_get("default_branch")?;
         let hidden: i64 = project.try_get("hidden")?;
-        // No Project threads already own a per-thread folder, so there is no checkout to isolate.
         if hidden != 0 {
-            return Ok(Outcome::rejected_with(
+            return Ok(Preflight::complete(Outcome::rejected_with(
                 thread_id,
                 ErrorCode::ValidationFailed,
                 "the hidden space has no isolated worktree",
-            ));
+            )));
         }
         if load_workspace(transaction, &thread.workspace_id)
             .await?
@@ -531,254 +719,537 @@ impl Actor {
         {
             let mut outcome = Outcome::accepted(thread_id);
             outcome.data = serde_json::to_value(&thread)?;
-            return Ok(outcome);
+            return Ok(Preflight::complete(outcome));
         }
         if !Path::new(&project_root).is_dir() {
-            return Ok(Outcome::rejected_with(
+            return Ok(Preflight::complete(Outcome::rejected_with(
                 thread_id,
                 ErrorCode::GitUnavailable,
                 format!(
                     "project `{}` is not a repository this host can isolate",
                     thread.project_id
                 ),
-            ));
+            )));
         }
+        Ok(Preflight::External(ThreadIsolatePlan {
+            thread_id: thread_id.to_owned(),
+            project_id: thread.project_id.clone(),
+            project_root,
+            default_branch,
+            workspace_id: uuid::Uuid::now_v7().to_string(),
+            thread,
+            now,
+        }))
+    }
 
-        let workspace_id = uuid::Uuid::now_v7().to_string();
-        let checkout = match self
-            .ports
-            .git
-            .create_worktree(WorktreeRequest {
-                project_id: thread.project_id.clone(),
-                repository_root: PathBuf::from(&project_root),
-                base_branch: default_branch.clone(),
-                thread_id: thread_id.to_owned(),
-                branch_prefix: thread.title.clone(),
-                workspace_id: workspace_id.clone(),
-            })
-            .await
-        {
-            Ok(checkout) => checkout,
-            Err(error) => {
-                return Ok(Outcome::rejected_with(thread_id, error.code, error.message));
+    pub(super) async fn finish_thread_isolate(
+        &self,
+        command_id: String,
+        plan: ThreadIsolatePlan,
+        result: Result<ThreadIsolateExecution, CoreError>,
+    ) -> Result<CommandResponse, CoreError> {
+        let execution = result?;
+        let now = plan.now;
+        let mut transaction = self.storage.begin_write().await?;
+        let (workspace, thread, setup) = match &execution {
+            ThreadIsolateExecution::Ready(data) => (&data.workspace, &data.thread, &data.setup),
+            ThreadIsolateExecution::Rejected { code, message } => {
+                let outcome = Outcome::rejected_with(&plan.thread_id, *code, message.clone());
+                return self
+                    .commit_command_outcome(&command_id, transaction, outcome, now)
+                    .await;
             }
         };
-        let workspace = Workspace {
-            workspace_id,
-            project_id: thread.project_id.clone(),
-            kind: WorkspaceKind::Worktree,
-            status: WorkspaceStatus::Active,
-            branch_name: checkout.branch_name,
-            worktree_path: checkout.worktree_path.to_string_lossy().to_string(),
-            created_at: now,
-            updated_at: now,
-            base_branch: Some(default_branch),
-            merge_conflict: None,
-        };
-        sqlx::query(
-            "INSERT INTO proj_workspaces \
-             (workspace_id, project_id, kind, status, branch_name, worktree_path, \
-              created_at, updated_at, base_branch) \
-             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
-        )
-        .bind(&workspace.workspace_id)
-        .bind(&workspace.project_id)
-        .bind(workspace.kind.as_str())
-        .bind(workspace.status.as_str())
-        .bind(&workspace.branch_name)
-        .bind(&workspace.worktree_path)
-        .bind(workspace.created_at)
-        .bind(workspace.updated_at)
-        .bind(&workspace.base_branch)
-        .execute(&mut **transaction)
-        .await?;
+        let current = load_thread(&mut transaction, &plan.thread_id).await?;
+        let turns: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM proj_turns WHERE thread_id = ?")
+            .bind(&plan.thread_id)
+            .fetch_one(&mut *transaction)
+            .await?;
+        if current.is_none() || turns > 0 {
+            transaction.rollback().await?;
+            let _ = self
+                .ports
+                .git
+                .remove_worktree(&plan.project_id, Path::new(&workspace.worktree_path), true)
+                .await;
+            return self
+                .reject_command(
+                    &command_id,
+                    &plan.thread_id,
+                    ErrorCode::InvalidState,
+                    "only a thread without turns can move into an isolated worktree".to_owned(),
+                    now,
+                )
+                .await;
+        }
+        insert_workspace(&mut transaction, workspace).await?;
         sqlx::query("UPDATE proj_threads SET workspace_id = ?, updated_at = ? WHERE thread_id = ?")
             .bind(&workspace.workspace_id)
             .bind(now)
-            .bind(thread_id)
-            .execute(&mut **transaction)
+            .bind(&plan.thread_id)
+            .execute(&mut *transaction)
             .await?;
-        thread.workspace_id = workspace.workspace_id.clone();
-        thread.updated_at = now;
-
-        let mut outcome = Outcome::accepted(thread_id);
+        let mut outcome = Outcome::accepted(&plan.thread_id);
         outcome.events.push((
             "thread_updated",
             ServerEvent::ThreadUpdated {
                 thread: thread.clone(),
             },
         ));
-        // The new checkout is announced to its threads after the commit, so the workbench learns
-        // the branch badge without refetching the project's workspace projection.
         outcome.notices.push(WorkspaceNotice {
             workspace_id: workspace.workspace_id.clone(),
             event: ServerEvent::WorkspaceUpdated {
                 workspace: workspace.clone(),
             },
         });
-        outcome.data = serde_json::to_value(&thread)?;
-        self.apply_setup_actions(
-            transaction,
-            &thread,
-            &workspace,
-            &project_root,
+        outcome.data = serde_json::to_value(thread)?;
+        apply_prepared_setup_actions(
+            &mut transaction,
+            thread,
+            workspace,
+            setup.clone(),
             &mut outcome,
             now,
         )
         .await?;
         self.outbox
             .enqueue_in_tx(
-                transaction,
+                &mut transaction,
                 "sync_pr",
-                Some(&format!("thread:{}", thread.thread_id)),
-                json!({ "thread_id": &thread.thread_id }),
+                Some(&format!("thread:{}", plan.thread_id)),
+                json!({ "thread_id": &plan.thread_id }),
                 PR_SYNC_RETRIES,
             )
             .await?;
-        Ok(outcome)
+        outcome.actions.push(Action::WatchWorkspace {
+            workspace_id: workspace.workspace_id.clone(),
+            path: PathBuf::from(&workspace.worktree_path),
+        });
+        self.commit_command_outcome(&command_id, transaction, outcome, now)
+            .await
     }
-    ///
-    /// A trusted action starts its terminal immediately and announces the update; an untrusted or
-    /// hash-changed action becomes a pending approval. Nothing here fails thread creation: a
-    /// refused or unstartable setup action is recorded as a warning activity instead.
-    pub(super) async fn apply_setup_actions(
-        &self,
-        transaction: &mut Transaction<'_, Sqlite>,
-        thread: &Thread,
-        workspace: &Workspace,
-        project_root: &str,
-        outcome: &mut Outcome,
-        now: i64,
-    ) -> Result<(), CoreError> {
-        let root = Path::new(&workspace.worktree_path);
-        let config = parse_workspace_config(&workspace_config_path(root));
-        let mut setup_actions = Vec::new();
-        for warning in &config.warnings {
-            outcome.events.push((
-                "activity",
-                ServerEvent::Activity {
-                    activity: setup_warning_activity(thread, warning, now),
+}
+
+/// A validated thread creation waiting for its external worktree or directory work.
+#[derive(Clone)]
+pub(super) struct ThreadCreatePlan {
+    pub(super) params: ThreadCreateParams,
+    pub(super) project_root: String,
+    pub(super) default_branch: String,
+    pub(super) hidden: i64,
+    pub(super) main_workspace: Option<Workspace>,
+    pub(super) use_worktree: bool,
+    pub(super) thread_id: String,
+    pub(super) title: String,
+    pub(super) thread_directory: Option<PathBuf>,
+    pub(super) now: i64,
+}
+
+/// Successful external data of one thread creation.
+pub(super) struct ThreadCreateReadyData {
+    pub(super) workspace: Option<Workspace>,
+    pub(super) setup: Option<PreparedSetupActions>,
+}
+
+/// Result of the worktree/directory work of one thread creation.
+pub(super) enum ThreadCreateExecution {
+    Ready(Box<ThreadCreateReadyData>),
+    Rejected { code: ErrorCode, message: String },
+}
+
+/// A validated thread isolation waiting for its new worktree.
+#[derive(Clone)]
+pub(super) struct ThreadIsolatePlan {
+    pub(super) thread_id: String,
+    pub(super) project_id: String,
+    pub(super) project_root: String,
+    pub(super) default_branch: String,
+    pub(super) workspace_id: String,
+    pub(super) thread: Thread,
+    pub(super) now: i64,
+}
+
+/// Successful external data of one thread isolation.
+pub(super) struct ThreadIsolateReadyData {
+    pub(super) workspace: Workspace,
+    pub(super) thread: Thread,
+    pub(super) setup: PreparedSetupActions,
+}
+
+/// Result of the worktree work of one thread isolation.
+pub(super) enum ThreadIsolateExecution {
+    Ready(Box<ThreadIsolateReadyData>),
+    Rejected { code: ErrorCode, message: String },
+}
+
+/// One setup action already evaluated against the workspace config and trust store.
+#[derive(Clone)]
+pub(super) enum PreparedSetupAction {
+    Started {
+        action_id: String,
+        commands: Vec<QuickActionCommand>,
+        pty_session_id: String,
+        running: bool,
+    },
+    Failed {
+        action_id: String,
+        commands: Vec<QuickActionCommand>,
+        message: String,
+    },
+    Pending {
+        record: ActionApprovalRecord,
+        commands: Vec<QuickActionCommand>,
+    },
+}
+
+/// Setup actions whose config, trust and terminal work already completed outside the actor.
+#[derive(Clone)]
+pub(super) struct PreparedSetupActions {
+    warnings: Vec<TrustWarning>,
+    parse_failed: bool,
+    items: Vec<PreparedSetupAction>,
+}
+
+fn created_thread(plan: &ThreadCreatePlan, workspace_id: &str, now: i64) -> Thread {
+    Thread {
+        thread_id: plan.thread_id.clone(),
+        project_id: plan.params.project_id.clone(),
+        workspace_id: workspace_id.to_owned(),
+        title: plan.title.clone(),
+        status: ThreadStatus::Idle,
+        provider: plan.params.provider.clone(),
+        provider_session_id: None,
+        model: plan.params.model.clone(),
+        reasoning_effort: plan.params.reasoning_effort.clone(),
+        permission_mode: plan.params.permission_mode,
+        interaction_mode: plan.params.interaction_mode,
+        queue_held: false,
+        last_event_seq: 0,
+        updated_at: now,
+        archived_at: None,
+        pinned_at: None,
+        forked_from_thread_id: None,
+        queued_count: 0,
+    }
+}
+
+async fn run_thread_create_external(
+    ports: Arc<RuntimePorts>,
+    trust: crate::trust::TrustStore,
+    plan: ThreadCreatePlan,
+) -> Result<ThreadCreateExecution, CoreError> {
+    if plan.hidden != 0 {
+        let directory = plan
+            .thread_directory
+            .clone()
+            .expect("a hidden thread carries its own directory");
+        return match tokio::fs::create_dir_all(&directory).await {
+            Ok(()) => Ok(ThreadCreateExecution::Ready(Box::new(
+                ThreadCreateReadyData {
+                    workspace: None,
+                    setup: None,
                 },
-            ));
+            ))),
+            Err(error) => Ok(ThreadCreateExecution::Rejected {
+                code: ErrorCode::Internal,
+                message: format!("could not create the No Project folder: {error}"),
+            }),
+        };
+    }
+    let workspace_id = uuid::Uuid::now_v7().to_string();
+    let checkout = match ports
+        .git
+        .create_worktree(WorktreeRequest {
+            project_id: plan.params.project_id.clone(),
+            repository_root: PathBuf::from(&plan.project_root),
+            base_branch: plan.default_branch.clone(),
+            thread_id: plan.thread_id.clone(),
+            branch_prefix: plan.params.title.clone(),
+            workspace_id: workspace_id.clone(),
+        })
+        .await
+    {
+        Ok(checkout) => checkout,
+        Err(error) => {
+            return Ok(ThreadCreateExecution::Rejected {
+                code: error.code,
+                message: error.message,
+            });
         }
-        if config.parse_failed {
-            push_worktree_setup_card(thread, workspace, setup_actions, now, outcome)?;
-            return Ok(());
+    };
+    let workspace = Workspace {
+        workspace_id,
+        project_id: plan.params.project_id.clone(),
+        kind: WorkspaceKind::Worktree,
+        status: WorkspaceStatus::Active,
+        branch_name: checkout.branch_name,
+        worktree_path: checkout.worktree_path.to_string_lossy().to_string(),
+        created_at: plan.now,
+        updated_at: plan.now,
+        base_branch: Some(plan.default_branch.clone()),
+        merge_conflict: None,
+    };
+    let thread = created_thread(&plan, &workspace.workspace_id, plan.now);
+    let setup = prepare_setup_actions(
+        ports,
+        trust,
+        thread,
+        workspace.clone(),
+        plan.project_root.clone(),
+        plan.now,
+    )
+    .await?;
+    Ok(ThreadCreateExecution::Ready(Box::new(
+        ThreadCreateReadyData {
+            workspace: Some(workspace),
+            setup: Some(setup),
+        },
+    )))
+}
+
+async fn run_thread_isolate_external(
+    ports: Arc<RuntimePorts>,
+    trust: crate::trust::TrustStore,
+    plan: ThreadIsolatePlan,
+) -> Result<ThreadIsolateExecution, CoreError> {
+    let checkout = match ports
+        .git
+        .create_worktree(WorktreeRequest {
+            project_id: plan.project_id.clone(),
+            repository_root: PathBuf::from(&plan.project_root),
+            base_branch: plan.default_branch.clone(),
+            thread_id: plan.thread_id.clone(),
+            branch_prefix: plan.thread.title.clone(),
+            workspace_id: plan.workspace_id.clone(),
+        })
+        .await
+    {
+        Ok(checkout) => checkout,
+        Err(error) => {
+            return Ok(ThreadIsolateExecution::Rejected {
+                code: error.code,
+                message: error.message,
+            });
         }
-        for action_id in &config.setup_action_ids {
-            let commands: Vec<QuickActionCommand> = config
-                .actions
-                .iter()
-                .filter(|command| &command.action_id == action_id)
-                .cloned()
-                .collect();
-            if commands.is_empty() {
-                continue;
-            }
-            let command_sha256 = canonical_sha256(action_id, &commands);
-            let trusted = matches!(
-                self.trust
-                    .status(Path::new(project_root), action_id, &command_sha256),
-                Ok(QuickActionTrustStatus::Trusted)
-            );
-            if trusted {
-                let request = QuickActionSpawnRequest {
-                    workspace_id: workspace.workspace_id.clone(),
-                    worktree_path: root.to_path_buf(),
-                    action_id: action_id.clone(),
-                    commands: commands.clone(),
-                };
-                match self.ports.quick_action.spawn_action(request).await {
-                    Ok(pty_session_id) => {
-                        // A terminal that is no longer running cannot be reported as a running
-                        // setup action; the card keeps its id while naming the output as gone.
-                        let running = self
-                            .ports
-                            .quick_action
-                            .has_running_pty(&workspace.workspace_id)
-                            .await
-                            .unwrap_or(false);
-                        setup_actions.push(WorktreeSetupAction {
-                            action_id: action_id.clone(),
-                            commands,
-                            status: if running {
-                                WorktreeSetupStatus::Running
-                            } else {
-                                WorktreeSetupStatus::Succeeded
-                            },
-                            pty_session_id: Some(pty_session_id),
-                            output_available: running,
-                            reason: (!running).then(|| {
-                                "the setup terminal is no longer running and its output is \
-                                 unavailable"
-                                    .to_owned()
-                            }),
-                        });
-                        outcome.events.push((
-                            "quick_actions_updated",
-                            ServerEvent::QuickActionsUpdated {
-                                workspace_id: workspace.workspace_id.clone(),
-                            },
-                        ));
-                    }
-                    Err(error) => {
-                        setup_actions.push(WorktreeSetupAction {
-                            action_id: action_id.clone(),
-                            commands,
-                            status: WorktreeSetupStatus::Failed,
-                            pty_session_id: None,
-                            output_available: false,
-                            reason: Some(error.message.clone()),
-                        });
-                        let warning = TrustWarning {
-                            action_id: action_id.clone(),
-                            message: format!(
-                                "setup action `{action_id}` could not start: {}",
-                                error.message
-                            ),
-                        };
-                        outcome.events.push((
-                            "activity",
-                            ServerEvent::Activity {
-                                activity: setup_warning_activity(thread, &warning, now),
-                            },
-                        ));
-                    }
-                }
-                continue;
-            }
-            setup_actions.push(WorktreeSetupAction {
+    };
+    let workspace = Workspace {
+        workspace_id: plan.workspace_id.clone(),
+        project_id: plan.project_id.clone(),
+        kind: WorkspaceKind::Worktree,
+        status: WorkspaceStatus::Active,
+        branch_name: checkout.branch_name,
+        worktree_path: checkout.worktree_path.to_string_lossy().to_string(),
+        created_at: plan.now,
+        updated_at: plan.now,
+        base_branch: Some(plan.default_branch.clone()),
+        merge_conflict: None,
+    };
+    let mut thread = plan.thread.clone();
+    thread.workspace_id = workspace.workspace_id.clone();
+    thread.updated_at = plan.now;
+    let setup = prepare_setup_actions(
+        ports,
+        trust,
+        thread.clone(),
+        workspace.clone(),
+        plan.project_root.clone(),
+        plan.now,
+    )
+    .await?;
+    Ok(ThreadIsolateExecution::Ready(Box::new(
+        ThreadIsolateReadyData {
+            workspace,
+            thread,
+            setup,
+        },
+    )))
+}
+
+/// Evaluate setup actions outside the actor and SQLite transaction.
+pub(super) async fn prepare_setup_actions(
+    ports: Arc<RuntimePorts>,
+    trust: crate::trust::TrustStore,
+    thread: Thread,
+    workspace: Workspace,
+    project_root: String,
+    now: i64,
+) -> Result<PreparedSetupActions, CoreError> {
+    let config_path = workspace_config_path(Path::new(&workspace.worktree_path));
+    let config = tokio::task::spawn_blocking(move || parse_workspace_config(&config_path))
+        .await
+        .map_err(|error| {
+            CoreError::InvalidState(format!("reading the workspace config failed: {error}"))
+        })?;
+    let mut prepared = PreparedSetupActions {
+        warnings: config.warnings.clone(),
+        parse_failed: config.parse_failed,
+        items: Vec::new(),
+    };
+    if config.parse_failed {
+        return Ok(prepared);
+    }
+    for action_id in &config.setup_action_ids {
+        let commands: Vec<QuickActionCommand> = config
+            .actions
+            .iter()
+            .filter(|command| &command.action_id == action_id)
+            .cloned()
+            .collect();
+        if commands.is_empty() {
+            continue;
+        }
+        let command_sha256 = canonical_sha256(action_id, &commands);
+        let trusted = matches!(
+            trust.status(Path::new(&project_root), action_id, &command_sha256),
+            Ok(QuickActionTrustStatus::Trusted)
+        );
+        if trusted {
+            let request = QuickActionSpawnRequest {
+                workspace_id: workspace.workspace_id.clone(),
+                worktree_path: Path::new(&workspace.worktree_path).to_path_buf(),
                 action_id: action_id.clone(),
                 commands: commands.clone(),
-                status: WorktreeSetupStatus::PendingApproval,
-                pty_session_id: None,
-                output_available: false,
-                reason: None,
-            });
-            let record = ActionApprovalRecord {
-                approval_id: uuid::Uuid::now_v7().to_string(),
-                project_id: thread.project_id.clone(),
-                workspace_id: workspace.workspace_id.clone(),
-                thread_id: Some(thread.thread_id.clone()),
-                action_id: action_id.clone(),
-                canonical_commands_json: serde_json::to_string(&commands)?,
-                command_sha256,
-                status: ActionApprovalStatus::Pending,
-                outcome: None,
-                created_at: now,
-                resolved_at: None,
             };
-            insert_action_approval(transaction, &record).await?;
-            outcome.events.push((
-                "action_approval_requested",
-                ServerEvent::ActionApprovalRequested {
-                    approval: action_approval_to_wire(&record)?,
-                    workspace_id: workspace.workspace_id.clone(),
-                    pty_session_id: None,
-                },
-            ));
+            match ports.quick_action.spawn_action(request).await {
+                Ok(pty_session_id) => {
+                    let running = ports
+                        .quick_action
+                        .has_running_pty(&workspace.workspace_id)
+                        .await
+                        .unwrap_or(false);
+                    prepared.items.push(PreparedSetupAction::Started {
+                        action_id: action_id.clone(),
+                        commands,
+                        pty_session_id,
+                        running,
+                    });
+                }
+                Err(error) => prepared.items.push(PreparedSetupAction::Failed {
+                    action_id: action_id.clone(),
+                    commands,
+                    message: error.message,
+                }),
+            }
+            continue;
         }
-        push_worktree_setup_card(thread, workspace, setup_actions, now, outcome)?;
-        Ok(())
+        let record = ActionApprovalRecord {
+            approval_id: uuid::Uuid::now_v7().to_string(),
+            project_id: thread.project_id.clone(),
+            workspace_id: workspace.workspace_id.clone(),
+            thread_id: Some(thread.thread_id.clone()),
+            action_id: action_id.clone(),
+            canonical_commands_json: serde_json::to_string(&commands)?,
+            command_sha256,
+            status: ActionApprovalStatus::Pending,
+            outcome: None,
+            created_at: now,
+            resolved_at: None,
+        };
+        prepared
+            .items
+            .push(PreparedSetupAction::Pending { record, commands });
     }
+    Ok(prepared)
+}
+
+/// Apply already-prepared setup actions inside the thread creation transaction.
+pub(super) async fn apply_prepared_setup_actions(
+    transaction: &mut Transaction<'_, Sqlite>,
+    thread: &Thread,
+    workspace: &Workspace,
+    prepared: PreparedSetupActions,
+    outcome: &mut Outcome,
+    now: i64,
+) -> Result<(), CoreError> {
+    for warning in &prepared.warnings {
+        outcome.events.push((
+            "activity",
+            ServerEvent::Activity {
+                activity: setup_warning_activity(thread, warning, now),
+            },
+        ));
+    }
+    if prepared.parse_failed {
+        push_worktree_setup_card(thread, workspace, Vec::new(), now, outcome)?;
+        return Ok(());
+    }
+    let mut setup_actions = Vec::new();
+    for item in prepared.items {
+        match item {
+            PreparedSetupAction::Started {
+                action_id,
+                commands,
+                pty_session_id,
+                running,
+            } => {
+                setup_actions.push(WorktreeSetupAction {
+                    action_id,
+                    commands,
+                    status: if running {
+                        WorktreeSetupStatus::Running
+                    } else {
+                        WorktreeSetupStatus::Succeeded
+                    },
+                    pty_session_id: Some(pty_session_id),
+                    output_available: running,
+                    reason: (!running).then(|| {
+                        "the setup terminal is no longer running and its output is \
+                         unavailable"
+                            .to_owned()
+                    }),
+                });
+                outcome.events.push((
+                    "quick_actions_updated",
+                    ServerEvent::QuickActionsUpdated {
+                        workspace_id: workspace.workspace_id.clone(),
+                    },
+                ));
+            }
+            PreparedSetupAction::Failed {
+                action_id,
+                commands,
+                message,
+            } => {
+                setup_actions.push(WorktreeSetupAction {
+                    action_id: action_id.clone(),
+                    commands,
+                    status: WorktreeSetupStatus::Failed,
+                    pty_session_id: None,
+                    output_available: false,
+                    reason: Some(message.clone()),
+                });
+                let warning = TrustWarning {
+                    action_id: action_id.clone(),
+                    message: format!("setup action `{action_id}` could not start: {message}"),
+                };
+                outcome.events.push((
+                    "activity",
+                    ServerEvent::Activity {
+                        activity: setup_warning_activity(thread, &warning, now),
+                    },
+                ));
+            }
+            PreparedSetupAction::Pending { record, commands } => {
+                setup_actions.push(WorktreeSetupAction {
+                    action_id: record.action_id.clone(),
+                    commands,
+                    status: WorktreeSetupStatus::PendingApproval,
+                    pty_session_id: None,
+                    output_available: false,
+                    reason: None,
+                });
+                insert_action_approval(transaction, &record).await?;
+                outcome.events.push((
+                    "action_approval_requested",
+                    ServerEvent::ActionApprovalRequested {
+                        approval: action_approval_to_wire(&record)?,
+                        workspace_id: workspace.workspace_id.clone(),
+                        pty_session_id: None,
+                    },
+                ));
+            }
+        }
+    }
+    push_worktree_setup_card(thread, workspace, setup_actions, now, outcome)?;
+    Ok(())
 }

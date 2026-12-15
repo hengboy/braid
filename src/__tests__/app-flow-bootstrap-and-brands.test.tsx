@@ -180,7 +180,7 @@ describe("desktop bootstrap and per-host event isolation", () => {
     await Promise.resolve();
     expect(
       applySnapshot.mock.calls.filter(
-        ([hostId, threadId]: [string, string, unknown]) =>
+        ([hostId, threadId]: [string, string, ...unknown[]]) =>
           hostId === "local-host" && threadId === "local-thread",
       ),
     ).toHaveLength(1);

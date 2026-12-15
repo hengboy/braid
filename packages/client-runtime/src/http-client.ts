@@ -48,6 +48,14 @@ import { isRecord } from "./record";
 
 export type FetchLike = (url: string, init?: RequestInit) => Promise<Response>;
 
+/** Optional pagination of one thread's turn listing. */
+export type TurnsQuery = {
+  /** Only turns with an ordinal strictly older than this value. */
+  before_ordinal?: number;
+  /** Maximum number of newest turns in the page. */
+  limit?: number;
+};
+
 /** Query parameters accepted by the paginated diff endpoint. */
 export type DiffQueryParams = {
   workspace_id?: string;
@@ -498,10 +506,14 @@ export class HttpClient {
     return response.threads;
   }
 
-  async listTurns(threadId: string): Promise<Turn[]> {
+  async listTurns(threadId: string, query: TurnsQuery = {}): Promise<Turn[]> {
+    const params = {
+      before_ordinal: query.before_ordinal,
+      limit: query.limit,
+    };
     const response = await this.send<{ turns: Turn[] }>(
       "GET",
-      `/api/threads/${encodeURIComponent(threadId)}/turns`,
+      `/api/threads/${encodeURIComponent(threadId)}/turns${queryString(params)}`,
     );
     return response.turns;
   }

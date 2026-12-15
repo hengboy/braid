@@ -54,6 +54,8 @@ pub struct ServerCollaborators {
     pub max_attachment_bytes: u64,
     /// Peer-host registry, present only on a host that may administer the federation.
     pub host_registry: Option<Arc<HostRegistry>>,
+    /// Peer host names or IP literals exempt from pairing redemption SSRF blocking.
+    pub pairing_allowed_hosts: Vec<String>,
     /// Roots the sandboxed directory listing may read.
     pub allowed_project_roots: Vec<PathBuf>,
     /// Directory newly initialized local projects are created under, when one is resolvable.
@@ -84,6 +86,7 @@ impl Default for ServerCollaborators {
             trust_store_path: default_data_dir().join("trusted_actions.json"),
             max_attachment_bytes: DEFAULT_MAX_ATTACHMENT_BYTES,
             host_registry: None,
+            pairing_allowed_hosts: Vec::new(),
             allowed_project_roots: Vec::new(),
             default_projects_dir: None,
             data_dir: default_data_dir(),
@@ -126,6 +129,8 @@ pub struct ServerState {
     pub max_attachment_bytes: u64,
     /// Peer-host registry, absent when this host does not administer the federation.
     pub host_registry: Option<Arc<HostRegistry>>,
+    /// Peer host names or IP literals exempt from pairing redemption SSRF blocking.
+    pub pairing_allowed_hosts: Vec<String>,
     /// Roots the sandboxed directory listing may read.
     pub allowed_project_roots: Vec<PathBuf>,
     /// Directory newly initialized local projects are created under, when one is resolvable.
@@ -146,6 +151,8 @@ pub struct ServerState {
     sessions: AtomicU64,
     /// Digests of pairing codes this listener already burned, newest last.
     recently_redeemed: Mutex<VecDeque<[u8; 32]>>,
+    /// Per-source throttle for failed terminal session attaches and deletes.
+    pub(crate) pty_attach_throttle: crate::ws_pty::AttachThrottle,
 }
 
 impl ServerState {
@@ -206,6 +213,7 @@ impl ServerState {
             trust_store_path: collaborators.trust_store_path,
             max_attachment_bytes: collaborators.max_attachment_bytes,
             host_registry: collaborators.host_registry,
+            pairing_allowed_hosts: collaborators.pairing_allowed_hosts,
             allowed_project_roots: collaborators.allowed_project_roots,
             default_projects_dir: collaborators.default_projects_dir,
             data_dir: collaborators.data_dir,
@@ -216,6 +224,7 @@ impl ServerState {
             provider_maintenance: collaborators.provider_maintenance,
             sessions: AtomicU64::new(0),
             recently_redeemed: Mutex::new(VecDeque::new()),
+            pty_attach_throttle: crate::ws_pty::AttachThrottle::default(),
         })
     }
 

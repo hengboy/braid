@@ -124,4 +124,34 @@ describe("event batcher", () => {
     batcher.dispose();
     unsubscribe();
   });
+
+  it("applies 50 streamed deltas in one batch with one notification and bounded merging", () => {
+    vi.useFakeTimers();
+    const store = createBraidStore();
+    let notifications = 0;
+    let stateBuilds = 0;
+    const unsubscribe = store.subscribe(() => {
+      notifications += 1;
+      stateBuilds += 1;
+    });
+    const batcher = createEventBatcher((batch) => {
+      store.applyEvents("hostA", batch);
+    });
+    const frames = Array.from({ length: 50 }, (_, index) =>
+      textDelta(index + 1, `${index + 1},`),
+    );
+    for (const frame of frames) {
+      batcher.push(frame);
+    }
+    expect(notifications).toBe(0);
+    expect(stateBuilds).toBe(0);
+    vi.advanceTimersByTime(EVENT_BATCH_WINDOW_MS);
+    expect(notifications).toBe(1);
+    expect(stateBuilds).toBe(1);
+    const hot = store.getState().hosts.hostA?.hotByThread.t1;
+    expect(hot?.delta_seq).toBe(50);
+    expect(hot?.text).toBe(frames.map((_, index) => `${index + 1},`).join(""));
+    batcher.dispose();
+    unsubscribe();
+  });
 });

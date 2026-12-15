@@ -37,6 +37,9 @@ const MIN_RECENT_THREADS: i64 = 1;
 /// Largest row count the recent-thread listing will read.
 const MAX_RECENT_THREADS: i64 = 20;
 
+/// Largest row count one turn listing page will read.
+const MAX_TURNS_PAGE: i64 = 200;
+
 /// List every registered project.
 pub(crate) async fn list_projects(
     State(state): State<Arc<ServerState>>,
@@ -366,10 +369,37 @@ fn is_project_identifier(value: &str) -> bool {
 }
 
 /// List the turns of one thread.
+///
+/// Without query parameters the complete ascending history is returned, preserving the legacy
+/// behavior. `limit` keeps the newest turns in the page (clamped to `1..=200`); `before_ordinal`
+/// restricts the page to turns older than the given ordinal so a client can walk backward through
+/// history. Both may be combined for older-page reads.
 pub(crate) async fn list_turns(
     State(state): State<Arc<ServerState>>,
     Path(thread_id): Path<String>,
+    Query(params): Query<HashMap<String, String>>,
 ) -> Result<Json<TurnsResponse>, ApiError> {
-    let turns = state.storage.list_turns(&thread_id).await?;
+    let before_ordinal = match params.get("before_ordinal") {
+        None => None,
+        Some(raw) => Some(raw.trim().parse::<i64>().map_err(|_| {
+            ApiError::bad_request(
+                ErrorCode::ValidationFailed,
+                "before_ordinal must be an integer",
+            )
+        })?),
+    };
+    let limit = match params.get("limit") {
+        None => None,
+        Some(raw) => {
+            let parsed = raw.trim().parse::<i64>().map_err(|_| {
+                ApiError::bad_request(ErrorCode::ValidationFailed, "limit must be an integer")
+            })?;
+            Some(parsed.clamp(1, MAX_TURNS_PAGE) as u32)
+        }
+    };
+    let turns = state
+        .storage
+        .list_turns_page(&thread_id, before_ordinal, limit)
+        .await?;
     Ok(Json(TurnsResponse { turns }))
 }

@@ -2056,3 +2056,57 @@ async fn cancelling_a_turn_closes_its_nonterminal_subagent_runs() {
     );
     rig.handle.shutdown().await;
 }
+
+// WP-2: a failed turn seals only the spilled prefix, excluding the retained trailing window.
+#[tokio::test]
+async fn failed_overflow_turn_persists_prefix_digest_without_tail() {
+    const KIB: usize = 1024;
+    let original = format!(
+        "{}{}",
+        "x".repeat(4 * KIB * KIB + 8 * KIB),
+        "FAILED-TAIL-MARKER"
+    );
+    let script = MockTurnScript {
+        events: vec![NormalizedAgentEvent::TextDelta {
+            text: original.clone(),
+            segment_id: None,
+        }],
+        fail: Some(("provider_error".to_owned(), "boom".to_owned())),
+        ..Default::default()
+    };
+    let rig = Rig::new(caps(true, true, true), Some(script)).await;
+    let submitted = rig.send("fail-overflow", "hello").await;
+    assert_eq!(submitted.status, CommandStatus::Accepted);
+    let turn_id = submitted.data["turn_id"]
+        .as_str()
+        .expect("turn id")
+        .to_owned();
+    assert!(
+        rig.status(&turn_id, TurnStatus::Failed).await,
+        "the overflow turn must fail deterministically"
+    );
+    let persisted = rig
+        .storage
+        .get_turn(&turn_id)
+        .await
+        .expect("turn lookup")
+        .expect("turn exists");
+    let trailing = persisted
+        .assistant_message
+        .as_deref()
+        .expect("failed overflow turn keeps the trailing window");
+    assert!(trailing.len() <= 64 * KIB);
+    assert!(original.ends_with(trailing));
+    let digest = persisted
+        .assistant_blob_sha256
+        .as_deref()
+        .expect("failed overflow turn seals its spilled prefix");
+    let store = BlobStore::new(rig._dir.path().join("blobs"));
+    let stored = store.get(digest).await.expect("prefix blob readable");
+    let prefix = &original.as_bytes()[..original.len() - trailing.len()];
+    assert_eq!(
+        stored, prefix,
+        "failed digest addresses the prefix only and never includes the tail window"
+    );
+    rig.handle.shutdown().await;
+}

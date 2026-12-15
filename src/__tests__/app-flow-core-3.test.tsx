@@ -3,7 +3,13 @@ import type {
   ToolCallProgress,
   TurnHotSnapshot,
 } from "@braid/protocol-ts";
-import { act, screen, waitFor, within } from "@testing-library/react";
+import {
+  act,
+  fireEvent,
+  screen,
+  waitFor,
+  within,
+} from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { beforeEach, describe, expect, it } from "vitest";
 import {
@@ -1050,6 +1056,164 @@ describe("Braid workbench app flow — part 3", () => {
         permission_mode: "auto_accept_edits",
       }),
     );
+  });
+
+  it("loads older turns when the timeline nears the top", async () => {
+    const client = createFakeClient();
+    client.store.setHostDescriptor(client.hostId, hostDescriptor());
+    const seeded = thread({
+      thread_id: "thread-older",
+      title: "Older history",
+      status: "idle",
+    });
+    const windowTurns = Array.from({ length: 4 }, (_, index) =>
+      persistedTurn({
+        thread_id: "thread-older",
+        turn_id: `turn-${index + 21}`,
+        ordinal: index + 21,
+        created_at: index + 21,
+        user_message: {
+          text: `window prompt ${index + 21}`,
+          attachments: [],
+        },
+      }),
+    );
+    client.store.setProjects(client.hostId, [project()]);
+    client.store.setThreads(client.hostId, "proj-1", [seeded]);
+    client.store.applySnapshot(client.hostId, seeded.thread_id, {
+      thread: seeded,
+      turns: windowTurns,
+      queued_turns: [],
+      approvals: [],
+      action_approvals: [],
+      attachments: [],
+      subagents: [],
+      background_tasks: [],
+      activities: [],
+      replay_truncated: false,
+      turns_truncated: true,
+      oldest_turn_ordinal: 21,
+      committed_seq: 2,
+      hot: null,
+    });
+    client.http.listThreads.mockResolvedValue([seeded]);
+    const olderTurns = Array.from({ length: 2 }, (_, index) =>
+      persistedTurn({
+        thread_id: "thread-older",
+        turn_id: `turn-${index + 1}`,
+        ordinal: index + 1,
+        created_at: index + 1,
+        user_message: { text: `older prompt ${index + 1}`, attachments: [] },
+      }),
+    );
+    client.http.listTurns.mockResolvedValue(olderTurns);
+
+    renderApp(client);
+    await openThread("Older history");
+    expect(await screen.findByText("window prompt 21")).toBeInTheDocument();
+    const timeline = screen.getByTestId("virtual-timeline-scroll");
+    Object.defineProperty(timeline, "scrollHeight", {
+      configurable: true,
+      value: 1000,
+    });
+    Object.defineProperty(timeline, "clientHeight", {
+      configurable: true,
+      value: 300,
+    });
+    await act(async () => {
+      timeline.scrollTop = 10;
+      fireEvent.scroll(timeline);
+    });
+    await waitFor(() =>
+      expect(client.http.listTurns).toHaveBeenCalledWith("thread-older", {
+        before_ordinal: 21,
+        limit: 80,
+      }),
+    );
+    expect(await screen.findByText("older prompt 1")).toBeInTheDocument();
+  });
+
+  it("renders a cached thread immediately while its background subscription is pending", async () => {
+    const user = userEvent.setup();
+    const client = createFakeClient();
+    client.store.setHostDescriptor(client.hostId, hostDescriptor());
+    const alpha = thread({
+      thread_id: "thread-alpha",
+      title: "Alpha cached",
+      status: "idle",
+      updated_at: 20,
+    });
+    const beta = thread({
+      thread_id: "thread-beta",
+      title: "Beta cached",
+      status: "idle",
+      updated_at: 10,
+    });
+    client.store.setProjects(client.hostId, [project()]);
+    client.store.setThreads(client.hostId, "proj-1", [alpha, beta]);
+    client.store.applySnapshot(client.hostId, alpha.thread_id, {
+      thread: alpha,
+      turns: [
+        persistedTurn({
+          thread_id: "thread-alpha",
+          turn_id: "turn-alpha",
+          ordinal: 1,
+          user_message: { text: "cached alpha prompt", attachments: [] },
+        }),
+      ],
+      queued_turns: [],
+      approvals: [],
+      action_approvals: [],
+      attachments: [],
+      subagents: [],
+      background_tasks: [],
+      activities: [],
+      replay_truncated: false,
+      turns_truncated: false,
+      committed_seq: 1,
+      hot: null,
+    });
+    client.store.applySnapshot(client.hostId, beta.thread_id, {
+      thread: beta,
+      turns: [
+        persistedTurn({
+          thread_id: "thread-beta",
+          turn_id: "turn-beta",
+          ordinal: 1,
+          user_message: { text: "cached beta prompt", attachments: [] },
+        }),
+      ],
+      queued_turns: [],
+      approvals: [],
+      action_approvals: [],
+      attachments: [],
+      subagents: [],
+      background_tasks: [],
+      activities: [],
+      replay_truncated: false,
+      turns_truncated: false,
+      committed_seq: 1,
+      hot: null,
+    });
+    client.http.listThreads.mockResolvedValue([alpha, beta]);
+
+    renderApp(client);
+    await openThread("Alpha cached");
+    await openThread("Beta cached");
+    expect(await screen.findByText("cached beta prompt")).toBeInTheDocument();
+
+    // The background repair of the cached thread never resolves, so only the
+    // retained store slices can paint it.
+    client.subscribeThread.mockImplementation(
+      () => new Promise(() => undefined),
+    );
+    await user.click(
+      await screen.findByRole("button", { name: "Alpha cached" }),
+    );
+    expect(await screen.findByText("cached alpha prompt")).toBeInTheDocument();
+    expect(
+      client.store.getState().hosts[client.hostId]?.recentThreadIds.at(-1),
+    ).toBe("thread-alpha");
   });
 
   it("defaults follow-up behavior to queue", () => {

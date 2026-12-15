@@ -2495,3 +2495,237 @@ async fn b1_finish_skips_the_commit_when_the_tree_is_clean() {
     assert_eq!(result.workspace.status, WorkspaceStatus::Cleaned);
     rig.handle.shutdown().await;
 }
+
+// WP-3: a shared main workspace keeps its watcher while another unarchived thread still needs it,
+// and unarchiving restores the watch after the last thread released it.
+#[tokio::test]
+async fn b1_shared_main_workspace_archive_keeps_watcher_for_other_thread() {
+    let rig = PortsRig::new(caps(true, true, true), None).await;
+    let thread_b = "thread-main-b";
+    add_thread(&rig.storage, &rig.pid, &rig.main_ws, thread_b).await;
+
+    let archived_a = rig
+        .submit(
+            "shared-archive-a",
+            Command::ThreadArchive {
+                thread_id: rig.tid.clone(),
+            },
+        )
+        .await;
+    assert_eq!(archived_a.status, CommandStatus::Accepted, "{archived_a:?}");
+    assert!(
+        !rig.ports.calls().unwatched.contains(&rig.main_ws),
+        "archiving A must not unwatch the shared main workspace B still uses"
+    );
+
+    let mut subscription_b = rig
+        .handle
+        .bus()
+        .open_subscription(&rig.storage, thread_b, 0)
+        .await
+        .expect("subscribe B");
+    rig.handle
+        .bus()
+        .publish_workspace_files_changed(&rig.main_ws, &[thread_b.to_owned()]);
+    let envelope = recv_event(&mut subscription_b.rx, |event| {
+        matches!(event.event, ServerEvent::WorkspaceFilesChanged { .. })
+    })
+    .await;
+    assert!(
+        matches!(&envelope.event, ServerEvent::WorkspaceFilesChanged { workspace_id }
+            if workspace_id == &rig.main_ws),
+        "B must keep receiving workspace changes after A was archived"
+    );
+
+    let archived_b = rig
+        .submit(
+            "shared-archive-b",
+            Command::ThreadArchive {
+                thread_id: thread_b.to_owned(),
+            },
+        )
+        .await;
+    assert_eq!(archived_b.status, CommandStatus::Accepted, "{archived_b:?}");
+    assert!(
+        rig.ports.calls().unwatched.contains(&rig.main_ws),
+        "the last archived thread releases the shared workspace watcher"
+    );
+
+    let watched_before = rig
+        .ports
+        .calls()
+        .watched
+        .iter()
+        .filter(|(workspace_id, _)| workspace_id == &rig.main_ws)
+        .count();
+    let unarchived_a = rig
+        .submit(
+            "shared-unarchive-a",
+            Command::ThreadUnarchive {
+                thread_id: rig.tid.clone(),
+            },
+        )
+        .await;
+    assert_eq!(
+        unarchived_a.status,
+        CommandStatus::Accepted,
+        "{unarchived_a:?}"
+    );
+    assert!(
+        rig.ports
+            .calls()
+            .watched
+            .iter()
+            .filter(|(workspace_id, _)| workspace_id == &rig.main_ws)
+            .count()
+            > watched_before,
+        "unarchiving A restores the shared workspace watcher"
+    );
+    rig.handle.shutdown().await;
+}
+
+// WP-1b: slow fake Git worktree/merge work must not hold the actor, writer or query path.
+#[tokio::test]
+async fn b1_slow_git_worktree_and_merge_leave_control_and_queries_responsive() {
+    let rig = PortsRig::new(caps(true, true, true), None).await;
+    rig.ports.set_git_delay_ms(600);
+    let other_tid = "thread-slow-other";
+    add_thread(&rig.storage, &rig.pid, &rig.main_ws, other_tid).await;
+    add_approval(&rig.storage, "slow-action-approval", &rig.pid, &rig.main_ws).await;
+
+    let slow_create = {
+        let handle = rig.handle.clone();
+        let project_id = rig.pid.clone();
+        tokio::spawn(async move {
+            handle
+                .submit(envelope(
+                    "slow-worktree-create",
+                    Command::ThreadCreate(ThreadCreateParams {
+                        project_id,
+                        title: "slow checkout".to_owned(),
+                        provider: "codex".to_owned(),
+                        model: "model-a".to_owned(),
+                        reasoning_effort: None,
+                        permission_mode: PermissionMode::Supervised,
+                        interaction_mode: InteractionMode::Normal,
+                        workspace_mode: Some(WorkspaceMode::Worktree),
+                    }),
+                ))
+                .await
+        })
+    };
+    tokio::time::sleep(Duration::from_millis(40)).await;
+
+    let started = std::time::Instant::now();
+    let (renamed, approved, subscribed, messaged) =
+        tokio::time::timeout(Duration::from_millis(100), async {
+            tokio::join!(
+                rig.handle.submit(envelope(
+                    "slow-worktree-rename",
+                    Command::ThreadRename {
+                        thread_id: rig.tid.clone(),
+                        title: "Renamed during checkout".to_owned(),
+                    },
+                )),
+                rig.handle.submit(envelope(
+                    "slow-worktree-approval",
+                    Command::ActionApprovalRespond {
+                        approval_id: "slow-action-approval".to_owned(),
+                        outcome: braid_protocol::domain::ActionApprovalOutcome::AllowOnce,
+                    },
+                )),
+                rig.handle.subscribe_thread(&rig.tid, 0),
+                rig.handle.submit(envelope(
+                    "slow-worktree-message",
+                    message(
+                        other_tid,
+                        "stream during checkout",
+                        DispatchMode::StartImmediately,
+                        DeliveryIntent::Auto,
+                        None,
+                        None,
+                        None,
+                    ),
+                )),
+            )
+        })
+        .await
+        .expect("control, streaming start and query must not wait for the worktree call");
+    assert!(
+        started.elapsed() < Duration::from_millis(100),
+        "slow worktree I/O held the actor: {:?}",
+        started.elapsed()
+    );
+    assert_eq!(renamed.expect("rename").status, CommandStatus::Accepted);
+    assert_eq!(approved.expect("approval").status, CommandStatus::Accepted);
+    assert!(subscribed.is_ok(), "query path must stay available");
+    assert_eq!(messaged.expect("message").status, CommandStatus::Accepted);
+    assert!(
+        wait_until({
+            let provider = rig.provider.clone();
+            move || {
+                let provider = provider.clone();
+                async move { provider.start_calls() >= 1 }
+            }
+        })
+        .await,
+        "a provider turn must start streaming while the slow worktree call is still running"
+    );
+    let created = slow_create
+        .await
+        .expect("slow create task")
+        .expect("slow create response");
+    assert_eq!(created.status, CommandStatus::Accepted, "{created:?}");
+
+    let slow_merge = {
+        let handle = rig.handle.clone();
+        let project_id = rig.pid.clone();
+        let workspace_id = rig.wt_ws.clone();
+        tokio::spawn(async move {
+            handle
+                .submit(envelope(
+                    "slow-workspace-merge",
+                    Command::WorkspaceMerge {
+                        project_id,
+                        workspace_id,
+                        merge_target_branch: Some("release".to_owned()),
+                    },
+                ))
+                .await
+        })
+    };
+    tokio::time::sleep(Duration::from_millis(40)).await;
+
+    let merge_started = std::time::Instant::now();
+    let (renamed_again, subscribed_again) =
+        tokio::time::timeout(Duration::from_millis(100), async {
+            tokio::join!(
+                rig.handle.submit(envelope(
+                    "slow-merge-rename",
+                    Command::ThreadRename {
+                        thread_id: rig.tid.clone(),
+                        title: "Renamed during merge".to_owned(),
+                    },
+                )),
+                rig.handle.subscribe_thread(&rig.tid, 0),
+            )
+        })
+        .await
+        .expect("control and query must not wait for the merge call");
+    assert!(
+        merge_started.elapsed() < Duration::from_millis(100),
+        "slow merge I/O held the actor: {:?}",
+        merge_started.elapsed()
+    );
+    assert_eq!(
+        renamed_again.expect("rename").status,
+        CommandStatus::Accepted
+    );
+    assert!(subscribed_again.is_ok());
+    let merged = slow_merge
+        .await
+        .expect("slow merge task")
+        .expect("slow merge response");
+    assert_eq!(merged.status, CommandStatus::Accepted, "{merged:?}");
+    rig.handle.shutdown().await;
+}

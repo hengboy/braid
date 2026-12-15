@@ -423,6 +423,7 @@ async fn start_host(
     let allowed_project_roots = config.allowed_project_roots.clone();
     let worktrees_directory = config.worktrees_directory.clone();
     let default_projects_dir = config.projects_directory.clone();
+    let pairing_allowed_hosts = config.pairing_allowed_hosts.clone();
     let lightweight_generation_timeout =
         Duration::from_secs(config.lightweight_generation_timeout_secs);
 
@@ -479,6 +480,7 @@ async fn start_host(
         allow_non_loopback: false,
         pairing_required: false,
         host_kind: HostKind::LocalEmbedded,
+        ws_delta_coalesce_ms: braid_server::config::DEFAULT_WS_DELTA_COALESCE_MS,
     };
     let host_id = identity.host_id.clone();
     // Only the embedded desktop host administers the federation, so its peer registry is always
@@ -503,6 +505,7 @@ async fn start_host(
             trust_store_path,
             max_attachment_bytes,
             host_registry: Some(host_registry),
+            pairing_allowed_hosts,
             allowed_project_roots: allowed_project_roots.clone(),
             default_projects_dir: default_projects_dir.clone(),
             data_dir: data_dir.clone(),

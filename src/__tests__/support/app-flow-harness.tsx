@@ -736,6 +736,7 @@ function seedThread(
     background_tasks: extra.backgroundTasks ?? [],
     activities: [],
     replay_truncated: false,
+    turns_truncated: false,
   });
   return seeded;
 }
@@ -1014,6 +1015,7 @@ function snapshotFor(
     background_tasks: [],
     activities: [],
     replay_truncated: false,
+    turns_truncated: false,
   };
 }
 

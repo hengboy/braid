@@ -12,6 +12,37 @@ pub(super) struct BufferedOutputs {
     pub(super) items: Vec<TurnItem>,
 }
 
+/// Sealed terminal outputs plus any blob seal failures that must be recorded as an activity.
+#[derive(Default)]
+pub(super) struct PreparedTerminalOutputs {
+    pub(super) outputs: BufferedOutputs,
+    pub(super) seal_failures: Vec<String>,
+}
+
+/// Timeline activity warning that a terminal output blob could not be sealed.
+///
+/// The turn still commits its retained text window and tool evidence; only the addressable full
+/// output is lost, so the failure is surfaced as a system card rather than discarding the turn.
+pub(super) fn blob_seal_failed_activity(
+    thread_id: &str,
+    turn_id: &str,
+    failures: &[String],
+    now: i64,
+) -> Activity {
+    Activity {
+        activity_id: uuid::Uuid::now_v7().to_string(),
+        thread_id: thread_id.to_owned(),
+        turn_id: Some(turn_id.to_owned()),
+        kind: ActivityKind::System,
+        summary: "Output blob seal failed (blob_seal_failed)".to_owned(),
+        payload: json!({
+            "error_code": "blob_seal_failed",
+            "message": failures.join("; "),
+        }),
+        created_at: now,
+    }
+}
+
 pub(super) fn non_empty(text: &str) -> Option<String> {
     (!text.is_empty()).then(|| text.to_owned())
 }
@@ -74,6 +105,61 @@ pub(super) async fn load_workspace(
         .fetch_optional(&mut **transaction)
         .await?;
     row.as_ref().map(workspace_from_row).transpose()
+}
+
+/// Watch action for a workspace that a visible, unarchived thread still needs.
+pub(super) async fn workspace_watch_action(
+    transaction: &mut Transaction<'_, Sqlite>,
+    workspace_id: &str,
+) -> Result<Option<Action>, CoreError> {
+    let Some(workspace) = load_workspace(transaction, workspace_id).await? else {
+        return Ok(None);
+    };
+    if workspace.status != WorkspaceStatus::Active {
+        return Ok(None);
+    }
+    let hidden: i64 = sqlx::query_scalar("SELECT hidden FROM proj_projects WHERE project_id = ?")
+        .bind(&workspace.project_id)
+        .fetch_optional(&mut **transaction)
+        .await?
+        .unwrap_or(0);
+    if hidden != 0 {
+        return Ok(None);
+    }
+    Ok(Some(Action::WatchWorkspace {
+        workspace_id: workspace.workspace_id,
+        path: PathBuf::from(workspace.worktree_path),
+    }))
+}
+
+/// Unwatch action for a workspace no unarchived thread of it still needs.
+pub(super) async fn workspace_unwatch_if_unused(
+    transaction: &mut Transaction<'_, Sqlite>,
+    workspace_id: &str,
+) -> Result<Option<Action>, CoreError> {
+    let remaining: i64 = sqlx::query_scalar(
+        "SELECT COUNT(*) FROM proj_threads WHERE workspace_id = ? AND archived_at IS NULL",
+    )
+    .bind(workspace_id)
+    .fetch_one(&mut **transaction)
+    .await?;
+    if remaining > 0 {
+        return Ok(None);
+    }
+    let Some(workspace) = load_workspace(transaction, workspace_id).await? else {
+        return Ok(None);
+    };
+    let hidden: i64 = sqlx::query_scalar("SELECT hidden FROM proj_projects WHERE project_id = ?")
+        .bind(&workspace.project_id)
+        .fetch_optional(&mut **transaction)
+        .await?
+        .unwrap_or(0);
+    if hidden != 0 {
+        return Ok(None);
+    }
+    Ok(Some(Action::UnwatchWorkspace {
+        workspace_id: workspace_id.to_owned(),
+    }))
 }
 
 /// Whether a workspace still accepts mutations.
@@ -940,21 +1026,6 @@ pub(super) async fn project_has_active_turns(
     )
     .bind(project_id)
     .fetch_one(&mut **transaction)
-    .await?;
-    Ok(count > 0)
-}
-
-/// Read-pool variant of [`project_has_active_turns`] for the pre-transaction session cleanup.
-pub(super) async fn project_has_active_turns_read(
-    pool: &SqlitePool,
-    project_id: &str,
-) -> Result<bool, CoreError> {
-    let count = sqlx::query_scalar::<_, i64>(
-        "SELECT COUNT(*) FROM proj_turns t JOIN proj_threads th ON t.thread_id = th.thread_id \
-         WHERE th.project_id = ? AND t.status IN ('queued', 'preparing', 'running', 'waiting_approval')",
-    )
-    .bind(project_id)
-    .fetch_one(pool)
     .await?;
     Ok(count > 0)
 }

@@ -26,6 +26,7 @@ use braid_core::ports::{
     AdapterError, NormalizedAgentEvent, ProviderAdapter, SteerAck, SteerInput, TurnContext,
     TurnHandle, UserInputAnswers,
 };
+use braid_core::redaction::redact;
 use braid_protocol::domain::{
     ApprovalDecision, ApprovalKind, ApprovalRequest, BackgroundTaskStatus, PermissionMode,
     SubagentCapabilities, SubagentItemKind, SubagentStatus, TurnUsage,
@@ -59,6 +60,22 @@ const ATTACHED_URL_ENV: &str = "OPENCODE_SERVER_URL";
 /// Environment variable holding that server's password.
 const PASSWORD_ENV: &str = "OPENCODE_SERVER_PASSWORD";
 
+/// Maximum UTF-8 byte length of a provider-supplied message emitted by this adapter.
+const MAX_PROVIDER_MESSAGE_BYTES: usize = 4 * 1024;
+
+/// Masks credentials and bounds the length of a provider-supplied message before it is emitted.
+fn sanitize_provider_message(message: &str) -> String {
+    let redacted = redact(message);
+    if redacted.len() <= MAX_PROVIDER_MESSAGE_BYTES {
+        return redacted;
+    }
+    let mut end = MAX_PROVIDER_MESSAGE_BYTES;
+    while !redacted.is_char_boundary(end) {
+        end -= 1;
+    }
+    redacted[..end].to_owned()
+}
+
 /// Argument vector that starts a loopback server on an arbitrary port.
 const MANAGED_ARGS: [&str; 5] = ["serve", "--hostname", "127.0.0.1", "--port", "0"];
 
@@ -84,6 +101,21 @@ const CATALOG_RETRY_INTERVAL: Duration = Duration::from_millis(250);
 /// child session or background job going idle; the grace only covers a wake that follows that
 /// terminal frame after the adapter already saw the parent execution finish.
 const TURN_WAKE_GRACE: Duration = Duration::from_secs(5);
+
+/// Per-turn cap on the assistant text kept to suppress a recovered answer prefix.
+const MAX_STREAMED_TEXT_BYTES: usize = 1024 * 1024;
+
+/// Capacity caps for one turn's subagent bookkeeping.
+const MAX_PENDING_LAUNCHES: usize = 256;
+const MAX_TRACKED_CHILDREN: usize = 128;
+const MAX_RETAINED_FINISHED_CHILDREN: usize = 32;
+const MAX_TRACKED_TOOL_NAMES: usize = 512;
+
+/// How long a completed turn stays available for late replies before it is evicted.
+const COMPLETED_TURN_GRACE: Duration = Duration::from_secs(60);
+
+/// Hard cap on turns tracked per adapter, bounding memory when many turns complete quickly.
+const MAX_TRACKED_TURNS: usize = 64;
 
 /// Base URL and credentials of one OpenCode server.
 struct ServerEndpoint {
@@ -156,6 +188,12 @@ struct FinishedChild {
 
 impl SubagentTracker {
     fn record_tool_name(&mut self, tool_call_id: String, name: String) {
+        if !self.tool_names.contains_key(&tool_call_id)
+            && self.tool_names.len() >= MAX_TRACKED_TOOL_NAMES
+            && let Some(key) = self.tool_names.keys().next().cloned()
+        {
+            self.tool_names.remove(&key);
+        }
         self.tool_names.insert(tool_call_id, name);
     }
 
@@ -195,6 +233,9 @@ impl SubagentTracker {
                 return;
             }
         }
+        if self.launches.len() >= MAX_PENDING_LAUNCHES {
+            self.launches.pop_front();
+        }
         self.launches.push_back(launch);
     }
 
@@ -214,6 +255,18 @@ impl SubagentTracker {
             .map(|launch| launch.prompt.clone())
             .unwrap_or_default();
         let parent_tool_call_id = launch.map(|launch| launch.tool_call_id);
+        if !self.children.contains_key(session_id) && self.children.len() >= MAX_TRACKED_CHILDREN {
+            let victim = self
+                .children
+                .iter()
+                .find(|(_, run)| run.completed)
+                .or_else(|| self.children.iter().find(|(_, run)| run.ended))
+                .or_else(|| self.children.iter().next())
+                .map(|(id, _)| id.clone());
+            if let Some(victim) = victim {
+                self.children.remove(&victim);
+            }
+        }
         self.children.insert(
             session_id.to_owned(),
             ChildRun {
@@ -306,12 +359,31 @@ impl SubagentTracker {
         }
         run.completed = true;
         run.ended = true;
-        Some(FinishedChild {
+        let finished = FinishedChild {
             subagent_id: session_id.to_owned(),
             status,
             result_preview: result_preview.or_else(|| run.result_preview.take()),
             error_code,
-        })
+        };
+        // A finished child no longer needs an unmatched launch or stale tool names; completed runs
+        // remain briefly so a follow-up round can reopen the same provider session, but the number
+        // kept is bounded.
+        let parent_tool_call_id = run.parent_tool_call_id.clone();
+        if let Some(tool_call_id) = parent_tool_call_id {
+            self.launches
+                .retain(|launch| launch.tool_call_id != tool_call_id);
+        }
+        let mut completed: Vec<String> = self
+            .children
+            .iter()
+            .filter(|(_, run)| run.completed)
+            .map(|(id, _)| id.clone())
+            .collect();
+        while completed.len() > MAX_RETAINED_FINISHED_CHILDREN {
+            let victim = completed.remove(0);
+            self.children.remove(&victim);
+        }
+        Some(finished)
     }
 
     /// Completes the child launched by one parent task tool call, when it is already ended.
@@ -422,17 +494,41 @@ struct TurnRuntime {
 
 impl TurnRuntime {
     fn record_streamed(&self, text: &str) {
-        self.streamed_text
+        let mut streamed = self
+            .streamed_text
             .lock()
-            .unwrap_or_else(|poison| poison.into_inner())
-            .push_str(text);
+            .unwrap_or_else(|poison| poison.into_inner());
+        let remaining = MAX_STREAMED_TEXT_BYTES.saturating_sub(streamed.len());
+        if remaining == 0 {
+            return;
+        }
+        if text.len() <= remaining {
+            streamed.push_str(text);
+            return;
+        }
+        let mut end = remaining;
+        while end > 0 && !text.is_char_boundary(end) {
+            end -= 1;
+        }
+        streamed.push_str(&text[..end]);
     }
 
+    /// Consumes the streamed prefix once, so the recovered answer compares against it only once.
     fn streamed(&self) -> String {
-        self.streamed_text
+        std::mem::take(
+            &mut *self
+                .streamed_text
+                .lock()
+                .unwrap_or_else(|poison| poison.into_inner()),
+        )
+    }
+
+    /// Releases the streamed prefix once the turn no longer needs it for reconciliation.
+    fn clear_streamed(&self) {
+        *self
+            .streamed_text
             .lock()
-            .unwrap_or_else(|poison| poison.into_inner())
-            .clone()
+            .unwrap_or_else(|poison| poison.into_inner()) = String::new();
     }
 
     fn record_usage(&self, usage: &Option<TurnUsage>) {
@@ -637,26 +733,47 @@ impl TurnRuntime {
     }
 }
 
+/// One tracked turn with its last access for LRU eviction.
+struct TurnEntry {
+    runtime: Arc<TurnRuntime>,
+    last_used: Instant,
+}
+
 /// Live turns of one adapter instance, keyed by Braid turn id.
 #[derive(Default)]
 struct TurnTable {
-    turns: Mutex<HashMap<String, Arc<TurnRuntime>>>,
+    turns: Mutex<HashMap<String, TurnEntry>>,
 }
 
 impl TurnTable {
     fn insert(&self, turn_id: String, runtime: Arc<TurnRuntime>) {
-        self.turns
+        let mut turns = self
+            .turns
             .lock()
-            .unwrap_or_else(|poison| poison.into_inner())
-            .insert(turn_id, runtime);
+            .unwrap_or_else(|poison| poison.into_inner());
+        Self::prune_locked(&mut turns);
+        if turns.len() >= MAX_TRACKED_TURNS {
+            Self::evict_one(&mut turns, Some(turn_id.as_str()));
+        }
+        turns.insert(
+            turn_id,
+            TurnEntry {
+                runtime,
+                last_used: Instant::now(),
+            },
+        );
+        Self::prune_locked(&mut turns);
     }
 
     fn get(&self, turn_id: &str) -> Option<Arc<TurnRuntime>> {
-        self.turns
+        let mut turns = self
+            .turns
             .lock()
-            .unwrap_or_else(|poison| poison.into_inner())
-            .get(turn_id)
-            .cloned()
+            .unwrap_or_else(|poison| poison.into_inner());
+        Self::prune_locked(&mut turns);
+        let entry = turns.get_mut(turn_id)?;
+        entry.last_used = Instant::now();
+        Some(Arc::clone(&entry.runtime))
     }
 
     fn remove(&self, turn_id: &str) -> Option<Arc<TurnRuntime>> {
@@ -664,6 +781,40 @@ impl TurnTable {
             .lock()
             .unwrap_or_else(|poison| poison.into_inner())
             .remove(turn_id)
+            .map(|entry| entry.runtime)
+    }
+
+    fn clear(&self) {
+        self.turns
+            .lock()
+            .unwrap_or_else(|poison| poison.into_inner())
+            .clear();
+    }
+
+    /// Drops completed turns past their grace window and enforces the hard capacity cap.
+    fn prune_locked(turns: &mut HashMap<String, TurnEntry>) {
+        turns.retain(|_, entry| match entry.runtime.monitor.finished_at() {
+            Some(finished_at) => finished_at.elapsed() < COMPLETED_TURN_GRACE,
+            None => true,
+        });
+        while turns.len() > MAX_TRACKED_TURNS {
+            if !Self::evict_one(turns, None) {
+                break;
+            }
+        }
+    }
+
+    /// Evicts one entry, preferring completed turns and then the least recently used one.
+    fn evict_one(turns: &mut HashMap<String, TurnEntry>, keep: Option<&str>) -> bool {
+        let victim = turns
+            .iter()
+            .filter(|(id, _)| Some(id.as_str()) != keep)
+            .min_by_key(|(_, entry)| {
+                let finished = entry.runtime.monitor.is_finished();
+                (!finished, entry.last_used)
+            })
+            .map(|(id, _)| id.clone());
+        victim.is_some_and(|id| turns.remove(&id).is_some())
     }
 
     /// Whether every tracked turn has finished and exhausted its idle budget.
@@ -674,7 +825,7 @@ impl TurnTable {
             .lock()
             .unwrap_or_else(|poison| poison.into_inner())
             .values()
-            .all(|runtime| runtime.monitor.idle_wait(idle) == Some(Duration::ZERO))
+            .all(|entry| entry.runtime.monitor.idle_wait(idle) == Some(Duration::ZERO))
     }
 
     /// Removes and returns the turns bound to one provider session.
@@ -685,11 +836,11 @@ impl TurnTable {
             .unwrap_or_else(|poison| poison.into_inner());
         let ids: Vec<String> = turns
             .iter()
-            .filter(|(_, runtime)| runtime.session.as_deref() == Some(session))
+            .filter(|(_, entry)| entry.runtime.session.as_deref() == Some(session))
             .map(|(turn_id, _)| turn_id.clone())
             .collect();
         ids.into_iter()
-            .filter_map(|turn_id| turns.remove(&turn_id))
+            .filter_map(|turn_id| turns.remove(&turn_id).map(|entry| entry.runtime))
             .collect()
     }
 }
@@ -1733,6 +1884,8 @@ impl ProviderAdapter for OpenCodeAdapter {
         }
         if let Some(server) = managed.take() {
             server.process.terminate().await;
+            // The server is gone, so no late reply can resolve against its sessions.
+            self.turns.clear();
         }
     }
 }
@@ -1914,10 +2067,13 @@ async fn ingest(
                 flush_subagent_text(text, tx).await;
                 finish_open_children(runtime, SubagentStatus::Failed, tx).await;
                 runtime.monitor.finish();
+                runtime.clear_streamed();
                 let _ = tx
                     .send(NormalizedAgentEvent::TurnFailed {
                         error_code: "execution_interrupted".to_owned(),
-                        message: "opencode prompt was cancelled before delivery".to_owned(),
+                        message: sanitize_provider_message(
+                            "opencode prompt was cancelled before delivery",
+                        ),
                     })
                     .await;
                 return true;
@@ -2105,6 +2261,7 @@ async fn ingest(
             flush_subagent_text(text, tx).await;
             finish_open_children(runtime, SubagentStatus::Failed, tx).await;
             runtime.monitor.finish();
+            runtime.clear_streamed();
             true
         }
         _ => false,
@@ -2255,6 +2412,7 @@ async fn publish_turn_completed(
 ) {
     finish_open_children(runtime, SubagentStatus::Completed, tx).await;
     runtime.monitor.finish();
+    runtime.clear_streamed();
     publish_session_title(&runtime.client, &runtime.endpoint, session_id, tx).await;
     let _ = tx
         .send(NormalizedAgentEvent::TurnCompleted {
@@ -2352,11 +2510,15 @@ fn spawn_turn_watchdog(
                 return;
             }
             monitor.finish();
+            runtime.clear_streamed();
             let error_code = stage.timeout_error_code().to_owned();
             let _ = tx
                 .send(NormalizedAgentEvent::TurnFailed {
                     error_code,
-                    message: format!("opencode produced no output for {} ms", limit.as_millis()),
+                    message: sanitize_provider_message(&format!(
+                        "opencode produced no output for {} ms",
+                        limit.as_millis()
+                    )),
                 })
                 .await;
             if let Some(abort) = runtime
@@ -2410,6 +2572,7 @@ async fn reconcile(
             .await;
     }
     runtime.monitor.finish();
+    runtime.clear_streamed();
     // The provider may generate its title just after the turn stream closes, so the session is
     // read again here before the turn completes.
     publish_session_title(client, endpoint, session_id, tx).await;
@@ -2474,8 +2637,8 @@ async fn ensure_success(
         return Ok(response);
     }
     if status == reqwest::StatusCode::UNAUTHORIZED {
-        return Err(AdapterError::AuthRequired(format!(
-            "opencode {context} rejected the server password"
+        return Err(AdapterError::AuthRequired(sanitize_provider_message(
+            &format!("opencode {context} rejected the server password"),
         )));
     }
     let detail: String = response
@@ -2485,9 +2648,9 @@ async fn ensure_success(
         .chars()
         .take(200)
         .collect();
-    Err(AdapterError::Protocol(format!(
+    Err(AdapterError::Protocol(sanitize_provider_message(&format!(
         "opencode {context} failed with {status}: {detail}"
-    )))
+    ))))
 }
 
 /// The neutral descriptor offered when the server catalog cannot be read.
@@ -2536,6 +2699,110 @@ mod tests {
         );
     }
 
+    fn test_runtime() -> Arc<TurnRuntime> {
+        Arc::new(TurnRuntime {
+            endpoint: Arc::new(ServerEndpoint {
+                base_url: "http://127.0.0.1".to_owned(),
+                password: None,
+            }),
+            session: Some("session".to_owned()),
+            monitor: Arc::new(ActivityMonitor::new()),
+            streamed_text: Mutex::new(String::new()),
+            last_usage: Mutex::new(None),
+            form_fields: Mutex::new(HashMap::new()),
+            subagents: Mutex::new(SubagentTracker::default()),
+            jobs: Mutex::new(HashSet::new()),
+            approval_sessions: Mutex::new(HashMap::new()),
+            abort: Mutex::new(None),
+            client: reqwest::Client::new(),
+            parent_idle: AtomicBool::new(false),
+            wake_generation: AtomicU64::new(0),
+            wake_grace: Mutex::new(None),
+            completion_claimed: AtomicBool::new(false),
+            last_own_frame: Mutex::new(Instant::now()),
+        })
+    }
+
+    #[test]
+    fn streamed_text_is_bounded_and_consumed_once() {
+        let runtime = test_runtime();
+        let chunk = "é".repeat(MAX_STREAMED_TEXT_BYTES);
+        runtime.record_streamed(&chunk);
+        runtime.record_streamed("trailing");
+        let streamed = runtime.streamed();
+        assert!(streamed.len() <= MAX_STREAMED_TEXT_BYTES);
+        assert!(!streamed.is_empty());
+        assert!(
+            runtime.streamed().is_empty(),
+            "the streamed prefix is cleared once consumed by reconciliation"
+        );
+
+        runtime.record_streamed("more");
+        runtime.clear_streamed();
+        assert!(runtime.streamed().is_empty());
+    }
+
+    #[test]
+    fn subagent_tracker_caps_its_collections_and_prunes_finished_children() {
+        let mut tracker = SubagentTracker::default();
+        for index in 0..(MAX_TRACKED_TOOL_NAMES * 3) {
+            tracker.record_tool_name(format!("tool-{index}"), "task".to_owned());
+        }
+        assert!(tracker.tool_names.len() <= MAX_TRACKED_TOOL_NAMES);
+
+        for index in 0..(MAX_PENDING_LAUNCHES * 3) {
+            tracker.record_launch(PendingLaunch {
+                tool_call_id: format!("call-{index}"),
+                title: "task".to_owned(),
+                prompt: "prompt".to_owned(),
+            });
+        }
+        assert_eq!(tracker.launches.len(), MAX_PENDING_LAUNCHES);
+
+        for index in 0..(MAX_TRACKED_CHILDREN * 3) {
+            tracker.start_child(&format!("child-{index}"), "child");
+        }
+        assert!(tracker.children.len() <= MAX_TRACKED_CHILDREN);
+
+        let mut finished = SubagentTracker::default();
+        for index in 0..200 {
+            let session = format!("finished-{index}");
+            finished.start_child(&session, "child");
+            assert!(
+                finished
+                    .finish(&session, SubagentStatus::Completed, None, None)
+                    .is_some()
+            );
+            assert!(finished.children.len() <= MAX_RETAINED_FINISHED_CHILDREN);
+        }
+    }
+
+    #[test]
+    fn turn_table_evicts_completed_turns_past_capacity() {
+        let table = TurnTable::default();
+        for index in 0..200 {
+            let runtime = test_runtime();
+            runtime.monitor.finish();
+            table.insert(format!("turn-{index}"), runtime);
+        }
+        let len = table
+            .turns
+            .lock()
+            .unwrap_or_else(|poison| poison.into_inner())
+            .len();
+        assert!(len <= MAX_TRACKED_TURNS);
+        assert!(table.get("turn-0").is_none());
+        assert!(table.get("turn-199").is_some());
+
+        table.clear();
+        let len = table
+            .turns
+            .lock()
+            .unwrap_or_else(|poison| poison.into_inner())
+            .len();
+        assert_eq!(len, 0);
+    }
+
     #[test]
     fn a_stage_without_a_budget_never_expires() {
         let timeouts = WatchdogTimeouts::default();
@@ -2554,5 +2821,19 @@ mod tests {
             ),
             None
         );
+    }
+
+    #[test]
+    fn provider_messages_are_redacted_and_bounded() {
+        let token = "0123456789abcdef".repeat(4);
+        let message = format!("server rejected api_key={token}");
+        let sanitized = sanitize_provider_message(&message);
+        assert!(!sanitized.contains(&token), "{sanitized}");
+        assert!(sanitized.contains("[redacted]"), "{sanitized}");
+
+        let long = "é".repeat(MAX_PROVIDER_MESSAGE_BYTES);
+        let bounded = sanitize_provider_message(&long);
+        assert!(bounded.len() <= MAX_PROVIDER_MESSAGE_BYTES);
+        assert!(!bounded.is_empty());
     }
 }

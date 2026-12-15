@@ -59,10 +59,14 @@ pub struct HostConfig {
     pub display_name: Option<String>,
     /// Extra origins allowed to open a cross-origin browser session.
     pub allowed_origins: Vec<String>,
+    /// Peer host names or IP literals exempt from pairing redemption SSRF blocking.
+    pub pairing_allowed_hosts: Vec<String>,
     /// Spacing between outbox worker polls in milliseconds.
     pub outbox_poll_interval_ms: u64,
     /// Spacing between background maintenance passes in seconds.
     pub maintenance_interval_secs: u64,
+    /// Age in days after which non-activity, non-streaming events are pruned; `0` disables.
+    pub events_retention_days: u64,
     /// Silence tolerated while a turn streams text, in seconds.
     pub watchdog_streaming_timeout_secs: u64,
     /// Silence tolerated while a turn only produces reasoning, in seconds.
@@ -87,6 +91,8 @@ pub struct HostConfig {
     pub max_watchers: u64,
     /// Upper bound on concurrently running terminal sessions.
     pub max_pty_sessions: u64,
+    /// Upper bound on exclusive provider subprocesses; `0` means unlimited.
+    pub max_provider_processes: u64,
     /// Largest attachment this host accepts and forwards to a provider.
     pub max_attachment_bytes: u64,
     /// Canonical directories a remote directory browser may read; the home directory by default.
@@ -121,12 +127,14 @@ impl Default for HostConfig {
         Self {
             display_name: None,
             allowed_origins: Vec::new(),
+            pairing_allowed_hosts: Vec::new(),
             outbox_poll_interval_ms: 1_000,
             maintenance_interval_secs: 300,
+            events_retention_days: 30,
             watchdog_streaming_timeout_secs: 120,
             watchdog_reasoning_timeout_secs: 300,
             watchdog_tool_timeout_secs: 600,
-            idle_process_reap_secs: 300,
+            idle_process_reap_secs: 60,
             worktrees_directory: crate::storage::default_data_dir().join(WORKTREES_DIR),
             previous_worktrees_directories: Vec::new(),
             checkpoint_max_file_bytes: 10 * 1024 * 1024,
@@ -135,6 +143,7 @@ impl Default for HostConfig {
             checkpoint_max_age_days: 7,
             max_watchers: 16,
             max_pty_sessions: 16,
+            max_provider_processes: 0,
             max_attachment_bytes: 10 * 1024 * 1024,
             allowed_project_roots,
             projects_directory,
@@ -229,6 +238,7 @@ impl HostConfig {
             }
             config.allowed_origins = parsed;
         }
+        config.pairing_allowed_hosts = parse_pairing_allowed_hosts(path, table)?;
 
         config.outbox_poll_interval_ms = positive_integer(
             path,
@@ -241,6 +251,12 @@ impl HostConfig {
             table,
             "maintenance_interval_secs",
             defaults.maintenance_interval_secs,
+        )?;
+        config.events_retention_days = non_negative_integer(
+            path,
+            table,
+            "events_retention_days",
+            defaults.events_retention_days,
         )?;
         config.watchdog_streaming_timeout_secs = positive_integer(
             path,
@@ -320,6 +336,12 @@ impl HostConfig {
         config.max_watchers = positive_integer(path, table, "max_watchers", defaults.max_watchers)?;
         config.max_pty_sessions =
             positive_integer(path, table, "max_pty_sessions", defaults.max_pty_sessions)?;
+        config.max_provider_processes = non_negative_integer(
+            path,
+            table,
+            "max_provider_processes",
+            defaults.max_provider_processes,
+        )?;
         config.max_attachment_bytes = positive_integer(
             path,
             table,
@@ -531,6 +553,39 @@ fn resolve_project_roots(
     Ok(resolved)
 }
 
+/// Read the `pairing_allowed_hosts` allowlist, rejecting non-strings and blank entries.
+fn parse_pairing_allowed_hosts(path: &Path, table: &Table) -> Result<Vec<String>, CoreError> {
+    let Some(value) = table.get("pairing_allowed_hosts") else {
+        return Ok(Vec::new());
+    };
+    let hosts = value.as_array().ok_or_else(|| {
+        invalid(
+            path,
+            "key `pairing_allowed_hosts` must be an array of strings",
+        )
+    })?;
+    let mut parsed = Vec::with_capacity(hosts.len());
+    for host in hosts {
+        let host = host
+            .as_str()
+            .ok_or_else(|| {
+                invalid(
+                    path,
+                    "key `pairing_allowed_hosts` must contain only strings",
+                )
+            })?
+            .trim();
+        if host.is_empty() {
+            return Err(invalid(
+                path,
+                "key `pairing_allowed_hosts` must not contain blank hosts",
+            ));
+        }
+        parsed.push(host.to_owned());
+    }
+    Ok(parsed)
+}
+
 /// Read one optional string key, rejecting any other TOML type.
 fn optional_string(path: &Path, table: &Table, key: &str) -> Result<Option<String>, CoreError> {
     match table.get(key) {
@@ -662,6 +717,27 @@ fn validate_worktree_root(path: &Path, key: &str, root: &Path) -> Result<(), Cor
 }
 
 /// Read an optional interval key, rejecting a non-integer, a negative value and zero.
+fn non_negative_integer(
+    path: &Path,
+    table: &Table,
+    key: &str,
+    default: u64,
+) -> Result<u64, CoreError> {
+    let Some(value) = table.get(key) else {
+        return Ok(default);
+    };
+    let Some(value) = value.as_integer() else {
+        return Err(invalid(
+            path,
+            &format!("key `{key}` must be a non-negative integer"),
+        ));
+    };
+    if value < 0 {
+        return Err(invalid(path, &format!("key `{key}` must not be negative")));
+    }
+    Ok(value as u64)
+}
+
 fn positive_integer(path: &Path, table: &Table, key: &str, default: u64) -> Result<u64, CoreError> {
     let Some(value) = table.get(key) else {
         return Ok(default);
@@ -697,6 +773,74 @@ mod tests {
         let path: PathBuf = dir.path().join("config.toml");
         std::fs::write(&path, contents).expect("write config");
         HostConfig::load_from(&path).expect("config should load")
+    }
+
+    #[test]
+    fn pairing_allowed_hosts_defaults_to_empty_and_parses_a_list() {
+        assert!(HostConfig::default().pairing_allowed_hosts.is_empty());
+        assert!(load("").pairing_allowed_hosts.is_empty());
+        let config =
+            load("pairing_allowed_hosts = [\"192.168.1.10\", \"tailscale-node\", \"fd00::1\"]\n");
+        assert_eq!(
+            config.pairing_allowed_hosts,
+            vec!["192.168.1.10", "tailscale-node", "fd00::1"]
+        );
+    }
+
+    #[test]
+    fn pairing_allowed_hosts_rejects_bad_shapes_and_blank_entries() {
+        for contents in [
+            "pairing_allowed_hosts = \"192.168.1.10\"\n",
+            "pairing_allowed_hosts = [1]\n",
+            "pairing_allowed_hosts = [\"\"]\n",
+            "pairing_allowed_hosts = [\"   \"]\n",
+        ] {
+            let dir = tempfile::tempdir().expect("tempdir");
+            let path = dir.path().join("config.toml");
+            std::fs::write(&path, contents).expect("write config");
+            let error = HostConfig::load_from(&path)
+                .expect_err("invalid pairing_allowed_hosts must fail startup");
+            assert!(
+                error.to_string().contains("pairing_allowed_hosts"),
+                "the error must name the rejected key: {error}"
+            );
+        }
+    }
+
+    #[test]
+    fn events_retention_days_defaults_to_thirty_and_accepts_zero_to_disable() {
+        assert_eq!(HostConfig::default().events_retention_days, 30);
+        assert_eq!(load("").events_retention_days, 30);
+        assert_eq!(load("events_retention_days = 0\n").events_retention_days, 0);
+        assert_eq!(
+            load("events_retention_days = 14\n").events_retention_days,
+            14
+        );
+        for contents in [
+            "events_retention_days = -1\n",
+            "events_retention_days = \"30\"\n",
+        ] {
+            let dir = tempfile::tempdir().expect("tempdir");
+            let path = dir.path().join("config.toml");
+            std::fs::write(&path, contents).expect("write config");
+            let error = HostConfig::load_from(&path).expect_err("bad retention must fail");
+            assert!(error.to_string().contains("events_retention_days"));
+        }
+    }
+
+    #[test]
+    fn max_provider_processes_defaults_to_unlimited_and_accepts_positive_limits() {
+        assert_eq!(HostConfig::default().max_provider_processes, 0);
+        assert_eq!(load("").max_provider_processes, 0);
+        assert_eq!(
+            load("max_provider_processes = 6\n").max_provider_processes,
+            6
+        );
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("config.toml");
+        std::fs::write(&path, "max_provider_processes = -1\n").expect("write config");
+        let error = HostConfig::load_from(&path).expect_err("negative limit must fail");
+        assert!(error.to_string().contains("max_provider_processes"));
     }
 
     #[test]

@@ -1597,3 +1597,75 @@ async fn agent_extensions_route_lists_project_scope_and_degrades_unsupported_pro
     let missing = agent_extensions_get(&rig.state, "missing-project", "claude").await;
     assert_eq!(missing.status, StatusCode::NOT_FOUND);
 }
+
+/// Oneshot GET against one already-built router so per-router rate-limit buckets accumulate.
+async fn router_get(router: &axum::Router, uri: &str) -> (StatusCode, Vec<u8>) {
+    let mut request = Request::builder()
+        .method("GET")
+        .uri(uri)
+        .body(Body::empty())
+        .expect("get request");
+    request.headers_mut().insert(
+        "authorization",
+        HeaderValue::from_str(&format!("Bearer {TOKEN}")).expect("bearer header"),
+    );
+    request
+        .extensions_mut()
+        .insert(ConnectInfo::<SocketAddr>(SocketAddr::from((
+            [127, 0, 0, 1],
+            51_515,
+        ))));
+    let response = router
+        .clone()
+        .oneshot(request)
+        .await
+        .expect("router responds");
+    let status = response.status();
+    let bytes = to_bytes(response.into_body(), usize::MAX)
+        .await
+        .expect("response body")
+        .to_vec();
+    (status, bytes)
+}
+
+// WP-7: file search and preview each have their own per-token bucket and answer 429 when hammered.
+#[tokio::test]
+async fn file_search_and_preview_rate_limit_a_hammering_token() {
+    let rig = new_rig().await;
+    write_file(&rig.workspace_root, "README.md", b"readme\n");
+    let router = build_router(rig.state.clone());
+
+    let search_uri = format!("/api/workspaces/{}/files/search?q=readme", rig.workspace_id);
+    let mut search_limited = false;
+    for _ in 0..64 {
+        let (status, bytes) = router_get(&router, &search_uri).await;
+        if status == StatusCode::TOO_MANY_REQUESTS {
+            let json: Value = serde_json::from_slice(&bytes).expect("rate limit body");
+            assert_eq!(json["code"], json!("rate_limited"));
+            search_limited = true;
+            break;
+        }
+        assert_eq!(status, StatusCode::OK);
+    }
+    assert!(
+        search_limited,
+        "hammering file search must eventually return 429"
+    );
+
+    let preview_uri = format!("/api/workspaces/{}/file?path=README.md", rig.workspace_id);
+    let mut preview_limited = false;
+    for _ in 0..96 {
+        let (status, bytes) = router_get(&router, &preview_uri).await;
+        if status == StatusCode::TOO_MANY_REQUESTS {
+            let json: Value = serde_json::from_slice(&bytes).expect("rate limit body");
+            assert_eq!(json["code"], json!("rate_limited"));
+            preview_limited = true;
+            break;
+        }
+        assert_eq!(status, StatusCode::OK);
+    }
+    assert!(
+        preview_limited,
+        "hammering file preview must eventually return 429"
+    );
+}

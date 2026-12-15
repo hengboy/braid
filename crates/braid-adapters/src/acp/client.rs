@@ -20,6 +20,7 @@ use agent_client_protocol::v1::schema::{
 use braid_core::ports::{
     AdapterError, NormalizedAgentEvent, SteerAck, SteerInput, TurnContext, TurnHandle,
 };
+use braid_core::redaction::redact;
 use braid_protocol::domain::{
     ApprovalDecision, ApprovalKind, ApprovalOutcome, ApprovalRequest, PermissionMode,
     ToolCallStatus,
@@ -40,6 +41,22 @@ const INITIALIZE_ID: u64 = 1;
 
 /// Upper bound on short control-plane RPCs such as `session/fork`.
 const CONTROL_RPC_TIMEOUT: Duration = Duration::from_secs(15);
+
+/// Maximum UTF-8 byte length of a provider-supplied message emitted by this adapter.
+const MAX_PROVIDER_MESSAGE_BYTES: usize = 4 * 1024;
+
+/// Masks credentials and bounds the length of a provider-supplied message before it is emitted.
+fn sanitize_provider_message(message: &str) -> String {
+    let redacted = redact(message);
+    if redacted.len() <= MAX_PROVIDER_MESSAGE_BYTES {
+        return redacted;
+    }
+    let mut end = MAX_PROVIDER_MESSAGE_BYTES;
+    while !redacted.is_char_boundary(end) {
+        end -= 1;
+    }
+    redacted[..end].to_owned()
+}
 
 /// Per-turn launch parameters supplied by a concrete ACP-backed provider.
 #[derive(Clone, Debug)]
@@ -714,9 +731,13 @@ async fn expect_response(
                 .and_then(Value::as_str)
                 .unwrap_or("agent rejected the request");
             if protocol::is_auth_error(error) {
-                return Err(AdapterError::AuthRequired(message.to_owned()));
+                return Err(AdapterError::AuthRequired(sanitize_provider_message(
+                    message,
+                )));
             }
-            return Err(AdapterError::Protocol(format!("{message} (id {id})")));
+            return Err(AdapterError::Protocol(sanitize_provider_message(&format!(
+                "{message} (id {id})"
+            ))));
         }
         return Ok(frame.get("result").cloned().unwrap_or(Value::Null));
     }
@@ -873,7 +894,9 @@ async fn finish_prompt(
                 .and_then(Value::as_str)
                 .unwrap_or("agent reported a failed prompt")
                 .to_owned();
-            if protocol::is_auth_error(error) {
+            let auth_required = protocol::is_auth_error(error);
+            let message = sanitize_provider_message(&message);
+            if auth_required {
                 send(tx, NormalizedAgentEvent::AuthRequired { message }).await;
             } else {
                 send(
@@ -1009,5 +1032,24 @@ async fn apply_update(
             // Valid ACP session-state notifications; acknowledged without emitting noise.
         }
         _ => {}
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn provider_messages_are_redacted_and_bounded() {
+        let token = "0123456789abcdef".repeat(4);
+        let message = format!("Authorization: Bearer {token}");
+        let sanitized = sanitize_provider_message(&message);
+        assert!(!sanitized.contains(&token), "{sanitized}");
+        assert!(sanitized.contains("[redacted]"), "{sanitized}");
+
+        let long = "é".repeat(MAX_PROVIDER_MESSAGE_BYTES);
+        let bounded = sanitize_provider_message(&long);
+        assert!(bounded.len() <= MAX_PROVIDER_MESSAGE_BYTES);
+        assert!(!bounded.is_empty());
     }
 }

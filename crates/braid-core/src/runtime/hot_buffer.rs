@@ -5,14 +5,17 @@
 //! output and overflowing text to the content-addressed blob store, and exposes a snapshot that a
 //! reconnecting client merges with committed events to recover without a gap.
 
+use std::collections::HashMap;
+
 use braid_protocol::domain::{
     Approval, ServerEvent, ToolCallMetadata, ToolCallProgress, ToolCallStatus, TurnItem,
     TurnItemKind,
 };
 use braid_protocol::rpc::TurnHotSnapshot;
 use serde_json::Value;
+use tokio::sync::{mpsc, oneshot};
 
-use crate::blob_store::BlobStore;
+use crate::blob_store::{BlobAppender, BlobStore};
 use crate::error::CoreError;
 use crate::runtime::tool_activity::classify;
 
@@ -43,6 +46,191 @@ impl Default for HotBufferLimits {
     }
 }
 
+/// Which output a terminal turn seal represents.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum TerminalSealMode {
+    /// The turn completed: append the retained tail so the blob addresses the full answer.
+    Completed,
+    /// The turn failed, was cancelled or lost credentials: seal only the spilled prefix.
+    Prefix,
+}
+
+/// One sequential staging writer owned by its own task.
+///
+/// Callers only enqueue bytes while holding the hot-buffer lock, so appends never block a snapshot
+/// or a cancel; the task creates the staging file on first use, folds bytes into the digest and
+/// answers a seal request after flushing, syncing and renaming the blob.
+struct AppendSink {
+    tx: mpsc::UnboundedSender<AppendCommand>,
+}
+
+enum AppendCommand {
+    Append(Vec<u8>),
+    Seal(oneshot::Sender<Result<String, CoreError>>),
+}
+
+impl AppendSink {
+    fn start(blob_store: BlobStore) -> Self {
+        let (tx, mut rx) = mpsc::unbounded_channel::<AppendCommand>();
+        tokio::spawn(async move {
+            let mut appender: Option<BlobAppender> = None;
+            let mut failure: Option<String> = None;
+            while let Some(command) = rx.recv().await {
+                match command {
+                    AppendCommand::Append(bytes) => {
+                        if failure.is_some() {
+                            continue;
+                        }
+                        if appender.is_none() {
+                            match blob_store.begin_append().await {
+                                Ok(created) => appender = Some(created),
+                                Err(error) => {
+                                    failure = Some(error.to_string());
+                                    continue;
+                                }
+                            }
+                        }
+                        if let Some(created) = appender.as_mut()
+                            && let Err(error) = created.append(&bytes).await
+                        {
+                            failure = Some(error.to_string());
+                            appender = None;
+                        }
+                    }
+                    AppendCommand::Seal(reply) => {
+                        let result = if let Some(message) = failure.take() {
+                            Err(CoreError::Internal(format!(
+                                "blob staging failed: {message}"
+                            )))
+                        } else if let Some(created) = appender.take() {
+                            created.seal().await
+                        } else {
+                            Err(CoreError::Internal(
+                                "blob staging had no data to seal".to_owned(),
+                            ))
+                        };
+                        let _ = reply.send(result);
+                        break;
+                    }
+                }
+            }
+        });
+        Self { tx }
+    }
+
+    fn append(&self, bytes: &[u8]) {
+        if bytes.is_empty() {
+            return;
+        }
+        let _ = self.tx.send(AppendCommand::Append(bytes.to_vec()));
+    }
+
+    fn into_seal(self) -> PendingBlobSeal {
+        PendingBlobSeal { sink: self }
+    }
+}
+
+/// A staging stream waiting for its seal result outside the hot-buffer lock.
+pub struct PendingBlobSeal {
+    sink: AppendSink,
+}
+
+impl PendingBlobSeal {
+    /// Flush, sync and atomically publish the staged blob, returning its digest.
+    pub async fn seal(self) -> Result<String, CoreError> {
+        let (reply_tx, reply_rx) = oneshot::channel();
+        self.sink
+            .tx
+            .send(AppendCommand::Seal(reply_tx))
+            .map_err(|_| CoreError::Internal("blob staging writer stopped".to_owned()))?;
+        reply_rx
+            .await
+            .map_err(|_| CoreError::Internal("blob staging writer stopped".to_owned()))?
+    }
+}
+
+/// Every stream a terminal turn needs to seal, detached from the buffer so sealing runs unlocked.
+#[derive(Default)]
+pub struct TerminalSealHandles {
+    text: Option<PendingBlobSeal>,
+    reasoning: Option<PendingBlobSeal>,
+    tools: Vec<(String, PendingBlobSeal)>,
+}
+
+/// Digests and failures produced when sealing terminal streams.
+#[derive(Default)]
+pub struct TerminalSealOutcome {
+    /// Digest addressing a completed turn's full answer or a failed turn's spilled prefix.
+    pub text_digest: Option<String>,
+    /// Failure of the assistant-text seal, when it could not publish a blob.
+    pub text_failure: Option<String>,
+    /// Digest addressing the spilled reasoning stream.
+    pub reasoning_digest: Option<String>,
+    /// Failure of the reasoning seal, when it could not publish a blob.
+    pub reasoning_failure: Option<String>,
+    /// Digests of tool output streams sealed with the turn.
+    pub tool_digests: Vec<(String, String)>,
+    /// Tool streams whose seal failed, with the reason.
+    pub tool_failures: Vec<(String, String)>,
+}
+
+impl TerminalSealOutcome {
+    /// Human-readable failure messages suitable for a system activity payload.
+    pub fn failures(&self) -> Vec<String> {
+        let mut failures = Vec::new();
+        if let Some(message) = &self.text_failure {
+            failures.push(format!("assistant output: {message}"));
+        }
+        if let Some(message) = &self.reasoning_failure {
+            failures.push(format!("reasoning output: {message}"));
+        }
+        for (tool_call_id, message) in &self.tool_failures {
+            failures.push(format!("tool {tool_call_id}: {message}"));
+        }
+        failures
+    }
+}
+
+impl TerminalSealHandles {
+    /// Seal every detached stream sequentially and collect each result.
+    pub async fn seal(self) -> TerminalSealOutcome {
+        let mut outcome = TerminalSealOutcome::default();
+        if let Some(pending) = self.text {
+            match pending.seal().await {
+                Ok(digest) => outcome.text_digest = Some(digest),
+                Err(error) => outcome.text_failure = Some(error.to_string()),
+            }
+        }
+        if let Some(pending) = self.reasoning {
+            match pending.seal().await {
+                Ok(digest) => outcome.reasoning_digest = Some(digest),
+                Err(error) => outcome.reasoning_failure = Some(error.to_string()),
+            }
+        }
+        for (tool_call_id, pending) in self.tools {
+            match pending.seal().await {
+                Ok(digest) => outcome.tool_digests.push((tool_call_id, digest)),
+                Err(error) => outcome
+                    .tool_failures
+                    .push((tool_call_id, error.to_string())),
+            }
+        }
+        outcome
+    }
+}
+
+/// Spilled output bookkeeping of one tool call.
+///
+/// `has_output` is explicit so shedding a preview from memory cannot make a completion-only frame
+/// look like the first output of the call and duplicate it.
+#[derive(Default)]
+struct ToolOutputState {
+    has_output: bool,
+    spilled: bool,
+    sink: Option<AppendSink>,
+    sealed_digest: Option<String>,
+}
+
 /// The in-flight state of one turn.
 ///
 /// Every field is private because the buffer maintains one invariant across them: the estimated
@@ -64,6 +252,9 @@ pub struct ActiveTurnBuffer {
     reasoning_blob_sha256: Option<String>,
     overflow_truncated: bool,
     checkpoint_pending: bool,
+    text_overflow: Option<AppendSink>,
+    reasoning_overflow: Option<AppendSink>,
+    tool_outputs: HashMap<String, ToolOutputState>,
     /// Creation time the minimum checkpoint spacing is measured from.
     last_checkpoint_ms: i64,
     blob_store: BlobStore,
@@ -98,6 +289,9 @@ impl ActiveTurnBuffer {
             reasoning_blob_sha256: None,
             overflow_truncated: false,
             checkpoint_pending: false,
+            text_overflow: None,
+            reasoning_overflow: None,
+            tool_outputs: HashMap::new(),
             last_checkpoint_ms: crate::now_ms(),
             blob_store,
             limits,
@@ -400,6 +594,8 @@ impl ActiveTurnBuffer {
                 });
             }
         }
+        self.tool_outputs
+            .insert(tool_call_id.to_owned(), ToolOutputState::default());
         self.recompute();
         progress
     }
@@ -435,51 +631,55 @@ impl ActiveTurnBuffer {
 
     /// Append tool output and return the resulting progress event.
     ///
-    /// Output grows in memory only up to the blob threshold; past it the full output is stored by
-    /// digest and the event carries a head/tail preview, so a client can render the tail while
-    /// fetching the whole blob on demand. Once spilled, later chunks extend the stored blob itself
-    /// so its digest always addresses the complete output. Returns `None` when the tool is unknown
-    /// to the buffer.
+    /// Output grows in memory only up to the blob threshold; past it the full output is streamed
+    /// into a private staging blob and the event carries a head/tail preview, so a client can
+    /// render the tail while fetching the whole blob on demand. The digest stays unknown until the
+    /// tool completes and [`Self::take_tool_output_seal`] is sealed, keeping streaming O(S) with no
+    /// read-back or rewrite. Returns `None` when the tool is unknown to the buffer.
     pub async fn push_tool_output(
         &mut self,
         tool_call_id: &str,
         chunk: &str,
     ) -> Result<Option<ServerEvent>, CoreError> {
-        let (final_output, previous_blob, mut preview) = {
+        let (final_output, mut preview) = {
             let Some(existing) = self.tool_mut(tool_call_id) else {
                 return Ok(None);
             };
             (
                 !matches!(existing.status, ToolCallStatus::Running),
-                existing.blob_sha256.clone(),
                 existing.output_preview.take().unwrap_or_default(),
             )
         };
         preview.push_str(chunk);
 
         let threshold = self.limits.tool_blob_threshold;
-        let spilled = match previous_blob {
-            // The in-memory field is only a head/tail preview, so re-accumulating from it after a
-            // spill would lose the middle and address an incomplete digest; append to the blob.
-            Some(previous) => Some(
-                self.append_to_chain(Some(previous), chunk.as_bytes())
-                    .await?,
-            ),
-            None if preview.len() > threshold => {
-                Some(self.blob_store.put(preview.as_bytes()).await?)
+        let (spilled, sealed_digest) = {
+            let state = self
+                .tool_outputs
+                .entry(tool_call_id.to_owned())
+                .or_default();
+            if !preview.is_empty() {
+                state.has_output = true;
             }
-            None => None,
+            if let Some(sink) = &state.sink {
+                sink.append(chunk.as_bytes());
+            } else if !state.spilled && state.sealed_digest.is_none() && preview.len() > threshold {
+                let sink = AppendSink::start(self.blob_store.clone());
+                sink.append(preview.as_bytes());
+                state.spilled = true;
+                state.sink = Some(sink);
+            }
+            (state.spilled, state.sealed_digest.clone())
         };
         let Some(progress) = self.tool_mut(tool_call_id) else {
             return Ok(None);
         };
-        match spilled {
-            Some(digest) => {
-                progress.blob_sha256 = Some(digest);
-                progress.output_preview =
-                    Some(head_tail_preview(&preview, TOOL_PREVIEW_EDGE_BYTES));
-            }
-            None => progress.output_preview = Some(preview),
+        if spilled {
+            progress.blob_sha256 = sealed_digest;
+            progress.output_preview = Some(head_tail_preview(&preview, TOOL_PREVIEW_EDGE_BYTES));
+        } else {
+            progress.blob_sha256 = None;
+            progress.output_preview = Some(preview);
         }
         let progress = progress.clone();
         if final_output {
@@ -504,13 +704,10 @@ impl ActiveTurnBuffer {
         tool_call_id: &str,
         chunk: &str,
     ) -> Result<Option<ServerEvent>, CoreError> {
-        let has_output = self.tool(tool_call_id).is_some_and(|progress| {
-            progress.blob_sha256.is_some()
-                || progress
-                    .output_preview
-                    .as_deref()
-                    .is_some_and(|preview| !preview.is_empty())
-        });
+        let has_output = self
+            .tool_outputs
+            .get(tool_call_id)
+            .is_some_and(|state| state.has_output);
         if has_output {
             return Ok(None);
         }
@@ -569,6 +766,96 @@ impl ActiveTurnBuffer {
         }
         self.checkpoint_pending = true;
         self.recompute();
+    }
+
+    /// Detach a tool's staging writer so the caller can seal it outside the buffer lock.
+    pub fn take_tool_output_seal(&mut self, tool_call_id: &str) -> Option<PendingBlobSeal> {
+        let state = self.tool_outputs.get_mut(tool_call_id)?;
+        state.sink.take().map(AppendSink::into_seal)
+    }
+
+    /// Record the digest a detached tool seal produced.
+    pub fn apply_tool_output_seal(&mut self, tool_call_id: &str, digest: &str) {
+        if let Some(state) = self.tool_outputs.get_mut(tool_call_id) {
+            state.sealed_digest = Some(digest.to_owned());
+        }
+        if let Some(progress) = self.tool_mut(tool_call_id) {
+            progress.blob_sha256 = Some(digest.to_owned());
+        }
+        self.recompute();
+    }
+
+    /// Seal one tool's staged output in place and record its digest.
+    pub async fn seal_tool_output(
+        &mut self,
+        tool_call_id: &str,
+    ) -> Result<Option<String>, CoreError> {
+        let Some(pending) = self.take_tool_output_seal(tool_call_id) else {
+            return Ok(self
+                .tool_outputs
+                .get(tool_call_id)
+                .and_then(|state| state.sealed_digest.clone()));
+        };
+        let digest = pending.seal().await?;
+        self.apply_tool_output_seal(tool_call_id, &digest);
+        Ok(Some(digest))
+    }
+
+    /// Detach every terminal stream for sealing outside the buffer lock.
+    ///
+    /// A completed turn queues its retained assistant tail on the staging stream first, so one seal
+    /// publishes the whole answer; a failed, cancelled or auth-required turn seals only the prefix
+    /// that already left memory and keeps the tail in `assistant_text`.
+    pub fn prepare_terminal_seal(&mut self, mode: TerminalSealMode) -> TerminalSealHandles {
+        if mode == TerminalSealMode::Completed
+            && let Some(sink) = &self.text_overflow
+        {
+            sink.append(self.text.as_bytes());
+        }
+        let text = self.text_overflow.take().map(AppendSink::into_seal);
+        let reasoning = self.reasoning_overflow.take().map(AppendSink::into_seal);
+        let tools = self
+            .tool_outputs
+            .iter_mut()
+            .filter_map(|(tool_call_id, state)| {
+                state
+                    .sink
+                    .take()
+                    .map(|sink| (tool_call_id.clone(), sink.into_seal()))
+            })
+            .collect();
+        TerminalSealHandles {
+            text,
+            reasoning,
+            tools,
+        }
+    }
+
+    /// Apply the digests produced by a terminal seal to the live buffer state.
+    pub fn apply_terminal_seal(&mut self, outcome: &TerminalSealOutcome) {
+        if let Some(digest) = &outcome.text_digest {
+            self.overflow_blob_sha256 = Some(digest.clone());
+        }
+        if let Some(digest) = &outcome.reasoning_digest {
+            self.reasoning_blob_sha256 = Some(digest.clone());
+        }
+        for (tool_call_id, digest) in &outcome.tool_digests {
+            if let Some(state) = self.tool_outputs.get_mut(tool_call_id) {
+                state.sealed_digest = Some(digest.clone());
+            }
+            if let Some(progress) = self.tool_mut(tool_call_id) {
+                progress.blob_sha256 = Some(digest.clone());
+            }
+        }
+        self.recompute();
+    }
+
+    /// Seal terminal streams in place and apply their digests.
+    pub async fn seal_terminal(&mut self, mode: TerminalSealMode) -> TerminalSealOutcome {
+        let handles = self.prepare_terminal_seal(mode);
+        let outcome = handles.seal().await;
+        self.apply_terminal_seal(&outcome);
+        outcome
     }
 
     /// Snapshot the buffer for a reconnecting client.
@@ -680,101 +967,87 @@ impl ActiveTurnBuffer {
     ///
     /// Letting a spilled stream grow back towards the cap would make the retained window depend on
     /// where a push happened to land; trimming eagerly keeps the newest bytes in memory and the
-    /// older ones addressable through the blob digest.
+    /// older ones in the staging stream, sealed into a digest once the turn ends.
     async fn trim_overflowed_windows(&mut self) -> Result<(), CoreError> {
-        if self.overflow_blob_sha256.is_some() && self.text.len() > self.trailing_limit() {
+        let text_overflowed = self.text_overflow.is_some() || self.overflow_blob_sha256.is_some();
+        if text_overflowed && self.text.len() > self.trailing_limit() {
             self.spill_text().await?;
         }
-        if self.reasoning_blob_sha256.is_some() && self.reasoning.len() > self.trailing_limit() {
+        let reasoning_overflowed =
+            self.reasoning_overflow.is_some() || self.reasoning_blob_sha256.is_some();
+        if reasoning_overflowed && self.reasoning.len() > self.trailing_limit() {
             self.spill_reasoning().await?;
         }
         Ok(())
     }
 
-    /// Move the assistant text that does not fit in the trailing window into the overflow blob.
+    /// Move the assistant text that does not fit in the trailing window into the staging stream.
     async fn spill_text(&mut self) -> Result<(), CoreError> {
         let keep = self.trailing_limit();
         let Some(prefix) = take_spillable_prefix(&mut self.text, keep) else {
             return Ok(());
         };
-        let digest = self
-            .append_to_chain(self.overflow_blob_sha256.clone(), prefix.as_bytes())
-            .await?;
-        self.overflow_blob_sha256 = Some(digest);
+        self.stage_text(prefix.as_bytes());
         self.overflow_truncated = true;
         self.recompute();
         Ok(())
     }
 
-    /// Move the reasoning text that does not fit in the trailing window into its own blob chain.
+    /// Move the reasoning text that does not fit in the trailing window into its own stream.
     ///
-    /// Reasoning keeps a separate chain from the answer text so the digest exposed in the snapshot
+    /// Reasoning keeps a separate stream from the answer text so the digest exposed in the snapshot
     /// always addresses the assistant's answer rather than a mixture of the two streams.
     async fn spill_reasoning(&mut self) -> Result<(), CoreError> {
         let keep = self.trailing_limit();
         let Some(prefix) = take_spillable_prefix(&mut self.reasoning, keep) else {
             return Ok(());
         };
-        let digest = self
-            .append_to_chain(self.reasoning_blob_sha256.clone(), prefix.as_bytes())
-            .await?;
-        self.reasoning_blob_sha256 = Some(digest);
+        self.stage_reasoning(prefix.as_bytes());
         self.overflow_truncated = true;
         self.recompute();
         Ok(())
     }
 
-    /// Move every remaining assistant text byte into the overflow blob.
+    /// Move every remaining assistant text byte into the staging stream.
     async fn spill_remaining_text(&mut self) -> Result<(), CoreError> {
         if self.text.is_empty() {
             return Ok(());
         }
         let remaining = std::mem::take(&mut self.text);
-        let digest = self
-            .append_to_chain(self.overflow_blob_sha256.clone(), remaining.as_bytes())
-            .await?;
-        self.overflow_blob_sha256 = Some(digest);
+        self.stage_text(remaining.as_bytes());
         self.overflow_truncated = true;
         self.recompute();
         Ok(())
     }
 
-    /// Move every remaining reasoning byte into its own overflow blob chain.
+    /// Move every remaining reasoning byte into its own staging stream.
     async fn spill_remaining_reasoning(&mut self) -> Result<(), CoreError> {
         if self.reasoning.is_empty() {
             return Ok(());
         }
         let remaining = std::mem::take(&mut self.reasoning);
-        let digest = self
-            .append_to_chain(self.reasoning_blob_sha256.clone(), remaining.as_bytes())
-            .await?;
-        self.reasoning_blob_sha256 = Some(digest);
+        self.stage_reasoning(remaining.as_bytes());
         self.overflow_truncated = true;
         self.recompute();
         Ok(())
     }
 
-    /// Append `chunk` to the blob named by `previous` and return the new digest.
-    async fn append_to_chain(
-        &self,
-        previous: Option<String>,
-        chunk: &[u8],
-    ) -> Result<String, CoreError> {
-        let bytes = match previous {
-            Some(digest) => {
-                let mut combined = match self.blob_store.get(&digest).await {
-                    Ok(bytes) => bytes,
-                    // A missing predecessor only loses history that is no longer addressable;
-                    // rewriting the reachable part is better than failing the turn.
-                    Err(CoreError::NotFound) => Vec::new(),
-                    Err(error) => return Err(error),
-                };
-                combined.extend_from_slice(chunk);
-                combined
-            }
-            None => chunk.to_vec(),
-        };
-        self.blob_store.put(&bytes).await
+    fn stage_text(&mut self, bytes: &[u8]) {
+        if self.text_overflow.is_none() {
+            self.text_overflow = Some(AppendSink::start(self.blob_store.clone()));
+        }
+        if let Some(sink) = &self.text_overflow {
+            sink.append(bytes);
+        }
+    }
+
+    fn stage_reasoning(&mut self, bytes: &[u8]) {
+        if self.reasoning_overflow.is_none() {
+            self.reasoning_overflow = Some(AppendSink::start(self.blob_store.clone()));
+        }
+        if let Some(sink) = &self.reasoning_overflow {
+            sink.append(bytes);
+        }
     }
 
     fn trailing_limit(&self) -> usize {

@@ -1,15 +1,243 @@
 use super::*;
 
 impl Actor {
-    /// Generate the portable handoff for a cross-provider message before its transaction opens.
+    /// Route one message submission, moving an automatic workspace reopen off the actor loop.
+    pub(super) async fn handle_message_submit_command(
+        &self,
+        command_id: String,
+        params: MessageSubmitParams,
+        reply: oneshot::Sender<Result<CommandResponse, CoreError>>,
+    ) {
+        let now = crate::now_ms();
+        match self.receipt_response(&command_id).await {
+            Ok(Some(response)) => {
+                let _ = reply.send(Ok(response));
+                return;
+            }
+            Ok(None) => {}
+            Err(error) => {
+                let _ = reply.send(Err(error));
+                return;
+            }
+        }
+        if self.command_in_flight(&command_id) {
+            let _ = reply.send(Ok(CommandResponse {
+                command_id,
+                status: CommandStatus::Rejected,
+                data: Value::Null,
+                error: Some(ErrorBody {
+                    code: ErrorCode::InvalidState,
+                    message: "the command is still being applied".to_owned(),
+                    detail: None,
+                }),
+            }));
+            return;
+        }
+        if self.reservation_held(&Self::thread_operation_key(&params.thread_id)) {
+            let response = self
+                .reject_command(
+                    &command_id,
+                    &params.thread_id,
+                    ErrorCode::InvalidState,
+                    "the thread is being rolled back".to_owned(),
+                    now,
+                )
+                .await;
+            let _ = reply.send(response);
+            return;
+        }
+        // Every precondition that would reject the send before its reopen runs first; only a
+        // valid send to a cleaned workspace has external work at all.
+        if params.message.text.trim().is_empty() {
+            self.forward_sync_message_submit(command_id, params, reply)
+                .await;
+            return;
+        }
+        match attachments_belong_to_thread(
+            &self.storage,
+            &params.thread_id,
+            &params.message.attachments,
+        )
+        .await
+        {
+            Ok(true) => {}
+            Ok(false) => {
+                self.forward_sync_message_submit(command_id, params, reply)
+                    .await;
+                return;
+            }
+            Err(error) => {
+                let _ = reply.send(Err(error));
+                return;
+            }
+        }
+        let thread = match self.storage.get_thread(&params.thread_id).await {
+            Ok(Some(thread)) => thread,
+            Ok(None) => {
+                self.forward_sync_message_submit(command_id, params, reply)
+                    .await;
+                return;
+            }
+            Err(error) => {
+                let _ = reply.send(Err(error));
+                return;
+            }
+        };
+        let workspace = match self.storage.get_workspace(&thread.workspace_id).await {
+            Ok(Some(workspace)) if workspace.status == WorkspaceStatus::Cleaned => workspace,
+            Ok(_) => {
+                self.forward_sync_message_submit(command_id, params, reply)
+                    .await;
+                return;
+            }
+            Err(error) => {
+                let _ = reply.send(Err(error));
+                return;
+            }
+        };
+        let mut transaction = match self.storage.begin_write().await {
+            Ok(transaction) => transaction,
+            Err(error) => {
+                let _ = reply.send(Err(error));
+                return;
+            }
+        };
+        let prepared = self
+            .prepare_workspace_reopen(&mut transaction, &workspace.project_id, &workspace, now)
+            .await;
+        match prepared {
+            Ok(super::workspaces::ReopenPrepare::External(plan)) => {
+                if let Err(error) = transaction.rollback().await {
+                    let _ = reply.send(Err(CoreError::Storage(error)));
+                    return;
+                }
+                let keys = vec![Self::project_operation_key(&plan.project_id)];
+                if !self.reserve_operation(&command_id, &keys) {
+                    let response = self
+                        .reject_command(
+                            &command_id,
+                            &params.thread_id,
+                            ErrorCode::InvalidState,
+                            "a workspace operation is already running for this project".to_owned(),
+                            now,
+                        )
+                        .await;
+                    let _ = reply.send(response);
+                    return;
+                }
+                let ports = self.ports.clone();
+                let requests = self.requests.clone();
+                let task_command_id = command_id.clone();
+                let task_plan = plan.clone();
+                let task_params = params.clone();
+                tokio::spawn(async move {
+                    let result = Self::run_prepared_workspace_reopen(&ports, &task_plan).await;
+                    let _ = requests
+                        .send(RuntimeRequest::MessageSubmitReady {
+                            command_id: task_command_id,
+                            params: task_params,
+                            now,
+                            plan: task_plan,
+                            result,
+                            reply,
+                        })
+                        .await;
+                });
+            }
+            Ok(super::workspaces::ReopenPrepare::AlreadyActive(_)) => {
+                if let Err(error) = transaction.rollback().await {
+                    let _ = reply.send(Err(CoreError::Storage(error)));
+                    return;
+                }
+                self.forward_sync_message_submit(command_id, params, reply)
+                    .await;
+            }
+            Err(super::workspaces::ReopenFailure::Port(error)) => {
+                let outcome = Outcome::rejected_with(&params.thread_id, error.code, error.message);
+                let response = self
+                    .commit_command_outcome(&command_id, transaction, outcome, now)
+                    .await;
+                let _ = reply.send(response);
+            }
+            Err(super::workspaces::ReopenFailure::Core(error)) => {
+                let _ = reply.send(Err(error));
+            }
+        }
+    }
+
+    async fn forward_sync_message_submit(
+        &self,
+        command_id: String,
+        params: MessageSubmitParams,
+        reply: oneshot::Sender<Result<CommandResponse, CoreError>>,
+    ) {
+        let result = self
+            .handle_command(CommandEnvelope {
+                command_id,
+                command: Command::MessageSubmit(params),
+            })
+            .await;
+        let _ = reply.send(result);
+    }
+
+    /// Commit a message submission whose automatic reopen completed outside the actor.
+    pub(super) async fn finish_message_submit_ready(
+        &self,
+        command_id: String,
+        params: MessageSubmitParams,
+        now: i64,
+        _plan: super::workspaces::WorkspaceReopenPlan,
+        result: Result<crate::ports::WorktreeReopenOutcome, PortError>,
+    ) -> Result<CommandResponse, CoreError> {
+        let reopened = match result {
+            Ok(reopened) => reopened,
+            Err(error) => {
+                return self
+                    .reject_command(
+                        &command_id,
+                        &params.thread_id,
+                        error.code,
+                        error.message,
+                        now,
+                    )
+                    .await;
+            }
+        };
+        if let Some(data) = self.storage.command_receipt(&command_id).await? {
+            return Ok(CommandResponse {
+                command_id,
+                status: CommandStatus::AlreadyAccepted,
+                data,
+                error: None,
+            });
+        }
+        let prepared_handoff = self.prepare_handoff(&params).await?;
+        let prepared_restart = self.prepare_restart_outputs_for_message(&params).await;
+        let mut transaction = self.storage.begin_write().await?;
+        let outcome = self
+            .plan_message_submit(
+                &mut transaction,
+                params,
+                now,
+                prepared_handoff,
+                prepared_restart,
+                Some(reopened),
+            )
+            .await?;
+        self.commit_command_outcome(&command_id, transaction, outcome, now)
+            .await
+    }
+
+    /// Snapshot the inputs of a portable handoff for a cross-provider message before its
+    /// transaction opens.
     ///
-    /// Generation reads only committed state, so a slow fast-model call happens outside the single
-    /// writer. A thread that never completed a turn has nothing to summarise and is skipped
-    /// entirely, and an unavailable or failing provider is summarised locally.
+    /// Reading completed turns is a cheap committed-state read; the fast-model generation itself
+    /// runs inside the turn worker (immediate dispatch) or is replaced by deterministic local text
+    /// (queued/staged paths), so the actor never waits on a provider.
     pub(super) async fn prepare_handoff(
         &self,
         params: &MessageSubmitParams,
-    ) -> Result<Option<PreparedHandoff>, CoreError> {
+    ) -> Result<Option<HandoffPlan>, CoreError> {
         let Some(thread) = self.storage.get_thread(&params.thread_id).await? else {
             return Ok(None);
         };
@@ -28,32 +256,173 @@ impl Actor {
         {
             return Ok(None);
         }
-        let turns = self
+        let completed_turns = self
             .storage
             .list_completed_turns(&thread.thread_id, HANDOFF_CONTEXT_TURNS)
             .await?;
-        let adapter = self.providers.get(&next_provider);
-        let (summary, source) = handoff::generate_handoff(
-            adapter.as_deref(),
-            &thread.provider,
-            &next_provider,
-            &turns,
-            self.lightweight_generation_timeout,
-        )
-        .await;
-        Ok(Some(PreparedHandoff {
+        Ok(Some(HandoffPlan {
             previous_provider: thread.provider,
             next_provider,
-            summary,
-            source,
+            completed_turns,
+            timeout: self.lightweight_generation_timeout,
         }))
     }
+
+    async fn local_handoff(&self, plan: &HandoffPlan) -> PreparedHandoff {
+        let (summary, source) = handoff::generate_handoff(
+            None,
+            &plan.previous_provider,
+            &plan.next_provider,
+            &plan.completed_turns,
+            Duration::ZERO,
+        )
+        .await;
+        PreparedHandoff {
+            previous_provider: plan.previous_provider.clone(),
+            next_provider: plan.next_provider.clone(),
+            summary,
+            source,
+        }
+    }
+
+    /// Pre-seal an active turn's prefix when a message submission will restart it.
+    ///
+    /// The same read-only preconditions the command transaction repeats guard this side effect, so
+    /// a rejected submission never seals a live turn; matching the dispatch decision here keeps
+    /// fsync/rename outside the SQLite write transaction.
+    pub(super) async fn prepare_restart_outputs_for_message(
+        &self,
+        params: &MessageSubmitParams,
+    ) -> Option<PreparedTerminalOutputs> {
+        if params.message.text.trim().is_empty() {
+            return None;
+        }
+        if !attachments_belong_to_thread(
+            &self.storage,
+            &params.thread_id,
+            &params.message.attachments,
+        )
+        .await
+        .ok()?
+        {
+            return None;
+        }
+        let thread = self
+            .storage
+            .get_thread(&params.thread_id)
+            .await
+            .ok()
+            .flatten()?;
+        let workspace = self
+            .storage
+            .get_workspace(&thread.workspace_id)
+            .await
+            .ok()
+            .flatten()?;
+        if workspace.status != WorkspaceStatus::Active {
+            return None;
+        }
+        let turns = self.storage.list_turns(&thread.thread_id).await.ok()?;
+        let provider = params
+            .provider
+            .clone()
+            .unwrap_or_else(|| thread.provider.clone());
+        let active = active_turn(&turns, |turn_id| self.supervisor.is_active(turn_id));
+        let caps = self
+            .providers
+            .get(&provider)
+            .map(|adapter| adapter.capabilities())
+            .unwrap_or_default();
+        let request = DispatchRequest {
+            requested: params.dispatch_mode,
+            intent: params.delivery_intent,
+            provider: params.provider.clone(),
+            text: params.message.text.clone(),
+        };
+        let decision = dispatch_policy::decide(active.as_ref(), &caps, &request, &thread.provider);
+        match decision {
+            dispatch_policy::DispatchDecision::RestartActive { target_turn_id }
+                if turns
+                    .iter()
+                    .any(|turn| turn.turn_id == target_turn_id && is_active(turn.status)) =>
+            {
+                Some(
+                    self.prepare_terminal_outputs(
+                        &thread.thread_id,
+                        &target_turn_id,
+                        TerminalSealMode::Prefix,
+                    )
+                    .await,
+                )
+            }
+            _ => None,
+        }
+    }
+
+    /// Pre-seal the active turn's prefix when promoting a queued turn will restart it.
+    pub(super) async fn prepare_restart_outputs_for_promote(
+        &self,
+        thread_id: &str,
+        turn_id: &str,
+    ) -> Option<PreparedTerminalOutputs> {
+        let thread = self.storage.get_thread(thread_id).await.ok().flatten()?;
+        let workspace = self
+            .storage
+            .get_workspace(&thread.workspace_id)
+            .await
+            .ok()
+            .flatten()?;
+        if workspace.status != WorkspaceStatus::Active {
+            return None;
+        }
+        let turn = self.storage.get_turn(turn_id).await.ok().flatten()?;
+        if turn.thread_id != thread_id
+            || turn.status != TurnStatus::Queued
+            || turn.steer_when_ready_turn_id.is_some()
+        {
+            return None;
+        }
+        let turns = self.storage.list_turns(thread_id).await.ok()?;
+        let active = active_turn(&turns, |id| self.supervisor.is_active(id));
+        let caps = self
+            .providers
+            .get(&turn.provider)
+            .map(|adapter| adapter.capabilities())
+            .unwrap_or_default();
+        let request = DispatchRequest {
+            requested: braid_protocol::domain::DispatchMode::SteerActive,
+            intent: braid_protocol::domain::DeliveryIntent::Explicit,
+            provider: Some(turn.provider.clone()),
+            text: turn.user_message.text.clone(),
+        };
+        let decision = dispatch_policy::decide(active.as_ref(), &caps, &request, &thread.provider);
+        match decision {
+            dispatch_policy::DispatchDecision::RestartActive { target_turn_id }
+                if turns
+                    .iter()
+                    .any(|item| item.turn_id == target_turn_id && is_active(item.status)) =>
+            {
+                Some(
+                    self.prepare_terminal_outputs(
+                        thread_id,
+                        &target_turn_id,
+                        TerminalSealMode::Prefix,
+                    )
+                    .await,
+                )
+            }
+            _ => None,
+        }
+    }
+
     pub(super) async fn plan_message_submit(
         &self,
         transaction: &mut Transaction<'_, Sqlite>,
         params: MessageSubmitParams,
         now: i64,
-        handoff: Option<PreparedHandoff>,
+        handoff: Option<HandoffPlan>,
+        prepared_restart: Option<PreparedTerminalOutputs>,
+        prepared_reopen: Option<crate::ports::WorktreeReopenOutcome>,
     ) -> Result<Outcome, CoreError> {
         if params.message.text.trim().is_empty() {
             return Ok(Outcome {
@@ -94,38 +463,32 @@ impl Actor {
         let mut reopened_actions = Vec::new();
         let mut reopen_activity = None;
         if workspace.status == WorkspaceStatus::Cleaned {
-            // A send is the operator's intent to continue, so restore the recorded checkout before
-            // the turn is inserted. A rejected restore leaves no message and no turn behind.
-            match self
-                .reopen_workspace(transaction, &workspace.project_id, &workspace, now)
-                .await
-            {
-                Ok(reopened) => {
-                    reopen_activity = Some(Activity {
-                        activity_id: uuid::Uuid::now_v7().to_string(),
-                        thread_id: thread.thread_id.clone(),
-                        turn_id: None,
-                        kind: ActivityKind::System,
-                        summary: "Worktree reopened to continue this conversation.".to_owned(),
-                        payload: json!({
-                            "workspace_id": reopened.workspace.workspace_id,
-                            "branch_name": reopened.workspace.branch_name,
-                            "branch_recreated": reopened.branch_recreated,
-                        }),
-                        created_at: now,
-                    });
-                    reopened_notices = reopened.notices;
-                    reopened_actions = reopened.actions;
-                }
-                Err(super::workspaces::ReopenFailure::Port(error)) => {
-                    return Ok(Outcome::rejected_with(
-                        thread.thread_id,
-                        error.code,
-                        error.message,
-                    ));
-                }
-                Err(super::workspaces::ReopenFailure::Core(error)) => return Err(error),
-            }
+            // A send is the operator's intent to continue, so its automatic reopen is prepared and
+            // executed before this transaction opens. A rejected restore leaves no message and no
+            // turn behind.
+            let Some(reopened_outcome) = prepared_reopen else {
+                return Err(CoreError::InvalidState(
+                    "the workspace reopen was not prepared".to_owned(),
+                ));
+            };
+            let reopened = self
+                .apply_reopened_workspace(transaction, &workspace, reopened_outcome, now)
+                .await?;
+            reopen_activity = Some(Activity {
+                activity_id: uuid::Uuid::now_v7().to_string(),
+                thread_id: thread.thread_id.clone(),
+                turn_id: None,
+                kind: ActivityKind::System,
+                summary: "Worktree reopened to continue this conversation.".to_owned(),
+                payload: json!({
+                    "workspace_id": reopened.workspace.workspace_id,
+                    "branch_name": reopened.workspace.branch_name,
+                    "branch_recreated": reopened.branch_recreated,
+                }),
+                created_at: now,
+            });
+            reopened_notices = reopened.notices;
+            reopened_actions = reopened.actions;
         } else if workspace.status != WorkspaceStatus::Active {
             return Ok(Outcome::rejected_with(
                 thread.thread_id,
@@ -292,24 +655,11 @@ impl Actor {
                         thread: thread_after.clone(),
                     },
                 ));
-                if let Some(handoff) = &handoff {
-                    outcome.events.push((
-                        "activity",
-                        ServerEvent::Activity {
-                            activity: handoff_activity(
-                                &thread.thread_id,
-                                &turn.turn_id,
-                                handoff,
-                                now,
-                            ),
-                        },
-                    ));
-                }
                 outcome.actions.push(Action::Dispatch {
                     thread: Box::new(thread_after.clone()),
                     turn: Box::new(turn.clone()),
                     cwd,
-                    handoff: handoff.as_ref().map(|handoff| handoff.summary.clone()),
+                    handoff,
                     host_restart_continuation: false,
                 });
                 outcome.data = json!({
@@ -349,8 +699,12 @@ impl Actor {
                 });
             }
             dispatch_policy::DispatchDecision::StageForReady { target_turn_id } => {
-                // A staged turn runs only after the active turn, so the prepared handoff is
-                // stored with the queued message instead of being injected at dispatch time.
+                // The queued path is deterministic: a local handoff is stored with the queued
+                // message immediately instead of waiting on a fast model.
+                let local_handoff = match &handoff {
+                    Some(plan) => Some(self.local_handoff(plan).await),
+                    None => None,
+                };
                 let turn = build_turn(
                     &thread.thread_id,
                     ordinal,
@@ -360,7 +714,7 @@ impl Actor {
                     provider,
                     model,
                     effort,
-                    queued_user_message(&params.message, handoff.as_ref()),
+                    queued_user_message(&params.message, local_handoff.as_ref()),
                     now,
                 );
                 insert_turn(transaction, &turn).await?;
@@ -368,14 +722,14 @@ impl Actor {
                     "turn_queued",
                     ServerEvent::TurnQueued { turn: turn.clone() },
                 ));
-                if let Some(handoff) = &handoff {
+                if let Some(local_handoff) = &local_handoff {
                     outcome.events.push((
                         "activity",
                         ServerEvent::Activity {
                             activity: handoff_activity(
                                 &thread.thread_id,
                                 &turn.turn_id,
-                                handoff,
+                                local_handoff,
                                 now,
                             ),
                         },
@@ -388,6 +742,10 @@ impl Actor {
                 });
             }
             dispatch_policy::DispatchDecision::QueueAfterActive => {
+                let local_handoff = match &handoff {
+                    Some(plan) => Some(self.local_handoff(plan).await),
+                    None => None,
+                };
                 let position = turns
                     .iter()
                     .filter(|turn| {
@@ -406,7 +764,7 @@ impl Actor {
                     provider,
                     model,
                     effort,
-                    queued_user_message(&params.message, handoff.as_ref()),
+                    queued_user_message(&params.message, local_handoff.as_ref()),
                     now,
                 );
                 insert_turn(transaction, &turn).await?;
@@ -425,14 +783,14 @@ impl Actor {
                     "turn_queued",
                     ServerEvent::TurnQueued { turn: turn.clone() },
                 ));
-                if let Some(handoff) = &handoff {
+                if let Some(local_handoff) = &local_handoff {
                     outcome.events.push((
                         "activity",
                         ServerEvent::Activity {
                             activity: handoff_activity(
                                 &thread.thread_id,
                                 &turn.turn_id,
-                                handoff,
+                                local_handoff,
                                 now,
                             ),
                         },
@@ -466,6 +824,7 @@ impl Actor {
                     transaction,
                     &thread.thread_id,
                     &target,
+                    prepared_restart,
                     now,
                     &mut outcome,
                 )
@@ -514,19 +873,6 @@ impl Actor {
                         thread: thread_after.clone(),
                     },
                 ));
-                if let Some(handoff) = &handoff {
-                    outcome.events.push((
-                        "activity",
-                        ServerEvent::Activity {
-                            activity: handoff_activity(
-                                &thread.thread_id,
-                                &turn.turn_id,
-                                handoff,
-                                now,
-                            ),
-                        },
-                    ));
-                }
                 outcome.actions.push(Action::Cancel {
                     turn_id: target.turn_id,
                 });
@@ -534,7 +880,7 @@ impl Actor {
                     thread: Box::new(thread_after.clone()),
                     turn: Box::new(turn.clone()),
                     cwd,
-                    handoff: handoff.as_ref().map(|handoff| handoff.summary.clone()),
+                    handoff,
                     host_restart_continuation: false,
                 });
                 outcome.data = json!({
@@ -559,6 +905,7 @@ impl Actor {
         thread_id: &str,
         turn_id: &str,
         hold_queue: bool,
+        prepared: Option<PreparedTerminalOutputs>,
         now: i64,
     ) -> Result<Outcome, CoreError> {
         let thread = load_thread(transaction, thread_id)
@@ -576,7 +923,16 @@ impl Actor {
         let mut outcome = Outcome::accepted(thread_id);
 
         if is_active(turn.status) {
-            let outputs = self.snapshot_outputs(thread_id, turn_id).await;
+            let PreparedTerminalOutputs {
+                outputs,
+                seal_failures,
+            } = match prepared {
+                Some(prepared) => prepared,
+                None => {
+                    self.prepare_terminal_outputs(thread_id, turn_id, TerminalSealMode::Prefix)
+                        .await
+                }
+            };
             let cancelled = Storage::update_turn_outputs_in_tx(
                 transaction,
                 turn_id,
@@ -611,6 +967,19 @@ impl Actor {
             outcome
                 .events
                 .push(("turn_updated", ServerEvent::TurnUpdated { turn: cancelled }));
+            if !seal_failures.is_empty() {
+                outcome.events.push((
+                    "activity",
+                    ServerEvent::Activity {
+                        activity: blob_seal_failed_activity(
+                            thread_id,
+                            turn_id,
+                            &seal_failures,
+                            now,
+                        ),
+                    },
+                ));
+            }
 
             // A cancelled turn leaves no live background task behind.
             for task in Storage::close_running_background_tasks_for_turn_in_tx(
@@ -1061,6 +1430,7 @@ impl Actor {
         transaction: &mut Transaction<'_, Sqlite>,
         thread_id: &str,
         turn_id: &str,
+        prepared_restart: Option<PreparedTerminalOutputs>,
         now: i64,
     ) -> Result<Outcome, CoreError> {
         let Some(thread) = load_thread(transaction, thread_id).await? else {
@@ -1205,6 +1575,7 @@ impl Actor {
                         transaction,
                         thread_id,
                         &target,
+                        prepared_restart,
                         now,
                         &mut outcome,
                     )
@@ -1360,10 +1731,20 @@ impl Actor {
         transaction: &mut Transaction<'_, Sqlite>,
         thread_id: &str,
         target: &Turn,
+        prepared: Option<PreparedTerminalOutputs>,
         now: i64,
         outcome: &mut Outcome,
     ) -> Result<(), CoreError> {
-        let outputs = self.snapshot_outputs(thread_id, &target.turn_id).await;
+        let PreparedTerminalOutputs {
+            outputs,
+            seal_failures,
+        } = match prepared {
+            Some(prepared) => prepared,
+            None => {
+                self.prepare_terminal_outputs(thread_id, &target.turn_id, TerminalSealMode::Prefix)
+                    .await
+            }
+        };
         let cancelled = Storage::update_turn_outputs_in_tx(
             transaction,
             &target.turn_id,
@@ -1390,6 +1771,19 @@ impl Actor {
         outcome
             .events
             .push(("turn_updated", ServerEvent::TurnUpdated { turn: cancelled }));
+        if !seal_failures.is_empty() {
+            outcome.events.push((
+                "activity",
+                ServerEvent::Activity {
+                    activity: blob_seal_failed_activity(
+                        thread_id,
+                        &target.turn_id,
+                        &seal_failures,
+                        now,
+                    ),
+                },
+            ));
+        }
         for run in closed_children {
             outcome.events.push((
                 "subagent_completed",

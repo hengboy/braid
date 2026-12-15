@@ -232,8 +232,7 @@ impl AdapterRegistry {
             .unwrap_or_else(|poison| poison.into_inner()) = Some(Instant::now());
         persist_catalog(self.catalog_cache.as_deref(), &summaries);
         if previous != summaries {
-            let _ = self
-                .catalog_tx
+            self.catalog_tx
                 .send_modify(|generation| *generation = generation.wrapping_add(1));
         }
         summaries
@@ -329,11 +328,13 @@ impl AdapterRegistry {
             && executable.is_file()
         {
             adapters.push(Arc::new(
-                ClaudeSdkBridgeAdapter::new(executable.clone()).with_watchdog_timeouts(
-                    limits.watchdog.streaming,
-                    limits.watchdog.reasoning,
-                    limits.watchdog.tool_running,
-                ),
+                ClaudeSdkBridgeAdapter::new(executable.clone())
+                    .with_watchdog_timeouts(
+                        limits.watchdog.streaming,
+                        limits.watchdog.reasoning,
+                        limits.watchdog.tool_running,
+                    )
+                    .with_idle_reap_secs(limits.idle_reap),
             ));
         }
         adapters

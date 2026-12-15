@@ -23,6 +23,7 @@ use braid_core::ports::{
     AdapterError, NormalizedAgentEvent, ProviderAdapter, SteerAck, SteerInput, TurnContext,
     TurnHandle, UserInputAnswers,
 };
+use braid_core::redaction::redact;
 use braid_protocol::domain::{
     ApprovalDecision, ApprovalKind, ApprovalOutcome, ApprovalRequest, InteractionMode,
     PermissionMode, SubagentCapabilities, SubagentItemKind, SubagentStatus, ToolCallMetadata,
@@ -69,6 +70,22 @@ const DISCOVERY_ARGS: [&str; 7] = [
 
 /// Upper bound on one catalog discovery, covering the model list plus every settings read.
 const DISCOVERY_TIMEOUT: Duration = Duration::from_secs(10);
+
+/// Maximum UTF-8 byte length of a provider-supplied message emitted by this adapter.
+const MAX_PROVIDER_MESSAGE_BYTES: usize = 4 * 1024;
+
+/// Masks credentials and bounds the length of a provider-supplied message before it is emitted.
+fn sanitize_provider_message(message: &str) -> String {
+    let redacted = redact(message);
+    if redacted.len() <= MAX_PROVIDER_MESSAGE_BYTES {
+        return redacted;
+    }
+    let mut end = MAX_PROVIDER_MESSAGE_BYTES;
+    while !redacted.is_char_boundary(end) {
+        end -= 1;
+    }
+    redacted[..end].to_owned()
+}
 
 /// Which stream a partial delta belongs to.
 ///
@@ -1385,8 +1402,10 @@ async fn handle_frame(
                 .and_then(Value::as_str)
                 .unwrap_or("claude reported an error")
                 .to_owned();
+            let auth_required = protocol::mentions_auth(&message);
+            let message = sanitize_provider_message(&message);
             runtime.monitor.finish();
-            if protocol::mentions_auth(&message) {
+            if auth_required {
                 send(tx, NormalizedAgentEvent::AuthRequired { message }).await;
             } else {
                 send(
@@ -1575,5 +1594,19 @@ mod tests {
         assert_eq!(fallback[0].model_id, "default");
         let adapter = ClaudeCliAdapter::new();
         assert_eq!(adapter.placeholder_model_id(), Some("default"));
+    }
+
+    #[test]
+    fn provider_messages_are_redacted_and_bounded() {
+        let token = "0123456789abcdef".repeat(4);
+        let message = format!("auth failed with Bearer {token}");
+        let sanitized = sanitize_provider_message(&message);
+        assert!(!sanitized.contains(&token), "{sanitized}");
+        assert!(sanitized.contains("[redacted]"), "{sanitized}");
+
+        let long = "é".repeat(MAX_PROVIDER_MESSAGE_BYTES);
+        let bounded = sanitize_provider_message(&long);
+        assert!(bounded.len() <= MAX_PROVIDER_MESSAGE_BYTES);
+        assert!(!bounded.is_empty());
     }
 }

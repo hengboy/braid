@@ -432,39 +432,90 @@ async fn bridge_forwards_host_cli_and_bundled_flag() {
 
 #[cfg(unix)]
 #[tokio::test]
-async fn bridge_close_session_terminates_shared_sidecar() {
+async fn bridge_close_session_is_per_session_and_idle_reaper_stops_shared_sidecar() {
     let dir = tempfile::tempdir().expect("tempdir");
     let log = dir.path().join("close.log");
     let marker = dir.path().join("close.exit");
-    let adapter = bridge_adapter(&log, &marker);
-    let (tx, mut rx) = mpsc::channel(32);
-    let handle = adapter
-        .start_turn(ctx(dir.path(), "turn-close", Vec::new()), tx)
-        .await
-        .expect("start turn");
-    drain_to_completion(&mut rx, "close").await;
+    let adapter = bridge_adapter(&log, &marker).with_idle_reap_secs(Duration::from_millis(100));
+
+    let mut ctx_a = ctx(dir.path(), "turn-stall-a", Vec::new());
+    ctx_a.provider_session_id = Some("session-a".to_owned());
+    let (tx_a, mut rx_a) = mpsc::channel(32);
+    let _handle_a = adapter.start_turn(ctx_a, tx_a).await.expect("start turn A");
+    assert!(matches!(
+        next_event(&mut rx_a, "A").await,
+        NormalizedAgentEvent::TurnStarted { .. }
+    ));
+
+    let mut ctx_b = ctx(dir.path(), "turn-stall-b", Vec::new());
+    ctx_b.provider_session_id = Some("session-b".to_owned());
+    let (tx_b, mut rx_b) = mpsc::channel(32);
+    let _handle_b = adapter.start_turn(ctx_b, tx_b).await.expect("start turn B");
+    assert!(matches!(
+        next_event(&mut rx_b, "B").await,
+        NormalizedAgentEvent::TurnStarted { .. }
+    ));
 
     adapter
-        .close_session(
-            handle
-                .provider_session_id
-                .as_deref()
-                .unwrap_or("session-bridge"),
-        )
+        .close_session("session-a")
         .await
-        .expect("close_session");
+        .expect("close session A");
+    timeout(EVENT_TIMEOUT, async {
+        while rx_a.recv().await.is_some() {}
+    })
+    .await
+    .expect("closing session A must end its turn stream");
+    assert!(
+        !marker.exists(),
+        "closing one session must not terminate the shared sidecar"
+    );
+    assert!(
+        timeout(Duration::from_millis(100), rx_b.recv())
+            .await
+            .is_err(),
+        "session B's active turn must stay alive when session A closes"
+    );
+    adapter.reap_idle_processes().await;
+    assert!(
+        !marker.exists(),
+        "the idle reaper must not stop a sidecar with an active turn"
+    );
 
-    let appeared = timeout(Duration::from_secs(3), async {
+    adapter
+        .close_session("session-b")
+        .await
+        .expect("close session B");
+    timeout(EVENT_TIMEOUT, async {
+        while rx_b.recv().await.is_some() {}
+    })
+    .await
+    .expect("closing session B must end its turn stream");
+    assert!(
+        !marker.exists(),
+        "close_session must leave the sidecar to the idle reaper"
+    );
+
+    timeout(Duration::from_secs(3), async {
         loop {
             if marker.exists() {
-                break true;
+                break;
             }
-            tokio::time::sleep(Duration::from_millis(50)).await;
+            adapter.reap_idle_processes().await;
+            tokio::time::sleep(Duration::from_millis(20)).await;
         }
     })
     .await
-    .expect("exit marker did not appear within bounded wait");
-    assert!(appeared, "sidecar exit marker missing");
+    .expect("the idle reaper must stop the unused sidecar within the bound");
+
+    let lines = log_lines(&log);
+    assert_eq!(
+        lines
+            .iter()
+            .filter(|entry| entry.get("event").and_then(Value::as_str) == Some("sidecar_start"))
+            .count(),
+        1,
+        "both sessions must share one sidecar: {lines:?}"
+    );
 }
 
 #[tokio::test]
