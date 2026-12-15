@@ -2,5 +2,5 @@
 # side as of the last confirmed-consistent state. Both languages carry equal authority;
 # after editing either side, bring the other along and re-record with:
 # ai-workflow notes pairing --project <project-root> --write .ai-workflow/notes/implemented/bug-fix/2026-12-14-composer-default-posture.md
-2026-12-14-composer-default-posture.md: 3545992127260d69decc1512ef676033079f793d
-2026-12-14-composer-default-posture.zh.md: e01999b26f4fb5367b6b5357607af7ed41e8250e
+2026-12-14-composer-default-posture.md: 38844dd74fc575f7977c0039d74163b441dff266
+2026-12-14-composer-default-posture.zh.md: 23c431903259e95fcb6462d25ece84a5c90df465

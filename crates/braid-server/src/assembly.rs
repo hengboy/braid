@@ -31,7 +31,9 @@ use braid_git::{
     GitForgeReadService, GitPullRequestService, GitWorkspace, GitWorkspaceConfig, WorkspaceWatcher,
     WorkspaceWatcherConfig, checkout_progress,
 };
-use braid_protocol::domain::{WorkspaceKind, WorkspaceStatus};
+use braid_protocol::domain::{ServerEvent, WorkspaceKind, WorkspaceStatus};
+use braid_protocol::host::ProviderHealthStatus;
+use braid_protocol::rpc::EventEnvelope;
 use braid_pty::{PtyManager, PtyManagerConfig};
 
 /// Upper bound on provider probing before the host is announced.
@@ -64,16 +66,48 @@ fn catalog_retry_delays() -> &'static [Duration] {
     DELAYS
 }
 
-/// Whether every discovered provider reported its real catalog.
+/// Whether every discovered installed provider reported its real catalog.
 ///
 /// An empty catalog means no discovery has committed yet, so it is not converged and the caller
-/// keeps re-probing on its bounded schedule.
+/// keeps re-probing on its bounded schedule. A provider that is not installed has no catalog to
+/// converge.
 fn catalog_converged(registry: &AdapterRegistry) -> bool {
     let summaries = registry.summaries();
     !summaries.is_empty()
         && summaries
             .iter()
+            .filter(|summary| summary.health.status != ProviderHealthStatus::NotInstalled)
             .all(|summary| summary.catalog_is_authoritative)
+}
+
+/// Re-discovers a degraded catalog on the bounded backoff schedule until it converges.
+async fn converge_catalog(registry: &AdapterRegistry) {
+    for delay in catalog_retry_delays() {
+        if catalog_converged(registry) {
+            return;
+        }
+        tokio::time::sleep(*delay).await;
+        if catalog_converged(registry) {
+            return;
+        }
+        registry.discover().await;
+    }
+}
+
+/// Re-discovers the catalog on a bounded schedule whenever a managed server becomes ready.
+fn spawn_catalog_readiness_listener(
+    registry: Arc<AdapterRegistry>,
+    mut managed_ready: tokio::sync::watch::Receiver<u64>,
+) -> tokio::task::JoinHandle<()> {
+    tokio::spawn(async move {
+        loop {
+            if managed_ready.changed().await.is_err() {
+                break;
+            }
+            let _ = *managed_ready.borrow_and_update();
+            converge_catalog(&registry).await;
+        }
+    })
 }
 
 /// Location of the optional SDK bridge executable inside the host data directory.
@@ -271,12 +305,14 @@ pub async fn build_providers(
     }
     let adapter_limits = limits.adapter_limits();
     let watchdog = adapter_limits.watchdog;
+    let opencode = Arc::new(opencode_adapter(
+        config,
+        managed_registry_dir,
+        adapter_limits,
+    ));
+    let managed_ready = opencode.watch_managed_ready();
     let mut adapters: Vec<Arc<dyn ProviderAdapter>> = vec![
-        Arc::new(opencode_adapter(
-            config,
-            managed_registry_dir,
-            adapter_limits,
-        )),
+        opencode,
         Arc::new(AntigravityAdapter::new().with_watchdog_timeouts(
             watchdog.streaming,
             watchdog.reasoning,
@@ -347,18 +383,15 @@ pub async fn build_providers(
     {
         let registry = Arc::clone(&registry);
         tokio::spawn(async move {
-            for delay in catalog_retry_delays() {
-                if catalog_converged(&registry) {
-                    return;
-                }
-                tokio::time::sleep(*delay).await;
-                if catalog_converged(&registry) {
-                    return;
-                }
-                registry.discover().await;
-            }
+            converge_catalog(&registry).await;
         });
     }
+
+    // A managed OpenCode server that a turn or fork starts after the startup
+    // retry schedule has run still converges the catalog: the adapter bumps its
+    // readiness generation when a fresh child can answer, and the listener
+    // drives the same bounded re-discovery.
+    spawn_catalog_readiness_listener(Arc::clone(&registry), managed_ready);
 
     let catalog_updates = registry.watch_catalog();
     ProviderAssembly {
@@ -432,6 +465,31 @@ pub fn runtime_ports(
         pull_request: Arc::new(GitPullRequestService::new()),
         forge: Arc::new(GitForgeReadService::new()),
     }
+}
+
+/// Forward every committed provider-catalog change to clients as a host-scoped push.
+///
+/// Both host entry points run this one forwarder so a repaired catalog reaches connected clients
+/// as `ServerEvent::ProvidersUpdated` without reopening the model picker. The caller aborts the
+/// returned task when the host shuts down.
+pub fn spawn_catalog_forwarder(
+    runtime: RuntimeHandle,
+    providers: Arc<dyn ProviderRegistry>,
+    host_id: String,
+    mut catalog_updates: tokio::sync::watch::Receiver<u64>,
+) -> tokio::task::JoinHandle<()> {
+    let bus = runtime.bus();
+    tokio::spawn(async move {
+        while catalog_updates.changed().await.is_ok() {
+            bus.broadcast(EventEnvelope {
+                seq: 0,
+                stream_id: format!("host:{host_id}"),
+                event: ServerEvent::ProvidersUpdated {
+                    providers: providers.summaries(),
+                },
+            });
+        }
+    })
 }
 
 /// Mirror workspace changes onto every thread bound to the changed workspace and report the

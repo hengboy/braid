@@ -1634,6 +1634,49 @@ describe("client runtime", () => {
     expect(host?.lastSeqByThread).toEqual({});
   });
 
+  it("store_replaces_a_placeholder_catalog_with_providers_updated", () => {
+    const store = createBraidStore();
+    const placeholder = providerSummary("opencode");
+    placeholder.catalog_is_authoritative = false;
+    placeholder.models = [
+      {
+        model_id: "opencode/default",
+        display_name: "OpenCode default",
+        reasoning_efforts: ["low", "medium", "high"],
+        default_reasoning_effort: "medium",
+      },
+    ];
+    const descriptor: HostDescriptor = {
+      ...hostDescriptor("hostA"),
+      available_providers: [placeholder],
+    };
+    store.setHostDescriptor("hostA", descriptor);
+    const repaired = providerSummary("opencode");
+    repaired.catalog_is_authoritative = true;
+    repaired.models = Array.from({ length: 95 }, (_, index) => ({
+      model_id: `opencode-model-${index + 1}`,
+      display_name: `OpenCode Model ${index + 1}`,
+      reasoning_efforts: [],
+      default_reasoning_effort: null,
+    }));
+    store.applyEvent(
+      "hostA",
+      envelope(6, "host:hostA", {
+        type: "providers_updated",
+        providers: [repaired],
+      }),
+    );
+
+    const host = hostState(store);
+    const opencode = host?.descriptor?.available_providers.find(
+      (provider) => provider.provider_id === "opencode",
+    );
+    expect(opencode?.models).toHaveLength(95);
+    expect(opencode?.catalog_is_authoritative).toBe(true);
+    expect(host?.descriptor?.host_id).toBe("hostA");
+    expect(host?.lastSeqByThread).toEqual({});
+  });
+
   it("store_ignores_providers_updated_without_a_descriptor", () => {
     const store = createBraidStore();
     store.setProjects("hostA", [project("p1")]);

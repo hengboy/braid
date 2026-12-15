@@ -146,11 +146,19 @@ impl ProviderAdapter for FakeProvider {
 /// Registry whose `refresh` re-probes the adapters, so a post-update probe observes a new version.
 struct FakeRegistry {
     providers: Vec<Arc<dyn ProviderAdapter>>,
+    on_demand_calls: AtomicUsize,
 }
 
 impl FakeRegistry {
     fn new(providers: Vec<Arc<dyn ProviderAdapter>>) -> Arc<Self> {
-        Arc::new(Self { providers })
+        Arc::new(Self {
+            providers,
+            on_demand_calls: AtomicUsize::new(0),
+        })
+    }
+
+    fn on_demand_calls(&self) -> usize {
+        self.on_demand_calls.load(Ordering::SeqCst)
     }
 }
 
@@ -189,6 +197,13 @@ impl ProviderRegistry for FakeRegistry {
                 });
             }
             out
+        })
+    }
+
+    fn refresh_on_demand(&self) -> Pin<Box<dyn Future<Output = Vec<ProviderSummary>> + Send + '_>> {
+        Box::pin(async move {
+            self.on_demand_calls.fetch_add(1, Ordering::SeqCst);
+            self.refresh().await
         })
     }
 }
@@ -538,6 +553,26 @@ async fn check_reports_versions_command_and_digest_for_builtin_providers() {
         lookup.calls(),
         3,
         "only compiled descriptors look up a latest version"
+    );
+}
+
+#[tokio::test]
+async fn update_checks_use_the_passive_refresh_path() {
+    let codex = FakeProvider::new("codex", "1.0.0", true);
+    let lookup = FakeLookup::new();
+    lookup.push("codex", Ok("1.0.0".to_owned()));
+    let (maintenance, registry) = service(
+        vec![codex],
+        lookup,
+        FakeRunner::new(success("ok")).answering_version("1.0.0"),
+        FakeClock::new(),
+    );
+
+    let _ = maintenance.check().await;
+    assert_eq!(
+        registry.on_demand_calls(),
+        0,
+        "update checks must stay on the passive registry refresh and never start a managed server"
     );
 }
 

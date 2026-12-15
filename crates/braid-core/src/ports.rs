@@ -345,6 +345,16 @@ pub trait ProviderAdapter: Send + Sync {
     /// List the models this provider currently offers.
     async fn list_models(&self) -> Result<Vec<ModelDescriptor>, AdapterError>;
 
+    /// List models for an explicit operator-requested refresh that may start a managed server.
+    ///
+    /// Background discovery calls [`ProviderAdapter::list_models`] and must stay passive, so the
+    /// default delegates to it. A provider whose catalog depends on a lazily started server
+    /// overrides this method and is only asked for it when an installed provider's cached catalog
+    /// is not authoritative.
+    async fn list_models_on_demand(&self) -> Result<Vec<ModelDescriptor>, AdapterError> {
+        self.list_models().await
+    }
+
     /// Neutral model this adapter offers while its real catalog cannot be read.
     ///
     /// A registry treats a catalog holding exactly this one model as non-authoritative, because the
@@ -491,6 +501,16 @@ pub trait ProviderRegistry: Send + Sync {
     /// registries without a probe path answer with their cached summaries.
     fn refresh(&self) -> Pin<Box<dyn Future<Output = Vec<ProviderSummary>> + Send + '_>> {
         Box::pin(async { self.summaries() })
+    }
+
+    /// Return current provider summaries for an explicit operator refresh.
+    ///
+    /// This is the on-demand counterpart of [`ProviderRegistry::refresh`]: a registry may let an
+    /// installed provider with a non-authoritative catalog run an interactive discovery, while
+    /// background and maintenance callers stay on the passive `refresh` path. Registries without
+    /// a separate on-demand path inherit the passive behavior.
+    fn refresh_on_demand(&self) -> Pin<Box<dyn Future<Output = Vec<ProviderSummary>> + Send + '_>> {
+        self.refresh()
     }
 
     /// Start the registry's background maintenance, which lets each adapter reap its own completed

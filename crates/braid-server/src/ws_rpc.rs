@@ -347,11 +347,12 @@ async fn handle_request(
             };
             send(out, success(id, json!(result))).await;
         }
-        // Provider discovery is a read-only probe that must stay off the serialized runtime command
-        // path, so the control channel answers it from the registry directly.
+        // Provider discovery runs off the serialized runtime command path, so the control channel
+        // answers it from the registry directly. This is the explicit picker refresh, so an
+        // installed provider with a degraded catalog may start its managed server on demand.
         "provider_refresh" => {
             let result = ProviderRefreshResult {
-                providers: state.providers.refresh().await,
+                providers: state.providers.refresh_on_demand().await,
             };
             send(out, success(id, json!(result))).await;
         }

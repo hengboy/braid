@@ -38,7 +38,7 @@ use futures_util::{Stream, StreamExt};
 use serde_json::{Value, json};
 use tokio::process::ChildStdin;
 use tokio::sync::Mutex as AsyncMutex;
-use tokio::sync::mpsc;
+use tokio::sync::{mpsc, watch};
 use tokio::task::AbortHandle;
 
 use crate::executable;
@@ -74,6 +74,13 @@ const TITLE_TIMEOUT: Duration = Duration::from_secs(2);
 
 /// Longest time discovery keeps polling a model catalog the server still reports as empty.
 const CATALOG_TIMEOUT: Duration = Duration::from_secs(4);
+
+/// Bounded settle window for an on-demand read that had to start a fresh managed server.
+///
+/// A spawned `opencode serve` can take longer to settle than an attached or already running one;
+/// this window stays bounded while giving the cold start room to publish its real catalog before
+/// the on-demand refresh falls back to the neutral descriptor.
+const ON_DEMAND_SPAWN_CATALOG_TIMEOUT: Duration = Duration::from_secs(15);
 
 /// Pause between catalog reads while a freshly started server is still loading its providers.
 const CATALOG_RETRY_INTERVAL: Duration = Duration::from_millis(250);
@@ -716,6 +723,8 @@ pub struct OpenCodeAdapter {
     mcp_policy: OpenCodeMcpPolicy,
     /// Optional directory where managed `opencode serve` PID records are persisted for orphan cleanup.
     managed_registry_dir: Option<PathBuf>,
+    /// Generation bumped whenever a managed server finishes spawning and becomes reachable.
+    managed_ready_tx: watch::Sender<u64>,
 }
 
 impl Default for OpenCodeAdapter {
@@ -746,6 +755,7 @@ impl OpenCodeAdapter {
             extension_home: braid_core::storage::default_home_directory(),
             mcp_policy: OpenCodeMcpPolicy::default(),
             managed_registry_dir: None,
+            managed_ready_tx: watch::channel(0).0,
         }
     }
 
@@ -803,6 +813,20 @@ impl OpenCodeAdapter {
         self
     }
 
+    /// Subscribes to managed-server readiness notifications.
+    ///
+    /// The value is a generation counter bumped after `managed_endpoint` spawns a fresh child, so
+    /// the host can re-discover the catalog once that server can answer `/api/model`.
+    pub fn watch_managed_ready(&self) -> watch::Receiver<u64> {
+        self.managed_ready_tx.subscribe()
+    }
+
+    /// Marks a newly spawned managed server as ready for catalog discovery.
+    fn notify_managed_ready(&self) {
+        self.managed_ready_tx
+            .send_modify(|generation| *generation = generation.wrapping_add(1));
+    }
+
     /// Sets the Basic password of the server this adapter talks to.
     pub fn with_password(mut self, password: impl Into<String>) -> Self {
         self.password = Some(password.into());
@@ -847,6 +871,7 @@ impl OpenCodeAdapter {
         let server = self.spawn_managed(cwd, env).await?;
         let endpoint = server.endpoint.clone();
         *managed = Some(server);
+        self.notify_managed_ready();
         Ok(endpoint)
     }
 
@@ -933,6 +958,19 @@ impl OpenCodeAdapter {
             }
             tokio::time::sleep(CATALOG_RETRY_INTERVAL).await;
         }
+    }
+
+    /// Bounds one catalog settlement and falls back to the neutral descriptor on any failure.
+    async fn settle_catalog_bounded(
+        &self,
+        endpoint: &ServerEndpoint,
+        budget: Duration,
+    ) -> Result<Vec<ModelDescriptor>, AdapterError> {
+        let catalog = tokio::time::timeout(budget, self.settle_catalog(endpoint)).await;
+        Ok(match catalog {
+            Ok(Ok(models)) if !models.is_empty() => models,
+            _ => vec![fallback_model()],
+        })
     }
 
     /// Starts `opencode serve` in `cwd` and waits until it announces its URL and password.
@@ -1343,16 +1381,40 @@ impl ProviderAdapter for OpenCodeAdapter {
     async fn list_models(&self) -> Result<Vec<ModelDescriptor>, AdapterError> {
         // Discovery must never hang, fail or start a server: a slow, unreachable or malformed
         // catalog degrades to the neutral default so thread creation still has a selectable model.
-        // Only a configured or already running server is queried; the first turn starts the managed
-        // child, and a later discovery then reuses it.
+        // Only a configured or already running server is queried; the first turn or an explicit
+        // on-demand refresh starts the managed child, and a later discovery then reuses it.
         let Some(endpoint) = self.discovery_endpoint().await else {
             return Ok(vec![fallback_model()]);
         };
-        let catalog = tokio::time::timeout(CATALOG_TIMEOUT, self.settle_catalog(&endpoint)).await;
-        Ok(match catalog {
-            Ok(Ok(models)) if !models.is_empty() => models,
-            _ => vec![fallback_model()],
-        })
+        self.settle_catalog_bounded(&endpoint, CATALOG_TIMEOUT)
+            .await
+    }
+
+    async fn list_models_on_demand(&self) -> Result<Vec<ModelDescriptor>, AdapterError> {
+        let (endpoint, freshly_spawned) = match self.discovery_endpoint().await {
+            Some(endpoint) => (endpoint, false),
+            None => {
+                if self.executable_program.is_none() {
+                    return Ok(vec![fallback_model()]);
+                }
+                match self.managed_endpoint(&std::env::temp_dir(), &[]).await {
+                    Ok(endpoint) => (endpoint, true),
+                    Err(error) => {
+                        tracing::warn!(
+                            %error,
+                            "on-demand opencode server start failed; using the neutral catalog"
+                        );
+                        return Ok(vec![fallback_model()]);
+                    }
+                }
+            }
+        };
+        let budget = if freshly_spawned {
+            ON_DEMAND_SPAWN_CATALOG_TIMEOUT
+        } else {
+            CATALOG_TIMEOUT
+        };
+        self.settle_catalog_bounded(&endpoint, budget).await
     }
 
     async fn start_turn(

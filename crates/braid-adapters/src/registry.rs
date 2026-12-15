@@ -66,6 +66,15 @@ impl Default for RuntimeLimits {
     }
 }
 
+/// Whether a discovery may ask adapters for an interactive, on-demand catalog read.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum DiscoveryMode {
+    /// Background or maintenance discovery: never starts a managed server.
+    Passive,
+    /// Explicit picker refresh: an installed provider with a degraded catalog may start its server.
+    OnDemand,
+}
+
 /// Registration of the optional Claude Agent SDK bridge adapter.
 #[derive(Debug, Clone, Default)]
 struct SdkBridgeSetting {
@@ -186,19 +195,43 @@ impl AdapterRegistry {
     /// Built-in Codex and Claude adapters are instantiated when they were not registered
     /// explicitly, so a host always reports both providers even when one is not installed. A
     /// successful discovery seeds the refresh window, so a caller asking seconds later is served
-    /// these summaries instead of probing every adapter again.
+    /// these summaries instead of probing every adapter again. Discovery is passive: it never
+    /// asks an adapter to start a managed server for a catalog read.
     pub async fn discover(&self) -> Vec<ProviderSummary> {
+        self.discover_mode(DiscoveryMode::Passive).await
+    }
+
+    /// Probes every adapter for an explicit operator refresh, allowing on-demand listing.
+    async fn discover_mode(&self, mode: DiscoveryMode) -> Vec<ProviderSummary> {
         let adapters = self.effective_adapters();
+        let previous = self.summaries();
         let mut summaries = Vec::with_capacity(adapters.len());
         for adapter in &adapters {
+            let provider_id = adapter.provider_id();
+            let prior = previous
+                .iter()
+                .find(|summary| summary.provider_id == provider_id);
             let health = adapter.probe_health().await;
             let version = (health.status == ProviderHealthStatus::Ready)
                 .then(|| health.detail.clone())
                 .flatten();
+            // Only an installed provider whose current cached catalog is not authoritative may run
+            // the interactive listing; passive discovery and every other provider stay on the
+            // non-spawning path.
+            let interactive = mode == DiscoveryMode::OnDemand
+                && prior.is_some_and(|summary| {
+                    summary.health.status != ProviderHealthStatus::NotInstalled
+                        && (!summary.catalog_is_authoritative || summary.models.is_empty())
+                });
+            let listing = if interactive {
+                adapter.list_models_on_demand().await
+            } else {
+                adapter.list_models().await
+            };
             // A listing error publishes no models, and a catalog holding only the adapter's
             // neutral placeholder means the real one could not be read; both are non-authoritative.
             // Otherwise the adapter reported what the provider actually offers.
-            let (models, catalog_is_authoritative) = match adapter.list_models().await {
+            let (models, catalog_is_authoritative) = match listing {
                 Ok(models) => {
                     let placeholder_only = adapter
                         .placeholder_model_id()
@@ -207,17 +240,40 @@ impl AdapterRegistry {
                 }
                 Err(_) => (Vec::new(), false),
             };
-            summaries.push(ProviderSummary {
-                provider_id: adapter.provider_id().to_owned(),
-                display_name: display_name(adapter.provider_id()),
+            let summary = ProviderSummary {
+                provider_id: provider_id.to_owned(),
+                display_name: display_name(provider_id),
                 version,
                 health,
                 capabilities: adapter.capabilities(),
                 models,
                 catalog_is_authoritative,
-            });
+            };
+            summaries.push(summary);
         }
-        let previous = self.summaries();
+        // Re-read the committed summaries at commit time: a slower passive probe that started
+        // before an on-demand refresh may have observed the old placeholder, and its commit must
+        // still preserve the authoritative catalog the other discovery already published.
+        let committed = self.summaries();
+        for summary in &mut summaries {
+            let Some(prev) = committed
+                .iter()
+                .find(|candidate| candidate.provider_id == summary.provider_id)
+            else {
+                continue;
+            };
+            // A transient placeholder or failed listing must never erase the last authoritative
+            // catalog of an installed provider (for example after the idle reaper stopped a
+            // managed server). Only an explicit NotInstalled health clears the remembered models.
+            if summary.health.status != ProviderHealthStatus::NotInstalled
+                && (!summary.catalog_is_authoritative || summary.models.is_empty())
+                && prev.catalog_is_authoritative
+                && !prev.models.is_empty()
+            {
+                summary.models = prev.models.clone();
+                summary.catalog_is_authoritative = true;
+            }
+        }
         *self
             .providers
             .write()
@@ -231,9 +287,8 @@ impl AdapterRegistry {
             .lock()
             .unwrap_or_else(|poison| poison.into_inner()) = Some(Instant::now());
         persist_catalog(self.catalog_cache.as_deref(), &summaries);
-        if previous != summaries {
-            let _ = self
-                .catalog_tx
+        if committed != summaries {
+            self.catalog_tx
                 .send_modify(|generation| *generation = generation.wrapping_add(1));
         }
         summaries
@@ -244,22 +299,47 @@ impl AdapterRegistry {
     /// `now` is the monotonic instant the caller treats as current, so staleness is evaluated from
     /// instants rather than from a wall-clock wait. Discovery runs under one lock that re-checks
     /// freshness after it is acquired, so an overlapping caller inside the window returns the
-    /// catalog the first one just committed instead of probing the adapters again.
+    /// catalog the first one just committed instead of probing the adapters again. A catalog with
+    /// an installed but non-authoritative provider is never considered fresh: the 30 s window only
+    /// covers authoritative summaries, so a degraded picker refresh probes at once.
     fn refresh_at(
         &self,
         now: Instant,
     ) -> Pin<Box<dyn Future<Output = Vec<ProviderSummary>> + Send + '_>> {
+        self.refresh_with_mode(now, DiscoveryMode::Passive)
+    }
+
+    /// On-demand counterpart of [`Self::refresh_at`] used by an explicit picker refresh.
+    fn refresh_on_demand_at(
+        &self,
+        now: Instant,
+    ) -> Pin<Box<dyn Future<Output = Vec<ProviderSummary>> + Send + '_>> {
+        self.refresh_with_mode(now, DiscoveryMode::OnDemand)
+    }
+
+    fn refresh_with_mode(
+        &self,
+        now: Instant,
+        mode: DiscoveryMode,
+    ) -> Pin<Box<dyn Future<Output = Vec<ProviderSummary>> + Send + '_>> {
         Box::pin(async move {
             let _guard = self.refresh_lock.lock().await;
-            let fresh = self
-                .last_refresh
-                .lock()
-                .unwrap_or_else(|poison| poison.into_inner())
-                .is_some_and(|last| now.saturating_duration_since(last) < REFRESH_INTERVAL);
+            let summaries = self.summaries();
+            let cacheable = !summaries.is_empty()
+                && summaries
+                    .iter()
+                    .filter(|summary| summary.health.status != ProviderHealthStatus::NotInstalled)
+                    .all(|summary| summary.catalog_is_authoritative);
+            let fresh = cacheable
+                && self
+                    .last_refresh
+                    .lock()
+                    .unwrap_or_else(|poison| poison.into_inner())
+                    .is_some_and(|last| now.saturating_duration_since(last) < REFRESH_INTERVAL);
             if fresh {
-                return self.summaries();
+                return summaries;
             }
-            self.discover().await
+            self.discover_mode(mode).await
         })
     }
 
@@ -359,6 +439,10 @@ impl ProviderRegistry for AdapterRegistry {
 
     fn refresh(&self) -> Pin<Box<dyn Future<Output = Vec<ProviderSummary>> + Send + '_>> {
         self.refresh_at(Instant::now())
+    }
+
+    fn refresh_on_demand(&self) -> Pin<Box<dyn Future<Output = Vec<ProviderSummary>> + Send + '_>> {
+        self.refresh_on_demand_at(Instant::now())
     }
 
     fn start_maintenance(&self) {
@@ -470,10 +554,14 @@ mod tests {
     struct CountingAdapter {
         id: &'static str,
         models: std::sync::Mutex<Vec<ModelDescriptor>>,
+        status: std::sync::Mutex<ProviderHealthStatus>,
+        detail: std::sync::Mutex<String>,
         probes: AtomicUsize,
         lists: AtomicUsize,
         placeholder: Option<&'static str>,
         fail_lists: AtomicBool,
+        on_demand_model: std::sync::Mutex<Option<String>>,
+        on_demand_lists: AtomicUsize,
     }
 
     impl CountingAdapter {
@@ -481,10 +569,14 @@ mod tests {
             Self {
                 id,
                 models: std::sync::Mutex::new(Self::catalog(model_id)),
+                status: std::sync::Mutex::new(ProviderHealthStatus::Ready),
+                detail: std::sync::Mutex::new("test".to_owned()),
                 probes: AtomicUsize::new(0),
                 lists: AtomicUsize::new(0),
                 placeholder: None,
                 fail_lists: AtomicBool::new(false),
+                on_demand_model: std::sync::Mutex::new(None),
+                on_demand_lists: AtomicUsize::new(0),
             }
         }
 
@@ -496,6 +588,28 @@ mod tests {
         fn failing(mut self) -> Self {
             self.fail_lists = AtomicBool::new(true);
             self
+        }
+
+        fn set_status(&self, status: ProviderHealthStatus, detail: &str) {
+            *self
+                .status
+                .lock()
+                .unwrap_or_else(|poison| poison.into_inner()) = status;
+            *self
+                .detail
+                .lock()
+                .unwrap_or_else(|poison| poison.into_inner()) = detail.to_owned();
+        }
+
+        fn set_on_demand_model(&self, model_id: &str) {
+            *self
+                .on_demand_model
+                .lock()
+                .unwrap_or_else(|poison| poison.into_inner()) = Some(model_id.to_owned());
+        }
+
+        fn on_demand_lists(&self) -> usize {
+            self.on_demand_lists.load(Ordering::SeqCst)
         }
 
         fn catalog(model_id: &str) -> Vec<ModelDescriptor> {
@@ -535,9 +649,18 @@ mod tests {
 
         async fn probe_health(&self) -> ProviderHealth {
             self.probes.fetch_add(1, Ordering::SeqCst);
+            let status = *self
+                .status
+                .lock()
+                .unwrap_or_else(|poison| poison.into_inner());
+            let detail = self
+                .detail
+                .lock()
+                .unwrap_or_else(|poison| poison.into_inner())
+                .clone();
             ProviderHealth {
-                status: ProviderHealthStatus::Ready,
-                detail: Some("test".to_owned()),
+                status,
+                detail: Some(detail),
             }
         }
 
@@ -551,6 +674,19 @@ mod tests {
                 .lock()
                 .unwrap_or_else(|poison| poison.into_inner())
                 .clone())
+        }
+
+        async fn list_models_on_demand(&self) -> Result<Vec<ModelDescriptor>, AdapterError> {
+            self.on_demand_lists.fetch_add(1, Ordering::SeqCst);
+            let on_demand = self
+                .on_demand_model
+                .lock()
+                .unwrap_or_else(|poison| poison.into_inner())
+                .clone();
+            if let Some(model_id) = on_demand {
+                return Ok(Self::catalog(&model_id));
+            }
+            self.list_models().await
         }
 
         fn placeholder_model_id(&self) -> Option<&'static str> {
@@ -979,5 +1115,289 @@ mod tests {
             "a catalog from before the authority flag cannot be trusted"
         );
         assert!(registry.summaries().is_empty());
+    }
+
+    #[tokio::test]
+    async fn registry_preserves_authoritative_models_against_a_placeholder_probe() {
+        let opencode = Arc::new(
+            CountingAdapter::new("opencode", "gateway/model").with_placeholder("opencode/default"),
+        );
+        let codex = Arc::new(CountingAdapter::new("codex", "codex-real"));
+        let claude = Arc::new(CountingAdapter::new("claude", "claude-real"));
+        let registry = AdapterRegistry::with_providers(vec![opencode.clone(), codex, claude]);
+
+        let first = registry.discover().await;
+        let prepared = summary_of(&first, "opencode");
+        assert!(prepared.catalog_is_authoritative);
+        assert_eq!(model_ids(std::slice::from_ref(prepared)), ["gateway/model"]);
+
+        opencode.set_model("opencode/default");
+        opencode.set_status(ProviderHealthStatus::Unauthenticated, "login expired");
+        let degraded = registry.discover().await;
+        let preserved = summary_of(&degraded, "opencode");
+        assert_eq!(
+            model_ids(std::slice::from_ref(preserved)),
+            ["gateway/model"],
+            "a placeholder probe must not erase the remembered authoritative models"
+        );
+        assert!(
+            preserved.catalog_is_authoritative,
+            "preserved models keep their authoritative flag"
+        );
+        assert_eq!(
+            preserved.health.status,
+            ProviderHealthStatus::Unauthenticated,
+            "the fresh health status still replaces the remembered one"
+        );
+        assert_eq!(preserved.health.detail.as_deref(), Some("login expired"));
+        assert_eq!(
+            preserved.version, None,
+            "the fresh version fields follow the new health"
+        );
+    }
+
+    #[tokio::test]
+    async fn registry_preserves_authoritative_models_against_a_failed_listing() {
+        let opencode = Arc::new(
+            CountingAdapter::new("opencode", "gateway/model").with_placeholder("opencode/default"),
+        );
+        let codex = Arc::new(CountingAdapter::new("codex", "codex-real"));
+        let claude = Arc::new(CountingAdapter::new("claude", "claude-real"));
+        let registry = AdapterRegistry::with_providers(vec![opencode.clone(), codex, claude]);
+        registry.discover().await;
+
+        opencode.fail_lists.store(true, Ordering::SeqCst);
+        let degraded = registry.discover().await;
+        let preserved = summary_of(&degraded, "opencode");
+        assert_eq!(
+            model_ids(std::slice::from_ref(preserved)),
+            ["gateway/model"],
+            "a failed listing must not erase the remembered authoritative models"
+        );
+        assert!(preserved.catalog_is_authoritative);
+    }
+
+    #[tokio::test]
+    async fn registry_clears_models_when_the_provider_is_not_installed() {
+        let opencode = Arc::new(
+            CountingAdapter::new("opencode", "gateway/model").with_placeholder("opencode/default"),
+        );
+        let codex = Arc::new(CountingAdapter::new("codex", "codex-real"));
+        let claude = Arc::new(CountingAdapter::new("claude", "claude-real"));
+        let registry = AdapterRegistry::with_providers(vec![opencode.clone(), codex, claude]);
+        registry.discover().await;
+
+        opencode.set_model("opencode/default");
+        opencode.set_status(ProviderHealthStatus::NotInstalled, "removed");
+        let discovered = registry.discover().await;
+        let cleared = summary_of(&discovered, "opencode");
+        assert_eq!(
+            model_ids(std::slice::from_ref(cleared)),
+            ["opencode/default"],
+            "an uninstalled provider must drop its remembered real models"
+        );
+        assert!(!cleared.catalog_is_authoritative);
+        assert_eq!(cleared.health.status, ProviderHealthStatus::NotInstalled);
+    }
+
+    #[tokio::test]
+    async fn registry_persists_preserved_authoritative_models() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let cache = dir.path().join("provider_catalog.json");
+        let opencode = Arc::new(
+            CountingAdapter::new("opencode", "gateway/model").with_placeholder("opencode/default"),
+        );
+        let codex = Arc::new(CountingAdapter::new("codex", "codex-real"));
+        let claude = Arc::new(CountingAdapter::new("claude", "claude-real"));
+        let registry = AdapterRegistry::with_providers(vec![opencode.clone(), codex, claude])
+            .with_catalog_cache(cache.clone());
+        registry.discover().await;
+
+        opencode.set_model("opencode/default");
+        registry.discover().await;
+        let persisted = load_catalog(&cache).expect("persisted catalog");
+        let opencode = summary_of(&persisted, "opencode");
+        assert_eq!(model_ids(std::slice::from_ref(opencode)), ["gateway/model"]);
+        assert!(
+            opencode.catalog_is_authoritative,
+            "the preserved authoritative catalog must be written back to disk"
+        );
+    }
+
+    #[tokio::test]
+    async fn registry_refresh_bypasses_the_interval_for_a_non_authoritative_installed_provider() {
+        let opencode = Arc::new(
+            CountingAdapter::new("opencode", "opencode/default")
+                .with_placeholder("opencode/default"),
+        );
+        let codex = Arc::new(CountingAdapter::new("codex", "codex-real"));
+        let claude = Arc::new(CountingAdapter::new("claude", "claude-real"));
+        let registry = AdapterRegistry::with_providers(vec![opencode.clone(), codex, claude]);
+        let base = Instant::now();
+
+        let first = registry.refresh_at(base).await;
+        assert!(!summary_of(&first, "opencode").catalog_is_authoritative);
+        assert_eq!((opencode.probes(), opencode.lists()), (1, 1));
+
+        opencode.set_model("gateway/model");
+        let refreshed = registry.refresh_at(base + Duration::from_secs(1)).await;
+        let repaired = summary_of(&refreshed, "opencode");
+        assert_eq!(model_ids(std::slice::from_ref(repaired)), ["gateway/model"]);
+        assert!(repaired.catalog_is_authoritative);
+        assert_eq!(
+            (opencode.probes(), opencode.lists()),
+            (2, 2),
+            "a degraded installed catalog must bypass the 30 s cache window"
+        );
+
+        let cached = registry.refresh_at(base + Duration::from_secs(2)).await;
+        assert_eq!(
+            model_ids(std::slice::from_ref(summary_of(&cached, "opencode"))),
+            ["gateway/model"]
+        );
+        assert_eq!(
+            (opencode.probes(), opencode.lists()),
+            (2, 2),
+            "an authoritative catalog resumes the 30 s cache window"
+        );
+    }
+
+    #[tokio::test]
+    async fn registry_refresh_keeps_the_interval_for_a_not_installed_provider() {
+        let opencode = Arc::new(
+            CountingAdapter::new("opencode", "opencode/default")
+                .with_placeholder("opencode/default"),
+        );
+        opencode.set_status(ProviderHealthStatus::NotInstalled, "missing");
+        let codex = Arc::new(CountingAdapter::new("codex", "codex-real"));
+        let claude = Arc::new(CountingAdapter::new("claude", "claude-real"));
+        let registry = AdapterRegistry::with_providers(vec![opencode.clone(), codex, claude]);
+        let base = Instant::now();
+
+        let first = registry.refresh_at(base).await;
+        assert_eq!(
+            summary_of(&first, "opencode").health.status,
+            ProviderHealthStatus::NotInstalled
+        );
+        assert_eq!((opencode.probes(), opencode.lists()), (1, 1));
+
+        registry.refresh_at(base + Duration::from_secs(1)).await;
+        assert_eq!(
+            (opencode.probes(), opencode.lists()),
+            (1, 1),
+            "a not-installed provider must not defeat the 30 s cache window"
+        );
+    }
+
+    #[tokio::test]
+    async fn registry_passive_refresh_never_uses_the_interactive_listing() {
+        let opencode = Arc::new(
+            CountingAdapter::new("opencode", "opencode/default")
+                .with_placeholder("opencode/default"),
+        );
+        let codex = Arc::new(CountingAdapter::new("codex", "codex-real"));
+        let claude = Arc::new(CountingAdapter::new("claude", "claude-real"));
+        let registry = AdapterRegistry::with_providers(vec![opencode.clone(), codex, claude]);
+        let base = Instant::now();
+        registry.refresh_at(base).await;
+
+        opencode.set_on_demand_model("gateway/model");
+        let passive = registry.refresh_at(base + Duration::from_secs(1)).await;
+        let opencode_summary = summary_of(&passive, "opencode");
+        assert!(
+            !opencode_summary.catalog_is_authoritative,
+            "passive refresh must keep the passive placeholder"
+        );
+        assert_eq!(opencode_summary.models[0].model_id, "opencode/default");
+        assert_eq!(
+            opencode.on_demand_lists(),
+            0,
+            "background and maintenance refreshes must not run on-demand discovery"
+        );
+    }
+
+    #[tokio::test]
+    async fn registry_ondemand_refresh_uses_interactive_listing_for_degraded_installed_providers() {
+        let opencode = Arc::new(
+            CountingAdapter::new("opencode", "opencode/default")
+                .with_placeholder("opencode/default"),
+        );
+        let codex = Arc::new(CountingAdapter::new("codex", "codex-real"));
+        let claude = Arc::new(CountingAdapter::new("claude", "claude-real"));
+        let registry = AdapterRegistry::with_providers(vec![opencode.clone(), codex, claude]);
+        let base = Instant::now();
+        registry.refresh_at(base).await;
+        opencode.set_on_demand_model("gateway/model");
+
+        let refreshed = registry
+            .refresh_on_demand_at(base + Duration::from_secs(1))
+            .await;
+        let repaired = summary_of(&refreshed, "opencode");
+        assert_eq!(model_ids(std::slice::from_ref(repaired)), ["gateway/model"]);
+        assert!(repaired.catalog_is_authoritative);
+        assert_eq!(
+            opencode.on_demand_lists(),
+            1,
+            "an explicit refresh must use the interactive listing for a degraded installed provider"
+        );
+
+        let cached = registry
+            .refresh_on_demand_at(base + Duration::from_secs(2))
+            .await;
+        assert_eq!(
+            model_ids(std::slice::from_ref(summary_of(&cached, "opencode"))),
+            ["gateway/model"]
+        );
+        assert_eq!(
+            opencode.on_demand_lists(),
+            1,
+            "an authoritative catalog serves the cached summaries inside the interval"
+        );
+    }
+
+    #[tokio::test]
+    async fn registry_ondemand_refresh_keeps_the_passive_listing_for_authoritative_and_uninstalled_providers()
+     {
+        let authoritative = Arc::new(CountingAdapter::new("opencode", "opencode/live"));
+        let codex = Arc::new(CountingAdapter::new("codex", "codex-real"));
+        let claude = Arc::new(CountingAdapter::new("claude", "claude-real"));
+        let registry = AdapterRegistry::with_providers(vec![authoritative.clone(), codex, claude]);
+        let base = Instant::now();
+        registry.discover().await;
+        authoritative.set_on_demand_model("opencode/on-demand");
+        let refreshed = registry
+            .refresh_on_demand_at(base + Duration::from_secs(31))
+            .await;
+        assert_eq!(
+            model_ids(std::slice::from_ref(summary_of(&refreshed, "opencode"))),
+            ["opencode/live"]
+        );
+        assert_eq!(
+            authoritative.on_demand_lists(),
+            0,
+            "an authoritative provider stays on the passive listing"
+        );
+
+        let missing = Arc::new(
+            CountingAdapter::new("opencode", "opencode/default")
+                .with_placeholder("opencode/default"),
+        );
+        missing.set_status(ProviderHealthStatus::NotInstalled, "missing");
+        let codex = Arc::new(CountingAdapter::new("codex", "codex-real"));
+        let claude = Arc::new(CountingAdapter::new("claude", "claude-real"));
+        let registry = AdapterRegistry::with_providers(vec![missing.clone(), codex, claude]);
+        registry.discover().await;
+        missing.set_on_demand_model("opencode/never");
+        let refreshed = registry
+            .refresh_on_demand_at(base + Duration::from_secs(62))
+            .await;
+        let summary = summary_of(&refreshed, "opencode");
+        assert!(!summary.catalog_is_authoritative);
+        assert_eq!(summary.models[0].model_id, "opencode/default");
+        assert_eq!(
+            missing.on_demand_lists(),
+            0,
+            "a not-installed provider never runs interactive discovery"
+        );
     }
 }

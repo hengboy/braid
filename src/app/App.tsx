@@ -354,6 +354,43 @@ function isProviderSummaryList(value: unknown): value is ProviderSummary[] {
   return Array.isArray(value) && value.every(isProviderSummary);
 }
 
+/** Whether one provider summary carries a usable authoritative model catalog. */
+function isAuthoritativeCatalog(provider: ProviderSummary): boolean {
+  return (
+    provider.catalog_is_authoritative !== false && provider.models.length > 0
+  );
+}
+
+/**
+ * Merges a refresh answer over the catalog currently stored for the issuing
+ * host. A non-authoritative answer for an installed provider never replaces an
+ * authoritative catalog that a newer push already delivered; the answer still
+ * refreshes that provider's health, version and capabilities.
+ */
+function mergeProviderCatalog(
+  current: readonly ProviderSummary[],
+  incoming: ProviderSummary[],
+): ProviderSummary[] {
+  return incoming.map((provider) => {
+    const previous = current.find(
+      (candidate) => candidate.provider_id === provider.provider_id,
+    );
+    if (
+      previous &&
+      isAuthoritativeCatalog(previous) &&
+      provider.health.status !== "not_installed" &&
+      !isAuthoritativeCatalog(provider)
+    ) {
+      return {
+        ...provider,
+        models: previous.models,
+        catalog_is_authoritative: true,
+      };
+    }
+    return provider;
+  });
+}
+
 /** Recognizes a subscribe response so a client may hand back the snapshot. */
 function isThreadSubscribeResult(
   value: unknown,
@@ -1335,7 +1372,10 @@ export function App({ client, manager }: AppProps) {
       }
       client.store.setHostDescriptor(hostId, {
         ...current,
-        available_providers: providers,
+        available_providers: mergeProviderCatalog(
+          current.available_providers ?? [],
+          providers,
+        ),
       });
     } catch {
       // A host that predates the refresh method keeps its stored catalog.

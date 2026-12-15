@@ -3263,6 +3263,7 @@ async fn recent_threads_route_is_authenticated_bounded_and_cross_project() {
 struct RefreshRecordingRegistry {
     summaries: std::sync::Mutex<Vec<ProviderSummary>>,
     refresh_calls: AtomicUsize,
+    on_demand_calls: AtomicUsize,
 }
 
 impl RefreshRecordingRegistry {
@@ -3301,11 +3302,26 @@ impl RefreshRecordingRegistry {
         Self {
             summaries: std::sync::Mutex::new(Self::stale_summaries()),
             refresh_calls: AtomicUsize::new(0),
+            on_demand_calls: AtomicUsize::new(0),
         }
     }
 
     fn refresh_calls(&self) -> usize {
         self.refresh_calls.load(Ordering::SeqCst)
+    }
+
+    fn on_demand_calls(&self) -> usize {
+        self.on_demand_calls.load(Ordering::SeqCst)
+    }
+
+    fn record_refresh(&self) -> Vec<ProviderSummary> {
+        self.refresh_calls.fetch_add(1, Ordering::SeqCst);
+        let refreshed = Self::refreshed_summaries();
+        *self
+            .summaries
+            .lock()
+            .unwrap_or_else(|error| error.into_inner()) = refreshed.clone();
+        refreshed
     }
 }
 
@@ -3322,14 +3338,13 @@ impl ProviderRegistry for RefreshRecordingRegistry {
     }
 
     fn refresh(&self) -> Pin<Box<dyn Future<Output = Vec<ProviderSummary>> + Send + '_>> {
+        Box::pin(async { self.record_refresh() })
+    }
+
+    fn refresh_on_demand(&self) -> Pin<Box<dyn Future<Output = Vec<ProviderSummary>> + Send + '_>> {
         Box::pin(async {
-            self.refresh_calls.fetch_add(1, Ordering::SeqCst);
-            let refreshed = Self::refreshed_summaries();
-            *self
-                .summaries
-                .lock()
-                .unwrap_or_else(|error| error.into_inner()) = refreshed.clone();
-            refreshed
+            self.on_demand_calls.fetch_add(1, Ordering::SeqCst);
+            self.record_refresh()
         })
     }
 }
@@ -3399,6 +3414,11 @@ async fn provider_refresh_returns_registry_summaries_off_the_command_path() {
         registry.refresh_calls(),
         1,
         "the server must call the registry's refresh, not only summaries"
+    );
+    assert_eq!(
+        registry.on_demand_calls(),
+        1,
+        "provider_refresh must use the registry's on-demand refresh path"
     );
     handle.shutdown().await;
 }

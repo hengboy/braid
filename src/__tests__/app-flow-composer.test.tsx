@@ -482,6 +482,215 @@ describe("composer model cascade", () => {
     ).toBeInTheDocument();
   });
 
+  it("updates an open picker in place from a deferred provider refresh and keeps the selected agent", async () => {
+    const user = userEvent.setup();
+    const descriptor = cascadeDescriptor();
+    const client = renderCascade({
+      descriptor,
+      favorites: [{ providerId: "opencode", modelId: "opencode-model-42" }],
+    });
+    const original = client.submit.getMockImplementation() as
+      | SubmitImplementation
+      | undefined;
+    let resolveRefresh: ((value: unknown) => void) | null = null;
+    const refreshed = JSON.parse(JSON.stringify(descriptor)) as HostDescriptor;
+    const opencode = refreshed.available_providers.find(
+      (provider) => provider.provider_id === "opencode",
+    );
+    if (!opencode) {
+      throw new Error("fixture opencode provider missing");
+    }
+    opencode.catalog_is_authoritative = true;
+    opencode.models = Array.from({ length: 95 }, (_, index) => ({
+      model_id: `opencode-model-${index + 1}`,
+      display_name: `OpenCode Model ${index + 1}`,
+      reasoning_efforts: [],
+      default_reasoning_effort: null,
+    }));
+    client.submit.mockImplementation((command: unknown) => {
+      if (asRecord(command)?.method === "provider_refresh") {
+        return new Promise((resolve) => {
+          resolveRefresh = resolve;
+        });
+      }
+      return original?.(command) ?? Promise.resolve({});
+    });
+
+    const { agents } = await openModels(user);
+    expect(dispatched(client, "provider_refresh")).toHaveLength(1);
+    await user.click(within(agents).getByRole("option", { name: "OpenCode" }));
+    expect(
+      within(screen.getByRole("listbox", { name: "Agents" })).getByRole(
+        "option",
+        { name: "OpenCode" },
+      ),
+    ).toHaveAttribute("aria-selected", "true");
+    expect(
+      within(
+        favoritesOption(screen.getByRole("listbox", { name: "Agents" })),
+      ).getByText("0"),
+    ).toBeInTheDocument();
+
+    await act(async () => {
+      resolveRefresh?.({ providers: refreshed.available_providers });
+      await Promise.resolve();
+    });
+
+    await waitFor(() =>
+      expect(
+        within(screen.getByRole("listbox", { name: "Models" }))
+          .getAllByRole("option")
+          .map((option) => option.getAttribute("title")),
+      ).toHaveLength(95),
+    );
+    const openPickerAgents = screen.getByRole("listbox", { name: "Agents" });
+    expect(
+      within(openPickerAgents).getByRole("option", { name: "OpenCode" }),
+    ).toHaveAttribute("aria-selected", "true");
+    expect(
+      within(favoritesOption(openPickerAgents)).getByText("1"),
+    ).toBeInTheDocument();
+    expect(
+      within(screen.getByRole("listbox", { name: "Models" })).getByText(
+        "OpenCode Model 95",
+      ),
+    ).toBeInTheDocument();
+  });
+
+  it("renders a background providers_updated push while the picker is open without resetting the selected agent", async () => {
+    const user = userEvent.setup();
+    const descriptor = cascadeDescriptor();
+    const client = renderCascade({
+      descriptor,
+      favorites: [{ providerId: "opencode", modelId: "opencode-model-42" }],
+    });
+    const { agents } = await openModels(user);
+    await user.click(within(agents).getByRole("option", { name: "OpenCode" }));
+
+    const refreshed = JSON.parse(JSON.stringify(descriptor)) as HostDescriptor;
+    const opencode = refreshed.available_providers.find(
+      (provider) => provider.provider_id === "opencode",
+    );
+    if (!opencode) {
+      throw new Error("fixture opencode provider missing");
+    }
+    opencode.catalog_is_authoritative = true;
+    opencode.models = Array.from({ length: 95 }, (_, index) => ({
+      model_id: `opencode-model-${index + 1}`,
+      display_name: `OpenCode Model ${index + 1}`,
+      reasoning_efforts: [],
+      default_reasoning_effort: null,
+    }));
+    act(() => {
+      client.store.applyEvent(client.hostId, {
+        seq: 0,
+        stream_id: `host:${client.hostId}`,
+        event: {
+          type: "providers_updated",
+          providers: refreshed.available_providers,
+        },
+      });
+    });
+
+    await waitFor(() =>
+      expect(
+        within(screen.getByRole("listbox", { name: "Models" }))
+          .getAllByRole("option")
+          .map((option) => option.getAttribute("title")),
+      ).toHaveLength(95),
+    );
+    const openPickerAgents = screen.getByRole("listbox", { name: "Agents" });
+    expect(
+      within(openPickerAgents).getByRole("option", { name: "OpenCode" }),
+    ).toHaveAttribute("aria-selected", "true");
+    expect(
+      within(favoritesOption(openPickerAgents)).getByText("1"),
+    ).toBeInTheDocument();
+  });
+
+  it("a stale mount refresh cannot replace a newer authoritative catalog push", async () => {
+    const client = createFakeClient();
+    const makePlaceholder = (): HostDescriptor => {
+      const descriptor = cascadeDescriptor();
+      const opencode = descriptor.available_providers.find(
+        (provider) => provider.provider_id === "opencode",
+      );
+      if (!opencode) {
+        throw new Error("fixture opencode provider missing");
+      }
+      opencode.catalog_is_authoritative = false;
+      opencode.models = [
+        {
+          model_id: "opencode/default",
+          display_name: "OpenCode default",
+          reasoning_efforts: ["low", "medium", "high"],
+          default_reasoning_effort: "medium",
+        },
+      ];
+      return descriptor;
+    };
+    client.store.setHostDescriptor(client.hostId, makePlaceholder());
+    seedThread(client);
+    const original = client.submit.getMockImplementation() as
+      | SubmitImplementation
+      | undefined;
+    let resolveRefresh: ((value: unknown) => void) | null = null;
+    client.submit.mockImplementation((command: unknown) => {
+      if (asRecord(command)?.method === "provider_refresh") {
+        return new Promise((resolve) => {
+          resolveRefresh = resolve;
+        });
+      }
+      return original?.(command) ?? Promise.resolve({});
+    });
+    renderApp(client);
+
+    await waitFor(() =>
+      expect(dispatched(client, "provider_refresh")).toHaveLength(1),
+    );
+    const repaired = makePlaceholder();
+    const repairedOpencode = repaired.available_providers.find(
+      (provider) => provider.provider_id === "opencode",
+    );
+    if (!repairedOpencode) {
+      throw new Error("fixture opencode provider missing");
+    }
+    repairedOpencode.catalog_is_authoritative = true;
+    repairedOpencode.models = Array.from({ length: 95 }, (_, index) => ({
+      model_id: `opencode-model-${index + 1}`,
+      display_name: `OpenCode Model ${index + 1}`,
+      reasoning_efforts: [],
+      default_reasoning_effort: null,
+    }));
+    act(() => {
+      client.store.applyEvent(client.hostId, {
+        seq: 0,
+        stream_id: `host:${client.hostId}`,
+        event: {
+          type: "providers_updated",
+          providers: repaired.available_providers,
+        },
+      });
+    });
+
+    await act(async () => {
+      resolveRefresh?.({
+        providers: makePlaceholder().available_providers,
+      });
+      await Promise.resolve();
+    });
+    await waitFor(() => {
+      const opencode = client.store
+        .getState()
+        .hosts[client.hostId]?.descriptor?.available_providers.find(
+          (provider) => provider.provider_id === "opencode",
+        );
+      expect(opencode?.models).toHaveLength(95);
+      expect(opencode?.catalog_is_authoritative).toBe(true);
+    });
+    expect(dispatched(client, "provider_refresh")).toHaveLength(1);
+  });
+
   it("ac009_a_stale_descriptor_converges_from_one_mount_refresh", async () => {
     const descriptor = JSON.parse(
       JSON.stringify(cascadeDescriptor()),

@@ -1925,12 +1925,19 @@ async fn fork_after_reap_respawns_managed_server() {
     let adapter = OpenCodeAdapter::new()
         .with_executable(executable)
         .with_idle_reap_secs(Duration::from_millis(50));
+    let mut ready = adapter.watch_managed_ready();
+    assert_eq!(*ready.borrow(), 0);
 
     let (tx, mut rx) = mpsc::channel(64);
     adapter
         .start_turn(ctx(dir.path(), None), tx)
         .await
         .expect("start first managed turn");
+    assert!(
+        ready.has_changed().expect("watch open"),
+        "start_turn spawning the managed server must notify readiness"
+    );
+    assert_eq!(*ready.borrow_and_update(), 1);
     let first = collect_to_completion(&mut rx).await;
     assert!(
         first
@@ -1947,6 +1954,11 @@ async fn fork_after_reap_respawns_managed_server() {
         .await
         .expect("fork after reap should respawn the managed server");
     assert_eq!(forked, "session-fork");
+    assert!(
+        ready.has_changed().expect("watch open"),
+        "fork_session respawning the managed server must notify readiness"
+    );
+    assert_eq!(*ready.borrow_and_update(), 2);
 
     let spawn_count = std::fs::read_to_string(&spawn_log)
         .map(|log| log.lines().filter(|line| *line == "spawn").count())
@@ -2551,6 +2563,81 @@ async fn discovery_does_not_start_a_managed_server_before_the_first_turn() {
         spawn_log.display()
     );
 
+    drop(adapter);
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn on_demand_discovery_spawns_the_managed_server_and_settles_its_catalog() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let server = start_mock("managed-pass", succeeded_script(), "recovered final").await;
+    server
+        .set_catalog(json!({
+            "data": [
+                catalog_model("gateway", "deepseek-v4.1-flash", "DeepSeek V4.1 Flash (latest)", true, &["high", "low", "max"])
+            ]
+        }))
+        .await;
+    let spawn_log = dir.path().join("on-demand-spawns.log");
+    let executable = write_fake_managed_script(
+        dir.path(),
+        "fake-opencode-on-demand.sh",
+        "managed-pass",
+        &server.url,
+        &dir.path().join("marker"),
+        Some(&spawn_log),
+    );
+
+    let adapter = OpenCodeAdapter::new()
+        .with_executable(executable)
+        .with_idle_reap_secs(Duration::from_millis(50));
+    let ready = adapter.watch_managed_ready();
+    assert!(!ready.has_changed().expect("watch open"));
+
+    // Passive discovery remains lazy even when an executable exists.
+    let passive = adapter.list_models().await.expect("passive discovery");
+    assert_eq!(passive.len(), 1);
+    assert_eq!(passive[0].model_id, "opencode/default");
+    assert!(
+        !spawn_log.exists(),
+        "passive discovery must never start the managed server"
+    );
+    assert!(!ready.has_changed().expect("watch open"));
+
+    // An explicit on-demand refresh starts the managed server and settles its real catalog.
+    let models = tokio::time::timeout(Duration::from_secs(10), adapter.list_models_on_demand())
+        .await
+        .expect("on-demand discovery should settle within the test timeout")
+        .expect("on-demand discovery");
+    assert_eq!(
+        models
+            .iter()
+            .map(|model| model.model_id.as_str())
+            .collect::<Vec<_>>(),
+        vec!["gateway/deepseek-v4.1-flash"],
+        "on-demand discovery must return the settled catalog: {models:?}"
+    );
+    assert!(
+        ready.has_changed().expect("watch open"),
+        "spawning the managed server must notify readiness subscribers"
+    );
+    assert_eq!(*ready.borrow(), 1);
+
+    // A second on-demand refresh reuses the running server instead of spawning another child.
+    let again = adapter
+        .list_models_on_demand()
+        .await
+        .expect("second on-demand discovery");
+    assert_eq!(again[0].model_id, "gateway/deepseek-v4.1-flash");
+    let spawn_count = std::fs::read_to_string(&spawn_log)
+        .map(|log| log.lines().filter(|line| *line == "spawn").count())
+        .unwrap_or(0);
+    assert_eq!(
+        spawn_count,
+        1,
+        "on-demand discovery must reuse the running managed server: {} held {spawn_count} entries",
+        spawn_log.display()
+    );
     drop(adapter);
 }
 

@@ -4,6 +4,7 @@ use std::cell::Cell;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
 use braid_core::HostConfig;
@@ -1607,6 +1608,215 @@ async fn rpc_call(
                 .unwrap_or(serde_json::Value::Null);
         }
     }
+}
+
+/// Minimal loopback OpenCode catalog endpoint whose `/api/model` answer flips from a failure to a
+/// settled two-model catalog when `ready` is set.
+async fn start_controllable_opencode_catalog()
+-> (String, Arc<AtomicBool>, tokio::task::JoinHandle<()>) {
+    let listener = tokio::net::TcpListener::bind(("127.0.0.1", 0))
+        .await
+        .expect("bind fake opencode server");
+    let addr = listener.local_addr().expect("fake server address");
+    let ready = Arc::new(AtomicBool::new(false));
+    let server_ready = Arc::clone(&ready);
+    let task = tokio::spawn(async move {
+        loop {
+            let Ok((mut stream, _)) = listener.accept().await else {
+                break;
+            };
+            let ready = Arc::clone(&server_ready);
+            tokio::spawn(async move {
+                let mut buffer = vec![0u8; 4096];
+                let read = stream.read(&mut buffer).await.unwrap_or(0);
+                if read == 0 {
+                    return;
+                }
+                let request = String::from_utf8_lossy(&buffer[..read]);
+                let path = request
+                    .lines()
+                    .next()
+                    .and_then(|line| line.split_whitespace().nth(1))
+                    .unwrap_or("/");
+                let (status, body) = if path == "/api/model" {
+                    if ready.load(Ordering::SeqCst) {
+                        (
+                            "200 OK",
+                            serde_json::json!({
+                                "data": [
+                                    {
+                                        "id": "alpha",
+                                        "modelID": "alpha",
+                                        "providerID": "gateway",
+                                        "name": "Alpha",
+                                        "enabled": true,
+                                        "variants": [],
+                                    },
+                                    {
+                                        "id": "beta",
+                                        "modelID": "beta",
+                                        "providerID": "gateway",
+                                        "name": "Beta",
+                                        "enabled": true,
+                                        "variants": [],
+                                    },
+                                ]
+                            })
+                            .to_string(),
+                        )
+                    } else {
+                        ("500 Internal Server Error", "{}".to_owned())
+                    }
+                } else {
+                    ("404 Not Found", "{}".to_owned())
+                };
+                let response = format!(
+                    "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+                let _ = stream.write_all(response.as_bytes()).await;
+                let _ = stream.shutdown().await;
+            });
+        }
+    });
+    (format!("http://{addr}"), ready, task)
+}
+
+#[tokio::test]
+async fn embedded_host_broadcasts_providers_updated_when_the_catalog_changes() {
+    let home = isolated_braid_home();
+    let (url, ready, server_task) = start_controllable_opencode_catalog().await;
+    std::fs::write(
+        HostConfig::path_in(home.path()),
+        format!("opencode_server_url = \"{url}\"\n"),
+    )
+    .expect("write isolated home config");
+    let store: Arc<dyn SecretStore> = Arc::new(secret::mock_store().expect("mock store"));
+    let handle = start_local_host_with_secret_store(home.path().to_path_buf(), store)
+        .expect("embedded host starts");
+    let endpoint = handle.endpoint();
+
+    let (mut stream, _) = connect_ws(&endpoint, "tauri://localhost")
+        .await
+        .expect("rpc upgrade");
+    let _hello = rpc_call(
+        &mut stream,
+        1,
+        "session.hello",
+        serde_json::json!({
+            "client_name": "desktop-catalog-push",
+            "protocol_version": 1,
+            "min_compatible_protocol": 1,
+        }),
+    )
+    .await;
+    let _global = rpc_call(&mut stream, 2, "global.subscribe", serde_json::json!({})).await;
+
+    ready.store(true, Ordering::SeqCst);
+    let request = serde_json::json!({
+        "jsonrpc": "2.0",
+        "id": 3,
+        "method": "provider_refresh",
+        "params": {},
+    });
+    stream
+        .send(WsMessage::Text(request.to_string().into()))
+        .await
+        .expect("send provider_refresh");
+
+    let deadline = Instant::now() + Duration::from_secs(20);
+    let mut refreshed: Option<serde_json::Value> = None;
+    let mut broadcast: Option<serde_json::Value> = None;
+    while (refreshed.is_none() || broadcast.is_none()) && Instant::now() < deadline {
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        if remaining.is_zero() {
+            break;
+        }
+        let frame = tokio::time::timeout(remaining, stream.next())
+            .await
+            .expect("frame before deadline")
+            .expect("socket open")
+            .expect("frame ok");
+        let text = match frame {
+            WsMessage::Text(text) => text.to_string(),
+            WsMessage::Binary(bytes) => String::from_utf8_lossy(&bytes).into_owned(),
+            _ => continue,
+        };
+        let value: serde_json::Value = serde_json::from_str(&text).expect("json frame");
+        if value.get("id").and_then(serde_json::Value::as_u64) == Some(3) {
+            refreshed = Some(value["result"].clone());
+        }
+        if value.get("method") == Some(&serde_json::json!("braid.event"))
+            && value.pointer("/event/type") == Some(&serde_json::json!("providers_updated"))
+        {
+            let has_settled_opencode = value
+                .pointer("/event/providers")
+                .and_then(serde_json::Value::as_array)
+                .is_some_and(|providers| {
+                    providers.iter().any(|provider| {
+                        provider["provider_id"] == serde_json::json!("opencode")
+                            && provider["models"].as_array().is_some_and(|models| {
+                                models.iter().any(|model| {
+                                    model["model_id"] == serde_json::json!("gateway/alpha")
+                                })
+                            })
+                    })
+                });
+            if has_settled_opencode {
+                broadcast = Some(value);
+            }
+        }
+    }
+
+    let refreshed = refreshed.expect("provider_refresh answer arrives");
+    let providers = refreshed["providers"]
+        .as_array()
+        .expect("provider_refresh result carries providers");
+    let opencode = providers
+        .iter()
+        .find(|provider| provider["provider_id"] == serde_json::json!("opencode"))
+        .expect("opencode summary present");
+    let models: Vec<&str> = opencode["models"]
+        .as_array()
+        .expect("opencode models array")
+        .iter()
+        .filter_map(|model| model["model_id"].as_str())
+        .collect();
+    assert_eq!(
+        models,
+        vec!["gateway/alpha", "gateway/beta"],
+        "the refresh must return the settled OpenCode catalog"
+    );
+    assert_eq!(
+        opencode["catalog_is_authoritative"],
+        serde_json::json!(true)
+    );
+
+    let broadcast = broadcast.expect("providers_updated broadcast arrives on the desktop host");
+    assert_eq!(
+        broadcast["stream_id"],
+        serde_json::json!(format!("host:{}", endpoint.host_id)),
+        "the push must travel on the host-scoped stream"
+    );
+    let pushed = broadcast
+        .pointer("/event/providers")
+        .and_then(serde_json::Value::as_array)
+        .expect("providers_updated carries providers");
+    let pushed_opencode = pushed
+        .iter()
+        .find(|provider| provider["provider_id"] == serde_json::json!("opencode"))
+        .expect("opencode summary in the push");
+    let pushed_models: Vec<&str> = pushed_opencode["models"]
+        .as_array()
+        .expect("pushed models array")
+        .iter()
+        .filter_map(|model| model["model_id"].as_str())
+        .collect();
+    assert_eq!(pushed_models, vec!["gateway/alpha", "gateway/beta"]);
+
+    let _ = stream.close(None).await;
+    handle.shutdown().await;
+    server_task.abort();
 }
 
 // AC-011: the descriptor captured by embedded startup advertises the configured attachment

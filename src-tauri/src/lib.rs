@@ -345,7 +345,7 @@ pub fn start_local_host_with_secret_store(
                 .build()
                 .context("build the embedded host runtime")?;
             runtime.block_on(async move {
-                let (started, server, runtime_handle, pty, watcher, bridge) =
+                let (started, server, runtime_handle, pty, watcher, bridge, catalog_forwarder) =
                     match start_host(data_dir, host_secrets).await {
                         Ok(parts) => parts,
                         Err(error) => {
@@ -358,6 +358,7 @@ pub fn start_local_host_with_secret_store(
                 }
                 let _ = shutdown_rx.await;
                 bridge.abort();
+                catalog_forwarder.abort();
                 server.shutdown().await;
                 runtime_handle.shutdown().await;
                 pty.shutdown().await;
@@ -408,6 +409,7 @@ async fn start_host(
     RuntimeHandle,
     Arc<PtyManager>,
     Arc<WorkspaceWatcher>,
+    tokio::task::JoinHandle<()>,
     tokio::task::JoinHandle<()>,
 )> {
     let OpenedHostState {
@@ -481,6 +483,14 @@ async fn start_host(
         host_kind: HostKind::LocalEmbedded,
     };
     let host_id = identity.host_id.clone();
+    // Every committed catalog change reaches the webview as a host-scoped push, using the same
+    // forwarder the headless entry point runs.
+    let catalog_forwarder = assembly::spawn_catalog_forwarder(
+        runtime_handle.clone(),
+        Arc::clone(&providers.providers),
+        host_id.clone(),
+        providers.catalog_updates,
+    );
     // Only the embedded desktop host administers the federation, so its peer registry is always
     // present and keeps tokens in the same keyring store as the rest of the shell.
     let host_registry = Arc::new(HostRegistry::new(
@@ -534,7 +544,15 @@ async fn start_host(
         data_dir,
         worktrees_directory,
     };
-    Ok((started, server, runtime_handle, pty, watcher, bridge))
+    Ok((
+        started,
+        server,
+        runtime_handle,
+        pty,
+        watcher,
+        bridge,
+        catalog_forwarder,
+    ))
 }
 
 /// Describe the embedded host the same way the WebSocket handshake does.
