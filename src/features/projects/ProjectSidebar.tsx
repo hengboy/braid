@@ -75,9 +75,7 @@ export type ProjectSidebarProps = {
   onDeleteProject?: (projectId: string) => Promise<void> | void;
   /** Reveals the named project's checkout in the file manager. */
   onRevealProject?: (project: Project) => void;
-  /** Collapsed project ids retained for caller compatibility. */
   collapsedProjectIds?: Record<string, boolean>;
-  /** Persists one project's collapsed state; retained for caller compatibility. */
   onToggleProjectCollapsed?: (projectId: string, collapsed: boolean) => void;
   onArchiveThread?: (threadId: string) => void;
   onUnarchiveThread?: (threadId: string) => void;

@@ -84,23 +84,17 @@ type DrawerClient = {
 };
 
 export type ReviewDrawer = {
-  /** Active dynamic tabs for the current thread or project draft. */
   tabs: WorkbenchTab[];
   activeTabId: string | null;
   activeTab: WorkbenchTab | null;
-  /** Whether the right-hand panel is currently open (`tabs.length > 0`). */
   drawerOpen: boolean;
   drawerExpanded: boolean;
   drawerProjectId: string | null;
   /** True only when not on a host tool page and at least one tab is open. */
   drawerTargetVisible: boolean;
-  /** Whether the Files button can open a file tree in this context. */
   canOpenFiles: boolean;
-  /** Whether the Review (git diff) button can open a diff tab in this context. */
   canOpenDiff: boolean;
-  /** Active tab is the Diff tab (used for top-bar pressed state). */
   diffActive: boolean;
-  /** Active tab is the Files tree tab (used for top-bar pressed state). */
   filesActive: boolean;
   drawerFiles: FilesSource | undefined;
   activateTab: (tabId: string) => void;
@@ -112,21 +106,14 @@ export type ReviewDrawer = {
   toggleReviewTab: () => void;
   /** Top-bar Files toggle: opens/focuses Files, or closes if it's the sole active tab. */
   toggleFilesTab: () => void;
-  /** Opens or focuses the Diff tab, optionally focusing a specific changed path. */
   openDiff: (path?: string | null, checkpointId?: string | null) => void;
-  /** Opens or focuses the Files tree tab. */
   openFiles: () => void;
-  /** Opens or focuses a single-file viewer tab for a workspace or project path. */
   openFile: (path: string, line?: number | null) => void;
   /** Opens or focuses a subagent run tab without replacing the main timeline. */
   openSubagent: (subagentId: string, title?: string) => void;
-  /** Opens or focuses a background task detail tab. */
   openBackgroundTask: (threadId: string, taskId: string, title: string) => void;
-  /** Opens or focuses a tool-call inspector tab. */
   openToolCall: (tool: ToolCallProgress, title?: string) => void;
-  /** Opens or focuses a spilled blob output tab. */
   openBlob: (sha256: string, title: string) => void;
-  /** Opens or focuses an attachment preview tab. */
   openAttachment: (attachment: AttachmentInfo) => void;
   toggleDrawerWidth: () => void;
   closeNarrowDrawer: () => void;

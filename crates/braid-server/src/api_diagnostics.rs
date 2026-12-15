@@ -20,7 +20,6 @@ use crate::ws_rpc;
 /// File name suggested for a downloaded bundle.
 const ATTACHMENT: &str = "attachment; filename=\"braid-diagnostics.json\"";
 
-/// Collect and return the redacted diagnostics bundle of this host.
 pub(crate) async fn export(State(state): State<Arc<ServerState>>) -> Result<Response, ApiError> {
     let bundle = braid_core::diagnostics::collect(
         &state.data_dir,

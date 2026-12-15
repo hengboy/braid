@@ -77,36 +77,20 @@ export function createWebAdapter(): Platform {
         fn(`[braid.webview] ${message}`);
       }
     },
-    async updateTrayBadge() {
-      // No tray exists in browser mode.
-    },
-    async updateTrayMenu() {
-      // No tray exists in browser mode.
-    },
+    async updateTrayBadge() {},
+    async updateTrayMenu() {},
     async onTrayAction() {
-      // Browser mode never receives tray actions.
       return () => {};
     },
-    async showApprovalPopover() {
-      // No native approval popover exists in browser mode.
-    },
-    async hideApprovalPopover() {
-      // No native approval popover exists in browser mode.
-    },
-    async holdApprovalPopover() {
-      // No native approval popover exists in browser mode.
-    },
+    async showApprovalPopover() {},
+    async hideApprovalPopover() {},
+    async holdApprovalPopover() {},
     async getApprovalPopoverState() {
       return [];
     },
-    async resizeApprovalPopover() {
-      // No native approval popover exists in browser mode.
-    },
-    async openApprovalPopoverEntry() {
-      // No native approval popover exists in browser mode.
-    },
+    async resizeApprovalPopover() {},
+    async openApprovalPopoverEntry() {},
     async onApprovalOpen() {
-      // Browser mode never receives approval-open requests.
       return () => {};
     },
   };

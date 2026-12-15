@@ -81,7 +81,6 @@ struct EventFrame<'a> {
     event: &'a ServerEvent,
 }
 
-/// Authenticate and upgrade one `/ws/rpc` request.
 pub(crate) async fn handler(
     mut ws: WebSocketUpgrade,
     State(state): State<Arc<ServerState>>,

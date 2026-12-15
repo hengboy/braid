@@ -73,7 +73,6 @@ pub(crate) fn user_frame_with_content(content: Vec<Value>, session: Option<&str>
     frame
 }
 
-/// Builds the answer to a `control_request` permission prompt.
 pub(crate) fn control_response(request_id: &str, allow: bool, answer: Option<&str>) -> Value {
     let mut response = json!({
         "type": "control_response",
@@ -91,7 +90,6 @@ pub(crate) fn control_response(request_id: &str, allow: bool, answer: Option<&st
     response
 }
 
-/// Builds a `control_request` frame for the CLI's control channel.
 pub(crate) fn control_request(request_id: &str, request: Value) -> Value {
     json!({ "type": "control_request", "request_id": request_id, "request": request })
 }
@@ -206,7 +204,6 @@ pub(crate) async fn await_control_response(
     }
 }
 
-/// Extracts a command string from a tool input object.
 pub(crate) fn command_text(input: Option<&Value>) -> Option<String> {
     let command = input?.get("command")?;
     match command {

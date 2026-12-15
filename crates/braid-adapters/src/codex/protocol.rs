@@ -20,12 +20,10 @@ use crate::process;
 /// How long the handshake may take before the adapter gives up on a silent provider.
 const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(30);
 
-/// Builds a request frame.
 pub(crate) fn request(id: u64, method: &str, params: Value) -> Value {
     json!({ "jsonrpc": "2.0", "id": id, "method": method, "params": params })
 }
 
-/// Builds a response frame to a server-initiated request.
 pub(crate) fn response(id: Value, result: Value) -> Value {
     json!({ "jsonrpc": "2.0", "id": id, "result": result })
 }
@@ -429,7 +427,6 @@ pub(crate) fn command_text(command: Option<&Value>) -> Option<String> {
     }
 }
 
-/// Extracts the incremental text carried by a delta notification.
 pub(crate) fn delta_text(params: &Value) -> Option<String> {
     params
         .get("delta")
@@ -439,7 +436,6 @@ pub(crate) fn delta_text(params: &Value) -> Option<String> {
         .map(str::to_owned)
 }
 
-/// Extracts the item id from a notification `params` object.
 pub(crate) fn item_id(params: &Value) -> String {
     params
         .get("itemId")
@@ -458,7 +454,6 @@ pub(crate) fn is_tool_item(item: &Value) -> bool {
     )
 }
 
-/// The item's own identifier.
 pub(crate) fn item_own_id(item: &Value) -> String {
     item.get("id")
         .and_then(Value::as_str)
@@ -474,7 +469,6 @@ pub(crate) fn item_name(item: &Value) -> String {
         .to_owned()
 }
 
-/// Terminal status reported by a completed tool item.
 pub(crate) fn tool_status(item: &Value) -> ToolCallStatus {
     match item.get("status").and_then(Value::as_str) {
         Some("failed") => ToolCallStatus::Failed,
@@ -491,7 +485,6 @@ pub(crate) fn tool_output_preview(item: &Value) -> Option<String> {
         .map(str::to_owned)
 }
 
-/// Process exit code reported by a completed command item.
 pub(crate) fn tool_exit_code(item: &Value) -> Option<i32> {
     ["exitCode", "exit_code"]
         .iter()
