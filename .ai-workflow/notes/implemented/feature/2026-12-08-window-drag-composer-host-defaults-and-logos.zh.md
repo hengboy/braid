@@ -17,7 +17,7 @@ macOS 窗口无法从工作台顶部栏拖动，因为覆盖式标题栏移除�
 - 启动、Braid 主页动作以及没有显式线程跳转的宿主切换都落在 `No Project` 草稿上，且不自动选中任何历史线程；显式线程行仍会打开该线程，包括隐藏空间中的线程。提交草稿的第一条消息会先确保隐藏空间存在，再用草稿的 provider、模型、强度与权限模式创建线程并提交文本，失败时保留草稿文本并显示可关闭的错误。
 - `New Thread` 已从侧边栏顶部、初始页面与折叠条带移除；项目行的 `New thread in <project>` 动作、命令面板的 `New thread` 条目与 Branch 菜单选项继续提供该路径。这是对 [Project-grouped sidebar and fixed Archived footer](2026-12-04-project-grouped-sidebar.md) 的部分取代，后者引入了它所保留的项目行入口。
 - 上下文栏在草稿与尚无轮次的线程中显示，一旦线程拥有已记录轮次、热快照、排队轮次、运行状态、审批或活动就隐藏。从零轮次空线程切换 Project 会以新草稿为目标，且不修改该线程的项目。
-- `braid.preferences` 持久化一个经校验的 `composerDefaults` 组，新草稿通过 `src/features/thread/composerDefaults.ts` 解析它：存储的 provider 仅在宿主仍列出它时保留，模型仅在该 provider 提供它时保留，推理强度仅在 provider 与模型都是存储值且模型接受该原始值时保留，权限模式则收敛到 provider 声明的模式。显式选择与每次提交都会更新该存储组，而重新打开历史线程从不覆盖它。
+- `braid.preferences` 持久化一个经校验的 `composerDefaults` 组，新草稿通过 `src/features/thread/composerDefaults.ts` 解析它：存储的 provider 仅在宿主仍列出它时保留，存储的模型在空目录、占位目录或非权威目录下保留、否则仅在该 provider 提供它时保留，存储的强度在解析模型就是存储模型且目录非权威或模型接受该原始值时保留，权限模式则收敛到 provider 声明的模式。只要操作者还没有在当前新草稿中改动 provider、模型、强度或权限，草稿就会采用之后解析出的姿态，且目录降级时已记住的非空强度仍然可见（见[撰写器默认姿态](../bug-fix/2026-12-14-composer-default-posture.zh.md)）。显式选择与每次提交都会更新该存储组，而重新打开历史线程从不覆盖它。
 - `AgentLogo` 通过一个逐实例的 `useId` 渐变绘制 Codex 的带 `>_` 云形路径，渐变在 0% 为 `#B1A7FF`、50% 为 `#7A9DFF`、100% 为 `#5B6BFF`，以 `#D97757` 绘制 Claude 的星芒，用蒙版裁出 Antigravity 官方拱形轮廓、再叠上六个逐实例 `useId` 模糊色块点亮它，并让 OpenCode 与通用标记保持 `currentColor`。Agents 行用 `data-agent-health="error"` 标记 `unauthenticated` 与 `error` 的 provider，因此失效的登录不再看起来可选。
 
 ## Alternatives considered

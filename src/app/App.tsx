@@ -1263,15 +1263,22 @@ export function App({ client, manager }: AppProps) {
   }, [client]);
 
   // The host hydrates its cached catalog before probing the CLIs out of band, so
-  // a descriptor can arrive with a stale not-ready row. One refresh per client
-  // reconciles it with the settled catalog. The guard records the attempt, not
-  // the outcome, so a provider that stays not ready or a rejected answer cannot
-  // loop, and a fresh client object is allowed its own single attempt.
+  // a descriptor can arrive with a stale not-ready row, an empty list or a
+  // degraded placeholder catalog. One refresh per client reconciles it with the
+  // settled catalog. The guard records the attempt, not the outcome, so a
+  // provider that stays not ready or a rejected answer cannot loop, and a fresh
+  // client object is allowed its own single attempt.
   const convergedClients = useRef(new WeakSet<BraidClient>());
   useEffect(() => {
-    const stale = descriptor?.available_providers.some(
-      (provider) => provider.health.status !== "ready",
-    );
+    const providers = descriptor?.available_providers;
+    const stale =
+      providers !== undefined &&
+      (providers.length === 0 ||
+        providers.some(
+          (provider) =>
+            provider.health.status !== "ready" ||
+            provider.catalog_is_authoritative === false,
+        ));
     if (!stale || convergedClients.current.has(client)) {
       return;
     }

@@ -532,6 +532,10 @@ impl ProviderAdapter for CodexAdapter {
         "codex"
     }
 
+    fn placeholder_model_id(&self) -> Option<&'static str> {
+        Some(DEFAULT_MODEL_ID)
+    }
+
     fn capabilities(&self) -> ProviderCapabilities {
         ProviderCapabilities {
             supports_active_steering: true,

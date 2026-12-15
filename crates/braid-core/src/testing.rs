@@ -506,6 +506,7 @@ impl ProviderRegistry for MockRegistry {
                 },
                 capabilities: provider.capabilities.clone(),
                 models: Vec::new(),
+                catalog_is_authoritative: true,
             })
             .collect()
     }

@@ -567,6 +567,7 @@ fn is_summary_event(event: &ServerEvent) -> bool {
             | ServerEvent::ProjectDeleted { .. }
             | ServerEvent::PullRequestsUpdated { .. }
             | ServerEvent::RemoteHostsUpdated { .. }
+            | ServerEvent::ProvidersUpdated { .. }
     )
 }
 

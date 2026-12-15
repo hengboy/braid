@@ -70,4 +70,11 @@ export type ProviderHealthStatus = "ready" | "not_installed" | "unauthenticated"
 /**
  * A probed agent provider with its health and capability bits.
  */
-export type ProviderSummary = { provider_id: string, display_name: string, version: string | null, health: ProviderHealth, capabilities: ProviderCapabilities, models: Array<ModelDescriptor>, };
+export type ProviderSummary = { provider_id: string, display_name: string, version: string | null, health: ProviderHealth, capabilities: ProviderCapabilities, models: Array<ModelDescriptor>, 
+/**
+ * Whether `models` is the provider's real catalog instead of a neutral placeholder.
+ *
+ * A peer that predates this field omits it, which decodes as `true`: an older host never told
+ * clients that its catalog was degraded, so preserving that assumption is the compatible read.
+ */
+catalog_is_authoritative?: boolean, };

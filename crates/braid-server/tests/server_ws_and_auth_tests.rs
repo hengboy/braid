@@ -3174,6 +3174,7 @@ impl RefreshRecordingRegistry {
                 reasoning_efforts: vec!["medium".to_owned()],
                 default_reasoning_effort: Some("medium".to_owned()),
             }],
+            catalog_is_authoritative: true,
         }]
     }
 

@@ -11,6 +11,7 @@ import type {
   ProjectDefaultsResponse,
   ProjectIssues,
   ProjectPullRequests,
+  ProviderSummary,
   ServerEvent,
   SubagentCapabilities,
   SubagentHistoryResult,
@@ -113,6 +114,40 @@ function approval(
     resolved_by_client: null,
     created_at: 1,
     resolved_at: null,
+  };
+}
+
+function providerSummary(providerId: string): ProviderSummary {
+  return {
+    provider_id: providerId,
+    display_name: providerId,
+    version: null,
+    health: { status: "ready", detail: null },
+    capabilities: {
+      supports_active_steering: true,
+      supports_queued_messages: true,
+      supports_interrupt_restart: true,
+      supports_active_approval: true,
+      supports_reasoning_effort: true,
+      supports_plan_mode: true,
+      supports_session_resume: true,
+      supports_agent_extensions: false,
+      supports_subagent_events: false,
+      supports_subagent_steer: false,
+      supports_subagent_cancel: false,
+      supports_child_approval: false,
+      supports_session_fork: false,
+      permission_modes: ["supervised", "full_access"],
+    },
+    models: [
+      {
+        model_id: `${providerId}-model`,
+        display_name: `${providerId} model`,
+        reasoning_efforts: [],
+        default_reasoning_effort: null,
+      },
+    ],
+    catalog_is_authoritative: true,
   };
 }
 
@@ -1565,6 +1600,53 @@ describe("client runtime", () => {
     const host = hostState(store);
     expect(host?.projects.map((item) => item.project_id)).toEqual(["p2"]);
     expect(host?.threads.map((item) => item.thread_id)).toEqual(["t2"]);
+  });
+
+  it("store_applies_providers_updated_to_the_host_descriptor", () => {
+    const store = createBraidStore();
+    const descriptor: HostDescriptor = {
+      ...hostDescriptor("hostA"),
+      available_providers: [providerSummary("codex")],
+    };
+    store.setHostDescriptor("hostA", descriptor);
+    store.applyEvent(
+      "hostA",
+      envelope(5, "host:hostA", {
+        type: "providers_updated",
+        providers: [providerSummary("claude")],
+      }),
+    );
+
+    const host = hostState(store);
+    expect(
+      host?.descriptor?.available_providers.map((item) => item.provider_id),
+    ).toEqual(["claude"]);
+    // Every other descriptor field survives the push.
+    expect(host?.descriptor?.host_id).toBe("hostA");
+    expect(host?.descriptor?.display_name).toBe(descriptor.display_name);
+    expect(host?.descriptor?.capabilities).toEqual(descriptor.capabilities);
+    // A host-stream frame never advances a thread watermark.
+    expect(host?.lastSeqByThread).toEqual({});
+  });
+
+  it("store_ignores_providers_updated_without_a_descriptor", () => {
+    const store = createBraidStore();
+    store.setProjects("hostA", [project("p1")]);
+
+    expect(() =>
+      store.applyEvent(
+        "hostA",
+        envelope(0, "host:hostA", {
+          type: "providers_updated",
+          providers: [providerSummary("codex")],
+        }),
+      ),
+    ).not.toThrow();
+
+    const host = hostState(store);
+    expect(host?.descriptor).toBeUndefined();
+    expect(host?.projects.map((item) => item.project_id)).toEqual(["p1"]);
+    expect(host?.lastSeqByThread).toEqual({});
   });
 
   it("store_writes_only_preferences_and_no_auth_tokens", async () => {

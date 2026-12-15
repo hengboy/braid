@@ -322,6 +322,15 @@ pub trait ProviderAdapter: Send + Sync {
     /// List the models this provider currently offers.
     async fn list_models(&self) -> Result<Vec<ModelDescriptor>, AdapterError>;
 
+    /// Neutral model this adapter offers while its real catalog cannot be read.
+    ///
+    /// A registry treats a catalog holding exactly this one model as non-authoritative, because the
+    /// adapter returned a placeholder instead of what the provider really offers. Adapters whose
+    /// catalog is always meaningful keep the default.
+    fn placeholder_model_id(&self) -> Option<&'static str> {
+        None
+    }
+
     /// Start a turn and stream its events to `tx`.
     ///
     /// The returned handle is needed for steering, cancellation and human-in-the-loop responses;

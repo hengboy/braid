@@ -23,7 +23,9 @@ use braid_core::ports::SecretStore;
 use braid_core::runtime::Runtime;
 use braid_core::storage::{Storage, StorageConfig, default_data_dir};
 use braid_git::GitDiffService;
+use braid_protocol::domain::ServerEvent;
 use braid_protocol::host::HostKind;
+use braid_protocol::rpc::EventEnvelope;
 use braid_server::assembly::{self, HostLimits, OpenedHostState};
 use braid_server::{
     ServerCollaborators, ServerConfig, ServerState, StaticAssets, serve as serve_host,
@@ -254,6 +256,26 @@ async fn run_serve(args: ServeArgs, data_dir: PathBuf) -> Result<()> {
             ..ServerCollaborators::default()
         },
     );
+
+    // A degraded startup probe repairs itself through the registry's bounded re-discovery, and
+    // every committed catalog change reaches clients as a host-scoped push so a client that saw
+    // only the neutral placeholder can pick the real model list up without reopening the picker.
+    let mut catalog_updates = providers.catalog_updates;
+    let catalog_bus = state.runtime.bus();
+    let catalog_providers = Arc::clone(&state.providers);
+    let catalog_host_id = state.identity.host_id.clone();
+    let catalog_forwarder = tokio::spawn(async move {
+        while catalog_updates.changed().await.is_ok() {
+            catalog_bus.broadcast(EventEnvelope {
+                seq: 0,
+                stream_id: format!("host:{catalog_host_id}"),
+                event: ServerEvent::ProvidersUpdated {
+                    providers: catalog_providers.summaries(),
+                },
+            });
+        }
+    });
+
     let server = serve_host(state).await.context("bind the host listener")?;
     println!("braid listening on http://{}", server.addr());
 
@@ -266,6 +288,7 @@ async fn run_serve(args: ServeArgs, data_dir: PathBuf) -> Result<()> {
 
     wait_for_shutdown().await;
     bridge.abort();
+    catalog_forwarder.abort();
     server.shutdown().await;
     pty.shutdown().await;
     runtime.shutdown().await;

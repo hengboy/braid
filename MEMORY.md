@@ -127,3 +127,4 @@ A recurring mistake is closed in escalation order: make the invalid state unrepr
 | Required checks cannot be deleted, demoted or swapped for no-ops. | `checks/required.json` through `scripts/check-registry.js`. |
 | Durable documents keep naming the verification entry points and link only existing `docs/` detail files. | The fast `check-docs` command. |
 | Generated TypeScript bindings match the Rust protocol crate. | The full `protocol-drift` check. |
+| A provider catalog that is not authoritative (neutral placeholder, failed listing or empty provider list) never replaces a remembered composer posture, and a repaired catalog reaches connected clients without reopening the picker. | `src/__tests__/composer-defaults.test.ts`, the placeholder-catalog tests in `crates/braid-adapters/src/registry.rs`, and the `providers_updated` client-runtime regression test. |

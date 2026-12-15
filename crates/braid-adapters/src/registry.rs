@@ -33,8 +33,9 @@ const REFRESH_INTERVAL: Duration = Duration::from_secs(30);
 /// Schema version of the persisted provider catalog.
 ///
 /// A file written by another version is ignored rather than interpreted, because the envelope and
-/// the summary shape can drift between releases.
-const CATALOG_CACHE_VERSION: u32 = 1;
+/// the summary shape can drift between releases. Version 2 added the catalog authority flag, so a
+/// catalog written before it cannot tell a real provider list from a degraded one.
+const CATALOG_CACHE_VERSION: u32 = 2;
 
 /// Largest catalog file the registry reads or writes.
 ///
@@ -88,6 +89,8 @@ pub struct AdapterRegistry {
     catalog_cache: Option<PathBuf>,
     /// Whether the initial summaries came from the persisted catalog instead of a probe.
     hydrated: bool,
+    /// Bumped after a discovery commits summaries that differ from the previous ones.
+    catalog_tx: tokio::sync::watch::Sender<u64>,
 }
 
 impl AdapterRegistry {
@@ -103,7 +106,17 @@ impl AdapterRegistry {
             last_refresh: std::sync::Mutex::new(None),
             catalog_cache: None,
             hydrated: false,
+            catalog_tx: tokio::sync::watch::channel(0).0,
         }
+    }
+
+    /// Subscribe to catalog changes.
+    ///
+    /// The value is a generation counter: it moves only when a discovery commits summaries that
+    /// differ from the ones already cached, so a reader that awaits `changed()` learns exactly when
+    /// a provider catalog was replaced instead of polling [`ProviderRegistry::summaries`].
+    pub fn watch_catalog(&self) -> tokio::sync::watch::Receiver<u64> {
+        self.catalog_tx.subscribe()
     }
 
     /// Registers the Claude Agent SDK bridge adapter when it is both enabled and installed.
@@ -182,7 +195,18 @@ impl AdapterRegistry {
             let version = (health.status == ProviderHealthStatus::Ready)
                 .then(|| health.detail.clone())
                 .flatten();
-            let models = adapter.list_models().await.unwrap_or_default();
+            // A listing error publishes no models, and a catalog holding only the adapter's
+            // neutral placeholder means the real one could not be read; both are non-authoritative.
+            // Otherwise the adapter reported what the provider actually offers.
+            let (models, catalog_is_authoritative) = match adapter.list_models().await {
+                Ok(models) => {
+                    let placeholder_only = adapter
+                        .placeholder_model_id()
+                        .is_some_and(|id| models.len() == 1 && models[0].model_id == id);
+                    (models, !placeholder_only)
+                }
+                Err(_) => (Vec::new(), false),
+            };
             summaries.push(ProviderSummary {
                 provider_id: adapter.provider_id().to_owned(),
                 display_name: display_name(adapter.provider_id()),
@@ -190,8 +214,10 @@ impl AdapterRegistry {
                 health,
                 capabilities: adapter.capabilities(),
                 models,
+                catalog_is_authoritative,
             });
         }
+        let previous = self.summaries();
         *self
             .providers
             .write()
@@ -205,6 +231,11 @@ impl AdapterRegistry {
             .lock()
             .unwrap_or_else(|poison| poison.into_inner()) = Some(Instant::now());
         persist_catalog(self.catalog_cache.as_deref(), &summaries);
+        if previous != summaries {
+            let _ = self
+                .catalog_tx
+                .send_modify(|generation| *generation = generation.wrapping_add(1));
+        }
         summaries
     }
 
@@ -441,6 +472,8 @@ mod tests {
         models: std::sync::Mutex<Vec<ModelDescriptor>>,
         probes: AtomicUsize,
         lists: AtomicUsize,
+        placeholder: Option<&'static str>,
+        fail_lists: AtomicBool,
     }
 
     impl CountingAdapter {
@@ -450,7 +483,19 @@ mod tests {
                 models: std::sync::Mutex::new(Self::catalog(model_id)),
                 probes: AtomicUsize::new(0),
                 lists: AtomicUsize::new(0),
+                placeholder: None,
+                fail_lists: AtomicBool::new(false),
             }
+        }
+
+        fn with_placeholder(mut self, placeholder: &'static str) -> Self {
+            self.placeholder = Some(placeholder);
+            self
+        }
+
+        fn failing(mut self) -> Self {
+            self.fail_lists = AtomicBool::new(true);
+            self
         }
 
         fn catalog(model_id: &str) -> Vec<ModelDescriptor> {
@@ -498,11 +543,18 @@ mod tests {
 
         async fn list_models(&self) -> Result<Vec<ModelDescriptor>, AdapterError> {
             self.lists.fetch_add(1, Ordering::SeqCst);
+            if self.fail_lists.load(Ordering::SeqCst) {
+                return Err(AdapterError::Io("catalog probe failed".to_owned()));
+            }
             Ok(self
                 .models
                 .lock()
                 .unwrap_or_else(|poison| poison.into_inner())
                 .clone())
+        }
+
+        fn placeholder_model_id(&self) -> Option<&'static str> {
+            self.placeholder
         }
 
         async fn start_turn(
@@ -569,6 +621,7 @@ mod tests {
             },
             capabilities: ProviderCapabilities::default(),
             models: CountingAdapter::catalog(model_id),
+            catalog_is_authoritative: true,
         }
     }
 
@@ -794,5 +847,137 @@ mod tests {
         assert_eq!(model_ids(&refreshed), vec!["codex-new", "claude-new"]);
         assert_eq!((codex.probes(), codex.lists()), (2, 2));
         assert_eq!((claude.probes(), claude.lists()), (2, 2));
+    }
+
+    fn summary_of<'a>(summaries: &'a [ProviderSummary], provider_id: &str) -> &'a ProviderSummary {
+        summaries
+            .iter()
+            .find(|summary| summary.provider_id == provider_id)
+            .unwrap_or_else(|| panic!("{provider_id} missing from the catalog"))
+    }
+
+    #[tokio::test]
+    async fn registry_marks_a_placeholder_catalog_non_authoritative() {
+        let opencode = Arc::new(
+            CountingAdapter::new("opencode", "opencode/default")
+                .with_placeholder("opencode/default"),
+        );
+        let codex = Arc::new(CountingAdapter::new("codex", "codex-real"));
+        let claude = Arc::new(CountingAdapter::new("claude", "claude-real"));
+        let registry = AdapterRegistry::with_providers(vec![opencode, codex, claude]);
+
+        let summaries = registry.discover().await;
+        let placeholder = summary_of(&summaries, "opencode");
+        assert!(
+            !placeholder.catalog_is_authoritative,
+            "a catalog holding only the adapter's neutral model is not authoritative"
+        );
+        assert_eq!(
+            model_ids(std::slice::from_ref(placeholder)),
+            ["opencode/default"]
+        );
+        assert!(
+            summary_of(&summaries, "codex").catalog_is_authoritative,
+            "a real single-model catalog stays authoritative"
+        );
+    }
+
+    #[tokio::test]
+    async fn registry_marks_a_listing_error_non_authoritative_with_empty_models() {
+        let codex = Arc::new(CountingAdapter::new("codex", "codex-real").failing());
+        let claude = Arc::new(CountingAdapter::new("claude", "claude-real"));
+        let registry = AdapterRegistry::with_providers(vec![codex, claude]);
+
+        let summaries = registry.discover().await;
+        let failed = summary_of(&summaries, "codex");
+        assert!(
+            failed.models.is_empty(),
+            "a failed listing publishes no models"
+        );
+        assert!(!failed.catalog_is_authoritative);
+        assert!(summary_of(&summaries, "claude").catalog_is_authoritative);
+    }
+
+    #[tokio::test]
+    async fn registry_bumps_the_catalog_generation_only_when_it_changes() {
+        let (registry, codex, claude) = test_registry();
+        let mut updates = registry.watch_catalog();
+        let _ = *updates.borrow_and_update();
+
+        registry.discover().await;
+        assert!(
+            updates.has_changed().expect("watch channel open"),
+            "the first discovered catalog must notify subscribers"
+        );
+        let generation = *updates.borrow_and_update();
+
+        registry.discover().await;
+        assert!(
+            !updates.has_changed().expect("watch channel open"),
+            "an unchanged catalog must not notify"
+        );
+
+        codex.set_model("codex-new");
+        claude.set_model("claude-new");
+        registry.discover().await;
+        assert!(
+            updates.has_changed().expect("watch channel open"),
+            "a changed catalog must notify"
+        );
+        assert_eq!(*updates.borrow_and_update(), generation.wrapping_add(1));
+    }
+
+    #[tokio::test]
+    async fn registry_persists_and_hydrates_the_catalog_authority_flag() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let cache = dir.path().join("provider_catalog.json");
+
+        let codex = Arc::new(
+            CountingAdapter::new("codex", "codex/default").with_placeholder("codex/default"),
+        );
+        let claude = Arc::new(CountingAdapter::new("claude", "claude-live"));
+        let registry =
+            AdapterRegistry::with_providers(vec![codex, claude]).with_catalog_cache(cache.clone());
+        registry.discover().await;
+
+        let persisted = load_catalog(&cache).expect("persisted catalog");
+        assert!(
+            !summary_of(&persisted, "codex").catalog_is_authoritative,
+            "the degraded flag must be persisted, not dropped"
+        );
+
+        let next_codex = Arc::new(CountingAdapter::new("codex", "codex-live"));
+        let next_claude = Arc::new(CountingAdapter::new("claude", "claude-live"));
+        let hydrated = AdapterRegistry::with_providers(vec![next_codex, next_claude])
+            .with_catalog_cache(cache);
+        assert!(hydrated.hydrated_from_cache());
+        assert!(
+            !summary_of(&hydrated.summaries(), "codex").catalog_is_authoritative,
+            "hydration must keep the persisted degraded flag"
+        );
+    }
+
+    #[tokio::test]
+    async fn registry_rejects_a_catalog_written_before_the_authority_flag() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let cache = dir.path().join("provider_catalog.json");
+        let envelope = CachedCatalog {
+            version: CATALOG_CACHE_VERSION - 1,
+            server_version: env!("CARGO_PKG_VERSION").to_owned(),
+            providers: vec![summary("codex", "codex-old")],
+        };
+        std::fs::write(&cache, serde_json::to_vec(&envelope).expect("serialize"))
+            .expect("write catalog");
+
+        let codex = Arc::new(CountingAdapter::new("codex", "codex-live"));
+        let claude = Arc::new(CountingAdapter::new("claude", "claude-live"));
+        let registry =
+            AdapterRegistry::with_providers(vec![codex, claude]).with_catalog_cache(cache);
+
+        assert!(
+            !registry.hydrated_from_cache(),
+            "a catalog from before the authority flag cannot be trusted"
+        );
+        assert!(registry.summaries().is_empty());
     }
 }

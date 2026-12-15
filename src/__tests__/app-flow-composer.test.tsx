@@ -2232,6 +2232,106 @@ describe("composer defaults restore and persistence", () => {
     expect(modeLabel()).toContain("Full Access");
     expect(storedDefaults()).toEqual(before);
   });
+
+  function placeholderDescriptor(): HostDescriptor {
+    const descriptor = defaultsDescriptor();
+    const opencode = descriptor.available_providers.find(
+      (provider) => provider.provider_id === "opencode",
+    );
+    if (!opencode) {
+      throw new Error("fixture opencode provider missing");
+    }
+    opencode.catalog_is_authoritative = false;
+    opencode.models = [
+      {
+        model_id: "opencode/default",
+        display_name: "OpenCode default",
+        reasoning_efforts: ["low", "medium", "high"],
+        default_reasoning_effort: "medium",
+      },
+    ];
+    return descriptor;
+  }
+
+  it("keeps the remembered posture while the catalog is a placeholder and adopts the repaired one", async () => {
+    const client = renderDraft(
+      {
+        providerId: "opencode",
+        modelId: "gateway/deepseek-v4.1-flash",
+        reasoningEffort: "high",
+        permissionMode: "supervised",
+      },
+      placeholderDescriptor(),
+    );
+    const before = await modelLabel();
+    expect(before).toContain("gateway/deepseek-v4.1-flash");
+    expect(before).toContain("High");
+    expect(before).not.toContain("OpenCode default");
+    expect(
+      dispatched(client, "provider_refresh").length,
+    ).toBeGreaterThanOrEqual(1);
+
+    const repaired = defaultsDescriptor();
+    const opencode = repaired.available_providers.find(
+      (provider) => provider.provider_id === "opencode",
+    );
+    if (!opencode) {
+      throw new Error("fixture opencode provider missing");
+    }
+    opencode.models = [
+      {
+        model_id: "gateway/deepseek-v4.1-flash",
+        display_name: "DeepSeek V4.1 Flash",
+        reasoning_efforts: ["low", "high"],
+        default_reasoning_effort: "high",
+      },
+    ];
+    act(() => {
+      client.store.setHostDescriptor(client.hostId, repaired);
+    });
+    await waitFor(async () => {
+      expect(await modelLabel()).toContain("DeepSeek V4.1 Flash");
+    });
+    expect(await modelLabel()).toContain("High");
+  });
+
+  it("a threadless new draft takes the latest posture instead of the startup draft snapshot", async () => {
+    const user = userEvent.setup();
+    seedDefaults({
+      providerId: "codex",
+      modelId: "codex-prime",
+      reasoningEffort: "low",
+      permissionMode: "supervised",
+    });
+    const client = createFakeClient();
+    client.store.setHostDescriptor(client.hostId, defaultsDescriptor());
+    const live = thread({
+      thread_id: "thread-live",
+      title: "Live run",
+      provider: "claude",
+      model: "claude-sonnet",
+      reasoning_effort: "medium",
+      permission_mode: "supervised",
+    });
+    seedThread(client, live, {
+      turns: [persistedTurn({ thread_id: live.thread_id })],
+    });
+    client.http.listProjects.mockResolvedValue([project()]);
+    client.http.listThreads.mockResolvedValue([live]);
+    client.http.getNoProject.mockResolvedValue(noProjectProject());
+    renderApp(client);
+    const startupDraft = await modelLabel();
+    expect(startupDraft).toContain("Prime");
+    expect(startupDraft).toContain("Low");
+    await openThread("Live run");
+    await chooseModelAndEffort(user, "Claude", "Opus", "High");
+    await startNoProjectDraft(user);
+    await waitFor(async () => {
+      const label = await modelLabel();
+      expect(label).toContain("Opus");
+      expect(label).toContain("High");
+    });
+  });
 });
 
 describe("project New Thread draft reuse", () => {

@@ -43,7 +43,7 @@ pub struct HostDescriptor {
 }
 
 /// A probed agent provider with its health and capability bits.
-#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Default, TS)]
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, TS)]
 #[serde(default)]
 #[ts(export_to = "../../packages/protocol-ts/src/host.d.ts")]
 pub struct ProviderSummary {
@@ -53,6 +53,35 @@ pub struct ProviderSummary {
     pub health: ProviderHealth,
     pub capabilities: ProviderCapabilities,
     pub models: Vec<ModelDescriptor>,
+    /// Whether `models` is the provider's real catalog instead of a neutral placeholder.
+    ///
+    /// A peer that predates this field omits it, which decodes as `true`: an older host never told
+    /// clients that its catalog was degraded, so preserving that assumption is the compatible read.
+    #[serde(default = "catalog_is_authoritative_default")]
+    #[ts(as = "Option<bool>")]
+    #[ts(optional)]
+    pub catalog_is_authoritative: bool,
+}
+
+/// Default of [`ProviderSummary::catalog_is_authoritative`] for a peer that omits the field.
+fn catalog_is_authoritative_default() -> bool {
+    true
+}
+
+impl Default for ProviderSummary {
+    /// The same read as a peer that omits the field: a summary built locally describes the real
+    /// catalog unless a discovery says otherwise, so `catalog_is_authoritative` starts `true`.
+    fn default() -> Self {
+        Self {
+            provider_id: String::new(),
+            display_name: String::new(),
+            version: None,
+            health: ProviderHealth::default(),
+            capabilities: ProviderCapabilities::default(),
+            models: Vec::new(),
+            catalog_is_authoritative: true,
+        }
+    }
 }
 
 /// Capability bits that decide how concurrently submitted messages are dispatched.

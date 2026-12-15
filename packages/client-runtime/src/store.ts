@@ -1643,6 +1643,21 @@ function reduceEvent(
 ): HostState | null {
   const { event, seq, stream_id: streamId } = envelope;
 
+  // A catalog push travels on the host stream, so it replaces the descriptor's
+  // provider list without touching any thread slice or committed watermark.
+  // Without a descriptor there is no catalog to replace, so the frame is a
+  // no-op that must not create an empty host row.
+  if (event.type === "providers_updated") {
+    const descriptor = host.descriptor;
+    if (!descriptor) {
+      return null;
+    }
+    return {
+      ...host,
+      descriptor: { ...descriptor, available_providers: event.providers },
+    };
+  }
+
   if (event.type === "text_delta") {
     return applyHotDelta(
       host,

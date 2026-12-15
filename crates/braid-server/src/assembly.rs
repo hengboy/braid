@@ -47,6 +47,35 @@ const PROBE_BUDGET: Duration = Duration::from_secs(4);
 /// immediately and only probes an installed CLI out of band.
 const PROVIDER_CATALOG_FILE: &str = "provider_catalog.json";
 
+/// Backoff between re-discoveries of a degraded provider catalog after startup.
+///
+/// A managed provider such as `opencode serve` can take tens of seconds to publish its real
+/// catalog, so the first probe legitimately degrades to the neutral placeholder. The host retries
+/// on this bounded schedule and stops after the last delay, which keeps convergence host-driven
+/// without polling forever.
+fn catalog_retry_delays() -> &'static [Duration] {
+    const DELAYS: &[Duration] = &[
+        Duration::from_secs(1),
+        Duration::from_secs(2),
+        Duration::from_secs(4),
+        Duration::from_secs(8),
+        Duration::from_secs(16),
+    ];
+    DELAYS
+}
+
+/// Whether every discovered provider reported its real catalog.
+///
+/// An empty catalog means no discovery has committed yet, so it is not converged and the caller
+/// keeps re-probing on its bounded schedule.
+fn catalog_converged(registry: &AdapterRegistry) -> bool {
+    let summaries = registry.summaries();
+    !summaries.is_empty()
+        && summaries
+            .iter()
+            .all(|summary| summary.catalog_is_authoritative)
+}
+
 /// Location of the optional SDK bridge executable inside the host data directory.
 const SDK_BRIDGE_RELATIVE_PATH: &str = "tools/sdk-bridge/braid-sdk-bridge";
 
@@ -212,6 +241,8 @@ pub struct ProviderAssembly {
     pub maintenance: Arc<dyn ProviderMaintenance>,
     /// Whether the SDK bridge was registered, so capabilities never overclaim.
     pub supports_sdk_bridge: bool,
+    /// Changes when the registry commits a catalog that differs from the previous one.
+    pub catalog_updates: tokio::sync::watch::Receiver<u64>,
 }
 
 /// Build the provider registry both entries run.
@@ -306,12 +337,37 @@ pub async fn build_providers(
     // Provider maintenance shares the same registry the runtime dispatches
     // through, so a post-update probe observes the CLI that was just replaced.
     let providers: Arc<dyn ProviderRegistry> = registry.clone();
+
+    // A degraded first probe is retried on a bounded schedule so a managed
+    // provider that finishes starting after the host is announced converges
+    // without the operator opening a model picker. `discover()` is used instead
+    // of `refresh()` because the latter serves the cached catalog inside its
+    // freshness window. The catalog change notification then pushes the
+    // repaired list to clients.
+    {
+        let registry = Arc::clone(&registry);
+        tokio::spawn(async move {
+            for delay in catalog_retry_delays() {
+                if catalog_converged(&registry) {
+                    return;
+                }
+                tokio::time::sleep(*delay).await;
+                if catalog_converged(&registry) {
+                    return;
+                }
+                registry.discover().await;
+            }
+        });
+    }
+
+    let catalog_updates = registry.watch_catalog();
     ProviderAssembly {
         maintenance: Arc::new(ProviderMaintenanceService::production(Arc::clone(
             &providers,
         ))),
         providers,
         supports_sdk_bridge,
+        catalog_updates,
     }
 }
 
@@ -563,10 +619,28 @@ async fn observe_checkout(
 #[cfg(test)]
 mod tests {
     use std::path::PathBuf;
+    use std::time::Duration;
 
     use braid_core::config::{HostConfig, OpenCodeMcpPolicy};
 
-    use super::{CheckoutObservation, CheckoutTransition, checkout_transitions, opencode_adapter};
+    use super::{
+        CheckoutObservation, CheckoutTransition, catalog_retry_delays, checkout_transitions,
+        opencode_adapter,
+    };
+
+    #[test]
+    fn catalog_retry_delays_are_bounded_and_increasing() {
+        let delays = catalog_retry_delays();
+        assert!(
+            !delays.is_empty() && delays.len() <= 8,
+            "the retry schedule must be bounded: {delays:?}"
+        );
+        assert!(
+            delays.windows(2).all(|pair| pair[0] < pair[1]),
+            "each retry must wait longer than the previous one: {delays:?}"
+        );
+        assert_eq!(delays.last().copied(), Some(Duration::from_secs(16)));
+    }
 
     fn observation(head: Option<&str>, ahead: u32) -> CheckoutObservation {
         CheckoutObservation {

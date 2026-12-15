@@ -62,6 +62,9 @@ const PASSWORD_ENV: &str = "OPENCODE_SERVER_PASSWORD";
 /// Argument vector that starts a loopback server on an arbitrary port.
 const MANAGED_ARGS: [&str; 5] = ["serve", "--hostname", "127.0.0.1", "--port", "0"];
 
+/// Model offered while the server catalog cannot be read.
+const PLACEHOLDER_MODEL_ID: &str = "opencode/default";
+
 /// Longest wait for the server announcement or the first stream frame.
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(15);
 
@@ -1277,6 +1280,10 @@ impl ProviderAdapter for OpenCodeAdapter {
         "opencode"
     }
 
+    fn placeholder_model_id(&self) -> Option<&'static str> {
+        Some(PLACEHOLDER_MODEL_ID)
+    }
+
     fn capabilities(&self) -> ProviderCapabilities {
         ProviderCapabilities {
             supports_active_steering: false,
@@ -2469,7 +2476,7 @@ async fn ensure_success(
 /// keeps the picker usable without guessing which providers or models the operator installed.
 fn fallback_model() -> ModelDescriptor {
     ModelDescriptor {
-        model_id: "opencode/default".to_owned(),
+        model_id: PLACEHOLDER_MODEL_ID.to_owned(),
         display_name: "OpenCode default".to_owned(),
         reasoning_efforts: vec!["low".to_owned(), "medium".to_owned(), "high".to_owned()],
         default_reasoning_effort: Some("medium".to_owned()),
