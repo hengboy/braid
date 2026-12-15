@@ -163,6 +163,7 @@ function thread(): Thread {
     permission_mode: "supervised",
     interaction_mode: "normal",
     queue_held: false,
+    queued_count: 0,
     last_event_seq: 0,
     updated_at: 1,
   };

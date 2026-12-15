@@ -44,6 +44,11 @@ import {
   type ComposerDraft,
   type ComposerInputState,
 } from "./Composer";
+import {
+  clearThreadDraft,
+  readThreadDraft,
+  writeThreadDraft,
+} from "./composer-drafts";
 import { resolveComposerDefaults } from "./composerDefaults";
 import { QueueBar } from "./QueueBar";
 import { SessionContextPanel } from "./SessionContextPanel";
@@ -65,6 +70,17 @@ function hasComposerContent(input: ComposerInputState): boolean {
     input.attachments.length > 0 ||
     input.selectedExtensions.length > 0
   );
+}
+
+/**
+ * Restores the browser-local unsent text for a conversation when the in-memory
+ * cache has nothing, so a reload reopens the composer with the draft.
+ */
+function storedDraftInput(
+  threadId: string,
+): Partial<ComposerInputState> | undefined {
+  const text = readThreadDraft(threadId);
+  return text.trim() === "" ? undefined : { text };
 }
 
 export type ThreadWorkspaceProps = {
@@ -493,8 +509,13 @@ export function ThreadWorkspace({
   const submitAndRevealLatest = (
     draft: ComposerDraft,
   ): ReturnType<typeof onComposerSubmit> => {
+    const targetThreadId = threadId;
     const reveal = (accepted: Awaited<ReturnType<typeof onComposerSubmit>>) => {
       if (accepted !== false) {
+        // A rejected send keeps the stored draft for a retry.
+        if (targetThreadId !== null) {
+          clearThreadDraft(targetThreadId);
+        }
         setStopNotice(false);
         setTimelineBottomRequest((current) => current + 1);
       }
@@ -532,6 +553,7 @@ export function ThreadWorkspace({
         return;
       }
       composerInputsRef.current.set(threadId, input);
+      writeThreadDraft(threadId, input.text);
     },
     [threadId],
   );
@@ -541,7 +563,8 @@ export function ThreadWorkspace({
       ? draftComposerInputRef.current
       : branchTransfer && threadId !== branchTransfer.sourceThreadId
         ? branchTransfer.input
-        : composerInputsRef.current.get(threadId);
+        : (composerInputsRef.current.get(threadId) ??
+          storedDraftInput(threadId));
   /**
    * A Branch action moves the unsent draft into the thread it starts or resumes,
    * so the composer never mounts empty after the operator picked a checkout.
@@ -584,7 +607,9 @@ export function ThreadWorkspace({
       draftComposerInputRef.current = undefined;
     } else {
       composerInputsRef.current.delete(transfer.sourceThreadId);
+      clearThreadDraft(transfer.sourceThreadId);
     }
+    writeThreadDraft(threadId, transfer.input.text);
     branchDraftTransferRef.current = null;
   }, [threadId]);
   // The workspace stays mounted across a host's thread switch, so the inline
@@ -710,6 +735,7 @@ export function ThreadWorkspace({
     permission_mode: resolvedDefaults.permissionMode,
     interaction_mode: "normal",
     queue_held: false,
+    queued_count: 0,
     last_event_seq: 0,
     updated_at: 0,
   };

@@ -7,8 +7,11 @@ export type ThreadContextMenuProps = {
   y: number;
   /** Threads the menu acts on; one row means a single-thread menu. */
   threads: Thread[];
+  /** Thread ids whose workspace records a merge conflict. */
+  conflictThreadIds?: ReadonlySet<string>;
   onClose: () => void;
   onRename: (threadId: string) => void;
+  onDismissMergeConflict?: (threadId: string) => void;
   onPin: (threadIds: string[]) => void;
   onUnpin: (threadIds: string[]) => void;
   onArchive: (threadIds: string[]) => void;
@@ -29,8 +32,10 @@ export function ThreadContextMenu({
   x,
   y,
   threads,
+  conflictThreadIds,
   onClose,
   onRename,
+  onDismissMergeConflict,
   onPin,
   onUnpin,
   onArchive,
@@ -65,6 +70,16 @@ export function ThreadContextMenu({
           >
             Rename
           </ContextMenuItem>
+          {conflictThreadIds?.has(single.thread_id) ? (
+            <ContextMenuItem
+              onClick={() => {
+                onClose();
+                onDismissMergeConflict?.(single.thread_id);
+              }}
+            >
+              Ignore merge conflict
+            </ContextMenuItem>
+          ) : null}
           <hr className="my-1 h-px border-0 bg-border" />
         </>
       ) : null}

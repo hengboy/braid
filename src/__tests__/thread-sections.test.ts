@@ -50,6 +50,7 @@ function thread(
     permission_mode: "supervised",
     interaction_mode: "normal",
     queue_held: false,
+    queued_count: 0,
     last_event_seq: 0,
     updated_at: 100,
     archived_at: null,

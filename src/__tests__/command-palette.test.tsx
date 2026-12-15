@@ -128,6 +128,7 @@ const thread = (o: Partial<Thread> = {}): Thread => ({
   permission_mode: "supervised",
   interaction_mode: "normal",
   queue_held: false,
+  queued_count: 0,
   last_event_seq: 0,
   updated_at: 1,
   ...o,

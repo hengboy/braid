@@ -23,6 +23,7 @@ import userEvent from "@testing-library/user-event";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { App } from "../app/App";
 import { AppProviders } from "../app/providers";
+import { writeThreadDraft } from "../features/thread/composer-drafts";
 import {
   ARCHIVED_INITIAL_COUNT,
   ARCHIVED_PAGE_SIZE,
@@ -91,6 +92,7 @@ function thread(overrides: Partial<Thread> = {}): Thread {
     permission_mode: "supervised",
     interaction_mode: "normal",
     queue_held: false,
+    queued_count: 0,
     last_event_seq: 0,
     updated_at: 10,
     archived_at: null,
@@ -1374,6 +1376,42 @@ describe("project groups, sections and row interactions", () => {
     });
   }
 
+  function conflictWorkspace(
+    workspaceId: string,
+    overrides: Partial<Workspace> = {},
+  ): Workspace {
+    return {
+      workspace_id: workspaceId,
+      project_id: "proj-a",
+      kind: "worktree",
+      status: "active",
+      branch_name: `braid/${workspaceId}`,
+      worktree_path: `/worktrees/braid/${workspaceId}`,
+      created_at: 1,
+      updated_at: 1,
+      ...overrides,
+    };
+  }
+
+  function applyWorkspaceConflict(
+    client: FakeClient,
+    workspaceId: string,
+    seq: number,
+  ): void {
+    act(() => {
+      client.store.applyEvent(HOST_ID, {
+        seq,
+        stream_id: `workspace:${workspaceId}`,
+        event: {
+          type: "workspace_updated",
+          workspace: conflictWorkspace(workspaceId, {
+            merge_conflict: { target_branch: "main", at: 2 },
+          }),
+        },
+      });
+    });
+  }
+
   function seedRows(client: FakeClient, rows: Thread[]): void {
     for (const row of rows) {
       seedThread(client, row);
@@ -2073,6 +2111,180 @@ describe("project groups, sections and row interactions", () => {
       ).toBeNull(),
     );
     expect(inRegion("Working", "stopped")).toBe(true);
+  });
+
+  it("renders one card mark by conflict, queue, draft, done and interruption priority", async () => {
+    const user = userEvent.setup();
+    const client = projectionClient(createFakeClient().client);
+    client.store.setHostDescriptor(HOST_ID, descriptor());
+    client.http.listProjects.mockResolvedValue([project("proj-a", "Alpha")]);
+    writeThreadDraft("draft-row", "half typed");
+    seedRows(client, [
+      arranged({
+        thread_id: "queued-row",
+        project_id: "proj-a",
+        workspace_id: "ws-queued",
+        title: "Queued row",
+        status: "working",
+        queued_count: 2,
+        updated_at: BASE + 300,
+      }),
+      arranged({
+        thread_id: "draft-row",
+        project_id: "proj-a",
+        workspace_id: "ws-draft",
+        title: "Draft row",
+        status: "idle",
+        updated_at: BASE + 200,
+      }),
+      arranged({
+        thread_id: "conflict-row",
+        project_id: "proj-a",
+        workspace_id: "ws-conflict",
+        title: "Conflict row",
+        status: "working",
+        updated_at: BASE + 100,
+      }),
+    ]);
+    renderApp(client);
+    await sidebar();
+    await waitFor(() => expect(card("queued-row")).not.toBeNull());
+
+    // A queued follow-up shows its count and keeps the breathing dot beside it.
+    const queuedChip = card("queued-row").querySelector(
+      '[data-thread-run-state="queued"]',
+    );
+    expect(queuedChip).not.toBeNull();
+    expect(queuedChip).toHaveTextContent("Queued 2");
+    expect(queuedChip?.className).toContain("text-accent");
+    expect(
+      card("queued-row").querySelector("[data-running-marker]"),
+    ).not.toBeNull();
+
+    // A stored draft marks an idle conversation that holds unsent text.
+    const draftChip = card("draft-row").querySelector(
+      '[data-thread-run-state="draft"]',
+    );
+    expect(draftChip).not.toBeNull();
+    expect(draftChip).toHaveTextContent("Draft");
+    expect(draftChip?.getAttribute("title")).toBe("Unsent draft");
+
+    // The finished run marks Done until a recorded conflict outranks it.
+    act(() => {
+      client.store.applyEvent(HOST_ID, {
+        seq: 980,
+        stream_id: "thread:conflict-row",
+        event: {
+          type: "thread_updated",
+          thread: arranged({
+            thread_id: "conflict-row",
+            project_id: "proj-a",
+            workspace_id: "ws-conflict",
+            title: "Conflict row",
+            status: "idle",
+            updated_at: BASE + 400,
+          }),
+        },
+      });
+    });
+    await waitFor(() =>
+      expect(
+        card("conflict-row").querySelector('[data-thread-run-state="done"]'),
+      ).not.toBeNull(),
+    );
+
+    applyWorkspaceConflict(client, "ws-conflict", 981);
+    await waitFor(() =>
+      expect(
+        card("conflict-row").querySelector(
+          '[data-thread-run-state="conflict"]',
+        ),
+      ).not.toBeNull(),
+    );
+    const conflictChip = card("conflict-row").querySelector(
+      '[data-thread-run-state="conflict"]',
+    );
+    expect(conflictChip).toHaveTextContent("Conflict");
+    expect(conflictChip?.className).toContain("text-danger");
+    expect(conflictChip?.getAttribute("title")).toBe("Merge conflict on main");
+    // Conflict suppresses Done, and the card still renders exactly one mark.
+    expect(
+      card("conflict-row").querySelector('[data-thread-run-state="done"]'),
+    ).toBeNull();
+    expect(
+      card("conflict-row").querySelectorAll("[data-thread-run-state]"),
+    ).toHaveLength(1);
+
+    // Hovering reports the mark, not the thread's own idle status.
+    const trigger = card("conflict-row").parentElement as HTMLElement;
+    fireEvent.mouseMove(trigger);
+    fireEvent.pointerMove(trigger);
+    fireEvent.mouseEnter(trigger);
+    fireEvent.pointerEnter(trigger);
+    const preview = await waitFor(
+      () => {
+        const el = document.querySelector(
+          '[data-thread-preview-card="conflict-row"]',
+        ) as HTMLElement | null;
+        expect(el).not.toBeNull();
+        return el as HTMLElement;
+      },
+      { timeout: 1500 },
+    );
+    expect(preview).toHaveTextContent("Merge conflict");
+    fireEvent.keyDown(document, { key: "Escape" });
+
+    // Opening the conversation keeps the single mark; a conflict is not the
+    // opened-run completion mark the sidebar clears.
+    await user.click(
+      card("conflict-row").querySelector("button") as HTMLElement,
+    );
+    await waitFor(() =>
+      expect(
+        card("conflict-row").querySelectorAll("[data-thread-run-state]"),
+      ).toHaveLength(1),
+    );
+    expect(
+      card("conflict-row").querySelector('[data-thread-run-state="conflict"]'),
+    ).not.toBeNull();
+  });
+
+  it("offers Ignore merge conflict on a single conflicted row and dispatches the dismiss command", async () => {
+    const user = userEvent.setup();
+    const client = projectionClient(createFakeClient().client);
+    client.store.setHostDescriptor(HOST_ID, descriptor());
+    client.http.listProjects.mockResolvedValue([project("proj-a", "Alpha")]);
+    seedRows(client, [
+      arranged({
+        thread_id: "locked-row",
+        project_id: "proj-a",
+        title: "Locked row",
+      }),
+    ]);
+    renderApp(client);
+    await sidebar();
+    await waitFor(() => expect(card("locked-row")).not.toBeNull());
+
+    applyWorkspaceConflict(client, "ws-1", 982);
+    await waitFor(() =>
+      expect(
+        card("locked-row").querySelector('[data-thread-run-state="conflict"]'),
+      ).not.toBeNull(),
+    );
+
+    fireEvent.contextMenu(card("locked-row"));
+    const menu = await screen.findByRole("menu", { name: "Thread actions" });
+    await user.click(
+      within(menu).getByRole("menuitem", { name: "Ignore merge conflict" }),
+    );
+    await waitFor(() =>
+      expect(
+        dispatched(client, "workspace_dismiss_merge_conflict"),
+      ).toHaveLength(1),
+    );
+    expect(dispatched(client, "workspace_dismiss_merge_conflict")[0]).toEqual(
+      expect.objectContaining({ project_id: "proj-a", workspace_id: "ws-1" }),
+    );
   });
 
   it("keeps the Working arrangement when opening a run refreshes its activity", async () => {

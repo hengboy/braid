@@ -371,6 +371,7 @@ impl Actor {
                 created_at: now,
                 updated_at: now,
                 base_branch: None,
+                merge_conflict: None,
             };
             insert_workspace(transaction, &workspace).await?;
             workspace_id
@@ -404,6 +405,7 @@ impl Actor {
                 created_at: now,
                 updated_at: now,
                 base_branch: Some(default_branch.clone()),
+                merge_conflict: None,
             };
             insert_workspace(transaction, &workspace).await?;
             created_workspace = Some(workspace.clone());
@@ -430,6 +432,7 @@ impl Actor {
             archived_at: None,
             pinned_at: None,
             forked_from_thread_id: None,
+            queued_count: 0,
         };
         insert_thread(transaction, &thread).await?;
 
@@ -570,6 +573,7 @@ impl Actor {
             created_at: now,
             updated_at: now,
             base_branch: Some(default_branch),
+            merge_conflict: None,
         };
         sqlx::query(
             "INSERT INTO proj_workspaces \

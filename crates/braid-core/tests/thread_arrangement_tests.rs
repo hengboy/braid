@@ -522,6 +522,92 @@ async fn archiving_rejects_threads_with_queued_or_running_turns_without_storing_
     running_rig.handle.shutdown().await;
 }
 
+#[tokio::test]
+async fn thread_projection_reports_queued_count_and_new_workspaces_have_no_merge_conflict() {
+    // Hold the active turn so later messages stay queued behind it.
+    let gated = MockTurnScript {
+        gate_start: true,
+        hold_until_cancel: true,
+        ..Default::default()
+    };
+    let rig = Rig::new(Some(gated)).await;
+    let first = rig.send("m-first", "hold").await;
+    let turn_id = first.data["turn_id"].as_str().expect("turn id").to_owned();
+    rig.provider.release_start();
+    let storage = rig.storage.clone();
+    let active_turn = turn_id.clone();
+    assert!(
+        wait_until(move || {
+            let storage = storage.clone();
+            let turn_id = active_turn.clone();
+            async move {
+                matches!(
+                    turn_status(&storage, &turn_id).await,
+                    Some(TurnStatus::Preparing) | Some(TurnStatus::Running)
+                )
+            }
+        })
+        .await,
+        "first turn must become active"
+    );
+
+    for (command_id, text) in [("m-second", "queued one"), ("m-third", "queued two")] {
+        let response = rig.send(command_id, text).await;
+        assert_eq!(
+            response.status,
+            CommandStatus::Accepted,
+            "unexpected response: {response:?}"
+        );
+    }
+
+    let storage = rig.storage.clone();
+    let tid_for_count = rig.tid.clone();
+    assert!(
+        wait_until(move || {
+            let storage = storage.clone();
+            let thread_id = tid_for_count.clone();
+            async move {
+                storage
+                    .get_thread(&thread_id)
+                    .await
+                    .ok()
+                    .flatten()
+                    .is_some_and(|thread| thread.queued_count == 2)
+            }
+        })
+        .await,
+        "both waiting turns must be counted as queued"
+    );
+
+    let thread = rig
+        .storage
+        .get_thread(&rig.tid)
+        .await
+        .expect("get thread")
+        .expect("thread exists");
+    assert_eq!(thread.queued_count, 2);
+    let listed = rig
+        .storage
+        .list_threads(&thread.project_id)
+        .await
+        .expect("list threads");
+    let listed = listed
+        .iter()
+        .find(|candidate| candidate.thread_id == rig.tid)
+        .expect("thread appears in the project list");
+    assert_eq!(listed.queued_count, 2);
+
+    let workspaces = rig
+        .storage
+        .list_workspaces(&thread.project_id)
+        .await
+        .expect("list workspaces");
+    assert_eq!(workspaces.len(), 1, "a fresh project has one workspace");
+    assert_eq!(workspaces[0].merge_conflict, None);
+
+    rig.handle.shutdown().await;
+}
+
 #[test]
 fn thread_json_without_arrangement_fields_deserializes_with_null_defaults() {
     let value = json!({

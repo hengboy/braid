@@ -825,6 +825,49 @@ describe("session context panel", () => {
     );
   });
 
+  it("marks a rejected merge as a danger Conflict badge instead of a change state", async () => {
+    const client = createFakeClient();
+    client.store.setHostDescriptor(
+      client.hostId,
+      makeHostDescriptor({
+        host_id: client.hostId,
+        capabilities: { supports_paginated_diff: true },
+      }),
+    );
+    client.http.listWorkspaces.mockResolvedValue([
+      workspaceFixture({
+        merge_conflict: { target_branch: "main", at: 2 },
+      }),
+    ]);
+    client.http.getDiff.mockResolvedValue({
+      files: [{ path: "a.ts", additions: 3, deletions: 1 }],
+      patches: [],
+      has_more: false,
+      next_cursor: null,
+    });
+    seedOpenThread(client, { turns: [usageTurn()] });
+    renderApp(client);
+    await openThread("Auth refactor");
+
+    const panel = contextPanel();
+    const badge = within(panel).getByTestId("session-context-changes-status");
+    expect(badge).toHaveTextContent("Conflict");
+    expect(badge).toHaveClass("text-danger");
+    expect(within(panel).getByText("conflict on main")).toBeInTheDocument();
+    // The totals stay in place beside the conflict summary.
+    await waitFor(() =>
+      expect(
+        within(panel).getByTestId("session-context-changes-additions"),
+      ).toHaveTextContent("+3"),
+    );
+    expect(
+      within(panel).getByTestId("session-context-changes-deletions"),
+    ).toHaveTextContent("-1");
+    expect(within(panel).queryByText("Uncommitted")).toBeNull();
+    expect(within(panel).queryByText("Committed")).toBeNull();
+    expect(within(panel).queryByText("Pushed")).toBeNull();
+  });
+
   it("opens the Review tab when the Changes block is clicked", async () => {
     const user = userEvent.setup();
     const client = createFakeClient();

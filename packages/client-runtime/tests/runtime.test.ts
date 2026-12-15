@@ -67,6 +67,7 @@ function thread(threadId: string, projectId = "p1"): Thread {
     permission_mode: "supervised",
     interaction_mode: "normal",
     queue_held: false,
+    queued_count: 0,
     last_event_seq: 0,
     updated_at: 1,
   };
@@ -2324,6 +2325,34 @@ describe("client runtime extension", () => {
       workspaceFixture("ws1"),
     );
 
+    // U3: a workspace event carries the merge conflict mark and clears it again.
+    const conflict = {
+      ...workspaceFixture("ws1"),
+      merge_conflict: { target_branch: "main", at: 123 },
+    };
+    store.applyEvent(
+      "hostA",
+      envelope(2, "t1", { type: "workspace_updated", workspace: conflict }),
+    );
+    const marked = (
+      hostSlice(store, "workspacesByProject").p1 as Workspace[]
+    ).find((item) => item.workspace_id === "ws1");
+    expect(marked?.merge_conflict).toEqual({
+      target_branch: "main",
+      at: 123,
+    });
+    store.applyEvent(
+      "hostA",
+      envelope(3, "t1", {
+        type: "workspace_updated",
+        workspace: { ...conflict, merge_conflict: null },
+      }),
+    );
+    const cleared = (
+      hostSlice(store, "workspacesByProject").p1 as Workspace[]
+    ).find((item) => item.workspace_id === "ws1");
+    expect(cleared?.merge_conflict ?? null).toBeNull();
+
     const before = { ...hostRecord(store) };
     delete before.fileChangesVersionByWorkspace;
     store.applyEvent(
@@ -2435,6 +2464,81 @@ describe("client runtime extension", () => {
         (item) => item.thread_id === "t1",
       )?.queue_held,
     ).toBe(true);
+  });
+
+  // U3: `queue_changed` ids are the authoritative live count, even for an unknown turn row.
+  it("store_queue_changed_sets_queued_count_from_ids", () => {
+    const store = createBraidStore();
+    store.applyEvent(
+      "hostA",
+      envelope(1, "t1", { type: "thread_created", thread: thread("t1") }),
+    );
+    store.applyEvent(
+      "hostA",
+      envelope(2, "t1", {
+        type: "turn_queued",
+        turn: { ...turn("q1", "t1", 1, "queued"), queue_position: 1 },
+      }),
+    );
+    store.applyEvent(
+      "hostA",
+      envelope(3, "t1", {
+        type: "queue_changed",
+        thread_id: "t1",
+        queue_held: true,
+        queued_turn_ids: ["q1", "q-unknown"],
+      }),
+    );
+    const row = (hostRecord(store).threads as Thread[]).find(
+      (item) => item.thread_id === "t1",
+    );
+    expect(row?.queue_held).toBe(true);
+    // The count follows the ids length; the unknown turn row still has no Turn entry.
+    expect(row?.queued_count).toBe(2);
+    expect(
+      ((hostRecord(store).queuedTurns as Record<string, Turn[]>).t1 ?? []).map(
+        (item) => item.turn_id,
+      ),
+    ).toEqual(["q1"]);
+
+    // A placeholder row created from the same event carries the same count.
+    store.applyEvent(
+      "hostA",
+      envelope(4, "t2", {
+        type: "queue_changed",
+        thread_id: "t2",
+        queue_held: true,
+        queued_turn_ids: ["q1", "q2", "q3"],
+      }),
+    );
+    const placeholder = (hostRecord(store).threads as Thread[]).find(
+      (item) => item.thread_id === "t2",
+    );
+    expect(placeholder?.project_id).toBe("");
+    expect(placeholder?.queue_held).toBe(true);
+    expect(placeholder?.queued_count).toBe(3);
+  });
+
+  it("store_keeps_queued_count_from_thread_snapshot", () => {
+    const store = createBraidStore();
+    setThreads(store, "hostA", "p1", [{ ...thread("t1"), queued_count: 2 }]);
+    expect(
+      (hostState(store)?.threads ?? []).find((t) => t.thread_id === "t1")
+        ?.queued_count,
+    ).toBe(2);
+
+    store.applySnapshot("hostA", "t2", {
+      thread: { ...thread("t2"), queued_count: 3 },
+      turns: [],
+      queued_turns: [],
+      approvals: [],
+      committed_seq: 1,
+      hot: null,
+    });
+    expect(
+      (hostState(store)?.threads ?? []).find((t) => t.thread_id === "t2")
+        ?.queued_count,
+    ).toBe(3);
   });
 
   // REQ-005/AC-020: workspace approvals, including cancelled ones, stay visible.
@@ -3443,6 +3547,27 @@ describe("client runtime federation bindings", () => {
       Number((pong as { server_time?: unknown }).server_time),
     ).toBeGreaterThan(0);
     await expect(rename).resolves.toMatchObject({ ok: true });
+  });
+
+  // U3: the dismiss command sends the exact method and params.
+  it("rpc_client_dismiss_merge_conflict_sends_expected_params", async () => {
+    const sockets: FakeWebSocket[] = [];
+    const client = connectedClient(
+      { host: hostDescriptor("hostA"), session_id: "s1" },
+      sockets,
+    );
+    await expect(client.connect()).resolves.toMatchObject({ host_id: "hostA" });
+
+    const call = client.dismissMergeConflict("p1", "ws1");
+    await flush();
+    const socket = sockets[0];
+    if (!socket) throw new Error("socket missing");
+    const frame = commandFrame(socket, "workspace_dismiss_merge_conflict");
+    expect(frame.params).toEqual({ project_id: "p1", workspace_id: "ws1" });
+
+    const workspace = { ...workspaceFixture("ws1"), merge_conflict: null };
+    socket.deliver({ jsonrpc: "2.0", id: frame.id, result: workspace });
+    await expect(call).resolves.toEqual(workspace);
   });
 
   // REQ-006/AC-013: both legacy shorthand and a full decision reach the wire unchanged.

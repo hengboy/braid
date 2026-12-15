@@ -345,6 +345,18 @@ pub struct Project {
     pub auto_worktree: Option<bool>,
 }
 
+/// A rejected workspace merge recorded on the workspace that requested it.
+///
+/// This is not a live Git conflict: the conflicting merge is still aborted, and the record only
+/// keeps the target branch and the time the attempt failed so clients can show a `Conflict` mark.
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Default, TS)]
+#[serde(default)]
+#[ts(export_to = "../../packages/protocol-ts/src/domain.d.ts")]
+pub struct MergeConflict {
+    pub target_branch: String,
+    pub at: i64,
+}
+
 /// A checkout of a project, either the main tree or an isolated worktree.
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Default, TS)]
 #[serde(default)]
@@ -361,6 +373,9 @@ pub struct Workspace {
     #[serde(default)]
     #[ts(optional = nullable)]
     pub base_branch: Option<String>,
+    #[serde(default)]
+    #[ts(optional = nullable)]
+    pub merge_conflict: Option<MergeConflict>,
 }
 
 /// A durable conversation that outlives any single agent subprocess.
@@ -392,6 +407,9 @@ pub struct Thread {
     #[serde(default)]
     #[ts(optional = nullable)]
     pub forked_from_thread_id: Option<String>,
+    /// Queued turns waiting behind the active run.
+    #[serde(default)]
+    pub queued_count: u32,
 }
 
 /// One user-agent exchange, including first-class queued turns.

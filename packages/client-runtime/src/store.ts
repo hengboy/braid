@@ -1130,15 +1130,19 @@ function withQueueState(
     }
   }
   const knownThread = host.threads.find((item) => item.thread_id === threadId);
+  const queuedCount = queuedTurnIds.length;
   return {
     ...host,
     threads: knownThread
       ? host.threads.map((thread) =>
           thread.thread_id === threadId
-            ? { ...thread, queue_held: queueHeld }
+            ? { ...thread, queue_held: queueHeld, queued_count: queuedCount }
             : thread,
         )
-      : [...host.threads, queuePlaceholder(threadId, queueHeld, queued[0])],
+      : [
+          ...host.threads,
+          queuePlaceholder(threadId, queueHeld, queued[0], queuedCount),
+        ],
     queuedTurns: { ...host.queuedTurns, [threadId]: queued },
     turnsByThread: {
       ...host.turnsByThread,
@@ -1156,6 +1160,7 @@ function queuePlaceholder(
   threadId: string,
   queueHeld: boolean,
   turn: Turn | undefined,
+  queuedCount: number,
 ): Thread {
   return {
     thread_id: threadId,
@@ -1170,6 +1175,7 @@ function queuePlaceholder(
     permission_mode: "supervised",
     interaction_mode: "normal",
     queue_held: queueHeld,
+    queued_count: queuedCount,
     last_event_seq: 0,
     updated_at: 0,
   };

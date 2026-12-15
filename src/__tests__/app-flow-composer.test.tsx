@@ -2505,4 +2505,53 @@ describe("per-conversation composer retention", () => {
     );
     await waitFor(() => expect(emptied.textContent).toBe(""));
   });
+
+  it("restores an unsent draft after a full remount and keeps the card's Draft mark", async () => {
+    const user = userEvent.setup();
+    const seed = (client: FakeClient) => {
+      client.store.setHostDescriptor(client.hostId, hostDescriptor());
+      seedThread(
+        client,
+        { thread_id: "thread-a", title: "Alpha", status: "idle" },
+        {
+          turns: [persistedTurn({ thread_id: "thread-a", turn_id: "turn-a" })],
+        },
+      );
+      client.http.listThreads.mockResolvedValue([
+        thread({ thread_id: "thread-a", title: "Alpha", status: "idle" }),
+      ]);
+    };
+    const first = createFakeClient();
+    seed(first);
+    const mounted = renderApp(first);
+    await openThread("Alpha");
+    const composer = await screen.findByPlaceholderText(
+      "Ask anything, @ to mention, / for actions",
+    );
+    await user.type(composer, "unsent draft");
+
+    await waitFor(() =>
+      expect(
+        document.querySelector(
+          '[data-thread-card][data-thread-id="thread-a"] [data-thread-run-state="draft"]',
+        ),
+      ).not.toBeNull(),
+    );
+    mounted.unmount();
+
+    // A reload keeps the same localStorage but rebuilds the client and store.
+    const second = createFakeClient();
+    seed(second);
+    renderApp(second);
+    await openThread("Alpha");
+    const restored = await screen.findByPlaceholderText(
+      "Ask anything, @ to mention, / for actions",
+    );
+    expect(restored.textContent).toBe("unsent draft");
+    expect(
+      document.querySelector(
+        '[data-thread-card][data-thread-id="thread-a"] [data-thread-run-state="draft"]',
+      ),
+    ).not.toBeNull();
+  });
 });

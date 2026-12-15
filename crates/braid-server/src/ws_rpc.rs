@@ -59,6 +59,7 @@ const RESULT_DTO_METHODS: &[&str] = &[
     "workspace_clean",
     "workspace_finish",
     "workspace_reopen",
+    "workspace_dismiss_merge_conflict",
     "checkpoint_restore",
     "checkpoint_undo_restore",
     "quick_action_run",
