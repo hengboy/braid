@@ -1,6 +1,6 @@
 {
   "rust_workspace": {
-    "min_total": 1086,
+    "min_total": 1100,
     "max_ignored": 6
   },
   "rust_desktop": {
@@ -8,11 +8,11 @@
     "max_ignored": 0
   },
   "vitest_root": {
-    "min_total": 812,
+    "min_total": 830,
     "max_pending": 0
   },
   "vitest_client_runtime": {
-    "min_total": 148,
+    "min_total": 153,
     "max_pending": 0
   },
   "check_unit_test_files": [
