@@ -45,7 +45,8 @@ use braid_protocol::http::{
     PullRequestsResponse, PushCommit, PushPreviewResponse, QuickActionsResponse,
     RemoteHostCredentialsResponse, RemoteHostSummary, RemoteHostsResponse, TextGenerationSource,
     ThreadMatchKind, ThreadSearchResponse, ThreadSearchResult, ThreadsResponse, TurnsResponse,
-    UpdateProjectRequest, UpdateRemoteHostRequest, UsageGroup, UsageSummary, WorkspacesResponse,
+    UpdateProjectRequest, UpdateRemoteHostRequest, UsageBucket, UsageCost, UsageGroup,
+    UsageSummary, WorkspacesResponse,
 };
 use braid_protocol::rpc::{
     Command, CommandEnvelope, CommandResponse, CommandStatus, EventEnvelope, GlobalSubscribeResult,
@@ -300,6 +301,8 @@ fn http_module(cfg: &Config) -> String {
         chunk::<TurnsResponse>(cfg),
         chunk::<UpdateProjectRequest>(cfg),
         chunk::<UpdateRemoteHostRequest>(cfg),
+        chunk::<UsageCost>(cfg),
+        chunk::<UsageBucket>(cfg),
         chunk::<UsageGroup>(cfg),
         chunk::<UsageSummary>(cfg),
         chunk::<WorkspacesResponse>(cfg),

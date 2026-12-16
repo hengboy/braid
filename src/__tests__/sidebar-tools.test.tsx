@@ -24,6 +24,7 @@ import userEvent from "@testing-library/user-event";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { App } from "../app/App";
 import { AppProviders } from "../app/providers";
+import { formatTokenCount, formatTokenNumber } from "../lib/usage";
 import type { AppUpdateInfo, DesktopEnvironment } from "../platform";
 import { makeHostDescriptor } from "./host-fixtures";
 
@@ -127,7 +128,12 @@ function usageFixture(overrides: Partial<UsageSummary> = {}): UsageSummary {
       input_tokens: 120,
       output_tokens: 80,
       total_tokens: 200,
-      cost_usd: 0.5,
+      cost_usd: null,
+    },
+    cost: {
+      reported_usd: 0.5,
+      reported_turns: 1,
+      missing_turns: 3,
     },
     providers: [
       {
@@ -138,6 +144,11 @@ function usageFixture(overrides: Partial<UsageSummary> = {}): UsageSummary {
           total_tokens: 160,
           cost_usd: null,
         },
+        cost: {
+          reported_usd: 0,
+          reported_turns: 0,
+          missing_turns: 3,
+        },
       },
       {
         key: "claude",
@@ -146,6 +157,11 @@ function usageFixture(overrides: Partial<UsageSummary> = {}): UsageSummary {
           output_tokens: 20,
           total_tokens: 40,
           cost_usd: 0.5,
+        },
+        cost: {
+          reported_usd: 0.5,
+          reported_turns: 1,
+          missing_turns: 0,
         },
       },
     ],
@@ -158,6 +174,11 @@ function usageFixture(overrides: Partial<UsageSummary> = {}): UsageSummary {
           total_tokens: 160,
           cost_usd: null,
         },
+        cost: {
+          reported_usd: 0,
+          reported_turns: 0,
+          missing_turns: 3,
+        },
       },
     ],
     projects: [
@@ -167,7 +188,12 @@ function usageFixture(overrides: Partial<UsageSummary> = {}): UsageSummary {
           input_tokens: 120,
           output_tokens: 80,
           total_tokens: 200,
-          cost_usd: 0.5,
+          cost_usd: null,
+        },
+        cost: {
+          reported_usd: 0.5,
+          reported_turns: 1,
+          missing_turns: 3,
         },
       },
       {
@@ -178,10 +204,79 @@ function usageFixture(overrides: Partial<UsageSummary> = {}): UsageSummary {
           total_tokens: 0,
           cost_usd: null,
         },
+        cost: {
+          reported_usd: 0,
+          reported_turns: 0,
+          missing_turns: 0,
+        },
+      },
+    ],
+    daily: [
+      {
+        key: "2026-12-15",
+        usage: {
+          input_tokens: 70,
+          output_tokens: 50,
+          total_tokens: 120,
+          cost_usd: null,
+        },
+        cost: {
+          reported_usd: 0,
+          reported_turns: 0,
+          missing_turns: 1,
+        },
+      },
+      {
+        key: "2026-12-16",
+        usage: {
+          input_tokens: 50,
+          output_tokens: 30,
+          total_tokens: 80,
+          cost_usd: null,
+        },
+        cost: {
+          reported_usd: 0.5,
+          reported_turns: 1,
+          missing_turns: 2,
+        },
+      },
+    ],
+    weekly: [
+      {
+        key: "2026-12-14",
+        usage: {
+          input_tokens: 120,
+          output_tokens: 80,
+          total_tokens: 200,
+          cost_usd: null,
+        },
+        cost: {
+          reported_usd: 0.5,
+          reported_turns: 1,
+          missing_turns: 3,
+        },
       },
     ],
     ...overrides,
   };
+}
+
+function usageStat(usage: HTMLElement, label: string): HTMLElement {
+  const key = within(usage).getByText(label, { selector: "span" });
+  const stat = key.parentElement;
+  if (!stat) {
+    throw new Error(`missing usage stat ${label}`);
+  }
+  return stat;
+}
+
+function usageTrend(usage: HTMLElement): HTMLElement {
+  const heading = within(usage).getByRole("heading", { name: "Trend" });
+  const trend = heading.closest("section");
+  if (!trend) {
+    throw new Error("missing usage trend");
+  }
+  return trend;
 }
 
 function pullRequests(projectId: string, count: number): ProjectPullRequests {
@@ -506,27 +601,75 @@ describe("sidebar tool pages", () => {
     );
     const usage = await screen.findByRole("region", { name: "Usage" });
     await waitFor(() => expect(client.http.getUsage).toHaveBeenCalledWith(30));
+    await within(usage).findByText("Total tokens");
 
     expect(
       within(usage).getByRole("button", { name: "Last 30 days" }),
     ).toHaveAttribute("aria-pressed", "true");
-    expect(within(usage).getByText("200 tokens")).toBeInTheDocument();
-    expect(within(usage).getByText("$0.50")).toBeInTheDocument();
+
+    const viewTabs = within(usage).getByRole("tablist", { name: "Usage view" });
+    expect(within(viewTabs).getAllByRole("tab")).toHaveLength(3);
+    expect(
+      within(viewTabs).getByRole("tab", { name: "Overview" }),
+    ).toHaveAttribute("aria-selected", "true");
+    expect(within(viewTabs).getByRole("tab", { name: "Cost" })).toHaveAttribute(
+      "aria-selected",
+      "false",
+    );
+    expect(
+      within(viewTabs).getByRole("tab", { name: "Tokens" }),
+    ).toHaveAttribute("aria-selected", "false");
+
+    expect(usageStat(usage, "Total tokens")).toHaveTextContent("200 tokens");
+    expect(usageStat(usage, "Total tokens")).toHaveTextContent(
+      "in 120 · out 80",
+    );
+    expect(usageStat(usage, "Cost")).toHaveTextContent("$0.50");
+    expect(usageStat(usage, "Cost")).toHaveTextContent("reported");
+    expect(usageStat(usage, "Cost")).toHaveTextContent("Partial");
+    expect(usageStat(usage, "Cost")).toHaveTextContent(
+      "1 of 2 providers missing cost",
+    );
+
+    expect(
+      within(usage).getByRole("heading", { name: "Distribution" }),
+    ).toBeInTheDocument();
+    expect(
+      within(usage).getByText("Bars rank tokens · % is share of tokens"),
+    ).toBeInTheDocument();
 
     const providers = within(usage).getByRole("list", { name: "Providers" });
     const codexRow = within(providers).getByText("codex").closest("li");
     expect(codexRow).not.toBeNull();
-    expect(codexRow).toHaveTextContent("160");
-    expect(codexRow).not.toHaveTextContent(/\$|cost/i);
+    expect(codexRow).toHaveTextContent("160 tokens");
+    expect(codexRow).toHaveTextContent("Cost unavailable");
+    expect(codexRow).toHaveTextContent("80%");
+    expect(codexRow).not.toHaveTextContent(/\$/);
     const claudeRow = within(providers).getByText("claude").closest("li");
+    expect(claudeRow).not.toBeNull();
+    expect(claudeRow).toHaveTextContent("40 tokens");
     expect(claudeRow).toHaveTextContent("$0.50");
+    expect(claudeRow).toHaveTextContent("20%");
 
     const projects = within(usage).getByRole("list", { name: "Projects" });
-    expect(within(projects).getByText("Alpha")).toBeInTheDocument();
-    expect(within(projects).getByText("No Project")).toBeInTheDocument();
-    expect(
-      within(usage).getByRole("heading", { name: "Models" }),
-    ).toBeInTheDocument();
+    const alphaRow = within(projects).getByText("Alpha").closest("li");
+    expect(alphaRow).not.toBeNull();
+    expect(alphaRow).toHaveTextContent("200 tokens");
+    expect(alphaRow).toHaveTextContent("$0.50 reported");
+    expect(alphaRow).toHaveTextContent("100%");
+    const noProjectRow = within(projects).getByText("No Project").closest("li");
+    expect(noProjectRow).not.toBeNull();
+    expect(noProjectRow).toHaveTextContent("0 tokens");
+    expect(noProjectRow).toHaveTextContent("Cost unavailable");
+    expect(noProjectRow).toHaveTextContent("0%");
+    for (const heading of ["Providers", "Models", "Projects"]) {
+      expect(
+        within(usage).getByRole("heading", { name: heading }),
+      ).toBeInTheDocument();
+    }
+    expect(usage).toHaveTextContent(
+      "Usage covers the trailing 30 days across every project on this host. Per-group costs are shown only when every included turn reports one; the cost total sums the turns that reported one.",
+    );
 
     client.http.getUsage.mockResolvedValue(
       usageFixture({
@@ -537,6 +680,31 @@ describe("sidebar tool pages", () => {
           total_tokens: 20,
           cost_usd: 0.1,
         },
+        cost: { reported_usd: 0.1, reported_turns: 1, missing_turns: 0 },
+        daily: [
+          {
+            key: "2026-12-16",
+            usage: {
+              input_tokens: 12,
+              output_tokens: 8,
+              total_tokens: 20,
+              cost_usd: 0.1,
+            },
+            cost: { reported_usd: 0.1, reported_turns: 1, missing_turns: 0 },
+          },
+        ],
+        weekly: [
+          {
+            key: "2026-12-14",
+            usage: {
+              input_tokens: 12,
+              output_tokens: 8,
+              total_tokens: 20,
+              cost_usd: 0.1,
+            },
+            cost: { reported_usd: 0.1, reported_turns: 1, missing_turns: 0 },
+          },
+        ],
       }),
     );
     await user.click(
@@ -546,7 +714,9 @@ describe("sidebar tool pages", () => {
     expect(
       within(usage).getByRole("button", { name: "Last 7 days" }),
     ).toHaveAttribute("aria-pressed", "true");
-    expect(await within(usage).findByText("20 tokens")).toBeInTheDocument();
+    await waitFor(() =>
+      expect(usageStat(usage, "Total tokens")).toHaveTextContent("20 tokens"),
+    );
   });
 
   it("shows the empty usage state for a period without turns", async () => {
@@ -562,9 +732,12 @@ describe("sidebar tool pages", () => {
           total_tokens: 0,
           cost_usd: null,
         },
+        cost: { reported_usd: 0, reported_turns: 0, missing_turns: 0 },
         providers: [],
         models: [],
         projects: [],
+        daily: [],
+        weekly: [],
       }),
     );
     renderApp(client);
@@ -574,8 +747,15 @@ describe("sidebar tool pages", () => {
     );
     const usage = await screen.findByRole("region", { name: "Usage" });
 
-    expect(within(usage).getByText(/no usage/i)).toBeInTheDocument();
+    expect(await within(usage).findByText(/no usage/i)).toBeInTheDocument();
+    expect(
+      within(usage).getByText(/Start a session on this host/),
+    ).toBeInTheDocument();
     expect(within(usage).queryByText(/NaN/)).toBeNull();
+    expect(within(usage).queryByText("Total tokens")).toBeNull();
+    expect(within(usage).queryByRole("list", { name: "Providers" })).toBeNull();
+    expect(within(usage).queryByRole("list", { name: "Models" })).toBeNull();
+    expect(within(usage).queryByRole("list", { name: "Projects" })).toBeNull();
   });
 
   it("lists bounded pull requests per project, refreshes and degrades per project", async () => {
@@ -707,7 +887,11 @@ describe("sidebar tool pages", () => {
       within(rootSidebar).getByRole("button", { name: "Usage" }),
     );
     const usage = await screen.findByRole("region", { name: "Usage" });
-    expect(usage).toHaveTextContent(/unavailable|no usage/i);
+    expect(usage).toHaveTextContent("Usage is unavailable on this host.");
+    expect(usage).toHaveTextContent(/does not expose usage reporting/i);
+    expect(
+      within(usage).queryByRole("button", { name: "Try again" }),
+    ).toBeNull();
     await user.click(within(usage).getByRole("button", { name: "Back" }));
 
     await user.click(
@@ -738,8 +922,13 @@ describe("sidebar tool pages", () => {
     );
     const usage = await screen.findByRole("region", { name: "Usage" });
     await waitFor(() => expect(client.http.getUsage).toHaveBeenCalledWith(30));
+    await within(usage).findByText("Total tokens");
 
     const viewTabs = within(usage).getByRole("tablist", { name: "Usage view" });
+    expect(within(viewTabs).getAllByRole("tab")).toHaveLength(3);
+    expect(
+      within(viewTabs).getByRole("tab", { name: "Overview" }),
+    ).toHaveAttribute("aria-selected", "true");
     const costTab = within(viewTabs).getByRole("tab", { name: "Cost" });
     const tokensTab = within(viewTabs).getByRole("tab", { name: "Tokens" });
     expect(costTab).toBeInTheDocument();
@@ -756,35 +945,83 @@ describe("sidebar tool pages", () => {
       within(usage).getByRole("button", { name: "Last 90 days" }),
     ).toBeInTheDocument();
 
-    // Cost view: totals show cost, hide token count.
+    // Cost view: hero shows reported partial cost, hides the token total.
     await user.click(costTab);
-    expect(within(usage).getByText("$0.50")).toBeInTheDocument();
-    expect(within(usage).queryByText("200 tokens")).toBeNull();
+    expect(costTab).toHaveAttribute("aria-selected", "true");
+    expect(
+      within(viewTabs).getByRole("tab", { name: "Overview" }),
+    ).toHaveAttribute("aria-selected", "false");
+    expect(usageStat(usage, "Cost")).toHaveTextContent("$0.50");
+    expect(usageStat(usage, "Cost")).toHaveTextContent("reported");
+    expect(usageStat(usage, "Cost")).toHaveTextContent("Partial");
+    expect(usageStat(usage, "Cost")).toHaveTextContent(
+      "1 of 2 providers missing cost",
+    );
+    expect(usageStat(usage, "Cost")).not.toHaveTextContent(
+      "All 2 providers reported a cost",
+    );
+    expect(within(usage).queryByText("Total tokens")).toBeNull();
+    expect(
+      within(usage).getByText(
+        "Bars rank reported cost · % is share of reported cost · missing rows have no bar",
+      ),
+    ).toBeInTheDocument();
+    const costTrend = usageTrend(usage);
+    expect(costTrend).toHaveTextContent("Daily cost · Dec 15–16");
+    expect(costTrend).toHaveTextContent(
+      "Bars sum only the turns that reported a cost; zero-dollar buckets have no bar height.",
+    );
+    expect(
+      within(costTrend).getByTitle("Dec 15 · 120 tokens · cost unavailable"),
+    ).toHaveClass("border-dashed");
+    expect(
+      within(costTrend).getByTitle(
+        "Dec 16 · 80 tokens · $0.50 reported (2 missing)",
+      ),
+    ).toHaveClass("border-warning");
 
     const providers = within(usage).getByRole("list", { name: "Providers" });
     const codexRow = within(providers).getByText("codex").closest("li");
     expect(codexRow).not.toBeNull();
     expect(codexRow).toHaveTextContent("Cost unavailable");
-    expect(codexRow).not.toHaveTextContent("160 tokens");
+    expect(codexRow).toHaveTextContent("160 tokens");
+    expect(codexRow).toHaveTextContent("—");
+    expect(codexRow?.querySelector("[style*='width']")).toBeNull();
+    expect(
+      within(codexRow as HTMLElement).getByText("Cost unavailable"),
+    ).toHaveClass("text-warning");
     const claudeRow = within(providers).getByText("claude").closest("li");
     expect(claudeRow).not.toBeNull();
     expect(claudeRow).toHaveTextContent("$0.50");
-    expect(claudeRow).not.toHaveTextContent("40 tokens");
+    expect(claudeRow).toHaveTextContent("40 tokens");
+    expect(claudeRow).toHaveTextContent("100%");
+    expect(claudeRow?.querySelector("[style*='width']")).not.toBeNull();
 
     const projects = within(usage).getByRole("list", { name: "Projects" });
     const alphaRow = within(projects).getByText("Alpha").closest("li");
     expect(alphaRow).not.toBeNull();
-    expect(alphaRow).toHaveTextContent("$0.50");
-    expect(alphaRow).not.toHaveTextContent("200 tokens");
+    expect(alphaRow).toHaveTextContent("$0.50 reported");
+    expect(alphaRow).toHaveTextContent("200 tokens");
+    expect(alphaRow).toHaveTextContent("100%");
     const noProjectRow = within(projects).getByText("No Project").closest("li");
     expect(noProjectRow).not.toBeNull();
     expect(noProjectRow).toHaveTextContent("Cost unavailable");
-    expect(noProjectRow).not.toHaveTextContent("0 tokens");
+    expect(noProjectRow).toHaveTextContent("0 tokens");
+    expect(noProjectRow).toHaveTextContent("—");
 
-    // Tokens view: rows show tokens, hide cost.
+    // Tokens view: rows show tokens, hide every cost figure.
     await user.click(tokensTab);
-    expect(within(usage).getByText("200 tokens")).toBeInTheDocument();
-    expect(within(usage).queryByText("$0.50")).toBeNull();
+    expect(tokensTab).toHaveAttribute("aria-selected", "true");
+    expect(costTab).toHaveAttribute("aria-selected", "false");
+    expect(usageStat(usage, "Total tokens")).toHaveTextContent("200 tokens");
+    expect(within(usage).queryByText("Cost", { selector: "span" })).toBeNull();
+    expect(within(usage).queryByText("$0.50", { exact: false })).toBeNull();
+    expect(within(usage).queryByText("Cost unavailable")).toBeNull();
+    expect(within(usage).queryByText("Partial")).toBeNull();
+    expect(
+      within(usage).getByText("Bars rank tokens · % is share of tokens"),
+    ).toBeInTheDocument();
+    expect(usageTrend(usage)).toHaveTextContent("Daily tokens · Dec 15–16");
 
     const providersTokens = within(usage).getByRole("list", {
       name: "Providers",
@@ -794,12 +1031,16 @@ describe("sidebar tool pages", () => {
       .closest("li");
     expect(codexTokens).not.toBeNull();
     expect(codexTokens).toHaveTextContent("160 tokens");
+    expect(codexTokens).toHaveTextContent("in 100 · out 60");
+    expect(codexTokens).toHaveTextContent("80%");
     expect(codexTokens).not.toHaveTextContent("Cost unavailable");
     const claudeTokens = within(providersTokens)
       .getByText("claude")
       .closest("li");
     expect(claudeTokens).not.toBeNull();
     expect(claudeTokens).toHaveTextContent("40 tokens");
+    expect(claudeTokens).toHaveTextContent("in 20 · out 20");
+    expect(claudeTokens).toHaveTextContent("20%");
     expect(claudeTokens).not.toHaveTextContent("$0.50");
 
     const projectsTokens = within(usage).getByRole("list", {
@@ -808,7 +1049,16 @@ describe("sidebar tool pages", () => {
     const alphaTokens = within(projectsTokens).getByText("Alpha").closest("li");
     expect(alphaTokens).not.toBeNull();
     expect(alphaTokens).toHaveTextContent("200 tokens");
+    expect(alphaTokens).toHaveTextContent("in 120 · out 80");
+    expect(alphaTokens).toHaveTextContent("100%");
     expect(alphaTokens).not.toHaveTextContent("$0.50");
+    const noProjectTokens = within(projectsTokens)
+      .getByText("No Project")
+      .closest("li");
+    expect(noProjectTokens).not.toBeNull();
+    expect(noProjectTokens).toHaveTextContent("0 tokens");
+    expect(noProjectTokens).toHaveTextContent("in 0 · out 0");
+    expect(noProjectTokens).toHaveTextContent("0%");
 
     // Switching period still works (no new fetch contract change).
     client.http.getUsage.mockResolvedValue(
@@ -820,13 +1070,562 @@ describe("sidebar tool pages", () => {
           total_tokens: 20,
           cost_usd: 0.1,
         },
+        cost: { reported_usd: 0.1, reported_turns: 1, missing_turns: 0 },
+        daily: [
+          {
+            key: "2026-12-16",
+            usage: {
+              input_tokens: 12,
+              output_tokens: 8,
+              total_tokens: 20,
+              cost_usd: 0.1,
+            },
+            cost: { reported_usd: 0.1, reported_turns: 1, missing_turns: 0 },
+          },
+        ],
+        weekly: [
+          {
+            key: "2026-12-14",
+            usage: {
+              input_tokens: 12,
+              output_tokens: 8,
+              total_tokens: 20,
+              cost_usd: 0.1,
+            },
+            cost: { reported_usd: 0.1, reported_turns: 1, missing_turns: 0 },
+          },
+        ],
       }),
     );
     await user.click(
       within(usage).getByRole("button", { name: "Last 7 days" }),
     );
     await waitFor(() => expect(client.http.getUsage).toHaveBeenCalledWith(7));
-    expect(await within(usage).findByText("20 tokens")).toBeInTheDocument();
+    expect(
+      within(usage).getByRole("button", { name: "Last 7 days" }),
+    ).toHaveAttribute("aria-pressed", "true");
+    await waitFor(() =>
+      expect(usageStat(usage, "Total tokens")).toHaveTextContent("20 tokens"),
+    );
+  });
+
+  it("reports partial and complete cost totals in the hero", async () => {
+    const user = userEvent.setup();
+    const client = createFakeClient();
+    client.store.setHostDescriptor(HOST_ID, descriptor());
+    renderApp(client);
+    const rootSidebar = await sidebar();
+    await user.click(
+      within(rootSidebar).getByRole("button", { name: "Usage" }),
+    );
+    const usage = await screen.findByRole("region", { name: "Usage" });
+    await within(usage).findByText("Total tokens");
+
+    const partialStat = usageStat(usage, "Cost");
+    expect(partialStat).toHaveTextContent("$0.50");
+    expect(partialStat).toHaveTextContent("reported");
+    expect(partialStat).toHaveTextContent("Partial");
+    expect(partialStat).toHaveTextContent("1 of 2 providers missing cost");
+    expect(partialStat).not.toHaveTextContent("Unavailable");
+    expect(partialStat).not.toHaveTextContent(
+      "All 2 providers reported a cost",
+    );
+
+    const providers = [
+      {
+        key: "codex",
+        usage: {
+          input_tokens: 100,
+          output_tokens: 60,
+          total_tokens: 160,
+          cost_usd: 0.4,
+        },
+        cost: { reported_usd: 0.4, reported_turns: 1, missing_turns: 0 },
+      },
+      {
+        key: "claude",
+        usage: {
+          input_tokens: 20,
+          output_tokens: 20,
+          total_tokens: 40,
+          cost_usd: 0.1,
+        },
+        cost: { reported_usd: 0.1, reported_turns: 1, missing_turns: 0 },
+      },
+    ];
+    client.http.getUsage.mockResolvedValue(
+      usageFixture({
+        totals: {
+          input_tokens: 120,
+          output_tokens: 80,
+          total_tokens: 200,
+          cost_usd: 0.5,
+        },
+        cost: { reported_usd: 0.5, reported_turns: 1, missing_turns: 0 },
+        providers,
+      }),
+    );
+    await user.click(
+      within(usage).getByRole("button", { name: "Last 7 days" }),
+    );
+    await waitFor(() => expect(client.http.getUsage).toHaveBeenCalledWith(7));
+    await waitFor(() =>
+      expect(usageStat(usage, "Cost")).toHaveTextContent(
+        "All 2 providers reported a cost",
+      ),
+    );
+    const completeStat = usageStat(usage, "Cost");
+    expect(completeStat).toHaveTextContent("$0.50");
+    expect(completeStat).not.toHaveTextContent("Partial");
+    expect(completeStat).not.toHaveTextContent("missing cost");
+
+    client.http.getUsage.mockResolvedValue(
+      usageFixture({
+        days: 90,
+        totals: {
+          input_tokens: 120,
+          output_tokens: 80,
+          total_tokens: 200,
+          cost_usd: null,
+        },
+        cost: { reported_usd: 0, reported_turns: 0, missing_turns: 5 },
+        providers: [
+          {
+            key: "codex",
+            usage: {
+              input_tokens: 100,
+              output_tokens: 60,
+              total_tokens: 160,
+              cost_usd: null,
+            },
+            cost: { reported_usd: 0, reported_turns: 0, missing_turns: 2 },
+          },
+          {
+            key: "claude",
+            usage: {
+              input_tokens: 20,
+              output_tokens: 20,
+              total_tokens: 40,
+              cost_usd: null,
+            },
+            cost: { reported_usd: 0, reported_turns: 0, missing_turns: 3 },
+          },
+        ],
+      }),
+    );
+    await user.click(
+      within(usage).getByRole("button", { name: "Last 90 days" }),
+    );
+    await waitFor(() => expect(client.http.getUsage).toHaveBeenCalledWith(90));
+    await waitFor(() =>
+      expect(usageStat(usage, "Cost")).toHaveTextContent("Unavailable"),
+    );
+    const unavailableStat = usageStat(usage, "Cost");
+    expect(unavailableStat).toHaveTextContent("2 of 2 providers missing cost");
+    expect(unavailableStat).not.toHaveTextContent("Partial");
+  });
+
+  it("shows a zero reported cost total when a provider reports zero cost", async () => {
+    const user = userEvent.setup();
+    const client = createFakeClient();
+    client.store.setHostDescriptor(HOST_ID, descriptor());
+    client.http.getUsage.mockResolvedValue(
+      usageFixture({
+        totals: {
+          input_tokens: 120,
+          output_tokens: 80,
+          total_tokens: 200,
+          cost_usd: null,
+        },
+        cost: { reported_usd: 0, reported_turns: 3, missing_turns: 4 },
+        providers: [
+          {
+            key: "opencode",
+            usage: {
+              input_tokens: 100,
+              output_tokens: 60,
+              total_tokens: 160,
+              cost_usd: null,
+            },
+            cost: { reported_usd: 0, reported_turns: 3, missing_turns: 0 },
+          },
+          {
+            key: "claude",
+            usage: {
+              input_tokens: 20,
+              output_tokens: 20,
+              total_tokens: 40,
+              cost_usd: null,
+            },
+            cost: { reported_usd: 0, reported_turns: 0, missing_turns: 4 },
+          },
+        ],
+        daily: [
+          {
+            key: "2026-12-15",
+            usage: {
+              input_tokens: 70,
+              output_tokens: 50,
+              total_tokens: 120,
+              cost_usd: null,
+            },
+            cost: { reported_usd: 0, reported_turns: 3, missing_turns: 0 },
+          },
+          {
+            key: "2026-12-16",
+            usage: {
+              input_tokens: 50,
+              output_tokens: 30,
+              total_tokens: 80,
+              cost_usd: null,
+            },
+            cost: { reported_usd: 0, reported_turns: 0, missing_turns: 4 },
+          },
+        ],
+        weekly: [
+          {
+            key: "2026-12-14",
+            usage: {
+              input_tokens: 120,
+              output_tokens: 80,
+              total_tokens: 200,
+              cost_usd: null,
+            },
+            cost: { reported_usd: 0, reported_turns: 3, missing_turns: 4 },
+          },
+        ],
+      }),
+    );
+    renderApp(client);
+    const rootSidebar = await sidebar();
+    await user.click(
+      within(rootSidebar).getByRole("button", { name: "Usage" }),
+    );
+    const usage = await screen.findByRole("region", { name: "Usage" });
+    await within(usage).findByText("Total tokens");
+
+    const zeroReportedStat = usageStat(usage, "Cost");
+    expect(zeroReportedStat).toHaveTextContent("$0.00");
+    expect(zeroReportedStat).toHaveTextContent("reported");
+    expect(zeroReportedStat).toHaveTextContent("Partial");
+    expect(zeroReportedStat).toHaveTextContent("1 of 2 providers missing cost");
+    expect(zeroReportedStat).not.toHaveTextContent("Unavailable");
+
+    await user.click(within(usage).getByRole("tab", { name: "Cost" }));
+    expect(usage).toHaveTextContent("Reported cost is $0.00 for this period.");
+  });
+
+  it("states that no cost was reported when the trend has no reported values", async () => {
+    const user = userEvent.setup();
+    const client = createFakeClient();
+    client.store.setHostDescriptor(HOST_ID, descriptor());
+    client.http.getUsage.mockResolvedValue(
+      usageFixture({
+        cost: { reported_usd: 0, reported_turns: 0, missing_turns: 5 },
+        daily: [
+          {
+            key: "2026-12-16",
+            usage: {
+              input_tokens: 120,
+              output_tokens: 80,
+              total_tokens: 200,
+              cost_usd: null,
+            },
+            cost: { reported_usd: 0, reported_turns: 0, missing_turns: 5 },
+          },
+        ],
+        weekly: [
+          {
+            key: "2026-12-14",
+            usage: {
+              input_tokens: 120,
+              output_tokens: 80,
+              total_tokens: 200,
+              cost_usd: null,
+            },
+            cost: { reported_usd: 0, reported_turns: 0, missing_turns: 5 },
+          },
+        ],
+      }),
+    );
+    renderApp(client);
+    const rootSidebar = await sidebar();
+    await user.click(
+      within(rootSidebar).getByRole("button", { name: "Usage" }),
+    );
+    const usage = await screen.findByRole("region", { name: "Usage" });
+    await within(usage).findByText("Total tokens");
+    await user.click(within(usage).getByRole("tab", { name: "Cost" }));
+
+    expect(usage).toHaveTextContent("No cost was reported in this period.");
+    expect(usage).not.toHaveTextContent(
+      "Reported cost is $0.00 for this period.",
+    );
+  });
+
+  it("renders usage from an older host payload without cost coverage or trend buckets", async () => {
+    const user = userEvent.setup();
+    const client = createFakeClient();
+    client.store.setHostDescriptor(HOST_ID, descriptor());
+    client.http.listProjects.mockResolvedValue([project("proj-a", "Alpha")]);
+    const legacy = {
+      days: 30,
+      totals: {
+        input_tokens: 120,
+        output_tokens: 80,
+        total_tokens: 200,
+        cost_usd: null,
+      },
+      providers: [
+        {
+          key: "codex",
+          usage: {
+            input_tokens: 100,
+            output_tokens: 60,
+            total_tokens: 160,
+            cost_usd: null,
+          },
+        },
+        {
+          key: "claude",
+          usage: {
+            input_tokens: 20,
+            output_tokens: 20,
+            total_tokens: 40,
+            cost_usd: 0.5,
+          },
+        },
+      ],
+      models: [
+        {
+          key: "codex-model",
+          usage: {
+            input_tokens: 100,
+            output_tokens: 60,
+            total_tokens: 160,
+            cost_usd: null,
+          },
+        },
+      ],
+      projects: [
+        {
+          key: "proj-a",
+          usage: {
+            input_tokens: 120,
+            output_tokens: 80,
+            total_tokens: 200,
+            cost_usd: 0.5,
+          },
+        },
+      ],
+    } as unknown as UsageSummary;
+    client.http.getUsage.mockResolvedValue(legacy);
+    renderApp(client);
+    const rootSidebar = await sidebar();
+    await user.click(
+      within(rootSidebar).getByRole("button", { name: "Usage" }),
+    );
+    const usage = await screen.findByRole("region", { name: "Usage" });
+    await waitFor(() => expect(client.http.getUsage).toHaveBeenCalledWith(30));
+    await within(usage).findByText("Total tokens");
+
+    expect(usageStat(usage, "Total tokens")).toHaveTextContent("200 tokens");
+    expect(usageStat(usage, "Cost")).toHaveTextContent("$0.50");
+    expect(usageStat(usage, "Cost")).toHaveTextContent("reported");
+    expect(usageStat(usage, "Cost")).toHaveTextContent("Partial");
+    expect(usageStat(usage, "Cost")).toHaveTextContent(
+      "1 of 2 providers missing cost",
+    );
+    expect(within(usage).queryByRole("heading", { name: "Trend" })).toBeNull();
+    const providers = within(usage).getByRole("list", { name: "Providers" });
+    const codexRow = within(providers).getByText("codex").closest("li");
+    expect(codexRow).toHaveTextContent("Cost unavailable");
+    const claudeRow = within(providers).getByText("claude").closest("li");
+    expect(claudeRow).toHaveTextContent("$0.50");
+
+    await user.click(within(usage).getByRole("tab", { name: "Cost" }));
+    expect(usageStat(usage, "Cost")).toHaveTextContent("$0.50");
+    expect(usageStat(usage, "Cost")).toHaveTextContent("Partial");
+    expect(
+      within(usage).getByRole("list", { name: "Providers" }),
+    ).toHaveTextContent("$0.50");
+    expect(usage).not.toHaveTextContent(/NaN/);
+  });
+
+  it("defaults trend granularity by period and supports Daily/Weekly overrides", async () => {
+    const user = userEvent.setup();
+    const client = createFakeClient();
+    client.store.setHostDescriptor(HOST_ID, descriptor());
+    renderApp(client);
+    const rootSidebar = await sidebar();
+    await user.click(
+      within(rootSidebar).getByRole("button", { name: "Usage" }),
+    );
+    const usage = await screen.findByRole("region", { name: "Usage" });
+    await within(usage).findByText("Total tokens");
+
+    const dailyTrend = usageTrend(usage);
+    expect(dailyTrend).toHaveTextContent("Daily tokens · Dec 15–16");
+    expect(within(dailyTrend).getByText("Dec 15")).toBeInTheDocument();
+    expect(within(dailyTrend).getByText("Dec 16")).toBeInTheDocument();
+    expect(
+      within(dailyTrend).getByTitle("Dec 15 · 120 tokens · cost unavailable"),
+    ).toBeInTheDocument();
+    expect(
+      within(dailyTrend).getByTitle(
+        "Dec 16 · 80 tokens · $0.50 reported (2 missing)",
+      ),
+    ).toBeInTheDocument();
+
+    let granularityTabs = within(dailyTrend).getByRole("tablist", {
+      name: "Usage trend granularity",
+    });
+    expect(
+      within(granularityTabs).getByRole("tab", { name: "Daily" }),
+    ).toHaveAttribute("aria-selected", "true");
+    expect(
+      within(granularityTabs).getByRole("tab", { name: "Weekly" }),
+    ).toHaveAttribute("aria-selected", "false");
+
+    await user.click(
+      within(granularityTabs).getByRole("tab", { name: "Weekly" }),
+    );
+    const weeklyTrend = usageTrend(usage);
+    expect(weeklyTrend).toHaveTextContent("Weekly tokens · Dec 15–16");
+    expect(within(weeklyTrend).getByText("Dec 15–16")).toBeInTheDocument();
+    expect(
+      within(weeklyTrend).getByTitle(
+        "Dec 15–16 · 200 tokens · $0.50 reported (3 missing)",
+      ),
+    ).toBeInTheDocument();
+    granularityTabs = within(weeklyTrend).getByRole("tablist", {
+      name: "Usage trend granularity",
+    });
+    expect(
+      within(granularityTabs).getByRole("tab", { name: "Daily" }),
+    ).toHaveAttribute("aria-selected", "false");
+    expect(
+      within(granularityTabs).getByRole("tab", { name: "Weekly" }),
+    ).toHaveAttribute("aria-selected", "true");
+
+    // A period change resets the override to auto: 7 days defaults to Daily.
+    await user.click(
+      within(usage).getByRole("button", { name: "Last 7 days" }),
+    );
+    await waitFor(() => expect(client.http.getUsage).toHaveBeenCalledWith(7));
+    await waitFor(() =>
+      expect(
+        within(usage).getByRole("heading", { name: "Trend" }),
+      ).toBeInTheDocument(),
+    );
+    let trend = usageTrend(usage);
+    granularityTabs = within(trend).getByRole("tablist", {
+      name: "Usage trend granularity",
+    });
+    expect(
+      within(granularityTabs).getByRole("tab", { name: "Daily" }),
+    ).toHaveAttribute("aria-selected", "true");
+
+    // 90 days defaults to Weekly, and the user can override back to Daily.
+    await user.click(
+      within(usage).getByRole("button", { name: "Last 90 days" }),
+    );
+    await waitFor(() => expect(client.http.getUsage).toHaveBeenCalledWith(90));
+    await waitFor(() =>
+      expect(
+        within(usage).getByRole("heading", { name: "Trend" }),
+      ).toBeInTheDocument(),
+    );
+    trend = usageTrend(usage);
+    granularityTabs = within(trend).getByRole("tablist", {
+      name: "Usage trend granularity",
+    });
+    expect(
+      within(granularityTabs).getByRole("tab", { name: "Weekly" }),
+    ).toHaveAttribute("aria-selected", "true");
+    await user.click(
+      within(granularityTabs).getByRole("tab", { name: "Daily" }),
+    );
+    trend = usageTrend(usage);
+    granularityTabs = within(trend).getByRole("tablist", {
+      name: "Usage trend granularity",
+    });
+    expect(
+      within(granularityTabs).getByRole("tab", { name: "Daily" }),
+    ).toHaveAttribute("aria-selected", "true");
+
+    // Selecting the period again resets even an explicit override to auto.
+    await user.click(
+      within(usage).getByRole("button", { name: "Last 90 days" }),
+    );
+    trend = usageTrend(usage);
+    granularityTabs = within(trend).getByRole("tablist", {
+      name: "Usage trend granularity",
+    });
+    expect(
+      within(granularityTabs).getByRole("tab", { name: "Weekly" }),
+    ).toHaveAttribute("aria-selected", "true");
+  });
+
+  it("abbreviates token counts compactly in the UI", async () => {
+    expect(formatTokenNumber(200)).toBe("200");
+    expect(formatTokenNumber(670_000)).toBe("670K");
+    expect(formatTokenNumber(3_080_000)).toBe("3.08M");
+    expect(formatTokenNumber(12_430_000)).toBe("12.43M");
+    expect(formatTokenNumber(Number.NaN)).toBe("0");
+    expect(formatTokenNumber(-10)).toBe("0");
+    expect(formatTokenCount(12_430_000)).toBe("12.43M tokens");
+
+    const user = userEvent.setup();
+    const client = createFakeClient();
+    client.store.setHostDescriptor(HOST_ID, descriptor());
+    client.http.getUsage.mockResolvedValue(
+      usageFixture({
+        totals: {
+          input_tokens: 8_640_000,
+          output_tokens: 3_790_000,
+          total_tokens: 12_430_000,
+          cost_usd: null,
+        },
+      }),
+    );
+    renderApp(client);
+    const rootSidebar = await sidebar();
+    await user.click(
+      within(rootSidebar).getByRole("button", { name: "Usage" }),
+    );
+    const usage = await screen.findByRole("region", { name: "Usage" });
+    await within(usage).findByText("Total tokens");
+    const total = usageStat(usage, "Total tokens");
+    expect(total).toHaveTextContent("12.43M tokens");
+    expect(total).toHaveTextContent("in 8.64M · out 3.79M");
+  });
+
+  it("retries a failed usage read from the unavailable state", async () => {
+    const user = userEvent.setup();
+    const client = createFakeClient();
+    client.store.setHostDescriptor(HOST_ID, descriptor());
+    client.http.getUsage.mockRejectedValueOnce(new Error("usage read failed"));
+    renderApp(client);
+    const rootSidebar = await sidebar();
+    await user.click(
+      within(rootSidebar).getByRole("button", { name: "Usage" }),
+    );
+    const usage = await screen.findByRole("region", { name: "Usage" });
+    await waitFor(() => expect(client.http.getUsage).toHaveBeenCalledWith(30));
+
+    expect(
+      await within(usage).findByText("Usage is unavailable on this host."),
+    ).toBeInTheDocument();
+    const retry = within(usage).getByRole("button", { name: "Try again" });
+    await user.click(retry);
+    await waitFor(() => expect(client.http.getUsage).toHaveBeenCalledTimes(2));
+    await waitFor(() =>
+      expect(
+        within(usage).queryByText("Usage is unavailable on this host."),
+      ).toBeNull(),
+    );
+    expect(usageStat(usage, "Total tokens")).toHaveTextContent("200 tokens");
   });
 
   it("filters, sorts and narrows pull requests client-side with toolbar controls", async () => {

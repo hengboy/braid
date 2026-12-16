@@ -338,9 +338,24 @@ async fn usage_route_clamps_days_and_omits_cost_for_a_mixed_group() {
     assert_eq!(body["days"], json!(365));
     assert_eq!(body["totals"]["total_tokens"], json!(70));
     assert!(body["totals"]["cost_usd"].is_null());
+    assert_eq!(body["daily"].as_array().expect("daily").len(), 365);
+    assert!(!body["weekly"].as_array().expect("weekly").is_empty());
+    let reported = body["cost"]["reported_usd"]
+        .as_f64()
+        .expect("reported cost");
+    assert!(
+        (reported - 0.65).abs() < 1e-9,
+        "reported cost must sum 0.25 + 0.4, got {reported}"
+    );
+    assert_eq!(body["cost"]["missing_turns"], json!(1));
+    assert_eq!(body["cost"]["reported_turns"], json!(2));
     let (_, clamped) = get(&rig, "/api/usage?days=-3").await;
     assert_eq!(clamped["days"], json!(1));
     assert_eq!(clamped["totals"]["total_tokens"], json!(10));
+    assert_eq!(clamped["daily"].as_array().expect("daily").len(), 1);
+    assert_eq!(clamped["cost"]["reported_usd"], json!(0.25));
+    assert_eq!(clamped["cost"]["missing_turns"], json!(0));
+    assert_eq!(clamped["cost"]["reported_turns"], json!(1));
     assert!(!body.to_string().contains("NaN"));
 }
 

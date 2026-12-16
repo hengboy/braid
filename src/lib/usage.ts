@@ -1,11 +1,29 @@
 /**
- * Token-count formatting for the usage page. One spelling keeps a total and
- * its `<number> tokens` label from drifting apart.
+ * Token-count formatting for the usage page. Compact numbers keep large totals
+ * legible; `formatTokenCount` pairs the number with its unit.
  */
 
-/** A finite token count without exponent notation, else `0`. */
+function trimDecimal(value: string): string {
+  return value.includes(".")
+    ? value.replace(/0+$/, "").replace(/\.$/, "")
+    : value;
+}
+
+/** A finite token count as a compact number (`200`, `670K`, `12.43M`), else `0`. */
 export function formatTokenNumber(count: number): string {
-  return `${Number.isFinite(count) ? Math.trunc(count) : 0}`;
+  if (!Number.isFinite(count) || count <= 0) {
+    return "0";
+  }
+  if (count >= 1_000_000_000) {
+    return `${trimDecimal((count / 1_000_000_000).toFixed(2))}B`;
+  }
+  if (count >= 1_000_000) {
+    return `${trimDecimal((count / 1_000_000).toFixed(2))}M`;
+  }
+  if (count >= 1_000) {
+    return `${trimDecimal((count / 1_000).toFixed(1))}K`;
+  }
+  return `${Math.trunc(count)}`;
 }
 
 /** The usage page's `<number> tokens` label. */

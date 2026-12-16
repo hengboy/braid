@@ -4387,12 +4387,17 @@ function usageFixture(): UsageSummary {
     total_tokens: 15,
     cost_usd: 0.25,
   };
+  const cost = { reported_usd: 0.25, reported_turns: 1, missing_turns: 0 };
+  const bucket = { key: "2026-12-16", usage: totals, cost };
   return {
     days: 30,
     totals,
-    providers: [{ key: "codex", usage: totals }],
-    models: [{ key: "codex/gpt-5", usage: totals }],
-    projects: [{ key: "p1", usage: totals }],
+    providers: [{ key: "codex", usage: totals, cost }],
+    models: [{ key: "codex/gpt-5", usage: totals, cost }],
+    projects: [{ key: "p1", usage: totals, cost }],
+    cost,
+    daily: [bucket],
+    weekly: [{ key: "2026-12-14", usage: totals, cost }],
   };
 }
 
