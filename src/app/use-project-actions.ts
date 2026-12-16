@@ -120,6 +120,22 @@ export function useProjectActions(input: {
     useState<PendingProjectDelete | null>(null);
 
   /**
+   * Refreshes one project's thread and workspace projections together. A
+   * created or isolated thread persists its workspace row in the same command,
+   * so refreshing only the thread would leave the project's workspace list
+   * stale and the session card on an unknown checkout.
+   */
+  const refreshProjectProjections = (projectId: string) =>
+    Promise.all([
+      queryClient.invalidateQueries({
+        queryKey: threadKeys.all(client.hostId),
+      }),
+      queryClient.invalidateQueries({
+        queryKey: workspaceKeys.byProject(client.hostId, projectId).queryKey,
+      }),
+    ]);
+
+  /**
    * Adopts a project the host just registered: it joins the visible list when
    * absent, becomes the New Thread and composer target, and the composite
    * thread and workspace reads refresh for the row that did not exist before.
@@ -311,18 +327,7 @@ export function useProjectActions(input: {
     // client subscribes to only after selecting the thread. Merging the command
     // result shows the row now, and this mutation refresh reconciles it with the
     // committed projection.
-    await Promise.all([
-      queryClient.invalidateQueries({
-        queryKey: threadKeys.all(client.hostId),
-      }),
-      // An isolated worktree row is persisted together with the thread, but the
-      // command result carries only the thread, so the project's workspace
-      // projection must refetch for the new branch badge to appear without a
-      // reload.
-      queryClient.invalidateQueries({
-        queryKey: workspaceKeys.byProject(client.hostId, projectId).queryKey,
-      }),
-    ]);
+    await refreshProjectProjections(projectId);
   };
 
   /**
@@ -356,16 +361,7 @@ export function useProjectActions(input: {
       setCommandError(describeError(error));
       return true;
     }
-    await Promise.all([
-      queryClient.invalidateQueries({
-        queryKey: threadKeys.all(client.hostId),
-      }),
-      // The isolated row is persisted with the thread, so the project's
-      // workspace projection must refetch for the branch badge to follow.
-      queryClient.invalidateQueries({
-        queryKey: workspaceKeys.byProject(client.hostId, projectId).queryKey,
-      }),
-    ]);
+    await refreshProjectProjections(projectId);
     return true;
   };
 
@@ -563,6 +559,10 @@ export function useProjectActions(input: {
           created,
         ]);
       }
+      // The host persists the thread's workspace row with the thread, so the
+      // project's projection refetches now instead of waiting for the first
+      // message to be accepted.
+      void refreshProjectProjections(projectId);
       const submitted = await runCommand({
         method: "message_submit",
         thread_id: created.thread_id,
