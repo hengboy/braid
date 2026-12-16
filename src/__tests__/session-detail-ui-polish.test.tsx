@@ -319,6 +319,7 @@ describe("session detail UI polish", () => {
       await user.click(top);
       await waitFor(() => expect(calls.length).toBeGreaterThan(0));
       expect(calls.at(-1)?.top).toBe(0);
+      expect(calls.at(-1)?.behavior).toBe("smooth");
 
       scroll.setTop(500);
       act(() => {
@@ -331,6 +332,7 @@ describe("session detail UI polish", () => {
       await user.click(bottom);
       await waitFor(() => expect(calls.length).toBeGreaterThan(0));
       expect(typeof calls.at(-1)?.top).toBe("number");
+      expect(calls.at(-1)?.behavior).toBe("smooth");
       main.unmount();
 
       const items = Array.from({ length: 12 }, (_, index) =>
@@ -380,13 +382,17 @@ describe("session detail UI polish", () => {
     expect(sources.timeline).toContain("TimelineScrollButtons");
     expect(sources.subagent).toContain("TimelineScrollButtons");
     expect(sources.timeline).toMatch(
-      /virtualizer\.scrollToIndex\(0,\s*\{\s*align:\s*"start"\s*\}\)/,
+      /virtualizer\.scrollToIndex\(0,\s*\{\s*align:\s*"start",\s*behavior:\s*"smooth",?\s*\}\)/,
     );
     expect(sources.subagent).toMatch(
-      /virtualizer\.scrollToIndex\(0,\s*\{\s*align:\s*"start"\s*\}\)/,
+      /virtualizer\.scrollToIndex\(0,\s*\{\s*align:\s*"start",\s*behavior:\s*"smooth",?\s*\}\)/,
     );
-    expect(sources.timeline).toMatch(/virtualizer\.scrollToEnd\(\)/);
-    expect(sources.subagent).toMatch(/virtualizer\.scrollToEnd\(\)/);
+    expect(sources.timeline).toMatch(
+      /virtualizer\.scrollToEnd\(\{\s*behavior:\s*"smooth"\s*\}\)/,
+    );
+    expect(sources.subagent).toMatch(
+      /virtualizer\.scrollToEnd\(\{\s*behavior:\s*"smooth"\s*\}\)/,
+    );
     expect(sources.buttons).toContain("ResizeObserver");
     expect(sources.buttons).toContain("requestAnimationFrame");
     for (const source of [

@@ -689,9 +689,14 @@ export function SubagentPanel({
           <TimelineScrollButtons
             scrollRef={scrollRef}
             onScrollToTop={() =>
-              virtualizer.scrollToIndex(0, { align: "start" })
+              virtualizer.scrollToIndex(0, {
+                align: "start",
+                behavior: "smooth",
+              })
             }
-            onScrollToBottom={() => virtualizer.scrollToEnd()}
+            onScrollToBottom={() =>
+              virtualizer.scrollToEnd({ behavior: "smooth" })
+            }
           />
           <div
             ref={scrollRef}
