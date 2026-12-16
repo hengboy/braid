@@ -3,6 +3,11 @@ use super::*;
 /// Minimum spacing between two persisted non-terminal progress events of the same tool call.
 const TOOL_PROGRESS_PERSIST_INTERVAL_MS: i64 = 250;
 
+/// Error code persisted when a provider reports a finished turn without any answer text.
+const EMPTY_ANSWER_ERROR_CODE: &str = "empty_response";
+/// Reader-facing reason for a terminal turn that streamed no answer.
+const EMPTY_ANSWER_MESSAGE: &str = "The provider finished the turn without returning an answer.";
+
 /// One provider-reported background-job update to project onto a provider-job task.
 pub(super) struct ProviderJobUpdate {
     job_id: String,
@@ -1296,6 +1301,19 @@ impl Actor {
     ) -> Result<(), CoreError> {
         let thread_id = turn.thread_id.clone();
         let turn_id = turn.turn_id.clone();
+        // A completion frame that streamed no answer is a provider failure, not a finished turn:
+        // reasoning and tool evidence alone would otherwise mark the run Done with nothing to read.
+        // Deciding before the terminal seal lets the failure path own the single terminal transition.
+        if self.turn_streamed_no_answer(&thread_id, &turn_id).await == Some(true) {
+            return self
+                .agent_turn_failed(
+                    turn,
+                    EMPTY_ANSWER_ERROR_CODE.to_owned(),
+                    EMPTY_ANSWER_MESSAGE.to_owned(),
+                    now,
+                )
+                .await;
+        }
         // The hot buffer holds the only copy of the streamed text, reasoning, staged overflow and
         // tool calls. Sealing detaches the staging streams, syncs outside the buffer lock and
         // applies the digests once, so a completed answer is never read back and rewritten.
@@ -1584,6 +1602,20 @@ impl Actor {
             .await;
 
         let mut transaction = self.storage.begin_write().await?;
+        // One terminal transition per turn: a cancel, credential abort or earlier failure may have
+        // committed after this frame was queued. The guarded update claims the failure atomically,
+        // so a stale frame keeps the first terminal outcome, its outputs and its event stream.
+        let claimed = sqlx::query(
+            "UPDATE proj_turns SET status = 'failed', finished_at = ? \
+             WHERE turn_id = ? AND status NOT IN ('cancelled', 'interrupted', 'failed', 'completed')",
+        )
+        .bind(now)
+        .bind(&turn_id)
+        .execute(&mut *transaction)
+        .await?;
+        if claimed.rows_affected() == 0 {
+            return Ok(());
+        }
         Storage::update_turn_outputs_in_tx(
             &mut transaction,
             &turn_id,
@@ -2591,6 +2623,23 @@ impl Actor {
             },
             seal_failures,
         }
+    }
+    /// Whether this turn's live buffer proves the provider streamed no answer text.
+    ///
+    /// `None` means the buffer cannot answer for this turn (already released, or owned by a later
+    /// turn), so the caller keeps the terminal outcome it already has instead of inventing a
+    /// failure from missing state.
+    pub(super) async fn turn_streamed_no_answer(
+        &self,
+        thread_id: &str,
+        turn_id: &str,
+    ) -> Option<bool> {
+        let buffer = self.bus.buffer_for(thread_id)?;
+        let guard = buffer.lock().await;
+        if guard.turn_id() != turn_id {
+            return None;
+        }
+        Some(!guard.streamed_answer_text())
     }
     /// Release the in-memory state of a turn whose terminal cleanup already committed.
     pub(super) fn release_terminal_state(&self, cleanup: TerminalCleanup) {

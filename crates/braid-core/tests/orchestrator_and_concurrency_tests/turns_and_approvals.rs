@@ -2798,3 +2798,150 @@ async fn shared_subscribe_snapshot_honors_turn_window_for_both_entry_points() {
     assert_eq!(paged.turns.last().expect("last paged turn").ordinal, 30);
     rig.handle.shutdown().await;
 }
+
+// A completion frame that streamed only reasoning and tool evidence carries no answer, so it must
+// degrade to the failed turn path while keeping the evidence it did stream.
+#[tokio::test]
+async fn completion_without_answer_text_fails_the_turn_and_keeps_evidence() {
+    let rig = Rig::new(
+        caps(true, true, true),
+        Some(MockTurnScript {
+            no_answer: true,
+            events: vec![
+                NormalizedAgentEvent::ReasoningDelta {
+                    text: "weighing options".to_owned(),
+                    segment_id: None,
+                },
+                NormalizedAgentEvent::ToolStarted {
+                    tool_call_id: "tc-1".to_owned(),
+                    name: "shell".to_owned(),
+                    input: json!({"command": "pwd"}),
+                },
+                NormalizedAgentEvent::ToolCompleted {
+                    tool_call_id: "tc-1".to_owned(),
+                    status: ToolCallStatus::Completed,
+                    output_preview: Some("/tmp".to_owned()),
+                    exit_code: None,
+                    metadata: None,
+                },
+            ],
+            ..Default::default()
+        }),
+    )
+    .await;
+
+    let response = rig.send("no-answer", "explain it").await;
+    assert_eq!(response.status, CommandStatus::Accepted);
+    let turn_id = response.data["turn_id"]
+        .as_str()
+        .expect("turn id")
+        .to_owned();
+    assert!(
+        rig.status(&turn_id, TurnStatus::Failed).await,
+        "a completion with no answer text must fail the turn"
+    );
+
+    let turn = rig
+        .storage
+        .get_turn(&turn_id)
+        .await
+        .expect("turn lookup")
+        .expect("turn exists");
+    assert_eq!(turn.status, TurnStatus::Failed);
+    assert_eq!(turn.error_code.as_deref(), Some("empty_response"));
+    assert!(
+        turn.error_message
+            .as_deref()
+            .is_some_and(|message| !message.is_empty()),
+        "an empty completion must carry a reader-facing reason"
+    );
+    assert!(turn.assistant_message.is_none());
+    assert!(
+        turn.reasoning_summary
+            .as_deref()
+            .unwrap_or("")
+            .contains("weighing options"),
+        "streamed reasoning must survive the failure transition"
+    );
+    assert_eq!(turn.tool_calls.len(), 1);
+    assert_eq!(turn.tool_calls[0].status, ToolCallStatus::Completed);
+    assert!(turn.tool_calls[0].finished_at.is_some());
+
+    let thread = rig
+        .storage
+        .get_thread(&rig.tid)
+        .await
+        .expect("thread lookup")
+        .expect("thread exists");
+    assert_eq!(thread.status, ThreadStatus::Error);
+    assert!(thread.queue_held);
+
+    let events = rig
+        .storage
+        .events_after(&format!("thread:{}", rig.tid), 0, i64::MAX)
+        .await
+        .expect("events");
+    assert!(
+        !events
+            .iter()
+            .any(|entry| matches!(&entry.event, ServerEvent::TurnCompleted { .. })),
+        "a turn that never answered must not be announced as completed"
+    );
+    assert!(
+        events.iter().any(|entry| matches!(
+            &entry.event,
+            ServerEvent::TurnUpdated { turn }
+                if turn.turn_id == turn_id
+                    && turn.status == TurnStatus::Failed
+                    && turn.error_code.as_deref() == Some("empty_response")
+        )),
+        "the failure must be announced as a turn update"
+    );
+    rig.handle.shutdown().await;
+}
+
+// Control: a completion that did stream answer text still completes normally.
+#[tokio::test]
+async fn completion_with_answer_text_still_completes() {
+    let rig = Rig::new(
+        caps(true, true, true),
+        Some(MockTurnScript {
+            events: vec![NormalizedAgentEvent::TextDelta {
+                text: "The answer.".to_owned(),
+                segment_id: None,
+            }],
+            ..Default::default()
+        }),
+    )
+    .await;
+
+    let response = rig.send("with-answer", "explain it").await;
+    assert_eq!(response.status, CommandStatus::Accepted);
+    let turn_id = response.data["turn_id"]
+        .as_str()
+        .expect("turn id")
+        .to_owned();
+    assert!(
+        rig.status(&turn_id, TurnStatus::Completed).await,
+        "a completion with answer text must complete"
+    );
+
+    let turn = rig
+        .storage
+        .get_turn(&turn_id)
+        .await
+        .expect("turn lookup")
+        .expect("turn exists");
+    assert_eq!(turn.status, TurnStatus::Completed);
+    assert_eq!(turn.assistant_message.as_deref(), Some("The answer."));
+    assert!(turn.error_code.is_none());
+
+    let thread = rig
+        .storage
+        .get_thread(&rig.tid)
+        .await
+        .expect("thread lookup")
+        .expect("thread exists");
+    assert_eq!(thread.status, ThreadStatus::Idle);
+    rig.handle.shutdown().await;
+}

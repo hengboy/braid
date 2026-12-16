@@ -1394,6 +1394,7 @@ describe("client runtime", () => {
       status: "running",
       output_preview: null,
       blob_sha256: null,
+      started_at: 100,
     };
     store.applyEvent(
       "hostA",
@@ -1406,8 +1407,23 @@ describe("client runtime", () => {
     );
     expect(hostState(store)?.hotByThread.t1?.turn_id).toBe("turn-1");
     expect(hostState(store)?.hotByThread.t1?.active_tools).toEqual([running]);
+    const runningItems =
+      hostState(store)?.hotByThread.t1?.items?.filter(
+        (item) => item.kind === "tool_call",
+      ) ?? [];
+    expect(runningItems).toHaveLength(1);
+    expect(runningItems[0]).toMatchObject({
+      kind: "tool_call",
+      tool_call_id: "call-1",
+      created_at: 100,
+      finished_at: null,
+    });
 
-    const completed: ToolCallProgress = { ...running, status: "completed" };
+    const completed: ToolCallProgress = {
+      ...running,
+      status: "completed",
+      finished_at: 250,
+    };
     store.applyEvent(
       "hostA",
       envelope(2, "t1", {
@@ -1418,6 +1434,17 @@ describe("client runtime", () => {
       }),
     );
     expect(hostState(store)?.hotByThread.t1?.active_tools).toEqual([completed]);
+    const completedItems =
+      hostState(store)?.hotByThread.t1?.items?.filter(
+        (item) => item.kind === "tool_call" && item.tool_call_id === "call-1",
+      ) ?? [];
+    expect(completedItems).toHaveLength(1);
+    expect(completedItems[0]).toMatchObject({
+      kind: "tool_call",
+      tool_call_id: "call-1",
+      created_at: 100,
+      finished_at: 250,
+    });
 
     const activity: Activity = {
       activity_id: "act-1",

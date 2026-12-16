@@ -20,6 +20,7 @@ import type {
   SubagentSummary,
   Thread,
   ThreadSubscribeResult,
+  ToolCallProgress,
   Turn,
   TurnHotSnapshot,
   TurnItem,
@@ -1661,18 +1662,26 @@ function appendHotTextItem(
   return { items, startedNew: true };
 }
 
-function appendHotToolItem(
+/**
+ * Upserts one timeline item per tool call, carrying the terminal timestamp of
+ * the latest progress frame so a consumer of the ordered items sees a finished
+ * call finish.
+ */
+function upsertHotToolItem(
   existing: TurnItem[] | null | undefined,
   turnId: string,
-  toolCallId: string,
-  startedAt: number,
+  progress: ToolCallProgress,
 ): TurnItem[] {
   const items = existing ? [...existing] : [];
-  if (
-    items.some(
-      (item) => item.kind === "tool_call" && item.tool_call_id === toolCallId,
-    )
-  ) {
+  const index = items.findIndex(
+    (item) =>
+      item.kind === "tool_call" && item.tool_call_id === progress.tool_call_id,
+  );
+  if (index >= 0) {
+    items[index] = {
+      ...items[index],
+      finished_at: progress.finished_at ?? items[index].finished_at ?? null,
+    };
     return items;
   }
   const ordinal = items.length;
@@ -1682,12 +1691,12 @@ function appendHotToolItem(
     kind: "tool_call",
     segment_id: null,
     text: null,
-    tool_call_id: toolCallId,
+    tool_call_id: progress.tool_call_id,
     approval_id: null,
     subagent_id: null,
     payload: null,
-    created_at: startedAt,
-    finished_at: null,
+    created_at: progress.started_at ?? Date.now(),
+    finished_at: progress.finished_at ?? null,
   });
   return items;
 }
@@ -2289,12 +2298,7 @@ function reduceEvent(
               event.progress,
               (item) => item.tool_call_id,
             ),
-            items: appendHotToolItem(
-              base.items,
-              event.turn_id,
-              event.progress.tool_call_id,
-              event.progress.started_at ?? Date.now(),
-            ),
+            items: upsertHotToolItem(base.items, event.turn_id, event.progress),
           },
         },
       };

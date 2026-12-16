@@ -22,10 +22,17 @@ use crate::ports::{
     SteerAck, SteerInput, TurnContext, TurnHandle, UserInputAnswers,
 };
 
+/// Answer every normal mock completion streams, keeping the double a valid provider.
+///
+/// Kept below `handoff::derive_title`'s four-character floor so the filler answer can never become
+/// a thread title: a test that asserts derivation supplies its own scripted reply.
+const DEFAULT_MOCK_ANSWER: &str = "ok";
+
 /// A scripted turn played back by [`MockProvider`].
 ///
-/// The default script starts, emits nothing and completes, which is what most dispatch tests
-/// need; every other behaviour is opt-in through a field.
+/// The default script starts, streams one short answer and completes, which is what most dispatch
+/// tests need; every other behaviour is opt-in through a field. [`MockTurnScript::no_answer`]
+/// models a provider that reports a completion without streaming any text.
 #[derive(Clone, Debug, Default)]
 pub struct MockTurnScript {
     /// Hold the turn before it reports `TurnStarted` until [`MockProvider::release_start`].
@@ -52,6 +59,11 @@ pub struct MockTurnScript {
     pub fail: Option<(String, String)>,
     /// Hold the scripted cancellation teardown until [`MockProvider::release_cancel`].
     pub gate_cancel: bool,
+    /// Complete successfully without streaming any answer text.
+    ///
+    /// The host persists a completion that streamed no answer as `failed` / `empty_response`, so
+    /// only a script that deliberately models that provider defect sets this.
+    pub no_answer: bool,
 }
 
 #[derive(Default)]
@@ -510,6 +522,21 @@ async fn play_script(
             }
             shared.cancel_notify.notified().await;
         }
+    }
+
+    // A normal provider answers: stream one short delta so the turn is a real completion. A script
+    // that models a provider which reports completion with no answer opts out with `no_answer`.
+    let streams_text = script
+        .events
+        .iter()
+        .any(|event| matches!(event, NormalizedAgentEvent::TextDelta { .. }));
+    if !script.no_answer && !streams_text {
+        let _ = tx
+            .send(NormalizedAgentEvent::TextDelta {
+                text: DEFAULT_MOCK_ANSWER.to_owned(),
+                segment_id: None,
+            })
+            .await;
     }
 
     let _ = tx
