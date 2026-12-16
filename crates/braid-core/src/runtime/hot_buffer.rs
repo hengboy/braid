@@ -341,6 +341,17 @@ impl ActiveTurnBuffer {
         self.overflow_blob_sha256.as_deref()
     }
 
+    /// Whether this turn ever streamed assistant answer text.
+    ///
+    /// A turn that overflowed the cap can have moved every byte out of the retained window, so the
+    /// staged writer and the sealed prefix digest count as content too. Only `false` proves the
+    /// provider never produced an answer.
+    pub fn streamed_answer_text(&self) -> bool {
+        !self.text.trim().is_empty()
+            || self.text_overflow.is_some()
+            || self.overflow_blob_sha256.is_some()
+    }
+
     /// Tool calls known to this turn, in the order they started.
     pub fn tool_calls(&self) -> Vec<ToolCallProgress> {
         self.active_tools.clone()
@@ -761,6 +772,32 @@ impl ActiveTurnBuffer {
                     finished_at: Some(finished_at),
                     exit_code,
                     metadata,
+                });
+            }
+        }
+        // The ordered item is the durable position of this call, so a terminal status has to reach
+        // it in the same mutation; a consumer of the items would otherwise see a call that never
+        // finished, and a completion for an unregistered call would have no item at all.
+        match self.items.iter_mut().find(|item| {
+            item.kind == TurnItemKind::ToolCall
+                && item.tool_call_id.as_deref() == Some(tool_call_id)
+        }) {
+            Some(item) => item.finished_at = Some(finished_at),
+            None => {
+                let ordinal = self.next_item_ordinal;
+                self.next_item_ordinal += 1;
+                self.items.push(TurnItem {
+                    item_id: format!("{}:item:{ordinal}", self.turn_id),
+                    ordinal,
+                    kind: TurnItemKind::ToolCall,
+                    segment_id: None,
+                    text: None,
+                    tool_call_id: Some(tool_call_id.to_owned()),
+                    approval_id: None,
+                    subagent_id: None,
+                    payload: None,
+                    created_at: finished_at,
+                    finished_at: Some(finished_at),
                 });
             }
         }

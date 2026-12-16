@@ -2172,3 +2172,88 @@ async fn legacy_blob_files_remain_readable() {
         legacy
     );
 }
+
+#[tokio::test]
+async fn streamed_answer_text_counts_text_but_not_reasoning_or_whitespace() {
+    let dir = tempfile::tempdir().expect("temp dir");
+    let mut buf = buffer(dir.path(), "t-1", "turn-1");
+    assert!(
+        !buf.streamed_answer_text(),
+        "a fresh buffer has not streamed an answer"
+    );
+
+    buf.push_reasoning("thinking it over")
+        .await
+        .expect("push should succeed");
+    assert!(
+        !buf.streamed_answer_text(),
+        "reasoning alone is not an answer"
+    );
+
+    buf.push_text("The answer.")
+        .await
+        .expect("push should succeed");
+    assert!(
+        buf.streamed_answer_text(),
+        "answer text counts as streamed output"
+    );
+
+    let mut whitespace = buffer(dir.path(), "t-2", "turn-2");
+    whitespace
+        .push_text("   ")
+        .await
+        .expect("push should succeed");
+    assert!(
+        !whitespace.streamed_answer_text(),
+        "whitespace-only text is not an answer"
+    );
+}
+
+#[tokio::test]
+async fn tool_items_carry_the_terminal_finished_at() {
+    let dir = tempfile::tempdir().expect("temp dir");
+    let mut buf = buffer(dir.path(), "t-1", "turn-1");
+
+    buf.tool_started_with_input("tc-1", "shell", &serde_json::json!({"command": "pwd"}), 100);
+    let tool_items: Vec<braid_protocol::TurnItem> = buf
+        .items()
+        .into_iter()
+        .filter(|item| item.kind == braid_protocol::TurnItemKind::ToolCall)
+        .collect();
+    assert_eq!(
+        tool_items.len(),
+        1,
+        "the started call has one timeline item"
+    );
+    assert_eq!(tool_items[0].created_at, 100);
+    assert!(tool_items[0].finished_at.is_none());
+
+    buf.tool_completed_with_evidence("tc-1", ToolCallStatus::Completed, Some(0), None, 250);
+    let tool_items: Vec<braid_protocol::TurnItem> = buf
+        .items()
+        .into_iter()
+        .filter(|item| item.kind == braid_protocol::TurnItemKind::ToolCall)
+        .collect();
+    assert_eq!(tool_items.len(), 1, "completion reuses the existing item");
+    assert_eq!(tool_items[0].finished_at, Some(250));
+    assert_eq!(
+        tool_items[0].created_at, 100,
+        "completion must not rewrite the creation time"
+    );
+
+    buf.tool_completed_with_evidence("tc-2", ToolCallStatus::Failed, None, None, 300);
+    let tool_items: Vec<braid_protocol::TurnItem> = buf
+        .items()
+        .into_iter()
+        .filter(|item| item.kind == braid_protocol::TurnItemKind::ToolCall)
+        .collect();
+    assert_eq!(
+        tool_items.len(),
+        2,
+        "an unstarted completion still gets an item"
+    );
+    assert_eq!(tool_items[0].tool_call_id.as_deref(), Some("tc-1"));
+    assert_eq!(tool_items[1].tool_call_id.as_deref(), Some("tc-2"));
+    assert_eq!(tool_items[1].created_at, 300);
+    assert_eq!(tool_items[1].finished_at, Some(300));
+}
