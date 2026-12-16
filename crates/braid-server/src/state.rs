@@ -56,6 +56,8 @@ pub struct ServerCollaborators {
     pub host_registry: Option<Arc<HostRegistry>>,
     /// Peer host names or IP literals exempt from pairing redemption SSRF blocking.
     pub pairing_allowed_hosts: Vec<String>,
+    /// Budget one peer pairing redemption may spend before it fails generically.
+    pub pairing_redemption_timeout: Duration,
     /// Roots the sandboxed directory listing may read.
     pub allowed_project_roots: Vec<PathBuf>,
     /// Directory newly initialized local projects are created under, when one is resolvable.
@@ -87,6 +89,7 @@ impl Default for ServerCollaborators {
             max_attachment_bytes: DEFAULT_MAX_ATTACHMENT_BYTES,
             host_registry: None,
             pairing_allowed_hosts: Vec::new(),
+            pairing_redemption_timeout: crate::api_hosts::REDEMPTION_TIMEOUT,
             allowed_project_roots: Vec::new(),
             default_projects_dir: None,
             data_dir: default_data_dir(),
@@ -131,6 +134,8 @@ pub struct ServerState {
     pub host_registry: Option<Arc<HostRegistry>>,
     /// Peer host names or IP literals exempt from pairing redemption SSRF blocking.
     pub pairing_allowed_hosts: Vec<String>,
+    /// Budget one peer pairing redemption may spend before it fails generically.
+    pub pairing_redemption_timeout: Duration,
     /// Roots the sandboxed directory listing may read.
     pub allowed_project_roots: Vec<PathBuf>,
     /// Directory newly initialized local projects are created under, when one is resolvable.
@@ -214,6 +219,7 @@ impl ServerState {
             max_attachment_bytes: collaborators.max_attachment_bytes,
             host_registry: collaborators.host_registry,
             pairing_allowed_hosts: collaborators.pairing_allowed_hosts,
+            pairing_redemption_timeout: collaborators.pairing_redemption_timeout,
             allowed_project_roots: collaborators.allowed_project_roots,
             default_projects_dir: collaborators.default_projects_dir,
             data_dir: collaborators.data_dir,

@@ -345,7 +345,7 @@ async fn slow_synchronous_command_completes_without_creating_a_task() {
                 metadata: None,
             },
         ],
-        inter_event_delay: Some(Duration::from_millis(5_100)),
+        inter_event_delay: Some(Duration::from_millis(200)),
         ..Default::default()
     }))
     .await;

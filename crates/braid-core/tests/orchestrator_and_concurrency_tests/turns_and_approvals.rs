@@ -1463,15 +1463,23 @@ async fn provider_title_is_broadcast_on_the_thread_stream() {
         .events_after(&format!("thread:{}", rig.tid), 0, i64::MAX)
         .await
         .expect("events");
+    // A title-setting update names the provider title, and the later idle/turn updates carry the
+    // same persisted title; count only the transition into the provider title so the assertion
+    // does not depend on whether the turn has already completed when the stream is read.
+    let mut previous_title: Option<&str> = None;
+    let mut provider_title_transitions = 0;
+    for entry in &events {
+        if let ServerEvent::ThreadUpdated { thread } = &entry.event {
+            if thread.title == "Provider session title"
+                && previous_title != Some("Provider session title")
+            {
+                provider_title_transitions += 1;
+            }
+            previous_title = Some(thread.title.as_str());
+        }
+    }
     assert_eq!(
-        events
-            .iter()
-            .filter(|entry| matches!(
-                &entry.event,
-                ServerEvent::ThreadUpdated { thread } if thread.title == "Provider session title"
-            ))
-            .count(),
-        1,
+        provider_title_transitions, 1,
         "the committed thread stream must carry one thread_updated with the provider title"
     );
     rig.handle.shutdown().await;

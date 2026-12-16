@@ -63,6 +63,7 @@ Read this file first: it is the map. Layer ownership, boundaries, commands, conv
 | --- | --- |
 | Rust build check | `cargo check` |
 | Full Rust tests | `cargo test --locked` |
+| Fast Rust tests | `bash scripts/rust-fast-test.sh` (`cargo-nextest` in parallel with a separate no-dev-debug-info target dir; accepts the same `-p`/`-E` filters) |
 | Single crate tests | `cargo test -p braid-core --test hot_buffer_and_subscribe_tests` (same pattern for `braid-protocol`, `braid-adapters`, `braid-git`, `braid-pty`, `braid-server`, `braid-cli`) |
 | Workspace and checkpoint tests | `cargo test -p braid-git --test worktree_and_checkpoint_tests --test diff_and_watcher_tests --test pr_sync_tests` |
 | Terminal session tests | `cargo test -p braid-pty --test pty_session_and_backpressure_tests` |

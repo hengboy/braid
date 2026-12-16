@@ -570,6 +570,18 @@ async fn watcher_evicts_lru_protects_touched_and_stops_on_unwatch() {
     expect_change(&mut rx, "ws-2").await;
 }
 
+async fn settle_transient_duplicates(rx: &mut Receiver<WorkspaceFileChange>, workspace_id: &str) {
+    // The debouncer is per path and macOS may deliver a single write's notifications in more than
+    // one batch; drain duplicates from the write just observed until the debounce window is quiet,
+    // so the following silence assertion observes only the new write.
+    while let Ok(Ok(event)) = timeout(Duration::from_millis(400), rx.recv()).await {
+        assert_eq!(
+            event.workspace_id, workspace_id,
+            "settling one burst must not carry another workspace's event"
+        );
+    }
+}
+
 #[tokio::test]
 async fn watcher_repeated_watch_attaches_once_and_keeps_lru_bound() {
     let _guard = WATCHER_SERIAL.lock().await;
@@ -595,6 +607,7 @@ async fn watcher_repeated_watch_attaches_once_and_keeps_lru_bound() {
     // The repeated calls leave the original checkout watched and never attach the decoy path.
     touch_src(&first, "a");
     expect_change(&mut rx, "ws-1").await;
+    settle_transient_duplicates(&mut rx, "ws-1").await;
     touch_src(&decoy, "a");
     expect_silence(&mut rx, "ws-1").await;
 
