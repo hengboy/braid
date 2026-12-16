@@ -1111,3 +1111,266 @@ test("session instructions append to the SDK system prompt when present", async 
   );
   expect("appendSystemPrompt" in captured[1]).toBe(false);
 });
+
+// The SDK publishes a shell task's lifecycle separately from its launching tool result, under a
+// `task_id` that only some frames pair with the launching `tool_use` id.
+function taskStartedMessage(
+  overrides: Record<string, unknown> = {},
+): Record<string, unknown> {
+  return {
+    type: "system",
+    subtype: "task_started",
+    task_id: "task-cli-1",
+    tool_use_id: "toolu-bg",
+    description: "pnpm dev",
+    task_type: "local_bash",
+    is_backgrounded: true,
+    uuid: "u-task-started",
+    session_id: "s",
+    ...overrides,
+  };
+}
+
+function taskNotificationMessage(
+  overrides: Record<string, unknown> = {},
+): Record<string, unknown> {
+  return {
+    type: "system",
+    subtype: "task_notification",
+    task_id: "task-cli-1",
+    tool_use_id: "toolu-bg",
+    status: "completed",
+    output_file: "/tmp/task-cli-1.log",
+    summary: "task finished",
+    uuid: "u-task-done",
+    session_id: "s",
+    ...overrides,
+  };
+}
+
+function taskUpdatedMessage(
+  patch: Record<string, unknown>,
+  overrides: Record<string, unknown> = {},
+): Record<string, unknown> {
+  return {
+    type: "system",
+    subtype: "task_updated",
+    task_id: "task-cli-1",
+    patch,
+    uuid: "u-task-updated",
+    session_id: "s",
+    ...overrides,
+  };
+}
+
+/** Wraps messages in a stream that also exposes the SDK query's `stopTask` seam. */
+function queryWithStopTask(
+  messages: () => AsyncIterable<unknown>,
+  stops: string[],
+): AsyncIterable<unknown> {
+  return Object.assign(messages(), {
+    stopTask: async (taskId: string) => {
+      stops.push(taskId);
+    },
+  }) as unknown as AsyncIterable<unknown>;
+}
+
+test("background shell tasks publish lifecycle events and stop the mapped CLI task", async () => {
+  const stops: string[] = [];
+  const release = deferred<void>();
+  const running = deferred<void>();
+  const events: TurnEvent[] = [];
+  const manager = new SessionManager({
+    createMcpServer: () => ({}),
+    queryFn: () =>
+      queryWithStopTask(
+        () =>
+          (async function* () {
+            yield taskStartedMessage();
+            await withTimeout(release.promise, 2000, "background task settles");
+            yield taskNotificationMessage({ status: "stopped" });
+            yield successResult();
+          })(),
+        stops,
+      ),
+  });
+
+  const turn = manager.startTurn(paramsFor("turn-bg", "/repo"), (event) => {
+    events.push(event);
+    if (event.type === "background.job.updated" && event.status === "running") {
+      running.resolve();
+    }
+  });
+
+  await withTimeout(running.promise, 2000, "background job running");
+  // The host names the launching tool call; the SDK task id is what gets stopped.
+  expect(
+    await withTimeout(
+      manager.cancelBackgroundTask("turn-bg", "toolu-bg"),
+      2000,
+      "cancel mapped task",
+    ),
+  ).toBe(true);
+  expect(stops).toEqual(["task-cli-1"]);
+  expect(
+    await withTimeout(
+      manager.cancelBackgroundTask("turn-bg", "toolu-unknown"),
+      2000,
+      "unknown task",
+    ),
+  ).toBe(false);
+  expect(
+    await withTimeout(
+      manager.cancelBackgroundTask("turn-missing", "toolu-bg"),
+      2000,
+      "unknown turn",
+    ),
+  ).toBe(false);
+  expect(stops).toEqual(["task-cli-1"]);
+
+  release.resolve();
+  await withTimeout(turn, 2000, "background turn");
+  const jobs = events.filter(
+    (event) => event.type === "background.job.updated",
+  ) as Array<{ job_id: string; status: string }>;
+  expect(jobs.map((event) => [event.job_id, event.status])).toEqual([
+    ["toolu-bg", "running"],
+    ["toolu-bg", "cancelled"],
+  ]);
+  // The task reached its terminal frame, so a later stop reports false without asking the SDK.
+  expect(await manager.cancelBackgroundTask("turn-bg", "toolu-bg")).toBe(false);
+  expect(stops).toEqual(["task-cli-1"]);
+});
+
+test("foreground and non-shell tasks do not publish background jobs", async () => {
+  const manager = new SessionManager({
+    createMcpServer: () => ({}),
+    queryFn: () =>
+      (async function* () {
+        yield taskStartedMessage({ is_backgrounded: false });
+        yield taskUpdatedMessage({ status: "completed" });
+        yield taskStartedMessage({
+          task_id: "task-agent-1",
+          tool_use_id: "toolu-agent",
+          task_type: "local_agent",
+          is_backgrounded: true,
+        });
+        yield taskNotificationMessage({ status: "failed" });
+        yield successResult();
+      })(),
+  });
+
+  const events = await withTimeout(
+    runTurn(manager, paramsFor("turn-foreground", "/repo")),
+    2000,
+    "foreground turn",
+  );
+  expect(events.some((event) => event.type === "background.job.updated")).toBe(
+    false,
+  );
+});
+
+test("a task that moves to the background publishes its running state", async () => {
+  const manager = new SessionManager({
+    createMcpServer: () => ({}),
+    queryFn: () =>
+      (async function* () {
+        yield taskStartedMessage({ is_backgrounded: false });
+        yield taskUpdatedMessage({ is_backgrounded: true });
+        yield taskUpdatedMessage({ status: "completed" });
+        yield successResult();
+      })(),
+  });
+
+  const events = await withTimeout(
+    runTurn(manager, paramsFor("turn-ctrl-b", "/repo")),
+    2000,
+    "backgrounded turn",
+  );
+  const jobs = events.filter(
+    (event) => event.type === "background.job.updated",
+  ) as Array<{ job_id: string; status: string }>;
+  expect(jobs.map((event) => [event.job_id, event.status])).toEqual([
+    ["toolu-bg", "running"],
+    ["toolu-bg", "completed"],
+  ]);
+});
+
+test("NDJSON background_task.cancel answers per mapped task", async () => {
+  const stops: string[] = [];
+  const release = deferred<void>();
+  const running = deferred<void>();
+  const answered = deferred<void>();
+  const results: Array<Record<string, any>> = [];
+  const manager = new SessionManager({
+    createMcpServer: () => ({}),
+    queryFn: () =>
+      queryWithStopTask(
+        () =>
+          (async function* () {
+            yield taskStartedMessage();
+            await withTimeout(
+              release.promise,
+              2000,
+              "NDJSON background task settles",
+            );
+            yield successResult();
+          })(),
+        stops,
+      ),
+  });
+
+  async function* input() {
+    yield `${JSON.stringify({
+      jsonrpc: "2.0",
+      id: 1,
+      method: "turn.start",
+      params: paramsFor("turn-cancel-bg", "/repo"),
+    })}\n`;
+    await withTimeout(running.promise, 2000, "NDJSON background job running");
+    yield `${JSON.stringify({
+      jsonrpc: "2.0",
+      id: "stop-bg",
+      method: "background_task.cancel",
+      params: { turn_id: "turn-cancel-bg", task_id: "toolu-bg" },
+    })}\n`;
+    yield `${JSON.stringify({
+      jsonrpc: "2.0",
+      id: 2,
+      method: "background_task.cancel",
+      params: { turn_id: "turn-cancel-bg", task_id: "toolu-missing" },
+    })}\n`;
+    await withTimeout(answered.promise, 2000, "NDJSON cancel answers");
+    release.resolve();
+  }
+
+  await withTimeout(
+    createNdjsonBridge(manager, input(), (line) => {
+      for (const raw of line.split("\n")) {
+        if (!raw.trim()) continue;
+        const parsed = JSON.parse(raw) as Record<string, any>;
+        if ("result" in parsed || "error" in parsed) {
+          if (parsed.id === "stop-bg" || parsed.id === 2) {
+            results.push(parsed);
+            if (results.length === 2) answered.resolve();
+          }
+        } else if (
+          parsed.type === "background.job.updated" &&
+          parsed.status === "running"
+        ) {
+          running.resolve();
+        }
+      }
+    }),
+    4000,
+    "NDJSON cancel bridge",
+  );
+
+  expect(results.find((line) => line.id === "stop-bg")?.result).toEqual({
+    cancelled: true,
+  });
+  expect(results.find((line) => line.id === 2)?.result).toEqual({
+    cancelled: false,
+  });
+  expect(stops).toEqual(["task-cli-1"]);
+});

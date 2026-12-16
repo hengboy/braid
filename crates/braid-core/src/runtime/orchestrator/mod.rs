@@ -233,6 +233,8 @@ impl Runtime {
             resume_budget: config.resume_budget,
             resume_tasks: std::sync::Mutex::new(Vec::new()),
             background_task_updates: std::sync::Mutex::new(HashMap::new()),
+            provider_managed_tasks: std::sync::Mutex::new(HashMap::new()),
+            pending_background_jobs: std::sync::Mutex::new(HashMap::new()),
             tool_progress_updates: std::sync::Mutex::new(HashMap::new()),
             active_turns: std::sync::Mutex::new(HashMap::new()),
             operation_reservations: std::sync::Mutex::new(HashMap::new()),
@@ -736,6 +738,16 @@ enum RuntimeRequest {
         result: Result<(), CoreError>,
         reply: oneshot::Sender<Result<CommandResponse, CoreError>>,
     },
+    /// Complete one background task cancel whose adapter call ran off the actor loop.
+    BackgroundTaskCancelReady {
+        command_id: String,
+        thread_id: String,
+        task_id: String,
+        result: Result<(), CoreError>,
+        reply: oneshot::Sender<Result<CommandResponse, CoreError>>,
+    },
+    /// Admit one pending provider background job after its 5 second threshold.
+    PromoteBackgroundJob { job_id: String },
     /// Complete a thread creation whose worktree setup ran off the serial actor loop.
     ThreadCreateReady {
         command_id: String,
@@ -1002,6 +1014,27 @@ struct ActiveTurnMeta {
     ordinal: i64,
     status: TurnStatus,
     generation: u64,
+    provider: String,
+}
+
+/// One provider-reported background job held in memory until it reaches admission.
+#[derive(Clone, Debug)]
+struct PendingBackgroundJob {
+    job_id: String,
+    thread_id: String,
+    turn_id: String,
+    turn_ordinal: Option<i64>,
+    provider: String,
+    title: String,
+    badge: Option<String>,
+    command: Option<String>,
+    cwd: Option<String>,
+    output_preview: Option<String>,
+    output_truncated: bool,
+    started_at: i64,
+    updated_at: i64,
+    /// Abort handle of the one admission timer armed for this candidate.
+    timer: tokio::task::AbortHandle,
 }
 
 /// The one loop that applies commands and provider events in arrival order.
@@ -1029,6 +1062,11 @@ struct Actor {
     resume_tasks: std::sync::Mutex<Vec<tokio::task::JoinHandle<()>>>,
     /// Last persisted stream update of each background task, keyed by task id.
     background_task_updates: std::sync::Mutex<HashMap<String, i64>>,
+    /// Background tasks whose lifecycle is owned by provider job updates, keyed by task id to
+    /// the turn that owns the task.
+    provider_managed_tasks: std::sync::Mutex<HashMap<String, String>>,
+    /// Provider jobs waiting out the admission threshold, keyed by job id.
+    pending_background_jobs: std::sync::Mutex<HashMap<String, PendingBackgroundJob>>,
     /// Last persisted streamed output of each tool call, keyed by thread and tool call id.
     tool_progress_updates: std::sync::Mutex<HashMap<(String, String), i64>>,
     /// Live turns consulted by streaming agent events without a SQLite read.
@@ -1080,6 +1118,12 @@ impl Actor {
                                 subagent_id,
                                 None,
                                 reply,
+                            )
+                            .await;
+                        }
+                        Command::BackgroundTaskCancel { thread_id, task_id } => {
+                            self.handle_background_task_cancel_command(
+                                command_id, thread_id, task_id, reply,
                             )
                             .await;
                         }
@@ -1248,6 +1292,23 @@ impl Actor {
                         .finish_subagent_control(command_id, thread_id, subagent_id, text, result)
                         .await;
                     let _ = reply.send(response);
+                }
+                RuntimeRequest::BackgroundTaskCancelReady {
+                    command_id,
+                    thread_id,
+                    task_id,
+                    result,
+                    reply,
+                } => {
+                    let response = self
+                        .finish_background_task_cancel(command_id, thread_id, task_id, result)
+                        .await;
+                    let _ = reply.send(response);
+                }
+                RuntimeRequest::PromoteBackgroundJob { job_id } => {
+                    if let Err(error) = self.promote_background_job(job_id).await {
+                        tracing::warn!(%error, "promoting a provider background job failed");
+                    }
                 }
                 RuntimeRequest::ThreadCreateReady {
                     command_id,
@@ -1437,6 +1498,7 @@ impl Actor {
                     for task in tasks {
                         let _ = task.await;
                     }
+                    self.clear_all_pending_background_jobs();
                     let _ = reply.send(());
                     break;
                 }
@@ -1733,6 +1795,7 @@ impl Actor {
             | Command::ThreadFork { .. }
             | Command::SubagentSteer { .. }
             | Command::SubagentCancel { .. }
+            | Command::BackgroundTaskCancel { .. }
             | Command::ThreadCreate(_)
             | Command::ThreadIsolate { .. }
             | Command::WorkspaceMerge { .. }
@@ -2008,29 +2071,16 @@ impl Actor {
 
     /// Update the in-memory active-turn table only after the transaction committed.
     fn apply_committed_turn_state(&self, events: &[(&'static str, ServerEvent)]) {
-        let mut active = self
-            .active_turns
-            .lock()
-            .unwrap_or_else(|error| error.into_inner());
-        for (_, event) in events {
-            match event {
-                ServerEvent::TurnStarted { turn } => {
-                    let generation = active.get(&turn.turn_id).map_or(0, |meta| meta.generation);
-                    active.insert(
-                        turn.turn_id.clone(),
-                        ActiveTurnMeta {
-                            thread_id: turn.thread_id.clone(),
-                            ordinal: turn.ordinal,
-                            status: turn.status,
-                            generation,
-                        },
-                    );
-                }
-                ServerEvent::TurnCompleted { turn } => {
-                    active.remove(&turn.turn_id);
-                }
-                ServerEvent::TurnUpdated { turn } => {
-                    if support::is_active(turn.status) {
+        let mut ended_turns = Vec::new();
+        let mut clear_all = false;
+        {
+            let mut active = self
+                .active_turns
+                .lock()
+                .unwrap_or_else(|error| error.into_inner());
+            for (_, event) in events {
+                match event {
+                    ServerEvent::TurnStarted { turn } => {
                         let generation =
                             active.get(&turn.turn_id).map_or(0, |meta| meta.generation);
                         active.insert(
@@ -2040,20 +2090,53 @@ impl Actor {
                                 ordinal: turn.ordinal,
                                 status: turn.status,
                                 generation,
+                                provider: turn.provider.clone(),
                             },
                         );
-                    } else {
-                        active.remove(&turn.turn_id);
                     }
+                    ServerEvent::TurnCompleted { turn } => {
+                        active.remove(&turn.turn_id);
+                        ended_turns.push(turn.turn_id.clone());
+                    }
+                    ServerEvent::TurnUpdated { turn } => {
+                        if support::is_active(turn.status) {
+                            let generation =
+                                active.get(&turn.turn_id).map_or(0, |meta| meta.generation);
+                            active.insert(
+                                turn.turn_id.clone(),
+                                ActiveTurnMeta {
+                                    thread_id: turn.thread_id.clone(),
+                                    ordinal: turn.ordinal,
+                                    status: turn.status,
+                                    generation,
+                                    provider: turn.provider.clone(),
+                                },
+                            );
+                        } else {
+                            active.remove(&turn.turn_id);
+                            ended_turns.push(turn.turn_id.clone());
+                        }
+                    }
+                    ServerEvent::ThreadDeleted { thread_id } => {
+                        active.retain(|_, meta| &meta.thread_id != thread_id);
+                    }
+                    ServerEvent::ProjectDeleted { .. } => {
+                        active.clear();
+                        clear_all = true;
+                    }
+                    _ => {}
                 }
-                ServerEvent::ThreadDeleted { thread_id } => {
-                    active.retain(|_, meta| &meta.thread_id != thread_id);
-                }
-                ServerEvent::ProjectDeleted { .. } => {
-                    active.clear();
-                }
-                _ => {}
             }
+        }
+        for turn_id in ended_turns {
+            self.clear_background_state_for_turn(&turn_id);
+        }
+        if clear_all {
+            self.clear_all_pending_background_jobs();
+            self.provider_managed_tasks
+                .lock()
+                .unwrap_or_else(|error| error.into_inner())
+                .clear();
         }
     }
 
@@ -2069,6 +2152,7 @@ impl Actor {
                 ordinal: turn.ordinal,
                 status: turn.status,
                 generation,
+                provider: turn.provider.clone(),
             },
         );
     }

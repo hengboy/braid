@@ -77,7 +77,8 @@ pub(crate) const SUBAGENT_ITEM_COLUMNS: &str = "item_id, ordinal, sequence, kind
 /// [`background_task_from_row`] reads them.
 pub(crate) const BACKGROUND_TASK_COLUMNS: &str = "task_id, thread_id, turn_id, turn_ordinal, \
      kind, source, status, title, badge, command, cwd, output_preview, output_blob_sha256, \
-     output_truncated, exit_code, returned_to_session, started_at, finished_at, updated_at";
+     output_truncated, exit_code, returned_to_session, can_cancel, started_at, finished_at, \
+     updated_at";
 
 /// Selected columns of a persisted checkpoint, in the order [`checkpoint_from_row`] reads them.
 pub(crate) const CHECKPOINT_COLUMNS: &str = "checkpoint_id, thread_id, turn_id, kind, git_ref, \
@@ -2320,8 +2321,8 @@ impl Storage {
             "INSERT OR REPLACE INTO proj_background_tasks \
              (task_id, thread_id, turn_id, turn_ordinal, kind, source, status, title, badge, \
               command, cwd, output_preview, output_blob_sha256, output_truncated, exit_code, \
-              returned_to_session, started_at, finished_at, updated_at) \
-             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+              returned_to_session, can_cancel, started_at, finished_at, updated_at) \
+             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
         )
         .bind(&task.task_id)
         .bind(&task.thread_id)
@@ -2339,6 +2340,7 @@ impl Storage {
         .bind(i64::from(task.output_truncated))
         .bind(task.exit_code)
         .bind(i64::from(task.returned_to_session))
+        .bind(i64::from(task.can_cancel))
         .bind(task.started_at)
         .bind(task.finished_at)
         .bind(task.updated_at)
@@ -2433,6 +2435,7 @@ impl Storage {
         for row in rows.iter() {
             let mut task = background_task_from_row(row)?;
             task.status = status;
+            task.can_cancel = false;
             task.finished_at = Some(task.finished_at.unwrap_or(now));
             task.updated_at = now;
             Self::upsert_background_task_in_tx(transaction, &task).await?;
@@ -3603,6 +3606,7 @@ pub(crate) fn background_task_from_row(
         output_truncated: row.try_get::<i64, _>("output_truncated")? != 0,
         exit_code: row.try_get("exit_code")?,
         returned_to_session: row.try_get::<i64, _>("returned_to_session")? != 0,
+        can_cancel: row.try_get::<i64, _>("can_cancel")? != 0,
         started_at: row.try_get("started_at")?,
         finished_at: row.try_get("finished_at")?,
         updated_at: row.try_get("updated_at")?,

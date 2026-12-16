@@ -1921,13 +1921,15 @@ async fn ws_background_task_subscribe_carries_snapshot_and_live_update() {
                     status: BackgroundTaskStatus::Completed,
                 },
             ],
-            inter_event_delay: Some(Duration::from_secs(5)),
+            // The running frame is held until the five second admission timer promotes it,
+            // so the completion must arrive after that promotion to be a live update.
+            inter_event_delay: Some(Duration::from_secs(6)),
             ..Default::default()
         },
     )
     .await;
     submit_message(&r.runtime, &r.thread_id, "run the checks").await;
-    let persisted = tokio::time::timeout(Duration::from_secs(5), async {
+    let persisted = tokio::time::timeout(Duration::from_secs(8), async {
         loop {
             let tasks = r
                 .storage

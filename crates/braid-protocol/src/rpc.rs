@@ -302,6 +302,11 @@ pub enum Command {
         thread_id: String,
         subagent_id: String,
     },
+    /// Cancel one running background task without affecting its turn or other tasks.
+    BackgroundTaskCancel {
+        thread_id: String,
+        task_id: String,
+    },
     /// Forward-compatibility fallback for methods introduced by a newer client.
     #[default]
     Unknown,
@@ -342,6 +347,7 @@ const KNOWN_COMMAND_METHODS: &[&str] = &[
     "subagent_history",
     "subagent_steer",
     "subagent_cancel",
+    "background_task_cancel",
 ];
 
 /// Decodable mirror of the known [`Command`] variants.
@@ -474,6 +480,10 @@ enum KnownCommand {
     SubagentCancel {
         thread_id: String,
         subagent_id: String,
+    },
+    BackgroundTaskCancel {
+        thread_id: String,
+        task_id: String,
     },
 }
 
@@ -638,6 +648,9 @@ impl From<KnownCommand> for Command {
                 thread_id,
                 subagent_id,
             },
+            KnownCommand::BackgroundTaskCancel { thread_id, task_id } => {
+                Self::BackgroundTaskCancel { thread_id, task_id }
+            }
         }
     }
 }

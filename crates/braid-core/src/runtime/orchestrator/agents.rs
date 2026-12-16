@@ -12,11 +12,28 @@ pub(super) struct ProviderJobUpdate {
     status: BackgroundTaskStatus,
 }
 
+/// The descriptive fields of a provider job kept while it awaits admission.
+struct ProviderJobDraft {
+    job_id: String,
+    title: Option<String>,
+    command: Option<String>,
+    output_preview: Option<String>,
+}
+
+/// Turn identity and provider carried by one tool event into task projection.
+pub(super) struct ToolTurnScope<'a> {
+    thread_id: &'a str,
+    turn_id: &'a str,
+    turn_ordinal: Option<i64>,
+    provider: &'a str,
+}
+
 /// Target identifiers of one tool call projected as a background task.
 struct ToolTaskScope<'a> {
     thread_id: &'a str,
     turn_id: &'a str,
     turn_ordinal: Option<i64>,
+    provider: &'a str,
     tool_call_id: &'a str,
 }
 
@@ -100,9 +117,12 @@ impl Actor {
                 input,
             } => {
                 self.agent_tool_input(
-                    &thread_id,
-                    &turn_id,
-                    Some(turn.ordinal),
+                    ToolTurnScope {
+                        thread_id: &thread_id,
+                        turn_id: &turn_id,
+                        turn_ordinal: Some(turn.ordinal),
+                        provider: &turn.provider,
+                    },
                     tool_call_id,
                     input,
                     now,
@@ -114,9 +134,12 @@ impl Actor {
                 chunk,
             } => {
                 self.agent_tool_output(
-                    &thread_id,
-                    &turn_id,
-                    Some(turn.ordinal),
+                    ToolTurnScope {
+                        thread_id: &thread_id,
+                        turn_id: &turn_id,
+                        turn_ordinal: Some(turn.ordinal),
+                        provider: &turn.provider,
+                    },
                     tool_call_id,
                     chunk,
                     now,
@@ -137,9 +160,12 @@ impl Actor {
                     metadata,
                 };
                 self.agent_tool_completed(
-                    &thread_id,
-                    &turn_id,
-                    Some(turn.ordinal),
+                    ToolTurnScope {
+                        thread_id: &thread_id,
+                        turn_id: &turn_id,
+                        turn_ordinal: Some(turn.ordinal),
+                        provider: &turn.provider,
+                    },
                     tool_call_id,
                     completion,
                     now,
@@ -297,9 +323,12 @@ impl Actor {
                 chunk,
             } => {
                 self.agent_tool_output(
-                    &meta.thread_id,
-                    turn_id,
-                    Some(meta.ordinal),
+                    ToolTurnScope {
+                        thread_id: &meta.thread_id,
+                        turn_id,
+                        turn_ordinal: Some(meta.ordinal),
+                        provider: &meta.provider,
+                    },
                     tool_call_id,
                     chunk,
                     now,
@@ -324,11 +353,12 @@ impl Actor {
             return Ok(Some(meta));
         }
         crate::metrics::global().record_delta_sql_query();
-        let row =
-            sqlx::query("SELECT thread_id, status, ordinal FROM proj_turns WHERE turn_id = ?")
-                .bind(turn_id)
-                .fetch_optional(self.storage.read_pool())
-                .await?;
+        let row = sqlx::query(
+            "SELECT thread_id, status, ordinal, provider FROM proj_turns WHERE turn_id = ?",
+        )
+        .bind(turn_id)
+        .fetch_optional(self.storage.read_pool())
+        .await?;
         let Some(row) = row else {
             return Ok(None);
         };
@@ -337,6 +367,7 @@ impl Actor {
             ordinal: row.try_get("ordinal")?,
             status: crate::runtime::parse_turn_status(&row.try_get::<String, _>("status")?),
             generation: 0,
+            provider: row.try_get("provider")?,
         }))
     }
     pub(super) async fn agent_turn_started(
@@ -525,6 +556,7 @@ impl Actor {
                     thread_id,
                     turn_id,
                     turn_ordinal,
+                    provider: &turn.provider,
                     tool_call_id: &progress.tool_call_id,
                 },
                 ToolTaskProjection {
@@ -556,13 +588,17 @@ impl Actor {
     }
     pub(super) async fn agent_tool_input(
         &self,
-        thread_id: &str,
-        turn_id: &str,
-        turn_ordinal: Option<i64>,
+        scope: ToolTurnScope<'_>,
         tool_call_id: String,
         input: Value,
         now: i64,
     ) -> Result<(), CoreError> {
+        let ToolTurnScope {
+            thread_id,
+            turn_id,
+            turn_ordinal,
+            provider,
+        } = scope;
         let Some(buffer) = self.bus.buffer_for(thread_id) else {
             return Ok(());
         };
@@ -582,6 +618,7 @@ impl Actor {
                     thread_id,
                     turn_id,
                     turn_ordinal,
+                    provider,
                     tool_call_id: &progress.tool_call_id,
                 },
                 ToolTaskProjection {
@@ -613,13 +650,17 @@ impl Actor {
     }
     pub(super) async fn agent_tool_output(
         &self,
-        thread_id: &str,
-        turn_id: &str,
-        turn_ordinal: Option<i64>,
+        scope: ToolTurnScope<'_>,
         tool_call_id: String,
         chunk: String,
         now: i64,
     ) -> Result<(), CoreError> {
+        let ToolTurnScope {
+            thread_id,
+            turn_id,
+            turn_ordinal,
+            provider,
+        } = scope;
         let Some(buffer) = self.bus.buffer_for(thread_id) else {
             return Ok(());
         };
@@ -650,6 +691,7 @@ impl Actor {
                             thread_id,
                             turn_id,
                             turn_ordinal,
+                            provider,
                             tool_call_id: &progress.tool_call_id,
                         },
                         ToolTaskProjection {
@@ -680,13 +722,17 @@ impl Actor {
     }
     pub(super) async fn agent_tool_completed(
         &self,
-        thread_id: &str,
-        turn_id: &str,
-        turn_ordinal: Option<i64>,
+        scope: ToolTurnScope<'_>,
         tool_call_id: String,
         completion: ToolCompletion,
         now: i64,
     ) -> Result<(), CoreError> {
+        let ToolTurnScope {
+            thread_id,
+            turn_id,
+            turn_ordinal,
+            provider,
+        } = scope;
         let ToolCompletion {
             status,
             output_preview,
@@ -784,6 +830,7 @@ impl Actor {
                     thread_id,
                     turn_id,
                     turn_ordinal,
+                    provider,
                     tool_call_id: &progress.tool_call_id,
                 },
                 ToolTaskProjection {
@@ -1303,6 +1350,16 @@ impl Actor {
             now,
         )
         .await?;
+        // No background task stays stoppable after its turn completed: without a supervised run
+        // the provider can no longer be asked to cancel it, so a running row is closed with the
+        // turn that owned it.
+        let closed_tasks = Storage::close_running_background_tasks_for_turn_in_tx(
+            &mut transaction,
+            &turn_id,
+            BackgroundTaskStatus::Cancelled,
+            now,
+        )
+        .await?;
         let mut events = vec![(
             "turn_completed",
             ServerEvent::TurnCompleted { turn: completed },
@@ -1322,6 +1379,12 @@ impl Actor {
                     thread_id: run.thread_id.clone(),
                     run,
                 },
+            ));
+        }
+        for task in closed_tasks {
+            events.push((
+                "background_task_updated",
+                ServerEvent::BackgroundTaskUpdated { task },
             ));
         }
         let mut actions = Vec::new();
@@ -1450,6 +1513,7 @@ impl Actor {
         self.finalize(transaction, &thread_id, &events, None, now)
             .await?;
         self.clear_thread_tool_progress_updates(&thread_id);
+        self.clear_background_state_for_turn(&turn_id);
         self.bus.remove_buffer(&thread_id);
         self.execute(actions).await;
         Ok(())
@@ -1684,6 +1748,7 @@ impl Actor {
         }
         self.finalize(transaction, &thread_id, &events, None, now)
             .await?;
+        self.clear_background_state_for_turn(&turn_id);
         if let Some(cleanup) = removed {
             self.publish_notices(cleanup.notices).await;
             self.execute(cleanup.actions).await;
@@ -1844,6 +1909,7 @@ impl Actor {
         }
         self.finalize(transaction, &thread_id, &events, None, now)
             .await?;
+        self.clear_background_state_for_turn(&turn_id);
         self.release_terminal_state(TerminalCleanup {
             thread_id,
             cancelled_approvals: approvals,
@@ -1853,7 +1919,10 @@ impl Actor {
     /// Project one provider-reported background job onto a `provider_job` task.
     ///
     /// A job that reports a status other than `Running` reaches a terminal status on the same
-    /// commit, so a subscriber never observes a live job under a finished turn.
+    /// commit, so a subscriber never observes a live job under a finished turn. A job without an
+    /// existing row is admitted only after [`background_tasks::PROVIDER_JOB_ADMISSION_MS`]: a
+    /// running job stays an in-memory candidate until its promotion timer fires, a short completion
+    /// or cancellation leaves no row, and a failure is always kept.
     pub(super) async fn agent_background_job_updated(
         &self,
         turn: &Turn,
@@ -1867,12 +1936,198 @@ impl Actor {
             output_preview,
             status,
         } = update;
-        let running = status == BackgroundTaskStatus::Running;
         let thread_id = turn.thread_id.clone();
-        let mut transaction = self.storage.begin_write().await?;
-        let existing = Storage::get_background_task_in_tx(&mut transaction, &job_id).await?;
-        let workspace_cwd = if existing.as_ref().is_none_or(|task| task.cwd.is_none()) {
-            self.background_workspace_cwd(&thread_id).await
+        let provider = turn.provider.clone();
+        let existing = self.storage.get_background_task(&job_id).await?;
+        let elapsed_ms = self
+            .pending_background_job(&job_id)
+            .map_or(0, |candidate| now.saturating_sub(candidate.started_at));
+        match background_tasks::provider_job_admission(existing.is_some(), elapsed_ms, status) {
+            background_tasks::ProviderJobAdmission::UpdateExisting => {
+                let existing = existing.ok_or(CoreError::Internal(
+                    "existing background task vanished".to_owned(),
+                ))?;
+                self.update_existing_background_job(existing, turn, status, output_preview, now)
+                    .await
+            }
+            background_tasks::ProviderJobAdmission::KeepPending => {
+                self.keep_pending_background_job(
+                    turn,
+                    &provider,
+                    ProviderJobDraft {
+                        job_id,
+                        title,
+                        command,
+                        output_preview,
+                    },
+                    now,
+                )
+                .await
+            }
+            background_tasks::ProviderJobAdmission::PersistTerminal => {
+                let candidate = self.take_pending_background_job(&job_id);
+                let started_at = candidate
+                    .as_ref()
+                    .map_or(now, |candidate| candidate.started_at);
+                let candidate_title = candidate.as_ref().map(|candidate| candidate.title.clone());
+                let bounded_preview = match output_preview {
+                    Some(preview) => {
+                        let (bounded, cut) = background_tasks::bounded_output(&preview);
+                        (Some(bounded), cut)
+                    }
+                    None => (
+                        candidate
+                            .as_ref()
+                            .and_then(|candidate| candidate.output_preview.clone()),
+                        false,
+                    ),
+                };
+                let title = if title.is_none() && command.is_none() {
+                    candidate_title.unwrap_or_else(|| background_tasks::job_title(None, None))
+                } else {
+                    background_tasks::job_title(title.as_deref(), command.as_deref())
+                };
+                let command = command
+                    .map(|command| background_tasks::bounded_command(&command).0)
+                    .or_else(|| {
+                        candidate
+                            .as_ref()
+                            .and_then(|candidate| candidate.command.clone())
+                    });
+                let cwd = match candidate
+                    .as_ref()
+                    .and_then(|candidate| candidate.cwd.clone())
+                {
+                    Some(cwd) => Some(cwd),
+                    None => self.background_workspace_cwd(&thread_id).await,
+                };
+                let mut task = BackgroundTaskSummary {
+                    task_id: job_id,
+                    thread_id: thread_id.clone(),
+                    turn_id: turn.turn_id.clone(),
+                    turn_ordinal: Some(turn.ordinal),
+                    kind: BackgroundTaskKind::ProviderJob,
+                    source: BackgroundTaskSource::ProviderJob,
+                    status,
+                    title,
+                    badge: Some("Background".to_owned()),
+                    command,
+                    cwd,
+                    output_preview: bounded_preview.0,
+                    output_blob_sha256: None,
+                    output_truncated: bounded_preview.1
+                        || candidate
+                            .as_ref()
+                            .is_some_and(|candidate| candidate.output_truncated),
+                    exit_code: None,
+                    returned_to_session: true,
+                    can_cancel: false,
+                    started_at,
+                    finished_at: Some(now),
+                    updated_at: now,
+                };
+                task.can_cancel = self.can_cancel_background_task(&provider, &task);
+                let mut transaction = self.storage.begin_write().await?;
+                Storage::upsert_background_task_in_tx(&mut transaction, &task).await?;
+                self.finalize(
+                    transaction,
+                    &thread_id,
+                    &[(
+                        "background_task_updated",
+                        ServerEvent::BackgroundTaskUpdated { task },
+                    )],
+                    None,
+                    now,
+                )
+                .await
+            }
+            background_tasks::ProviderJobAdmission::Drop => {
+                self.take_pending_background_job(&job_id);
+                Ok(())
+            }
+        }
+    }
+
+    /// Keep a running provider job as an in-memory candidate until admission.
+    async fn keep_pending_background_job(
+        &self,
+        turn: &Turn,
+        provider: &str,
+        job: ProviderJobDraft,
+        now: i64,
+    ) -> Result<(), CoreError> {
+        let ProviderJobDraft {
+            job_id,
+            title,
+            command,
+            output_preview,
+        } = job;
+        let thread_id = turn.thread_id.clone();
+        let (bounded_preview, preview_cut) = match output_preview {
+            Some(preview) => {
+                let (bounded, cut) = background_tasks::bounded_output(&preview);
+                (Some(bounded), cut)
+            }
+            None => (None, false),
+        };
+        if let Some(mut candidate) = self.pending_background_job(&job_id) {
+            if let Some(preview) = bounded_preview {
+                candidate.output_preview = Some(preview);
+            }
+            candidate.output_truncated |= preview_cut;
+            if title.is_some() || command.is_some() {
+                candidate.title = background_tasks::job_title(title.as_deref(), command.as_deref());
+            }
+            if let Some(command) = command {
+                candidate.command = Some(background_tasks::bounded_command(&command).0);
+            }
+            if candidate.cwd.is_none() {
+                candidate.cwd = self.background_workspace_cwd(&thread_id).await;
+            }
+            candidate.updated_at = now;
+            self.store_pending_background_job(candidate);
+            return Ok(());
+        }
+        let title = background_tasks::job_title(title.as_deref(), command.as_deref());
+        let command = command.map(|command| background_tasks::bounded_command(&command).0);
+        let cwd = self.background_workspace_cwd(&thread_id).await;
+        let timer = self.arm_background_job_timer(
+            &job_id,
+            Duration::from_millis(background_tasks::PROVIDER_JOB_ADMISSION_MS as u64),
+        );
+        self.store_pending_background_job(PendingBackgroundJob {
+            job_id,
+            thread_id,
+            turn_id: turn.turn_id.clone(),
+            turn_ordinal: Some(turn.ordinal),
+            provider: provider.to_owned(),
+            title,
+            badge: Some("Background".to_owned()),
+            command,
+            cwd,
+            output_preview: bounded_preview,
+            output_truncated: preview_cut,
+            started_at: now,
+            updated_at: now,
+            timer,
+        });
+        Ok(())
+    }
+
+    /// Update an existing task row from a provider job frame, preserving its projected identity.
+    async fn update_existing_background_job(
+        &self,
+        existing: BackgroundTaskSummary,
+        turn: &Turn,
+        status: BackgroundTaskStatus,
+        output_preview: Option<String>,
+        now: i64,
+    ) -> Result<(), CoreError> {
+        let thread_id = turn.thread_id.as_str();
+        let provider = turn.provider.as_str();
+        self.take_pending_background_job(&existing.task_id);
+        let workspace_cwd = if existing.cwd.is_none() {
+            self.background_workspace_cwd(thread_id).await
         } else {
             None
         };
@@ -1881,58 +2136,111 @@ impl Actor {
                 let (bounded, cut) = background_tasks::bounded_output(&preview);
                 (Some(bounded), cut)
             }
-            None => (
-                existing
-                    .as_ref()
-                    .and_then(|task| task.output_preview.clone()),
-                false,
-            ),
+            None => (None, false),
         };
-        let title = if title.is_none() && command.is_none() {
-            existing
-                .as_ref()
-                .map(|task| task.title.clone())
-                .unwrap_or_else(|| background_tasks::job_title(None, None))
+        let mut task = existing;
+        // A cancelled task keeps its outcome even if a provider frame arrives late.
+        if task.status != BackgroundTaskStatus::Cancelled {
+            task.status = status;
+        }
+        if let Some(preview) = preview {
+            task.output_preview = Some(preview);
+        }
+        task.output_truncated |= preview_cut;
+        if task.cwd.is_none() {
+            task.cwd = workspace_cwd;
+        }
+        task.updated_at = now;
+        if task.status == BackgroundTaskStatus::Running {
+            task.finished_at = None;
         } else {
-            background_tasks::job_title(title.as_deref(), command.as_deref())
+            task.finished_at = task.finished_at.or(Some(now));
+            task.returned_to_session = true;
+        }
+        task.can_cancel = self.can_cancel_background_task(provider, &task);
+        let task_id = task.task_id.clone();
+        let running = task.status == BackgroundTaskStatus::Running;
+        let mut transaction = self.storage.begin_write().await?;
+        Storage::upsert_background_task_in_tx(&mut transaction, &task).await?;
+        self.finalize(
+            transaction,
+            thread_id,
+            &[(
+                "background_task_updated",
+                ServerEvent::BackgroundTaskUpdated { task },
+            )],
+            None,
+            now,
+        )
+        .await?;
+        if running {
+            self.mark_provider_managed_background_task(&task_id, &turn.turn_id);
+        } else {
+            self.clear_provider_managed_background_task(&task_id);
+        }
+        Ok(())
+    }
+
+    /// Admit one pending provider job after its admission timer fires.
+    pub(super) async fn promote_background_job(&self, job_id: String) -> Result<(), CoreError> {
+        let Some(mut candidate) = self.pending_background_job(&job_id) else {
+            return Ok(());
         };
-        let command = command
-            .map(|command| background_tasks::bounded_command(&command).0)
-            .or_else(|| existing.as_ref().and_then(|task| task.command.clone()));
-        let task = BackgroundTaskSummary {
-            task_id: job_id,
-            thread_id: thread_id.clone(),
-            turn_id: turn.turn_id.clone(),
-            turn_ordinal: Some(turn.ordinal),
+        let turn_active = {
+            let active = self
+                .active_turns
+                .lock()
+                .unwrap_or_else(|error| error.into_inner());
+            active.get(&candidate.turn_id).is_some_and(|meta| {
+                meta.thread_id == candidate.thread_id && !is_terminal(meta.status)
+            })
+        };
+        if !turn_active {
+            self.take_pending_background_job(&job_id);
+            return Ok(());
+        }
+        if let Some(taken) = self.take_pending_background_job(&job_id) {
+            candidate = taken;
+        }
+        // A tool frame that created the row while the candidate was pending owns the projection.
+        if self
+            .storage
+            .get_background_task(&candidate.job_id)
+            .await?
+            .is_some()
+        {
+            return Ok(());
+        }
+        let now = crate::now_ms();
+        let provider = candidate.provider.clone();
+        let thread_id = candidate.thread_id.clone();
+        let mut task = BackgroundTaskSummary {
+            task_id: candidate.job_id,
+            thread_id,
+            turn_id: candidate.turn_id,
+            turn_ordinal: candidate.turn_ordinal,
             kind: BackgroundTaskKind::ProviderJob,
             source: BackgroundTaskSource::ProviderJob,
-            status,
-            title,
-            badge: Some("Background".to_owned()),
-            command,
-            cwd: existing
-                .as_ref()
-                .and_then(|task| task.cwd.clone())
-                .or(workspace_cwd),
-            output_preview: preview,
-            output_blob_sha256: existing
-                .as_ref()
-                .and_then(|task| task.output_blob_sha256.clone()),
-            output_truncated: preview_cut
-                || existing.as_ref().is_some_and(|task| task.output_truncated),
+            status: BackgroundTaskStatus::Running,
+            title: candidate.title,
+            badge: candidate.badge,
+            command: candidate.command,
+            cwd: candidate.cwd,
+            output_preview: candidate.output_preview,
+            output_blob_sha256: None,
+            output_truncated: candidate.output_truncated,
             exit_code: None,
-            returned_to_session: !running,
-            started_at: existing.as_ref().map_or(now, |task| task.started_at),
-            finished_at: if running {
-                existing.as_ref().and_then(|task| task.finished_at)
-            } else {
-                existing
-                    .as_ref()
-                    .and_then(|task| task.finished_at)
-                    .or(Some(now))
-            },
+            returned_to_session: false,
+            can_cancel: false,
+            started_at: candidate.started_at,
+            finished_at: None,
             updated_at: now,
         };
+        task.can_cancel = self.can_cancel_background_task(&provider, &task);
+        let thread_id = task.thread_id.clone();
+        let task_id = task.task_id.clone();
+        let turn_id = task.turn_id.clone();
+        let mut transaction = self.storage.begin_write().await?;
         Storage::upsert_background_task_in_tx(&mut transaction, &task).await?;
         self.finalize(
             transaction,
@@ -1944,7 +2252,113 @@ impl Actor {
             None,
             now,
         )
-        .await
+        .await?;
+        self.mark_provider_managed_background_task(&task_id, &turn_id);
+        Ok(())
+    }
+
+    /// Whether the owning provider adapter can cancel this task.
+    fn can_cancel_background_task(&self, provider: &str, task: &BackgroundTaskSummary) -> bool {
+        task.status == BackgroundTaskStatus::Running
+            && self
+                .providers
+                .get(provider)
+                .is_some_and(|adapter| adapter.can_cancel_background_task(task))
+    }
+
+    fn is_provider_managed_background_task(&self, task_id: &str) -> bool {
+        self.provider_managed_tasks
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .contains_key(task_id)
+    }
+
+    fn mark_provider_managed_background_task(&self, task_id: &str, turn_id: &str) {
+        self.provider_managed_tasks
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .insert(task_id.to_owned(), turn_id.to_owned());
+    }
+
+    pub(super) fn clear_provider_managed_background_task(&self, task_id: &str) {
+        self.provider_managed_tasks
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .remove(task_id);
+    }
+
+    fn pending_background_job(&self, job_id: &str) -> Option<PendingBackgroundJob> {
+        self.pending_background_jobs
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .get(job_id)
+            .cloned()
+    }
+
+    fn store_pending_background_job(&self, candidate: PendingBackgroundJob) {
+        self.pending_background_jobs
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .insert(candidate.job_id.clone(), candidate);
+    }
+
+    pub(super) fn take_pending_background_job(&self, job_id: &str) -> Option<PendingBackgroundJob> {
+        let candidate = self
+            .pending_background_jobs
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .remove(job_id);
+        if let Some(candidate) = &candidate {
+            candidate.timer.abort();
+        }
+        candidate
+    }
+
+    pub(super) fn clear_all_pending_background_jobs(&self) {
+        let drained: Vec<PendingBackgroundJob> = {
+            let mut pending = self
+                .pending_background_jobs
+                .lock()
+                .unwrap_or_else(|error| error.into_inner());
+            pending.drain().map(|(_, candidate)| candidate).collect()
+        };
+        for candidate in drained {
+            candidate.timer.abort();
+        }
+    }
+
+    /// Release all in-memory background task supervision owned by a turn that ended.
+    pub(super) fn clear_background_state_for_turn(&self, turn_id: &str) {
+        {
+            let mut pending = self
+                .pending_background_jobs
+                .lock()
+                .unwrap_or_else(|error| error.into_inner());
+            pending.retain(|_, candidate| {
+                if candidate.turn_id == turn_id {
+                    candidate.timer.abort();
+                    false
+                } else {
+                    true
+                }
+            });
+        }
+        self.provider_managed_tasks
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .retain(|_, owner| owner != turn_id);
+    }
+
+    fn arm_background_job_timer(&self, job_id: &str, delay: Duration) -> tokio::task::AbortHandle {
+        let requests = self.requests.clone();
+        let job_id = job_id.to_owned();
+        tokio::spawn(async move {
+            tokio::time::sleep(delay).await;
+            let _ = requests
+                .send(RuntimeRequest::PromoteBackgroundJob { job_id })
+                .await;
+        })
+        .abort_handle()
     }
 
     /// Persist and return the projection of one tool call as a background task.
@@ -1962,6 +2376,7 @@ impl Actor {
             thread_id,
             turn_id,
             turn_ordinal,
+            provider,
             tool_call_id,
         } = scope;
         let ToolTaskProjection {
@@ -2001,6 +2416,7 @@ impl Actor {
             output_truncated: false,
             exit_code: None,
             returned_to_session: false,
+            can_cancel: false,
             started_at: progress.started_at.unwrap_or(now),
             finished_at: None,
             updated_at: now,
@@ -2035,14 +2451,25 @@ impl Actor {
             task.output_blob_sha256 = Some(blob);
             task.output_truncated = true;
         }
-        task.status = status;
+        // A task whose lifecycle a provider job owns is not closed by a tool completion frame: the
+        // provider reports its terminal status itself. A task already cancelled stays cancelled.
+        let provider_managed = self.is_provider_managed_background_task(&task.task_id);
+        let preserve_provider_status = provider_managed && terminal;
+        if task.status != BackgroundTaskStatus::Cancelled && !preserve_provider_status {
+            task.status = status;
+        }
         task.updated_at = now;
-        if terminal {
+        if terminal && !preserve_provider_status {
             task.finished_at = Some(task.finished_at.unwrap_or(now));
             task.returned_to_session = true;
             task.exit_code = progress.exit_code.or(task.exit_code);
         }
+        task.can_cancel = self.can_cancel_background_task(provider, &task);
         Storage::upsert_background_task_in_tx(transaction, &task).await?;
+        self.take_pending_background_job(&task.task_id);
+        if task.status != BackgroundTaskStatus::Running {
+            self.clear_provider_managed_background_task(&task.task_id);
+        }
         self.mark_background_task_update(&task.task_id, now, terminal);
         Ok(Some(task))
     }

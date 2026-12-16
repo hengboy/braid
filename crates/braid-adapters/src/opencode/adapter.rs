@@ -28,8 +28,9 @@ use braid_core::ports::{
 };
 use braid_core::redaction::redact;
 use braid_protocol::domain::{
-    ApprovalDecision, ApprovalKind, ApprovalRequest, BackgroundTaskStatus, PermissionMode,
-    SubagentCapabilities, SubagentItemKind, SubagentStatus, TurnUsage,
+    ApprovalDecision, ApprovalKind, ApprovalRequest, BackgroundTaskSource, BackgroundTaskStatus,
+    BackgroundTaskSummary, PermissionMode, SubagentCapabilities, SubagentItemKind, SubagentStatus,
+    TurnUsage,
 };
 use braid_protocol::host::{
     ModelDescriptor, ProviderCapabilities, ProviderHealth, ProviderHealthStatus,
@@ -91,6 +92,12 @@ const TITLE_TIMEOUT: Duration = Duration::from_secs(2);
 
 /// Longest time one best-effort session interrupt may spend before cancel moves on.
 const INTERRUPT_TIMEOUT: Duration = Duration::from_secs(3);
+
+/// Longest time one background-job cancel may spend before the command reports failure.
+///
+/// The runtime rejects `background_task_cancel` when this call fails, so the budget stays short: a
+/// provider that never answers must not leave the task's stop pending indefinitely.
+const JOB_CANCEL_TIMEOUT: Duration = Duration::from_secs(3);
 
 /// Longest time discovery keeps polling a model catalog the server still reports as empty.
 const CATALOG_TIMEOUT: Duration = Duration::from_secs(4);
@@ -2069,6 +2076,50 @@ impl ProviderAdapter for OpenCodeAdapter {
         Ok(())
     }
 
+    /// Only a provider-native background job has a per-task stop in OpenCode.
+    ///
+    /// The job id is the task id, so a tool-derived task — even one reported through the same job
+    /// stream — has no endpoint of its own and keeps the stop affordance hidden.
+    fn can_cancel_background_task(&self, task: &BackgroundTaskSummary) -> bool {
+        task.status == BackgroundTaskStatus::Running
+            && task.source == BackgroundTaskSource::ProviderJob
+    }
+
+    async fn cancel_background_task(
+        &self,
+        handle: &TurnHandle,
+        task_id: &str,
+    ) -> Result<(), AdapterError> {
+        let runtime = self
+            .turns
+            .get(&handle.turn_id)
+            .ok_or_else(|| AdapterError::Internal(format!("unknown turn {}", handle.turn_id)))?;
+        let path = format!(
+            "/api/experimental/job/{}/cancel",
+            encode_path_segment(task_id)
+        );
+        // The provider owns the job's final state and publishes an `experimental.job.updated`
+        // frame after accepting this request, so a success only reports that the cancel was
+        // accepted and never waits for that frame.
+        let cancelled = tokio::time::timeout(
+            JOB_CANCEL_TIMEOUT,
+            self.call(
+                &runtime.endpoint,
+                reqwest::Method::POST,
+                &path,
+                None,
+                "cancel background job",
+            ),
+        )
+        .await;
+        match cancelled {
+            Ok(result) => result.map(|_| ()),
+            Err(_) => Err(AdapterError::Io(format!(
+                "opencode cancel background job {task_id} timed out"
+            ))),
+        }
+    }
+
     async fn respond_approval(
         &self,
         handle: &TurnHandle,
@@ -3025,6 +3076,22 @@ fn fallback_model() -> ModelDescriptor {
         reasoning_efforts: vec!["low".to_owned(), "medium".to_owned(), "high".to_owned()],
         default_reasoning_effort: Some("medium".to_owned()),
     }
+}
+
+/// Percent-encodes one provider-supplied identifier for use as a single URL path segment.
+///
+/// Only the unreserved set stays literal, so an id carrying a separator or reserved character can
+/// never change the shape of the request path.
+fn encode_path_segment(segment: &str) -> String {
+    let mut encoded = String::with_capacity(segment.len());
+    for byte in segment.as_bytes() {
+        if byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'.' | b'_' | b'~') {
+            encoded.push(*byte as char);
+        } else {
+            encoded.push_str(&format!("%{byte:02X}"));
+        }
+    }
+    encoded
 }
 
 /// Resolves the provider session a reply belongs to, preferring the live turn's own session.

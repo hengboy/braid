@@ -965,6 +965,7 @@ function backgroundTaskSummary(
     output_truncated: false,
     exit_code: null,
     returned_to_session: false,
+    can_cancel: false,
     started_at: 1_000,
     finished_at: null,
     updated_at: 1_000,
