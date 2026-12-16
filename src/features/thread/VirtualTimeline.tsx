@@ -132,6 +132,14 @@ const FOLLOW_END_THRESHOLD = 4;
 /** Distance from the top of the timeline that requests the older page. */
 const LOAD_OLDER_TOP_THRESHOLD = 120;
 
+/**
+ * Where the reader left one conversation: pinned to the newest output, or an
+ * exact virtual-list offset they scrolled to.
+ */
+type TimelineScrollMemory =
+  | { kind: "end" }
+  | { kind: "offset"; offset: number };
+
 /** Stable defaults so omitted slices keep referential identity across renders. */
 const EMPTY_APPROVALS: Approval[] = [];
 const EMPTY_ATTACHMENTS: AttachmentInfo[] = [];
@@ -891,24 +899,78 @@ export function VirtualTimeline({
   };
 
   /**
-   * Reveals the newest row once per scroll target — a thread switch or an
-   * accepted send. This is the only place the component asks for the bottom;
-   * every later follow decision belongs to the virtualizer's own scroll state,
-   * so a render arriving while the reader scrolled up cannot move the viewport.
-   * The reveal glides through the virtualizer's smooth scroll machine so
-   * switching conversations lands on the latest output with a transition
-   * instead of snapping to the bottom. The ref deduplicates the effect when
-   * rows hydrate or a new turn lands on a target that was already revealed.
+   * Reveals the newest row on a first visit to a thread or an accepted send,
+   * and restores where the reader left a thread they already visited. Each
+   * conversation keeps its own anchor because the reveal would otherwise
+   * replay — and throw the reader back to the bottom — every time A→B→A
+   * changes the reveal target. A restore lands instantly, without the smooth
+   * glide, since the reader already knows what that conversation looks like.
+   * The reveal ref deduplicates the effect when rows hydrate or a new turn
+   * lands on a target that was already revealed.
    */
   const revealKey = `${threadId ?? ""}:${scrollToBottomRequest}`;
   const lastRevealKeyRef = useRef<string | null>(null);
+  const restoredThreadRef = useRef<string | null>(null);
+  const scrollMemoriesRef = useRef(new Map<string, TimelineScrollMemory>());
   useEffect(() => {
-    if (rows.length === 0 || lastRevealKeyRef.current === revealKey) {
+    if (rows.length === 0) {
+      return;
+    }
+    const key = threadId ?? "";
+    if (restoredThreadRef.current !== key) {
+      restoredThreadRef.current = key;
+      // A glide the previous conversation started can still be animating; it
+      // would fight the restore below and drag the new conversation to an end
+      // its reader never asked for.
+      virtualizer.cancelScroll();
+      const memory = scrollMemoriesRef.current.get(key);
+      if (memory) {
+        lastRevealKeyRef.current = revealKey;
+        if (memory.kind === "end") {
+          virtualizer.scrollToEnd({ behavior: "auto" });
+        } else {
+          virtualizer.scrollToOffset(memory.offset);
+        }
+        return;
+      }
+    }
+    if (lastRevealKeyRef.current === revealKey) {
       return;
     }
     lastRevealKeyRef.current = revealKey;
+    scrollMemoriesRef.current.set(key, { kind: "end" });
     virtualizer.scrollToEnd({ behavior: "smooth" });
-  }, [virtualizer, revealKey, rows.length]);
+  }, [virtualizer, threadId, revealKey, rows.length]);
+
+  /**
+   * Records where the reader leaves each thread so the restore above can put
+   * them back. It only listens once this mount restored the thread, so the
+   * reveal's own scroll is never mistaken for the reader's position, and it
+   * writes the ref-held map alone — a scroll handler that set state would
+   * re-render the conversation on every frame of a drag.
+   */
+  useEffect(() => {
+    const element = scrollRef.current;
+    if (!element) {
+      return;
+    }
+    const key = threadId ?? "";
+    const remember = () => {
+      if (restoredThreadRef.current !== key) {
+        return;
+      }
+      scrollMemoriesRef.current.set(
+        key,
+        virtualizer.isAtEnd(FOLLOW_END_THRESHOLD)
+          ? { kind: "end" }
+          : { kind: "offset", offset: virtualizer.scrollOffset ?? 0 },
+      );
+    };
+    element.addEventListener("scroll", remember, { passive: true });
+    return () => {
+      element.removeEventListener("scroll", remember);
+    };
+  }, [threadId, virtualizer]);
 
   /**
    * Requests the previous page as the reader approaches the top. The

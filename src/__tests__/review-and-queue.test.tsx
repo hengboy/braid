@@ -1490,6 +1490,146 @@ describe("review workbench, queue and attachments", () => {
     }
   });
 
+  it("restores a thread's own position when the reader comes back", () => {
+    const { calls, restore } = stubScrollTo();
+    try {
+      const turns = [
+        turnFixture({
+          turn_id: "memory-1",
+          user_message: { text: "first memory prompt", attachments: [] },
+        }),
+        turnFixture({
+          turn_id: "memory-2",
+          ordinal: 2,
+          created_at: 2,
+          user_message: { text: "second memory prompt", attachments: [] },
+        }),
+      ];
+      const { rerender } = render(
+        <Timeline
+          threadId="thread-a"
+          scrollToBottomRequest={0}
+          turns={turns}
+        />,
+      );
+      const timeline = screen.getByTestId("virtual-timeline-scroll");
+      Object.defineProperty(timeline, "scrollHeight", {
+        configurable: true,
+        value: 1000,
+      });
+      Object.defineProperty(timeline, "clientHeight", {
+        configurable: true,
+        value: 300,
+      });
+
+      timeline.scrollTop = 300;
+      fireEvent.scroll(timeline);
+
+      // A thread visited for the first time still glides to its newest row.
+      rerender(
+        <Timeline
+          threadId="thread-b"
+          scrollToBottomRequest={0}
+          turns={turns}
+        />,
+      );
+      expect(timeline.scrollTop).toBe(700);
+
+      // Coming back must land on where the reader left off, not replay the
+      // reveal and drop them at the bottom of the conversation.
+      calls.length = 0;
+      rerender(
+        <Timeline
+          threadId="thread-a"
+          scrollToBottomRequest={0}
+          turns={turns}
+        />,
+      );
+      expect(timeline.scrollTop).toBe(300);
+      expect(
+        calls.length,
+        "the restore goes through the virtualizer, not a raw scrollTop write",
+      ).toBeGreaterThan(0);
+      expect(
+        calls.at(-1)?.behavior,
+        "a returning thread lands instantly instead of gliding",
+      ).toBe("auto");
+
+      // Rows that later arrive for the same thread never reopen the restore.
+      rerender(
+        <Timeline
+          threadId="thread-a"
+          scrollToBottomRequest={0}
+          turns={turns}
+        />,
+      );
+      expect(timeline.scrollTop).toBe(300);
+    } finally {
+      restore();
+    }
+  });
+
+  it("returns to the bottom instantly when the reader left the thread at the bottom", () => {
+    const { calls, restore } = stubScrollTo();
+    try {
+      const turns = [
+        turnFixture({
+          turn_id: "memory-end-1",
+          user_message: { text: "first end prompt", attachments: [] },
+        }),
+        turnFixture({
+          turn_id: "memory-end-2",
+          ordinal: 2,
+          created_at: 2,
+          user_message: { text: "second end prompt", attachments: [] },
+        }),
+      ];
+      const { rerender } = render(
+        <Timeline
+          threadId="thread-a"
+          scrollToBottomRequest={0}
+          turns={turns}
+        />,
+      );
+      const timeline = screen.getByTestId("virtual-timeline-scroll");
+      Object.defineProperty(timeline, "scrollHeight", {
+        configurable: true,
+        value: 1000,
+      });
+      Object.defineProperty(timeline, "clientHeight", {
+        configurable: true,
+        value: 300,
+      });
+
+      timeline.scrollTop = 700;
+      fireEvent.scroll(timeline);
+
+      rerender(
+        <Timeline
+          threadId="thread-b"
+          scrollToBottomRequest={0}
+          turns={turns}
+        />,
+      );
+      calls.length = 0;
+      rerender(
+        <Timeline
+          threadId="thread-a"
+          scrollToBottomRequest={0}
+          turns={turns}
+        />,
+      );
+
+      expect(timeline.scrollTop).toBe(700);
+      expect(
+        calls.at(-1)?.behavior,
+        "a reader already at the bottom is not glided there twice",
+      ).toBe("auto");
+    } finally {
+      restore();
+    }
+  });
+
   it("rebuilds the scroll range from the selected thread's row heights", () => {
     const original = Object.getOwnPropertyDescriptor(
       HTMLElement.prototype,
