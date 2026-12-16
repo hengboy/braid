@@ -566,6 +566,12 @@ impl Actor {
         outcome.data = data;
 
         if let Some(workspace) = &created_workspace {
+            outcome.notices.push(WorkspaceNotice {
+                workspace_id: workspace.workspace_id.clone(),
+                event: ServerEvent::WorkspaceUpdated {
+                    workspace: workspace.clone(),
+                },
+            });
             if let Some(setup) = setup {
                 apply_prepared_setup_actions(
                     transaction,

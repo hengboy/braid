@@ -35,6 +35,7 @@ import {
   startNoProjectDraft,
   thread,
   useFolderView,
+  workspaceFixture,
 } from "./support/app-flow-harness";
 
 describe("composer model cascade", () => {
@@ -2738,6 +2739,68 @@ describe("per-conversation composer retention", () => {
     client.store.setHostDescriptor(client.hostId, hostDescriptor());
     client.http.listProjects.mockResolvedValue([project()]);
     client.http.listThreads.mockResolvedValue([]);
+    client.http.getProjectRepository.mockResolvedValue({
+      is_repository: true,
+      remote_url: "git@github.com:o/r.git",
+    });
+    // The project starts with only its main checkout. The worktree row the
+    // host persists with `thread_create` is absent from the first projection,
+    // so a stale workspace cache leaves the new thread on an unknown checkout.
+    const mainWorkspace = workspaceFixture({
+      workspace_id: "ws-main",
+      kind: "main",
+      branch_name: "main",
+      worktree_path: "/work/braid",
+      base_branch: null,
+    });
+    const worktreeWorkspace = workspaceFixture({
+      workspace_id: "ws-worktree",
+      kind: "worktree",
+      status: "active",
+      branch_name: "braid/isolated-auth",
+      worktree_path: "/worktrees/braid/braid-isolated-auth",
+      base_branch: "feature/auth",
+    });
+    let worktreeCreated = false;
+    let releaseMessageSubmit: () => void = () => {};
+    const messageSubmitGate = new Promise<void>((resolve) => {
+      releaseMessageSubmit = resolve;
+    });
+    let messageSubmitSettled = false;
+    client.http.listWorkspaces.mockImplementation(async () =>
+      worktreeCreated ? [mainWorkspace, worktreeWorkspace] : [mainWorkspace],
+    );
+    const originalSubmit = client.submit.getMockImplementation() as
+      | SubmitImplementation
+      | undefined;
+    client.submit.mockImplementation(async (command: unknown) => {
+      const record = asRecord(command);
+      if (record?.method === "thread_create") {
+        worktreeCreated = true;
+        const created = thread({
+          thread_id: "thread-worktree",
+          project_id: "proj-1",
+          workspace_id: "ws-worktree",
+          title: "Auth refactor",
+        });
+        client.store.applyEvent(client.hostId, {
+          seq: 99,
+          stream_id: client.hostId,
+          event: { type: "thread_created", thread: created },
+        });
+        return {
+          command_id: String(record.command_id ?? "cmd-1"),
+          status: "accepted",
+          data: created,
+          error: null,
+        };
+      }
+      if (record?.method === "message_submit") {
+        await messageSubmitGate;
+        messageSubmitSettled = true;
+      }
+      return originalSubmit?.(command);
+    });
     renderApp(client);
 
     await screen.findByLabelText("Project");
@@ -2764,6 +2827,9 @@ describe("per-conversation composer retention", () => {
       }),
     );
 
+    await waitFor(() => expect(client.http.listWorkspaces).toHaveBeenCalled());
+    const workspaceReadsBeforeStart =
+      client.http.listWorkspaces.mock.calls.length;
     await user.click(
       screen.getByRole("button", { name: "Start in New Worktree" }),
     );
@@ -2776,6 +2842,18 @@ describe("per-conversation composer retention", () => {
         worktree_base_branch: "feature/auth",
       }),
     );
+
+    // The workspace projection has to refetch for the row the host committed
+    // with the thread; an unrefreshed list keeps the card on an unknown
+    // checkout and hides its Git rows. It refreshes as soon as the create
+    // succeeds, not after the first message is accepted.
+    await waitFor(() =>
+      expect(client.http.listWorkspaces.mock.calls.length).toBeGreaterThan(
+        workspaceReadsBeforeStart,
+      ),
+    );
+    expect(messageSubmitSettled).toBe(false);
+    releaseMessageSubmit();
     await waitFor(() =>
       expect(dispatched(client, "message_submit")).toHaveLength(1),
     );
@@ -2785,6 +2863,25 @@ describe("per-conversation composer retention", () => {
       }),
     );
     await screen.findByRole("heading", { name: "Auth refactor" });
+
+    const panel = await screen.findByTestId("session-context-panel");
+    // The push row only appears once the derived workspace is a real active
+    // checkout with a remote, so the preview read proves the row was repaired.
+    await waitFor(() =>
+      expect(client.http.getPushPreview).toHaveBeenCalledWith("ws-worktree"),
+    );
+    expect(
+      within(panel).getByTestId("session-context-changes"),
+    ).toBeInTheDocument();
+    expect(
+      within(panel).getByTestId("session-context-push"),
+    ).toBeInTheDocument();
+    expect(
+      within(panel).getByTestId("session-context-workspace-kind"),
+    ).toHaveTextContent("Isolated");
+    expect(
+      within(panel).getByTestId("session-context-worktree"),
+    ).toHaveTextContent("From feature/auth (worktree)");
   });
 
   it("moves an empty conversation's typed input into the main-checkout thread", async () => {
