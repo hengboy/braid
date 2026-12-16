@@ -203,6 +203,55 @@ describe("unified delivery card", () => {
     expect(onOpenSubagent).toHaveBeenCalledWith("sa-1");
   });
 
+  it("recognizes plain colon-separated labels with multiline and inline bodies", () => {
+    const plainBlock = [
+      "Status: 已完成",
+      "",
+      "Summary:",
+      "- 改为平滑滚动。",
+      "",
+      "Evidence:",
+      "- `pnpm typecheck` 通过",
+      "",
+      "Open items: 无",
+    ].join("\n");
+    const plainInline = [
+      "Status: 已完成",
+      "",
+      "Summary: 已提交并清理 worktree。",
+      "",
+      "Evidence:",
+      "- `pnpm test` 通过",
+      "",
+      "Open items: 无",
+    ].join("\n");
+    const { container: blockContainer } = render(
+      <VirtualTimeline
+        turns={[makeTurn({ assistant_message: plainBlock })]}
+        workspace={WORKSPACE}
+      />,
+    );
+    const blockReport = blockContainer.querySelector(
+      "[data-completion-report]",
+    );
+    expect(blockReport).not.toBeNull();
+    expect(blockReport?.textContent).toContain("已完成");
+    expect(blockReport?.textContent).toContain("改为平滑滚动。");
+    expect(blockReport?.textContent).toContain("typecheck");
+
+    const { container: inlineContainer } = render(
+      <VirtualTimeline
+        turns={[makeTurn({ assistant_message: plainInline })]}
+        workspace={WORKSPACE}
+      />,
+    );
+    const inlineReport = inlineContainer.querySelector(
+      "[data-completion-report]",
+    );
+    expect(inlineReport).not.toBeNull();
+    expect(inlineReport?.textContent).toContain("已提交并清理 worktree。");
+  });
+
   it("defaults the final turn without edits to the full session scope", () => {
     const first = makeTurn({
       turn_id: "turn-1",

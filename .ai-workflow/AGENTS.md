@@ -15,4 +15,4 @@
 Load one `/worker` playbook on demand (`plan`, `split`, `feature`, `workspace`, `review`, `finish`). Enforce rules with `ai-workflow` CLI checks.
 
 ## Report
-Return four fields: `Status`, `Summary`, `Evidence`, `Open items`.
+Return one Markdown report with four level-2 headings: `## Status`, `## Summary`, `## Evidence`, `## Open items`.
