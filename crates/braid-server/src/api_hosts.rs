@@ -41,7 +41,7 @@ const REDEEMED_DEVICE_NAME: &str = "braid";
 /// Peer path redeeming a one-time pairing code for a device token.
 const PAIR_PATH: &str = "/api/auth/pair";
 /// Upper bound on one pairing redemption, covering connect, request and body read.
-const REDEMPTION_TIMEOUT: Duration = Duration::from_secs(5);
+pub(crate) const REDEMPTION_TIMEOUT: Duration = Duration::from_secs(5);
 /// Largest pairing response body accepted, so a hostile peer cannot stream without bound.
 const MAX_PAIR_RESPONSE_BYTES: usize = 64 * 1024;
 /// Cloud metadata IPv4 endpoints refused on top of the link-local block.
@@ -82,8 +82,13 @@ pub(crate) async fn create_host(
 
     validate_base_url(&base_url).map_err(|_| invalid_base_url())?;
     let credential = credential_from(pairing_code, token)?.ok_or_else(missing_credential)?;
-    let (token, token_id) =
-        resolve_credential(&base_url, credential, &state.pairing_allowed_hosts).await?;
+    let (token, token_id) = resolve_credential(
+        &base_url,
+        credential,
+        &state.pairing_allowed_hosts,
+        state.pairing_redemption_timeout,
+    )
+    .await?;
 
     let summary = registry
         .create(NewRemoteHost {
@@ -128,9 +133,13 @@ pub(crate) async fn update_host(
 
     let summary = match credential {
         Some(credential) => {
-            let (token, token_id) =
-                resolve_credential(&target_base_url, credential, &state.pairing_allowed_hosts)
-                    .await?;
+            let (token, token_id) = resolve_credential(
+                &target_base_url,
+                credential,
+                &state.pairing_allowed_hosts,
+                state.pairing_redemption_timeout,
+            )
+            .await?;
             registry
                 .rotate(
                     &host_id,
@@ -290,11 +299,13 @@ async fn resolve_credential(
     base_url: &str,
     credential: Credential,
     allowed_hosts: &[String],
+    timeout: Duration,
 ) -> Result<(String, Option<String>), ApiError> {
     match credential {
         Credential::Token(token) => Ok((token, None)),
         Credential::PairingCode(pairing_code) => {
-            let paired = redeem_pairing_code(base_url, &pairing_code, allowed_hosts).await?;
+            let paired =
+                redeem_pairing_code(base_url, &pairing_code, allowed_hosts, timeout).await?;
             Ok((paired.token, Some(paired.token_id)))
         }
     }
@@ -319,11 +330,12 @@ async fn redeem_pairing_code(
     base_url: &str,
     pairing_code: &str,
     allowed_hosts: &[String],
+    timeout: Duration,
 ) -> Result<PairResponse, ApiError> {
     validate_base_url(base_url).map_err(|_| invalid_base_url())?;
     let url = pairing_endpoint(base_url)?;
     let pinned = resolve_pairing_target(&url, allowed_hosts).await?;
-    let client = pairing_client(pinned.as_ref()).map_err(|_| redemption_failed())?;
+    let client = pairing_client(pinned.as_ref(), timeout).map_err(|_| redemption_failed())?;
     let response = client
         .post(url)
         .json(&PairRequest {
@@ -342,12 +354,13 @@ async fn redeem_pairing_code(
 /// Build the pairing HTTP client, pinning any validated DNS answers to the peer host.
 fn pairing_client(
     pinned: Option<&(String, Vec<SocketAddr>)>,
+    timeout: Duration,
 ) -> Result<reqwest::Client, reqwest::Error> {
     let mut builder = reqwest::Client::builder()
         .redirect(reqwest::redirect::Policy::none())
         .no_proxy()
-        .timeout(REDEMPTION_TIMEOUT)
-        .connect_timeout(REDEMPTION_TIMEOUT);
+        .timeout(timeout)
+        .connect_timeout(timeout);
     if let Some((host, addrs)) = pinned {
         builder = builder.resolve_to_addrs(host, addrs);
     }
@@ -525,8 +538,8 @@ mod tests {
     use serde_json::{Value, json};
 
     use super::{
-        ApiError, host_allowed, is_blocked_ip, pairing_client, redeem_pairing_code,
-        resolve_pairing_target,
+        ApiError, REDEMPTION_TIMEOUT, host_allowed, is_blocked_ip, pairing_client,
+        redeem_pairing_code, resolve_pairing_target,
     };
 
     async fn error_message(error: ApiError) -> String {
@@ -701,7 +714,7 @@ mod tests {
         ] {
             let result = tokio::time::timeout(
                 Duration::from_secs(2),
-                redeem_pairing_code(base_url, "code", &[]),
+                redeem_pairing_code(base_url, "code", &[], REDEMPTION_TIMEOUT),
             )
             .await
             .expect("blocked target must fail before connecting");
@@ -722,7 +735,8 @@ mod tests {
     async fn loopback_redemption_still_succeeds() {
         let (addr, hits, task) =
             spawn_fixture(FixtureReply::Token(pair_response("tok", "device"))).await;
-        match redeem_pairing_code(&format!("http://{addr}"), "code", &[]).await {
+        match redeem_pairing_code(&format!("http://{addr}"), "code", &[], REDEMPTION_TIMEOUT).await
+        {
             Ok(paired) => assert_eq!(
                 paired,
                 PairResponse {
@@ -746,7 +760,7 @@ mod tests {
         )))
         .await;
         assert!(
-            redeem_pairing_code(&format!("http://{origin}"), "code", &[])
+            redeem_pairing_code(&format!("http://{origin}"), "code", &[], REDEMPTION_TIMEOUT)
                 .await
                 .is_err(),
             "a redirect must fail the redemption"
@@ -764,7 +778,8 @@ mod tests {
     #[tokio::test]
     async fn oversized_response_bodies_are_refused() {
         let (addr, hits, task) = spawn_fixture(FixtureReply::Oversized).await;
-        match redeem_pairing_code(&format!("http://{addr}"), "code", &[]).await {
+        match redeem_pairing_code(&format!("http://{addr}"), "code", &[], REDEMPTION_TIMEOUT).await
+        {
             Ok(_) => panic!("a body over 64 KiB must fail"),
             Err(error) => assert_eq!(error_message(error).await, "pairing redemption failed"),
         }
@@ -777,7 +792,7 @@ mod tests {
         let (addr, hits, task) =
             spawn_fixture(FixtureReply::Token(pair_response("tok", "device"))).await;
         let pinned = Some(("rebind.invalid".to_owned(), vec![addr]));
-        let client = match pairing_client(pinned.as_ref()) {
+        let client = match pairing_client(pinned.as_ref(), REDEMPTION_TIMEOUT) {
             Ok(client) => client,
             Err(_) => panic!("pinned client must build"),
         };

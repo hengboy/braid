@@ -235,6 +235,7 @@ async fn new_rig(host_kind: HostKind, roots: Vec<PathBuf>, data_dir: Option<Path
         },
         ServerCollaborators {
             host_registry: Some(registry.clone()),
+            pairing_redemption_timeout: Duration::from_millis(100),
             allowed_project_roots: roots,
             data_dir: data_dir.clone(),
             supports_sdk_bridge: true,

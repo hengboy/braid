@@ -963,7 +963,11 @@ async fn ws_subscribe_replays_committed_events_and_hot_snapshot() {
         let text = frame.to_string();
         saw_event |= text.contains("\"thread_created\"") || text.contains("\"turn_started\"");
         saw_hot |= text.contains("turn_hot_snapshot");
-        if let Some(seq) = frame.get("seq").and_then(Value::as_i64) {
+        // The turn hot snapshot is an unsequenced frame (seq 0); only committed events carry a
+        // sequence number, and only those must never repeat.
+        if let Some(seq) = frame.get("seq").and_then(Value::as_i64)
+            && seq > 0
+        {
             replay_seqs.push(seq);
         }
         if saw_event && saw_hot {
@@ -972,14 +976,33 @@ async fn ws_subscribe_replays_committed_events_and_hot_snapshot() {
     }
     assert!(saw_event, "replay must include committed events");
     assert!(saw_hot, "replay must include turn.hot_snapshot");
+    // Drain the rest of the replay before subscribing to live traffic: leaving queued replay
+    // frames behind would surface their sequence numbers again in the live phase.
+    while let Some(frame) = ws.next_json(Duration::from_millis(100)).await {
+        // The turn hot snapshot is an unsequenced frame (seq 0); only committed events carry a
+        // sequence number, and only those must never repeat.
+        if let Some(seq) = frame.get("seq").and_then(Value::as_i64)
+            && seq > 0
+        {
+            replay_seqs.push(seq);
+        }
+    }
 
     submit_message(&r.runtime, &r.thread_id, "second").await;
     let mut live_seqs = Vec::new();
+    let mut quiet = 0;
     for _ in 0..12 {
         let Some(frame) = ws.next_json(Duration::from_millis(500)).await else {
+            quiet += 1;
+            if !live_seqs.is_empty() && quiet >= 2 {
+                break;
+            }
             continue;
         };
-        if let Some(seq) = frame.get("seq").and_then(Value::as_i64) {
+        quiet = 0;
+        if let Some(seq) = frame.get("seq").and_then(Value::as_i64)
+            && seq > 0
+        {
             live_seqs.push(seq);
         }
     }
@@ -1921,7 +1944,7 @@ async fn ws_background_task_subscribe_carries_snapshot_and_live_update() {
                     status: BackgroundTaskStatus::Completed,
                 },
             ],
-            inter_event_delay: Some(Duration::from_secs(5)),
+            inter_event_delay: Some(Duration::from_millis(1_000)),
             ..Default::default()
         },
     )

@@ -1,0 +1,3 @@
+[profile.default]
+# Report every failure in one pass instead of stopping at the first test binary.
+fail-fast = false

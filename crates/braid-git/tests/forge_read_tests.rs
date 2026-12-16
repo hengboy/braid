@@ -254,6 +254,10 @@ async fn forge_read_drains_large_output_and_requests_the_bounded_page() {
 
 async fn assert_degraded(gh: PathBuf, root: &Path) {
     let service = GitForgeReadService::with_gh_executable(gh);
+    assert_degraded_service(&service, root).await;
+}
+
+async fn assert_degraded_service(service: &GitForgeReadService, root: &Path) {
     let req = request(root);
     match service.pull_requests(req.clone()).await {
         Ok(rows) => assert!(
@@ -294,7 +298,9 @@ async fn forge_failures_degrade_without_a_failed_page() {
     assert_degraded(malformed, github.path()).await;
 
     let timeout = executable_script(github.path(), "gh-timeout", "sleep 30");
-    assert_degraded(timeout, github.path()).await;
+    let service = GitForgeReadService::with_gh_executable(timeout)
+        .with_timeout(std::time::Duration::from_millis(100));
+    assert_degraded_service(&service, github.path()).await;
 
     let other = repository("https://gitlab.com/o/r.git");
     let gh = executable_script(
