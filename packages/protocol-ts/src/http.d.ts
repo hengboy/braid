@@ -447,14 +447,27 @@ pairing_code?: string | null,
 token?: string | null, };
 
 /**
+ * Cost reporting coverage for aggregated usage: the sum of every finite per-turn
+ * cost, how many included turns reported one (even a zero cost) and how many
+ * included turns omitted one.
+ */
+export type UsageCost = { reported_usd: number, reported_turns: number, missing_turns: number, };
+
+/**
+ * One day or one week bucket of the usage trend. `key` is the local calendar
+ * start date `YYYY-MM-DD` (a day for daily buckets, the Monday for weekly buckets).
+ */
+export type UsageBucket = { key: string, usage: TurnUsage, cost: UsageCost, };
+
+/**
  * Token and cost usage of one group or of the whole period.
  */
-export type UsageGroup = { key: string, usage: TurnUsage, };
+export type UsageGroup = { key: string, usage: TurnUsage, cost: UsageCost, };
 
 /**
  * Aggregated turn usage over one trailing period, grouped by provider, model and project.
  */
-export type UsageSummary = { days: number, totals: TurnUsage, providers: Array<UsageGroup>, models: Array<UsageGroup>, projects: Array<UsageGroup>, };
+export type UsageSummary = { days: number, totals: TurnUsage, providers: Array<UsageGroup>, models: Array<UsageGroup>, projects: Array<UsageGroup>, cost: UsageCost, daily: Array<UsageBucket>, weekly: Array<UsageBucket>, };
 
 /**
  * Workspace listing returned by `GET /api/projects/:id/workspaces`.

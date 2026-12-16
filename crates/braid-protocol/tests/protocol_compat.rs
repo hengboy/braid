@@ -2335,18 +2335,82 @@ fn usage_summary_round_trips_and_reuses_turn_usage() {
     assert_eq!(summary.days, 7);
     assert_eq!(summary.totals.input_tokens, 10);
     assert_eq!(summary.providers.len(), 1);
+    assert_eq!(summary.providers[0].cost, Default::default());
+    assert_eq!(summary.cost, Default::default());
+    assert!(summary.daily.is_empty());
+    assert!(summary.weekly.is_empty());
     let value = serde_json::to_value(&summary).expect("serialize");
     assert_eq!(value["totals"]["total_tokens"], json!(30));
+    assert_eq!(
+        value["cost"],
+        json!({"reported_usd": 0.0, "reported_turns": 0, "missing_turns": 0})
+    );
+    assert_eq!(value["providers"][0]["cost"]["reported_usd"], json!(0.0));
     assert!(value.get("future_flag").is_none());
+
+    let populated: UsageSummary = serde_json::from_value(json!({
+        "days": 1,
+        "totals": {
+            "input_tokens": 10,
+            "output_tokens": 20,
+            "total_tokens": 30,
+            "cost_usd": null
+        },
+        "providers": [{
+            "key": "codex",
+            "usage": {
+                "input_tokens": 10,
+                "output_tokens": 20,
+                "total_tokens": 30,
+                "cost_usd": null
+            },
+            "cost": {"reported_usd": 0.25, "reported_turns": 3, "missing_turns": 2}
+        }],
+        "models": [],
+        "projects": [],
+        "cost": {"reported_usd": 0.25, "reported_turns": 3, "missing_turns": 2},
+        "daily": [{
+            "key": "2026-01-05",
+            "usage": {"input_tokens": 10, "output_tokens": 20, "total_tokens": 30, "cost_usd": null},
+            "cost": {"reported_usd": 0.25, "reported_turns": 3, "missing_turns": 2},
+            "future_flag": true
+        }],
+        "weekly": [{
+            "key": "2026-01-05",
+            "usage": {"input_tokens": 10, "output_tokens": 20, "total_tokens": 30, "cost_usd": null},
+            "cost": {"reported_usd": 0.25, "reported_turns": 3, "missing_turns": 2}
+        }],
+        "future_flag": true
+    }))
+    .expect("populated usage summary must deserialize");
+    assert_eq!(populated.cost.reported_usd, 0.25);
+    assert_eq!(populated.cost.reported_turns, 3);
+    assert_eq!(populated.cost.missing_turns, 2);
+    assert_eq!(populated.daily.len(), 1);
+    assert_eq!(populated.daily[0].key, "2026-01-05");
+    assert_eq!(populated.daily[0].usage.total_tokens, 30);
+    assert_eq!(populated.daily[0].cost.reported_usd, 0.25);
+    assert_eq!(populated.weekly.len(), 1);
+    let round_trip = serde_json::to_value(&populated).expect("serialize");
+    assert_eq!(round_trip["cost"]["reported_turns"], json!(3));
+    assert_eq!(round_trip["cost"]["missing_turns"], json!(2));
+    assert_eq!(round_trip["daily"][0]["key"], json!("2026-01-05"));
+    assert_eq!(round_trip["weekly"][0]["cost"]["reported_usd"], json!(0.25));
+    assert!(round_trip.get("future_flag").is_none());
+    assert!(round_trip["daily"][0].get("future_flag").is_none());
 
     let group: UsageGroup = serde_json::from_value(json!({
         "key": "proj",
         "usage": {"input_tokens": 1, "output_tokens": 2, "total_tokens": 3, "cost_usd": 0.5},
+        "cost": {"reported_usd": 0.5, "reported_turns": 1, "missing_turns": 1},
         "future_flag": true
     }))
     .expect("usage group must deserialize");
     assert_eq!(group.key, "proj");
     assert_eq!(group.usage.cost_usd, Some(0.5));
+    assert_eq!(group.cost.reported_usd, 0.5);
+    assert_eq!(group.cost.reported_turns, 1);
+    assert_eq!(group.cost.missing_turns, 1);
 }
 
 #[test]

@@ -738,6 +738,29 @@ pub struct ThreadSearchResponse {
     pub results: Vec<ThreadSearchResult>,
 }
 
+/// Cost reporting coverage for aggregated usage: the sum of every finite per-turn
+/// cost, how many included turns reported one (even a zero cost) and how many
+/// included turns omitted one.
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Default, TS)]
+#[serde(default)]
+#[ts(export_to = "../../packages/protocol-ts/src/http.d.ts")]
+pub struct UsageCost {
+    pub reported_usd: f64,
+    pub reported_turns: u64,
+    pub missing_turns: u64,
+}
+
+/// One day or one week bucket of the usage trend. `key` is the local calendar
+/// start date `YYYY-MM-DD` (a day for daily buckets, the Monday for weekly buckets).
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Default, TS)]
+#[serde(default)]
+#[ts(export_to = "../../packages/protocol-ts/src/http.d.ts")]
+pub struct UsageBucket {
+    pub key: String,
+    pub usage: TurnUsage,
+    pub cost: UsageCost,
+}
+
 /// Token and cost usage of one group or of the whole period.
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Default, TS)]
 #[serde(default)]
@@ -745,6 +768,7 @@ pub struct ThreadSearchResponse {
 pub struct UsageGroup {
     pub key: String,
     pub usage: TurnUsage,
+    pub cost: UsageCost,
 }
 
 /// Aggregated turn usage over one trailing period, grouped by provider, model and project.
@@ -757,6 +781,9 @@ pub struct UsageSummary {
     pub providers: Vec<UsageGroup>,
     pub models: Vec<UsageGroup>,
     pub projects: Vec<UsageGroup>,
+    pub cost: UsageCost,
+    pub daily: Vec<UsageBucket>,
+    pub weekly: Vec<UsageBucket>,
 }
 
 /// One open pull request of a project.

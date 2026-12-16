@@ -15,8 +15,8 @@ use braid_protocol::domain::{
     UserMessage, Workspace, WorkspaceKind, WorkspaceStatus,
 };
 use braid_protocol::http::{
-    AttachmentInfo, ThreadMatchKind, ThreadSearchResponse, ThreadSearchResult, UsageGroup,
-    UsageSummary,
+    AttachmentInfo, ThreadMatchKind, ThreadSearchResponse, ThreadSearchResult, UsageBucket,
+    UsageCost, UsageGroup, UsageSummary,
 };
 use braid_protocol::rpc::EventEnvelope;
 use sqlx::query::Query;
@@ -1186,28 +1186,59 @@ impl Storage {
         Ok(ThreadSearchResponse { results })
     }
 
-    /// Aggregate turn usage over the trailing `days` period, clamped to 1..=365.
+    /// Aggregate turn usage over the trailing `days` local calendar days, clamped to 1..=365.
     ///
-    /// Tokens sum across every stored turn whose `created_at` falls inside the period. A cost is
-    /// reported only when every included turn reports a finite one, so a mixed group omits cost
-    /// instead of exposing a partial total. Missing usage rows contribute no tokens.
+    /// Tokens sum across every stored turn whose local calendar day falls inside the period,
+    /// including today. A cost is reported only when every included turn reports a finite one,
+    /// so a mixed group omits cost instead of exposing a partial total; `cost` carries the
+    /// reported-cost sum, the count of turns that reported one (including a zero cost) and the
+    /// count of turns that omitted one. Daily buckets cover every local calendar day of the period
+    /// and weekly buckets every Monday-start week touching it.
+    /// Missing usage rows contribute no tokens.
     pub async fn usage_summary(&self, days: i64) -> Result<UsageSummary, CoreError> {
         let days = days.clamp(1, 365);
-        let cutoff = crate::now_ms() - days * DAY_MS;
+        let keys = self
+            .fetch_all_read(
+                sqlx::query(
+                    "SELECT date('now', 'localtime', ?) AS start_key, \
+                     date('now', 'localtime') AS today_key",
+                )
+                .bind(format!("-{} days", days - 1)),
+            )
+            .await?;
+        let key_row = keys
+            .first()
+            .ok_or_else(|| CoreError::Internal("usage period query returned no row".to_owned()))?;
+        let start_key: String = key_row.try_get("start_key")?;
+        let today_key: String = key_row.try_get("today_key")?;
+        let start_days = parse_date_key(&start_key).ok_or_else(|| {
+            CoreError::Internal(format!("invalid usage start date key: {start_key}"))
+        })?;
+        let today_days = parse_date_key(&today_key).ok_or_else(|| {
+            CoreError::Internal(format!("invalid usage end date key: {today_key}"))
+        })?;
+        let cutoff = crate::now_ms() - (days + 2) * DAY_MS;
         let rows = self
             .fetch_all_read(
                 sqlx::query(
-                    "SELECT t.provider, t.model, th.project_id, t.usage_json \
+                    "SELECT t.provider, t.model, th.project_id, t.usage_json, \
+                     date(t.created_at / 1000, 'unixepoch', 'localtime') AS day_key \
                      FROM proj_turns t JOIN proj_threads th ON th.thread_id = t.thread_id \
-                     WHERE t.created_at >= ?",
+                     WHERE t.created_at >= ? \
+                     AND date(t.created_at / 1000, 'unixepoch', 'localtime') >= ? \
+                     AND date(t.created_at / 1000, 'unixepoch', 'localtime') <= ?",
                 )
-                .bind(cutoff),
+                .bind(cutoff)
+                .bind(&start_key)
+                .bind(&today_key),
             )
             .await?;
         let mut totals = UsageAccumulator::default();
         let mut providers = BTreeMap::<String, UsageAccumulator>::new();
         let mut models = BTreeMap::<String, UsageAccumulator>::new();
         let mut projects = BTreeMap::<String, UsageAccumulator>::new();
+        let mut daily = BTreeMap::<String, UsageAccumulator>::new();
+        let mut weekly = BTreeMap::<String, UsageAccumulator>::new();
         for row in &rows {
             let usage = match row.try_get::<Option<String>, _>("usage_json")? {
                 Some(raw) => serde_json::from_str::<Option<TurnUsage>>(&raw)?,
@@ -1216,10 +1247,30 @@ impl Storage {
             let provider: String = row.try_get("provider")?;
             let model: String = row.try_get("model")?;
             let project_id: String = row.try_get("project_id")?;
+            let day_key: String = row.try_get("day_key")?;
+            let week_key = monday_key(&day_key)
+                .ok_or_else(|| CoreError::Internal(format!("invalid usage day key: {day_key}")))?;
             totals.add(usage.as_ref());
             providers.entry(provider).or_default().add(usage.as_ref());
             models.entry(model).or_default().add(usage.as_ref());
             projects.entry(project_id).or_default().add(usage.as_ref());
+            daily.entry(day_key).or_default().add(usage.as_ref());
+            weekly.entry(week_key).or_default().add(usage.as_ref());
+        }
+        let mut daily_buckets = Vec::with_capacity(days as usize);
+        for day in start_days..=today_days {
+            let key = date_key(day);
+            let accumulator = daily.remove(&key).unwrap_or_default();
+            daily_buckets.push(accumulator.finish_bucket(&key));
+        }
+        let mut weekly_buckets = Vec::new();
+        let mut monday = monday_of_day(start_days);
+        let end_monday = monday_of_day(today_days);
+        while monday <= end_monday {
+            let key = date_key(monday);
+            let accumulator = weekly.remove(&key).unwrap_or_default();
+            weekly_buckets.push(accumulator.finish_bucket(&key));
+            monday += 7;
         }
         Ok(UsageSummary {
             days,
@@ -1227,6 +1278,9 @@ impl Storage {
             providers: usage_groups(providers),
             models: usage_groups(models),
             projects: usage_groups(projects),
+            cost: totals.cost(),
+            daily: daily_buckets,
+            weekly: weekly_buckets,
         })
     }
 
@@ -3145,6 +3199,9 @@ struct UsageAccumulator {
     output_tokens: u64,
     total_tokens: u64,
     cost_usd: f64,
+    reported_cost_usd: f64,
+    reported_turns: u64,
+    missing_turns: u64,
     turns: u64,
     all_costed: bool,
 }
@@ -3156,6 +3213,9 @@ impl Default for UsageAccumulator {
             output_tokens: 0,
             total_tokens: 0,
             cost_usd: 0.0,
+            reported_cost_usd: 0.0,
+            reported_turns: 0,
+            missing_turns: 0,
             turns: 0,
             all_costed: true,
         }
@@ -3167,14 +3227,22 @@ impl UsageAccumulator {
         self.turns += 1;
         let Some(usage) = usage else {
             self.all_costed = false;
+            self.missing_turns += 1;
             return;
         };
         self.input_tokens = self.input_tokens.saturating_add(usage.input_tokens);
         self.output_tokens = self.output_tokens.saturating_add(usage.output_tokens);
         self.total_tokens = self.total_tokens.saturating_add(usage.total_tokens);
         match usage.cost_usd {
-            Some(cost) if cost.is_finite() => self.cost_usd += cost,
-            _ => self.all_costed = false,
+            Some(cost) if cost.is_finite() => {
+                self.cost_usd += cost;
+                self.reported_cost_usd += cost;
+                self.reported_turns += 1;
+            }
+            _ => {
+                self.all_costed = false;
+                self.missing_turns += 1;
+            }
         }
     }
 
@@ -3188,6 +3256,26 @@ impl UsageAccumulator {
             cost_usd,
         }
     }
+
+    fn cost(&self) -> UsageCost {
+        UsageCost {
+            reported_usd: if self.reported_cost_usd.is_finite() {
+                self.reported_cost_usd
+            } else {
+                0.0
+            },
+            reported_turns: self.reported_turns,
+            missing_turns: self.missing_turns,
+        }
+    }
+
+    fn finish_bucket(&self, key: &str) -> UsageBucket {
+        UsageBucket {
+            key: key.to_owned(),
+            usage: self.finish(),
+            cost: self.cost(),
+        }
+    }
 }
 
 /// Project grouped accumulators into the wire groups in stable key order.
@@ -3197,8 +3285,63 @@ fn usage_groups(groups: BTreeMap<String, UsageAccumulator>) -> Vec<UsageGroup> {
         .map(|(key, accumulator)| UsageGroup {
             key,
             usage: accumulator.finish(),
+            cost: accumulator.cost(),
         })
         .collect()
+}
+
+/// Parse a `YYYY-MM-DD` local calendar date key into days since 1970-01-01.
+fn parse_date_key(key: &str) -> Option<i64> {
+    let mut parts = key.split('-');
+    let year: i64 = parts.next()?.parse().ok()?;
+    let month: u32 = parts.next()?.parse().ok()?;
+    let day: u32 = parts.next()?.parse().ok()?;
+    if parts.next().is_some() || !(1..=12).contains(&month) || !(1..=31).contains(&day) {
+        return None;
+    }
+    Some(days_from_civil(year, month, day))
+}
+
+/// Days since 1970-01-01 of a proleptic Gregorian civil date.
+fn days_from_civil(year: i64, month: u32, day: u32) -> i64 {
+    let year = year - i64::from(month <= 2);
+    let era = if year >= 0 { year } else { year - 399 } / 400;
+    let yoe = year - era * 400;
+    let month = i64::from(month);
+    let day = i64::from(day);
+    let doy = (153 * (month + if month > 2 { -3 } else { 9 }) + 2) / 5 + day - 1;
+    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
+    era * 146_097 + doe - 719_468
+}
+
+/// Proleptic Gregorian civil date of days since 1970-01-01.
+fn civil_from_days(days: i64) -> (i64, u32, u32) {
+    let z = days + 719_468;
+    let era = if z >= 0 { z } else { z - 146_096 } / 146_097;
+    let doe = z - era * 146_097;
+    let yoe = (doe - doe / 1_460 + doe / 36_524 - doe / 146_096) / 365;
+    let year = yoe + era * 400;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let day = doy - (153 * mp + 2) / 5 + 1;
+    let month = mp + if mp < 10 { 3 } else { -9 };
+    (year + i64::from(month <= 2), month as u32, day as u32)
+}
+
+/// Format days since 1970-01-01 as a `YYYY-MM-DD` key.
+fn date_key(days: i64) -> String {
+    let (year, month, day) = civil_from_days(days);
+    format!("{year:04}-{month:02}-{day:02}")
+}
+
+/// Monday (Monday = 0) on or before `days`.
+fn monday_of_day(days: i64) -> i64 {
+    days - (days + 3).rem_euclid(7)
+}
+
+/// Monday-start week key of a `YYYY-MM-DD` day key.
+fn monday_key(key: &str) -> Option<String> {
+    Some(date_key(monday_of_day(parse_date_key(key)?)))
 }
 
 /// Deadline in epoch milliseconds used by the per-query progress handler.

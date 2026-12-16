@@ -605,8 +605,13 @@ Archived section above the footer.
   sidebar has no view switch or Working-shelf preference: `sidebar.mode`, `sidebar.workingShelf` and
   `SidebarPreferences` are removed, and an old stored `sidebar` group is ignored and dropped on the
   next preference write while every other group survives.
-- **Tool pages.** Usage aggregates `proj_turns.usage_json` over a trailing period clamped to
-  `1..=365` by provider, model and project, resolving project names and the No Project label.
+- **Tool pages.** Usage aggregates `proj_turns.usage_json` over trailing local calendar days clamped
+  to `1..=365` by provider, model and project, resolving project names and the No Project label.
+  Its Overview/Cost/Tokens views share a summary hero (a cost is complete only while every included
+  turn reports one; otherwise it shows the reported partial sum and missing-cost counts), a
+  Daily/Weekly trend over zero-filled local-day and Monday-start-week buckets (7/30-day periods open
+  daily, 90-day weekly), and relative-bar distribution cards; token numbers are abbreviated, and an
+  older host payload without cost coverage or trend buckets still renders the hero and cards.
   Pull requests and Issues read live forge data per project and gate on `supports_pr_sync` and
   `supports_issue_sync`; an older peer without a bit hides that entry, and a missing or
   unauthenticated `gh`, a non-GitHub remote or a timeout renders an explicit unavailable state

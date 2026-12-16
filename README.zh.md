@@ -513,8 +513,11 @@ cargo tauri build                                # 需要 Tauri CLI
   持久化 `layout.sidebarCollapsed`，八秒撤销提示可反向最近一次被接受的排列，也支持 `Mod+Z`。侧边栏
   没有视图切换或 Working 层架偏好：`sidebar.mode`、`sidebar.workingShelf` 与 `SidebarPreferences` 已
   移除，旧的 `sidebar` 组会被忽略并在下一次偏好写入时丢弃，而其他分组全部保留。
-- **工具页。** Usage 按 provider、模型与项目聚合 `proj_turns.usage_json`，周期钳制在 `1..=365` 天，
-  并解析项目名与 No Project 标签。Pull requests 与 Issues 按项目读取实时代码托管数据，分别以
+- **工具页。** Usage 按 provider、模型与项目聚合 `proj_turns.usage_json`，周期为截至今天的本地自然日
+  并钳制在 `1..=365` 天，并解析项目名与 No Project 标签。Overview/Cost/Tokens 三个视图共用摘要区、
+  按本地自然日与周一起自然周补零分桶的 Daily/Weekly 趋势（7/30 天默认按天，90 天默认按周），以及
+  相对条形与占比的分布卡片；每个分组只有在所有包含回合都上报成本时才显示完整成本，否则显示已上报
+  的部分合计与缺失数量，Token 数字使用缩写；旧宿主响应缺少成本覆盖或趋势桶时仍能渲染摘要与卡片。Pull requests 与 Issues 按项目读取实时代码托管数据，分别以
   `supports_pr_sync` 与 `supports_issue_sync` 为门控；缺少对应能力位的旧对等宿主隐藏该入口，而缺失或
   未登录的 `gh`、非 GitHub 远端或超时都会显示明确的不可用状态，而不是页面失败。页脚把 Settings、
   Pull requests、Issues 与 Usage 组成左对齐的纯图标按钮组，每个按钮都有无障碍名称与匹配的 title，
