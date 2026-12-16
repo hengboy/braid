@@ -57,9 +57,9 @@
   --color-accent-foreground: oklch(0.99 0.002 255);
   --color-success: oklch(0.5 0.12 155);
   --color-success-surface: oklch(0.94 0.045 155);
-  --color-warning: oklch(0.55 0.11 82);
+  --color-warning: oklch(0.52 0.11 82);
   --color-warning-surface: oklch(0.95 0.05 82);
-  --color-danger: oklch(0.55 0.17 25);
+  --color-danger: oklch(0.53 0.17 25);
   --color-danger-surface: oklch(0.95 0.04 25);
   --color-focus: oklch(0.55 0.14 255);
   --color-scrim: oklch(0.2 0.01 255 / 0.4);
@@ -81,9 +81,9 @@
     --color-accent-foreground: oklch(0.99 0.002 255);
     --color-success: oklch(0.5 0.12 155);
     --color-success-surface: oklch(0.94 0.045 155);
-    --color-warning: oklch(0.55 0.11 82);
+    --color-warning: oklch(0.52 0.11 82);
     --color-warning-surface: oklch(0.95 0.05 82);
-    --color-danger: oklch(0.55 0.17 25);
+    --color-danger: oklch(0.53 0.17 25);
     --color-danger-surface: oklch(0.95 0.04 25);
     --color-focus: oklch(0.55 0.14 255);
     --color-scrim: oklch(0.2 0.01 255 / 0.4);
