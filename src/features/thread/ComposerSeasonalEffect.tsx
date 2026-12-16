@@ -16,6 +16,12 @@ const FADE_OUT_MS = 320;
 /** Debounce before the static frost layer re-measures after a resize. */
 const RESIZE_DEBOUNCE_MS = 100;
 
+/** Top-right corner hit zone of the composer card, in CSS pixels. */
+const CORNER_HOVER_WIDTH = 72;
+const CORNER_HOVER_HEIGHT = 48;
+/** Extra reach upward so the floating dismissal button stays hoverable. */
+const CORNER_HOVER_RISE = 56;
+
 /**
  * Tracks `(prefers-reduced-motion: reduce)` live, following the same
  * `matchMedia` pattern the composer already uses for its compact viewport. A
@@ -113,6 +119,42 @@ function SeasonalLayers({
   // latest value from refs instead of rebuilding the particle pool.
   const themeRef = useRef(theme);
   const reducedMotionRef = useRef(reducedMotion);
+  const [cornerHovered, setCornerHovered] = useState(false);
+
+  useEffect(() => {
+    if (!onDisable) {
+      return;
+    }
+    const stage = stageRef.current;
+    const form = stage?.parentElement?.querySelector("form");
+    if (!stage || !form) {
+      return;
+    }
+    const update = (event: MouseEvent | PointerEvent) => {
+      const rect = form.getBoundingClientRect();
+      const inCorner =
+        event.clientX >= rect.right - CORNER_HOVER_WIDTH &&
+        event.clientX <= rect.right &&
+        event.clientY >= rect.top - CORNER_HOVER_RISE &&
+        event.clientY <= rect.top + CORNER_HOVER_HEIGHT;
+      setCornerHovered((current) =>
+        current === inCorner ? current : inCorner,
+      );
+    };
+    const hide = () => setCornerHovered(false);
+    document.addEventListener("mousemove", update);
+    document.addEventListener("pointermove", update);
+    document.documentElement.addEventListener("mouseleave", hide);
+    document.documentElement.addEventListener("pointerleave", hide);
+    window.addEventListener("blur", hide);
+    return () => {
+      document.removeEventListener("mousemove", update);
+      document.removeEventListener("pointermove", update);
+      document.documentElement.removeEventListener("mouseleave", hide);
+      document.documentElement.removeEventListener("pointerleave", hide);
+      window.removeEventListener("blur", hide);
+    };
+  }, [onDisable]);
 
   useEffect(() => {
     const stage = stageRef.current;
@@ -175,6 +217,7 @@ function SeasonalLayers({
         <div
           data-composer-seasonal-dismiss={theme}
           data-hidden={exiting ? "true" : undefined}
+          data-revealed={cornerHovered ? "true" : undefined}
           className="composer-seasonal-dismiss absolute right-0.5 z-[-1] flex flex-col-reverse items-end gap-1.5"
           style={{ bottom: "calc(100% + 22px)" }}
         >
