@@ -47,10 +47,11 @@ export function insertExtensionToken(
 ): { text: string; caret: number } {
   const end = trigger.start + 1 + trigger.query.length;
   const rest = text.slice(end);
-  // Existing whitespace already separates the token from following text; any
-  // other next character needs a space so arguments do not merge into it.
-  const separator = /^\s/.test(rest) ? "" : " ";
-  const body = extensionToken(entry) + separator;
+  // Keep one separator space after the token and put the caret after it. The
+  // typed trigger is replaced in place, so following text (or a line break)
+  // must never leave the caret on the token's own edge, where the next
+  // keystroke would merge into the invocation.
+  const body = `${extensionToken(entry)} `;
   return {
     text: text.slice(0, trigger.start) + body + rest,
     caret: trigger.start + body.length,
