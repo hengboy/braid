@@ -54,6 +54,7 @@ import {
   parseSubagentToolItem,
   type SubagentSegment,
 } from "./subagent-segments";
+import { TimelineScrollButtons } from "./TimelineScrollButtons";
 
 export type SubagentPanelProps = {
   threadId: string;
@@ -302,7 +303,7 @@ function ToolSegmentRow({
 /**
  * Child run conversation pane. Uses the same conversation model and visual
  * language as the main thread timeline: initial task prompt bubble, per-block
- * `Lightbulb` thinking rows, semantic tool rows with inspector/diff, assistant
+ * `Brain` thinking rows, semantic tool rows with inspector/diff, assistant
  * Markdown bubbles with completion formatting, inline waiting + bottom question
  * panel, and a Composer-styled follow-up input bar when actionable.
  */
@@ -691,212 +692,221 @@ export function SubagentPanel({
           </p>
         ) : null}
 
-        <div
-          ref={scrollRef}
-          data-testid={
-            embedded ? "subagent-tab-scroll" : "virtual-timeline-scroll"
-          }
-          data-primary-scroll={embedded ? undefined : "true"}
-          className="min-h-0 flex-1 overflow-y-auto overscroll-y-none px-3 py-3 sm:px-4"
-        >
-          <div className="mx-auto flex w-full max-w-3xl flex-col gap-3">
-            {promptText ? (
-              <div data-subagent-prompt className="flex flex-col">
-                <MessageBubble
-                  author="user"
-                  text={promptText}
-                  timestamp={run?.started_at ?? null}
-                />
-              </div>
-            ) : null}
+        <div className="relative flex min-h-0 min-w-0 flex-1">
+          <TimelineScrollButtons
+            scrollRef={scrollRef}
+            onScrollToTop={() =>
+              virtualizer.scrollToIndex(0, { align: "start" })
+            }
+            onScrollToBottom={() => virtualizer.scrollToEnd()}
+          />
+          <div
+            ref={scrollRef}
+            data-testid={
+              embedded ? "subagent-tab-scroll" : "virtual-timeline-scroll"
+            }
+            data-primary-scroll={embedded ? undefined : "true"}
+            className="min-h-0 flex-1 overflow-y-auto overscroll-y-none px-3 py-3 sm:px-4"
+          >
+            <div className="mx-auto flex w-full max-w-3xl flex-col gap-3">
+              {promptText ? (
+                <div data-subagent-prompt className="flex flex-col">
+                  <MessageBubble
+                    author="user"
+                    text={promptText}
+                    timestamp={run?.started_at ?? null}
+                  />
+                </div>
+              ) : null}
 
-            {segments.length === 0 ? (
-              run?.result_preview && ended ? (
-                <MessageBubble
-                  author="assistant"
-                  text={run.result_preview}
-                  enhanceCompletionReport
-                  timestamp={run.finished_at ?? run.started_at}
-                  getBlob={onGetBlob}
-                  onOpenFile={onOpenFile}
-                  onOpenDiff={openDiffPath}
-                  onOpenBlob={onOpenBlob}
-                />
-              ) : !promptText ? (
-                <p className="py-4 text-xs text-muted-foreground">
-                  No child evidence yet.
-                </p>
-              ) : null
-            ) : (
-              <div
-                className="relative w-full"
-                style={{ height: `${totalSize}px` }}
-              >
-                {mountedItems.map((row) => {
-                  const segment = segments[row.index];
-                  if (!segment) {
-                    return null;
-                  }
-                  const expansion = expanded[segment.item.item_id];
-                  const expand = () => expandItem(segment.item);
-                  const isLiveLastReasoning =
-                    isRunning &&
-                    segment.kind === "reasoning" &&
-                    row.index === segments.length - 1;
-                  return (
-                    <div
-                      key={segment.key}
-                      data-subagent-item
-                      data-subagent-segment={segment.kind}
-                      data-index={row.index}
-                      ref={virtualizer.measureElement}
-                      className="absolute top-0 left-0 w-full py-1"
-                      style={{ transform: `translateY(${row.start}px)` }}
-                    >
-                      {segment.kind === "user" ? (
-                        <div className="flex flex-col py-1">
-                          <MessageBubble
-                            author="user"
-                            text={expansion?.text ?? segment.text}
-                            timestamp={segment.item.created_at}
-                          />
-                        </div>
-                      ) : segment.kind === "message" ? (
-                        <div className="min-w-0">
-                          <MessageBubble
-                            author="assistant"
-                            text={expansion?.text ?? segment.text}
-                            enhanceCompletionReport={
-                              row.index === lastMessageIndex
-                            }
-                            timestamp={segment.item.created_at}
+              {segments.length === 0 ? (
+                run?.result_preview && ended ? (
+                  <MessageBubble
+                    author="assistant"
+                    text={run.result_preview}
+                    enhanceCompletionReport
+                    timestamp={run.finished_at ?? run.started_at}
+                    getBlob={onGetBlob}
+                    onOpenFile={onOpenFile}
+                    onOpenDiff={openDiffPath}
+                    onOpenBlob={onOpenBlob}
+                  />
+                ) : !promptText ? (
+                  <p className="py-4 text-xs text-muted-foreground">
+                    No child evidence yet.
+                  </p>
+                ) : null
+              ) : (
+                <div
+                  className="relative w-full"
+                  style={{ height: `${totalSize}px` }}
+                >
+                  {mountedItems.map((row) => {
+                    const segment = segments[row.index];
+                    if (!segment) {
+                      return null;
+                    }
+                    const expansion = expanded[segment.item.item_id];
+                    const expand = () => expandItem(segment.item);
+                    const isLiveLastReasoning =
+                      isRunning &&
+                      segment.kind === "reasoning" &&
+                      row.index === segments.length - 1;
+                    return (
+                      <div
+                        key={segment.key}
+                        data-subagent-item
+                        data-subagent-segment={segment.kind}
+                        data-index={row.index}
+                        ref={virtualizer.measureElement}
+                        className="absolute top-0 left-0 w-full py-1"
+                        style={{ transform: `translateY(${row.start}px)` }}
+                      >
+                        {segment.kind === "user" ? (
+                          <div className="flex flex-col py-1">
+                            <MessageBubble
+                              author="user"
+                              text={expansion?.text ?? segment.text}
+                              timestamp={segment.item.created_at}
+                            />
+                          </div>
+                        ) : segment.kind === "message" ? (
+                          <div className="min-w-0">
+                            <MessageBubble
+                              author="assistant"
+                              text={expansion?.text ?? segment.text}
+                              enhanceCompletionReport={
+                                row.index === lastMessageIndex
+                              }
+                              timestamp={segment.item.created_at}
+                              getBlob={onGetBlob}
+                              onOpenFile={onOpenFile}
+                              onOpenDiff={openDiffPath}
+                              onOpenBlob={onOpenBlob}
+                            />
+                            <TruncationControl
+                              truncated={segment.item.text_truncated}
+                              digest={segment.item.blob_sha256}
+                              expansion={expansion}
+                              onExpand={expand}
+                            />
+                          </div>
+                        ) : segment.kind === "reasoning" ? (
+                          <div className="min-w-0">
+                            <ThoughtRow
+                              variant="timeline"
+                              live={isLiveLastReasoning}
+                              timestamp={segment.item.created_at}
+                              reasoning={expansion?.text ?? segment.text}
+                            />
+                            <TruncationControl
+                              truncated={segment.item.text_truncated}
+                              digest={segment.item.blob_sha256}
+                              expansion={expansion}
+                              onExpand={expand}
+                            />
+                          </div>
+                        ) : segment.kind === "tool" ? (
+                          <ToolSegmentRow
+                            segment={segment}
+                            expansion={expansion}
+                            onExpand={expand}
                             getBlob={onGetBlob}
-                            onOpenFile={onOpenFile}
                             onOpenDiff={openDiffPath}
+                            onOpenFile={onOpenFile}
                             onOpenBlob={onOpenBlob}
                           />
-                          <TruncationControl
-                            truncated={segment.item.text_truncated}
-                            digest={segment.item.blob_sha256}
-                            expansion={expansion}
-                            onExpand={expand}
-                          />
-                        </div>
-                      ) : segment.kind === "reasoning" ? (
-                        <div className="min-w-0">
-                          <ThoughtRow
-                            variant="timeline"
-                            live={isLiveLastReasoning}
-                            timestamp={segment.item.created_at}
-                            reasoning={expansion?.text ?? segment.text}
-                          />
-                          <TruncationControl
-                            truncated={segment.item.text_truncated}
-                            digest={segment.item.blob_sha256}
-                            expansion={expansion}
-                            onExpand={expand}
-                          />
-                        </div>
-                      ) : segment.kind === "tool" ? (
-                        <ToolSegmentRow
-                          segment={segment}
-                          expansion={expansion}
-                          onExpand={expand}
-                          getBlob={onGetBlob}
-                          onOpenDiff={openDiffPath}
-                          onOpenFile={onOpenFile}
-                          onOpenBlob={onOpenBlob}
-                        />
-                      ) : (
-                        <div className="rounded-md border border-border bg-surface-muted px-2 py-1">
-                          <span className="text-[0.7rem] font-medium tracking-wide text-muted-foreground uppercase">
-                            {segment.item.kind}
-                          </span>
-                          <p className="mt-0.5 text-xs whitespace-pre-wrap break-words text-foreground">
-                            {expansion?.text ?? segment.item.text}
-                          </p>
-                          <TruncationControl
-                            truncated={segment.item.text_truncated}
-                            digest={segment.item.blob_sha256}
-                            expansion={expansion}
-                            onExpand={expand}
-                          />
-                        </div>
-                      )}
-                    </div>
-                  );
-                })}
-              </div>
-            )}
+                        ) : (
+                          <div className="rounded-md border border-border bg-surface-muted px-2 py-1">
+                            <span className="text-[0.7rem] font-medium tracking-wide text-muted-foreground uppercase">
+                              {segment.item.kind}
+                            </span>
+                            <p className="mt-0.5 text-xs whitespace-pre-wrap break-words text-foreground">
+                              {expansion?.text ?? segment.item.text}
+                            </p>
+                            <TruncationControl
+                              truncated={segment.item.text_truncated}
+                              digest={segment.item.blob_sha256}
+                              expansion={expansion}
+                              onExpand={expand}
+                            />
+                          </div>
+                        )}
+                      </div>
+                    );
+                  })}
+                </div>
+              )}
 
-            {resolvedChildQuestions.length > 0 ? (
-              <div className="flex flex-col gap-1.5">
-                {resolvedChildQuestions.map((approval) => {
-                  const payload = buildResolvedQuestionPayload(approval);
-                  return payload ? (
-                    <UserInputAnsweredRow
-                      key={approval.approval_id}
-                      payload={payload}
-                      timestamp={approval.resolved_at ?? approval.created_at}
-                    />
-                  ) : (
-                    <p
-                      key={approval.approval_id}
-                      className="rounded-md border border-border bg-surface-muted px-2 py-1 text-xs text-muted-foreground"
-                    >
-                      {approval.approval_id} · {approval.status}
-                    </p>
-                  );
-                })}
-              </div>
-            ) : null}
+              {resolvedChildQuestions.length > 0 ? (
+                <div className="flex flex-col gap-1.5">
+                  {resolvedChildQuestions.map((approval) => {
+                    const payload = buildResolvedQuestionPayload(approval);
+                    return payload ? (
+                      <UserInputAnsweredRow
+                        key={approval.approval_id}
+                        payload={payload}
+                        timestamp={approval.resolved_at ?? approval.created_at}
+                      />
+                    ) : (
+                      <p
+                        key={approval.approval_id}
+                        className="rounded-md border border-border bg-surface-muted px-2 py-1 text-xs text-muted-foreground"
+                      >
+                        {approval.approval_id} · {approval.status}
+                      </p>
+                    );
+                  })}
+                </div>
+              ) : null}
 
-            {pendingChildQuestions.length > 0 ? (
-              <div className="flex flex-col gap-1.5">
-                {pendingChildQuestions.map((approval) => (
-                  <UserInputPendingRow
-                    key={approval.approval_id}
-                    approval={approval}
-                    onFocusPanel={focusPendingQuestion}
-                  />
-                ))}
-              </div>
-            ) : null}
-
-            {childToolApprovals.length > 0 ? (
-              <div className="flex flex-col gap-1.5">
-                {childToolApprovals.map((approval) =>
-                  approval.status === "pending" ? (
-                    <ApprovalCard
+              {pendingChildQuestions.length > 0 ? (
+                <div className="flex flex-col gap-1.5">
+                  {pendingChildQuestions.map((approval) => (
+                    <UserInputPendingRow
                       key={approval.approval_id}
                       approval={approval}
-                      error={approvalErrors[approval.approval_id] ?? null}
-                      onRespond={(outcome: ApprovalOutcome) =>
-                        respondToApproval(approval, {
-                          outcome,
-                          modified_input: null,
-                          answer: null,
-                        })
-                      }
+                      onFocusPanel={focusPendingQuestion}
                     />
-                  ) : (
-                    <p
-                      key={approval.approval_id}
-                      className="rounded-md border border-border bg-surface-muted px-2 py-1 text-xs text-muted-foreground"
-                    >
-                      {approval.approval_id} · {approval.status}
-                    </p>
-                  ),
-                )}
-              </div>
-            ) : null}
+                  ))}
+                </div>
+              ) : null}
 
-            {attributedChangedFiles.length > 0 ? (
-              <ChangedFilesSummaryCard
-                files={attributedChangedFiles}
-                onOpenDiff={onOpenDiff}
-              />
-            ) : null}
+              {childToolApprovals.length > 0 ? (
+                <div className="flex flex-col gap-1.5">
+                  {childToolApprovals.map((approval) =>
+                    approval.status === "pending" ? (
+                      <ApprovalCard
+                        key={approval.approval_id}
+                        approval={approval}
+                        error={approvalErrors[approval.approval_id] ?? null}
+                        onRespond={(outcome: ApprovalOutcome) =>
+                          respondToApproval(approval, {
+                            outcome,
+                            modified_input: null,
+                            answer: null,
+                          })
+                        }
+                      />
+                    ) : (
+                      <p
+                        key={approval.approval_id}
+                        className="rounded-md border border-border bg-surface-muted px-2 py-1 text-xs text-muted-foreground"
+                      >
+                        {approval.approval_id} · {approval.status}
+                      </p>
+                    ),
+                  )}
+                </div>
+              ) : null}
+
+              {attributedChangedFiles.length > 0 ? (
+                <ChangedFilesSummaryCard
+                  files={attributedChangedFiles}
+                  onOpenDiff={onOpenDiff}
+                />
+              ) : null}
+            </div>
           </div>
         </div>
 

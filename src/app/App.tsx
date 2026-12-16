@@ -2169,7 +2169,6 @@ export function App({ client, manager }: AppProps) {
         onRefreshProjectBranches={projectBranchesQuery.refetch}
         attachments={attachments}
         activities={activities}
-        workspaceExclusive={workspaceExclusive}
         onLoadAgentExtensions={loadAgentExtensions}
         subagents={subagents}
         subagentItemsByRun={subagentItemsByRun}

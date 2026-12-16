@@ -5015,7 +5015,7 @@ async function runLegacyProfile({
     runGit(["add", "tracked-added.txt"], restorePath);
     writeFileSync(untrackedAdded, "untracked after checkpoint\n");
     await openReview(page, "diff");
-    await page.getByRole("button", { name: "Restore checkpoint" }).click();
+    await page.getByRole("button", { name: "Restore", exact: true }).click();
     await waitForFs(
       () => !existsSync(trackedAdded) && !existsSync(untrackedAdded),
       "normal restore removes added files",
@@ -5039,10 +5039,7 @@ async function runLegacyProfile({
       page,
       "checkpoint skipped 1 path(s) beyond the snapshot budget",
     );
-    await page
-      .getByRole("button", { name: "Restore checkpoint" })
-      .first()
-      .click();
+    await page.getByRole("button", { name: "Restore", exact: true }).click();
     const skippedDialog = page.getByRole("dialog", {
       name: /restore skipped files/i,
     });
