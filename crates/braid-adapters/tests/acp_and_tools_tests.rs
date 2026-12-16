@@ -37,6 +37,7 @@ fn ctx(dir: &Path, log: &Path) -> TurnContext {
         )],
         resolved_attachments: vec![],
         session_instructions: None,
+        isolation: None,
     }
 }
 

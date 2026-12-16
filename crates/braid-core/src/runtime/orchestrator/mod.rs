@@ -38,6 +38,7 @@ use sqlx::{AssertSqlSafe, Row, Sqlite, Transaction};
 use tokio::sync::{broadcast, mpsc, oneshot};
 
 use crate::blob_store::BlobStore;
+use crate::config::IsolationConfig;
 use crate::error::CoreError;
 use crate::ports::{
     AdapterError, CheckpointDeletion, CheckpointRequest, CheckpointRestoreRequest,
@@ -139,6 +140,7 @@ impl Runtime {
             router.clone(),
             sink,
             config.hot_buffer_limits,
+            config.isolation.clone(),
         );
         supervisor.set_max_provider_processes(
             usize::try_from(config.max_provider_processes).unwrap_or(usize::MAX),
@@ -227,6 +229,7 @@ impl Runtime {
             checkpoint_max_file_bytes: config.checkpoint_max_file_bytes,
             checkpoint_max_untracked: config.checkpoint_max_untracked,
             lightweight_generation_timeout: config.lightweight_generation_timeout,
+            isolation: config.isolation.clone(),
             resume_semaphore: Arc::new(tokio::sync::Semaphore::new(
                 config.resume_max_concurrency.max(1),
             )),
@@ -1054,6 +1057,8 @@ struct Actor {
     checkpoint_max_file_bytes: u64,
     checkpoint_max_untracked: u64,
     lightweight_generation_timeout: Duration,
+    /// Per-host isolation posture used by preflight and grant validation.
+    isolation: IsolationConfig,
     /// Bounds how many startup-resumed dispatches reach their provider at once.
     resume_semaphore: Arc<tokio::sync::Semaphore>,
     /// Largest number of interrupted turns one startup pass resumes.
@@ -1787,6 +1792,68 @@ impl Actor {
                 }
                 resolved
             }
+            Command::ThreadAccessScopeGet { thread_id } => {
+                self.plan_access_scope_get(&mut transaction, &thread_id)
+                    .await?
+            }
+            Command::ThreadPathGrantAdd {
+                thread_id,
+                path,
+                access_mode,
+                scope,
+                source,
+            } => {
+                self.plan_path_grant_add(
+                    &mut transaction,
+                    &thread_id,
+                    path,
+                    access_mode,
+                    scope,
+                    source,
+                    now,
+                )
+                .await?
+            }
+            Command::ThreadPathGrantUpdateMode {
+                thread_id,
+                grant_id,
+                access_mode,
+            } => {
+                self.plan_path_grant_update_mode(
+                    &mut transaction,
+                    &thread_id,
+                    &grant_id,
+                    access_mode,
+                    now,
+                )
+                .await?
+            }
+            Command::ThreadPathGrantRevoke {
+                thread_id,
+                grant_id,
+            } => {
+                self.plan_path_grant_revoke(&mut transaction, &thread_id, &grant_id, now)
+                    .await?
+            }
+            Command::ThreadIsolationUpdate {
+                thread_id,
+                isolation_mode,
+                ssh_agent_access,
+            } => {
+                self.plan_isolation_update(
+                    &mut transaction,
+                    &thread_id,
+                    isolation_mode,
+                    ssh_agent_access,
+                    now,
+                )
+                .await?
+            }
+            Command::PathPreflightCheck { thread_id, path } => {
+                self.plan_path_preflight_check(&mut transaction, &thread_id, &path)
+                    .await?
+            }
+            Command::QuickGrantPresetsList { .. } => self.plan_quick_grant_presets_list().await?,
             // These commands are answered by an earlier branch or by the transport that owns the
             // connection.
             Command::SessionHello(_)

@@ -73,6 +73,7 @@ pub(super) async fn cancel_pending_approvals(
         answer: None,
         answers: None,
         answers_grouped: None,
+        path_grant_decision: None,
     };
     let decision_json = serde_json::to_string(&decision)?;
     let mut cancelled = Vec::with_capacity(rows.len());
@@ -1265,9 +1266,12 @@ pub(super) async fn thread_cwd(
             .bind(&thread.workspace_id)
             .fetch_optional(&mut **transaction)
             .await?;
-    Ok(path
-        .map(PathBuf::from)
-        .unwrap_or_else(|| PathBuf::from(".")))
+    match path {
+        Some(path) if !path.trim().is_empty() => Ok(PathBuf::from(path)),
+        _ => Err(CoreError::InvalidState(
+            "thread workspace has no checkout path".to_owned(),
+        )),
+    }
 }
 
 /// Repository root a project's Git operations run in, read from its persisted row.

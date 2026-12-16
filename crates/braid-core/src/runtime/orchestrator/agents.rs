@@ -289,8 +289,107 @@ impl Actor {
                 )
                 .await
             }
+            NormalizedAgentEvent::SandboxViolation {
+                path,
+                operation,
+                detail,
+            } => {
+                self.agent_sandbox_violation(&turn, path, operation, detail, now)
+                    .await
+            }
             NormalizedAgentEvent::Unknown => Ok(()),
         }
+    }
+
+    /// Record one OS-sandbox denial, publish it and raise a single aggregated path approval once
+    /// the same path has been denied twice.
+    pub(super) async fn agent_sandbox_violation(
+        &self,
+        turn: &Turn,
+        path: String,
+        operation: String,
+        detail: String,
+        now: i64,
+    ) -> Result<(), CoreError> {
+        let thread_id = turn.thread_id.clone();
+        let turn_id = turn.turn_id.clone();
+        let rule_hit = crate::isolation::classify_violation_rule(&path);
+        let mut transaction = self.storage.begin_write().await?;
+        let violation = crate::isolation::insert_violation(
+            &mut transaction,
+            &thread_id,
+            &turn_id,
+            &path,
+            &operation,
+            rule_hit,
+            now,
+        )
+        .await?;
+        let mut events = vec![(
+            "sandbox_violation_observed",
+            ServerEvent::SandboxViolationObserved {
+                thread_id: thread_id.clone(),
+                turn_id: turn_id.clone(),
+                violation,
+            },
+        )];
+        let mut new_approval = None;
+        let count =
+            crate::isolation::violation_count_for_path(&mut transaction, &thread_id, &path).await?;
+        if count >= 2
+            && !crate::isolation::pending_path_approval_exists(&mut transaction, &thread_id, &path)
+                .await?
+        {
+            let request = ApprovalRequest {
+                tool_name: Some("sandbox".to_owned()),
+                command: None,
+                payload: json!({
+                    "path": path,
+                    "operation": operation,
+                    "reason": detail,
+                    "suggested_mode": "read_only",
+                }),
+            };
+            let approval_id = format!("{}:{}", turn_id, uuid::Uuid::now_v7());
+            sqlx::query(
+                "INSERT INTO proj_approvals \
+                 (approval_id, thread_id, turn_id, kind, status, request_json, created_at) \
+                 VALUES (?, ?, ?, 'path_access', 'pending', ?, ?)",
+            )
+            .bind(&approval_id)
+            .bind(&thread_id)
+            .bind(&turn_id)
+            .bind(serde_json::to_string(&request)?)
+            .bind(now)
+            .execute(&mut *transaction)
+            .await?;
+            let approval = Approval {
+                approval_id,
+                thread_id: thread_id.clone(),
+                turn_id: turn_id.clone(),
+                subagent_id: None,
+                kind: ApprovalKind::PathAccess,
+                status: ApprovalStatus::Pending,
+                request,
+                decision: None,
+                resolved_by_client: None,
+                created_at: now,
+                resolved_at: None,
+            };
+            events.push((
+                "approval_requested",
+                ServerEvent::ApprovalRequested {
+                    approval: approval.clone(),
+                },
+            ));
+            new_approval = Some(approval);
+        }
+        self.finalize(transaction, &thread_id, &events, None, now)
+            .await?;
+        if let Some(approval) = new_approval {
+            self.bus.insert_pending_approval(&approval);
+        }
+        Ok(())
     }
 
     /// Handle one high-frequency streaming event from the in-memory active-turn table.

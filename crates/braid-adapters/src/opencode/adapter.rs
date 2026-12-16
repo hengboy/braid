@@ -1078,7 +1078,7 @@ pub struct OpenCodeAdapter {
     password: Option<String>,
     executable_program: Option<PathBuf>,
     client: reqwest::Client,
-    managed: AsyncMutex<Option<Arc<ManagedServer>>>,
+    managed: AsyncMutex<HashMap<String, Arc<ManagedServer>>>,
     watchdog: WatchdogTimeouts,
     turns: Arc<TurnTable>,
     /// Sessions whose previous turn received an interrupt whose asynchronous terminal frame may
@@ -1117,7 +1117,7 @@ impl OpenCodeAdapter {
                 .filter(|password| !password.is_empty()),
             executable_program: executable::find_executable("opencode"),
             client: reqwest::Client::new(),
-            managed: AsyncMutex::new(None),
+            managed: AsyncMutex::new(HashMap::new()),
             watchdog: WatchdogTimeouts::default(),
             turns: Arc::new(TurnTable::default()),
             pending_interrupts: Arc::new(Mutex::new(HashSet::new())),
@@ -1214,12 +1214,26 @@ impl OpenCodeAdapter {
     /// Resolves the server this turn talks to, starting the managed child at most once.
     async fn endpoint(&self, ctx: &TurnContext) -> Result<Arc<ServerEndpoint>, AdapterError> {
         if let Some(url) = &self.attached_url {
+            // An operator-attached server runs outside this process, so no per-session sandbox can
+            // wrap it; an isolated turn refuses instead of silently escaping the boundary.
+            if ctx
+                .isolation
+                .as_deref()
+                .is_some_and(|policy| !policy.is_unrestricted())
+            {
+                return Err(AdapterError::Spawn(
+                    "an isolated OpenCode turn needs a managed server; unset OPENCODE_SERVER_URL or disable isolation"
+                        .to_owned(),
+                ));
+            }
             return Ok(Arc::new(ServerEndpoint {
                 base_url: url.clone(),
                 password: self.password.clone(),
             }));
         }
-        self.managed_endpoint(&ctx.cwd, &ctx.env).await
+        let key = isolation_key(ctx.isolation.as_deref());
+        self.managed_endpoint(&key, &ctx.cwd, &ctx.env, ctx.isolation.as_deref())
+            .await
     }
 
     /// Resolves the shared managed server, starting it in `cwd` when none runs yet.
@@ -1228,20 +1242,22 @@ impl OpenCodeAdapter {
     /// that finds a live server reuses it and only marks it as just used.
     async fn managed_endpoint(
         &self,
+        key: &str,
         cwd: &std::path::Path,
         env: &[(String, String)],
+        sandbox: Option<&braid_sandbox::SessionIsolationPolicy>,
     ) -> Result<Arc<ServerEndpoint>, AdapterError> {
         let mut managed = self.managed.lock().await;
-        if let Some(server) = managed.as_ref() {
+        if let Some(server) = managed.get(key) {
             *self
                 .last_used
                 .lock()
                 .unwrap_or_else(|poison| poison.into_inner()) = Instant::now();
             return Ok(server.endpoint.clone());
         }
-        let server = self.spawn_managed(cwd, env).await?;
+        let server = self.spawn_managed(cwd, env, sandbox).await?;
         let endpoint = server.endpoint.clone();
-        *managed = Some(server);
+        managed.insert(key.to_owned(), server);
         self.notify_managed_ready();
         Ok(endpoint)
     }
@@ -1261,7 +1277,7 @@ impl OpenCodeAdapter {
             }));
         }
         let managed = self.managed.lock().await;
-        let server = managed.as_ref()?;
+        let server = managed.get("shared").or_else(|| managed.values().next())?;
         *self
             .last_used
             .lock()
@@ -1349,6 +1365,7 @@ impl OpenCodeAdapter {
         &self,
         cwd: &std::path::Path,
         env: &[(String, String)],
+        sandbox: Option<&braid_sandbox::SessionIsolationPolicy>,
     ) -> Result<Arc<ManagedServer>, AdapterError> {
         let program = self
             .executable_program
@@ -1357,7 +1374,7 @@ impl OpenCodeAdapter {
         let program = program.to_string_lossy().into_owned();
         let args: Vec<String> = MANAGED_ARGS.iter().map(|arg| (*arg).to_owned()).collect();
         let env = self.managed_env(env);
-        let (process, io) = ManagedProcess::spawn(&program, &args, cwd, &env)?;
+        let (process, io) = ManagedProcess::spawn_with(&program, &args, cwd, &env, sandbox)?;
         // A freshly spawned server counts as just used before it announces, so a reaper that acquires
         // the managed lock while this spawn is still waiting cannot terminate it.
         *self
@@ -1602,7 +1619,8 @@ impl OpenCodeAdapter {
         session_id: &str,
         ctx: &TurnContext,
     ) -> Result<Option<String>, AdapterError> {
-        let text = ctx.user_message.text.as_str();
+        let prompt_text = ctx.provider_user_text();
+        let text = prompt_text.as_str();
         let catalog = self.extension_catalog(&ctx.cwd, text).await;
         let command = invocation::command(text, &catalog);
         let mut body = match &command {
@@ -1820,7 +1838,10 @@ impl ProviderAdapter for OpenCodeAdapter {
                 if self.executable_program.is_none() {
                     return Ok(vec![fallback_model()]);
                 }
-                match self.managed_endpoint(&std::env::temp_dir(), &[]).await {
+                match self
+                    .managed_endpoint("shared", &std::env::temp_dir(), &[], None)
+                    .await
+                {
                     Ok(endpoint) => (endpoint, true),
                     Err(error) => {
                         tracing::warn!(
@@ -2209,7 +2230,10 @@ impl ProviderAdapter for OpenCodeAdapter {
                 base_url: url.clone(),
                 password: self.password.clone(),
             }),
-            None => self.managed_endpoint(&std::env::temp_dir(), &[]).await?,
+            None => {
+                self.managed_endpoint("shared", &std::env::temp_dir(), &[], None)
+                    .await?
+            }
         };
         let path = format!("/api/session/{session_id}/fork");
         let response = self
@@ -2278,9 +2302,13 @@ impl ProviderAdapter for OpenCodeAdapter {
         if !idle_elapsed {
             return;
         }
-        if let Some(server) = managed.take() {
-            server.process.terminate().await;
-            // The server is gone, so no late reply can resolve against its sessions.
+        if !managed.is_empty() {
+            let servers: Vec<Arc<ManagedServer>> =
+                managed.drain().map(|(_, server)| server).collect();
+            for server in servers {
+                server.process.terminate().await;
+            }
+            // Every server is gone, so no late reply can resolve against its sessions.
             self.turns.clear();
         }
     }
@@ -3135,6 +3163,31 @@ fn session_for(runtime: &TurnRuntime, handle: &TurnHandle) -> Option<String> {
 
 fn normalize_url(url: &str) -> String {
     url.trim().trim_end_matches('/').to_owned()
+}
+
+/// Pool key of one managed `opencode serve` instance.
+///
+/// Sandboxed turns get one server per thread and per compiled policy body, so a grant change or a
+/// revocation that yields a new Seatbelt/bwrap body starts a fresh server instead of reusing one
+/// whose OS sandbox was built under the old rules. Unisolated turns keep the shared server.
+fn isolation_key(policy: Option<&braid_sandbox::SessionIsolationPolicy>) -> String {
+    use std::hash::{Hash, Hasher};
+    match policy.filter(|policy| !policy.is_unrestricted()) {
+        Some(policy) => {
+            let mut hasher = std::collections::hash_map::DefaultHasher::new();
+            match policy.command_wrapper() {
+                Some(wrapper) => {
+                    wrapper.program.hash(&mut hasher);
+                    for arg in &wrapper.args {
+                        arg.hash(&mut hasher);
+                    }
+                }
+                None => policy.bwrap_args().hash(&mut hasher),
+            }
+            format!("iso:{}:{:016x}", policy.thread_id(), hasher.finish())
+        }
+        None => "shared".to_owned(),
+    }
 }
 
 #[cfg(test)]

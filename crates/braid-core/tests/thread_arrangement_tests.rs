@@ -133,6 +133,7 @@ fn message(thread_id: &str, text: &str) -> Command {
         reasoning_effort: None,
         permission_mode: None,
         interaction_mode: None,
+        confirmed_path_grants: Vec::new(),
     })
 }
 

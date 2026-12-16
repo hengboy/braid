@@ -269,6 +269,7 @@ async fn submit_message(rig: &Rig, text: &str) {
                 reasoning_effort: None,
                 permission_mode: None,
                 interaction_mode: None,
+                confirmed_path_grants: Vec::new(),
             }),
         })
         .await

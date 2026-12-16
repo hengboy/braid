@@ -370,7 +370,10 @@ impl CodexAdapter {
             mut stdin,
             mut stdout,
             stderr,
-        } = self.open_app_server(&std::env::temp_dir()).await.ok()?;
+        } = self
+            .open_app_server(&std::env::temp_dir(), None)
+            .await
+            .ok()?;
         process::spawn_stderr_drain(stderr, "codex", None);
         let catalog = collect_catalog(&mut stdin, &mut stdout).await;
         let models = if catalog.is_empty() {
@@ -401,11 +404,15 @@ impl CodexAdapter {
     /// Returns the managed child together with its protocol streams and stderr, so one-shot
     /// requests such as `thread/fork` and `thread/rollback` share the same startup path as a turn
     /// while each caller decides how to drain stderr.
-    async fn open_app_server(&self, cwd: &Path) -> Result<AppServer, AdapterError> {
+    async fn open_app_server(
+        &self,
+        cwd: &Path,
+        sandbox: Option<&braid_sandbox::SessionIsolationPolicy>,
+    ) -> Result<AppServer, AdapterError> {
         let program = self.program()?;
         let mut args = self.extra_args.clone();
         args.push("app-server".to_owned());
-        let (process, io) = ManagedProcess::spawn(&program, &args, cwd, &self.env)?;
+        let (process, io) = ManagedProcess::spawn_with(&program, &args, cwd, &self.env, sandbox)?;
 
         let mut stdin = io.stdin;
         let mut stdout = io.stdout;
@@ -508,21 +515,20 @@ fn neutral_models() -> Vec<ModelDescriptor> {
 }
 
 fn thread_params(ctx: &TurnContext, session: Option<&str>) -> Value {
-    // Supervised and auto-accept-edit turns must use `untrusted`: `on-request` lets the model run
-    // commands without ever raising an approval request, which silently bypasses human approval.
-    // Only the auto mode deliberately accepts that policy while keeping the sandbox bounded.
+    // `untrusted` was retired upstream; every interactive mode asks `on-request`, while Full
+    // Access stays inside the host's own OS sandbox so the boundary never depends on the CLI.
     let approval_policy = match ctx.permission_mode {
-        PermissionMode::Auto => "on-request",
         PermissionMode::FullAccess => "never",
-        _ => "untrusted",
+        _ => "on-request",
     };
     // Plan interaction never writes, whatever the permission mode; outside plan mode each mode maps
-    // to the sandbox that matches how much it may change without approval.
+    // to the provider sandbox that matches how much it may change without approval.
     let sandbox = match ctx.interaction_mode {
         InteractionMode::Plan => "read-only",
         _ => match ctx.permission_mode {
             PermissionMode::AutoAcceptEdits | PermissionMode::Auto => "workspace-write",
             PermissionMode::FullAccess => "danger-full-access",
+            PermissionMode::Supervised => "read-only",
             _ => "read-only",
         },
     };
@@ -641,8 +647,10 @@ impl ProviderAdapter for CodexAdapter {
             mut stdin,
             mut stdout,
             stderr,
-        } = self.open_app_server(&ctx.cwd).await?;
-        process::spawn_stderr_drain(
+        } = self
+            .open_app_server(&ctx.cwd, ctx.isolation.as_deref())
+            .await?;
+        process::spawn_stderr_drain_with_violations(
             stderr,
             "codex",
             Some(StderrAuthProbe {
@@ -650,6 +658,7 @@ impl ProviderAdapter for CodexAdapter {
                 process: process.clone(),
                 monitor: monitor.clone(),
             }),
+            Some(tx.clone()),
         );
 
         let session = ctx.provider_session_id.clone();
@@ -708,7 +717,7 @@ impl ProviderAdapter for CodexAdapter {
         let turn_start_id = runtime.next_request_id();
         let mut turn_params = json!({
             "threadId": runtime.thread_id,
-            "input": protocol::turn_input(&ctx.user_message.text, &ctx.resolved_attachments),
+            "input": protocol::turn_input(&ctx.provider_user_text(), &ctx.resolved_attachments),
         });
         // The neutral sentinel leaves effort unset so the CLI applies its own default.
         if ctx.model != DEFAULT_MODEL_ID {
@@ -820,7 +829,7 @@ impl ProviderAdapter for CodexAdapter {
             mut stdin,
             mut stdout,
             stderr,
-        } = self.open_app_server(&cwd).await?;
+        } = self.open_app_server(&cwd, None).await?;
         process::spawn_stderr_drain(stderr, "codex", None);
         let outcome = exchange_request(
             &mut stdin,
@@ -852,7 +861,7 @@ impl ProviderAdapter for CodexAdapter {
             mut stdin,
             mut stdout,
             stderr,
-        } = self.open_app_server(&cwd).await?;
+        } = self.open_app_server(&cwd, None).await?;
         process::spawn_stderr_drain(stderr, "codex", None);
         let outcome = exchange_request(
             &mut stdin,

@@ -1,0 +1,180 @@
+//! macOS Seatbelt body compiler.
+//!
+//! One ordered string, assembled once per policy. Order is the security contract: Seatbelt applies
+//! the *last* matching rule, so every allow comes first and every hard deny comes last. Ancestors of
+//! allowed paths receive `file-read-metadata` only, which is why `ls ~` fails while `cat <grant>`
+//! succeeds.
+
+use std::collections::BTreeSet;
+use std::path::{Path, PathBuf};
+
+use crate::paths::RootSet;
+
+/// The message the kernel stamps on every denial this profile produces.
+pub(crate) const DENY_MESSAGE: &str = "braid-sandbox-deny";
+
+pub(crate) struct ProfileInputs<'a> {
+    pub(crate) read_only: &'a [RootSet],
+    pub(crate) read_write: &'a [RootSet],
+    /// Denied for reads and writes: the hard-deny set.
+    pub(crate) deny_all: &'a [RootSet],
+    /// Readable but never writable: `.git/config`, `.braid/config.toml`.
+    pub(crate) deny_write: &'a [RootSet],
+}
+
+pub(crate) fn compile(inputs: &ProfileInputs<'_>) -> String {
+    let mut body = String::with_capacity(16 * 1024);
+    body.push_str("(version 1)\n");
+    body.push_str(&format!(
+        "(deny default (with message \"{DENY_MESSAGE}\"))\n"
+    ));
+
+    // 1. Process, IPC and device baseline: enough to exec a CLI, write to a terminal and talk to the
+    //    three Mach services a login session needs. `appleevent-send` and `lsopen` stay closed.
+    body.push_str("(allow process*)\n");
+    body.push_str("(allow signal (target self))\n");
+    body.push_str("(allow sysctl-read)\n");
+    for service in [
+        "com.apple.system.logger",
+        "com.apple.cfprefsd.agent",
+        "com.apple.SecurityServer",
+    ] {
+        body.push_str(&format!(
+            "(allow mach-lookup (global-name \"{service}\"))\n"
+        ));
+    }
+    body.push_str(
+        "(allow file-read* (literal \"/dev/null\") (literal \"/dev/zero\") \
+         (literal \"/dev/random\") (literal \"/dev/urandom\") (literal \"/dev/tty\"))\n",
+    );
+    body.push_str("(allow file-write* (literal \"/dev/null\") (literal \"/dev/tty\"))\n");
+    body.push_str("(allow network*)\n");
+    body.push_str("(allow ipc-posix-shm)\n");
+    body.push_str("(allow file-ioctl)\n");
+    // The root inode itself must be readable: dyld aborts the child during startup otherwise, before
+    // any policy rule can be evaluated. Reading `/` lists no directory the caller may not list, and
+    // `/` is still denied as a mount target by the hard-deny set.
+    body.push_str("(allow file-read* (literal \"/\"))\n");
+
+    // 2. Ancestor traversal: metadata only, never data, and never a rule for `/`.
+    let mut ancestors: BTreeSet<PathBuf> = BTreeSet::new();
+    for set in inputs.read_write.iter().chain(inputs.read_only.iter()) {
+        for form in set.all_forms() {
+            for ancestor in ancestors_of(form) {
+                ancestors.insert(ancestor);
+            }
+        }
+    }
+    for ancestor in &ancestors {
+        body.push_str(&format!(
+            "(allow file-read-metadata (literal {}))\n",
+            literal(ancestor)
+        ));
+    }
+
+    // 3. Read-only sets: system, toolchain, the provider profile and the shared git store.
+    for set in inputs.read_only {
+        body.push_str(&rule("allow", "file-read*", set));
+    }
+
+    // 4. Read-write sets: the workspace, the session runtime, grants and the worktree gitdir.
+    for set in inputs.read_write {
+        body.push_str(&rule("allow", "file-read* file-write*", set));
+    }
+
+    // 5. Hard denials, last so they win over every allow above.
+    for set in inputs.deny_all {
+        body.push_str(&rule("deny", "file-read* file-write*", set));
+    }
+    for set in inputs.deny_write {
+        body.push_str(&rule("deny", "file-write*", set));
+    }
+    body
+}
+
+fn rule(verb: &str, operations: &str, set: &RootSet) -> String {
+    let mut line = format!("({verb} {operations}");
+    for form in set.all_forms() {
+        line.push(' ');
+        line.push_str(&filter(form, set.is_exact()));
+    }
+    line.push_str(")\n");
+    line
+}
+
+fn filter(path: &Path, exact: bool) -> String {
+    if exact {
+        format!("(literal {})", literal(path))
+    } else {
+        format!("(subpath {})", literal(path))
+    }
+}
+
+/// Every ancestor strictly above `path`, excluding `/`.
+fn ancestors_of(path: &Path) -> Vec<PathBuf> {
+    let mut out = Vec::new();
+    let mut current = path.parent();
+    while let Some(ancestor) = current {
+        if ancestor == Path::new("/") {
+            break;
+        }
+        out.push(ancestor.to_path_buf());
+        current = ancestor.parent();
+    }
+    out
+}
+
+/// A Seatbelt string literal: `"` and `\` escaped, everything else verbatim.
+fn literal(path: &Path) -> String {
+    let text = path.to_string_lossy();
+    let mut escaped = String::with_capacity(text.len() + 2);
+    escaped.push('"');
+    for ch in text.chars() {
+        match ch {
+            '"' => escaped.push_str("\\\""),
+            '\\' => escaped.push_str("\\\\"),
+            other => escaped.push(other),
+        }
+    }
+    escaped.push('"');
+    escaped
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn order_is_deny_default_first_and_denials_last() {
+        let deny = vec![RootSet::dir(Path::new("/tmp/blocked")).unwrap()];
+        let allow = vec![RootSet::dir(Path::new("/tmp/workspace")).unwrap()];
+        let body = compile(&ProfileInputs {
+            read_only: &allow,
+            read_write: &allow,
+            deny_all: &deny,
+            deny_write: &deny,
+        });
+        assert!(
+            body.starts_with("(version 1)\n(deny default (with message \"braid-sandbox-deny\"))\n")
+        );
+        let last = body.lines().last().unwrap();
+        assert!(
+            last.starts_with("(deny "),
+            "last rule must be a deny: {last}"
+        );
+        assert!(body.contains("(subpath \"/tmp/workspace\")"));
+        assert!(body.contains("(allow file-read-metadata (literal \"/tmp\"))"));
+    }
+
+    #[test]
+    fn literals_escape_quotes_and_backslashes() {
+        assert_eq!(literal(Path::new("/tmp/a\"b")), "\"/tmp/a\\\"b\"");
+        assert_eq!(literal(Path::new("/tmp/a\\b")), "\"/tmp/a\\\\b\"");
+    }
+
+    #[test]
+    fn ancestors_exclude_root() {
+        let ancestors = ancestors_of(Path::new("/a/b/c"));
+        assert_eq!(ancestors, vec![PathBuf::from("/a/b"), PathBuf::from("/a")]);
+    }
+}

@@ -1396,6 +1396,7 @@ async fn pty_flood_does_not_block_rpc_control_channel() {
         answer: None,
         answers: None,
         answers_grouped: None,
+        path_grant_decision: None,
     })
     .expect("decision");
     let start = Instant::now();

@@ -209,10 +209,15 @@ impl AcpClientEngine {
             stale.process.terminate().await;
         }
 
-        let (process, io) =
-            ManagedProcess::spawn(&launch.command, &launch.args, &ctx.cwd, &ctx.env)?;
+        let (process, io) = ManagedProcess::spawn_with(
+            &launch.command,
+            &launch.args,
+            &ctx.cwd,
+            &ctx.env,
+            ctx.isolation.as_deref(),
+        )?;
         let monitor = Arc::new(ActivityMonitor::new());
-        process::spawn_stderr_drain(
+        process::spawn_stderr_drain_with_violations(
             io.stderr,
             launch.provider_id,
             Some(StderrAuthProbe {
@@ -220,6 +225,7 @@ impl AcpClientEngine {
                 process: process.clone(),
                 monitor: monitor.clone(),
             }),
+            Some(tx.clone()),
         );
 
         let mut stdin = io.stdin;
@@ -308,7 +314,7 @@ impl AcpClientEngine {
         .await;
 
         let prompt_blocks = match protocol::build_prompt_blocks(
-            &ctx.user_message.text,
+            &ctx.provider_user_text(),
             &ctx.resolved_attachments,
             supports_image,
             ctx.session_instructions.as_deref(),

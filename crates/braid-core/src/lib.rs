@@ -15,6 +15,7 @@ pub mod error;
 pub mod fs_sandbox;
 pub mod host_identity;
 pub mod host_registry;
+pub mod isolation;
 pub mod metrics;
 pub mod ports;
 pub mod redaction;

@@ -154,6 +154,29 @@ pub async fn pick_directory() -> Option<String> {
     directory_selection(selected)
 }
 
+/// Open the native picker for one external file or directory and return its chosen path.
+///
+/// `kind` selects a file (`"file"`) or a directory (`"directory"`); any other value is refused.
+#[tauri::command]
+pub async fn pick_external_path(kind: String) -> Result<Option<String>, String> {
+    let directory = match kind.as_str() {
+        "directory" => true,
+        "file" => false,
+        other => return Err(format!("unsupported path kind `{other}`")),
+    };
+    let selected = tokio::task::spawn_blocking(move || {
+        if directory {
+            rfd::FileDialog::new().pick_folder()
+        } else {
+            rfd::FileDialog::new().pick_file()
+        }
+    })
+    .await
+    .ok()
+    .flatten();
+    Ok(directory_selection(selected))
+}
+
 /// Ask the operator where to save one Markdown document and write it there.
 ///
 /// `Ok(None)` means the panel was cancelled and nothing was written. The panel owns the overwrite

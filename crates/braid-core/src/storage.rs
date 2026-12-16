@@ -9,10 +9,11 @@ use braid_protocol::domain::{
     ActionApproval, ActionApprovalOutcome, ActionApprovalStatus, Activity, Approval,
     ApprovalDecision, ApprovalKind, ApprovalRequest, ApprovalStatus, BackgroundTaskKind,
     BackgroundTaskSource, BackgroundTaskStatus, BackgroundTaskSummary, CheckpointKind,
-    InteractionMode, MergeConflict, PermissionMode, Project, QuickActionCommand, ServerEvent,
-    SubagentCapabilities, SubagentItem, SubagentItemKind, SubagentRun, SubagentStatus,
-    SubagentSummary, Thread, ThreadStatus, ToolCallProgress, Turn, TurnItem, TurnStatus, TurnUsage,
-    UserMessage, Workspace, WorkspaceKind, WorkspaceStatus,
+    InteractionMode, MergeConflict, PermissionMode, Project, QuickActionCommand,
+    SandboxViolationRecord, ServerEvent, SessionAccessScope, SessionIsolationMode,
+    SessionPathGrant, SubagentCapabilities, SubagentItem, SubagentItemKind, SubagentRun,
+    SubagentStatus, SubagentSummary, Thread, ThreadStatus, ToolCallProgress, Turn, TurnItem,
+    TurnStatus, TurnUsage, UserMessage, Workspace, WorkspaceKind, WorkspaceStatus,
 };
 use braid_protocol::http::{
     AttachmentInfo, ThreadMatchKind, ThreadSearchResponse, ThreadSearchResult, UsageGroup,
@@ -1630,6 +1631,130 @@ impl Storage {
             .fetch_all_read(sqlx::query(AssertSqlSafe(sql)).bind(workspace_id))
             .await?;
         rows.first().map(workspace_from_row).transpose()
+    }
+
+    /// Effective isolation state and active grants of one thread.
+    ///
+    /// A missing thread is [`CoreError::NotFound`]. A thread without a stored isolation row is
+    /// reported as `strict` with SSH access off and policy epoch `0`, which is exactly what the
+    /// sandbox compiles when nothing was configured for it yet.
+    pub async fn session_access_scope(
+        &self,
+        thread_id: &str,
+    ) -> Result<SessionAccessScope, CoreError> {
+        let workspace_root = self
+            .thread_workspace_root(thread_id)
+            .await?
+            .ok_or(CoreError::NotFound)?;
+        let state_rows = self
+            .fetch_all_read(
+                sqlx::query(
+                    "SELECT isolation_mode, ssh_agent_access, policy_epoch \
+                     FROM proj_session_isolation_state WHERE thread_id = ?",
+                )
+                .bind(thread_id),
+            )
+            .await?;
+        let (isolation_mode, ssh_agent_access, policy_epoch) = match state_rows.first() {
+            Some(row) => (
+                decode_wire_enum::<SessionIsolationMode>(
+                    &row.try_get::<String, _>("isolation_mode")?,
+                )?,
+                row.try_get::<i64, _>("ssh_agent_access")? != 0,
+                row.try_get::<i64, _>("policy_epoch")?,
+            ),
+            None => (SessionIsolationMode::Strict, false, 0),
+        };
+        let grant_rows = self
+            .fetch_all_read(
+                sqlx::query(
+                    "SELECT grant_id, canonical_path, is_directory, access_mode, scope, source, \
+                     source_turn_id, policy_epoch, created_at, updated_at \
+                     FROM proj_session_path_grants \
+                     WHERE thread_id = ? AND revoked_at IS NULL \
+                     ORDER BY created_at, grant_id",
+                )
+                .bind(thread_id),
+            )
+            .await?;
+        let grants = grant_rows
+            .iter()
+            .map(session_path_grant_from_row)
+            .collect::<Result<_, _>>()?;
+        Ok(SessionAccessScope {
+            thread_id: thread_id.to_owned(),
+            workspace_root: Some(workspace_root.to_string_lossy().into_owned()),
+            isolation_mode,
+            ssh_agent_access,
+            policy_epoch: non_negative_epoch(policy_epoch, "policy epoch")?,
+            grants,
+        })
+    }
+
+    /// Newest sandbox violations of one thread, oldest first, capped by `limit`.
+    pub async fn session_sandbox_violations(
+        &self,
+        thread_id: &str,
+        limit: i64,
+    ) -> Result<Vec<SandboxViolationRecord>, CoreError> {
+        let mut rows = self
+            .fetch_all_read(
+                sqlx::query(
+                    "SELECT violation_id, thread_id, turn_id, canonical_path, operation, rule_hit, \
+                     created_at FROM proj_sandbox_violations WHERE thread_id = ? \
+                     ORDER BY created_at DESC, violation_id DESC LIMIT ?",
+                )
+                .bind(thread_id)
+                .bind(limit),
+            )
+            .await?;
+        rows.reverse();
+        rows.iter().map(sandbox_violation_from_row).collect()
+    }
+
+    /// Canonical workspace checkout path a thread is bound to.
+    pub async fn thread_workspace_root(
+        &self,
+        thread_id: &str,
+    ) -> Result<Option<PathBuf>, CoreError> {
+        let rows = self
+            .fetch_all_read(
+                sqlx::query(
+                    "SELECT w.worktree_path FROM proj_threads t \
+                     JOIN proj_workspaces w ON w.workspace_id = t.workspace_id \
+                     WHERE t.thread_id = ?",
+                )
+                .bind(thread_id),
+            )
+            .await?;
+        rows.first()
+            .map(|row| row.try_get::<String, _>("worktree_path").map(PathBuf::from))
+            .transpose()
+            .map_err(CoreError::from)
+    }
+
+    /// Active session path grants across every thread bound to one workspace.
+    ///
+    /// The workspace file preview and external open use this merged view so a file the agent may
+    /// read through a session grant is previewable from the workbench as well.
+    pub async fn workspace_active_grants(
+        &self,
+        workspace_id: &str,
+    ) -> Result<Vec<SessionPathGrant>, CoreError> {
+        let rows = self
+            .fetch_all_read(
+                sqlx::query(
+                    "SELECT g.grant_id, g.canonical_path, g.is_directory, g.access_mode, \
+                     g.scope, g.source, g.source_turn_id, g.policy_epoch, g.created_at, \
+                     g.updated_at FROM proj_session_path_grants g \
+                     JOIN proj_threads t ON t.thread_id = g.thread_id \
+                     WHERE t.workspace_id = ? AND g.revoked_at IS NULL \
+                     ORDER BY g.created_at ASC, g.grant_id ASC",
+                )
+                .bind(workspace_id),
+            )
+            .await?;
+        rows.iter().map(session_path_grant_from_row).collect()
     }
 
     /// Checkpoints the collector may delete, with the project whose repository holds each ref.
@@ -3351,6 +3476,40 @@ pub(crate) fn workspace_from_row(row: &SqliteRow) -> Result<Workspace, CoreError
             _ => None,
         },
     })
+}
+
+/// Decode one active session path grant row.
+fn session_path_grant_from_row(row: &SqliteRow) -> Result<SessionPathGrant, CoreError> {
+    Ok(SessionPathGrant {
+        grant_id: row.try_get("grant_id")?,
+        canonical_path: row.try_get("canonical_path")?,
+        is_directory: row.try_get::<i64, _>("is_directory")? != 0,
+        access_mode: decode_wire_enum(&row.try_get::<String, _>("access_mode")?)?,
+        scope: decode_wire_enum(&row.try_get::<String, _>("scope")?)?,
+        source: decode_wire_enum(&row.try_get::<String, _>("source")?)?,
+        source_turn_id: row.try_get("source_turn_id")?,
+        policy_epoch: non_negative_epoch(row.try_get("policy_epoch")?, "policy epoch")?,
+        created_at: row.try_get("created_at")?,
+        updated_at: row.try_get("updated_at")?,
+    })
+}
+
+/// Decode one sandbox violation row.
+fn sandbox_violation_from_row(row: &SqliteRow) -> Result<SandboxViolationRecord, CoreError> {
+    Ok(SandboxViolationRecord {
+        violation_id: row.try_get("violation_id")?,
+        thread_id: row.try_get("thread_id")?,
+        turn_id: row.try_get("turn_id")?,
+        canonical_path: row.try_get("canonical_path")?,
+        operation: row.try_get("operation")?,
+        rule_hit: row.try_get("rule_hit")?,
+        created_at: row.try_get("created_at")?,
+    })
+}
+
+/// Convert a stored epoch counter, which must never be negative.
+fn non_negative_epoch(value: i64, field: &str) -> Result<u64, CoreError> {
+    u64::try_from(value).map_err(|_| CoreError::Internal(format!("{field} must not be negative")))
 }
 
 /// Decode a checkpoint row selected with [`CHECKPOINT_COLUMNS`].

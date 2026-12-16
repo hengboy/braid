@@ -17,6 +17,7 @@ braid-core = { path = "crates/braid-core" }
 braid-git = { path = "crates/braid-git" }
 braid-protocol = { path = "crates/braid-protocol" }
 braid-pty = { path = "crates/braid-pty" }
+braid-sandbox = { path = "crates/braid-sandbox" }
 braid-server = { path = "crates/braid-server" }
 
 agent-client-protocol = { version = "=5.4.0", features = [

@@ -96,6 +96,10 @@ async fn race_b_late_steer_starts_immediately() {
         .expect("new turn id")
         .to_owned();
     assert!(rig.started(&new_id).await);
+    assert!(
+        rig.start_calls(2).await,
+        "the late steer must reach the provider"
+    );
     assert_eq!(rig.provider.start_calls(), 2);
     rig.handle.shutdown().await;
 }

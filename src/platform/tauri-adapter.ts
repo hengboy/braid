@@ -55,6 +55,8 @@ export function createTauriAdapter(): Platform {
       };
     },
     pickDirectory: () => invoke<string | null>("pick_directory"),
+    pickExternalPath: (kind) =>
+      invoke<string | null>("pick_external_path", { kind }),
     saveTextFile: (request) =>
       invoke<string | null>("save_text_file", {
         suggestedName: request.suggestedName,

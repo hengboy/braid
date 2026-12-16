@@ -990,6 +990,7 @@ describe("remote filesystem browsing and capability degradation", () => {
         ws_url: "ws://127.0.0.1:1",
       })),
       pickDirectory,
+      pickExternalPath: vi.fn(async () => null),
       saveTextFile: vi.fn(async () => null),
       openInExternalEditor: vi.fn(async () => undefined),
       revealInFileManager: vi.fn(async () => undefined),

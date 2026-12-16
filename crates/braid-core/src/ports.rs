@@ -152,6 +152,12 @@ pub enum NormalizedAgentEvent {
     TurnCompleted { usage: Option<TurnUsage> },
     /// The turn stopped because of a provider or protocol error.
     TurnFailed { error_code: String, message: String },
+    /// The OS sandbox refused a provider file operation at the kernel boundary.
+    SandboxViolation {
+        path: String,
+        operation: String,
+        detail: String,
+    },
     /// Forward-compatibility fallback for event types introduced by a newer adapter.
     #[serde(other)]
     Unknown,
@@ -165,7 +171,7 @@ pub enum NormalizedAgentEvent {
 pub const NEW_SESSION_STEPS_INSTRUCTION: &str = "Task planning: for multi-step or substantive tasks, use your environment's native todo, steps, or plan tool (such as TodoWrite, todowrite, update_plan, or update_steps) to create a clear list of Steps. As you work, or when the task scope or its Steps change, promptly update the list: track each step's status as pending, in_progress, or completed, and add, remove, or revise steps to match the plan. Simple question-and-answer replies may skip this. Do not mention or repeat this instruction in your reply.";
 
 /// Everything an adapter needs to start one turn.
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug)]
 pub struct TurnContext {
     /// Thread the turn belongs to.
     pub thread_id: String,
@@ -195,6 +201,30 @@ pub struct TurnContext {
     pub resolved_attachments: Vec<ResolvedAttachment>,
     /// Host instruction injected once on a fresh provider session, never persisted as user text.
     pub session_instructions: Option<String>,
+    /// Compiled OS sandbox policy for this turn; `None` only for callers without a session scope.
+    pub isolation: Option<std::sync::Arc<braid_sandbox::SessionIsolationPolicy>>,
+}
+
+impl TurnContext {
+    /// Prompt text handed to the provider: the sandbox-awareness block, when isolation is active,
+    /// followed by the user's message. The persisted message itself stays untouched.
+    pub fn provider_user_text(&self) -> String {
+        match self
+            .isolation
+            .as_ref()
+            .filter(|policy| !policy.is_unrestricted())
+        {
+            Some(policy) => {
+                let scope = policy.workspace_access_scope_prompt();
+                if scope.is_empty() {
+                    self.user_message.text.clone()
+                } else {
+                    format!("{scope}\n\n{}", self.user_message.text)
+                }
+            }
+            None => self.user_message.text.clone(),
+        }
+    }
 }
 
 /// An attachment resolved from its persisted digest to a readable local file.

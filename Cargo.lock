@@ -613,6 +613,7 @@ dependencies = [
  "axum",
  "braid-core",
  "braid-protocol",
+ "braid-sandbox",
  "flate2",
  "futures-util",
  "hex",
@@ -666,6 +667,7 @@ dependencies = [
  "async-trait",
  "base64 0.22.1",
  "braid-protocol",
+ "braid-sandbox",
  "criterion",
  "dirs 6.0.0",
  "fs2",
@@ -762,6 +764,13 @@ dependencies = [
 ]
 
 [[package]]
+name = "braid-sandbox"
+version = "0.1.0"
+dependencies = [
+ "tempfile",
+]
+
+[[package]]
 name = "braid-server"
 version = "0.1.0"
 dependencies = [
@@ -771,6 +780,7 @@ dependencies = [
  "braid-git",
  "braid-protocol",
  "braid-pty",
+ "braid-sandbox",
  "futures-util",
  "reqwest",
  "serde",

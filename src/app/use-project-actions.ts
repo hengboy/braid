@@ -501,6 +501,9 @@ export function useProjectActions(input: {
         provider: draft.provider,
         model: draft.model,
         reasoning_effort: draft.reasoningEffort,
+        ...(draft.confirmedPathGrants && draft.confirmedPathGrants.length > 0
+          ? { confirmed_path_grants: draft.confirmedPathGrants }
+          : {}),
       });
       return Promise.resolve(true);
     }
@@ -574,6 +577,9 @@ export function useProjectActions(input: {
         provider: draft.provider,
         model: draft.model,
         reasoning_effort: draft.reasoningEffort,
+        ...(draft.confirmedPathGrants && draft.confirmedPathGrants.length > 0
+          ? { confirmed_path_grants: draft.confirmedPathGrants }
+          : {}),
       });
       if (asRecord(submitted)?.ok === false) {
         setCommandError(

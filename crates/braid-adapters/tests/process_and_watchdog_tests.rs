@@ -68,6 +68,7 @@ fn context(dir: &Path, turn: &str, extra_env: Vec<(String, String)>) -> TurnCont
         env,
         resolved_attachments: vec![],
         session_instructions: None,
+        isolation: None,
     }
 }
 

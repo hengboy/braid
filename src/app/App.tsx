@@ -42,6 +42,8 @@ import type {
   ProjectRepositoryResponse,
   ProviderSummary,
   PushPreviewResponse,
+  QuickPresetDir,
+  SessionAccessScope,
   SubagentHistoryResult,
   SubagentItem,
   SubagentSummary,
@@ -114,7 +116,11 @@ import { describeError } from "../lib/errors";
 import { useTheme } from "../lib/theme";
 import type { ApprovalOpenTarget, TrayAction } from "../platform";
 import { getPlatform, platformMode } from "../platform";
-import { nextCommandId } from "./command-results";
+import {
+  extractAccessScopeResult,
+  extractQuickPresetsResult,
+  nextCommandId,
+} from "./command-results";
 import {
   eventMatchesShortcut,
   resolvedNewThreadShortcut,
@@ -495,6 +501,8 @@ const EMPTY_HAS_OLDER_TURNS: Record<string, boolean> = {};
 const EMPTY_QUEUED_TURNS: Record<string, Turn[]> = {};
 const EMPTY_APPROVALS_BY_THREAD: Record<string, Approval[]> = {};
 const EMPTY_ATTACHMENTS_BY_THREAD: Record<string, AttachmentInfo[]> = {};
+const EMPTY_ACCESS_SCOPE_BY_THREAD: Record<string, SessionAccessScope> = {};
+const EMPTY_QUICK_PRESETS: QuickPresetDir[] = [];
 const EMPTY_ACTIVITIES_BY_THREAD: Record<string, Activity[]> = {};
 const EMPTY_SUBAGENTS_BY_THREAD: Record<string, SubagentSummary[]> = {};
 const EMPTY_BACKGROUND_BY_THREAD: Record<string, BackgroundTaskSummary[]> = {};
@@ -603,6 +611,15 @@ export function App({ client, manager }: AppProps) {
     store,
     (state) =>
       state.hosts[hostId]?.attachmentsByThread ?? EMPTY_ATTACHMENTS_BY_THREAD,
+  );
+  const accessScopeByThread = useBraidSlice(
+    store,
+    (state) =>
+      state.hosts[hostId]?.accessScopeByThread ?? EMPTY_ACCESS_SCOPE_BY_THREAD,
+  );
+  const quickPresets = useBraidSlice(
+    store,
+    (state) => state.hosts[hostId]?.quickPresets ?? EMPTY_QUICK_PRESETS,
   );
   const activitiesByThread = useBraidSlice(
     store,
@@ -1069,6 +1086,44 @@ export function App({ client, manager }: AppProps) {
     leaveToolPage: () => setToolPage(null),
     manager,
   });
+  useEffect(() => {
+    if (!selectedThreadId) {
+      return;
+    }
+    let cancelled = false;
+    const loadScope = async () => {
+      try {
+        const result = await client.submit({
+          method: "thread_access_scope_get",
+          thread_id: selectedThreadId,
+          command_id: nextCommandId(),
+        });
+        const scope = extractAccessScopeResult(result);
+        if (!cancelled && scope) {
+          client.store.setAccessScope(hostId, scope);
+        }
+      } catch {
+        // A host without isolation support keeps the section hidden.
+      }
+      try {
+        const result = await client.submit({
+          method: "quick_grant_presets_list",
+          thread_id: selectedThreadId,
+          command_id: nextCommandId(),
+        });
+        const presets = extractQuickPresetsResult(result);
+        if (!cancelled && presets) {
+          client.store.setQuickPresets(hostId, presets);
+        }
+      } catch {
+        // Presets stay empty when the host cannot list them.
+      }
+    };
+    void loadScope();
+    return () => {
+      cancelled = true;
+    };
+  }, [client, hostId, selectedThreadId]);
   const turns = selectedThreadId
     ? (turnsByThread[selectedThreadId] ?? EMPTY_TURNS)
     : EMPTY_TURNS;
@@ -1426,6 +1481,15 @@ export function App({ client, manager }: AppProps) {
     }
   };
 
+  const pickExternalPath = async (kind: "file" | "directory") => {
+    try {
+      const platform = await getPlatform();
+      return await platform.pickExternalPath(kind);
+    } catch {
+      return null;
+    }
+  };
+
   const refreshWorkspaceProjection = (command: Record<string, unknown>) => {
     if (
       command.method !== "workspace_clean" &&
@@ -1517,6 +1581,14 @@ export function App({ client, manager }: AppProps) {
         // A send's placeholder lives only for the round trip; the committed
         // turn event owns the real row once the host has accepted it.
         rollback?.();
+      }
+      const scope = extractAccessScopeResult(result);
+      if (scope) {
+        client.store.setAccessScope(client.hostId, scope);
+      }
+      const presets = extractQuickPresetsResult(result);
+      if (presets) {
+        client.store.setQuickPresets(client.hostId, presets);
       }
       refreshWorkspaceProjection(command);
       return result;
@@ -2446,6 +2518,13 @@ export function App({ client, manager }: AppProps) {
         remoteUrl={repositoryQuery.data?.remote_url ?? null}
         pushSource={pushSource}
         workspace={workspace}
+        accessScope={
+          selectedThread
+            ? (accessScopeByThread[selectedThread.thread_id] ?? null)
+            : null
+        }
+        quickPresets={quickPresets}
+        onPickExternalPath={pickExternalPath}
         draftBranch={draftBranch}
         repositoryAvailable={repositoryAvailable}
         projectBranches={projectBranchesQuery.data ?? null}

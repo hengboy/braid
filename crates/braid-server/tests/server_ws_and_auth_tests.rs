@@ -241,6 +241,7 @@ async fn submit_message(runtime: &RuntimeHandle, thread_id: &str, text: &str) {
                 reasoning_effort: None,
                 permission_mode: None,
                 interaction_mode: None,
+                confirmed_path_grants: Vec::new(),
             }),
         ))
         .await
@@ -592,6 +593,7 @@ fn decision(outcome: ApprovalOutcome) -> Value {
         answer: None,
         answers: None,
         answers_grouped: None,
+        path_grant_decision: None,
     })
     .expect("decision")
 }

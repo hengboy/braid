@@ -11,8 +11,14 @@ import type {
   AttachmentInfo,
   BackgroundTaskSummary,
   HostDescriptor,
+  PathAccessMode,
+  PathGrantSource,
+  PathPreflightResult,
   Project,
   ProjectBranchesResponse,
+  QuickPresetDir,
+  SessionAccessScope,
+  SessionIsolationMode,
   SubagentItem,
   SubagentSummary,
   Thread,
@@ -234,6 +240,12 @@ export type ThreadWorkspaceProps = {
   onOpenFile?: OpenFileHandler;
   /** Opens a child subagent run in a right-pane tab without replacing the timeline. */
   onOpenSubagent?: (subagentId: string, title?: string) => void;
+  /** Effective isolation scope of the selected thread, from the host store. */
+  accessScope?: SessionAccessScope | null;
+  /** One-click pre-authorization directories offered by the host. */
+  quickPresets?: QuickPresetDir[];
+  /** Opens the native picker for one external file or directory. */
+  onPickExternalPath?: (kind: "file" | "directory") => Promise<string | null>;
   /** Background tasks the selected thread projected. */
   backgroundTasks?: BackgroundTaskSummary[];
   /** Opens a background task in a right-pane tab without replacing the timeline. */
@@ -396,6 +408,9 @@ export function ThreadWorkspace({
   onLoadSubagentHistory,
   backgroundTasks = [],
   onOpenBackgroundTask,
+  accessScope = null,
+  quickPresets = [],
+  onPickExternalPath,
   attachments,
   onUploadAttachment,
   onGetAttachment,
@@ -804,6 +819,89 @@ export function ThreadWorkspace({
   const runningSubagents = subagents.filter(
     (run) => run.status === "running",
   ).length;
+  const [grantModalSignal, setGrantModalSignal] = useState(0);
+  const accessThreadId = thread?.thread_id ?? "";
+  const runAccessCommand = (command: Record<string, unknown>) =>
+    Promise.resolve(onCommand(command));
+  const addPathGrant = (
+    path: string,
+    accessMode: PathAccessMode,
+    source: PathGrantSource,
+  ) =>
+    runAccessCommand({
+      method: "thread_path_grant_add",
+      thread_id: accessThreadId,
+      path,
+      access_mode: accessMode,
+      scope: "session",
+      source,
+    });
+  const updatePathGrantMode = (grantId: string, accessMode: PathAccessMode) =>
+    runAccessCommand({
+      method: "thread_path_grant_update_mode",
+      thread_id: accessThreadId,
+      grant_id: grantId,
+      access_mode: accessMode,
+    });
+  const revokePathGrant = (grantId: string) =>
+    runAccessCommand({
+      method: "thread_path_grant_revoke",
+      thread_id: accessThreadId,
+      grant_id: grantId,
+    });
+  const setSshAgentAccess = (enabled: boolean) =>
+    runAccessCommand({
+      method: "thread_isolation_update",
+      thread_id: accessThreadId,
+      ssh_agent_access: enabled,
+    });
+  const setIsolationMode = (mode: SessionIsolationMode) =>
+    runAccessCommand({
+      method: "thread_isolation_update",
+      thread_id: accessThreadId,
+      isolation_mode: mode,
+    });
+  const preflightPath = async (path: string): Promise<PathPreflightResult> => {
+    const result = await runAccessCommand({
+      method: "path_preflight_check",
+      thread_id: accessThreadId,
+      path,
+    });
+    const record =
+      typeof result === "object" && result !== null
+        ? (result as Record<string, unknown>)
+        : null;
+    const payload =
+      record &&
+      "data" in record &&
+      record.data !== null &&
+      record.data !== undefined
+        ? record.data
+        : record;
+    if (
+      payload &&
+      typeof payload === "object" &&
+      "allowed" in (payload as Record<string, unknown>) &&
+      "requested_path" in (payload as Record<string, unknown>)
+    ) {
+      return payload as PathPreflightResult;
+    }
+    return {
+      requested_path: path,
+      canonical_path: null,
+      allowed: true,
+      is_directory: false,
+      rule: "outside_scope",
+      reason: null,
+    };
+  };
+  const capabilities = descriptor?.capabilities;
+  const sandboxDegraded =
+    capabilities?.workspace_isolation === true &&
+    (capabilities.sandbox_backend === "degraded" ||
+      capabilities.sandbox_backend === "disabled");
+  const isolationDisabled =
+    accessScope?.isolation_mode === "unrestricted_override";
 
   // The primary stop is the reader's own outcome: once the cancelled turn is
   // gone and nothing runs any more, one line above the composer says so until
@@ -991,6 +1089,14 @@ export function ThreadWorkspace({
                 onInputChange={rememberComposerInput}
                 seasonalEffects={seasonalEffects}
                 onDisableSeasonalEffects={onDisableSeasonalEffects}
+                quickPresets={quickPresets}
+                onAddPathGrant={addPathGrant}
+                onUpdatePathGrantMode={updatePathGrantMode}
+                onRevokePathGrant={revokePathGrant}
+                onSetSshAgentAccess={setSshAgentAccess}
+                onPreflightPath={preflightPath}
+                onPickExternalPath={onPickExternalPath}
+                openAuthorizedPathsSignal={grantModalSignal}
               />
             </div>
           ) : null}
@@ -1266,6 +1372,43 @@ export function ThreadWorkspace({
         <div className="relative flex min-h-0 min-w-0 flex-1 flex-col">
           <div className="flex min-h-0 min-w-0 flex-1 flex-col @min-[720px]:flex-row">
             <div className="flex min-h-0 min-w-0 flex-1 flex-col">
+              {isolationDisabled ? (
+                <Card
+                  className="mx-4 mt-2 border-danger/60 bg-danger-surface"
+                  data-testid="isolation-disabled-banner"
+                >
+                  <CardHeader>
+                    <CardTitle>Workspace isolation disabled</CardTitle>
+                  </CardHeader>
+                  <CardContent className="flex items-center justify-between gap-3">
+                    <span>
+                      This session&apos;s agent has full host filesystem access,
+                      including $HOME and other sessions.
+                    </span>
+                    <Button
+                      size="sm"
+                      onClick={() => void setIsolationMode("strict")}
+                    >
+                      Restore workspace isolation
+                    </Button>
+                  </CardContent>
+                </Card>
+              ) : sandboxDegraded ? (
+                <Card
+                  className="mx-4 mt-2 border-warning/60 bg-warning-surface"
+                  data-testid="sandbox-degraded-banner"
+                >
+                  <CardHeader>
+                    <CardTitle>Sandbox degraded mode</CardTitle>
+                  </CardHeader>
+                  <CardContent>
+                    No OS sandbox engine is active on this host; only
+                    application-level path guards protect the workspace. Set
+                    fail_closed = true in config.toml to refuse unsandboxed
+                    turns.
+                  </CardContent>
+                </Card>
+              ) : null}
               {thread.status === "interrupted" ? (
                 <Card className="mx-4 mt-2 border-warning/60 bg-warning-surface">
                   <CardHeader>
@@ -1438,6 +1581,14 @@ export function ThreadWorkspace({
                 backgroundTasks={backgroundTasks}
                 onOpenBackgroundTask={openBackgroundTaskFromPanel}
                 onCancelBackgroundTask={cancelBackgroundTaskFromPanel}
+                accessScope={accessScope}
+                onUpdatePathGrantMode={updatePathGrantMode}
+                onRevokePathGrant={revokePathGrant}
+                onSetSshAgentAccess={setSshAgentAccess}
+                onSetIsolationMode={setIsolationMode}
+                onOpenAuthorizedPaths={() =>
+                  setGrantModalSignal((value) => value + 1)
+                }
               />
             </div>
           </div>
@@ -1549,6 +1700,15 @@ export function ThreadWorkspace({
                   ? undefined
                   : onDisableSeasonalEffects
               }
+              accessScope={accessScope}
+              quickPresets={quickPresets}
+              onAddPathGrant={addPathGrant}
+              onUpdatePathGrantMode={updatePathGrantMode}
+              onRevokePathGrant={revokePathGrant}
+              onSetSshAgentAccess={setSshAgentAccess}
+              onPreflightPath={preflightPath}
+              onPickExternalPath={onPickExternalPath}
+              openAuthorizedPathsSignal={grantModalSignal}
             />
           </div>
         )}

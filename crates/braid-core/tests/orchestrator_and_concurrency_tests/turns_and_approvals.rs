@@ -215,9 +215,20 @@ async fn fresh_turn_context_has_empty_session_environment() {
     assert!(rig.status(&turn_id, TurnStatus::Completed).await);
     let contexts: Vec<TurnContext> = rig.provider.contexts();
     let context = contexts.last().expect("turn context");
+    assert_eq!(
+        context.env.len(),
+        1,
+        "a fresh turn exposes only its session-private environment"
+    );
     assert!(
-        context.env.is_empty(),
-        "a fresh turn must start with no session-specific environment"
+        context.env[0].0 == "TMPDIR"
+            && context.env[0].1.contains("session-runtime")
+            && context.env[0].1.ends_with("/tmp"),
+        "the session environment injects the private TMPDIR"
+    );
+    assert!(
+        context.isolation.is_some(),
+        "a fresh turn carries its compiled isolation policy"
     );
     rig.handle.shutdown().await;
 }
@@ -546,6 +557,7 @@ async fn answered_question_persists_answer_and_calls_respond_user_input() {
                     answer: Some("option-b".to_owned()),
                     answers: None,
                     answers_grouped: None,
+                    path_grant_decision: None,
                 },
                 client_id: Some("web-ui".to_owned()),
             },
@@ -679,6 +691,7 @@ async fn duplicate_resolution_sends_no_second_provider_response() {
                     answer: Some("option-b".to_owned()),
                     answers: None,
                     answers_grouped: None,
+                    path_grant_decision: None,
                 },
                 client_id: Some("web-ui".to_owned()),
             },
@@ -705,6 +718,7 @@ async fn duplicate_resolution_sends_no_second_provider_response() {
                     answer: Some("option-b".to_owned()),
                     answers: None,
                     answers_grouped: None,
+                    path_grant_decision: None,
                 },
                 client_id: Some("other-ui".to_owned()),
             },
@@ -1074,6 +1088,7 @@ async fn legacy_single_answer_resolves_and_is_recorded() {
                     answer: Some("option-b".to_owned()),
                     answers: None,
                     answers_grouped: None,
+                    path_grant_decision: None,
                 },
                 client_id: Some("web-ui".to_owned()),
             },

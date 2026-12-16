@@ -1,0 +1,833 @@
+//! Session workspace isolation state: grants, isolation capabilities and policy compilation.
+//!
+//! Every persisted mutation here runs inside the caller's serial-actor transaction; the helpers
+//! never open a second write connection. Policy decisions themselves delegate to `braid-sandbox`,
+//! the single authority for path classification and OS sandbox bodies, so the host, the preflight
+//! check and the sandbox-aware prompt all agree on what one session may read or write.
+
+use std::path::{Path, PathBuf};
+
+use braid_protocol::domain::{
+    ConfirmedPathGrantInput, PathAccessMode, PathGrantScope, PathGrantSource, PathPreflightResult,
+    QuickPresetDir, SandboxViolationRecord, SessionAccessScope, SessionIsolationMode,
+    SessionPathGrant,
+};
+use braid_sandbox::{
+    AccessMode, DenyReason, IsolationPolicyInput, PathDecision, PathGrantSpec,
+    SessionIsolationPolicy,
+};
+use sqlx::{Row, Sqlite, Transaction};
+
+use crate::config::IsolationConfig;
+use crate::error::CoreError;
+use crate::ports::ResolvedAttachment;
+
+/// Directory under the host data directory holding per-session runtime projections.
+pub const SESSION_RUNTIME_DIR: &str = "session-runtime";
+
+/// Newly requested path grant before canonicalization and persistence.
+#[derive(Debug, Clone)]
+pub struct NewPathGrant {
+    pub path: String,
+    pub is_directory: bool,
+    pub access_mode: PathAccessMode,
+    pub scope: PathGrantScope,
+    pub source: PathGrantSource,
+    pub source_turn_id: Option<String>,
+}
+
+/// Outcome of applying composer-confirmed grants for one submission.
+pub struct AppliedConfirmedGrants {
+    pub scope: SessionAccessScope,
+    pub applied: usize,
+}
+
+/// Resolve the current user's home directory, when the platform reports one.
+pub fn home_directory() -> Option<PathBuf> {
+    dirs::home_dir()
+}
+
+/// Expand a leading `~/` against `home`; any other value stays as written.
+pub fn expand_home(raw: &str, home: Option<&Path>) -> PathBuf {
+    let trimmed = raw.trim();
+    if let Some(home) = home {
+        if trimmed == "~" {
+            return home.to_path_buf();
+        }
+        if let Some(rest) = trimmed.strip_prefix("~/") {
+            return home.join(rest);
+        }
+    }
+    PathBuf::from(trimmed)
+}
+
+/// Load a thread's effective scope inside the caller's transaction.
+pub async fn load_access_scope(
+    tx: &mut Transaction<'_, Sqlite>,
+    thread_id: &str,
+) -> Result<SessionAccessScope, CoreError> {
+    let workspace_root: Option<String> = sqlx::query_scalar(
+        "SELECT w.worktree_path FROM proj_threads t \
+         JOIN proj_workspaces w ON w.workspace_id = t.workspace_id \
+         WHERE t.thread_id = ?",
+    )
+    .bind(thread_id)
+    .fetch_optional(&mut **tx)
+    .await?;
+    let workspace_root = workspace_root.ok_or(CoreError::NotFound)?;
+
+    let state = sqlx::query(
+        "SELECT isolation_mode, ssh_agent_access, policy_epoch \
+         FROM proj_session_isolation_state WHERE thread_id = ?",
+    )
+    .bind(thread_id)
+    .fetch_optional(&mut **tx)
+    .await?;
+    let (isolation_mode, ssh_agent_access, policy_epoch) = match state {
+        Some(row) => {
+            let raw_mode: String = row.try_get("isolation_mode")?;
+            let ssh: i64 = row.try_get("ssh_agent_access")?;
+            let epoch: i64 = row.try_get("policy_epoch")?;
+            (
+                decode_wire_enum::<SessionIsolationMode>(&raw_mode)?,
+                ssh != 0,
+                epoch.max(0) as u64,
+            )
+        }
+        None => (SessionIsolationMode::Strict, false, 0),
+    };
+
+    let rows = sqlx::query(
+        "SELECT grant_id, canonical_path, is_directory, access_mode, scope, source, \
+         source_turn_id, policy_epoch, created_at, updated_at \
+         FROM proj_session_path_grants \
+         WHERE thread_id = ? AND revoked_at IS NULL \
+         ORDER BY created_at ASC, grant_id ASC",
+    )
+    .bind(thread_id)
+    .fetch_all(&mut **tx)
+    .await?;
+    let mut grants = Vec::with_capacity(rows.len());
+    for row in rows {
+        let is_directory: i64 = row.try_get("is_directory")?;
+        let access_mode_raw: String = row.try_get("access_mode")?;
+        let scope_raw: String = row.try_get("scope")?;
+        let source_raw: String = row.try_get("source")?;
+        let epoch: i64 = row.try_get("policy_epoch")?;
+        let created_at: i64 = row.try_get("created_at")?;
+        let updated_at: i64 = row.try_get("updated_at")?;
+        grants.push(SessionPathGrant {
+            grant_id: row.try_get("grant_id")?,
+            canonical_path: row.try_get("canonical_path")?,
+            is_directory: is_directory != 0,
+            access_mode: decode_wire_enum::<PathAccessMode>(&access_mode_raw)?,
+            scope: decode_wire_enum::<PathGrantScope>(&scope_raw)?,
+            source: decode_wire_enum::<PathGrantSource>(&source_raw)?,
+            source_turn_id: row.try_get("source_turn_id")?,
+            policy_epoch: epoch.max(0) as u64,
+            created_at,
+            updated_at,
+        });
+    }
+
+    Ok(SessionAccessScope {
+        thread_id: thread_id.to_owned(),
+        workspace_root: Some(workspace_root),
+        isolation_mode,
+        ssh_agent_access,
+        policy_epoch,
+        grants,
+    })
+}
+
+fn decode_wire_enum<T: serde::de::DeserializeOwned>(raw: &str) -> Result<T, CoreError> {
+    Ok(serde_json::from_value(serde_json::Value::String(
+        raw.to_owned(),
+    ))?)
+}
+
+/// Increment one thread's policy epoch and return its new value.
+async fn bump_policy_epoch(
+    tx: &mut Transaction<'_, Sqlite>,
+    thread_id: &str,
+    now: i64,
+) -> Result<u64, CoreError> {
+    let epoch: i64 = sqlx::query_scalar(
+        "INSERT INTO proj_session_isolation_state \
+         (thread_id, isolation_mode, ssh_agent_access, policy_epoch, updated_at) \
+         VALUES (?, 'strict', 0, 1, ?) \
+         ON CONFLICT(thread_id) DO UPDATE SET \
+         policy_epoch = policy_epoch + 1, updated_at = excluded.updated_at \
+         RETURNING policy_epoch",
+    )
+    .bind(thread_id)
+    .bind(now)
+    .fetch_one(&mut **tx)
+    .await?;
+    Ok(epoch.max(0) as u64)
+}
+
+/// Canonicalize an existing path after expanding `~`; a missing target is `None`.
+fn canonical_existing(raw: &str) -> Option<(PathBuf, bool)> {
+    let expanded = expand_home(raw, home_directory().as_deref());
+    let canonical = std::fs::canonicalize(&expanded).ok()?;
+    let is_directory = canonical.is_dir();
+    Some((canonical, is_directory))
+}
+
+/// Insert or re-activate one grant, bump the policy epoch once and return the refreshed scope.
+#[allow(clippy::too_many_arguments)]
+pub async fn insert_path_grant(
+    tx: &mut Transaction<'_, Sqlite>,
+    thread_id: &str,
+    workspace_id: &str,
+    workspace_root: &Path,
+    config: &IsolationConfig,
+    session_runtime_root: &Path,
+    grant: NewPathGrant,
+    now: i64,
+) -> Result<SessionAccessScope, CoreError> {
+    let scope = load_access_scope(tx, thread_id).await?;
+    let policy = build_session_policy(
+        config,
+        thread_id,
+        workspace_root,
+        session_runtime_root,
+        "unknown",
+        &scope,
+    );
+    if grant.scope == PathGrantScope::Once {
+        return Err(CoreError::InvalidInput(
+            "one-time path grants are not supported; use a session grant".to_owned(),
+        ));
+    }
+    let Some((canonical, actual_is_directory)) = canonical_existing(&grant.path) else {
+        return Err(CoreError::InvalidInput(format!(
+            "path does not exist: {}",
+            grant.path
+        )));
+    };
+    if let Some(rule) = policy.grant_deny_reason(&canonical) {
+        return Err(CoreError::InvalidInput(format!(
+            "path would widen to protected host state: {rule}"
+        )));
+    }
+    match policy.decide(&canonical) {
+        PathDecision::Deny {
+            reason: DenyReason::HardDeny(rule),
+            ..
+        } => {
+            return Err(CoreError::InvalidInput(format!(
+                "path is on the hard-deny list: {rule}"
+            )));
+        }
+        PathDecision::Deny {
+            reason: DenyReason::Missing,
+            ..
+        } => {
+            return Err(CoreError::InvalidInput(format!(
+                "path cannot be resolved: {}",
+                grant.path
+            )));
+        }
+        _ => {}
+    }
+    let canonical_text = canonical.to_string_lossy().into_owned();
+    let is_directory = grant.is_directory || actual_is_directory;
+    let epoch = bump_policy_epoch(tx, thread_id, now).await?;
+    let existing: Option<String> = sqlx::query_scalar(
+        "SELECT grant_id FROM proj_session_path_grants \
+         WHERE thread_id = ? AND canonical_path = ? AND revoked_at IS NULL",
+    )
+    .bind(thread_id)
+    .bind(&canonical_text)
+    .fetch_optional(&mut **tx)
+    .await?;
+    if let Some(grant_id) = existing {
+        sqlx::query(
+            "UPDATE proj_session_path_grants SET is_directory = ?, access_mode = ?, scope = ?, \
+             source = ?, source_turn_id = ?, policy_epoch = ?, updated_at = ? \
+             WHERE grant_id = ?",
+        )
+        .bind(i64::from(is_directory))
+        .bind(grant.access_mode.as_str())
+        .bind(grant.scope.as_str())
+        .bind(grant.source.as_str())
+        .bind(grant.source_turn_id.as_deref())
+        .bind(epoch as i64)
+        .bind(now)
+        .bind(&grant_id)
+        .execute(&mut **tx)
+        .await?;
+    } else {
+        sqlx::query(
+            "INSERT INTO proj_session_path_grants \
+             (grant_id, thread_id, workspace_id, canonical_path, is_directory, access_mode, \
+              scope, source, source_turn_id, policy_epoch, created_at, updated_at) \
+             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+        )
+        .bind(uuid::Uuid::now_v7().to_string())
+        .bind(thread_id)
+        .bind(workspace_id)
+        .bind(&canonical_text)
+        .bind(i64::from(is_directory))
+        .bind(grant.access_mode.as_str())
+        .bind(grant.scope.as_str())
+        .bind(grant.source.as_str())
+        .bind(grant.source_turn_id.as_deref())
+        .bind(epoch as i64)
+        .bind(now)
+        .bind(now)
+        .execute(&mut **tx)
+        .await?;
+    }
+    load_access_scope(tx, thread_id).await
+}
+
+/// Flip one active grant between read-only and read-write.
+pub async fn update_grant_mode(
+    tx: &mut Transaction<'_, Sqlite>,
+    thread_id: &str,
+    grant_id: &str,
+    access_mode: PathAccessMode,
+    now: i64,
+) -> Result<SessionAccessScope, CoreError> {
+    let epoch = bump_policy_epoch(tx, thread_id, now).await?;
+    let changed = sqlx::query(
+        "UPDATE proj_session_path_grants SET access_mode = ?, policy_epoch = ?, updated_at = ? \
+         WHERE thread_id = ? AND grant_id = ? AND revoked_at IS NULL",
+    )
+    .bind(access_mode.as_str())
+    .bind(epoch as i64)
+    .bind(now)
+    .bind(thread_id)
+    .bind(grant_id)
+    .execute(&mut **tx)
+    .await?
+    .rows_affected();
+    if changed == 0 {
+        return Err(CoreError::NotFound);
+    }
+    load_access_scope(tx, thread_id).await
+}
+
+/// Revoke one active grant; the row stays for audit while disappearing from the scope.
+pub async fn revoke_grant(
+    tx: &mut Transaction<'_, Sqlite>,
+    thread_id: &str,
+    grant_id: &str,
+    now: i64,
+) -> Result<SessionAccessScope, CoreError> {
+    let epoch = bump_policy_epoch(tx, thread_id, now).await?;
+    let changed = sqlx::query(
+        "UPDATE proj_session_path_grants SET revoked_at = ?, policy_epoch = ?, updated_at = ? \
+         WHERE thread_id = ? AND grant_id = ? AND revoked_at IS NULL",
+    )
+    .bind(now)
+    .bind(epoch as i64)
+    .bind(now)
+    .bind(thread_id)
+    .bind(grant_id)
+    .execute(&mut **tx)
+    .await?
+    .rows_affected();
+    if changed == 0 {
+        return Err(CoreError::NotFound);
+    }
+    load_access_scope(tx, thread_id).await
+}
+
+/// Update the session's isolation mode and/or SSH agent capability.
+pub async fn set_isolation_state(
+    tx: &mut Transaction<'_, Sqlite>,
+    thread_id: &str,
+    isolation_mode: Option<SessionIsolationMode>,
+    ssh_agent_access: Option<bool>,
+    now: i64,
+) -> Result<SessionAccessScope, CoreError> {
+    let current = load_access_scope(tx, thread_id).await?;
+    let next_mode = isolation_mode.unwrap_or(current.isolation_mode);
+    let next_ssh = ssh_agent_access.unwrap_or(current.ssh_agent_access);
+    if next_mode == current.isolation_mode && next_ssh == current.ssh_agent_access {
+        return Ok(current);
+    }
+    let epoch = bump_policy_epoch(tx, thread_id, now).await?;
+    sqlx::query(
+        "UPDATE proj_session_isolation_state SET isolation_mode = ?, ssh_agent_access = ?, \
+         updated_at = ? WHERE thread_id = ?",
+    )
+    .bind(next_mode.as_str())
+    .bind(i64::from(next_ssh))
+    .bind(now)
+    .bind(thread_id)
+    .execute(&mut **tx)
+    .await?;
+    let _ = epoch;
+    load_access_scope(tx, thread_id).await
+}
+
+/// Validate and persist composer-confirmed grants.
+///
+/// Hard-denied, missing and already-in-workspace paths are skipped; every applied grant is forced
+/// to `ReadOnly` + `Session`; the policy epoch is bumped once when anything was applied.
+#[allow(clippy::too_many_arguments)]
+pub async fn apply_confirmed_grants(
+    tx: &mut Transaction<'_, Sqlite>,
+    thread_id: &str,
+    workspace_id: &str,
+    workspace_root: &Path,
+    config: &IsolationConfig,
+    session_runtime_root: &Path,
+    grants: &[ConfirmedPathGrantInput],
+    now: i64,
+) -> Result<AppliedConfirmedGrants, CoreError> {
+    let mut scope = load_access_scope(tx, thread_id).await?;
+    let mut applied = 0usize;
+    for input in grants {
+        let Some((canonical, is_directory)) = canonical_existing(&input.path) else {
+            continue;
+        };
+        let policy = build_session_policy(
+            config,
+            thread_id,
+            workspace_root,
+            session_runtime_root,
+            "unknown",
+            &scope,
+        );
+        if let Some(rule) = policy.grant_deny_reason(&canonical) {
+            tracing::debug!(path = %canonical.display(), rule, "skipping protected confirmed grant");
+            continue;
+        }
+        match policy.decide(&canonical) {
+            // Only a path the session cannot already reach needs a new grant; anything on the
+            // hard-deny list, missing, or already inside the workspace/scope is skipped.
+            PathDecision::Deny {
+                reason: DenyReason::OutsideScope,
+                ..
+            } => {}
+            _ => continue,
+        }
+        let canonical_text = canonical.to_string_lossy().into_owned();
+        if scope
+            .grants
+            .iter()
+            .any(|existing| existing.canonical_path == canonical_text)
+        {
+            continue;
+        }
+        let epoch = bump_policy_epoch(tx, thread_id, now).await?;
+        sqlx::query(
+            "INSERT INTO proj_session_path_grants \
+             (grant_id, thread_id, workspace_id, canonical_path, is_directory, access_mode, \
+              scope, source, source_turn_id, policy_epoch, created_at, updated_at) \
+             VALUES (?, ?, ?, ?, ?, ?, ?, ?, NULL, ?, ?, ?)",
+        )
+        .bind(uuid::Uuid::now_v7().to_string())
+        .bind(thread_id)
+        .bind(workspace_id)
+        .bind(&canonical_text)
+        .bind(i64::from(is_directory))
+        .bind(PathAccessMode::ReadOnly.as_str())
+        .bind(PathGrantScope::Session.as_str())
+        .bind(PathGrantSource::ComposerRef.as_str())
+        .bind(epoch as i64)
+        .bind(now)
+        .bind(now)
+        .execute(&mut **tx)
+        .await?;
+        applied += 1;
+        scope = load_access_scope(tx, thread_id).await?;
+    }
+    Ok(AppliedConfirmedGrants { scope, applied })
+}
+
+/// Build the isolation policy of one session from its persisted scope.
+pub fn build_session_policy(
+    config: &IsolationConfig,
+    thread_id: &str,
+    workspace_root: &Path,
+    session_runtime_root: &Path,
+    provider: &str,
+    scope: &SessionAccessScope,
+) -> SessionIsolationPolicy {
+    match home_directory() {
+        Some(home) => build_session_policy_with_home(
+            config,
+            thread_id,
+            workspace_root,
+            session_runtime_root,
+            provider,
+            scope,
+            &home,
+        ),
+        None => SessionIsolationPolicy::compile(IsolationPolicyInput {
+            thread_id: thread_id.to_owned(),
+            workspace_root: workspace_root.to_path_buf(),
+            session_runtime: session_runtime_root.join(thread_id),
+            provider: provider.to_owned(),
+            extra_readonly_roots: config.extra_readonly_toolchains.clone(),
+            extra_hard_deny: config.extra_hard_deny_paths.clone(),
+            grants: grant_specs(scope),
+            ssh_agent_access: scope.ssh_agent_access,
+            unrestricted: !config.enabled
+                || scope.isolation_mode == SessionIsolationMode::UnrestrictedOverride,
+        }),
+    }
+}
+
+/// Same as [`build_session_policy`] with an explicit home, for deterministic tests.
+pub fn build_session_policy_with_home(
+    config: &IsolationConfig,
+    thread_id: &str,
+    workspace_root: &Path,
+    session_runtime_root: &Path,
+    provider: &str,
+    scope: &SessionAccessScope,
+    home: &Path,
+) -> SessionIsolationPolicy {
+    SessionIsolationPolicy::compile_with_home(
+        IsolationPolicyInput {
+            thread_id: thread_id.to_owned(),
+            workspace_root: workspace_root.to_path_buf(),
+            session_runtime: session_runtime_root.join(thread_id),
+            provider: provider.to_owned(),
+            extra_readonly_roots: config.extra_readonly_toolchains.clone(),
+            extra_hard_deny: config.extra_hard_deny_paths.clone(),
+            grants: grant_specs(scope),
+            ssh_agent_access: scope.ssh_agent_access,
+            unrestricted: !config.enabled
+                || scope.isolation_mode == SessionIsolationMode::UnrestrictedOverride,
+        },
+        home,
+    )
+}
+
+fn grant_specs(scope: &SessionAccessScope) -> Vec<PathGrantSpec> {
+    scope
+        .grants
+        .iter()
+        .map(|grant| PathGrantSpec {
+            path: PathBuf::from(&grant.canonical_path),
+            mode: match grant.access_mode {
+                PathAccessMode::ReadWrite => AccessMode::ReadWrite,
+                _ => AccessMode::ReadOnly,
+            },
+            is_directory: grant.is_directory,
+        })
+        .collect()
+}
+
+/// Pure classification of one requested path against the session's effective scope.
+pub fn preflight(
+    requested: &str,
+    workspace_root: &Path,
+    scope: &SessionAccessScope,
+    config: &IsolationConfig,
+    session_runtime_root: &Path,
+) -> PathPreflightResult {
+    let home = home_directory();
+    preflight_with_home(
+        requested,
+        workspace_root,
+        scope,
+        config,
+        session_runtime_root,
+        home.as_deref(),
+    )
+}
+
+/// Same as [`preflight`] with an explicit home, for deterministic tests.
+pub fn preflight_with_home(
+    requested: &str,
+    workspace_root: &Path,
+    scope: &SessionAccessScope,
+    config: &IsolationConfig,
+    session_runtime_root: &Path,
+    home: Option<&Path>,
+) -> PathPreflightResult {
+    let policy = match home {
+        Some(home) => build_session_policy_with_home(
+            config,
+            &scope.thread_id,
+            workspace_root,
+            session_runtime_root,
+            "unknown",
+            scope,
+            home,
+        ),
+        None => build_session_policy(
+            config,
+            &scope.thread_id,
+            workspace_root,
+            session_runtime_root,
+            "unknown",
+            scope,
+        ),
+    };
+    let expanded = expand_home(requested, home);
+    let exists = expanded.exists();
+    let decision = policy.decide(&expanded);
+    let workspace_canonical =
+        std::fs::canonicalize(workspace_root).unwrap_or_else(|_| workspace_root.to_path_buf());
+    match decision {
+        PathDecision::AllowReadWrite { canonical } | PathDecision::AllowRead { canonical } => {
+            let in_workspace = canonical.starts_with(&workspace_canonical);
+            let granted = scope.grants.iter().any(|grant| {
+                let grant_path = Path::new(&grant.canonical_path);
+                if grant.is_directory {
+                    canonical.starts_with(grant_path)
+                } else {
+                    canonical == grant_path
+                }
+            });
+            let rule = if in_workspace {
+                "workspace"
+            } else if granted {
+                "granted"
+            } else {
+                "read_only_runtime"
+            };
+            PathPreflightResult {
+                requested_path: requested.to_owned(),
+                canonical_path: Some(canonical.to_string_lossy().into_owned()),
+                allowed: true,
+                is_directory: canonical.is_dir(),
+                rule: rule.to_owned(),
+                reason: None,
+            }
+        }
+        PathDecision::Deny { canonical, reason } => {
+            let (rule, reason_text) = match reason {
+                DenyReason::HardDeny(detail) => ("hard_deny", Some(detail)),
+                DenyReason::OutsideScope => (
+                    "outside_scope",
+                    Some("path is outside this session's workspace and grants".to_owned()),
+                ),
+                DenyReason::Missing => ("missing", Some("path does not exist".to_owned())),
+            };
+            let canonical_path = canonical.map(|path| path.to_string_lossy().into_owned());
+            PathPreflightResult {
+                requested_path: requested.to_owned(),
+                canonical_path,
+                allowed: false,
+                is_directory: false,
+                rule: rule.to_owned(),
+                reason: reason_text,
+            }
+        }
+    }
+    .with_missing(exists)
+}
+
+trait PreflightMissing {
+    fn with_missing(self, exists: bool) -> Self;
+}
+
+impl PreflightMissing for PathPreflightResult {
+    fn with_missing(mut self, exists: bool) -> Self {
+        if !exists && self.rule != "hard_deny" {
+            self.allowed = false;
+            self.rule = "missing".to_owned();
+            self.reason = Some("path does not exist".to_owned());
+        }
+        self
+    }
+}
+
+/// Quick-grant presets: existing default home directories followed by configured presets.
+pub fn quick_presets(config: &IsolationConfig, home: Option<&Path>) -> Vec<QuickPresetDir> {
+    let mut presets = Vec::new();
+    if let Some(home) = home {
+        for (preset_id, label, relative) in [
+            ("documents", "Documents", "Documents"),
+            ("downloads", "Downloads", "Downloads"),
+            ("desktop", "Desktop", "Desktop"),
+        ] {
+            let path = home.join(relative);
+            presets.push(QuickPresetDir {
+                preset_id: preset_id.to_owned(),
+                label: label.to_owned(),
+                path: path.to_string_lossy().into_owned(),
+                exists: path.is_dir(),
+            });
+        }
+    }
+    for preset in &config.quick_presets {
+        presets.push(QuickPresetDir {
+            preset_id: preset.preset_id.clone(),
+            label: preset.label.clone(),
+            path: preset.path.to_string_lossy().into_owned(),
+            exists: preset.path.is_dir(),
+        });
+    }
+    presets
+}
+
+/// Hard-link or copy each attachment into `<session_runtime>/attachments/` and rewrite its path.
+///
+/// Providers receive only the per-session projection, never a `~/.braid/blobs` path.
+pub fn project_attachments(
+    attachments: &mut [ResolvedAttachment],
+    session_runtime: &Path,
+) -> Result<(), CoreError> {
+    if attachments.is_empty() {
+        return Ok(());
+    }
+    let dir = session_runtime.join("attachments");
+    std::fs::create_dir_all(&dir)?;
+    for attachment in attachments.iter_mut() {
+        if !attachment.path.exists() {
+            // A persisted attachment whose blob was pruned keeps its recorded path so the
+            // provider surfaces the missing file exactly as it did before isolation.
+            continue;
+        }
+        let safe_name = sanitize_segment(&attachment.filename);
+        let target = dir.join(format!("{}-{safe_name}", attachment.attachment_id));
+        if target.exists() {
+            if attachment.path == target {
+                continue;
+            }
+            let _ = std::fs::remove_file(&target);
+        }
+        // Always copy: a hard link would alias the content-addressed blob, so a provider write to
+        // its attachment could corrupt the digest shared with other sessions.
+        std::fs::copy(&attachment.path, &target)?;
+        attachment.path = target;
+    }
+    Ok(())
+}
+
+fn sanitize_segment(raw: &str) -> String {
+    let cleaned: String = raw
+        .chars()
+        .map(|c| {
+            if c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-') {
+                c
+            } else {
+                '_'
+            }
+        })
+        .collect();
+    let cleaned = cleaned.trim_matches('.').trim_matches('_').to_owned();
+    let truncated: String = cleaned.chars().take(80).collect();
+    if truncated.is_empty() {
+        "file".to_owned()
+    } else {
+        truncated
+    }
+}
+
+/// Rule name recorded for one sandbox violation path.
+pub fn classify_violation_rule(path: &str) -> &'static str {
+    let lower = path.to_ascii_lowercase();
+    if lower.contains("/.braid/worktrees/") || lower.contains("/.braid/loose/") {
+        return "hard_deny_other_session";
+    }
+    if lower.contains("/.braid/") {
+        return "hard_deny_host_state";
+    }
+    if [
+        "/.ssh/",
+        "/.aws/",
+        "/.gnupg/",
+        "/.config/gcloud/",
+        "/.azure/",
+        "/.kube/",
+        "/.netrc",
+        "/.npmrc",
+    ]
+    .iter()
+    .any(|needle| lower.contains(needle))
+    {
+        return "hard_deny_credential";
+    }
+    "outside_workspace"
+}
+
+/// Insert one violation row inside the caller's transaction.
+pub async fn insert_violation(
+    tx: &mut Transaction<'_, Sqlite>,
+    thread_id: &str,
+    turn_id: &str,
+    canonical_path: &str,
+    operation: &str,
+    rule_hit: &str,
+    now: i64,
+) -> Result<SandboxViolationRecord, CoreError> {
+    let record = SandboxViolationRecord {
+        violation_id: uuid::Uuid::now_v7().to_string(),
+        thread_id: thread_id.to_owned(),
+        turn_id: turn_id.to_owned(),
+        canonical_path: canonical_path.to_owned(),
+        operation: operation.to_owned(),
+        rule_hit: rule_hit.to_owned(),
+        created_at: now,
+    };
+    sqlx::query(
+        "INSERT INTO proj_sandbox_violations \
+         (violation_id, thread_id, turn_id, canonical_path, operation, rule_hit, created_at) \
+         VALUES (?, ?, ?, ?, ?, ?, ?)",
+    )
+    .bind(&record.violation_id)
+    .bind(&record.thread_id)
+    .bind(&record.turn_id)
+    .bind(&record.canonical_path)
+    .bind(&record.operation)
+    .bind(&record.rule_hit)
+    .bind(record.created_at)
+    .execute(&mut **tx)
+    .await?;
+    Ok(record)
+}
+
+/// Count recorded violations for one path in a thread.
+pub async fn violation_count_for_path(
+    tx: &mut Transaction<'_, Sqlite>,
+    thread_id: &str,
+    canonical_path: &str,
+) -> Result<i64, CoreError> {
+    let count: i64 = sqlx::query_scalar(
+        "SELECT COUNT(*) FROM proj_sandbox_violations \
+         WHERE thread_id = ? AND canonical_path = ?",
+    )
+    .bind(thread_id)
+    .bind(canonical_path)
+    .fetch_one(&mut **tx)
+    .await?;
+    Ok(count)
+}
+
+/// Whether a pending path-access approval already covers this path in the thread.
+pub async fn pending_path_approval_exists(
+    tx: &mut Transaction<'_, Sqlite>,
+    thread_id: &str,
+    canonical_path: &str,
+) -> Result<bool, CoreError> {
+    let rows = sqlx::query(
+        "SELECT request_json FROM proj_approvals \
+         WHERE thread_id = ? AND kind = 'path_access' AND status = 'pending'",
+    )
+    .bind(thread_id)
+    .fetch_all(&mut **tx)
+    .await?;
+    for row in rows {
+        let raw: String = row.try_get("request_json")?;
+        if let Ok(value) = serde_json::from_str::<serde_json::Value>(&raw)
+            && value.get("path").and_then(|v| v.as_str()) == Some(canonical_path)
+        {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
+/// Read-only preview scope of a workspace: active grants of every thread bound to it.
+pub fn grant_covers_path(grant: &SessionPathGrant, canonical: &Path) -> bool {
+    let grant_path = Path::new(&grant.canonical_path);
+    if grant.is_directory {
+        canonical.starts_with(grant_path)
+    } else {
+        canonical == grant_path
+    }
+}

@@ -27,6 +27,9 @@ export function createWebAdapter(): Platform {
     async pickDirectory() {
       return null;
     },
+    async pickExternalPath() {
+      return null;
+    },
     async saveTextFile(request) {
       try {
         const blob = new Blob([request.content], {

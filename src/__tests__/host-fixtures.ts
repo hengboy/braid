@@ -18,6 +18,9 @@ export const defaultHostCapabilities = {
   supports_issue_sync: false,
   supports_workspace_reopen: false,
   supports_background_tasks: true,
+  workspace_isolation: false,
+  session_path_grants: false,
+  sandbox_backend: "unknown",
 } satisfies HostCapabilities;
 
 export type HostDescriptorOverrides = Omit<

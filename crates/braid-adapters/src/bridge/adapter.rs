@@ -299,7 +299,13 @@ impl ClaudeSdkBridgeAdapter {
             current.take();
         }
         let program = self.program()?;
-        let (process, io) = ManagedProcess::spawn(&program, &self.args, &ctx.cwd, &[])?;
+        let (process, io) = ManagedProcess::spawn_with(
+            &program,
+            &self.args,
+            &ctx.cwd,
+            &[],
+            ctx.isolation.as_deref(),
+        )?;
         process::spawn_stderr_drain(io.stderr, "claude_sdk", None);
 
         let (outbound, mut frames) = mpsc::channel::<Value>(OUTBOUND_QUEUE);
@@ -396,7 +402,7 @@ impl ClaudeSdkBridgeAdapter {
         };
         let mut params = json!({
             "turn_id": ctx.turn_id,
-            "prompt": ctx.user_message.text,
+            "prompt": ctx.provider_user_text(),
             "cwd": ctx.cwd.to_string_lossy(),
             "env": Value::Object(env),
             "permission_mode": ctx.permission_mode.as_str(),
