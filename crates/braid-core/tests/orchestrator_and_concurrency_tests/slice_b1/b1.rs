@@ -148,6 +148,123 @@ async fn b1_thread_create_worktree_uses_selected_base_branch() {
     handle.shutdown().await;
 }
 
+// REQ-001 / AC-001: a new isolated worktree announces its workspace so clients that only track
+// `workspace_updated` never miss the row; an ordinary creation has no workspace to announce.
+#[tokio::test]
+async fn b1_thread_create_worktree_publishes_workspace_updated() {
+    let rig = PortsRig::new(caps(true, true, true), None).await;
+    let mut events = rig.handle.events();
+    let response = rig
+        .submit(
+            "create-worktree-workspace-event",
+            Command::ThreadCreate(ThreadCreateParams {
+                project_id: rig.pid.clone(),
+                title: "Event work".to_owned(),
+                provider: "codex".to_owned(),
+                model: "model-a".to_owned(),
+                reasoning_effort: None,
+                permission_mode: PermissionMode::Supervised,
+                interaction_mode: InteractionMode::Normal,
+                workspace_mode: Some(WorkspaceMode::Worktree),
+                worktree_base_branch: Some("release".to_owned()),
+            }),
+        )
+        .await;
+    assert_eq!(response.status, CommandStatus::Accepted, "{response:?}");
+    let tid = response.data["thread_id"]
+        .as_str()
+        .expect("thread id")
+        .to_owned();
+    let thread = rig
+        .storage
+        .get_thread(&tid)
+        .await
+        .expect("thread")
+        .expect("persisted thread");
+    let created = rig.ports.calls().worktrees;
+    assert_eq!(created.len(), 1);
+    assert_eq!(created[0].workspace_id, thread.workspace_id);
+    assert_eq!(created[0].base_branch, "release");
+
+    let envelope = recv_event(&mut events, |event| {
+        matches!(
+            &event.event,
+            ServerEvent::WorkspaceUpdated { workspace }
+                if workspace.workspace_id == thread.workspace_id
+        )
+    })
+    .await;
+    assert_eq!(envelope.stream_id, thread_stream_id(&tid));
+    let ServerEvent::WorkspaceUpdated { workspace } = envelope.event else {
+        unreachable!("the receiver filtered for a workspace update");
+    };
+    assert_eq!(workspace.workspace_id, thread.workspace_id);
+    assert_eq!(workspace.project_id, rig.pid);
+    assert_eq!(workspace.kind, WorkspaceKind::Worktree);
+    assert_eq!(workspace.status, WorkspaceStatus::Active);
+    assert_eq!(workspace.branch_name, format!("braid/thread-{tid}"));
+    assert_ne!(workspace.branch_name, "release");
+    assert_eq!(workspace.base_branch.as_deref(), Some("release"));
+    assert_eq!(
+        workspace.worktree_path,
+        created[0]
+            .repository_root
+            .join("worktree")
+            .to_string_lossy()
+    );
+
+    let ordinary = rig
+        .submit(
+            "create-main-workspace-event",
+            Command::ThreadCreate(ThreadCreateParams {
+                project_id: rig.pid.clone(),
+                title: "Main work".to_owned(),
+                provider: "codex".to_owned(),
+                model: "model-a".to_owned(),
+                reasoning_effort: None,
+                permission_mode: PermissionMode::Supervised,
+                interaction_mode: InteractionMode::Normal,
+                workspace_mode: Some(WorkspaceMode::Main),
+                worktree_base_branch: None,
+            }),
+        )
+        .await;
+    assert_eq!(ordinary.status, CommandStatus::Accepted, "{ordinary:?}");
+    let main_tid = ordinary.data["thread_id"]
+        .as_str()
+        .expect("thread id")
+        .to_owned();
+    let main_thread = rig
+        .storage
+        .get_thread(&main_tid)
+        .await
+        .expect("thread")
+        .expect("persisted thread");
+    assert_eq!(
+        main_thread.workspace_id, rig.main_ws,
+        "an ordinary creation reuses the main workspace"
+    );
+    let spurious = tokio::time::timeout(Duration::from_millis(100), async {
+        loop {
+            match events.recv().await {
+                Ok(envelope) if matches!(envelope.event, ServerEvent::WorkspaceUpdated { .. }) => {
+                    break envelope;
+                }
+                Ok(_) | Err(broadcast::error::RecvError::Lagged(_)) => {}
+                Err(broadcast::error::RecvError::Closed) => {
+                    panic!("event stream closed before an expected workspace update")
+                }
+            }
+        }
+    })
+    .await;
+    assert!(
+        spurious.is_err(),
+        "a creation without a new workspace must not publish one: {spurious:?}"
+    );
+    rig.handle.shutdown().await;
+}
+
 // REQ-001 / AC-001: an invalid worktree base branch rejects the whole command and creates no
 // thread or checkout.
 #[tokio::test]
