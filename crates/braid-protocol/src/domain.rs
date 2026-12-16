@@ -1257,6 +1257,8 @@ pub struct BackgroundTaskSummary {
     pub exit_code: Option<i32>,
     #[serde(default)]
     pub returned_to_session: bool,
+    #[serde(default)]
+    pub can_cancel: bool,
     pub started_at: i64,
     #[serde(default)]
     #[ts(optional = nullable)]

@@ -2465,9 +2465,6 @@ export function App({ client, manager }: AppProps) {
         onOpenFile={openFile}
         onOpenSubagent={openSubagent}
         backgroundTasks={backgroundTasks}
-        supportsBackgroundTasks={
-          descriptor?.capabilities.supports_background_tasks === true
-        }
         onOpenBackgroundTask={handleOpenBackgroundTask}
         onOpenToolCall={openToolCall}
         onOpenBlob={openBlob}

@@ -25,6 +25,52 @@ pub const TITLE_CAP_BYTES: usize = 120;
 /// Shortest interval between two streamed output updates of the same task.
 pub const STREAM_UPDATE_THROTTLE_MS: i64 = 400;
 
+/// How long a provider-reported background job must run before it enters the task list.
+pub const PROVIDER_JOB_ADMISSION_MS: i64 = 5_000;
+
+/// What one provider-reported background job update does to the persisted task projection.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ProviderJobAdmission {
+    /// A task row already exists and is updated directly.
+    UpdateExisting,
+    /// No row exists yet and the job is still running; keep it as a memory candidate.
+    KeepPending,
+    /// No row exists yet and the terminal outcome is persisted now.
+    PersistTerminal,
+    /// No row exists yet and the short successful or cancelled outcome is dropped.
+    Drop,
+}
+
+/// Decide how one provider-reported background job update is admitted.
+///
+/// An existing row (a tool-derived task or an already admitted job) is always updated directly
+/// and never subject to the admission delay. A running job without a row stays pending until the
+/// promotion timer fires. A terminal outcome before admission is kept when it failed or when the
+/// job already lived at least [`PROVIDER_JOB_ADMISSION_MS`]; a short completion or cancellation
+/// leaves no row behind.
+pub fn provider_job_admission(
+    existed: bool,
+    elapsed_ms: i64,
+    status: BackgroundTaskStatus,
+) -> ProviderJobAdmission {
+    if existed {
+        return ProviderJobAdmission::UpdateExisting;
+    }
+    match status {
+        BackgroundTaskStatus::Running => ProviderJobAdmission::KeepPending,
+        BackgroundTaskStatus::Failed | BackgroundTaskStatus::Unknown => {
+            ProviderJobAdmission::PersistTerminal
+        }
+        BackgroundTaskStatus::Completed | BackgroundTaskStatus::Cancelled => {
+            if elapsed_ms >= PROVIDER_JOB_ADMISSION_MS {
+                ProviderJobAdmission::PersistTerminal
+            } else {
+                ProviderJobAdmission::Drop
+            }
+        }
+    }
+}
+
 /// Structured facts extracted from one command tool input.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct CommandFacts {
@@ -790,6 +836,46 @@ mod tests {
         assert!(cut);
         assert!(output.len() <= INLINE_OUTPUT_CAP_BYTES);
         assert_eq!(bounded_output("short"), ("short".to_owned(), false));
+    }
+
+    #[test]
+    fn provider_job_admission_gates_only_new_short_terminal_jobs() {
+        assert_eq!(
+            provider_job_admission(true, 0, BackgroundTaskStatus::Completed),
+            ProviderJobAdmission::UpdateExisting
+        );
+        assert_eq!(
+            provider_job_admission(true, 0, BackgroundTaskStatus::Running),
+            ProviderJobAdmission::UpdateExisting
+        );
+        assert_eq!(
+            provider_job_admission(false, 0, BackgroundTaskStatus::Running),
+            ProviderJobAdmission::KeepPending
+        );
+        assert_eq!(
+            provider_job_admission(false, 4_999, BackgroundTaskStatus::Completed),
+            ProviderJobAdmission::Drop
+        );
+        assert_eq!(
+            provider_job_admission(false, 4_999, BackgroundTaskStatus::Cancelled),
+            ProviderJobAdmission::Drop
+        );
+        assert_eq!(
+            provider_job_admission(false, 0, BackgroundTaskStatus::Failed),
+            ProviderJobAdmission::PersistTerminal
+        );
+        assert_eq!(
+            provider_job_admission(false, 4_999, BackgroundTaskStatus::Failed),
+            ProviderJobAdmission::PersistTerminal
+        );
+        assert_eq!(
+            provider_job_admission(false, 5_000, BackgroundTaskStatus::Completed),
+            ProviderJobAdmission::PersistTerminal
+        );
+        assert_eq!(
+            provider_job_admission(false, 5_000, BackgroundTaskStatus::Cancelled),
+            ProviderJobAdmission::PersistTerminal
+        );
     }
 
     #[test]

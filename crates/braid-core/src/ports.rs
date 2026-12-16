@@ -12,9 +12,9 @@ use std::sync::Arc;
 
 use async_trait::async_trait;
 use braid_protocol::domain::{
-    ApprovalDecision, ApprovalKind, ApprovalRequest, BackgroundTaskStatus, CheckpointKind,
-    InteractionMode, PermissionMode, QuickActionCommand, SubagentCapabilities, SubagentItemKind,
-    SubagentStatus, ToolCallMetadata, ToolCallStatus, TurnUsage, UserMessage,
+    ApprovalDecision, ApprovalKind, ApprovalRequest, BackgroundTaskStatus, BackgroundTaskSummary,
+    CheckpointKind, InteractionMode, PermissionMode, QuickActionCommand, SubagentCapabilities,
+    SubagentItemKind, SubagentStatus, ToolCallMetadata, ToolCallStatus, TurnUsage, UserMessage,
 };
 use braid_protocol::error::ErrorCode;
 use braid_protocol::host::{
@@ -411,6 +411,29 @@ pub trait ProviderAdapter: Send + Sync {
     ) -> Result<(), AdapterError> {
         Err(AdapterError::Unsupported(format!(
             "{} does not support subagent cancellation",
+            self.provider_id()
+        )))
+    }
+
+    /// Whether this adapter can cancel one background task of the provider.
+    ///
+    /// Adapters without per-task cancellation report `false`, so the task stays visible without a
+    /// stop affordance and the runtime never falls back to a turn-level cancel.
+    fn can_cancel_background_task(&self, _task: &BackgroundTaskSummary) -> bool {
+        false
+    }
+
+    /// Cancel one running background task owned by this turn.
+    ///
+    /// Adapters without per-task cancellation report unavailability, so the runtime rejects the
+    /// command without changing the task's persisted state.
+    async fn cancel_background_task(
+        &self,
+        _handle: &TurnHandle,
+        _task_id: &str,
+    ) -> Result<(), AdapterError> {
+        Err(AdapterError::Unsupported(format!(
+            "{} does not support cancelling background tasks",
             self.provider_id()
         )))
     }

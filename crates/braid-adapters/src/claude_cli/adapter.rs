@@ -13,8 +13,9 @@
 //! remainder of its own stream in order. All per-session environment values, notably
 //! `CLAUDE_CONFIG_DIR`, are applied to the child only.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -25,9 +26,9 @@ use braid_core::ports::{
 };
 use braid_core::redaction::redact;
 use braid_protocol::domain::{
-    ApprovalDecision, ApprovalKind, ApprovalOutcome, ApprovalRequest, InteractionMode,
-    PermissionMode, SubagentCapabilities, SubagentItemKind, SubagentStatus, ToolCallMetadata,
-    ToolCallStatus,
+    ApprovalDecision, ApprovalKind, ApprovalOutcome, ApprovalRequest, BackgroundTaskStatus,
+    BackgroundTaskSummary, InteractionMode, PermissionMode, SubagentCapabilities, SubagentItemKind,
+    SubagentStatus, ToolCallMetadata, ToolCallStatus,
 };
 use braid_protocol::host::{
     ModelDescriptor, ProviderCapabilities, ProviderHealth, ProviderHealthStatus,
@@ -35,7 +36,7 @@ use braid_protocol::host::{
 use serde_json::{Value, json};
 use tokio::io::BufReader;
 use tokio::process::{ChildStdin, ChildStdout};
-use tokio::sync::{Mutex as AsyncMutex, mpsc};
+use tokio::sync::{Mutex as AsyncMutex, mpsc, oneshot};
 
 use crate::executable;
 use crate::process::{
@@ -70,6 +71,9 @@ const DISCOVERY_ARGS: [&str; 7] = [
 
 /// Upper bound on one catalog discovery, covering the model list plus every settings read.
 const DISCOVERY_TIMEOUT: Duration = Duration::from_secs(10);
+
+/// Upper bound on one outbound control request round trip, such as a `stop_task`.
+const CONTROL_REQUEST_TIMEOUT: Duration = Duration::from_secs(5);
 
 /// Maximum UTF-8 byte length of a provider-supplied message emitted by this adapter.
 const MAX_PROVIDER_MESSAGE_BYTES: usize = 4 * 1024;
@@ -115,6 +119,8 @@ struct TurnRuntime {
     stdin: AsyncMutex<ChildStdin>,
     session: Mutex<Option<String>>,
     pending: Mutex<HashMap<String, Value>>,
+    /// Outbound control requests awaiting the CLI's `control_response`, keyed by request id.
+    pending_requests: Mutex<HashMap<String, oneshot::Sender<Result<Value, AdapterError>>>>,
     monitor: Arc<ActivityMonitor>,
     /// Assistant text already delivered through partial frames, used to suppress the repeated
     /// final `assistant` text.
@@ -124,6 +130,48 @@ struct TurnRuntime {
     streamed_reasoning: Mutex<String>,
     /// Native child runs launched by a `Task` tool call, keyed by that tool call id.
     children: Mutex<HashMap<String, ChildRunState>>,
+    /// CLI shell tasks (`local_bash`) of this turn, correlated with the tool calls that launched
+    /// them, and the subset the CLI keeps running in the background.
+    shell_tasks: Mutex<ShellTasks>,
+}
+
+/// Shell task correlation of one turn.
+///
+/// The CLI identifies a shell task by its own `task_id` while Braid identifies the task by the
+/// `tool_use_id` of the launching tool call, so both directions are tracked. Only tasks the CLI
+/// reports as backgrounded emit provider job lifecycle updates: a foreground shell is represented
+/// by its still-running tool call instead.
+#[derive(Default)]
+struct ShellTasks {
+    tool_to_cli: HashMap<String, String>,
+    cli_to_tool: HashMap<String, String>,
+    backgrounded: HashSet<String>,
+}
+
+impl ShellTasks {
+    fn start(&mut self, tool_use_id: &str, cli_task_id: &str, backgrounded: bool) {
+        self.tool_to_cli
+            .insert(tool_use_id.to_owned(), cli_task_id.to_owned());
+        self.cli_to_tool
+            .insert(cli_task_id.to_owned(), tool_use_id.to_owned());
+        self.set_backgrounded(tool_use_id, backgrounded);
+    }
+
+    fn set_backgrounded(&mut self, tool_use_id: &str, backgrounded: bool) {
+        if backgrounded {
+            self.backgrounded.insert(tool_use_id.to_owned());
+        } else {
+            self.backgrounded.remove(tool_use_id);
+        }
+    }
+
+    /// Removes one CLI task and returns the tool call that launched it.
+    fn finish(&mut self, cli_task_id: &str) -> Option<String> {
+        let tool_use_id = self.cli_to_tool.remove(cli_task_id)?;
+        self.tool_to_cli.remove(&tool_use_id);
+        self.backgrounded.remove(&tool_use_id);
+        Some(tool_use_id)
+    }
 }
 
 impl TurnRuntime {
@@ -257,6 +305,76 @@ impl TurnRuntime {
             })
             .collect()
     }
+
+    fn shell_tasks(&self) -> std::sync::MutexGuard<'_, ShellTasks> {
+        self.shell_tasks
+            .lock()
+            .unwrap_or_else(|poison| poison.into_inner())
+    }
+
+    /// Records a CLI shell task and the tool call that launched it.
+    fn start_shell_task(&self, tool_use_id: &str, cli_task_id: &str, backgrounded: bool) {
+        self.shell_tasks()
+            .start(tool_use_id, cli_task_id, backgrounded);
+    }
+
+    /// Whether the CLI runs this shell task in the background.
+    fn is_background_shell_task(&self, tool_use_id: &str) -> bool {
+        self.shell_tasks().backgrounded.contains(tool_use_id)
+    }
+
+    /// Applies a backgrounded transition reported by the CLI.
+    fn set_shell_task_backgrounded(&self, tool_use_id: &str, backgrounded: bool) {
+        self.shell_tasks()
+            .set_backgrounded(tool_use_id, backgrounded);
+    }
+
+    /// Resolves the CLI task id of a Braid task id, which is the launching `tool_use_id`.
+    fn cli_task_for_tool(&self, tool_use_id: &str) -> Option<String> {
+        self.shell_tasks().tool_to_cli.get(tool_use_id).cloned()
+    }
+
+    /// Resolves the launching `tool_use_id` of a CLI task id.
+    fn tool_for_cli_task(&self, cli_task_id: &str) -> Option<String> {
+        self.shell_tasks().cli_to_tool.get(cli_task_id).cloned()
+    }
+
+    /// Removes one finished CLI shell task and returns the tool call that launched it.
+    fn finish_shell_task(&self, cli_task_id: &str) -> Option<String> {
+        self.shell_tasks().finish(cli_task_id)
+    }
+
+    /// Registers an outbound control request awaiting its `control_response`.
+    fn register_request(
+        &self,
+        request_id: String,
+    ) -> oneshot::Receiver<Result<Value, AdapterError>> {
+        let (sender, receiver) = oneshot::channel();
+        self.pending_requests
+            .lock()
+            .unwrap_or_else(|poison| poison.into_inner())
+            .insert(request_id, sender);
+        receiver
+    }
+
+    fn forget_request(&self, request_id: &str) {
+        self.pending_requests
+            .lock()
+            .unwrap_or_else(|poison| poison.into_inner())
+            .remove(request_id);
+    }
+
+    /// Completes the pending control request `request_id` with the CLI's answer.
+    fn resolve_request(&self, request_id: &str, result: Result<Value, AdapterError>) {
+        let sender = self
+            .pending_requests
+            .lock()
+            .unwrap_or_else(|poison| poison.into_inner())
+            .remove(request_id);
+        if let Some(sender) = sender {
+            let _ = sender.send(result);
+        }
+    }
 }
 
 /// Live turns of one adapter instance, keyed by Braid turn id.
@@ -355,6 +473,9 @@ pub struct ClaudeCliAdapter {
     watchdog: WatchdogTimeouts,
     idle_reap: Duration,
     turns: Arc<TurnTable>,
+    /// Sequence of this instance's outbound `stop_task` control requests, so each id is unique per
+    /// session and can be told apart from the CLI's own ids.
+    stop_requests: Arc<AtomicU64>,
 }
 
 impl Default for ClaudeCliAdapter {
@@ -373,6 +494,7 @@ impl ClaudeCliAdapter {
             watchdog: WatchdogTimeouts::default(),
             idle_reap: process::DEFAULT_IDLE_REAP,
             turns: Arc::new(TurnTable::default()),
+            stop_requests: Arc::new(AtomicU64::new(0)),
         }
     }
 
@@ -385,6 +507,7 @@ impl ClaudeCliAdapter {
             watchdog: WatchdogTimeouts::default(),
             idle_reap: process::DEFAULT_IDLE_REAP,
             turns: Arc::new(TurnTable::default()),
+            stop_requests: Arc::new(AtomicU64::new(0)),
         }
     }
 
@@ -887,10 +1010,12 @@ impl ProviderAdapter for ClaudeCliAdapter {
             stdin: AsyncMutex::new(stdin),
             session: Mutex::new(session.clone()),
             pending: Mutex::new(HashMap::new()),
+            pending_requests: Mutex::new(HashMap::new()),
             monitor: monitor.clone(),
             streamed_text: Mutex::new(String::new()),
             streamed_reasoning: Mutex::new(String::new()),
             children: Mutex::new(HashMap::new()),
+            shell_tasks: Mutex::new(ShellTasks::default()),
         });
 
         let reader_runtime = runtime.clone();
@@ -985,6 +1110,57 @@ impl ProviderAdapter for ClaudeCliAdapter {
         self.reap_idle_once().await;
     }
 
+    /// Every task this adapter creates comes from a shell command tool call, and a running one can
+    /// be stopped through the CLI's `stop_task` control request.
+    fn can_cancel_background_task(&self, task: &BackgroundTaskSummary) -> bool {
+        task.status == BackgroundTaskStatus::Running
+    }
+
+    /// Stops one running CLI shell task with a `stop_task` control request.
+    ///
+    /// The Braid task id is the launching `tool_use_id`, which is mapped to the CLI's own
+    /// `task_id`. The reply is awaited with a bounded timeout so a silent CLI cannot leave the
+    /// caller waiting; no `initialize` handshake is sent because this adapter never sends one.
+    async fn cancel_background_task(
+        &self,
+        handle: &TurnHandle,
+        task_id: &str,
+    ) -> Result<(), AdapterError> {
+        let runtime = self
+            .turns
+            .get(&handle.turn_id)
+            .ok_or_else(|| AdapterError::Internal(format!("unknown turn {}", handle.turn_id)))?;
+        let cli_task_id = runtime.cli_task_for_tool(task_id).ok_or_else(|| {
+            AdapterError::Protocol(format!("no claude shell task mapped for {task_id}"))
+        })?;
+        let request_id = format!(
+            "braid-stop-{}",
+            self.stop_requests.fetch_add(1, Ordering::Relaxed) + 1
+        );
+        let response = runtime.register_request(request_id.clone());
+        let request = protocol::control_request(
+            &request_id,
+            json!({ "subtype": "stop_task", "task_id": cli_task_id }),
+        );
+        if let Err(error) = runtime.write(&request).await {
+            runtime.forget_request(&request_id);
+            return Err(error);
+        }
+        match tokio::time::timeout(CONTROL_REQUEST_TIMEOUT, response).await {
+            Ok(Ok(Ok(_))) => Ok(()),
+            Ok(Ok(Err(error))) => Err(error),
+            Ok(Err(_)) => Err(AdapterError::Protocol(format!(
+                "claude closed before answering {request_id}"
+            ))),
+            Err(_) => {
+                runtime.forget_request(&request_id);
+                Err(AdapterError::Protocol(format!(
+                    "claude did not answer {request_id} in time"
+                )))
+            }
+        }
+    }
+
     async fn respond_approval(
         &self,
         handle: &TurnHandle,
@@ -1071,39 +1247,47 @@ async fn handle_frame(
     }
     match kind {
         "system" => {
-            let subtype = frame.get("subtype").and_then(Value::as_str);
-            if subtype == Some("init") {
-                let session_id = frame
-                    .get("session_id")
-                    .and_then(Value::as_str)
-                    .map(str::to_owned);
-                *runtime
-                    .session
-                    .lock()
-                    .unwrap_or_else(|poison| poison.into_inner()) = session_id.clone();
-                send(
-                    tx,
-                    NormalizedAgentEvent::TurnStarted {
-                        provider_session_id: session_id,
-                    },
-                )
-                .await;
-            } else if subtype == Some("compact_boundary") {
-                let metadata = frame.get("compact_metadata");
-                send(
-                    tx,
-                    NormalizedAgentEvent::ContextCompacted {
-                        before_tokens: metadata
-                            .and_then(|metadata| metadata.get("pre_tokens"))
-                            .and_then(Value::as_u64),
-                        after_tokens: metadata
-                            .and_then(|metadata| metadata.get("post_tokens"))
-                            .and_then(Value::as_u64),
-                        failed: false,
-                        reason: None,
-                    },
-                )
-                .await;
+            match frame.get("subtype").and_then(Value::as_str) {
+                Some("init") => {
+                    let session_id = frame
+                        .get("session_id")
+                        .and_then(Value::as_str)
+                        .map(str::to_owned);
+                    *runtime
+                        .session
+                        .lock()
+                        .unwrap_or_else(|poison| poison.into_inner()) = session_id.clone();
+                    send(
+                        tx,
+                        NormalizedAgentEvent::TurnStarted {
+                            provider_session_id: session_id,
+                        },
+                    )
+                    .await;
+                }
+                Some("compact_boundary") => {
+                    let metadata = frame.get("compact_metadata");
+                    send(
+                        tx,
+                        NormalizedAgentEvent::ContextCompacted {
+                            before_tokens: metadata
+                                .and_then(|metadata| metadata.get("pre_tokens"))
+                                .and_then(Value::as_u64),
+                            after_tokens: metadata
+                                .and_then(|metadata| metadata.get("post_tokens"))
+                                .and_then(Value::as_u64),
+                            failed: false,
+                            reason: None,
+                        },
+                    )
+                    .await;
+                }
+                Some("task_started") => handle_shell_task_started(runtime, frame, tx).await,
+                Some("task_updated") => handle_shell_task_updated(runtime, frame, tx).await,
+                Some("task_notification") => {
+                    handle_shell_task_notification(runtime, frame, tx).await
+                }
+                _ => {}
             }
             false
         }
@@ -1353,6 +1537,29 @@ async fn handle_frame(
             .await;
             false
         }
+        "control_response" => {
+            // The CLI answers an outbound control request such as `stop_task` on the same stream;
+            // every other request id belongs to a request this adapter never sent and is ignored.
+            if let Some(response) = frame.get("response")
+                && let Some(request_id) = response.get("request_id").and_then(Value::as_str)
+            {
+                let result = match response.get("subtype").and_then(Value::as_str) {
+                    Some("success") => Ok(response.get("response").cloned().unwrap_or(Value::Null)),
+                    _ => {
+                        let detail = response
+                            .get("error")
+                            .and_then(Value::as_str)
+                            .unwrap_or("unspecified error");
+                        Err(AdapterError::Protocol(format!(
+                            "claude rejected control request {request_id}: {}",
+                            sanitize_provider_message(detail)
+                        )))
+                    }
+                };
+                runtime.resolve_request(request_id, result);
+            }
+            false
+        }
         "result" => {
             let subtype = frame
                 .get("subtype")
@@ -1421,6 +1628,175 @@ async fn handle_frame(
             true
         }
         _ => false,
+    }
+}
+
+/// The CLI task kind of a shell command; every other kind (notably `local_agent`) already streams
+/// through the subagent events and is ignored here.
+const SHELL_TASK_KIND: &str = "local_bash";
+
+fn shell_task_kind(frame: &Value) -> Option<&str> {
+    frame.get("task_type").and_then(Value::as_str)
+}
+
+fn non_empty_str<'a>(frame: &'a Value, key: &str) -> Option<&'a str> {
+    frame
+        .get(key)
+        .and_then(Value::as_str)
+        .filter(|value| !value.is_empty())
+}
+
+/// Publishes the lifecycle status of one backgrounded CLI shell task under its launching tool call
+/// id, which is the Braid task id.
+async fn send_shell_task_status(
+    tx: &mpsc::Sender<NormalizedAgentEvent>,
+    tool_use_id: &str,
+    status: BackgroundTaskStatus,
+) {
+    send(
+        tx,
+        NormalizedAgentEvent::BackgroundJobUpdated {
+            job_id: tool_use_id.to_owned(),
+            title: None,
+            command: None,
+            output_preview: None,
+            status,
+        },
+    )
+    .await;
+}
+
+/// Maps a `task_updated` patch status onto the shared task lifecycle.
+fn shell_update_status(status: &str) -> Option<BackgroundTaskStatus> {
+    match status {
+        "pending" | "running" | "paused" => Some(BackgroundTaskStatus::Running),
+        "completed" => Some(BackgroundTaskStatus::Completed),
+        "failed" => Some(BackgroundTaskStatus::Failed),
+        "killed" => Some(BackgroundTaskStatus::Cancelled),
+        _ => None,
+    }
+}
+
+/// Maps a `task_notification` status onto the shared task lifecycle.
+fn shell_notification_status(status: &str) -> Option<BackgroundTaskStatus> {
+    match status {
+        "completed" => Some(BackgroundTaskStatus::Completed),
+        "failed" => Some(BackgroundTaskStatus::Failed),
+        "stopped" => Some(BackgroundTaskStatus::Cancelled),
+        _ => None,
+    }
+}
+
+/// Records a `system/task_started` shell task and starts its provider job lifecycle.
+///
+/// A backgrounded task emits a running update immediately: the shell keeps running after the Bash
+/// tool call returns its launch confirmation, so the task row must stay open until the CLI reports
+/// the terminal frame. A foreground shell is represented by its still-running tool call instead.
+async fn handle_shell_task_started(
+    runtime: &TurnRuntime,
+    frame: &Value,
+    tx: &mpsc::Sender<NormalizedAgentEvent>,
+) {
+    if shell_task_kind(frame) != Some(SHELL_TASK_KIND) {
+        return;
+    }
+    let (Some(tool_use_id), Some(cli_task_id)) = (
+        non_empty_str(frame, "tool_use_id"),
+        non_empty_str(frame, "task_id"),
+    ) else {
+        return;
+    };
+    let backgrounded = frame
+        .get("is_backgrounded")
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
+    runtime.start_shell_task(tool_use_id, cli_task_id, backgrounded);
+    if backgrounded {
+        send_shell_task_status(tx, tool_use_id, BackgroundTaskStatus::Running).await;
+    }
+}
+
+/// Applies a `system/task_updated` patch to the correlated shell task.
+async fn handle_shell_task_updated(
+    runtime: &TurnRuntime,
+    frame: &Value,
+    tx: &mpsc::Sender<NormalizedAgentEvent>,
+) {
+    let kind = shell_task_kind(frame);
+    if kind.is_some() && kind != Some(SHELL_TASK_KIND) {
+        return;
+    }
+    let Some(cli_task_id) = non_empty_str(frame, "task_id") else {
+        return;
+    };
+    let mapped = runtime.tool_for_cli_task(cli_task_id);
+    // A frame without its own kind only counts for a task this turn already saw as a shell task.
+    if kind.is_none() && mapped.is_none() {
+        return;
+    }
+    let Some(tool_use_id) = non_empty_str(frame, "tool_use_id")
+        .map(str::to_owned)
+        .or(mapped)
+    else {
+        return;
+    };
+    let patch = frame.get("patch");
+    let was_backgrounded = runtime.is_background_shell_task(&tool_use_id);
+    if let Some(backgrounded) = patch
+        .and_then(|patch| patch.get("is_backgrounded"))
+        .and_then(Value::as_bool)
+    {
+        runtime.set_shell_task_backgrounded(&tool_use_id, backgrounded);
+    }
+    let Some(status) = patch
+        .and_then(|patch| patch.get("status"))
+        .and_then(Value::as_str)
+        .and_then(shell_update_status)
+    else {
+        return;
+    };
+    let backgrounded = runtime.is_background_shell_task(&tool_use_id);
+    let terminal = status != BackgroundTaskStatus::Running;
+    if backgrounded || was_backgrounded {
+        // A shell that just moved to the background keeps its task row alive from here on, which
+        // is what the running update tells the core projection; a terminal patch still closes a
+        // task that was backgrounded before the patch cleared the flag.
+        send_shell_task_status(tx, &tool_use_id, status).await;
+    }
+    if terminal {
+        // A terminal patch ends the task just like a notification does; dropping the correlation
+        // keeps a later stop request from targeting a finished CLI task.
+        runtime.finish_shell_task(cli_task_id);
+    }
+}
+
+/// Applies a `system/task_notification` and drops the terminal task's correlation.
+async fn handle_shell_task_notification(
+    runtime: &TurnRuntime,
+    frame: &Value,
+    tx: &mpsc::Sender<NormalizedAgentEvent>,
+) {
+    let kind = shell_task_kind(frame);
+    if kind.is_some() && kind != Some(SHELL_TASK_KIND) {
+        return;
+    }
+    let Some(cli_task_id) = non_empty_str(frame, "task_id") else {
+        return;
+    };
+    let Some(tool_use_id) = runtime.tool_for_cli_task(cli_task_id) else {
+        return;
+    };
+    let backgrounded = runtime.is_background_shell_task(&tool_use_id);
+    runtime.finish_shell_task(cli_task_id);
+    let Some(status) = frame
+        .get("status")
+        .and_then(Value::as_str)
+        .and_then(shell_notification_status)
+    else {
+        return;
+    };
+    if backgrounded {
+        send_shell_task_status(tx, &tool_use_id, status).await;
     }
 }
 

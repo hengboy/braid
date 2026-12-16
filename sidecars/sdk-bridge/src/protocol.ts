@@ -132,6 +132,27 @@ export interface SubagentDeltaEvent {
   output_preview?: string;
 }
 
+/** Braid status of one provider-native background task. */
+export type BackgroundJobStatus =
+  | "running"
+  | "completed"
+  | "failed"
+  | "cancelled";
+
+/**
+ * A shell task the SDK runs on its own, keyed by the tool call that launched it.
+ *
+ * The SDK publishes the task lifecycle separately from the launching tool result, so a backgrounded
+ * shell keeps its host task open until the frame that reports the task's terminal status.
+ */
+export interface BackgroundJobUpdatedEvent {
+  type: "background.job.updated";
+  turn_id: string;
+  /** Braid task id: the `tool_use` id of the launching shell tool call. */
+  job_id: string;
+  status: BackgroundJobStatus;
+}
+
 /** A child run that reached its terminal state. */
 export interface SubagentCompletedEvent {
   type: "subagent.completed";
@@ -152,6 +173,7 @@ export type TurnEvent =
   | SubagentProgressEvent
   | SubagentDeltaEvent
   | SubagentCompletedEvent
+  | BackgroundJobUpdatedEvent
   | TurnCompletedEvent
   | TurnFailedEvent
   | TurnCancelledEvent
@@ -183,6 +205,13 @@ export interface TurnCancelParams {
   turn_id: string;
 }
 
+/** Host request to stop one background task of a turn. */
+export interface BackgroundTaskCancelParams {
+  turn_id: string;
+  /** Braid task id of the background task. */
+  task_id: string;
+}
+
 /** Host answer to one `permission.requested` notification. */
 export interface PermissionRespondParams {
   turn_id: string;
@@ -200,6 +229,11 @@ export interface TurnStartResult {
 }
 
 export interface TurnCancelResult {
+  cancelled: boolean;
+}
+
+/** Outcome of one `background_task.cancel` request. */
+export interface BackgroundTaskCancelResult {
   cancelled: boolean;
 }
 

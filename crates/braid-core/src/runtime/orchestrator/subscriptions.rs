@@ -204,6 +204,194 @@ impl Actor {
         }
     }
 
+    /// Load a background task that a cancel command may act on: it must belong to the thread, be
+    /// running with `can_cancel`, and have a live owning turn this host supervises.
+    pub(super) async fn live_background_task(
+        &self,
+        thread_id: &str,
+        task_id: &str,
+    ) -> Result<BackgroundTaskSummary, CoreError> {
+        let task = self
+            .storage
+            .get_background_task(task_id)
+            .await?
+            .filter(|task| task.thread_id == thread_id)
+            .ok_or(CoreError::NotFound)?;
+        if task.status != BackgroundTaskStatus::Running || !task.can_cancel {
+            return Err(CoreError::InvalidState(format!(
+                "background task `{task_id}` cannot be cancelled"
+            )));
+        }
+        if !self.supervisor.is_active(&task.turn_id) {
+            return Err(CoreError::InvalidState(format!(
+                "background task `{task_id}` is no longer actionable"
+            )));
+        }
+        Ok(task)
+    }
+
+    /// Begin a background task cancellation; provider I/O runs detached and settles to the actor.
+    pub(super) async fn handle_background_task_cancel_command(
+        &self,
+        command_id: String,
+        thread_id: String,
+        task_id: String,
+        reply: oneshot::Sender<Result<CommandResponse, CoreError>>,
+    ) {
+        if let Ok(Some(data)) = self.storage.command_receipt(&command_id).await {
+            let _ = reply.send(Ok(CommandResponse {
+                command_id,
+                status: CommandStatus::AlreadyAccepted,
+                data,
+                error: None,
+            }));
+            return;
+        }
+        match self.live_background_task(&thread_id, &task_id).await {
+            Ok(task) => {
+                let supervisor = self.supervisor.clone();
+                let requests = self.requests.clone();
+                let turn_id = task.turn_id;
+                tokio::spawn(async move {
+                    let result = supervisor.cancel_background_task(&turn_id, &task_id).await;
+                    let _ = requests
+                        .send(RuntimeRequest::BackgroundTaskCancelReady {
+                            command_id,
+                            thread_id,
+                            task_id,
+                            result,
+                            reply,
+                        })
+                        .await;
+                });
+            }
+            Err(error) => {
+                let response = self
+                    .finish_background_task_cancel(command_id, thread_id, task_id, Err(error))
+                    .await;
+                let _ = reply.send(response);
+            }
+        }
+    }
+
+    /// Commit the settled background task cancellation and answer with the updated summary.
+    pub(super) async fn finish_background_task_cancel(
+        &self,
+        command_id: String,
+        thread_id: String,
+        task_id: String,
+        result: Result<(), CoreError>,
+    ) -> Result<CommandResponse, CoreError> {
+        let now = crate::now_ms();
+        if let Err(error) = result {
+            let (code, message) = match error {
+                CoreError::NotFound => (
+                    ErrorCode::NotFound,
+                    format!("background task `{task_id}` not found"),
+                ),
+                CoreError::InvalidState(message) => (ErrorCode::InvalidState, message),
+                CoreError::Provider(message) => (ErrorCode::ProviderError, message),
+                other => return Err(other),
+            };
+            let outcome = Outcome::rejected_with(thread_id, code, message);
+            let receipt = serde_json::to_string(&outcome.data)?;
+            let transaction = self.storage.begin_write().await?;
+            self.finalize(
+                transaction,
+                &outcome.thread_id,
+                &[],
+                Some((&command_id, &receipt)),
+                now,
+            )
+            .await?;
+            return Ok(CommandResponse {
+                command_id,
+                status: outcome.status,
+                data: outcome.data,
+                error: outcome.error,
+            });
+        }
+        let mut transaction = self.storage.begin_write().await?;
+        let task = Storage::get_background_task_in_tx(&mut transaction, &task_id)
+            .await?
+            .filter(|task| task.thread_id == thread_id);
+        let Some(mut task) = task else {
+            drop(transaction);
+            let outcome = Outcome::rejected_with(
+                thread_id,
+                ErrorCode::NotFound,
+                format!("background task `{task_id}` not found"),
+            );
+            let receipt = serde_json::to_string(&outcome.data)?;
+            let transaction = self.storage.begin_write().await?;
+            self.finalize(
+                transaction,
+                &outcome.thread_id,
+                &[],
+                Some((&command_id, &receipt)),
+                now,
+            )
+            .await?;
+            return Ok(CommandResponse {
+                command_id,
+                status: outcome.status,
+                data: outcome.data,
+                error: outcome.error,
+            });
+        };
+        if task.status != BackgroundTaskStatus::Running || !task.can_cancel {
+            drop(transaction);
+            let outcome = Outcome::rejected_with(
+                thread_id,
+                ErrorCode::InvalidState,
+                format!("background task `{task_id}` is no longer running"),
+            );
+            let receipt = serde_json::to_string(&outcome.data)?;
+            let transaction = self.storage.begin_write().await?;
+            self.finalize(
+                transaction,
+                &outcome.thread_id,
+                &[],
+                Some((&command_id, &receipt)),
+                now,
+            )
+            .await?;
+            return Ok(CommandResponse {
+                command_id,
+                status: outcome.status,
+                data: outcome.data,
+                error: outcome.error,
+            });
+        }
+        task.status = BackgroundTaskStatus::Cancelled;
+        task.can_cancel = false;
+        task.finished_at = Some(now);
+        task.updated_at = now;
+        Storage::upsert_background_task_in_tx(&mut transaction, &task).await?;
+        let event_task = task.clone();
+        let data = json!({ "task": task });
+        let receipt = serde_json::to_string(&data)?;
+        self.finalize(
+            transaction,
+            &thread_id,
+            &[(
+                "background_task_updated",
+                ServerEvent::BackgroundTaskUpdated { task: event_task },
+            )],
+            Some((&command_id, &receipt)),
+            now,
+        )
+        .await?;
+        self.clear_provider_managed_background_task(&task_id);
+        self.take_pending_background_job(&task_id);
+        Ok(CommandResponse {
+            command_id,
+            status: CommandStatus::Accepted,
+            data,
+            error: None,
+        })
+    }
+
     /// Commit the settled child control result and answer with the run's current projection.
     pub(super) async fn finish_subagent_control(
         &self,

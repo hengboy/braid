@@ -1,4 +1,5 @@
 import type {
+  BackgroundTaskCancelParams,
   JsonRpcId,
   JsonRpcRequest,
   PermissionRespondParams,
@@ -10,6 +11,10 @@ import type { TurnEmitter } from "./session-manager";
 import { SessionManager } from "./session-manager";
 
 export type {
+  BackgroundJobStatus,
+  BackgroundJobUpdatedEvent,
+  BackgroundTaskCancelParams,
+  BackgroundTaskCancelResult,
   JsonRpcErrorObject,
   JsonRpcId,
   JsonRpcRequest,
@@ -36,7 +41,8 @@ export type LineWriter = (line: string) => void;
  *
  * Each input line is one JSON-RPC request. `turn.start` is acknowledged
  * immediately and its events stream as follow-up lines, `turn.cancel` reports
- * whether the turn was running, `permission.respond` answers the
+ * whether the turn was running, `background_task.cancel` reports whether one
+ * background task of a turn was stopped, `permission.respond` answers the
  * `permission.requested` event it names, and unknown methods answer `-32601`
  * while echoing the original identifier type. The returned promise settles
  * after the input closes and every dispatched turn has finished.
@@ -69,6 +75,16 @@ export async function createNdjsonBridge(
     if (request.method === "turn.cancel") {
       const params = (request.params ?? {}) as TurnCancelParams;
       respond({ cancelled: manager.cancel(params.turn_id) });
+      return;
+    }
+    if (request.method === "background_task.cancel") {
+      const params = (request.params ?? {}) as BackgroundTaskCancelParams;
+      respond({
+        cancelled: await manager.cancelBackgroundTask(
+          params.turn_id,
+          params.task_id,
+        ),
+      });
       return;
     }
     if (request.method === "permission.respond") {

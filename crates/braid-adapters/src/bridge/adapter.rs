@@ -12,6 +12,7 @@
 
 use std::collections::HashMap;
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -21,20 +22,24 @@ use braid_core::ports::{
     TurnHandle, UserInputAnswers,
 };
 use braid_protocol::domain::{
-    ApprovalDecision, ApprovalKind, ApprovalOutcome, ApprovalRequest, PermissionMode,
-    SubagentCapabilities, SubagentItemKind, SubagentStatus, ToolCallMetadata, ToolCallStatus,
+    ApprovalDecision, ApprovalKind, ApprovalOutcome, ApprovalRequest, BackgroundTaskStatus,
+    BackgroundTaskSummary, PermissionMode, SubagentCapabilities, SubagentItemKind, SubagentStatus,
+    ToolCallMetadata, ToolCallStatus,
 };
 use braid_protocol::host::{
     ModelDescriptor, ProviderCapabilities, ProviderHealth, ProviderHealthStatus,
 };
 use serde_json::{Map, Value, json};
-use tokio::sync::{Mutex as AsyncMutex, mpsc};
+use tokio::sync::{Mutex as AsyncMutex, mpsc, oneshot};
 
 use crate::executable;
 use crate::process::{self, ActivityMonitor, ManagedProcess, WatchdogTimeouts};
 
 /// Bounded queue between callers and the task that owns the child's stdin.
 const OUTBOUND_QUEUE: usize = 64;
+
+/// Budget for one sidecar request whose answer the caller waits on, such as a task stop.
+const REQUEST_TIMEOUT: Duration = Duration::from_secs(10);
 
 /// Default idle budget before a shared sidecar with no turns is reaped.
 const DEFAULT_IDLE_REAP: Duration = Duration::from_secs(60);
@@ -78,11 +83,17 @@ impl TurnState {
 /// Shared per-turn routing state of one shared sidecar.
 type TurnSenders = Arc<Mutex<TurnState>>;
 
+/// Outstanding JSON-RPC requests awaiting their answer, keyed by request id.
+type PendingMap = HashMap<u64, oneshot::Sender<Result<Value, AdapterError>>>;
+type PendingRequests = Arc<Mutex<PendingMap>>;
+
 /// A running sidecar and the turns it currently serves.
 struct Sidecar {
     process: Arc<ManagedProcess>,
     outbound: mpsc::Sender<Value>,
     turns: TurnSenders,
+    pending: PendingRequests,
+    next_request_id: AtomicU64,
 }
 
 impl Sidecar {
@@ -91,6 +102,52 @@ impl Sidecar {
         self.outbound.send(frame).await.map_err(|_| {
             AdapterError::Io("Claude SDK bridge sidecar is no longer accepting frames".to_owned())
         })
+    }
+
+    /// Sends one JSON-RPC request and awaits its matching response within `timeout`.
+    ///
+    /// A sidecar that answers with a JSON-RPC error, exits before answering, or stays silent past
+    /// the budget fails the call instead of leaving the caller waiting on a closed request.
+    async fn request(
+        &self,
+        method: &str,
+        params: Value,
+        timeout: Duration,
+    ) -> Result<Value, AdapterError> {
+        let id = self.next_request_id.fetch_add(1, Ordering::Relaxed);
+        let (answer_tx, answer_rx) = oneshot::channel();
+        self.lock_pending().insert(id, answer_tx);
+        let sent = self
+            .send(json!({
+                "jsonrpc": "2.0",
+                "id": id,
+                "method": method,
+                "params": params,
+            }))
+            .await;
+        if let Err(error) = sent {
+            self.lock_pending().remove(&id);
+            return Err(error);
+        }
+        match tokio::time::timeout(timeout, answer_rx).await {
+            Ok(Ok(result)) => result,
+            Ok(Err(_)) => Err(AdapterError::Io(format!(
+                "Claude SDK bridge dropped the {method} request before answering"
+            ))),
+            Err(_) => {
+                self.lock_pending().remove(&id);
+                Err(AdapterError::Io(format!(
+                    "Claude SDK bridge did not answer {method} within {} ms",
+                    timeout.as_millis()
+                )))
+            }
+        }
+    }
+
+    fn lock_pending(&self) -> std::sync::MutexGuard<'_, PendingMap> {
+        self.pending
+            .lock()
+            .unwrap_or_else(|poison| poison.into_inner())
     }
 
     fn register(&self, turn_id: String, sink: TurnSink) {
@@ -258,7 +315,9 @@ impl ClaudeSdkBridgeAdapter {
         });
 
         let turns: TurnSenders = Arc::new(Mutex::new(TurnState::new()));
+        let pending: PendingRequests = Arc::new(Mutex::new(HashMap::new()));
         let reader_turns = turns.clone();
+        let reader_pending = pending.clone();
         tokio::spawn(async move {
             let mut stdout = io.stdout;
             while let Ok(Some(line)) = process::read_line(&mut stdout).await {
@@ -268,7 +327,23 @@ impl ClaudeSdkBridgeAdapter {
                 let Ok(frame) = serde_json::from_str::<Value>(&line) else {
                     continue;
                 };
+                // A response answers a request the host sent; a notification routes to a turn.
+                if answer_pending(&reader_pending, &frame) {
+                    continue;
+                }
                 dispatch(&reader_turns, &frame).await;
+            }
+            // A closed stdout leaves no request answerable, so every waiting caller fails at once
+            // instead of waiting out its budget.
+            let unanswered = reader_pending
+                .lock()
+                .unwrap_or_else(|poison| poison.into_inner())
+                .drain()
+                .collect::<Vec<_>>();
+            for (_, answer) in unanswered {
+                let _ = answer.send(Err(AdapterError::Io(
+                    "Claude SDK bridge sidecar exited before answering".to_owned(),
+                )));
             }
             // A closed stdout means no turn can finish, so every registered monitor is finished and
             // its watchdog woken before the sinks are dropped. The woken watchdog returns, releases
@@ -294,6 +369,8 @@ impl ClaudeSdkBridgeAdapter {
             process,
             outbound,
             turns,
+            pending,
+            next_request_id: AtomicU64::new(1),
         });
         *current = Some(sidecar.clone());
         Ok(sidecar)
@@ -335,6 +412,38 @@ impl ClaudeSdkBridgeAdapter {
         }
         params
     }
+}
+
+/// Resolves the pending request `frame` answers, reporting whether it was a response frame.
+///
+/// A notification carries a `method` (or only a `type`); a JSON-RPC response carries the request
+/// `id` and either a `result` or an `error`.
+fn answer_pending(pending: &PendingRequests, frame: &Value) -> bool {
+    if frame.get("method").is_some() {
+        return false;
+    }
+    let Some(id) = frame.get("id").and_then(Value::as_u64) else {
+        return false;
+    };
+    let answer = pending
+        .lock()
+        .unwrap_or_else(|poison| poison.into_inner())
+        .remove(&id);
+    let Some(answer) = answer else {
+        return false;
+    };
+    let result = match frame.get("error") {
+        Some(error) => Err(AdapterError::Protocol(
+            error
+                .get("message")
+                .and_then(Value::as_str)
+                .unwrap_or("Claude SDK bridge rejected the request")
+                .to_owned(),
+        )),
+        None => Ok(frame.get("result").cloned().unwrap_or(Value::Null)),
+    };
+    let _ = answer.send(result);
+    true
 }
 
 /// Routes one sidecar notification to the turn named by its `turn_id`.
@@ -447,6 +556,15 @@ async fn dispatch(turns: &TurnSenders, frame: &Value) {
             status: subagent_status(string_field(&params, frame, "status")),
             result_preview: string_field(&params, frame, "result_preview").map(str::to_owned),
             error_code: string_field(&params, frame, "error_code").map(str::to_owned),
+        },
+        "background.job.updated" => NormalizedAgentEvent::BackgroundJobUpdated {
+            job_id: string_field(&params, frame, "job_id")
+                .unwrap_or_default()
+                .to_owned(),
+            title: None,
+            command: None,
+            output_preview: None,
+            status: background_task_status(string_field(&params, frame, "status")),
         },
         "permission.requested" => {
             let input = params
@@ -581,6 +699,19 @@ fn subagent_status(status: Option<&str>) -> SubagentStatus {
         Some("failed") => SubagentStatus::Failed,
         Some("cancelled" | "canceled") => SubagentStatus::Cancelled,
         _ => SubagentStatus::Completed,
+    }
+}
+
+/// Maps one sidecar background-task status into the shared task vocabulary.
+///
+/// An unrecognized status keeps the task running rather than closing a task the operator may still
+/// need to stop.
+fn background_task_status(status: Option<&str>) -> BackgroundTaskStatus {
+    match status {
+        Some("completed") => BackgroundTaskStatus::Completed,
+        Some("failed") => BackgroundTaskStatus::Failed,
+        Some("cancelled" | "canceled" | "killed" | "stopped") => BackgroundTaskStatus::Cancelled,
+        _ => BackgroundTaskStatus::Running,
     }
 }
 
@@ -785,6 +916,39 @@ impl ProviderAdapter for ClaudeSdkBridgeAdapter {
             }))
             .await;
         Ok(())
+    }
+
+    /// A running background task of a turn can be stopped through the SDK query's `stopTask`.
+    fn can_cancel_background_task(&self, task: &BackgroundTaskSummary) -> bool {
+        task.status == BackgroundTaskStatus::Running
+    }
+
+    /// Stops one background task of a turn; the turn, its other tasks and the shared sidecar stay.
+    async fn cancel_background_task(
+        &self,
+        handle: &TurnHandle,
+        task_id: &str,
+    ) -> Result<(), AdapterError> {
+        let sidecar = self.sidecar.lock().await.clone();
+        let Some(sidecar) = sidecar else {
+            return Err(AdapterError::Io(
+                "Claude SDK bridge sidecar is not running".to_owned(),
+            ));
+        };
+        let result = sidecar
+            .request(
+                "background_task.cancel",
+                json!({ "turn_id": handle.turn_id, "task_id": task_id }),
+                REQUEST_TIMEOUT,
+            )
+            .await?;
+        if result.get("cancelled").and_then(Value::as_bool) == Some(true) {
+            Ok(())
+        } else {
+            Err(AdapterError::Protocol(format!(
+                "claude_sdk did not cancel background task {task_id}"
+            )))
+        }
     }
 
     async fn respond_approval(

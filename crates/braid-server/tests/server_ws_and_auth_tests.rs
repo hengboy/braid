@@ -38,8 +38,8 @@ use braid_core::storage::{Storage, StorageConfig};
 use braid_core::testing::{MockProvider, MockRegistry, MockTurnScript};
 use braid_protocol::domain::{
     ApprovalDecision, ApprovalKind, ApprovalOutcome, ApprovalRequest, ApprovalStatus,
-    BackgroundTaskStatus, DeliveryIntent, DispatchMode, InteractionMode, PermissionMode,
-    TurnStatus, UserMessage,
+    BackgroundTaskKind, BackgroundTaskSource, BackgroundTaskStatus, BackgroundTaskSummary,
+    DeliveryIntent, DispatchMode, InteractionMode, PermissionMode, TurnStatus, UserMessage,
 };
 use braid_protocol::host::HostKind;
 use braid_protocol::host::{
@@ -1944,33 +1944,32 @@ async fn ws_background_task_subscribe_carries_snapshot_and_live_update() {
                     status: BackgroundTaskStatus::Completed,
                 },
             ],
+            // Keep the fast live-update delay: seed the already admitted running task so the
+            // subscription snapshot carries it, and let the completion arrive as the live event.
             inter_event_delay: Some(Duration::from_millis(1_000)),
             ..Default::default()
         },
     )
     .await;
+    let now = now_ms();
+    r.storage
+        .upsert_background_task(&BackgroundTaskSummary {
+            task_id: "job-1".to_owned(),
+            thread_id: r.thread_id.clone(),
+            turn_id: "seed-turn".to_owned(),
+            kind: BackgroundTaskKind::ProviderJob,
+            source: BackgroundTaskSource::ProviderJob,
+            status: BackgroundTaskStatus::Running,
+            title: "pnpm verify".to_owned(),
+            badge: Some("Background".to_owned()),
+            command: Some("pnpm verify".to_owned()),
+            started_at: now,
+            updated_at: now,
+            ..Default::default()
+        })
+        .await
+        .expect("seed the running background task");
     submit_message(&r.runtime, &r.thread_id, "run the checks").await;
-    let persisted = tokio::time::timeout(Duration::from_secs(5), async {
-        loop {
-            let tasks = r
-                .storage
-                .list_background_tasks_by_thread(&r.thread_id)
-                .await
-                .unwrap_or_default();
-            if tasks
-                .iter()
-                .any(|task| task.task_id == "job-1" && task.status == BackgroundTaskStatus::Running)
-            {
-                break;
-            }
-            tokio::time::sleep(Duration::from_millis(10)).await;
-        }
-    })
-    .await;
-    assert!(
-        persisted.is_ok(),
-        "the running background task should be persisted before subscribing"
-    );
 
     let handle = serve(r.state.clone()).await.expect("serve");
     let auth = auth_protocol(MEMORY_TOKEN);

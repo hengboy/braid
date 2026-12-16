@@ -1,4 +1,5 @@
 import type {
+  BackgroundJobStatus,
   JsonRpcId,
   PermissionRequestedEvent,
   SubagentCompletedEvent,
@@ -135,6 +136,124 @@ class SubagentTracker {
   }
 }
 
+/** The SDK `Query.stopTask` seam, kept structural for the injected query. */
+export type StopTaskFn = (taskId: string) => Promise<void>;
+
+/** SDK task type of a shell task; other task types are not background jobs. */
+const SHELL_TASK_TYPE = "local_bash";
+
+/** One shell task the SDK reported for a turn. */
+interface TrackedTask {
+  /** Braid-visible job id: the launching `tool_use` id, else the SDK task id. */
+  jobId: string;
+  /** SDK task id used by `stopTask`. */
+  taskId: string;
+  /** Whether the task runs in the background, where its lifecycle is provider-owned. */
+  backgrounded: boolean;
+  /** Last status published to the host. */
+  status: BackgroundJobStatus;
+  /** Whether any status was published, so a repeated start frame stays quiet. */
+  published: boolean;
+  /** Set once a terminal status was published; later frames are ignored. */
+  terminal: boolean;
+}
+
+/**
+ * Tracks the shell tasks of one turn.
+ *
+ * The SDK names a task by `task_id` while Braid names the tool call that launched it by
+ * `tool_use_id`, and only some frames carry both. The tracker keeps the pair, so a
+ * `task_updated`/`task_notification` frame still maps onto the host tool task the operator already
+ * sees, and a host Stop request (a `tool_use_id`) resolves the CLI task id to stop.
+ */
+class BackgroundTaskTracker {
+  private readonly tasks = new Map<string, TrackedTask>();
+
+  /** Registers one shell task and publishes it when it started in the background. */
+  started(turnId: string, record: Record<string, unknown>): TurnEvent[] {
+    const task = this.register(record);
+    if (!task || task.published || !task.backgrounded) return [];
+    return [this.publish(turnId, task, "running")];
+  }
+
+  /**
+   * Applies a newer status or backgrounding change of a tracked shell task.
+   *
+   * A task that is still in the foreground publishes nothing: its launching tool call owns the host
+   * task until the SDK moves it to the background.
+   */
+  updated(turnId: string, record: Record<string, unknown>): TurnEvent[] {
+    const taskId = typeof record.task_id === "string" ? record.task_id : "";
+    const task = this.tasks.get(taskId);
+    if (!task || task.terminal) return [];
+    const patch = asRecord(record.patch) ?? {};
+    if (typeof patch.is_backgrounded === "boolean") {
+      task.backgrounded = patch.is_backgrounded;
+    }
+    if (!task.backgrounded) return [];
+    const raw =
+      typeof record.status === "string" ? record.status : patch.status;
+    const status = typeof raw === "string" ? taskStatus(raw) : task.status;
+    if (!status || (task.published && status === task.status)) return [];
+    return [this.publish(turnId, task, status)];
+  }
+
+  /** SDK task id of a still-running task, keyed by the Braid job id the host used. */
+  stoppableTaskId(jobId: string): string | undefined {
+    const task = this.tasks.get(jobId);
+    if (!task || task.terminal) return undefined;
+    return task.taskId;
+  }
+
+  private register(record: Record<string, unknown>): TrackedTask | null {
+    if (record.task_type !== SHELL_TASK_TYPE) return null;
+    const taskId = typeof record.task_id === "string" ? record.task_id : "";
+    if (!taskId) return null;
+    const toolUseId =
+      typeof record.tool_use_id === "string" && record.tool_use_id.length > 0
+        ? record.tool_use_id
+        : undefined;
+    const jobId = toolUseId ?? taskId;
+    const existing = this.tasks.get(jobId);
+    if (existing) return existing;
+    const task: TrackedTask = {
+      jobId,
+      taskId,
+      backgrounded: record.is_backgrounded === true,
+      status: "running",
+      published: false,
+      terminal: false,
+    };
+    this.tasks.set(jobId, task);
+    // Status frames carry only `task_id`, so the task stays reachable under both names.
+    this.tasks.set(taskId, task);
+    return task;
+  }
+
+  private publish(
+    turnId: string,
+    task: TrackedTask,
+    status: BackgroundJobStatus,
+  ): TurnEvent {
+    task.published = true;
+    task.status = status;
+    task.terminal = status !== "running";
+    return {
+      type: "background.job.updated",
+      turn_id: turnId,
+      job_id: task.jobId,
+      status,
+    };
+  }
+}
+
+/** Live control surface of one running turn. */
+interface TurnRuntime {
+  tasks: BackgroundTaskTracker;
+  /** SDK `Query.stopTask`, absent when the injected stream is a plain generator. */
+  stopTask: StopTaskFn | null;
+}
+
 export interface SessionManagerOptions {
   /** Host Claude Code executable, used unless a turn opts into the bundled CLI. */
   claudePath?: string;
@@ -162,6 +281,7 @@ const DEFAULT_MCP_SERVER_NAME = "braid";
 export class SessionManager {
   private readonly options: SessionManagerOptions;
   private readonly activeTurns = new Map<string, AbortController>();
+  private readonly runtimes = new Map<string, TurnRuntime>();
   private readonly pendingPermissions = new Map<string, PendingPermission>();
   private permissionCounter = 0;
 
@@ -177,14 +297,25 @@ export class SessionManager {
     const controller = new AbortController();
     this.activeTurns.set(params.turn_id, controller);
     const tracker = new SubagentTracker();
+    const runtime: TurnRuntime = {
+      tasks: new BackgroundTaskTracker(),
+      stopTask: null,
+    };
+    this.runtimes.set(params.turn_id, runtime);
     try {
       const stream = this.options.queryFn({
         prompt: params.prompt,
         options: this.buildQueryOptions(params, controller, emit),
       });
+      runtime.stopTask = queryStopTask(stream);
       for await (const message of stream) {
         if (controller.signal.aborted) break;
-        for (const event of mapSdkMessage(message, params.turn_id, tracker)) {
+        for (const event of mapSdkMessage(
+          message,
+          params.turn_id,
+          tracker,
+          runtime.tasks,
+        )) {
           if (controller.signal.aborted) break;
           emit(event);
           if (event.type === "turn.completed" || event.type === "turn.failed")
@@ -204,6 +335,9 @@ export class SessionManager {
       return;
     } finally {
       this.denyPendingPermissions(params.turn_id);
+      if (this.runtimes.get(params.turn_id) === runtime) {
+        this.runtimes.delete(params.turn_id);
+      }
       if (this.activeTurns.get(params.turn_id) === controller) {
         this.activeTurns.delete(params.turn_id);
       }
@@ -218,6 +352,26 @@ export class SessionManager {
     const controller = this.activeTurns.get(turnId);
     if (!controller) return false;
     controller.abort();
+    return true;
+  }
+
+  /**
+   * Stops one background task of a running turn.
+   *
+   * `taskId` is the Braid task id (the launching `tool_use` id); its SDK task id is what the query
+   * stops. An unknown turn, an unknown task or an already finished task reports `false` without
+   * raising, so the host can treat the task as no longer stoppable.
+   */
+  async cancelBackgroundTask(turnId: string, taskId: string): Promise<boolean> {
+    const runtime = this.runtimes.get(turnId);
+    if (!runtime?.stopTask) return false;
+    const cliTaskId = runtime.tasks.stoppableTaskId(taskId);
+    if (!cliTaskId) return false;
+    try {
+      await runtime.stopTask(cliTaskId);
+    } catch {
+      return false;
+    }
     return true;
   }
 
@@ -376,6 +530,7 @@ function mapSdkMessage(
   message: unknown,
   turnId: string,
   tracker: SubagentTracker,
+  tasks: BackgroundTaskTracker,
 ): TurnEvent[] {
   const record = asRecord(message);
   if (!record) return [];
@@ -390,6 +545,10 @@ function mapSdkMessage(
 
   if (record.type === "user") {
     return mapUserMessage(record, turnId, tracker);
+  }
+
+  if (record.type === "system") {
+    return mapSystemMessage(record, turnId, tasks);
   }
 
   if (record.type === "result") {
@@ -682,6 +841,50 @@ function toolResultPreview(content: unknown): string | undefined {
     })
     .join("");
   return text.length > 0 ? text : undefined;
+}
+
+/** Maps the SDK task lifecycle frames of one shell task onto the host background task. */
+function mapSystemMessage(
+  record: Record<string, unknown>,
+  turnId: string,
+  tasks: BackgroundTaskTracker,
+): TurnEvent[] {
+  if (record.subtype === "task_started") return tasks.started(turnId, record);
+  if (
+    record.subtype === "task_updated" ||
+    record.subtype === "task_notification"
+  ) {
+    return tasks.updated(turnId, record);
+  }
+  return [];
+}
+
+/** Maps one SDK task status onto the Braid background-task status vocabulary. */
+function taskStatus(status: string): BackgroundJobStatus | undefined {
+  switch (status) {
+    case "pending":
+    case "running":
+    case "paused":
+      return "running";
+    case "completed":
+      return "completed";
+    case "failed":
+      return "failed";
+    case "killed":
+    case "stopped":
+    case "cancelled":
+    case "canceled":
+      return "cancelled";
+    default:
+      return undefined;
+  }
+}
+
+/** Reads the SDK query's per-task stop seam off an injected message stream. */
+function queryStopTask(stream: AsyncIterable<unknown>): StopTaskFn | null {
+  const candidate = (stream as { stopTask?: unknown }).stopTask;
+  if (typeof candidate !== "function") return null;
+  return (candidate as StopTaskFn).bind(stream);
 }
 
 function resultFailure(record: Record<string, unknown>): string {

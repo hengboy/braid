@@ -1080,6 +1080,24 @@ impl ActiveRunSupervisor {
             .map_err(subagent_control_error)
     }
 
+    /// Cancel one running background task of a supervised turn.
+    ///
+    /// The adapter owns the provider-specific cancellation call and reports unavailability for a
+    /// provider or task it cannot cancel; the runtime rejects the command on any failure.
+    pub async fn cancel_background_task(
+        &self,
+        turn_id: &str,
+        task_id: &str,
+    ) -> Result<(), CoreError> {
+        let (handle, adapter) = self.run(turn_id).ok_or_else(|| {
+            CoreError::InvalidState(format!("turn `{turn_id}` is no longer actionable"))
+        })?;
+        adapter
+            .cancel_background_task(&handle, task_id)
+            .await
+            .map_err(background_task_cancel_error)
+    }
+
     /// Whether a turn is currently supervised, starting or stopping.
     pub fn is_active(&self, turn_id: &str) -> bool {
         lock(&self.state).slots.contains_key(turn_id)
@@ -1541,6 +1559,14 @@ fn subagent_control_error(error: AdapterError) -> CoreError {
         AdapterError::Unsupported(message) => {
             CoreError::InvalidState(format!("subagent control is unsupported: {message}"))
         }
+        other => CoreError::Provider(other.to_string()),
+    }
+}
+
+/// Maps a failed background task cancellation onto the wire code that describes why it failed.
+fn background_task_cancel_error(error: AdapterError) -> CoreError {
+    match error {
+        AdapterError::Unsupported(message) => CoreError::InvalidState(message),
         other => CoreError::Provider(other.to_string()),
     }
 }

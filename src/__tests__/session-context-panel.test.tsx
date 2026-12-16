@@ -11,6 +11,7 @@ import { makeHostDescriptor } from "./host-fixtures";
 import {
   backgroundTaskSummary,
   createFakeClient,
+  dispatched,
   hostDescriptor,
   openThread,
   persistedTurn,
@@ -1644,6 +1645,155 @@ describe("session context panel", () => {
       within(scroll).getByTestId("background-task-category"),
     ).toHaveTextContent("Local service");
     expect(scroll).toHaveTextContent("$ pnpm dev");
+  });
+
+  it("stops one cancellable running task without cancelling the turn", async () => {
+    const user = userEvent.setup();
+    const client = createFakeClient();
+    client.store.setHostDescriptor(client.hostId, hostDescriptor());
+    const now = Date.now();
+    seedOpenThread(client, {
+      turns: [usageTurn()],
+      backgroundTasks: [
+        backgroundTaskSummary({
+          task_id: "bg-run",
+          title: "Dev server",
+          status: "running",
+          can_cancel: true,
+          started_at: now - 6_000,
+        }),
+        backgroundTaskSummary({
+          task_id: "bg-fixed",
+          title: "Provider job",
+          status: "running",
+          can_cancel: false,
+          started_at: now - 4_000,
+        }),
+        backgroundTaskSummary({
+          task_id: "bg-done",
+          title: "Finished build",
+          status: "completed",
+          exit_code: 0,
+          can_cancel: true,
+          started_at: now - 30_000,
+          finished_at: now - 20_000,
+        }),
+      ],
+    });
+    renderApp(client);
+    await openThread("Auth refactor");
+
+    const panel = contextPanel();
+    const stop = panel.querySelector(
+      '[data-session-context-bg-task-stop="bg-run"]',
+    ) as HTMLButtonElement | null;
+    expect(stop).not.toBeNull();
+    expect(stop?.getAttribute("aria-label")).toBe("Stop Dev server");
+    expect(stop?.getAttribute("title")).toContain(
+      "stops only this background task",
+    );
+    // The row that opens the task stays its own sibling control.
+    expect(
+      panel.querySelector('[data-session-context-running-bg-task="bg-run"]'),
+    ).not.toBeNull();
+    expect(
+      panel.querySelector('[data-session-context-bg-task-stop="bg-fixed"]'),
+      "a task the host cannot stop offers no control",
+    ).toBeNull();
+
+    await user.click(
+      panel.querySelector(
+        "[data-session-context-bg-history-toggle]",
+      ) as HTMLElement,
+    );
+    expect(
+      panel.querySelector('[data-session-context-history-bg-task="bg-done"]'),
+    ).not.toBeNull();
+    expect(
+      panel.querySelector('[data-session-context-bg-task-stop="bg-done"]'),
+      "a terminal row offers no control even when flagged",
+    ).toBeNull();
+    expect(
+      panel.querySelectorAll("[data-session-context-bg-task-stop]"),
+    ).toHaveLength(1);
+
+    await user.click(stop as HTMLElement);
+
+    // The one click sends the per-task command and nothing else: no turn stop.
+    const cancels = dispatched(client, "background_task_cancel");
+    expect(cancels).toHaveLength(1);
+    expect(cancels[0]).toMatchObject({
+      thread_id: "thread-1",
+      task_id: "bg-run",
+    });
+    expect(dispatched(client, "turn_cancel")).toHaveLength(0);
+    // The control stays disabled until the projected task reports a new state.
+    expect(stop).toBeDisabled();
+  });
+
+  it("re-enables the stop control when the host refuses the stop", async () => {
+    const user = userEvent.setup();
+    const client = createFakeClient();
+    client.store.setHostDescriptor(client.hostId, hostDescriptor());
+    seedOpenThread(client, {
+      turns: [usageTurn()],
+      backgroundTasks: [
+        backgroundTaskSummary({
+          task_id: "bg-run",
+          title: "Dev server",
+          status: "running",
+          can_cancel: true,
+          started_at: Date.now() - 6_000,
+        }),
+      ],
+    });
+    renderApp(client);
+    await openThread("Auth refactor");
+
+    const panel = contextPanel();
+    const stopButton = () =>
+      panel.querySelector(
+        '[data-session-context-bg-task-stop="bg-run"]',
+      ) as HTMLButtonElement | null;
+    expect(stopButton()).not.toBeNull();
+
+    // The host rejects the command itself, so the task list never changes and
+    // only the settled refusal can hand the control back.
+    client.failMethod = "background_task_cancel";
+    await user.click(stopButton() as HTMLElement);
+    await waitFor(() => expect(stopButton()).toBeEnabled());
+    expect(dispatched(client, "background_task_cancel")).toHaveLength(1);
+
+    // A settled rejected status does the same.
+    client.failMethod = null;
+    client.submit.mockResolvedValueOnce({
+      command_id: "cmd-stop",
+      status: "rejected",
+      data: null,
+      error: "task is no longer running",
+    });
+    await user.click(stopButton() as HTMLElement);
+    await waitFor(() => expect(stopButton()).toBeEnabled());
+    expect(dispatched(client, "background_task_cancel")).toHaveLength(2);
+  });
+
+  it("hides the whole Background Tasks section for a thread with no tasks", async () => {
+    const client = createFakeClient();
+    client.store.setHostDescriptor(client.hostId, hostDescriptor());
+    seedOpenThread(client, { turns: [usageTurn()] });
+    renderApp(client);
+    await openThread("Auth refactor");
+
+    const panel = contextPanel();
+    // The host still advertises background task projection, but a thread with
+    // no projected task renders neither the section nor empty-state copy.
+    expect(
+      within(panel).queryByTestId("session-context-background-tasks"),
+    ).toBeNull();
+    expect(
+      within(panel).queryByTestId("session-context-background-tasks-toggle"),
+    ).toBeNull();
+    expect(within(panel).queryByText("No background tasks")).toBeNull();
   });
 });
 

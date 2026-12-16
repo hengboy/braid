@@ -236,8 +236,6 @@ export type ThreadWorkspaceProps = {
   onOpenSubagent?: (subagentId: string, title?: string) => void;
   /** Background tasks the selected thread projected. */
   backgroundTasks?: BackgroundTaskSummary[];
-  /** Whether the host advertises background task projection. */
-  supportsBackgroundTasks?: boolean;
   /** Opens a background task in a right-pane tab without replacing the timeline. */
   onOpenBackgroundTask?: (taskId: string) => void;
   /** Opens a tool call inspector in a dedicated right-pane tab. */
@@ -397,7 +395,6 @@ export function ThreadWorkspace({
   subagentItemsByRun = {},
   onLoadSubagentHistory,
   backgroundTasks = [],
-  supportsBackgroundTasks = false,
   onOpenBackgroundTask,
   attachments,
   onUploadAttachment,
@@ -1137,6 +1134,18 @@ export function ThreadWorkspace({
     setContextOpen(false);
     onOpenBackgroundTask?.(taskId);
   };
+  /**
+   * Stops one background task through the host's own per-task cancel, so the
+   * running turn and every other task keep going; the panel only offers it on
+   * a task the host marked cancellable.
+   */
+  const cancelBackgroundTaskFromPanel = (task: BackgroundTaskSummary) => {
+    return onCommand({
+      method: "background_task_cancel",
+      thread_id: thread.thread_id,
+      task_id: task.task_id,
+    });
+  };
   // The card's Changes block opens the same diff tab as the top-bar Review
   // toggle; closing the narrow popup keeps the right-hand panel visible.
   const openChangesFromPanel = () => {
@@ -1427,8 +1436,8 @@ export function ThreadWorkspace({
                 subagents={subagents}
                 onOpenSubagent={openSubagentFromPanel}
                 backgroundTasks={backgroundTasks}
-                supportsBackgroundTasks={supportsBackgroundTasks}
                 onOpenBackgroundTask={openBackgroundTaskFromPanel}
+                onCancelBackgroundTask={cancelBackgroundTaskFromPanel}
               />
             </div>
           </div>

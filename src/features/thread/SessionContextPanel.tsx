@@ -16,8 +16,9 @@ import {
   Laptop,
   ListTodo,
   Loader2,
+  Square,
 } from "lucide-react";
-import { useState } from "react";
+import { useEffect, useState } from "react";
 import { BackgroundTaskStatusIcon } from "@/components/agentic/background-task-status-icon";
 import { CopyButton } from "@/components/agentic/copy-button";
 import {
@@ -75,10 +76,16 @@ export type SessionContextPanelProps = {
   onOpenSubagent: (subagentId: string, title?: string) => void;
   /** Background tasks the selected thread projected. */
   backgroundTasks?: BackgroundTaskSummary[];
-  /** Whether the host advertises background task projection. */
-  supportsBackgroundTasks?: boolean;
   /** Opens or focuses one background task in the right-hand workbench panel. */
   onOpenBackgroundTask?: (taskId: string) => void;
+  /**
+   * Stops one background task through the host's `background_task_cancel`; only
+   * offered on a running task the host marked cancellable. The returned command
+   * result (or promise) is observed so a refusal re-enables the control.
+   */
+  onCancelBackgroundTask?: (
+    task: BackgroundTaskSummary,
+  ) => Promise<unknown> | unknown;
 };
 
 /** Tone of the read-only host status dot. */
@@ -154,56 +161,100 @@ function backgroundTaskCommandPreview(
   return command ? command : null;
 }
 
+/**
+ * Whether a command result reports that the host refused it, matching the
+ * rejection tests `App`'s own command channel applies to a stop request.
+ */
+function commandRejected(result: unknown): boolean {
+  if (typeof result !== "object" || result === null) {
+    return false;
+  }
+  const record = result as Record<string, unknown>;
+  return (
+    record.ok === false ||
+    record.status === "rejected" ||
+    record.status === "failed"
+  );
+}
+
 function BackgroundTaskRow({
   task,
   running,
   onOpen,
+  onCancel,
+  cancelling,
 }: {
   task: BackgroundTaskSummary;
   running: boolean;
   onOpen: (taskId: string) => void;
+  onCancel?: (task: BackgroundTaskSummary) => void;
+  /** This task's stop was already sent and the host has not answered yet. */
+  cancelling: boolean;
 }) {
   const title = task.title.trim() || task.task_id;
   const commandPreview = backgroundTaskCommandPreview(task);
+  // The host marks the tasks its provider can stop individually; the row only
+  // offers the control while that task still runs, and never falls back to
+  // interrupting the whole turn.
+  const canStop = running && task.can_cancel === true;
   return (
-    <button
-      type="button"
-      data-session-context-running-bg-task={running ? task.task_id : undefined}
-      data-session-context-history-bg-task={running ? undefined : task.task_id}
-      title={title}
-      onClick={() => onOpen(task.task_id)}
-      className="flex w-full cursor-pointer items-start gap-1.5 rounded-sm px-2.5 py-1.5 text-left transition-colors hover:bg-surface-muted focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-focus"
-    >
-      <span className="mt-0.5 flex shrink-0">
-        <BackgroundTaskStatusIcon
-          status={task.status}
-          className="size-3.5 shrink-0"
-        />
-      </span>
-      <span className="flex min-w-0 flex-1 flex-col gap-0.5">
-        <span className="flex min-w-0 items-center gap-1.5">
-          <span className="min-w-0 flex-1 truncate text-xs font-medium text-foreground">
-            {title}
-          </span>
-          <span className="shrink-0 text-[0.7rem] text-muted-foreground tabular-nums">
-            {backgroundTaskDuration(task)}
-          </span>
+    <div className="flex min-w-0 items-start gap-0.5">
+      <button
+        type="button"
+        data-session-context-running-bg-task={
+          running ? task.task_id : undefined
+        }
+        data-session-context-history-bg-task={
+          running ? undefined : task.task_id
+        }
+        title={title}
+        onClick={() => onOpen(task.task_id)}
+        className="flex min-w-0 flex-1 cursor-pointer items-start gap-1.5 rounded-sm px-2.5 py-1.5 text-left transition-colors hover:bg-surface-muted focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-focus"
+      >
+        <span className="mt-0.5 flex shrink-0">
+          <BackgroundTaskStatusIcon
+            status={task.status}
+            className="size-3.5 shrink-0"
+          />
         </span>
-        <span className="flex min-w-0 items-center gap-1.5">
-          <Badge
-            tone={running ? "info" : "neutral"}
-            className="shrink-0 px-1 text-[0.575rem] leading-[13px]"
-          >
-            {backgroundTaskCategoryLabel(task)}
-          </Badge>
-          {commandPreview ? (
-            <span className="min-w-0 flex-1 truncate font-mono text-[0.65rem] text-muted-foreground">
-              {commandPreview}
+        <span className="flex min-w-0 flex-1 flex-col gap-0.5">
+          <span className="flex min-w-0 items-center gap-1.5">
+            <span className="min-w-0 flex-1 truncate text-xs font-medium text-foreground">
+              {title}
             </span>
-          ) : null}
+            <span className="shrink-0 text-[0.7rem] text-muted-foreground tabular-nums">
+              {backgroundTaskDuration(task)}
+            </span>
+          </span>
+          <span className="flex min-w-0 items-center gap-1.5">
+            <Badge
+              tone={running ? "info" : "neutral"}
+              className="shrink-0 px-1 text-[0.575rem] leading-[13px]"
+            >
+              {backgroundTaskCategoryLabel(task)}
+            </Badge>
+            {commandPreview ? (
+              <span className="min-w-0 flex-1 truncate font-mono text-[0.65rem] text-muted-foreground">
+                {commandPreview}
+              </span>
+            ) : null}
+          </span>
         </span>
-      </span>
-    </button>
+      </button>
+      {canStop ? (
+        <button
+          type="button"
+          data-session-context-bg-task-stop={task.task_id}
+          aria-label={`Stop ${title}`}
+          title={`Stop ${title} — stops only this background task; the turn and other work keep running.`}
+          disabled={cancelling}
+          onClick={() => onCancel?.(task)}
+          className="mt-1 mr-1 flex shrink-0 cursor-pointer items-center justify-center rounded-sm p-1 text-muted-foreground transition-colors hover:bg-surface-muted hover:text-foreground focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-focus disabled:cursor-not-allowed disabled:opacity-45"
+        >
+          <Square aria-hidden="true" className="size-3" />
+        </button>
+      ) : null}
+    </div>
   );
 }
 
@@ -249,14 +300,16 @@ export function SessionContextPanel({
   subagents,
   onOpenSubagent,
   backgroundTasks = [],
-  supportsBackgroundTasks = false,
   onOpenBackgroundTask,
+  onCancelBackgroundTask,
 }: SessionContextPanelProps) {
   const [historyOpen, setHistoryOpen] = useState(false);
   const [pushOpen, setPushOpen] = useState(false);
   const [backgroundTasksOpen, setBackgroundTasksOpen] = useState(true);
   const [backgroundHistoryOpen, setBackgroundHistoryOpen] = useState(false);
   const [artifactsOpen, setArtifactsOpen] = useState(false);
+  /** Tasks whose stop was sent and whose status the host has not updated yet. */
+  const [cancellingTasks, setCancellingTasks] = useState<string[]>([]);
   const remote = remoteUrl?.trim() ?? "";
   const running = subagents.filter((run) => run.status === "running");
   const history = subagents
@@ -276,8 +329,53 @@ export function SessionContextPanel({
         b.started_at - a.started_at ||
         a.task_id.localeCompare(b.task_id),
     );
-  const showsBackgroundTasks =
-    supportsBackgroundTasks || backgroundTasks.length > 0;
+  const showsBackgroundTasks = backgroundTasks.length > 0;
+  // A task keeps its stop disabled until the projected list reports the same
+  // task in another state; the signature strings stay cheap to compare so the
+  // panel's own array identity cannot clear the marks every render.
+  const backgroundTaskSignature = backgroundTasks
+    .map((task) => `${task.task_id}:${task.status}`)
+    .join("|");
+  useEffect(() => {
+    setCancellingTasks([]);
+  }, [backgroundTaskSignature]);
+  /**
+   * Sends one task's stop and blocks its own repeat clicks until the projected
+   * list reports another state or the host refuses the command.
+   */
+  const cancelBackgroundTask = (task: BackgroundTaskSummary) => {
+    const handler = onCancelBackgroundTask;
+    if (!handler) {
+      return;
+    }
+    setCancellingTasks((tasks) =>
+      tasks.includes(task.task_id) ? tasks : [...tasks, task.task_id],
+    );
+    const release = () => {
+      setCancellingTasks((tasks) => tasks.filter((id) => id !== task.task_id));
+    };
+    const settle = (result: unknown) => {
+      // An accepted command stays disabled until the task row itself changes;
+      // a refusal, thrown or settled, hands the control back for a retry.
+      if (commandRejected(result)) {
+        release();
+      }
+    };
+    try {
+      const pending = handler(task);
+      if (
+        typeof pending === "object" &&
+        pending !== null &&
+        typeof (pending as PromiseLike<unknown>).then === "function"
+      ) {
+        void Promise.resolve(pending).then(settle, release);
+      } else {
+        settle(pending);
+      }
+    } catch {
+      release();
+    }
+  };
   const statusLabel = hostStatus ? HOST_STATUS_LABEL[hostStatus] : "Unknown";
   const statusTone = hostStatus
     ? HOST_STATUS_TONE[hostStatus]
@@ -861,78 +959,70 @@ export function SessionContextPanel({
               data-testid="session-context-background-tasks-body"
               className="max-h-[240px] overflow-y-auto overscroll-y-none pb-1.5"
             >
-              {backgroundTasks.length === 0 ? (
-                <p className="px-2.5 pb-2 text-xs text-muted-foreground">
-                  No background tasks
-                </p>
-              ) : (
-                <>
-                  {runningBackgroundTasks.length > 0 ? (
+              {runningBackgroundTasks.length > 0 ? (
+                <ul
+                  aria-label="Running background tasks"
+                  className="flex flex-col"
+                >
+                  {runningBackgroundTasks.map((task) => (
+                    <li key={task.task_id}>
+                      <BackgroundTaskRow
+                        task={task}
+                        running
+                        onOpen={(taskId) => onOpenBackgroundTask?.(taskId)}
+                        onCancel={cancelBackgroundTask}
+                        cancelling={cancellingTasks.includes(task.task_id)}
+                      />
+                    </li>
+                  ))}
+                </ul>
+              ) : null}
+              {historyBackgroundTasks.length > 0 ? (
+                <div
+                  className={cn(
+                    runningBackgroundTasks.length > 0 &&
+                      "border-t border-border",
+                  )}
+                >
+                  <button
+                    type="button"
+                    aria-expanded={backgroundHistoryOpen}
+                    data-session-context-bg-history-toggle
+                    onClick={() => setBackgroundHistoryOpen((open) => !open)}
+                    className="flex w-full cursor-pointer items-center gap-1.5 px-2.5 py-1.5 text-left text-xs text-muted-foreground transition-colors hover:bg-surface-muted hover:text-foreground focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-focus"
+                  >
+                    <span className="min-w-0 flex-1 truncate">
+                      {`History (${historyBackgroundTasks.length})`}
+                    </span>
+                    <ChevronRight
+                      aria-hidden="true"
+                      className={cn(
+                        "size-3 shrink-0 transition-transform",
+                        backgroundHistoryOpen && "rotate-90",
+                      )}
+                    />
+                  </button>
+                  {backgroundHistoryOpen ? (
                     <ul
-                      aria-label="Running background tasks"
-                      className="flex flex-col"
+                      aria-label="Background task history"
+                      data-session-context-bg-history
+                      className="flex flex-col border-t border-border"
                     >
-                      {runningBackgroundTasks.map((task) => (
+                      {historyBackgroundTasks.map((task) => (
                         <li key={task.task_id}>
                           <BackgroundTaskRow
                             task={task}
-                            running
+                            running={false}
                             onOpen={(taskId) => onOpenBackgroundTask?.(taskId)}
+                            onCancel={cancelBackgroundTask}
+                            cancelling={false}
                           />
                         </li>
                       ))}
                     </ul>
                   ) : null}
-                  {historyBackgroundTasks.length > 0 ? (
-                    <div
-                      className={cn(
-                        runningBackgroundTasks.length > 0 &&
-                          "border-t border-border",
-                      )}
-                    >
-                      <button
-                        type="button"
-                        aria-expanded={backgroundHistoryOpen}
-                        data-session-context-bg-history-toggle
-                        onClick={() =>
-                          setBackgroundHistoryOpen((open) => !open)
-                        }
-                        className="flex w-full cursor-pointer items-center gap-1.5 px-2.5 py-1.5 text-left text-xs text-muted-foreground transition-colors hover:bg-surface-muted hover:text-foreground focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-focus"
-                      >
-                        <span className="min-w-0 flex-1 truncate">
-                          {`History (${historyBackgroundTasks.length})`}
-                        </span>
-                        <ChevronRight
-                          aria-hidden="true"
-                          className={cn(
-                            "size-3 shrink-0 transition-transform",
-                            backgroundHistoryOpen && "rotate-90",
-                          )}
-                        />
-                      </button>
-                      {backgroundHistoryOpen ? (
-                        <ul
-                          aria-label="Background task history"
-                          data-session-context-bg-history
-                          className="flex flex-col border-t border-border"
-                        >
-                          {historyBackgroundTasks.map((task) => (
-                            <li key={task.task_id}>
-                              <BackgroundTaskRow
-                                task={task}
-                                running={false}
-                                onOpen={(taskId) =>
-                                  onOpenBackgroundTask?.(taskId)
-                                }
-                              />
-                            </li>
-                          ))}
-                        </ul>
-                      ) : null}
-                    </div>
-                  ) : null}
-                </>
-              )}
+                </div>
+              ) : null}
             </div>
           ) : null}
         </div>
