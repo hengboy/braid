@@ -1076,7 +1076,7 @@ pub struct OpenCodeAdapter {
     turns: Arc<TurnTable>,
     /// Sessions whose previous turn received an interrupt whose asynchronous terminal frame may
     /// still arrive after the next turn subscribes to the shared event stream.
-    pending_interrupts: Mutex<HashSet<String>>,
+    pending_interrupts: Arc<Mutex<HashSet<String>>>,
     /// Idle budget after which a managed server with no active turn is reaped.
     idle_reap: Duration,
     /// Time a managed server was last spawned or reused, so a fresh sink is never reaped at once.
@@ -1113,7 +1113,7 @@ impl OpenCodeAdapter {
             managed: AsyncMutex::new(None),
             watchdog: WatchdogTimeouts::default(),
             turns: Arc::new(TurnTable::default()),
-            pending_interrupts: Mutex::new(HashSet::new()),
+            pending_interrupts: Arc::new(Mutex::new(HashSet::new())),
             idle_reap: process::DEFAULT_IDLE_REAP,
             last_used: Mutex::new(Instant::now()),
             extension_home: braid_core::storage::default_home_directory(),
@@ -1684,56 +1684,56 @@ impl OpenCodeAdapter {
         }
         catalog
     }
+}
 
-    /// Posts one best-effort session interrupt with a short timeout.
-    ///
-    /// A 404/409 means the session already finished or is gone, which is idempotent for a cancel;
-    /// any other transport or status failure is logged and never blocks the rest of the cancel.
-    async fn interrupt_session_best_effort(
-        &self,
-        endpoint: &Arc<ServerEndpoint>,
-        session_id: &str,
-        context: &str,
-    ) -> Option<Value> {
-        let path = format!("/api/session/{session_id}/interrupt");
-        let outcome = tokio::time::timeout(INTERRUPT_TIMEOUT, async {
-            let response = self
-                .request(endpoint, reqwest::Method::POST, &path)
-                .send()
-                .await?;
-            let status = response.status();
-            let text = response.text().await.unwrap_or_default();
-            Ok::<_, reqwest::Error>((status, text))
-        })
-        .await;
-        let (status, text) = match outcome {
-            Ok(Ok(result)) => result,
-            Ok(Err(error)) => {
-                tracing::warn!(%session_id, context, %error, "opencode interrupt failed");
-                return None;
-            }
-            Err(_) => {
-                tracing::warn!(%session_id, context, "opencode interrupt timed out");
-                return None;
-            }
-        };
-        if status == reqwest::StatusCode::NOT_FOUND || status == reqwest::StatusCode::CONFLICT {
-            tracing::debug!(%session_id, context, %status, "opencode session already settled");
+/// Posts one best-effort session interrupt with a short timeout.
+///
+/// A 404/409 means the session already finished or is gone, which is idempotent for a cancel; any
+/// other transport or status failure is logged and never blocks the rest of the caller. It is a
+/// free function so the turn watchdog can stop a timed-out execution without holding the adapter.
+async fn interrupt_session_best_effort(
+    client: &reqwest::Client,
+    endpoint: &ServerEndpoint,
+    session_id: &str,
+    context: &str,
+) -> Option<Value> {
+    let path = format!("/api/session/{session_id}/interrupt");
+    let outcome = tokio::time::timeout(INTERRUPT_TIMEOUT, async {
+        let response = authorized(client, endpoint, reqwest::Method::POST, &path)
+            .send()
+            .await?;
+        let status = response.status();
+        let text = response.text().await.unwrap_or_default();
+        Ok::<_, reqwest::Error>((status, text))
+    })
+    .await;
+    let (status, text) = match outcome {
+        Ok(Ok(result)) => result,
+        Ok(Err(error)) => {
+            tracing::warn!(%session_id, context, %error, "opencode interrupt failed");
             return None;
         }
-        if !status.is_success() {
-            tracing::warn!(%session_id, context, %status, "opencode interrupt was refused");
+        Err(_) => {
+            tracing::warn!(%session_id, context, "opencode interrupt timed out");
             return None;
         }
-        if text.trim().is_empty() {
-            return Some(Value::Null);
-        }
-        match serde_json::from_str(&text) {
-            Ok(value) => Some(value),
-            Err(error) => {
-                tracing::warn!(%session_id, context, %error, "opencode interrupt answered non-JSON");
-                None
-            }
+    };
+    if status == reqwest::StatusCode::NOT_FOUND || status == reqwest::StatusCode::CONFLICT {
+        tracing::debug!(%session_id, context, %status, "opencode session already settled");
+        return None;
+    }
+    if !status.is_success() {
+        tracing::warn!(%session_id, context, %status, "opencode interrupt was refused");
+        return None;
+    }
+    if text.trim().is_empty() {
+        return Some(Value::Null);
+    }
+    match serde_json::from_str(&text) {
+        Ok(value) => Some(value),
+        Err(error) => {
+            tracing::warn!(%session_id, context, %error, "opencode interrupt answered non-JSON");
+            None
         }
     }
 }
@@ -1947,7 +1947,12 @@ impl ProviderAdapter for OpenCodeAdapter {
             .abort
             .lock()
             .unwrap_or_else(|poison| poison.into_inner()) = Some(handle.abort_handle());
-        spawn_turn_watchdog(runtime.clone(), self.watchdog, tx);
+        spawn_turn_watchdog(
+            runtime.clone(),
+            self.watchdog,
+            tx,
+            Arc::clone(&self.pending_interrupts),
+        );
 
         Ok(TurnHandle {
             thread_id: ctx.thread_id,
@@ -1994,9 +1999,9 @@ impl ProviderAdapter for OpenCodeAdapter {
             return Ok(());
         };
         let endpoint = Arc::clone(&runtime.endpoint);
-        if let Some(response) = self
-            .interrupt_session_best_effort(&endpoint, &session, "parent interrupt")
-            .await
+        if let Some(response) =
+            interrupt_session_best_effort(&self.client, &endpoint, &session, "parent interrupt")
+                .await
             && protocol::interrupt_acknowledged(&response)
         {
             self.mark_pending_interrupt(&session);
@@ -2007,8 +2012,13 @@ impl ProviderAdapter for OpenCodeAdapter {
             let interrupts = child_ids.iter().map(|child| {
                 let endpoint = Arc::clone(&endpoint);
                 async move {
-                    self.interrupt_session_best_effort(&endpoint, child, "child interrupt")
-                        .await;
+                    interrupt_session_best_effort(
+                        &self.client,
+                        &endpoint,
+                        child,
+                        "child interrupt",
+                    )
+                    .await;
                 }
             });
             futures_util::future::join_all(interrupts).await;
@@ -2380,14 +2390,15 @@ async fn ingest(
     let Ok(frame) = serde_json::from_str::<Value>(payload) else {
         return false;
     };
-    runtime.monitor.touch();
-    // The shared event stream also carries other Braid turns of the same server, so only this
-    // turn's own parent, child and child-announcement frames reset its quiet window.
+    // The shared event stream also carries other Braid turns and unrelated clients of the same
+    // server, so only this turn's own parent, child and child-announcement frames reset its quiet
+    // window: a foreign frame proves the server is alive, never that this turn is.
     let owner = protocol::frame_session(&frame);
     if owner == Some(session_id)
         || owner.is_some_and(|owner| runtime.subagents(|tracker| tracker.is_child(owner)))
         || protocol::child_session(&frame, session_id).is_some()
     {
+        runtime.monitor.touch();
         runtime.touch_own();
     }
     match gate {
@@ -2839,11 +2850,14 @@ fn silence_failure(
 /// Fails a turn whose stream stayed silent past the current stage's budget.
 ///
 /// Only this turn is failed: its reader is aborted and the shared server keeps serving sibling and
-/// later turns, which is why no process is terminated here.
+/// later turns, which is why no process is terminated here. The provider execution itself is
+/// interrupted, because a session left running after a timed-out turn ignores every later prompt
+/// and turns each of them into another timeout.
 fn spawn_turn_watchdog(
     runtime: Arc<TurnRuntime>,
     timeouts: WatchdogTimeouts,
     tx: mpsc::Sender<NormalizedAgentEvent>,
+    pending_interrupts: Arc<Mutex<HashSet<String>>>,
 ) {
     tokio::spawn(async move {
         let shortest = timeouts
@@ -2889,6 +2903,23 @@ fn spawn_turn_watchdog(
                 .take()
             {
                 abort.abort();
+            }
+            if let Some(session) = runtime.session.clone()
+                && let Some(response) = interrupt_session_best_effort(
+                    &runtime.client,
+                    &runtime.endpoint,
+                    &session,
+                    "watchdog interrupt",
+                )
+                .await
+                && protocol::interrupt_acknowledged(&response)
+            {
+                // The interrupt's own trailing frame may reach the next turn's stream, so the
+                // session is remembered exactly as an operator cancel remembers it.
+                pending_interrupts
+                    .lock()
+                    .unwrap_or_else(|poison| poison.into_inner())
+                    .insert(session);
             }
             return;
         }

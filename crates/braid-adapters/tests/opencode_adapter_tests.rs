@@ -588,6 +588,28 @@ fn permission(request_id: &str) -> String {
     .to_string()
 }
 
+/// Waits for one recorded request, because a bounded side effect may land just after the event that
+/// caused it.
+async fn wait_for_request(server: &MockServer, method: &str, path: &str) {
+    tokio::time::timeout(Duration::from_secs(2), async {
+        loop {
+            if server
+                .state
+                .requests
+                .lock()
+                .await
+                .iter()
+                .any(|entry| entry.method == method && entry.path == path)
+            {
+                return;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .unwrap_or_else(|_| panic!("`{method} {path}` was never posted to the mock server"));
+}
+
 async fn collect_to_completion(
     rx: &mut mpsc::Receiver<NormalizedAgentEvent>,
 ) -> Vec<NormalizedAgentEvent> {
@@ -2206,6 +2228,9 @@ async fn stalled_event_stream_fails_turn_without_terminating_the_shared_server()
     .await
     .expect("streaming watchdog should fail the stalled turn within the bound");
     assert_eq!(error_code, "streaming_timeout", "unexpected failure code");
+    // A timed-out execution must not stay running behind the shared server: the session would keep
+    // ignoring later prompts. The interrupt is posted right after the failure event.
+    wait_for_request(&server, "POST", "/api/session/session-1/interrupt").await;
     assert!(
         !server.task.is_finished(),
         "watchdog must not terminate the attached mock server"
@@ -2227,6 +2252,60 @@ async fn stalled_event_stream_fails_turn_without_terminating_the_shared_server()
             .any(|event| matches!(event, NormalizedAgentEvent::TurnCompleted { .. })),
         "second turn should complete on the shared server: {events:?}"
     );
+}
+
+#[tokio::test]
+async fn foreign_session_traffic_does_not_extend_the_turn_silence_budget() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    // Empty script: this turn stays silent after `server.connected`, while another client of the
+    // same server keeps the shared event stream busy for longer than the whole budget.
+    let server = start_mock("secret", vec![], "recovered final").await;
+    let adapter = OpenCodeAdapter::new()
+        .with_server_url(server.url.clone())
+        .with_password("secret".to_owned())
+        .with_watchdog_timeouts(
+            Duration::from_millis(300),
+            Duration::from_secs(2),
+            Duration::from_secs(2),
+        );
+    let (tx, mut rx) = mpsc::channel(64);
+    adapter
+        .start_turn(ctx(dir.path(), None), tx)
+        .await
+        .expect("start quiet turn");
+
+    let events = server.state.events.clone();
+    let noise = tokio::spawn(async move {
+        for _ in 0..70 {
+            let _ = events.send(
+                json!({
+                    "type": "session.text.delta",
+                    "data": {
+                        "sessionID": "other-session",
+                        "assistantMessageID": "msg-other",
+                        "ordinal": 0,
+                        "delta": "noise",
+                    },
+                })
+                .to_string(),
+            );
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+    });
+
+    let error_code = tokio::time::timeout(Duration::from_millis(2500), async {
+        loop {
+            match rx.recv().await {
+                Some(NormalizedAgentEvent::TurnFailed { error_code, .. }) => break error_code,
+                Some(_) => {}
+                None => panic!("quiet turn event stream closed before a failure event"),
+            }
+        }
+    })
+    .await
+    .expect("foreign frames on the shared stream must not reset this turn's silence budget");
+    noise.abort();
+    assert_eq!(error_code, "streaming_timeout", "unexpected failure code");
 }
 
 #[tokio::test]
