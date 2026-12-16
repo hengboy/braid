@@ -895,8 +895,10 @@ export function VirtualTimeline({
    * accepted send. This is the only place the component asks for the bottom;
    * every later follow decision belongs to the virtualizer's own scroll state,
    * so a render arriving while the reader scrolled up cannot move the viewport.
-   * The ref deduplicates the effect when rows hydrate or a new turn lands on a
-   * target that was already revealed.
+   * The reveal glides through the virtualizer's smooth scroll machine so
+   * switching conversations lands on the latest output with a transition
+   * instead of snapping to the bottom. The ref deduplicates the effect when
+   * rows hydrate or a new turn lands on a target that was already revealed.
    */
   const revealKey = `${threadId ?? ""}:${scrollToBottomRequest}`;
   const lastRevealKeyRef = useRef<string | null>(null);
@@ -905,7 +907,7 @@ export function VirtualTimeline({
       return;
     }
     lastRevealKeyRef.current = revealKey;
-    virtualizer.scrollToEnd();
+    virtualizer.scrollToEnd({ behavior: "smooth" });
   }, [virtualizer, revealKey, rows.length]);
 
   /**
