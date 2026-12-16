@@ -115,6 +115,13 @@ export type SaveTextFileRequest = {
   content: string;
 };
 
+/** Persisted desktop notification preferences. */
+export type NotificationPreferences = {
+  banners: boolean;
+  sound: boolean;
+  quietFocused: boolean;
+};
+
 /**
  * Platform boundary between the workbench and its host environment. Native
  * desktop IPC stays behind the Tauri adapter.
@@ -177,4 +184,10 @@ export interface Platform {
   ): Promise<void>;
   /** Relaunches the desktop shell after an install. */
   relaunchApp?(): Promise<void>;
+  /** Reads the persisted desktop notification preferences; absent in browser mode. */
+  getNotificationPreferences?(): Promise<NotificationPreferences>;
+  /** Persists desktop notification preferences; resolves to the stored value. */
+  setNotificationPreferences?(
+    preferences: NotificationPreferences,
+  ): Promise<NotificationPreferences>;
 }

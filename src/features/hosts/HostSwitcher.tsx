@@ -1,6 +1,5 @@
 import type { HostKind } from "@braid/protocol-ts";
 import { Badge, type BadgeTone } from "@/components/ui/badge";
-import { Button } from "@/components/ui/button";
 import { cn } from "@/lib/utils";
 
 /** Connection state the switcher reports for one host. */
@@ -31,10 +30,6 @@ export type HostSwitcherProps = {
   hosts: HostSwitcherHost[];
   activeHostId?: string;
   onSelect?: (hostId: string) => void;
-  onAdd?: () => void;
-  onEdit?: (hostId: string) => void;
-  onToggle?: (hostId: string, enabled: boolean) => void;
-  onRemove?: (hostId: string) => void;
 };
 
 const STATUS_LABELS: Record<HostConnectionStatus, string> = {
@@ -55,21 +50,16 @@ const STATUS_TONES: Record<HostConnectionStatus, BadgeTone> = {
 
 /**
  * Desktop-only left-bar switcher across the local embedded host and the
- * remote hosts the shell registered. Remote rows carry edit, enable/disable
- * and remove controls; the local host is fixed.
+ * remote hosts the shell registered. The switcher only lists hosts and
+ * switches between them; remote host management lives in Settings.
  *
  * A disabled peer and a peer whose credential exchange failed hold no usable
- * session, so their rows keep the management controls but never become the
- * active workspace.
+ * session, so their rows stay listed but never become the active workspace.
  */
 export function HostSwitcher({
   hosts,
   activeHostId,
   onSelect,
-  onAdd,
-  onEdit,
-  onToggle,
-  onRemove,
 }: HostSwitcherProps) {
   return (
     <section
@@ -81,9 +71,6 @@ export function HostSwitcher({
         <h2 className="text-[10px] font-semibold tracking-widest text-muted-foreground uppercase">
           Hosts
         </h2>
-        <Button size="sm" variant="ghost" onClick={() => onAdd?.()}>
-          Add remote host
-        </Button>
       </div>
       <ul className="flex flex-col gap-1">
         {hosts.map((host) => {
@@ -151,34 +138,6 @@ export function HostSwitcher({
                 <p className="text-xs text-warning">
                   Upgrade this host to match the workbench version.
                 </p>
-              ) : null}
-              {remote ? (
-                <div className="flex flex-wrap items-center gap-1">
-                  <Button
-                    size="sm"
-                    variant="ghost"
-                    aria-label={`Edit ${host.displayName}`}
-                    onClick={() => onEdit?.(host.hostId)}
-                  >
-                    Edit
-                  </Button>
-                  <Button
-                    size="sm"
-                    variant="ghost"
-                    aria-label={`${host.enabled ? "Disable" : "Enable"} ${host.displayName}`}
-                    onClick={() => onToggle?.(host.hostId, !host.enabled)}
-                  >
-                    {host.enabled ? "Disable" : "Enable"}
-                  </Button>
-                  <Button
-                    size="sm"
-                    variant="ghost"
-                    aria-label={`Remove ${host.displayName}`}
-                    onClick={() => onRemove?.(host.hostId)}
-                  >
-                    Remove
-                  </Button>
-                </div>
               ) : null}
             </li>
           );

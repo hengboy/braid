@@ -627,10 +627,19 @@ pub fn run() {
             let store = handle.secret_store();
             let runtime = handle.runtime();
             let storage = handle.storage();
+            let notification_preferences = notifications::NotificationPreferencesHandle::load(
+                data_dir.join("desktop-preferences.json"),
+            );
             app.manage(handle);
             app.manage(store);
             app.manage(popover::PopoverState::default());
-            notifications::start(app.handle().clone(), runtime, storage);
+            app.manage(notification_preferences.clone());
+            notifications::start(
+                app.handle().clone(),
+                runtime,
+                storage,
+                notification_preferences,
+            );
             // The tray is presentation only: it announces the pending-approval count the badge
             // command pushes and shows the status menu the workbench publishes, while providers,
             // credentials and persistence stay in the host.
@@ -684,7 +693,9 @@ pub fn run() {
             popover::hold_approval_popover,
             popover::approval_popover_state,
             popover::open_approval_entry,
-            popover::resize_approval_popover
+            popover::resize_approval_popover,
+            notifications::get_notification_preferences,
+            notifications::set_notification_preferences
         ])
         .on_window_event(|window, event| {
             let tauri::WindowEvent::CloseRequested { api, .. } = event else {

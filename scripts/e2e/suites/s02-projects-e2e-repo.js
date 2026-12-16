@@ -18,7 +18,7 @@ import {
   navigateRemoteDirectory,
   newThreadButton,
   openExistingProjectDialog,
-  openSettings,
+  openSettingsCategory,
   openWorkbench,
   projectByName,
   projectFolder,
@@ -534,7 +534,7 @@ export default defineSuite({
             await target
               .getByRole("button", { name: "Search threads", exact: true })
               .waitFor({ state: "visible", timeout: DEFAULT_TIMEOUT });
-            const settings = await openSettings(target);
+            const settings = await openSettingsCategory(target, "Projects");
             const checkbox = settings.getByRole("checkbox", {
               name: "Auto worktree for e2e-repo",
               exact: true,

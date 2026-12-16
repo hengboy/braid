@@ -4,6 +4,7 @@ import {
   ensureBaseline,
   LONG_TIMEOUT,
   openSettings,
+  openSettingsCategory,
   readDownload,
 } from "../helpers.js";
 import { defineCase, defineSuite, delay } from "../suite-context.js";
@@ -278,10 +279,6 @@ export default defineSuite({
               (await toggle.getAttribute("aria-pressed")) === "false",
               "The Seasonal Effects switch did not turn off.",
             );
-            check(
-              ((await toggle.textContent()) ?? "").trim() === "Off",
-              "The Seasonal Effects switch did not render Off.",
-            );
             await dialog.getByRole("button", { name: "Done" }).click();
             await dialog.waitFor({
               state: "hidden",
@@ -312,7 +309,7 @@ export default defineSuite({
           "S11-C02-S03",
           "Record a new New-Thread shortcut",
           async ({ check }) => {
-            const dialog = page.getByRole("dialog", { name: "Settings" });
+            const dialog = await openSettingsCategory(page, "Shortcuts");
             const record = dialog.getByRole("button", {
               name: "Record new thread shortcut",
               exact: true,
@@ -369,7 +366,7 @@ export default defineSuite({
           "S11-C02-S04",
           "Reject the reserved Ctrl+K chord",
           async ({ check }) => {
-            const dialog = page.getByRole("dialog", { name: "Settings" });
+            const dialog = await openSettingsCategory(page, "Shortcuts");
             const record = dialog.getByRole("button", {
               name: "Record new thread shortcut",
               exact: true,
@@ -412,7 +409,7 @@ export default defineSuite({
           "S11-C02-S05",
           "Reset the New-Thread shortcut to its default",
           async ({ check }) => {
-            const dialog = page.getByRole("dialog", { name: "Settings" });
+            const dialog = await openSettingsCategory(page, "Shortcuts");
             const reset = dialog.getByRole("button", {
               name: "Reset new thread shortcut",
               exact: true,
@@ -468,9 +465,12 @@ export default defineSuite({
           "S11-C03-S01",
           "List the host providers in Settings",
           async ({ check }) => {
-            const dialog = await openSettings(page);
+            const dialog = await openSettingsCategory(page, "Providers");
+            // The category header and the provider group both read
+            // "Providers", so the first heading is the active-pane header.
             await dialog
               .getByRole("heading", { name: "Providers", exact: true })
+              .first()
               .waitFor({ state: "visible", timeout: DEFAULT_TIMEOUT });
             const rows = dialog.locator("li[data-provider-id]");
             await rows.first().waitFor({
@@ -515,13 +515,18 @@ export default defineSuite({
                 typeof second.token_id === "string",
               "The second device pairing returned no credential.",
             );
-            const reopened = await openSettings(page);
-            await reopened
+            const reopened = await openSettingsCategory(page, "Devices");
+            const row = reopened
               .getByRole("listitem")
-              .filter({ hasText: "second-device" })
-              .waitFor({ state: "visible", timeout: DEFAULT_TIMEOUT });
-            await reopened
+              .filter({ hasText: "second-device" });
+            await row.waitFor({ state: "visible", timeout: DEFAULT_TIMEOUT });
+            await row
               .getByRole("button", { name: "Revoke second-device" })
+              .click();
+            // Revoking is a two-step inline confirmation: the row swaps its
+            // Revoke control for the confirming pair before the API call.
+            await row
+              .getByRole("button", { name: "Revoke device", exact: true })
               .click();
             const deadline = Date.now() + DEFAULT_TIMEOUT;
             let revoked = null;
@@ -549,7 +554,10 @@ export default defineSuite({
           "S11-C03-S03",
           "Export diagnostics and verify credential redaction",
           async ({ check }) => {
-            const dialog = page.getByRole("dialog", { name: "Settings" });
+            const dialog = await openSettingsCategory(
+              page,
+              "About & Diagnostics",
+            );
             const [download] = await Promise.all([
               page.waitForEvent("download", { timeout: DEFAULT_TIMEOUT }),
               dialog

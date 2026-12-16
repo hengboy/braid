@@ -166,9 +166,9 @@ the SQLite level if a read path ever tries to write.
 - `braid-core` depends on the wire crate only: no adapter, no transport, no desktop shell.
 - `braid-adapters` may call `braid-core` ports but never opens the database.
 - `braid-server` may read core APIs but holds no durable state of its own.
-- `src-tauri` keeps four IPC groups (endpoint, directory and editor, window control, tray badge and
-  status menu); business logic stays behind the HTTP and WebSocket surfaces, so peer administration
-  adds no native command.
+- `src-tauri` keeps native IPC groups only (endpoint, directory and editor, window control, tray
+  badge and status menu, approval popover, notification preferences); business logic stays behind
+  the HTTP and WebSocket surfaces, so peer administration adds no native command.
 - `packages/client-runtime` keeps one isolated store per host id, imports no React and no Tauri
   package, and never writes a host token to browser storage.
 
@@ -513,7 +513,7 @@ publishes; its native entries keep working while the window is hidden.
 - **Approvals** shows the cross-host total and each host's count; **Open Inbox** opens the aggregate
   without switching host.
 - **Hosts** marks the active host with a check mark, keeps a failed peer listed but disabled, and
-  offers **Add Remote Host…**.
+  offers **Add Remote Host…**, which opens Settings on Hosts beside the Add remote host dialog.
 - **Recent Threads** lists at most eight threads across the active host's projects, read through the
   additive `GET /api/recent-threads?limit=<n>` route (default 8, clamped to `1..=20`). A peer that
   predates the route shows an empty section instead of an error.
@@ -537,9 +537,11 @@ Archived section above the footer.
   Project draft. Host status and switching live in the composer context bar's `Switch host: <display
   name>` trigger, which opens the upward-anchored host switcher panel in desktop mode, shows the
   host name and readiness dot as static text in a browser, and leaves a standalone composer on its
-  legacy Host listbox. Startup, `New Thread` and a host switch without an explicit thread jump land
-  on the No Project draft with no historical thread auto-selected, while an explicit thread row
-  still opens that conversation.
+  legacy Host listbox. The panel only lists hosts and switches between them; adding, editing,
+  enabling or removing a remote peer belongs to Settings → Hosts, which is desktop-only, so a
+  browser build shows just the active host descriptor there. Startup, `New Thread` and a host switch
+  without an explicit thread jump land on the No Project draft with no historical thread
+  auto-selected, while an explicit thread row still opens that conversation.
 - **Draft composer.** Host, Project and Branch render in the initial draft and in a 0-turn empty
   thread; the draft names the target project's current main-checkout branch, refreshed from Git by
   the host's workspace listing. A populated or busy thread detail hides the Host, Project and
@@ -611,7 +613,12 @@ Archived section above the footer.
   instead of a page failure. The footer keeps Settings, Pull requests, Issues and Usage as a
   left-aligned group of icon-only buttons, each with an accessible name and a matching title, and
   leaves its right half empty; approvals stay reachable from the composer host switcher and the
-  command palette.
+  command palette. Settings is a two-pane dialog with nine categories — Appearance, Composer,
+  Shortcuts, Notifications, Projects, Providers, Hosts, Devices and About & Diagnostics — holding the
+  theme and Seasonal Effects switches, new-draft composer defaults and favorite models, keyboard
+  chords, desktop notification preferences, per-project Auto worktree, provider updates, remote-host
+  management, paired devices with inline revoke confirmation, and host identity, desktop updates and
+  diagnostics; the notification and host-management groups show a browser build a desktop-only notice.
 - **Provider maintenance.** Only compiled descriptors can run: `codex update`, `claude update` and
   `opencode upgrade`. A client sees the exact command and starts it only by confirming its digest;
   one host-wide slot runs at most one job, bounded to fifteen minutes with a 16 KiB output tail, and
@@ -619,18 +626,26 @@ Archived section above the footer.
   version. ACP agents and the Claude Agent SDK bridge have no descriptor and report unsupported.
 - **Desktop update.** The desktop shell registers the Tauri updater and process plugins, grants
   `updater:default` and `process:allow-restart`, and reports OS, architecture and the Apple-Silicon
-  hardware flag through `desktop_environment`. The sidebar surfaces provider updates only: braid's
-  own app-update check, download/install and relaunch controls are not exposed. Settings → Providers
-  shows versions, state, command confirmation, job output and unsupported rows, and a browser build
-  never renders update controls.
+  hardware flag through `desktop_environment`. Braid's own app-update check, install and restart
+  controls render in Settings → About & Diagnostics on desktop only, and a browser build hides them.
+  Settings → Providers shows provider versions, state, command confirmation, job output and
+  unsupported rows.
 
 ## Desktop notifications
 
-The desktop shell posts native OS notifications for the local embedded host: tool approvals,
-structured questions, Quick Action approvals, authentication failures and terminal turn outcomes.
-A banner names the action and the project and thread; the host display name is never included.
-Completed, interrupted and cancelled turns are silent, while blocking events and failures use the
-alert sound. Clicking a banner reveals and focuses the Braid window. macOS asks for notification permission on first launch.
+The desktop shell posts native OS notifications for the local embedded host: authentication
+failures and terminal turn outcomes. A banner names the action and the project and thread; the host
+display name is never included. Approvals and questions stay in the menu-bar popover instead of a
+banner. Completed, interrupted and cancelled turns post a silent banner, while authentication
+failures and failed turns use the alert sound. Clicking a banner reveals and focuses the Braid
+window. macOS asks for notification permission on first launch.
+
+Settings → Notifications edits the persisted preferences — banners, alert sound and quiet while
+Braid is focused — stored at `<data_dir>/desktop-preferences.json` (banners on, sound on, quiet
+while focused off by default) and exposed through the `get_notification_preferences` and
+`set_notification_preferences` commands; a browser build shows a desktop-only notice instead.
+Turning banners off suppresses every native notification, turning sound off keeps the banner and
+drops its sound, and quiet-while-focused suppresses banners only while the main window is focused.
 
 Notifications describe the local host only. A remote headless host does not post banners on the
 desktop machine; host-level hooks remain the right tool for headless automation.
@@ -782,7 +797,7 @@ Both are configuration (`HotBufferLimits`), so changing one is a decision about 
 turn, not a local tweak.
 
 **The transport does not own state.** `braid-server` may translate and enforce; it may not persist.
-The same boundary keeps business logic out of the four desktop IPC commands.
+The same boundary keeps business logic out of the native desktop IPC commands.
 
 **One owner for Escape dismissal.** A non-modal surface registers with `useEscapeDismiss` from
 `src/components/ui/escape-layer.ts`; never add a `document` or `window` keydown listener that handles
@@ -838,10 +853,10 @@ site; the client-runtime regression test enumerates every prototype method of al
 - Provider updates execute a real, compiled command against a globally installed CLI and are
   reported, never rolled back; ACP agents and the Claude Agent SDK bridge stay unsupported because
   they have no update descriptor.
-- The signed desktop update path stays registered in the shell, but no UI consumes the app-update
-  check or install flow; the release endpoint and signing key remain build-time inputs through the
-  documented `src-tauri/tauri.updater.example.json` shape, and CI still does not exercise a signed
-  download.
+- The signed desktop update path renders only in Settings → About & Diagnostics on desktop, which
+  checks, installs and relaunches a signed build; a browser build hides it. The release endpoint and
+  signing key remain build-time inputs through the documented
+  `src-tauri/tauri.updater.example.json` shape, and CI still does not exercise a signed download.
 - Sidebar search is a bounded `LIKE` read over titles and persisted turn text (at most 50 rows); it
   is not full-text search. Usage covers at most the trailing 365 days. Pull-request and issue pages
   need an authenticated `gh` and a GitHub remote, and otherwise show their explicit unavailable state.

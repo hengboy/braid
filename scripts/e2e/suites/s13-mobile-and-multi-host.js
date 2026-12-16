@@ -39,6 +39,7 @@ import {
   chooseProject,
   ensureBaseline,
   newThreadButton,
+  openSettingsCategory,
   openWorkbench,
   pairThroughUi,
   projectByName,
@@ -381,6 +382,29 @@ async function openHostSwitcher(page) {
   }
   await switcher.waitFor({ state: "visible", timeout: DEFAULT_TIMEOUT });
   return switcher;
+}
+
+/** Closes Settings through its Done control, if it is open. */
+async function closeSettings(page) {
+  const dialog = page.getByRole("dialog", { name: "Settings" });
+  if (!(await dialog.isVisible().catch(() => false))) return;
+  await dialog.getByRole("button", { name: "Done" }).click();
+  await dialog.waitFor({ state: "hidden", timeout: DEFAULT_TIMEOUT });
+}
+
+/**
+ * Remote host management lives in Settings → Hosts; the composer switcher only
+ * lists and switches hosts. Opens that pane and presses "Add remote host",
+ * returning the Add remote host dialog.
+ */
+async function openAddRemoteHostDialog(page) {
+  const settings = await openSettingsCategory(page, "Hosts");
+  await settings
+    .getByRole("button", { name: "Add remote host", exact: true })
+    .click();
+  const dialog = page.getByRole("dialog", { name: "Add remote host" });
+  await dialog.waitFor({ state: "visible", timeout: DEFAULT_TIMEOUT });
+  return dialog;
 }
 
 /** Rows the composer host popover currently renders. */
@@ -887,19 +911,9 @@ export default defineSuite({
 
         await ctx.step(
           "S13-C02-S02",
-          "Validate the base URL and register both peers through the dialog",
+          "Validate the base URL and register both peers from the Settings Hosts pane",
           async ({ check }) => {
-            const switcher = await openHostSwitcher(page);
-            await switcher
-              .getByRole("button", { name: "Add remote host", exact: true })
-              .click();
-            const dialog = page.getByRole("dialog", {
-              name: "Add remote host",
-            });
-            await dialog.waitFor({
-              state: "visible",
-              timeout: DEFAULT_TIMEOUT,
-            });
+            const dialog = await openAddRemoteHostDialog(page);
             await dialog.locator("#remote-host-name").fill("Remote One");
             await dialog.locator("#remote-host-base-url").fill("not-a-url");
             await dialog
@@ -923,7 +937,8 @@ export default defineSuite({
             await dialog
               .getByRole("button", { name: "Add host", exact: true })
               .click();
-            await dialog.waitFor({ state: "hidden", timeout: DEFAULT_TIMEOUT });
+            await dialog.waitFor({ state: "hidden", timeout: LONG_TIMEOUT });
+            await closeSettings(page);
             await waitForHostStatus(
               page,
               "Remote One",
@@ -931,17 +946,7 @@ export default defineSuite({
               LONG_TIMEOUT,
             );
 
-            await openHostSwitcher(page);
-            await switcher
-              .getByRole("button", { name: "Add remote host", exact: true })
-              .click();
-            const second = page.getByRole("dialog", {
-              name: "Add remote host",
-            });
-            await second.waitFor({
-              state: "visible",
-              timeout: DEFAULT_TIMEOUT,
-            });
+            const second = await openAddRemoteHostDialog(page);
             await second.locator("#remote-host-name").fill("Remote Two");
             await second
               .locator("#remote-host-base-url")
@@ -952,7 +957,8 @@ export default defineSuite({
             await second
               .getByRole("button", { name: "Add host", exact: true })
               .click();
-            await second.waitFor({ state: "hidden", timeout: DEFAULT_TIMEOUT });
+            await second.waitFor({ state: "hidden", timeout: LONG_TIMEOUT });
+            await closeSettings(page);
 
             await page.waitForFunction(
               () =>

@@ -12,6 +12,7 @@ import type {
   AppUpdateInfo,
   DesktopEnvironment,
   LocalHostEndpoint,
+  NotificationPreferences,
   Platform,
   TrayAction,
 } from "./types";
@@ -136,5 +137,11 @@ export function createTauriAdapter(): Platform {
       pendingUpdate = null;
     },
     relaunchApp: () => relaunch(),
+    getNotificationPreferences: () =>
+      invoke<NotificationPreferences>("get_notification_preferences"),
+    setNotificationPreferences: (preferences) =>
+      invoke<NotificationPreferences>("set_notification_preferences", {
+        preferences,
+      }),
   };
 }

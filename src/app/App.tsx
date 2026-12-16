@@ -85,6 +85,7 @@ import type {
   HostConnectionStatus,
   HostSwitcherHost,
   RemoteHostDialogMode,
+  SettingsCategory,
 } from "../features/hosts";
 import { HostSwitcher } from "../features/hosts/HostSwitcher";
 import { RemoteHostDialog } from "../features/hosts/RemoteHostDialog";
@@ -778,6 +779,8 @@ export function App({ client, manager }: AppProps) {
   const [paired, setPaired] = useState(false);
   const [layoutMeasured, setLayoutMeasured] = useState(false);
   const [settingsOpen, setSettingsOpen] = useState(false);
+  const [settingsCategory, setSettingsCategory] =
+    useState<SettingsCategory>("appearance");
   /** Keyboard-invoked command palette visibility. */
   const [paletteOpen, setPaletteOpen] = useState(false);
   const [searchOpen, setSearchOpen] = useState(false);
@@ -1892,16 +1895,20 @@ export function App({ client, manager }: AppProps) {
     });
   };
 
-  const openSettings = () => {
+  const openSettingsCategory = (category: SettingsCategory) => {
     hostSettingsDialog.preload();
     setFocusedProjectId(null);
+    setSettingsCategory(category);
     setSettingsOpen(true);
   };
 
+  const openSettings = () => {
+    openSettingsCategory("appearance");
+  };
+
   const openProjectSettings = (projectId: string) => {
-    hostSettingsDialog.preload();
+    openSettingsCategory("projects");
     setFocusedProjectId(projectId);
-    setSettingsOpen(true);
   };
 
   /**
@@ -1951,6 +1958,7 @@ export function App({ client, manager }: AppProps) {
         openSettings();
         break;
       case "add_host":
+        openSettingsCategory("hosts");
         setHostDialog({ mode: "create" });
         break;
       case "open_thread":
@@ -2160,10 +2168,6 @@ export function App({ client, manager }: AppProps) {
         desktopHosts.selectHost?.(hostId);
         setHostsOpen(false);
       }}
-      onAdd={() => setHostDialog({ mode: "create" })}
-      onEdit={(hostId) => setHostDialog({ mode: "edit", hostId })}
-      onToggle={toggleHost}
-      onRemove={(hostId) => setHostDialog({ mode: "remove", hostId })}
     />
   ) : undefined;
 
@@ -2932,10 +2936,34 @@ export function App({ client, manager }: AppProps) {
       {settingsOpen ? (
         <Suspense fallback={null}>
           <HostSettingsDialog
-            // Device rows and their pending request belong to one host at a time.
+            // Device rows belong to one host at a time; the requested settings
+            // category syncs through initialCategory without remounting, so the
+            // layered remote-host dialog stays inside one modal tree.
             key={client.hostId}
             open
             hostId={client.hostId}
+            initialCategory={settingsCategory}
+            descriptor={descriptor ?? null}
+            composerDefaults={preferences.composerDefaults}
+            onComposerDefaultsChange={updateComposerDefaults}
+            favoriteModels={preferences.favoriteModels}
+            onToggleFavoriteModel={toggleFavoriteModel}
+            hosts={desktopHosts ? managedHosts : undefined}
+            activeHostId={desktopHosts?.activeHostId?.() ?? client.hostId}
+            onAddHost={
+              desktopHosts ? () => setHostDialog({ mode: "create" }) : undefined
+            }
+            onEditHost={
+              desktopHosts
+                ? (hostId: string) => setHostDialog({ mode: "edit", hostId })
+                : undefined
+            }
+            onToggleHost={desktopHosts ? toggleHost : undefined}
+            onRemoveHost={
+              desktopHosts
+                ? (hostId: string) => setHostDialog({ mode: "remove", hostId })
+                : undefined
+            }
             checks={updateCenter.checks}
             availableProviders={descriptor?.available_providers}
             providerChecking={updateCenter.checking}
@@ -2967,6 +2995,7 @@ export function App({ client, manager }: AppProps) {
             onClose={() => {
               setSettingsOpen(false);
               setFocusedProjectId(null);
+              setHostDialog(null);
             }}
           />
         </Suspense>

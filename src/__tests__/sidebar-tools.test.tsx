@@ -1377,7 +1377,13 @@ describe("provider update chrome", () => {
       within(rootSidebar).getByRole("button", { name: "Settings" }),
     );
     const settings = await screen.findByRole("dialog", { name: "Settings" });
-    await within(settings).findByRole("heading", { name: "Providers" });
+    await user.click(
+      within(settings).getByRole("button", { name: "Providers" }),
+    );
+    await within(settings).findByRole("heading", {
+      level: 3,
+      name: "Providers",
+    });
     const checkButton = within(settings).getByRole("button", {
       name: "Check for provider updates",
     });
@@ -1426,11 +1432,18 @@ describe("provider update chrome", () => {
       within(rootSidebar).queryByRole("button", { name: "Provider updates" }),
     ).toBeNull();
 
-    await userEvent
-      .setup()
-      .click(within(rootSidebar).getByRole("button", { name: "Settings" }));
+    const user = userEvent.setup();
+    await user.click(
+      within(rootSidebar).getByRole("button", { name: "Settings" }),
+    );
     const settings = await screen.findByRole("dialog", { name: "Settings" });
-    await within(settings).findByRole("heading", { name: "Providers" });
+    await user.click(
+      within(settings).getByRole("button", { name: "Providers" }),
+    );
+    await within(settings).findByRole("heading", {
+      level: 3,
+      name: "Providers",
+    });
     expect(providerRow(settings, "codex")).toHaveTextContent(/unknown/i);
   });
 
@@ -1464,7 +1477,13 @@ describe("provider update chrome", () => {
       }),
     );
     const settings = await screen.findByRole("dialog", { name: "Settings" });
-    await within(settings).findByRole("heading", { name: "Providers" });
+    await user.click(
+      within(settings).getByRole("button", { name: "Providers" }),
+    );
+    await within(settings).findByRole("heading", {
+      level: 3,
+      name: "Providers",
+    });
 
     const row = providerRow(settings, "codex");
     expect(row).toHaveTextContent("1.0.0");
@@ -1522,7 +1541,13 @@ describe("provider update chrome", () => {
       within(rootSidebar).getByRole("button", { name: "Settings" }),
     );
     const settings = await screen.findByRole("dialog", { name: "Settings" });
-    await within(settings).findByRole("heading", { name: "Providers" });
+    await user.click(
+      within(settings).getByRole("button", { name: "Providers" }),
+    );
+    await within(settings).findByRole("heading", {
+      level: 3,
+      name: "Providers",
+    });
 
     for (const pattern of [/busy/i, /digest/i, /not ready|not_ready/i]) {
       const row = providerRow(settings, "codex");
@@ -1577,7 +1602,13 @@ describe("provider update chrome", () => {
       within(rootSidebar).getByRole("button", { name: "Settings" }),
     );
     const settings = await screen.findByRole("dialog", { name: "Settings" });
-    await within(settings).findByRole("heading", { name: "Providers" });
+    await user.click(
+      within(settings).getByRole("button", { name: "Providers" }),
+    );
+    await within(settings).findByRole("heading", {
+      level: 3,
+      name: "Providers",
+    });
 
     for (const [providerId, name] of [
       ["acp-custom", "My ACP Agent"],

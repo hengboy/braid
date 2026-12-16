@@ -980,7 +980,9 @@ describe("review workbench, queue and attachments", () => {
 
     renderApp(client);
     fireEvent.click(await screen.findByRole("button", { name: /settings/i }));
-    const toggle = await screen.findByRole("checkbox", {
+    const settings = await screen.findByRole("dialog", { name: "Settings" });
+    fireEvent.click(within(settings).getByRole("button", { name: "Projects" }));
+    const toggle = await within(settings).findByRole("checkbox", {
       name: /auto worktree/i,
     });
     await user.click(toggle);

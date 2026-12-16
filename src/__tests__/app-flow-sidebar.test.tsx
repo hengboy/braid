@@ -365,6 +365,9 @@ describe("REQ-007 stable directory, sidebar and workspace reset boundaries", () 
     h.select("host-b");
 
     const currentDialog = screen.getByRole("dialog", { name: "Settings" });
+    fireEvent.click(
+      within(currentDialog).getByRole("button", { name: "Devices" }),
+    );
     expect(
       within(currentDialog).getByRole("heading", { name: "Devices" }),
     ).toBeInTheDocument();
@@ -440,6 +443,9 @@ describe("REQ-007 stable directory, sidebar and workspace reset boundaries", () 
     h.select("host-b");
 
     const currentDialog = screen.getByRole("dialog");
+    fireEvent.click(
+      within(currentDialog).getByRole("button", { name: "Devices" }),
+    );
     expect(
       within(currentDialog).getByRole("heading", { name: "Devices" }),
     ).toBeInTheDocument();

@@ -55,7 +55,9 @@ async function openSettings() {
   });
   await user.click(within(sidebar).getByRole("button", { name: "Settings" }));
   const settings = await screen.findByRole("dialog", { name: "Settings" });
-  const recorder = within(settings).getByRole("button", {
+  // Settings opens on Appearance; the shortcut recorder lives in Shortcuts.
+  await user.click(within(settings).getByRole("button", { name: "Shortcuts" }));
+  const recorder = await within(settings).findByRole("button", {
     name: "Record new thread shortcut",
   });
   return { user, settings, recorder };

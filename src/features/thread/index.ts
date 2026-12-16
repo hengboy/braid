@@ -1,7 +1,18 @@
 export {
+  type ResolvedComposerDefaults,
+  resolveComposerDefaults,
+} from "./composerDefaults";
+export {
   ProjectActionsMenu,
   type ProjectActionsMenuProps,
 } from "./ProjectActionsMenu";
+export {
+  normalizePermissionMode,
+  PERMISSION_MODE_OPTIONS,
+  type PermissionModeOption,
+  type SupportedPermissionMode,
+  supportedPermissionModes,
+} from "./permissionModes";
 export {
   formatRelativeActivity,
   type NewThreadWorkspaceMode,

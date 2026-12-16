@@ -13,11 +13,14 @@
 //! turn outcomes still post banners because they cannot wait for the operator to look.
 
 use std::collections::HashSet;
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, RwLock};
 
 use braid_core::runtime::RuntimeHandle;
 use braid_core::storage::Storage;
 use braid_protocol::domain::{ServerEvent, Turn, TurnStatus};
-use tauri::{AppHandle, Manager, Runtime};
+use serde::{Deserialize, Serialize};
+use tauri::{AppHandle, Manager, Runtime, State};
 use tauri_plugin_notification::NotificationExt;
 
 /// Longest detail shown in one banner before macOS truncates it.
@@ -28,6 +31,128 @@ const MAX_BODY_CHARS: usize = 180;
 const MAX_REMEMBERED_TURNS: usize = 512;
 /// Sound used for work that blocks the agent.
 const ALERT_SOUND: &str = "Glass";
+
+/// User preferences for native desktop notifications.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", default)]
+pub struct NotificationPreferences {
+    pub banners: bool,
+    pub sound: bool,
+    pub quiet_focused: bool,
+}
+
+impl Default for NotificationPreferences {
+    fn default() -> Self {
+        Self {
+            banners: true,
+            sound: true,
+            quiet_focused: false,
+        }
+    }
+}
+
+/// Shared notification preferences persisted as JSON under the data directory.
+#[derive(Clone)]
+pub struct NotificationPreferencesHandle {
+    path: PathBuf,
+    preferences: Arc<RwLock<NotificationPreferences>>,
+}
+
+impl NotificationPreferencesHandle {
+    /// Load preferences from `path`, falling back to defaults when the file is missing,
+    /// unreadable or malformed.
+    pub fn load(path: PathBuf) -> Self {
+        let preferences = match std::fs::read_to_string(&path) {
+            Ok(contents) => match serde_json::from_str::<NotificationPreferences>(&contents) {
+                Ok(preferences) => preferences,
+                Err(error) => {
+                    tracing::warn!(
+                        %error,
+                        path = %path.display(),
+                        "desktop notification preferences could not be parsed; using defaults"
+                    );
+                    NotificationPreferences::default()
+                }
+            },
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                NotificationPreferences::default()
+            }
+            Err(error) => {
+                tracing::warn!(
+                    %error,
+                    path = %path.display(),
+                    "desktop notification preferences could not be read; using defaults"
+                );
+                NotificationPreferences::default()
+            }
+        };
+        Self {
+            path,
+            preferences: Arc::new(RwLock::new(preferences)),
+        }
+    }
+
+    /// Current preferences.
+    pub fn get(&self) -> NotificationPreferences {
+        self.preferences
+            .read()
+            .unwrap_or_else(|poison| poison.into_inner())
+            .clone()
+    }
+
+    /// Persist `preferences` and only then update the in-memory copy.
+    pub fn set(
+        &self,
+        preferences: NotificationPreferences,
+    ) -> Result<NotificationPreferences, String> {
+        persist_preferences(&self.path, &preferences)?;
+        *self
+            .preferences
+            .write()
+            .unwrap_or_else(|poison| poison.into_inner()) = preferences.clone();
+        Ok(preferences)
+    }
+}
+
+/// Write preferences atomically through a sibling temp file.
+fn persist_preferences(path: &Path, preferences: &NotificationPreferences) -> Result<(), String> {
+    if let Some(parent) = path.parent() {
+        std::fs::create_dir_all(parent).map_err(|error| {
+            format!(
+                "create notification preferences directory {}: {error}",
+                parent.display()
+            )
+        })?;
+    }
+    let json = serde_json::to_string_pretty(preferences)
+        .map_err(|error| format!("serialize notification preferences: {error}"))?;
+    let temp = path.with_extension("json.tmp");
+    std::fs::write(&temp, format!("{json}\n"))
+        .map_err(|error| format!("write notification preferences {}: {error}", temp.display()))?;
+    if let Err(error) = std::fs::rename(&temp, path) {
+        let _ = std::fs::remove_file(&temp);
+        return Err(format!(
+            "replace notification preferences {}: {error}",
+            path.display()
+        ));
+    }
+    Ok(())
+}
+
+#[tauri::command]
+pub fn get_notification_preferences(
+    state: State<'_, NotificationPreferencesHandle>,
+) -> NotificationPreferences {
+    state.get()
+}
+
+#[tauri::command]
+pub fn set_notification_preferences(
+    state: State<'_, NotificationPreferencesHandle>,
+    preferences: NotificationPreferences,
+) -> Result<NotificationPreferences, String> {
+    state.set(preferences)
+}
 
 /// One notification before project and thread context are resolved.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -41,6 +166,28 @@ struct NotificationDraft {
     turn_id: Option<String>,
 }
 
+/// Apply user preferences to one drafted notification.
+///
+/// Returns `None` when the banner is suppressed, otherwise the draft with sound removed when
+/// sound is disabled.
+fn filter_draft(
+    draft: NotificationDraft,
+    preferences: &NotificationPreferences,
+    focused: bool,
+) -> Option<NotificationDraft> {
+    if !preferences.banners {
+        return None;
+    }
+    if preferences.quiet_focused && focused {
+        return None;
+    }
+    let mut draft = draft;
+    if !preferences.sound {
+        draft.sound = None;
+    }
+    Some(draft)
+}
+
 /// Project and thread labels resolved from the host projection.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 struct ThreadContext {
@@ -49,7 +196,12 @@ struct ThreadContext {
 }
 
 /// Register the notification click handler and start consuming the local host event stream.
-pub fn start<R: Runtime>(app: AppHandle<R>, runtime: RuntimeHandle, storage: Storage) {
+pub fn start<R: Runtime>(
+    app: AppHandle<R>,
+    runtime: RuntimeHandle,
+    storage: Storage,
+    preferences: NotificationPreferencesHandle,
+) {
     let window_app = app.clone();
     if let Err(error) = app.notification().on_action(move |action| {
         if action.action_id() != "tap" {
@@ -76,6 +228,14 @@ pub fn start<R: Runtime>(app: AppHandle<R>, runtime: RuntimeHandle, storage: Sto
                 Err(tokio::sync::broadcast::error::RecvError::Closed) => break,
             };
             let Some(draft) = plan_event(&envelope.event) else {
+                continue;
+            };
+            let current = preferences.get();
+            let focused = app
+                .get_webview_window("main")
+                .and_then(|window| window.is_focused().ok())
+                .unwrap_or(false);
+            let Some(draft) = filter_draft(draft, &current, focused) else {
                 continue;
             };
             if let Some(turn_id) = &draft.turn_id {
@@ -448,5 +608,152 @@ mod tests {
         assert!(is_terminal(TurnStatus::Interrupted));
         assert!(is_terminal(TurnStatus::Cancelled));
         assert!(!is_terminal(TurnStatus::Running));
+    }
+
+    fn draft() -> NotificationDraft {
+        NotificationDraft {
+            title: "Turn failed",
+            detail: "provider_timeout".to_owned(),
+            sound: Some(ALERT_SOUND),
+            thread_id: Some("thread-1".to_owned()),
+            workspace_id: None,
+            turn_id: Some("turn-1".to_owned()),
+        }
+    }
+
+    fn temp_preferences_dir() -> PathBuf {
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|duration| duration.as_nanos())
+            .unwrap_or(0);
+        std::env::temp_dir().join(format!(
+            "braid-notification-preferences-{}-{nanos}",
+            std::process::id()
+        ))
+    }
+
+    #[test]
+    fn preferences_default_to_banners_and_sound_enabled() {
+        assert_eq!(
+            NotificationPreferences::default(),
+            NotificationPreferences {
+                banners: true,
+                sound: true,
+                quiet_focused: false,
+            }
+        );
+    }
+
+    #[test]
+    fn preferences_json_uses_camel_case_and_tolerates_missing_fields() {
+        let preferences = NotificationPreferences {
+            banners: false,
+            sound: false,
+            quiet_focused: true,
+        };
+        let value = serde_json::to_value(&preferences).expect("serialize preferences");
+        assert_eq!(value["banners"], serde_json::json!(false));
+        assert_eq!(value["sound"], serde_json::json!(false));
+        assert_eq!(value["quietFocused"], serde_json::json!(true));
+        assert!(value.get("quiet_focused").is_none());
+        let parsed: NotificationPreferences =
+            serde_json::from_value(value).expect("round-trip preferences");
+        assert_eq!(parsed, preferences);
+
+        let partial: NotificationPreferences =
+            serde_json::from_str(r#"{"sound": false}"#).expect("missing fields default");
+        assert_eq!(
+            partial,
+            NotificationPreferences {
+                banners: true,
+                sound: false,
+                quiet_focused: false,
+            }
+        );
+    }
+
+    #[test]
+    fn preferences_save_and_load_round_trip() {
+        let dir = temp_preferences_dir();
+        let path = dir.join("desktop-preferences.json");
+        let handle = NotificationPreferencesHandle::load(path.clone());
+        assert_eq!(handle.get(), NotificationPreferences::default());
+
+        let updated = NotificationPreferences {
+            banners: false,
+            sound: true,
+            quiet_focused: true,
+        };
+        let saved = handle.set(updated.clone()).expect("persist preferences");
+        assert_eq!(saved, updated);
+        assert_eq!(handle.get(), updated);
+
+        let reloaded = NotificationPreferencesHandle::load(path);
+        assert_eq!(reloaded.get(), updated);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn preferences_malformed_file_falls_back_to_defaults() {
+        let dir = temp_preferences_dir();
+        std::fs::create_dir_all(&dir).expect("create temp dir");
+        let path = dir.join("desktop-preferences.json");
+        std::fs::write(&path, "{not valid json").expect("write malformed file");
+        let handle = NotificationPreferencesHandle::load(path);
+        assert_eq!(handle.get(), NotificationPreferences::default());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn preferences_failed_save_keeps_memory_unchanged() {
+        let dir = temp_preferences_dir();
+        std::fs::create_dir_all(&dir).expect("create temp dir");
+        let blocker = dir.join("blocker");
+        std::fs::write(&blocker, "file").expect("write blocker");
+        let handle = NotificationPreferencesHandle::load(blocker.join("desktop-preferences.json"));
+        let updated = NotificationPreferences {
+            banners: false,
+            sound: false,
+            quiet_focused: true,
+        };
+        assert!(handle.set(updated).is_err());
+        assert_eq!(handle.get(), NotificationPreferences::default());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn banners_disabled_suppresses_notifications() {
+        let preferences = NotificationPreferences {
+            banners: false,
+            sound: true,
+            quiet_focused: false,
+        };
+        assert_eq!(filter_draft(draft(), &preferences, false), None);
+        assert_eq!(filter_draft(draft(), &preferences, true), None);
+    }
+
+    #[test]
+    fn sound_disabled_strips_sound_but_keeps_title_and_detail() {
+        let preferences = NotificationPreferences {
+            banners: true,
+            sound: false,
+            quiet_focused: false,
+        };
+        let filtered = filter_draft(draft(), &preferences, false).expect("banner still shows");
+        assert_eq!(filtered.sound, None);
+        assert_eq!(filtered.title, "Turn failed");
+        assert_eq!(filtered.detail, "provider_timeout");
+    }
+
+    #[test]
+    fn quiet_focused_suppresses_only_while_focused() {
+        let preferences = NotificationPreferences {
+            banners: true,
+            sound: true,
+            quiet_focused: true,
+        };
+        assert_eq!(filter_draft(draft(), &preferences, true), None);
+        let filtered = filter_draft(draft(), &preferences, false).expect("unfocused still shows");
+        assert_eq!(filtered.sound, Some(ALERT_SOUND));
     }
 }

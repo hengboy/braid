@@ -119,6 +119,38 @@ async function openHostPopover(): Promise<void> {
   fireEvent.click(trigger);
 }
 
+/** Dismisses the composer Host popover so a modal Settings can take over. */
+async function closeHostPopover(): Promise<void> {
+  fireEvent.keyDown(document, { key: "Escape", code: "Escape" });
+  await waitFor(() => {
+    const switcher = screen.queryByTestId("host-switcher");
+    expect(switcher === null || switcher.closest("[hidden]") !== null).toBe(
+      true,
+    );
+  });
+}
+
+/** Opens Settings on the Hosts pane, which now owns peer administration. */
+async function openHostsSettings(): Promise<HTMLElement> {
+  fireEvent.click(await screen.findByRole("button", { name: /^settings$/i }));
+  const settings = await screen.findByRole("dialog", { name: "Settings" });
+  fireEvent.click(within(settings).getByRole("button", { name: "Hosts" }));
+  await within(settings).findByRole("heading", { level: 3, name: "Hosts" });
+  return settings;
+}
+
+/** The peer card one display name owns inside the Hosts settings pane. */
+function settingsHostCard(settings: HTMLElement, name: string): HTMLElement {
+  const card = within(settings)
+    .getAllByText(name)
+    .map((node) => node.closest("li"))
+    .find((node): node is HTMLLIElement => node !== null);
+  if (!card) {
+    throw new Error(`no Hosts settings card for ${name}`);
+  }
+  return card;
+}
+
 /** Opens a seeded sidebar row so thread-only wiring becomes reachable. */
 async function openThread(title: string): Promise<void> {
   fireEvent.click(await screen.findByRole("button", { name: title }));
@@ -283,20 +315,12 @@ describe("multi-host and phase 3 workbench", () => {
   it("host_switcher_lists_local_and_remote_hosts_with_status_and_badges", async () => {
     const { HostSwitcher } = await loadHosts();
     const onSelect = vi.fn();
-    const onAdd = vi.fn();
-    const onEdit = vi.fn();
-    const onToggle = vi.fn();
-    const onRemove = vi.fn();
 
     render(
       <HostSwitcher
         hosts={switcherHosts()}
         activeHostId="local-host"
         onSelect={onSelect}
-        onAdd={onAdd}
-        onEdit={onEdit}
-        onToggle={onToggle}
-        onRemove={onRemove}
       />,
     );
 
@@ -318,20 +342,12 @@ describe("multi-host and phase 3 workbench", () => {
     expect(onSelect).toHaveBeenCalled();
     expect(callIdentifies(onSelect.mock.calls[0], "remote-2")).toBe(true);
 
-    fireEvent.click(within(switcher).getByRole("button", { name: /add/i }));
-    expect(onAdd).toHaveBeenCalled();
-
-    for (const [pattern, callback] of [
-      [/edit/i, onEdit],
-      [/toggle|enable|disable/i, onToggle],
-      [/remove|delete/i, onRemove],
-    ] as const) {
-      const buttons = within(switcher).getAllByRole("button", {
-        name: pattern,
-      });
-      fireEvent.click(buttons[1]);
-      expect(callback).toHaveBeenCalled();
-      expect(callIdentifies(callback.mock.calls[0], "remote-2")).toBe(true);
+    // Peer management moved to Settings -> Hosts, so the switcher only
+    // switches and offers no Add/Edit/Disable/Enable/Remove controls.
+    for (const pattern of [/add/i, /edit/i, /disable|enable/i, /remove/i]) {
+      expect(
+        within(switcher).queryByRole("button", { name: pattern }),
+      ).not.toBeInTheDocument();
     }
   });
 
@@ -351,12 +367,32 @@ describe("multi-host and phase 3 workbench", () => {
       />,
     );
 
-    expect(screen.getByText("MacBook Pro")).toBeInTheDocument();
-    expect(screen.getByText("iPhone")).toBeInTheDocument();
-    fireEvent.click(screen.getAllByRole("button", { name: /revoke/i })[1]);
-    expect(onRevoke).toHaveBeenCalledWith("token-2");
+    const settings = screen.getByRole("dialog", { name: "Settings" });
+    fireEvent.click(within(settings).getByRole("button", { name: "Devices" }));
+    expect(
+      within(settings).getByRole("heading", { name: "Paired devices" }),
+    ).toBeInTheDocument();
+    expect(within(settings).getByText("MacBook Pro")).toBeInTheDocument();
+    expect(within(settings).getByText("iPhone")).toBeInTheDocument();
+
+    // Revoking needs the inline confirmation before the callback runs.
     fireEvent.click(
-      screen.getByRole("button", { name: /export diagnostics/i }),
+      within(settings).getByRole("button", { name: "Revoke iPhone" }),
+    );
+    expect(onRevoke).not.toHaveBeenCalled();
+    fireEvent.click(
+      within(settings).getByRole("button", { name: "Revoke device" }),
+    );
+    expect(onRevoke).toHaveBeenCalledWith("token-2");
+
+    fireEvent.click(
+      within(settings).getByRole("button", { name: "About & Diagnostics" }),
+    );
+    expect(
+      within(settings).getByRole("heading", { name: "Support bundle" }),
+    ).toBeInTheDocument();
+    fireEvent.click(
+      within(settings).getByRole("button", { name: /export diagnostics/i }),
     );
     expect(onExportDiagnostics).toHaveBeenCalled();
   });
@@ -491,21 +527,36 @@ describe("multi-host and phase 3 workbench", () => {
     );
 
     fireEvent.click(await screen.findByRole("button", { name: /settings/i }));
-    const settingsDialog = await screen.findByRole("dialog");
+    const settingsDialog = await screen.findByRole("dialog", {
+      name: "Settings",
+    });
+    fireEvent.click(
+      within(settingsDialog).getByRole("button", { name: "Devices" }),
+    );
     expect(
-      within(settingsDialog).getByRole("heading", { name: "Devices" }),
-    ).toBeInTheDocument();
-    expect(
-      within(settingsDialog).getByRole("heading", { name: "Diagnostics" }),
+      within(settingsDialog).getByRole("heading", { name: "Paired devices" }),
     ).toBeInTheDocument();
     expect(await screen.findByText("MacBook Pro")).toBeInTheDocument();
     expect(screen.getByText("iPhone")).toBeInTheDocument();
 
-    fireEvent.click(screen.getAllByRole("button", { name: /revoke/i })[1]);
+    fireEvent.click(
+      within(settingsDialog).getByRole("button", { name: "Revoke iPhone" }),
+    );
+    expect(revokeToken).not.toHaveBeenCalled();
+    fireEvent.click(
+      within(settingsDialog).getByRole("button", { name: "Revoke device" }),
+    );
     await waitFor(() => expect(revokeToken).toHaveBeenCalledWith("token-2"));
 
     fireEvent.click(
-      screen.getByRole("button", { name: /export diagnostics/i }),
+      within(settingsDialog).getByRole("button", {
+        name: "About & Diagnostics",
+      }),
+    );
+    fireEvent.click(
+      within(settingsDialog).getByRole("button", {
+        name: /export diagnostics/i,
+      }),
     );
     await waitFor(() => expect(downloadDiagnostics).toHaveBeenCalled());
   });
@@ -700,12 +751,20 @@ describe("workbench tray publication and action routing", () => {
     act(() => {
       platformHarness.trayListener?.({ kind: "settings" });
     });
+    const traySettings = await screen.findByRole("dialog", {
+      name: "Settings",
+    });
+    fireEvent.click(
+      within(traySettings).getByRole("button", { name: "Devices" }),
+    );
     expect(await screen.findByText("MacBook Pro")).toBeInTheDocument();
     expect(h.listTokens).toHaveBeenCalled();
 
     act(() => {
       platformHarness.trayListener?.({ kind: "add_host" });
     });
+    // Settings syncs to Hosts in place, so the registry dialog mounts in the
+    // same modal tree and stays reachable through accessible queries.
     const addDialog = (await screen.findAllByRole("dialog")).find((node) =>
       within(node).queryByLabelText(/pairing code/i),
     );
@@ -1861,7 +1920,7 @@ function renderAdmin(h: AdminHarness) {
 }
 
 function dialog(): HTMLElement {
-  const found = screen.queryByRole("dialog");
+  const found = screen.queryByRole("dialog", { name: /remote host$/i });
   if (!found) {
     throw new Error("expected an add/edit/remove host dialog to be open");
   }
@@ -1951,15 +2010,12 @@ describe("desktop remote host administration", () => {
     const disabled = within(switcher)
       .getByText("Disabled Peer")
       .closest("li") as HTMLElement;
+    expect(within(disabled).getAllByText(/disabled/i).length).toBeGreaterThan(
+      0,
+    );
     expect(
-      within(disabled).getByRole("button", { name: /edit/i }),
-    ).toBeInTheDocument();
-    expect(
-      within(disabled).getByRole("button", { name: /enable/i }),
-    ).toBeInTheDocument();
-    expect(
-      within(disabled).getByRole("button", { name: /remove/i }),
-    ).toBeInTheDocument();
+      within(disabled).queryByRole("button", { name: /edit|remove|enable/i }),
+    ).toBeNull();
 
     const failed = within(switcher)
       .getByText("Failed Peer")
@@ -1968,22 +2024,36 @@ describe("desktop remote host administration", () => {
       within(failed).getByText(/credential|failed|error/i),
     ).toBeInTheDocument();
     expect(
-      within(failed).getByRole("button", { name: /edit/i }),
-    ).toBeInTheDocument();
-    expect(
-      within(failed).getByRole("button", { name: /disable/i }),
-    ).toBeInTheDocument();
-    expect(
-      within(failed).getByRole("button", { name: /remove/i }),
-    ).toBeInTheDocument();
+      within(failed).queryByRole("button", { name: /edit|remove|enable/i }),
+    ).toBeNull();
+
+    // Settings -> Hosts keeps every peer row actionable, including a disabled
+    // or credential-failed one.
+    await closeHostPopover();
+    const settings = await openHostsSettings();
+    for (const [name, toggle] of [
+      ["Disabled Peer", "Enable"],
+      ["Failed Peer", "Disable"],
+    ] as const) {
+      const card = settingsHostCard(settings, name);
+      expect(
+        within(card).getByRole("button", { name: "Edit" }),
+      ).toBeInTheDocument();
+      expect(
+        within(card).getByRole("button", { name: toggle }),
+      ).toBeInTheDocument();
+      expect(
+        within(card).getByRole("button", { name: "Remove" }),
+      ).toBeInTheDocument();
+    }
   });
 
   it("add_host_with_pairing_code_posts_registry_and_refreshes", async () => {
     const h = createAdminHarness();
     renderAdmin(h);
-    await openHostPopover();
+    const settings = await openHostsSettings();
     fireEvent.click(
-      await screen.findByRole("button", { name: /add remote host|add host/i }),
+      within(settings).getByRole("button", { name: /add remote host/i }),
     );
     const form = dialog();
     fillOptionalField(form, [/display name|name/i], "Paired Peer");
@@ -2002,9 +2072,9 @@ describe("desktop remote host administration", () => {
   it("add_host_with_token_posts_registry_and_refreshes", async () => {
     const h = createAdminHarness();
     renderAdmin(h);
-    await openHostPopover();
+    const settings = await openHostsSettings();
     fireEvent.click(
-      await screen.findByRole("button", { name: /add remote host|add host/i }),
+      within(settings).getByRole("button", { name: /add remote host/i }),
     );
     const form = dialog();
     fillOptionalField(form, [/display name|name/i], "Token Peer");
@@ -2023,9 +2093,14 @@ describe("desktop remote host administration", () => {
   it("same_origin_metadata_edit_patches_without_credential_fields", async () => {
     const h = createAdminHarness();
     renderAdmin(h);
-    await openHostPopover();
+    const settings = await openHostsSettings();
     fireEvent.click(
-      await screen.findByRole("button", { name: /edit same origin peer/i }),
+      within(settingsHostCard(settings, "Same Origin Peer")).getByRole(
+        "button",
+        {
+          name: "Edit",
+        },
+      ),
     );
     const form = dialog();
     fillDialogField(form, [/display name|name/i], "Renamed Peer");
@@ -2051,9 +2126,11 @@ describe("desktop remote host administration", () => {
       ),
     );
     renderAdmin(h);
-    await openHostPopover();
+    const settings = await openHostsSettings();
     fireEvent.click(
-      await screen.findByRole("button", { name: /edit failed peer/i }),
+      within(settingsHostCard(settings, "Failed Peer")).getByRole("button", {
+        name: "Edit",
+      }),
     );
     const form = dialog();
     fillDialogField(form, [/token|pairing code/i], "REPAIR-TOKEN");
@@ -2067,6 +2144,12 @@ describe("desktop remote host administration", () => {
     ).toContain("REPAIR-TOKEN");
     expect(h.refreshHosts).toHaveBeenCalled();
 
+    // The switcher picks up the repaired peer once Settings closes.
+    fireEvent.click(within(settings).getByRole("button", { name: "Done" }));
+    await waitFor(() =>
+      expect(screen.queryByRole("dialog", { name: "Settings" })).toBeNull(),
+    );
+    await openHostPopover();
     const switcher = await screen.findByTestId("host-switcher");
     await waitFor(() =>
       expect(
@@ -2080,9 +2163,12 @@ describe("desktop remote host administration", () => {
   it("cross_origin_base_url_edit_requires_a_credential_and_sends_it", async () => {
     const h = createAdminHarness();
     renderAdmin(h);
-    await openHostPopover();
+    const settings = await openHostsSettings();
     fireEvent.click(
-      await screen.findByRole("button", { name: /edit cross origin peer/i }),
+      within(settingsHostCard(settings, "Cross Origin Peer")).getByRole(
+        "button",
+        { name: "Edit" },
+      ),
     );
     const form = dialog();
     fillOptionalField(form, [/base url|url/i], "https://other.example");
@@ -2094,7 +2180,7 @@ describe("desktop remote host administration", () => {
       ).toBeInTheDocument(),
     );
     expect(httpCalls(h, "PATCH", "/api/hosts/peer-remote")).toHaveLength(0);
-    expect(screen.getByRole("dialog")).toBeInTheDocument();
+    expect(dialog()).toBeInTheDocument();
 
     fillDialogField(form, [/token|pairing code/i], "CROSS-TOKEN");
     submitDialog(form, /save|apply|edit|update/i);
@@ -2110,9 +2196,9 @@ describe("desktop remote host administration", () => {
     const h = createAdminHarness();
     h.setFailure("registry rejected the peer");
     renderAdmin(h);
-    await openHostPopover();
+    const settings = await openHostsSettings();
     fireEvent.click(
-      await screen.findByRole("button", { name: /add remote host|add host/i }),
+      within(settings).getByRole("button", { name: /add remote host/i }),
     );
     const form = dialog();
     fillDialogField(form, [/pairing code/i], "BAD-PAIR");
@@ -2123,15 +2209,17 @@ describe("desktop remote host administration", () => {
         within(dialog()).getByText(/registry rejected the peer/i),
       ).toBeInTheDocument(),
     );
-    expect(screen.getByRole("dialog")).toBeInTheDocument();
+    expect(dialog()).toBeInTheDocument();
   });
 
   it("remove_requires_confirmation_before_deleting_the_peer", async () => {
     const h = createAdminHarness();
     renderAdmin(h);
-    await openHostPopover();
+    const settings = await openHostsSettings();
     fireEvent.click(
-      await screen.findByRole("button", { name: /remove removable peer/i }),
+      within(settingsHostCard(settings, "Removable Peer")).getByRole("button", {
+        name: "Remove",
+      }),
     );
     expect(httpCalls(h, "DELETE", "/api/hosts/peer-remove")).toHaveLength(0);
 
@@ -2552,11 +2640,18 @@ describe("REQ-007 scoped device settings and diagnostics download", () => {
     renderSettingsApp({ "host-a": clientA, "host-b": clientB }, manager);
 
     fireEvent.click(await screen.findByRole("button", { name: /settings/i }));
-    expect(screen.getByRole("dialog")).toBeInTheDocument();
+    const firstSettings = await screen.findByRole("dialog", {
+      name: "Settings",
+    });
+    fireEvent.click(
+      within(firstSettings).getByRole("button", { name: "Devices" }),
+    );
 
     select("host-b");
     fireEvent.click(screen.getByRole("button", { name: /^done$/i }));
     fireEvent.click(screen.getByRole("button", { name: /settings/i }));
+    const settings = await screen.findByRole("dialog", { name: "Settings" });
+    fireEvent.click(within(settings).getByRole("button", { name: "Devices" }));
 
     expect(await screen.findByText("B Active Laptop")).toBeInTheDocument();
     expect(screen.getByText("B Revoked Phone")).toBeInTheDocument();
@@ -2591,6 +2686,8 @@ describe("REQ-007 scoped device settings and diagnostics download", () => {
     renderSettingsApp({ "host-a": client });
 
     fireEvent.click(await screen.findByRole("button", { name: /settings/i }));
+    const settings = await screen.findByRole("dialog", { name: "Settings" });
+    fireEvent.click(within(settings).getByRole("button", { name: "Devices" }));
     expect(await screen.findByText("Active Laptop")).toBeInTheDocument();
 
     const revokedButton = screen.getByRole("button", {
@@ -2603,6 +2700,10 @@ describe("REQ-007 scoped device settings and diagnostics download", () => {
     expect(activeButton).toBeEnabled();
 
     fireEvent.click(activeButton);
+    expect(revokeToken).not.toHaveBeenCalled();
+    fireEvent.click(
+      within(settings).getByRole("button", { name: "Revoke device" }),
+    );
     await waitFor(() => expect(revokeToken).toHaveBeenCalledWith("act-1"));
     await waitFor(() => expect(listTokens).toHaveBeenCalledTimes(2));
     expect(screen.getByText("Revoked")).toBeInTheDocument();
@@ -2625,18 +2726,25 @@ describe("REQ-007 scoped device settings and diagnostics download", () => {
     renderSettingsApp({ "host-a": client });
 
     fireEvent.click(await screen.findByRole("button", { name: /settings/i }));
+    const dialog = await screen.findByRole("dialog", { name: "Settings" });
+    fireEvent.click(within(dialog).getByRole("button", { name: "Devices" }));
     expect(await screen.findByText("Active Laptop")).toBeInTheDocument();
-    const dialog = screen.getByRole("dialog");
 
     revokeToken.mockRejectedValueOnce(new Error("revoke exploded"));
     fireEvent.click(
       within(dialog).getByRole("button", { name: /revoke active laptop/i }),
+    );
+    fireEvent.click(
+      within(dialog).getByRole("button", { name: "Revoke device" }),
     );
     expect(
       await within(dialog).findByText("revoke exploded"),
     ).toBeInTheDocument();
 
     downloadDiagnostics.mockRejectedValueOnce(new Error("export exploded"));
+    fireEvent.click(
+      within(dialog).getByRole("button", { name: "About & Diagnostics" }),
+    );
     fireEvent.click(
       within(dialog).getByRole("button", { name: /export diagnostics/i }),
     );
@@ -2646,8 +2754,12 @@ describe("REQ-007 scoped device settings and diagnostics download", () => {
 
     listTokens.mockRejectedValueOnce(new Error("load exploded"));
     revokeToken.mockResolvedValueOnce(undefined);
+    fireEvent.click(within(dialog).getByRole("button", { name: "Devices" }));
     fireEvent.click(
       within(dialog).getByRole("button", { name: /revoke active laptop/i }),
+    );
+    fireEvent.click(
+      within(dialog).getByRole("button", { name: "Revoke device" }),
     );
     expect(
       await within(dialog).findByText("load exploded"),
@@ -2665,7 +2777,10 @@ describe("REQ-007 scoped device settings and diagnostics download", () => {
     renderSettingsApp({ "host-a": client });
 
     fireEvent.click(await screen.findByRole("button", { name: /settings/i }));
-    const dialog = screen.getByRole("dialog");
+    const dialog = await screen.findByRole("dialog", { name: "Settings" });
+    fireEvent.click(
+      within(dialog).getByRole("button", { name: "About & Diagnostics" }),
+    );
 
     const events: string[] = [];
     const revoke = vi.spyOn(URL, "revokeObjectURL").mockImplementation(() => {
@@ -2712,6 +2827,7 @@ describe("settings project policy", () => {
     open: boolean;
     hostId?: string;
     projects?: Project[];
+    initialCategory?: "projects";
     onToggleAutoWorktree?: (
       projectId: string,
       enabled: boolean,
@@ -2727,6 +2843,7 @@ describe("settings project policy", () => {
     const props: ProjectPolicyDialogProps = {
       open: true,
       hostId: "host-a",
+      initialCategory: "projects",
       projects: [
         { ...trayProject("proj-a", "Project A"), auto_worktree: false },
         { ...trayProject("proj-b", "Project B"), auto_worktree: true },
@@ -2744,7 +2861,7 @@ describe("settings project policy", () => {
     const { dialog } = await renderProjectSettings({ onToggleAutoWorktree });
 
     expect(
-      within(dialog).getByRole("heading", { name: /projects/i }),
+      within(dialog).getByRole("heading", { level: 2, name: /projects/i }),
     ).toBeInTheDocument();
     const a = within(dialog).getByRole("checkbox", {
       name: /project a/i,

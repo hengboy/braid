@@ -1,6 +1,16 @@
 export {
+  AboutSettingsPanel,
+  type AboutSettingsPanelProps,
+} from "./AboutSettings";
+export {
+  ComposerSettingsPanel,
+  type ComposerSettingsPanelProps,
+} from "./ComposerSettings";
+export { DesktopUpdateCard } from "./DesktopUpdate";
+export {
   HostSettingsDialog,
   type HostSettingsDialogProps,
+  type SettingsCategory,
 } from "./HostSettingsDialog";
 export {
   type HostConnectionStatus,
@@ -8,6 +18,11 @@ export {
   type HostSwitcherHost,
   type HostSwitcherProps,
 } from "./HostSwitcher";
+export {
+  HostsSettingsPanel,
+  type HostsSettingsPanelProps,
+} from "./HostsSettings";
+export { NotificationsSettingsPanel } from "./NotificationsSettings";
 export {
   RemoteHostDialog,
   type RemoteHostDialogMode,

@@ -585,21 +585,51 @@ export async function closeReview(page) {
   }
 }
 
-/** Opens Host settings and returns the dialog. */
+/**
+ * Opens Settings and returns the dialog. Settings opens on Appearance, and a
+ * dialog that is already open is reused instead of clicking the covered gear.
+ */
 export async function openSettings(page) {
-  await page.getByRole("button", { name: "Settings" }).click();
   const dialog = page.getByRole("dialog", { name: "Settings" });
+  if (!(await dialog.isVisible().catch(() => false))) {
+    await page.getByRole("button", { name: "Settings" }).click();
+  }
   await dialog.waitFor({ state: "visible", timeout: DEFAULT_TIMEOUT });
   return dialog;
 }
 
-/** Sets one project's auto-worktree policy through the Settings dialog. */
-export async function setAutoWorktree(page, projectName, enabled) {
+/**
+ * Opens Settings on one left-nav category, whose button label is the category
+ * name, and returns the dialog once that entry reports `aria-current="page"`.
+ */
+export async function openSettingsCategory(page, label) {
   const dialog = await openSettings(page);
+  const nav = dialog.getByRole("navigation", { name: "Settings categories" });
+  const entry = nav.getByRole("button", { name: label, exact: true });
+  await entry.waitFor({ state: "visible", timeout: DEFAULT_TIMEOUT });
+  await entry.click();
+  await nav
+    .locator('button[aria-current="page"]')
+    .filter({ hasText: label })
+    .waitFor({ state: "visible", timeout: DEFAULT_TIMEOUT });
+  return dialog;
+}
+
+/**
+ * Sets one project's auto-worktree policy through the Settings dialog.
+ *
+ * The row renders the checkbox as a visually hidden input under a switch
+ * graphic, so the click goes to its wrapping label, which is what an operator
+ * presses.
+ */
+export async function setAutoWorktree(page, projectName, enabled) {
+  const dialog = await openSettingsCategory(page, "Projects");
   const label = `Auto worktree for ${projectName}`;
   const checkbox = dialog.getByRole("checkbox", { name: label, exact: true });
   await checkbox.waitFor({ state: "visible", timeout: DEFAULT_TIMEOUT });
-  if ((await checkbox.isChecked()) !== enabled) await checkbox.click();
+  if ((await checkbox.isChecked()) !== enabled) {
+    await checkbox.locator("xpath=..").click();
+  }
   await dialog.getByRole("button", { name: "Done" }).click();
   await dialog.waitFor({ state: "hidden", timeout: DEFAULT_TIMEOUT });
 }

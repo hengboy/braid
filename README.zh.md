@@ -38,7 +38,8 @@ Braid 已跑通完整的本地闭环：注册项目、创建线程、提交消�
 状态、工作区文件预览、多字段问题、父流子代理、工作树初始化、压缩与模型切换分隔线，以及带守卫的
 对话分叉。侧边栏是一份按项目分组的列表，归档区固定在页脚上方，支持持久置顶与归档、有界的标题与
 消息搜索、用量 / 拉取请求 / 议题工具页、临时撤销与撰写器引用；侧边栏只暴露受支持的 provider CLI
-更新，不暴露 Braid 自身的应用更新检查、下载安装或重启控件。数据库 schema 除迁移 `0009` 删除已下线的稍后提醒列
+更新，Braid 自身的应用更新检查、下载安装与重启控件只出现在桌面端的设置 → About & Diagnostics 中。
+数据库 schema 除迁移 `0009` 删除已下线的稍后提醒列
 之外保持追加式，因此未早于该迁移的旧构建仍能读取自己的行。
 
 ## 仓库结构
@@ -146,8 +147,8 @@ WAL 模式、来自 `braid_core::now_ms` 的毫秒时间戳与 UUIDv7 标识，�
 - `braid-core` 只依赖线协议 crate：不依赖适配器、不依赖传输层、不依赖桌面外壳。
 - `braid-adapters` 可以调用 `braid-core` 的 Ports，但从不打开数据库。
 - `braid-server` 可以读取核心 API，但不持有自己的持久状态。
-- `src-tauri` 只保留四组 IPC（端点、目录与编辑器、窗口控制、托盘徽标与状态菜单）；业务逻辑留在
-  HTTP 与 WebSocket 接口之后，因此对等宿主管理不增加原生命令。
+- `src-tauri` 只保留原生 IPC 组（端点、目录与编辑器、窗口控制、托盘徽标与状态菜单、审批浮层、
+  通知偏好）；业务逻辑留在 HTTP 与 WebSocket 接口之后，因此对等宿主管理不增加原生命令。
 - `packages/client-runtime` 按宿主 id 保持互相隔离的状态，不导入 React 与任何 Tauri 包，也绝不把
   宿主令牌写入浏览器存储。
 
@@ -445,7 +446,7 @@ cargo tauri build                                # 需要 Tauri CLI
 - **Approvals** 显示跨宿主的待决总数与每个宿主的数量；**Open Inbox** 在不切换宿主的前提下打开聚合
   收件箱。
 - **Hosts** 用勾选标记当前活动宿主，凭据兑换失败的对等宿主保持列出但不可选，并提供 **Add Remote
-  Host…**。
+  Host…**，它会打开位于 Hosts 分组的设置并同时打开添加远程宿主对话框。
 - **Recent Threads** 至多列出活动宿主各项目中的八个会话，通过追加式
   `GET /api/recent-threads?limit=<n>` 路由读取（默认 8，钳制在 `1..=20`）。早于该路由的对等宿主显示
   空分区，而不是报错。
@@ -464,8 +465,9 @@ cargo tauri build                                # 需要 Tauri CLI
   显示的 `New Thread` 工具栏按钮返回 No Project 草稿。宿主状态与切换位于撰写器上下文栏的
   `Switch host: <显示名>` 触发器，桌面模式下它打开
   向上锚定的宿主切换面板，浏览器模式则以静态文本显示宿主名与就绪状态点，独立调用的撰写器仍保留旧的
-  Host 列表框。启动、点击 `New Thread` 以及没有显式会话跳转的宿主切换都会落到 No Project 草稿，不会
-  自动选中历史会话；显式点击会话行仍会打开该会话。
+  Host 列表框。该面板只列出宿主并在其间切换；添加、编辑、启用或移除远程对等宿主属于设置 → Hosts，且
+  只在桌面端可用，因此浏览器构建在那里只显示当前活动宿主的描述。启动、点击 `New Thread` 以及没有显式
+  会话跳转的宿主切换都会落到 No Project 草稿，不会自动选中历史会话；显式点击会话行仍会打开该会话。
 - **草稿撰写器。** Host、Project 与 Branch 显示在初始草稿与零轮次空会话中；草稿会自动命名目标项目
   主检出当前所在的分支，宿主在列出工作区时从 Git 刷新该分支。有内容或运行中的会话详情会隐藏
   Host、Project 与 Branch 控件，改为在会话上下文卡片中显示所绑定的检出：共享检出只显示分支名，
@@ -516,21 +518,32 @@ cargo tauri build                                # 需要 Tauri CLI
   `supports_pr_sync` 与 `supports_issue_sync` 为门控；缺少对应能力位的旧对等宿主隐藏该入口，而缺失或
   未登录的 `gh`、非 GitHub 远端或超时都会显示明确的不可用状态，而不是页面失败。页脚把 Settings、
   Pull requests、Issues 与 Usage 组成左对齐的纯图标按钮组，每个按钮都有无障碍名称与匹配的 title，
-  右半部分暂时留白；审批入口保留在撰写器的主机切换器与命令面板中。
+  右半部分暂时留白；审批入口保留在撰写器的主机切换器与命令面板中。Settings 是两栏对话框，左栏按
+  顺序列出九个分组 —— Appearance、Composer、Shortcuts、Notifications、Projects、Providers、Hosts、
+  Devices 与 About & Diagnostics —— 右栏按需呈现：主题与 Seasonal Effects 开关、新草稿的撰写器默认值
+  与收藏模型、键盘快捷键、桌面通知偏好、按项目的 Auto worktree、provider 更新、远程宿主管理、带行内
+  撤销确认的已配对设备，以及宿主身份、桌面更新与诊断；Notifications 与 Hosts 分组在浏览器构建中显示
+  桌面端专属提示。
 - **Provider 维护。** 只有编译内置的描述符可以执行：`codex update`、`claude update` 与
   `opencode upgrade`。客户端看到确切的命令，并只能通过确认其摘要来启动；一个宿主级槽位串行执行，
   任务上限十五分钟并保留 16 KiB 输出尾部，只有更新后的健康探测达到至少期望的最新版本才报告成功。
   ACP 智能体与 Claude Agent SDK 桥接没有描述符，报告不支持。
 - **桌面更新。** 桌面外壳仍注册 Tauri updater 与 process 插件，授予 `updater:default` 与
   `process:allow-restart`，并通过 `desktop_environment` 报告操作系统、架构与 Apple Silicon 硬件标志。
-  侧边栏只呈现 provider 更新：braid 自身的应用更新检查、下载安装与重新启动控件不再暴露。设置 →
-  Providers 显示版本、状态、命令确认、任务输出与不支持的行；浏览器构建从不渲染更新控件。
+  Braid 自身的应用更新检查、下载安装与重启控件只在桌面端的设置 → About & Diagnostics 中呈现，
+  浏览器构建不渲染它们。设置 → Providers 显示 provider 的版本、状态、命令确认、任务输出与不支持的行。
 
 ## 桌面通知
 
-桌面外壳会为本地内嵌 Host 发送系统原生通知：工具审批、结构化提问、Quick Action 审批、登录失效
-以及轮次的终态。横幅包含“动作 + 项目 + 会话 + 具体对象”，但不包含 Host 显示名。完成、中断和
-取消的轮次静音；需要处理的阻塞事件和失败会响铃。点击横幅会显示并聚焦 Braid 窗口。macOS 首次启动时会请求通知权限。
+桌面外壳会为本地内嵌 Host 发送系统原生通知：登录失效与轮次的终态。横幅包含“动作 + 项目 + 会话 +
+具体对象”，但不包含 Host 显示名。审批与结构化提问留在菜单栏审批浮层中，不发送横幅。完成、中断和
+取消的轮次发出静音横幅；登录失效与失败的轮次会响铃。点击横幅会显示并聚焦 Braid 窗口。macOS 首次启动时会请求通知权限。
+
+设置 → Notifications 编辑持久化偏好 —— 横幅、提示音与“Braid 聚焦时静默”—— 保存在
+`<data_dir>/desktop-preferences.json`（默认横幅开、提示音开、聚焦时静默关），并通过
+`get_notification_preferences` 与 `set_notification_preferences` 命令读写；浏览器构建改为显示桌面端
+专属提示。关闭横幅会抑制所有原生通知，关闭提示音会保留横幅但去掉声音，聚焦时静默只在主窗口聚焦期间
+抑制横幅。
 
 通知只针对本地 Host。远程无头 Host 不会在桌面机器上弹横幅；无头自动化仍应使用 Host 级 Hook。
 
@@ -665,7 +678,7 @@ bash scripts/verify-protocol-ts.sh             # 检查漂移并做类型检查
 （`HotBufferLimits`），改动其中任何一个都是对宿主最坏轮次的决策，而不是局部微调。
 
 **传输层不持有状态。** `braid-server` 可以翻译与校验，但不可以持久化。同一条边界也把业务逻辑挡在
-四组桌面 IPC 命令之外。
+原生桌面 IPC 命令之外。
 
 **Escape 关闭只有一个归属。** 非模态界面通过 `src/components/ui/escape-layer.ts` 的 `useEscapeDismiss`
 注册；绝不再添加自行处理 `Escape` 的 `document` 或 `window` keydown 监听。共享层只关闭最后注册的表面，
@@ -709,9 +722,9 @@ bash scripts/verify-protocol-ts.sh             # 检查漂移并做类型检查
 - provider 探测有 4 秒启动预算；超时的探测转入后台继续，宿主描述会在之后刷新。
 - provider 更新会对全局安装的 CLI 执行真实的编译内置命令，只报告结果、绝不回滚；ACP 智能体与 Claude
   Agent SDK 桥接没有更新描述符，保持不支持。
-- 已签名的桌面更新路径仍注册在桌面外壳中，但没有任何界面使用应用更新检查或安装流程；发布端点与
-  签名密钥仍是构建期输入，形态见文档化的 `src-tauri/tauri.updater.example.json`，CI 也仍不覆盖真实的
-  签名下载。
+- 已签名的桌面更新路径只在桌面端的设置 → About & Diagnostics 中呈现，由那里检查、安装并重启签名构建；
+  浏览器构建隐藏该界面。发布端点与签名密钥仍是构建期输入，形态见文档化的
+  `src-tauri/tauri.updater.example.json`，CI 也仍不覆盖真实的签名下载。
 - 侧边栏搜索是对标题与已持久化轮次文本的有界 `LIKE` 读取（至多 50 行），不是全文搜索。用量最多覆盖
   最近 365 天。拉取请求与议题页需要已登录的 `gh` 与 GitHub 远端，否则显示明确的不可用状态。
 - 崩溃恢复保留未完成轮次已持久化的消息、附件与 provider 会话：轮次先在监听器绑定前变为

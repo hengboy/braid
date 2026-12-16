@@ -8,6 +8,7 @@ export type {
   AppUpdateProgress,
   DesktopEnvironment,
   LocalHostEndpoint,
+  NotificationPreferences,
   Platform,
   PlatformMode,
   TrayAction,

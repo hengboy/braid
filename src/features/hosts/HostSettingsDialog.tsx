@@ -1,19 +1,62 @@
 import type {
+  ComposerDefaultPreferences,
+  FavoriteModelPreference,
+} from "@braid/client-runtime";
+import type {
   AuthTokenInfo,
+  HostDescriptor,
   Project,
   ProviderSummary,
   ProviderUpdateCheck,
   UpdateJob,
 } from "@braid/protocol-ts";
-import { type LucideIcon, Monitor, Moon, Snowflake, Sun } from "lucide-react";
-import { useCallback, useEffect, useRef, useState } from "react";
+import {
+  Bell,
+  Folder,
+  Info,
+  Keyboard,
+  type LucideIcon,
+  Monitor,
+  Moon,
+  Package,
+  Palette,
+  Server,
+  SlidersHorizontal,
+  Snowflake,
+  Sun,
+  X,
+} from "lucide-react";
+import {
+  type ReactElement,
+  useCallback,
+  useEffect,
+  useRef,
+  useState,
+} from "react";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import { Dialog } from "@/components/ui/dialog";
 import { failureOr } from "@/lib/errors";
 import type { ThemePreference } from "@/lib/theme";
+import { cn } from "@/lib/utils";
+import { AboutSettingsPanel } from "./AboutSettings";
+import { ComposerSettingsPanel } from "./ComposerSettings";
+import type { HostSwitcherHost } from "./HostSwitcher";
+import { HostsSettingsPanel } from "./HostsSettings";
+import { NotificationsSettingsPanel } from "./NotificationsSettings";
 import { ProviderSettingsPanel } from "./ProviderSettingsPanel";
 import { ShortcutSettings } from "./ShortcutSettings";
+
+export type SettingsCategory =
+  | "appearance"
+  | "composer"
+  | "shortcuts"
+  | "notifications"
+  | "projects"
+  | "providers"
+  | "hosts"
+  | "devices"
+  | "about";
 
 export type HostSettingsDialogProps = {
   open: boolean;
@@ -66,9 +109,87 @@ export type HostSettingsDialogProps = {
   seasonalEffects?: boolean;
   /** Applies the seasonal composer effect switch. */
   onSeasonalEffectsChange?: (enabled: boolean) => void;
+  /** Category shown when the dialog first mounts. */
+  initialCategory?: SettingsCategory;
+  /** Active host descriptor used by Hosts and About panes. */
+  descriptor?: HostDescriptor | null;
+  composerDefaults?: ComposerDefaultPreferences;
+  onComposerDefaultsChange?: (defaults: ComposerDefaultPreferences) => void;
+  favoriteModels?: FavoriteModelPreference[];
+  onToggleFavoriteModel?: (providerId: string, modelId: string) => void;
+  hosts?: HostSwitcherHost[];
+  activeHostId?: string;
+  onAddHost?: () => void;
+  onEditHost?: (hostId: string) => void;
+  onToggleHost?: (hostId: string, enabled: boolean) => void;
+  onRemoveHost?: (hostId: string) => void;
 };
 
-/** Appearance choices in display order, each with its decorative icon. */
+type SettingsCategoryDefinition = {
+  id: SettingsCategory;
+  label: string;
+  description: string;
+  icon: LucideIcon;
+};
+
+const SETTINGS_CATEGORIES: readonly SettingsCategoryDefinition[] = [
+  {
+    id: "appearance",
+    label: "Appearance",
+    description: "Theme and composer effects.",
+    icon: Palette,
+  },
+  {
+    id: "composer",
+    label: "Composer",
+    description: "Defaults for new drafts and favorite models.",
+    icon: SlidersHorizontal,
+  },
+  {
+    id: "shortcuts",
+    label: "Shortcuts",
+    description: "Keyboard chords for the workbench.",
+    icon: Keyboard,
+  },
+  {
+    id: "notifications",
+    label: "Notifications",
+    description: "Desktop banners and sounds for the local host.",
+    icon: Bell,
+  },
+  {
+    id: "projects",
+    label: "Projects",
+    description: "Defaults applied when a thread starts in each project.",
+    icon: Folder,
+  },
+  {
+    id: "providers",
+    label: "Providers",
+    description: "Agent providers installed on this host.",
+    icon: Package,
+  },
+  {
+    id: "hosts",
+    label: "Hosts",
+    description: "This host and the remote hosts registered on this device.",
+    icon: Server,
+  },
+  {
+    id: "devices",
+    label: "Devices",
+    description:
+      "Devices that can open this host. Revoking one forces it to pair again.",
+    icon: Monitor,
+  },
+  {
+    id: "about",
+    label: "About & Diagnostics",
+    description: "Version, desktop updates and a redacted support bundle.",
+    icon: Info,
+  },
+];
+
 const APPEARANCE_OPTIONS: readonly {
   value: ThemePreference;
   label: string;
@@ -79,15 +200,8 @@ const APPEARANCE_OPTIONS: readonly {
   { value: "dark", label: "Dark", icon: Moon },
 ];
 
-/** Human-readable text for a failed device or diagnostics request. */
-/** Grace period before a finished download releases its object URL. */
 const DOWNLOAD_URL_RELEASE_MS = 250;
 
-/**
- * Saves a host artifact through an object URL. The anchor is attached while the
- * click runs so the browser treats it as a user gesture, and the URL is released
- * after a short delay because revoking it immediately can abort the download.
- */
 function saveDownload(blob: Blob, filename: string): void {
   if (typeof URL === "undefined" || typeof URL.createObjectURL !== "function") {
     return;
@@ -106,12 +220,43 @@ function saveDownload(blob: Blob, filename: string): void {
   }, DOWNLOAD_URL_RELEASE_MS);
 }
 
-/**
- * Host settings surfaced in the desktop shell: paired devices with one-click
- * revocation and a redacted diagnostics export. Every request belongs to the
- * active host, so a host switch clears the list and a late answer for the
- * previous host can never overwrite it.
- */
+function ThemePreview({
+  preference,
+}: {
+  preference: ThemePreference;
+}): ReactElement {
+  const frame =
+    preference === "system"
+      ? "bg-surface-muted"
+      : preference === "light"
+        ? "bg-surface-raised"
+        : "bg-background";
+  const pane = preference === "dark" ? "bg-surface" : "bg-surface-raised";
+  return (
+    <span
+      aria-hidden="true"
+      className={cn(
+        "flex h-16 w-full overflow-hidden rounded-sm border border-border p-1.5",
+        frame,
+      )}
+    >
+      <span
+        className={cn(
+          "flex flex-1 flex-col gap-1 rounded-sm border border-border p-1",
+          pane,
+        )}
+      >
+        <span className="flex items-center gap-1">
+          <span className="size-1.5 rounded-full bg-accent" />
+          <span className="h-1 w-1/2 rounded-full bg-muted-foreground/40" />
+        </span>
+        <span className="h-1 w-3/4 rounded-full bg-muted-foreground/25" />
+        <span className="h-1 w-2/3 rounded-full bg-muted-foreground/25" />
+      </span>
+    </span>
+  );
+}
+
 export function HostSettingsDialog({
   open,
   tokens,
@@ -140,13 +285,36 @@ export function HostSettingsDialog({
   onChangeNewThreadShortcut,
   seasonalEffects = true,
   onSeasonalEffectsChange,
+  initialCategory,
+  descriptor,
+  composerDefaults,
+  onComposerDefaultsChange,
+  favoriteModels,
+  onToggleFavoriteModel,
+  hosts,
+  activeHostId,
+  onAddHost,
+  onEditHost,
+  onToggleHost,
+  onRemoveHost,
 }: HostSettingsDialogProps) {
+  const [category, setCategory] = useState<SettingsCategory>(
+    initialCategory ?? "appearance",
+  );
+  useEffect(() => {
+    if (initialCategory !== undefined) {
+      setCategory(initialCategory);
+    }
+  }, [initialCategory]);
   const [loaded, setLoaded] = useState<AuthTokenInfo[] | null>(null);
   const [loading, setLoading] = useState(false);
   const [loadError, setLoadError] = useState<string | null>(null);
   const [revokeError, setRevokeError] = useState<string | null>(null);
   const [exportError, setExportError] = useState<string | null>(null);
   const [revokingId, setRevokingId] = useState<string | null>(null);
+  const [confirmingTokenId, setConfirmingTokenId] = useState<string | null>(
+    null,
+  );
   const [exporting, setExporting] = useState(false);
   const [updatingProjects, setUpdatingProjects] = useState<
     Record<string, true>
@@ -154,11 +322,9 @@ export function HostSettingsDialog({
   const [projectErrors, setProjectErrors] = useState<Record<string, string>>(
     {},
   );
-  // Each request carries a sequence number; only the newest one may write, so
-  // an answer for a superseded host or a closed dialog is discarded.
   const sequence = useRef(0);
   const projectCards = useRef(new Map<string, HTMLLIElement>());
-  // Callbacks are read through a ref so their identity never re-triggers a load.
+  const scrollContainer = useRef<HTMLDivElement | null>(null);
   const latest = useRef({ loadTokens, downloadDiagnostics });
   useEffect(() => {
     latest.current = { loadTokens, downloadDiagnostics };
@@ -196,6 +362,7 @@ export function HostSettingsDialog({
     setLoadError(null);
     setRevokeError(null);
     setExportError(null);
+    setConfirmingTokenId(null);
     setUpdatingProjects({});
     setProjectErrors({});
   }, [hostId]);
@@ -210,17 +377,38 @@ export function HostSettingsDialog({
     };
   }, [open, hostId, reload]);
 
-  // The dialog's own open-focus pass runs in the same commit, so the project
-  // card claims focus on the next frame to win over the popup itself.
+  useEffect(() => {
+    if (!open) {
+      setConfirmingTokenId(null);
+    }
+  }, [open]);
+
+  useEffect(() => {
+    const element = scrollContainer.current;
+    if (element) {
+      element.scrollTop = 0;
+    }
+  }, [category]);
+
   useEffect(() => {
     if (!open || !focusedProjectId) {
       return;
     }
+    // A project-row entry point opens Settings on the Projects pane, so the
+    // chosen card exists by the time the next frame runs.
+    setCategory("projects");
+    // The dialog's own open-focus pass runs in the same commit, so the project
+    // card claims focus on the next frame to win over the popup itself.
     const frame = requestAnimationFrame(() => {
       projectCards.current.get(focusedProjectId)?.focus();
     });
     return () => cancelAnimationFrame(frame);
   }, [open, focusedProjectId]);
+
+  const requestClose = () => {
+    setConfirmingTokenId(null);
+    onClose?.();
+  };
 
   const revoke = async (tokenId: string) => {
     if (revokingId) {
@@ -233,9 +421,11 @@ export function HostSettingsDialog({
     } catch (error) {
       setRevokeError(failureOr(error, ""));
       setRevokingId(null);
+      setConfirmingTokenId(null);
       return;
     }
     setRevokingId(null);
+    setConfirmingTokenId(null);
     await reload();
   };
 
@@ -295,115 +485,298 @@ export function HostSettingsDialog({
   const devices = loaded ?? tokens ?? [];
   const activeDevices = devices.filter((token) => token.revoked_at === null);
   const revokedDevices = devices.filter((token) => token.revoked_at !== null);
+  const activeCategory =
+    SETTINGS_CATEGORIES.find((entry) => entry.id === category) ??
+    SETTINGS_CATEGORIES[0];
+  const categoryCounts: Partial<Record<SettingsCategory, number>> = {
+    projects: projects.length,
+    providers: availableProviders?.length ?? 0,
+    hosts: hosts?.length ?? 0,
+    devices: activeDevices.length,
+  };
 
   // One row shape serves both groups. A revoked row names its removal date so
   // the row stays self-explanatory under the revoked section heading.
   const deviceRow = (token: AuthTokenInfo) => {
     const revokedAt = token.revoked_at;
+    const confirming = confirmingTokenId === token.token_id;
     return (
       <li
         key={token.token_id}
-        className="flex items-center justify-between gap-2 rounded-md border border-border p-2"
+        className="flex flex-col gap-2 rounded-md border border-border bg-surface p-2"
       >
-        <div className="flex min-w-0 flex-col">
-          <span className="truncate text-sm font-medium text-foreground">
-            {token.device_name}
-          </span>
-          <span className="text-xs text-muted-foreground">
-            {revokedAt === null
-              ? "Active"
-              : `Revoked ${new Date(revokedAt).toLocaleDateString()}`}
-          </span>
+        <div className="flex items-center justify-between gap-2">
+          <div className="flex min-w-0 flex-col">
+            <span className="truncate text-sm font-medium text-foreground">
+              {token.device_name}
+            </span>
+            <span className="text-xs text-muted-foreground">
+              {revokedAt === null
+                ? "Active"
+                : `Revoked ${new Date(revokedAt).toLocaleDateString()}`}
+            </span>
+          </div>
+          {confirming ? null : (
+            <Button
+              size="sm"
+              variant="ghost"
+              className="text-danger hover:bg-danger-surface hover:text-danger"
+              aria-label={`Revoke ${token.device_name}`}
+              disabled={revokedAt !== null || revokingId === token.token_id}
+              onClick={() => setConfirmingTokenId(token.token_id)}
+            >
+              Revoke
+            </Button>
+          )}
         </div>
-        <Button
-          size="sm"
-          variant="danger"
-          aria-label={`Revoke ${token.device_name}`}
-          disabled={revokedAt !== null || revokingId === token.token_id}
-          onClick={() => void revoke(token.token_id)}
-        >
-          Revoke
-        </Button>
+        {confirming ? (
+          <div className="flex flex-col gap-2 border-t border-border pt-2">
+            <p className="text-xs text-muted-foreground">
+              Revoke “{token.device_name}”? It will need to pair again.
+            </p>
+            <div className="flex justify-end gap-2">
+              <Button
+                size="sm"
+                variant="ghost"
+                onClick={() => setConfirmingTokenId(null)}
+              >
+                Cancel
+              </Button>
+              <Button
+                size="sm"
+                variant="danger"
+                disabled={revokingId === token.token_id}
+                onClick={() => void revoke(token.token_id)}
+              >
+                Revoke device
+              </Button>
+            </div>
+          </div>
+        ) : null}
       </li>
     );
   };
 
-  return (
-    <Dialog
-      open={open}
-      onOpenChange={(next) => {
-        if (!next) {
-          onClose?.();
-        }
-      }}
-      title="Settings"
-      description="Projects, paired devices and host diagnostics."
-      className="w-[640px] max-w-[92vw] max-h-[85vh] overflow-y-auto"
-    >
-      <div className="flex flex-col gap-4">
-        <section className="flex flex-col gap-2">
-          <h3 className="text-xs font-semibold tracking-wide text-foreground uppercase">
-            Appearance
-          </h3>
-          <div
-            role="toolbar"
-            aria-label="Appearance"
-            className="grid grid-cols-3 gap-1 rounded-md border border-border bg-surface p-1"
-          >
-            {APPEARANCE_OPTIONS.map(({ value, label, icon: Icon }) => (
-              <button
-                key={value}
-                type="button"
-                aria-pressed={themePreference === value}
-                aria-label={label}
-                className="inline-flex items-center justify-center gap-1.5 rounded-sm border border-transparent px-2 py-1.5 text-xs font-medium text-muted-foreground transition-colors hover:bg-surface-muted hover:text-foreground focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-focus aria-pressed:border-border aria-pressed:bg-surface-raised aria-pressed:text-foreground aria-pressed:shadow-sm"
-                onClick={() => onThemePreferenceChange?.(value)}
+  const renderCategory = () => {
+    switch (category) {
+      case "appearance":
+        return (
+          <div className="flex flex-col gap-5">
+            <section className="flex flex-col gap-2">
+              <h3 className="text-xs font-semibold tracking-wide text-foreground uppercase">
+                Theme
+              </h3>
+              <div
+                role="toolbar"
+                aria-label="Appearance"
+                className="grid grid-cols-3 gap-2"
               >
-                <Icon className="size-3.5" aria-hidden="true" />
-                {label}
-              </button>
-            ))}
-          </div>
-          <p className="text-[0.65rem] text-muted-foreground">
-            System follows your computer's appearance setting.
-          </p>
-          {onSeasonalEffectsChange ? (
-            <div className="flex items-center justify-between gap-3 rounded-md border border-border p-2">
-              <div className="flex min-w-0 items-start gap-2">
-                <Snowflake
-                  aria-hidden="true"
-                  className="mt-0.5 size-3.5 shrink-0 text-muted-foreground"
-                />
-                <div className="flex min-w-0 flex-col">
-                  <span className="text-sm font-medium text-foreground">
-                    Seasonal Effects
-                  </span>
-                  <span className="text-xs text-muted-foreground">
-                    Show gentle snowfall, a snow cap and corner frost in the
-                    composer.
-                  </span>
-                </div>
+                {APPEARANCE_OPTIONS.map(({ value, label, icon: Icon }) => (
+                  <button
+                    key={value}
+                    type="button"
+                    aria-label={label}
+                    aria-pressed={themePreference === value}
+                    onClick={() => onThemePreferenceChange?.(value)}
+                    className={cn(
+                      "flex flex-col items-center gap-2 rounded-md border p-2 text-xs font-medium transition-colors",
+                      "focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-focus",
+                      themePreference === value
+                        ? "border-accent bg-surface-raised text-foreground ring-2 ring-accent"
+                        : "border-border text-muted-foreground hover:border-border-strong hover:bg-surface-muted hover:text-foreground",
+                    )}
+                  >
+                    <ThemePreview preference={value} />
+                    <span className="inline-flex items-center gap-1.5">
+                      <Icon aria-hidden="true" className="size-3.5" />
+                      {label}
+                    </span>
+                  </button>
+                ))}
               </div>
-              <button
-                type="button"
-                aria-label="Seasonal Effects"
-                aria-pressed={seasonalEffects}
-                className="inline-flex shrink-0 items-center justify-center rounded-sm border border-border px-2.5 py-1 text-xs font-medium text-muted-foreground transition-colors hover:bg-surface-muted hover:text-foreground focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-focus aria-pressed:border-border-strong aria-pressed:bg-surface-raised aria-pressed:text-foreground"
-                onClick={() => onSeasonalEffectsChange(!seasonalEffects)}
-              >
-                {seasonalEffects ? "On" : "Off"}
-              </button>
-            </div>
-          ) : null}
-        </section>
-        {newThreadShortcut !== undefined &&
-        onChangeNewThreadShortcut !== undefined ? (
+              <p className="text-[0.65rem] text-muted-foreground">
+                System follows your computer's appearance setting.
+              </p>
+            </section>
+            {onSeasonalEffectsChange ? (
+              <section className="flex items-center justify-between gap-3 rounded-md border border-border bg-surface p-3">
+                <div className="flex min-w-0 items-start gap-2">
+                  <Snowflake
+                    aria-hidden="true"
+                    className="mt-0.5 size-3.5 shrink-0 text-muted-foreground"
+                  />
+                  <div className="flex min-w-0 flex-col">
+                    <span className="text-sm font-medium text-foreground">
+                      Seasonal Effects
+                    </span>
+                    <span className="text-xs text-muted-foreground">
+                      Show gentle snowfall, a snow cap and corner frost in the
+                      composer.
+                    </span>
+                  </div>
+                </div>
+                <button
+                  type="button"
+                  aria-label="Seasonal Effects"
+                  aria-pressed={seasonalEffects}
+                  onClick={() => onSeasonalEffectsChange(!seasonalEffects)}
+                  className={cn(
+                    "relative inline-flex h-5 w-9 shrink-0 items-center rounded-full border transition-colors",
+                    "focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-focus",
+                    seasonalEffects
+                      ? "border-accent bg-accent"
+                      : "border-border bg-surface-muted",
+                  )}
+                >
+                  <span
+                    aria-hidden="true"
+                    className={cn(
+                      "inline-block size-3.5 rounded-full shadow-sm transition-transform",
+                      seasonalEffects
+                        ? "translate-x-4 bg-accent-foreground"
+                        : "translate-x-0.5 bg-surface-raised",
+                    )}
+                  />
+                </button>
+              </section>
+            ) : null}
+          </div>
+        );
+      case "composer":
+        return (
+          <ComposerSettingsPanel
+            availableProviders={availableProviders}
+            composerDefaults={composerDefaults}
+            onComposerDefaultsChange={onComposerDefaultsChange}
+            favoriteModels={favoriteModels}
+            onToggleFavoriteModel={onToggleFavoriteModel}
+          />
+        );
+      case "shortcuts":
+        return newThreadShortcut !== undefined &&
+          onChangeNewThreadShortcut !== undefined ? (
           <ShortcutSettings
             newThreadShortcut={newThreadShortcut}
             onChangeNewThreadShortcut={onChangeNewThreadShortcut}
           />
-        ) : null}
-        {checks !== undefined || availableProviders !== undefined ? (
+        ) : (
+          <p className="text-xs text-muted-foreground">
+            Shortcut settings are not available on this host.
+          </p>
+        );
+      case "notifications":
+        return <NotificationsSettingsPanel />;
+      case "projects":
+        return (
+          <section className="flex flex-col gap-3">
+            <div className="flex items-center justify-between gap-2">
+              <h3 className="text-xs font-semibold tracking-wide text-foreground uppercase">
+                Projects
+              </h3>
+              <span className="text-xs text-muted-foreground">
+                {projects.length}
+              </span>
+            </div>
+            {projects.length === 0 ? (
+              <p className="text-xs text-muted-foreground">
+                No projects registered on this host.
+              </p>
+            ) : (
+              <ul className="flex flex-col gap-2">
+                {projects.map((project) => {
+                  const projectId = project.project_id;
+                  const pending = projectId in updatingProjects;
+                  const checked = project.auto_worktree === true;
+                  return (
+                    <li
+                      key={projectId}
+                      ref={(element) => {
+                        if (element) {
+                          projectCards.current.set(projectId, element);
+                        } else {
+                          projectCards.current.delete(projectId);
+                        }
+                      }}
+                      data-project-card={projectId}
+                      tabIndex={-1}
+                      className="flex flex-col gap-3 rounded-md border border-border bg-surface p-3 outline-none focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-focus"
+                    >
+                      <div className="flex items-start justify-between gap-2">
+                        <div className="flex min-w-0 flex-col">
+                          <span className="truncate text-sm font-medium text-foreground">
+                            {project.name}
+                          </span>
+                          <span
+                            className="truncate text-xs text-muted-foreground"
+                            title={project.root_path}
+                          >
+                            {project.root_path}
+                          </span>
+                        </div>
+                        <Badge tone="neutral">{project.default_branch}</Badge>
+                      </div>
+                      <div className="flex items-center justify-between gap-3 border-t border-border pt-3">
+                        <div className="flex min-w-0 flex-col">
+                          <span className="text-xs font-medium text-foreground">
+                            Auto worktree
+                          </span>
+                          <span className="text-[0.65rem] text-muted-foreground">
+                            Automatically create an isolated Git worktree for
+                            new threads.
+                          </span>
+                        </div>
+                        <label
+                          htmlFor={`project-auto-worktree-${projectId}`}
+                          className="relative inline-flex shrink-0 cursor-pointer items-center"
+                        >
+                          <input
+                            id={`project-auto-worktree-${projectId}`}
+                            type="checkbox"
+                            aria-label={`Auto worktree for ${project.name}`}
+                            className="peer sr-only"
+                            checked={checked}
+                            disabled={pending}
+                            onChange={(event) =>
+                              void toggleProject(project, event.target.checked)
+                            }
+                          />
+                          <span
+                            aria-hidden="true"
+                            className={cn(
+                              "relative inline-block h-5 w-9 rounded-full border transition-colors",
+                              "peer-focus-visible:outline-2 peer-focus-visible:outline-offset-2 peer-focus-visible:outline-focus",
+                              checked
+                                ? "border-accent bg-accent"
+                                : "border-border bg-surface-muted",
+                              pending && "opacity-45",
+                            )}
+                          >
+                            <span
+                              aria-hidden="true"
+                              className={cn(
+                                "absolute top-1/2 left-0.5 size-4 -translate-y-1/2 rounded-full shadow-sm transition-transform",
+                                checked
+                                  ? "translate-x-4 bg-accent-foreground"
+                                  : "bg-surface-raised",
+                              )}
+                            />
+                          </span>
+                        </label>
+                      </div>
+                      {projectErrors[projectId] ? (
+                        <p role="alert" className="text-xs text-danger">
+                          {projectErrors[projectId]}
+                        </p>
+                      ) : null}
+                    </li>
+                  );
+                })}
+              </ul>
+            )}
+          </section>
+        );
+      case "providers":
+        return checks !== undefined || availableProviders !== undefined ? (
           <ProviderSettingsPanel
             checks={checks ?? null}
             availableProviders={availableProviders}
@@ -416,152 +789,191 @@ export function HostSettingsDialog({
             onStart={onStartProviderUpdate}
             onCheck={onCheckProviders}
           />
-        ) : null}
-        <section className="flex flex-col gap-2">
-          <h3 className="text-xs font-semibold tracking-wide text-foreground uppercase">
-            Projects
-          </h3>
-          {projects.length === 0 ? (
-            <p className="text-xs text-muted-foreground">
-              No projects registered on this host.
-            </p>
-          ) : (
-            <ul className="flex flex-col gap-2">
-              {projects.map((project) => {
-                const projectId = project.project_id;
-                return (
-                  <li
-                    key={projectId}
-                    ref={(element) => {
-                      if (element) {
-                        projectCards.current.set(projectId, element);
-                      } else {
-                        projectCards.current.delete(projectId);
-                      }
-                    }}
-                    data-project-card={projectId}
-                    tabIndex={-1}
-                    className="flex flex-col gap-1 rounded-md border border-border p-2 outline-none focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-focus"
-                  >
-                    <div className="flex items-start justify-between gap-2">
-                      <div className="flex min-w-0 flex-col">
-                        <span className="truncate text-sm font-medium text-foreground">
-                          {project.name}
-                        </span>
-                        <span
-                          className="truncate text-xs text-muted-foreground"
-                          title={project.root_path}
-                        >
-                          {project.root_path}
-                        </span>
-                      </div>
-                      <Badge tone="neutral">{project.default_branch}</Badge>
-                    </div>
-                    <label
-                      className="flex items-center gap-1.5 text-xs text-muted-foreground"
-                      htmlFor={`project-auto-worktree-${projectId}`}
-                    >
-                      <input
-                        type="checkbox"
-                        id={`project-auto-worktree-${projectId}`}
-                        aria-label={`Auto worktree for ${project.name}`}
-                        className="size-4 shrink-0 accent-accent"
-                        checked={project.auto_worktree === true}
-                        disabled={projectId in updatingProjects}
-                        onChange={(event) =>
-                          void toggleProject(project, event.target.checked)
-                        }
-                      />
-                      <span>Auto worktree</span>
-                    </label>
-                    <p className="text-[0.65rem] text-muted-foreground">
-                      Automatically create an isolated Git worktree for new
-                      threads
-                    </p>
-                    {projectErrors[projectId] ? (
-                      <p className="text-xs text-danger" role="alert">
-                        {projectErrors[projectId]}
-                      </p>
-                    ) : null}
-                  </li>
-                );
-              })}
-            </ul>
-          )}
-        </section>
-        <section className="flex flex-col gap-2">
-          <h3 className="text-xs font-semibold tracking-wide text-foreground uppercase">
-            Devices
-          </h3>
-          {loading ? (
-            <p className="text-xs text-muted-foreground">Loading devices…</p>
-          ) : devices.length === 0 ? (
-            loadError ? null : (
-              <p className="text-xs text-muted-foreground">
-                No paired devices.
-              </p>
-            )
-          ) : (
-            <div className="flex flex-col gap-2">
-              {activeDevices.length > 0 ? (
-                <ul className="flex flex-col gap-2">
-                  {activeDevices.map(deviceRow)}
-                </ul>
-              ) : null}
-              {revokedDevices.length > 0 ? (
-                <section
-                  aria-label="Revoked devices"
-                  className="flex flex-col gap-2"
-                >
-                  <h3 className="text-xs font-semibold tracking-wide text-muted-foreground uppercase">
-                    Revoked
-                  </h3>
-                  <ul className="flex flex-col gap-2">
-                    {revokedDevices.map(deviceRow)}
-                  </ul>
-                </section>
-              ) : null}
-            </div>
-          )}
-          {loadError ? (
-            <p className="text-xs text-danger" role="alert">
-              {loadError}
-            </p>
-          ) : null}
-          {revokeError ? (
-            <p className="text-xs text-danger" role="alert">
-              {revokeError}
-            </p>
-          ) : null}
-        </section>
-        <section className="flex flex-col gap-2">
-          <h3 className="text-xs font-semibold tracking-wide text-foreground uppercase">
-            Diagnostics
-          </h3>
+        ) : (
           <p className="text-xs text-muted-foreground">
-            Download a redacted bundle of host configuration, logs and runtime
-            counters.
+            Provider updates are not available for this host.
           </p>
-          {exportError ? (
-            <p className="text-xs text-danger" role="alert">
-              {exportError}
-            </p>
-          ) : null}
-          <div>
-            <Button
-              size="sm"
-              variant="outline"
-              disabled={exporting}
-              onClick={() => void exportBundle()}
-            >
-              {exporting ? "Exporting…" : "Export diagnostics"}
-            </Button>
+        );
+      case "hosts":
+        return (
+          <HostsSettingsPanel
+            descriptor={descriptor}
+            hosts={hosts}
+            activeHostId={activeHostId}
+            onAddHost={onAddHost}
+            onEditHost={onEditHost}
+            onToggleHost={onToggleHost}
+            onRemoveHost={onRemoveHost}
+          />
+        );
+      case "devices":
+        return (
+          <section className="flex flex-col gap-3">
+            <div className="flex items-center justify-between gap-2">
+              <h3 className="text-xs font-semibold tracking-wide text-foreground uppercase">
+                Paired devices
+              </h3>
+              <span className="text-xs text-muted-foreground">
+                {activeDevices.length} active
+              </span>
+            </div>
+            {loading ? (
+              <p className="text-xs text-muted-foreground">Loading devices…</p>
+            ) : devices.length === 0 ? (
+              loadError ? null : (
+                <p className="text-xs text-muted-foreground">
+                  No paired devices.
+                </p>
+              )
+            ) : (
+              <div className="flex flex-col gap-3">
+                {activeDevices.length > 0 ? (
+                  <ul className="flex flex-col gap-2">
+                    {activeDevices.map(deviceRow)}
+                  </ul>
+                ) : null}
+                {revokedDevices.length > 0 ? (
+                  <section
+                    aria-label="Revoked devices"
+                    className="flex flex-col gap-2"
+                  >
+                    <h3 className="text-xs font-semibold tracking-wide text-muted-foreground uppercase">
+                      Revoked
+                    </h3>
+                    <ul className="flex flex-col gap-2">
+                      {revokedDevices.map(deviceRow)}
+                    </ul>
+                  </section>
+                ) : null}
+              </div>
+            )}
+            {loadError ? (
+              <p className="text-xs text-danger" role="alert">
+                {loadError}
+              </p>
+            ) : null}
+            {revokeError ? (
+              <p className="text-xs text-danger" role="alert">
+                {revokeError}
+              </p>
+            ) : null}
+          </section>
+        );
+      case "about":
+        return (
+          <AboutSettingsPanel
+            descriptor={descriptor}
+            exporting={exporting}
+            exportError={exportError}
+            onExport={() => void exportBundle()}
+          />
+        );
+    }
+  };
+
+  return (
+    <Dialog
+      open={open}
+      onOpenChange={(next) => {
+        if (!next) {
+          requestClose();
+        }
+      }}
+      title="Settings"
+      description="Projects, paired devices and host diagnostics."
+      bare
+      className="flex h-[min(690px,86vh)] w-[min(1000px,94vw)] max-h-none max-w-none flex-row overflow-hidden p-0"
+    >
+      <aside className="flex w-[236px] shrink-0 flex-col border-r border-border bg-surface p-3">
+        <div className="flex flex-col gap-2 px-1 pb-3">
+          <div className="flex items-center justify-between gap-2">
+            <div className="text-base font-semibold text-foreground">
+              Settings
+            </div>
           </div>
-        </section>
-        <div className="flex justify-end gap-2">
-          <Button size="sm" variant="ghost" onClick={() => onClose?.()}>
+          <div className="flex items-center gap-1.5 text-xs text-muted-foreground">
+            <span
+              aria-hidden="true"
+              className="size-1.5 shrink-0 rounded-full bg-success"
+            />
+            <span
+              className="truncate"
+              title={descriptor?.display_name ?? "Active host"}
+            >
+              {descriptor?.display_name ?? "Active host"}
+            </span>
+          </div>
+        </div>
+        <nav
+          aria-label="Settings categories"
+          className="flex min-h-0 flex-1 flex-col gap-0.5 overflow-y-auto"
+        >
+          {SETTINGS_CATEGORIES.map((entry) => {
+            const Icon = entry.icon;
+            const count = categoryCounts[entry.id] ?? 0;
+            return (
+              <button
+                key={entry.id}
+                type="button"
+                aria-current={category === entry.id ? "page" : undefined}
+                onClick={() => setCategory(entry.id)}
+                className={cn(
+                  "flex w-full items-center gap-2 rounded-md px-2.5 py-1.5 text-left text-sm transition-colors",
+                  "focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-focus",
+                  category === entry.id
+                    ? "bg-surface-raised font-medium text-foreground shadow-sm"
+                    : "text-muted-foreground hover:bg-surface-muted hover:text-foreground",
+                )}
+              >
+                <Icon aria-hidden="true" className="size-4 shrink-0" />
+                <span className="min-w-0 flex-1 truncate">{entry.label}</span>
+                {count > 0 ? (
+                  <span
+                    aria-hidden="true"
+                    className="rounded-full border border-border bg-surface-muted px-1.5 py-0.5 text-[0.6rem] font-medium text-muted-foreground tabular-nums"
+                  >
+                    {count}
+                  </span>
+                ) : null}
+              </button>
+            );
+          })}
+        </nav>
+        <div className="mt-auto flex flex-col gap-2 border-t border-border pt-3">
+          <Button size="sm" className="w-full" onClick={requestClose}>
             Done
           </Button>
+          <p className="text-center text-[0.65rem] text-muted-foreground">
+            Braid {descriptor?.server_version ?? "local"}
+          </p>
+        </div>
+      </aside>
+      <div className="flex min-w-0 flex-1 flex-col">
+        <header className="flex items-start justify-between gap-3 border-b border-border px-5 py-4">
+          <div className="flex min-w-0 flex-col gap-1">
+            <h2 className="text-base font-semibold text-foreground">
+              {activeCategory.label}
+            </h2>
+            <p className="text-xs text-muted-foreground">
+              {activeCategory.description}
+            </p>
+          </div>
+          <Button
+            size="sm"
+            variant="ghost"
+            aria-label="Close settings"
+            title="Close"
+            className="size-7 shrink-0 px-0"
+            onClick={requestClose}
+          >
+            <X aria-hidden="true" className="size-4" />
+          </Button>
+        </header>
+        <div
+          ref={scrollContainer}
+          className="min-h-0 flex-1 overflow-y-auto p-5"
+        >
+          {renderCategory()}
         </div>
       </div>
     </Dialog>
