@@ -271,7 +271,14 @@ function pointAtOffset(root: HTMLElement, target: number): CaretPoint {
         return true;
       }
       if (target <= position + length) {
-        found = after(node);
+        // A caret right after the atom belongs at the start of the text that
+        // follows it, not at a bare element boundary where WebKit paints it at
+        // the field's corner and lets the next keystroke merge with the token.
+        const next = node.nextSibling;
+        found =
+          next && next.nodeType === TEXT_NODE
+            ? { node: next, offset: 0 }
+            : after(node);
         return true;
       }
       position += length;
@@ -439,6 +446,21 @@ function insertPlainText(root: HTMLElement, text: string): void {
   });
   const last = fragment.lastChild;
   range.insertNode(fragment);
+
+  // A pasted newline that ends the draft needs the same caret-only break the
+  // rebuilt field adds: without it a contenteditable folds the caret back onto
+  // the line above, so the next keystroke edits that line while the caret looks
+  // like it is on the empty one.
+  for (const placeholder of Array.from(
+    root.querySelectorAll("[data-composer-placeholder]"),
+  )) {
+    placeholder.remove();
+  }
+  if (serializeComposerInput(root).endsWith("\n")) {
+    const placeholder = document.createElement("br");
+    placeholder.setAttribute("data-composer-placeholder", "");
+    root.appendChild(placeholder);
+  }
 
   if (last && selection) {
     const after = document.createRange();
