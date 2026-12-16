@@ -9,6 +9,8 @@
     "preview": "vite preview",
     "test": "vitest run",
     "test:e2e": "node scripts/verify-browser-e2e.js",
+    "test:e2e:unit": "node --test scripts/e2e/__tests__/*.test.js",
+    "test:e2e:coverage": "node scripts/check-e2e-coverage.js",
     "verify": "node scripts/verify.js",
     "verify:fast": "node scripts/verify.js --fast",
     "verify:diff": "node scripts/verify.js --diff",

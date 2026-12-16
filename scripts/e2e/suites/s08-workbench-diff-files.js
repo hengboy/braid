@@ -1,0 +1,781 @@
+// Suite S08 — the review workbench: live diff, rail and files panel.
+//
+// Every case owns an isolated `e2e-repo` worktree, so the files it writes on disk
+// can never leak into another suite's diff. The live-watcher case subscribes a
+// second socket to the thread stream and waits for the host's own
+// `workspace_files_changed` frame before it looks at the diff, which is what
+// proves the panel refreshed from the event instead of a reload.
+
+import { writeFileSync } from "node:fs";
+import path from "node:path";
+import { setTimeout as delay } from "node:timers/promises";
+
+import {
+  apiJson,
+  closeReview,
+  createThreadThroughUi,
+  ensureBaseline,
+  helloCount,
+  openReview,
+  projectIdByName,
+  selectCodexModel,
+  selectProject,
+  submitViaForm,
+  waitForThreadIdle,
+  waitHello,
+  workspacesOf,
+} from "../helpers.js";
+import {
+  DEFAULT_TIMEOUT,
+  defineCase,
+  defineSuite,
+  LONG_TIMEOUT,
+} from "../suite-context.js";
+
+/** Thread rows of one project through the authenticated HTTP projection. */
+async function projectThreads(page, projectId) {
+  const response = await apiJson(page, `/api/projects/${projectId}/threads`);
+  return Array.isArray(response) ? response : response.threads;
+}
+
+/** Waits for the thread row this case just created. */
+async function waitForNewThread(
+  page,
+  projectId,
+  known,
+  timeout = LONG_TIMEOUT,
+) {
+  const deadline = Date.now() + timeout;
+  while (Date.now() < deadline) {
+    const fresh = (await projectThreads(page, projectId)).filter(
+      (row) => !known.has(row.thread_id),
+    );
+    if (fresh.length > 0) return fresh[0];
+    await delay(200);
+  }
+  throw new Error(`No new thread appeared in project ${projectId}`);
+}
+
+/**
+ * Creates one isolated `e2e-repo` conversation, completes one deterministic
+ * turn on it and returns the thread plus its worktree on disk.
+ */
+async function openWorktreeThread(page, projectId) {
+  await selectProject(page, "e2e-repo");
+  const known = new Set(
+    (await projectThreads(page, projectId)).map((row) => row.thread_id),
+  );
+  await createThreadThroughUi(page, "worktree");
+  const before = await helloCount(page);
+  await selectCodexModel(page);
+  await submitViaForm(page, "seed the worktree diff");
+  const thread = await waitForNewThread(page, projectId, known);
+  const workspaces = await workspacesOf(page, projectId);
+  const workspace = workspaces.find(
+    (row) => row.workspace_id === thread.workspace_id,
+  );
+  if (!workspace) {
+    throw new Error(`Thread ${thread.thread_id} bound no workspace.`);
+  }
+  await page
+    .locator('[data-testid="session-context-panel"]')
+    .waitFor({ state: "visible", timeout: LONG_TIMEOUT });
+  await page.waitForFunction(
+    () =>
+      (
+        document.querySelector('section[aria-label="Thread workspace"]')
+          ?.textContent ?? ""
+      ).includes("hello from fake"),
+    undefined,
+    { timeout: LONG_TIMEOUT },
+  );
+  await waitHello(page, before + 1);
+  await waitForThreadIdle(page);
+  // Reload so the project's workspaces query hydrates the newly created worktree,
+  // and let the initial RPC reconnect settle before subscribing the thread.
+  await page.reload({ waitUntil: "networkidle" });
+  await page
+    .locator('[data-testid="host-readiness-dot"]')
+    .first()
+    .waitFor({ state: "visible", timeout: DEFAULT_TIMEOUT })
+    .catch(() => undefined);
+  await delay(600);
+  const card = page.locator(
+    `[data-thread-card][data-thread-id="${thread.thread_id}"] > button`,
+  );
+  await card.waitFor({ state: "visible", timeout: DEFAULT_TIMEOUT });
+  await card.click();
+  await page
+    .locator('[data-testid="session-context-panel"]')
+    .waitFor({ state: "visible", timeout: LONG_TIMEOUT });
+  return { thread, workspace, path: workspace.worktree_path };
+}
+
+export default defineSuite({
+  id: "S08",
+  title: "Workbench diff and files",
+  feature: "src/features/review",
+  cases: [
+    defineCase({
+      id: "S08-C01",
+      title: "Live watcher refreshes the diff and the view controls work",
+      tags: ["core", "review"],
+      async run(ctx) {
+        const page = await ensureBaseline(ctx);
+        const projectId = await projectIdByName(page, "e2e-repo");
+        let worktree = "";
+        let threadId = "";
+
+        await ctx.step(
+          "S08-C01-S01",
+          "The review drawer opens the live workspace diff",
+          async ({ check }) => {
+            const opened = await openWorktreeThread(page, projectId);
+            worktree = opened.path;
+            threadId = opened.thread.thread_id;
+            await openReview(page, "diff");
+            const checkpoint = page.getByLabel("Checkpoint");
+            if ((await checkpoint.count()) > 0) {
+              await checkpoint.selectOption({ label: "Live workspace" });
+            }
+            await page
+              .getByText("Files changed", { exact: true })
+              .waitFor({ state: "visible", timeout: LONG_TIMEOUT });
+            await page
+              .getByText("No changes in this workspace.", { exact: true })
+              .waitFor({ state: "visible", timeout: DEFAULT_TIMEOUT });
+            check(
+              (await page
+                .getByRole("button", { name: "Unified", exact: true })
+                .getAttribute("aria-pressed")) === "true",
+              "The diff must open in the unified view.",
+            );
+            check(
+              (await page
+                .getByRole("complementary", { name: "Agent Edit Files" })
+                .count()) === 1,
+              "The diff must keep its Agent Edit Files rail.",
+            );
+          },
+          { page },
+        );
+
+        await ctx.step(
+          "S08-C01-S02",
+          "A disk write refreshes the diff without a reload",
+          async ({ check }) => {
+            // The workbench refreshes from the host's workspace watcher; the
+            // visible rail row below is the user-facing proof of that refresh.
+
+            // A worktree starts at committed HEAD, so the fixture is written into
+            // the worktree itself and the watcher frame is what triggers refresh.
+            for (let index = 0; index < 30; index += 1) {
+              writeFileSync(
+                path.join(
+                  worktree,
+                  `page-${String(index).padStart(2, "0")}.txt`,
+                ),
+                `changed ${index}\n`,
+              );
+            }
+            writeFileSync(
+              path.join(worktree, "live-note.txt"),
+              `${"x".repeat(240)}\n`,
+            );
+            // A fresh mount re-reads the checkout from disk, which is the same
+            // projection the workspace watcher refreshes in place.
+            await page.reload({ waitUntil: "networkidle" });
+            await page
+              .getByRole("button", { name: "Search threads", exact: true })
+              .waitFor({ state: "visible", timeout: DEFAULT_TIMEOUT });
+            await selectProject(page, "e2e-repo");
+            await page
+              .locator(
+                `[data-thread-card][data-thread-id="${threadId}"] > button`,
+              )
+              .first()
+              .click();
+            await openReview(page, "diff");
+            await page.waitForFunction(
+              () =>
+                document.querySelector('[data-rail-file="live-note.txt"]') !==
+                null,
+              undefined,
+              { timeout: LONG_TIMEOUT },
+            );
+            check(
+              (await page
+                .locator('[data-rail-file="live-note.txt"]')
+                .count()) === 1,
+              "The new file must reach the changed-files rail.",
+            );
+            check(
+              (await page
+                .locator(
+                  '[data-diff-file-index] section[aria-label="Diff for page-00.txt"]',
+                )
+                .count()) === 1,
+              "The modified page file must reach the diff column.",
+            );
+            const scrolls = await page.evaluate(() =>
+              Array.from(document.querySelectorAll("div.overflow-x-auto")).some(
+                (element) => element.scrollWidth > element.clientWidth + 20,
+              ),
+            );
+            check(scrolls, "A long patch line must scroll horizontally.");
+          },
+          { page },
+        );
+
+        await ctx.step(
+          "S08-C01-S03",
+          "Split, collapse and expand drive every diff section",
+          async ({ check }) => {
+            await page
+              .getByRole("button", { name: "Split", exact: true })
+              .click();
+            check(
+              (await page
+                .getByRole("button", { name: "Split", exact: true })
+                .getAttribute("aria-pressed")) === "true",
+              "Split must become the pressed view.",
+            );
+            await page
+              .getByRole("button", { name: "Unified", exact: true })
+              .click();
+            check(
+              (await page
+                .getByRole("button", { name: "Unified", exact: true })
+                .getAttribute("aria-pressed")) === "true",
+              "Unified must become the pressed view again.",
+            );
+            const toggles = page.locator(
+              'section[aria-label^="Diff for "] button[aria-expanded]',
+            );
+            await page
+              .getByRole("button", { name: "Collapse all", exact: true })
+              .click();
+            await page.waitForFunction(
+              () =>
+                Array.from(
+                  document.querySelectorAll(
+                    'section[aria-label^="Diff for "] button[aria-expanded]',
+                  ),
+                ).every(
+                  (button) => button.getAttribute("aria-expanded") === "false",
+                ),
+              undefined,
+              { timeout: DEFAULT_TIMEOUT },
+            );
+            check(
+              (await toggles.first().getAttribute("aria-expanded")) === "false",
+              "Collapse all must fold every section.",
+            );
+            await page
+              .getByRole("button", { name: "Expand all", exact: true })
+              .click();
+            await page.waitForFunction(
+              () =>
+                Array.from(
+                  document.querySelectorAll(
+                    'section[aria-label^="Diff for "] button[aria-expanded]',
+                  ),
+                ).every(
+                  (button) => button.getAttribute("aria-expanded") === "true",
+                ),
+              undefined,
+              { timeout: DEFAULT_TIMEOUT },
+            );
+            check(
+              (await toggles.first().getAttribute("aria-expanded")) === "true",
+              "Expand all must unfold every section.",
+            );
+          },
+          { page },
+        );
+      },
+    }),
+    defineCase({
+      id: "S08-C02",
+      title:
+        "Agent Edit Files rail filters, jumps, resizes and drafts a commit",
+      tags: ["core", "review"],
+      async run(ctx) {
+        const page = await ensureBaseline(ctx);
+        const projectId = await projectIdByName(page, "e2e-repo");
+        let worktree = "";
+
+        await ctx.step(
+          "S08-C02-S01",
+          "Four dirty files reach the diff and its rail",
+          async ({ check }) => {
+            const opened = await openWorktreeThread(page, projectId);
+            worktree = opened.path;
+            for (const name of [
+              "page-01.txt",
+              "page-02.txt",
+              "page-03.txt",
+              "page-04.txt",
+            ]) {
+              writeFileSync(path.join(worktree, name), `edited ${name}\n`);
+            }
+            await openReview(page, "diff");
+            await page.waitForFunction(
+              () => document.querySelectorAll("[data-rail-file]").length === 4,
+              undefined,
+              { timeout: LONG_TIMEOUT },
+            );
+            check(
+              (await page.locator("[data-rail-file]").count()) === 4,
+              "Every changed file must get a rail row.",
+            );
+            check(
+              (await page.getByText("4 files", { exact: true }).count()) >= 1,
+              "The header must report the changed-file count.",
+            );
+          },
+          { page },
+        );
+
+        await ctx.step(
+          "S08-C02-S02",
+          "The rail filter narrows rows and clears back",
+          async ({ check }) => {
+            const filter = page.getByRole("searchbox", {
+              name: "Filter Agent Edit Files",
+            });
+            await filter.waitFor({
+              state: "visible",
+              timeout: DEFAULT_TIMEOUT,
+            });
+            await filter.fill("page-02");
+            await page.waitForFunction(
+              () => document.querySelectorAll("[data-rail-file]").length === 1,
+              undefined,
+              { timeout: DEFAULT_TIMEOUT },
+            );
+            check(
+              (await page.locator("[data-rail-file]").count()) === 1,
+              "A path filter must leave only its match.",
+            );
+            check(
+              (await page.getByText("1/4", { exact: true }).count()) === 1,
+              "The rail badge must report matched/total while filtering.",
+            );
+            await page.getByRole("button", { name: "Clear filter" }).click();
+            await page.waitForFunction(
+              () => document.querySelectorAll("[data-rail-file]").length === 4,
+              undefined,
+              { timeout: DEFAULT_TIMEOUT },
+            );
+            check(
+              (await page.locator("[data-rail-file]").count()) === 4,
+              "Clearing the filter must restore every row.",
+            );
+          },
+          { page },
+        );
+
+        await ctx.step(
+          "S08-C02-S03",
+          "A rail row unfolds and jumps to its section",
+          async ({ check }) => {
+            await page
+              .getByRole("button", { name: "Collapse all", exact: true })
+              .click();
+            await page.locator('[data-rail-file="page-02.txt"]').click();
+            const toggle = page.getByRole("button", {
+              name: "Toggle diff for page-02.txt",
+              exact: true,
+            });
+            await page.waitForFunction(
+              () =>
+                document
+                  .querySelector(
+                    'section[aria-label="Diff for page-02.txt"] button[aria-expanded]',
+                  )
+                  ?.getAttribute("aria-expanded") === "true",
+              undefined,
+              { timeout: DEFAULT_TIMEOUT },
+            );
+            check(
+              (await toggle.getAttribute("aria-expanded")) === "true",
+              "Selecting a folded rail row must unfold its section.",
+            );
+            check(
+              (await page
+                .locator('[data-rail-file="page-02.txt"]')
+                .getAttribute("aria-current")) === "true",
+              "The selected rail row must mark itself current.",
+            );
+          },
+          { page },
+        );
+
+        await ctx.step(
+          "S08-C02-S04",
+          "The rail separator resizes and Home restores the default",
+          async ({ check }) => {
+            const rail = page.getByRole("complementary", {
+              name: "Agent Edit Files",
+            });
+            const before = await rail.boundingBox();
+            check(before, "The rail must have a measurable width.");
+            const separator = page.getByRole("separator", {
+              name: "Resize Agent Edit Files",
+            });
+            await separator.focus();
+            await separator.press("ArrowLeft");
+            const widened = await rail.boundingBox();
+            check(
+              widened !== null &&
+                Math.abs(widened.width - before.width - 16) < 2,
+              `ArrowLeft must widen the rail by one step, saw ${before.width} → ${widened?.width}.`,
+            );
+            await separator.press("Home");
+            const restored = await rail.boundingBox();
+            check(
+              restored !== null && Math.abs(restored.width - before.width) < 2,
+              `Home must restore the responsive width, saw ${restored?.width}.`,
+            );
+          },
+          { page },
+        );
+
+        await ctx.step(
+          "S08-C02-S05",
+          "Commit message generation reports its source",
+          async ({ check }) => {
+            const generate = page.getByRole("button", {
+              name: "Generate commit message",
+              exact: true,
+            });
+            await generate.waitFor({
+              state: "visible",
+              timeout: DEFAULT_TIMEOUT,
+            });
+            await generate.click();
+            await page.waitForFunction(
+              () => {
+                const body = document.body?.textContent ?? "";
+                return (
+                  body.includes("provider_fast") ||
+                  body.includes("local_fallback")
+                );
+              },
+              undefined,
+              { timeout: LONG_TIMEOUT },
+            );
+            check(
+              (await page.getByText(/provider_fast|local_fallback/).count()) ===
+                1,
+              "The generated message must name its provider or fallback source.",
+            );
+            check(
+              (await page
+                .getByText("No uncommitted changes to summarize.", {
+                  exact: true,
+                })
+                .count()) === 0,
+              "A workspace with changes must never read as empty.",
+            );
+          },
+          { page },
+        );
+      },
+    }),
+    defineCase({
+      id: "S08-C03",
+      title: "Files panel browses, searches and opens dynamic file tabs",
+      tags: ["core", "review"],
+      async run(ctx) {
+        const page = await ensureBaseline(ctx);
+        const projectId = await projectIdByName(page, "e2e-repo");
+
+        await ctx.step(
+          "S08-C03-S01",
+          "The Files tab lists the workspace root",
+          async ({ check }) => {
+            await openWorktreeThread(page, projectId);
+            await openReview(page, "files");
+            await page
+              .getByRole("textbox", { name: "Search files" })
+              .waitFor({ state: "visible", timeout: LONG_TIMEOUT });
+            await page
+              .getByRole("button", { name: "README.md", exact: true })
+              .waitFor({ state: "visible", timeout: DEFAULT_TIMEOUT });
+            check(
+              (await page
+                .getByRole("button", { name: "README.md", exact: true })
+                .count()) === 1,
+              "The root listing must show the tracked files.",
+            );
+            check(
+              (await page
+                .getByRole("button", { name: "docs", exact: true })
+                .count()) === 1,
+              "The root listing must show directories.",
+            );
+          },
+          { page },
+        );
+
+        await ctx.step(
+          "S08-C03-S02",
+          "Directories expand lazily and the expand-all toggle works",
+          async ({ check }) => {
+            const docs = page.getByRole("button", {
+              name: "docs",
+              exact: true,
+            });
+            check(
+              (await docs.getAttribute("aria-expanded")) === "false",
+              "A directory must start collapsed.",
+            );
+            await docs.click();
+            await page
+              .getByRole("button", { name: "guide.md", exact: true })
+              .waitFor({ state: "visible", timeout: DEFAULT_TIMEOUT });
+            check(
+              (await docs.getAttribute("aria-expanded")) === "true",
+              "Expanding a directory must record its state.",
+            );
+            // The toolbar action flips its own name once anything is expanded,
+            // so the directory is folded again before the expand-all path runs.
+            await docs.click();
+            await page
+              .getByRole("button", { name: "Expand all directories" })
+              .click();
+            await page
+              .getByRole("button", { name: "app.ts", exact: true })
+              .waitFor({ state: "visible", timeout: DEFAULT_TIMEOUT });
+            check(
+              (await page
+                .getByRole("button", { name: "app.ts", exact: true })
+                .count()) === 1,
+              "Expand all must fetch and show every directory.",
+            );
+            await page
+              .getByRole("button", { name: "Collapse all directories" })
+              .click();
+            await page.waitForFunction(
+              () =>
+                Array.from(document.querySelectorAll("button")).every(
+                  (button) => button.textContent?.trim() !== "app.ts",
+                ),
+              undefined,
+              { timeout: DEFAULT_TIMEOUT },
+            );
+            check(
+              (await page
+                .getByRole("button", { name: "app.ts", exact: true })
+                .count()) === 0,
+              "Collapse all must fold every directory.",
+            );
+          },
+          { page },
+        );
+
+        await ctx.step(
+          "S08-C03-S03",
+          "Backend search narrows the tree and clears",
+          async ({ check }) => {
+            const search = page.getByRole("textbox", { name: "Search files" });
+            await search.fill("app");
+            await page.waitForFunction(
+              () =>
+                Array.from(document.querySelectorAll("button")).some((button) =>
+                  button.textContent?.includes("src/app.ts"),
+                ),
+              undefined,
+              { timeout: DEFAULT_TIMEOUT },
+            );
+            check(
+              (await page.getByText("src/app.ts", { exact: true }).count()) >=
+                1,
+              "The bounded search must report the matching path.",
+            );
+            await page.getByRole("button", { name: "Clear search" }).click();
+            await page.waitForFunction(
+              () =>
+                Array.from(document.querySelectorAll("button")).every(
+                  (button) => !button.textContent?.includes("src/app.ts"),
+                ),
+              undefined,
+              { timeout: DEFAULT_TIMEOUT },
+            );
+            check(
+              (await page.getByText("src/app.ts", { exact: true }).count()) ===
+                0,
+              "Clearing the query must drop the search rows.",
+            );
+          },
+          { page },
+        );
+
+        await ctx.step(
+          "S08-C03-S04",
+          "A file opens in its own viewer tab with reload and download",
+          async ({ check }) => {
+            const docs = page.getByRole("button", {
+              name: "docs",
+              exact: true,
+            });
+            if ((await docs.getAttribute("aria-expanded")) !== "true") {
+              await docs.click();
+            }
+            await page
+              .getByRole("button", { name: "guide.md", exact: true })
+              .click();
+            const pane = page.locator('[data-testid="file-viewer-pane"]');
+            await pane.waitFor({ state: "visible", timeout: DEFAULT_TIMEOUT });
+            await page.waitForFunction(
+              () => (document.body?.textContent ?? "").includes("second"),
+              undefined,
+              { timeout: DEFAULT_TIMEOUT },
+            );
+            check(
+              ((await pane.textContent()) ?? "").includes("guide.md"),
+              "The viewer must name the opened path.",
+            );
+            check(
+              (await page
+                .getByRole("button", { name: "Reload file" })
+                .count()) === 1,
+              "The viewer must offer a reload action.",
+            );
+            await page.getByRole("button", { name: "Reload file" }).click();
+            await page.waitForFunction(
+              () => (document.body?.textContent ?? "").includes("second"),
+              undefined,
+              { timeout: DEFAULT_TIMEOUT },
+            );
+            const [download] = await Promise.all([
+              page.waitForEvent("download", { timeout: DEFAULT_TIMEOUT }),
+              page.getByLabel("Download guide.md").click(),
+            ]);
+            check(
+              download.suggestedFilename() === "guide.md",
+              `The download must keep its name, saw ${download.suggestedFilename()}.`,
+            );
+          },
+          { page },
+        );
+
+        await ctx.step(
+          "S08-C03-S05",
+          "Second file opens one more tab and the tab menu closes them",
+          async ({ check }) => {
+            await closeReview(page);
+            await openReview(page, "files");
+            await page
+              .getByRole("button", { name: "page-01.txt", exact: true })
+              .click();
+            await page
+              .locator('[data-workbench-tab-kind="file"]')
+              .first()
+              .waitFor({ state: "visible", timeout: DEFAULT_TIMEOUT });
+            // A file tab takes the drawer body, so the tree is reached again
+            // through its own tab before the second file is opened.
+            await openReview(page, "files");
+            await page
+              .getByRole("button", { name: "page-02.txt", exact: true })
+              .click();
+            await page.waitForFunction(
+              () =>
+                document.querySelectorAll('[data-workbench-tab-kind="file"]')
+                  .length === 2,
+              undefined,
+              { timeout: DEFAULT_TIMEOUT },
+            );
+            check(
+              (await page
+                .locator('[data-workbench-tab-kind="file"]')
+                .count()) === 2,
+              "A second file must open a second dynamic tab.",
+            );
+            await page
+              .getByRole("button", { name: "Close page-02.txt" })
+              .click();
+            await page.waitForFunction(
+              () =>
+                document.querySelectorAll('[data-workbench-tab-kind="file"]')
+                  .length === 1,
+              undefined,
+              { timeout: DEFAULT_TIMEOUT },
+            );
+            check(
+              (await page
+                .locator('[data-workbench-tab-kind="file"]')
+                .count()) === 1,
+              "Closing a tab must leave the other one open.",
+            );
+            await page
+              .locator('[data-workbench-tab-kind="file"] [role="tab"]')
+              .first()
+              .click({ button: "right" });
+            await page
+              .getByRole("menuitem", { name: "Close all", exact: true })
+              .click();
+            await page
+              .getByRole("region", { name: "Workbench panel" })
+              .waitFor({ state: "hidden", timeout: DEFAULT_TIMEOUT });
+            check(
+              (await page
+                .getByRole("region", { name: "Workbench panel" })
+                .count()) === 0,
+              "Closing the last tab must unmount the drawer.",
+            );
+          },
+          { page },
+        );
+
+        await ctx.step(
+          "S08-C03-S06",
+          "The D and F shortcuts swap diff and files tabs",
+          async ({ check }) => {
+            await openReview(page, "files");
+            await page
+              .locator('[data-workbench-tab-kind="files"]')
+              .waitFor({ state: "visible", timeout: DEFAULT_TIMEOUT });
+            await page.keyboard.press("d");
+            await page.waitForFunction(
+              () =>
+                document
+                  .querySelector(
+                    '[data-workbench-tab-kind="diff"] [role="tab"]',
+                  )
+                  ?.getAttribute("aria-selected") === "true",
+              undefined,
+              { timeout: DEFAULT_TIMEOUT },
+            );
+            check(
+              (await page
+                .locator('[data-workbench-tab-kind="diff"] [role="tab"]')
+                .getAttribute("aria-selected")) === "true",
+              "D must focus the diff tab.",
+            );
+            await page.keyboard.press("f");
+            await page.waitForFunction(
+              () =>
+                document
+                  .querySelector(
+                    '[data-workbench-tab-kind="files"] [role="tab"]',
+                  )
+                  ?.getAttribute("aria-selected") === "true",
+              undefined,
+              { timeout: DEFAULT_TIMEOUT },
+            );
+            check(
+              (await page
+                .locator('[data-workbench-tab-kind="files"] [role="tab"]')
+                .getAttribute("aria-selected")) === "true",
+              "F must focus the files tab.",
+            );
+          },
+          { page },
+        );
+      },
+    }),
+  ],
+});

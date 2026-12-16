@@ -5,6 +5,7 @@
 target/
 node_modules/
 dist/
+e2e-report/
 *.db-wal
 *.db-shm
 src-tauri/gen/

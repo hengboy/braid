@@ -1,0 +1,19 @@
+{
+  "version": 1,
+  "minimums": {
+    "suites": 13,
+    "cases": 43,
+    "screenshots": 165
+  },
+  "features": {
+    "src/features/approval-popover": ["S13"],
+    "src/features/command-palette": ["S11"],
+    "src/features/host-status": ["S13"],
+    "src/features/hosts": ["S13"],
+    "src/features/pairing": ["S01"],
+    "src/features/projects": ["S02"],
+    "src/features/review": ["S08"],
+    "src/features/thread": ["S03", "S04", "S05", "S06", "S07", "S09", "S10"],
+    "src/features/tools": ["S12"]
+  }
+}
