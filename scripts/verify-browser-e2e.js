@@ -2797,6 +2797,67 @@ async function runPureBrowserProfile({
     setCodexMode("fast");
     console.log("PASS pure-browser-follow-latest-on-scroll");
 
+    // ---------------------------------------------------------------- queue delete
+    // Deleting a queued message only removes that future turn. The active turn
+    // is still waiting for approval, so the thread must stay in that state
+    // instead of reading as a restart-interrupted run.
+    const queueDeleteHello = await helloCount(page);
+    await createThreadThroughUi(page, "main");
+    await selectCodexModel(page);
+    setCodexMode("slow-approval");
+    await submitViaForm(page, "queue delete anchor");
+    await page.getByRole("button", { name: "Approve", exact: true }).waitFor({
+      state: "visible",
+      timeout: LONG_TIMEOUT,
+    });
+    // While a turn runs the send control is Stop; Enter queues the follow-up.
+    const queueDeleteComposer = page.getByRole("textbox", { name: "Message" });
+    await queueDeleteComposer.fill("queue delete alpha");
+    await queueDeleteComposer.press("Enter");
+    await queueDeleteComposer.fill("queue delete beta");
+    await queueDeleteComposer.press("Enter");
+    const deleteQueue = page.locator('section[aria-label="Queued turns"]');
+    await page.waitForFunction(
+      () =>
+        document.querySelectorAll('section[aria-label="Queued turns"] ul li')
+          .length === 2,
+      { timeout: DEFAULT_TIMEOUT },
+    );
+    await deleteQueue
+      .locator("ul li")
+      .nth(0)
+      .getByRole("button", { name: "Delete" })
+      .click();
+    const deleteQueuedDialog = page.getByRole("dialog");
+    await deleteQueuedDialog.waitFor({
+      state: "visible",
+      timeout: DEFAULT_TIMEOUT,
+    });
+    await deleteQueuedDialog
+      .getByRole("button", { name: "Delete message", exact: true })
+      .click();
+    await page.waitForFunction(
+      () =>
+        document.querySelectorAll('section[aria-label="Queued turns"] ul li')
+          .length === 1,
+      { timeout: DEFAULT_TIMEOUT },
+    );
+    check(
+      (await page.getByText("Turn interrupted", { exact: true }).count()) === 0,
+      "Deleting a queued message marked the thread as restart-interrupted.",
+    );
+    check(
+      await page
+        .getByRole("button", { name: "Approve", exact: true })
+        .isVisible(),
+      "Deleting a queued message disturbed the active approval-waiting turn.",
+    );
+    await screenshot(page, screenshotDir, "qd1-queue-delete-preserves-state");
+    console.log("PASS pure-browser-queue-delete-preserves-thread-state");
+    setCodexMode("fast");
+    await page.getByRole("button", { name: "Approve", exact: true }).click();
+    await waitHello(page, queueDeleteHello + 2, LONG_TIMEOUT);
+
     check(pageErrors.length === 0, `Page errors: ${pageErrors.join("\n")}`);
     await context.close();
     await browser.close();
