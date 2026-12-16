@@ -1,4 +1,4 @@
-import { ChevronRight, Lightbulb } from "lucide-react";
+import { Brain, ChevronRight } from "lucide-react";
 import { useState } from "react";
 import { cn } from "@/lib/utils";
 import { MarkdownText } from "./markdown-text";
@@ -24,7 +24,7 @@ function flattenThoughtPreview(reasoning: string): string {
 
 /**
  * Single collapsible reasoning row aligned to the shared 30px work-row axis
- * (`w-6` icon slot + `gap-1.5`). Keeps Braid's native `Lightbulb` icon for both
+ * (`w-6` icon slot + `gap-1.5`). Keeps Braid's native `Brain` icon for both
  * live streaming and completed thinking segments, and preserves native
  * `<details data-work-reasoning>` semantics.
  */
@@ -68,12 +68,12 @@ export function ThoughtRow({
         className="flex min-h-6 w-full cursor-pointer list-none items-center gap-1.5 rounded-md py-0.5 text-left text-sm leading-relaxed text-muted-foreground select-none transition-colors hover:text-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-focus/70 [&::-webkit-details-marker]:hidden"
       >
         <span className="flex w-6 shrink-0 items-center justify-center">
-          <Lightbulb
+          <Brain
             aria-hidden="true"
             className={cn(
               "size-4 transition-colors",
               live
-                ? "text-muted-foreground/85"
+                ? "braid-thought-live-icon text-accent"
                 : "text-muted-foreground/75 group-hover/thought:text-foreground/85",
             )}
           />

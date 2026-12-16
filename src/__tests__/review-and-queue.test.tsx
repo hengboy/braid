@@ -647,7 +647,6 @@ type TimelineProps = {
   onGetBlob?: (sha: string) => Promise<Blob>;
   activities?: Activity[];
   workspace?: Workspace | null;
-  workspaceExclusive?: boolean;
 };
 type QueueProps = {
   thread: Thread;
@@ -2441,7 +2440,6 @@ describe("review workbench, queue and attachments", () => {
         ]}
         activities={activities}
         workspace={workspaceFixture()}
-        workspaceExclusive
       />,
     );
 
@@ -2451,26 +2449,29 @@ describe("review workbench, queue and attachments", () => {
     expect(screen.getByText("system notice")).toBeInTheDocument();
   });
 
-  it("the timeline omits conversation-only restore without a checkpoint", async () => {
+  it("the timeline exposes no checkpoint restore action even with a recorded checkpoint", async () => {
     render(
       <Timeline
         turns={[
           turnFixture({
             status: "completed",
-            checkpoint_id: null,
+            checkpoint_id: "cp-1",
             user_message: { text: "terminal prompt", attachments: [] },
           }),
         ]}
         workspace={workspaceFixture("worktree", "active")}
-        workspaceExclusive={false}
       />,
     );
     expect(await screen.findByText("terminal prompt")).toBeInTheDocument();
+    expect(
+      screen.queryByRole("button", { name: /restore checkpoint/i }),
+    ).toBeNull();
     expect(
       screen.queryByRole("button", {
         name: /restore conversation to this turn/i,
       }),
     ).toBeNull();
+    expect(document.querySelector("[data-turn-actions]")).toBeNull();
   });
 
   it("file restore requires an exclusive active worktree", async () => {
@@ -4056,45 +4057,22 @@ describe("review drawer diff behavior", () => {
     );
   });
 
-  it("the timeline restore trigger confirms affected skipped files and repeats the restore", async () => {
+  it("keeps checkpoint restore actions in the review drawer", async () => {
     const client = createFakeClient();
-    const user = userEvent.setup();
-    client.submit.mockImplementationOnce(async () => ({
-      confirmation_required: true,
-      affected_skipped_files: ["assets/big.bin"],
-      pre_rollback_checkpoint_id: null,
-      rolled_back_turn_ids: [],
-    }));
-    render(
-      <Timeline
-        turns={[
-          turnFixture({
-            checkpoint_id: "cp-1",
-            user_message: { text: "restore prompt", attachments: [] },
-          }),
-        ]}
-        workspace={workspaceFixture()}
-        workspaceExclusive
-        onCommand={(command) => client.submit(command)}
-      />,
-    );
+    renderHarness(client, {
+      tab: "diff",
+      workspaceExclusive: true,
+      checkpoints: checkpointList(),
+    });
 
-    await user.click(
-      await screen.findByRole("button", { name: /restore checkpoint/i }),
-    );
-    const dialog = await screen.findByRole("dialog");
-    expect(dialog).toHaveTextContent("assets/big.bin");
-    expect(dialog).toHaveTextContent(/untouched|overwrite|undone/i);
-    await user.click(
-      within(dialog).getByRole("button", { name: /confirm restore/i }),
-    );
-    await waitFor(() =>
-      expect(
-        dispatched(client, "checkpoint_restore").map(
-          (command) => command.confirm_skipped_files,
-        ),
-      ).toEqual([false, true]),
-    );
+    expect(
+      await screen.findByRole("combobox", { name: /checkpoint/i }),
+    ).toBeInTheDocument();
+    expect(screen.getByRole("button", { name: /^restore$/i })).toBeEnabled();
+    expect(
+      screen.getByRole("button", { name: /restore conversation only/i }),
+    ).toBeEnabled();
+    expect(screen.getByRole("button", { name: /^undo$/i })).toBeInTheDocument();
   });
 
   it("diff loading is deduplicated by the shared query cache", async () => {

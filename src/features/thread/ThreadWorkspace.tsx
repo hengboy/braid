@@ -130,8 +130,6 @@ export type ThreadWorkspaceProps = {
   projectBranchesError?: boolean;
   /** Re-reads the draft branch list when the picker opens or retries. */
   onRefreshProjectBranches?: () => void;
-  /** Whether this thread solely owns an active isolated worktree. */
-  workspaceExclusive?: boolean;
   /** Committed warning activities of the selected thread. */
   activities?: Activity[];
   /** Child runs the selected thread launched. */
@@ -394,7 +392,6 @@ export function ThreadWorkspace({
   projectBranchesFetching = false,
   projectBranchesError = false,
   onRefreshProjectBranches,
-  workspaceExclusive,
   activities,
   subagents = [],
   subagentItemsByRun = {},
@@ -1364,7 +1361,6 @@ export function ThreadWorkspace({
                   attachments={attachments}
                   onGetAttachment={onGetAttachment}
                   workspace={workspace}
-                  workspaceExclusive={workspaceExclusive}
                   activities={activities}
                   subagents={subagents}
                   subagentItemsByRun={subagentItemsByRun}

@@ -1,4 +1,5 @@
 import type { Turn } from "@braid/protocol-ts";
+import { Paperclip } from "lucide-react";
 import {
   type RefObject,
   useCallback,
@@ -8,7 +9,6 @@ import {
   useState,
 } from "react";
 import { PreviewCard } from "@/components/ui/preview-card";
-import { cn } from "@/lib/utils";
 
 export type UserInputHistoryRailProps = {
   /** Committed turns of the selected thread, in conversation order. */
@@ -83,14 +83,15 @@ function sameTurnIds(left: readonly string[], right: readonly string[]) {
 }
 
 /**
- * Vertical quick-navigation strip for the thread's user messages. One dot per
- * committed prompt sits beside the sidebar; every dot whose prompt bubble
- * overlaps the timeline viewport keeps the strongest contrast while the rest
- * stay muted until hovered or focused. Hovering a dot previews the prompt and
- * the start of the agent reply, and selecting it scrolls the virtualized
- * timeline to that turn. A thread with a single committed prompt hides its dots
- * while that prompt is on screen, keeping an empty gutter so the timeline keeps
- * its width.
+ * Vertical quick-navigation strip for the thread's user messages. One
+ * capsule tick per committed prompt sits beside the timeline: every tick whose
+ * prompt bubble overlaps the timeline viewport keeps the strongest accent
+ * contrast while the rest stay muted until hovered or focused, and neighbors
+ * stretch through the rail's proximity wave. Hovering a tick previews the
+ * prompt, its start of reply and attachment count, and selecting it scrolls
+ * the virtualized timeline to that turn. A thread with a single committed
+ * prompt hides its ticks while that prompt is on screen, keeping an empty
+ * gutter so the timeline keeps its width.
  *
  * The strip observes the timeline scroll element directly and coalesces every
  * scroll or measurement burst into one layout read per frame, so the
@@ -224,9 +225,9 @@ export function UserInputHistoryRail({
       ref={navRef}
       aria-label="User message history"
       data-testid="user-input-history-rail"
-      className="flex w-8 shrink-0 flex-col overflow-y-auto py-3"
+      className="history-rail flex w-8 shrink-0 flex-col overflow-y-auto py-4"
     >
-      <div className="m-auto flex flex-col items-center gap-1">
+      <div className="history-rail-inner">
         {messages.map((turn, index) => {
           const text = turn.user_message.text.trim();
           const reply = turn.assistant_message?.trim() ?? "";
@@ -243,22 +244,38 @@ export function UserInputHistoryRail({
               closeDelay={60}
               className="w-72"
               content={
-                <div className="flex flex-col gap-1.5">
-                  {time ? (
-                    <span className="text-[11px] text-muted-foreground">
-                      {time}
+                <div className="flex flex-col gap-2">
+                  <div className="flex items-center justify-between gap-2">
+                    <span
+                      data-preview-index
+                      className={
+                        active
+                          ? "inline-flex items-center rounded-[5px] border border-accent/40 bg-accent/18 px-1.5 py-px font-mono text-3xs font-semibold text-accent"
+                          : "inline-flex items-center rounded-[5px] border border-border/75 bg-surface-muted px-1.5 py-px font-mono text-3xs font-semibold text-muted-foreground"
+                      }
+                    >
+                      #{String(index + 1).padStart(2, "0")}
                     </span>
-                  ) : null}
-                  <p className="line-clamp-3 whitespace-pre-wrap break-words text-xs leading-relaxed text-foreground">
+                    {time ? (
+                      <span className="text-2xs tabular-nums text-muted-foreground/85">
+                        {time}
+                      </span>
+                    ) : null}
+                  </div>
+                  <p className="line-clamp-3 whitespace-pre-wrap break-words font-medium text-xs leading-relaxed text-foreground">
                     {text || "Attachment-only message"}
                   </p>
                   {reply ? (
-                    <p className="line-clamp-3 whitespace-pre-wrap break-words text-xs leading-relaxed text-muted-foreground">
+                    <p className="line-clamp-2 whitespace-pre-wrap break-words border-l-2 border-border-strong/75 pl-2.5 text-xs text-muted-foreground">
                       {reply}
                     </p>
                   ) : null}
                   {attachments > 0 ? (
-                    <span className="text-[11px] text-muted-foreground">
+                    <span className="inline-flex w-fit items-center gap-1 rounded-full border border-border/80 bg-surface-muted px-2 py-0.5 text-2xs text-muted-foreground">
+                      <Paperclip
+                        aria-hidden="true"
+                        className="size-3 shrink-0"
+                      />
                       {attachments}{" "}
                       {attachments === 1 ? "attachment" : "attachments"}
                     </span>
@@ -277,17 +294,9 @@ export function UserInputHistoryRail({
                 data-active={active ? "true" : undefined}
                 data-muted={active ? undefined : "true"}
                 onClick={() => onSelect(turn.turn_id)}
-                className="group/dot flex size-4 items-center justify-center rounded-full focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-focus"
+                className="rail-dot-btn"
               >
-                <span
-                  aria-hidden="true"
-                  className={cn(
-                    "rounded-full transition-[background-color,opacity]",
-                    active
-                      ? "size-2.5 bg-muted-foreground"
-                      : "size-2 bg-muted-foreground/30 opacity-60 group-hover/dot:bg-muted-foreground/80 group-hover/dot:opacity-100 group-focus-visible/dot:bg-muted-foreground/80 group-focus-visible/dot:opacity-100",
-                  )}
-                />
+                <span aria-hidden="true" className="rail-indicator" />
               </button>
             </PreviewCard>
           );

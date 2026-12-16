@@ -89,7 +89,7 @@ function makeSubagent(
 }
 
 describe("session detail timeline redesign", () => {
-  it("renders separate Lightbulb thinking rows per reasoning item and expandable Q&A + delegation rows", async () => {
+  it("renders separate Brain thinking rows per reasoning item and expandable Q&A + delegation rows", async () => {
     const user = userEvent.setup();
     const onOpenSubagent = vi.fn();
 
@@ -111,10 +111,10 @@ describe("session detail timeline redesign", () => {
             {
               id: "q1",
               text: "Which icon should Thinking use?",
-              answer: "Keep Braid lightbulb",
+              answer: "Keep Braid brain",
             },
           ],
-          answers: ["Keep Braid lightbulb"],
+          answers: ["Keep Braid brain"],
         },
         created_at: 1_700_000_002_000,
       },
@@ -122,7 +122,7 @@ describe("session detail timeline redesign", () => {
         item_id: "i-3",
         ordinal: 2,
         kind: "reasoning",
-        text: "Confirmed lightbulb icon; delegating implementation next.",
+        text: "Confirmed brain icon; delegating implementation next.",
         created_at: 1_700_000_003_000,
       },
       {
@@ -172,11 +172,12 @@ describe("session detail timeline redesign", () => {
       ),
     );
 
-    // Every reasoning segment produces its own independent ThoughtRow with Lightbulb icon.
+    // Every reasoning segment produces its own independent ThoughtRow with Brain icon.
     const thoughts = container.querySelectorAll("details[data-work-reasoning]");
     expect(thoughts).toHaveLength(2);
-    expect(thoughts[0]?.querySelector(".lucide-lightbulb")).not.toBeNull();
-    expect(thoughts[1]?.querySelector(".lucide-lightbulb")).not.toBeNull();
+    expect(thoughts[0]?.querySelector(".lucide-brain")).not.toBeNull();
+    expect(thoughts[1]?.querySelector(".lucide-brain")).not.toBeNull();
+    expect(container.querySelector(".lucide-lightbulb")).toBeNull();
 
     // Answered user input renders as a left-aligned expandable row.
     const questionRow = container.querySelector("[data-question-reply]");
@@ -184,7 +185,7 @@ describe("session detail timeline redesign", () => {
     expect(questionRow?.textContent).toContain(
       "Which icon should Thinking use?",
     );
-    expect(questionRow?.textContent).toContain("Keep Braid lightbulb");
+    expect(questionRow?.textContent).toContain("Keep Braid brain");
 
     const toggleQuestion = within(questionRow as HTMLElement).getAllByRole(
       "button",

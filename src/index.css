@@ -615,4 +615,185 @@
       transition-duration: 0.01ms;
     }
   }
+
+  /*
+   * Live ThoughtRow Brain breathing marker. The icon keeps the accent tone
+   * while its opacity breathes, and reduced motion freezes it.
+   */
+  .braid-thought-live-icon {
+    animation: braid-thought-breathe 2.2s ease-in-out infinite;
+  }
+
+  @keyframes braid-thought-breathe {
+    0%,
+    100% {
+      opacity: 1;
+    }
+
+    50% {
+      opacity: 0.55;
+    }
+  }
+
+  @media (prefers-reduced-motion: reduce) {
+    .braid-thought-live-icon {
+      animation: none;
+      opacity: 1;
+    }
+  }
+
+  /*
+   * UserInputHistoryRail capsule ticks. The indicator is a fixed 22×4 pill
+   * clipped with inset(... round 999px) so GPU-composited clip-path stretches
+   * it with zero layout reflow; the :has()/sibling rules create the proximity
+   * wave on pointer sweeps.
+   */
+  .history-rail {
+    scrollbar-width: none;
+    -ms-overflow-style: none;
+    -webkit-mask-image: linear-gradient(
+      to bottom,
+      transparent 0%,
+      black 18px,
+      black calc(100% - 18px),
+      transparent 100%
+    );
+    mask-image: linear-gradient(
+      to bottom,
+      transparent 0%,
+      black 18px,
+      black calc(100% - 18px),
+      transparent 100%
+    );
+  }
+
+  .history-rail::-webkit-scrollbar {
+    display: none;
+  }
+
+  .history-rail-inner {
+    margin: auto 0;
+    display: flex;
+    flex-direction: column;
+    align-items: center;
+    position: relative;
+    gap: 0;
+    padding: 6px 2px;
+    border-radius: 12px;
+    transition: background-color 220ms ease;
+  }
+
+  .history-rail:hover .history-rail-inner {
+    background: color-mix(
+      in oklch,
+      var(--color-surface-muted) 48%,
+      transparent
+    );
+  }
+
+  .history-rail .rail-dot-btn {
+    width: 28px;
+    height: 18px;
+    padding-left: 3px;
+    display: flex;
+    align-items: center;
+    justify-content: flex-start;
+    border-radius: 6px;
+    outline: none;
+    contain: layout style;
+    transition: filter 220ms ease;
+  }
+
+  .history-rail .rail-dot-btn:focus-visible {
+    outline: 2px solid var(--color-focus);
+    outline-offset: 1px;
+  }
+
+  .history-rail .rail-indicator {
+    width: 22px;
+    height: 4px;
+    border-radius: 999px;
+    background: color-mix(
+      in oklch,
+      var(--color-muted-foreground) 34%,
+      transparent
+    );
+    clip-path: inset(0.5px 14px 0.5px 0 round 999px);
+    transform-origin: left center;
+    will-change: clip-path, background-color, transform;
+    transition:
+      clip-path 280ms cubic-bezier(0.22, 1.18, 0.36, 1),
+      background-color 200ms ease,
+      transform 160ms cubic-bezier(0.22, 1, 0.36, 1);
+  }
+
+  .history-rail .rail-dot-btn:hover .rail-indicator,
+  .history-rail .rail-dot-btn:focus-visible .rail-indicator {
+    clip-path: inset(0px 0px 0px 0 round 999px);
+    background: color-mix(in oklch, var(--color-foreground) 88%, transparent);
+  }
+
+  .history-rail .rail-dot-btn[data-active="true"] {
+    filter: drop-shadow(
+      0 0 5px color-mix(in oklch, var(--color-accent) 50%, transparent)
+    );
+  }
+
+  .history-rail .rail-dot-btn[data-active="true"] .rail-indicator {
+    clip-path: inset(0px 4px 0px 0 round 999px);
+    background: var(--color-accent);
+  }
+
+  .history-rail .rail-dot-btn:active .rail-indicator {
+    transform: scaleX(0.9);
+  }
+
+  .history-rail .rail-dot-btn[data-active="true"]:hover .rail-indicator,
+  .history-rail
+    .rail-dot-btn[data-active="true"]:focus-visible
+    .rail-indicator {
+    clip-path: inset(0px 0px 0px 0 round 999px);
+    background: var(--color-accent);
+  }
+
+  .history-rail
+    .rail-dot-btn:hover
+    + .rail-dot-btn:not([data-active="true"])
+    .rail-indicator,
+  .history-rail
+    .rail-dot-btn:not([data-active="true"]):has(+ .rail-dot-btn:hover)
+    .rail-indicator {
+    clip-path: inset(0.25px 7.5px 0.25px 0 round 999px);
+    background: color-mix(
+      in oklch,
+      var(--color-muted-foreground) 68%,
+      transparent
+    );
+  }
+
+  .history-rail
+    .rail-dot-btn:hover
+    + .rail-dot-btn
+    + .rail-dot-btn:not([data-active="true"])
+    .rail-indicator,
+  .history-rail
+    .rail-dot-btn:not([data-active="true"]):has(
+      + .rail-dot-btn + .rail-dot-btn:hover
+    )
+    .rail-indicator {
+    clip-path: inset(0.5px 11.5px 0.5px 0 round 999px);
+    background: color-mix(
+      in oklch,
+      var(--color-muted-foreground) 48%,
+      transparent
+    );
+  }
+
+  @media (prefers-reduced-motion: reduce) {
+    .history-rail-inner,
+    .history-rail .rail-dot-btn,
+    .history-rail .rail-indicator {
+      transition: none;
+    }
+  }
 }

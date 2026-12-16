@@ -41,9 +41,6 @@ export type MessageBubbleProps = {
   /** Attachment metadata already hydrated for this message. */
   attachments?: AttachmentInfo[];
   getAttachment?: (attachmentId: string) => Promise<Blob>;
-  /** Checkpoint captured after this turn, when one exists. */
-  checkpointId?: string | null;
-  onRestoreCheckpoint?: () => void;
   /** Message clock time shown beside the copy action; omitted when unknown. */
   timestamp?: number | null;
   /**
@@ -125,8 +122,6 @@ export const MessageBubble = memo(function MessageBubble({
   getBlob,
   attachments,
   getAttachment,
-  checkpointId,
-  onRestoreCheckpoint,
   timestamp,
   promptText,
   enhanceCompletionReport = true,
@@ -238,15 +233,6 @@ export const MessageBubble = memo(function MessageBubble({
             />
           ))}
         </div>
-      ) : null}
-      {!isAssistant && checkpointId && onRestoreCheckpoint ? (
-        <button
-          type="button"
-          className="self-start text-xs text-muted-foreground underline underline-offset-2 transition-colors hover:text-foreground"
-          onClick={onRestoreCheckpoint}
-        >
-          Restore checkpoint
-        </button>
       ) : null}
       {isAssistant && blobSha256 && getBlob ? (
         <BlobOutput

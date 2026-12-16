@@ -442,7 +442,7 @@ describe("Braid workbench app flow — part 4", () => {
     expect(client.http.listThreads).toHaveBeenCalledTimes(before);
   });
 
-  it("checkpoint_created enables that turn's timeline checkpoint restore", async () => {
+  it("checkpoint_created updates state without adding a timeline restore action", async () => {
     const client = createFakeClient();
     client.store.setHostDescriptor(client.hostId, hostDescriptor());
     seedThread(
@@ -482,8 +482,9 @@ describe("Braid workbench app flow — part 4", () => {
     });
 
     expect(
-      await screen.findByRole("button", { name: "Restore checkpoint" }),
-    ).toBeInTheDocument();
+      screen.queryByRole("button", { name: /restore/i }),
+    ).not.toBeInTheDocument();
+    expect(document.querySelector("[data-turn-actions]")).toBeNull();
   });
 
   it("timeline shows warning activities and never repeats queued turns", async () => {

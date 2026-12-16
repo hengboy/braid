@@ -3,8 +3,6 @@ import type {
   Approval,
   ApprovalDecision,
   AttachmentInfo,
-  CheckpointRestoreResult,
-  RestoreMode,
   SubagentItem,
   SubagentSummary,
   ToolCallProgress,
@@ -39,13 +37,13 @@ import {
 import { ToolGroupRow, WorkLog } from "@/components/agentic/work-log";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
-import { Dialog } from "@/components/ui/dialog";
 import { cn } from "@/lib/utils";
 import {
   buildSessionChangedFilesIndex,
   finalCompletedTurn,
   turnChangedFiles,
 } from "./session-changes";
+import { TimelineScrollButtons } from "./TimelineScrollButtons";
 import { TurnErrorCard } from "./TurnErrorCard";
 import { shouldShowTurnError } from "./turn-error";
 import {
@@ -83,10 +81,8 @@ export type VirtualTimelineProps = {
   /** Attachment metadata hydrated for the thread. */
   attachments?: AttachmentInfo[];
   onGetAttachment?: (attachmentId: string) => Promise<Blob>;
-  /** Workspace of the thread, which decides whether files can be restored. */
+  /** Workspace of the thread, used for relative paths and previews. */
   workspace?: Workspace | null;
-  /** Whether this thread solely owns an active isolated worktree. */
-  workspaceExclusive?: boolean;
   /** Committed warning activities surfaced beside the turns. */
   activities?: Activity[];
   /** Child subagent runs launched by this thread. */
@@ -311,26 +307,6 @@ function selectionChanged(previous: Turn, next: Turn): boolean {
 function selectionLabel(turn: Turn): string {
   const model = turn.model || turn.provider || "unknown";
   return turn.reasoning_effort ? `${model} (${turn.reasoning_effort})` : model;
-}
-
-/**
- * Reads a restore answer. The host returns the domain DTO bare; a receipt
- * envelope carrying it under `data` is accepted for older clients.
- */
-function asCheckpointRestoreResult(
-  value: unknown,
-): CheckpointRestoreResult | null {
-  if (typeof value !== "object" || value === null) {
-    return null;
-  }
-  const record = value as Record<string, unknown>;
-  const candidate =
-    typeof record.confirmation_required === "boolean"
-      ? record
-      : (record.data as Record<string, unknown> | null | undefined);
-  return candidate && typeof candidate.confirmation_required === "boolean"
-    ? (candidate as unknown as CheckpointRestoreResult)
-    : null;
 }
 
 /**
@@ -718,7 +694,6 @@ export function VirtualTimeline({
   attachments = EMPTY_ATTACHMENTS,
   onGetAttachment,
   workspace,
-  workspaceExclusive = false,
   activities = EMPTY_ACTIVITIES,
   subagents = EMPTY_SUBAGENTS,
   subagentItemsByRun = {},
@@ -745,13 +720,6 @@ export function VirtualTimeline({
   const [expandedHandoffs, setExpandedHandoffs] = useState<
     Record<string, boolean>
   >({});
-  const [pendingRestore, setPendingRestore] = useState<{
-    mode: RestoreMode;
-    threadId: string;
-    targetTurnId: string;
-    checkpointId: string | null;
-    skippedFiles: string[];
-  } | null>(null);
   /** Host error reported for a tool approval whose decision was rejected. */
   const [approvalErrors, setApprovalErrors] = useState<Record<string, string>>(
     {},
@@ -780,14 +748,6 @@ export function VirtualTimeline({
     [turns, subagents, subagentItemsByRun, workspaceRoots],
   );
   const finalTurn = useMemo(() => finalCompletedTurn(turns), [turns]);
-  const workspaceStatus = workspace?.status ?? "active";
-  // Restoring files rewrites the checkout, so it needs an exclusive active
-  // worktree: a shared, main, inactive or non-Git workspace stays read-only for
-  // file restores while its conversation rollback remains usable.
-  const fileRestoreAvailable =
-    workspaceExclusive &&
-    workspace?.kind === "worktree" &&
-    workspaceStatus === "active";
 
   const hotTurnId = hot?.turn_id ?? null;
   // The history list depends only on committed turns, approvals, activities
@@ -974,38 +934,6 @@ export function VirtualTimeline({
       element.removeEventListener("scroll", requestOlderTurns);
     };
   }, [hasOlderTurns, onLoadOlderTurns, virtualizer]);
-
-  /**
-   * Restores one turn: a files-and-conversation restore names that turn's own
-   * checkpoint, while a conversation-only restore must carry no checkpoint id.
-   * A skipped-files confirmation repeats the same target with confirmation on.
-   * The host answers `checkpoint_restore` with a bare result DTO.
-   */
-  const restore = async (mode: RestoreMode, turn: Turn) => {
-    if (!onCommand) {
-      return;
-    }
-    const checkpointId =
-      mode === "files_and_conversation" ? (turn.checkpoint_id ?? null) : null;
-    const result = await onCommand({
-      method: "checkpoint_restore",
-      thread_id: turn.thread_id,
-      target_turn_id: turn.turn_id,
-      restore_mode: mode,
-      checkpoint_id: checkpointId,
-      confirm_skipped_files: false,
-    });
-    const restored = asCheckpointRestoreResult(result);
-    if (restored?.confirmation_required) {
-      setPendingRestore({
-        mode,
-        threadId: turn.thread_id,
-        targetTurnId: turn.turn_id,
-        checkpointId,
-        skippedFiles: restored.affected_skipped_files,
-      });
-    }
-  };
 
   /** One activity row, either inside a turn or unassigned in the timeline. */
   const renderActivity = (activity: Activity) => {
@@ -1337,19 +1265,6 @@ export function VirtualTimeline({
         turnId: turn.turn_id,
         seq: current.seq + 1,
       }));
-    // The checkpoint restore entry stays in one muted action row instead of
-    // adding another card to the turn.
-    const checkpointEntry =
-      turn.checkpoint_id && fileRestoreAvailable ? (
-        <Button
-          size="sm"
-          variant="ghost"
-          className="h-6 px-1 text-xs font-normal text-muted-foreground hover:text-foreground"
-          onClick={() => void restore("files_and_conversation", turn)}
-        >
-          Restore checkpoint
-        </Button>
-      ) : null;
     return (
       <div data-turn-id={turn.turn_id} className="flex flex-col gap-3 py-3">
         <div data-prompt-turn-id={turn.turn_id} className="flex flex-col">
@@ -1427,14 +1342,6 @@ export function VirtualTimeline({
             {row.approvals.map((approval) => (
               <div key={approval.approval_id}>{renderApproval(approval)}</div>
             ))}
-          </div>
-        ) : null}
-        {checkpointEntry ? (
-          <div
-            data-turn-actions
-            className="mt-0.5 flex flex-wrap items-center gap-x-3 gap-y-1 border-t border-border/40 pt-2"
-          >
-            {checkpointEntry}
           </div>
         ) : null}
       </div>
@@ -1573,78 +1480,42 @@ export function VirtualTimeline({
           resetKey={threadId}
           onSelect={scrollToTurn}
         />
-        <div
-          ref={scrollRef}
-          data-testid="virtual-timeline-scroll"
-          className="min-h-0 flex-1 overflow-y-auto overscroll-y-none px-3 sm:px-4"
-        >
+        <div className="relative flex min-h-0 min-w-0 flex-1">
+          <TimelineScrollButtons
+            scrollRef={scrollRef}
+            onScrollToTop={() =>
+              virtualizer.scrollToIndex(0, { align: "start" })
+            }
+            onScrollToBottom={() => virtualizer.scrollToEnd()}
+          />
           <div
-            className="relative mx-auto w-full max-w-3xl"
-            style={{ height: `${totalSize}px` }}
+            ref={scrollRef}
+            data-testid="virtual-timeline-scroll"
+            className="min-h-0 flex-1 overflow-y-auto overscroll-y-none px-3 sm:px-4"
           >
-            {items.map((item) => {
-              const row = rows[item.index];
-              if (!row) {
-                return null;
-              }
-              return (
-                <div
-                  key={turnKey(row)}
-                  data-index={item.index}
-                  ref={virtualizer.measureElement}
-                  className="absolute top-0 left-0 w-full"
-                  style={{ transform: `translateY(${item.start}px)` }}
-                >
-                  {renderRow(row)}
-                </div>
-              );
-            })}
-          </div>
-          <Dialog
-            open={pendingRestore !== null}
-            onOpenChange={(open) => {
-              if (!open) {
-                setPendingRestore(null);
-              }
-            }}
-            title="Restore skipped files"
-            description="This checkpoint left some files out. Skipped paths that were never captured stay untouched on disk, while any of them that also exist in the target tree are overwritten and cannot be undone."
-          >
-            <div className="flex flex-col gap-2">
-              <ul className="max-h-40 overflow-auto font-mono text-xs text-foreground">
-                {(pendingRestore?.skippedFiles ?? []).map((file) => (
-                  <li key={file}>{file}</li>
-                ))}
-              </ul>
-              <div className="flex justify-end gap-2">
-                <Button
-                  variant="outline"
-                  onClick={() => setPendingRestore(null)}
-                >
-                  Cancel
-                </Button>
-                <Button
-                  onClick={() => {
-                    const pending = pendingRestore;
-                    setPendingRestore(null);
-                    if (!pending || !onCommand) {
-                      return;
-                    }
-                    void onCommand({
-                      method: "checkpoint_restore",
-                      thread_id: pending.threadId,
-                      target_turn_id: pending.targetTurnId,
-                      restore_mode: pending.mode,
-                      checkpoint_id: pending.checkpointId,
-                      confirm_skipped_files: true,
-                    });
-                  }}
-                >
-                  Confirm restore
-                </Button>
-              </div>
+            <div
+              className="relative mx-auto w-full max-w-3xl"
+              style={{ height: `${totalSize}px` }}
+            >
+              {items.map((item) => {
+                const row = rows[item.index];
+                if (!row) {
+                  return null;
+                }
+                return (
+                  <div
+                    key={turnKey(row)}
+                    data-index={item.index}
+                    ref={virtualizer.measureElement}
+                    className="absolute top-0 left-0 w-full"
+                    style={{ transform: `translateY(${item.start}px)` }}
+                  >
+                    {renderRow(row)}
+                  </div>
+                );
+              })}
             </div>
-          </Dialog>
+          </div>
         </div>
       </div>
     </FilePreviewProvider>
