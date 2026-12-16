@@ -93,6 +93,7 @@ async fn rig(gh: Option<PathBuf>) -> Rig {
             allow_non_loopback: false,
             pairing_required: false,
             host_kind: HostKind::LocalEmbedded,
+            ws_delta_coalesce_ms: 10,
         },
         collaborators,
     );
@@ -244,6 +245,62 @@ async fn search_route_clamps_parameters_and_keeps_like_characters_literal() {
         .map(|row| row["thread_id"].as_str().expect("thread_id"))
         .collect();
     assert_eq!(ids, vec!["t-percent"]);
+}
+
+#[tokio::test]
+async fn turns_route_pages_with_before_ordinal_and_limit_and_defaults_full() {
+    let rig = rig(None).await;
+    seed_global_project(&rig.storage).await;
+    seed_thread(&rig.storage, "t-turns", "turns", 1).await;
+    rig.storage
+        .execute_write(
+            "WITH RECURSIVE n(value) AS (SELECT 1 UNION ALL SELECT value + 1 FROM n WHERE value < 30) \
+             INSERT INTO proj_turns \
+             (turn_id, thread_id, ordinal, status, provider, model, reasoning_effort, \
+              user_message_json, created_at, started_at, finished_at, assistant_message, \
+              tool_calls_json, items_json) \
+             SELECT 'turn-' || value, 't-turns', value, 'completed', 'codex', 'model-a', 'medium', \
+              '{\"text\":\"seed\",\"attachments\":[]}', value, value, value, 'reply', '[]', '[]' \
+             FROM n",
+        )
+        .await
+        .expect("seed turns");
+
+    let ordinals = |body: &Value| -> Vec<i64> {
+        body["turns"]
+            .as_array()
+            .expect("turns")
+            .iter()
+            .map(|turn| turn["ordinal"].as_i64().expect("ordinal"))
+            .collect()
+    };
+
+    let (status, full) = get(&rig, "/api/threads/t-turns/turns").await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(ordinals(&full), (1..=30).collect::<Vec<_>>());
+
+    let (status, newest) = get(&rig, "/api/threads/t-turns/turns?limit=10").await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(ordinals(&newest), (21..=30).collect::<Vec<_>>());
+
+    let (status, older) = get(
+        &rig,
+        "/api/threads/t-turns/turns?before_ordinal=21&limit=10",
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(ordinals(&older), (11..=20).collect::<Vec<_>>());
+
+    let (status, rest) = get(&rig, "/api/threads/t-turns/turns?before_ordinal=11").await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(ordinals(&rest), (1..=10).collect::<Vec<_>>());
+
+    let (status, clamped) = get(&rig, "/api/threads/t-turns/turns?limit=9999").await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(ordinals(&clamped), (1..=30).collect::<Vec<_>>());
+
+    let (status, _) = get(&rig, "/api/threads/t-turns/turns?limit=abc").await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
 }
 
 #[tokio::test]

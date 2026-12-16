@@ -691,6 +691,7 @@ async fn b3_thread_subscribe_action_approvals_are_workspace_scoped() {
                 Command::ThreadSubscribe(ThreadSubscribeParams {
                     thread_id: thread.to_owned(),
                     last_seq: 0,
+                    limit: None,
                 }),
             )
             .await;

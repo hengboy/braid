@@ -12,14 +12,8 @@ import type {
 } from "@braid/protocol-ts";
 import { useVirtualizer } from "@tanstack/react-virtual";
 import { GitFork, Minimize2 } from "lucide-react";
-import {
-  type ReactNode,
-  useCallback,
-  useEffect,
-  useMemo,
-  useRef,
-  useState,
-} from "react";
+import type { ReactNode } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import {
   ApprovalCard,
   approvalFailureMessage,
@@ -62,10 +56,12 @@ import { WorktreeSetupCard } from "./WorktreeSetupCard";
 
 export type VirtualTimelineProps = {
   turns: Turn[];
+  /** Whether older turns remain beyond the loaded window. */
+  hasOlderTurns?: boolean;
+  /** Requests the previous page once the reader nears the top of the timeline. */
+  onLoadOlderTurns?: () => void;
   /** Thread owning the timeline; selecting another one reveals its newest row. */
   threadId?: string;
-  /** Thread title included in copied failed-turn reports. */
-  threadTitle?: string;
   /** Bumped on each accepted send so the timeline reveals the newest row. */
   scrollToBottomRequest?: number;
   approvals?: Approval[];
@@ -91,10 +87,6 @@ export type VirtualTimelineProps = {
   activities?: Activity[];
   /** Child subagent runs launched by this thread. */
   subagents?: SubagentSummary[];
-  /** Ordered child evidence already read for each run, used to fill a live projection. */
-  subagentItemsByRun?: Record<string, SubagentItem[]>;
-  /** Project checkout root, the fallback when the worktree path no longer exists. */
-  projectRootPath?: string | null;
   /** Opens a child subagent run trace in the right-pane tab. */
   onOpenSubagent?: (subagentId: string) => void;
   /** Focuses the sticky pending question panel above the composer. */
@@ -118,6 +110,12 @@ export type VirtualTimelineProps = {
   ) => () => void;
   /** Selects the target of a fork divider. */
   onOpenFork?: (threadId: string) => void;
+  /** Thread title included in copied failed-turn reports. */
+  threadTitle?: string;
+  /** Ordered child evidence already read for each run, used to fill a live projection. */
+  subagentItemsByRun?: Record<string, SubagentItem[]>;
+  /** Project checkout root, the fallback when the worktree path no longer exists. */
+  projectRootPath?: string | null;
   /** Resends the original prompt of a failed turn as a new turn. */
   onRetryTurn?: (turn: Turn) => void;
 };
@@ -132,6 +130,14 @@ const INITIAL_ROWS = 8;
  * this band is never dragged back down by a later render.
  */
 const FOLLOW_END_THRESHOLD = 4;
+/** Distance from the top of the timeline that requests the older page. */
+const LOAD_OLDER_TOP_THRESHOLD = 120;
+
+/** Stable defaults so omitted slices keep referential identity across renders. */
+const EMPTY_APPROVALS: Approval[] = [];
+const EMPTY_ATTACHMENTS: AttachmentInfo[] = [];
+const EMPTY_ACTIVITIES: Activity[] = [];
+const EMPTY_SUBAGENTS: SubagentSummary[] = [];
 
 /**
  * Blob reader for a timeline rendered without a host blob client. Tool rows
@@ -304,17 +310,19 @@ function selectionLabel(turn: Turn): string {
 }
 
 /**
- * Builds the rendered row list. Rolled-back turns are folded into one
+ * Builds the stable history row list. Rolled-back turns are folded into one
  * collapsed group per contiguous run, so a rollback never floods the timeline
  * while the rolled-back prompts stay one click away. A turn-linked activity or
  * approval renders inside its turn row, while every unassigned row joins the
- * turns in `created_at` order.
+ * turns in `created_at` order. Live-turn questions are excluded here because
+ * the streaming hot row owns them; the history list therefore stays memoized
+ * across every text delta.
  */
-function buildRows(
+export function buildHistoryRows(
   turns: Turn[],
   approvals: Approval[],
-  hot: TurnHotSnapshot | null | undefined,
   activities: Activity[],
+  hotTurnId: string | null,
 ): TimelineRow[] {
   type PendingRow = { createdAt: number; row: TimelineRow };
   const pending: PendingRow[] = [];
@@ -362,10 +370,6 @@ function buildRows(
     pending.push({ createdAt: turn.created_at, row });
   }
   flush();
-  /** Answers of the running turn, woven into or placed at the end of its live row. */
-  const liveAnswers: Activity[] = [];
-  /** Pending user-input questions belonging to the running live turn. */
-  const livePendingQuestions: Approval[] = [];
   for (const activity of activities) {
     if (
       !surfacesActivity(activity) ||
@@ -374,25 +378,16 @@ function buildRows(
       continue;
     }
     seenActivityIds.add(activity.activity_id);
-    const target = activity.turn_id ? byTurn.get(activity.turn_id) : undefined;
-    if (target) {
-      if (
-        hot &&
-        activity.kind === "user_question" &&
-        activity.turn_id === hot.turn_id
-      ) {
-        liveAnswers.push(activity);
-        continue;
-      }
-      target.activities.push(activity);
+    if (
+      hotTurnId !== null &&
+      activity.kind === "user_question" &&
+      activity.turn_id === hotTurnId
+    ) {
       continue;
     }
-    if (
-      hot &&
-      activity.kind === "user_question" &&
-      activity.turn_id === hot.turn_id
-    ) {
-      liveAnswers.push(activity);
+    const target = activity.turn_id ? byTurn.get(activity.turn_id) : undefined;
+    if (target) {
+      target.activities.push(activity);
       continue;
     }
     pending.push({
@@ -405,8 +400,7 @@ function buildRows(
       if (approval.status !== "pending") {
         continue;
       }
-      if (hot && approval.turn_id === hot.turn_id) {
-        livePendingQuestions.push(approval);
+      if (hotTurnId !== null && approval.turn_id === hotTurnId) {
         continue;
       }
       const target = byTurn.get(approval.turn_id);
@@ -431,25 +425,38 @@ function buildRows(
     });
   }
   pending.sort((left, right) => left.createdAt - right.createdAt);
-  const rows = pending.map((entry) => entry.row);
-  if (hot) {
-    const matchedTurn = byTurn.get(hot.turn_id)?.turn;
-    const staleEmptyHot =
-      matchedTurn &&
-      matchedTurn.status !== "running" &&
-      matchedTurn.status !== "unknown" &&
-      !hasHotContent(hot) &&
-      liveAnswers.length === 0 &&
-      livePendingQuestions.length === 0;
-    if (!staleEmptyHot) {
-      rows.push({
-        type: "hot",
-        questionActivities: liveAnswers,
-        pendingQuestions: livePendingQuestions,
-      });
-    }
+  return pending.map((entry) => entry.row);
+}
+
+/**
+ * Builds the single live row for the streaming turn, or null when a stale
+ * empty snapshot has nothing to show. Deltas only recompute this row, never the
+ * history list above it.
+ */
+export function buildHotRow(
+  hot: TurnHotSnapshot | null | undefined,
+  matchedTurn: Turn | undefined,
+  questionActivities: Activity[],
+  pendingQuestions: Approval[],
+): TimelineRow | null {
+  if (!hot) {
+    return null;
   }
-  return rows;
+  const staleEmptyHot =
+    matchedTurn &&
+    matchedTurn.status !== "running" &&
+    matchedTurn.status !== "unknown" &&
+    !hasHotContent(hot) &&
+    questionActivities.length === 0 &&
+    pendingQuestions.length === 0;
+  if (staleEmptyHot) {
+    return null;
+  }
+  return {
+    type: "hot",
+    questionActivities,
+    pendingQuestions,
+  };
 }
 
 /**
@@ -673,23 +680,25 @@ function SystemNotice({
  */
 export function VirtualTimeline({
   turns,
+  hasOlderTurns = false,
+  onLoadOlderTurns,
   threadId,
-  threadTitle,
   scrollToBottomRequest = 0,
-  approvals = [],
+  approvals = EMPTY_APPROVALS,
   hot,
   liveWorkFoldExpanded,
   onLiveWorkFoldExpandedChange,
   onCommand,
   onGetBlob,
   onGetWorkspaceFile,
-  attachments = [],
+  attachments = EMPTY_ATTACHMENTS,
   onGetAttachment,
   workspace,
-  activities = [],
-  subagents = [],
+  activities = EMPTY_ACTIVITIES,
+  subagents = EMPTY_SUBAGENTS,
   subagentItemsByRun = {},
   projectRootPath = null,
+  threadTitle,
   onOpenSubagent,
   onFocusPendingQuestion,
   onOpenDiff,
@@ -740,21 +749,71 @@ export function VirtualTimeline({
   );
   const finalTurn = useMemo(() => finalCompletedTurn(turns), [turns]);
 
-  // Rebuilding the row list is pure, so keep one array per content change. A
-  // scroll-triggered render must not invalidate the virtualizer's measurements.
-  const rows = useMemo(
-    () => buildRows(turns, approvals, hot, activities),
-    [turns, approvals, hot, activities],
+  const hotTurnId = hot?.turn_id ?? null;
+  // The history list depends only on committed turns, approvals, activities
+  // and the hot turn id, so a streaming delta never rebuilds it.
+  const historyRows = useMemo(
+    () => buildHistoryRows(turns, approvals, activities, hotTurnId),
+    [turns, approvals, activities, hotTurnId],
   );
+  const liveQuestionActivities = useMemo(
+    () =>
+      hotTurnId === null
+        ? EMPTY_ACTIVITIES
+        : activities.filter(
+            (activity) =>
+              surfacesActivity(activity) &&
+              activity.kind === "user_question" &&
+              activity.turn_id === hotTurnId,
+          ),
+    [activities, hotTurnId],
+  );
+  const livePendingQuestions = useMemo(
+    () =>
+      hotTurnId === null
+        ? EMPTY_APPROVALS
+        : approvals.filter(
+            (approval) =>
+              approval.kind === "user_input_question" &&
+              approval.status === "pending" &&
+              approval.turn_id === hotTurnId,
+          ),
+    [approvals, hotTurnId],
+  );
+  const runningTurn = hot
+    ? turns.find((turn) => turn.turn_id === hot.turn_id)
+    : undefined;
+  // Only the hot row is re-derived for a streaming delta; the history array
+  // keeps its identity so untouched timeline rows and measurements survive.
+  const rows = useMemo(() => {
+    const hotRow = buildHotRow(
+      hot,
+      runningTurn,
+      liveQuestionActivities,
+      livePendingQuestions,
+    );
+    return hotRow ? [...historyRows, hotRow] : historyRows;
+  }, [
+    historyRows,
+    hot,
+    runningTurn,
+    liveQuestionActivities,
+    livePendingQuestions,
+  ]);
   const hotRow = useMemo(
-    () => rows.find((row) => row.type === "hot") ?? null,
-    [rows],
+    () =>
+      buildHotRow(
+        hot,
+        runningTurn,
+        liveQuestionActivities,
+        livePendingQuestions,
+      ),
+    [hot, runningTurn, liveQuestionActivities, livePendingQuestions],
   );
   const memoizedHotSegments = useMemo(() => {
-    if (!hot || !hotRow) {
+    if (!hot || !hotRow || hotRow.type !== "hot") {
       return [];
     }
-    const runningTurn = turns.find((turn) => turn.turn_id === hot.turn_id);
     return buildHotTurnSegments({
       threadId: threadId ?? runningTurn?.thread_id ?? "",
       hot,
@@ -762,7 +821,7 @@ export function VirtualTimeline({
       pendingQuestions: hotRow.pendingQuestions,
       subagents,
     });
-  }, [hot, hotRow, subagents, threadId, turns]);
+  }, [hot, hotRow, runningTurn, subagents, threadId]);
   const watchedAttachmentIds = new Set(
     turns.flatMap((turn) => turn.user_message.attachments),
   );
@@ -849,6 +908,32 @@ export function VirtualTimeline({
     lastRevealKeyRef.current = revealKey;
     virtualizer.scrollToEnd();
   }, [virtualizer, revealKey, rows.length]);
+
+  /**
+   * Requests the previous page as the reader approaches the top. The
+   * virtualizer stays the only scroll writer: this only observes the scroll
+   * offset and the first rendered row, and the store deduplicates in-flight
+   * page reads.
+   */
+  useEffect(() => {
+    if (!hasOlderTurns || !onLoadOlderTurns) {
+      return;
+    }
+    const element = scrollRef.current;
+    if (!element) {
+      return;
+    }
+    const requestOlderTurns = () => {
+      const firstIndex = virtualizer.getVirtualItems()[0]?.index ?? 0;
+      if (element.scrollTop <= LOAD_OLDER_TOP_THRESHOLD || firstIndex <= 1) {
+        onLoadOlderTurns();
+      }
+    };
+    element.addEventListener("scroll", requestOlderTurns, { passive: true });
+    return () => {
+      element.removeEventListener("scroll", requestOlderTurns);
+    };
+  }, [hasOlderTurns, onLoadOlderTurns, virtualizer]);
 
   /** One activity row, either inside a turn or unassigned in the timeline. */
   const renderActivity = (activity: Activity) => {
@@ -947,6 +1032,12 @@ export function VirtualTimeline({
     })();
   };
 
+  /** Stable wrapper so MessageBubble and WorkLog memos survive unrelated renders. */
+  const openDiffPath = useMemo(
+    () => (onOpenDiff ? (path: string) => onOpenDiff(path) : undefined),
+    [onOpenDiff],
+  );
+
   /** One tool approval card on the same command channel as its thread. */
   const renderApproval = (approval: Approval) => (
     <ApprovalCard
@@ -974,6 +1065,8 @@ export function VirtualTimeline({
       liveKey?: string;
       /** The turn's user prompt, used to name a saved reply. */
       promptText?: string | null;
+      /** True while the segment belongs to the live hot snapshot. */
+      streaming?: boolean;
       /** Unified delivery card facts for the turn's final answer. */
       completionMeta?: {
         durationLabel: string | null;
@@ -988,9 +1081,6 @@ export function VirtualTimeline({
       onFocusChangedFiles?: () => void;
     },
   ) => {
-    const openDiffPath = onOpenDiff
-      ? (path: string) => onOpenDiff(path)
-      : undefined;
     switch (segment.kind) {
       case "thinking":
         return (
@@ -1016,6 +1106,7 @@ export function VirtualTimeline({
                 : segment.timestamp
             }
             blobSha256={segment.isFinal ? options.finalBlobSha256 : null}
+            streaming={options.streaming === true && !segment.isFinal}
             completionMeta={
               segment.isFinal ? options.completionMeta : undefined
             }
@@ -1195,9 +1286,18 @@ export function VirtualTimeline({
                 finalTimestamp: turn.finished_at ?? turn.started_at,
                 finalBlobSha256: turn.assistant_blob_sha256,
                 promptText: turn.user_message.text,
-                completionMeta,
-                completionFooter,
-                onFocusChangedFiles: focusChangedFiles,
+                completionMeta:
+                  segment.kind === "assistant_text" && segment.isFinal
+                    ? completionMeta
+                    : undefined,
+                completionFooter:
+                  segment.kind === "assistant_text" && segment.isFinal
+                    ? completionFooter
+                    : undefined,
+                onFocusChangedFiles:
+                  segment.kind === "assistant_text" && segment.isFinal
+                    ? focusChangedFiles
+                    : undefined,
               }),
             )}
           </div>
@@ -1223,6 +1323,13 @@ export function VirtualTimeline({
           />
         ) : null}
         {changedFilesCard && !embedChangedFiles ? changedFilesCard : null}
+        {shouldShowTurnError(turn) ? (
+          <TurnErrorCard
+            turn={turn}
+            threadTitle={threadTitle}
+            onRetry={onRetryTurn}
+          />
+        ) : null}
         {otherActivities.length > 0 ? (
           <div className="flex flex-col gap-1.5">
             {otherActivities.map((activity) => (
@@ -1236,13 +1343,6 @@ export function VirtualTimeline({
               <div key={approval.approval_id}>{renderApproval(approval)}</div>
             ))}
           </div>
-        ) : null}
-        {shouldShowTurnError(turn) ? (
-          <TurnErrorCard
-            turn={turn}
-            threadTitle={threadTitle}
-            onRetry={onRetryTurn}
-          />
         ) : null}
       </div>
     );
@@ -1279,16 +1379,12 @@ export function VirtualTimeline({
       if (!hot) {
         return null;
       }
-      const runningTurn = turns.find((turn) => turn.turn_id === hot.turn_id);
       const hotSegments = memoizedHotSegments;
       const lastToolGroupIndex = hotSegments.reduce(
         (lastIndex, segment, index) =>
           segment.kind === "tool_group" ? index : lastIndex,
         -1,
       );
-      const openDiffPath = onOpenDiff
-        ? (path: string) => onOpenDiff(path)
-        : undefined;
       return (
         <div className="flex flex-col gap-2 py-2">
           {hotSegments.map((segment, index) =>
@@ -1302,6 +1398,7 @@ export function VirtualTimeline({
                 bindLiveFold: index === lastToolGroupIndex,
                 liveKey: `${hot.turn_id}:live-tools`,
                 promptText: runningTurn?.user_message.text ?? null,
+                streaming: true,
               },
             ),
           )}

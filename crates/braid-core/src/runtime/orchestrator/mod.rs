@@ -34,15 +34,15 @@ use braid_protocol::rpc::{
     SubagentHistoryResult, ThreadCreateParams, ThreadSubscribeResult,
 };
 use serde_json::{Value, json};
-use sqlx::{AssertSqlSafe, Row, Sqlite, SqlitePool, Transaction};
+use sqlx::{AssertSqlSafe, Row, Sqlite, Transaction};
 use tokio::sync::{broadcast, mpsc, oneshot};
 
 use crate::blob_store::BlobStore;
 use crate::error::CoreError;
 use crate::ports::{
     AdapterError, CheckpointDeletion, CheckpointRequest, CheckpointRestoreRequest,
-    CheckpointSnapshot, GitWorkspacePort, NormalizedAgentEvent, PortError, ProviderRegistry,
-    PullRequestPort, PullRequestSyncRequest, QuickActionSpawnRequest, SteerInput,
+    CheckpointSnapshot, GitWorkspacePort, NormalizedAgentEvent, PortError, ProviderAdapter,
+    ProviderRegistry, PullRequestPort, PullRequestSyncRequest, QuickActionSpawnRequest, SteerInput,
     WorktreeReopenRequest, WorktreeRequest, worktree_lock_reason,
 };
 use crate::runtime::approval_router::ApprovalRouter;
@@ -51,13 +51,14 @@ use crate::runtime::dispatch_policy::{self, ActiveTurn, DispatchRequest};
 use crate::runtime::event_bus::{EventBus, thread_stream_id};
 use crate::runtime::handoff;
 use crate::runtime::hooks::{HookEventKind, HookRegistry, RunHookHandler};
+use crate::runtime::hot_buffer::TerminalSealMode;
 use crate::runtime::subagents::{self, SubagentCursor};
 use crate::runtime::supervisor::{
     ActiveRunSupervisor, QuestionSubmission, ReconcileReport, question_submission,
 };
 use crate::runtime::tool_activity::classify;
 use crate::runtime::worker::{EffectHandler, Heartbeat, OutboxWorker};
-use crate::runtime::{RuntimeConfig, RuntimePorts, RuntimeSink};
+use crate::runtime::{HandoffPlan, RuntimeConfig, RuntimePorts, RuntimeSink, SettledHandoff};
 use crate::storage::{
     ACTION_APPROVAL_COLUMNS, APPROVAL_COLUMNS, ActionApprovalRecord, AttachmentRecord,
     CHECKPOINT_COLUMNS, Storage, THREAD_COLUMNS, TURN_COLUMNS, WORKSPACE_COLUMNS,
@@ -139,6 +140,9 @@ impl Runtime {
             sink,
             config.hot_buffer_limits,
         );
+        supervisor.set_max_provider_processes(
+            usize::try_from(config.max_provider_processes).unwrap_or(usize::MAX),
+        );
 
         let outbox = OutboxWorker::new(storage.clone(), OUTBOX_LEASE);
         outbox.register(
@@ -209,6 +213,7 @@ impl Runtime {
 
         let actor = Actor {
             storage: storage.clone(),
+            requests: tx.clone(),
             providers,
             bus: bus.clone(),
             router: router.clone(),
@@ -228,6 +233,9 @@ impl Runtime {
             resume_budget: config.resume_budget,
             resume_tasks: std::sync::Mutex::new(Vec::new()),
             background_task_updates: std::sync::Mutex::new(HashMap::new()),
+            tool_progress_updates: std::sync::Mutex::new(HashMap::new()),
+            active_turns: std::sync::Mutex::new(HashMap::new()),
+            operation_reservations: std::sync::Mutex::new(HashMap::new()),
         };
         tokio::spawn(async move { actor.run(rx).await });
 
@@ -250,8 +258,10 @@ impl Runtime {
             storage.clone(),
             outbox.clone(),
             config.maintenance_interval,
-            stop_rx,
+            config.events_retention_days,
+            stop_rx.clone(),
         )));
+        background.push(tokio::spawn(run_metrics_loop(stop_rx)));
 
         Ok(RuntimeHandle {
             tx,
@@ -331,6 +341,7 @@ async fn run_maintenance_loop(
     storage: Storage,
     outbox: OutboxWorker,
     interval: Duration,
+    events_retention_days: u64,
     mut stop: tokio::sync::watch::Receiver<bool>,
 ) {
     let mut ticker = tokio::time::interval(interval.max(Duration::from_millis(1)));
@@ -343,7 +354,10 @@ async fn run_maintenance_loop(
         if *stop.borrow() {
             break;
         }
-        if let Err(error) = storage.maintenance().await {
+        if let Err(error) = storage
+            .maintenance_with_event_retention_days(events_retention_days)
+            .await
+        {
             tracing::warn!(%error, "background storage maintenance failed");
         }
         if let Err(error) = outbox
@@ -352,6 +366,45 @@ async fn run_maintenance_loop(
         {
             tracing::warn!(%error, "periodic checkpoint collection could not be scheduled");
         }
+    }
+}
+
+/// Spacing of the structured runtime metric summary log.
+const METRICS_LOG_INTERVAL: Duration = Duration::from_secs(60);
+
+/// Emit one structured metric summary line every minute until the runtime stops.
+async fn run_metrics_loop(mut stop: tokio::sync::watch::Receiver<bool>) {
+    let mut ticker = tokio::time::interval_at(
+        tokio::time::Instant::now() + METRICS_LOG_INTERVAL,
+        METRICS_LOG_INTERVAL,
+    );
+    ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+    loop {
+        tokio::select! {
+            _ = ticker.tick() => {}
+            _ = stop.changed() => break,
+        }
+        if *stop.borrow() {
+            break;
+        }
+        let metrics = crate::metrics::global().snapshot();
+        tracing::info!(
+            actor_command_wait_p50_ms = metrics.actor_command_wait_ms.p50_ms,
+            actor_command_wait_p95_ms = metrics.actor_command_wait_ms.p95_ms,
+            actor_command_wait_p99_ms = metrics.actor_command_wait_ms.p99_ms,
+            actor_queue_depth = metrics.actor_queue_depth,
+            delta_sql_queries = metrics.delta_sql_queries,
+            persist_tx_count = metrics.persist_tx_count,
+            blob_bytes_written = metrics.blob_bytes_written,
+            blob_write_amplification = metrics.blob_write_amplification,
+            provider_processes = metrics.provider_processes,
+            subscribe_p50_ms = metrics.subscribe_ms.p50_ms,
+            subscribe_p95_ms = metrics.subscribe_ms.p95_ms,
+            subscribe_p99_ms = metrics.subscribe_ms.p99_ms,
+            ws_frames_out = metrics.ws_frames_out,
+            delta_frames_merged = metrics.delta_frames_merged,
+            "runtime metrics summary"
+        );
     }
 }
 
@@ -372,11 +425,42 @@ pub struct RuntimeHandle {
 impl RuntimeHandle {
     /// Apply one command through the serial actor and wait for its receipt.
     pub async fn submit(&self, envelope: CommandEnvelope) -> Result<CommandResponse, CoreError> {
+        // A subscription is a read-only snapshot, so it is served outside the serial actor loop
+        // and never records a receipt.
+        if let Command::ThreadSubscribe(params) = &envelope.command {
+            let snapshot = subscriptions::subscribe_snapshot(
+                &self.storage,
+                &self.bus,
+                &params.thread_id,
+                params.last_seq,
+                subscriptions::clamp_turn_limit(params.limit),
+            )
+            .await?;
+            return Ok(CommandResponse {
+                command_id: envelope.command_id,
+                status: CommandStatus::Accepted,
+                data: serde_json::to_value(snapshot)?,
+                error: None,
+            });
+        }
         let (reply, response) = oneshot::channel();
-        self.tx
-            .send(RuntimeRequest::Command { envelope, reply })
+        crate::metrics::global().record_actor_command_enqueued();
+        let queued_at = std::time::Instant::now();
+        if self
+            .tx
+            .send(RuntimeRequest::Command {
+                envelope,
+                reply,
+                queued_at,
+            })
             .await
-            .map_err(|_| CoreError::InvalidState("runtime is not accepting commands".to_owned()))?;
+            .is_err()
+        {
+            crate::metrics::global().record_actor_command_dequeued();
+            return Err(CoreError::InvalidState(
+                "runtime is not accepting commands".to_owned(),
+            ));
+        }
         response
             .await
             .map_err(|_| CoreError::InvalidState("runtime stopped before replying".to_owned()))?
@@ -393,62 +477,7 @@ impl RuntimeHandle {
         thread_id: &str,
         last_seq: i64,
     ) -> Result<ThreadSubscribeResult, CoreError> {
-        let thread = self
-            .storage
-            .get_thread(thread_id)
-            .await?
-            .ok_or(CoreError::NotFound)?;
-        let subscription = self
-            .bus
-            .open_subscription(&self.storage, thread_id, last_seq)
-            .await?;
-        let turns = self.storage.list_turns(thread_id).await?;
-        let queued_turns = self.storage.list_queued_turns(thread_id).await?;
-        let mut action_approvals = Vec::new();
-        for record in self
-            .storage
-            .list_pending_action_approvals(&thread.workspace_id)
-            .await?
-        {
-            action_approvals.push(crate::storage::action_approval_to_wire(&record)?);
-        }
-        let attachments = self
-            .storage
-            .list_attachments(thread_id)
-            .await?
-            .iter()
-            .map(|record| crate::storage::attachment_to_wire(record, thread_id))
-            .collect();
-        let subagents = self.storage.list_subagent_summaries(thread_id).await?;
-        let activities = self.storage.list_thread_activities(thread_id).await?;
-        let background_tasks = self
-            .storage
-            .list_background_tasks_by_thread(thread_id)
-            .await?;
-        let replay_truncated = subscription.replay_truncated;
-        let mut approvals = subscription.approvals;
-        for approval in self.storage.list_pending_approvals(thread_id).await? {
-            if !approvals
-                .iter()
-                .any(|known| known.approval_id == approval.approval_id)
-            {
-                approvals.push(approval);
-            }
-        }
-        Ok(ThreadSubscribeResult {
-            thread,
-            turns,
-            queued_turns,
-            approvals,
-            committed_seq: subscription.committed_seq,
-            hot: subscription.hot,
-            action_approvals,
-            attachments,
-            subagents,
-            activities,
-            background_tasks,
-            replay_truncated,
-        })
+        subscriptions::subscribe_snapshot(&self.storage, &self.bus, thread_id, last_seq, None).await
     }
 
     /// Claim and run at most one outbox effect, returning the type that was processed.
@@ -644,6 +673,8 @@ enum RuntimeRequest {
     Command {
         envelope: CommandEnvelope,
         reply: oneshot::Sender<Result<CommandResponse, CoreError>>,
+        /// When the command entered the actor queue, for the wait-time histogram.
+        queued_at: std::time::Instant,
     },
     /// A normalised provider event for one turn.
     Agent {
@@ -682,6 +713,108 @@ enum RuntimeRequest {
     ReconcileRemovedWorkspaces {
         reply: oneshot::Sender<Result<usize, CoreError>>,
     },
+    /// Commit the handoff activity card of a generated handoff after the worker settles.
+    HandoffSettled {
+        handoff: SettledHandoff,
+        reply: oneshot::Sender<bool>,
+    },
+    /// Complete a provider session fork whose adapter call ran off the actor loop.
+    ThreadForkReady {
+        command_id: String,
+        thread_id: String,
+        now: i64,
+        provider: String,
+        result: Result<Option<String>, AdapterError>,
+        reply: oneshot::Sender<Result<CommandResponse, CoreError>>,
+    },
+    /// Complete one subagent child control whose adapter call ran off the actor loop.
+    SubagentControlReady {
+        command_id: String,
+        thread_id: String,
+        subagent_id: String,
+        text: Option<String>,
+        result: Result<(), CoreError>,
+        reply: oneshot::Sender<Result<CommandResponse, CoreError>>,
+    },
+    /// Complete a thread creation whose worktree setup ran off the serial actor loop.
+    ThreadCreateReady {
+        command_id: String,
+        plan: threads::ThreadCreatePlan,
+        result: Result<threads::ThreadCreateExecution, CoreError>,
+        reply: oneshot::Sender<Result<CommandResponse, CoreError>>,
+    },
+    /// Complete a thread isolation whose worktree setup ran off the serial actor loop.
+    ThreadIsolateReady {
+        command_id: String,
+        plan: threads::ThreadIsolatePlan,
+        result: Result<threads::ThreadIsolateExecution, CoreError>,
+        reply: oneshot::Sender<Result<CommandResponse, CoreError>>,
+    },
+    /// Complete a message submission whose automatic workspace reopen ran off the actor loop.
+    MessageSubmitReady {
+        command_id: String,
+        params: MessageSubmitParams,
+        now: i64,
+        plan: workspaces::WorkspaceReopenPlan,
+        result: Result<crate::ports::WorktreeReopenOutcome, PortError>,
+        reply: oneshot::Sender<Result<CommandResponse, CoreError>>,
+    },
+    /// Complete an explicit workspace reopen after its Git call.
+    WorkspaceReopenReady {
+        command_id: String,
+        plan: workspaces::WorkspaceReopenPlan,
+        result: Result<crate::ports::WorktreeReopenOutcome, PortError>,
+        reply: oneshot::Sender<Result<CommandResponse, CoreError>>,
+    },
+    /// Complete a workspace merge after its Git call.
+    WorkspaceMergeReady {
+        command_id: String,
+        plan: workspaces::WorkspaceMergePlan,
+        result: Result<crate::ports::WorktreeMergeOutcome, PortError>,
+        reply: oneshot::Sender<Result<CommandResponse, CoreError>>,
+    },
+    /// Complete a workspace clean after its terminal and Git checks.
+    WorkspaceCleanReady {
+        command_id: String,
+        plan: workspaces::WorkspaceCleanPlan,
+        result: Result<(), PortError>,
+        reply: oneshot::Sender<Result<CommandResponse, CoreError>>,
+    },
+    /// Complete a workspace finish after its terminal and Git calls.
+    WorkspaceFinishReady {
+        command_id: String,
+        plan: workspaces::WorkspaceFinishPlan,
+        result: workspaces::WorkspaceFinishExecution,
+        reply: oneshot::Sender<Result<CommandResponse, CoreError>>,
+    },
+    /// Complete a checkpoint restore after Git and provider work.
+    CheckpointRestoreReady {
+        command_id: String,
+        plan: workspaces::CheckpointRestorePlan,
+        result: workspaces::CheckpointRestoreExecution,
+        reply: oneshot::Sender<Result<CommandResponse, CoreError>>,
+    },
+    /// Complete a checkpoint undo after Git and provider work.
+    CheckpointUndoReady {
+        command_id: String,
+        plan: workspaces::CheckpointUndoPlan,
+        result: workspaces::CheckpointUndoExecution,
+        reply: oneshot::Sender<Result<CommandResponse, CoreError>>,
+    },
+    /// Complete a Quick Action run after config, trust and terminal work.
+    QuickActionRunReady {
+        command_id: String,
+        plan: quick_actions::QuickActionRunPlan,
+        result: quick_actions::QuickActionRunExecution,
+        reply: oneshot::Sender<Result<CommandResponse, CoreError>>,
+    },
+    /// Complete an action approval response after trust and terminal work.
+    ActionApprovalRespondReady {
+        command_id: String,
+        plan: approvals::ActionApprovalRespondPlan,
+        result: approvals::ActionApprovalRespondExecution,
+        reply: oneshot::Sender<Result<CommandResponse, CoreError>>,
+    },
     /// Stop the actor after the current request.
     Shutdown { reply: oneshot::Sender<()> },
 }
@@ -696,6 +829,19 @@ impl RuntimeSink for ChannelSink {
     async fn agent_event(&self, turn_id: String, event: NormalizedAgentEvent) {
         let _ = self.tx.send(RuntimeRequest::Agent { turn_id, event }).await;
     }
+
+    async fn settle_handoff(&self, handoff: SettledHandoff) -> bool {
+        let (reply, response) = oneshot::channel();
+        if self
+            .tx
+            .send(RuntimeRequest::HandoffSettled { handoff, reply })
+            .await
+            .is_err()
+        {
+            return false;
+        }
+        response.await.unwrap_or(false)
+    }
 }
 
 /// An asynchronous follow-up that runs only after the command transaction commits.
@@ -704,8 +850,8 @@ enum Action {
         thread: Box<Thread>,
         turn: Box<Turn>,
         cwd: PathBuf,
-        /// Portable handoff summary prefixed to the provider context only.
-        handoff: Option<String>,
+        /// Portable handoff plan generated by the worker before its provider starts.
+        handoff: Option<HandoffPlan>,
         /// Whether this dispatch continues a turn a host restart already started.
         host_restart_continuation: bool,
     },
@@ -751,7 +897,7 @@ struct WorkspaceNotice {
 }
 
 /// Everything one transaction produced for a command.
-struct Outcome {
+pub(super) struct Outcome {
     thread_id: String,
     events: Vec<(&'static str, ServerEvent)>,
     /// Workspace-scoped frames to publish once the transaction commits.
@@ -820,6 +966,19 @@ impl Outcome {
     }
 }
 
+/// Result of a command preflight transaction that either commits now or starts external work.
+pub(super) enum Preflight<T> {
+    Complete(Box<Outcome>),
+    External(T),
+}
+
+impl<T> Preflight<T> {
+    /// Complete a preflight without external work.
+    pub(super) fn complete(outcome: Outcome) -> Self {
+        Self::Complete(Box::new(outcome))
+    }
+}
+
 /// A handoff summary generated before a cross-provider message commits.
 struct PreparedHandoff {
     previous_provider: String,
@@ -836,9 +995,19 @@ struct ToolCompletion {
     metadata: Option<ToolCallMetadata>,
 }
 
+/// In-memory projection of one active turn used by the zero-SQL streaming delta path.
+#[derive(Clone, Debug)]
+struct ActiveTurnMeta {
+    thread_id: String,
+    ordinal: i64,
+    status: TurnStatus,
+    generation: u64,
+}
+
 /// The one loop that applies commands and provider events in arrival order.
 struct Actor {
     storage: Storage,
+    requests: mpsc::Sender<RuntimeRequest>,
     providers: Arc<dyn ProviderRegistry>,
     bus: Arc<EventBus>,
     router: Arc<ApprovalRouter>,
@@ -860,20 +1029,359 @@ struct Actor {
     resume_tasks: std::sync::Mutex<Vec<tokio::task::JoinHandle<()>>>,
     /// Last persisted stream update of each background task, keyed by task id.
     background_task_updates: std::sync::Mutex<HashMap<String, i64>>,
+    /// Last persisted streamed output of each tool call, keyed by thread and tool call id.
+    tool_progress_updates: std::sync::Mutex<HashMap<(String, String), i64>>,
+    /// Live turns consulted by streaming agent events without a SQLite read.
+    active_turns: std::sync::Mutex<HashMap<String, ActiveTurnMeta>>,
+    /// In-flight external operations keyed by command and resource reservation.
+    operation_reservations: std::sync::Mutex<HashMap<String, String>>,
 }
 
 impl Actor {
     async fn run(self, mut requests: mpsc::Receiver<RuntimeRequest>) {
         while let Some(request) = requests.recv().await {
             match request {
-                RuntimeRequest::Command { envelope, reply } => {
-                    let result = self.handle_command(envelope).await;
-                    let _ = reply.send(result);
+                RuntimeRequest::Command {
+                    envelope,
+                    reply,
+                    queued_at,
+                } => {
+                    crate::metrics::global().record_actor_command_dequeued();
+                    let waited_ms =
+                        u64::try_from(queued_at.elapsed().as_millis()).unwrap_or(u64::MAX);
+                    crate::metrics::global().record_actor_command_wait_ms(waited_ms);
+                    let command_id = envelope.command_id;
+                    match envelope.command {
+                        Command::ThreadFork { thread_id } => {
+                            self.handle_thread_fork_command(command_id, thread_id, reply)
+                                .await;
+                        }
+                        Command::SubagentSteer {
+                            thread_id,
+                            subagent_id,
+                            text,
+                        } => {
+                            self.handle_subagent_control_command(
+                                command_id,
+                                thread_id,
+                                subagent_id,
+                                Some(text),
+                                reply,
+                            )
+                            .await;
+                        }
+                        Command::SubagentCancel {
+                            thread_id,
+                            subagent_id,
+                        } => {
+                            self.handle_subagent_control_command(
+                                command_id,
+                                thread_id,
+                                subagent_id,
+                                None,
+                                reply,
+                            )
+                            .await;
+                        }
+                        Command::ThreadCreate(params) => {
+                            self.handle_thread_create_command(command_id, params, reply)
+                                .await;
+                        }
+                        Command::ThreadIsolate { thread_id } => {
+                            self.handle_thread_isolate_command(command_id, thread_id, reply)
+                                .await;
+                        }
+                        Command::MessageSubmit(params) => {
+                            self.handle_message_submit_command(command_id, params, reply)
+                                .await;
+                        }
+                        Command::WorkspaceReopen {
+                            project_id,
+                            workspace_id,
+                        } => {
+                            self.handle_workspace_reopen_command(
+                                command_id,
+                                project_id,
+                                workspace_id,
+                                reply,
+                            )
+                            .await;
+                        }
+                        Command::WorkspaceMerge {
+                            project_id,
+                            workspace_id,
+                            merge_target_branch,
+                        } => {
+                            self.handle_workspace_merge_command(
+                                command_id,
+                                project_id,
+                                workspace_id,
+                                merge_target_branch,
+                                reply,
+                            )
+                            .await;
+                        }
+                        Command::WorkspaceClean {
+                            project_id,
+                            workspace_id,
+                            force,
+                        } => {
+                            self.handle_workspace_clean_command(
+                                command_id,
+                                project_id,
+                                workspace_id,
+                                force,
+                                reply,
+                            )
+                            .await;
+                        }
+                        Command::WorkspaceFinish {
+                            project_id,
+                            workspace_id,
+                        } => {
+                            self.handle_workspace_finish_command(
+                                command_id,
+                                project_id,
+                                workspace_id,
+                                reply,
+                            )
+                            .await;
+                        }
+                        Command::CheckpointRestore {
+                            thread_id,
+                            target_turn_id,
+                            restore_mode,
+                            checkpoint_id,
+                            confirm_skipped_files,
+                        } => {
+                            self.handle_checkpoint_restore_command(
+                                command_id,
+                                thread_id,
+                                target_turn_id,
+                                restore_mode,
+                                checkpoint_id,
+                                confirm_skipped_files,
+                                reply,
+                            )
+                            .await;
+                        }
+                        Command::CheckpointUndoRestore { thread_id } => {
+                            self.handle_checkpoint_undo_command(command_id, thread_id, reply)
+                                .await;
+                        }
+                        Command::QuickActionRun {
+                            project_id,
+                            workspace_id,
+                            thread_id,
+                            action_id,
+                        } => {
+                            self.handle_quick_action_run_command(
+                                command_id,
+                                project_id,
+                                workspace_id,
+                                thread_id,
+                                action_id,
+                                reply,
+                            )
+                            .await;
+                        }
+                        Command::ActionApprovalRespond {
+                            approval_id,
+                            outcome,
+                        } => {
+                            self.handle_action_approval_respond_command(
+                                command_id,
+                                approval_id,
+                                outcome,
+                                reply,
+                            )
+                            .await;
+                        }
+                        command => {
+                            let result = self
+                                .handle_command(CommandEnvelope {
+                                    command_id,
+                                    command,
+                                })
+                                .await;
+                            let _ = reply.send(result);
+                        }
+                    }
                 }
                 RuntimeRequest::Agent { turn_id, event } => {
                     if let Err(error) = self.handle_agent(turn_id, event).await {
                         tracing::warn!(%error, "agent event was not applied");
                     }
+                }
+                RuntimeRequest::HandoffSettled { handoff, reply } => {
+                    let accepted = match self.persist_settled_handoff(handoff).await {
+                        Ok(accepted) => accepted,
+                        Err(error) => {
+                            tracing::warn!(%error, "persisting a settled handoff activity failed");
+                            false
+                        }
+                    };
+                    let _ = reply.send(accepted);
+                }
+                RuntimeRequest::ThreadForkReady {
+                    command_id,
+                    thread_id,
+                    now,
+                    provider,
+                    result,
+                    reply,
+                } => {
+                    let response = self
+                        .finish_thread_fork(command_id, thread_id, now, provider, result)
+                        .await;
+                    let _ = reply.send(response);
+                }
+                RuntimeRequest::SubagentControlReady {
+                    command_id,
+                    thread_id,
+                    subagent_id,
+                    text,
+                    result,
+                    reply,
+                } => {
+                    let response = self
+                        .finish_subagent_control(command_id, thread_id, subagent_id, text, result)
+                        .await;
+                    let _ = reply.send(response);
+                }
+                RuntimeRequest::ThreadCreateReady {
+                    command_id,
+                    plan,
+                    result,
+                    reply,
+                } => {
+                    let response = self
+                        .finish_thread_create(command_id.clone(), plan, result)
+                        .await;
+                    self.release_operation(&command_id);
+                    let _ = reply.send(response);
+                }
+                RuntimeRequest::ThreadIsolateReady {
+                    command_id,
+                    plan,
+                    result,
+                    reply,
+                } => {
+                    let response = self
+                        .finish_thread_isolate(command_id.clone(), plan, result)
+                        .await;
+                    self.release_operation(&command_id);
+                    let _ = reply.send(response);
+                }
+                RuntimeRequest::MessageSubmitReady {
+                    command_id,
+                    params,
+                    now,
+                    plan,
+                    result,
+                    reply,
+                } => {
+                    let response = self
+                        .finish_message_submit_ready(command_id.clone(), params, now, plan, result)
+                        .await;
+                    self.release_operation(&command_id);
+                    let _ = reply.send(response);
+                }
+                RuntimeRequest::WorkspaceReopenReady {
+                    command_id,
+                    plan,
+                    result,
+                    reply,
+                } => {
+                    let response = self
+                        .finish_workspace_reopen(command_id.clone(), plan, result)
+                        .await;
+                    self.release_operation(&command_id);
+                    let _ = reply.send(response);
+                }
+                RuntimeRequest::WorkspaceMergeReady {
+                    command_id,
+                    plan,
+                    result,
+                    reply,
+                } => {
+                    let response = self
+                        .finish_workspace_merge(command_id.clone(), plan, result)
+                        .await;
+                    self.release_operation(&command_id);
+                    let _ = reply.send(response);
+                }
+                RuntimeRequest::WorkspaceCleanReady {
+                    command_id,
+                    plan,
+                    result,
+                    reply,
+                } => {
+                    let response = self
+                        .finish_workspace_clean(command_id.clone(), plan, result)
+                        .await;
+                    self.release_operation(&command_id);
+                    let _ = reply.send(response);
+                }
+                RuntimeRequest::WorkspaceFinishReady {
+                    command_id,
+                    plan,
+                    result,
+                    reply,
+                } => {
+                    let response = self
+                        .finish_workspace_finish(command_id.clone(), plan, result)
+                        .await;
+                    self.release_operation(&command_id);
+                    let _ = reply.send(response);
+                }
+                RuntimeRequest::CheckpointRestoreReady {
+                    command_id,
+                    plan,
+                    result,
+                    reply,
+                } => {
+                    let response = self
+                        .finish_checkpoint_restore(command_id.clone(), plan, result)
+                        .await;
+                    self.release_operation(&command_id);
+                    let _ = reply.send(response);
+                }
+                RuntimeRequest::CheckpointUndoReady {
+                    command_id,
+                    plan,
+                    result,
+                    reply,
+                } => {
+                    let response = self
+                        .finish_checkpoint_undo(command_id.clone(), plan, result)
+                        .await;
+                    self.release_operation(&command_id);
+                    let _ = reply.send(response);
+                }
+                RuntimeRequest::QuickActionRunReady {
+                    command_id,
+                    plan,
+                    result,
+                    reply,
+                } => {
+                    let response = self
+                        .finish_quick_action_run(command_id.clone(), plan, result)
+                        .await;
+                    self.release_operation(&command_id);
+                    let _ = reply.send(response);
+                }
+                RuntimeRequest::ActionApprovalRespondReady {
+                    command_id,
+                    plan,
+                    result,
+                    reply,
+                } => {
+                    let response = self
+                        .finish_action_approval_respond(command_id.clone(), plan, result)
+                        .await;
+                    self.release_operation(&command_id);
+                    let _ = reply.send(response);
                 }
                 RuntimeRequest::RenameThread {
                     thread_id,
@@ -936,6 +1444,127 @@ impl Actor {
         }
     }
 
+    /// Whether a receipt already answers this command id.
+    async fn receipt_response(
+        &self,
+        command_id: &str,
+    ) -> Result<Option<CommandResponse>, CoreError> {
+        Ok(self
+            .storage
+            .command_receipt(command_id)
+            .await?
+            .map(|data| CommandResponse {
+                command_id: command_id.to_owned(),
+                status: CommandStatus::AlreadyAccepted,
+                data,
+                error: None,
+            }))
+    }
+
+    /// Reserve a command id and its external-operation resources.
+    ///
+    /// The serial actor keeps acting as the only state writer, while one slow Git or terminal
+    /// operation runs on a detached task. A second command that targets a reserved resource gets
+    /// a deterministic rejected receipt instead of racing stale preconditions.
+    fn reserve_operation(&self, command_id: &str, keys: &[String]) -> bool {
+        let mut reservations = self
+            .operation_reservations
+            .lock()
+            .unwrap_or_else(|error| error.into_inner());
+        let command_key = format!("command:{command_id}");
+        if reservations.contains_key(&command_key)
+            || keys.iter().any(|key| reservations.contains_key(key))
+        {
+            return false;
+        }
+        reservations.insert(command_key, command_id.to_owned());
+        for key in keys {
+            reservations.insert(key.clone(), command_id.to_owned());
+        }
+        true
+    }
+
+    /// Release every reservation held by one completed command.
+    fn release_operation(&self, command_id: &str) {
+        self.operation_reservations
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .retain(|_, owner| owner != command_id);
+    }
+
+    fn command_in_flight(&self, command_id: &str) -> bool {
+        self.operation_reservations
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .contains_key(&format!("command:{command_id}"))
+    }
+
+    fn reservation_held(&self, key: &str) -> bool {
+        self.operation_reservations
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .contains_key(key)
+    }
+
+    fn project_operation_key(project_id: &str) -> String {
+        format!("project:{project_id}")
+    }
+
+    fn approval_operation_key(approval_id: &str) -> String {
+        format!("approval:{approval_id}")
+    }
+
+    fn thread_operation_key(thread_id: &str) -> String {
+        format!("thread:{thread_id}")
+    }
+
+    /// Commit one planned outcome, publish its effects and return its wire response.
+    async fn commit_command_outcome(
+        &self,
+        command_id: &str,
+        transaction: Transaction<'_, Sqlite>,
+        mut outcome: Outcome,
+        now: i64,
+    ) -> Result<CommandResponse, CoreError> {
+        let receipt = serde_json::to_string(&outcome.data)?;
+        self.finalize(
+            transaction,
+            &outcome.thread_id,
+            &outcome.events,
+            Some((command_id, &receipt)),
+            now,
+        )
+        .await?;
+        if let Some(cleanup) = outcome.terminal_cleanup.take() {
+            self.release_terminal_state(cleanup);
+        }
+        let notices = std::mem::take(&mut outcome.notices);
+        self.publish_notices(notices).await;
+        let actions = std::mem::take(&mut outcome.actions);
+        self.execute(actions).await;
+        Ok(CommandResponse {
+            command_id: command_id.to_owned(),
+            status: outcome.status,
+            data: outcome.data,
+            error: outcome.error,
+        })
+    }
+
+    /// Commit a rejection that needs no database mutation besides its receipt.
+    async fn reject_command(
+        &self,
+        command_id: &str,
+        thread_id: &str,
+        code: ErrorCode,
+        message: String,
+        now: i64,
+    ) -> Result<CommandResponse, CoreError> {
+        let outcome = Outcome::rejected_with(thread_id, code, message);
+        let transaction = self.storage.begin_write().await?;
+        self.commit_command_outcome(command_id, transaction, outcome, now)
+            .await
+    }
+
     async fn handle_command(
         &self,
         envelope: CommandEnvelope,
@@ -996,108 +1625,76 @@ impl Actor {
         }
 
         let now = crate::now_ms();
-        // Child controls are live transport actions: the persisted run decides whether the command
-        // is actionable and the bound adapter decides whether it may reach the provider at all.
-        let control = match &envelope.command {
-            Command::SubagentSteer {
-                thread_id,
-                subagent_id,
-                text,
-            } => Some((
-                thread_id.clone(),
-                subagent_id.clone(),
-                self.subagent_steer_result(thread_id, subagent_id, text)
-                    .await,
-            )),
-            Command::SubagentCancel {
-                thread_id,
-                subagent_id,
-            } => Some((
-                thread_id.clone(),
-                subagent_id.clone(),
-                self.subagent_cancel_result(thread_id, subagent_id).await,
-            )),
-            _ => None,
-        };
-        if let Some((thread_id, subagent_id, result)) = control {
-            let outcome = match result {
-                Ok(run) => {
-                    let mut outcome = Outcome::accepted(thread_id);
-                    outcome.data = serde_json::to_value(run)?;
-                    outcome
-                }
-                Err(CoreError::NotFound) => Outcome::rejected_with(
-                    thread_id,
-                    ErrorCode::NotFound,
-                    format!("subagent run `{subagent_id}` not found"),
-                ),
-                Err(CoreError::InvalidState(message)) => {
-                    Outcome::rejected_with(thread_id, ErrorCode::InvalidState, message)
-                }
-                Err(error) => return Err(error),
-            };
-            let receipt = serde_json::to_string(&outcome.data)?;
-            let transaction = self.storage.write_pool().begin().await?;
-            self.finalize(
-                transaction,
-                &outcome.thread_id,
-                &[],
-                Some((&command_id, &receipt)),
-                now,
-            )
-            .await?;
-            return Ok(CommandResponse {
-                command_id,
-                status: outcome.status,
-                data: outcome.data,
-                error: outcome.error,
-            });
-        }
-        // A fork needs its provider session forked before the copy transaction opens, so a slow
-        // provider call never holds the single writer; the transaction re-checks every guard before
-        // it writes any row.
-        if let Command::ThreadFork { thread_id } = &envelope.command {
-            return self.execute_thread_fork(&command_id, thread_id, now).await;
-        }
-        // A cross-provider handoff is generated before the write transaction opens: the fast model
-        // reads persisted state only, and a slow model must never hold the single writer open.
+        // A cross-provider handoff plan is snapshotted before the write transaction opens; the
+        // fast-model generation itself runs later inside the turn worker and settles a second card
+        // transaction, so no provider I/O ever holds the serial actor or the single writer.
         let prepared_handoff = match &envelope.command {
             Command::MessageSubmit(params) => self.prepare_handoff(params).await?,
             _ => None,
         };
-        // Deleting a thread releases its provider session before the row disappears, and the close
-        // happens outside the write transaction so a slow provider shutdown never holds the writer.
-        if let Command::ThreadDelete { thread_id } = &envelope.command {
-            self.close_thread_session_for_delete(thread_id).await;
-        }
-        // Deleting a project closes every project thread's provider session before its rows are
-        // removed. The same read-only pre-checks the transaction repeats guard this side effect, so
-        // a rejected delete never tears down a session it would have kept.
-        if let Command::ProjectDelete { project_id } = &envelope.command {
-            self.close_project_sessions_for_delete(project_id).await;
-        }
-        let mut transaction = self.storage.write_pool().begin().await?;
+        // Terminal seals sync and rename staging blobs, so they run before the write transaction
+        // opens and never hold SQLite or the hot-buffer lock during filesystem I/O.
+        let prepared_cancel = match &envelope.command {
+            Command::TurnCancel {
+                thread_id, turn_id, ..
+            } => Some(
+                self.prepare_terminal_outputs(thread_id, turn_id, TerminalSealMode::Prefix)
+                    .await,
+            ),
+            _ => None,
+        };
+        let prepared_restart = match &envelope.command {
+            Command::MessageSubmit(params) => {
+                self.prepare_restart_outputs_for_message(params).await
+            }
+            Command::QueuedTurnPromoteToSteer { thread_id, turn_id } => {
+                self.prepare_restart_outputs_for_promote(thread_id, turn_id)
+                    .await
+            }
+            _ => None,
+        };
+        // Snapshot provider sessions before the rows disappear; the actual close is dispatched
+        // detached only after the delete transaction commits.
+        let prepared_thread_close = match &envelope.command {
+            Command::ThreadDelete { thread_id } => {
+                self.prepare_thread_session_close(thread_id).await
+            }
+            _ => None,
+        };
+        let prepared_project_closes = match &envelope.command {
+            Command::ProjectDelete { project_id } => {
+                self.prepare_project_session_closes(project_id).await
+            }
+            _ => Vec::new(),
+        };
+        let mut transaction = self.storage.begin_write().await?;
         let mut responded_approval: Option<String> = None;
         let mut outcome = match envelope.command {
-            Command::ThreadCreate(params) => {
-                self.plan_thread_create(&mut transaction, params, now)
-                    .await?
-            }
-            Command::ThreadIsolate { thread_id } => {
-                self.plan_thread_isolate(&mut transaction, &thread_id, now)
-                    .await?
-            }
             Command::MessageSubmit(params) => {
-                self.plan_message_submit(&mut transaction, params, now, prepared_handoff)
-                    .await?
+                self.plan_message_submit(
+                    &mut transaction,
+                    params,
+                    now,
+                    prepared_handoff,
+                    prepared_restart,
+                    None,
+                )
+                .await?
             }
             Command::TurnCancel {
                 thread_id,
                 turn_id,
                 hold_queue,
             } => {
-                self.plan_turn_cancel(&mut transaction, &thread_id, &turn_id, hold_queue, now)
-                    .await?
+                self.plan_turn_cancel(
+                    &mut transaction,
+                    &thread_id,
+                    &turn_id,
+                    hold_queue,
+                    prepared_cancel,
+                    now,
+                )
+                .await?
             }
             Command::QueuedTurnCancel { thread_id, turn_id } => {
                 self.plan_queued_turn_cancel(&mut transaction, &thread_id, &turn_id, now)
@@ -1136,6 +1733,16 @@ impl Actor {
             | Command::ThreadFork { .. }
             | Command::SubagentSteer { .. }
             | Command::SubagentCancel { .. }
+            | Command::ThreadCreate(_)
+            | Command::ThreadIsolate { .. }
+            | Command::WorkspaceMerge { .. }
+            | Command::WorkspaceClean { .. }
+            | Command::WorkspaceFinish { .. }
+            | Command::WorkspaceReopen { .. }
+            | Command::CheckpointRestore { .. }
+            | Command::CheckpointUndoRestore { .. }
+            | Command::QuickActionRun { .. }
+            | Command::ActionApprovalRespond { .. }
             | Command::GlobalSubscribe
             | Command::SessionPing
             | Command::Unknown => not_handled_by_runtime(),
@@ -1183,44 +1790,14 @@ impl Actor {
                     .await?
             }
             Command::QueuedTurnPromoteToSteer { thread_id, turn_id } => {
-                self.plan_queued_turn_promote(&mut transaction, &thread_id, &turn_id, now)
-                    .await?
-            }
-            Command::WorkspaceMerge {
-                project_id,
-                workspace_id,
-                merge_target_branch,
-            } => {
-                self.plan_workspace_merge(
+                self.plan_queued_turn_promote(
                     &mut transaction,
-                    &project_id,
-                    &workspace_id,
-                    merge_target_branch,
+                    &thread_id,
+                    &turn_id,
+                    prepared_restart,
                     now,
                 )
                 .await?
-            }
-            Command::WorkspaceClean {
-                project_id,
-                workspace_id,
-                force,
-            } => {
-                self.plan_workspace_clean(&mut transaction, &project_id, &workspace_id, force, now)
-                    .await?
-            }
-            Command::WorkspaceFinish {
-                project_id,
-                workspace_id,
-            } => {
-                self.plan_workspace_finish(&mut transaction, &project_id, &workspace_id, now)
-                    .await?
-            }
-            Command::WorkspaceReopen {
-                project_id,
-                workspace_id,
-            } => {
-                self.plan_workspace_reopen(&mut transaction, &project_id, &workspace_id, now)
-                    .await?
             }
             Command::WorkspaceDismissMergeConflict {
                 project_id,
@@ -1233,50 +1810,6 @@ impl Actor {
                     now,
                 )
                 .await?
-            }
-            Command::CheckpointRestore {
-                thread_id,
-                target_turn_id,
-                restore_mode,
-                checkpoint_id,
-                confirm_skipped_files,
-            } => {
-                self.plan_checkpoint_restore(
-                    &mut transaction,
-                    &thread_id,
-                    &target_turn_id,
-                    restore_mode,
-                    checkpoint_id,
-                    confirm_skipped_files,
-                    now,
-                )
-                .await?
-            }
-            Command::QuickActionRun {
-                project_id,
-                workspace_id,
-                thread_id,
-                action_id,
-            } => {
-                self.plan_quick_action_run(
-                    &mut transaction,
-                    &project_id,
-                    &workspace_id,
-                    thread_id.as_deref(),
-                    &action_id,
-                )
-                .await?
-            }
-            Command::CheckpointUndoRestore { thread_id } => {
-                self.plan_checkpoint_undo(&mut transaction, &thread_id, now)
-                    .await?
-            }
-            Command::ActionApprovalRespond {
-                approval_id,
-                outcome,
-            } => {
-                self.plan_action_approval_respond(&mut transaction, &approval_id, outcome, now)
-                    .await?
             }
         };
 
@@ -1298,7 +1831,21 @@ impl Actor {
         }
         let notices = std::mem::take(&mut outcome.notices);
         self.publish_notices(notices).await;
-        let actions = std::mem::take(&mut outcome.actions);
+        let mut actions = std::mem::take(&mut outcome.actions);
+        if outcome.status == CommandStatus::Accepted {
+            if let Some((provider, session_id)) = prepared_thread_close {
+                actions.push(Action::CloseProviderSession {
+                    provider,
+                    session_id,
+                });
+            }
+            for (provider, session_id) in prepared_project_closes {
+                actions.push(Action::CloseProviderSession {
+                    provider,
+                    session_id,
+                });
+            }
+        }
         self.execute(actions).await;
 
         Ok(CommandResponse {
@@ -1455,7 +2002,138 @@ impl Actor {
             self.bus.set_committed_seq(thread_id, envelope.seq);
             self.bus.broadcast(envelope);
         }
+        self.apply_committed_turn_state(events);
         Ok(())
+    }
+
+    /// Update the in-memory active-turn table only after the transaction committed.
+    fn apply_committed_turn_state(&self, events: &[(&'static str, ServerEvent)]) {
+        let mut active = self
+            .active_turns
+            .lock()
+            .unwrap_or_else(|error| error.into_inner());
+        for (_, event) in events {
+            match event {
+                ServerEvent::TurnStarted { turn } => {
+                    let generation = active.get(&turn.turn_id).map_or(0, |meta| meta.generation);
+                    active.insert(
+                        turn.turn_id.clone(),
+                        ActiveTurnMeta {
+                            thread_id: turn.thread_id.clone(),
+                            ordinal: turn.ordinal,
+                            status: turn.status,
+                            generation,
+                        },
+                    );
+                }
+                ServerEvent::TurnCompleted { turn } => {
+                    active.remove(&turn.turn_id);
+                }
+                ServerEvent::TurnUpdated { turn } => {
+                    if support::is_active(turn.status) {
+                        let generation =
+                            active.get(&turn.turn_id).map_or(0, |meta| meta.generation);
+                        active.insert(
+                            turn.turn_id.clone(),
+                            ActiveTurnMeta {
+                                thread_id: turn.thread_id.clone(),
+                                ordinal: turn.ordinal,
+                                status: turn.status,
+                                generation,
+                            },
+                        );
+                    } else {
+                        active.remove(&turn.turn_id);
+                    }
+                }
+                ServerEvent::ThreadDeleted { thread_id } => {
+                    active.retain(|_, meta| &meta.thread_id != thread_id);
+                }
+                ServerEvent::ProjectDeleted { .. } => {
+                    active.clear();
+                }
+                _ => {}
+            }
+        }
+    }
+
+    fn set_active_turn_generation(&self, turn: &Turn, generation: u64) {
+        let mut active = self
+            .active_turns
+            .lock()
+            .unwrap_or_else(|error| error.into_inner());
+        active.insert(
+            turn.turn_id.clone(),
+            ActiveTurnMeta {
+                thread_id: turn.thread_id.clone(),
+                ordinal: turn.ordinal,
+                status: turn.status,
+                generation,
+            },
+        );
+    }
+
+    async fn persist_settled_handoff(&self, handoff: SettledHandoff) -> Result<bool, CoreError> {
+        let valid = {
+            let active = self
+                .active_turns
+                .lock()
+                .unwrap_or_else(|error| error.into_inner());
+            active.get(&handoff.turn_id).is_some_and(|meta| {
+                meta.generation == handoff.generation
+                    && meta.thread_id == handoff.thread_id
+                    && !is_terminal(meta.status)
+            })
+        };
+        if !valid {
+            return Ok(false);
+        }
+        let now = crate::now_ms();
+        let prepared = PreparedHandoff {
+            previous_provider: handoff.previous_provider,
+            next_provider: handoff.next_provider,
+            summary: handoff.summary,
+            source: handoff.source,
+        };
+        let activity = handoff_activity(&handoff.thread_id, &handoff.turn_id, &prepared, now);
+        let transaction = self.storage.begin_write().await?;
+        self.finalize(
+            transaction,
+            &handoff.thread_id,
+            &[("activity", ServerEvent::Activity { activity })],
+            None,
+            now,
+        )
+        .await?;
+        Ok(true)
+    }
+
+    async fn dispatch_action(
+        &self,
+        thread: Thread,
+        turn: Turn,
+        cwd: PathBuf,
+        handoff: Option<HandoffPlan>,
+        host_restart_continuation: bool,
+        start_semaphore: Option<Arc<tokio::sync::Semaphore>>,
+    ) {
+        let generation = self.supervisor.allocate_generation();
+        let turn_id = turn.turn_id.clone();
+        self.set_active_turn_generation(&turn, generation);
+        if let Err(error) = self
+            .supervisor
+            .start_worker(crate::runtime::supervisor::WorkerLaunch {
+                generation,
+                thread,
+                turn,
+                cwd,
+                handoff,
+                host_restart_continuation,
+                start_semaphore,
+            })
+        {
+            tracing::warn!(%turn_id, %error, "turn dispatch failed");
+        }
     }
 
     /// Publish committed workspace-scoped changes to the threads that live in each workspace.
@@ -1510,7 +2188,7 @@ impl Actor {
         snapshot: CheckpointSnapshot,
     ) -> Result<(), CoreError> {
         let now = crate::now_ms();
-        let mut transaction = self.storage.write_pool().begin().await?;
+        let mut transaction = self.storage.begin_write().await?;
         let claim = sqlx::query(
             "UPDATE proj_turns SET checkpoint_id = ? \
              WHERE turn_id = ? AND status = 'completed' AND rolled_back_at IS NULL",
@@ -1592,7 +2270,7 @@ impl Actor {
         pull_requests: Vec<PullRequestRecord>,
     ) -> Result<(), CoreError> {
         let now = crate::now_ms();
-        let mut transaction = self.storage.write_pool().begin().await?;
+        let mut transaction = self.storage.begin_write().await?;
         if load_thread(&mut transaction, &thread_id).await?.is_none() {
             return Ok(());
         }
@@ -1650,7 +2328,7 @@ impl Actor {
         let mut resumed = 0usize;
         for (thread_id, turn_id) in candidates {
             let now = crate::now_ms();
-            let mut transaction = self.storage.write_pool().begin().await?;
+            let mut transaction = self.storage.begin_write().await?;
             let planned =
                 match plan_resume_interrupted_turn(&mut transaction, &thread_id, &turn_id, now)
                     .await
@@ -1687,30 +2365,15 @@ impl Actor {
                     continue;
                 };
                 debug_assert!(handoff.is_none());
-                let supervisor = self.supervisor.clone();
-                let semaphore = self.resume_semaphore.clone();
-                let handle = tokio::spawn(async move {
-                    // The permit lives for the whole dispatch and is released when this task ends.
-                    let Ok(_permit) = semaphore.acquire_owned().await else {
-                        return;
-                    };
-                    if let Err(error) = supervisor
-                        .dispatch(&thread, &turn, cwd, host_restart_continuation)
-                        .await
-                    {
-                        tracing::warn!(
-                            turn_id = %turn.turn_id,
-                            %error,
-                            "resumed turn dispatch failed"
-                        );
-                    }
-                });
-                let mut tasks = self
-                    .resume_tasks
-                    .lock()
-                    .unwrap_or_else(|error| error.into_inner());
-                tasks.push(handle);
-                drop(tasks);
+                self.dispatch_action(
+                    *thread,
+                    *turn,
+                    cwd,
+                    handoff,
+                    host_restart_continuation,
+                    Some(self.resume_semaphore.clone()),
+                )
+                .await;
                 resumed += 1;
             }
         }
@@ -1718,46 +2381,38 @@ impl Actor {
     }
 
     async fn execute(&self, actions: Vec<Action>) {
+        let mut spawned_close = false;
         for action in actions {
             match action {
                 Action::Dispatch {
                     thread,
                     turn,
                     cwd,
-                    handoff: summary,
+                    handoff,
                     host_restart_continuation,
                 } => {
-                    // The persisted turn keeps the operator's message; only the provider context
-                    // carries the handoff, so a later read of the turn never shows injected text.
-                    let mut dispatch_turn = turn;
-                    if let Some(summary) = summary {
-                        dispatch_turn.user_message.text =
-                            format!("{summary}\n\n{}", dispatch_turn.user_message.text);
-                    }
-                    if let Err(error) = self
-                        .supervisor
-                        .dispatch(&thread, &dispatch_turn, cwd, host_restart_continuation)
-                        .await
-                    {
-                        tracing::warn!(turn_id = %dispatch_turn.turn_id, %error, "turn dispatch failed");
-                    }
+                    self.dispatch_action(
+                        *thread,
+                        *turn,
+                        cwd,
+                        handoff,
+                        host_restart_continuation,
+                        None,
+                    )
+                    .await;
                 }
                 Action::Steer { turn_id, input } => {
-                    if let Err(error) = self.supervisor.steer(&turn_id, input).await {
-                        tracing::warn!(%turn_id, %error, "steering a turn failed");
-                    }
+                    self.supervisor.request_steer(&turn_id, input);
                 }
                 Action::Cancel { turn_id } => {
-                    if let Err(error) = self.supervisor.cancel(&turn_id).await {
-                        tracing::warn!(%turn_id, %error, "cancelling a turn failed");
-                    }
+                    self.supervisor.request_cancel(&turn_id);
                 }
                 Action::ResolveApproval {
                     request_id,
                     kind,
                     decision,
                 } => {
-                    // The turn's forwarder answers the provider through the call that matches the
+                    // The turn's worker answers the provider through the call that matches the
                     // approval kind once this durable resolution wakes it.
                     if !self.router.resolve(&request_id, decision) {
                         tracing::debug!(
@@ -1771,25 +2426,29 @@ impl Actor {
                     provider,
                     session_id,
                 } => {
-                    // Closing a replaced session is best-effort: the command that replaced it has
-                    // already committed, so a failure must not turn into a command failure.
-                    match self.providers.get(&provider) {
-                        Some(adapter) => {
-                            if let Err(error) = adapter.close_session(&session_id).await {
-                                tracing::warn!(
-                                    %provider,
-                                    %session_id,
-                                    %error,
-                                    "closing the replaced provider session failed"
-                                );
+                    // Closing a replaced or deleted session is best-effort and dispatched detached:
+                    // the command has already committed and a slow provider must not block the actor.
+                    let providers = self.providers.clone();
+                    spawned_close = true;
+                    tokio::spawn(async move {
+                        match providers.get(&provider) {
+                            Some(adapter) => {
+                                if let Err(error) = adapter.close_session(&session_id).await {
+                                    tracing::warn!(
+                                        %provider,
+                                        %session_id,
+                                        %error,
+                                        "closing the provider session failed"
+                                    );
+                                }
                             }
+                            None => tracing::warn!(
+                                %provider,
+                                %session_id,
+                                "no adapter registered to close the provider session"
+                            ),
                         }
-                        None => tracing::warn!(
-                            %provider,
-                            %session_id,
-                            "no adapter registered to close the replaced provider session"
-                        ),
-                    }
+                    });
                 }
                 Action::UnwatchWorkspace { workspace_id } => {
                     if let Err(error) = self.ports.watcher.unwatch(&workspace_id).await {
@@ -1821,6 +2480,11 @@ impl Actor {
                     }
                 }
             }
+        }
+        if spawned_close {
+            // Let a fast fake or local adapter finish its synchronous close before the receipt is
+            // returned while a slow close remains detached from the actor path.
+            tokio::task::yield_now().await;
         }
     }
 }

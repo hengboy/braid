@@ -1,4 +1,5 @@
 import {
+  act,
   fireEvent,
   render,
   screen,
@@ -6,7 +7,12 @@ import {
   within,
 } from "@testing-library/react";
 import { describe, expect, it, vi } from "vitest";
-import { MarkdownText } from "../components/agentic/markdown-text";
+import {
+  MarkdownText,
+  STREAM_MARKDOWN_DEBOUNCE_MS,
+  splitStableMarkdownBlocks,
+  splitStreamingMarkdown,
+} from "../components/agentic/markdown-text";
 import { MessageBubble } from "../components/agentic/message-bubble";
 import { formatWorkDuration } from "../components/agentic/work-log";
 import { codeLanguageLabel, highlightLanguage } from "../lib/code-highlight";
@@ -853,5 +859,89 @@ describe("file path pills", () => {
     expect(within(container).queryAllByRole("button")).toHaveLength(0);
     expect(container.textContent).toContain("src/a.ts");
     expect(container.textContent).toContain("src/app/b.ts");
+  });
+});
+
+describe("streaming Markdown", () => {
+  it("splits stable blocks at top-level blank lines without cutting fenced code", () => {
+    const text = [
+      "```ts",
+      "const a = 1;",
+      "",
+      "const b = 2;",
+      "```",
+      "",
+      "After fence.",
+      "",
+      "Still typing **bold",
+    ].join("\n");
+    const split = splitStreamingMarkdown(text);
+    expect(split.stablePrefix).toBe(
+      "```ts\nconst a = 1;\n\nconst b = 2;\n```\n\nAfter fence.\n\n",
+    );
+    expect(split.activeTail).toBe("Still typing **bold");
+    expect(splitStableMarkdownBlocks(split.stablePrefix)).toEqual([
+      "```ts\nconst a = 1;\n\nconst b = 2;\n```",
+      "After fence.",
+    ]);
+  });
+
+  it("shows the active tail as plain text and settles it after a 150ms quiet period", () => {
+    vi.useFakeTimers();
+    try {
+      const text = "Stable paragraph.\n\n**bold**";
+      const { container, rerender } = render(
+        <MarkdownText text={text} streaming />,
+      );
+      expect(screen.getByText("Stable paragraph.").tagName).toBe("P");
+      const tail = container.querySelector("[data-streaming-tail]");
+      expect(tail?.textContent).toBe("**bold**");
+      expect(
+        container.querySelector("strong"),
+        "the active tail is not parsed while streaming",
+      ).toBeNull();
+
+      act(() => {
+        vi.advanceTimersByTime(STREAM_MARKDOWN_DEBOUNCE_MS);
+      });
+      expect(container.querySelector("strong")?.textContent).toBe("bold");
+      expect(container.querySelector("[data-streaming-tail]")).toBeNull();
+
+      // A newer delta returns the tail to immediate plain text and restarts
+      // the trailing debounce instead of parsing every frame.
+      rerender(
+        <MarkdownText
+          text={"Stable paragraph.\n\n**bold**\n\n*more*"}
+          streaming
+        />,
+      );
+      expect(
+        container.querySelector("[data-streaming-tail]")?.textContent,
+      ).toBe("*more*");
+      expect(container.querySelector("em")).toBeNull();
+
+      // Once the turn finishes, the full parser owns the message again.
+      rerender(
+        <MarkdownText
+          text={"Stable paragraph.\n\n**bold**\n\n*more*"}
+          streaming={false}
+        />,
+      );
+      expect(container.querySelector("strong")?.textContent).toBe("bold");
+      expect(container.querySelector("em")?.textContent).toBe("more");
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it("skips prepareMarkdown entirely for payloads over 100 KB and shows a bounded preview", () => {
+    const huge = `# Heading\n\n${"b".repeat(100_100)}`;
+    const { container } = render(<MarkdownText text={huge} />);
+    const pre = container.querySelector("pre");
+    expect(pre).not.toBeNull();
+    expect(pre?.textContent?.length ?? 0).toBeLessThan(huge.length);
+    expect(
+      screen.getByRole("button", { name: /Render formatted Markdown/i }),
+    ).toBeInTheDocument();
   });
 });

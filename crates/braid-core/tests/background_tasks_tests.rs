@@ -927,3 +927,84 @@ async fn migration_0013_prunes_legacy_noisy_background_task_rows() {
     let ids: Vec<&str> = remaining.iter().map(|task| task.task_id.as_str()).collect();
     assert_eq!(ids, vec!["kept-service"]);
 }
+
+#[tokio::test]
+async fn ten_megabyte_tool_output_coalesces_persists_and_seals_for_background_task() {
+    const CHUNK: usize = 10 * KIB;
+    const CHUNKS: usize = 1000;
+    let mut events = vec![NormalizedAgentEvent::ToolStarted {
+        tool_call_id: "call-big".to_owned(),
+        name: "Bash".to_owned(),
+        input: json!({ "command": "cargo test", "run_in_background": true }),
+    }];
+    let mut expected = String::with_capacity(CHUNK * CHUNKS);
+    for index in 0..CHUNKS {
+        let chunk = format!("{index:08}-{}", "x".repeat(CHUNK - 9));
+        expected.push_str(&chunk);
+        events.push(NormalizedAgentEvent::ToolOutput {
+            tool_call_id: "call-big".to_owned(),
+            chunk,
+        });
+    }
+    events.push(NormalizedAgentEvent::ToolCompleted {
+        tool_call_id: "call-big".to_owned(),
+        status: ToolCallStatus::Completed,
+        output_preview: None,
+        exit_code: Some(0),
+        metadata: None,
+    });
+
+    let rig = Rig::new(Some(MockTurnScript {
+        events,
+        ..Default::default()
+    }))
+    .await;
+    let turn_id = rig.send().await;
+    let storage = rig.storage.clone();
+    let turn = turn_id.clone();
+    assert!(
+        wait_until(|| {
+            let storage = storage.clone();
+            let turn = turn.clone();
+            async move {
+                storage
+                    .get_turn(&turn)
+                    .await
+                    .ok()
+                    .flatten()
+                    .is_some_and(|turn| turn.status == TurnStatus::Completed)
+            }
+        })
+        .await,
+        "the large-output turn must complete"
+    );
+
+    let tool_progress_rows = rig
+        .storage
+        .read_scalar_i64(&format!(
+            "SELECT COUNT(*) FROM events WHERE stream_id = 'thread:{}' \
+             AND event_type IN ('tool_progress', 'background_task_updated')",
+            rig.thread_id
+        ))
+        .await
+        .expect("event count");
+    assert!(
+        tool_progress_rows <= 100,
+        "1000 streamed chunks must coalesce into at most 100 persisted progress transactions/events, got {tool_progress_rows}"
+    );
+
+    let tasks = rig.tasks().await;
+    assert_eq!(tasks.len(), 1);
+    let task = &tasks[0];
+    assert_eq!(task.status, BackgroundTaskStatus::Completed);
+    let digest = task
+        .output_blob_sha256
+        .as_deref()
+        .expect("tool completion seals and exposes the full output digest");
+    let stored = BlobStore::new(rig.dir.path().join("blobs"))
+        .get(digest)
+        .await
+        .expect("sealed tool blob is readable");
+    assert_eq!(stored, expected.as_bytes());
+    rig.shutdown().await;
+}

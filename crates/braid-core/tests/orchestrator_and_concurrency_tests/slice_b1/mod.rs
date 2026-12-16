@@ -83,6 +83,7 @@ pub(super) struct FakePorts {
     b2: Arc<Mutex<B2Calls>>,
     b2_behavior: Arc<Mutex<B2Behavior>>,
     b2_storage: Arc<Mutex<Option<Storage>>>,
+    git_delay_ms: Arc<Mutex<u64>>,
 }
 
 impl FakePorts {
@@ -97,6 +98,9 @@ impl FakePorts {
     }
     fn set_finish_clean(&self, clean: bool) {
         *self.finish_clean.lock().unwrap() = clean;
+    }
+    fn set_git_delay_ms(&self, delay_ms: u64) {
+        *self.git_delay_ms.lock().unwrap() = delay_ms;
     }
     fn set_running(&self, workspace_id: &str) {
         self.calls
@@ -123,6 +127,10 @@ impl GitWorkspacePort for FakePorts {
         &self,
         request: WorktreeRequest,
     ) -> Result<WorktreeCheckout, PortError> {
+        let delay_ms = *self.git_delay_ms.lock().unwrap();
+        if delay_ms > 0 {
+            tokio::time::sleep(std::time::Duration::from_millis(delay_ms)).await;
+        }
         self.calls.lock().unwrap().worktrees.push(request.clone());
         Ok(WorktreeCheckout {
             branch_name: format!("braid/thread-{}", request.thread_id),
@@ -180,6 +188,10 @@ impl GitWorkspacePort for FakePorts {
         &self,
         request: WorktreeMergeRequest,
     ) -> Result<WorktreeMergeOutcome, PortError> {
+        let delay_ms = *self.git_delay_ms.lock().unwrap();
+        if delay_ms > 0 {
+            tokio::time::sleep(std::time::Duration::from_millis(delay_ms)).await;
+        }
         self.calls.lock().unwrap().merged.push(request);
         match *self.merge_behavior.lock().unwrap() {
             MergeBehavior::Success => Ok(WorktreeMergeOutcome {

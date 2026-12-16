@@ -1,5 +1,8 @@
 use super::*;
 
+/// Minimum spacing between two persisted non-terminal progress events of the same tool call.
+const TOOL_PROGRESS_PERSIST_INTERVAL_MS: i64 = 250;
+
 /// One provider-reported background-job update to project onto a provider-job task.
 pub(super) struct ProviderJobUpdate {
     job_id: String,
@@ -45,6 +48,14 @@ impl Actor {
         turn_id: String,
         event: NormalizedAgentEvent,
     ) -> Result<(), CoreError> {
+        if matches!(
+            event,
+            NormalizedAgentEvent::TextDelta { .. }
+                | NormalizedAgentEvent::ReasoningDelta { .. }
+                | NormalizedAgentEvent::ToolOutput { .. }
+        ) {
+            return self.handle_streaming_agent(&turn_id, event).await;
+        }
         let Some(turn) = self.storage.get_turn(&turn_id).await? else {
             return Ok(());
         };
@@ -255,6 +266,79 @@ impl Actor {
             NormalizedAgentEvent::Unknown => Ok(()),
         }
     }
+
+    /// Handle one high-frequency streaming event from the in-memory active-turn table.
+    ///
+    /// A cache hit performs no SQLite query and no JSON decode; only a rare late event whose turn
+    /// is absent from the table falls back to one lightweight `thread_id, status, ordinal` read.
+    async fn handle_streaming_agent(
+        &self,
+        turn_id: &str,
+        event: NormalizedAgentEvent,
+    ) -> Result<(), CoreError> {
+        let Some(meta) = self.active_turn_meta_or_query(turn_id).await? else {
+            return Ok(());
+        };
+        if is_terminal(meta.status) {
+            return Ok(());
+        }
+        let now = crate::now_ms();
+        match event {
+            NormalizedAgentEvent::TextDelta { text, segment_id } => {
+                self.push_delta(&meta.thread_id, &text, segment_id.as_deref(), false, now)
+                    .await
+            }
+            NormalizedAgentEvent::ReasoningDelta { text, segment_id } => {
+                self.push_delta(&meta.thread_id, &text, segment_id.as_deref(), true, now)
+                    .await
+            }
+            NormalizedAgentEvent::ToolOutput {
+                tool_call_id,
+                chunk,
+            } => {
+                self.agent_tool_output(
+                    &meta.thread_id,
+                    turn_id,
+                    Some(meta.ordinal),
+                    tool_call_id,
+                    chunk,
+                    now,
+                )
+                .await
+            }
+            _ => Ok(()),
+        }
+    }
+
+    async fn active_turn_meta_or_query(
+        &self,
+        turn_id: &str,
+    ) -> Result<Option<ActiveTurnMeta>, CoreError> {
+        if let Some(meta) = self
+            .active_turns
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .get(turn_id)
+            .cloned()
+        {
+            return Ok(Some(meta));
+        }
+        crate::metrics::global().record_delta_sql_query();
+        let row =
+            sqlx::query("SELECT thread_id, status, ordinal FROM proj_turns WHERE turn_id = ?")
+                .bind(turn_id)
+                .fetch_optional(self.storage.read_pool())
+                .await?;
+        let Some(row) = row else {
+            return Ok(None);
+        };
+        Ok(Some(ActiveTurnMeta {
+            thread_id: row.try_get("thread_id")?,
+            ordinal: row.try_get("ordinal")?,
+            status: crate::runtime::parse_turn_status(&row.try_get::<String, _>("status")?),
+            generation: 0,
+        }))
+    }
     pub(super) async fn agent_turn_started(
         &self,
         turn: Turn,
@@ -269,7 +353,7 @@ impl Actor {
             updated.started_at = Some(now);
         }
 
-        let mut transaction = self.storage.write_pool().begin().await?;
+        let mut transaction = self.storage.begin_write().await?;
         sqlx::query(
             "UPDATE proj_turns SET status = 'running', started_at = COALESCE(started_at, ?) \
              WHERE turn_id = ?",
@@ -388,7 +472,7 @@ impl Actor {
             event,
         });
         if let Some(checkpoint) = checkpoint {
-            let transaction = self.storage.write_pool().begin().await?;
+            let transaction = self.storage.begin_write().await?;
             self.finalize(
                 transaction,
                 thread_id,
@@ -433,7 +517,7 @@ impl Actor {
             }
         };
         let candidate = background_tasks::classify_tool_call(&progress.name, &input);
-        let mut transaction = self.storage.write_pool().begin().await?;
+        let mut transaction = self.storage.begin_write().await?;
         let task = self
             .project_background_tool(
                 &mut transaction,
@@ -490,7 +574,7 @@ impl Actor {
             return Ok(());
         };
         let candidate = background_tasks::classify_tool_call(&progress.name, &input);
-        let mut transaction = self.storage.write_pool().begin().await?;
+        let mut transaction = self.storage.begin_write().await?;
         let task = self
             .project_background_tool(
                 &mut transaction,
@@ -546,7 +630,17 @@ impl Actor {
         let Some(event) = event else {
             return Ok(());
         };
-        let mut transaction = self.storage.write_pool().begin().await?;
+        if !self.tool_progress_update_due(thread_id, &tool_call_id, now) {
+            // Coalesced streaming output still reaches connected clients immediately; the hot
+            // snapshot already holds the newest preview, and the next due/terminal commit persists.
+            self.bus.broadcast(EventEnvelope {
+                seq: 0,
+                stream_id: thread_stream_id(thread_id),
+                event,
+            });
+            return Ok(());
+        }
+        let mut transaction = self.storage.begin_write().await?;
         let task = if self.background_update_due(&tool_call_id, now) {
             match &event {
                 ServerEvent::ToolProgress { progress, .. } => {
@@ -602,7 +696,7 @@ impl Actor {
         let Some(buffer) = self.bus.buffer_for(thread_id) else {
             return Ok(());
         };
-        let (progress, checkpoint) = {
+        let (mut progress, checkpoint, pending_seal) = {
             let mut guard = buffer.lock().await;
             if let Some(preview) = output_preview
                 .as_deref()
@@ -619,13 +713,14 @@ impl Actor {
                 metadata.clone(),
                 now,
             );
+            let pending_seal = guard.take_tool_output_seal(&tool_call_id);
             let progress = guard
                 .snapshot()
                 .active_tools
                 .into_iter()
                 .find(|tool| tool.tool_call_id == tool_call_id)
                 .unwrap_or(ToolCallProgress {
-                    tool_call_id,
+                    tool_call_id: tool_call_id.clone(),
                     name: String::new(),
                     status,
                     output_preview,
@@ -640,8 +735,36 @@ impl Actor {
                     metadata,
                 });
             let checkpoint = guard.checkpoint_if_due(now).await?;
-            (progress, checkpoint)
+            (progress, checkpoint, pending_seal)
         };
+        let mut seal_failures = Vec::new();
+        if let Some(pending) = pending_seal {
+            match pending.seal().await {
+                Ok(digest) => {
+                    let mut guard = buffer.lock().await;
+                    guard.apply_tool_output_seal(&tool_call_id, &digest);
+                    if let Some(updated) = guard
+                        .snapshot()
+                        .active_tools
+                        .into_iter()
+                        .find(|tool| tool.tool_call_id == tool_call_id)
+                    {
+                        progress = updated;
+                    }
+                }
+                Err(error) => {
+                    tracing::warn!(
+                        thread_id = %thread_id,
+                        turn_id = %turn_id,
+                        tool_call_id = %tool_call_id,
+                        %error,
+                        "sealing tool output blob failed"
+                    );
+                    seal_failures.push(format!("tool {tool_call_id}: {error}"));
+                }
+            }
+        }
+        self.clear_tool_progress_update(thread_id, &tool_call_id);
         // A command result above the inline cap stays addressable through the blob store even when
         // the hot buffer never spilled it; a spilled result already carries its digest.
         let mut output_blob_sha256 = progress.blob_sha256.clone();
@@ -653,7 +776,7 @@ impl Actor {
         {
             output_blob_sha256 = Some(self.blobs.put(preview.as_bytes()).await?);
         }
-        let mut transaction = self.storage.write_pool().begin().await?;
+        let mut transaction = self.storage.begin_write().await?;
         let task = self
             .project_background_tool(
                 &mut transaction,
@@ -681,6 +804,14 @@ impl Actor {
                 progress,
             },
         )];
+        if !seal_failures.is_empty() {
+            events.push((
+                "activity",
+                ServerEvent::Activity {
+                    activity: blob_seal_failed_activity(thread_id, turn_id, &seal_failures, now),
+                },
+            ));
+        }
         if let Some(checkpoint) = checkpoint {
             events.push(("checkpoint", checkpoint));
         }
@@ -716,7 +847,7 @@ impl Actor {
             created_at: now,
             resolved_at: None,
         };
-        let mut transaction = self.storage.write_pool().begin().await?;
+        let mut transaction = self.storage.begin_write().await?;
         sqlx::query(
             "INSERT INTO proj_approvals \
              (approval_id, thread_id, turn_id, kind, status, request_json, created_at) \
@@ -788,7 +919,7 @@ impl Actor {
         capabilities: SubagentCapabilities,
         now: i64,
     ) -> Result<(), CoreError> {
-        let mut transaction = self.storage.write_pool().begin().await?;
+        let mut transaction = self.storage.begin_write().await?;
         // A provider-native child session can be reused by a follow-up launch after it reported a
         // terminal state. The same run is reopened for the new round instead of inserting a second
         // row, so its ordered items and cursor stay continuous.
@@ -855,7 +986,7 @@ impl Actor {
         progress: String,
         _now: i64,
     ) -> Result<(), CoreError> {
-        let mut transaction = self.storage.write_pool().begin().await?;
+        let mut transaction = self.storage.begin_write().await?;
         let Some(mut run) = Storage::get_subagent_in_tx(&mut transaction, subagent_id).await?
         else {
             return Ok(());
@@ -877,7 +1008,7 @@ impl Actor {
         blob_sha256: Option<String>,
         now: i64,
     ) -> Result<(), CoreError> {
-        let mut transaction = self.storage.write_pool().begin().await?;
+        let mut transaction = self.storage.begin_write().await?;
         let Some(mut run) = Storage::get_subagent_in_tx(&mut transaction, subagent_id).await?
         else {
             return Ok(());
@@ -932,7 +1063,7 @@ impl Actor {
         error_code: Option<String>,
         now: i64,
     ) -> Result<(), CoreError> {
-        let mut transaction = self.storage.write_pool().begin().await?;
+        let mut transaction = self.storage.begin_write().await?;
         let Some(mut run) = Storage::get_subagent_in_tx(&mut transaction, subagent_id).await?
         else {
             return Ok(());
@@ -1037,7 +1168,7 @@ impl Actor {
             created_at: now,
             resolved_at: None,
         };
-        let mut transaction = self.storage.write_pool().begin().await?;
+        let mut transaction = self.storage.begin_write().await?;
         sqlx::query(
             "INSERT INTO proj_approvals \
              (approval_id, thread_id, turn_id, subagent_id, kind, status, request_json, created_at) \
@@ -1100,7 +1231,7 @@ impl Actor {
             payload: serde_json::to_value(payload)?,
             created_at: now,
         };
-        let transaction = self.storage.write_pool().begin().await?;
+        let transaction = self.storage.begin_write().await?;
         self.finalize(
             transaction,
             thread_id,
@@ -1118,13 +1249,17 @@ impl Actor {
     ) -> Result<(), CoreError> {
         let thread_id = turn.thread_id.clone();
         let turn_id = turn.turn_id.clone();
-        // The hot buffer holds the only copy of the streamed text, reasoning, overflow digest and
-        // tool calls, so snapshot it before the transaction opens and persist that same snapshot in
-        // the row the completion event carries.
-        let mut outputs = self.snapshot_outputs(&thread_id, &turn_id).await;
-        outputs.assistant_blob_sha256 = self.complete_text_digest(&outputs).await?;
+        // The hot buffer holds the only copy of the streamed text, reasoning, staged overflow and
+        // tool calls. Sealing detaches the staging streams, syncs outside the buffer lock and
+        // applies the digests once, so a completed answer is never read back and rewritten.
+        let PreparedTerminalOutputs {
+            outputs,
+            seal_failures,
+        } = self
+            .prepare_terminal_outputs(&thread_id, &turn_id, TerminalSealMode::Completed)
+            .await;
 
-        let mut transaction = self.storage.write_pool().begin().await?;
+        let mut transaction = self.storage.begin_write().await?;
         // A cancel, failure or credential abort can make the turn terminal after this completion
         // frame was queued. Claiming the completion with a guarded update detects that: a stale
         // frame then keeps the first terminal outcome, its outputs and its event stream instead of
@@ -1172,6 +1307,14 @@ impl Actor {
             "turn_completed",
             ServerEvent::TurnCompleted { turn: completed },
         )];
+        if !seal_failures.is_empty() {
+            events.push((
+                "activity",
+                ServerEvent::Activity {
+                    activity: blob_seal_failed_activity(&thread_id, &turn_id, &seal_failures, now),
+                },
+            ));
+        }
         for run in closed_children {
             events.push((
                 "subagent_completed",
@@ -1306,6 +1449,7 @@ impl Actor {
 
         self.finalize(transaction, &thread_id, &events, None, now)
             .await?;
+        self.clear_thread_tool_progress_updates(&thread_id);
         self.bus.remove_buffer(&thread_id);
         self.execute(actions).await;
         Ok(())
@@ -1368,9 +1512,14 @@ impl Actor {
             message = %message,
             "agent turn failed"
         );
-        let outputs = self.snapshot_outputs(&thread_id, &turn_id).await;
+        let PreparedTerminalOutputs {
+            outputs,
+            seal_failures,
+        } = self
+            .prepare_terminal_outputs(&thread_id, &turn_id, TerminalSealMode::Prefix)
+            .await;
 
-        let mut transaction = self.storage.write_pool().begin().await?;
+        let mut transaction = self.storage.begin_write().await?;
         Storage::update_turn_outputs_in_tx(
             &mut transaction,
             &turn_id,
@@ -1394,6 +1543,14 @@ impl Actor {
         let approvals =
             cancel_pending_approvals(&mut transaction, &thread_id, &turn_id, now).await?;
         let mut events = vec![("turn_updated", ServerEvent::TurnUpdated { turn: failed })];
+        if !seal_failures.is_empty() {
+            events.push((
+                "activity",
+                ServerEvent::Activity {
+                    activity: blob_seal_failed_activity(&thread_id, &turn_id, &seal_failures, now),
+                },
+            ));
+        }
         // A tool or provider job that was still live on a failed turn must not remain `running`.
         for task in Storage::close_running_background_tasks_for_turn_in_tx(
             &mut transaction,
@@ -1551,9 +1708,14 @@ impl Actor {
         let thread_id = turn.thread_id.clone();
         let turn_id = turn.turn_id.clone();
         let provider = turn.provider.clone();
-        let outputs = self.snapshot_outputs(&thread_id, &turn_id).await;
+        let PreparedTerminalOutputs {
+            outputs,
+            seal_failures,
+        } = self
+            .prepare_terminal_outputs(&thread_id, &turn_id, TerminalSealMode::Prefix)
+            .await;
 
-        let mut transaction = self.storage.write_pool().begin().await?;
+        let mut transaction = self.storage.begin_write().await?;
         Storage::update_turn_outputs_in_tx(
             &mut transaction,
             &turn_id,
@@ -1594,6 +1756,14 @@ impl Actor {
         let queued_turn_ids = queued_ids(&mut transaction, &thread_id).await?;
 
         let mut events = vec![("turn_updated", ServerEvent::TurnUpdated { turn: failed })];
+        if !seal_failures.is_empty() {
+            events.push((
+                "activity",
+                ServerEvent::Activity {
+                    activity: blob_seal_failed_activity(&thread_id, &turn_id, &seal_failures, now),
+                },
+            ));
+        }
         // Credentials are gone, so nothing running under the turn can finish on its own.
         for task in Storage::close_running_background_tasks_for_turn_in_tx(
             &mut transaction,
@@ -1699,7 +1869,7 @@ impl Actor {
         } = update;
         let running = status == BackgroundTaskStatus::Running;
         let thread_id = turn.thread_id.clone();
-        let mut transaction = self.storage.write_pool().begin().await?;
+        let mut transaction = self.storage.begin_write().await?;
         let existing = Storage::get_background_task_in_tx(&mut transaction, &job_id).await?;
         let workspace_cwd = if existing.as_ref().is_none_or(|task| task.cwd.is_none()) {
             self.background_workspace_cwd(&thread_id).await
@@ -1877,6 +2047,39 @@ impl Actor {
         Ok(Some(task))
     }
 
+    /// Whether a streamed output event of a tool call may be persisted at `now`.
+    ///
+    /// Non-terminal progress is coalesced to one write per 250 ms per `(thread_id, tool_call_id)`;
+    /// terminal tool completion and turn terminal states always write directly.
+    fn tool_progress_update_due(&self, thread_id: &str, tool_call_id: &str, now: i64) -> bool {
+        let key = (thread_id.to_owned(), tool_call_id.to_owned());
+        let mut updates = self
+            .tool_progress_updates
+            .lock()
+            .unwrap_or_else(|error| error.into_inner());
+        match updates.get(&key) {
+            Some(last) if now.saturating_sub(*last) < TOOL_PROGRESS_PERSIST_INTERVAL_MS => false,
+            _ => {
+                updates.insert(key, now);
+                true
+            }
+        }
+    }
+
+    fn clear_tool_progress_update(&self, thread_id: &str, tool_call_id: &str) {
+        self.tool_progress_updates
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .remove(&(thread_id.to_owned(), tool_call_id.to_owned()));
+    }
+
+    fn clear_thread_tool_progress_updates(&self, thread_id: &str) {
+        self.tool_progress_updates
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .retain(|(owner, _), _| owner != thread_id);
+    }
+
     /// Whether a streamed output update of `task_id` may be persisted at `now`.
     fn background_update_due(&self, task_id: &str, now: i64) -> bool {
         let mut updates = self
@@ -1920,56 +2123,52 @@ impl Actor {
             .map(|workspace| workspace.worktree_path)
     }
 
-    /// Capture the durable outputs of a thread's hot buffer before a terminal transaction opens.
+    /// Seal the terminating turn's staged streams and capture its durable outputs.
     ///
-    /// The snapshot is taken while the turn is still live so the transaction writes the same text,
-    /// reasoning, overflow digest and tool calls that the final event will carry. A buffer that
-    /// belongs to a later turn of the same thread is ignored: only the terminating turn's own
-    /// output may become its durable record.
-    pub(super) async fn snapshot_outputs(&self, thread_id: &str, turn_id: &str) -> BufferedOutputs {
-        let Some(buffer) = self.bus.buffer_for(thread_id) else {
-            return BufferedOutputs::default();
-        };
-        let guard = buffer.lock().await;
-        if guard.turn_id() != turn_id {
-            return BufferedOutputs::default();
-        }
-        BufferedOutputs {
-            assistant_message: non_empty(guard.assistant_text()),
-            reasoning_summary: non_empty(guard.reasoning_text()),
-            assistant_blob_sha256: guard.overflow_blob_sha256().map(str::to_owned),
-            tool_calls: guard.tool_calls(),
-            items: guard.items(),
-        }
-    }
-    /// Digest addressing a completed turn's whole assistant answer.
-    ///
-    /// A stream that overflowed the hot buffer keeps only its newest trailing window in memory while
-    /// `assistant_blob_sha256` names the prefix that already left it. Recomposing both and storing
-    /// the result makes the persisted digest resolve to the complete answer instead of just the
-    /// older part. A stream that never overflowed has no blob and keeps none.
-    pub(super) async fn complete_text_digest(
+    /// The memory snapshot is read under the buffer lock, the filesystem seal runs sequentially
+    /// with no lock held so a snapshot or cancel never waits for fsync, and the resulting digests
+    /// are applied before the outputs are captured. A buffer that belongs to a later turn of the
+    /// same thread is ignored: only the terminating turn's own output may become its durable
+    /// record. Sealed output digests are `completed` full-answer or prefix-only depending on
+    /// `mode`; a seal failure leaves the digest absent and reports a reason for a system activity.
+    pub(super) async fn prepare_terminal_outputs(
         &self,
-        outputs: &BufferedOutputs,
-    ) -> Result<Option<String>, CoreError> {
-        let Some(prefix) = outputs.assistant_blob_sha256.as_deref() else {
-            return Ok(None);
+        thread_id: &str,
+        turn_id: &str,
+        mode: TerminalSealMode,
+    ) -> PreparedTerminalOutputs {
+        let Some(buffer) = self.bus.buffer_for(thread_id) else {
+            return PreparedTerminalOutputs::default();
         };
-        let mut full = match self.blobs.get(prefix).await {
-            Ok(bytes) => bytes,
-            // A missing predecessor only loses history that is no longer reachable; the answer
-            // written now still stays addressable.
-            Err(CoreError::NotFound) => Vec::new(),
-            Err(error) => return Err(error),
+        let handles = {
+            let mut guard = buffer.lock().await;
+            if guard.turn_id() != turn_id {
+                return PreparedTerminalOutputs::default();
+            }
+            guard.prepare_terminal_seal(mode)
         };
-        if let Some(trailing) = outputs.assistant_message.as_deref() {
-            full.extend_from_slice(trailing.as_bytes());
+        let outcome = handles.seal().await;
+        let seal_failures = outcome.failures();
+        let mut guard = buffer.lock().await;
+        if guard.turn_id() != turn_id {
+            return PreparedTerminalOutputs::default();
         }
-        Ok(Some(self.blobs.put(&full).await?))
+        guard.apply_terminal_seal(&outcome);
+        PreparedTerminalOutputs {
+            outputs: BufferedOutputs {
+                assistant_message: non_empty(guard.assistant_text()),
+                reasoning_summary: non_empty(guard.reasoning_text()),
+                assistant_blob_sha256: guard.overflow_blob_sha256().map(str::to_owned),
+                tool_calls: guard.tool_calls(),
+                items: guard.items(),
+            },
+            seal_failures,
+        }
     }
     /// Release the in-memory state of a turn whose terminal cleanup already committed.
     pub(super) fn release_terminal_state(&self, cleanup: TerminalCleanup) {
         self.release_approval_waiters(&cleanup.thread_id, &cleanup.cancelled_approvals);
+        self.clear_thread_tool_progress_updates(&cleanup.thread_id);
         self.bus.remove_buffer(&cleanup.thread_id);
     }
     /// Drop the waiters and mirror entries of approvals that can no longer be resolved.

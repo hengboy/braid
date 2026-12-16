@@ -18,6 +18,9 @@ pub const DEFAULT_MAX_ATTACHMENT_BYTES: u64 = 10 * 1024 * 1024;
 /// Default number of terminal sessions one server host may keep running at once.
 pub const DEFAULT_MAX_PTY_SESSIONS: usize = 16;
 
+/// Default coalescing window for consecutive live turn deltas on `/ws/rpc`.
+pub const DEFAULT_WS_DELTA_COALESCE_MS: u64 = 10;
+
 /// Everything the server needs to know before it binds a listener.
 #[derive(Clone, Debug)]
 pub struct ServerConfig {
@@ -33,6 +36,8 @@ pub struct ServerConfig {
     pub pairing_required: bool,
     /// Host form this listener advertises to clients.
     pub host_kind: HostKind,
+    /// Coalescing window for consecutive live turn deltas in milliseconds; `0` disables it.
+    pub ws_delta_coalesce_ms: u64,
 }
 
 impl ServerConfig {
@@ -45,6 +50,7 @@ impl ServerConfig {
             allow_non_loopback: false,
             pairing_required: false,
             host_kind: HostKind::LocalEmbedded,
+            ws_delta_coalesce_ms: DEFAULT_WS_DELTA_COALESCE_MS,
         }
     }
 

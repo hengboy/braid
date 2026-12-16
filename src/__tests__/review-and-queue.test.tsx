@@ -615,6 +615,7 @@ function seed(
     background_tasks: [],
     activities: [],
     replay_truncated: false,
+    turns_truncated: false,
   });
 }
 
@@ -636,6 +637,8 @@ function storedHasToken(): boolean {
 
 type TimelineProps = {
   turns: Turn[];
+  hasOlderTurns?: boolean;
+  onLoadOlderTurns?: () => void;
   threadId?: string;
   scrollToBottomRequest?: number;
   approvals?: unknown[];
@@ -1035,6 +1038,61 @@ describe("review workbench, queue and attachments", () => {
     expect(source).toContain("scrollToEnd");
     expect(source).not.toContain("useFollowLatest");
     expect(source).not.toMatch(/\.scrollTop\s*=/);
+  });
+
+  it("requests older turns when the timeline nears the top", async () => {
+    const onLoadOlderTurns = vi.fn();
+    const turns = [
+      turnFixture({
+        turn_id: "older-window-1",
+        ordinal: 21,
+        user_message: { text: "window prompt", attachments: [] },
+      }),
+      turnFixture({
+        turn_id: "older-window-2",
+        ordinal: 22,
+        created_at: 2,
+        user_message: { text: "newer prompt", attachments: [] },
+      }),
+    ];
+    const { rerender } = render(
+      <Timeline
+        turns={turns}
+        threadId="thread-older"
+        hasOlderTurns
+        onLoadOlderTurns={onLoadOlderTurns}
+      />,
+    );
+    const timeline = screen.getByTestId("virtual-timeline-scroll");
+    Object.defineProperty(timeline, "scrollHeight", {
+      configurable: true,
+      value: 1000,
+    });
+    Object.defineProperty(timeline, "clientHeight", {
+      configurable: true,
+      value: 300,
+    });
+    await act(async () => {
+      timeline.scrollTop = 10;
+      fireEvent.scroll(timeline);
+    });
+    expect(onLoadOlderTurns).toHaveBeenCalledTimes(1);
+
+    // Without an older page flag a scroll event requests nothing.
+    onLoadOlderTurns.mockClear();
+    rerender(
+      <Timeline
+        turns={turns}
+        threadId="thread-older"
+        hasOlderTurns={false}
+        onLoadOlderTurns={onLoadOlderTurns}
+      />,
+    );
+    await act(async () => {
+      timeline.scrollTop = 10;
+      fireEvent.scroll(timeline);
+    });
+    expect(onLoadOlderTurns).not.toHaveBeenCalled();
   });
 
   it("indexes user prompts in a rail, previews them and scrolls to the message", async () => {
@@ -4479,6 +4537,7 @@ describe("Step 8 composer references and partial batch results", () => {
         background_tasks: [],
         activities: [],
         replay_truncated: false,
+        turns_truncated: false,
         committed_seq: 1,
         hot: null,
       });
@@ -4516,6 +4575,7 @@ describe("Step 8 composer references and partial batch results", () => {
         background_tasks: [],
         activities: [],
         replay_truncated: false,
+        turns_truncated: false,
         committed_seq: 1,
         hot: null,
       });
@@ -5371,5 +5431,78 @@ describe("session boundary dividers", () => {
 
     expect(await screen.findByText("first prompt")).toBeInTheDocument();
     expect(timelineText(), "no model-switch divider").not.toMatch(/→|->/);
+  });
+});
+
+describe("large diff protection", () => {
+  it("starts a >50 file changeset collapsed so only headers mount until expanded", async () => {
+    const client = createFakeClient();
+    const count = 60;
+    client.http.getDiff.mockResolvedValue({
+      files: Array.from({ length: count }, (_, index) => ({
+        path: `src/file-${index}.ts`,
+        additions: 1,
+        deletions: 0,
+      })),
+      patches: Array.from({ length: count }, (_, index) => ({
+        path: `src/file-${index}.ts`,
+        patch: `@@ -1 +1,2 @@\n line\n+added ${index}`,
+      })),
+      next_cursor: null,
+      has_more: false,
+      total_files: count,
+      total_additions: count,
+      total_deletions: 0,
+    });
+    renderHarness(client);
+    await waitFor(() =>
+      expect(client.http.getDiff.mock.calls.length).toBeGreaterThan(0),
+    );
+    const toggles = await screen.findAllByRole("button", {
+      name: /Toggle diff for src\/file-/,
+    });
+    expect(toggles).toHaveLength(count);
+    expect(
+      toggles.every(
+        (toggle) => toggle.getAttribute("aria-expanded") === "false",
+      ),
+    ).toBe(true);
+    expect(screen.queryByText("added 0")).toBeNull();
+
+    const user = userEvent.setup();
+    await user.click(screen.getByRole("button", { name: "Expand all" }));
+    expect(screen.getByText("added 0")).toBeInTheDocument();
+  });
+
+  it("renders a >2000 line file in bounded chunks with a show-next control", async () => {
+    const client = createFakeClient();
+    const lineCount = 2100;
+    const patch = [
+      `@@ -1,${lineCount} +1,${lineCount} @@`,
+      ...Array.from({ length: lineCount }, (_, index) => ` line ${index}`),
+    ].join("\n");
+    client.http.getDiff.mockResolvedValue({
+      files: [{ path: "src/huge.ts", additions: 0, deletions: 0 }],
+      patches: [{ path: "src/huge.ts", patch }],
+      next_cursor: null,
+      has_more: false,
+      total_files: 1,
+      total_additions: 0,
+      total_deletions: 0,
+    });
+    renderHarness(client);
+    await waitFor(() =>
+      expect(client.http.getDiff.mock.calls.length).toBeGreaterThan(0),
+    );
+    expect(
+      await screen.findByText("Showing 400 of 2100 lines"),
+    ).toBeInTheDocument();
+    const user = userEvent.setup();
+    await user.click(
+      screen.getByRole("button", { name: /Show next 400 lines/i }),
+    );
+    expect(
+      await screen.findByText("Showing 800 of 2100 lines"),
+    ).toBeInTheDocument();
   });
 });

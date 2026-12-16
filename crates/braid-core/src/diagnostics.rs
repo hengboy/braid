@@ -45,6 +45,7 @@ pub async fn collect(
     let generated_at = crate::now_ms();
     let uptime_ms =
         u64::try_from(generated_at.saturating_sub(started_at_ms).max(0)).unwrap_or_default();
+    let metrics = crate::metrics::global().snapshot();
     let runtime = DiagnosticsRuntimeSummary {
         uptime_ms,
         thread_count: count(storage, "SELECT COUNT(*) FROM proj_threads").await?,
@@ -59,6 +60,20 @@ pub async fn collect(
             "SELECT COUNT(*) FROM auth_tokens WHERE revoked_at IS NULL",
         )
         .await?,
+        actor_command_wait_p50_ms: metrics.actor_command_wait_ms.p50_ms,
+        actor_command_wait_p95_ms: metrics.actor_command_wait_ms.p95_ms,
+        actor_command_wait_p99_ms: metrics.actor_command_wait_ms.p99_ms,
+        actor_queue_depth: metrics.actor_queue_depth,
+        delta_sql_queries: metrics.delta_sql_queries,
+        persist_tx_count: metrics.persist_tx_count,
+        blob_bytes_written: metrics.blob_bytes_written,
+        blob_write_amplification: metrics.blob_write_amplification,
+        provider_processes: metrics.provider_processes,
+        subscribe_p50_ms: metrics.subscribe_ms.p50_ms,
+        subscribe_p95_ms: metrics.subscribe_ms.p95_ms,
+        subscribe_p99_ms: metrics.subscribe_ms.p99_ms,
+        ws_frames_out: metrics.ws_frames_out,
+        delta_frames_merged: metrics.delta_frames_merged,
     };
     Ok(DiagnosticsBundle {
         generated_at,

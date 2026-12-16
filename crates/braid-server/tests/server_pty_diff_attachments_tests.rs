@@ -2343,3 +2343,330 @@ async fn blob_download_always_sends_binary_download_headers() {
     );
     rig.handle.shutdown().await;
 }
+
+// WP-5: large attachment and blob downloads stream in bounded chunks with the exact stored bytes.
+#[tokio::test]
+async fn large_attachment_and_blob_downloads_stream_with_correct_bytes() {
+    let root = TempDir::new().expect("temp root");
+    let rig = new_rig(root.path(), MockTurnScript::default()).await;
+    let bytes: Vec<u8> = (0..3 * MIB).map(|index| (index % 251) as u8).collect();
+
+    let (status, uploaded) = upload(
+        &rig,
+        &rig.main_thread_id,
+        "large.bin",
+        "application/octet-stream",
+        bytes.clone(),
+        0,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{uploaded}");
+    let id = uploaded["attachment_id"]
+        .as_str()
+        .expect("attachment id")
+        .to_owned();
+    let response = download_attachment(&rig, &id).await;
+    assert_eq!(response.status(), StatusCode::OK);
+    let mut stream = response.into_body().into_data_stream();
+    let first = stream.next().await.expect("first chunk").expect("chunk");
+    assert!(
+        !first.is_empty() && first.len() <= 64 * 1024,
+        "attachment chunks must be bounded: {}",
+        first.len()
+    );
+    let mut received = first.to_vec();
+    while let Some(chunk) = stream.next().await {
+        received.extend_from_slice(&chunk.expect("chunk"));
+    }
+    assert_eq!(received, bytes, "streamed attachment bytes must match");
+
+    let digest = rig.state.blobs.put(&bytes).await.expect("store blob");
+    let response = http(
+        &rig.state,
+        bearer(req("GET", &format!("/api/blobs/{digest}")), TOKEN),
+    )
+    .await;
+    assert_eq!(response.status(), StatusCode::OK);
+    let mut stream = response.into_body().into_data_stream();
+    let first = stream
+        .next()
+        .await
+        .expect("first blob chunk")
+        .expect("chunk");
+    assert!(
+        !first.is_empty() && first.len() <= 64 * 1024,
+        "blob chunks must be bounded: {}",
+        first.len()
+    );
+    let mut received = first.to_vec();
+    while let Some(chunk) = stream.next().await {
+        received.extend_from_slice(&chunk.expect("chunk"));
+    }
+    assert_eq!(received, bytes, "streamed blob bytes must match");
+    rig.handle.shutdown().await;
+}
+
+// WP-7: PTY identifiers are opaque 128-bit hex values, cross-workspace delete is refused, and a
+// session whose owning workspace is no longer known can be neither attached nor deleted.
+#[cfg(unix)]
+#[tokio::test]
+async fn pty_ownership_refuses_foreign_workspace_and_unknown_owner() {
+    let root = TempDir::new().expect("temp root");
+    let rig = new_rig(root.path(), MockTurnScript::default()).await;
+    let main_workspace = rig.main_workspace_id.clone();
+
+    let (status, body) = create_pty(
+        &rig,
+        &main_workspace,
+        json!({ "workspace_id": main_workspace }),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let session_id = body["session_id"].as_str().expect("session id").to_owned();
+    assert_eq!(session_id.len(), 32, "session id must be 128-bit hex");
+    assert!(
+        session_id
+            .bytes()
+            .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte)),
+        "session id must be lowercase hex: {session_id}"
+    );
+    assert!(
+        wait_pty_status(&rig, &main_workspace, &session_id, "running").await,
+        "session must be running"
+    );
+
+    let foreign_root = root.path().join("foreign-project");
+    std::fs::create_dir_all(&foreign_root).expect("foreign root");
+    let foreign_project = rig
+        .storage
+        .create_project("Foreign", foreign_root.to_str().expect("utf8"), "main")
+        .await
+        .expect("foreign project");
+    let foreign_workspace = rig
+        .storage
+        .list_workspaces(&foreign_project.project_id)
+        .await
+        .expect("list foreign workspaces")[0]
+        .workspace_id
+        .clone();
+
+    let mismatched = http(
+        &rig.state,
+        bearer(
+            req(
+                "DELETE",
+                &format!("/api/pty/{session_id}?workspace_id={foreign_workspace}"),
+            ),
+            TOKEN,
+        ),
+    )
+    .await
+    .status();
+    assert_eq!(
+        mismatched,
+        StatusCode::NOT_FOUND,
+        "a delete scoped to a foreign workspace must be refused"
+    );
+    assert!(
+        wait_pty_status(&rig, &main_workspace, &session_id, "running").await,
+        "a refused foreign delete must leave the session running"
+    );
+    let matched = http(
+        &rig.state,
+        bearer(
+            req(
+                "DELETE",
+                &format!("/api/pty/{session_id}?workspace_id={main_workspace}"),
+            ),
+            TOKEN,
+        ),
+    )
+    .await
+    .status();
+    assert_eq!(
+        matched,
+        StatusCode::OK,
+        "the owning workspace may delete its session"
+    );
+
+    let (status, body) = create_pty(
+        &rig,
+        &foreign_workspace,
+        json!({ "workspace_id": foreign_workspace }),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let foreign_session = body["session_id"].as_str().expect("session id").to_owned();
+    assert!(wait_pty_status(&rig, &foreign_workspace, &foreign_session, "running").await);
+    rig.storage
+        .delete_project(&foreign_project.project_id)
+        .await
+        .expect("remove foreign project");
+
+    let auth = format!("auth.{TOKEN}");
+    let attempt = ws_try(
+        rig.handle.addr(),
+        &format!("/ws/pty/{foreign_session}"),
+        &rig.origin,
+        &[V1, auth.as_str()],
+        None,
+        None,
+    )
+    .await;
+    assert_eq!(
+        attempt.err(),
+        Some(WsStatus::NOT_FOUND),
+        "an attach whose owning workspace is unknown must be refused"
+    );
+    let ownerless_delete = http(
+        &rig.state,
+        bearer(req("DELETE", &format!("/api/pty/{foreign_session}")), TOKEN),
+    )
+    .await
+    .status();
+    assert_eq!(
+        ownerless_delete,
+        StatusCode::NOT_FOUND,
+        "a delete whose owning workspace is unknown must be refused"
+    );
+    rig.state
+        .pty
+        .close_session(&foreign_session)
+        .await
+        .expect("clean up foreign session");
+    rig.handle.shutdown().await;
+}
+
+// WP-7: repeated failed attaches and deletes from one source are throttled before identifiers can
+// be probed.
+#[cfg(unix)]
+#[tokio::test]
+async fn pty_attach_failures_are_throttled() {
+    let root = TempDir::new().expect("temp root");
+    let rig = new_rig(root.path(), MockTurnScript::default()).await;
+    let auth = format!("auth.{TOKEN}");
+    let unknown = "0".repeat(32);
+
+    for attempt in 0..9 {
+        let result = ws_try(
+            rig.handle.addr(),
+            &format!("/ws/pty/{unknown}"),
+            &rig.origin,
+            &[V1, auth.as_str()],
+            None,
+            None,
+        )
+        .await;
+        let expected = if attempt < 8 {
+            WsStatus::NOT_FOUND
+        } else {
+            WsStatus::TOO_MANY_REQUESTS
+        };
+        assert_eq!(result.err(), Some(expected), "attempt {attempt}");
+    }
+    let throttled_delete = http(
+        &rig.state,
+        bearer(req("DELETE", &format!("/api/pty/{unknown}")), TOKEN),
+    )
+    .await
+    .status();
+    assert_eq!(
+        throttled_delete,
+        StatusCode::TOO_MANY_REQUESTS,
+        "the same source must be throttled for delete probes too"
+    );
+    rig.handle.shutdown().await;
+}
+
+/// Oneshot HTTP against one already-built router so per-router rate-limit buckets accumulate.
+async fn router_http(
+    router: &axum::Router,
+    request: Request<Body>,
+) -> axum::response::Response<Body> {
+    let mut request = request;
+    request
+        .extensions_mut()
+        .insert(ConnectInfo::<SocketAddr>(SocketAddr::from((
+            [127, 0, 0, 1],
+            51_515,
+        ))));
+    router
+        .clone()
+        .oneshot(request)
+        .await
+        .expect("router responds")
+}
+
+// WP-7: an omitted diff limit is capped to the maximum page size and reports continuation.
+#[tokio::test]
+async fn diff_without_limit_is_capped_and_continues_with_cursor() {
+    let repo = GitRepo::init("diff-cap");
+    for index in 0..205 {
+        repo.write(&format!("files/f{index:03}.txt"), "base\n");
+    }
+    repo.commit("base");
+    let rig = new_rig(&repo.root, MockTurnScript::default()).await;
+    for index in 0..205 {
+        repo.write(&format!("files/f{index:03}.txt"), "base\nchanged\n");
+    }
+    let router = build_router(rig.state.clone());
+    let base = format!("/api/projects/{}/diff", rig.project_id);
+
+    let first = router_http(&router, bearer(req("GET", &base), TOKEN)).await;
+    let (status, _, first) = response_json(first).await;
+    assert_eq!(status, StatusCode::OK, "{first}");
+    assert_eq!(first["files"].as_array().map(Vec::len), Some(200));
+    assert_eq!(first["has_more"], json!(true), "{first}");
+    assert_eq!(first["next_cursor"], json!("200"), "{first}");
+    assert_eq!(first["total_files"], json!(205));
+
+    let second = router_http(
+        &router,
+        bearer(req("GET", &format!("{base}?cursor=200")), TOKEN),
+    )
+    .await;
+    let (status, _, second) = response_json(second).await;
+    assert_eq!(status, StatusCode::OK, "{second}");
+    assert_eq!(second["files"].as_array().map(Vec::len), Some(5));
+    assert_eq!(second["has_more"], json!(false), "{second}");
+}
+
+// WP-7: a single-file diff whose patch exceeds the response ceiling is refused with 413.
+#[tokio::test]
+async fn diff_refuses_a_patch_larger_than_the_response_ceiling() {
+    let repo = GitRepo::init("diff-size");
+    repo.write("huge.txt", "base\n");
+    repo.commit("base");
+    let rig = new_rig(&repo.root, MockTurnScript::default()).await;
+    repo.write("huge.txt", &"x".repeat(5 * 1024 * 1024));
+    let router = build_router(rig.state.clone());
+    let base = format!("/api/projects/{}/diff", rig.project_id);
+    let (status, _, body) =
+        response_json(router_http(&router, bearer(req("GET", &base), TOKEN)).await).await;
+    assert_eq!(status, StatusCode::PAYLOAD_TOO_LARGE, "{body}");
+    assert_eq!(body["code"], json!("payload_too_large"), "{body}");
+}
+
+// WP-7: hammering diff with one token hits the token bucket and answers 429.
+#[tokio::test]
+async fn diff_rate_limits_a_hammering_token() {
+    let repo = GitRepo::init("diff-429");
+    repo.write("file.txt", "base\n");
+    repo.commit("base");
+    let rig = new_rig(&repo.root, MockTurnScript::default()).await;
+    repo.write("file.txt", "base\nchanged\n");
+    let router = build_router(rig.state.clone());
+    let base = format!("/api/projects/{}/diff", rig.project_id);
+    let mut limited_body = None;
+    for _ in 0..64 {
+        let response = router_http(&router, bearer(req("GET", &base), TOKEN)).await;
+        if response.status() == StatusCode::TOO_MANY_REQUESTS {
+            let (_, _, body) = response_json(response).await;
+            limited_body = Some(body);
+            break;
+        }
+        assert_eq!(response.status(), StatusCode::OK);
+    }
+    let body = limited_body.expect("hammering diff must eventually return 429");
+    assert_eq!(body["code"], json!("rate_limited"), "{body}");
+}

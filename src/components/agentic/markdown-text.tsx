@@ -17,6 +17,7 @@ import {
   isValidElement,
   memo,
   type ReactNode,
+  useEffect,
   useMemo,
   useState,
 } from "react";
@@ -965,13 +966,19 @@ type PreparedMarkdown = {
 
 const preprocessedCache = new Map<string, PreparedMarkdown>();
 
+/**
+ * Normalizes assistant Markdown into render segments. A streaming
+ * intermediate state passes `useCache = false` so its ever-growing prefixes
+ * never evict the bounded cache of finished messages.
+ */
 function prepareMarkdown(
   text: string,
   inline: boolean,
   enhanceCompletionReport: boolean,
   scanning: boolean,
+  useCache = true,
 ): PreparedMarkdown {
-  const cacheable = text.length <= MAX_CACHED_TEXT_LENGTH;
+  const cacheable = useCache && text.length <= MAX_CACHED_TEXT_LENGTH;
   const cacheKey = cacheable
     ? `${inline ? "1" : "0"}:${enhanceCompletionReport ? "1" : "0"}:${scanning ? "1" : "0"}:${text}`
     : null;
@@ -1024,6 +1031,135 @@ function prepareMarkdown(
 }
 
 const MAX_SYNC_MARKDOWN_CHARS = 100_000;
+/** Characters shown in the oversized plain preview before opt-in parsing. */
+const OVERSIZED_PREVIEW_CHARS = 8_000;
+/** Quiet period before the active streaming tail settles into Markdown. */
+export const STREAM_MARKDOWN_DEBOUNCE_MS = 150;
+
+type ScanState = {
+  fenceChar: string;
+  fenceLength: number;
+  detailsDepth: number;
+};
+
+function scanLineState(line: string, state: ScanState): void {
+  const fence = /^\s*(`{3,}|~{3,})/.exec(line);
+  if (fence) {
+    const marker = fence[1];
+    const char = marker[0];
+    const rest = line.slice(fence[0].length);
+    if (state.fenceChar === "") {
+      state.fenceChar = char;
+      state.fenceLength = marker.length;
+    } else if (
+      char === state.fenceChar &&
+      marker.length >= state.fenceLength &&
+      rest.trim() === ""
+    ) {
+      state.fenceChar = "";
+      state.fenceLength = 0;
+    }
+    return;
+  }
+  if (state.fenceChar !== "") {
+    return;
+  }
+  if (/^\s*<details(?:\s|>|$)/i.test(line)) {
+    state.detailsDepth += 1;
+  } else if (/^\s*<\/details>/i.test(line)) {
+    state.detailsDepth = Math.max(0, state.detailsDepth - 1);
+  }
+}
+
+/**
+ * Splits a streaming Markdown string at the last top-level blank line outside
+ * a fence or details block. The prefix before the boundary is closed and safe
+ * to memoize; the remainder is the active streaming tail.
+ */
+export function splitStreamingMarkdown(text: string): {
+  stablePrefix: string;
+  activeTail: string;
+} {
+  const lines = text.split("\n");
+  const state: ScanState = {
+    fenceChar: "",
+    fenceLength: 0,
+    detailsDepth: 0,
+  };
+  let boundary = 0;
+  let offset = 0;
+  let previousLineWasBlank = false;
+  for (let index = 0; index < lines.length; index += 1) {
+    const line = lines[index] ?? "";
+    const lineEnd = offset + line.length + (index < lines.length - 1 ? 1 : 0);
+    const atTopLevel = state.fenceChar === "" && state.detailsDepth === 0;
+    if (atTopLevel && line.trim() === "" && !previousLineWasBlank) {
+      boundary = lineEnd;
+      previousLineWasBlank = true;
+    } else {
+      if (line.trim() !== "") {
+        previousLineWasBlank = false;
+      }
+    }
+    scanLineState(line, state);
+    offset = lineEnd;
+  }
+  return {
+    stablePrefix: text.slice(0, boundary),
+    activeTail: text.slice(boundary),
+  };
+}
+
+/** Splits closed Markdown blocks at top-level blank lines. */
+export function splitStableMarkdownBlocks(prefix: string): string[] {
+  if (prefix.trim() === "") {
+    return [];
+  }
+  const lines = prefix.split("\n");
+  const state: ScanState = {
+    fenceChar: "",
+    fenceLength: 0,
+    detailsDepth: 0,
+  };
+  const blocks: string[] = [];
+  let current: string[] = [];
+  for (const line of lines) {
+    const atTopLevel = state.fenceChar === "" && state.detailsDepth === 0;
+    if (atTopLevel && line.trim() === "") {
+      if (current.length > 0) {
+        blocks.push(current.join("\n"));
+        current = [];
+      }
+      continue;
+    }
+    current.push(line);
+    scanLineState(line, state);
+  }
+  if (current.length > 0) {
+    blocks.push(current.join("\n"));
+  }
+  return blocks;
+}
+
+/** Trailing-debounce value used only while a Markdown message is streaming. */
+function useStreamingSettledTail(
+  tail: string,
+  streaming: boolean,
+): string | null {
+  const [settled, setSettled] = useState<string | null>(null);
+  useEffect(() => {
+    if (!streaming) {
+      setSettled(tail);
+      return;
+    }
+    const timer = window.setTimeout(
+      () => setSettled(tail),
+      STREAM_MARKDOWN_DEBOUNCE_MS,
+    );
+    return () => window.clearTimeout(timer);
+  }, [streaming, tail]);
+  return streaming ? settled : tail;
+}
 
 const MemoizedMarkdown = memo(function MemoizedMarkdown({
   content,
@@ -1032,23 +1168,6 @@ const MemoizedMarkdown = memo(function MemoizedMarkdown({
   content: string;
   components: Components;
 }) {
-  const [forceFormatted, setForceFormatted] = useState(false);
-  if (content.length > MAX_SYNC_MARKDOWN_CHARS && !forceFormatted) {
-    return (
-      <div className="flex flex-col gap-2">
-        <pre className="max-h-96 overflow-auto rounded-md border border-border/60 bg-surface-muted/40 p-3 font-mono text-xs whitespace-pre-wrap text-foreground">
-          {content}
-        </pre>
-        <button
-          type="button"
-          className="self-start text-xs text-muted-foreground underline underline-offset-2 transition-colors hover:text-foreground"
-          onClick={() => setForceFormatted(true)}
-        >
-          Render formatted Markdown ({Math.round(content.length / 1024)} KB)
-        </button>
-      </div>
-    );
-  }
   return (
     <Markdown
       remarkPlugins={REMARK_PLUGINS}
@@ -1060,31 +1179,185 @@ const MemoizedMarkdown = memo(function MemoizedMarkdown({
   );
 });
 
-export const MarkdownText = memo(function MarkdownText({
+/**
+ * One closed streaming-prefix block. Its parsed Markdown is memoized by the
+ * exact block content, so appending new blocks never re-parses earlier ones.
+ */
+const StableMarkdownBlock = memo(function StableMarkdownBlock({
+  block,
+  components,
+  inline,
+  scanning,
+  onOpenFile,
+  onOpenDiff,
+}: {
+  block: string;
+  components: Components;
+  inline: boolean;
+  scanning: boolean;
+  onOpenFile?: OpenFileHandler;
+  onOpenDiff?: (path?: string | null) => void;
+}) {
+  const escaped = useMemo(() => escapeLineLeadingHtml(block), [block]);
+  const prepared = useMemo(
+    () => prepareMarkdown(block, inline, false, scanning, false),
+    [block, inline, scanning],
+  );
+  // Path scanning and details are handled by the ordinary segment pipeline;
+  // the escaped block is the fallback for the common paragraph/code case.
+  if (prepared.segments.length === 0) {
+    return null;
+  }
+  return (
+    <>
+      {prepared.segments.map((segment, index) =>
+        segment.kind === "markdown" ? (
+          <MemoizedMarkdown
+            key={index}
+            content={segment.escaped || escaped}
+            components={components}
+          />
+        ) : segment.kind === "summary" ? (
+          <ChangedFilesBlock
+            key={index}
+            segment={segment.segment}
+            components={components}
+            onOpenDiff={onOpenDiff}
+          />
+        ) : (
+          <SafeDetails
+            key={index}
+            segment={segment.segment}
+            onOpenFile={onOpenFile}
+            onOpenDiff={onOpenDiff}
+          />
+        ),
+      )}
+    </>
+  );
+});
+
+/** Plain text tail shown immediately while the 150 ms Markdown debounce runs. */
+function ActiveStreamingTail({
+  tail,
+  settled,
+  components,
+  inline,
+  scanning,
+  onOpenFile,
+  onOpenDiff,
+}: {
+  tail: string;
+  settled: boolean;
+  components: Components;
+  inline: boolean;
+  scanning: boolean;
+  onOpenFile?: OpenFileHandler;
+  onOpenDiff?: (path?: string | null) => void;
+}) {
+  if (tail === "") {
+    return null;
+  }
+  if (!settled) {
+    return (
+      <span className="whitespace-pre-wrap break-words" data-streaming-tail>
+        {tail}
+      </span>
+    );
+  }
+  return (
+    <StableMarkdownBlock
+      block={tail}
+      components={components}
+      inline={inline}
+      scanning={scanning}
+      onOpenFile={onOpenFile}
+      onOpenDiff={onOpenDiff}
+    />
+  );
+}
+
+/** Deferred plain preview for a payload over the synchronous parse ceiling. */
+function OversizedMarkdown({
   text,
-  className,
-  inline = false,
-  enhanceCompletionReport = false,
+  inline,
+  enhanceCompletionReport,
   completionMeta,
   completionFooter,
   onFocusChangedFiles,
+  streaming,
   onOpenFile,
   onOpenDiff,
 }: {
   text: string;
-  className?: string;
-  inline?: boolean;
-  /**
-   * When true, separates legacy glued `Status` headings and renders structured
-   * completion reports with scannable summary + folded verification details.
-   */
-  enhanceCompletionReport?: boolean;
+  inline: boolean;
+  enhanceCompletionReport: boolean;
   /** Turn facts the unified delivery card shows beside a report. */
   completionMeta?: CompletionReportMeta;
   /** Server content pinned to the bottom of the unified delivery card. */
   completionFooter?: ReactNode;
   /** Focuses the changed-files card's subagent filter. */
   onFocusChangedFiles?: () => void;
+  streaming: boolean;
+  onOpenFile?: OpenFileHandler;
+  onOpenDiff?: (path?: string | null) => void;
+}) {
+  const [formatted, setFormatted] = useState(false);
+  if (formatted) {
+    return (
+      <MarkdownContent
+        text={text}
+        inline={inline}
+        enhanceCompletionReport={enhanceCompletionReport}
+        completionMeta={completionMeta}
+        completionFooter={completionFooter}
+        onFocusChangedFiles={onFocusChangedFiles}
+        streaming={streaming}
+        onOpenFile={onOpenFile}
+        onOpenDiff={onOpenDiff}
+      />
+    );
+  }
+  const preview = `${text.slice(0, OVERSIZED_PREVIEW_CHARS)}${
+    text.length > OVERSIZED_PREVIEW_CHARS ? "\n…" : ""
+  }`;
+  return (
+    <div className="flex flex-col gap-2">
+      <pre className="max-h-96 overflow-auto rounded-md border border-border/60 bg-surface-muted/40 p-3 font-mono text-xs whitespace-pre-wrap text-foreground">
+        {preview}
+      </pre>
+      <button
+        type="button"
+        className="self-start text-xs text-muted-foreground underline underline-offset-2 transition-colors hover:text-foreground"
+        onClick={() => setFormatted(true)}
+      >
+        Render formatted Markdown ({Math.round(text.length / 1024)} KB)
+      </button>
+    </div>
+  );
+}
+
+function MarkdownContent({
+  text,
+  inline,
+  enhanceCompletionReport,
+  completionMeta,
+  completionFooter,
+  onFocusChangedFiles,
+  streaming,
+  onOpenFile,
+  onOpenDiff,
+}: {
+  text: string;
+  inline: boolean;
+  enhanceCompletionReport: boolean;
+  /** Turn facts the unified delivery card shows beside a report. */
+  completionMeta?: CompletionReportMeta;
+  /** Server content pinned to the bottom of the unified delivery card. */
+  completionFooter?: ReactNode;
+  /** Focuses the changed-files card's subagent filter. */
+  onFocusChangedFiles?: () => void;
+  streaming: boolean;
   onOpenFile?: OpenFileHandler;
   onOpenDiff?: (path?: string | null) => void;
 }) {
@@ -1103,10 +1376,123 @@ export const MarkdownText = memo(function MarkdownText({
         : components,
     [components, inline],
   );
-  const prepared = useMemo(
-    () => prepareMarkdown(text, inline, enhanceCompletionReport, scanning),
-    [text, inline, enhanceCompletionReport, scanning],
+  const streamingSplit = useMemo(
+    () => (streaming ? splitStreamingMarkdown(text) : null),
+    [streaming, text],
   );
+  const stableBlocks = useMemo(
+    () =>
+      streamingSplit
+        ? splitStableMarkdownBlocks(streamingSplit.stablePrefix)
+        : [],
+    [streamingSplit],
+  );
+  const tail = streamingSplit?.activeTail ?? "";
+  const settledTail = useStreamingSettledTail(tail, streaming);
+  const prepared = useMemo(
+    () =>
+      streaming
+        ? null
+        : prepareMarkdown(text, inline, enhanceCompletionReport, scanning),
+    [text, inline, enhanceCompletionReport, scanning, streaming],
+  );
+  return (
+    <>
+      {streaming ? (
+        <>
+          {stableBlocks.map((block, index) => (
+            <StableMarkdownBlock
+              key={index}
+              block={block}
+              components={activeComponents}
+              inline={inline}
+              scanning={scanning}
+              onOpenFile={onOpenFile}
+              onOpenDiff={onOpenDiff}
+            />
+          ))}
+          <ActiveStreamingTail
+            tail={tail}
+            settled={settledTail === tail}
+            components={activeComponents}
+            inline={inline}
+            scanning={scanning}
+            onOpenFile={onOpenFile}
+            onOpenDiff={onOpenDiff}
+          />
+        </>
+      ) : (
+        <>
+          {prepared?.segments.map((segment, index) =>
+            segment.kind === "details" ? (
+              <SafeDetails
+                key={index}
+                segment={segment.segment}
+                onOpenFile={onOpenFile}
+                onOpenDiff={onOpenDiff}
+              />
+            ) : segment.kind === "summary" ? (
+              <ChangedFilesBlock
+                key={index}
+                segment={segment.segment}
+                components={activeComponents}
+                onOpenDiff={onOpenDiff}
+              />
+            ) : (
+              <MemoizedMarkdown
+                key={index}
+                content={segment.escaped}
+                components={activeComponents}
+              />
+            ),
+          )}
+          {prepared?.report ? (
+            <CompletionReportBlock
+              report={prepared.report}
+              meta={completionMeta}
+              footer={completionFooter}
+              onFocusChangedFiles={onFocusChangedFiles}
+              onOpenFile={onOpenFile}
+              onOpenDiff={onOpenDiff}
+            />
+          ) : null}
+        </>
+      )}
+    </>
+  );
+}
+
+export const MarkdownText = memo(function MarkdownText({
+  text,
+  className,
+  inline = false,
+  enhanceCompletionReport = false,
+  completionMeta,
+  completionFooter,
+  onFocusChangedFiles,
+  streaming = false,
+  onOpenFile,
+  onOpenDiff,
+}: {
+  text: string;
+  className?: string;
+  inline?: boolean;
+  /**
+   * When true, separates legacy glued `Status` headings and renders structured
+   * completion reports with scannable summary + folded verification details.
+   */
+  enhanceCompletionReport?: boolean;
+  /** Turn facts the unified delivery card shows beside a report. */
+  completionMeta?: CompletionReportMeta;
+  /** Server content pinned to the bottom of the unified delivery card. */
+  completionFooter?: ReactNode;
+  /** Focuses the changed-files card's subagent filter. */
+  onFocusChangedFiles?: () => void;
+  /** True while the turn is still streaming; renders incrementally. */
+  streaming?: boolean;
+  onOpenFile?: OpenFileHandler;
+  onOpenDiff?: (path?: string | null) => void;
+}) {
   const Root = inline ? "span" : "div";
   return (
     <Root
@@ -1116,39 +1502,31 @@ export const MarkdownText = memo(function MarkdownText({
         className,
       )}
     >
-      {prepared.segments.map((segment, index) =>
-        segment.kind === "details" ? (
-          <SafeDetails
-            key={index}
-            segment={segment.segment}
-            onOpenFile={onOpenFile}
-            onOpenDiff={onOpenDiff}
-          />
-        ) : segment.kind === "summary" ? (
-          <ChangedFilesBlock
-            key={index}
-            segment={segment.segment}
-            components={activeComponents}
-            onOpenDiff={onOpenDiff}
-          />
-        ) : (
-          <MemoizedMarkdown
-            key={index}
-            content={segment.escaped}
-            components={activeComponents}
-          />
-        ),
-      )}
-      {prepared.report ? (
-        <CompletionReportBlock
-          report={prepared.report}
-          meta={completionMeta}
-          footer={completionFooter}
+      {text.length > MAX_SYNC_MARKDOWN_CHARS ? (
+        <OversizedMarkdown
+          text={text}
+          inline={inline}
+          enhanceCompletionReport={enhanceCompletionReport}
+          completionMeta={completionMeta}
+          completionFooter={completionFooter}
           onFocusChangedFiles={onFocusChangedFiles}
+          streaming={streaming}
           onOpenFile={onOpenFile}
           onOpenDiff={onOpenDiff}
         />
-      ) : null}
+      ) : (
+        <MarkdownContent
+          text={text}
+          inline={inline}
+          enhanceCompletionReport={enhanceCompletionReport}
+          completionMeta={completionMeta}
+          completionFooter={completionFooter}
+          onFocusChangedFiles={onFocusChangedFiles}
+          streaming={streaming}
+          onOpenFile={onOpenFile}
+          onOpenDiff={onOpenDiff}
+        />
+      )}
     </Root>
   );
 });

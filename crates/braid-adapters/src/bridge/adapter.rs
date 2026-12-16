@@ -13,6 +13,7 @@
 use std::collections::HashMap;
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
 
 use async_trait::async_trait;
 use braid_core::ports::{
@@ -35,20 +36,47 @@ use crate::process::{self, ActivityMonitor, ManagedProcess, WatchdogTimeouts};
 /// Bounded queue between callers and the task that owns the child's stdin.
 const OUTBOUND_QUEUE: usize = 64;
 
+/// Default idle budget before a shared sidecar with no turns is reaped.
+const DEFAULT_IDLE_REAP: Duration = Duration::from_secs(60);
+
 /// Per-turn delivery state of one shared sidecar, keyed by Braid turn id.
 ///
 /// The monitor travels with the sender because one sidecar serves several turns, so each turn owns
-/// its own silence budget even though they share the process.
+/// its own silence budget even though they share the process. The provider session id keeps a
+/// session close scoped to that session's turns instead of the whole shared child.
 #[derive(Clone)]
 struct TurnSink {
     tx: mpsc::Sender<NormalizedAgentEvent>,
     monitor: Arc<ActivityMonitor>,
     /// Wakes the turn's watchdog immediately once the turn ends or is cancelled.
     wake: Arc<tokio::sync::Notify>,
+    session_id: Option<String>,
 }
 
-/// Per-turn event senders of one shared sidecar, keyed by Braid turn id.
-type TurnSenders = Arc<Mutex<HashMap<String, TurnSink>>>;
+/// Per-turn event senders of one shared sidecar plus when the child became turn-free.
+#[derive(Default)]
+struct TurnState {
+    turns: HashMap<String, TurnSink>,
+    idle_since: Option<Instant>,
+}
+
+impl TurnState {
+    fn new() -> Self {
+        Self {
+            turns: HashMap::new(),
+            idle_since: Some(Instant::now()),
+        }
+    }
+
+    fn refresh_idle(&mut self) {
+        if self.turns.is_empty() && self.idle_since.is_none() {
+            self.idle_since = Some(Instant::now());
+        }
+    }
+}
+
+/// Shared per-turn routing state of one shared sidecar.
+type TurnSenders = Arc<Mutex<TurnState>>;
 
 /// A running sidecar and the turns it currently serves.
 struct Sidecar {
@@ -66,22 +94,55 @@ impl Sidecar {
     }
 
     fn register(&self, turn_id: String, sink: TurnSink) {
-        self.lock_turns().insert(turn_id, sink);
+        let mut state = self.lock_turns();
+        state.turns.insert(turn_id, sink);
+        state.idle_since = None;
     }
 
     fn forget(&self, turn_id: &str) {
-        self.lock_turns().remove(turn_id);
+        let mut state = self.lock_turns();
+        if state.turns.remove(turn_id).is_some() {
+            state.refresh_idle();
+        }
     }
 
     fn sink(&self, turn_id: &str) -> Option<TurnSink> {
-        self.lock_turns().get(turn_id).cloned()
+        self.lock_turns().turns.get(turn_id).cloned()
     }
 
-    fn drop_turns(&self) {
-        self.lock_turns().clear();
+    /// Removes the turns bound to one provider session so closing it leaves sibling sessions and
+    /// the shared sidecar running.
+    fn take_session(&self, session_id: &str) -> Vec<(String, TurnSink)> {
+        let mut state = self.lock_turns();
+        let ids: Vec<String> = state
+            .turns
+            .iter()
+            .filter(|(_, sink)| sink.session_id.as_deref() == Some(session_id))
+            .map(|(turn_id, _)| turn_id.clone())
+            .collect();
+        let mut removed = Vec::with_capacity(ids.len());
+        for turn_id in ids {
+            if let Some(sink) = state.turns.remove(&turn_id) {
+                removed.push((turn_id, sink));
+            }
+        }
+        if !removed.is_empty() {
+            state.refresh_idle();
+        }
+        removed
     }
 
-    fn lock_turns(&self) -> std::sync::MutexGuard<'_, HashMap<String, TurnSink>> {
+    /// Remaining idle budget of the shared child, or `None` while any turn is registered.
+    fn idle_wait(&self, idle: Duration) -> Option<Duration> {
+        let state = self.lock_turns();
+        if !state.turns.is_empty() {
+            return None;
+        }
+        let since = state.idle_since.unwrap_or_else(Instant::now);
+        Some(idle.saturating_sub(since.elapsed()))
+    }
+
+    fn lock_turns(&self) -> std::sync::MutexGuard<'_, TurnState> {
         self.turns
             .lock()
             .unwrap_or_else(|poison| poison.into_inner())
@@ -95,6 +156,7 @@ pub struct ClaudeSdkBridgeAdapter {
     bundled_cli: bool,
     claude_path: Option<PathBuf>,
     watchdog: WatchdogTimeouts,
+    idle_reap: Duration,
     sidecar: AsyncMutex<Option<Arc<Sidecar>>>,
 }
 
@@ -107,6 +169,7 @@ impl ClaudeSdkBridgeAdapter {
             bundled_cli: false,
             claude_path: None,
             watchdog: WatchdogTimeouts::default(),
+            idle_reap: DEFAULT_IDLE_REAP,
             sidecar: AsyncMutex::new(None),
         }
     }
@@ -119,6 +182,7 @@ impl ClaudeSdkBridgeAdapter {
             bundled_cli: false,
             claude_path: None,
             watchdog: WatchdogTimeouts::default(),
+            idle_reap: DEFAULT_IDLE_REAP,
             sidecar: AsyncMutex::new(None),
         }
     }
@@ -150,6 +214,12 @@ impl ClaudeSdkBridgeAdapter {
             reasoning,
             tool_running,
         };
+        self
+    }
+
+    /// Overrides how long an unused shared sidecar stays alive before the idle reaper stops it.
+    pub fn with_idle_reap_secs(mut self, timeout: Duration) -> Self {
+        self.idle_reap = timeout;
         self
     }
 
@@ -187,7 +257,7 @@ impl ClaudeSdkBridgeAdapter {
             }
         });
 
-        let turns: TurnSenders = Arc::new(Mutex::new(HashMap::new()));
+        let turns: TurnSenders = Arc::new(Mutex::new(TurnState::new()));
         let reader_turns = turns.clone();
         tokio::spawn(async move {
             let mut stdout = io.stdout;
@@ -204,12 +274,16 @@ impl ClaudeSdkBridgeAdapter {
             // its watchdog woken before the sinks are dropped. The woken watchdog returns, releases
             // its own sender and the interrupted turn observes a closed stream instead of waiting
             // out a budget that no further output can satisfy.
-            let sinks: Vec<TurnSink> = reader_turns
-                .lock()
-                .unwrap_or_else(|poison| poison.into_inner())
-                .drain()
-                .map(|(_, sink)| sink)
-                .collect();
+            let sinks: Vec<TurnSink> = {
+                let mut state = reader_turns
+                    .lock()
+                    .unwrap_or_else(|poison| poison.into_inner());
+                let sinks: Vec<TurnSink> = state.turns.drain().map(|(_, sink)| sink).collect();
+                if !sinks.is_empty() {
+                    state.refresh_idle();
+                }
+                sinks
+            };
             for sink in sinks {
                 sink.monitor.finish();
                 sink.wake.notify_one();
@@ -284,11 +358,7 @@ async fn dispatch(turns: &TurnSenders, frame: &Value) {
         .to_owned();
 
     if method == "turn.cancelled" {
-        if let Some(sink) = turns
-            .lock()
-            .unwrap_or_else(|poison| poison.into_inner())
-            .remove(&turn_id)
-        {
+        if let Some(sink) = take_turn(turns, &turn_id) {
             sink.monitor.finish();
             sink.wake.notify_one();
         }
@@ -447,6 +517,7 @@ async fn dispatch(turns: &TurnSenders, frame: &Value) {
     let sink = turns
         .lock()
         .unwrap_or_else(|poison| poison.into_inner())
+        .turns
         .get(&turn_id)
         .cloned();
     let Some(sink) = sink else {
@@ -461,12 +532,19 @@ async fn dispatch(turns: &TurnSenders, frame: &Value) {
         return;
     }
     if terminal {
-        turns
-            .lock()
-            .unwrap_or_else(|poison| poison.into_inner())
-            .remove(&turn_id);
+        take_turn(turns, &turn_id);
         sink.wake.notify_one();
     }
+}
+
+/// Removes one turn and records the start of the sidecar's idle window when it was the last turn.
+fn take_turn(turns: &TurnSenders, turn_id: &str) -> Option<TurnSink> {
+    let mut state = turns.lock().unwrap_or_else(|poison| poison.into_inner());
+    let sink = state.turns.remove(turn_id);
+    if sink.is_some() {
+        state.refresh_idle();
+    }
+    sink
 }
 
 /// Reads a string field from the notification params, falling back to the frame itself.
@@ -651,6 +729,7 @@ impl ProviderAdapter for ClaudeSdkBridgeAdapter {
                 tx: tx.clone(),
                 monitor: monitor.clone(),
                 wake: wake.clone(),
+                session_id: ctx.provider_session_id.clone(),
             },
         );
         let frame = json!({
@@ -776,13 +855,60 @@ impl ProviderAdapter for ClaudeSdkBridgeAdapter {
         sent
     }
 
-    /// Terminates the shared sidecar and releases every turn it still served.
-    async fn close_session(&self, _session_id: &str) -> Result<(), AdapterError> {
-        let sidecar = self.sidecar.lock().await.take();
-        if let Some(sidecar) = sidecar {
-            sidecar.drop_turns();
-            sidecar.process.terminate().await;
+    /// Closes one provider session: cancels and forgets only that session's turns, leaving every
+    /// other session's turns and the shared sidecar running. The idle reaper stops the sidecar once
+    /// no turn needs it.
+    async fn close_session(&self, session_id: &str) -> Result<(), AdapterError> {
+        let sidecar = self.sidecar.lock().await.clone();
+        let Some(sidecar) = sidecar else {
+            return Ok(());
+        };
+        for (turn_id, sink) in sidecar.take_session(session_id) {
+            sink.monitor.cancel();
+            sink.wake.notify_one();
+            let _ = sidecar
+                .send(json!({
+                    "jsonrpc": "2.0",
+                    "method": "turn.cancel",
+                    "params": { "turn_id": turn_id },
+                }))
+                .await;
         }
         Ok(())
+    }
+
+    /// Terminates the shared sidecar once it has had no registered turns for the idle budget.
+    async fn reap_idle_processes(&self) {
+        self.reap_idle_once().await;
+    }
+}
+
+impl ClaudeSdkBridgeAdapter {
+    /// Stops the shared sidecar if it stayed turn-free past the configured idle budget.
+    pub async fn reap_idle_once(&self) {
+        loop {
+            let wait = {
+                let mut guard = self.sidecar.lock().await;
+                let Some(sidecar) = guard.as_ref() else {
+                    return;
+                };
+                if sidecar.process.has_exited() {
+                    guard.take();
+                    return;
+                }
+                let wait = sidecar.idle_wait(self.idle_reap);
+                match wait {
+                    None => return,
+                    Some(wait) if !wait.is_zero() => wait,
+                    Some(_) => {
+                        let sidecar = guard.take().expect("sidecar present");
+                        drop(guard);
+                        sidecar.process.terminate().await;
+                        return;
+                    }
+                }
+            };
+            tokio::time::sleep(wait).await;
+        }
     }
 }

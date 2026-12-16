@@ -164,6 +164,7 @@ describe("Braid workbench app flow — part 4", () => {
         background_tasks: [],
         activities: [],
         replay_truncated: false,
+        turns_truncated: false,
         committed_seq: 2,
         hot: null,
       });
@@ -216,6 +217,7 @@ describe("Braid workbench app flow — part 4", () => {
         background_tasks: [],
         activities: [],
         replay_truncated: false,
+        turns_truncated: false,
         committed_seq: 2,
         hot: null,
       });
@@ -239,6 +241,7 @@ describe("Braid workbench app flow — part 4", () => {
         background_tasks: [],
         activities: [],
         replay_truncated: false,
+        turns_truncated: false,
         committed_seq: 3,
         hot: null,
       });

@@ -1,11 +1,53 @@
-//! Headers shared by every byte download served from the host origin.
+//! Shared response construction for every byte download served from the host origin.
 //!
-//! An attachment and a confined file preview both stream bytes the browser must never render as a
-//! document on the host's origin, and both name the file with an ASCII fallback plus an RFC 5987
-//! UTF-8 parameter. One module owns the disposition builder and the hardening pair, so a new
-//! download route cannot drift from the others.
+//! An attachment, a blob and a confined file preview all serve bytes the browser must never render
+//! as a document on the host's origin, and all name the file with an ASCII fallback plus an RFC
+//! 5987 UTF-8 parameter. One module owns the disposition builder, the hardening pair and the
+//! streaming file body, so a new download route cannot drift from the others.
 
+use std::path::Path;
+
+use axum::body::Body;
 use axum::http::{HeaderMap, HeaderValue, header};
+use braid_core::blob_store::BlobStore;
+use braid_core::error::CoreError;
+use futures_util::stream;
+use tokio::io::AsyncReadExt;
+
+/// Size of each chunk read from disk while streaming a download.
+const STREAM_CHUNK_BYTES: usize = 64 * 1024;
+
+/// Open a blob by digest and stream its bytes without loading the whole file into memory.
+///
+/// Digest validation and the missing-file `404` happen before the response starts; an invalid hash
+/// stays [`CoreError::InvalidHash`] and an absent blob stays [`CoreError::NotFound`].
+pub(crate) async fn blob_body(blobs: &BlobStore, sha256: &str) -> Result<Body, CoreError> {
+    let path = blobs.path_for(sha256)?;
+    file_body(&path).await
+}
+
+/// Open a file and wrap its bytes in a streaming response body.
+pub(crate) async fn file_body(path: &Path) -> Result<Body, CoreError> {
+    let file = match tokio::fs::File::open(path).await {
+        Ok(file) => file,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+            return Err(CoreError::NotFound);
+        }
+        Err(error) => return Err(error.into()),
+    };
+    let stream = stream::unfold(file, |mut file| async move {
+        let mut chunk = vec![0u8; STREAM_CHUNK_BYTES];
+        match file.read(&mut chunk).await {
+            Ok(0) => None,
+            Ok(read) => {
+                chunk.truncate(read);
+                Some((Ok::<_, std::io::Error>(chunk), file))
+            }
+            Err(error) => Some((Err(error), file)),
+        }
+    });
+    Ok(Body::from_stream(stream))
+}
 
 /// Forbid content sniffing and sandbox the document before the bytes leave the host.
 pub(crate) fn harden(headers: &mut HeaderMap) {

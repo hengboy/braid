@@ -89,6 +89,10 @@ export type ThreadWorkspaceProps = {
   descriptor?: HostDescriptor;
   thread?: Thread;
   turns: Turn[];
+  /** Whether older turns remain beyond the loaded window. */
+  hasOlderTurns?: boolean;
+  /** Requests the previous page of turns when the timeline nears the top. */
+  onLoadOlderTurns?: () => void;
   queuedTurns: Turn[];
   approvals: Approval[];
   hot?: TurnHotSnapshot;
@@ -369,6 +373,8 @@ export function ThreadWorkspace({
   descriptor,
   thread,
   turns,
+  hasOlderTurns = false,
+  onLoadOlderTurns,
   queuedTurns,
   approvals,
   hot,
@@ -1338,6 +1344,8 @@ export function ThreadWorkspace({
                   threadTitle={thread.title}
                   scrollToBottomRequest={timelineBottomRequest}
                   turns={turns}
+                  hasOlderTurns={hasOlderTurns}
+                  onLoadOlderTurns={onLoadOlderTurns}
                   approvals={parentApprovals}
                   hot={hot}
                   liveWorkFoldExpanded={liveWorkFoldExpanded[thread.thread_id]}

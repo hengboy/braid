@@ -132,6 +132,8 @@ pub struct HostLimits {
     pub watchdog_tool_timeout_secs: u64,
     /// Age at which a completed idle subprocess is reaped, in seconds.
     pub idle_process_reap_secs: u64,
+    /// Upper bound on exclusive provider subprocesses; `0` means unlimited.
+    pub max_provider_processes: u64,
 }
 
 impl HostLimits {
@@ -144,6 +146,7 @@ impl HostLimits {
             watchdog_reasoning_timeout_secs: config.watchdog_reasoning_timeout_secs,
             watchdog_tool_timeout_secs: config.watchdog_tool_timeout_secs,
             idle_process_reap_secs: config.idle_process_reap_secs,
+            max_provider_processes: config.max_provider_processes,
         }
     }
 
@@ -415,6 +418,8 @@ pub fn runtime_config(
     RuntimeConfig {
         outbox_poll_interval: Duration::from_millis(limits.outbox_poll_interval_ms),
         maintenance_interval: Duration::from_secs(limits.maintenance_interval_secs),
+        events_retention_days: config.events_retention_days,
+        max_provider_processes: config.max_provider_processes,
         checkpoint_max_file_bytes: config.checkpoint_max_file_bytes,
         checkpoint_max_untracked: config.checkpoint_max_untracked,
         checkpoint_max_count: config.checkpoint_max_count,

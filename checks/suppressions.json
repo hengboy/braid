@@ -50,7 +50,7 @@
       "reason": "Restore planning threads explicit persistence and rollback handles so every pre-flight check is legible; a struct would hide the ordering.",
       "expires_on": "2027-05-26",
       "path": "crates/braid-core/src/runtime/orchestrator/workspaces.rs",
-      "max_count": 1
+      "max_count": 2
     },
     {
       "path": "crates/braid-core/src/storage.rs",

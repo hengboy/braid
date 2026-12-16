@@ -164,19 +164,110 @@ impl Actor {
         });
         Ok(outcome)
     }
-    /// Resolve one persisted Quick Action approval.
-    ///
-    /// The order is fixed: a missing row, an already resolved row, a denial, the workspace and
-    /// `cwd` guards, the spawn and only then the trust store and the approval row. A failure at any
-    /// point before the spawn therefore leaves the approval `pending` with no terminal and no trust
-    /// record, and `allow_once` never writes the trust store at all.
-    pub(super) async fn plan_action_approval_respond(
+    /// Start a persisted Quick Action approval response, moving terminal and trust I/O detached.
+    pub(super) async fn handle_action_approval_respond_command(
+        &self,
+        command_id: String,
+        approval_id: String,
+        decision: ActionApprovalOutcome,
+        reply: oneshot::Sender<Result<CommandResponse, CoreError>>,
+    ) {
+        let now = crate::now_ms();
+        match self.receipt_response(&command_id).await {
+            Ok(Some(response)) => {
+                let _ = reply.send(Ok(response));
+                return;
+            }
+            Ok(None) => {}
+            Err(error) => {
+                let _ = reply.send(Err(error));
+                return;
+            }
+        }
+        if self.command_in_flight(&command_id) {
+            let _ = reply.send(Ok(CommandResponse {
+                command_id,
+                status: CommandStatus::Rejected,
+                data: Value::Null,
+                error: Some(ErrorBody {
+                    code: ErrorCode::InvalidState,
+                    message: "the command is still being applied".to_owned(),
+                    detail: None,
+                }),
+            }));
+            return;
+        }
+        let mut transaction = match self.storage.begin_write().await {
+            Ok(transaction) => transaction,
+            Err(error) => {
+                let _ = reply.send(Err(error));
+                return;
+            }
+        };
+        let preflight = match self
+            .preflight_action_approval_respond(&mut transaction, &approval_id, decision, now)
+            .await
+        {
+            Ok(preflight) => preflight,
+            Err(error) => {
+                let _ = reply.send(Err(error));
+                return;
+            }
+        };
+        match preflight {
+            Preflight::Complete(outcome) => {
+                let response = self
+                    .commit_command_outcome(&command_id, transaction, *outcome, now)
+                    .await;
+                let _ = reply.send(response);
+            }
+            Preflight::External(plan) => {
+                if let Err(error) = transaction.rollback().await {
+                    let _ = reply.send(Err(CoreError::Storage(error)));
+                    return;
+                }
+                let keys = vec![Self::approval_operation_key(&approval_id)];
+                if !self.reserve_operation(&command_id, &keys) {
+                    let response = self
+                        .reject_command(
+                            &command_id,
+                            &plan.outcome_thread,
+                            ErrorCode::InvalidState,
+                            "the approval is already being applied".to_owned(),
+                            now,
+                        )
+                        .await;
+                    let _ = reply.send(response);
+                    return;
+                }
+                let ports = self.ports.clone();
+                let trust = self.trust.clone();
+                let requests = self.requests.clone();
+                let task_command_id = command_id.clone();
+                let task_plan = plan.clone();
+                tokio::spawn(async move {
+                    let result =
+                        run_action_approval_external(ports, trust, task_plan.clone()).await;
+                    let _ = requests
+                        .send(RuntimeRequest::ActionApprovalRespondReady {
+                            command_id: task_command_id,
+                            plan: task_plan,
+                            result,
+                            reply,
+                        })
+                        .await;
+                });
+            }
+        }
+    }
+
+    async fn preflight_action_approval_respond(
         &self,
         transaction: &mut Transaction<'_, Sqlite>,
         approval_id: &str,
         decision: ActionApprovalOutcome,
         now: i64,
-    ) -> Result<Outcome, CoreError> {
+    ) -> Result<Preflight<ActionApprovalRespondPlan>, CoreError> {
         let sql = format!(
             "SELECT {ACTION_APPROVAL_COLUMNS} FROM proj_action_approvals WHERE approval_id = ?"
         );
@@ -185,11 +276,11 @@ impl Actor {
             .fetch_optional(&mut **transaction)
             .await?;
         let Some(row) = row else {
-            return Ok(Outcome::rejected_with(
+            return Ok(Preflight::complete(Outcome::rejected_with(
                 "",
                 ErrorCode::NotFound,
                 format!("approval `{approval_id}` does not exist"),
-            ));
+            )));
         };
         let approval = action_approval_from_row(&row)?;
         let thread_id = approval.thread_id.clone();
@@ -197,144 +288,215 @@ impl Actor {
             .clone()
             .unwrap_or_else(|| approval.workspace_id.clone());
         if approval.status != ActionApprovalStatus::Pending {
-            return Ok(Outcome::rejected_with(
+            return Ok(Preflight::complete(Outcome::rejected_with(
                 outcome_thread,
                 ErrorCode::ApprovalAlreadyResolved,
                 "the approval is no longer pending",
-            ));
+            )));
         }
-
-        match decision {
-            ActionApprovalOutcome::Denied => {
-                let mut resolved = approval.clone();
-                resolved.status = ActionApprovalStatus::Denied;
-                resolved.outcome = Some(ActionApprovalOutcome::Denied);
-                resolved.resolved_at = Some(now);
-                update_action_approval(transaction, &resolved).await?;
-                let wire = action_approval_to_wire(&resolved)?;
-                let mut outcome = Outcome::accepted(outcome_thread);
-                outcome.data = serde_json::to_value(ActionApprovalRespondResult {
-                    approval: wire.clone(),
+        if decision == ActionApprovalOutcome::Unknown {
+            return Ok(Preflight::complete(Outcome::rejected_with(
+                outcome_thread,
+                ErrorCode::ValidationFailed,
+                "unknown approval outcome",
+            )));
+        }
+        if decision == ActionApprovalOutcome::Denied {
+            let mut resolved = approval.clone();
+            resolved.status = ActionApprovalStatus::Denied;
+            resolved.outcome = Some(ActionApprovalOutcome::Denied);
+            resolved.resolved_at = Some(now);
+            update_action_approval(transaction, &resolved).await?;
+            let wire = action_approval_to_wire(&resolved)?;
+            let mut outcome = Outcome::accepted(outcome_thread);
+            outcome.data = serde_json::to_value(ActionApprovalRespondResult {
+                approval: wire.clone(),
+                workspace_id: approval.workspace_id.clone(),
+                pty_session_id: None,
+            })?;
+            push_action_event(
+                &mut outcome,
+                thread_id.as_deref(),
+                &approval.workspace_id,
+                "action_approval_resolved",
+                ServerEvent::ActionApprovalResolved {
+                    approval: wire,
                     workspace_id: approval.workspace_id.clone(),
                     pty_session_id: None,
-                })?;
-                push_action_event(
-                    &mut outcome,
-                    thread_id.as_deref(),
-                    &approval.workspace_id,
-                    "action_approval_resolved",
-                    ServerEvent::ActionApprovalResolved {
-                        approval: wire,
-                        workspace_id: approval.workspace_id.clone(),
-                        pty_session_id: None,
-                    },
-                );
-                Ok(outcome)
-            }
-            ActionApprovalOutcome::AllowOnce | ActionApprovalOutcome::TrustAlways => {
-                let Some(workspace) = load_workspace(transaction, &approval.workspace_id).await?
-                else {
-                    return Ok(Outcome::rejected_with(
-                        outcome_thread,
-                        ErrorCode::NotFound,
-                        format!("workspace `{}` does not exist", approval.workspace_id),
-                    ));
-                };
-                if workspace.status != WorkspaceStatus::Active {
-                    return Ok(Outcome::rejected_with(
-                        outcome_thread,
-                        ErrorCode::InvalidState,
-                        "the approval's workspace is no longer active",
-                    ));
-                }
-                let root = Path::new(&workspace.worktree_path);
-                let commands: Vec<QuickActionCommand> =
-                    serde_json::from_str(&approval.canonical_commands_json)?;
-                // The snapshot is replayed exactly as approved, even when the config file changed;
-                // only the symlink/escape guard is re-evaluated so a swapped directory still fails.
-                for command in &commands {
-                    if let Err(warning) = validate_action_cwd(root, &command.cwd) {
-                        return Ok(Outcome::rejected_with(
-                            outcome_thread,
-                            ErrorCode::ValidationFailed,
-                            warning.message,
-                        ));
-                    }
-                }
+                },
+            );
+            return Ok(Preflight::complete(outcome));
+        }
+        let Some(workspace) = load_workspace(transaction, &approval.workspace_id).await? else {
+            return Ok(Preflight::complete(Outcome::rejected_with(
+                outcome_thread,
+                ErrorCode::NotFound,
+                format!("workspace `{}` does not exist", approval.workspace_id),
+            )));
+        };
+        if workspace.status != WorkspaceStatus::Active {
+            return Ok(Preflight::complete(Outcome::rejected_with(
+                outcome_thread,
+                ErrorCode::InvalidState,
+                "the approval's workspace is no longer active",
+            )));
+        }
+        let commands: Vec<QuickActionCommand> =
+            serde_json::from_str(&approval.canonical_commands_json)?;
+        let project_root: String =
+            sqlx::query_scalar("SELECT root_path FROM proj_projects WHERE project_id = ?")
+                .bind(&approval.project_id)
+                .fetch_optional(&mut **transaction)
+                .await?
+                .unwrap_or_default();
+        Ok(Preflight::External(ActionApprovalRespondPlan {
+            approval,
+            workspace,
+            project_root,
+            commands,
+            thread_id,
+            outcome_thread,
+            decision,
+            now,
+        }))
+    }
 
-                let request = QuickActionSpawnRequest {
-                    workspace_id: workspace.workspace_id.clone(),
-                    worktree_path: root.to_path_buf(),
-                    action_id: approval.action_id.clone(),
-                    commands,
-                };
-                let pty_session_id = match self.ports.quick_action.spawn_action(request).await {
-                    Ok(session_id) => session_id,
-                    Err(error) => {
-                        return Ok(Outcome::rejected_with(
-                            outcome_thread,
-                            error.code,
-                            error.message,
-                        ));
-                    }
-                };
-
-                let mut resolved = approval.clone();
-                if decision == ActionApprovalOutcome::TrustAlways {
-                    let project_root: String = sqlx::query_scalar(
-                        "SELECT root_path FROM proj_projects WHERE project_id = ?",
-                    )
-                    .bind(&approval.project_id)
-                    .fetch_optional(&mut **transaction)
-                    .await?
-                    .unwrap_or_default();
-                    if let Err(error) = self.trust.trust(
-                        Path::new(&project_root),
-                        &approval.action_id,
-                        &approval.command_sha256,
-                    ) {
-                        // The terminal was already started for this approval, so a failed trust
-                        // write tears it down instead of leaving an untracked session running.
-                        let _ = self.ports.quick_action.close_session(&pty_session_id).await;
-                        return Ok(Outcome::rejected_with(
-                            outcome_thread,
-                            ErrorCode::Internal,
-                            format!("the trust store could not be written: {error}"),
-                        ));
-                    }
-                    resolved.status = ActionApprovalStatus::TrustedAlways;
-                } else {
-                    resolved.status = ActionApprovalStatus::AllowedOnce;
-                }
-                resolved.outcome = Some(decision);
-                resolved.resolved_at = Some(now);
-                update_action_approval(transaction, &resolved).await?;
-
+    /// Commit an approval response after any terminal, sandbox and trust work completed.
+    pub(super) async fn finish_action_approval_respond(
+        &self,
+        command_id: String,
+        plan: ActionApprovalRespondPlan,
+        result: ActionApprovalRespondExecution,
+    ) -> Result<CommandResponse, CoreError> {
+        let mut transaction = self.storage.begin_write().await?;
+        let outcome = match result {
+            ActionApprovalRespondExecution::Rejected(outcome) => *outcome,
+            ActionApprovalRespondExecution::Spawned {
+                pty_session_id,
+                status,
+            } => {
+                let mut resolved = plan.approval.clone();
+                resolved.status = status;
+                resolved.outcome = Some(plan.decision);
+                resolved.resolved_at = Some(plan.now);
+                update_action_approval(&mut transaction, &resolved).await?;
                 let wire = action_approval_to_wire(&resolved)?;
-                let mut outcome = Outcome::accepted(outcome_thread);
+                let mut outcome = Outcome::accepted(&plan.outcome_thread);
                 outcome.data = serde_json::to_value(ActionApprovalRespondResult {
                     approval: wire.clone(),
-                    workspace_id: workspace.workspace_id.clone(),
+                    workspace_id: plan.workspace.workspace_id.clone(),
                     pty_session_id: Some(pty_session_id.clone()),
                 })?;
                 push_action_event(
                     &mut outcome,
-                    thread_id.as_deref(),
-                    &workspace.workspace_id,
+                    plan.thread_id.as_deref(),
+                    &plan.workspace.workspace_id,
                     "action_approval_resolved",
                     ServerEvent::ActionApprovalResolved {
                         approval: wire,
-                        workspace_id: workspace.workspace_id.clone(),
+                        workspace_id: plan.workspace.workspace_id.clone(),
                         pty_session_id: Some(pty_session_id),
                     },
                 );
-                Ok(outcome)
+                outcome
             }
-            ActionApprovalOutcome::Unknown => Ok(Outcome::rejected_with(
-                outcome_thread,
-                ErrorCode::ValidationFailed,
-                "unknown approval outcome",
-            )),
+        };
+        self.commit_command_outcome(&command_id, transaction, outcome, plan.now)
+            .await
+    }
+}
+
+/// Validated inputs of one Quick Action approval response.
+#[derive(Clone)]
+pub(super) struct ActionApprovalRespondPlan {
+    pub(super) approval: ActionApprovalRecord,
+    pub(super) workspace: Workspace,
+    pub(super) project_root: String,
+    pub(super) commands: Vec<QuickActionCommand>,
+    pub(super) thread_id: Option<String>,
+    pub(super) outcome_thread: String,
+    pub(super) decision: ActionApprovalOutcome,
+    pub(super) now: i64,
+}
+
+/// What the external phase of an approval response produced.
+pub(super) enum ActionApprovalRespondExecution {
+    Rejected(Box<Outcome>),
+    Spawned {
+        pty_session_id: String,
+        status: ActionApprovalStatus,
+    },
+}
+
+async fn run_action_approval_external(
+    ports: Arc<RuntimePorts>,
+    trust: crate::trust::TrustStore,
+    plan: ActionApprovalRespondPlan,
+) -> ActionApprovalRespondExecution {
+    let root = Path::new(&plan.workspace.worktree_path);
+    let root_owned = root.to_path_buf();
+    let commands = plan.commands.clone();
+    let validation = tokio::task::spawn_blocking(move || {
+        for command in &commands {
+            if let Err(warning) = validate_action_cwd(&root_owned, &command.cwd) {
+                return Err(warning.message);
+            }
         }
+        Ok(())
+    })
+    .await
+    .unwrap_or_else(|error| Err(format!("validating the action cwd failed: {error}")));
+    if let Err(message) = validation {
+        return ActionApprovalRespondExecution::Rejected(Box::new(Outcome::rejected_with(
+            &plan.outcome_thread,
+            ErrorCode::ValidationFailed,
+            message,
+        )));
+    }
+    let request = QuickActionSpawnRequest {
+        workspace_id: plan.workspace.workspace_id.clone(),
+        worktree_path: root.to_path_buf(),
+        action_id: plan.approval.action_id.clone(),
+        commands: plan.commands.clone(),
+    };
+    let pty_session_id = match ports.quick_action.spawn_action(request).await {
+        Ok(session_id) => session_id,
+        Err(error) => {
+            return ActionApprovalRespondExecution::Rejected(Box::new(Outcome::rejected_with(
+                &plan.outcome_thread,
+                error.code,
+                error.message,
+            )));
+        }
+    };
+    let status = if plan.decision == ActionApprovalOutcome::TrustAlways {
+        let trust_path = trust;
+        let project_root = PathBuf::from(&plan.project_root);
+        let action_id = plan.approval.action_id.clone();
+        let sha = plan.approval.command_sha256.clone();
+        let trusted =
+            tokio::task::spawn_blocking(move || trust_path.trust(&project_root, &action_id, &sha))
+                .await;
+        let trusted = match trusted {
+            Ok(result) => result,
+            Err(error) => Err(CoreError::InvalidState(format!(
+                "the trust write task failed: {error}"
+            ))),
+        };
+        if let Err(error) = trusted {
+            let _ = ports.quick_action.close_session(&pty_session_id).await;
+            return ActionApprovalRespondExecution::Rejected(Box::new(Outcome::rejected_with(
+                &plan.outcome_thread,
+                ErrorCode::Internal,
+                format!("the trust store could not be written: {error}"),
+            )));
+        }
+        ActionApprovalStatus::TrustedAlways
+    } else {
+        ActionApprovalStatus::AllowedOnce
+    };
+    ActionApprovalRespondExecution::Spawned {
+        pty_session_id,
+        status,
     }
 }

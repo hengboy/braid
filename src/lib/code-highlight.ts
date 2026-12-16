@@ -18,7 +18,11 @@ type HighlightRequest = {
   language: string;
   lines: string[];
   theme: HighlightTheme;
+  /** Optional stable block identity; newer requests supersede older ones. */
+  blockKey?: string;
 };
+
+type CancelMessage = { type: "cancel"; id: number };
 
 type HighlightResponse =
   | { id: number; lines: HighlightToken[][] }
@@ -31,10 +35,21 @@ export type HighlightHandle = {
   cancel: () => void;
 };
 
+/** Debounce applied to rapidly changing streaming code before asking the worker. */
+export const HIGHLIGHT_DEBOUNCE_MS = 150;
+
 let worker: Worker | null = null;
 let workerUnavailable = false;
 let nextRequestId = 1;
-const pending = new Map<number, (response: HighlightResponse) => void>();
+const pending = new Map<
+  number,
+  {
+    blockKey?: string;
+    resolve: (lines: HighlightToken[][] | null) => void;
+  }
+>();
+/** Latest request id per block, so newer content supersedes older work. */
+const latestByBlock = new Map<string, number>();
 
 /** Lazily creates the highlighting worker; an unavailable worker stays null. */
 function getHighlightWorker(): Worker | null {
@@ -54,18 +69,26 @@ function getHighlightWorker(): Worker | null {
       { type: "module" },
     );
     created.onmessage = (event: MessageEvent<HighlightResponse>) => {
-      const handler = pending.get(event.data.id);
-      if (handler) {
-        pending.delete(event.data.id);
-        handler(event.data);
+      const entry = pending.get(event.data.id);
+      if (!entry) {
+        return;
       }
+      pending.delete(event.data.id);
+      if (
+        entry.blockKey !== undefined &&
+        latestByBlock.get(entry.blockKey) === event.data.id
+      ) {
+        latestByBlock.delete(entry.blockKey);
+      }
+      entry.resolve("error" in event.data ? null : event.data.lines);
     };
     created.onerror = () => {
       workerUnavailable = true;
-      for (const handler of pending.values()) {
-        handler({ id: 0, error: "highlight worker failed" });
+      for (const entry of pending.values()) {
+        entry.resolve(null);
       }
       pending.clear();
+      latestByBlock.clear();
     };
     worker = created;
     return worker;
@@ -84,6 +107,7 @@ export function requestHighlight(
   language: string,
   lines: string[],
   theme: HighlightTheme,
+  blockKey?: string,
 ): HighlightHandle {
   const activeWorker = lines.length > 0 ? getHighlightWorker() : null;
   if (!activeWorker) {
@@ -91,16 +115,55 @@ export function requestHighlight(
   }
   const id = nextRequestId;
   nextRequestId += 1;
+  const cancelPending = (notifyWorker: boolean): void => {
+    const entry = pending.get(id);
+    if (!entry) {
+      return;
+    }
+    pending.delete(id);
+    if (blockKey !== undefined && latestByBlock.get(blockKey) === id) {
+      latestByBlock.delete(blockKey);
+    }
+    if (notifyWorker) {
+      try {
+        activeWorker.postMessage({
+          type: "cancel",
+          id,
+        } satisfies CancelMessage);
+      } catch {
+        // A terminated worker has already dropped its queue.
+      }
+    }
+    entry.resolve(null);
+  };
+  if (blockKey !== undefined) {
+    const previous = latestByBlock.get(blockKey);
+    if (previous !== undefined) {
+      const previousEntry = pending.get(previous);
+      if (previousEntry) {
+        pending.delete(previous);
+        previousEntry.resolve(null);
+        try {
+          activeWorker.postMessage({
+            type: "cancel",
+            id: previous,
+          } satisfies CancelMessage);
+        } catch {
+          // A terminated worker has already dropped its queue.
+        }
+      }
+    }
+    latestByBlock.set(blockKey, id);
+  }
   const result = new Promise<HighlightToken[][] | null>((resolve) => {
-    pending.set(id, (response) => {
-      resolve("error" in response ? null : response.lines);
-    });
+    pending.set(id, { blockKey, resolve });
     try {
       activeWorker.postMessage({
         id,
         language: highlightLanguage(language),
         lines,
         theme,
+        blockKey,
       } satisfies HighlightRequest);
     } catch {
       pending.delete(id);
@@ -110,7 +173,7 @@ export function requestHighlight(
   return {
     result,
     cancel: () => {
-      pending.delete(id);
+      cancelPending(true);
     },
   };
 }

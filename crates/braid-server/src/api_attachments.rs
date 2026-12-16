@@ -13,7 +13,6 @@
 use std::sync::Arc;
 
 use axum::Json;
-use axum::body::Body;
 use axum::extract::multipart::{Field, Multipart, MultipartError};
 use axum::extract::{Path, State};
 use axum::http::{HeaderValue, StatusCode, header};
@@ -176,8 +175,8 @@ pub(crate) async fn download(
         .get_attachment(&attachment_id)
         .await?
         .ok_or_else(|| ApiError::not_found("attachment not found"))?;
-    let bytes = state.blobs.get(&record.sha256).await?;
-    let mut response = Response::new(Body::from(bytes));
+    let body = download::blob_body(&state.blobs, &record.sha256).await?;
+    let mut response = Response::new(body);
     let headers = response.headers_mut();
     headers.insert(
         header::CONTENT_TYPE,

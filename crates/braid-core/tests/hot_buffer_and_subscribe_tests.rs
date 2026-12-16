@@ -5,7 +5,7 @@ use std::time::Duration;
 
 use braid_core::blob_store::BlobStore;
 use braid_core::runtime::event_bus::{EventBus, thread_stream_id};
-use braid_core::runtime::hot_buffer::{ActiveTurnBuffer, HotBufferLimits};
+use braid_core::runtime::hot_buffer::{ActiveTurnBuffer, HotBufferLimits, TerminalSealMode};
 use braid_core::runtime::supervisor::ActiveRunSupervisor;
 use braid_core::storage::{Storage, StorageConfig};
 use braid_protocol::domain::{
@@ -227,14 +227,21 @@ async fn tool_output_above_256kb_spills_to_blob_with_preview() {
         ServerEvent::ToolProgress { progress, .. } => progress,
         other => panic!("expected ToolProgress, got {other:?}"),
     };
-    let digest = progress
-        .blob_sha256
-        .expect("large output must spill to a blob");
+    assert!(
+        progress.blob_sha256.is_none(),
+        "streaming progress keeps the digest unknown until the tool seals"
+    );
     let preview = progress
         .output_preview
         .expect("spilled output keeps a preview");
     assert!(preview.len() < 20 * KIB, "preview must stay under 20 KiB");
 
+    buf.tool_completed("c", ToolCallStatus::Completed);
+    let digest = buf
+        .seal_tool_output("c")
+        .await
+        .expect("seal should succeed")
+        .expect("large output has a staged blob");
     let stored = store
         .get(&digest)
         .await
@@ -244,6 +251,11 @@ async fn tool_output_above_256kb_spills_to_blob_with_preview() {
 
     let snapshot = buf.snapshot();
     assert_eq!(snapshot.active_tools.len(), 1);
+    assert_eq!(
+        snapshot.active_tools[0].blob_sha256.as_deref(),
+        Some(digest.as_str()),
+        "the sealed digest reaches the hot snapshot"
+    );
     assert!(snapshot.approx_bytes as usize <= 4 * MIB);
 }
 
@@ -252,10 +264,10 @@ async fn ten_megabyte_tool_output_never_exceeds_memory_cap() {
     let dir = tempfile::tempdir().expect("temp dir");
     let store = BlobStore::new(dir.path().join("blobs"));
     let mut buf = buffer(dir.path(), "t-1", "turn-1");
-    let chunk = "y".repeat(MIB);
+    let chunk = "y".repeat(10 * KIB);
     buf.tool_started("c", "Bash");
 
-    for _ in 0..10 {
+    for _ in 0..1000 {
         buf.push_tool_output("c", &chunk)
             .await
             .expect("push should succeed")
@@ -272,17 +284,45 @@ async fn ten_megabyte_tool_output_never_exceeds_memory_cap() {
         .active_tools
         .first()
         .expect("tool should remain in the snapshot");
-    let digest = tool
-        .blob_sha256
-        .as_ref()
-        .expect("final tool must have a blob hash");
+    assert!(
+        tool.blob_sha256.is_none(),
+        "the streaming snapshot carries no digest before the tool seals"
+    );
     assert!(
         tool.output_preview
             .as_ref()
             .is_some_and(|p| p.len() <= 64 * KIB),
         "preview must be no longer than 64 KiB"
     );
-    store.get(digest).await.expect("blob should be retrievable");
+    let staging_dir = dir.path().join("blobs").join(".staging");
+    for _ in 0..100 {
+        if let Ok(entries) = std::fs::read_dir(&staging_dir)
+            && entries.filter_map(Result::ok).count() == 1
+        {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+    let staged: Vec<_> = std::fs::read_dir(&staging_dir)
+        .expect("staging dir exists")
+        .filter_map(Result::ok)
+        .collect();
+    assert_eq!(staged.len(), 1, "one staging file absorbs the whole stream");
+    buf.tool_completed("c", ToolCallStatus::Completed);
+    let digest = buf
+        .seal_tool_output("c")
+        .await
+        .expect("seal should succeed")
+        .expect("ten megabytes spill to a blob");
+    let stored = store
+        .get(&digest)
+        .await
+        .expect("blob should be retrievable");
+    assert_eq!(
+        stored.len(),
+        1000 * 10 * KIB,
+        "sealed blob holds the full output"
+    );
 }
 
 #[tokio::test]
@@ -313,19 +353,27 @@ async fn six_megabyte_text_stream_spills_and_keeps_64kb_window() {
         snapshot.text.len() <= 64 * KIB,
         "final text window must be at most 64 KiB"
     );
+    assert!(
+        snapshot.overflow_blob_sha256.is_none(),
+        "an unsealed stream exposes no digest yet"
+    );
+    assert!(snapshot.overflow_truncated, "overflow marker must be set");
+    assert!(snapshot.approx_bytes as usize <= 4 * MIB);
+    let outcome = buf.seal_terminal(TerminalSealMode::Completed).await;
+    assert!(outcome.text_failure.is_none());
+    let snapshot = buf.snapshot();
     let digest = snapshot
         .overflow_blob_sha256
         .as_ref()
-        .expect("overflow must be spilled");
-    assert!(snapshot.overflow_truncated, "overflow marker must be set");
-    assert!(snapshot.approx_bytes as usize <= 4 * MIB);
+        .expect("terminal seal publishes the overflow digest");
     let spilled = store
         .get(digest)
         .await
         .expect("overflow blob should be readable");
-    assert!(
-        spilled.len() >= 4 * MIB,
-        "spilled text must cover the overflow"
+    assert_eq!(
+        spilled.len(),
+        96 * 64 * KIB,
+        "completed seal publishes the whole answer"
     );
 }
 
@@ -356,6 +404,9 @@ async fn reasoning_overflow_is_bounded_too() {
         "final reasoning window must be at most 64 KiB"
     );
     assert!(snapshot.approx_bytes as usize <= 4 * MIB);
+    let outcome = buf.seal_terminal(TerminalSealMode::Completed).await;
+    assert!(outcome.reasoning_failure.is_none());
+    assert!(outcome.reasoning_digest.is_some());
 }
 
 #[tokio::test]
@@ -562,7 +613,17 @@ async fn blob_spill_is_content_addressed_and_retrievable() {
             .expect("tool is registered");
         match event {
             ServerEvent::ToolProgress { progress, .. } => {
-                hashes.push(progress.blob_sha256.expect("output must spill"));
+                assert!(
+                    progress.blob_sha256.is_none(),
+                    "streaming progress leaves the digest unsealed"
+                );
+                buf.tool_completed("c", ToolCallStatus::Completed);
+                hashes.push(
+                    buf.seal_tool_output("c")
+                        .await
+                        .expect("seal should succeed")
+                        .expect("output must spill"),
+                );
             }
             other => panic!("expected ToolProgress, got {other:?}"),
         }
@@ -700,7 +761,10 @@ async fn tool_output_above_a_small_threshold_spills_with_head_tail_preview() {
         .expect("tool is registered");
     match event {
         ServerEvent::ToolProgress { progress, .. } => {
-            let digest = progress.blob_sha256.expect("large output must spill");
+            assert!(
+                progress.blob_sha256.is_none(),
+                "large output keeps its digest hidden while streaming"
+            );
             let preview = progress
                 .output_preview
                 .expect("spilled output keeps a preview");
@@ -710,6 +774,12 @@ async fn tool_output_above_a_small_threshold_spills_with_head_tail_preview() {
             );
             assert!(preview.starts_with('a'), "preview must keep the head");
             assert!(preview.ends_with('b'), "preview must keep the tail");
+            buf.tool_completed("c", ToolCallStatus::Completed);
+            let digest = buf
+                .seal_tool_output("c")
+                .await
+                .expect("seal should succeed")
+                .expect("large output spills");
             assert_eq!(
                 store.get(&digest).await.expect("blob should be readable"),
                 content.as_bytes(),
@@ -743,6 +813,9 @@ async fn cumulative_text_spill_reconstructs_full_text_from_blob_and_window() {
         snapshot.text.len() <= limits.trailing_window_bytes,
         "retained window must be at most the configured trailing window"
     );
+    let outcome = buf.seal_terminal(TerminalSealMode::Prefix).await;
+    assert!(outcome.text_failure.is_none());
+    let snapshot = buf.snapshot();
     let digest = snapshot
         .overflow_blob_sha256
         .clone()
@@ -789,13 +862,23 @@ async fn terminal_getters_expose_buffered_outputs_and_tool_status() {
         .await
         .expect("output should be accepted")
         .expect("tool is registered");
-    let tool_blob = match tool_event {
+    match tool_event {
         ServerEvent::ToolProgress { progress, .. } => {
-            progress.blob_sha256.expect("tool output must spill")
+            assert!(
+                progress.blob_sha256.is_none(),
+                "tool output digest is sealed at tool completion"
+            );
         }
         other => panic!("expected ToolProgress, got {other:?}"),
-    };
+    }
     buf.tool_completed("c", ToolCallStatus::Completed);
+    let tool_blob = buf
+        .seal_tool_output("c")
+        .await
+        .expect("tool seal should succeed")
+        .expect("tool output must spill");
+    let outcome = buf.seal_terminal(TerminalSealMode::Prefix).await;
+    assert!(outcome.text_failure.is_none());
 
     let snapshot = buf.snapshot();
     assert_eq!(
@@ -1766,5 +1849,326 @@ async fn bounded_subscription_from_zero_skips_streaming_noise_and_keeps_activiti
         activities,
         vec![activity],
         "the snapshot activities are the ordered persisted timeline cards"
+    );
+}
+
+#[tokio::test]
+async fn subscription_snapshot_pages_turns_unions_active_and_keeps_legacy_full_history() {
+    let dir = tempfile::tempdir().expect("temp dir");
+    let storage = open_storage(dir.path()).await;
+    seed_thread(&storage, "t-1").await;
+
+    storage
+        .execute_write(
+            "INSERT INTO proj_turns \
+             (turn_id, thread_id, ordinal, status, provider, model, reasoning_effort, \
+              user_message_json, created_at, started_at, finished_at, assistant_message, \
+              tool_calls_json, items_json) \
+             VALUES ('active-turn', 't-1', 1, 'running', 'codex', 'gpt-5', 'medium', \
+              '{\"text\":\"active\",\"attachments\":[]}', 1, 1, NULL, NULL, '[]', '[]')",
+        )
+        .await
+        .expect("seed active turn");
+    storage
+        .execute_write(
+            "WITH RECURSIVE n(value) AS (SELECT 2 UNION ALL SELECT value + 1 FROM n WHERE value < 1001) \
+             INSERT INTO proj_turns \
+             (turn_id, thread_id, ordinal, status, provider, model, reasoning_effort, \
+              user_message_json, created_at, started_at, finished_at, assistant_message, \
+              tool_calls_json, items_json) \
+             SELECT 'turn-' || value, 't-1', value, 'completed', 'codex', 'gpt-5', 'medium', \
+              '{\"text\":\"seed\",\"attachments\":[]}', value, value, value, 'reply', '[]', '[]' \
+             FROM n",
+        )
+        .await
+        .expect("seed thousand completed turns");
+
+    let activity = sample_activity("act-snapshot");
+    seed_event_payload(
+        &storage,
+        "t-1",
+        "activity",
+        &serde_json::to_string(&ServerEvent::Activity {
+            activity: activity.clone(),
+        })
+        .expect("activity serializes"),
+    )
+    .await;
+
+    let windowed = storage
+        .read_thread_subscription_snapshot("t-1", Some(80), 0, 256, &[])
+        .await
+        .expect("windowed snapshot");
+    assert_eq!(
+        windowed.turns.len(),
+        81,
+        "80 newest turns plus the older active turn unioned in"
+    );
+    assert!(windowed.turns_truncated);
+    assert_eq!(windowed.oldest_turn_ordinal, Some(1));
+    assert_eq!(
+        windowed.turns.first().expect("first").turn_id,
+        "active-turn"
+    );
+    assert!(
+        windowed
+            .turns
+            .windows(2)
+            .all(|pair| pair[0].ordinal < pair[1].ordinal)
+    );
+    assert_eq!(windowed.turns.last().expect("last").ordinal, 1001);
+    assert_eq!(windowed.activities, vec![activity.clone()]);
+    assert_eq!(windowed.thread.thread_id, "t-1");
+
+    let full = storage
+        .read_thread_subscription_snapshot("t-1", None, 0, 256, &[])
+        .await
+        .expect("full snapshot");
+    assert_eq!(
+        full.turns.len(),
+        1001,
+        "a missing limit keeps the full history"
+    );
+    assert!(!full.turns_truncated);
+    assert_eq!(full.oldest_turn_ordinal, Some(1));
+    assert_eq!(
+        full.turns
+            .iter()
+            .map(|turn| turn.ordinal)
+            .collect::<Vec<_>>(),
+        (1..=1001).collect::<Vec<_>>()
+    );
+}
+
+#[tokio::test]
+async fn list_turns_page_walks_backward_with_before_ordinal_and_limit() {
+    let dir = tempfile::tempdir().expect("temp dir");
+    let storage = open_storage(dir.path()).await;
+    seed_thread(&storage, "t-1").await;
+    storage
+        .execute_write(
+            "WITH RECURSIVE n(value) AS (SELECT 1 UNION ALL SELECT value + 1 FROM n WHERE value < 30) \
+             INSERT INTO proj_turns \
+             (turn_id, thread_id, ordinal, status, provider, model, reasoning_effort, \
+              user_message_json, created_at, started_at, finished_at, assistant_message, \
+              tool_calls_json, items_json) \
+             SELECT 'turn-' || value, 't-1', value, 'completed', 'codex', 'gpt-5', 'medium', \
+              '{\"text\":\"seed\",\"attachments\":[]}', value, value, value, 'reply', '[]', '[]' \
+             FROM n",
+        )
+        .await
+        .expect("seed turns");
+
+    let ordinals = |turns: Vec<braid_protocol::domain::Turn>| -> Vec<i64> {
+        turns.into_iter().map(|turn| turn.ordinal).collect()
+    };
+    let full = storage
+        .list_turns_page("t-1", None, None)
+        .await
+        .expect("full page");
+    assert_eq!(ordinals(full), (1..=30).collect::<Vec<_>>());
+
+    let newest = storage
+        .list_turns_page("t-1", None, Some(10))
+        .await
+        .expect("newest page");
+    assert_eq!(ordinals(newest), (21..=30).collect::<Vec<_>>());
+
+    let older = storage
+        .list_turns_page("t-1", Some(21), Some(10))
+        .await
+        .expect("older page");
+    assert_eq!(ordinals(older), (11..=20).collect::<Vec<_>>());
+
+    let rest = storage
+        .list_turns_page("t-1", Some(11), None)
+        .await
+        .expect("cursor without limit");
+    assert_eq!(ordinals(rest), (1..=10).collect::<Vec<_>>());
+}
+
+// --- WP-2: incremental blob staging, terminal seal semantics and staging cleanup ---
+
+#[tokio::test]
+async fn blob_appender_streams_ten_megabytes_within_write_amplification_budget() {
+    use sha2::{Digest, Sha256};
+
+    let dir = tempfile::tempdir().expect("temp dir");
+    let store = BlobStore::new(dir.path().join("blobs"));
+    let mut appender = store.begin_append().await.expect("begin append");
+    assert!(
+        appender
+            .staging_path()
+            .starts_with(dir.path().join("blobs").join(".staging")),
+        "staging file lives under the private .staging directory"
+    );
+
+    let chunk = vec![b'q'; 10 * KIB];
+    let chunk_count = 1000u64;
+    let mut expected = Vec::with_capacity(chunk.len() * chunk_count as usize);
+    for _ in 0..chunk_count {
+        appender.append(&chunk).await.expect("append");
+        expected.extend_from_slice(&chunk);
+    }
+    let total = expected.len() as u64;
+    let written = appender.bytes_written();
+    assert_eq!(appender.len(), total);
+    assert!(
+        written as f64 <= total as f64 * 1.15,
+        "incremental append write amplification {written}/{total} must stay within 1.15x"
+    );
+
+    let staging_path = appender.staging_path().to_path_buf();
+    assert!(staging_path.exists(), "staging file exists before seal");
+    let digest = appender.seal().await.expect("seal");
+    assert!(!staging_path.exists(), "seal renames the staging file away");
+    assert_eq!(digest, hex::encode(Sha256::digest(&expected)));
+    let stored = store.get(&digest).await.expect("sealed blob readable");
+    assert_eq!(stored, expected);
+}
+
+#[tokio::test]
+async fn completed_and_failed_terminal_seals_have_distinct_digest_semantics() {
+    let dir = tempfile::tempdir().expect("temp dir");
+    let store = BlobStore::new(dir.path().join("blobs"));
+    let chunk = "c".repeat(2 * KIB);
+    let mut pushed = String::new();
+    for _ in 0..9 {
+        pushed.push_str(&chunk);
+    }
+
+    let mut completed = buffer_with(dir.path(), "t-ok", "turn-ok", 0, small_limits());
+    for _ in 0..9 {
+        completed
+            .push_text(&chunk)
+            .await
+            .expect("push should succeed");
+    }
+    let tail = completed.assistant_text().to_owned();
+    assert!(!tail.is_empty() && tail.len() <= small_limits().trailing_window_bytes);
+    let completed_outcome = completed.seal_terminal(TerminalSealMode::Completed).await;
+    assert!(completed_outcome.text_failure.is_none());
+    let full_digest = completed_outcome
+        .text_digest
+        .expect("completed turn seals its full answer");
+    assert_eq!(
+        store.get(&full_digest).await.expect("full blob readable"),
+        pushed.as_bytes(),
+        "completed seal addresses the entire answer including the tail"
+    );
+    assert_eq!(
+        completed.assistant_text(),
+        tail,
+        "the tail window is retained"
+    );
+
+    let mut failed = buffer_with(dir.path(), "t-fail", "turn-fail", 0, small_limits());
+    for _ in 0..9 {
+        failed.push_text(&chunk).await.expect("push should succeed");
+    }
+    let failed_tail = failed.assistant_text().to_owned();
+    assert_eq!(failed_tail, tail);
+    let failed_outcome = failed.seal_terminal(TerminalSealMode::Prefix).await;
+    assert!(failed_outcome.text_failure.is_none());
+    let prefix_digest = failed_outcome
+        .text_digest
+        .expect("failed turn seals its spilled prefix");
+    let prefix = &pushed[..pushed.len() - failed_tail.len()];
+    assert_eq!(
+        store
+            .get(&prefix_digest)
+            .await
+            .expect("prefix blob readable"),
+        prefix.as_bytes(),
+        "failed seal addresses only the spilled prefix and excludes the tail"
+    );
+    assert_ne!(prefix_digest, full_digest);
+    assert_eq!(
+        failed.assistant_text(),
+        failed_tail,
+        "the failed turn keeps its tail window in memory"
+    );
+}
+
+#[tokio::test]
+async fn staging_gc_removes_orphans_but_whitelists_active_appenders() {
+    let dir = tempfile::tempdir().expect("temp dir");
+    let store = BlobStore::new(dir.path().join("blobs"));
+    let mut active = store.begin_append().await.expect("begin append");
+    active.append(b"active turn bytes").await.expect("append");
+    let active_path = active.staging_path().to_path_buf();
+
+    let staging_dir = dir.path().join("blobs").join(".staging");
+    let orphan = staging_dir.join("orphan.part");
+    std::fs::write(&orphan, b"abandoned").expect("write orphan");
+    let root_tmp = dir.path().join("blobs").join(".dead.tmp-old");
+    std::fs::write(&root_tmp, b"temp").expect("write temp");
+
+    let removed = store
+        .purge_stale_temp_files(0)
+        .expect("purge should succeed");
+    assert_eq!(
+        removed, 2,
+        "orphan staging and root temp file are collected"
+    );
+    assert!(!orphan.exists());
+    assert!(!root_tmp.exists());
+    assert!(
+        active_path.exists(),
+        "an active appender stays whitelisted regardless of age"
+    );
+    let digest = active.seal().await.expect("active appender seals cleanly");
+    assert_eq!(
+        store.get(&digest).await.expect("blob readable"),
+        b"active turn bytes"
+    );
+}
+
+#[tokio::test]
+async fn seal_failure_keeps_tail_and_reports_failure() {
+    let dir = tempfile::tempdir().expect("temp dir");
+    let mut buf = buffer_with(dir.path(), "t-seal-fail", "turn-fail", 0, small_limits());
+    let chunk = "c".repeat(2 * KIB);
+    for _ in 0..9 {
+        buf.push_text(&chunk).await.expect("push should succeed");
+    }
+    let staging_dir = dir.path().join("blobs").join(".staging");
+    for _ in 0..100 {
+        if let Ok(entries) = std::fs::read_dir(&staging_dir)
+            && let Some(entry) = entries.filter_map(Result::ok).next()
+        {
+            let _ = std::fs::remove_file(entry.path());
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+    let tail = buf.assistant_text().to_owned();
+    let outcome = buf.seal_terminal(TerminalSealMode::Prefix).await;
+    assert!(
+        outcome.text_failure.is_some(),
+        "a missing staging file surfaces as a seal failure"
+    );
+    assert!(outcome.text_digest.is_none());
+    assert_eq!(
+        buf.assistant_text(),
+        tail,
+        "the retained tail survives failure"
+    );
+    assert!(buf.overflow_blob_sha256().is_none());
+}
+
+#[tokio::test]
+async fn legacy_blob_files_remain_readable() {
+    use sha2::{Digest, Sha256};
+
+    let dir = tempfile::tempdir().expect("temp dir");
+    let store = BlobStore::new(dir.path().join("blobs"));
+    let legacy = b"legacy blob content written before streaming appenders";
+    let digest = hex::encode(Sha256::digest(legacy));
+    std::fs::create_dir_all(store.dir()).expect("blob dir");
+    std::fs::write(store.dir().join(&digest), legacy).expect("legacy blob");
+    assert_eq!(
+        store.get(&digest).await.expect("legacy blob readable"),
+        legacy
     );
 }

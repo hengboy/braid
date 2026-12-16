@@ -53,6 +53,8 @@ export type MessageBubbleProps = {
    * and formats structured completion reports with folded verification details.
    */
   enhanceCompletionReport?: boolean;
+  /** True while this message is still streaming from the hot snapshot. */
+  streaming?: boolean;
   /** Turn facts the unified delivery card shows beside a completion report. */
   completionMeta?: CompletionReportMeta;
   /** Content pinned under a completion report, such as the changed-files card. */
@@ -67,6 +69,16 @@ export type MessageBubbleProps = {
  */
 const LONG_MESSAGE_THRESHOLD = 800;
 
+/** One module-level formatter shared by every message timestamp. */
+const MESSAGE_TIME_FORMATTER =
+  typeof Intl !== "undefined" && typeof Intl.DateTimeFormat === "function"
+    ? new Intl.DateTimeFormat(undefined, {
+        hour: "2-digit",
+        minute: "2-digit",
+        hourCycle: "h23",
+      })
+    : null;
+
 /** Clock label for a message footer ("14:05"), or null when there is no time. */
 export function formatMessageTime(
   timestamp: number | null | undefined,
@@ -77,11 +89,14 @@ export function formatMessageTime(
   if (!Number.isFinite(timestamp)) {
     return null;
   }
-  return new Date(timestamp).toLocaleTimeString(undefined, {
-    hour: "2-digit",
-    minute: "2-digit",
-    hourCycle: "h23",
-  });
+  const date = new Date(timestamp);
+  return MESSAGE_TIME_FORMATTER
+    ? MESSAGE_TIME_FORMATTER.format(date)
+    : date.toLocaleTimeString(undefined, {
+        hour: "2-digit",
+        minute: "2-digit",
+        hourCycle: "h23",
+      });
 }
 
 /**
@@ -110,6 +125,7 @@ export const MessageBubble = memo(function MessageBubble({
   timestamp,
   promptText,
   enhanceCompletionReport = true,
+  streaming = false,
   completionMeta,
   completionFooter,
   onFocusChangedFiles,
@@ -164,6 +180,7 @@ export const MessageBubble = memo(function MessageBubble({
           <MarkdownText
             text={text}
             enhanceCompletionReport={enhanceCompletionReport}
+            streaming={streaming}
             completionMeta={completionMeta}
             completionFooter={completionFooter}
             onFocusChangedFiles={onFocusChangedFiles}

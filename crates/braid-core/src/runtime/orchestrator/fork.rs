@@ -1,73 +1,157 @@
 use super::*;
 
+/// Outcome of beginning a fork command before any provider session I/O.
+enum ForkBegin {
+    Respond(CommandResponse),
+    Forking {
+        provider: String,
+        adapter: Arc<dyn ProviderAdapter>,
+        session_id: String,
+    },
+}
+
 impl Actor {
-    /// Fork one idle shared-main conversation into a new thread.
-    ///
-    /// Every refusal is decided before the copy transaction writes a row, and the provider session
-    /// fork happens outside the transaction. The commit then writes the new thread, its copied
-    /// completed turns and attachment references, the source divider and the target creation event
-    /// together; both streams are published only after that commit.
-    pub(super) async fn execute_thread_fork(
+    /// Begin a fork command; provider session fork runs detached and settles back to the actor.
+    pub(super) async fn handle_thread_fork_command(
+        &self,
+        command_id: String,
+        thread_id: String,
+        reply: oneshot::Sender<Result<CommandResponse, CoreError>>,
+    ) {
+        let now = crate::now_ms();
+        match self.begin_thread_fork(&command_id, &thread_id, now).await {
+            Ok(ForkBegin::Respond(response)) => {
+                let _ = reply.send(Ok(response));
+            }
+            Ok(ForkBegin::Forking {
+                provider,
+                adapter,
+                session_id,
+            }) => {
+                let requests = self.requests.clone();
+                let task_command_id = command_id.clone();
+                let task_thread_id = thread_id.clone();
+                tokio::spawn(async move {
+                    let result = adapter.fork_session(&session_id).await.map(Some);
+                    let _ = requests
+                        .send(RuntimeRequest::ThreadForkReady {
+                            command_id: task_command_id,
+                            thread_id: task_thread_id,
+                            now,
+                            provider,
+                            result,
+                            reply,
+                        })
+                        .await;
+                });
+            }
+            Err(error) => {
+                let _ = reply.send(Err(error));
+            }
+        }
+    }
+
+    async fn begin_thread_fork(
         &self,
         command_id: &str,
         thread_id: &str,
         now: i64,
-    ) -> Result<CommandResponse, CoreError> {
+    ) -> Result<ForkBegin, CoreError> {
+        if let Some(data) = self.storage.command_receipt(command_id).await? {
+            return Ok(ForkBegin::Respond(CommandResponse {
+                command_id: command_id.to_owned(),
+                status: CommandStatus::AlreadyAccepted,
+                data,
+                error: None,
+            }));
+        }
         let Some(source) = self.storage.get_thread(thread_id).await? else {
-            return Ok(fork_refusal(
+            return Ok(ForkBegin::Respond(fork_refusal(
                 command_id,
                 ErrorCode::NotFound,
                 format!("thread `{thread_id}` does not exist and cannot be forked"),
-            ));
+            )));
         };
         if let Some(response) = self.fork_preconditions(&source).await? {
-            return Ok(fork_refusal(command_id, response.0, response.1));
+            return Ok(ForkBegin::Respond(fork_refusal(
+                command_id, response.0, response.1,
+            )));
         }
         let Some(adapter) = self.providers.get(&source.provider) else {
-            return Ok(fork_refusal(
+            return Ok(ForkBegin::Respond(fork_refusal(
                 command_id,
                 ErrorCode::Unsupported,
                 format!(
                     "provider `{}` is not available here, so this conversation cannot be forked",
                     source.provider
                 ),
-            ));
+            )));
         };
         if !adapter.capabilities().supports_session_fork {
-            return Ok(fork_refusal(
+            return Ok(ForkBegin::Respond(fork_refusal(
                 command_id,
                 ErrorCode::Unsupported,
                 format!(
                     "provider `{}` does not support forking this conversation",
                     source.provider
                 ),
-            ));
+            )));
         }
-        let forked_session = match source.provider_session_id.as_deref() {
-            Some(session) => match adapter.fork_session(session).await {
-                Ok(forked) => Some(forked),
-                Err(AdapterError::Unsupported(message)) => {
-                    return Ok(fork_refusal(
-                        command_id,
-                        ErrorCode::Unsupported,
-                        format!(
-                            "provider `{}` cannot fork this session: {message}",
-                            source.provider
-                        ),
-                    ));
-                }
-                Err(error) => {
-                    return Ok(fork_refusal(
-                        command_id,
-                        ErrorCode::InvalidState,
-                        format!("the provider session could not be forked: {error}"),
-                    ));
-                }
-            },
-            None => None,
+        match source.provider_session_id.clone() {
+            Some(session_id) => Ok(ForkBegin::Forking {
+                provider: source.provider,
+                adapter,
+                session_id,
+            }),
+            None => {
+                let response = self
+                    .complete_thread_fork(command_id, thread_id, now, source.provider, Ok(None))
+                    .await?;
+                Ok(ForkBegin::Respond(response))
+            }
+        }
+    }
+
+    /// Complete a fork once its provider session result has settled.
+    pub(super) async fn finish_thread_fork(
+        &self,
+        command_id: String,
+        thread_id: String,
+        now: i64,
+        provider: String,
+        result: Result<Option<String>, AdapterError>,
+    ) -> Result<CommandResponse, CoreError> {
+        self.complete_thread_fork(&command_id, &thread_id, now, provider, result)
+            .await
+    }
+
+    async fn complete_thread_fork(
+        &self,
+        command_id: &str,
+        thread_id: &str,
+        now: i64,
+        provider: String,
+        result: Result<Option<String>, AdapterError>,
+    ) -> Result<CommandResponse, CoreError> {
+        let forked_session = match result {
+            Ok(forked) => forked,
+            Err(AdapterError::Unsupported(message)) => {
+                return Ok(fork_refusal(
+                    command_id,
+                    ErrorCode::Unsupported,
+                    format!("provider `{provider}` cannot fork this session: {message}"),
+                ));
+            }
+            Err(error) => {
+                return Ok(fork_refusal(
+                    command_id,
+                    ErrorCode::InvalidState,
+                    format!("the provider session could not be forked: {error}"),
+                ));
+            }
         };
 
-        let mut transaction = self.storage.write_pool().begin().await?;
+        let mut transaction = self.storage.begin_write().await?;
         // Re-check the guards under the writer so a source that started moving after the read is
         // still refused without writing any row.
         let Some(current) = load_thread(&mut transaction, thread_id).await? else {
@@ -150,9 +234,6 @@ impl Actor {
             queued_count: 0,
         };
         insert_thread(&mut transaction, &target).await?;
-        // Every attachment the copied turns reference keeps its source row untouched; the fork
-        // instead gets its own row per distinct source id, sharing only the content-addressed blob.
-        // Repeated ids across turns therefore resolve to the same copied row.
         let mut copied_attachments: HashMap<String, String> = HashMap::new();
         for turn in &completed {
             for attachment_id in &turn.user_message.attachments {

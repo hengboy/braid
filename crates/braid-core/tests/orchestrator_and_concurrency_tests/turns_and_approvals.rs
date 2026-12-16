@@ -2528,3 +2528,265 @@ async fn oversized_multibyte_error_message_truncates_on_a_char_boundary() {
     );
     rig.handle.shutdown().await;
 }
+
+/// WP-1a: a slow provider handshake must not freeze the serial actor, and a persisted cancel must
+/// preempt the in-flight start so no late `TurnStarted` resurrects the cancelled turn.
+#[tokio::test]
+async fn slow_start_is_preempted_and_control_commands_stay_responsive() {
+    let rig = Rig::new(
+        supervised_caps(),
+        Some(MockTurnScript {
+            start_delay: Some(Duration::from_millis(2_000)),
+            ..Default::default()
+        }),
+    )
+    .await;
+    rig.provider.queue_turn(approval_script(true));
+
+    let slow = rig.send("slow-start-first", "start slowly").await;
+    assert_eq!(slow.status, CommandStatus::Accepted);
+    let slow_id = slow.data["turn_id"].as_str().expect("turn id").to_owned();
+    assert!(
+        rig.start_calls(1).await,
+        "the slow provider start must be in flight"
+    );
+
+    let other_tid = create_thread(
+        &rig.handle,
+        "slow-start-approval-thread",
+        &rig.pid,
+        "codex",
+        PermissionMode::Supervised,
+        InteractionMode::Normal,
+    )
+    .await;
+    let other = rig
+        .handle
+        .submit(envelope(
+            "slow-start-approval-message",
+            message(
+                &other_tid,
+                "ask for approval",
+                DispatchMode::StartImmediately,
+                DeliveryIntent::Auto,
+                None,
+                None,
+                None,
+            ),
+        ))
+        .await
+        .expect("approval message submit");
+    assert_eq!(other.status, CommandStatus::Accepted);
+    let storage = rig.storage.clone();
+    let other_tid_probe = other_tid.clone();
+    assert!(
+        wait_until(move || {
+            let storage = storage.clone();
+            let tid = other_tid_probe.clone();
+            async move { !pending_approvals(&storage, &tid).await.is_empty() }
+        })
+        .await,
+        "the second thread must reach a pending approval"
+    );
+    let approval = pending_approvals(&rig.storage, &other_tid)
+        .await
+        .into_iter()
+        .next()
+        .expect("pending approval");
+
+    let started = std::time::Instant::now();
+    let (renamed, approved, cancelled) = tokio::time::timeout(Duration::from_millis(100), async {
+        tokio::join!(
+            rig.handle.submit(envelope(
+                "slow-rename",
+                Command::ThreadRename {
+                    thread_id: rig.tid.clone(),
+                    title: "Renamed during start".to_owned(),
+                },
+            )),
+            rig.handle.submit(envelope(
+                "slow-approval-respond",
+                Command::ApprovalRespond {
+                    thread_id: other_tid.clone(),
+                    approval_id: approval.approval_id.clone(),
+                    decision: decision(ApprovalOutcome::Approved),
+                    client_id: None,
+                },
+            )),
+            rig.handle.submit(envelope(
+                "slow-cancel",
+                Command::TurnCancel {
+                    thread_id: rig.tid.clone(),
+                    turn_id: slow_id.clone(),
+                    hold_queue: false,
+                },
+            )),
+        )
+    })
+    .await
+    .expect("control commands must not queue behind the slow provider start");
+    assert!(
+        started.elapsed() < Duration::from_millis(100),
+        "rename, approval and cancel must complete in under 100ms: {:?}",
+        started.elapsed()
+    );
+    assert_eq!(renamed.expect("rename").status, CommandStatus::Accepted);
+    assert_eq!(approved.expect("approval").status, CommandStatus::Accepted);
+    assert_eq!(cancelled.expect("cancel").status, CommandStatus::Accepted);
+
+    let renamed_thread = rig
+        .storage
+        .get_thread(&rig.tid)
+        .await
+        .expect("thread lookup")
+        .expect("thread exists");
+    assert_eq!(renamed_thread.title, "Renamed during start");
+    assert!(
+        rig.status(&slow_id, TurnStatus::Cancelled).await,
+        "the slow-starting turn must be cancelled"
+    );
+    assert!(
+        wait_until(|| {
+            let provider = rig.provider.clone();
+            async move { provider.cancel_calls() >= 1 }
+        })
+        .await,
+        "the preempted provider start must be cancelled"
+    );
+    assert!(
+        wait_until(|| {
+            let provider = rig.provider.clone();
+            async move { !provider.approval_decisions().is_empty() }
+        })
+        .await,
+        "the approval answer must reach the provider"
+    );
+
+    // Let any wrongly scheduled late start surface before asserting the turn stayed terminal.
+    tokio::time::sleep(Duration::from_millis(80)).await;
+    assert_eq!(
+        turn_status(&rig.storage, &slow_id).await,
+        Some(TurnStatus::Cancelled),
+        "no late provider start may resurrect a cancelled turn"
+    );
+    let events = rig
+        .storage
+        .events_after(&format!("thread:{}", rig.tid), 0, i64::MAX)
+        .await
+        .expect("thread events");
+    assert!(
+        !events.iter().any(|envelope| matches!(
+            &envelope.event,
+            ServerEvent::TurnStarted { turn }
+                if turn.turn_id == slow_id && turn.status == TurnStatus::Running
+        )),
+        "a preempted slow start must not emit a late TurnStarted"
+    );
+
+    // The worker must be gone: a fresh turn is the only new provider start and shutdown returns.
+    let next = rig.send("slow-start-next", "after cancel").await;
+    assert_eq!(next.status, CommandStatus::Accepted);
+    let next_id = next.data["turn_id"]
+        .as_str()
+        .expect("next turn id")
+        .to_owned();
+    assert!(rig.status(&next_id, TurnStatus::Completed).await);
+    assert_eq!(
+        rig.provider.start_calls(),
+        3,
+        "only the slow start, the approval thread and the fresh turn may reach the provider"
+    );
+    tokio::time::timeout(Duration::from_secs(2), rig.handle.shutdown())
+        .await
+        .expect("shutdown must not wait on a leaked worker");
+}
+
+/// WP-1a: a streamed delta burst reads the in-memory active-turn table and never queries SQLite.
+#[tokio::test]
+async fn streaming_deltas_use_zero_delta_sql_queries() {
+    let events = (0..10_000)
+        .map(|_| NormalizedAgentEvent::TextDelta {
+            text: "x".to_owned(),
+            segment_id: None,
+        })
+        .collect();
+    let rig = Rig::new(
+        caps(true, true, true),
+        Some(MockTurnScript {
+            events,
+            ..Default::default()
+        }),
+    )
+    .await;
+    let before = braid_core::metrics::global().snapshot().delta_sql_queries;
+    let response = rig.send("delta-burst", "stream ten thousand deltas").await;
+    assert_eq!(response.status, CommandStatus::Accepted);
+    let turn_id = response.data["turn_id"]
+        .as_str()
+        .expect("turn id")
+        .to_owned();
+    assert!(
+        rig.status(&turn_id, TurnStatus::Completed).await,
+        "the ten thousand delta turn must complete"
+    );
+    let after = braid_core::metrics::global().snapshot().delta_sql_queries;
+    assert_eq!(
+        after, before,
+        "streaming deltas must perform zero SQLite queries"
+    );
+    rig.handle.shutdown().await;
+}
+
+/// WP-1a/WP-3: both subscription entry points share the paginated snapshot helper, clamping the
+/// requested turn window and reporting truncation through the new additive result fields.
+#[tokio::test]
+async fn shared_subscribe_snapshot_honors_turn_window_for_both_entry_points() {
+    let rig = Rig::new(caps(true, true, true), None).await;
+    let thread_id = rig.tid.replace('\'', "''");
+    rig.storage
+        .execute_write(&format!(
+            "WITH RECURSIVE n(value) AS (SELECT 1 UNION ALL SELECT value + 1 FROM n WHERE value < 30) \
+             INSERT INTO proj_turns \
+             (turn_id, thread_id, ordinal, status, provider, model, reasoning_effort, \
+              user_message_json, created_at, started_at, finished_at, assistant_message, \
+              tool_calls_json, items_json) \
+             SELECT 'page-turn-' || value, '{thread_id}', value, 'completed', 'codex', 'model-a', \
+              NULL, '{{\"text\":\"seed\",\"attachments\":[]}}', value, value, value, 'reply', \
+              '[]', '[]' FROM n"
+        ))
+        .await
+        .expect("seed thirty completed turns");
+
+    let full = rig
+        .handle
+        .subscribe_thread(&rig.tid, 0)
+        .await
+        .expect("direct subscribe snapshot");
+    assert_eq!(full.turns.len(), 30);
+    assert!(!full.turns_truncated);
+    assert_eq!(full.oldest_turn_ordinal, Some(1));
+
+    let response = rig
+        .submit(
+            "paged-subscribe",
+            Command::ThreadSubscribe(braid_protocol::rpc::ThreadSubscribeParams {
+                thread_id: rig.tid.clone(),
+                last_seq: 0,
+                limit: Some(1),
+            }),
+        )
+        .await;
+    assert_eq!(response.status, CommandStatus::Accepted);
+    let paged: braid_protocol::rpc::ThreadSubscribeResult =
+        serde_json::from_value(response.data).expect("paged subscribe result");
+    assert_eq!(
+        paged.turns.len(),
+        20,
+        "a limit below the minimum must clamp to 20 newest turns"
+    );
+    assert!(paged.turns_truncated);
+    assert_eq!(paged.oldest_turn_ordinal, Some(11));
+    assert_eq!(paged.turns.first().expect("first paged turn").ordinal, 11);
+    assert_eq!(paged.turns.last().expect("last paged turn").ordinal, 30);
+    rig.handle.shutdown().await;
+}

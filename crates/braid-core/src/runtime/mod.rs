@@ -32,7 +32,9 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use async_trait::async_trait;
+use braid_protocol::domain::{Turn, TurnStatus};
 use braid_protocol::error::ErrorCode;
+use braid_protocol::http::TextGenerationSource;
 
 use crate::ports::{
     CheckpointDeletion, CheckpointRequest, CheckpointRestoreOutcome, CheckpointRestoreRequest,
@@ -202,6 +204,41 @@ impl PullRequestPort for UnavailablePorts {}
 /// A host without forge support reports every project itself as unavailable.
 impl ForgeReadPort for UnavailablePorts {}
 
+/// Inputs needed to generate a portable cross-provider handoff inside a turn worker.
+///
+/// The plan is captured from committed state before the provider switch transaction rewrites
+/// `proj_threads.provider`, so the previous provider is never lost.
+#[derive(Clone, Debug)]
+pub struct HandoffPlan {
+    /// Provider the conversation was running on before the switch.
+    pub previous_provider: String,
+    /// Provider the next turn runs on.
+    pub next_provider: String,
+    /// Recent completed turns the summary is built from.
+    pub completed_turns: Vec<Turn>,
+    /// Bound on the fast-model generation call.
+    pub timeout: Duration,
+}
+
+/// A generated handoff result settled back to the actor for its activity card transaction.
+#[derive(Clone, Debug)]
+pub struct SettledHandoff {
+    /// Thread that owns the handoff activity card.
+    pub thread_id: String,
+    /// Turn the card belongs to.
+    pub turn_id: String,
+    /// Worker generation the handoff was generated for.
+    pub generation: u64,
+    /// Provider the conversation moved away from.
+    pub previous_provider: String,
+    /// Provider the conversation moved to.
+    pub next_provider: String,
+    /// Generated or locally derived summary text.
+    pub summary: String,
+    /// Whether the summary came from the fast model or deterministic local fallback.
+    pub source: TextGenerationSource,
+}
+
 /// Receives normalised agent events for persistence and fan-out.
 ///
 /// The runtime never decides what an event means for persisted state; it hands the event to this
@@ -210,6 +247,29 @@ impl ForgeReadPort for UnavailablePorts {}
 pub trait RuntimeSink: Send + Sync {
     /// Consume one event of the named turn.
     async fn agent_event(&self, turn_id: String, event: NormalizedAgentEvent);
+
+    /// Ask the actor to commit the handoff activity card of a generated handoff.
+    ///
+    /// Returns whether the card was accepted: the turn must still be nonterminal and carry the
+    /// same worker generation. A sink without an actor accepts the card.
+    async fn settle_handoff(&self, _handoff: SettledHandoff) -> bool {
+        true
+    }
+}
+
+/// Parse a persisted turn status without a JSON decode on the streaming path.
+pub(crate) fn parse_turn_status(raw: &str) -> TurnStatus {
+    match raw {
+        "queued" => TurnStatus::Queued,
+        "preparing" => TurnStatus::Preparing,
+        "running" => TurnStatus::Running,
+        "waiting_approval" => TurnStatus::WaitingApproval,
+        "completed" => TurnStatus::Completed,
+        "interrupted" => TurnStatus::Interrupted,
+        "failed" => TurnStatus::Failed,
+        "cancelled" => TurnStatus::Cancelled,
+        _ => TurnStatus::Unknown,
+    }
 }
 
 /// Tunables shared by every runtime component.
@@ -232,6 +292,10 @@ pub struct RuntimeConfig {
     pub outbox_poll_interval: Duration,
     /// Spacing of the background storage maintenance pass.
     pub maintenance_interval: Duration,
+    /// Age in days after which non-activity, non-streaming events are pruned; `0` disables.
+    pub events_retention_days: u64,
+    /// Upper bound on exclusive provider subprocesses; `0` means unlimited.
+    pub max_provider_processes: u64,
     /// Largest single file a checkpoint snapshot may include.
     pub checkpoint_max_file_bytes: u64,
     /// Largest number of untracked files a checkpoint snapshot may include.
@@ -262,6 +326,8 @@ impl Default for RuntimeConfig {
             resume_budget: 10,
             outbox_poll_interval: Duration::from_secs(1),
             maintenance_interval: Duration::from_secs(300),
+            events_retention_days: 30,
+            max_provider_processes: 0,
             checkpoint_max_file_bytes: 10 * 1024 * 1024,
             checkpoint_max_untracked: 5_000,
             checkpoint_max_count: 50,

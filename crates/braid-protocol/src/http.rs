@@ -844,6 +844,34 @@ pub struct DiagnosticsRuntimeSummary {
     pub turn_count: u64,
     pub pending_approval_count: u64,
     pub device_token_count: u64,
+    /// Actor command queue wait p50 in milliseconds.
+    pub actor_command_wait_p50_ms: u64,
+    /// Actor command queue wait p95 in milliseconds.
+    pub actor_command_wait_p95_ms: u64,
+    /// Actor command queue wait p99 in milliseconds.
+    pub actor_command_wait_p99_ms: u64,
+    /// Commands currently waiting in the actor queue.
+    pub actor_queue_depth: u64,
+    /// SQLite reads executed on the streaming delta path.
+    pub delta_sql_queries: u64,
+    /// Persisted write transactions opened by the host core.
+    pub persist_tx_count: u64,
+    /// Bytes written to the content-addressed blob store.
+    pub blob_bytes_written: u64,
+    /// Written blob bytes divided by logical payload bytes.
+    pub blob_write_amplification: f64,
+    /// Provider subprocesses currently alive.
+    pub provider_processes: u64,
+    /// Thread subscription snapshot p50 in milliseconds.
+    pub subscribe_p50_ms: u64,
+    /// Thread subscription snapshot p95 in milliseconds.
+    pub subscribe_p95_ms: u64,
+    /// Thread subscription snapshot p99 in milliseconds.
+    pub subscribe_p99_ms: u64,
+    /// WebSocket frames written to clients.
+    pub ws_frames_out: u64,
+    /// Delta frames collapsed by server-side merging.
+    pub delta_frames_merged: u64,
 }
 
 /// Redacted host diagnostics exported for support.

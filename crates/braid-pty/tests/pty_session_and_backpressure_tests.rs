@@ -727,3 +727,101 @@ async fn closing_a_session_terminates_its_background_grandchild() {
         "closing an already closed session stays idempotent"
     );
 }
+
+// WP-7: session identifiers carry 128 bits of randomness as 32 lowercase hex characters, never
+// embedding the host pid or a predictable sequence.
+#[tokio::test]
+async fn session_ids_are_128_bit_random_hex() {
+    let root = temp_root("random-id");
+    let workspace = "ws-random-id";
+    let manager = PtyManager::new(config(8, long_retention(), 32));
+    let first = manager
+        .create_session(workspace, &root, 80, 24)
+        .await
+        .expect("first session");
+    let second = manager
+        .create_session(workspace, &root, 80, 24)
+        .await
+        .expect("second session");
+    for id in [&first.session_id, &second.session_id] {
+        assert_eq!(id.len(), 32, "session id must be 32 hex characters: {id}");
+        assert!(
+            id.bytes()
+                .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte)),
+            "session id must be lowercase hex: {id}"
+        );
+        assert!(
+            !id.starts_with("pty-"),
+            "session id must not carry the legacy predictable prefix: {id}"
+        );
+        let pid_hex = format!("{:x}", std::process::id());
+        assert!(
+            !id.contains(&pid_hex),
+            "session id must not embed the host pid: {id}"
+        );
+    }
+    assert_ne!(
+        first.session_id, second.session_id,
+        "successive session ids must be independent random values"
+    );
+    manager
+        .close_session(&first.session_id)
+        .await
+        .expect("close");
+    manager
+        .close_session(&second.session_id)
+        .await
+        .expect("close");
+}
+
+// WP-7: a workspace can neither attach to nor close another workspace's session, and the refused
+// attempt leaves the owner's session alive and addressable.
+#[tokio::test]
+async fn cross_workspace_attach_and_close_are_refused() {
+    let root = temp_root("ownership");
+    let owner = "ws-owner";
+    let other = "ws-other";
+    let manager = PtyManager::new(config(8, long_retention(), 32));
+    let session = manager
+        .create_session(owner, &root, 80, 24)
+        .await
+        .expect("owner session");
+    assert_eq!(
+        manager.workspace_of(&session.session_id).await.as_deref(),
+        Some(owner)
+    );
+
+    assert_eq!(
+        pty_code(
+            manager
+                .attach_in_workspace(other, &session.session_id)
+                .await
+        ),
+        ErrorCode::NotFound,
+        "foreign workspace attach must look like an unknown session"
+    );
+    assert_eq!(
+        pty_code(
+            manager
+                .close_session_in_workspace(other, &session.session_id)
+                .await
+        ),
+        ErrorCode::NotFound,
+        "foreign workspace close must be refused"
+    );
+    assert_eq!(
+        manager.workspace_of(&session.session_id).await.as_deref(),
+        Some(owner),
+        "a refused foreign close must not remove or transfer the session"
+    );
+    let attachment = manager
+        .attach_in_workspace(owner, &session.session_id)
+        .await
+        .expect("owner attach must succeed");
+    drop(attachment);
+    manager
+        .close_session_in_workspace(owner, &session.session_id)
+        .await
+        .expect("owner close must succeed");
+    assert!(manager.workspace_of(&session.session_id).await.is_none());
+}
