@@ -1009,8 +1009,6 @@ export function ThreadWorkspace({
     !running &&
     approvals.length === 0 &&
     (activities ?? []).length === 0;
-  // The queue bar sits directly above the composer, where the seasonal effect's
-  // floating dismissal control would otherwise overlap its action rows.
   const queueVisible = queuedTurns.length > 0 && (thread.queue_held || running);
   const cleaned = workspace?.status === "cleaned";
   const selectedSubagent = openSubagentId

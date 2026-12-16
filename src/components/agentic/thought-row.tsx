@@ -22,12 +22,6 @@ function flattenThoughtPreview(reasoning: string): string {
   return firstLine.length > 120 ? `${firstLine.slice(0, 120)}…` : firstLine;
 }
 
-/**
- * Single collapsible reasoning row aligned to the shared 30px work-row axis
- * (`w-6` icon slot + `gap-1.5`). Keeps Braid's native `Brain` icon for both
- * live streaming and completed thinking segments, and preserves native
- * `<details data-work-reasoning>` semantics.
- */
 export function ThoughtRow({
   reasoning,
   live = false,

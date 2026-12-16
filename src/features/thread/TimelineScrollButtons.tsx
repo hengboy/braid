@@ -5,9 +5,7 @@ import { cn } from "@/lib/utils";
 export type TimelineScrollButtonsProps = {
   /** Scroll element the buttons observe; the virtualizer remains scroll authority. */
   scrollRef: RefObject<HTMLElement | null>;
-  /** Jumps to the first row through the virtualizer. */
   onScrollToTop: () => void;
-  /** Jumps to the last row through the virtualizer. */
   onScrollToBottom: () => void;
 };
 
@@ -17,9 +15,7 @@ type ScrollEdgeState = {
   atBottom: boolean;
 };
 
-/** Distance from an edge still counted as being at that edge. */
 const EDGE_THRESHOLD = 16;
-/** Minimum scrollable distance before the controls appear. */
 const MIN_SCROLLABLE_DISTANCE = 24;
 
 const INITIAL_STATE: ScrollEdgeState = {
@@ -51,13 +47,6 @@ function sameEdgeState(left: ScrollEdgeState, right: ScrollEdgeState) {
   );
 }
 
-/**
- * Top-center and bottom-center scroll controls shared by the main timeline
- * and the subagent pane. The controls observe the scroll element on their own
- * (coalescing scroll and resize bursts into one rAF read) so scrolling never
- * re-renders the conversation, and clicks delegate to the virtualizer instead
- * of writing `scrollTop` directly.
- */
 export function TimelineScrollButtons({
   scrollRef,
   onScrollToTop,

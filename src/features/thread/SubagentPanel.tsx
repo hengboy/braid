@@ -300,13 +300,6 @@ function ToolSegmentRow({
   );
 }
 
-/**
- * Child run conversation pane. Uses the same conversation model and visual
- * language as the main thread timeline: initial task prompt bubble, per-block
- * `Brain` thinking rows, semantic tool rows with inspector/diff, assistant
- * Markdown bubbles with completion formatting, inline waiting + bottom question
- * panel, and a Composer-styled follow-up input bar when actionable.
- */
 export function SubagentPanel({
   threadId,
   subagentId,

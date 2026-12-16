@@ -472,11 +472,8 @@
 
   /*
    * Composer seasonal effect. The snowfall and the snow cap sit outside the
-   * composer card while the frost is clipped inside it. Every decorative layer
-   * paints at a negative z inside the composer column's isolated stacking
-   * context, so the Queue bar, pending panels, the form and its overflowing
-   * z-30 menus all sit above the snow. The dismissal control reveals itself
-   * only while the composer is hovered or focused.
+   * composer card while the frost is clipped inside it. The dismissal control
+   * reveals itself only while the composer is hovered or focused.
    * Every transition is decorative and collapses under reduced motion.
    */
   .composer-seasonal-stage {
@@ -618,10 +615,6 @@
     }
   }
 
-  /*
-   * Live ThoughtRow Brain breathing marker. The icon keeps the accent tone
-   * while its opacity breathes, and reduced motion freezes it.
-   */
   .braid-thought-live-icon {
     animation: braid-thought-breathe 2.2s ease-in-out infinite;
   }
@@ -644,12 +637,6 @@
     }
   }
 
-  /*
-   * UserInputHistoryRail capsule ticks. The indicator is a fixed 22×4 pill
-   * clipped with inset(... round 999px) so GPU-composited clip-path stretches
-   * it with zero layout reflow; the :has()/sibling rules create the proximity
-   * wave on pointer sweeps.
-   */
   .history-rail {
     scrollbar-width: none;
     -ms-overflow-style: none;

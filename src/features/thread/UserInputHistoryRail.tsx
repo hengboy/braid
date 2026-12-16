@@ -82,21 +82,6 @@ function sameTurnIds(left: readonly string[], right: readonly string[]) {
   );
 }
 
-/**
- * Vertical quick-navigation strip for the thread's user messages. One
- * capsule tick per committed prompt sits beside the timeline: every tick whose
- * prompt bubble overlaps the timeline viewport keeps the strongest accent
- * contrast while the rest stay muted until hovered or focused, and neighbors
- * stretch through the rail's proximity wave. Hovering a tick previews the
- * prompt, its start of reply and attachment count, and selecting it scrolls
- * the virtualized timeline to that turn. A thread with a single committed
- * prompt hides its ticks while that prompt is on screen, keeping an empty
- * gutter so the timeline keeps its width.
- *
- * The strip observes the timeline scroll element directly and coalesces every
- * scroll or measurement burst into one layout read per frame, so the
- * conversation never re-renders just to keep this 32px strip current.
- */
 export function UserInputHistoryRail({
   turns,
   scrollRef,

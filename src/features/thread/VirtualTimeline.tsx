@@ -81,7 +81,6 @@ export type VirtualTimelineProps = {
   /** Attachment metadata hydrated for the thread. */
   attachments?: AttachmentInfo[];
   onGetAttachment?: (attachmentId: string) => Promise<Blob>;
-  /** Workspace of the thread, used for relative paths and previews. */
   workspace?: Workspace | null;
   /** Committed warning activities surfaced beside the turns. */
   activities?: Activity[];

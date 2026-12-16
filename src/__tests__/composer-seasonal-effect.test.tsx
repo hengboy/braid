@@ -154,8 +154,6 @@ describe("composer seasonal effect", () => {
     const dismiss = document.querySelector<HTMLElement>(
       "[data-composer-seasonal-dismiss]",
     );
-    // Negative z inside the column's isolated stacking context is what keeps
-    // the queue bar, the pending panels, the form and its z-30 menus above.
     expect(stage?.className).toContain("z-[-10]");
     expect(cap?.className).toContain("z-[-10]");
     expect(dismiss?.className).toContain("z-[-1]");
@@ -383,8 +381,6 @@ describe("composer seasonal effect integration", () => {
       screen.queryByRole("button", { name: "Hide Seasonal Effects" }),
     ).toBeNull();
     const field = screen.getByRole("textbox", { name: "Message" });
-    // The negative-z decoration only stays behind the queue when the composer
-    // column owns the stacking context.
     expect(field.closest("form")?.closest("div.isolate")).not.toBeNull();
   });
 });

@@ -172,7 +172,6 @@ describe("session detail timeline redesign", () => {
       ),
     );
 
-    // Every reasoning segment produces its own independent ThoughtRow with Brain icon.
     const thoughts = container.querySelectorAll("details[data-work-reasoning]");
     expect(thoughts).toHaveLength(2);
     expect(thoughts[0]?.querySelector(".lucide-brain")).not.toBeNull();
