@@ -472,9 +472,11 @@
 
   /*
    * Composer seasonal effect. The snowfall and the snow cap sit outside the
-   * composer card while the frost is clipped inside it, so the card keeps its
-   * overflowing z-30 menus. The dismissal control reveals itself only while the
-   * composer is hovered or focused, and it stays strictly below those menus.
+   * composer card while the frost is clipped inside it. Every decorative layer
+   * paints at a negative z inside the composer column's isolated stacking
+   * context, so the Queue bar, pending panels, the form and its overflowing
+   * z-30 menus all sit above the snow. The dismissal control reveals itself
+   * only while the composer is hovered or focused.
    * Every transition is decorative and collapses under reduced motion.
    */
   .composer-seasonal-stage {

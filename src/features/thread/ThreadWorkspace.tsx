@@ -939,7 +939,7 @@ export function ThreadWorkspace({
             )}
           </div>
           {showDraftComposer ? (
-            <div className="shrink-0 px-3 pt-2 pb-3 sm:px-4">
+            <div className="isolate shrink-0 px-3 pt-2 pb-3 sm:px-4">
               <Composer
                 // Re-targeting the draft (the New Thread picker) remounts it, so
                 // the new conversation still opens with the caret in the field.
@@ -1006,6 +1006,9 @@ export function ThreadWorkspace({
     !running &&
     approvals.length === 0 &&
     (activities ?? []).length === 0;
+  // The queue bar sits directly above the composer, where the seasonal effect's
+  // floating dismissal control would otherwise overlap its action rows.
+  const queueVisible = queuedTurns.length > 0 && (thread.queue_held || running);
   const cleaned = workspace?.status === "cleaned";
   const selectedSubagent = openSubagentId
     ? subagents.find((run) => run.subagent_id === openSubagentId)
@@ -1424,7 +1427,7 @@ export function ThreadWorkspace({
         {!onOpenSubagent && openSubagentId ? null : (
           <div
             className={cn(
-              "shrink-0 px-3 pt-2 pb-3 sm:px-4",
+              "isolate shrink-0 px-3 pt-2 pb-3 sm:px-4",
               hasCommittedTurns && "pl-[2.75rem] sm:pl-12",
               // The session context column owns 256px on the right from the
               // 720px container width up, so the composer keeps that space to
@@ -1450,7 +1453,7 @@ export function ThreadWorkspace({
             ) : null}
             {/* A queue only exists behind a running turn or a held queue; once the
                 thread is idle and unheld the host dispatches queued rows at once. */}
-            {queuedTurns.length > 0 && (thread.queue_held || running) ? (
+            {queueVisible ? (
               <QueueBar
                 thread={thread}
                 queuedTurns={queuedTurns}
@@ -1514,7 +1517,15 @@ export function ThreadWorkspace({
               initialInput={initialComposerInput}
               onInputChange={rememberComposerInput}
               seasonalEffects={seasonalEffects}
-              onDisableSeasonalEffects={onDisableSeasonalEffects}
+              // The floating dismissal control lives in the same band as the
+              // queue bar and the pending-question panels; withholding it while
+              // either is present keeps it off their rows. The Settings switch
+              // still turns the effect off.
+              onDisableSeasonalEffects={
+                queueVisible || pendingQuestions.length > 0
+                  ? undefined
+                  : onDisableSeasonalEffects
+              }
             />
           </div>
         )}

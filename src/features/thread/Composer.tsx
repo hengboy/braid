@@ -1590,10 +1590,10 @@ export function Composer({
         }}
       >
         {/* The only clipped box is this frost layer, so the z-30 menus that
-            open upward from the form are never cut off by the card. The rows
-            below stay `relative` without a z-index of their own: giving them
-            one would trap those menus in a lower stacking context, beneath the
-            snow cap and the corner control. */}
+            open upward from the form are never cut off by the card. The whole
+            seasonal decoration paints below the composer column's content, so
+            the rows stay `relative` without a z-index of their own and those
+            menus still rise above the snow. */}
         <ComposerFrostLayer enabled={seasonalEffects} />
         {readOnly ? (
           <p
