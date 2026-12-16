@@ -381,6 +381,10 @@ describe("composer seasonal effect integration", () => {
       screen.queryByRole("button", { name: "Hide Seasonal Effects" }),
     ).toBeNull();
     const field = screen.getByRole("textbox", { name: "Message" });
-    expect(field.closest("form")?.closest("div.isolate")).not.toBeNull();
+    const wrapper = field.closest("form")?.closest("div.isolate");
+    expect(wrapper).not.toBeNull();
+    // The snow cap reaches above the card, so the enabled effect widens the
+    // gap in front of the composer instead of sitting on the conversation.
+    expect(wrapper?.className).toContain("pt-6");
   });
 });
