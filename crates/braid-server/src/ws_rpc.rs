@@ -5,8 +5,9 @@
 //! `session.hello`, `thread.subscribe` and the runtime command methods, and fans committed and
 //! transient events out as flat `braid.event` frames.
 
-use std::sync::Arc;
+use std::collections::HashMap;
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, LazyLock, Mutex};
 
 use axum::extract::State;
 use axum::extract::ws::{Message, WebSocket, WebSocketUpgrade};
@@ -41,10 +42,204 @@ const OUTBOUND_CAPACITY: usize = 512;
 /// The snapshot already carries the authoritative turns, subagents, hot state and activities, so a
 /// long thread answers with its newest events instead of its whole history.
 const MAX_WS_REPLAY_EVENTS: usize = 256;
+/// Smallest turn window a client-supplied `thread.subscribe` limit is clamped to.
+const MIN_SUBSCRIBE_TURNS: u32 = 20;
+/// Largest turn window a client-supplied `thread.subscribe` limit is clamped to.
+const MAX_SUBSCRIBE_TURNS: u32 = 200;
 /// Coalescing window applied to live events so one burst costs one wakeup and one write.
 const LIVE_COALESCE: std::time::Duration = std::time::Duration::from_millis(10);
+/// Upper bound on subprotocol tokens one handshake may request.
+const MAX_WS_SUBPROTOCOLS: usize = 8;
+/// Rejected `Origin` handshakes tolerated for one key before a cooldown starts.
+const ORIGIN_FAILURE_LIMIT: u32 = 5;
+/// Window in milliseconds during which consecutive `Origin` failures accumulate.
+const ORIGIN_FAILURE_WINDOW_MS: i64 = 60_000;
+/// First cooldown after too many rejected `Origin` handshakes, in milliseconds.
+const ORIGIN_COOLDOWN_BASE_MS: i64 = 30_000;
+/// Upper bound of one `Origin` failure cooldown, in milliseconds.
+const ORIGIN_COOLDOWN_MAX_MS: i64 = 300_000;
+/// Maximum distinct keys retained by the in-memory `Origin` failure throttle.
+const ORIGIN_THROTTLE_CAPACITY: usize = 512;
 
 static COMMAND_SEQ: AtomicU64 = AtomicU64::new(0);
+static ORIGIN_THROTTLE: LazyLock<Mutex<OriginFailureThrottle>> =
+    LazyLock::new(|| Mutex::new(OriginFailureThrottle::default()));
+
+/// Per-key failure window backing the WebSocket `Origin` throttle.
+#[derive(Default)]
+struct OriginFailureThrottle {
+    failures: HashMap<String, OriginFailure>,
+}
+
+/// Consecutive rejected `Origin` handshakes and their cooldown for one key.
+#[derive(Default)]
+struct OriginFailure {
+    consecutive: u32,
+    last_failure_ms: i64,
+    blocked_until_ms: i64,
+}
+
+impl OriginFailureThrottle {
+    fn blocked(&self, key: &str, now_ms: i64) -> bool {
+        self.failures
+            .get(key)
+            .is_some_and(|failure| failure.blocked_until_ms > now_ms)
+    }
+
+    fn record_failure(&mut self, key: String, now_ms: i64) {
+        self.prune(now_ms);
+        let failure = self.failures.entry(key).or_default();
+        if now_ms.saturating_sub(failure.last_failure_ms) > ORIGIN_FAILURE_WINDOW_MS {
+            failure.consecutive = 0;
+            failure.blocked_until_ms = 0;
+        }
+        failure.consecutive = failure.consecutive.saturating_add(1);
+        failure.last_failure_ms = now_ms;
+        if failure.consecutive >= ORIGIN_FAILURE_LIMIT {
+            let exponent = (failure.consecutive - ORIGIN_FAILURE_LIMIT).min(4);
+            let delay = ORIGIN_COOLDOWN_BASE_MS
+                .saturating_mul(1_i64 << exponent)
+                .min(ORIGIN_COOLDOWN_MAX_MS);
+            failure.blocked_until_ms = now_ms.saturating_add(delay);
+        }
+    }
+
+    fn reset(&mut self, key: &str) {
+        self.failures.remove(key);
+    }
+
+    /// Keep the failure map bounded even when a caller rotates origins.
+    fn prune(&mut self, now_ms: i64) {
+        if self.failures.len() < ORIGIN_THROTTLE_CAPACITY {
+            return;
+        }
+        self.failures.retain(|_, failure| {
+            failure.blocked_until_ms > now_ms
+                || now_ms.saturating_sub(failure.last_failure_ms) <= ORIGIN_FAILURE_WINDOW_MS
+        });
+        if self.failures.len() >= ORIGIN_THROTTLE_CAPACITY
+            && let Some(oldest) = self
+                .failures
+                .iter()
+                .min_by_key(|(_, failure)| failure.last_failure_ms)
+                .map(|(key, _)| key.clone())
+        {
+            self.failures.remove(&oldest);
+        }
+    }
+}
+
+/// The protocol-relevant facts one handshake presents before credential verification.
+struct ProtocolSelection {
+    has_v1: bool,
+    auth_tokens: Vec<String>,
+}
+
+/// Total subprotocol tokens presented across all `Sec-WebSocket-Protocol` headers.
+///
+/// Axum exposes the requested protocols as a deduplicated set, so the raw header is counted too;
+/// repeated tokens must still spend the handshake budget.
+fn requested_subprotocol_count(headers: &HeaderMap) -> usize {
+    headers
+        .get_all(header::SEC_WEBSOCKET_PROTOCOL)
+        .iter()
+        .map(|value| {
+            value
+                .to_str()
+                .map_or(MAX_WS_SUBPROTOCOLS + 1, |text| text.split(',').count())
+        })
+        .sum()
+}
+
+/// Whether the request may present at most [`MAX_WS_SUBPROTOCOLS`] tokens containing `braid.v1`.
+fn select_protocols(protocols: &[String]) -> Result<ProtocolSelection, StatusCode> {
+    if protocols.len() > MAX_WS_SUBPROTOCOLS {
+        return Err(StatusCode::UNAUTHORIZED);
+    }
+    let has_v1 = protocols.iter().any(|protocol| protocol == WS_SUBPROTOCOL);
+    let auth_tokens = protocols
+        .iter()
+        .filter_map(|protocol| protocol.strip_prefix("auth."))
+        // The credential is an RFC 6455 subprotocol token, so anything outside the token charset
+        // is malformed before it can reach the verifier.
+        .filter(|token| valid_token_charset(token))
+        .map(str::to_owned)
+        .collect();
+    Ok(ProtocolSelection {
+        has_v1,
+        auth_tokens,
+    })
+}
+
+/// Verify protocol credentials in order, stopping at the first accepted token.
+async fn authenticate_protocols<F, Fut>(
+    protocols: &[String],
+    verify: F,
+) -> Result<(bool, bool), StatusCode>
+where
+    F: Fn(String) -> Fut,
+    Fut: std::future::Future<Output = bool>,
+{
+    let selection = select_protocols(protocols)?;
+    for token in selection.auth_tokens {
+        if verify(token).await {
+            return Ok((selection.has_v1, true));
+        }
+    }
+    Ok((selection.has_v1, false))
+}
+
+/// Whether an `Origin` value names a loopback authority.
+fn origin_is_loopback(origin: &str) -> bool {
+    let Some((_, authority)) = origin.split_once("://") else {
+        return false;
+    };
+    let authority = authority.split('/').next().unwrap_or(authority);
+    let host = if let Some(rest) = authority.strip_prefix('[') {
+        rest.split(']').next().unwrap_or(rest)
+    } else {
+        authority.split(':').next().unwrap_or(authority)
+    };
+    host.eq_ignore_ascii_case("localhost")
+        || host
+            .parse::<std::net::IpAddr>()
+            .is_ok_and(|ip| ip.is_loopback())
+}
+
+/// Whether a rejected `Origin` on this listener should consume throttle budget.
+fn origin_throttle_applies(state: &ServerState, origin: Option<&str>) -> bool {
+    !state.config.bind.ip().is_loopback()
+        || origin.is_some_and(|origin| !origin_is_loopback(origin))
+}
+
+fn origin_throttle_key(state: &ServerState, origin: Option<&str>) -> String {
+    format!(
+        "{}|{}",
+        state.config.bind,
+        origin.unwrap_or("<missing-origin>")
+    )
+}
+
+fn origin_throttle_blocked(key: &str, now_ms: i64) -> bool {
+    ORIGIN_THROTTLE
+        .lock()
+        .unwrap_or_else(|error| error.into_inner())
+        .blocked(key, now_ms)
+}
+
+fn origin_throttle_failure(key: String, now_ms: i64) {
+    ORIGIN_THROTTLE
+        .lock()
+        .unwrap_or_else(|error| error.into_inner())
+        .record_failure(key, now_ms);
+}
+
+fn origin_throttle_reset(key: &str) {
+    ORIGIN_THROTTLE
+        .lock()
+        .unwrap_or_else(|error| error.into_inner())
+        .reset(key);
+}
 
 /// Commands whose success payload is the tagged result document itself.
 ///
@@ -105,24 +300,20 @@ pub(crate) async fn authenticate_upgrade(
         return Err(StatusCode::UNAUTHORIZED);
     }
 
+    if requested_subprotocol_count(headers) > MAX_WS_SUBPROTOCOLS {
+        return Err(StatusCode::UNAUTHORIZED);
+    }
     let protocols: Vec<String> = ws
         .requested_protocols()
         .filter_map(|value| value.to_str().ok())
         .map(str::to_owned)
         .collect();
-    let has_v1 = protocols.iter().any(|protocol| protocol == WS_SUBPROTOCOL);
 
-    let mut token_authenticated = false;
-    for protocol in &protocols {
-        let Some(token) = protocol.strip_prefix("auth.") else {
-            continue;
-        };
-        // The credential is an RFC 6455 subprotocol token, so anything outside the token charset
-        // is malformed before it can reach the verifier.
-        if valid_token_charset(token) && matches!(state.tokens.verify(token).await, Ok(Some(_))) {
-            token_authenticated = true;
-        }
-    }
+    let (has_v1, token_authenticated) = authenticate_protocols(&protocols, |token| {
+        let state = Arc::clone(state);
+        async move { matches!(state.tokens.verify(&token).await, Ok(Some(_))) }
+    })
+    .await?;
     // The cookie authenticates a browser this listener already serves. A cross-origin upgrade is
     // refused as 403 by the Origin check below even when it carries a valid session cookie, so a
     // foreign page never learns whether that cookie would have been accepted.
@@ -138,19 +329,35 @@ pub(crate) async fn authenticate_upgrade(
         return Err(StatusCode::UNAUTHORIZED);
     }
 
+    let now = now_ms();
     match headers.get(header::ORIGIN) {
         Some(origin) => {
-            let accepted = origin
-                .to_str()
-                .ok()
-                .is_some_and(|origin| origin_accepted(state, headers, origin));
+            let raw = origin.to_str().ok();
+            let throttled = origin_throttle_applies(state, raw);
+            let key = origin_throttle_key(state, raw);
+            if throttled && origin_throttle_blocked(&key, now) {
+                return Err(StatusCode::TOO_MANY_REQUESTS);
+            }
+            let accepted = raw.is_some_and(|origin| origin_accepted(state, headers, origin));
             if !accepted {
+                if throttled {
+                    origin_throttle_failure(key, now);
+                }
                 return Err(StatusCode::FORBIDDEN);
             }
+            origin_throttle_reset(&key);
         }
         // No browser can omit `Origin`, so only a non-browser token client may upgrade without
         // one. A session cookie presented by an unknown page must never be trusted here.
         None if cookie_authenticated && !token_authenticated => {
+            let throttled = origin_throttle_applies(state, None);
+            let key = origin_throttle_key(state, None);
+            if throttled && origin_throttle_blocked(&key, now) {
+                return Err(StatusCode::TOO_MANY_REQUESTS);
+            }
+            if throttled {
+                origin_throttle_failure(key, now);
+            }
             return Err(StatusCode::FORBIDDEN);
         }
         None => {}
@@ -168,6 +375,7 @@ async fn handle_socket(socket: WebSocket, state: Arc<ServerState>) {
             if sink.send(Message::Text(text.into())).await.is_err() {
                 break;
             }
+            braid_core::metrics::global().record_ws_frame_out();
         }
         let _ = sink.close().await;
     });
@@ -304,8 +512,13 @@ async fn handle_request(
                         };
                         send(out, event_frame(0, &thread_stream_id(&thread_id), &event)).await;
                     }
-                    subscriptions.thread =
-                        Some(spawn_forwarder(out.clone(), live, thread_id, gate.clone()));
+                    subscriptions.thread = Some(spawn_forwarder(
+                        out.clone(),
+                        live,
+                        thread_id,
+                        gate.clone(),
+                        state.config.ws_delta_coalesce_ms,
+                    ));
                 }
                 Err(error) => send(out, error_frame(id, -32000, error.to_string())).await,
             }
@@ -487,74 +700,24 @@ async fn open_subscription(
     state: &ServerState,
     params: ThreadSubscribeParams,
 ) -> Result<OpenedSubscription, CoreError> {
-    let thread = state
-        .storage
-        .get_thread(&params.thread_id)
-        .await?
-        .ok_or(CoreError::NotFound)?;
-    let live = if params.last_seq == 0 {
-        // A fresh subscribe already receives the authoritative turns, subagents, hot state and
-        // activities, so replaying every past child-run delta and tool progress would only add
-        // bulk. A reconnect from a known cursor keeps every event type but still bounds the window.
-        state
-            .runtime
-            .bus()
-            .open_subscription_bounded(
-                &state.storage,
-                &params.thread_id,
-                0,
-                MAX_WS_REPLAY_EVENTS,
-                true,
-            )
-            .await?
-    } else {
-        state
-            .runtime
-            .bus()
-            .open_subscription_bounded(
-                &state.storage,
-                &params.thread_id,
-                params.last_seq,
-                MAX_WS_REPLAY_EVENTS,
-                false,
-            )
-            .await?
-    };
-    let activities = state
-        .storage
-        .list_thread_activities(&params.thread_id)
-        .await?;
-    let turns = state.storage.list_turns(&params.thread_id).await?;
-    let queued_turns = state.storage.list_queued_turns(&params.thread_id).await?;
-    let mut action_approvals = Vec::new();
-    for record in state
-        .storage
-        .list_pending_action_approvals(&thread.workspace_id)
-        .await?
-    {
-        action_approvals.push(braid_core::storage::action_approval_to_wire(&record)?);
-    }
-    let attachments = state
-        .storage
-        .list_attachments(&params.thread_id)
-        .await?
-        .iter()
-        .map(|record| braid_core::storage::attachment_to_wire(record, &params.thread_id))
-        .collect();
-    let subagents = state
-        .storage
-        .list_subagent_summaries(&params.thread_id)
-        .await?;
-    let background_tasks = state
-        .storage
-        .list_background_tasks_by_thread(&params.thread_id)
+    let _subscribe_timer = braid_core::metrics::global().time_subscribe();
+    let turn_limit = params
+        .limit
+        .map(|limit| limit.clamp(MIN_SUBSCRIBE_TURNS, MAX_SUBSCRIBE_TURNS));
+    let (live, snapshot) = state
+        .runtime
+        .bus()
+        .open_subscription_bounded_snapshot(
+            &state.storage,
+            &params.thread_id,
+            params.last_seq,
+            MAX_WS_REPLAY_EVENTS,
+            params.last_seq == 0,
+            turn_limit,
+        )
         .await?;
     let mut approvals = live.approvals.clone();
-    for approval in state
-        .storage
-        .list_pending_approvals(&params.thread_id)
-        .await?
-    {
+    for approval in snapshot.pending_approvals {
         if !approvals
             .iter()
             .any(|known| known.approval_id == approval.approval_id)
@@ -563,30 +726,25 @@ async fn open_subscription(
         }
     }
     let result = ThreadSubscribeResult {
-        thread,
-        turns,
-        queued_turns,
+        thread: snapshot.thread,
+        turns: snapshot.turns,
+        queued_turns: snapshot.queued_turns,
         approvals,
         committed_seq: live.committed_seq,
         hot: live.hot.clone(),
-        action_approvals,
-        attachments,
-        subagents,
-        activities,
-        background_tasks,
+        action_approvals: snapshot.action_approvals,
+        attachments: snapshot.attachments,
+        subagents: snapshot.subagents,
+        activities: snapshot.activities,
+        background_tasks: snapshot.background_tasks,
         replay_truncated: live.replay_truncated,
+        turns_truncated: snapshot.turns_truncated,
+        oldest_turn_ordinal: snapshot.oldest_turn_ordinal,
     };
     // The hidden "No Project" space runs in a shared scratch root, so its threads never attach a
     // workspace watcher for that root.
-    let hidden_project = state
-        .storage
-        .project_is_hidden(&result.thread.project_id)
-        .await?;
-    if !hidden_project
-        && let Some(workspace) = state
-            .storage
-            .get_workspace(&result.thread.workspace_id)
-            .await?
+    if !snapshot.hidden_project
+        && let Some(workspace) = snapshot.workspace
         && let Err(error) = state
             .ports
             .watcher
@@ -607,14 +765,19 @@ async fn open_subscription(
 
 /// Forward live frames for one subscription until the socket or the subscription closes.
 ///
-/// Received frames are held for a short coalescing window and then written as one burst, which
-/// keeps an event storm from turning into one task wakeup per token while preserving order.
+/// Received frames are held for a short window and then written as one burst, which keeps an event
+/// storm from turning into one task wakeup per token while preserving order. Consecutive
+/// `text_delta` or `reasoning_delta` frames for the same thread, turn, kind and segment merge into
+/// one frame carrying the newest `delta_seq`; a different segment, kind or any non-delta event
+/// flushes the held delta before it is written. A window of `0` disables delta coalescing.
 fn spawn_forwarder(
     out: mpsc::Sender<String>,
     mut subscription: Subscription,
     thread_id: String,
     gate: Arc<AsyncMutex<()>>,
+    delta_coalesce_ms: u64,
 ) -> JoinHandle<()> {
+    let delta_coalesce = std::time::Duration::from_millis(delta_coalesce_ms);
     tokio::spawn(async move {
         loop {
             let mut pending = Vec::new();
@@ -624,7 +787,9 @@ fn spawn_forwarder(
                 Err(broadcast::error::RecvError::Lagged(_)) => lagged = true,
                 Err(broadcast::error::RecvError::Closed) => break,
             }
-            tokio::time::sleep(LIVE_COALESCE).await;
+            if !delta_coalesce.is_zero() {
+                tokio::time::sleep(delta_coalesce).await;
+            }
             loop {
                 match subscription.rx.try_recv() {
                     Ok(envelope) => pending.push(envelope),
@@ -643,16 +808,51 @@ fn spawn_forwarder(
                 }
             }
             let mut failed = false;
-            for envelope in pending {
-                if !subscription.should_deliver(&envelope) {
-                    continue;
+            if delta_coalesce_ms == 0 {
+                for envelope in pending {
+                    if !subscription.should_deliver(&envelope) {
+                        continue;
+                    }
+                    if send_gated(&gate, &out, commit_frame(&envelope))
+                        .await
+                        .is_err()
+                    {
+                        failed = true;
+                        break;
+                    }
                 }
-                if send_gated(&gate, &out, commit_frame(&envelope))
-                    .await
-                    .is_err()
+            } else {
+                let mut held: Option<EventEnvelope> = None;
+                let mut merged = 0usize;
+                for envelope in pending {
+                    if !subscription.should_deliver(&envelope) {
+                        continue;
+                    }
+                    if let Some(last) = held.as_mut()
+                        && merge_consecutive_delta(last, &envelope)
+                    {
+                        merged += 1;
+                        continue;
+                    }
+                    if let Some(last) = held.take()
+                        && send_gated(&gate, &out, commit_frame(&last)).await.is_err()
+                    {
+                        failed = true;
+                        break;
+                    }
+                    held = Some(envelope);
+                }
+                if !failed
+                    && let Some(last) = held.take()
+                    && send_gated(&gate, &out, commit_frame(&last)).await.is_err()
                 {
                     failed = true;
-                    break;
+                }
+                if merged > 0 {
+                    let metrics = braid_core::metrics::global();
+                    for _ in 0..merged {
+                        metrics.record_delta_frame_merged();
+                    }
                 }
             }
             if failed {
@@ -660,6 +860,63 @@ fn spawn_forwarder(
             }
         }
     })
+}
+
+/// Fold `next` into `target` when both are consecutive deltas for the same thread, turn, kind and
+/// segment, keeping the concatenated text and the newest `delta_seq`.
+fn merge_consecutive_delta(target: &mut EventEnvelope, next: &EventEnvelope) -> bool {
+    if target.stream_id != next.stream_id {
+        return false;
+    }
+    match (&mut target.event, &next.event) {
+        (
+            ServerEvent::TextDelta {
+                thread_id: target_thread,
+                turn_id: target_turn,
+                delta_seq: target_seq,
+                text: target_text,
+                segment_id: target_segment,
+            },
+            ServerEvent::TextDelta {
+                thread_id,
+                turn_id,
+                delta_seq,
+                text,
+                segment_id,
+            },
+        ) if target_thread == thread_id
+            && target_turn == turn_id
+            && target_segment == segment_id =>
+        {
+            target_text.push_str(text);
+            *target_seq = *delta_seq;
+            true
+        }
+        (
+            ServerEvent::ReasoningDelta {
+                thread_id: target_thread,
+                turn_id: target_turn,
+                delta_seq: target_seq,
+                text: target_text,
+                segment_id: target_segment,
+            },
+            ServerEvent::ReasoningDelta {
+                thread_id,
+                turn_id,
+                delta_seq,
+                text,
+                segment_id,
+            },
+        ) if target_thread == thread_id
+            && target_turn == turn_id
+            && target_segment == segment_id =>
+        {
+            target_text.push_str(text);
+            *target_seq = *delta_seq;
+            true
+        }
+        _ => false,
+    }
 }
 
 /// Stream carrying host-wide frames such as registry changes.
@@ -869,4 +1126,307 @@ fn rejected_frame(id: RpcId, error: Option<braid_protocol::http::ErrorBody>) -> 
 
 async fn send(out: &mpsc::Sender<String>, frame: String) {
     let _ = out.send(frame).await;
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use braid_protocol::domain::ToolCallProgress;
+    use std::sync::atomic::AtomicUsize;
+    use std::time::Duration;
+    use tokio::sync::broadcast;
+
+    const THREAD: &str = "thread-1";
+
+    fn envelope(event: ServerEvent) -> EventEnvelope {
+        EventEnvelope {
+            seq: 0,
+            stream_id: thread_stream_id(THREAD),
+            event,
+        }
+    }
+
+    fn text_delta(
+        turn_id: &str,
+        delta_seq: u64,
+        segment_id: Option<&str>,
+        text: &str,
+    ) -> EventEnvelope {
+        envelope(ServerEvent::TextDelta {
+            thread_id: THREAD.to_owned(),
+            turn_id: turn_id.to_owned(),
+            delta_seq,
+            text: text.to_owned(),
+            segment_id: segment_id.map(str::to_owned),
+        })
+    }
+
+    fn reasoning_delta(
+        turn_id: &str,
+        delta_seq: u64,
+        segment_id: Option<&str>,
+        text: &str,
+    ) -> EventEnvelope {
+        envelope(ServerEvent::ReasoningDelta {
+            thread_id: THREAD.to_owned(),
+            turn_id: turn_id.to_owned(),
+            delta_seq,
+            text: text.to_owned(),
+            segment_id: segment_id.map(str::to_owned),
+        })
+    }
+
+    fn tool_progress() -> EventEnvelope {
+        envelope(ServerEvent::ToolProgress {
+            thread_id: THREAD.to_owned(),
+            turn_id: "turn-1".to_owned(),
+            progress: ToolCallProgress::default(),
+        })
+    }
+
+    fn interrupted(turn_id: &str) -> EventEnvelope {
+        envelope(ServerEvent::TurnInterrupted {
+            thread_id: THREAD.to_owned(),
+            turn_id: turn_id.to_owned(),
+        })
+    }
+
+    async fn collect_forwarded(
+        delta_coalesce_ms: u64,
+        capacity: usize,
+        envelopes: Vec<EventEnvelope>,
+        hot: Option<braid_protocol::rpc::TurnHotSnapshot>,
+        expected: usize,
+    ) -> Vec<Value> {
+        let (tx, rx) = broadcast::channel(capacity.max(1));
+        for envelope in envelopes {
+            tx.send(envelope).expect("broadcast envelope");
+        }
+        let subscription = Subscription {
+            thread_id: THREAD.to_owned(),
+            rx,
+            committed_seq: 0,
+            hot,
+            approvals: Vec::new(),
+            replay: Vec::new(),
+            replay_truncated: false,
+        };
+        let (out, mut out_rx) = mpsc::channel(64);
+        let handle = spawn_forwarder(
+            out,
+            subscription,
+            THREAD.to_owned(),
+            Arc::new(AsyncMutex::new(())),
+            delta_coalesce_ms,
+        );
+        let mut frames = Vec::new();
+        for _ in 0..expected {
+            let frame = tokio::time::timeout(Duration::from_secs(2), out_rx.recv())
+                .await
+                .expect("forwarder should emit a frame")
+                .expect("outbound channel should stay open");
+            frames.push(serde_json::from_str::<Value>(&frame).expect("JSON frame"));
+        }
+        assert!(
+            tokio::time::timeout(Duration::from_millis(80), out_rx.recv())
+                .await
+                .is_err(),
+            "forwarder emitted an unexpected extra frame"
+        );
+        handle.abort();
+        let _ = tx;
+        frames
+    }
+
+    fn event_type(frame: &Value) -> &str {
+        frame["event"]["type"].as_str().unwrap_or_default()
+    }
+
+    #[tokio::test]
+    async fn delta_coalescing_preserves_order_and_flushes_every_boundary() {
+        let envelopes = vec![
+            text_delta("turn-1", 1, Some("seg-a"), "Hel"),
+            text_delta("turn-1", 2, Some("seg-a"), "lo"),
+            reasoning_delta("turn-1", 3, Some("seg-a"), "think"),
+            text_delta("turn-1", 4, Some("seg-a"), " tail"),
+            text_delta("turn-1", 5, Some("seg-b"), "other"),
+            text_delta("turn-2", 6, Some("seg-b"), "turn2"),
+            tool_progress(),
+            text_delta("turn-2", 7, Some("seg-b"), "ab"),
+            text_delta("turn-2", 8, Some("seg-b"), "cd"),
+            interrupted("turn-2"),
+        ];
+        let frames = collect_forwarded(10, 32, envelopes, None, 8).await;
+
+        assert_eq!(event_type(&frames[0]), "text_delta");
+        assert_eq!(frames[0]["event"]["text"], json!("Hello"));
+        assert_eq!(frames[0]["event"]["delta_seq"], json!(2));
+
+        assert_eq!(event_type(&frames[1]), "reasoning_delta");
+        assert_eq!(frames[1]["event"]["text"], json!("think"));
+        assert_eq!(frames[1]["event"]["delta_seq"], json!(3));
+
+        assert_eq!(event_type(&frames[2]), "text_delta");
+        assert_eq!(frames[2]["event"]["segment_id"], json!("seg-a"));
+        assert_eq!(frames[2]["event"]["text"], json!(" tail"));
+        assert_eq!(frames[2]["event"]["delta_seq"], json!(4));
+
+        assert_eq!(event_type(&frames[3]), "text_delta");
+        assert_eq!(frames[3]["event"]["segment_id"], json!("seg-b"));
+        assert_eq!(frames[3]["event"]["text"], json!("other"));
+        assert_eq!(frames[3]["event"]["delta_seq"], json!(5));
+
+        assert_eq!(event_type(&frames[4]), "text_delta");
+        assert_eq!(frames[4]["event"]["turn_id"], json!("turn-2"));
+        assert_eq!(frames[4]["event"]["text"], json!("turn2"));
+        assert_eq!(frames[4]["event"]["delta_seq"], json!(6));
+
+        assert_eq!(event_type(&frames[5]), "tool_progress");
+
+        assert_eq!(event_type(&frames[6]), "text_delta");
+        assert_eq!(frames[6]["event"]["text"], json!("abcd"));
+        assert_eq!(frames[6]["event"]["delta_seq"], json!(8));
+
+        assert_eq!(event_type(&frames[7]), "turn_interrupted");
+        assert_eq!(frames[7]["event"]["turn_id"], json!("turn-2"));
+    }
+
+    #[tokio::test]
+    async fn zero_coalesce_window_keeps_every_delta_frame() {
+        let envelopes = vec![
+            text_delta("turn-1", 1, Some("seg-a"), "a"),
+            text_delta("turn-1", 2, Some("seg-a"), "b"),
+        ];
+        let frames = collect_forwarded(0, 8, envelopes, None, 2).await;
+        assert_eq!(event_type(&frames[0]), "text_delta");
+        assert_eq!(frames[0]["event"]["text"], json!("a"));
+        assert_eq!(frames[0]["event"]["delta_seq"], json!(1));
+        assert_eq!(event_type(&frames[1]), "text_delta");
+        assert_eq!(frames[1]["event"]["text"], json!("b"));
+        assert_eq!(frames[1]["event"]["delta_seq"], json!(2));
+    }
+
+    #[tokio::test]
+    async fn reconnect_filtering_runs_before_delta_coalescing() {
+        let hot = braid_protocol::rpc::TurnHotSnapshot {
+            turn_id: "turn-1".to_owned(),
+            delta_seq: 2,
+            ..Default::default()
+        };
+        let envelopes = vec![
+            text_delta("turn-1", 1, Some("seg-a"), "a"),
+            text_delta("turn-1", 2, Some("seg-a"), "b"),
+            text_delta("turn-1", 3, Some("seg-a"), "c"),
+            text_delta("turn-1", 4, Some("seg-a"), "d"),
+        ];
+        let frames = collect_forwarded(10, 16, envelopes, Some(hot), 1).await;
+        assert_eq!(event_type(&frames[0]), "text_delta");
+        assert_eq!(frames[0]["event"]["text"], json!("cd"));
+        assert_eq!(frames[0]["event"]["delta_seq"], json!(4));
+    }
+
+    #[tokio::test]
+    async fn lagged_subscription_emits_resync_before_coalesced_frames() {
+        let envelopes = (1..=4)
+            .map(|seq| text_delta("turn-1", seq, Some("seg-a"), &format!("{seq}")))
+            .collect();
+        let frames = collect_forwarded(10, 2, envelopes, None, 2).await;
+        assert_eq!(event_type(&frames[0]), "thread_resync_required");
+        assert_eq!(event_type(&frames[1]), "text_delta");
+        assert_eq!(frames[1]["event"]["text"], json!("34"));
+        assert_eq!(frames[1]["event"]["delta_seq"], json!(4));
+    }
+
+    #[tokio::test]
+    async fn hundred_fake_subprotocols_reject_before_any_verify_attempt() {
+        let mut protocols = vec![WS_SUBPROTOCOL.to_owned(), auth_token_for_test()];
+        protocols.extend((0..100).map(|index| format!("auth.fake{index}")));
+        let attempts = AtomicUsize::new(0);
+        let result = authenticate_protocols(&protocols, |_token| {
+            let attempts = &attempts;
+            async move {
+                attempts.fetch_add(1, Ordering::SeqCst);
+                false
+            }
+        })
+        .await;
+        assert_eq!(result.err(), Some(StatusCode::UNAUTHORIZED));
+        let attempts = attempts.load(Ordering::SeqCst);
+        assert!(
+            attempts <= 1,
+            "expected at most one verify attempt: {attempts}"
+        );
+    }
+
+    fn auth_token_for_test() -> String {
+        format!("auth.{}", "0".repeat(64))
+    }
+
+    #[tokio::test]
+    async fn protocol_verification_stops_at_first_valid_auth_token() {
+        let protocols = vec![
+            WS_SUBPROTOCOL.to_owned(),
+            "auth.bad".to_owned(),
+            "auth.good".to_owned(),
+            "auth.later".to_owned(),
+        ];
+        let attempts = AtomicUsize::new(0);
+        let result = authenticate_protocols(&protocols, |token| {
+            let attempts = &attempts;
+            async move {
+                attempts.fetch_add(1, Ordering::SeqCst);
+                token == "good"
+            }
+        })
+        .await
+        .expect("protocol header within cap");
+        assert!(result.0, "braid.v1 must be detected");
+        assert!(result.1, "the valid auth token must authenticate");
+        assert_eq!(
+            attempts.load(Ordering::SeqCst),
+            2,
+            "verification must stop once the first valid token succeeds"
+        );
+    }
+
+    #[test]
+    fn subprotocol_count_is_capped_at_eight() {
+        let eight = vec!["x".to_owned(); MAX_WS_SUBPROTOCOLS];
+        assert!(select_protocols(&eight).is_ok());
+        let nine = vec!["x".to_owned(); MAX_WS_SUBPROTOCOLS + 1];
+        assert_eq!(
+            select_protocols(&nine).err(),
+            Some(StatusCode::UNAUTHORIZED)
+        );
+    }
+
+    #[test]
+    fn raw_subprotocol_header_counts_repeated_tokens() {
+        let mut headers = HeaderMap::new();
+        let repeated = std::iter::once("braid.v1")
+            .chain(vec!["auth.fake"; 100])
+            .collect::<Vec<_>>()
+            .join(", ");
+        headers.insert(
+            header::SEC_WEBSOCKET_PROTOCOL,
+            HeaderValue::from_str(&repeated).expect("header value"),
+        );
+        assert_eq!(requested_subprotocol_count(&headers), 101);
+    }
+
+    #[test]
+    fn origin_failure_throttle_blocks_after_limit_and_resets() {
+        let mut throttle = OriginFailureThrottle::default();
+        let key = "origin".to_owned();
+        let now = 1_000;
+        for _ in 0..ORIGIN_FAILURE_LIMIT {
+            assert!(!throttle.blocked(&key, now));
+            throttle.record_failure(key.clone(), now);
+        }
+        assert!(throttle.blocked(&key, now));
+        assert!(throttle.blocked(&key, now + ORIGIN_COOLDOWN_BASE_MS - 1));
+        assert!(!throttle.blocked(&key, now + ORIGIN_COOLDOWN_BASE_MS));
+        throttle.reset(&key);
+        assert!(!throttle.blocked(&key, now));
+    }
 }

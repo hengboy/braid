@@ -1,14 +1,25 @@
 //! Router assembly, middleware stack, listener lifecycle and the shared HTTP error shape.
+//!
+//! Static Web HTML responses carry a strict Content-Security-Policy whose `connect-src` lists
+//! only this listener and the enabled peer hosts registered with it. The Tauri desktop shell keeps
+//! its own static CSP in `src-tauri/tauri.conf.json` because its webview also needs the IPC
+//! schemes and arbitrary allowed origins; tightening that file requires updating
+//! `ipc_and_embedded_host_tests.rs`, so it stays a recorded trade-off rather than a per-listener
+//! policy.
 
+use std::collections::HashMap;
 use std::net::SocketAddr;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex as StdMutex};
+use std::time::Instant;
 
+use axum::Extension;
 use axum::Router;
-use axum::extract::{DefaultBodyLimit, State};
-use axum::http::{StatusCode, Uri, header};
+use axum::extract::{DefaultBodyLimit, Request, State};
+use axum::http::{HeaderValue, StatusCode, Uri, header};
 use axum::middleware;
 use axum::response::{IntoResponse, Response};
 use axum::routing::{any, delete, get, patch, post};
+use braid_core::auth::AuthContext;
 use braid_core::error::CoreError;
 use braid_core::fs_sandbox::FsSandboxError;
 use braid_protocol::error::ErrorCode;
@@ -139,6 +150,117 @@ impl From<FsSandboxError> for ApiError {
 impl IntoResponse for ApiError {
     fn into_response(self) -> Response {
         (self.status, axum::Json(self.body)).into_response()
+    }
+}
+
+/// Expensive read endpoint a token's rate-limit budget applies to.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub(crate) enum RateLimitClass {
+    /// Sandboxed directory browsing.
+    FsList,
+    /// Workspace or project file search.
+    FileSearch,
+    /// Paginated Git diff.
+    Diff,
+    /// Provider-backed commit-message drafting.
+    CommitMessage,
+    /// Workspace or project file preview.
+    FilePreview,
+}
+
+impl RateLimitClass {
+    /// Bucket label used in the refusal message and the limiter key.
+    fn label(self) -> &'static str {
+        match self {
+            Self::FsList => "fs/list",
+            Self::FileSearch => "files/search",
+            Self::Diff => "diff",
+            Self::CommitMessage => "commit-message",
+            Self::FilePreview => "file preview",
+        }
+    }
+
+    /// Burst size one token may spend before requests are refused.
+    fn capacity(self) -> f64 {
+        match self {
+            Self::FsList => 30.0,
+            Self::FileSearch => 30.0,
+            Self::Diff => 30.0,
+            Self::CommitMessage => 10.0,
+            Self::FilePreview => 60.0,
+        }
+    }
+
+    /// Sustained request rate one token refills per second.
+    fn refill_per_second(self) -> f64 {
+        match self {
+            Self::FsList => 5.0,
+            Self::FileSearch => 2.0,
+            Self::Diff => 2.0,
+            Self::CommitMessage => 0.25,
+            Self::FilePreview => 10.0,
+        }
+    }
+}
+
+/// One token's remaining burst budget for one endpoint class.
+struct TokenBucket {
+    /// Fractional tokens currently available; one request spends one token.
+    available: f64,
+    /// Time the bucket was last refilled.
+    last_refill: Instant,
+}
+
+/// Per-token token-bucket limiter for the expensive read endpoints.
+///
+/// Each authenticated token (or the ephemeral local device) owns an independent bucket per
+/// endpoint class, so a client that hammers one surface cannot exhaust another's budget or slow
+/// down a different device. Refill happens lazily when a request arrives.
+pub(crate) struct RateLimiter {
+    buckets: StdMutex<HashMap<(RateLimitClass, String), TokenBucket>>,
+}
+
+impl RateLimiter {
+    /// Build an empty limiter; buckets are created on first use.
+    pub(crate) fn new() -> Self {
+        Self {
+            buckets: StdMutex::new(HashMap::new()),
+        }
+    }
+
+    /// Spend one token from `context`'s bucket for `class`.
+    pub(crate) fn check(
+        &self,
+        class: RateLimitClass,
+        context: &AuthContext,
+    ) -> Result<(), CoreError> {
+        let owner = context
+            .token_id
+            .clone()
+            .unwrap_or_else(|| format!("device:{}", context.device_name));
+        let key = (class, owner);
+        let now = Instant::now();
+        let mut buckets = self
+            .buckets
+            .lock()
+            .unwrap_or_else(|poison| poison.into_inner());
+        let bucket = buckets.entry(key).or_insert_with(|| TokenBucket {
+            available: class.capacity(),
+            last_refill: now,
+        });
+        let elapsed = now.saturating_duration_since(bucket.last_refill);
+        bucket.available = (bucket.available + elapsed.as_secs_f64() * class.refill_per_second())
+            .min(class.capacity());
+        bucket.last_refill = now;
+        if bucket.available >= 1.0 {
+            bucket.available -= 1.0;
+            Ok(())
+        } else {
+            Err(CoreError::RateLimited(format!(
+                "too many requests to {}; retry shortly",
+                class.label()
+            )))
+        }
     }
 }
 
@@ -292,6 +414,7 @@ pub fn build_router(state: Arc<ServerState>) -> Router {
         .nest("/api", public.merge(protected))
         .layer(DefaultBodyLimit::max(MAX_BODY_BYTES));
 
+    let rate_limiter = Arc::new(RateLimiter::new());
     let mut router = limited
         .merge(Router::new().nest("/api", uploads))
         .route("/ws/rpc", get(ws_rpc::handler))
@@ -327,9 +450,112 @@ pub fn build_router(state: Arc<ServerState>) -> Router {
     }
 
     router
+        .layer(Extension(rate_limiter))
+        .layer(middleware::from_fn_with_state(
+            state.clone(),
+            static_security_headers,
+        ))
         .layer(CompressionLayer::new())
         .layer(cors_layer(state.clone()))
         .layer(TraceLayer::new_for_http())
+}
+
+/// Whether `path` is served by the static web fallback rather than the API or WebSocket surface.
+fn is_static_path(path: &str) -> bool {
+    !(path == "/api" || path.starts_with("/api/") || path == "/ws" || path.starts_with("/ws/"))
+}
+
+/// Attach the strict static-web Content-Security-Policy to every hosted HTML response.
+///
+/// Only static HTML documents need the policy: file previews keep their own `sandbox` CSP and API
+/// responses are not documents. The header is built per response so a newly registered or disabled
+/// peer is reflected without rebuilding the router.
+async fn static_security_headers(
+    State(state): State<Arc<ServerState>>,
+    request: Request,
+    next: middleware::Next,
+) -> Response {
+    let static_request = is_static_path(request.uri().path());
+    let response = next.run(request).await;
+    if !static_request {
+        return response;
+    }
+    let is_html = response
+        .headers()
+        .get(header::CONTENT_TYPE)
+        .and_then(|value| value.to_str().ok())
+        .is_some_and(|value| value.to_ascii_lowercase().starts_with("text/html"));
+    if !is_html {
+        return response;
+    }
+    let mut response = response;
+    if let Ok(value) = HeaderValue::from_str(&static_content_security_policy(&state).await) {
+        response
+            .headers_mut()
+            .insert(header::CONTENT_SECURITY_POLICY, value);
+    }
+    response
+}
+
+/// Build the Content-Security-Policy for one static HTML response.
+///
+/// `connect-src` stays same-origin plus the HTTP and WebSocket origins of every enabled peer host
+/// registered with this listener, so the workbench can reach federated hosts without a wildcard.
+async fn static_content_security_policy(state: &ServerState) -> String {
+    let mut connect_sources = vec!["'self'".to_owned()];
+    if let Some(registry) = state.host_registry.as_ref() {
+        match registry.list().await {
+            Ok(hosts) => {
+                for host in hosts.into_iter().filter(|host| host.enabled) {
+                    if let Some((http_origin, ws_origin)) = peer_csp_origins(&host.base_url)
+                        && !connect_sources.contains(&http_origin)
+                    {
+                        connect_sources.push(http_origin);
+                        if !connect_sources.contains(&ws_origin) {
+                            connect_sources.push(ws_origin);
+                        }
+                    }
+                }
+            }
+            Err(error) => {
+                tracing::warn!(%error, "peer hosts could not be listed for the static CSP");
+            }
+        }
+    }
+    format!(
+        "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; \
+         img-src 'self' data: blob:; font-src 'self' data:; connect-src {}; \
+         object-src 'none'; base-uri 'self'; form-action 'self'; frame-ancestors 'none'",
+        connect_sources.join(" ")
+    )
+}
+
+/// Derive the CSP source expressions for one validated peer base URL.
+///
+/// Returns the HTTP origin and its matching WebSocket origin so browser fetches and the peer RPC
+/// socket are both allowed. A value with injection characters or a non-http scheme is skipped.
+fn peer_csp_origins(base_url: &str) -> Option<(String, String)> {
+    let (scheme, rest) = base_url.split_once("://")?;
+    let authority = rest.split('/').next()?;
+    if authority.is_empty()
+        || authority.contains('@')
+        || authority.chars().any(|character| {
+            character.is_control() || character.is_whitespace() || character == ';'
+        })
+    {
+        return None;
+    }
+    let (http_scheme, ws_scheme) = if scheme.eq_ignore_ascii_case("http") {
+        ("http", "ws")
+    } else if scheme.eq_ignore_ascii_case("https") {
+        ("https", "wss")
+    } else {
+        return None;
+    };
+    Some((
+        format!("{http_scheme}://{authority}"),
+        format!("{ws_scheme}://{authority}"),
+    ))
 }
 
 /// Terminal handler for an unmatched API or WebSocket path under the static fallback router.
@@ -627,4 +853,73 @@ fn cors_layer(state: Arc<ServerState>) -> CorsLayer {
                 .ok()
                 .is_some_and(|origin| origin_accepted(&state, &parts.headers, origin))
         }))
+}
+
+#[cfg(test)]
+mod rate_limit_and_csp_tests {
+    use super::*;
+
+    fn context(token_id: Option<&str>) -> AuthContext {
+        AuthContext {
+            token_id: token_id.map(str::to_owned),
+            device_name: "test-device".to_owned(),
+        }
+    }
+
+    #[test]
+    fn token_bucket_exhausts_per_token_and_per_endpoint_class() {
+        let limiter = RateLimiter::new();
+        let first = context(Some("token-a"));
+        let second = context(Some("token-b"));
+        let burst = RateLimitClass::FsList.capacity() as usize;
+
+        for attempt in 0..burst {
+            assert!(
+                limiter.check(RateLimitClass::FsList, &first).is_ok(),
+                "request {attempt} inside the burst must pass"
+            );
+        }
+        assert!(
+            matches!(
+                limiter.check(RateLimitClass::FsList, &first),
+                Err(CoreError::RateLimited(_))
+            ),
+            "the request past the burst must be rate limited"
+        );
+        assert!(
+            limiter.check(RateLimitClass::FsList, &second).is_ok(),
+            "another token must have its own bucket"
+        );
+        assert!(
+            limiter.check(RateLimitClass::FilePreview, &first).is_ok(),
+            "another endpoint class must have its own bucket"
+        );
+        assert!(
+            limiter
+                .check(RateLimitClass::CommitMessage, &context(None))
+                .is_ok(),
+            "the ephemeral local device still gets a bucket"
+        );
+    }
+
+    #[test]
+    fn peer_csp_origins_pairs_http_and_ws_and_rejects_unsafe_values() {
+        assert_eq!(
+            peer_csp_origins("https://peer.example:8443/api"),
+            Some((
+                "https://peer.example:8443".to_owned(),
+                "wss://peer.example:8443".to_owned()
+            ))
+        );
+        assert_eq!(
+            peer_csp_origins("http://127.0.0.1:9301/"),
+            Some((
+                "http://127.0.0.1:9301".to_owned(),
+                "ws://127.0.0.1:9301".to_owned()
+            ))
+        );
+        assert_eq!(peer_csp_origins("ftp://peer.example"), None);
+        assert_eq!(peer_csp_origins("https://peer.example;script-src *"), None);
+        assert_eq!(peer_csp_origins("https://user@peer.example"), None);
+    }
 }

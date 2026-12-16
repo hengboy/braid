@@ -183,6 +183,7 @@ async fn run_serve(args: ServeArgs, data_dir: PathBuf) -> Result<()> {
         } else {
             HostKind::RemoteHeadless
         },
+        ws_delta_coalesce_ms: braid_server::config::DEFAULT_WS_DELTA_COALESCE_MS,
     };
     listener.validate().context("refusing to bind")?;
 
@@ -242,6 +243,7 @@ async fn run_serve(args: ServeArgs, data_dir: PathBuf) -> Result<()> {
             trust_store_path,
             max_attachment_bytes: config.max_attachment_bytes,
             host_registry,
+            pairing_allowed_hosts: config.pairing_allowed_hosts.clone(),
             allowed_project_roots: config.allowed_project_roots.clone(),
             default_projects_dir: config.projects_directory.clone(),
             data_dir: data_dir.clone(),

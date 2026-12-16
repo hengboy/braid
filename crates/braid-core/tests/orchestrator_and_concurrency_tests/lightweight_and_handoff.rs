@@ -740,10 +740,6 @@ async fn queued_provider_switch_injects_handoff_into_queued_turn() {
         "the codex turn must be active before the provider switch"
     );
 
-    let summary = "Portable handoff: queued switch keeps prior work";
-    rig.codex.queue_lightweight(Ok(summary.to_owned()));
-    rig.claude.queue_lightweight(Ok(summary.to_owned()));
-
     let switched = rig
         .send(
             "queued-handoff-switch",
@@ -757,20 +753,15 @@ async fn queued_provider_switch_injects_handoff_into_queued_turn() {
         .as_str()
         .expect("queued turn id")
         .to_owned();
-    let claude_probe = rig.claude.clone();
-    assert!(
-        wait_until(move || {
-            let claude = claude_probe.clone();
-            async move {
-                claude
-                    .lightweight_requests()
-                    .iter()
-                    .any(|request| request.kind == LightweightKind::HandoffSummary)
-            }
-        })
-        .await,
-        "the cross-provider switch must prepare a handoff summary"
-    );
+    for provider in [&rig.codex, &rig.claude] {
+        assert!(
+            !provider
+                .lightweight_requests()
+                .iter()
+                .any(|request| request.kind == LightweightKind::HandoffSummary),
+            "the queued path must use a deterministic local handoff without waiting on a fast model"
+        );
+    }
 
     rig.codex.release_start();
     let active_done = active_id.clone();
@@ -808,8 +799,24 @@ async fn queued_provider_switch_injects_handoff_into_queued_turn() {
         .find(|context| context.turn_id == queued_id)
         .expect("queued turn context");
     assert!(
-        queued_context.user_message.text.contains(summary),
-        "the prepared handoff must reach the queued turn's provider context"
+        queued_context
+            .user_message
+            .text
+            .contains("Portable handoff")
+            && queued_context
+                .user_message
+                .text
+                .contains("Previous provider: codex")
+            && queued_context
+                .user_message
+                .text
+                .contains("Next provider: claude")
+            && queued_context
+                .user_message
+                .text
+                .contains("first handoff turn"),
+        "the deterministic local handoff must reach the queued turn's provider context: {}",
+        queued_context.user_message.text
     );
 
     let activity_turn = queued_id.clone();
@@ -830,5 +837,11 @@ async fn queued_provider_switch_injects_handoff_into_queued_turn() {
         .await,
         "a handoff activity must be committed for the queued turn"
     );
+    let activity = handoff_activities(&rig.storage, &rig.tid)
+        .await
+        .into_iter()
+        .find(|activity| activity.turn_id.as_deref() == Some(queued_id.as_str()))
+        .expect("queued handoff card");
+    assert_eq!(activity.payload["source"], "local_fallback");
     rig.handle.shutdown().await;
 }

@@ -8,7 +8,9 @@
 
 use std::collections::HashMap;
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
+use std::time::Duration;
 
 use braid_protocol::domain::{
     Approval, ApprovalDecision, ApprovalKind, ApprovalOutcome, ApprovalRequest, ApprovalStatus,
@@ -17,24 +19,27 @@ use braid_protocol::domain::{
 use braid_protocol::rpc::EventEnvelope;
 use serde_json::Value;
 use sqlx::{AssertSqlSafe, Row, Sqlite};
-use tokio::sync::{Mutex as AsyncMutex, mpsc};
-use tokio::task::JoinHandle;
+use tokio::sync::{Mutex as AsyncMutex, Semaphore, mpsc, oneshot, watch};
+use tokio::task::{JoinHandle, JoinSet};
 
 use crate::blob_store::BlobStore;
 use crate::error::CoreError;
 use crate::ports::{
     AdapterError, NEW_SESSION_STEPS_INSTRUCTION, NormalizedAgentEvent, ProviderAdapter,
-    ProviderRegistry, SteerAck, SteerInput, TurnContext, UserInputAnswers,
+    ProviderRegistry, SteerAck, SteerInput, TurnContext, TurnHandle, UserInputAnswers,
 };
-use crate::runtime::RuntimeSink;
 use crate::runtime::approval_router::ApprovalRouter;
 use crate::runtime::event_bus::{EventBus, thread_stream_id};
+use crate::runtime::handoff;
 use crate::runtime::hot_buffer::{ActiveTurnBuffer, HotBufferLimits};
 use crate::runtime::subagents;
+use crate::runtime::{HandoffPlan, RuntimeSink, SettledHandoff, parse_turn_status};
 use crate::storage::{Storage, THREAD_COLUMNS, thread_from_row};
 
 /// Depth of the channel between an adapter and its forwarding task.
 const EVENT_CHANNEL_DEPTH: usize = 1024;
+/// Depth of the per-turn worker operation channel.
+const OP_CHANNEL_DEPTH: usize = 64;
 
 /// Counts produced by startup reconciliation.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -47,10 +52,119 @@ pub struct ReconcileReport {
     pub queued_preserved: usize,
 }
 
+/// High-priority cancellation signal of one turn worker.
+#[derive(Clone)]
+pub(crate) struct CancelToken {
+    sender: watch::Sender<bool>,
+}
+
+impl CancelToken {
+    fn new() -> Self {
+        let (sender, _) = watch::channel(false);
+        Self { sender }
+    }
+
+    fn cancel(&self) {
+        let _ = self.sender.send(true);
+    }
+
+    fn is_cancelled(&self) -> bool {
+        *self.sender.borrow()
+    }
+
+    async fn cancelled(&self) {
+        let mut rx = self.sender.subscribe();
+        if *rx.borrow() {
+            return;
+        }
+        while rx.changed().await.is_ok() {
+            if *rx.borrow() {
+                return;
+            }
+        }
+    }
+}
+
+/// Payload that starts one provider turn inside its worker.
+struct StartTurn {
+    thread: Thread,
+    turn: Turn,
+    cwd: PathBuf,
+    handoff: Option<HandoffPlan>,
+    host_restart_continuation: bool,
+}
+
+/// Owned parameters of one dispatched turn worker.
+pub(crate) struct WorkerLaunch {
+    pub(crate) generation: u64,
+    pub(crate) thread: Thread,
+    pub(crate) turn: Turn,
+    pub(crate) cwd: PathBuf,
+    pub(crate) handoff: Option<HandoffPlan>,
+    pub(crate) host_restart_continuation: bool,
+    pub(crate) start_semaphore: Option<Arc<Semaphore>>,
+}
+
+/// Shared cancellation/lifecycle state carried through one worker task.
+struct WorkerContext {
+    generation: u64,
+    turn_id: String,
+    token: CancelToken,
+    cleanup_started: Arc<AtomicBool>,
+    start_semaphore: Option<Arc<Semaphore>>,
+}
+
+/// One ordered operation executed by a turn worker off the serial actor.
+enum AdapterOp {
+    Start(Box<StartTurn>),
+    Steer(SteerInput),
+    RespondApproval {
+        request_id: String,
+        kind: ApprovalKind,
+        decision: ApprovalDecision,
+    },
+    RespondUserInput {
+        request_id: String,
+        kind: ApprovalKind,
+        answers: UserInputAnswers,
+    },
+}
+
+/// The per-turn worker handle that owns preemptive cancellation and its operation queue.
+struct TurnWorkerHandle {
+    generation: u64,
+    cancel: CancelToken,
+    cancel_cleanup_started: Arc<AtomicBool>,
+    op_tx: mpsc::Sender<AdapterOp>,
+    done: watch::Receiver<bool>,
+}
+
+/// A provider turn whose worker has registered its live adapter handle.
 struct ActiveRun {
-    handle: crate::ports::TurnHandle,
+    worker: TurnWorkerHandle,
+    handle: TurnHandle,
     adapter: Arc<dyn ProviderAdapter>,
     forwarder: Option<JoinHandle<()>>,
+}
+
+/// One slot per turn: a starting placeholder or an active supervised run.
+enum RunSlot {
+    Starting(TurnWorkerHandle),
+    Active(ActiveRun),
+}
+
+impl RunSlot {
+    fn worker(&self) -> &TurnWorkerHandle {
+        match self {
+            Self::Starting(worker) => worker,
+            Self::Active(run) => &run.worker,
+        }
+    }
+}
+
+struct SupervisorState {
+    slots: HashMap<String, RunSlot>,
+    shutdown: bool,
 }
 
 /// One field of the structured question recorded on an approval request.
@@ -172,7 +286,11 @@ pub struct ActiveRunSupervisor {
     router: Arc<ApprovalRouter>,
     sink: Arc<dyn RuntimeSink>,
     limits: HotBufferLimits,
-    runs: Arc<Mutex<HashMap<String, ActiveRun>>>,
+    state: Arc<Mutex<SupervisorState>>,
+    next_generation: AtomicU64,
+    shutting_down: AtomicBool,
+    /// Optional capacity limit for exclusive provider subprocesses; shared-server adapters skip it.
+    process_slots: Mutex<Option<Arc<Semaphore>>>,
 }
 
 impl ActiveRunSupervisor {
@@ -194,8 +312,20 @@ impl ActiveRunSupervisor {
             router,
             sink,
             limits,
-            runs: Arc::new(Mutex::new(HashMap::new())),
+            state: Arc::new(Mutex::new(SupervisorState {
+                slots: HashMap::new(),
+                shutdown: false,
+            })),
+            next_generation: AtomicU64::new(1),
+            shutting_down: AtomicBool::new(false),
+            process_slots: Mutex::new(None),
         })
+    }
+
+    /// Bound how many exclusive provider subprocesses may run at once; `0` means unlimited.
+    pub fn set_max_provider_processes(&self, max: usize) {
+        let slots = (max > 0).then(|| Arc::new(Semaphore::new(max)));
+        *lock(&self.process_slots) = slots;
     }
 
     /// Storage this supervisor persists through.
@@ -203,73 +333,258 @@ impl ActiveRunSupervisor {
         &self.storage
     }
 
-    /// Start the provider turn described by `turn` and forward its events to the sink.
+    /// Allocate a unique generation identifying one dispatch attempt of a turn.
+    pub fn allocate_generation(&self) -> u64 {
+        self.next_generation.fetch_add(1, Ordering::Relaxed)
+    }
+
+    /// Reserve a starting slot and spawn the turn worker without awaiting provider I/O.
+    pub(crate) fn start_worker(self: &Arc<Self>, launch: WorkerLaunch) -> Result<(), CoreError> {
+        let WorkerLaunch {
+            generation,
+            thread,
+            turn,
+            cwd,
+            handoff,
+            host_restart_continuation,
+            start_semaphore,
+        } = launch;
+        let (op_tx, op_rx) = mpsc::channel(OP_CHANNEL_DEPTH);
+        let (done_tx, done_rx) = watch::channel(false);
+        let token = CancelToken::new();
+        let cleanup = Arc::new(AtomicBool::new(false));
+        let turn_id = turn.turn_id.clone();
+        let worker = TurnWorkerHandle {
+            generation,
+            cancel: token.clone(),
+            cancel_cleanup_started: cleanup.clone(),
+            op_tx: op_tx.clone(),
+            done: done_rx,
+        };
+        if op_tx
+            .try_send(AdapterOp::Start(Box::new(StartTurn {
+                thread,
+                turn,
+                cwd,
+                handoff,
+                host_restart_continuation,
+            })))
+            .is_err()
+        {
+            return Err(CoreError::InvalidState(
+                "turn worker operation channel could not be seeded".to_owned(),
+            ));
+        }
+        {
+            let mut state = lock(&self.state);
+            if state.shutdown || self.shutting_down.load(Ordering::SeqCst) {
+                return Err(CoreError::InvalidState(
+                    "runtime is shutting down".to_owned(),
+                ));
+            }
+            state
+                .slots
+                .insert(turn_id.clone(), RunSlot::Starting(worker));
+        }
+        let supervisor = Arc::clone(self);
+        let context = WorkerContext {
+            generation,
+            turn_id,
+            token,
+            cleanup_started: cleanup,
+            start_semaphore,
+        };
+        tokio::spawn(async move {
+            supervisor.run_worker(context, op_rx, done_tx).await;
+        });
+        Ok(())
+    }
+
+    /// Start the provider turn described by `turn` without blocking the caller.
     ///
-    /// A provider that cannot be resolved or started is reported through the sink as a failed turn
-    /// so the caller has one observable failure path instead of an error that bypasses the state
-    /// machine.
+    /// Kept as an async facade for existing callers; the provider handshake runs inside a
+    /// preemptive worker task and its result reaches the actor through the sink.
     pub async fn dispatch(
-        &self,
+        self: &Arc<Self>,
         thread: &Thread,
         turn: &Turn,
         cwd: PathBuf,
         host_restart_continuation: bool,
     ) -> Result<(), CoreError> {
-        // A provider runs in the workspace directory, so a checkout that no longer exists can only
-        // produce an opaque provider failure. Report the real state before contacting it.
+        self.start_worker(WorkerLaunch {
+            generation: self.allocate_generation(),
+            thread: thread.clone(),
+            turn: turn.clone(),
+            cwd,
+            handoff: None,
+            host_restart_continuation,
+            start_semaphore: None,
+        })
+    }
+
+    /// Drive one turn worker from its queued `Start` operation to cleanup.
+    async fn run_worker(
+        self: Arc<Self>,
+        context: WorkerContext,
+        mut op_rx: mpsc::Receiver<AdapterOp>,
+        done_tx: watch::Sender<bool>,
+    ) {
+        let Some(AdapterOp::Start(start)) = op_rx.recv().await else {
+            self.remove_starting_if(&context.turn_id, context.generation);
+            let _ = done_tx.send(true);
+            return;
+        };
+        self.drive_worker(context, *start, op_rx).await;
+        let _ = done_tx.send(true);
+    }
+
+    async fn drive_worker(
+        self: Arc<Self>,
+        context: WorkerContext,
+        start: StartTurn,
+        mut op_rx: mpsc::Receiver<AdapterOp>,
+    ) {
+        let WorkerContext {
+            generation,
+            turn_id,
+            token,
+            cleanup_started,
+            start_semaphore,
+        } = context;
+        // Resume concurrency is bounded around provider handshakes; a cancelled wait releases at once.
+        let _permit = if let Some(semaphore) = start_semaphore {
+            tokio::select! {
+                biased;
+                permit = semaphore.acquire_owned() => match permit {
+                    Ok(permit) => Some(permit),
+                    Err(_) => {
+                        self.remove_starting_if(&turn_id, generation);
+                        return;
+                    }
+                },
+                _ = token.cancelled() => {
+                    self.remove_starting_if(&turn_id, generation);
+                    return;
+                }
+            }
+        } else {
+            None
+        };
+
+        let StartTurn {
+            thread,
+            turn,
+            cwd,
+            handoff: handoff_plan,
+            host_restart_continuation,
+        } = start;
+        let thread_id = thread.thread_id.clone();
         if !cwd.is_dir() {
             self.report_failure(
-                &turn.turn_id,
+                &turn_id,
                 "workspace_missing",
                 format!("workspace directory does not exist: {}", cwd.display()),
             )
             .await;
-            return Ok(());
+            self.remove_starting_if(&turn_id, generation);
+            return;
         }
         let Some(adapter) = self.providers.get(&turn.provider) else {
             self.report_failure(
-                &turn.turn_id,
+                &turn_id,
                 "provider_not_found",
                 format!("no adapter registered for provider `{}`", turn.provider),
             )
             .await;
-            return Ok(());
+            self.remove_starting_if(&turn_id, generation);
+            return;
         };
 
-        let buffer = Arc::new(AsyncMutex::new(ActiveTurnBuffer::new(
-            thread.thread_id.clone(),
-            turn.turn_id.clone(),
-            thread.last_event_seq,
-            self.blobs.clone(),
-            self.limits,
-        )));
+        // Only adapters that own one OS process per turn consume a capacity slot. OpenCode and the
+        // Claude SDK bridge share one long-lived server, so charging them here would throttle
+        // sibling turns that reuse an existing process. A cancelled wait releases immediately.
+        let exclusive_process = !matches!(adapter.provider_id(), "opencode" | "claude_sdk");
+        let process_slots = lock(&self.process_slots).clone();
+        let _process_permit = match process_slots {
+            Some(semaphore) if exclusive_process => {
+                tokio::select! {
+                    biased;
+                    permit = semaphore.acquire_owned() => match permit {
+                        Ok(permit) => Some(permit),
+                        Err(_) => {
+                            self.remove_starting_if(&turn_id, generation);
+                            return;
+                        }
+                    },
+                    _ = token.cancelled() => {
+                        self.remove_starting_if(&turn_id, generation);
+                        return;
+                    }
+                }
+            }
+            _ => None,
+        };
+
+        let mut dispatch_turn = turn.clone();
+        let mut settled_handoff: Option<SettledHandoff> = None;
+        if let Some(plan) = handoff_plan.as_ref() {
+            let generated = tokio::select! {
+                biased;
+                generated = handoff::generate_handoff(
+                    Some(adapter.as_ref()),
+                    &plan.previous_provider,
+                    &plan.next_provider,
+                    &plan.completed_turns,
+                    plan.timeout,
+                ) => generated,
+                _ = token.cancelled() => {
+                    self.remove_starting_if(&turn_id, generation);
+                    return;
+                }
+            };
+            let (summary, source) = generated;
+            dispatch_turn.user_message.text =
+                format!("{summary}\n\n{}", dispatch_turn.user_message.text);
+            settled_handoff = Some(SettledHandoff {
+                thread_id: thread_id.clone(),
+                turn_id: turn_id.clone(),
+                generation,
+                previous_provider: plan.previous_provider.clone(),
+                next_provider: plan.next_provider.clone(),
+                summary,
+                source,
+            });
+        }
 
         let resolved_attachments = match self
             .storage
-            .resolve_attachments(&thread.thread_id, &turn.user_message.attachments)
+            .resolve_attachments(&thread.thread_id, &dispatch_turn.user_message.attachments)
             .await
         {
             Ok(resolved) => resolved,
             Err(error) => {
-                self.report_failure(&turn.turn_id, "attachment_unavailable", error.to_string())
+                self.report_failure(&turn_id, "attachment_unavailable", error.to_string())
                     .await;
-                return Ok(());
+                self.remove_starting_if(&turn_id, generation);
+                return;
             }
         };
 
-        // The Steps instruction belongs only to a fresh provider session; a resumed session keeps
-        // its existing context, and a host-restart continuation of a started turn adds no system
-        // instruction beside its continuation prompt. The persisted user message stays untouched.
         let session_instructions = (thread.provider_session_id.is_none()
             && !host_restart_continuation)
             .then(|| NEW_SESSION_STEPS_INSTRUCTION.to_owned());
+        let synthetic_handle = TurnHandle {
+            thread_id: thread.thread_id.clone(),
+            turn_id: turn_id.clone(),
+            provider_session_id: thread.provider_session_id.clone(),
+        };
         let context = TurnContext {
             thread_id: thread.thread_id.clone(),
-            turn_id: turn.turn_id.clone(),
+            turn_id: turn_id.clone(),
             provider_session_id: thread.provider_session_id.clone(),
-            user_message: turn.user_message.clone(),
-            model: turn.model.clone(),
-            reasoning_effort: turn.reasoning_effort.clone(),
+            user_message: dispatch_turn.user_message.clone(),
+            model: dispatch_turn.model.clone(),
+            reasoning_effort: dispatch_turn.reasoning_effort.clone(),
             permission_mode: thread.permission_mode,
             interaction_mode: thread.interaction_mode,
             cwd,
@@ -278,70 +593,155 @@ impl ActiveRunSupervisor {
             session_instructions,
         };
         let (events, mut received) = mpsc::channel(EVENT_CHANNEL_DEPTH);
-        let handle = match adapter.start_turn(context, events).await {
+        // Poll the provider start first when both it and a preexisting cancel are ready, so a fast
+        // adapter that synchronously returns a handle still gets its session closed on shutdown; a
+        // pending slow start is preempted immediately by the cancel branch.
+        let start_result = tokio::select! {
+            biased;
+            result = adapter.start_turn(context, events) => result,
+            _ = token.cancelled() => {
+                if !cleanup_started.swap(true, Ordering::SeqCst)
+                    && let Err(error) = adapter.cancel(&synthetic_handle).await
+                {
+                    tracing::warn!(%turn_id, %error, "cancelling a preempted provider start failed");
+                }
+                self.remove_starting_if(&turn_id, generation);
+                return;
+            }
+        };
+        let handle = match start_result {
             Ok(handle) => handle,
             Err(error) => {
-                self.report_failure(&turn.turn_id, "start_failed", error.to_string())
-                    .await;
-                return Ok(());
+                if !token.is_cancelled() {
+                    self.report_failure(&turn_id, "start_failed", error.to_string())
+                        .await;
+                }
+                self.remove_starting_if(&turn_id, generation);
+                return;
             }
         };
 
-        let turn_id = turn.turn_id.clone();
-        let thread_id = thread.thread_id.clone();
-        lock(&self.runs).insert(
-            turn_id.clone(),
-            ActiveRun {
-                handle: handle.clone(),
-                adapter: adapter.clone(),
-                forwarder: None,
-            },
-        );
-
-        // The actor normally awaits this dispatch, so a `TurnCancel` cannot interleave with
-        // `adapter.start_turn`. A detached startup resume can: its cancel commits while no
-        // supervised run exists yet, `supervisor.cancel` silently no-ops, and the run is inserted
-        // afterwards. The run is inserted before this re-read, so a cancel committed before the
-        // read is caught here, while one committed after it necessarily observes the inserted run
-        // and cancels through the normal path. A stopped late start never registers its hot buffer,
-        // so it can neither clobber nor remove a successor turn's buffer on the same thread.
-        if let Some(persisted) = self.storage.get_turn(&turn_id).await?
-            && matches!(
-                persisted.status,
-                TurnStatus::Completed
-                    | TurnStatus::Failed
-                    | TurnStatus::Cancelled
-                    | TurnStatus::Interrupted
-            )
-        {
-            if let Some((handle, adapter)) = self.run(&turn_id)
+        let persisted = self.persisted_turn_status(&turn_id).await.unwrap_or(None);
+        let persisted_terminal = persisted.is_none_or(is_terminal_status);
+        let stale = !self.generation_current(&turn_id, generation) || token.is_cancelled();
+        let shutting_down = self.shutting_down.load(Ordering::SeqCst);
+        if persisted_terminal || stale || shutting_down {
+            if !cleanup_started.swap(true, Ordering::SeqCst)
                 && let Err(error) = adapter.cancel(&handle).await
             {
-                tracing::warn!(
-                    %turn_id,
-                    %error,
-                    "cancelling a run whose turn stopped before its provider started failed"
-                );
+                tracing::warn!(%turn_id, %error, "cancelling a stale late provider start failed");
             }
-            // No forwarder is spawned for a stopped run, so this dispatch releases the run entry it
-            // just inserted instead of leaving a supervisor entry that no task will remove.
-            lock(&self.runs).remove(&turn_id);
-            return Ok(());
+            if shutting_down && let Some(session_id) = handle.provider_session_id.as_deref() {
+                let _ = adapter.close_session(session_id).await;
+            }
+            self.remove_starting_if(&turn_id, generation);
+            return;
         }
 
-        let runs = self.runs.clone();
-        let bus = self.bus.clone();
-        let router = self.router.clone();
-        let sink = self.sink.clone();
+        let buffer = Arc::new(AsyncMutex::new(ActiveTurnBuffer::new(
+            thread.thread_id.clone(),
+            turn_id.clone(),
+            thread.last_event_seq,
+            self.blobs.clone(),
+            self.limits,
+        )));
+        let slot_outcome = {
+            let mut state = lock(&self.state);
+            let valid = !self.shutting_down.load(Ordering::SeqCst)
+                && matches!(
+                    state.slots.get(&turn_id),
+                    Some(RunSlot::Starting(worker))
+                        if worker.generation == generation && !worker.cancel.is_cancelled()
+                );
+            if !valid {
+                Err(())
+            } else {
+                match state.slots.remove(&turn_id) {
+                    Some(RunSlot::Starting(worker)) => {
+                        self.bus.register_buffer(buffer.clone());
+                        let op_tx = worker.op_tx.clone();
+                        state.slots.insert(
+                            turn_id.clone(),
+                            RunSlot::Active(ActiveRun {
+                                worker,
+                                handle: handle.clone(),
+                                adapter: adapter.clone(),
+                                forwarder: None,
+                            }),
+                        );
+                        Ok(op_tx)
+                    }
+                    _ => Err(()),
+                }
+            }
+        };
+        let worker = match slot_outcome {
+            Ok(worker) => worker,
+            Err(()) => {
+                if !cleanup_started.swap(true, Ordering::SeqCst)
+                    && let Err(error) = adapter.cancel(&handle).await
+                {
+                    tracing::warn!(%turn_id, %error, "cancelling a turn whose slot vanished failed");
+                }
+                if self.shutting_down.load(Ordering::SeqCst)
+                    && let Some(session_id) = handle.provider_session_id.as_deref()
+                {
+                    let _ = adapter.close_session(session_id).await;
+                }
+                self.remove_starting_if(&turn_id, generation);
+                return;
+            }
+        };
+
+        if let Some(handoff) = settled_handoff {
+            let accepted = self.sink.settle_handoff(handoff).await;
+            if !accepted {
+                if !cleanup_started.swap(true, Ordering::SeqCst)
+                    && let Err(error) = adapter.cancel(&handle).await
+                {
+                    tracing::warn!(%turn_id, %error, "cancelling a turn whose handoff was rejected failed");
+                }
+                if self.shutting_down.load(Ordering::SeqCst)
+                    && let Some(session_id) = handle.provider_session_id.as_deref()
+                {
+                    let _ = adapter.close_session(session_id).await;
+                }
+                self.remove_active_if(&turn_id, generation);
+                if let Some(current) = self.bus.buffer_for(&thread_id)
+                    && Arc::ptr_eq(&current, &buffer)
+                {
+                    self.bus.remove_buffer(&thread_id);
+                }
+                return;
+            }
+            if token.is_cancelled()
+                || self.shutting_down.load(Ordering::SeqCst)
+                || !self.active_generation_matches(&turn_id, generation)
+            {
+                let context = WorkerContext {
+                    generation,
+                    turn_id: turn_id.clone(),
+                    token: token.clone(),
+                    cleanup_started: cleanup_started.clone(),
+                    start_semaphore: None,
+                };
+                self.worker_exit_cleanup(&context, &thread_id, &adapter, &handle)
+                    .await;
+                return;
+            }
+        }
+
+        let (forward_done_tx, mut forward_done_rx) = oneshot::channel::<()>();
+        let supervisor = Arc::clone(&self);
         let forward_turn = turn_id.clone();
         let forward_thread = thread_id.clone();
-        let forward_handle = handle;
-        let forward_adapter = adapter;
-        // Register the hot buffer only once the run is known to be live, immediately before the
-        // forwarder starts, so neither the forwarder nor the actor can observe an unregistered
-        // buffer for a live turn.
-        self.bus.register_buffer(buffer.clone());
-        let buffer_for_task = buffer;
+        let router = self.router.clone();
+        let bus = self.bus.clone();
+        let sink = self.sink.clone();
+        let sink_forward = self.sink.clone();
+        let buffer_for_task = buffer.clone();
+        let forward_adapter = adapter.clone();
+        let forward_handle = handle.clone();
         let forwarder = tokio::spawn(async move {
             let mut terminated = false;
             while let Some(event) = received.recv().await {
@@ -363,18 +763,13 @@ impl ActiveRunSupervisor {
                     // Register before forwarding so a decision that arrives while the sink is still
                     // persisting the request is queued instead of lost.
                     let decision = router.register(&request_id);
-                    sink.agent_event(forward_turn.clone(), event).await;
-                    let adapter = forward_adapter.clone();
-                    let handle = forward_handle.clone();
-                    let failure_sink = sink.clone();
-                    let failure_turn = forward_turn.clone();
+                    sink_forward.agent_event(forward_turn.clone(), event).await;
+                    let op_tx = worker.clone();
                     tokio::spawn(async move {
                         let Ok(decision) = decision.await else {
                             return;
                         };
-                        // A structured question resumes with the ordered answers the client
-                        // supplied; every other kind resumes with the approve/deny decision itself.
-                        let result = match kind {
+                        let op = match kind {
                             ApprovalKind::UserInputQuestion => {
                                 let Some(submission) =
                                     question_submission(&request.payload, &decision)
@@ -386,45 +781,25 @@ impl ActiveRunSupervisor {
                                     );
                                     return;
                                 };
-                                adapter
-                                    .respond_user_input(
-                                        &handle,
-                                        &request_id,
-                                        UserInputAnswers {
-                                            answers: submission.answers,
-                                            groups: submission.groups,
-                                        },
-                                    )
-                                    .await
-                            }
-                            _ => {
-                                adapter
-                                    .respond_approval(&handle, &request_id, decision)
-                                    .await
-                            }
-                        };
-                        if let Err(error) = result {
-                            // The durable approval already reports the answer as delivered, so a
-                            // provider that refused it would otherwise look idle until the silence
-                            // watchdog fired. Failing the turn here surfaces the real cause at once.
-                            tracing::warn!(
-                                %request_id,
-                                kind = kind.as_str(),
-                                %error,
-                                "delivering a resolved approval to the provider failed"
-                            );
-                            failure_sink
-                                .agent_event(
-                                    failure_turn,
-                                    NormalizedAgentEvent::TurnFailed {
-                                        error_code: "approval_delivery_failed".to_owned(),
-                                        message: format!(
-                                            "the provider did not accept the {} answer: {error}",
-                                            kind.as_str()
-                                        ),
+                                AdapterOp::RespondUserInput {
+                                    request_id,
+                                    kind,
+                                    answers: UserInputAnswers {
+                                        answers: submission.answers,
+                                        groups: submission.groups,
                                     },
-                                )
-                                .await;
+                                }
+                            }
+                            _ => AdapterOp::RespondApproval {
+                                request_id,
+                                kind,
+                                decision,
+                            },
+                        };
+                        if op_tx.send(op).await.is_err() {
+                            tracing::debug!(
+                                "approval answer could not reach a turn worker that already ended"
+                            );
                         }
                     });
                     continue;
@@ -435,28 +810,207 @@ impl ActiveRunSupervisor {
                     NormalizedAgentEvent::TurnCompleted { .. }
                         | NormalizedAgentEvent::TurnFailed { .. }
                 );
-                sink.agent_event(forward_turn.clone(), event).await;
+                sink_forward.agent_event(forward_turn.clone(), event).await;
                 if terminal {
                     terminated = true;
                     break;
                 }
             }
-            // A terminal event is persisted together with the buffer contents it describes, so the
-            // runtime releases that buffer after its own transaction commits. Only a stream that
-            // ends without a terminal event has nobody else to release it.
             if !terminated
                 && let Some(current) = bus.buffer_for(&forward_thread)
                 && Arc::ptr_eq(&current, &buffer_for_task)
             {
                 bus.remove_buffer(&forward_thread);
             }
-            lock(&runs).remove(&forward_turn);
+            supervisor.remove_active_if(&forward_turn, generation);
+            let _ = forward_done_tx.send(());
         });
-        match lock(&self.runs).get_mut(&turn_id) {
-            Some(run) => run.forwarder = Some(forwarder),
-            None => forwarder.abort(),
+        let forwarder_abort = forwarder.abort_handle();
+        {
+            let mut state = lock(&self.state);
+            let stored = match state.slots.get_mut(&turn_id) {
+                Some(RunSlot::Active(run)) if run.worker.generation == generation => {
+                    run.forwarder = Some(forwarder);
+                    true
+                }
+                _ => false,
+            };
+            if !stored {
+                drop(state);
+                forwarder_abort.abort();
+                if let Some(current) = self.bus.buffer_for(&thread_id)
+                    && Arc::ptr_eq(&current, &buffer)
+                {
+                    self.bus.remove_buffer(&thread_id);
+                }
+                self.remove_active_if(&turn_id, generation);
+                return;
+            }
         }
-        Ok(())
+
+        let mut cancel_dispatched = false;
+        let mut ops = JoinSet::new();
+        loop {
+            tokio::select! {
+                biased;
+                _ = token.cancelled(), if !cancel_dispatched => {
+                    cancel_dispatched = true;
+                    if !cleanup_started.swap(true, Ordering::SeqCst) {
+                        let cancel_adapter = forward_adapter.clone();
+                        let cancel_handle = forward_handle.clone();
+                        tokio::spawn(async move {
+                            if let Err(error) = cancel_adapter.cancel(&cancel_handle).await {
+                                tracing::warn!(%error, "cancelling a supervised turn failed");
+                            }
+                        });
+                    }
+                }
+                _ = &mut forward_done_rx => break,
+                op = op_rx.recv() => match op {
+                    Some(AdapterOp::Steer(input)) => {
+                        let op_adapter = forward_adapter.clone();
+                        let op_handle = forward_handle.clone();
+                        let op_token = token.clone();
+                        ops.spawn(async move {
+                            run_steer_op(op_adapter, op_handle, input, op_token).await;
+                        });
+                    }
+                    Some(op @ (AdapterOp::RespondApproval { .. } | AdapterOp::RespondUserInput { .. })) => {
+                        let op_adapter = forward_adapter.clone();
+                        let op_handle = forward_handle.clone();
+                        let op_token = token.clone();
+                        let failure_sink = sink.clone();
+                        let failure_turn = turn_id.clone();
+                        ops.spawn(async move {
+                            run_approval_op(
+                                op_adapter,
+                                op_handle,
+                                op,
+                                op_token,
+                                failure_sink,
+                                failure_turn,
+                            )
+                            .await;
+                        });
+                    }
+                    Some(AdapterOp::Start(_)) => {}
+                    None => break,
+                },
+                Some(_) = ops.join_next(), if !ops.is_empty() => {}
+            }
+        }
+        ops.abort_all();
+        self.remove_active_if(&turn_id, generation);
+    }
+
+    async fn worker_exit_cleanup(
+        &self,
+        context: &WorkerContext,
+        thread_id: &str,
+        adapter: &Arc<dyn ProviderAdapter>,
+        handle: &TurnHandle,
+    ) {
+        if !context.cleanup_started.swap(true, Ordering::SeqCst)
+            && let Err(error) = adapter.cancel(handle).await
+        {
+            tracing::warn!(turn_id = %context.turn_id, %error, "cancelling a turn at worker exit failed");
+        }
+        if self.shutting_down.load(Ordering::SeqCst)
+            && let Some(session_id) = handle.provider_session_id.as_deref()
+        {
+            let _ = adapter.close_session(session_id).await;
+        }
+        self.remove_active_if(&context.turn_id, context.generation);
+        if let Some(current) = self.bus.buffer_for(thread_id)
+            && current.try_lock().is_ok()
+            && self
+                .bus
+                .hot_snapshot(thread_id)
+                .is_some_and(|snapshot| snapshot.turn_id == context.turn_id)
+        {
+            self.bus.remove_buffer(thread_id);
+        }
+    }
+
+    fn remove_starting_if(&self, turn_id: &str, generation: u64) {
+        let mut state = lock(&self.state);
+        if matches!(
+            state.slots.get(turn_id),
+            Some(RunSlot::Starting(worker)) if worker.generation == generation
+        ) {
+            state.slots.remove(turn_id);
+        }
+    }
+
+    fn remove_active_if(&self, turn_id: &str, generation: u64) {
+        let mut state = lock(&self.state);
+        if matches!(
+            state.slots.get(turn_id),
+            Some(RunSlot::Active(run)) if run.worker.generation == generation
+        ) {
+            state.slots.remove(turn_id);
+        }
+    }
+
+    fn generation_current(&self, turn_id: &str, generation: u64) -> bool {
+        lock(&self.state).slots.get(turn_id).is_some_and(|slot| {
+            slot.worker().generation == generation && !slot.worker().cancel.is_cancelled()
+        })
+    }
+
+    fn active_generation_matches(&self, turn_id: &str, generation: u64) -> bool {
+        lock(&self.state).slots.get(turn_id).is_some_and(
+            |slot| matches!(slot, RunSlot::Active(run) if run.worker.generation == generation),
+        )
+    }
+
+    async fn persisted_turn_status(&self, turn_id: &str) -> Result<Option<TurnStatus>, CoreError> {
+        let row = sqlx::query("SELECT status FROM proj_turns WHERE turn_id = ?")
+            .bind(turn_id)
+            .fetch_optional(self.storage.read_pool())
+            .await?;
+        row.map(|row| {
+            row.try_get::<String, _>("status")
+                .map(|raw| parse_turn_status(&raw))
+        })
+        .transpose()
+        .map_err(CoreError::from)
+    }
+
+    /// Signal cancellation of a turn synchronously; never queued behind provider I/O.
+    pub fn request_cancel(&self, turn_id: &str) {
+        let token = lock(&self.state)
+            .slots
+            .get(turn_id)
+            .map(|slot| slot.worker().cancel.clone());
+        if let Some(token) = token {
+            token.cancel();
+        }
+    }
+
+    /// Enqueue a steer operation for a turn worker without blocking the caller.
+    pub fn request_steer(&self, turn_id: &str, input: SteerInput) {
+        let op_tx = lock(&self.state)
+            .slots
+            .get(turn_id)
+            .map(|slot| slot.worker().op_tx.clone());
+        let Some(op_tx) = op_tx else {
+            tracing::warn!(%turn_id, "steering a turn failed: turn is not active");
+            return;
+        };
+        match op_tx.try_send(AdapterOp::Steer(input)) {
+            Ok(()) => {}
+            Err(mpsc::error::TrySendError::Full(op)) => {
+                tokio::spawn(async move {
+                    if op_tx.send(op).await.is_err() {
+                        tracing::warn!("steering a turn failed: worker ended before the operation");
+                    }
+                });
+            }
+            Err(mpsc::error::TrySendError::Closed(_)) => {
+                tracing::warn!(%turn_id, "steering a turn failed: worker ended");
+            }
+        }
     }
 
     /// Inject a message into a running turn.
@@ -526,9 +1080,9 @@ impl ActiveRunSupervisor {
             .map_err(subagent_control_error)
     }
 
-    /// Whether a turn is currently supervised.
+    /// Whether a turn is currently supervised, starting or stopping.
     pub fn is_active(&self, turn_id: &str) -> bool {
-        lock(&self.runs).contains_key(turn_id)
+        lock(&self.state).slots.contains_key(turn_id)
     }
 
     /// Cancel every supervised turn, close its provider session and stop forwarding events.
@@ -536,19 +1090,59 @@ impl ActiveRunSupervisor {
     /// Cancellation runs first so the adapter reaps the child process while its session bookkeeping
     /// still exists; closing afterwards releases sessions that would otherwise outlive the runtime.
     pub async fn shutdown(&self) {
-        let runs: Vec<ActiveRun> = {
-            let mut map = lock(&self.runs);
-            map.drain().map(|(_, run)| run).collect()
-        };
-        for run in runs {
-            let _ = run.adapter.cancel(&run.handle).await;
-            if let Some(session_id) = run.handle.provider_session_id.as_deref() {
-                let _ = run.adapter.close_session(session_id).await;
+        let (tokens, active, done_receivers) = {
+            let mut state = lock(&self.state);
+            state.shutdown = true;
+            self.shutting_down.store(true, Ordering::SeqCst);
+            let mut tokens = Vec::new();
+            let mut active = Vec::new();
+            let mut done_receivers = Vec::new();
+            for slot in state.slots.values() {
+                tokens.push(slot.worker().cancel.clone());
+                done_receivers.push(slot.worker().done.clone());
+                if let RunSlot::Active(run) = slot {
+                    run.worker
+                        .cancel_cleanup_started
+                        .store(true, Ordering::SeqCst);
+                    active.push((
+                        run.handle.clone(),
+                        run.adapter.clone(),
+                        run.forwarder
+                            .as_ref()
+                            .map(tokio::task::JoinHandle::abort_handle),
+                    ));
+                }
             }
-            if let Some(forwarder) = run.forwarder {
+            (tokens, active, done_receivers)
+        };
+        for token in &tokens {
+            token.cancel();
+        }
+        let mut cleanups = Vec::new();
+        for (handle, adapter, forwarder) in active {
+            if let Some(forwarder) = forwarder {
                 forwarder.abort();
             }
+            cleanups.push(tokio::spawn(async move {
+                let _ = adapter.cancel(&handle).await;
+                if let Some(session_id) = handle.provider_session_id.as_deref() {
+                    let _ = adapter.close_session(session_id).await;
+                }
+            }));
         }
+        for cleanup in cleanups {
+            let _ = cleanup.await;
+        }
+        let _ = tokio::time::timeout(Duration::from_secs(2), async {
+            for mut receiver in done_receivers {
+                if *receiver.borrow() {
+                    continue;
+                }
+                let _ = receiver.changed().await;
+            }
+        })
+        .await;
+        lock(&self.state).slots.clear();
     }
 
     /// Convert every turn that survived a host crash into an interrupted turn.
@@ -564,7 +1158,7 @@ impl ActiveRunSupervisor {
         bus: &EventBus,
     ) -> Result<ReconcileReport, CoreError> {
         let now = crate::now_ms();
-        let mut transaction = storage.write_pool().begin().await?;
+        let mut transaction = storage.begin_write().await?;
         let mut published: Vec<(String, EventEnvelope)> = Vec::new();
         let mut turns_interrupted = 0usize;
 
@@ -783,9 +1377,93 @@ impl ActiveRunSupervisor {
     }
 
     fn run(&self, turn_id: &str) -> Option<(crate::ports::TurnHandle, Arc<dyn ProviderAdapter>)> {
-        lock(&self.runs)
-            .get(turn_id)
-            .map(|run| (run.handle.clone(), run.adapter.clone()))
+        match lock(&self.state).slots.get(turn_id) {
+            Some(RunSlot::Active(run)) => Some((run.handle.clone(), run.adapter.clone())),
+            _ => None,
+        }
+    }
+}
+
+fn is_terminal_status(status: TurnStatus) -> bool {
+    matches!(
+        status,
+        TurnStatus::Completed
+            | TurnStatus::Failed
+            | TurnStatus::Cancelled
+            | TurnStatus::Interrupted
+    )
+}
+
+async fn run_steer_op(
+    adapter: Arc<dyn ProviderAdapter>,
+    handle: TurnHandle,
+    input: SteerInput,
+    token: CancelToken,
+) {
+    let result = tokio::select! {
+        biased;
+        result = adapter.steer_turn(&handle, input) => result,
+        _ = token.cancelled() => return,
+    };
+    if let Err(error) = result {
+        tracing::warn!(turn_id = %handle.turn_id, %error, "steering a turn failed");
+    }
+}
+
+async fn run_approval_op(
+    adapter: Arc<dyn ProviderAdapter>,
+    handle: TurnHandle,
+    op: AdapterOp,
+    token: CancelToken,
+    failure_sink: Arc<dyn RuntimeSink>,
+    failure_turn: String,
+) {
+    let (request_id, kind, result) = match op {
+        AdapterOp::RespondApproval {
+            request_id,
+            kind,
+            decision,
+        } => {
+            let result = tokio::select! {
+                biased;
+                result = adapter.respond_approval(&handle, &request_id, decision) => result,
+                _ = token.cancelled() => return,
+            };
+            (request_id, kind, result)
+        }
+        AdapterOp::RespondUserInput {
+            request_id,
+            kind,
+            answers,
+        } => {
+            let result = tokio::select! {
+                biased;
+                result = adapter.respond_user_input(&handle, &request_id, answers) => result,
+                _ = token.cancelled() => return,
+            };
+            (request_id, kind, result)
+        }
+        _ => return,
+    };
+    if let Err(error) = result {
+        tracing::warn!(
+            %request_id,
+            kind = kind.as_str(),
+            %error,
+            "delivering a resolved approval to the provider failed"
+        );
+        failure_sink
+            .agent_event(
+                failure_turn,
+                NormalizedAgentEvent::TurnFailed {
+                    error_code: "approval_delivery_failed".to_owned(),
+                    message: format!(
+                        "the provider did not accept the {} answer: {error}",
+                        kind.as_str()
+                    ),
+                },
+            )
+            .await;
     }
 }
 

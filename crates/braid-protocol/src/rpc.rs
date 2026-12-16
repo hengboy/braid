@@ -126,6 +126,13 @@ pub struct ThreadCreateParams {
 pub struct ThreadSubscribeParams {
     pub thread_id: String,
     pub last_seq: i64,
+    /// Maximum number of newest turns requested in the snapshot.
+    ///
+    /// `None` keeps the legacy full-history answer; a supplied value is clamped by the host to its
+    /// supported window. The current active turn is always included regardless of the window.
+    #[serde(default)]
+    #[ts(optional = nullable)]
+    pub limit: Option<u32>,
 }
 
 /// Parameters for submitting a user message with an explicit dispatch decision.
@@ -761,6 +768,9 @@ pub struct ThreadSubscribeResult {
     #[serde(default)]
     pub subagents: Vec<SubagentSummary>,
     /// Persisted timeline cards of the thread, ordered by their stream sequence.
+    ///
+    /// Activities are returned in full regardless of the turn window: boundary cards are permanent
+    /// and cannot be rebuilt from the paged turns.
     #[serde(default)]
     pub activities: Vec<Activity>,
     /// Persisted background tasks of the thread, ordered by most recent activity first.
@@ -769,6 +779,13 @@ pub struct ThreadSubscribeResult {
     /// Whether the replayed event window was cut on its oldest end by the transport's bound.
     #[serde(default)]
     pub replay_truncated: bool,
+    /// Whether `turns` is only the newest requested window of the thread.
+    #[serde(default)]
+    pub turns_truncated: bool,
+    /// Ordinal of the oldest turn included in `turns`, when the thread has turns.
+    #[serde(default)]
+    #[ts(optional = nullable)]
+    pub oldest_turn_ordinal: Option<i64>,
 }
 
 /// The authoritative run and the ordered items of one subagent.

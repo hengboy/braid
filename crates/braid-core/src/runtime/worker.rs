@@ -88,7 +88,7 @@ impl OutboxWorker {
         payload: serde_json::Value,
         max_retries: u32,
     ) -> Result<String, CoreError> {
-        let mut transaction = self.storage.write_pool().begin().await?;
+        let mut transaction = self.storage.begin_write().await?;
         let effect_id = self
             .enqueue_in_tx(
                 &mut transaction,
@@ -259,7 +259,7 @@ impl OutboxWorker {
              ORDER BY created_at, effect_id LIMIT 1"
         );
 
-        let mut transaction = self.storage.write_pool().begin().await?;
+        let mut transaction = self.storage.begin_write().await?;
         let mut candidate = sqlx::query(AssertSqlSafe(sql));
         for effect_type in &effect_types {
             candidate = candidate.bind(effect_type);

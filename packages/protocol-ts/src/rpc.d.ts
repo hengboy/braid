@@ -145,7 +145,14 @@ worktree_base_branch?: string | null, };
 /**
  * Parameters for subscribing to a thread from a committed sequence number.
  */
-export type ThreadSubscribeParams = { thread_id: string, last_seq: number, };
+export type ThreadSubscribeParams = { thread_id: string, last_seq: number, 
+/**
+ * Maximum number of newest turns requested in the snapshot.
+ *
+ * `None` keeps the legacy full-history answer; a supplied value is clamped by the host to its
+ * supported window. The current active turn is always included regardless of the window.
+ */
+limit?: number | null, };
 
 /**
  * The atomic snapshot backing Subscribe-Before-Snapshot recovery.
@@ -153,6 +160,9 @@ export type ThreadSubscribeParams = { thread_id: string, last_seq: number, };
 export type ThreadSubscribeResult = { thread: Thread, turns: Array<Turn>, queued_turns: Array<Turn>, approvals: Array<Approval>, committed_seq: number, hot: TurnHotSnapshot | null, action_approvals: Array<ActionApproval>, attachments: Array<AttachmentInfo>, subagents: Array<SubagentSummary>, 
 /**
  * Persisted timeline cards of the thread, ordered by their stream sequence.
+ *
+ * Activities are returned in full regardless of the turn window: boundary cards are permanent
+ * and cannot be rebuilt from the paged turns.
  */
 activities: Array<Activity>, 
 /**
@@ -162,7 +172,15 @@ background_tasks: Array<BackgroundTaskSummary>,
 /**
  * Whether the replayed event window was cut on its oldest end by the transport's bound.
  */
-replay_truncated: boolean, };
+replay_truncated: boolean, 
+/**
+ * Whether `turns` is only the newest requested window of the thread.
+ */
+turns_truncated: boolean, 
+/**
+ * Ordinal of the oldest turn included in `turns`, when the thread has turns.
+ */
+oldest_turn_ordinal?: number | null, };
 
 /**
  * The active-turn hot buffer snapshot returned when subscribing mid-stream.

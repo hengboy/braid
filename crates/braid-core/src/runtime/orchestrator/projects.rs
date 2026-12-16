@@ -1,81 +1,36 @@
 use super::*;
 
 impl Actor {
-    /// Close the provider sessions of a project that is about to be deleted.
+    /// Snapshot the provider sessions of a project that is about to be deleted.
     ///
-    /// Best-effort and guarded: a hidden project, a project with an active turn or a project with a
-    /// running terminal session keeps its sessions, because the delete transaction will reject the
-    /// command with no mutation. The checks mirror the ones the transaction repeats.
-    pub(super) async fn close_project_sessions_for_delete(&self, project_id: &str) {
-        let hidden =
-            sqlx::query_scalar::<_, i64>("SELECT hidden FROM proj_projects WHERE project_id = ?")
-                .bind(project_id)
-                .fetch_optional(self.storage.read_pool())
-                .await;
-        if !matches!(hidden, Ok(Some(0))) {
-            return;
-        }
-        let busy = project_has_active_turns_read(self.storage.read_pool(), project_id).await;
-        if !matches!(busy, Ok(false)) {
-            return;
-        }
-        let workspaces = sqlx::query_scalar::<_, String>(
-            "SELECT workspace_id FROM proj_workspaces WHERE project_id = ? \
-             ORDER BY created_at, workspace_id",
-        )
-        .bind(project_id)
-        .fetch_all(self.storage.read_pool())
-        .await;
-        let Ok(workspaces) = workspaces else {
-            return;
-        };
-        for workspace_id in &workspaces {
-            if !matches!(
-                self.ports.quick_action.has_running_pty(workspace_id).await,
-                Ok(false)
-            ) {
-                return;
-            }
-        }
+    /// The transaction decides whether the delete is accepted; an accepted delete dispatches the
+    /// returned closes detached so a slow provider never blocks the actor.
+    pub(super) async fn prepare_project_session_closes(
+        &self,
+        project_id: &str,
+    ) -> Vec<(String, String)> {
         let rows = sqlx::query(
-            "SELECT provider, provider_session_id FROM proj_threads WHERE project_id = ?",
+            "SELECT provider, provider_session_id FROM proj_threads WHERE project_id = ? \
+             ORDER BY thread_id",
         )
         .bind(project_id)
         .fetch_all(self.storage.read_pool())
         .await;
         let Ok(rows) = rows else {
-            return;
+            return Vec::new();
         };
+        let mut sessions = Vec::new();
         for row in rows {
-            let provider: String = match row.try_get("provider") {
-                Ok(provider) => provider,
-                Err(_) => continue,
-            };
-            let session_id: Option<String> = match row.try_get("provider_session_id") {
-                Ok(session_id) => session_id,
-                Err(_) => continue,
-            };
-            let Some(session_id) = session_id else {
+            let Ok(provider) = row.try_get::<String, _>("provider") else {
                 continue;
             };
-            match self.providers.get(&provider) {
-                Some(adapter) => {
-                    if let Err(error) = adapter.close_session(&session_id).await {
-                        tracing::warn!(
-                            %provider,
-                            %session_id,
-                            %error,
-                            "closing a deleted project thread's provider session failed"
-                        );
-                    }
-                }
-                None => tracing::warn!(
-                    %provider,
-                    %session_id,
-                    "no adapter registered to close a deleted project thread's session"
-                ),
-            }
+            let Ok(Some(session_id)) = row.try_get::<Option<String>, _>("provider_session_id")
+            else {
+                continue;
+            };
+            sessions.push((provider, session_id));
         }
+        sessions
     }
     /// Remove a project and every row that belongs to it, committing one deletion summary event.
     ///

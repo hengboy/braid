@@ -317,7 +317,7 @@ async function bootstrap(): Promise<void> {
         // A bounded replay can drop events between the client's cursor and the window the host
         // kept, so the truncated snapshot is applied as an authoritative reset instead of an
         // incremental merge. It is idempotent with the workbench's own `applySnapshot`.
-        if (lastSeq > 0 && snapshot?.thread && snapshot.replay_truncated) {
+        if (snapshot?.thread && snapshot.replay_truncated) {
           store.applySnapshot(hostId, threadId, snapshot);
         }
         return snapshot;

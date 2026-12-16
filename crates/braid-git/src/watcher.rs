@@ -84,18 +84,18 @@ impl WorkspaceWatcher {
     }
 
     fn attach(
-        &self,
-        workspace_id: &str,
+        sender: &broadcast::Sender<WorkspaceFileChange>,
+        owner: &str,
         path: &Path,
+        existing: HashSet<PathBuf>,
     ) -> Result<Debouncer<RecommendedWatcher>, GitError> {
-        let sender = self.sender.clone();
-        let owner = workspace_id.to_owned();
+        let sender = sender.clone();
+        let owner = owner.to_owned();
         // Attaching the recursive watch opens every existing directory, and Linux reports those
         // opens as filesystem events. The debouncer keeps only paths and drops the raw event kind,
         // so those opens can be told apart from real changes only by remembering which directories
         // already existed: their metadata-only events are skipped, while a directory created or
         // removed after the attach still notifies.
-        let existing = existing_directories(path);
         let mut debouncer = new_debouncer(DEBOUNCE, move |result: DebounceEventResult| {
             let Ok(events) = result else {
                 return;
@@ -139,17 +139,70 @@ impl WorkspaceWatcher {
 #[async_trait]
 impl WorkspaceWatcherPort for WorkspaceWatcher {
     async fn watch(&self, workspace_id: &str, path: &Path) -> Result<(), PortError> {
-        // A non-Git directory is deliberately left unwatched.
-        if !git_succeeds(path, &args(&["rev-parse", "--git-dir"])) {
+        {
+            let mut state = self.state.lock().await;
+            if state.watchers.contains_key(workspace_id) {
+                state.recency.retain(|entry| entry != workspace_id);
+                state.recency.push_front(workspace_id.to_owned());
+                return Ok(());
+            }
+        }
+
+        // Resolving the Git directory and scanning existing directories run Git and walk the tree,
+        // so keep them off the runtime thread and outside the state lock. An isolated worktree keeps
+        // `.git` as a pointer file and writes its index, HEAD and reflog under the main repository's
+        // `.git/worktrees/<name>`, so that directory has to be resolved and watched too.
+        let sender = self.sender.clone();
+        let owner = workspace_id.to_owned();
+        let path = path.to_path_buf();
+        let prepared = tokio::task::spawn_blocking(move || -> Result<_, GitError> {
+            // A non-Git directory is deliberately left unwatched.
+            if !git_succeeds(&path, &args(&["rev-parse", "--git-dir"])) {
+                return Ok(None);
+            }
+            let git_dir = external_git_dir(&path);
+            let existing = existing_directories(&path);
+            let mut debouncers = vec![Self::attach(&sender, &owner, &path, existing)?];
+            let mut paths = vec![path];
+            if let Some(git_dir) = git_dir {
+                let existing = existing_directories(&git_dir);
+                match Self::attach(&sender, &owner, &git_dir, existing) {
+                    Ok(debouncer) => {
+                        debouncers.push(debouncer);
+                        paths.push(git_dir);
+                    }
+                    // The checkout watch still reports every content edit, so a Git directory
+                    // that cannot be attached degrades commits to the next edit instead of
+                    // failing a subscription outright.
+                    Err(error) => tracing::warn!(
+                        %error,
+                        workspace_id = %owner,
+                        git_dir = %git_dir.display(),
+                        "attaching the workspace Git directory watch failed"
+                    ),
+                }
+            }
+            Ok(Some((debouncers, paths)))
+        })
+        .await
+        .map_err(|error| {
+            PortError::from(GitError::new(
+                braid_protocol::error::ErrorCode::Internal,
+                format!("file watcher task failed: {error}"),
+            ))
+        })?
+        .map_err(PortError::from)?;
+        let Some((debouncers, paths)) = prepared else {
+            return Ok(());
+        };
+
+        let mut state = self.state.lock().await;
+        if state.watchers.contains_key(workspace_id) {
+            state.recency.retain(|entry| entry != workspace_id);
+            state.recency.push_front(workspace_id.to_owned());
             return Ok(());
         }
-        // An isolated worktree keeps `.git` as a pointer file and writes its index, HEAD and
-        // reflog under the main repository's `.git/worktrees/<name>`, so resolving the Git
-        // directory before taking the lock keeps that extra process work out of it.
-        let git_dir = external_git_dir(path);
-        let mut state = self.state.lock().await;
         state.recency.retain(|entry| entry != workspace_id);
-        state.watchers.remove(workspace_id);
 
         while state.watchers.len() >= self.config.max_watchers.max(1) {
             let Some(evicted) = state.recency.pop_back() else {
@@ -160,25 +213,6 @@ impl WorkspaceWatcherPort for WorkspaceWatcher {
             }
         }
 
-        let mut debouncers = vec![self.attach(workspace_id, path).map_err(PortError::from)?];
-        let mut paths = vec![path.to_path_buf()];
-        if let Some(git_dir) = git_dir {
-            match self.attach(workspace_id, &git_dir) {
-                Ok(debouncer) => {
-                    debouncers.push(debouncer);
-                    paths.push(git_dir);
-                }
-                // The checkout watch still reports every content edit, so a Git directory that
-                // cannot be attached degrades commits to the next edit instead of failing a
-                // subscription outright.
-                Err(error) => tracing::warn!(
-                    %error,
-                    workspace_id = %workspace_id,
-                    git_dir = %git_dir.display(),
-                    "attaching the workspace Git directory watch failed"
-                ),
-            }
-        }
         state.watchers.insert(
             workspace_id.to_owned(),
             WatchEntry {

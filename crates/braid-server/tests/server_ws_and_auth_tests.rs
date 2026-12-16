@@ -315,6 +315,7 @@ async fn rig_with_config(
             allow_non_loopback: false,
             pairing_required: false,
             host_kind,
+            ws_delta_coalesce_ms: 10,
         },
     );
 
@@ -1032,6 +1033,122 @@ async fn ws_subscribe_replays_committed_events_and_hot_snapshot() {
     lagged_handle.shutdown().await;
 }
 
+// WP-3: thread.subscribe pages a 1000-turn session, keeps legacy full history when no limit is
+// sent, clamps the window, and always unions the active turn back into the snapshot.
+#[tokio::test]
+async fn ws_subscribe_pages_thousand_turn_session_and_never_truncates_active_turn() {
+    let r = rig().await;
+    r.storage
+        .execute_write(&format!(
+            "INSERT INTO proj_turns \
+             (turn_id, thread_id, ordinal, status, provider, model, reasoning_effort, \
+              user_message_json, created_at, started_at, finished_at, assistant_message, \
+              tool_calls_json, items_json) \
+             VALUES ('active-turn', '{}', 1, 'running', 'codex', 'model-a', 'medium', \
+              '{{\"text\":\"active\",\"attachments\":[]}}', 1, 1, NULL, NULL, '[]', '[]')",
+            r.thread_id
+        ))
+        .await
+        .expect("seed active turn");
+    r.storage
+        .execute_write(&format!(
+            "WITH RECURSIVE n(value) AS (SELECT 2 UNION ALL SELECT value + 1 FROM n WHERE value < 1001) \
+             INSERT INTO proj_turns \
+             (turn_id, thread_id, ordinal, status, provider, model, reasoning_effort, \
+              user_message_json, created_at, started_at, finished_at, assistant_message, \
+              tool_calls_json, items_json) \
+             SELECT 'seed-turn-' || value, '{}', value, 'completed', 'codex', 'model-a', 'medium', \
+              '{{\"text\":\"seed\",\"attachments\":[]}}', value, value, value, 'reply', '[]', '[]' \
+             FROM n",
+            r.thread_id
+        ))
+        .await
+        .expect("seed thousand turns");
+
+    let handle = serve(r.state.clone()).await.expect("serve");
+    let auth = auth_protocol(MEMORY_TOKEN);
+    let mut ws = ws_connect(
+        handle.addr(),
+        &r.origin,
+        &[PROTOCOL_V1, auth.as_str()],
+        None,
+    )
+    .await;
+
+    let started = Instant::now();
+    let windowed = rpc(
+        &mut ws,
+        2,
+        "thread.subscribe",
+        json!({ "thread_id": r.thread_id, "last_seq": 0, "limit": 80 }),
+    )
+    .await;
+    let elapsed = started.elapsed();
+    assert!(
+        elapsed < Duration::from_millis(100),
+        "80-turn window of a 1000-turn session took {elapsed:?}"
+    );
+    let windowed_turns = windowed["turns"].as_array().expect("turns");
+    assert_eq!(windowed["turns_truncated"], json!(true));
+    assert_eq!(windowed["oldest_turn_ordinal"], json!(1));
+    assert_eq!(
+        windowed_turns.len(),
+        81,
+        "80 newest turns plus the older active turn"
+    );
+    assert_eq!(windowed_turns[0]["turn_id"], json!("active-turn"));
+    assert_eq!(windowed_turns[0]["status"], json!("running"));
+    assert_eq!(windowed_turns.last().expect("last")["ordinal"], json!(1001));
+    assert!(
+        windowed.to_string().len() < 1_000_000,
+        "windowed payload stayed small: {} bytes",
+        windowed.to_string().len()
+    );
+
+    let full = rpc(
+        &mut ws,
+        3,
+        "thread.subscribe",
+        json!({ "thread_id": r.thread_id, "last_seq": 0 }),
+    )
+    .await;
+    assert_eq!(full["turns"].as_array().expect("turns").len(), 1001);
+    assert_eq!(full["turns_truncated"], json!(false));
+    assert_eq!(full["oldest_turn_ordinal"], json!(1));
+    assert!(
+        full.to_string().len() < 2_000_000,
+        "legacy full payload remained reasonable: {} bytes",
+        full.to_string().len()
+    );
+
+    let clamped_min = rpc(
+        &mut ws,
+        4,
+        "thread.subscribe",
+        json!({ "thread_id": r.thread_id, "last_seq": 0, "limit": 1 }),
+    )
+    .await;
+    assert_eq!(
+        clamped_min["turns"].as_array().expect("turns").len(),
+        21,
+        "a low limit clamps to the 20-turn floor plus the active turn"
+    );
+
+    let clamped_max = rpc(
+        &mut ws,
+        5,
+        "thread.subscribe",
+        json!({ "thread_id": r.thread_id, "last_seq": 0, "limit": 9999 }),
+    )
+    .await;
+    assert_eq!(
+        clamped_max["turns"].as_array().expect("turns").len(),
+        201,
+        "a high limit clamps to the 200-turn ceiling plus the active turn"
+    );
+    handle.shutdown().await;
+}
+
 // AC-013: a non-loopback bind without credentials or pairing refuses to start.
 #[tokio::test]
 async fn non_loopback_bind_without_credentials_fails_closed() {
@@ -1042,6 +1159,7 @@ async fn non_loopback_bind_without_credentials_fails_closed() {
         allow_non_loopback: false,
         pairing_required: false,
         host_kind: HostKind::LocalEmbedded,
+        ws_delta_coalesce_ms: 10,
     };
     assert!(
         config.validate().is_err(),
@@ -4440,10 +4558,11 @@ async fn seed_stream_event(storage: &Storage, stream_id: &str, event_type: &str,
     static NEXT_SEEDED_EVENT: AtomicU64 = AtomicU64::new(0);
     let event_id = NEXT_SEEDED_EVENT.fetch_add(1, Ordering::Relaxed);
     let payload = payload.replace('\'', "''");
+    let created_at = now_ms();
     storage
         .execute_write(&format!(
             "INSERT INTO events (event_id, stream_id, event_type, payload_json, created_at) \
-             VALUES ('seeded-{event_id}', '{stream_id}', '{event_type}', '{payload}', 1)"
+             VALUES ('seeded-{event_id}', '{stream_id}', '{event_type}', '{payload}', {created_at})"
         ))
         .await
         .expect("seeded event should be inserted");
@@ -4639,6 +4758,140 @@ async fn ws_subscribe_from_zero_skips_streaming_noise_and_carries_activities() {
             "tool_progress".to_owned(),
         ],
         "a reconnect from a known cursor keeps every event type"
+    );
+    handle.shutdown().await;
+}
+
+// WP-7: a handshake may present at most eight subprotocol tokens, and excess tokens are rejected
+// before any credential verification runs.
+#[tokio::test]
+async fn ws_handshake_rejects_more_than_eight_subprotocols() {
+    let (_dir, handle, _tokens, _pairing, _storage, _runtime, _thread_id, origin) = setup().await;
+    let addr = handle.addr();
+    let auth = auth_protocol(MEMORY_TOKEN);
+
+    let mut protocols = vec![PROTOCOL_V1.to_owned(), auth.clone()];
+    protocols.extend((0..100).map(|index| format!("auth.fake{index}")));
+    let refs: Vec<&str> = protocols.iter().map(String::as_str).collect();
+    let rejected = ws_try(addr, &origin, &refs, None, None).await;
+    assert_eq!(
+        rejected.err(),
+        Some(WsStatusCode::UNAUTHORIZED),
+        "more than eight subprotocols must be rejected before verification"
+    );
+
+    let mut accepted = vec![PROTOCOL_V1.to_owned(), auth];
+    accepted.extend((0..6).map(|index| format!("auth.fake{index}")));
+    assert_eq!(accepted.len(), 8);
+    let accepted_refs: Vec<&str> = accepted.iter().map(String::as_str).collect();
+    let (mut ws, _) = ws_try(addr, &origin, &accepted_refs, None, None)
+        .await
+        .expect("exactly eight subprotocols with a valid token must still upgrade");
+    let _ = ws.next_json(Duration::from_secs(5)).await;
+    handle.shutdown().await;
+}
+
+// WP-7: rejected non-loopback Origin handshakes cool down instead of being retried without bound.
+#[tokio::test]
+async fn ws_non_loopback_origin_failures_are_throttled() {
+    let (_dir, handle, _tokens, _pairing, _storage, _runtime, _thread_id, _origin) = setup().await;
+    let addr = handle.addr();
+    let auth = auth_protocol(MEMORY_TOKEN);
+    let protocols = [PROTOCOL_V1, auth.as_str()];
+    let rejected_origin = format!("https://evil-throttle-{}.example", addr.port());
+
+    for attempt in 1..=5 {
+        let result = ws_try(addr, &rejected_origin, &protocols, None, None).await;
+        assert_eq!(
+            result.err(),
+            Some(WsStatusCode::FORBIDDEN),
+            "attempt {attempt} should be a plain origin rejection"
+        );
+    }
+    let throttled = ws_try(addr, &rejected_origin, &protocols, None, None).await;
+    assert_eq!(
+        throttled.err(),
+        Some(WsStatusCode::TOO_MANY_REQUESTS),
+        "repeated origin failures must be throttled"
+    );
+    handle.shutdown().await;
+}
+
+// WP-4 item 6: `ws_delta_coalesce_ms = 0` disables coalescing so every live delta stays a frame.
+#[tokio::test]
+async fn ws_zero_delta_coalesce_config_emits_each_delta_separately() {
+    let r = rig_with(
+        RuntimeConfig::default().event_bus_capacity,
+        MockTurnScript {
+            events: ["a", "b", "c", "d"]
+                .into_iter()
+                .map(|text| NormalizedAgentEvent::TextDelta {
+                    text: text.to_owned(),
+                    segment_id: Some("seg-1".to_owned()),
+                })
+                .collect(),
+            gate_start: true,
+            hold_until_cancel: true,
+            ..Default::default()
+        },
+    )
+    .await;
+    let state = state_with(
+        &r,
+        ServerConfig {
+            ws_delta_coalesce_ms: 0,
+            ..r.state.config.clone()
+        },
+        ServerCollaborators::default(),
+    );
+    let handle = serve(state).await.expect("serve");
+    let auth = auth_protocol(MEMORY_TOKEN);
+    let mut ws = ws_connect(
+        handle.addr(),
+        &r.origin,
+        &[PROTOCOL_V1, auth.as_str()],
+        None,
+    )
+    .await;
+    let _snapshot = rpc(
+        &mut ws,
+        1,
+        "thread.subscribe",
+        json!({ "thread_id": r.thread_id, "last_seq": 0 }),
+    )
+    .await;
+    submit_message(&r.runtime, &r.thread_id, "stream").await;
+    assert!(
+        wait_until(|| async { r.provider.start_calls() >= 1 }).await,
+        "provider should start"
+    );
+    r.provider.release_start();
+
+    let mut deltas = Vec::new();
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+    while tokio::time::Instant::now() < deadline && deltas.len() < 4 {
+        let Some(frame) = ws.next_json(Duration::from_millis(250)).await else {
+            continue;
+        };
+        if ws_event_type(&frame) == Some("text_delta") {
+            deltas.push((
+                frame["event"]["text"]
+                    .as_str()
+                    .unwrap_or_default()
+                    .to_owned(),
+                frame["event"]["delta_seq"].as_u64().unwrap_or_default(),
+            ));
+        }
+    }
+    assert_eq!(
+        deltas,
+        vec![
+            ("a".to_owned(), 1),
+            ("b".to_owned(), 2),
+            ("c".to_owned(), 3),
+            ("d".to_owned(), 4),
+        ],
+        "coalescing disabled must preserve every delta frame and order"
     );
     handle.shutdown().await;
 }

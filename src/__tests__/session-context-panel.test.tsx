@@ -588,10 +588,7 @@ describe("session context panel", () => {
     expect(
       within(panel).getByRole("tab", { name: "Live audit" }),
     ).toBeInTheDocument();
-    expect(
-      await screen.findByText("Child evidence"),
-      "the drawer renders the child evidence",
-    ).toBeInTheDocument();
+    expect(screen.getByText("Child evidence")).toBeInTheDocument();
   });
 
   it("opens a historical subagent in the right-hand workbench tab on click", async () => {

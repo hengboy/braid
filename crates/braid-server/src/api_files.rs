@@ -17,16 +17,18 @@ use std::io;
 use std::path::{Component, Path, PathBuf};
 use std::sync::Arc;
 
+use axum::Extension;
 use axum::Json;
 use axum::body::Body;
 use axum::extract::{Path as UrlPath, Query, State};
 use axum::http::{HeaderValue, StatusCode, header};
 use axum::response::Response;
+use braid_core::auth::AuthContext;
 use braid_protocol::error::ErrorCode;
 use braid_protocol::http::{FileSearchEntry, FileSearchResponse};
 
 use crate::download;
-use crate::router::ApiError;
+use crate::router::{ApiError, RateLimitClass, RateLimiter};
 use crate::state::ServerState;
 
 /// Largest regular file this route will read into a preview response.
@@ -121,9 +123,12 @@ impl PreviewBoundary {
 /// Serve one workspace file as a safely typed preview or an opaque attachment.
 pub(crate) async fn preview(
     State(state): State<Arc<ServerState>>,
+    Extension(context): Extension<AuthContext>,
+    Extension(limiter): Extension<Arc<RateLimiter>>,
     UrlPath(workspace_id): UrlPath<String>,
     Query(query): Query<HashMap<String, String>>,
 ) -> Result<Response, ApiError> {
+    limiter.check(RateLimitClass::FilePreview, &context)?;
     let (requested, boundary, root) = workspace_root(&state, &workspace_id, &query).await?;
     preview_in_root(&state, &root, boundary, &requested).await
 }
@@ -131,9 +136,12 @@ pub(crate) async fn preview(
 /// Serve one project file with the same confinement and typing as a workspace preview.
 pub(crate) async fn preview_project(
     State(state): State<Arc<ServerState>>,
+    Extension(context): Extension<AuthContext>,
+    Extension(limiter): Extension<Arc<RateLimiter>>,
     UrlPath(project_id): UrlPath<String>,
     Query(query): Query<HashMap<String, String>>,
 ) -> Result<Response, ApiError> {
+    limiter.check(RateLimitClass::FilePreview, &context)?;
     let (requested, boundary, root) = project_root(&state, &project_id, &query).await?;
     preview_in_root(&state, &root, boundary, &requested).await
 }
@@ -141,9 +149,12 @@ pub(crate) async fn preview_project(
 /// Search one workspace checkout for regular files matching `q`.
 pub(crate) async fn search(
     State(state): State<Arc<ServerState>>,
+    Extension(context): Extension<AuthContext>,
+    Extension(limiter): Extension<Arc<RateLimiter>>,
     UrlPath(workspace_id): UrlPath<String>,
     Query(query): Query<HashMap<String, String>>,
 ) -> Result<Json<FileSearchResponse>, ApiError> {
+    limiter.check(RateLimitClass::FileSearch, &context)?;
     let boundary = PreviewBoundary::Workspace;
     let parsed = SearchQuery::parse(&query)?;
     let workspace = state
@@ -160,9 +171,12 @@ pub(crate) async fn search(
 /// Search one registered project root for regular files matching `q`.
 pub(crate) async fn search_project(
     State(state): State<Arc<ServerState>>,
+    Extension(context): Extension<AuthContext>,
+    Extension(limiter): Extension<Arc<RateLimiter>>,
     UrlPath(project_id): UrlPath<String>,
     Query(query): Query<HashMap<String, String>>,
 ) -> Result<Json<FileSearchResponse>, ApiError> {
+    limiter.check(RateLimitClass::FileSearch, &context)?;
     let boundary = PreviewBoundary::Project;
     let parsed = SearchQuery::parse(&query)?;
     let project = state

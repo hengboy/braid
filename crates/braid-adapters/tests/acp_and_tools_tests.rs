@@ -625,6 +625,55 @@ mod tool_installer {
         archive.finish().expect("finish zip archive").into_inner()
     }
 
+    fn zip_deflated(entry: &str, bytes: &[u8]) -> Vec<u8> {
+        let mut archive = zip::ZipWriter::new(std::io::Cursor::new(Vec::new()));
+        let options = zip::write::SimpleFileOptions::default()
+            .compression_method(zip::CompressionMethod::Deflated);
+        archive.start_file(entry, options).expect("start zip entry");
+        archive.write_all(bytes).expect("write zip entry");
+        archive.finish().expect("finish zip archive").into_inner()
+    }
+
+    #[cfg(unix)]
+    fn tar_gz_with_mode(entry: &str, bytes: &[u8], mode: u32) -> Vec<u8> {
+        let mut encoder = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::default());
+        {
+            let mut builder = tar::Builder::new(&mut encoder);
+            let mut header = tar::Header::new_gnu();
+            header.as_gnu_mut().expect("gnu header").name[..entry.len()]
+                .copy_from_slice(entry.as_bytes());
+            header.set_size(bytes.len() as u64);
+            header.set_mode(mode);
+            header.set_entry_type(tar::EntryType::Regular);
+            header.set_cksum();
+            builder.append(&header, bytes).expect("append tar entry");
+            builder.finish().expect("finish tar archive");
+        }
+        encoder.finish().expect("finish gzip stream")
+    }
+
+    fn tar_gz_empty_entries(count: usize) -> Vec<u8> {
+        let mut encoder = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::default());
+        {
+            let mut builder = tar::Builder::new(&mut encoder);
+            for index in 0..count {
+                let name = format!("entry-{index}.txt");
+                let mut header = tar::Header::new_gnu();
+                header.as_gnu_mut().expect("gnu header").name[..name.len()]
+                    .copy_from_slice(name.as_bytes());
+                header.set_size(0);
+                header.set_mode(0o644);
+                header.set_entry_type(tar::EntryType::Regular);
+                header.set_cksum();
+                builder
+                    .append(&header, &[][..])
+                    .expect("append empty entry");
+            }
+            builder.finish().expect("finish tar archive");
+        }
+        encoder.finish().expect("finish gzip stream")
+    }
+
     fn write_file(dir: &Path, name: &str, bytes: &[u8]) -> PathBuf {
         let path = dir.join(name);
         std::fs::write(&path, bytes).expect("write fixture");
@@ -958,6 +1007,145 @@ mod tool_installer {
             !target.join("outside-target").exists(),
             "no escape target should appear"
         );
+    }
+
+    #[tokio::test]
+    async fn compression_bomb_archives_are_rejected() {
+        let zeros = vec![0u8; 1024 * 1024];
+        for (label, archive) in [
+            ("bomb-tar", tar_gz("bomb.txt", &zeros)),
+            ("bomb-zip", zip_deflated("bomb.txt", &zeros)),
+        ] {
+            let root = tempfile::tempdir().expect("tempdir");
+            let target = tools_dir(root.path());
+            let file = write_file(root.path(), "bomb.bin", &archive);
+            let result = install_from_file(&file, &digest(&archive), label, &target).await;
+            assert!(result.is_err(), "{label} must be rejected as a zip bomb");
+            assert!(
+                !target.join(label).exists(),
+                "{label} left a destination directory"
+            );
+            assert!(
+                list(&target)
+                    .unwrap_or_else(|_| panic!("list should succeed"))
+                    .is_empty(),
+                "{label} left a listed tool"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn archives_with_too_many_entries_are_rejected() {
+        let root = tempfile::tempdir().expect("tempdir");
+        let target = tools_dir(root.path());
+        let archive = tar_gz_empty_entries(10_001);
+        let file = write_file(root.path(), "many.tar.gz", &archive);
+        let result = install_from_file(&file, &digest(&archive), "too-many", &target).await;
+        assert!(result.is_err(), "entry count limit must be enforced");
+        assert!(!target.join("too-many").exists());
+    }
+
+    #[tokio::test]
+    async fn failed_replacement_keeps_previous_install_and_success_swaps_atomically() {
+        let root = tempfile::tempdir().expect("tempdir");
+        let target = tools_dir(root.path());
+        let archive = zip("keep.txt", PAYLOAD);
+        let file = write_file(root.path(), "v1.zip", &archive);
+        install_from_file(&file, &digest(&archive), "replace-tool", &target)
+            .await
+            .expect("initial install");
+
+        let bad = zip("../escape.txt", PAYLOAD);
+        let bad_file = write_file(root.path(), "bad.zip", &bad);
+        assert!(
+            install_from_file(&bad_file, &digest(&bad), "replace-tool", &target)
+                .await
+                .is_err(),
+            "bad replacement must fail"
+        );
+        assert_eq!(
+            std::fs::read(target.join("replace-tool").join("keep.txt"))
+                .expect("previous tool intact"),
+            PAYLOAD,
+            "failed replacement must not lose the previous install"
+        );
+        assert!(
+            list(&target)
+                .unwrap_or_else(|_| panic!("list should succeed"))
+                .iter()
+                .any(|tool| tool.id == "replace-tool"),
+            "previous tool must stay listed"
+        );
+
+        let next = zip("next.txt", b"new payload\n");
+        let next_file = write_file(root.path(), "v2.zip", &next);
+        let installed = install_from_file(&next_file, &digest(&next), "replace-tool", &target)
+            .await
+            .expect("replacement install should succeed");
+        assert_eq!(installed.path, target.join("replace-tool"));
+        assert_eq!(
+            std::fs::read(target.join("replace-tool").join("next.txt")).expect("new tool file"),
+            b"new payload\n"
+        );
+        assert!(
+            !target.join("replace-tool").join("keep.txt").exists(),
+            "old tool contents must be gone after swap"
+        );
+        let entries: Vec<String> = std::fs::read_dir(&target)
+            .expect("read tools dir")
+            .map(|entry| {
+                entry
+                    .expect("dir entry")
+                    .file_name()
+                    .to_string_lossy()
+                    .into_owned()
+            })
+            .collect();
+        assert_eq!(
+            entries,
+            vec!["replace-tool".to_owned()],
+            "backup or staging residue must not remain"
+        );
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn extracted_permissions_are_masked_to_0755() {
+        use std::os::unix::fs::PermissionsExt;
+        let root = tempfile::tempdir().expect("tempdir");
+        let target = tools_dir(root.path());
+        let archive = tar_gz_with_mode("tool-bin", b"#!/bin/sh\n", 0o6777);
+        let file = write_file(root.path(), "perm.tar.gz", &archive);
+        install_from_file(&file, &digest(&archive), "perm-tool", &target)
+            .await
+            .expect("permission fixture should install");
+        let mode = std::fs::metadata(target.join("perm-tool").join("tool-bin"))
+            .expect("stat installed file")
+            .permissions()
+            .mode()
+            & 0o7777;
+        assert_eq!(mode, 0o755, "extracted modes must be masked to 0o755");
+    }
+
+    #[tokio::test]
+    async fn oversized_manifest_response_is_rejected() {
+        let root = tempfile::tempdir().expect("tempdir");
+        let target = tools_dir(root.path());
+        let archive = zip("safe.txt", PAYLOAD);
+        let fixture = start_fixture(archive).await;
+        wait_ready(&fixture.url).await;
+        fixture.set_manifest("x".repeat(1024 * 1024 + 1));
+        let result = install_from_manifest(
+            &format!("{}/manifest.json", fixture.url),
+            "oversized",
+            &target,
+        )
+        .await;
+        assert!(
+            result.is_err(),
+            "a manifest above the response cap must be rejected"
+        );
+        assert!(!target.join("oversized").exists());
     }
 }
 

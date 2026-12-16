@@ -571,6 +571,47 @@ async fn watcher_evicts_lru_protects_touched_and_stops_on_unwatch() {
 }
 
 #[tokio::test]
+async fn watcher_repeated_watch_attaches_once_and_keeps_lru_bound() {
+    let _guard = WATCHER_SERIAL.lock().await;
+    let first = Repo::init("watch-repeat-1");
+    let second = Repo::init("watch-repeat-2");
+    let third = Repo::init("watch-repeat-3");
+    let decoy = Repo::init("watch-repeat-decoy");
+    for repo in [&first, &second, &third, &decoy] {
+        std::fs::create_dir_all(repo.root.join("src")).expect("create src dir");
+    }
+    let watcher = WorkspaceWatcher::new(WorkspaceWatcherConfig { max_watchers: 2 });
+    let mut rx = watcher.subscribe();
+
+    watcher.watch("ws-1", &first.root).await.expect("watch 1");
+    watcher.watch("ws-2", &second.root).await.expect("watch 2");
+    for _ in 0..10 {
+        watcher
+            .watch("ws-1", &decoy.root)
+            .await
+            .expect("repeated watch only touches recency");
+    }
+
+    // The repeated calls leave the original checkout watched and never attach the decoy path.
+    touch_src(&first, "a");
+    expect_change(&mut rx, "ws-1").await;
+    touch_src(&decoy, "a");
+    expect_silence(&mut rx, "ws-1").await;
+
+    // The repeated watch refreshed ws-1 recency, so attaching ws-3 evicts ws-2.
+    watcher
+        .watch("ws-3", &third.root)
+        .await
+        .expect("watch 3 evicts 2");
+    touch_src(&first, "b");
+    expect_change(&mut rx, "ws-1").await;
+    touch_src(&third, "b");
+    expect_change(&mut rx, "ws-3").await;
+    touch_src(&second, "b");
+    expect_silence(&mut rx, "ws-2").await;
+}
+
+#[tokio::test]
 async fn watcher_debounces_src_and_ignores_git_internals() {
     let _guard = WATCHER_SERIAL.lock().await;
     let repo = Repo::init("watch-filter");

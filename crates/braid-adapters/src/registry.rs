@@ -409,11 +409,13 @@ impl AdapterRegistry {
             && executable.is_file()
         {
             adapters.push(Arc::new(
-                ClaudeSdkBridgeAdapter::new(executable.clone()).with_watchdog_timeouts(
-                    limits.watchdog.streaming,
-                    limits.watchdog.reasoning,
-                    limits.watchdog.tool_running,
-                ),
+                ClaudeSdkBridgeAdapter::new(executable.clone())
+                    .with_watchdog_timeouts(
+                        limits.watchdog.streaming,
+                        limits.watchdog.reasoning,
+                        limits.watchdog.tool_running,
+                    )
+                    .with_idle_reap_secs(limits.idle_reap),
             ));
         }
         adapters

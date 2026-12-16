@@ -8,12 +8,29 @@ use std::collections::{HashMap, HashSet};
 use std::path::Path;
 
 use braid_core::ports::{NormalizedAgentEvent, UserInputAnswers};
+use braid_core::redaction::redact;
 use braid_protocol::domain::{
     ApprovalDecision, ApprovalKind, ApprovalOutcome, ApprovalRequest, BackgroundTaskStatus,
     PermissionMode, SubagentItemKind, SubagentStatus, ToolCallMetadata, ToolCallStatus, TurnUsage,
 };
 use braid_protocol::host::ModelDescriptor;
 use serde_json::{Value, json};
+
+/// Maximum UTF-8 byte length of a provider-supplied message emitted by this adapter.
+const MAX_PROVIDER_MESSAGE_BYTES: usize = 4 * 1024;
+
+/// Masks credentials and bounds the length of a provider-supplied message before it is emitted.
+fn sanitize_provider_message(message: &str) -> String {
+    let redacted = redact(message);
+    if redacted.len() <= MAX_PROVIDER_MESSAGE_BYTES {
+        return redacted;
+    }
+    let mut end = MAX_PROVIDER_MESSAGE_BYTES;
+    while !redacted.is_char_boundary(end) {
+        end -= 1;
+    }
+    redacted[..end].to_owned()
+}
 
 /// Incremental decoder for one server-sent-event response body.
 ///
@@ -382,21 +399,22 @@ pub fn translate(frame: &Value, session_id: &str) -> Option<NormalizedAgentEvent
                     .and_then(Value::as_str)
                     .unwrap_or("execution_failed")
                     .to_owned(),
-                message: error
-                    .and_then(|error| error.get("message"))
-                    .and_then(Value::as_str)
-                    .unwrap_or("opencode reported a failed execution")
-                    .to_owned(),
+                message: sanitize_provider_message(
+                    error
+                        .and_then(|error| error.get("message"))
+                        .and_then(Value::as_str)
+                        .unwrap_or("opencode reported a failed execution"),
+                ),
             }
         }
         "session.execution.interrupted" => {
             let reason = data.get("reason").and_then(Value::as_str);
             NormalizedAgentEvent::TurnFailed {
                 error_code: "execution_interrupted".to_owned(),
-                message: match reason {
+                message: sanitize_provider_message(&match reason {
                     Some(reason) => format!("opencode execution interrupted: {reason}"),
                     None => "opencode execution interrupted".to_owned(),
-                },
+                }),
             }
         }
         _ => return None,
@@ -1356,5 +1374,38 @@ mod tests {
         let result = task_result(&frame, "ses-parent").expect("state metadata");
         assert_eq!(result.child_session_id.as_deref(), Some("ses-child-state"));
         assert!(result.background);
+    }
+
+    #[test]
+    fn failed_and_interrupted_messages_are_redacted_and_bounded() {
+        let token = "0123456789abcdef".repeat(4);
+        let failed = translate(
+            &json!({
+                "type": "session.execution.failed",
+                "data": {
+                    "sessionID": "session-1",
+                    "error": { "type": "provider_error", "message": format!("Bearer {token}") },
+                },
+            }),
+            "session-1",
+        );
+        let Some(NormalizedAgentEvent::TurnFailed { message, .. }) = failed else {
+            panic!("expected TurnFailed");
+        };
+        assert!(!message.contains(&token), "{message}");
+        assert!(message.contains("[redacted]"), "{message}");
+
+        let long = "é".repeat(MAX_PROVIDER_MESSAGE_BYTES);
+        let interrupted = translate(
+            &json!({
+                "type": "session.execution.interrupted",
+                "data": { "sessionID": "session-1", "reason": long },
+            }),
+            "session-1",
+        );
+        let Some(NormalizedAgentEvent::TurnFailed { message, .. }) = interrupted else {
+            panic!("expected TurnFailed");
+        };
+        assert!(message.len() <= MAX_PROVIDER_MESSAGE_BYTES);
     }
 }

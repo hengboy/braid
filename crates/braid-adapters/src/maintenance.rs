@@ -17,6 +17,7 @@ use std::time::{Duration, Instant};
 
 use async_trait::async_trait;
 use braid_core::ports::{ProviderMaintenance, ProviderRegistry};
+use braid_core::redaction::redact;
 use braid_protocol::host::ProviderHealthStatus;
 use sha2::{Digest, Sha256};
 use tokio::io::AsyncReadExt;
@@ -41,6 +42,8 @@ const JOB_HISTORY: usize = 64;
 /// Advisory shown after OpenCode's CLI changes under a running server.
 const OPENCODE_RESTART_ADVISORY: &str =
     "Restart OpenCode so the running server uses the updated CLI.";
+/// Largest version-metadata response accepted from a provider's distribution endpoint.
+const LOOKUP_RESPONSE_CAP: usize = 64 * 1024;
 
 /// Why a latest version could not be read.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -204,7 +207,9 @@ fn is_newer(candidate: &[u64], baseline: &[u64]) -> bool {
 /// Read the provider adapter's reported version after an update.
 async fn adapter_version(registry: &dyn ProviderRegistry, provider: &str) -> Option<Vec<u64>> {
     let adapter = registry.get(provider)?;
-    let health = adapter.probe_health().await;
+    let health = tokio::time::timeout(LOOKUP_BUDGET, adapter.probe_health())
+        .await
+        .ok()?;
     if health.status != ProviderHealthStatus::Ready {
         return None;
     }
@@ -491,7 +496,7 @@ impl ProviderMaintenanceService {
                     tail.extend(&combined);
                     (Some(outcome.exit_code), tail.into_string())
                 }
-                Ok(Err(error)) => (None, error),
+                Ok(Err(error)) => (None, redact(&error)),
                 Err(_) => (
                     None,
                     "the update command exceeded its time bound".to_owned(),
@@ -622,13 +627,14 @@ impl HttpLatestVersionLookup {
         Self {
             client: reqwest::Client::builder()
                 .timeout(LOOKUP_BUDGET)
+                .redirect(reqwest::redirect::Policy::none())
                 .build()
                 .unwrap_or_else(|_| reqwest::Client::new()),
         }
     }
 
     async fn text(&self, url: &str) -> Result<String, LookupError> {
-        let response = self
+        let mut response = self
             .client
             .get(url)
             .header(reqwest::header::ACCEPT, "application/json, text/plain")
@@ -648,7 +654,26 @@ impl HttpLatestVersionLookup {
         if !response.status().is_success() {
             return Err(LookupError::Failed);
         }
-        response.text().await.map_err(|_| LookupError::Failed)
+        if response
+            .content_length()
+            .is_some_and(|length| length > LOOKUP_RESPONSE_CAP as u64)
+        {
+            return Err(LookupError::Failed);
+        }
+        let mut body = Vec::new();
+        while let Some(chunk) = response.chunk().await.map_err(|error| {
+            if error.is_timeout() {
+                LookupError::Timeout
+            } else {
+                LookupError::Failed
+            }
+        })? {
+            if body.len().saturating_add(chunk.len()) > LOOKUP_RESPONSE_CAP {
+                return Err(LookupError::Failed);
+            }
+            body.extend_from_slice(&chunk);
+        }
+        String::from_utf8(body).map_err(|_| LookupError::Failed)
     }
 
     /// Codex publishes its release on GitHub, whose latest-release document carries `tag_name`.
@@ -708,21 +733,91 @@ impl LatestVersionLookup for HttpLatestVersionLookup {
 
 /// Runs the compiled update command as a child process.
 ///
-/// The child is killed when this future is dropped, which is how the bounded job stops a command
-/// that outlives its budget; stdin stays closed so an updater never waits for a terminal.
+/// The child is started as its own process group (`setsid`) and the whole group is killed when
+/// this future is dropped, which is how the bounded job stops a command that outlives its budget;
+/// stdin stays closed so an updater never waits for a terminal. Captured output is redacted and
+/// returned encoded as UTF-8.
 pub struct ProcessUpdateRunner;
+
+/// Kills the child's process group when the future is dropped before the command exits.
+#[cfg(unix)]
+struct ProcessGroupGuard {
+    pgid: i32,
+    armed: bool,
+}
+
+#[cfg(unix)]
+impl ProcessGroupGuard {
+    fn new(pid: u32) -> Self {
+        Self {
+            pgid: pid as i32,
+            armed: pid > 1,
+        }
+    }
+
+    fn disarm(&mut self) {
+        self.armed = false;
+    }
+}
+
+#[cfg(unix)]
+impl Drop for ProcessGroupGuard {
+    fn drop(&mut self) {
+        if self.armed && self.pgid > 1 {
+            // SAFETY: `setsid` made the child leader of its own process group, so signalling
+            // `-pgid` reaches only the update command and the children it spawned.
+            unsafe {
+                libc::kill(-self.pgid, libc::SIGKILL);
+            }
+        }
+    }
+}
+
+#[cfg(not(unix))]
+struct ProcessGroupGuard;
+
+#[cfg(not(unix))]
+impl ProcessGroupGuard {
+    fn new(_pid: u32) -> Self {
+        Self
+    }
+
+    fn disarm(&mut self) {}
+}
+
+fn redact_bytes(bytes: Vec<u8>) -> Vec<u8> {
+    if bytes.is_empty() {
+        return bytes;
+    }
+    redact(&String::from_utf8_lossy(&bytes)).into_bytes()
+}
 
 #[async_trait]
 impl UpdateCommandRunner for ProcessUpdateRunner {
     async fn run(&self, program: &str, args: &[String]) -> Result<CommandOutcome, String> {
-        let mut child = Command::new(program)
+        let mut command = Command::new(program);
+        command
             .args(args)
             .stdin(Stdio::null())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
-            .kill_on_drop(true)
+            .kill_on_drop(true);
+        #[cfg(unix)]
+        unsafe {
+            // SAFETY: `pre_exec` runs between `fork` and `exec`, so the closure may only call
+            // async-signal-safe functions; `setsid` is async-signal-safe and creates the process
+            // group the guard later signals.
+            command.pre_exec(|| {
+                if libc::setsid() == -1 {
+                    return Err(std::io::Error::last_os_error());
+                }
+                Ok(())
+            });
+        }
+        let mut child = command
             .spawn()
-            .map_err(|error| format!("failed to start {program}: {error}"))?;
+            .map_err(|error| redact(&format!("failed to start {program}: {error}")))?;
+        let mut group = ProcessGroupGuard::new(child.id().unwrap_or(0));
         let mut stdout = child
             .stdout
             .take()
@@ -741,7 +836,7 @@ impl UpdateCommandRunner for ProcessUpdateRunner {
         while out_open || err_open {
             tokio::select! {
                 read = stdout.read(&mut out_chunk), if out_open => {
-                    let read = read.map_err(|error| format!("reading stdout: {error}"))?;
+                    let read = read.map_err(|error| redact(&format!("reading stdout: {error}")))?;
                     if read == 0 {
                         out_open = false;
                     } else {
@@ -749,7 +844,7 @@ impl UpdateCommandRunner for ProcessUpdateRunner {
                     }
                 }
                 read = stderr.read(&mut err_chunk), if err_open => {
-                    let read = read.map_err(|error| format!("reading stderr: {error}"))?;
+                    let read = read.map_err(|error| redact(&format!("reading stderr: {error}")))?;
                     if read == 0 {
                         err_open = false;
                     } else {
@@ -761,11 +856,124 @@ impl UpdateCommandRunner for ProcessUpdateRunner {
         let status = child
             .wait()
             .await
-            .map_err(|error| format!("waiting for {program}: {error}"))?;
+            .map_err(|error| redact(&format!("waiting for {program}: {error}")))?;
+        group.disarm();
         Ok(CommandOutcome {
             exit_code: status.code().unwrap_or(-1),
-            stdout: out.bytes,
-            stderr: err.bytes,
+            stdout: redact_bytes(out.bytes),
+            stderr: redact_bytes(err.bytes),
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::time::{Duration, Instant};
+
+    use super::*;
+
+    async fn serve(routes: axum::Router) -> String {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind loopback");
+        let address = listener.local_addr().expect("local address");
+        tokio::spawn(async move {
+            let _ = axum::serve(listener, routes).await;
+        });
+        format!("http://{address}")
+    }
+
+    #[tokio::test]
+    async fn latest_version_lookup_rejects_redirects_and_oversized_responses() {
+        let app = axum::Router::new()
+            .route(
+                "/redirect",
+                axum::routing::get(|| async { axum::response::Redirect::to("/version") }),
+            )
+            .route("/version", axum::routing::get(|| async { "1.2.3" }))
+            .route(
+                "/big",
+                axum::routing::get(|| async { "v".repeat(LOOKUP_RESPONSE_CAP + 1) }),
+            );
+        let base = serve(app).await;
+        let lookup = HttpLatestVersionLookup::new();
+
+        assert_eq!(
+            lookup.text(&format!("{base}/redirect")).await,
+            Err(LookupError::Failed),
+            "a redirect must not be followed"
+        );
+        assert_eq!(
+            lookup.text(&format!("{base}/big")).await,
+            Err(LookupError::Failed),
+            "a response above the size cap must be rejected"
+        );
+        assert_eq!(
+            lookup.text(&format!("{base}/version")).await,
+            Ok("1.2.3".to_owned())
+        );
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn process_update_runner_redacts_credentials_from_output() {
+        let token = "sk-live-0123456789abcdef0123456789abcdef";
+        let outcome = ProcessUpdateRunner
+            .run(
+                "sh",
+                &[
+                    "-c".to_owned(),
+                    format!("echo 'Authorization: Bearer {token}'"),
+                ],
+            )
+            .await
+            .expect("runner should execute");
+        assert_eq!(outcome.exit_code, 0);
+        let stdout = String::from_utf8_lossy(&outcome.stdout);
+        assert!(
+            !stdout.contains(token),
+            "credential leaked through update output: {stdout}"
+        );
+        assert!(
+            stdout.contains("[redacted]"),
+            "expected the shared redaction marker: {stdout}"
+        );
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn process_update_runner_kills_the_process_group_when_the_future_is_dropped() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let pid_file = dir.path().join("child.pid");
+        let script = format!("sleep 30 & echo $! > \"{}\"; wait", pid_file.display());
+        let args = vec!["-c".to_owned(), script];
+        let bounded = tokio::time::timeout(
+            Duration::from_millis(500),
+            ProcessUpdateRunner.run("sh", &args),
+        )
+        .await;
+        assert!(
+            bounded.is_err(),
+            "the runner should be dropped by the bound"
+        );
+
+        let pid: u32 = std::fs::read_to_string(&pid_file)
+            .expect("background child pid file")
+            .trim()
+            .parse()
+            .expect("numeric pid");
+        let deadline = Instant::now() + Duration::from_secs(3);
+        loop {
+            // SAFETY: `kill(pid, 0)` only probes whether the recorded child exists.
+            let running = unsafe { libc::kill(pid as libc::pid_t, 0) } == 0;
+            if !running || Instant::now() >= deadline {
+                assert!(
+                    !running,
+                    "background child {pid} in the update process group must be killed"
+                );
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
     }
 }

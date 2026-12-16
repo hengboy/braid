@@ -15,7 +15,7 @@ import {
   Wrench,
   X,
 } from "lucide-react";
-import { memo, useEffect, useMemo, useState } from "react";
+import { memo, useMemo, useState, useSyncExternalStore } from "react";
 import { cn } from "../../lib/utils";
 import { Button } from "../ui/button";
 import { BlobOutput } from "./blob-output";
@@ -60,6 +60,45 @@ export type WorkLogProps = {
   /** Live active stream mode: keeps the running tool rows lightweight. */
   live?: boolean;
 };
+
+/**
+ * One module-level 1-second clock shared by every active WorkLog and
+ * ToolGroupRow. Subscribers share a single interval, which stops when the
+ * last live row leaves the screen instead of each row owning a timer.
+ */
+let sharedClockNow = Date.now();
+let sharedClockTimer: ReturnType<typeof setInterval> | null = null;
+const sharedClockListeners = new Set<() => void>();
+const noopSubscribe = () => () => {};
+const getSharedClockNow = () => sharedClockNow;
+
+function subscribeSharedClock(listener: () => void): () => void {
+  sharedClockListeners.add(listener);
+  if (sharedClockTimer === null) {
+    sharedClockNow = Date.now();
+    sharedClockTimer = setInterval(() => {
+      sharedClockNow = Date.now();
+      for (const notify of sharedClockListeners) {
+        notify();
+      }
+    }, 1000);
+  }
+  return () => {
+    sharedClockListeners.delete(listener);
+    if (sharedClockListeners.size === 0 && sharedClockTimer !== null) {
+      clearInterval(sharedClockTimer);
+      sharedClockTimer = null;
+    }
+  };
+}
+
+function useSharedClock(active: boolean): number {
+  return useSyncExternalStore(
+    active ? subscribeSharedClock : noopSubscribe,
+    getSharedClockNow,
+    getSharedClockNow,
+  );
+}
 
 /** Entries painted on the first page of an expanded work log. */
 const PAGE_SIZE = 20;
@@ -836,17 +875,9 @@ export const WorkLog = memo(function WorkLog({
 }: WorkLogProps) {
   const [expanded, setExpanded] = useState(defaultExpanded);
   const [windowStart, setWindowStart] = useState<number | null>(null);
-  // The live fold owns the elapsed clock that used to sit in a status strip.
-  const [liveNow, setLiveNow] = useState(() => Date.now());
-
-  useEffect(() => {
-    if (!live) {
-      return;
-    }
-    setLiveNow(Date.now());
-    const timer = window.setInterval(() => setLiveNow(Date.now()), 1000);
-    return () => window.clearInterval(timer);
-  }, [live]);
+  // The live fold shares one module-level second clock with every other live
+  // work log on screen.
+  const liveNow = useSharedClock(live);
 
   const trimmedReasoning = reasoning?.trim() || "";
   const hasReasoning = trimmedReasoning.length > 0;
@@ -1016,19 +1047,10 @@ export const ToolGroupRow = memo(function ToolGroupRow({
 }: ToolGroupRowProps) {
   const [expanded, setExpanded] = useState(defaultExpanded);
   const [windowStart, setWindowStart] = useState<number | null>(null);
-  const [liveNow, setLiveNow] = useState(() => Date.now());
   const workspaceRoot = useWorkspaceRoot();
 
   const hasRunning = live || tools.some((tool) => tool.status === "running");
-
-  useEffect(() => {
-    if (!hasRunning) {
-      return;
-    }
-    setLiveNow(Date.now());
-    const timer = window.setInterval(() => setLiveNow(Date.now()), 1000);
-    return () => window.clearInterval(timer);
-  }, [hasRunning]);
+  const liveNow = useSharedClock(hasRunning);
 
   const isEditGroup =
     editOnly || tools.every((tool) => tool.category === "file_change");

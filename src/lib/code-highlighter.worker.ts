@@ -17,7 +17,11 @@ type HighlightRequest = {
   language: string;
   lines: string[];
   theme: HighlightTheme;
+  blockKey?: string;
 };
+
+type CancelMessage = { type: "cancel"; id: number };
+type WorkerMessage = HighlightRequest | CancelMessage;
 
 type HighlightToken = { content: string; color?: string; fontStyle?: number };
 
@@ -26,7 +30,7 @@ type HighlightResponse =
   | { id: number; error: string };
 
 type WorkerScope = {
-  onmessage: ((event: MessageEvent<HighlightRequest>) => void) | null;
+  onmessage: ((event: MessageEvent<WorkerMessage>) => void) | null;
   postMessage: (message: HighlightResponse) => void;
 };
 
@@ -109,21 +113,34 @@ function loadLanguage(
   return loading;
 }
 
+const cancelled = new Set<number>();
+const latestByBlock = new Map<string, number>();
+
 async function highlight(
   request: HighlightRequest,
-): Promise<HighlightToken[][]> {
+  isCancelled: () => boolean,
+): Promise<HighlightToken[][] | null> {
   if (request.lines.length === 0) {
     return [];
   }
   const core = await getCore();
+  if (isCancelled()) {
+    return null;
+  }
   const language = resolveLanguage(request.language);
   if (language) {
     await loadLanguage(core, language);
+    if (isCancelled()) {
+      return null;
+    }
   }
   const result = core.codeToTokens(request.lines.join("\n"), {
     lang: language ?? "text",
     theme: request.theme === "light" ? THEMES.light : THEMES.dark,
   });
+  if (isCancelled()) {
+    return null;
+  }
   return result.tokens.map((line) =>
     line.map((token) => ({
       content: token.content,
@@ -134,12 +151,47 @@ async function highlight(
 }
 
 scope.onmessage = (event) => {
-  const request = event.data;
-  void highlight(request)
+  const message = event.data;
+  if ("type" in message) {
+    cancelled.add(message.id);
+    return;
+  }
+  const request: HighlightRequest = message;
+  if (request.blockKey) {
+    const previous = latestByBlock.get(request.blockKey);
+    if (previous !== undefined) {
+      cancelled.add(previous);
+    }
+    latestByBlock.set(request.blockKey, request.id);
+  }
+  const isCancelled = () =>
+    cancelled.has(request.id) ||
+    (request.blockKey !== undefined &&
+      latestByBlock.get(request.blockKey) !== request.id);
+  void highlight(request, isCancelled)
     .then((lines) => {
+      const stale = isCancelled();
+      cancelled.delete(request.id);
+      if (
+        request.blockKey !== undefined &&
+        latestByBlock.get(request.blockKey) === request.id
+      ) {
+        latestByBlock.delete(request.blockKey);
+      }
+      if (stale) {
+        return;
+      }
+      if (lines === null) {
+        scope.postMessage({ id: request.id, error: "cancelled" });
+        return;
+      }
       scope.postMessage({ id: request.id, lines });
     })
     .catch((error: unknown) => {
+      cancelled.delete(request.id);
+      if (isCancelled()) {
+        return;
+      }
       scope.postMessage({
         id: request.id,
         error: error instanceof Error ? error.message : "highlight failed",

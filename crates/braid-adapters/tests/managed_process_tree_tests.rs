@@ -107,6 +107,13 @@ fn wait_until(timeout: Duration, predicate: impl Fn() -> bool) -> bool {
     predicate()
 }
 
+fn now_ms() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .expect("clock is after the epoch")
+        .as_millis() as u64
+}
+
 fn write_executable(path: &Path, contents: &str) {
     std::fs::write(path, contents).expect("write executable script");
     let mut perms = std::fs::metadata(path)
@@ -221,7 +228,7 @@ async fn terminate_tree_kills_parent_group_and_detached_pgid_grandchild() {
 }
 
 #[tokio::test]
-async fn managed_process_drop_kills_detached_grandchild_and_removes_registry_file() {
+async fn managed_process_drop_kills_process_group_without_ps_and_removes_registry_file() {
     let dir = tempfile::tempdir().expect("tempdir");
     let registry_dir = dir.path().join("managed");
     let (script, same_group_file, detached_file) = write_tree_spawner_script(dir.path());
@@ -249,7 +256,8 @@ async fn managed_process_drop_kills_detached_grandchild_and_removes_registry_fil
     guard.track(detached_pid);
     assert_eq!(read_pgid(detached_pid), Some(detached_pid));
 
-    // Drop the ManagedProcess without awaiting terminate(); Drop must SIGKILL the whole tree and
+    // Drop the ManagedProcess without awaiting terminate(); Drop must SIGKILL the child's process
+    // group (parent + same-group child) without spawning `ps` to walk detached descendants, and
     // delete the registry file immediately.
     drop(io);
     drop(process);
@@ -267,8 +275,82 @@ async fn managed_process_drop_kills_detached_grandchild_and_removes_registry_fil
         "same-group child should be killed on Drop"
     );
     assert!(
-        wait_until(Duration::from_secs(3), || !pid_is_running(detached_pid)),
-        "detached grandchild should be killed on Drop"
+        pid_is_running(detached_pid),
+        "Drop must not run `ps` to discover and kill detached-pgid descendants"
+    );
+}
+
+#[tokio::test]
+async fn terminate_default_only_signals_process_group_while_opt_in_snapshots_descendants() {
+    let mut guard = PidGuard::new();
+
+    // Default (`provider_kill_descendants = false`): only the child's process group is signalled,
+    // so a detached-pgid grandchild is left alone.
+    let default_dir = tempfile::tempdir().expect("tempdir");
+    let (default_script, default_same, default_detached) =
+        write_tree_spawner_script(default_dir.path());
+    let (default_process, _default_io) = ManagedProcess::spawn(
+        default_script.to_str().expect("utf-8 script path"),
+        &[],
+        default_dir.path(),
+        &[],
+    )
+    .expect("spawn default policy tree");
+    let default_parent = default_process.pid();
+    guard.track(default_parent);
+    let default_same_pid = wait_for_pid_file(&default_same, Duration::from_secs(5));
+    let default_detached_pid = wait_for_pid_file(&default_detached, Duration::from_secs(5));
+    guard.track(default_same_pid);
+    guard.track(default_detached_pid);
+
+    default_process.terminate().await;
+    assert!(
+        wait_until(Duration::from_secs(3), || !pid_is_running(default_parent)),
+        "default terminate should kill the group leader"
+    );
+    assert!(
+        wait_until(Duration::from_secs(3), || !pid_is_running(default_same_pid)),
+        "default terminate should kill the same-group child"
+    );
+    assert!(
+        pid_is_running(default_detached_pid),
+        "default terminate must not snapshot and kill detached-pgid descendants"
+    );
+
+    // Opt-in (`provider_kill_descendants = true`): one snapshot on a blocking thread finds and
+    // signals the detached-pgid grandchild too.
+    let opt_in_dir = tempfile::tempdir().expect("tempdir");
+    let (opt_in_script, opt_in_same, opt_in_detached) =
+        write_tree_spawner_script(opt_in_dir.path());
+    let (opt_in_process, _opt_in_io) = ManagedProcess::spawn(
+        opt_in_script.to_str().expect("utf-8 script path"),
+        &[],
+        opt_in_dir.path(),
+        &[],
+    )
+    .expect("spawn opt-in policy tree");
+    let opt_in_parent = opt_in_process.pid();
+    guard.track(opt_in_parent);
+    let opt_in_same_pid = wait_for_pid_file(&opt_in_same, Duration::from_secs(5));
+    let opt_in_detached_pid = wait_for_pid_file(&opt_in_detached, Duration::from_secs(5));
+    guard.track(opt_in_same_pid);
+    guard.track(opt_in_detached_pid);
+
+    opt_in_process.set_provider_kill_descendants(true);
+    opt_in_process.terminate().await;
+    assert!(
+        wait_until(Duration::from_secs(3), || !pid_is_running(opt_in_parent)),
+        "opt-in terminate should kill the group leader"
+    );
+    assert!(
+        wait_until(Duration::from_secs(3), || !pid_is_running(opt_in_same_pid)),
+        "opt-in terminate should kill the same-group child"
+    );
+    assert!(
+        wait_until(Duration::from_secs(3), || !pid_is_running(
+            opt_in_detached_pid
+        )),
+        "opt-in terminate should discover and kill detached-pgid descendants"
     );
 }
 
@@ -509,8 +591,9 @@ sleep 60
         },
     );
 
-    // 3. Dead host_pid with live ppid==1 process whose command does NOT match must NOT be killed,
-    //    and its stale registry file must be removed.
+    // 3. Dead host_pid with live reparented process whose command does NOT match must NOT be
+    //    killed, and its registry file must be preserved with a warning.
+    let unrelated_started = now_ms();
     let unrelated_pid = spawn_true_orphan(&["sleep", "60"], &[], &dir.path().join("unrelated.pid"));
     guard.track(unrelated_pid);
     let mismatched_entry = write_record_file(
@@ -519,12 +602,14 @@ sleep 60
             pid: unrelated_pid,
             pgid: unrelated_pid,
             host_pid: dead_host,
-            started_at_ms: 1,
+            started_at_ms: unrelated_started,
             command_marker: OPENCODE_SERVE_COMMAND_MARKER.to_owned(),
         },
     );
 
-    // 4. Verified orphan: dead host_pid, ppid == 1, matching command, plus detached-pgid grandchild.
+    // 4. Verified orphan: dead host_pid, reparented away from host, matching command and start
+    //    time, plus detached-pgid grandchild.
+    let verified_started = now_ms();
     let verified_orphan_pid = spawn_true_orphan(
         &[
             fake_opencode.to_str().expect("utf-8 path"),
@@ -553,7 +638,33 @@ sleep 60
             pid: verified_orphan_pid,
             pgid: verified_orphan_pid,
             host_pid: dead_host,
-            started_at_ms: 1,
+            started_at_ms: verified_started,
+            command_marker: OPENCODE_SERVE_COMMAND_MARKER.to_owned(),
+        },
+    );
+
+    // 5. Matching command but stale start time (PID reused): must NOT be killed, entry preserved.
+    let recycled_started = now_ms();
+    let recycled_pid = spawn_true_orphan(
+        &[
+            fake_opencode.to_str().expect("utf-8 path"),
+            "serve",
+            "--hostname",
+            "127.0.0.1",
+            "--port",
+            "0",
+        ],
+        &[],
+        &dir.path().join("recycled.pid"),
+    );
+    guard.track(recycled_pid);
+    let recycled_entry = write_record_file(
+        &registry_dir,
+        &ManagedServerRecord {
+            pid: recycled_pid,
+            pgid: recycled_pid,
+            host_pid: dead_host,
+            started_at_ms: recycled_started.saturating_sub(60_000),
             command_marker: OPENCODE_SERVE_COMMAND_MARKER.to_owned(),
         },
     );
@@ -577,10 +688,10 @@ sleep 60
         "stale registry entry for exited process must be removed"
     );
 
-    // Verify Case 3: non-matching command process untouched, stale file removed.
+    // Verify Case 3: non-matching command process untouched and entry preserved.
     assert!(
-        !mismatched_entry.exists(),
-        "stale registry entry for non-matching PID must be removed"
+        mismatched_entry.exists(),
+        "unverified registry entry must be preserved instead of silently deleted"
     );
     assert!(
         pid_is_running(unrelated_pid),
@@ -601,6 +712,16 @@ sleep 60
     assert!(
         wait_until(Duration::from_secs(3), || !pid_is_running(grandchild_pid)),
         "detached-pgid grandchild {grandchild_pid} of verified orphan must be killed"
+    );
+
+    // Verify Case 5: start-time mismatch process untouched and entry preserved.
+    assert!(
+        recycled_entry.exists(),
+        "start-time mismatch entry must be preserved instead of silently deleted"
+    );
+    assert!(
+        pid_is_running(recycled_pid),
+        "process whose recorded start time does not match must NOT be killed"
     );
 
     let _ = live_host.kill();

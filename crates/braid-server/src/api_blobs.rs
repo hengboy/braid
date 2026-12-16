@@ -2,7 +2,6 @@
 
 use std::sync::Arc;
 
-use axum::body::Body;
 use axum::extract::State;
 use axum::http::{HeaderValue, header};
 use axum::response::{IntoResponse, Response};
@@ -21,9 +20,9 @@ pub(crate) async fn get_blob(
     State(state): State<Arc<ServerState>>,
     axum::extract::Path(sha256): axum::extract::Path<String>,
 ) -> Response {
-    match state.blobs.get(&sha256).await {
-        Ok(bytes) => {
-            let mut response = Response::new(Body::from(bytes));
+    match download::blob_body(&state.blobs, &sha256).await {
+        Ok(body) => {
+            let mut response = Response::new(body);
             let headers = response.headers_mut();
             headers.insert(
                 header::CONTENT_TYPE,

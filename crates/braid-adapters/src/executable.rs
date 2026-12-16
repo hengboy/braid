@@ -7,6 +7,10 @@
 use std::collections::HashMap;
 use std::ffi::OsString;
 use std::path::{Path, PathBuf};
+use std::time::Duration;
+
+/// Upper bound on a read-only version or login probe so a wedged CLI never hangs discovery.
+const PROBE_TIMEOUT: Duration = Duration::from_secs(10);
 
 /// Extensions tried for a bare program name on Windows.
 #[cfg(windows)]
@@ -85,11 +89,7 @@ fn canonical(path: &Path) -> PathBuf {
 
 /// Runs `<program> <args...> --version`-style probes and returns the first reported line.
 pub async fn probe_version(program: &str, args: &[String]) -> Option<String> {
-    let output = tokio::process::Command::new(program)
-        .args(args)
-        .output()
-        .await
-        .ok()?;
+    let output = timed_output(program, args).await?;
     if !output.status.success() {
         return None;
     }
@@ -99,6 +99,16 @@ pub async fn probe_version(program: &str, args: &[String]) -> Option<String> {
         .map(str::trim)
         .find(|line| !line.is_empty())
         .map(str::to_owned)
+}
+
+/// Runs one bounded probe process, killing it on timeout or when the future is dropped.
+async fn timed_output(program: &str, args: &[String]) -> Option<std::process::Output> {
+    let mut command = tokio::process::Command::new(program);
+    command.args(args).kill_on_drop(true);
+    tokio::time::timeout(PROBE_TIMEOUT, command.output())
+        .await
+        .ok()?
+        .ok()
 }
 
 /// Case-insensitive fragments that mean the CLI is definitively not authenticated.
@@ -147,11 +157,7 @@ pub fn mentions_auth_failure(text: &str) -> bool {
 
 /// Runs a provider login-status probe and reports whether the CLI is authenticated.
 pub async fn probe_login(program: &str, args: &[String]) -> Option<bool> {
-    let output = tokio::process::Command::new(program)
-        .args(args)
-        .output()
-        .await
-        .ok()?;
+    let output = timed_output(program, args).await?;
     let stdout = String::from_utf8_lossy(&output.stdout);
     if let Ok(value) = serde_json::from_str::<serde_json::Value>(stdout.trim()) {
         let flag = value
