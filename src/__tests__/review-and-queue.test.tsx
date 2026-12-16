@@ -1462,6 +1462,10 @@ describe("review workbench, queue and attachments", () => {
         calls.length,
         "the reveal goes through the virtualizer, not a raw scrollTop write",
       ).toBeGreaterThan(0);
+      expect(
+        calls.at(-1)?.behavior,
+        "a thread switch glides to the newest row with a transition",
+      ).toBe("smooth");
       expect(timeline.scrollTop).toBe(700);
 
       // A send lands on the newest row even after the reader scrolled up.
@@ -1476,6 +1480,10 @@ describe("review workbench, queue and attachments", () => {
         />,
       );
       expect(calls.length).toBeGreaterThan(0);
+      expect(
+        calls.at(-1)?.behavior,
+        "an accepted send also glides to the newest row",
+      ).toBe("smooth");
       expect(timeline.scrollTop).toBe(700);
     } finally {
       restore();
