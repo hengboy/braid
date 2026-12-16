@@ -226,16 +226,34 @@ function FileReadEvidence({
 
 function FileChangeRow({
   file,
+  onOpenFile,
   onOpenDiff,
 }: {
   file: FileDiffEntry;
+  onOpenFile?: OpenFileHandler;
   onOpenDiff?: (path: string) => void;
 }) {
   const path = file.path;
   return (
     <div className="flex flex-col gap-1.5 rounded-lg border border-border/50 bg-surface/50 p-2.5">
       <div className="flex flex-wrap items-center gap-2">
-        <EvidenceCode text={path} />
+        {onOpenFile ? (
+          <button
+            type="button"
+            aria-label={`Open ${path} in a tab`}
+            title={path}
+            onClick={(event) =>
+              onOpenFile(path, null, {
+                external: event.metaKey || event.ctrlKey,
+              })
+            }
+            className="min-w-0 truncate text-left font-mono text-xs text-accent underline-offset-2 hover:underline"
+          >
+            {path}
+          </button>
+        ) : (
+          <EvidenceCode text={path} />
+        )}
         <span className="inline-flex items-center gap-1.5 font-mono text-xs tabular-nums">
           <Badge tone="success">+{file.additions}</Badge>
           <Badge tone="danger">-{file.deletions}</Badge>
@@ -264,9 +282,11 @@ function FileChangeRow({
 
 function FileChangeEvidence({
   tool,
+  onOpenFile,
   onOpenDiff,
 }: {
   tool: ToolCallProgress;
+  onOpenFile?: OpenFileHandler;
   onOpenDiff?: (path: string) => void;
 }) {
   const workspaceRoot = useWorkspaceRoot();
@@ -281,6 +301,7 @@ function FileChangeEvidence({
             <FileChangeRow
               key={file.path}
               file={file}
+              onOpenFile={onOpenFile}
               onOpenDiff={onOpenDiff}
             />
           ))}
@@ -634,7 +655,11 @@ export function ToolCallInspector({
         />
       ) : null}
       {category === "file_change" ? (
-        <FileChangeEvidence tool={tool} onOpenDiff={onOpenDiff} />
+        <FileChangeEvidence
+          tool={tool}
+          onOpenFile={onOpenFile}
+          onOpenDiff={onOpenDiff}
+        />
       ) : null}
       {category === "file_search" ? (
         <FileSearchEvidence tool={tool} onOpenFile={onOpenFile} />

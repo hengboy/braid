@@ -1196,6 +1196,7 @@ export const ToolGroupRow = memo(function ToolGroupRow({
                 <ExpandableFileDiffRow
                   key={entry.path}
                   entry={entry}
+                  onOpenFile={onOpenFile}
                   onOpenDiff={onOpenDiff}
                 />
               ))}

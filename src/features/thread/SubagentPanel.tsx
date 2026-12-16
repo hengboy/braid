@@ -901,6 +901,7 @@ export function SubagentPanel({
               {attributedChangedFiles.length > 0 ? (
                 <ChangedFilesSummaryCard
                   files={attributedChangedFiles}
+                  onOpenFile={onOpenFile}
                   onOpenDiff={onOpenDiff}
                 />
               ) : null}

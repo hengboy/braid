@@ -477,6 +477,132 @@ describe("dynamic multi-tab right workbench integration", () => {
     );
   });
 
+  it("opens a clicked changed file from the turn summary in a content tab", async () => {
+    const user = userEvent.setup();
+    const client = createFakeClient();
+    client.store.setHostDescriptor(client.hostId, hostDescriptor());
+    client.http.listProjects.mockResolvedValue([project()]);
+    client.http.listThreads.mockResolvedValue([thread()]);
+    setupFilesClient(client);
+    seedThread(
+      client,
+      {},
+      {
+        turns: [
+          persistedTurn({
+            tool_calls: [
+              makeToolCall({
+                tool_call_id: "tool-edit-app",
+                name: "edit",
+                category: "file_change",
+                title: "Edit src/app.ts",
+                input: JSON.stringify({
+                  path: `${WORKTREE_ROOT}/src/app.ts`,
+                }),
+                output_preview: "Edited src/app.ts",
+                metadata: {
+                  files: [
+                    {
+                      path: `${WORKTREE_ROOT}/src/app.ts`,
+                      additions: 1,
+                      deletions: 0,
+                      diff: null,
+                    },
+                  ],
+                  todos: [],
+                },
+              }),
+            ],
+          }),
+        ],
+      },
+    );
+
+    renderApp(client);
+    await openThread("Auth refactor");
+
+    const summary = screen.getByLabelText("Changed files");
+    const path = summary.querySelector('[title="src/app.ts"]') as HTMLElement;
+    expect(path, "the summary names the changed file").not.toBeNull();
+    const row = path.closest("button") as HTMLElement;
+    expect(row).not.toBeNull();
+    await user.click(row);
+
+    const panel = await screen.findByRole("region", {
+      name: "Workbench panel",
+    });
+    await waitFor(() =>
+      expect(
+        within(panel).getByRole("tab", { name: "app.ts" }),
+      ).toHaveAttribute("aria-selected", "true"),
+    );
+    expect(await within(panel).findByText(/answer = 42/)).toBeInTheDocument();
+  });
+
+  it("opens a clicked edit-group file from the work log in a content tab", async () => {
+    const user = userEvent.setup();
+    const client = createFakeClient();
+    client.store.setHostDescriptor(client.hostId, hostDescriptor());
+    client.http.listProjects.mockResolvedValue([project()]);
+    client.http.listThreads.mockResolvedValue([thread()]);
+    setupFilesClient(client);
+    seedThread(
+      client,
+      {},
+      {
+        turns: [
+          persistedTurn({
+            tool_calls: [
+              makeToolCall({
+                tool_call_id: "tool-edit-readme",
+                name: "edit",
+                category: "file_change",
+                title: "Edit README.md",
+                input: JSON.stringify({ path: `${WORKTREE_ROOT}/README.md` }),
+                output_preview: "Edited README.md",
+                metadata: {
+                  files: [
+                    {
+                      path: `${WORKTREE_ROOT}/README.md`,
+                      additions: 2,
+                      deletions: 0,
+                      diff: null,
+                    },
+                  ],
+                  todos: [],
+                },
+              }),
+            ],
+          }),
+        ],
+      },
+    );
+
+    renderApp(client);
+    await openThread("Auth refactor");
+
+    const editGroup = document.querySelector(
+      '[data-tool-group="edit"]',
+    ) as HTMLElement;
+    expect(editGroup).not.toBeNull();
+    const groupToggle = editGroup.querySelector("button") as HTMLElement;
+    await user.click(groupToggle);
+    const path = (await within(editGroup).findByText(
+      "README.md",
+    )) as HTMLElement;
+    await user.click(path.closest("button") as HTMLElement);
+
+    const panel = await screen.findByRole("region", {
+      name: "Workbench panel",
+    });
+    await waitFor(() =>
+      expect(
+        within(panel).getByRole("tab", { name: "README.md" }),
+      ).toHaveAttribute("aria-selected", "true"),
+    );
+    expect(await within(panel).findByText(/Braid Readme/)).toBeInTheDocument();
+  });
+
   it("opens a file tab from an assistant path pill and Review from a change-summary pill", async () => {
     const user = userEvent.setup();
     const client = createFakeClient();

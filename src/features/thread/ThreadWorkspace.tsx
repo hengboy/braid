@@ -1432,7 +1432,10 @@ export function ThreadWorkspace({
                 push={hiddenSpace ? null : sessionPush}
                 todos={sessionTodos}
                 artifacts={hiddenSpace ? undefined : sessionArtifacts}
-                onOpenArtifact={(path) => onOpenFile?.(path)}
+                onOpenArtifact={(path) => {
+                  setContextOpen(false);
+                  onOpenFile?.(path);
+                }}
                 subagents={subagents}
                 onOpenSubagent={openSubagentFromPanel}
                 backgroundTasks={backgroundTasks}

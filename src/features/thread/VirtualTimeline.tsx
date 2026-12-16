@@ -1240,6 +1240,7 @@ export function VirtualTimeline({
             : "turn"
         }
         embed={embedChangedFiles}
+        onOpenFile={onOpenFile}
         onOpenDiff={onOpenDiff}
         onOpenSubagent={onOpenSubagent}
         focusRequest={

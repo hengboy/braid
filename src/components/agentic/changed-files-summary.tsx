@@ -48,9 +48,11 @@ export function UnifiedDiffView({ diff }: { diff: string }) {
 
 export function ExpandableFileDiffRow({
   entry,
+  onOpenFile,
   onOpenDiff,
 }: {
   entry: FileDiffEntry;
+  onOpenFile?: OpenFileHandler;
   onOpenDiff?: (path: string) => void;
 }) {
   const [open, setOpen] = useState(false);
@@ -60,7 +62,10 @@ export function ExpandableFileDiffRow({
       <button
         type="button"
         aria-expanded={open}
-        onClick={() => setOpen((current) => !current)}
+        onClick={() => {
+          onOpenFile?.(entry.path);
+          setOpen((current) => !current);
+        }}
         className="group/file-row flex min-h-7 w-full items-center gap-2 rounded-md px-1.5 py-1 text-left transition-colors hover:bg-surface-muted/65"
       >
         <FilePenLine
@@ -160,10 +165,12 @@ function operationLabel(contributor: FileContributor): string {
 /** Expanded file row: contributor detail, then one or more unified diffs. */
 function AttributedFileRow({
   entry,
+  onOpenFile,
   onOpenDiff,
   onOpenSubagent,
 }: {
   entry: AttributedFileDiff;
+  onOpenFile?: OpenFileHandler;
   onOpenDiff?: (path: string) => void;
   onOpenSubagent?: (subagentId: string) => void;
 }) {
@@ -182,7 +189,10 @@ function AttributedFileRow({
       <button
         type="button"
         aria-expanded={open}
-        onClick={() => setOpen((current) => !current)}
+        onClick={() => {
+          onOpenFile?.(entry.path);
+          setOpen((current) => !current);
+        }}
         className="group/file-row flex min-h-7 w-full items-center gap-2 rounded-md px-1.5 py-1 text-left transition-colors hover:bg-surface-muted/65"
       >
         <FilePenLine
@@ -365,6 +375,7 @@ export function ChangedFilesSummaryCard({
   files,
   sessionFiles,
   subagents = [],
+  onOpenFile,
   onOpenDiff,
   onOpenSubagent,
   defaultExpanded = true,
@@ -378,6 +389,8 @@ export function ChangedFilesSummaryCard({
   sessionFiles?: AttributedFileDiff[] | null;
   /** Child runs, so a read-only run can still show a dashed `· 0` pill. */
   subagents?: readonly SubagentSummary[];
+  /** Opens one changed file's content in the right-hand workbench file tab. */
+  onOpenFile?: OpenFileHandler;
   onOpenDiff?: (path?: string | null) => void;
   onOpenSubagent?: (subagentId: string) => void;
   defaultExpanded?: boolean;
@@ -624,6 +637,7 @@ export function ChangedFilesSummaryCard({
               <AttributedFileRow
                 key={entry.path}
                 entry={entry}
+                onOpenFile={onOpenFile}
                 onOpenDiff={onOpenDiff ? (p) => onOpenDiff(p) : undefined}
                 onOpenSubagent={onOpenSubagent}
               />
