@@ -942,7 +942,15 @@ export function ThreadWorkspace({
             )}
           </div>
           {showDraftComposer ? (
-            <div className="isolate shrink-0 px-3 pt-2 pb-3 sm:px-4">
+            <div
+              className={cn(
+                "isolate shrink-0 px-3 pt-2 pb-3 sm:px-4",
+                // The snow cap reaches ~12px above the card, so the effect
+                // widens the gap in front of the card instead of letting the
+                // cap and the snowfall sit on the conversation above it.
+                seasonalEffects !== false && "pt-6",
+              )}
+            >
               <Composer
                 // Re-targeting the draft (the New Thread picker) remounts it, so
                 // the new conversation still opens with the caret in the field.
@@ -1432,6 +1440,10 @@ export function ThreadWorkspace({
           <div
             className={cn(
               "isolate shrink-0 px-3 pt-2 pb-3 sm:px-4",
+              // The snow cap reaches ~12px above the card, so the effect
+              // widens the gap in front of the card instead of letting the
+              // cap and the snowfall sit on the last row of the conversation.
+              seasonalEffects !== false && "pt-6",
               hasCommittedTurns && "pl-[2.75rem] sm:pl-12",
               // The session context column owns 256px on the right from the
               // 720px container width up, so the composer keeps that space to
