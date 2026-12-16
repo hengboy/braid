@@ -2233,8 +2233,15 @@ function reduceEvent(
     case "turn_updated":
     case "turn_completed": {
       const threadId = normalizeThreadKey(event.turn.thread_id);
+      const previous = findTurn(applied, threadId, event.turn.turn_id);
       const next = syncTurnCollections(applied, threadId, event.turn);
-      const terminalStatus = threadStatusForTurn(event.turn.status);
+      // A queued turn is a future message, so ending it (a queue delete) says
+      // nothing about the run the thread is actually on; only the host's own
+      // thread_updated may change that status.
+      const terminalStatus =
+        previous?.status === "queued"
+          ? null
+          : threadStatusForTurn(event.turn.status);
       const synced = terminalStatus
         ? withThreadStatus(next, threadId, terminalStatus)
         : next;
