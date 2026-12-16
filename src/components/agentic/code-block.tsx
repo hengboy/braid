@@ -1,7 +1,16 @@
 import { Check, Copy, WrapText } from "lucide-react";
-import { type ReactNode, useEffect, useMemo, useRef, useState } from "react";
+import {
+  type ReactNode,
+  useEffect,
+  useId,
+  useMemo,
+  useRef,
+  useState,
+} from "react";
 import {
   codeLanguageLabel,
+  HIGHLIGHT_DEBOUNCE_MS,
+  type HighlightHandle,
   type HighlightToken,
   requestHighlight,
 } from "../../lib/code-highlight";
@@ -70,24 +79,38 @@ export function HighlightedCode({
   const [tokens, setTokens] = useState<HighlightToken[][] | null>(null);
   const resolved = useResolvedTheme();
   const source = useMemo(() => code.replace(/\n$/, ""), [code]);
+  const blockKey = useId();
 
   useEffect(() => {
-    setTokens(null);
     if (!language.trim() || !source) {
       return;
     }
-    const request = requestHighlight(language, source.split("\n"), resolved);
     let cancelled = false;
-    void request.result.then((lines) => {
-      if (!cancelled && lines) {
-        setTokens(lines);
+    let request: HighlightHandle | null = null;
+    // Keep the previous tokens visible until the new answer arrives so a
+    // streaming block never flashes plain text between highlights.
+    const timer = window.setTimeout(() => {
+      if (cancelled) {
+        return;
       }
-    });
+      request = requestHighlight(
+        language,
+        source.split("\n"),
+        resolved,
+        blockKey,
+      );
+      void request.result.then((lines) => {
+        if (!cancelled && lines) {
+          setTokens(lines);
+        }
+      });
+    }, HIGHLIGHT_DEBOUNCE_MS);
     return () => {
       cancelled = true;
-      request.cancel();
+      window.clearTimeout(timer);
+      request?.cancel();
     };
-  }, [language, source, resolved]);
+  }, [language, source, resolved, blockKey]);
 
   return (
     <code className={cn("font-mono", className)}>
@@ -119,6 +142,7 @@ export function CodeBlock({
   const resetTimerRef = useRef<number | null>(null);
   const resolved = useResolvedTheme();
   const source = useMemo(() => code.replace(/\n$/, ""), [code]);
+  const blockKey = useId();
   const label = title?.trim() || codeLanguageLabel(language);
 
   useEffect(() => {
@@ -130,22 +154,35 @@ export function CodeBlock({
   }, []);
 
   useEffect(() => {
-    setTokens(null);
-    if (!language.trim()) {
+    if (!language.trim() || !source) {
       return;
     }
-    const request = requestHighlight(language, source.split("\n"), resolved);
     let cancelled = false;
-    void request.result.then((lines) => {
-      if (!cancelled && lines) {
-        setTokens(lines);
+    let request: HighlightHandle | null = null;
+    // A streaming fence updates every frame; debounce the worker request while
+    // keeping the last highlighted rows on screen instead of clearing them.
+    const timer = window.setTimeout(() => {
+      if (cancelled) {
+        return;
       }
-    });
+      request = requestHighlight(
+        language,
+        source.split("\n"),
+        resolved,
+        blockKey,
+      );
+      void request.result.then((lines) => {
+        if (!cancelled && lines) {
+          setTokens(lines);
+        }
+      });
+    }, HIGHLIGHT_DEBOUNCE_MS);
     return () => {
       cancelled = true;
-      request.cancel();
+      window.clearTimeout(timer);
+      request?.cancel();
     };
-  }, [language, source, resolved]);
+  }, [language, source, resolved, blockKey]);
 
   const copy = () => {
     const clipboard =

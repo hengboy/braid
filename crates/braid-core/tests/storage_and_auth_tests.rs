@@ -443,6 +443,20 @@ fn now_ms() -> i64 {
         .as_millis() as i64
 }
 
+fn backdate_blob_mtime(path: &Path, age: Duration) {
+    use std::fs::{FileTimes, OpenOptions};
+
+    let file = OpenOptions::new()
+        .write(true)
+        .open(path)
+        .expect("open blob for mtime update");
+    let modified = SystemTime::now()
+        .checked_sub(age)
+        .expect("timestamp in range");
+    file.set_times(FileTimes::new().set_modified(modified))
+        .expect("set blob mtime");
+}
+
 #[tokio::test]
 async fn device_tokens_are_random_and_stored_only_as_hashes() {
     let dir = tempfile::tempdir().expect("temp dir");
@@ -702,6 +716,46 @@ async fn stale_tokens_refresh_last_used_at_on_verification() {
     assert!(
         refreshed.expect("refreshed timestamp") > seeded,
         "stale usage must advance last_used_at beyond {seeded}"
+    );
+}
+
+#[tokio::test]
+async fn stale_tokens_verify_when_last_used_at_write_fails() {
+    let dir = tempfile::tempdir().expect("temp dir");
+    let storage = open_storage(dir.path()).await;
+    let service = TokenService::new(storage.clone());
+    let (token, info) = service
+        .issue_device_token("ReadOnly")
+        .await
+        .expect("issue device token");
+    let seeded = braid_core::now_ms() - 61_000;
+    seed_last_used_at(&storage, &info.token_id, seeded).await;
+
+    // Flip the single writer connection to reject writes, simulating a read-only/locked database.
+    let mut conn = storage
+        .write_pool()
+        .acquire()
+        .await
+        .expect("acquire writer");
+    sqlx::query("PRAGMA query_only = ON")
+        .execute(&mut *conn)
+        .await
+        .expect("enable query_only");
+    drop(conn);
+
+    let verified = service
+        .verify(&token)
+        .await
+        .expect("verify stale token despite write failure")
+        .expect("valid token must still authenticate");
+    assert_eq!(verified.token_id, Some(info.token_id.clone()));
+    assert_eq!(verified.device_name, "ReadOnly");
+
+    let listed = service.list_tokens().await.expect("list tokens");
+    assert_eq!(
+        listed_last_used_at(&listed, &info.token_id),
+        Some(seeded),
+        "failed last_used_at refresh must leave the stored timestamp untouched"
     );
 }
 
@@ -1201,7 +1255,7 @@ async fn legacy_turn_outputs_decode_as_empty_and_migration_survives_reopen() {
         .read_scalar_i64("SELECT COUNT(*) FROM _sqlx_migrations WHERE success = 1")
         .await
         .expect("applied migration count");
-    assert_eq!(applied, 14, "all fourteen migrations must be recorded once");
+    assert_eq!(applied, 16, "all sixteen migrations must be recorded once");
     let versions = second
         .read_string_column("SELECT version FROM _sqlx_migrations ORDER BY version")
         .await
@@ -1222,9 +1276,11 @@ async fn legacy_turn_outputs_decode_as_empty_and_migration_survives_reopen() {
             "11".to_string(),
             "12".to_string(),
             "13".to_string(),
-            "14".to_string()
+            "14".to_string(),
+            "15".to_string(),
+            "16".to_string()
         ],
-        "all fourteen migrations must be recorded once"
+        "all sixteen migrations must be recorded once"
     );
 
     let decoded = second
@@ -1413,7 +1469,7 @@ fn host_config_falls_back_to_every_documented_default_when_file_is_absent() {
     assert_eq!(loaded.watchdog_streaming_timeout_secs, 120);
     assert_eq!(loaded.watchdog_reasoning_timeout_secs, 300);
     assert_eq!(loaded.watchdog_tool_timeout_secs, 600);
-    assert_eq!(loaded.idle_process_reap_secs, 300);
+    assert_eq!(loaded.idle_process_reap_secs, 60);
 
     assert_eq!(defaults.display_name, None);
     assert!(defaults.allowed_origins.is_empty());
@@ -1422,7 +1478,7 @@ fn host_config_falls_back_to_every_documented_default_when_file_is_absent() {
     assert_eq!(defaults.watchdog_streaming_timeout_secs, 120);
     assert_eq!(defaults.watchdog_reasoning_timeout_secs, 300);
     assert_eq!(defaults.watchdog_tool_timeout_secs, 600);
-    assert_eq!(defaults.idle_process_reap_secs, 300);
+    assert_eq!(defaults.idle_process_reap_secs, 60);
 }
 
 #[test]
@@ -1665,8 +1721,8 @@ async fn migration_0003_adds_all_phase2_schema_objects() {
             .read_scalar_i64("SELECT COUNT(*) FROM _sqlx_migrations WHERE success = 1")
             .await
             .expect("migration count"),
-        14,
-        "all fourteen migrations must be recorded"
+        16,
+        "all sixteen migrations must be recorded"
     );
 }
 
@@ -2052,6 +2108,12 @@ async fn maintenance_prunes_orphan_attachments_and_only_unreferenced_blobs() {
         .put(b"no references at all")
         .await
         .expect("put free");
+    for sha in [&null_sha, &old_sha, &free_sha] {
+        backdate_blob_mtime(
+            &storage.blob_store().path_for(sha).expect("blob path"),
+            Duration::from_secs(60 * 60),
+        );
+    }
 
     storage
         .insert_attachment(
@@ -2182,6 +2244,13 @@ async fn maintenance_keeps_blob_referenced_only_by_tool_calls_json() {
         .put(b"nobody references this")
         .await
         .expect("unreferenced blob");
+    backdate_blob_mtime(
+        &storage
+            .blob_store()
+            .path_for(&unreferenced_sha)
+            .expect("blob path"),
+        Duration::from_secs(60 * 60),
+    );
     let tool_calls = serde_json::to_string(&vec![ToolCallProgress {
         tool_call_id: "call-1".to_owned(),
         name: "grep".to_owned(),

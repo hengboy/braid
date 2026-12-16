@@ -18,6 +18,8 @@ import type {
   ServerEvent,
   SubagentHistoryResult,
   Thread,
+  ThreadSubscribeParams,
+  ThreadSubscribeResult,
   Turn,
   UserMessage,
   Workspace,
@@ -46,6 +48,8 @@ const SUBPROTOCOL = "braid.v1";
 const SOCKET_OPEN = 1;
 const BASE_RECONNECT_DELAY_MS = 1_000;
 const MAX_RECONNECT_DELAY_MS = 30_000;
+/** Newest turns requested by a fresh thread subscription (the host own page cap). */
+export const DEFAULT_THREAD_SUBSCRIBE_LIMIT = 80;
 
 /** Minimal structural surface of a `WebSocket` the runtime depends on. */
 export type RpcSocket = {
@@ -323,12 +327,21 @@ export class RpcClient {
     });
   }
 
-  /** Re-subscribes a thread from the last committed sequence it observed. */
-  subscribeThread(threadId: string, lastSeq: number): Promise<unknown> {
-    return this.request("thread_subscribe", {
-      thread_id: threadId,
-      last_seq: lastSeq,
-    });
+  /**
+   * Subscribes a thread from the last committed sequence it observed. The
+   * newest 80 turns are requested by default; pass `null` to omit `limit` and
+   * keep the legacy full-history answer.
+   */
+  subscribeThread(
+    threadId: string,
+    lastSeq: number,
+    limit: number | null = DEFAULT_THREAD_SUBSCRIBE_LIMIT,
+  ): Promise<ThreadSubscribeResult> {
+    const params: ThreadSubscribeParams =
+      limit === null
+        ? { thread_id: threadId, last_seq: lastSeq }
+        : { thread_id: threadId, last_seq: lastSeq, limit };
+    return this.request<ThreadSubscribeResult>("thread_subscribe", params);
   }
 
   /**

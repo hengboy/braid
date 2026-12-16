@@ -18,6 +18,7 @@ import {
   type KeyboardEvent,
   type PointerEvent,
   useEffect,
+  useId,
   useMemo,
   useRef,
   useState,
@@ -56,6 +57,40 @@ const RAIL_MAX_RATIO = 0.6;
 const RAIL_KEY_STEP = 16;
 const RAIL_DEFAULT_WIDTH = "clamp(180px, 28%, 340px)";
 
+/** Changeset sizes above these bounds switch to on-demand/limited rendering. */
+export const LARGE_DIFF_FILE_COUNT = 50;
+export const LARGE_DIFF_LINE_THRESHOLD = 2000;
+export const LARGE_DIFF_LINE_CHUNK = 400;
+
+/** Keeps only the first `limit` rendered lines across all hunks. */
+export function limitDiffHunks(
+  hunks: DiffHunk[],
+  limit: number,
+): { hunks: DiffHunk[]; truncated: boolean; shown: number } {
+  const result: DiffHunk[] = [];
+  let remaining = limit;
+  let shown = 0;
+  let truncated = false;
+  for (const hunk of hunks) {
+    if (remaining <= 0) {
+      truncated = result.length > 0 || hunk.lines.length > 0;
+      break;
+    }
+    if (hunk.lines.length <= remaining) {
+      result.push(hunk);
+      remaining -= hunk.lines.length;
+      shown += hunk.lines.length;
+      continue;
+    }
+    result.push({ header: hunk.header, lines: hunk.lines.slice(0, remaining) });
+    shown += remaining;
+    remaining = 0;
+    truncated = true;
+    break;
+  }
+  return { hunks: result, truncated, shown };
+}
+
 const noopSubscribe = () => () => {};
 
 /** Asks the shared worker for tokens; without an answer the renderer stays plain. */
@@ -65,14 +100,14 @@ function useHighlightedLines(
 ): HighlightToken[][] | null {
   const [tokens, setTokens] = useState<HighlightToken[][] | null>(null);
   const resolved = useResolvedTheme();
+  const blockKey = useId();
   const key = useMemo(() => lines.join("\n"), [lines]);
 
   useEffect(() => {
-    setTokens(null);
     if (key.length === 0) {
       return;
     }
-    const request = requestHighlight(language, lines, resolved);
+    const request = requestHighlight(language, lines, resolved, blockKey);
     let cancelled = false;
     void request.result.then((rows) => {
       if (!cancelled && rows) {
@@ -83,7 +118,7 @@ function useHighlightedLines(
       cancelled = true;
       request.cancel();
     };
-  }, [key, language, lines, resolved]);
+  }, [key, language, lines, resolved, blockKey]);
 
   return tokens;
 }
@@ -379,9 +414,33 @@ function FileSection({
 }) {
   const [visible, setVisible] = useState(false);
   const sectionRef = useRef<HTMLElement | null>(null);
-  const lines = useMemo(
-    () => hunks.flatMap((hunk) => hunk.lines.map((line) => line.text)),
+  const totalLines = useMemo(
+    () => hunks.reduce((sum, hunk) => sum + hunk.lines.length, 0),
     [hunks],
+  );
+  const largeFile = totalLines > LARGE_DIFF_LINE_THRESHOLD;
+  const [lineLimit, setLineLimit] = useState(() =>
+    totalLines > LARGE_DIFF_LINE_THRESHOLD
+      ? LARGE_DIFF_LINE_CHUNK
+      : Number.POSITIVE_INFINITY,
+  );
+  useEffect(() => {
+    setLineLimit(
+      totalLines > LARGE_DIFF_LINE_THRESHOLD
+        ? LARGE_DIFF_LINE_CHUNK
+        : Number.POSITIVE_INFINITY,
+    );
+  }, [hunks, totalLines]);
+  const limited = useMemo(
+    () =>
+      largeFile && Number.isFinite(lineLimit)
+        ? limitDiffHunks(hunks, lineLimit)
+        : { hunks, truncated: false, shown: totalLines },
+    [hunks, largeFile, lineLimit, totalLines],
+  );
+  const lines = useMemo(
+    () => limited.hunks.flatMap((hunk) => hunk.lines.map((line) => line.text)),
+    [limited.hunks],
   );
   // Only a section at or near the viewport spends a worker request; a host
   // without IntersectionObserver degrades to highlighting immediately.
@@ -410,7 +469,7 @@ function FileSection({
     language,
     visible && !collapsed ? lines : NO_LINES,
   );
-  const file: DiffFile = { path, hunks };
+  const file: DiffFile = { path, hunks: limited.hunks };
   return (
     <section
       ref={sectionRef}
@@ -463,6 +522,27 @@ function FileSection({
           <UnifiedFile file={file} tokens={tokens} />
         </div>
       )}
+      {!collapsed && limited.truncated ? (
+        <div className="flex items-center justify-between gap-2 border-t border-border px-2 py-1.5 text-xs text-muted-foreground">
+          <span>
+            Showing {limited.shown} of {totalLines} lines
+          </span>
+          <Button
+            size="sm"
+            variant="ghost"
+            onClick={() =>
+              setLineLimit((current) =>
+                Number.isFinite(current)
+                  ? current + LARGE_DIFF_LINE_CHUNK
+                  : current,
+              )
+            }
+          >
+            Show next{" "}
+            {Math.min(LARGE_DIFF_LINE_CHUNK, totalLines - limited.shown)} lines
+          </Button>
+        </div>
+      ) : null}
     </section>
   );
 }
@@ -769,6 +849,20 @@ export function DiffViewer({
     setCollapsed(new Set());
     setActiveIndex(0);
   }, [scopeKey]);
+  // A very large changeset starts folded so the panel mounts headers only;
+  // opening one file or Expand all mounts bodies on demand.
+  const largeChangeSet = files.length > LARGE_DIFF_FILE_COUNT;
+  const largeInitializedScope = useRef<string | null>(null);
+  useEffect(() => {
+    if (!largeChangeSet || files.length === 0) {
+      return;
+    }
+    if (largeInitializedScope.current === scopeKey) {
+      return;
+    }
+    largeInitializedScope.current = scopeKey;
+    setCollapsed(new Set(files.map(({ patch }) => patch.path)));
+  }, [files, largeChangeSet, scopeKey]);
   // A refresh may shrink the list past the current row; clamp instead of
   // resetting the reader's place on every data update.
   useEffect(() => {

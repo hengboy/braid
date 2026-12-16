@@ -615,6 +615,7 @@ function seed(
     background_tasks: [],
     activities: [],
     replay_truncated: false,
+    turns_truncated: false,
   });
 }
 
@@ -636,6 +637,8 @@ function storedHasToken(): boolean {
 
 type TimelineProps = {
   turns: Turn[];
+  hasOlderTurns?: boolean;
+  onLoadOlderTurns?: () => void;
   threadId?: string;
   scrollToBottomRequest?: number;
   approvals?: unknown[];
@@ -644,7 +647,6 @@ type TimelineProps = {
   onGetBlob?: (sha: string) => Promise<Blob>;
   activities?: Activity[];
   workspace?: Workspace | null;
-  workspaceExclusive?: boolean;
 };
 type QueueProps = {
   thread: Thread;
@@ -1038,6 +1040,61 @@ describe("review workbench, queue and attachments", () => {
     expect(source).not.toMatch(/\.scrollTop\s*=/);
   });
 
+  it("requests older turns when the timeline nears the top", async () => {
+    const onLoadOlderTurns = vi.fn();
+    const turns = [
+      turnFixture({
+        turn_id: "older-window-1",
+        ordinal: 21,
+        user_message: { text: "window prompt", attachments: [] },
+      }),
+      turnFixture({
+        turn_id: "older-window-2",
+        ordinal: 22,
+        created_at: 2,
+        user_message: { text: "newer prompt", attachments: [] },
+      }),
+    ];
+    const { rerender } = render(
+      <Timeline
+        turns={turns}
+        threadId="thread-older"
+        hasOlderTurns
+        onLoadOlderTurns={onLoadOlderTurns}
+      />,
+    );
+    const timeline = screen.getByTestId("virtual-timeline-scroll");
+    Object.defineProperty(timeline, "scrollHeight", {
+      configurable: true,
+      value: 1000,
+    });
+    Object.defineProperty(timeline, "clientHeight", {
+      configurable: true,
+      value: 300,
+    });
+    await act(async () => {
+      timeline.scrollTop = 10;
+      fireEvent.scroll(timeline);
+    });
+    expect(onLoadOlderTurns).toHaveBeenCalledTimes(1);
+
+    // Without an older page flag a scroll event requests nothing.
+    onLoadOlderTurns.mockClear();
+    rerender(
+      <Timeline
+        turns={turns}
+        threadId="thread-older"
+        hasOlderTurns={false}
+        onLoadOlderTurns={onLoadOlderTurns}
+      />,
+    );
+    await act(async () => {
+      timeline.scrollTop = 10;
+      fireEvent.scroll(timeline);
+    });
+    expect(onLoadOlderTurns).not.toHaveBeenCalled();
+  });
+
   it("indexes user prompts in a rail, previews them and scrolls to the message", async () => {
     const user = userEvent.setup();
     // jsdom has no layout, so the browser's own `scrollTo` is emulated: it
@@ -1405,6 +1462,10 @@ describe("review workbench, queue and attachments", () => {
         calls.length,
         "the reveal goes through the virtualizer, not a raw scrollTop write",
       ).toBeGreaterThan(0);
+      expect(
+        calls.at(-1)?.behavior,
+        "a thread switch glides to the newest row with a transition",
+      ).toBe("smooth");
       expect(timeline.scrollTop).toBe(700);
 
       // A send lands on the newest row even after the reader scrolled up.
@@ -1419,6 +1480,10 @@ describe("review workbench, queue and attachments", () => {
         />,
       );
       expect(calls.length).toBeGreaterThan(0);
+      expect(
+        calls.at(-1)?.behavior,
+        "an accepted send also glides to the newest row",
+      ).toBe("smooth");
       expect(timeline.scrollTop).toBe(700);
     } finally {
       restore();
@@ -1893,12 +1958,41 @@ describe("review workbench, queue and attachments", () => {
       ),
     );
 
+    const rowQ1 = () => {
+      const row = document.querySelector<HTMLElement>(
+        '[data-queue-turn-id="q1"]',
+      );
+      if (!row) {
+        throw new Error("queued row q1 is missing");
+      }
+      return row;
+    };
     await user.click(
-      screen.getAllByRole("button", { name: /^delete$/i })[0] ?? q1,
+      within(rowQ1()).getByRole("button", { name: /^delete$/i }),
     );
-    await user.click(screen.getByRole("button", { name: /move down/i }));
+    expect(dispatched(client, "queued_turn_cancel")).toHaveLength(0);
+    const deleteDialog = await screen.findByRole("dialog");
+    expect(
+      within(deleteDialog).getByText("Delete queued message"),
+    ).toBeInTheDocument();
+    expect(within(deleteDialog).getByText("first queued")).toBeInTheDocument();
     await user.click(
-      screen.getAllByRole("button", { name: /promote to steer/i })[0] ?? q1,
+      within(deleteDialog).getByRole("button", { name: "Delete message" }),
+    );
+    await waitFor(() =>
+      expect(screen.queryByRole("dialog")).not.toBeInTheDocument(),
+    );
+
+    await user.click(
+      within(rowQ1()).getByRole("button", { name: /move down/i }),
+    );
+    await waitFor(() =>
+      expect(dispatched(client, "queued_turn_reorder")[0]).toEqual(
+        expect.objectContaining({ ordered_turn_ids: ["q2", "q1"] }),
+      ),
+    );
+    await user.click(
+      within(rowQ1()).getByRole("button", { name: /promote to steer/i }),
     );
     await user.click(screen.getByRole("button", { name: /resume queue/i }));
 
@@ -2383,7 +2477,6 @@ describe("review workbench, queue and attachments", () => {
         ]}
         activities={activities}
         workspace={workspaceFixture()}
-        workspaceExclusive
       />,
     );
 
@@ -2393,26 +2486,29 @@ describe("review workbench, queue and attachments", () => {
     expect(screen.getByText("system notice")).toBeInTheDocument();
   });
 
-  it("the timeline omits conversation-only restore without a checkpoint", async () => {
+  it("the timeline exposes no checkpoint restore action even with a recorded checkpoint", async () => {
     render(
       <Timeline
         turns={[
           turnFixture({
             status: "completed",
-            checkpoint_id: null,
+            checkpoint_id: "cp-1",
             user_message: { text: "terminal prompt", attachments: [] },
           }),
         ]}
         workspace={workspaceFixture("worktree", "active")}
-        workspaceExclusive={false}
       />,
     );
     expect(await screen.findByText("terminal prompt")).toBeInTheDocument();
+    expect(
+      screen.queryByRole("button", { name: /restore checkpoint/i }),
+    ).toBeNull();
     expect(
       screen.queryByRole("button", {
         name: /restore conversation to this turn/i,
       }),
     ).toBeNull();
+    expect(document.querySelector("[data-turn-actions]")).toBeNull();
   });
 
   it("file restore requires an exclusive active worktree", async () => {
@@ -2556,6 +2652,7 @@ describe("review workbench, queue and attachments", () => {
     );
 
     const items = screen.getAllByRole("listitem");
+    expect(items[0]).not.toHaveAttribute("draggable");
     const dataTransfer = {
       getData: () => "q3",
       setData: vi.fn(),
@@ -2566,7 +2663,11 @@ describe("review workbench, queue and attachments", () => {
       files: [],
       items: [],
     } as unknown as DataTransfer;
-    fireEvent.dragStart(items[2], { dataTransfer });
+    const handle = items[2]?.querySelector('[title="Drag to reorder"]');
+    if (!handle) {
+      throw new Error("the drag handle is missing");
+    }
+    fireEvent.dragStart(handle, { dataTransfer });
     fireEvent.dragOver(items[0], { dataTransfer });
     fireEvent.drop(items[0], { dataTransfer });
 
@@ -2575,6 +2676,398 @@ describe("review workbench, queue and attachments", () => {
         expect.objectContaining({ ordered_turn_ids: ["q3", "q1", "q2"] }),
       ),
     );
+  });
+
+  it("queue delete waits for the confirmation dialog and Cancel or Escape sends nothing", async () => {
+    const user = userEvent.setup();
+    const onCommand = vi.fn(async () => ({ ok: true }));
+    const queued = [1, 2].map((position) =>
+      turnFixture({
+        turn_id: `q${position}`,
+        status: "queued",
+        queue_position: position,
+        user_message: { text: `delete ${position}`, attachments: [] },
+      }),
+    );
+    render(
+      <Queue
+        thread={threadFixture()}
+        queuedTurns={queued}
+        onCommand={onCommand}
+      />,
+    );
+
+    const rowQ1 = () => {
+      const row = document.querySelector<HTMLElement>(
+        '[data-queue-turn-id="q1"]',
+      );
+      if (!row) {
+        throw new Error("queued row q1 is missing");
+      }
+      return row;
+    };
+    await user.click(
+      within(rowQ1()).getByRole("button", { name: /^delete$/i }),
+    );
+    const dialog = await screen.findByRole("dialog");
+    expect(
+      within(dialog).getByText("Delete queued message"),
+    ).toBeInTheDocument();
+    expect(within(dialog).getByText("delete 1")).toBeInTheDocument();
+    expect(onCommand).not.toHaveBeenCalled();
+
+    await user.click(within(dialog).getByRole("button", { name: "Cancel" }));
+    await waitFor(() =>
+      expect(screen.queryByRole("dialog")).not.toBeInTheDocument(),
+    );
+    expect(screen.getByText("delete 1")).toBeInTheDocument();
+    expect(onCommand).not.toHaveBeenCalled();
+
+    await user.click(
+      within(rowQ1()).getByRole("button", { name: /^delete$/i }),
+    );
+    await screen.findByRole("dialog");
+    await user.keyboard("{Escape}");
+    await waitFor(() =>
+      expect(screen.queryByRole("dialog")).not.toBeInTheDocument(),
+    );
+    expect(screen.getByText("delete 1")).toBeInTheDocument();
+    expect(onCommand).not.toHaveBeenCalled();
+
+    await user.click(
+      within(rowQ1()).getByRole("button", { name: /^delete$/i }),
+    );
+    const confirmDialog = await screen.findByRole("dialog");
+    await user.click(
+      within(confirmDialog).getByRole("button", { name: "Delete message" }),
+    );
+    await waitFor(() =>
+      expect(onCommand).toHaveBeenCalledWith({
+        method: "queued_turn_cancel",
+        thread_id: "thread-1",
+        turn_id: "q1",
+      }),
+    );
+    expect(onCommand).toHaveBeenCalledTimes(1);
+  });
+
+  it("Alt+Arrow reorders the focused queued row and keeps focus on it", async () => {
+    const onCommand = vi.fn(async () => ({ ok: true }));
+    const queued = [1, 2, 3].map((position) =>
+      turnFixture({
+        turn_id: `q${position}`,
+        status: "queued",
+        queue_position: position,
+        user_message: { text: `keyboard ${position}`, attachments: [] },
+      }),
+    );
+    render(
+      <Queue
+        thread={threadFixture()}
+        queuedTurns={queued}
+        onCommand={onCommand}
+      />,
+    );
+
+    const rowIds = () =>
+      Array.from(
+        document.querySelectorAll<HTMLElement>("[data-queue-turn-id]"),
+      ).map((row) => row.dataset.queueTurnId);
+    const rows = screen.getAllByRole("listitem");
+    const q3 = rows[2];
+    if (!q3) {
+      throw new Error("the third queued row is missing");
+    }
+    q3.focus();
+    expect(document.activeElement).toBe(q3);
+
+    fireEvent.keyDown(q3, { key: "ArrowUp", altKey: true });
+
+    await waitFor(() =>
+      expect(onCommand).toHaveBeenCalledWith({
+        method: "queued_turn_reorder",
+        thread_id: "thread-1",
+        ordered_turn_ids: ["q1", "q3", "q2"],
+      }),
+    );
+    await waitFor(() => expect(rowIds()).toEqual(["q1", "q3", "q2"]));
+    await waitFor(() =>
+      expect(
+        (document.activeElement as HTMLElement | null)?.dataset.queueTurnId,
+      ).toBe("q3"),
+    );
+  });
+
+  it("reorder applies optimistically and reports saving then saved", async () => {
+    const user = userEvent.setup();
+    let resolveReorder: ((value: unknown) => void) | undefined;
+    const onCommand = vi.fn(
+      () =>
+        new Promise<unknown>((resolve) => {
+          resolveReorder = resolve;
+        }),
+    );
+    const queued = ["alpha", "bravo", "charlie"].map((text, index) =>
+      turnFixture({
+        turn_id: `q${index + 1}`,
+        status: "queued",
+        queue_position: index + 1,
+        user_message: { text, attachments: [] },
+      }),
+    );
+    render(
+      <Queue
+        thread={threadFixture()}
+        queuedTurns={queued}
+        onCommand={onCommand}
+      />,
+    );
+
+    const rowIds = () =>
+      Array.from(
+        document.querySelectorAll<HTMLElement>("[data-queue-turn-id]"),
+      ).map((row) => row.dataset.queueTurnId);
+    const rows = screen.getAllByRole("listitem");
+    await user.click(
+      within(rows[0] as HTMLElement).getByRole("button", {
+        name: "Move down",
+      }),
+    );
+
+    expect(rowIds()).toEqual(["q2", "q1", "q3"]);
+    expect(
+      screen.getByRole("region", { name: "Queued turns" }),
+    ).toHaveAttribute("aria-busy", "true");
+    expect(screen.getByRole("status")).toHaveTextContent("Saving order…");
+    expect(screen.getByRole("list")).toHaveClass("opacity-60");
+    for (const button of screen.getAllByRole("button", {
+      name: /^Move (up|down)$/,
+    })) {
+      expect(button).toBeDisabled();
+    }
+
+    await act(async () => {
+      resolveReorder?.({ ok: true });
+    });
+    await waitFor(() =>
+      expect(screen.getByRole("status")).toHaveTextContent("Order saved"),
+    );
+    expect(
+      screen.getByRole("region", { name: "Queued turns" }),
+    ).toHaveAttribute("aria-busy", "false");
+    expect(rowIds()).toEqual(["q2", "q1", "q3"]);
+  });
+
+  it("failed reorder rolls back to host order and Retry resubmits the attempt", async () => {
+    const user = userEvent.setup();
+    const onCommand = vi
+      .fn()
+      .mockResolvedValueOnce({
+        ok: false,
+        error: { code: "invalid_state", message: "reorder rejected" },
+      })
+      .mockResolvedValue({ ok: true });
+    const queued = ["alpha", "bravo", "charlie"].map((text, index) =>
+      turnFixture({
+        turn_id: `q${index + 1}`,
+        status: "queued",
+        queue_position: index + 1,
+        user_message: { text, attachments: [] },
+      }),
+    );
+    render(
+      <Queue
+        thread={threadFixture()}
+        queuedTurns={queued}
+        onCommand={onCommand}
+      />,
+    );
+
+    const rowIds = () =>
+      Array.from(
+        document.querySelectorAll<HTMLElement>("[data-queue-turn-id]"),
+      ).map((row) => row.dataset.queueTurnId);
+    const rows = screen.getAllByRole("listitem");
+    await user.click(
+      within(rows[0] as HTMLElement).getByRole("button", {
+        name: "Move down",
+      }),
+    );
+
+    const alert = await screen.findByRole("alert");
+    expect(alert).toHaveTextContent("Order not saved: reorder rejected");
+    expect(rowIds()).toEqual(["q1", "q2", "q3"]);
+    expect(screen.queryByRole("status")).not.toBeInTheDocument();
+
+    await user.click(within(alert).getByRole("button", { name: "Retry" }));
+
+    await waitFor(() =>
+      expect(screen.queryByRole("alert")).not.toBeInTheDocument(),
+    );
+    await waitFor(() =>
+      expect(
+        onCommand.mock.calls.filter(
+          ([command]) =>
+            (command as AnyRecord).method === "queued_turn_reorder",
+        ),
+      ).toHaveLength(2),
+    );
+    expect(rowIds()).toEqual(["q2", "q1", "q3"]);
+    const reorders = onCommand.mock.calls
+      .map(([command]) => command as AnyRecord)
+      .filter((command) => command.method === "queued_turn_reorder");
+    expect(reorders[1]).toEqual({
+      method: "queued_turn_reorder",
+      thread_id: "thread-1",
+      ordered_turn_ids: ["q2", "q1", "q3"],
+    });
+  });
+
+  it("clears the optimistic order once the host confirms it alongside other queue changes", async () => {
+    const user = userEvent.setup();
+    let resolveReorder: ((value: unknown) => void) | undefined;
+    const onCommand = vi.fn(
+      () =>
+        new Promise<unknown>((resolve) => {
+          resolveReorder = resolve;
+        }),
+    );
+    const makeTurn = (id: string, text: string, position: number) =>
+      turnFixture({
+        turn_id: id,
+        status: "queued",
+        queue_position: position,
+        user_message: { text, attachments: [] },
+      });
+    const queued = [
+      makeTurn("q1", "alpha", 1),
+      makeTurn("q2", "bravo", 2),
+      makeTurn("q3", "charlie", 3),
+    ];
+    const thread = threadFixture();
+    const { rerender } = render(
+      <Queue thread={thread} queuedTurns={queued} onCommand={onCommand} />,
+    );
+
+    const rowIds = () =>
+      Array.from(
+        document.querySelectorAll<HTMLElement>("[data-queue-turn-id]"),
+      ).map((row) => row.dataset.queueTurnId);
+    const rows = screen.getAllByRole("listitem");
+    await user.click(
+      within(rows[0] as HTMLElement).getByRole("button", {
+        name: "Move down",
+      }),
+    );
+    expect(rowIds()).toEqual(["q2", "q1", "q3"]);
+
+    // The host applies the reorder and another queued turn arrives while the command is still pending.
+    const q4 = makeTurn("q4", "delta", 4);
+    rerender(
+      <Queue
+        thread={thread}
+        queuedTurns={[
+          queued[1] as Turn,
+          queued[0] as Turn,
+          queued[2] as Turn,
+          q4,
+        ]}
+        onCommand={onCommand}
+      />,
+    );
+    expect(rowIds()).toEqual(["q2", "q1", "q3", "q4"]);
+
+    // Once confirmed, the display follows the host order instead of the stale optimistic permutation.
+    rerender(
+      <Queue
+        thread={thread}
+        queuedTurns={[
+          queued[2] as Turn,
+          queued[1] as Turn,
+          queued[0] as Turn,
+          q4,
+        ]}
+        onCommand={onCommand}
+      />,
+    );
+    expect(rowIds()).toEqual(["q3", "q2", "q1", "q4"]);
+
+    await act(async () => {
+      resolveReorder?.({ ok: true });
+    });
+    await waitFor(() =>
+      expect(screen.getByRole("status")).toHaveTextContent("Order saved"),
+    );
+  });
+
+  it("clears a failed reorder alert when the queue shrinks below two rows", async () => {
+    const user = userEvent.setup();
+    const onCommand = vi.fn().mockResolvedValue({
+      ok: false,
+      error: { code: "invalid_state", message: "reorder rejected" },
+    });
+    const queued = ["alpha", "bravo", "charlie"].map((text, index) =>
+      turnFixture({
+        turn_id: `q${index + 1}`,
+        status: "queued",
+        queue_position: index + 1,
+        user_message: { text, attachments: [] },
+      }),
+    );
+    const thread = threadFixture();
+    const { rerender } = render(
+      <Queue thread={thread} queuedTurns={queued} onCommand={onCommand} />,
+    );
+
+    const rows = screen.getAllByRole("listitem");
+    await user.click(
+      within(rows[0] as HTMLElement).getByRole("button", {
+        name: "Move down",
+      }),
+    );
+    expect(await screen.findByRole("alert")).toHaveTextContent(
+      "Order not saved: reorder rejected",
+    );
+
+    rerender(
+      <Queue
+        thread={thread}
+        queuedTurns={[queued[0] as Turn]}
+        onCommand={onCommand}
+      />,
+    );
+    expect(screen.queryByRole("alert")).not.toBeInTheDocument();
+    expect(
+      screen.queryByRole("button", { name: "Retry" }),
+    ).not.toBeInTheDocument();
+  });
+
+  it("uses the play icon for resume and corner-right-up for promote", () => {
+    render(
+      <Queue
+        thread={threadFixture({ queue_held: true })}
+        queuedTurns={[
+          turnFixture({
+            turn_id: "q1",
+            status: "queued",
+            queue_position: 1,
+            user_message: { text: "icon row", attachments: [] },
+          }),
+        ]}
+        onCommand={vi.fn()}
+      />,
+    );
+
+    expect(
+      screen
+        .getByRole("button", { name: "Resume queue" })
+        .querySelector(".lucide-play"),
+    ).not.toBeNull();
+    expect(
+      screen
+        .getByRole("button", { name: "Promote to steer" })
+        .querySelector(".lucide-corner-right-up"),
+    ).not.toBeNull();
   });
 
   it("attachment chip shows image thumbnails and type pills by media type", async () => {
@@ -3998,45 +4491,22 @@ describe("review drawer diff behavior", () => {
     );
   });
 
-  it("the timeline restore trigger confirms affected skipped files and repeats the restore", async () => {
+  it("keeps checkpoint restore actions in the review drawer", async () => {
     const client = createFakeClient();
-    const user = userEvent.setup();
-    client.submit.mockImplementationOnce(async () => ({
-      confirmation_required: true,
-      affected_skipped_files: ["assets/big.bin"],
-      pre_rollback_checkpoint_id: null,
-      rolled_back_turn_ids: [],
-    }));
-    render(
-      <Timeline
-        turns={[
-          turnFixture({
-            checkpoint_id: "cp-1",
-            user_message: { text: "restore prompt", attachments: [] },
-          }),
-        ]}
-        workspace={workspaceFixture()}
-        workspaceExclusive
-        onCommand={(command) => client.submit(command)}
-      />,
-    );
+    renderHarness(client, {
+      tab: "diff",
+      workspaceExclusive: true,
+      checkpoints: checkpointList(),
+    });
 
-    await user.click(
-      await screen.findByRole("button", { name: /restore checkpoint/i }),
-    );
-    const dialog = await screen.findByRole("dialog");
-    expect(dialog).toHaveTextContent("assets/big.bin");
-    expect(dialog).toHaveTextContent(/untouched|overwrite|undone/i);
-    await user.click(
-      within(dialog).getByRole("button", { name: /confirm restore/i }),
-    );
-    await waitFor(() =>
-      expect(
-        dispatched(client, "checkpoint_restore").map(
-          (command) => command.confirm_skipped_files,
-        ),
-      ).toEqual([false, true]),
-    );
+    expect(
+      await screen.findByRole("combobox", { name: /checkpoint/i }),
+    ).toBeInTheDocument();
+    expect(screen.getByRole("button", { name: /^restore$/i })).toBeEnabled();
+    expect(
+      screen.getByRole("button", { name: /restore conversation only/i }),
+    ).toBeEnabled();
+    expect(screen.getByRole("button", { name: /^undo$/i })).toBeInTheDocument();
   });
 
   it("diff loading is deduplicated by the shared query cache", async () => {
@@ -4501,6 +4971,7 @@ describe("Step 8 composer references and partial batch results", () => {
         background_tasks: [],
         activities: [],
         replay_truncated: false,
+        turns_truncated: false,
         committed_seq: 1,
         hot: null,
       });
@@ -4538,6 +5009,7 @@ describe("Step 8 composer references and partial batch results", () => {
         background_tasks: [],
         activities: [],
         replay_truncated: false,
+        turns_truncated: false,
         committed_seq: 1,
         hot: null,
       });
@@ -5393,5 +5865,78 @@ describe("session boundary dividers", () => {
 
     expect(await screen.findByText("first prompt")).toBeInTheDocument();
     expect(timelineText(), "no model-switch divider").not.toMatch(/→|->/);
+  });
+});
+
+describe("large diff protection", () => {
+  it("starts a >50 file changeset collapsed so only headers mount until expanded", async () => {
+    const client = createFakeClient();
+    const count = 60;
+    client.http.getDiff.mockResolvedValue({
+      files: Array.from({ length: count }, (_, index) => ({
+        path: `src/file-${index}.ts`,
+        additions: 1,
+        deletions: 0,
+      })),
+      patches: Array.from({ length: count }, (_, index) => ({
+        path: `src/file-${index}.ts`,
+        patch: `@@ -1 +1,2 @@\n line\n+added ${index}`,
+      })),
+      next_cursor: null,
+      has_more: false,
+      total_files: count,
+      total_additions: count,
+      total_deletions: 0,
+    });
+    renderHarness(client);
+    await waitFor(() =>
+      expect(client.http.getDiff.mock.calls.length).toBeGreaterThan(0),
+    );
+    const toggles = await screen.findAllByRole("button", {
+      name: /Toggle diff for src\/file-/,
+    });
+    expect(toggles).toHaveLength(count);
+    expect(
+      toggles.every(
+        (toggle) => toggle.getAttribute("aria-expanded") === "false",
+      ),
+    ).toBe(true);
+    expect(screen.queryByText("added 0")).toBeNull();
+
+    const user = userEvent.setup();
+    await user.click(screen.getByRole("button", { name: "Expand all" }));
+    expect(screen.getByText("added 0")).toBeInTheDocument();
+  });
+
+  it("renders a >2000 line file in bounded chunks with a show-next control", async () => {
+    const client = createFakeClient();
+    const lineCount = 2100;
+    const patch = [
+      `@@ -1,${lineCount} +1,${lineCount} @@`,
+      ...Array.from({ length: lineCount }, (_, index) => ` line ${index}`),
+    ].join("\n");
+    client.http.getDiff.mockResolvedValue({
+      files: [{ path: "src/huge.ts", additions: 0, deletions: 0 }],
+      patches: [{ path: "src/huge.ts", patch }],
+      next_cursor: null,
+      has_more: false,
+      total_files: 1,
+      total_additions: 0,
+      total_deletions: 0,
+    });
+    renderHarness(client);
+    await waitFor(() =>
+      expect(client.http.getDiff.mock.calls.length).toBeGreaterThan(0),
+    );
+    expect(
+      await screen.findByText("Showing 400 of 2100 lines"),
+    ).toBeInTheDocument();
+    const user = userEvent.setup();
+    await user.click(
+      screen.getByRole("button", { name: /Show next 400 lines/i }),
+    );
+    expect(
+      await screen.findByText("Showing 800 of 2100 lines"),
+    ).toBeInTheDocument();
   });
 });

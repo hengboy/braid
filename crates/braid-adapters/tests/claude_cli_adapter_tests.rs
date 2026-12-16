@@ -10,8 +10,8 @@ use braid_core::ports::{
     TurnContext, UserInputAnswers,
 };
 use braid_protocol::domain::{
-    ApprovalDecision, ApprovalKind, ApprovalOutcome, InteractionMode, PermissionMode,
-    SubagentItemKind, SubagentStatus, UserMessage,
+    ApprovalDecision, ApprovalKind, ApprovalOutcome, BackgroundTaskStatus, BackgroundTaskSummary,
+    InteractionMode, PermissionMode, SubagentItemKind, SubagentStatus, UserMessage,
 };
 use braid_protocol::host::ProviderHealthStatus;
 use serde_json::{Value, json};
@@ -2253,4 +2253,510 @@ async fn session_instructions_append_system_prompt_without_touching_user_frame()
         assert_eq!(content[0]["type"], json!("text"));
         assert_eq!(content[0]["text"], json!("hello"));
     }
+}
+
+// Scripted fake CLI for shell-task lifecycle and `stop_task` control requests.
+//
+// The task frames mirror the CLI stream: `system/task_started` correlates the launching
+// `tool_use_id` with the CLI `task_id`, `task_updated` patches its status, and `task_notification`
+// reports the terminal status. `FAKE_CLAUDE_TASK_MODE` selects a backgrounded or foreground
+// `local_bash` task (`updated_terminal` reports the terminal `task_updated` patch without a
+// notification); `FAKE_CLAUDE_STOP` selects the stop_task answer (`success`, `error` or `none` for
+// silence). Every incoming control request is logged for audit.
+const TASK_FIXTURE: &str = r#"import { appendFileSync } from "node:fs";
+import { createInterface } from "node:readline";
+
+const SESSION = "session-cli-tasks";
+const logPath = process.env.FAKE_CLAUDE_LOG;
+const mode = process.env.FAKE_CLAUDE_TASK_MODE ?? "background";
+const stop = process.env.FAKE_CLAUDE_STOP ?? "success";
+const TASK = mode === "foreground"
+  ? { tool: "tool-fg", cli: "cli-task-fg", backgrounded: false, command: "pnpm dev" }
+  : { tool: "tool-bg", cli: "cli-task-bg", backgrounded: true, command: "npm run dev" };
+
+function log(entry) {
+  if (!logPath) return;
+  appendFileSync(logPath, `${JSON.stringify(entry)}\n`);
+}
+
+function emit(frame) {
+  process.stdout.write(`${JSON.stringify(frame)}\n`);
+}
+
+function successResult() {
+  return {
+    type: "result",
+    subtype: "success",
+    result: "done",
+    session_id: SESSION,
+    usage: { input_tokens: 1, output_tokens: 2 },
+  };
+}
+
+process.on("SIGTERM", () => process.exit(0));
+process.on("SIGINT", () => process.exit(0));
+
+let firstUserSeen = false;
+
+function runFirstTurn() {
+  emit({ type: "system", subtype: "init", session_id: SESSION });
+  emit({
+    type: "assistant",
+    message: {
+      role: "assistant",
+      content: [
+        {
+          type: "tool_use",
+          id: TASK.tool,
+          name: "Bash",
+          input: { command: TASK.command, run_in_background: TASK.backgrounded },
+        },
+      ],
+    },
+  });
+  emit({
+    type: "user",
+    message: {
+      role: "user",
+      content: [
+        {
+          type: "tool_result",
+          tool_use_id: TASK.tool,
+          content: TASK.backgrounded
+            ? `Command running in background with ID: ${TASK.cli}`
+            : "ok",
+        },
+      ],
+    },
+  });
+  emit({
+    type: "system",
+    subtype: "task_started",
+    task_id: TASK.cli,
+    tool_use_id: TASK.tool,
+    task_type: "local_bash",
+    is_backgrounded: TASK.backgrounded,
+  });
+  if (TASK.backgrounded) {
+    emit({
+      type: "system",
+      subtype: "task_updated",
+      task_id: TASK.cli,
+      tool_use_id: TASK.tool,
+      task_type: "local_bash",
+      patch: { status: "running", is_backgrounded: true },
+    });
+  }
+  // A local_agent task is not a shell task and must never surface as a background job update.
+  emit({
+    type: "system",
+    subtype: "task_started",
+    task_id: "cli-agent",
+    tool_use_id: "tool-agent",
+    task_type: "local_agent",
+    is_backgrounded: true,
+  });
+  emit({
+    type: "system",
+    subtype: "task_notification",
+    task_id: "cli-agent",
+    task_type: "local_agent",
+    status: "completed",
+  });
+  emit({
+    type: "assistant",
+    message: { role: "assistant", content: [{ type: "text", text: "task registered" }] },
+  });
+  if (mode === "updated_terminal") {
+    // The terminal patch closes the task without a following task_notification.
+    emit({
+      type: "system",
+      subtype: "task_updated",
+      task_id: TASK.cli,
+      tool_use_id: TASK.tool,
+      task_type: "local_bash",
+      patch: { status: "completed", is_backgrounded: false },
+    });
+    emit(successResult());
+  }
+}
+
+const lines = createInterface({ input: process.stdin, crlfDelay: Infinity });
+lines.on("line", (line) => {
+  let frame;
+  try {
+    frame = JSON.parse(line);
+  } catch {
+    return;
+  }
+  if (frame?.type === "control_request") {
+    log({ control_request: frame.request, request_id: frame.request_id });
+    if (frame?.request?.subtype === "stop_task" && stop !== "none") {
+      if (stop === "success") {
+        emit({
+          type: "control_response",
+          response: { subtype: "success", request_id: frame.request_id, response: { status: "stopped" } },
+        });
+        emit({
+          type: "system",
+          subtype: "task_notification",
+          task_id: frame.request.task_id,
+          status: "stopped",
+        });
+        emit(successResult());
+      } else {
+        emit({
+          type: "control_response",
+          response: { subtype: "error", request_id: frame.request_id, error: "Task not found" },
+        });
+      }
+    }
+    return;
+  }
+  if (frame?.type === "control_response") {
+    log(frame);
+    return;
+  }
+  if (frame?.type !== "user") return;
+  if (!firstUserSeen) {
+    firstUserSeen = true;
+    runFirstTurn();
+  }
+});
+"#;
+
+/// Writes the scripted shell-task fake CLI into the test's temporary directory.
+fn task_fixture(dir: &Path) -> PathBuf {
+    let path = dir.join("fake_claude_tasks.mjs");
+    std::fs::write(&path, TASK_FIXTURE).expect("write task fixture");
+    path
+}
+
+/// Adapter bound to the scripted shell-task fake CLI with the selected mode and stop behaviour.
+fn task_adapter(dir: &Path, log: &Path, mode: &str, stop: &str) -> ClaudeCliAdapter {
+    ClaudeCliAdapter::with_command(
+        "node",
+        vec![task_fixture(dir).to_string_lossy().into_owned()],
+    )
+    .with_env("FAKE_CLAUDE_LOG", log.to_string_lossy())
+    .with_env("FAKE_CLAUDE_TASK_MODE", mode)
+    .with_env("FAKE_CLAUDE_STOP", stop)
+}
+
+/// Drains events until one satisfies `predicate`, including it in the returned list.
+async fn drain_until(
+    rx: &mut mpsc::Receiver<NormalizedAgentEvent>,
+    timeout: Duration,
+    mut predicate: impl FnMut(&NormalizedAgentEvent) -> bool,
+) -> Vec<NormalizedAgentEvent> {
+    let mut events = Vec::new();
+    tokio::time::timeout(timeout, async {
+        loop {
+            let Some(event) = rx.recv().await else {
+                panic!("event stream closed early: {events:?}");
+            };
+            let matched = predicate(&event);
+            events.push(event);
+            if matched {
+                break;
+            }
+        }
+    })
+    .await
+    .expect("expected event should arrive before timeout");
+    events
+}
+
+/// Waits until the fake CLI has registered its shell task and announced it with a text block.
+async fn drain_until_task_registered(
+    rx: &mut mpsc::Receiver<NormalizedAgentEvent>,
+) -> Vec<NormalizedAgentEvent> {
+    drain_until(rx, Duration::from_secs(5), |event| {
+        matches!(
+            event,
+            NormalizedAgentEvent::TextDelta { text, .. } if text == "task registered"
+        )
+    })
+    .await
+}
+
+fn stop_requests(log: &Path) -> Vec<Value> {
+    let Ok(content) = std::fs::read_to_string(log) else {
+        return Vec::new();
+    };
+    content
+        .lines()
+        .filter(|line| !line.trim().is_empty())
+        .map(|line| serde_json::from_str(line).expect("bad log line"))
+        .filter_map(|entry: Value| entry.get("control_request").cloned())
+        .collect()
+}
+
+fn job_updates(events: &[NormalizedAgentEvent]) -> Vec<(String, BackgroundTaskStatus)> {
+    events
+        .iter()
+        .filter_map(|event| match event {
+            NormalizedAgentEvent::BackgroundJobUpdated { job_id, status, .. } => {
+                Some((job_id.clone(), *status))
+            }
+            _ => None,
+        })
+        .collect()
+}
+
+// A backgrounded `local_bash` task emits running provider job updates while the shell lives; the
+// Bash tool result does not end it and only the CLI terminal frame closes it.
+#[tokio::test]
+async fn background_shell_task_keeps_running_until_cli_task_notification() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let log = dir.path().join("tasks.log");
+    let cli = task_adapter(dir.path(), &log, "background", "success");
+    let (tx, mut rx) = mpsc::channel(64);
+    let handle = cli
+        .start_turn(ctx(dir.path(), None), tx)
+        .await
+        .expect("start background task turn");
+
+    let registered = drain_until_task_registered(&mut rx).await;
+    assert!(
+        registered.iter().any(|event| matches!(
+            event,
+            NormalizedAgentEvent::ToolCompleted { tool_call_id, .. } if tool_call_id == "tool-bg"
+        )),
+        "the Bash launch result must already be delivered: {registered:?}"
+    );
+    assert_eq!(
+        job_updates(&registered),
+        vec![
+            ("tool-bg".to_owned(), BackgroundTaskStatus::Running),
+            ("tool-bg".to_owned(), BackgroundTaskStatus::Running),
+        ],
+        "task_started and task_updated both report the backgrounded task as running: {registered:?}"
+    );
+
+    cli.cancel_background_task(&handle, "tool-bg")
+        .await
+        .expect("stop_task should succeed");
+    let completed = drain_until(&mut rx, Duration::from_secs(5), |event| {
+        matches!(event, NormalizedAgentEvent::TurnCompleted { .. })
+    })
+    .await;
+
+    assert!(
+        job_updates(&completed).contains(&("tool-bg".to_owned(), BackgroundTaskStatus::Cancelled)),
+        "task_notification(stopped) must close the task as cancelled: {completed:?}"
+    );
+    let all: Vec<NormalizedAgentEvent> = registered.into_iter().chain(completed).collect();
+    assert!(
+        job_updates(&all)
+            .iter()
+            .all(|(job_id, status)| job_id == "tool-bg" && *status != BackgroundTaskStatus::Failed),
+        "no other task may be published and no failure may be invented: {all:?}"
+    );
+    assert!(
+        !job_updates(&all)
+            .iter()
+            .any(|(job_id, _)| job_id == "tool-agent"),
+        "local_agent tasks are not shell tasks: {all:?}"
+    );
+
+    let requests = stop_requests(&log);
+    assert_eq!(
+        requests.len(),
+        1,
+        "one stop_task request expected: {requests:?}"
+    );
+    assert_eq!(requests[0]["subtype"], json!("stop_task"));
+    assert_eq!(
+        requests[0]["task_id"],
+        json!("cli-task-bg"),
+        "the request must carry the CLI task id, not the Braid tool call id"
+    );
+    assert!(
+        !requests
+            .iter()
+            .any(|request| request["subtype"] == json!("initialize")),
+        "no initialize handshake is sent: {requests:?}"
+    );
+}
+
+// A foreground `local_bash` task emits no provider job updates, yet its task id still resolves to
+// the CLI task id for stop_task.
+#[tokio::test]
+async fn foreground_shell_task_stop_sends_cli_task_id_without_job_updates() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let log = dir.path().join("foreground.log");
+    let cli = task_adapter(dir.path(), &log, "foreground", "success");
+    let (tx, mut rx) = mpsc::channel(64);
+    let handle = cli
+        .start_turn(ctx(dir.path(), None), tx)
+        .await
+        .expect("start foreground task turn");
+
+    let registered = drain_until_task_registered(&mut rx).await;
+    assert!(
+        job_updates(&registered).is_empty(),
+        "foreground tasks do not emit provider job updates: {registered:?}"
+    );
+
+    cli.cancel_background_task(&handle, "tool-fg")
+        .await
+        .expect("stop_task should succeed");
+    let completed = drain_until(&mut rx, Duration::from_secs(5), |event| {
+        matches!(event, NormalizedAgentEvent::TurnCompleted { .. })
+    })
+    .await;
+    assert!(
+        job_updates(&completed).is_empty(),
+        "a foreground task never gains a job update: {completed:?}"
+    );
+
+    let requests = stop_requests(&log);
+    assert_eq!(
+        requests.len(),
+        1,
+        "one stop_task request expected: {requests:?}"
+    );
+    assert_eq!(requests[0]["subtype"], json!("stop_task"));
+    assert_eq!(requests[0]["task_id"], json!("cli-task-fg"));
+}
+
+// A CLI error control_response turns stop_task into a protocol error without panicking.
+#[tokio::test]
+async fn stop_task_error_control_response_returns_protocol_error() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let log = dir.path().join("stop-error.log");
+    let cli = task_adapter(dir.path(), &log, "foreground", "error");
+    let (tx, mut rx) = mpsc::channel(64);
+    let handle = cli
+        .start_turn(ctx(dir.path(), None), tx)
+        .await
+        .expect("start error task turn");
+    let _ = drain_until_task_registered(&mut rx).await;
+
+    let error = cli
+        .cancel_background_task(&handle, "tool-fg")
+        .await
+        .expect_err("a CLI error must fail the cancellation");
+    assert!(
+        matches!(error, AdapterError::Protocol(_)),
+        "expected a protocol error, got {error:?}"
+    );
+    assert!(
+        error.to_string().contains("Task not found"),
+        "the CLI error detail should be preserved: {error}"
+    );
+    assert_eq!(stop_requests(&log).len(), 1, "the request was written once");
+}
+
+// A silent CLI produces a bounded timeout error instead of waiting forever.
+#[tokio::test]
+async fn stop_task_timeout_returns_protocol_error() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let log = dir.path().join("stop-timeout.log");
+    let cli = task_adapter(dir.path(), &log, "foreground", "none");
+    let (tx, mut rx) = mpsc::channel(64);
+    let handle = cli
+        .start_turn(ctx(dir.path(), None), tx)
+        .await
+        .expect("start timeout task turn");
+    let _ = drain_until_task_registered(&mut rx).await;
+
+    let outcome = tokio::time::timeout(
+        Duration::from_secs(8),
+        cli.cancel_background_task(&handle, "tool-fg"),
+    )
+    .await
+    .expect("the adapter must bound its control request wait");
+    let error = outcome.expect_err("a silent CLI must fail the cancellation");
+    assert!(
+        matches!(&error, AdapterError::Protocol(message) if message.contains("in time")),
+        "expected a timeout protocol error, got {error:?}"
+    );
+    assert_eq!(stop_requests(&log).len(), 1, "the request was written once");
+}
+
+// Only running tasks are cancellable, and an unmapped task id is rejected without writing.
+#[tokio::test]
+async fn can_cancel_requires_running_and_unknown_task_id_writes_nothing() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let log = dir.path().join("cancel-capability.log");
+    let cli = task_adapter(dir.path(), &log, "foreground", "success");
+    let running = BackgroundTaskSummary {
+        task_id: "tool-fg".to_owned(),
+        thread_id: "thread-test".to_owned(),
+        turn_id: "turn-test".to_owned(),
+        status: BackgroundTaskStatus::Running,
+        ..BackgroundTaskSummary::default()
+    };
+    assert!(cli.can_cancel_background_task(&running));
+    for status in [
+        BackgroundTaskStatus::Completed,
+        BackgroundTaskStatus::Failed,
+        BackgroundTaskStatus::Cancelled,
+    ] {
+        let task = BackgroundTaskSummary {
+            status,
+            ..running.clone()
+        };
+        assert!(
+            !cli.can_cancel_background_task(&task),
+            "terminal tasks must not be cancellable"
+        );
+    }
+
+    let (tx, mut rx) = mpsc::channel(64);
+    let handle = cli
+        .start_turn(ctx(dir.path(), None), tx)
+        .await
+        .expect("start capability task turn");
+    let _ = drain_until_task_registered(&mut rx).await;
+
+    let error = cli
+        .cancel_background_task(&handle, "tool-unknown")
+        .await
+        .expect_err("an unmapped task id must be rejected");
+    assert!(
+        matches!(error, AdapterError::Protocol(_)),
+        "expected a protocol error, got {error:?}"
+    );
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    assert!(
+        stop_requests(&log).is_empty(),
+        "an unmapped task id must not write a control request"
+    );
+}
+
+// A terminal `task_updated` patch emits the terminal job update and drops the task correlation,
+// so a later stop request cannot reach a finished CLI task even without a notification frame.
+#[tokio::test]
+async fn terminal_task_updated_emits_status_and_drops_the_mapping() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let log = dir.path().join("updated-terminal.log");
+    let cli = task_adapter(dir.path(), &log, "updated_terminal", "success");
+    let (tx, mut rx) = mpsc::channel(64);
+    let handle = cli
+        .start_turn(ctx(dir.path(), None), tx)
+        .await
+        .expect("start terminal update turn");
+
+    let events = collect_to_completion(&mut rx, Duration::from_secs(5)).await;
+    let updates = job_updates(&events);
+    assert!(
+        updates.contains(&("tool-bg".to_owned(), BackgroundTaskStatus::Completed)),
+        "the terminal patch must publish the completed status: {events:?}"
+    );
+
+    let error = cli
+        .cancel_background_task(&handle, "tool-bg")
+        .await
+        .expect_err("a finished task has no CLI mapping left to stop");
+    assert!(
+        matches!(&error, AdapterError::Protocol(message) if message.contains("tool-bg")),
+        "expected a protocol error for the finished task, got {error:?}"
+    );
+    assert!(
+        stop_requests(&log).is_empty(),
+        "a finished task must not write a stop_task control request"
+    );
 }

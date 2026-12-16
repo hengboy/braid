@@ -706,17 +706,15 @@ case "$1" in
   app-server)
     echo $$ > "$BRAID_TEST_WRAPPER_PID"
     /bin/sh -c 'exec sleep 300' &
-    sleep_child=$!
-    echo "$sleep_child" > "$BRAID_TEST_CHILD_PID"
-    (
-      while IFS= read -r line; do
-        case "$line" in
-          *'"method":"initialize"'*) echo '{"jsonrpc":"2.0","id":1,"result":{}}' ;;
-          *'"method":"thread/start"'*) echo '{"jsonrpc":"2.0","id":2,"result":{"thread":{"id":"test-thread","sessionId":"test-session"}}}' ;;
-        esac
-      done
-    ) <&0 &
-    wait "$sleep_child"
+    echo $! > "$BRAID_TEST_CHILD_PID"
+    # Keep the request loop in the foreground: POSIX shells redirect an async command's stdin
+    # from /dev/null in non-interactive scripts, so a background reader never sees the protocol.
+    while IFS= read -r line; do
+      case "$line" in
+        *'"method":"initialize"'*) echo '{"jsonrpc":"2.0","id":1,"result":{}}' ;;
+        *'"method":"thread/start"'*) echo '{"jsonrpc":"2.0","id":2,"result":{"thread":{"id":"test-thread","sessionId":"test-session"}}}' ;;
+      esac
+    done
     ;;
 esac
 "#;

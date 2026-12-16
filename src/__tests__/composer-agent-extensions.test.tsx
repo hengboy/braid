@@ -335,6 +335,27 @@ describe("composer agent extensions", () => {
     expect(screen.queryByRole("button", { name: "Remove review" })).toBeNull();
   });
 
+  it("keeps typed text separated from the token when text follows the trigger", async () => {
+    const user = userEvent.setup();
+    const { onSubmit } = renderComposer();
+    const composer = screen.getByLabelText("Message");
+
+    await user.click(composer);
+    await user.keyboard("Please review  now");
+    // Land between the two spaces, so the typed trigger is followed by text.
+    await user.keyboard("{ArrowLeft}{ArrowLeft}{ArrowLeft}{ArrowLeft}");
+    await user.keyboard(" /rev");
+    await screen.findByRole("listbox", { name: "Skills and commands" });
+    await user.keyboard("{Enter}");
+    await user.keyboard("src{Enter}");
+
+    expect(onSubmit).toHaveBeenCalledWith(
+      expect.objectContaining({
+        text: "Please review  /prompts:review src now",
+      }),
+    );
+  });
+
   it("keeps a mid-message selection where the user typed it", async () => {
     const user = userEvent.setup();
     const { onSubmit } = renderComposer();

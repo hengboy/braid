@@ -3,7 +3,8 @@
  * - Breaks legacy flattened segments where `Status` / `Summary` / `Evidence` /
  *   `Open items` got glued onto the end of a preceding sentence without a newline.
  * - Extracts structured completion reports so verbose verification commands can
- *   fold behind a clean toggle while concise summary stays scannable.
+ *   fold behind a clean toggle while concise summary stays scannable. Accepts
+ *   Markdown headings, bold labels and plain `Status:`-style labels.
  * - Detects commit-style path-list fenced blocks so they render as a compact
  *   `Changed files` summary without synthetic git diff stats.
  */
@@ -84,7 +85,8 @@ export function splitCompletionReport(raw: string): {
   report: CompletionReport | null;
 } {
   const normalized = normalizeMergedMarkdown(raw);
-  const startRegex = /(?:^|\n)(?:##\s+Status\b|\*\*Status\*\*\s*[：:])/m;
+  const startRegex =
+    /(?:^|\n)(?:##\s+Status\b|\*\*Status\*\*\s*[：:]|Status\s*[：:])/m;
   const startMatch = startRegex.exec(normalized);
   if (!startMatch) {
     return { leadMarkdown: normalized, report: null };
@@ -96,7 +98,7 @@ export function splitCompletionReport(raw: string): {
   const reportRaw = normalized.slice(splitIdx).trim();
 
   const headerRegex =
-    /^(?:##\s+(Status|Summary|Evidence|Open items)\b|\*\*(Status|Summary|Evidence|Open items)\*\*\s*[：:]?(.*))$/gm;
+    /^(?:##\s+(Status|Summary|Evidence|Open items)\b|\*\*(Status|Summary|Evidence|Open items)\*\*\s*[：:]?(.*)|(Status|Summary|Evidence|Open items)\s*[：:](.*))$/gm;
   const headers: Array<{
     name: string;
     start: number;
@@ -107,10 +109,10 @@ export function splitCompletionReport(raw: string): {
   let match = headerRegex.exec(reportRaw);
   while (match) {
     headers.push({
-      name: match[1] || match[2],
+      name: match[1] || match[2] || match[4],
       start: match.index,
       end: headerRegex.lastIndex,
-      inlineRest: (match[3] || "").trim(),
+      inlineRest: (match[3] || match[5] || "").trim(),
     });
     match = headerRegex.exec(reportRaw);
   }

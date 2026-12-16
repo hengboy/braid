@@ -571,6 +571,7 @@ function seedThread(
     background_tasks: [],
     activities: [],
     replay_truncated: false,
+    turns_truncated: false,
   };
   client.store.applySnapshot(client.hostId, seeded.thread_id, snapshot);
   return seeded;

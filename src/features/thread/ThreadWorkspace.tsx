@@ -89,6 +89,10 @@ export type ThreadWorkspaceProps = {
   descriptor?: HostDescriptor;
   thread?: Thread;
   turns: Turn[];
+  /** Whether older turns remain beyond the loaded window. */
+  hasOlderTurns?: boolean;
+  /** Requests the previous page of turns when the timeline nears the top. */
+  onLoadOlderTurns?: () => void;
   queuedTurns: Turn[];
   approvals: Approval[];
   hot?: TurnHotSnapshot;
@@ -126,8 +130,6 @@ export type ThreadWorkspaceProps = {
   projectBranchesError?: boolean;
   /** Re-reads the draft branch list when the picker opens or retries. */
   onRefreshProjectBranches?: () => void;
-  /** Whether this thread solely owns an active isolated worktree. */
-  workspaceExclusive?: boolean;
   /** Committed warning activities of the selected thread. */
   activities?: Activity[];
   /** Child runs the selected thread launched. */
@@ -234,8 +236,6 @@ export type ThreadWorkspaceProps = {
   onOpenSubagent?: (subagentId: string, title?: string) => void;
   /** Background tasks the selected thread projected. */
   backgroundTasks?: BackgroundTaskSummary[];
-  /** Whether the host advertises background task projection. */
-  supportsBackgroundTasks?: boolean;
   /** Opens a background task in a right-pane tab without replacing the timeline. */
   onOpenBackgroundTask?: (taskId: string) => void;
   /** Opens a tool call inspector in a dedicated right-pane tab. */
@@ -371,6 +371,8 @@ export function ThreadWorkspace({
   descriptor,
   thread,
   turns,
+  hasOlderTurns = false,
+  onLoadOlderTurns,
   queuedTurns,
   approvals,
   hot,
@@ -388,13 +390,11 @@ export function ThreadWorkspace({
   projectBranchesFetching = false,
   projectBranchesError = false,
   onRefreshProjectBranches,
-  workspaceExclusive,
   activities,
   subagents = [],
   subagentItemsByRun = {},
   onLoadSubagentHistory,
   backgroundTasks = [],
-  supportsBackgroundTasks = false,
   onOpenBackgroundTask,
   attachments,
   onUploadAttachment,
@@ -939,7 +939,15 @@ export function ThreadWorkspace({
             )}
           </div>
           {showDraftComposer ? (
-            <div className="shrink-0 px-3 pt-2 pb-3 sm:px-4">
+            <div
+              className={cn(
+                "isolate shrink-0 px-3 pt-2 pb-3 sm:px-4",
+                // The snow cap reaches ~12px above the card, so the effect
+                // widens the gap in front of the card instead of letting the
+                // cap and the snowfall sit on the conversation above it.
+                seasonalEffects !== false && "pt-6",
+              )}
+            >
               <Composer
                 // Re-targeting the draft (the New Thread picker) remounts it, so
                 // the new conversation still opens with the caret in the field.
@@ -1006,6 +1014,7 @@ export function ThreadWorkspace({
     !running &&
     approvals.length === 0 &&
     (activities ?? []).length === 0;
+  const queueVisible = queuedTurns.length > 0 && (thread.queue_held || running);
   const cleaned = workspace?.status === "cleaned";
   const selectedSubagent = openSubagentId
     ? subagents.find((run) => run.subagent_id === openSubagentId)
@@ -1124,6 +1133,18 @@ export function ThreadWorkspace({
   const openBackgroundTaskFromPanel = (taskId: string) => {
     setContextOpen(false);
     onOpenBackgroundTask?.(taskId);
+  };
+  /**
+   * Stops one background task through the host's own per-task cancel, so the
+   * running turn and every other task keep going; the panel only offers it on
+   * a task the host marked cancellable.
+   */
+  const cancelBackgroundTaskFromPanel = (task: BackgroundTaskSummary) => {
+    return onCommand({
+      method: "background_task_cancel",
+      thread_id: thread.thread_id,
+      task_id: task.task_id,
+    });
   };
   // The card's Changes block opens the same diff tab as the top-bar Review
   // toggle; closing the narrow popup keeps the right-hand panel visible.
@@ -1341,6 +1362,8 @@ export function ThreadWorkspace({
                   threadTitle={thread.title}
                   scrollToBottomRequest={timelineBottomRequest}
                   turns={turns}
+                  hasOlderTurns={hasOlderTurns}
+                  onLoadOlderTurns={onLoadOlderTurns}
                   approvals={parentApprovals}
                   hot={hot}
                   liveWorkFoldExpanded={liveWorkFoldExpanded[thread.thread_id]}
@@ -1356,7 +1379,6 @@ export function ThreadWorkspace({
                   attachments={attachments}
                   onGetAttachment={onGetAttachment}
                   workspace={workspace}
-                  workspaceExclusive={workspaceExclusive}
                   activities={activities}
                   subagents={subagents}
                   subagentItemsByRun={subagentItemsByRun}
@@ -1414,8 +1436,8 @@ export function ThreadWorkspace({
                 subagents={subagents}
                 onOpenSubagent={openSubagentFromPanel}
                 backgroundTasks={backgroundTasks}
-                supportsBackgroundTasks={supportsBackgroundTasks}
                 onOpenBackgroundTask={openBackgroundTaskFromPanel}
+                onCancelBackgroundTask={cancelBackgroundTaskFromPanel}
               />
             </div>
           </div>
@@ -1424,7 +1446,11 @@ export function ThreadWorkspace({
         {!onOpenSubagent && openSubagentId ? null : (
           <div
             className={cn(
-              "shrink-0 px-3 pt-2 pb-3 sm:px-4",
+              "isolate shrink-0 px-3 pt-2 pb-3 sm:px-4",
+              // The snow cap reaches ~12px above the card, so the effect
+              // widens the gap in front of the card instead of letting the
+              // cap and the snowfall sit on the last row of the conversation.
+              seasonalEffects !== false && "pt-6",
               hasCommittedTurns && "pl-[2.75rem] sm:pl-12",
               // The session context column owns 256px on the right from the
               // 720px container width up, so the composer keeps that space to
@@ -1450,7 +1476,7 @@ export function ThreadWorkspace({
             ) : null}
             {/* A queue only exists behind a running turn or a held queue; once the
                 thread is idle and unheld the host dispatches queued rows at once. */}
-            {queuedTurns.length > 0 && (thread.queue_held || running) ? (
+            {queueVisible ? (
               <QueueBar
                 thread={thread}
                 queuedTurns={queuedTurns}
@@ -1514,7 +1540,15 @@ export function ThreadWorkspace({
               initialInput={initialComposerInput}
               onInputChange={rememberComposerInput}
               seasonalEffects={seasonalEffects}
-              onDisableSeasonalEffects={onDisableSeasonalEffects}
+              // The floating dismissal control lives in the same band as the
+              // queue bar and the pending-question panels; withholding it while
+              // either is present keeps it off their rows. The Settings switch
+              // still turns the effect off.
+              onDisableSeasonalEffects={
+                queueVisible || pendingQuestions.length > 0
+                  ? undefined
+                  : onDisableSeasonalEffects
+              }
             />
           </div>
         )}

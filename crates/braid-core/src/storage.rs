@@ -21,8 +21,8 @@ use braid_protocol::http::{
 use braid_protocol::rpc::EventEnvelope;
 use sqlx::query::Query;
 use sqlx::sqlite::{
-    SqliteArguments, SqliteConnectOptions, SqliteJournalMode, SqlitePool, SqlitePoolOptions,
-    SqliteRow, SqliteSynchronous,
+    SqliteArguments, SqliteConnectOptions, SqliteConnection, SqliteJournalMode, SqlitePool,
+    SqlitePoolOptions, SqliteRow, SqliteSynchronous,
 };
 use sqlx::{AssertSqlSafe, Row, Sqlite, Transaction};
 use uuid::Uuid;
@@ -77,7 +77,8 @@ pub(crate) const SUBAGENT_ITEM_COLUMNS: &str = "item_id, ordinal, sequence, kind
 /// [`background_task_from_row`] reads them.
 pub(crate) const BACKGROUND_TASK_COLUMNS: &str = "task_id, thread_id, turn_id, turn_ordinal, \
      kind, source, status, title, badge, command, cwd, output_preview, output_blob_sha256, \
-     output_truncated, exit_code, returned_to_session, started_at, finished_at, updated_at";
+     output_truncated, exit_code, returned_to_session, can_cancel, started_at, finished_at, \
+     updated_at";
 
 /// Selected columns of a persisted checkpoint, in the order [`checkpoint_from_row`] reads them.
 pub(crate) const CHECKPOINT_COLUMNS: &str = "checkpoint_id, thread_id, turn_id, kind, git_ref, \
@@ -107,12 +108,20 @@ const READ_CONNECTIONS: u32 = 4;
 const DAY_MS: i64 = 24 * 60 * 60 * 1_000;
 /// Age after which an unreferenced attachment row becomes collectable.
 const ATTACHMENT_ORPHAN_AGE_MS: i64 = DAY_MS;
-/// Grace window protecting blobs written by a turn that has not persisted its outputs yet.
-const BLOB_SPILL_GRACE_MS: i64 = DAY_MS;
-/// Default age after which historical streaming noise of an idle thread becomes collectable.
+/// Short unconditional grace window protecting freshly written blobs from maintenance before the
+/// row that references them commits, independent of whether a turn is still live.
+const BLOB_SPILL_GRACE_MS: i64 = 10 * 60 * 1_000;
+/// Age after which a leftover blob `.tmp-*` staging file from a crash becomes collectable.
+const BLOB_TEMP_GRACE_MS: i64 = 10 * 60 * 1_000;
+/// Age after which historical streaming noise of an idle thread becomes collectable.
 const STREAMING_EVENT_MAX_AGE_DAYS: u64 = 7;
+/// Default age after which other historical non-activity events of an idle thread are collectable.
+///
+/// The host may override this through [`Storage::maintenance_with_event_retention_days`]; `0`
+/// disables this retention tier while leaving the streaming-noise cleanup enabled.
+pub const DEFAULT_EVENTS_RETENTION_DAYS: u64 = 30;
 /// Rows one maintenance pass may prune, bounding the single-writer transaction.
-const STREAMING_EVENT_PRUNE_LIMIT: i64 = 5_000;
+const EVENT_PRUNE_LIMIT: i64 = 5_000;
 
 /// Configuration of a [`Storage`] instance.
 #[derive(Clone, Debug)]
@@ -181,8 +190,12 @@ pub struct MaintenanceReport {
     pub attachments_purged: u64,
     /// Number of blob files deleted because nothing referenced them.
     pub blobs_purged: u64,
+    /// Number of stale `.tmp-*` staging files removed from the blob store.
+    pub temp_files_purged: u64,
     /// Number of historical streaming-noise events deleted from idle threads.
     pub streaming_events_purged: u64,
+    /// Number of other historical non-activity events deleted from idle threads.
+    pub events_purged: u64,
 }
 
 /// A persisted checkpoint snapshot, including whether it is a turn or pre-rollback baseline.
@@ -266,6 +279,50 @@ pub struct ActionApprovalRecord {
     pub created_at: i64,
     /// Resolution time in epoch milliseconds.
     pub resolved_at: Option<i64>,
+}
+
+/// A consistent read-only snapshot backing one `thread.subscribe` reply.
+///
+/// Every field is read inside one explicit transaction on one read-only connection, so the
+/// thread header, its turns window, queued turns, approvals, attachments, subagents, background
+/// tasks, activities, committed watermark and bounded replay all describe the same database state.
+///
+/// Activities are intentionally not windowed by the turn limit: timeline boundary cards are
+/// permanently retained and a subscription always returns the complete ordered activity history.
+#[derive(Clone, Debug)]
+pub struct ThreadSubscriptionSnapshot {
+    /// Thread header row.
+    pub thread: Thread,
+    /// Turns of the requested window, in ascending ordinal order.
+    pub turns: Vec<Turn>,
+    /// Whether `turns` omits older turns beyond the requested window.
+    pub turns_truncated: bool,
+    /// Ordinal of the oldest returned turn, or `None` when the thread has no turns.
+    pub oldest_turn_ordinal: Option<i64>,
+    /// Turns still waiting in the thread's queue, in dequeue order.
+    pub queued_turns: Vec<Turn>,
+    /// Approvals of the thread that are still pending.
+    pub pending_approvals: Vec<Approval>,
+    /// Pending Quick Action approvals of the thread's workspace.
+    pub action_approvals: Vec<ActionApproval>,
+    /// Attachments attributed to the thread.
+    pub attachments: Vec<AttachmentInfo>,
+    /// Bounded subagent run summaries, oldest first.
+    pub subagents: Vec<SubagentSummary>,
+    /// Background task summaries, most recently active first.
+    pub background_tasks: Vec<BackgroundTaskSummary>,
+    /// Persisted timeline cards, ordered by stream sequence.
+    pub activities: Vec<Activity>,
+    /// Highest committed sequence of the thread's event stream.
+    pub committed_seq: i64,
+    /// Bounded replay of committed events after the client cursor.
+    pub replay: Vec<EventEnvelope>,
+    /// Whether the replay window was cut on its oldest end.
+    pub replay_truncated: bool,
+    /// Whether the owning project is the hidden "No Project" scratch space.
+    pub hidden_project: bool,
+    /// Workspace row of the thread, when it still exists.
+    pub workspace: Option<Workspace>,
 }
 
 /// A host's local database with a serial writer pool and a read-only reader pool.
@@ -362,8 +419,15 @@ impl Storage {
         self.read_pool.options().get_max_connections()
     }
 
+    /// Begin one persisted write transaction and count it.
+    pub async fn begin_write(&self) -> Result<Transaction<'_, Sqlite>, CoreError> {
+        crate::metrics::global().record_persist_tx();
+        Ok(self.write_pool.begin().await?)
+    }
+
     /// Run `sql` on the writer pool and return the number of affected rows.
     pub async fn execute_write(&self, sql: &str) -> Result<u64, CoreError> {
+        crate::metrics::global().record_persist_tx();
         let result = sqlx::query(AssertSqlSafe(sql))
             .execute(&self.write_pool)
             .await?;
@@ -459,7 +523,7 @@ impl Storage {
             merge_conflict: None,
         };
 
-        let mut transaction = self.write_pool.begin().await?;
+        let mut transaction = self.begin_write().await?;
         // Comparing canonical forms catches an alias registered through a symlink; one write
         // transaction also keeps two concurrent registrations from both passing the check.
         let stored_roots: Vec<String> = sqlx::query_scalar("SELECT root_path FROM proj_projects")
@@ -539,7 +603,7 @@ impl Storage {
             auto_worktree: Some(false),
         };
 
-        let mut transaction = self.write_pool.begin().await?;
+        let mut transaction = self.begin_write().await?;
         // Both the hidden row and the root conflict are re-read here so two concurrent ensures
         // cannot both pass the pre-check above.
         if let Some(existing) = no_project_in_tx(&mut transaction).await? {
@@ -694,27 +758,45 @@ impl Storage {
         Ok(())
     }
 
-    /// Checkpoint the WAL, prune expired receipts and old streaming noise, then collect orphaned
-    /// attachments and blobs.
+    /// Checkpoint the WAL, prune expired receipts and historical events, then collect orphaned
+    /// attachments, stale blob staging files and unreferenced blobs.
     ///
     /// An attachment row is collectable when it lost its thread binding or is older than 24 hours
-    /// and no queued or completed user message refers to it. A blob file is deleted only when
-    /// neither an attachment row nor a persisted assistant answer still addresses its digest.
+    /// and no queued or completed user message refers to it. A blob file is deleted only when it
+    /// is outside the grace window and no persisted row still addresses its digest.
     pub async fn maintenance(&self) -> Result<MaintenanceReport, CoreError> {
+        self.maintenance_with_event_retention_days(DEFAULT_EVENTS_RETENTION_DAYS)
+            .await
+    }
+
+    /// Run maintenance with an explicit age for the historical non-activity event tier.
+    ///
+    /// `events_retention_days == 0` disables that tier; streaming-noise cleanup keeps its fixed
+    /// seven-day window. This is the parameter hook for the host's `events_retention_days`.
+    pub async fn maintenance_with_event_retention_days(
+        &self,
+        events_retention_days: u64,
+    ) -> Result<MaintenanceReport, CoreError> {
         self.wal_checkpoint_passive().await?;
         let now_ms = crate::now_ms();
         let receipts_purged = self.purge_expired_receipts(now_ms).await?;
         let streaming_events_purged = self
             .prune_old_streaming_events(now_ms, STREAMING_EVENT_MAX_AGE_DAYS)
             .await?;
+        let events_purged = self.prune_old_events(now_ms, events_retention_days).await?;
         let attachments_purged = self.purge_orphan_attachments(now_ms).await?;
         let blobs_purged = self.purge_unreferenced_blobs().await?;
+        let temp_files_purged = self
+            .blob_store()
+            .purge_stale_temp_files(BLOB_TEMP_GRACE_MS)?;
         Ok(MaintenanceReport {
             receipts_purged,
             checkpoint_ran: true,
             attachments_purged,
             blobs_purged,
+            temp_files_purged,
             streaming_events_purged,
+            events_purged,
         })
     }
 
@@ -723,7 +805,7 @@ impl Storage {
     /// Only `subagent_delta` and `tool_progress` rows older than `max_age_days` are collectable,
     /// and only when their thread is not in an active run: a live run keeps its deltas because
     /// hot-state resume and the open subscription may still read them. One call deletes at most
-    /// [`STREAMING_EVENT_PRUNE_LIMIT`] rows so maintenance cannot hold the single writer for long.
+    /// [`EVENT_PRUNE_LIMIT`] rows so maintenance cannot hold the single writer for long.
     ///
     /// `proj_threads.last_event_seq` is never touched. Pruning leaves seq gaps, and the watermark
     /// stays a monotonic resume cursor rather than a row count.
@@ -734,7 +816,7 @@ impl Storage {
     ) -> Result<u64, CoreError> {
         let max_age_ms = (max_age_days as i64).saturating_mul(DAY_MS);
         let cutoff = now_ms.saturating_sub(max_age_ms);
-        let result = sqlx::query(
+        self.prune_events(
             "DELETE FROM events WHERE seq IN (\
                  SELECT e.seq FROM events e \
                  JOIN proj_threads t ON e.stream_id = 'thread:' || t.thread_id \
@@ -742,25 +824,104 @@ impl Storage {
                    AND e.created_at < ? \
                    AND t.status NOT IN ('working', 'running', 'waiting_approval', 'preparing') \
                  ORDER BY e.seq LIMIT ?\
-             )",
+             ) RETURNING seq",
+            cutoff,
         )
-        .bind(cutoff)
-        .bind(STREAMING_EVENT_PRUNE_LIMIT)
-        .execute(&self.write_pool)
+        .await
+    }
+
+    /// Delete historical non-activity events of threads that are not actively running.
+    ///
+    /// `activity` rows are permanently retained so historical session boundary cards never vanish.
+    /// Every other event type older than `retention_days` on an idle thread is collectable,
+    /// batched to at most [`EVENT_PRUNE_LIMIT`] rows per pass. Passing `0` disables this tier.
+    pub async fn prune_old_events(
+        &self,
+        now_ms: i64,
+        retention_days: u64,
+    ) -> Result<u64, CoreError> {
+        if retention_days == 0 {
+            return Ok(0);
+        }
+        let max_age_ms = (retention_days as i64).saturating_mul(DAY_MS);
+        let cutoff = now_ms.saturating_sub(max_age_ms);
+        self.prune_events(
+            "DELETE FROM events WHERE seq IN (\
+                 SELECT e.seq FROM events e \
+                 JOIN proj_threads t ON e.stream_id = 'thread:' || t.thread_id \
+                 WHERE e.event_type != 'activity' \
+                   AND e.created_at < ? \
+                   AND t.status NOT IN ('working', 'running', 'waiting_approval', 'preparing') \
+                 ORDER BY e.seq LIMIT ?\
+             ) RETURNING seq",
+            cutoff,
+        )
+        .await
+    }
+
+    /// Run one batched event deletion and advance the durable retention floor atomically.
+    ///
+    /// The floor is stored as `min_retained_seq` in `maintenance_state`: every sequence below it
+    /// may have been pruned, so a cursor older than the floor must resynchronise from a snapshot.
+    async fn prune_events(&self, sql: &'static str, cutoff: i64) -> Result<u64, CoreError> {
+        let mut transaction = self.begin_write().await?;
+        let rows = sqlx::query(sql)
+            .bind(cutoff)
+            .bind(EVENT_PRUNE_LIMIT)
+            .fetch_all(&mut *transaction)
+            .await?;
+        if rows.is_empty() {
+            transaction.commit().await?;
+            return Ok(0);
+        }
+        let mut max_deleted_seq = 0i64;
+        for row in &rows {
+            max_deleted_seq = max_deleted_seq.max(row.try_get::<i64, _>(0)?);
+        }
+        let floor = max_deleted_seq.saturating_add(1);
+        sqlx::query(
+            "INSERT INTO maintenance_state (key, value) VALUES ('min_retained_seq', ?) \
+             ON CONFLICT(key) DO UPDATE SET value = MAX(value, excluded.value)",
+        )
+        .bind(floor)
+        .execute(&mut *transaction)
         .await?;
-        Ok(result.rows_affected())
+        transaction.commit().await?;
+        Ok(rows.len() as u64)
+    }
+
+    /// Lowest event sequence below which this database may have pruned events.
+    ///
+    /// `0` means no event retention pass has deleted a row yet.
+    pub async fn min_retained_seq(&self) -> Result<i64, CoreError> {
+        let rows = self
+            .fetch_all_read(sqlx::query(
+                "SELECT value FROM maintenance_state WHERE key = 'min_retained_seq'",
+            ))
+            .await?;
+        match rows.first() {
+            Some(row) => Ok(row.try_get::<i64, _>("value")?),
+            None => Ok(0),
+        }
     }
 
     /// Delete attachment rows that no user message still refers to and that are orphaned.
     async fn purge_orphan_attachments(&self, now_ms: i64) -> Result<u64, CoreError> {
         let cutoff = now_ms.saturating_sub(ATTACHMENT_ORPHAN_AGE_MS);
+        let rows = self
+            .fetch_all_read(
+                sqlx::query(
+                    "SELECT attachment_id, thread_id, created_at FROM attachments \
+                     WHERE thread_id IS NULL OR created_at <= ?",
+                )
+                .bind(cutoff),
+            )
+            .await?;
+        if rows.is_empty() {
+            return Ok(0);
+        }
         let referenced = self.referenced_attachment_ids().await?;
 
-        let rows = self
-            .fetch_all_read(sqlx::query(
-                "SELECT attachment_id, thread_id, created_at FROM attachments",
-            ))
-            .await?;
         let mut purge = Vec::new();
         for row in &rows {
             let attachment_id: String = row.try_get("attachment_id")?;
@@ -776,7 +937,7 @@ impl Storage {
             return Ok(0);
         }
 
-        let mut transaction = self.write_pool.begin().await?;
+        let mut transaction = self.begin_write().await?;
         for attachment_id in &purge {
             sqlx::query("DELETE FROM attachments WHERE attachment_id = ?")
                 .bind(attachment_id)
@@ -790,7 +951,10 @@ impl Storage {
     /// Attachment identifiers still named by a persisted user message.
     async fn referenced_attachment_ids(&self) -> Result<HashSet<String>, CoreError> {
         let rows = self
-            .fetch_all_read(sqlx::query("SELECT user_message_json FROM proj_turns"))
+            .fetch_all_read(sqlx::query(
+                "SELECT user_message_json FROM proj_turns \
+                 WHERE user_message_json LIKE '%\"attachments\":[\"%'",
+            ))
             .await?;
         let mut referenced = HashSet::new();
         for row in &rows {
@@ -806,9 +970,10 @@ impl Storage {
     /// Delete blob files whose digest no attachment row, no persisted assistant answer, no
     /// persisted tool-call output and no background task output addresses.
     ///
-    /// While a turn is still live, output it spilled to a blob has no row to reference it yet, so a
-    /// blob modified inside the grace window is kept; once no turn can be writing spill output, any
-    /// unreferenced digest is collectable.
+    /// References are scanned from attachment rows, turns (assistant answer, tool calls and item
+    /// timeline JSON), background tasks and subagent items. A freshly written blob inside the
+    /// unconditional grace window is always kept even when nothing references it yet, so an
+    /// upload or spill that has not committed its referencing row can never be collected.
     async fn purge_unreferenced_blobs(&self) -> Result<u64, CoreError> {
         let blob_store = self.blob_store();
         let digests = blob_store.digests()?;
@@ -843,7 +1008,7 @@ impl Storage {
         }
         let tool_calls = self
             .fetch_all_read(sqlx::query(
-                "SELECT tool_calls_json FROM proj_turns WHERE tool_calls_json IS NOT NULL",
+                "SELECT tool_calls_json FROM proj_turns WHERE tool_calls_json != '[]'",
             ))
             .await?;
         for row in &tool_calls {
@@ -853,23 +1018,43 @@ impl Storage {
             };
             referenced.extend(calls.into_iter().filter_map(|call| call.blob_sha256));
         }
-
-        let live_turns: i64 = sqlx::query_scalar(
-            "SELECT COUNT(*) FROM proj_turns \
-             WHERE status IN ('preparing', 'running', 'waiting_approval')",
-        )
-        .fetch_one(&self.write_pool)
-        .await?;
+        let items = self
+            .fetch_all_read(sqlx::query(
+                "SELECT items_json FROM proj_turns WHERE items_json != '[]'",
+            ))
+            .await?;
+        for row in &items {
+            let raw: String = row.try_get("items_json")?;
+            collect_blob_sha256_values_from_json(&raw, &mut referenced);
+        }
+        let background_tasks = self
+            .fetch_all_read(sqlx::query(
+                "SELECT DISTINCT output_blob_sha256 FROM proj_background_tasks \
+                 WHERE output_blob_sha256 IS NOT NULL",
+            ))
+            .await?;
+        for row in &background_tasks {
+            referenced.insert(row.try_get::<String, _>("output_blob_sha256")?);
+        }
+        let subagent_items = self
+            .fetch_all_read(sqlx::query(
+                "SELECT DISTINCT blob_sha256 FROM proj_subagent_items \
+                 WHERE blob_sha256 IS NOT NULL",
+            ))
+            .await?;
+        for row in &subagent_items {
+            referenced.insert(row.try_get::<String, _>("blob_sha256")?);
+        }
 
         let mut deleted = 0u64;
         for digest in digests {
             if referenced.contains(&digest) {
                 continue;
             }
-            if live_turns > 0
-                && let Ok(path) = blob_store.path_for(&digest)
-                && blob_modified_within(&path, BLOB_SPILL_GRACE_MS)
-            {
+            let Ok(path) = blob_store.path_for(&digest) else {
+                continue;
+            };
+            if blob_modified_within(&path, BLOB_SPILL_GRACE_MS) {
                 continue;
             }
             if blob_store.remove(&digest).await? {
@@ -1093,7 +1278,7 @@ impl Storage {
     /// maintenance age-cutoff purge collects them once they are stale and no remaining user message
     /// refers to them, after which ordinary blob maintenance drops any unreferenced blob file.
     pub async fn delete_thread(&self, thread_id: &str) -> Result<(), CoreError> {
-        let mut transaction = self.write_pool.begin().await?;
+        let mut transaction = self.begin_write().await?;
         for statement in [
             "DELETE FROM proj_approvals WHERE thread_id = ?",
             "DELETE FROM proj_subagent_items WHERE subagent_id IN \
@@ -1129,7 +1314,7 @@ impl Storage {
     /// removed; the project root, its worktrees, checkouts and blob files on disk stay untouched.
     /// An unknown project is [`CoreError::NotFound`].
     pub async fn delete_project(&self, project_id: &str) -> Result<(), CoreError> {
-        let mut transaction = self.write_pool.begin().await?;
+        let mut transaction = self.begin_write().await?;
         for statement in [
             "DELETE FROM proj_approvals WHERE thread_id IN \
              (SELECT thread_id FROM proj_threads WHERE project_id = ?)",
@@ -1288,6 +1473,59 @@ impl Storage {
             .fetch_all_read(sqlx::query(AssertSqlSafe(sql)).bind(thread_id))
             .await?;
         rows.iter().map(turn_from_row).collect()
+    }
+
+    /// One page of a thread's turns, optionally older than `before_ordinal`.
+    ///
+    /// With neither selector the complete ordered history is returned, preserving the legacy
+    /// listing. A supplied `limit` keeps the newest turns up to the bound and returns them in
+    /// ascending ordinal order, so a client paging older history reads it in timeline order.
+    pub async fn list_turns_page(
+        &self,
+        thread_id: &str,
+        before_ordinal: Option<i64>,
+        limit: Option<u32>,
+    ) -> Result<Vec<Turn>, CoreError> {
+        let Some(limit) = limit else {
+            return match before_ordinal {
+                None => self.list_turns(thread_id).await,
+                Some(before_ordinal) => {
+                    let sql = format!(
+                        "SELECT {TURN_COLUMNS} FROM proj_turns \
+                         WHERE thread_id = ? AND ordinal < ? \
+                         ORDER BY ordinal, created_at"
+                    );
+                    let rows = self
+                        .fetch_all_read(
+                            sqlx::query(AssertSqlSafe(sql))
+                                .bind(thread_id)
+                                .bind(before_ordinal),
+                        )
+                        .await?;
+                    rows.iter().map(turn_from_row).collect()
+                }
+            };
+        };
+        let sql = match before_ordinal {
+            Some(_) => format!(
+                "SELECT {TURN_COLUMNS} FROM proj_turns \
+                 WHERE thread_id = ? AND ordinal < ? \
+                 ORDER BY ordinal DESC, created_at DESC LIMIT ?"
+            ),
+            None => format!(
+                "SELECT {TURN_COLUMNS} FROM proj_turns \
+                 WHERE thread_id = ? \
+                 ORDER BY ordinal DESC, created_at DESC LIMIT ?"
+            ),
+        };
+        let mut query = sqlx::query(AssertSqlSafe(sql)).bind(thread_id);
+        if let Some(before_ordinal) = before_ordinal {
+            query = query.bind(before_ordinal);
+        }
+        let rows = self.fetch_all_read(query.bind(i64::from(limit))).await?;
+        let mut turns: Vec<Turn> = rows.iter().map(turn_from_row).collect::<Result<_, _>>()?;
+        turns.reverse();
+        Ok(turns)
     }
 
     /// Newest interrupted turn of every unarchived thread, newest thread activity first.
@@ -1490,7 +1728,7 @@ impl Storage {
 
     /// Delete one checkpoint row and clear the turns that referenced it.
     pub async fn delete_checkpoint_row(&self, checkpoint_id: &str) -> Result<(), CoreError> {
-        let mut transaction = self.write_pool.begin().await?;
+        let mut transaction = self.begin_write().await?;
         sqlx::query("UPDATE proj_turns SET checkpoint_id = NULL WHERE checkpoint_id = ?")
             .bind(checkpoint_id)
             .execute(&mut *transaction)
@@ -1536,7 +1774,7 @@ impl Storage {
             .await?;
 
         let mut pruned: Vec<String> = Vec::new();
-        let mut transaction = self.write_pool.begin().await?;
+        let mut transaction = self.begin_write().await?;
         for row in &threads {
             let thread_id: String = row.try_get("thread_id")?;
             let busy = sqlx::query(
@@ -1793,7 +2031,7 @@ impl Storage {
             return Ok(cancelled);
         }
 
-        let mut transaction = self.write_pool.begin().await?;
+        let mut transaction = self.begin_write().await?;
         for approval_id in &cancelled {
             sqlx::query(
                 "UPDATE proj_action_approvals SET status = 'cancelled', resolved_at = ? \
@@ -1827,7 +2065,7 @@ impl Storage {
             return Ok(cancelled);
         }
 
-        let mut transaction = self.write_pool.begin().await?;
+        let mut transaction = self.begin_write().await?;
         for approval_id in &cancelled {
             sqlx::query(
                 "UPDATE proj_action_approvals SET status = 'cancelled', resolved_at = ? \
@@ -2068,7 +2306,7 @@ impl Storage {
         &self,
         task: &BackgroundTaskSummary,
     ) -> Result<(), CoreError> {
-        let mut transaction = self.write_pool.begin().await?;
+        let mut transaction = self.begin_write().await?;
         Self::upsert_background_task_in_tx(&mut transaction, task).await?;
         transaction.commit().await?;
         Ok(())
@@ -2083,8 +2321,8 @@ impl Storage {
             "INSERT OR REPLACE INTO proj_background_tasks \
              (task_id, thread_id, turn_id, turn_ordinal, kind, source, status, title, badge, \
               command, cwd, output_preview, output_blob_sha256, output_truncated, exit_code, \
-              returned_to_session, started_at, finished_at, updated_at) \
-             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+              returned_to_session, can_cancel, started_at, finished_at, updated_at) \
+             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
         )
         .bind(&task.task_id)
         .bind(&task.thread_id)
@@ -2102,6 +2340,7 @@ impl Storage {
         .bind(i64::from(task.output_truncated))
         .bind(task.exit_code)
         .bind(i64::from(task.returned_to_session))
+        .bind(i64::from(task.can_cancel))
         .bind(task.started_at)
         .bind(task.finished_at)
         .bind(task.updated_at)
@@ -2164,7 +2403,7 @@ impl Storage {
         status: BackgroundTaskStatus,
         now: i64,
     ) -> Result<Vec<BackgroundTaskSummary>, CoreError> {
-        let mut transaction = self.write_pool.begin().await?;
+        let mut transaction = self.begin_write().await?;
         let closed = Self::close_running_background_tasks_for_turn_in_tx(
             &mut transaction,
             turn_id,
@@ -2196,6 +2435,7 @@ impl Storage {
         for row in rows.iter() {
             let mut task = background_task_from_row(row)?;
             task.status = status;
+            task.can_cancel = false;
             task.finished_at = Some(task.finished_at.unwrap_or(now));
             task.updated_at = now;
             Self::upsert_background_task_in_tx(transaction, &task).await?;
@@ -2358,12 +2598,22 @@ impl Storage {
         rows.iter().map(approval_from_row).collect()
     }
 
-    /// Highest sequence committed on a thread's event stream, or `0` when it has none.
+    /// Highest sequence committed on a thread's event stream, or its persisted watermark.
+    ///
+    /// The watermark is the greater of the newest stored event sequence and
+    /// `proj_threads.last_event_seq`, so pruning every event of a stream can never regress the
+    /// cursor to zero.
     pub async fn committed_seq(&self, thread_id: &str) -> Result<i64, CoreError> {
         let rows = self
             .fetch_all_read(
-                sqlx::query("SELECT COALESCE(MAX(seq), 0) FROM events WHERE stream_id = ?")
-                    .bind(thread_stream_id(thread_id)),
+                sqlx::query(
+                    "SELECT MAX(\
+                         COALESCE((SELECT MAX(seq) FROM events WHERE stream_id = ?), 0), \
+                         COALESCE((SELECT last_event_seq FROM proj_threads WHERE thread_id = ?), 0)\
+                     )",
+                )
+                .bind(thread_stream_id(thread_id))
+                .bind(thread_id),
             )
             .await?;
         let row = rows.into_iter().next().ok_or(CoreError::NotFound)?;
@@ -2467,7 +2717,8 @@ impl Storage {
         }
         let fetch = i64::try_from(limit.saturating_add(1)).unwrap_or(i64::MAX);
         let rows = self.fetch_all_read(query.bind(fetch)).await?;
-        let truncated = rows.len() > limit;
+        let stale_cursor = after_seq > 0 && after_seq < self.min_retained_seq().await?;
+        let truncated = rows.len() > limit || stale_cursor;
         let mut events = Vec::with_capacity(rows.len().min(limit));
         for row in rows.iter().take(limit) {
             let payload_json: String = row.try_get("payload_json")?;
@@ -2479,6 +2730,352 @@ impl Storage {
         }
         events.reverse();
         Ok((events, truncated))
+    }
+
+    /// Read every durable part of one thread subscription inside one explicit read transaction.
+    ///
+    /// The read-only connection runs `BEGIN` once and performs every query on that connection, so
+    /// the returned snapshot is fixed to a single WAL read snapshot instead of stitching
+    /// independent auto-commit reads together. The caller must attach its live event receiver
+    /// before invoking this read.
+    ///
+    /// When `turn_limit` is supplied, the newest turns are selected by `ordinal DESC` and returned
+    /// ascending; every active turn is unioned back in even when outside that window, and
+    /// `turns_truncated` reports omitted turns. `None` keeps the full ordered history. Activities
+    /// are always returned in full because timeline cards are permanent and cannot be rebuilt from
+    /// turns.
+    pub async fn read_thread_subscription_snapshot(
+        &self,
+        thread_id: &str,
+        turn_limit: Option<u32>,
+        last_seq: i64,
+        max_replay: usize,
+        exclude_event_types: &[&str],
+    ) -> Result<ThreadSubscriptionSnapshot, CoreError> {
+        let deadline = read_deadline(self.config.read_timeout);
+        let mut conn = self.read_pool.acquire().await?;
+        install_timeout(&mut conn, deadline).await?;
+        let result = Self::thread_subscription_snapshot_tx(
+            &mut conn,
+            thread_id,
+            turn_limit,
+            last_seq,
+            max_replay,
+            exclude_event_types,
+        )
+        .await;
+        clear_timeout(&mut conn).await;
+        let snapshot = match result {
+            Err(CoreError::Storage(error)) => return Err(map_read_error(error)),
+            other => other?,
+        };
+        // Each run's changed files are projected from that run's own `kind = 'tool'` items, the
+        // same way `list_subagent_summaries` and the completion event build them.
+        let blobs = self.blob_store();
+        let mut snapshot = snapshot;
+        for summary in &mut snapshot.subagents {
+            summary.changed_files = crate::subagent_files::changed_files_for_subagent(
+                self,
+                &blobs,
+                &summary.subagent_id,
+            )
+            .await?;
+        }
+        Ok(snapshot)
+    }
+
+    async fn thread_subscription_snapshot_tx(
+        conn: &mut sqlx::pool::PoolConnection<Sqlite>,
+        thread_id: &str,
+        turn_limit: Option<u32>,
+        last_seq: i64,
+        max_replay: usize,
+        exclude_event_types: &[&str],
+    ) -> Result<ThreadSubscriptionSnapshot, CoreError> {
+        sqlx::query("BEGIN").execute(&mut **conn).await?;
+        let outcome = Self::thread_subscription_snapshot_queries(
+            conn,
+            thread_id,
+            turn_limit,
+            last_seq,
+            max_replay,
+            exclude_event_types,
+        )
+        .await;
+        match outcome {
+            Ok(snapshot) => match sqlx::query("COMMIT").execute(&mut **conn).await {
+                Ok(_) => Ok(snapshot),
+                Err(error) => {
+                    let _ = sqlx::query("ROLLBACK").execute(&mut **conn).await;
+                    Err(CoreError::Storage(error))
+                }
+            },
+            Err(error) => {
+                let _ = sqlx::query("ROLLBACK").execute(&mut **conn).await;
+                Err(error)
+            }
+        }
+    }
+
+    async fn thread_subscription_snapshot_queries(
+        conn: &mut SqliteConnection,
+        thread_id: &str,
+        turn_limit: Option<u32>,
+        last_seq: i64,
+        max_replay: usize,
+        exclude_event_types: &[&str],
+    ) -> Result<ThreadSubscriptionSnapshot, CoreError> {
+        let thread_sql = format!("SELECT {THREAD_COLUMNS} FROM proj_threads WHERE thread_id = ?");
+        let row = sqlx::query(AssertSqlSafe(thread_sql))
+            .bind(thread_id)
+            .fetch_optional(&mut *conn)
+            .await?;
+        let thread = row
+            .as_ref()
+            .map(thread_from_row)
+            .transpose()?
+            .ok_or(CoreError::NotFound)?;
+
+        let (turns, turns_truncated) = if let Some(limit) = turn_limit {
+            let sql = format!(
+                "SELECT {TURN_COLUMNS} FROM proj_turns WHERE thread_id = ? \
+                 ORDER BY ordinal DESC, created_at DESC LIMIT ?"
+            );
+            let rows = sqlx::query(AssertSqlSafe(sql))
+                .bind(thread_id)
+                .bind(i64::from(limit))
+                .fetch_all(&mut *conn)
+                .await?;
+            let mut turns: Vec<Turn> = rows.iter().map(turn_from_row).collect::<Result<_, _>>()?;
+            turns.reverse();
+            let active_sql = format!(
+                "SELECT {TURN_COLUMNS} FROM proj_turns \
+                 WHERE thread_id = ? AND status IN ('preparing', 'running', 'waiting_approval') \
+                 ORDER BY ordinal, created_at"
+            );
+            let active_rows = sqlx::query(AssertSqlSafe(active_sql))
+                .bind(thread_id)
+                .fetch_all(&mut *conn)
+                .await?;
+            let active_turns: Vec<Turn> = active_rows
+                .iter()
+                .map(turn_from_row)
+                .collect::<Result<_, _>>()?;
+            let mut seen: HashSet<String> = turns.iter().map(|turn| turn.turn_id.clone()).collect();
+            for active in active_turns {
+                if seen.insert(active.turn_id.clone()) {
+                    turns.push(active);
+                }
+            }
+            turns.sort_by(|left, right| {
+                left.ordinal
+                    .cmp(&right.ordinal)
+                    .then_with(|| left.created_at.cmp(&right.created_at))
+            });
+            let total: i64 =
+                sqlx::query_scalar("SELECT COUNT(*) FROM proj_turns WHERE thread_id = ?")
+                    .bind(thread_id)
+                    .fetch_one(&mut *conn)
+                    .await?;
+            let truncated = total > i64::try_from(turns.len()).unwrap_or(i64::MAX);
+            (turns, truncated)
+        } else {
+            let sql = format!(
+                "SELECT {TURN_COLUMNS} FROM proj_turns WHERE thread_id = ? \
+                 ORDER BY ordinal, created_at"
+            );
+            let rows = sqlx::query(AssertSqlSafe(sql))
+                .bind(thread_id)
+                .fetch_all(&mut *conn)
+                .await?;
+            let turns: Vec<Turn> = rows.iter().map(turn_from_row).collect::<Result<_, _>>()?;
+            (turns, false)
+        };
+        let oldest_turn_ordinal = turns.first().map(|turn| turn.ordinal);
+
+        let queued_sql = format!(
+            "SELECT {TURN_COLUMNS} FROM proj_turns WHERE thread_id = ? AND status = 'queued' \
+             ORDER BY queue_position IS NULL, queue_position, created_at"
+        );
+        let queued_rows = sqlx::query(AssertSqlSafe(queued_sql))
+            .bind(thread_id)
+            .fetch_all(&mut *conn)
+            .await?;
+        let queued_turns: Vec<Turn> = queued_rows
+            .iter()
+            .map(turn_from_row)
+            .collect::<Result<_, _>>()?;
+
+        let approvals_sql = format!(
+            "SELECT {APPROVAL_COLUMNS} FROM proj_approvals \
+             WHERE thread_id = ? AND status = 'pending' ORDER BY created_at, approval_id"
+        );
+        let approval_rows = sqlx::query(AssertSqlSafe(approvals_sql))
+            .bind(thread_id)
+            .fetch_all(&mut *conn)
+            .await?;
+        let pending_approvals: Vec<Approval> = approval_rows
+            .iter()
+            .map(approval_from_row)
+            .collect::<Result<_, _>>()?;
+
+        let actions_sql = format!(
+            "SELECT {ACTION_APPROVAL_COLUMNS} FROM proj_action_approvals \
+             WHERE workspace_id = ? AND status = 'pending' ORDER BY created_at, approval_id"
+        );
+        let action_rows = sqlx::query(AssertSqlSafe(actions_sql))
+            .bind(&thread.workspace_id)
+            .fetch_all(&mut *conn)
+            .await?;
+        let action_approvals: Vec<ActionApproval> = action_rows
+            .iter()
+            .map(action_approval_from_row)
+            .map(|record| record.and_then(|record| action_approval_to_wire(&record)))
+            .collect::<Result<_, _>>()?;
+
+        let attachments_sql = format!(
+            "SELECT {ATTACHMENT_COLUMNS} FROM attachments WHERE thread_id = ? \
+             ORDER BY created_at, attachment_id"
+        );
+        let attachment_rows = sqlx::query(AssertSqlSafe(attachments_sql))
+            .bind(thread_id)
+            .fetch_all(&mut *conn)
+            .await?;
+        let attachments: Vec<AttachmentInfo> = attachment_rows
+            .iter()
+            .map(attachment_from_row)
+            .map(|record| record.map(|record| attachment_to_wire(&record, thread_id)))
+            .collect::<Result<_, _>>()?;
+
+        let subagents_sql = format!(
+            "SELECT {SUBAGENT_COLUMNS} FROM proj_subagents WHERE thread_id = ? \
+             ORDER BY started_at, subagent_id"
+        );
+        let subagent_rows = sqlx::query(AssertSqlSafe(subagents_sql))
+            .bind(thread_id)
+            .fetch_all(&mut *conn)
+            .await?;
+        let subagents: Vec<SubagentSummary> = subagent_rows
+            .iter()
+            .map(|row| subagent_from_row(row).map(SubagentSummary::from))
+            .collect::<Result<_, _>>()?;
+
+        let tasks_sql = format!(
+            "SELECT {BACKGROUND_TASK_COLUMNS} FROM proj_background_tasks WHERE thread_id = ? \
+             ORDER BY updated_at DESC, started_at DESC, task_id"
+        );
+        let task_rows = sqlx::query(AssertSqlSafe(tasks_sql))
+            .bind(thread_id)
+            .fetch_all(&mut *conn)
+            .await?;
+        let background_tasks: Vec<BackgroundTaskSummary> = task_rows
+            .iter()
+            .map(background_task_from_row)
+            .collect::<Result<_, _>>()?;
+
+        let activity_rows = sqlx::query(
+            "SELECT payload_json FROM events \
+             WHERE stream_id = ? AND event_type = 'activity' ORDER BY seq",
+        )
+        .bind(thread_stream_id(thread_id))
+        .fetch_all(&mut *conn)
+        .await?;
+        let mut activities = Vec::with_capacity(activity_rows.len());
+        for row in &activity_rows {
+            let payload_json: String = row.try_get("payload_json")?;
+            if let ServerEvent::Activity { activity } =
+                serde_json::from_str::<ServerEvent>(&payload_json)?
+            {
+                activities.push(activity);
+            }
+        }
+
+        let committed_seq: i64 = sqlx::query_scalar(
+            "SELECT MAX(\
+                 COALESCE((SELECT MAX(seq) FROM events WHERE stream_id = ?), 0), \
+                 COALESCE((SELECT last_event_seq FROM proj_threads WHERE thread_id = ?), 0)\
+             )",
+        )
+        .bind(thread_stream_id(thread_id))
+        .bind(thread_id)
+        .fetch_one(&mut *conn)
+        .await?;
+
+        let mut replay_sql = String::from(
+            "SELECT seq, stream_id, payload_json FROM events \
+             WHERE stream_id = ? AND seq > ? AND seq <= ?",
+        );
+        if !exclude_event_types.is_empty() {
+            replay_sql.push_str(" AND event_type NOT IN (");
+            for index in 0..exclude_event_types.len() {
+                if index > 0 {
+                    replay_sql.push_str(", ");
+                }
+                replay_sql.push('?');
+            }
+            replay_sql.push(')');
+        }
+        replay_sql.push_str(" ORDER BY seq DESC LIMIT ?");
+        let mut replay_query = sqlx::query(AssertSqlSafe(replay_sql))
+            .bind(thread_stream_id(thread_id))
+            .bind(last_seq)
+            .bind(committed_seq);
+        for event_type in exclude_event_types {
+            replay_query = replay_query.bind(*event_type);
+        }
+        let fetch = i64::try_from(max_replay.saturating_add(1)).unwrap_or(i64::MAX);
+        let replay_rows = replay_query.bind(fetch).fetch_all(&mut *conn).await?;
+        let min_retained: Option<i64> = sqlx::query_scalar(
+            "SELECT value FROM maintenance_state WHERE key = 'min_retained_seq'",
+        )
+        .fetch_optional(&mut *conn)
+        .await?;
+        let replay_truncated = replay_rows.len() > max_replay
+            || (last_seq > 0 && last_seq < min_retained.unwrap_or_default());
+        let mut replay = Vec::with_capacity(replay_rows.len().min(max_replay));
+        for row in replay_rows.iter().take(max_replay) {
+            let payload_json: String = row.try_get("payload_json")?;
+            replay.push(EventEnvelope {
+                seq: row.try_get("seq")?,
+                stream_id: row.try_get("stream_id")?,
+                event: serde_json::from_str::<ServerEvent>(&payload_json)?,
+            });
+        }
+        replay.reverse();
+
+        let hidden: Option<i64> =
+            sqlx::query_scalar("SELECT hidden FROM proj_projects WHERE project_id = ?")
+                .bind(&thread.project_id)
+                .fetch_optional(&mut *conn)
+                .await?;
+        let hidden_project = hidden.unwrap_or_default() != 0;
+
+        let workspace_sql =
+            format!("SELECT {WORKSPACE_COLUMNS} FROM proj_workspaces WHERE workspace_id = ?");
+        let workspace_row = sqlx::query(AssertSqlSafe(workspace_sql))
+            .bind(&thread.workspace_id)
+            .fetch_optional(&mut *conn)
+            .await?;
+        let workspace = workspace_row.as_ref().map(workspace_from_row).transpose()?;
+
+        Ok(ThreadSubscriptionSnapshot {
+            thread,
+            turns,
+            turns_truncated,
+            oldest_turn_ordinal,
+            queued_turns,
+            pending_approvals,
+            action_approvals,
+            attachments,
+            subagents,
+            background_tasks,
+            activities,
+            committed_seq,
+            replay,
+            replay_truncated,
+            hidden_project,
+            workspace,
+        })
     }
 
     /// Result data stored for an already accepted command, if any.
@@ -2771,6 +3368,37 @@ pub(crate) fn checkpoint_from_row(row: &SqliteRow) -> Result<CheckpointInfo, Cor
     })
 }
 
+/// Collect every string `blob_sha256` field inside a turn's `items_json` array, including values
+/// nested inside an item payload.
+fn collect_blob_sha256_values_from_json(raw: &str, referenced: &mut HashSet<String>) {
+    let Ok(parsed) = serde_json::from_str::<serde_json::Value>(raw) else {
+        return;
+    };
+    collect_blob_sha256_values(&parsed, referenced);
+}
+
+fn collect_blob_sha256_values(value: &serde_json::Value, referenced: &mut HashSet<String>) {
+    match value {
+        serde_json::Value::Array(values) => {
+            for value in values {
+                collect_blob_sha256_values(value, referenced);
+            }
+        }
+        serde_json::Value::Object(map) => {
+            for (key, value) in map {
+                if key == "blob_sha256" {
+                    if let Some(digest) = value.as_str() {
+                        referenced.insert(digest.to_owned());
+                    }
+                } else {
+                    collect_blob_sha256_values(value, referenced);
+                }
+            }
+        }
+        _ => {}
+    }
+}
+
 /// Whether a blob file was written inside the grace window.
 fn blob_modified_within(path: &Path, window_ms: i64) -> bool {
     let Ok(modified) = std::fs::metadata(path).and_then(|metadata| metadata.modified()) else {
@@ -2978,6 +3606,7 @@ pub(crate) fn background_task_from_row(
         output_truncated: row.try_get::<i64, _>("output_truncated")? != 0,
         exit_code: row.try_get("exit_code")?,
         returned_to_session: row.try_get::<i64, _>("returned_to_session")? != 0,
+        can_cancel: row.try_get::<i64, _>("can_cancel")? != 0,
         started_at: row.try_get("started_at")?,
         finished_at: row.try_get("finished_at")?,
         updated_at: row.try_get("updated_at")?,
@@ -3025,6 +3654,10 @@ impl StreamSnapshotReader for Storage {
 
     async fn list_pending_approvals(&self, thread_id: &str) -> Result<Vec<Approval>, CoreError> {
         Storage::list_pending_approvals(self, thread_id).await
+    }
+
+    async fn min_retained_seq(&self) -> Result<i64, CoreError> {
+        Storage::min_retained_seq(self).await
     }
 }
 

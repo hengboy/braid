@@ -333,6 +333,9 @@ async fn require_embedded_dist_fails_compilation_without_index() {
             .env("BRAID_REQUIRE_EMBEDDED_WEB_DIST", "1")
             .env("BRAID_EMBED_WEB_DIST_DIR", &embed_arg)
             .env("CARGO_TARGET_DIR", &target_arg)
+            // The nested check must not inherit an outer runner's profile overrides, or it would
+            // rebuild its dedicated target dir on every switch between test entries.
+            .env_remove("CARGO_PROFILE_DEV_DEBUG")
             .output(),
     )
     .await

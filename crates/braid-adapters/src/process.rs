@@ -16,6 +16,7 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use braid_core::ports::{AdapterError, NormalizedAgentEvent};
+use braid_core::redaction::redact;
 use serde_json::Value;
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 use tokio::process::{Child, ChildStderr, ChildStdin, ChildStdout};
@@ -30,7 +31,34 @@ const GRACE_PERIOD: Duration = Duration::from_secs(2);
 const REAP_POLL: Duration = Duration::from_millis(50);
 
 /// Default idle budget before a completed provider child is reaped.
-pub const DEFAULT_IDLE_REAP: Duration = Duration::from_secs(300);
+pub const DEFAULT_IDLE_REAP: Duration = Duration::from_secs(60);
+
+/// Maximum length in bytes of provider-derived text emitted to logs or events.
+const PROVIDER_TEXT_LIMIT: usize = 4 * 1024;
+
+/// Marker appended when provider-derived text is truncated to [`PROVIDER_TEXT_LIMIT`].
+const TRUNCATION_MARKER: &str = "…";
+
+/// Redacts credentials from provider-derived text and bounds its byte length on a UTF-8 character
+/// boundary before it reaches logs, events, UI, or storage.
+fn redact_and_bound(text: &str, max_bytes: usize) -> String {
+    let redacted = redact(text);
+    if redacted.len() <= max_bytes {
+        return redacted;
+    }
+    let marker_len = TRUNCATION_MARKER.len();
+    if max_bytes < marker_len {
+        return String::new();
+    }
+    let mut end = max_bytes - marker_len;
+    while end > 0 && !redacted.is_char_boundary(end) {
+        end -= 1;
+    }
+    let mut bounded = String::with_capacity(end + marker_len);
+    bounded.push_str(&redacted[..end]);
+    bounded.push_str(TRUNCATION_MARKER);
+    bounded
+}
 
 /// Substring verified against `ps` before an orphaned `opencode serve` process is terminated.
 pub const OPENCODE_SERVE_COMMAND_MARKER: &str = "opencode serve --hostname 127.0.0.1 --port 0";
@@ -123,8 +151,17 @@ pub struct ProcessIo {
 pub struct ManagedProcess {
     pid: u32,
     child: Mutex<Option<Child>>,
+    /// Set once the child has been confirmed exited and reaped. After that the OS may reuse its
+    /// PID, so `Drop` must never signal the process group again.
+    reaped: AtomicBool,
+    /// Set once this child has been subtracted from the process gauge, so it is counted once.
+    counted: AtomicBool,
     /// Optional PID registry file removed when this process is terminated or dropped.
     registry_file: Mutex<Option<PathBuf>>,
+    /// Opt-in `provider_kill_descendants`: when enabled, `terminate` takes one descendant
+    /// snapshot through `ps` on a blocking thread (and signals those descendants too). Defaults to
+    /// false so the common path never spawns `ps`.
+    provider_kill_descendants: AtomicBool,
     /// Job object whose handle closes with this process, killing the remaining subtree. Windows-only
     /// because Unix uses `setsid` instead.
     #[cfg(windows)]
@@ -275,10 +312,14 @@ impl ManagedProcess {
         let process = Arc::new(Self {
             pid,
             child: Mutex::new(Some(child)),
+            reaped: AtomicBool::new(false),
+            counted: AtomicBool::new(true),
             registry_file: Mutex::new(None),
+            provider_kill_descendants: AtomicBool::new(false),
             #[cfg(windows)]
             job,
         });
+        braid_core::metrics::global().record_provider_process_spawned();
         Ok((
             process,
             ProcessIo {
@@ -302,6 +343,16 @@ impl ManagedProcess {
         self.try_reap()
     }
 
+    /// Enables or disables `provider_kill_descendants` (default `false`).
+    ///
+    /// When enabled, [`Self::terminate`] takes one descendant snapshot (`ps`) via
+    /// `spawn_blocking` and signals descendants that left the child's process group. When disabled,
+    /// termination only signals the child's own process group and never runs `ps`.
+    pub fn set_provider_kill_descendants(&self, enabled: bool) {
+        self.provider_kill_descendants
+            .store(enabled, Ordering::Release);
+    }
+
     /// Associates a PID registry file that will be removed on [`Self::terminate`],
     /// [`Self::force_kill`], or [`Drop`].
     pub fn set_registry_file(&self, path: PathBuf) {
@@ -311,12 +362,22 @@ impl ManagedProcess {
             .unwrap_or_else(|poison| poison.into_inner()) = Some(path);
     }
 
-    /// Terminates the full process tree: `SIGTERM` to the process group and all recorded
-    /// descendants (including children that called `setpgid`/`setsid`), up to two seconds of
-    /// grace, then `SIGKILL` to the group and descendants.
+    /// Terminates the child: `SIGTERM` to its process group, up to two seconds of grace while
+    /// polling `try_wait`, then `SIGKILL` to the group.
+    ///
+    /// Descendant discovery via `ps` is opt-in through `provider_kill_descendants`; when enabled a
+    /// single snapshot is collected on a blocking thread before signalling. The default path never
+    /// invokes `ps`.
     pub async fn terminate(&self) {
         #[cfg(unix)]
-        let mut descendants = collect_descendants(self.pid);
+        let descendants: Vec<u32> = if self.provider_kill_descendants.load(Ordering::Acquire) {
+            let pid = self.pid;
+            tokio::task::spawn_blocking(move || collect_descendants(pid))
+                .await
+                .unwrap_or_default()
+        } else {
+            Vec::new()
+        };
         #[cfg(unix)]
         {
             signal_group(self.pid, libc::SIGTERM);
@@ -328,43 +389,53 @@ impl ManagedProcess {
         self.start_kill();
 
         let deadline = Instant::now() + GRACE_PERIOD;
+        let mut settled = false;
         loop {
             let child_reaped = self.try_reap();
             #[cfg(unix)]
             let all_gone = child_reaped
                 && descendants
                     .iter()
-                    .all(|&descendant| !is_running_process(descendant));
+                    .all(|&descendant| !process_alive(descendant));
             #[cfg(not(unix))]
             let all_gone = child_reaped;
-            if all_gone || Instant::now() >= deadline {
+            if all_gone {
+                settled = true;
+                break;
+            }
+            if Instant::now() >= deadline {
                 break;
             }
             tokio::time::sleep(REAP_POLL).await;
         }
 
-        #[cfg(unix)]
-        {
-            merge_descendants(&mut descendants, collect_descendants(self.pid));
-            signal_group(self.pid, libc::SIGKILL);
-            for &descendant in &descendants {
-                signal_pid(descendant, libc::SIGKILL);
-            }
-        }
-        self.start_kill();
-        for _ in 0..50 {
-            let child_reaped = self.try_reap();
+        if !settled {
             #[cfg(unix)]
-            let all_gone = child_reaped
-                && descendants
-                    .iter()
-                    .all(|&descendant| !is_running_process(descendant));
-            #[cfg(not(unix))]
-            let all_gone = child_reaped;
-            if all_gone {
-                break;
+            {
+                if !self.reaped.load(Ordering::Acquire) {
+                    signal_group(self.pid, libc::SIGKILL);
+                }
+                for &descendant in &descendants {
+                    signal_pid(descendant, libc::SIGKILL);
+                }
             }
-            tokio::time::sleep(Duration::from_millis(10)).await;
+            if !self.reaped.load(Ordering::Acquire) {
+                self.start_kill();
+            }
+            for _ in 0..50 {
+                let child_reaped = self.try_reap();
+                #[cfg(unix)]
+                let all_gone = child_reaped
+                    && descendants
+                        .iter()
+                        .all(|&descendant| !process_alive(descendant));
+                #[cfg(not(unix))]
+                let all_gone = child_reaped;
+                if all_gone {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
         }
         self.remove_registry_file();
     }
@@ -403,25 +474,57 @@ impl ManagedProcess {
             .child
             .lock()
             .unwrap_or_else(|poison| poison.into_inner());
-        match guard.as_mut() {
+        let reaped = match guard.as_mut() {
             Some(child) => matches!(child.try_wait(), Ok(Some(_))),
             None => true,
+        };
+        if reaped {
+            self.reaped.store(true, Ordering::Release);
+            self.release_process_gauge();
         }
+        reaped
+    }
+
+    fn release_process_gauge(&self) {
+        if self.counted.swap(false, Ordering::AcqRel) {
+            braid_core::metrics::global().record_provider_process_exited();
+        }
+    }
+
+    /// Releases the process on drop: signals the tree only while the child has not been confirmed
+    /// reaped, so a PID the OS already recycled is never signalled. Always removes the registry
+    /// file.
+    fn release(&self, signal_tree: impl FnOnce(u32)) {
+        self.release_process_gauge();
+        if !self.reaped.load(Ordering::Acquire) {
+            signal_tree(self.pid);
+            if let Ok(mut guard) = self.child.lock()
+                && let Some(child) = guard.as_mut()
+            {
+                let _ = child.start_kill();
+            }
+        }
+        self.remove_registry_file();
     }
 }
 
 impl Drop for ManagedProcess {
     fn drop(&mut self) {
-        #[cfg(unix)]
-        kill_tree_now(self.pid);
-        if let Ok(mut guard) = self.child.lock()
-            && let Some(child) = guard.as_mut()
-        {
-            let _ = child.start_kill();
-        }
-        self.remove_registry_file();
+        // Drop must never spawn `ps`: only signal the child's own process group, and only while
+        // the child has not been confirmed reaped (a reaped PID may already be recycled).
+        self.release(kill_group_now);
     }
 }
+
+/// Sends `SIGKILL` to `pid`'s own process group without walking descendants through `ps`.
+#[cfg(unix)]
+fn kill_group_now(pid: u32) {
+    signal_group(pid, libc::SIGKILL);
+}
+
+/// Non-Unix stub for [`kill_group_now`]; Windows job objects kill the subtree when they close.
+#[cfg(not(unix))]
+fn kill_group_now(_pid: u32) {}
 
 /// Terminates `pid`, its process group, and every descendant (including detached process groups):
 /// `SIGTERM`, bounded grace period, then `SIGKILL`.
@@ -473,7 +576,8 @@ pub async fn terminate_tree(pid: u32) {
 pub async fn terminate_tree(_pid: u32) {}
 
 /// Immediately sends `SIGKILL` to `pid`, its process group, and every currently known descendant
-/// without waiting or sleeping (suitable for `Drop`).
+/// without waiting or sleeping. Used by [`ManagedProcess::force_kill`]; `Drop` uses the cheaper
+/// no-`ps` process-group signal instead.
 #[cfg(unix)]
 pub fn kill_tree_now(pid: u32) {
     if pid <= 1 || pid == std::process::id() {
@@ -525,7 +629,8 @@ pub fn register_managed_server(
 }
 
 /// Scans `dir` for `serve-*.json` records left behind by dead hosts, terminates verified orphaned
-/// `opencode serve` process trees, and removes handled or stale registry files.
+/// `opencode serve` process trees, and removes stale registry files. Unverified candidates are
+/// preserved with a warning log rather than deleted.
 ///
 /// Returns the number of verified orphan servers terminated.
 #[cfg(unix)]
@@ -569,10 +674,16 @@ pub fn reap_registered_orphans(dir: &Path) -> usize {
             continue;
         }
         let command = process_command(record.pid);
-        let verified_orphan = ppid == Some(1)
-            && command
-                .as_deref()
-                .is_some_and(|cmd| cmd.contains(OPENCODE_SERVE_COMMAND_MARKER));
+        let command_matches = command
+            .as_deref()
+            .is_some_and(|cmd| cmd.contains(OPENCODE_SERVE_COMMAND_MARKER));
+        // A crashed host's child is reparented to init or, inside containers, to a subreaper; do
+        // not require `ppid == 1`, only that it is no longer parented by this or the recorded host.
+        let reparented = is_reparented_orphan(ppid, record.host_pid, current_pid);
+        let process_started_at = process_started_at_ms(record.pid);
+        let start_time_matches = process_started_at
+            .is_some_and(|started_at| started_at_matches(record.started_at_ms, started_at));
+        let verified_orphan = command_matches && reparented && start_time_matches;
         if verified_orphan {
             terminate_orphan_tree_sync(record.pid, record.pgid);
             tracing::info!(
@@ -582,16 +693,21 @@ pub fn reap_registered_orphans(dir: &Path) -> usize {
                 "reaped orphaned managed opencode server process tree"
             );
             reaped += 1;
+            remove_file_if_exists(&path);
         } else {
-            tracing::debug!(
+            tracing::warn!(
                 pid = record.pid,
                 ppid = ?ppid,
                 command = ?command,
+                command_matches,
+                reparented,
+                start_time_matches,
+                recorded_started_at_ms = record.started_at_ms,
+                process_started_at_ms = ?process_started_at,
                 path = %path.display(),
-                "skipping non-matching PID during orphan sweep and removing stale registry file"
+                "preserving registry entry for unverified orphan candidate"
             );
         }
-        remove_file_if_exists(&path);
     }
 
     reaped
@@ -776,6 +892,72 @@ fn process_ppid(pid: u32) -> Option<u32> {
     String::from_utf8_lossy(&output.stdout).trim().parse().ok()
 }
 
+/// Tolerance when matching a recorded spawn timestamp to the OS-reported process start time.
+/// `ps -o etime=` rounds to whole seconds, so allow a small drift.
+#[cfg(unix)]
+const ORPHAN_START_TIME_TOLERANCE_MS: u64 = 5_000;
+
+/// A process is an orphan candidate when it is no longer parented by this host or the recorded
+/// host process. This tolerates container subreapers that reparent orphans to a PID other than 1.
+#[cfg(unix)]
+fn is_reparented_orphan(ppid: Option<u32>, host_pid: u32, current_pid: u32) -> bool {
+    match ppid {
+        Some(parent) => parent != current_pid && parent != host_pid,
+        None => false,
+    }
+}
+
+#[cfg(unix)]
+fn started_at_matches(recorded_started_at_ms: u64, process_started_at_ms: u64) -> bool {
+    recorded_started_at_ms.abs_diff(process_started_at_ms) <= ORPHAN_START_TIME_TOLERANCE_MS
+}
+
+/// Parses a `ps -o etime=` value (`[[dd-]hh:]mm:ss`) into elapsed milliseconds.
+#[cfg(unix)]
+fn parse_elapsed_ms(text: &str) -> Option<u64> {
+    let text = text.trim();
+    if text.is_empty() {
+        return None;
+    }
+    let (days, time) = match text.split_once('-') {
+        Some((days, rest)) => (days.parse::<u64>().ok()?, rest),
+        None => (0, text),
+    };
+    let parts: Vec<&str> = time.split(':').collect();
+    let (hours, minutes, seconds) = match parts.as_slice() {
+        [seconds] => (0, 0, seconds.parse::<u64>().ok()?),
+        [minutes, seconds] => (
+            0,
+            minutes.parse::<u64>().ok()?,
+            seconds.parse::<u64>().ok()?,
+        ),
+        [hours, minutes, seconds] => (
+            hours.parse::<u64>().ok()?,
+            minutes.parse::<u64>().ok()?,
+            seconds.parse::<u64>().ok()?,
+        ),
+        _ => return None,
+    };
+    Some((((days * 24 + hours) * 60 + minutes) * 60 + seconds) * 1_000)
+}
+
+#[cfg(unix)]
+fn process_started_at_ms(pid: u32) -> Option<u64> {
+    let output = std::process::Command::new("ps")
+        .args(["-p", &pid.to_string(), "-o", "etime="])
+        .output()
+        .ok()?;
+    if !output.status.success() {
+        return None;
+    }
+    let elapsed_ms = parse_elapsed_ms(&String::from_utf8_lossy(&output.stdout))?;
+    let now_ms = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .ok()?
+        .as_millis() as u64;
+    Some(now_ms.saturating_sub(elapsed_ms))
+}
+
 #[cfg(unix)]
 fn process_command(pid: u32) -> Option<String> {
     let output = std::process::Command::new("ps")
@@ -857,19 +1039,22 @@ pub fn spawn_stderr_drain(
     tokio::spawn(async move {
         let mut lines = BufReader::new(stderr).lines();
         while let Ok(Some(line)) = lines.next_line().await {
+            // Auth detection runs on the raw line so redaction/truncation cannot hide the marker;
+            // every emitted form is redacted and bounded before it reaches logs or events.
+            let auth_failure = executable::mentions_auth_failure(&line);
+            let line = redact_and_bound(&line, PROVIDER_TEXT_LIMIT);
             tracing::debug!(provider, line = %line, "provider stderr");
             let Some(probe) = probe.as_ref() else {
                 continue;
             };
-            if !executable::mentions_auth_failure(&line) {
+            if !auth_failure {
                 continue;
             }
             probe.monitor.finish();
+            let message = redact_and_bound(&format!("{provider}: {line}"), PROVIDER_TEXT_LIMIT);
             let _ = probe
                 .tx
-                .send(NormalizedAgentEvent::AuthRequired {
-                    message: format!("{provider}: {line}"),
-                })
+                .send(NormalizedAgentEvent::AuthRequired { message })
                 .await;
             probe.process.terminate().await;
             return;
@@ -1071,15 +1256,21 @@ pub fn spawn_streaming_watchdog(
             let (error_code, message) = if exited {
                 (
                     "stream_closed",
-                    format!("{provider} exited while a tool was running"),
+                    redact_and_bound(
+                        &format!("{provider} exited while a tool was running"),
+                        PROVIDER_TEXT_LIMIT,
+                    ),
                 )
             } else {
                 (
                     stage.timeout_error_code(),
-                    format!(
-                        "{provider} produced no output for {} ms during {}",
-                        limit.as_millis(),
-                        stage.label()
+                    redact_and_bound(
+                        &format!(
+                            "{provider} produced no output for {} ms during {}",
+                            limit.as_millis(),
+                            stage.label()
+                        ),
+                        PROVIDER_TEXT_LIMIT,
                     ),
                 )
             };
@@ -1110,11 +1301,100 @@ pub async fn fail_on_closed_stream(
         return;
     }
     monitor.finish();
+    let message = redact_and_bound(
+        &format!("{provider} closed stdout before the turn completed"),
+        PROVIDER_TEXT_LIMIT,
+    );
     let _ = tx
         .send(NormalizedAgentEvent::TurnFailed {
             error_code: "stream_closed".to_owned(),
-            message: format!("{provider} closed stdout before the turn completed"),
+            message,
         })
         .await;
     process.terminate().await;
+}
+
+#[cfg(all(test, unix))]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn dropping_an_already_reaped_process_sends_no_signal() {
+        let (process, _io) = ManagedProcess::spawn(
+            "/bin/sh",
+            &["-c".to_owned(), "exit 0".to_owned()],
+            &std::env::temp_dir(),
+            &[],
+        )
+        .expect("spawn short-lived process");
+
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while !process.try_reap() {
+            assert!(Instant::now() < deadline, "child did not exit in time");
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        assert!(process.reaped.load(Ordering::Acquire));
+
+        // Keep the real `Drop` from running and substitute a spy for the tree kill: the release
+        // path must not signal once the child is confirmed reaped, so a recycled PID is safe.
+        let process = std::mem::ManuallyDrop::new(process);
+        let mut signalled = false;
+        process.release(|_pid| signalled = true);
+        assert!(!signalled, "reaped process drop must not signal its pid");
+    }
+
+    #[test]
+    fn parse_elapsed_ms_handles_ps_etime_formats() {
+        assert_eq!(parse_elapsed_ms("00:00"), Some(0));
+        assert_eq!(parse_elapsed_ms("05"), Some(5_000));
+        assert_eq!(parse_elapsed_ms("02:03"), Some(123_000));
+        assert_eq!(parse_elapsed_ms("01:02:03"), Some(3_723_000));
+        assert_eq!(parse_elapsed_ms("2-01:02:03"), Some(176_523_000));
+        assert_eq!(parse_elapsed_ms(""), None);
+        assert_eq!(parse_elapsed_ms("not-a-duration"), None);
+    }
+
+    #[test]
+    fn orphan_parent_check_accepts_init_and_container_subreaper() {
+        assert!(is_reparented_orphan(Some(1), 42, 99));
+        // Container subreaper reparents orphans to a PID other than 1.
+        assert!(is_reparented_orphan(Some(1234), 42, 99));
+        assert!(!is_reparented_orphan(Some(42), 42, 99));
+        assert!(!is_reparented_orphan(Some(99), 42, 99));
+        assert!(!is_reparented_orphan(None, 42, 99));
+    }
+
+    #[test]
+    fn started_at_tolerance_rejects_recycled_pid() {
+        assert!(started_at_matches(10_000, 12_000));
+        assert!(started_at_matches(10_000, 6_000));
+        assert!(!started_at_matches(1, 10_000_000));
+    }
+
+    #[test]
+    fn redact_and_bound_masks_credentials_and_bounds_length() {
+        let line = "Authorization: Bearer sk-secret-token-12345 api_key=super-secret-value";
+        let bounded = redact_and_bound(line, PROVIDER_TEXT_LIMIT);
+        assert!(!bounded.contains("sk-secret-token-12345"), "{bounded}");
+        assert!(!bounded.contains("super-secret-value"), "{bounded}");
+        assert!(bounded.contains("[redacted]"), "{bounded}");
+
+        // A credential past the truncation point is redacted before truncation, so no partial
+        // secret survives the cut.
+        let long_token = "a".repeat(PROVIDER_TEXT_LIMIT * 2);
+        let bounded = redact_and_bound(
+            &format!("Authorization: Bearer {long_token}"),
+            PROVIDER_TEXT_LIMIT,
+        );
+        assert!(!bounded.contains(&"a".repeat(64)), "{bounded}");
+        assert!(bounded.contains("[redacted]"), "{bounded}");
+        assert!(bounded.len() <= PROVIDER_TEXT_LIMIT);
+
+        // Truncation respects UTF-8 character boundaries and stays within the byte budget.
+        let wide = "密钥".repeat(100);
+        let bounded = redact_and_bound(&wide, 32);
+        assert!(bounded.len() <= 32);
+        assert!(bounded.ends_with(TRUNCATION_MARKER));
+        assert!(std::str::from_utf8(bounded.as_bytes()).is_ok());
+    }
 }

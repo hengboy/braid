@@ -14,6 +14,7 @@ use braid_core::ports::{
     AdapterError, NormalizedAgentEvent, ProviderAdapter, SteerAck, SteerInput, TurnContext,
     TurnHandle, UserInputAnswers,
 };
+use braid_core::redaction::redact;
 use braid_protocol::domain::{ApprovalDecision, PermissionMode};
 use braid_protocol::host::{
     ModelDescriptor, ProviderCapabilities, ProviderHealth, ProviderHealthStatus,
@@ -39,6 +40,22 @@ const PROBE_TIMEOUT: Duration = Duration::from_secs(10);
 /// Short TTL for cached `agy models` results so back-to-back `probe_health` + `list_models` calls
 /// during registry discovery run `agy models` only once.
 const CATALOG_CACHE_TTL: Duration = Duration::from_secs(30);
+
+/// Maximum UTF-8 byte length of a provider-supplied diagnostic retained by this adapter.
+const MAX_PROVIDER_MESSAGE_BYTES: usize = 4 * 1024;
+
+/// Masks credentials and bounds the length of a provider-supplied message before it is surfaced.
+fn sanitize_provider_message(message: &str) -> String {
+    let redacted = redact(message);
+    if redacted.len() <= MAX_PROVIDER_MESSAGE_BYTES {
+        return redacted;
+    }
+    let mut end = MAX_PROVIDER_MESSAGE_BYTES;
+    while !redacted.is_char_boundary(end) {
+        end -= 1;
+    }
+    redacted[..end].to_owned()
+}
 
 /// Drives the locally installed Antigravity CLI (`agy`) via `agy acp`.
 pub struct AntigravityAdapter {
@@ -162,15 +179,14 @@ impl AntigravityAdapter {
         let stderr = String::from_utf8_lossy(&output.stderr);
         let combined = format!("{stdout}\n{stderr}");
         if protocol::mentions_antigravity_auth_failure(&combined) {
-            return Err(ModelProbeError::Unauthenticated(
+            return Err(ModelProbeError::Unauthenticated(sanitize_provider_message(
                 stderr
                     .lines()
                     .chain(stdout.lines())
                     .map(str::trim)
                     .find(|line| !line.is_empty())
-                    .unwrap_or("authentication required")
-                    .to_owned(),
-            ));
+                    .unwrap_or("authentication required"),
+            )));
         }
         if !output.status.success() {
             let reason = stderr
@@ -178,9 +194,8 @@ impl AntigravityAdapter {
                 .chain(stdout.lines())
                 .map(str::trim)
                 .find(|line| !line.is_empty())
-                .unwrap_or("agy models exited with an error")
-                .to_owned();
-            return Err(ModelProbeError::Other(reason));
+                .unwrap_or("agy models exited with an error");
+            return Err(ModelProbeError::Other(sanitize_provider_message(reason)));
         }
         let models = protocol::parse_models_output(&stdout);
         self.store_catalog(models.clone());
@@ -343,5 +358,24 @@ impl ProviderAdapter for AntigravityAdapter {
 
     async fn close_session(&self, session_id: &str) -> Result<(), AdapterError> {
         self.engine.close_session(session_id).await
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn provider_messages_are_redacted_and_bounded() {
+        let token = "0123456789abcdef".repeat(4);
+        let message = format!("auth error: Bearer {token}");
+        let sanitized = sanitize_provider_message(&message);
+        assert!(!sanitized.contains(&token), "{sanitized}");
+        assert!(sanitized.contains("[redacted]"), "{sanitized}");
+
+        let long = "é".repeat(MAX_PROVIDER_MESSAGE_BYTES);
+        let bounded = sanitize_provider_message(&long);
+        assert!(bounded.len() <= MAX_PROVIDER_MESSAGE_BYTES);
+        assert!(!bounded.is_empty());
     }
 }

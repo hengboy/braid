@@ -10,6 +10,7 @@
 //! [`braid_core::host_registry::HostRegistry`], which is the only writer of the secret backend, so
 //! the plaintext credential never reaches a response body, a log line or the database.
 
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -40,7 +41,19 @@ const REDEEMED_DEVICE_NAME: &str = "braid";
 /// Peer path redeeming a one-time pairing code for a device token.
 const PAIR_PATH: &str = "/api/auth/pair";
 /// Upper bound on one pairing redemption, covering connect, request and body read.
-const REDEMPTION_TIMEOUT: Duration = Duration::from_secs(5);
+pub(crate) const REDEMPTION_TIMEOUT: Duration = Duration::from_secs(5);
+/// Largest pairing response body accepted, so a hostile peer cannot stream without bound.
+const MAX_PAIR_RESPONSE_BYTES: usize = 64 * 1024;
+/// Cloud metadata IPv4 endpoints refused on top of the link-local block.
+const BLOCKED_METADATA_V4: [Ipv4Addr; 5] = [
+    Ipv4Addr::new(169, 254, 169, 254),
+    Ipv4Addr::new(169, 254, 170, 2),
+    Ipv4Addr::new(169, 254, 0, 23),
+    Ipv4Addr::new(100, 100, 100, 200),
+    Ipv4Addr::new(192, 0, 0, 192),
+];
+/// AWS IPv6 metadata endpoint refused on top of the link-local block.
+const BLOCKED_METADATA_V6: Ipv6Addr = Ipv6Addr::new(0xfd00, 0x0ec2, 0, 0, 0, 0, 0, 0x0254);
 
 pub(crate) async fn list_hosts(
     State(state): State<Arc<ServerState>>,
@@ -69,7 +82,13 @@ pub(crate) async fn create_host(
 
     validate_base_url(&base_url).map_err(|_| invalid_base_url())?;
     let credential = credential_from(pairing_code, token)?.ok_or_else(missing_credential)?;
-    let (token, token_id) = resolve_credential(&base_url, credential).await?;
+    let (token, token_id) = resolve_credential(
+        &base_url,
+        credential,
+        &state.pairing_allowed_hosts,
+        state.pairing_redemption_timeout,
+    )
+    .await?;
 
     let summary = registry
         .create(NewRemoteHost {
@@ -114,7 +133,13 @@ pub(crate) async fn update_host(
 
     let summary = match credential {
         Some(credential) => {
-            let (token, token_id) = resolve_credential(&target_base_url, credential).await?;
+            let (token, token_id) = resolve_credential(
+                &target_base_url,
+                credential,
+                &state.pairing_allowed_hosts,
+                state.pairing_redemption_timeout,
+            )
+            .await?;
             registry
                 .rotate(
                     &host_id,
@@ -273,11 +298,14 @@ fn trimmed(value: Option<String>) -> Result<Option<String>, ApiError> {
 async fn resolve_credential(
     base_url: &str,
     credential: Credential,
+    allowed_hosts: &[String],
+    timeout: Duration,
 ) -> Result<(String, Option<String>), ApiError> {
     match credential {
         Credential::Token(token) => Ok((token, None)),
         Credential::PairingCode(pairing_code) => {
-            let paired = redeem_pairing_code(base_url, &pairing_code).await?;
+            let paired =
+                redeem_pairing_code(base_url, &pairing_code, allowed_hosts, timeout).await?;
             Ok((paired.token, Some(paired.token_id)))
         }
     }
@@ -293,15 +321,21 @@ async fn resolve_credential(
 /// Every failure past validation carries one generic message, because a transport error, a status
 /// code or an unparsable body would otherwise turn this endpoint into a reachability oracle for
 /// arbitrary addresses.
-async fn redeem_pairing_code(base_url: &str, pairing_code: &str) -> Result<PairResponse, ApiError> {
+///
+/// The peer host is resolved and validated before the client is built: link-local, metadata and
+/// other non-routable targets are refused, while loopback, RFC1918, Tailscale and other private
+/// ranges stay usable. The validated addresses are pinned into the client with
+/// `resolve_to_addrs`, so a second DNS answer cannot redirect the request (DNS rebinding).
+async fn redeem_pairing_code(
+    base_url: &str,
+    pairing_code: &str,
+    allowed_hosts: &[String],
+    timeout: Duration,
+) -> Result<PairResponse, ApiError> {
     validate_base_url(base_url).map_err(|_| invalid_base_url())?;
     let url = pairing_endpoint(base_url)?;
-    let client = reqwest::Client::builder()
-        .redirect(reqwest::redirect::Policy::none())
-        .timeout(REDEMPTION_TIMEOUT)
-        .connect_timeout(REDEMPTION_TIMEOUT)
-        .build()
-        .map_err(|_| redemption_failed())?;
+    let pinned = resolve_pairing_target(&url, allowed_hosts).await?;
+    let client = pairing_client(pinned.as_ref(), timeout).map_err(|_| redemption_failed())?;
     let response = client
         .post(url)
         .json(&PairRequest {
@@ -314,10 +348,120 @@ async fn redeem_pairing_code(base_url: &str, pairing_code: &str) -> Result<PairR
     if !response.status().is_success() {
         return Err(redemption_failed());
     }
-    response
-        .json::<PairResponse>()
+    read_bounded_pair_response(response).await
+}
+
+/// Build the pairing HTTP client, pinning any validated DNS answers to the peer host.
+fn pairing_client(
+    pinned: Option<&(String, Vec<SocketAddr>)>,
+    timeout: Duration,
+) -> Result<reqwest::Client, reqwest::Error> {
+    let mut builder = reqwest::Client::builder()
+        .redirect(reqwest::redirect::Policy::none())
+        .no_proxy()
+        .timeout(timeout)
+        .connect_timeout(timeout);
+    if let Some((host, addrs)) = pinned {
+        builder = builder.resolve_to_addrs(host, addrs);
+    }
+    builder.build()
+}
+
+/// Resolve the peer host of `url` into the pinned address list the client must use.
+///
+/// An IP literal returns `None` because the URL already names that address; a domain returns the
+/// resolved addresses after every one of them has been validated.
+async fn resolve_pairing_target(
+    url: &reqwest::Url,
+    allowed_hosts: &[String],
+) -> Result<Option<(String, Vec<SocketAddr>)>, ApiError> {
+    let raw_host = url.host_str().ok_or_else(invalid_base_url)?;
+    let host = raw_host.trim_start_matches('[').trim_end_matches(']');
+    let allowed = host_allowed(host, allowed_hosts);
+    if let Ok(ip) = host.parse::<IpAddr>() {
+        if !allowed && is_blocked_ip(ip) {
+            return Err(redemption_failed());
+        }
+        return Ok(None);
+    }
+    let port = url.port_or_known_default().ok_or_else(invalid_base_url)?;
+    let addrs: Vec<SocketAddr> = tokio::net::lookup_host((host, port))
         .await
-        .map_err(|_| redemption_failed())
+        .map_err(|_| redemption_failed())?
+        .collect();
+    if addrs.is_empty() {
+        return Err(redemption_failed());
+    }
+    if !allowed && addrs.iter().any(|addr| is_blocked_ip(addr.ip())) {
+        return Err(redemption_failed());
+    }
+    Ok(Some((host.to_owned(), addrs)))
+}
+
+/// Read at most [`MAX_PAIR_RESPONSE_BYTES`] of a successful pairing response and decode it.
+async fn read_bounded_pair_response(
+    mut response: reqwest::Response,
+) -> Result<PairResponse, ApiError> {
+    if response
+        .content_length()
+        .is_some_and(|length| length > MAX_PAIR_RESPONSE_BYTES as u64)
+    {
+        return Err(redemption_failed());
+    }
+    let mut body = Vec::new();
+    while let Some(chunk) = response.chunk().await.map_err(|_| redemption_failed())? {
+        if body.len() + chunk.len() > MAX_PAIR_RESPONSE_BYTES {
+            return Err(redemption_failed());
+        }
+        body.extend_from_slice(&chunk);
+    }
+    serde_json::from_slice(&body).map_err(|_| redemption_failed())
+}
+
+/// Whether `host` appears in the operator's `pairing_allowed_hosts` escape hatch.
+fn host_allowed(host: &str, allowed_hosts: &[String]) -> bool {
+    let host = normalize_host(host);
+    allowed_hosts
+        .iter()
+        .any(|allowed| normalize_host(allowed) == host)
+}
+
+/// Normalize a host name or IP literal for exact allowlist comparison.
+fn normalize_host(host: &str) -> String {
+    host.trim()
+        .trim_start_matches('[')
+        .trim_end_matches(']')
+        .trim_end_matches('.')
+        .to_ascii_lowercase()
+}
+
+/// Whether an address is refused as a pairing target.
+///
+/// Loopback, RFC1918, Tailscale/CGNAT and other private ranges remain allowed; link-local
+/// (`169.254.0.0/16`, `fe80::/10`), cloud metadata, unspecified, broadcast and multicast ranges
+/// are refused.
+fn is_blocked_ip(ip: IpAddr) -> bool {
+    match ip {
+        IpAddr::V4(ip) => is_blocked_v4(ip),
+        IpAddr::V6(ip) => match ip.to_ipv4_mapped() {
+            Some(mapped) => is_blocked_v4(mapped),
+            None => is_blocked_v6(ip),
+        },
+    }
+}
+
+fn is_blocked_v4(ip: Ipv4Addr) -> bool {
+    ip.is_link_local()
+        || ip.is_unspecified()
+        || ip.is_broadcast()
+        || ip.is_multicast()
+        || BLOCKED_METADATA_V4.contains(&ip)
+}
+
+fn is_blocked_v6(ip: Ipv6Addr) -> bool {
+    let segments = ip.segments();
+    let link_local = (segments[0] & 0xffc0) == 0xfe80;
+    link_local || ip.is_unspecified() || ip.is_multicast() || ip == BLOCKED_METADATA_V6
 }
 
 /// Resolve the pairing endpoint of an address that already passed validation.
@@ -377,4 +521,303 @@ fn redemption_failed() -> ApiError {
 /// Render a body rejection as the canonical validation failure.
 fn rejection(rejection: JsonRejection) -> ApiError {
     ApiError::bad_request(ErrorCode::ValidationFailed, rejection.body_text())
+}
+
+#[cfg(test)]
+mod tests {
+    use std::net::{IpAddr, SocketAddr};
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::time::Duration;
+
+    use axum::Router;
+    use axum::body::Body;
+    use axum::http::{HeaderValue, StatusCode, header};
+    use axum::response::Response;
+    use braid_protocol::http::PairResponse;
+    use serde_json::{Value, json};
+
+    use super::{
+        ApiError, REDEMPTION_TIMEOUT, host_allowed, is_blocked_ip, pairing_client,
+        redeem_pairing_code, resolve_pairing_target,
+    };
+
+    async fn error_message(error: ApiError) -> String {
+        use axum::response::IntoResponse;
+        let body = axum::body::to_bytes(error.into_response().into_body(), 1024 * 1024)
+            .await
+            .expect("error body");
+        let value: Value = serde_json::from_slice(&body).expect("error json");
+        value["message"].as_str().unwrap_or_default().to_owned()
+    }
+
+    /// Reply mode of a local pairing fixture.
+    #[derive(Clone)]
+    enum FixtureReply {
+        Token(Value),
+        Redirect(String),
+        Oversized,
+    }
+
+    #[derive(Clone)]
+    struct FixtureState {
+        hits: Arc<AtomicUsize>,
+        reply: FixtureReply,
+    }
+
+    async fn fixture_handler(
+        axum::extract::State(state): axum::extract::State<FixtureState>,
+    ) -> Response<Body> {
+        state.hits.fetch_add(1, Ordering::SeqCst);
+        match &state.reply {
+            FixtureReply::Token(body) => {
+                let mut response = Response::new(Body::from(body.to_string()));
+                *response.status_mut() = StatusCode::OK;
+                response.headers_mut().insert(
+                    header::CONTENT_TYPE,
+                    HeaderValue::from_static("application/json"),
+                );
+                response
+            }
+            FixtureReply::Redirect(location) => {
+                let mut response = Response::new(Body::empty());
+                *response.status_mut() = StatusCode::FOUND;
+                response.headers_mut().insert(
+                    header::LOCATION,
+                    HeaderValue::from_str(location).expect("location"),
+                );
+                response
+            }
+            FixtureReply::Oversized => {
+                let chunks = futures_util::stream::iter(
+                    (0..3).map(|_| Ok::<_, std::io::Error>(vec![b'a'; 30 * 1024])),
+                );
+                let mut response = Response::new(Body::from_stream(chunks));
+                *response.status_mut() = StatusCode::OK;
+                response.headers_mut().insert(
+                    header::CONTENT_TYPE,
+                    HeaderValue::from_static("application/json"),
+                );
+                response
+            }
+        }
+    }
+
+    async fn spawn_fixture(
+        reply: FixtureReply,
+    ) -> (SocketAddr, Arc<AtomicUsize>, tokio::task::JoinHandle<()>) {
+        let hits = Arc::new(AtomicUsize::new(0));
+        let state = FixtureState {
+            hits: hits.clone(),
+            reply,
+        };
+        let router = Router::new().fallback(fixture_handler).with_state(state);
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind fixture");
+        let addr = listener.local_addr().expect("fixture address");
+        let task = tokio::spawn(async move {
+            axum::serve(listener, router).await.expect("serve fixture");
+        });
+        (addr, hits, task)
+    }
+
+    fn pair_response(token: &str, token_id: &str) -> Value {
+        json!({ "token": token, "token_id": token_id, "device_name": "braid" })
+    }
+
+    #[test]
+    fn loopback_private_and_tailscale_targets_stay_allowed() {
+        for ip in [
+            "127.0.0.1",
+            "127.0.0.2",
+            "::1",
+            "10.0.0.1",
+            "172.16.0.1",
+            "172.31.255.255",
+            "192.168.1.1",
+            "100.64.0.1",
+            "100.100.1.1",
+            "fd7a:115c:a1e0::1",
+            "fc00::1",
+            "::ffff:192.168.1.1",
+        ] {
+            let parsed: IpAddr = ip.parse().expect("ip literal");
+            assert!(
+                !is_blocked_ip(parsed),
+                "{ip} must stay usable for private, loopback or Tailscale peers"
+            );
+        }
+    }
+
+    #[test]
+    fn link_local_and_cloud_metadata_targets_are_blocked() {
+        for ip in [
+            "169.254.0.1",
+            "169.254.169.254",
+            "169.254.170.2",
+            "169.254.0.23",
+            "100.100.100.200",
+            "192.0.0.192",
+            "fe80::1",
+            "febf:ffff::1",
+            "fd00:ec2::254",
+            "::ffff:169.254.169.254",
+            "0.0.0.0",
+            "::",
+            "224.0.0.1",
+            "ff02::1",
+            "255.255.255.255",
+        ] {
+            let parsed: IpAddr = ip.parse().expect("ip literal");
+            assert!(
+                is_blocked_ip(parsed),
+                "{ip} must be refused as a pairing target"
+            );
+        }
+    }
+
+    #[test]
+    fn allowlist_matches_only_the_named_host() {
+        let allowed = vec!["Tailscale-Node.".to_owned(), "169.254.169.254".to_owned()];
+        assert!(host_allowed("tailscale-node", &allowed));
+        assert!(host_allowed("169.254.169.254", &allowed));
+        assert!(host_allowed("[::1]", &["::1".to_owned()]));
+        assert!(!host_allowed("169.254.169.253", &allowed));
+        assert!(!host_allowed("other-node", &allowed));
+    }
+
+    #[tokio::test]
+    async fn metadata_literal_is_refused_unless_allowlisted() {
+        let url = reqwest::Url::parse("http://169.254.169.254/api/auth/pair").expect("url");
+        assert!(
+            resolve_pairing_target(&url, &[]).await.is_err(),
+            "the metadata address must be refused before any request"
+        );
+        match resolve_pairing_target(&url, &["169.254.169.254".to_owned()]).await {
+            Ok(pinned) => assert!(
+                pinned.is_none(),
+                "an explicit allowlist entry admits the literal address"
+            ),
+            Err(_) => panic!("allowlist escape hatch must admit the named host"),
+        }
+    }
+
+    #[tokio::test]
+    async fn redemption_refuses_link_local_and_metadata_targets_before_any_request() {
+        for base_url in [
+            "http://169.254.169.254",
+            "http://169.254.170.2",
+            "http://100.100.100.200",
+            "http://[fe80::1]",
+            "http://[fd00:ec2::254]",
+        ] {
+            let result = tokio::time::timeout(
+                Duration::from_secs(2),
+                redeem_pairing_code(base_url, "code", &[], REDEMPTION_TIMEOUT),
+            )
+            .await
+            .expect("blocked target must fail before connecting");
+            match result {
+                Ok(_) => panic!("{base_url} must be refused"),
+                Err(error) => {
+                    assert_eq!(
+                        error_message(error).await,
+                        "pairing redemption failed",
+                        "{base_url} must fail generically"
+                    );
+                }
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn loopback_redemption_still_succeeds() {
+        let (addr, hits, task) =
+            spawn_fixture(FixtureReply::Token(pair_response("tok", "device"))).await;
+        match redeem_pairing_code(&format!("http://{addr}"), "code", &[], REDEMPTION_TIMEOUT).await
+        {
+            Ok(paired) => assert_eq!(
+                paired,
+                PairResponse {
+                    token: "tok".to_owned(),
+                    token_id: "device".to_owned(),
+                    device_name: "braid".to_owned(),
+                }
+            ),
+            Err(_) => panic!("loopback peer may redeem"),
+        }
+        assert_eq!(hits.load(Ordering::SeqCst), 1);
+        task.abort();
+    }
+
+    #[tokio::test]
+    async fn redirects_are_not_followed() {
+        let (target, target_hits, target_task) =
+            spawn_fixture(FixtureReply::Token(pair_response("tok", "device"))).await;
+        let (origin, origin_hits, origin_task) = spawn_fixture(FixtureReply::Redirect(format!(
+            "http://{target}/api/auth/pair"
+        )))
+        .await;
+        assert!(
+            redeem_pairing_code(&format!("http://{origin}"), "code", &[], REDEMPTION_TIMEOUT)
+                .await
+                .is_err(),
+            "a redirect must fail the redemption"
+        );
+        assert_eq!(
+            target_hits.load(Ordering::SeqCst),
+            0,
+            "the redirect target must receive no request"
+        );
+        assert_eq!(origin_hits.load(Ordering::SeqCst), 1);
+        target_task.abort();
+        origin_task.abort();
+    }
+
+    #[tokio::test]
+    async fn oversized_response_bodies_are_refused() {
+        let (addr, hits, task) = spawn_fixture(FixtureReply::Oversized).await;
+        match redeem_pairing_code(&format!("http://{addr}"), "code", &[], REDEMPTION_TIMEOUT).await
+        {
+            Ok(_) => panic!("a body over 64 KiB must fail"),
+            Err(error) => assert_eq!(error_message(error).await, "pairing redemption failed"),
+        }
+        assert_eq!(hits.load(Ordering::SeqCst), 1);
+        task.abort();
+    }
+
+    #[tokio::test]
+    async fn pinned_client_uses_the_validated_ip_without_another_dns_lookup() {
+        let (addr, hits, task) =
+            spawn_fixture(FixtureReply::Token(pair_response("tok", "device"))).await;
+        let pinned = Some(("rebind.invalid".to_owned(), vec![addr]));
+        let client = match pairing_client(pinned.as_ref(), REDEMPTION_TIMEOUT) {
+            Ok(client) => client,
+            Err(_) => panic!("pinned client must build"),
+        };
+        let response = match client
+            .post(format!(
+                "http://rebind.invalid:{}/api/auth/pair",
+                addr.port()
+            ))
+            .json(&json!({ "pairing_code": "code", "device_name": "braid" }))
+            .send()
+            .await
+        {
+            Ok(response) => response,
+            Err(error) => panic!("pinned request must not resolve rebind.invalid: {error}"),
+        };
+        assert!(
+            response.status().is_success(),
+            "pinned request returned {}",
+            response.status()
+        );
+        assert_eq!(
+            hits.load(Ordering::SeqCst),
+            1,
+            "the pinned validated address must be the only endpoint contacted"
+        );
+        task.abort();
+    }
 }

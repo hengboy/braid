@@ -1,4 +1,4 @@
-import type { Thread } from "@braid/protocol-ts";
+import type { Thread, Turn } from "@braid/protocol-ts";
 import {
   act,
   fireEvent,
@@ -15,6 +15,7 @@ import {
   ComposerFrostLayer,
   ComposerSeasonalEffect,
 } from "../features/thread/ComposerSeasonalEffect";
+import { ThreadWorkspace } from "../features/thread/ThreadWorkspace";
 import { ThemeProvider, useTheme } from "../lib/theme";
 import { makeHostDescriptor } from "./host-fixtures";
 import {
@@ -42,6 +43,27 @@ function threadFixture(): Thread {
     queued_count: 0,
     last_event_seq: 0,
     updated_at: 1,
+  };
+}
+
+function queuedTurnFixture(): Turn {
+  return {
+    turn_id: "turn-queued",
+    thread_id: "thread-snow",
+    ordinal: 1,
+    status: "queued",
+    queue_position: 1,
+    steer_when_ready_turn_id: null,
+    provider: "codex",
+    model: "codex-model-1",
+    reasoning_effort: null,
+    user_message: { text: "queued message", attachments: [] },
+    tool_calls: [],
+    usage: null,
+    error_code: null,
+    created_at: 1,
+    started_at: 1,
+    finished_at: 2,
   };
 }
 
@@ -120,6 +142,23 @@ describe("composer seasonal effect", () => {
     ).toBeInTheDocument();
   });
 
+  it("paints every decorative layer below the composer column content", () => {
+    render(<ComposerHarness onDisable={vi.fn()} />);
+
+    const stage = document.querySelector<HTMLElement>(
+      "[data-composer-seasonal-stage]",
+    );
+    const cap = document.querySelector<HTMLElement>(
+      "[data-composer-seasonal-cap]",
+    );
+    const dismiss = document.querySelector<HTMLElement>(
+      "[data-composer-seasonal-dismiss]",
+    );
+    expect(stage?.className).toContain("z-[-10]");
+    expect(cap?.className).toContain("z-[-10]");
+    expect(dismiss?.className).toContain("z-[-1]");
+  });
+
   it("reports a dismissal through the corner control", () => {
     const onDisable = vi.fn();
     render(<ComposerHarness onDisable={onDisable} />);
@@ -129,6 +168,34 @@ describe("composer seasonal effect", () => {
     );
 
     expect(onDisable).toHaveBeenCalledTimes(1);
+  });
+
+  it("reveals the dismissal only when the pointer reaches the top-right corner", () => {
+    render(<ComposerHarness onDisable={vi.fn()} />);
+    const form = screen.getByRole("form", { name: "Composer" });
+    form.getBoundingClientRect = () =>
+      ({
+        left: 40,
+        top: 100,
+        right: 760,
+        bottom: 220,
+        width: 720,
+        height: 120,
+        x: 40,
+        y: 100,
+        toJSON: () => ({}),
+      }) as DOMRect;
+    const dismiss = document.querySelector("[data-composer-seasonal-dismiss]");
+
+    expect(dismiss).not.toHaveAttribute("data-revealed", "true");
+    fireEvent.mouseMove(document, { clientX: 200, clientY: 150 });
+    expect(dismiss).not.toHaveAttribute("data-revealed", "true");
+
+    fireEvent.mouseMove(document, { clientX: 700, clientY: 110 });
+    expect(dismiss).toHaveAttribute("data-revealed", "true");
+
+    fireEvent.mouseMove(document, { clientX: 700, clientY: 200 });
+    expect(dismiss).not.toHaveAttribute("data-revealed", "true");
   });
 
   it("unmounts every layer after the fade-out and cancels the frame loop", () => {
@@ -258,6 +325,28 @@ describe("composer seasonal effect integration", () => {
     expect(frost?.className).toContain("rounded-[inherit]");
   });
 
+  it("keeps the dismissal hidden when the message input is focused", () => {
+    render(
+      <Composer
+        thread={threadFixture()}
+        descriptor={makeHostDescriptor({ host_id: "local-host" })}
+        running={false}
+        onSubmit={vi.fn()}
+        onDisableSeasonalEffects={vi.fn()}
+      />,
+    );
+
+    const field = screen.getByRole("textbox", { name: "Message" });
+    act(() => {
+      field.focus();
+    });
+
+    expect(field).toHaveFocus();
+    expect(
+      document.querySelector("[data-composer-seasonal-dismiss]"),
+    ).not.toHaveAttribute("data-revealed", "true");
+  });
+
   it("mounts no seasonal layer when the preference is off", () => {
     render(
       <Composer
@@ -318,5 +407,34 @@ describe("composer seasonal effect integration", () => {
       window.localStorage.getItem("braid.preferences") ?? "{}",
     ) as { appearance?: { seasonalEffects?: boolean } };
     expect(restored.appearance?.seasonalEffects).toBe(true);
+  });
+
+  it("isolates the composer column and withholds the dismissal above a visible queue", () => {
+    render(
+      <ThreadWorkspace
+        thread={{ ...threadFixture(), queue_held: true, queued_count: 1 }}
+        turns={[]}
+        queuedTurns={[queuedTurnFixture()]}
+        approvals={[]}
+        onComposerSubmit={vi.fn()}
+        onCommand={() => undefined}
+        onGetBlob={async () => new Blob()}
+        reviewOpen={false}
+        onToggleReview={() => undefined}
+        seasonalEffects
+        onDisableSeasonalEffects={vi.fn()}
+      />,
+    );
+
+    expect(screen.getByLabelText("Queued turns")).toBeInTheDocument();
+    expect(
+      screen.queryByRole("button", { name: "Hide Seasonal Effects" }),
+    ).toBeNull();
+    const field = screen.getByRole("textbox", { name: "Message" });
+    const wrapper = field.closest("form")?.closest("div.isolate");
+    expect(wrapper).not.toBeNull();
+    // The snow cap reaches above the card, so the enabled effect widens the
+    // gap in front of the composer instead of sitting on the conversation.
+    expect(wrapper?.className).toContain("pt-6");
   });
 });

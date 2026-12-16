@@ -34,12 +34,18 @@ import { type DiffQueryParams, HttpClient } from "../src/http-client";
 import { PtyClient } from "../src/pty-client";
 import { diffKeys, projectKeys, threadKeys, turnKeys } from "../src/queries";
 import {
+  DEFAULT_THREAD_SUBSCRIBE_LIMIT,
   RpcClient,
   type RpcClientOptions,
   type RpcSocket,
 } from "../src/rpc-client";
 import { parseShortcut, serializeShortcut } from "../src/shortcuts";
-import { type BraidStoreApi, createBraidStore } from "../src/store";
+import {
+  type BraidStoreApi,
+  createBraidStore,
+  OLDER_TURNS_PAGE_SIZE,
+  RECENT_THREAD_CACHE_LIMIT,
+} from "../src/store";
 
 // --- minimal protocol-shaped fixtures -------------------------------------
 
@@ -3140,6 +3146,57 @@ describe("client runtime extension", () => {
     }
   });
 
+  it("store_cancelling_a_queued_turn_leaves_the_thread_run_state_alone", () => {
+    const store = createBraidStore();
+    store.applyEvent(
+      "hostA",
+      envelope(1, "t1", {
+        type: "thread_created",
+        thread: { ...thread("t1"), status: "working" },
+      }),
+    );
+    store.applyEvent(
+      "hostA",
+      envelope(2, "t1", {
+        type: "turn_queued",
+        turn: turn("turn-2", "t1", 2, "queued"),
+      }),
+    );
+    store.applyEvent(
+      "hostA",
+      envelope(3, "t1", {
+        type: "queue_changed",
+        thread_id: "t1",
+        queue_held: false,
+        queued_turn_ids: ["turn-2"],
+      }),
+    );
+    // Deleting a queued message is a future message that never ran, so its
+    // cancellation must not turn the thread's live run into `interrupted`.
+    store.applyEvent(
+      "hostA",
+      envelope(4, "t1", {
+        type: "turn_updated",
+        turn: turn("turn-2", "t1", 2, "cancelled"),
+      }),
+    );
+    store.applyEvent(
+      "hostA",
+      envelope(5, "t1", {
+        type: "queue_changed",
+        thread_id: "t1",
+        queue_held: false,
+        queued_turn_ids: [],
+      }),
+    );
+
+    const state = hostState(store);
+    expect(state?.threads.find((item) => item.thread_id === "t1")?.status).toBe(
+      "working",
+    );
+    expect(state?.queuedTurns.t1).toEqual([]);
+  });
+
   // AC-010: diff keys encode every query parameter behind a stable prefix.
   it("diff_keys_list_separates_parameters_and_preserves_prefix", () => {
     const keyOf = (
@@ -5848,6 +5905,517 @@ describe("batched applyEvents", () => {
 
     unsubResync();
     unsubState();
+  });
+
+  it("apply_events_accumulates_many_deltas_with_one_notification_and_matches_sequential", () => {
+    const store = createBraidStore();
+    const sequential = createBraidStore();
+    let notifications = 0;
+    const unsubscribe = store.subscribe(() => {
+      notifications += 1;
+    });
+    const threadFrame = envelope(1, "t1", {
+      type: "thread_created",
+      thread: thread("t1"),
+    });
+    const started = envelope(2, "t1", {
+      type: "turn_started",
+      turn: turn("turn-1", "t1", 1, "running"),
+    });
+    const deltas: EventEnvelope[] = [];
+    for (let index = 1; index <= 120; index += 1) {
+      deltas.push(
+        envelope(0, "t1", {
+          type: "text_delta",
+          thread_id: "t1",
+          turn_id: "turn-1",
+          delta_seq: index,
+          text: `chunk-${index} `,
+        }),
+      );
+    }
+    const events = [threadFrame, started, ...deltas];
+    store.applyEvents("hostA", events);
+    for (const event of events) {
+      sequential.applyEvent("hostA", event);
+    }
+    expect(notifications).toBe(1);
+    const batchedHot = hostState(store, "hostA")?.hotByThread.t1;
+    const sequentialHot = hostState(sequential, "hostA")?.hotByThread.t1;
+    expect(batchedHot?.delta_seq).toBe(120);
+    expect(batchedHot?.text).toBe(sequentialHot?.text);
+    const itemShape = (items: typeof batchedHot.items) =>
+      items?.map((item) => ({
+        item_id: item.item_id,
+        ordinal: item.ordinal,
+        kind: item.kind,
+        segment_id: item.segment_id,
+        text: item.text,
+      }));
+    expect(itemShape(batchedHot?.items)).toEqual(
+      itemShape(sequentialHot?.items),
+    );
+    expect(batchedHot?.text).toContain("chunk-1 chunk-2");
+    expect(batchedHot?.text).toContain("chunk-120 ");
+    unsubscribe();
+  });
+
+  it("apply_events_segment_boundary_joins_flat_text_and_opens_a_new_item", () => {
+    const store = createBraidStore();
+    store.applyEvents("hostA", [
+      envelope(1, "t1", { type: "thread_created", thread: thread("t1") }),
+      envelope(2, "t1", {
+        type: "turn_started",
+        turn: turn("turn-1", "t1", 1, "running"),
+      }),
+      envelope(0, "t1", {
+        type: "text_delta",
+        thread_id: "t1",
+        turn_id: "turn-1",
+        delta_seq: 1,
+        text: "first",
+        segment_id: "s1",
+      }),
+      envelope(0, "t1", {
+        type: "text_delta",
+        thread_id: "t1",
+        turn_id: "turn-1",
+        delta_seq: 2,
+        text: "second",
+        segment_id: "s2",
+      }),
+    ]);
+    const hot = hostState(store, "hostA")?.hotByThread.t1;
+    expect(hot?.text).toBe("first\n\nsecond");
+    expect(hot?.items?.map((item) => item.text)).toEqual(["first", "second"]);
+  });
+
+  it("hot_snapshot_caps_text_and_reasoning_to_the_tail_window_and_terminal_delta_is_dropped", () => {
+    const store = createBraidStore();
+    const huge = "x".repeat(4 * 1024 * 1024 + 512);
+    const suffix = "tail-marker";
+    store.applySnapshot("hostA", "t1", {
+      thread: thread("t1"),
+      turns: [turn("turn-1", "t1", 1, "completed")],
+      queued_turns: [],
+      approvals: [],
+      committed_seq: 1,
+      hot: { ...hotSnapshot("turn-1", 5, huge + suffix) },
+    });
+    const capped = hostState(store, "hostA")?.hotByThread.t1;
+    expect(capped?.text.length).toBe(64 * 1024);
+    expect(capped?.text.endsWith(suffix)).toBe(true);
+    expect(capped?.overflow_truncated).toBe(true);
+
+    // A late delta for a terminal persisted turn must never rebuild the hot row.
+    store.applyEvent(
+      "hostA",
+      envelope(0, "t1", {
+        type: "text_delta",
+        thread_id: "t1",
+        turn_id: "turn-1",
+        delta_seq: 6,
+        text: "late",
+      }),
+    );
+    expect(capped?.text).not.toContain("late");
+    const fresh = createBraidStore();
+    fresh.applySnapshot("hostA", "t1", {
+      thread: thread("t1"),
+      turns: [turn("turn-1", "t1", 1, "failed")],
+      queued_turns: [],
+      approvals: [],
+      committed_seq: 1,
+      hot: null,
+    });
+    fresh.applyEvent(
+      "hostA",
+      envelope(0, "t1", {
+        type: "text_delta",
+        thread_id: "t1",
+        turn_id: "turn-1",
+        delta_seq: 1,
+        text: "late",
+      }),
+    );
+    expect(hostState(fresh, "hostA")?.hotByThread.t1).toBeUndefined();
+  });
+
+  it("optimistic helpers echo message cancel and approval and roll back cleanly", () => {
+    const store = createBraidStore();
+    store.applySnapshot("hostA", "t1", {
+      thread: thread("t1"),
+      turns: [turn("turn-1", "t1", 1, "running")],
+      queued_turns: [],
+      approvals: [approval("appr-1", "t1", "turn-1")],
+      committed_seq: 1,
+      hot: null,
+    });
+
+    const rollbackMessage = store.beginOptimisticMessage("hostA", "t1", {
+      text: "hello optimistic",
+      attachments: [],
+    });
+    let host = hostState(store, "hostA");
+    expect(
+      host?.turnsByThread.t1?.some(
+        (item) => item.user_message.text === "hello optimistic",
+      ),
+    ).toBe(true);
+    rollbackMessage();
+    expect(
+      hostState(store, "hostA")?.turnsByThread.t1?.some(
+        (item) => item.user_message.text === "hello optimistic",
+      ),
+    ).toBe(false);
+
+    const realTurn = turn("turn-2", "t1", 2, "running");
+    store.beginOptimisticMessage("hostA", "t1", {
+      text: "reconciled by host",
+      attachments: [],
+    });
+    store.applyEvent(
+      "hostA",
+      envelope(2, "t1", { type: "turn_started", turn: realTurn }),
+    );
+    expect(
+      hostState(store, "hostA")?.turnsByThread.t1?.some(
+        (item) => item.user_message.text === "reconciled by host",
+      ),
+    ).toBe(false);
+
+    const rollbackCancel = store.beginOptimisticCancel("hostA", "t1", "turn-1");
+    host = hostState(store, "hostA");
+    expect(host?.optimisticCancels?.t1?.["turn-1"]).toBe(true);
+    expect(
+      host?.turnsByThread.t1?.find((item) => item.turn_id === "turn-1")?.status,
+    ).toBe("running");
+    rollbackCancel();
+    expect(hostState(store, "hostA")?.optimisticCancels?.t1).toBeUndefined();
+
+    const rollbackApproval = store.beginOptimisticApproval(
+      "hostA",
+      "t1",
+      "appr-1",
+      { outcome: "approved", modified_input: null, answer: null },
+    );
+    expect(hostState(store, "hostA")?.approvalsByThread.t1?.[0]?.status).toBe(
+      "approved",
+    );
+    rollbackApproval();
+    expect(hostState(store, "hostA")?.approvalsByThread.t1?.[0]?.status).toBe(
+      "pending",
+    );
+  });
+});
+
+describe("WP-3 paginated windows and the visited-thread cache", () => {
+  function turnRange(threadId: string, from: number, to: number): Turn[] {
+    const turns: Turn[] = [];
+    for (let ordinal = from; ordinal <= to; ordinal += 1) {
+      turns.push(turn(`turn-${ordinal}`, threadId, ordinal));
+    }
+    return turns;
+  }
+
+  function snapshotWithTurns(
+    threadId: string,
+    turns: Turn[],
+    extra: Partial<ThreadSubscribeResult> = {},
+  ): ThreadSubscribeResult {
+    return {
+      thread: thread(threadId),
+      turns,
+      queued_turns: [],
+      approvals: [],
+      action_approvals: [],
+      attachments: [],
+      subagents: [],
+      background_tasks: [],
+      activities: [],
+      committed_seq: 1,
+      hot: null,
+      replay_truncated: false,
+      turns_truncated: false,
+      oldest_turn_ordinal: turns[0]?.ordinal ?? null,
+      ...extra,
+    };
+  }
+
+  const ordinals = (store: BraidStoreApi): number[] =>
+    (hostState(store)?.turnsByThread.t1 ?? []).map((item) => item.ordinal);
+
+  const connectFakeRpc = async (
+    sockets: FakeWebSocket[],
+  ): Promise<RpcClient> => {
+    const client = new RpcClient({
+      hostId: "hostA",
+      url: "ws://localhost/ws/rpc",
+      makeSocket: (_url, protocols) => {
+        const socket = new FakeWebSocket("ws://localhost/ws/rpc", protocols);
+        socket.reply = (frame) => {
+          if (frame.method === "session.hello") {
+            socket.deliver({
+              jsonrpc: "2.0",
+              id: frame.id,
+              result: {
+                host: hostDescriptor("hostA"),
+                session_id: "s1",
+              },
+            });
+          }
+        };
+        sockets.push(socket);
+        queueMicrotask(() => socket.open());
+        return socket;
+      },
+    });
+    await expect(client.connect()).resolves.toMatchObject({
+      host_id: "hostA",
+    });
+    return client;
+  };
+
+  it("rpc_client_thread_subscribe_defaults_limit_and_honours_explicit_values", async () => {
+    const sockets: FakeWebSocket[] = [];
+    const client = await connectFakeRpc(sockets);
+    const socket = sockets[0];
+    if (!socket) throw new Error("socket missing");
+    const subscribeFrames = () =>
+      socket.sent.filter((frame) => frame.method === "thread_subscribe");
+
+    const defaultCall = client.subscribeThread("t1", 0);
+    await flush();
+    const defaultFrame = subscribeFrames().at(-1);
+    expect(defaultFrame?.params).toEqual({
+      thread_id: "t1",
+      last_seq: 0,
+      limit: DEFAULT_THREAD_SUBSCRIBE_LIMIT,
+    });
+    socket.deliver({
+      jsonrpc: "2.0",
+      id: defaultFrame?.id,
+      result: { ok: true },
+    });
+    await expect(defaultCall).resolves.toEqual({ ok: true });
+
+    const customCall = client.subscribeThread("t1", 4, 30);
+    await flush();
+    const customFrame = subscribeFrames().at(-1);
+    expect(customFrame?.params).toEqual({
+      thread_id: "t1",
+      last_seq: 4,
+      limit: 30,
+    });
+    socket.deliver({
+      jsonrpc: "2.0",
+      id: customFrame?.id,
+      result: { ok: true },
+    });
+    await customCall;
+
+    const fullCall = client.subscribeThread("t1", 9, null);
+    await flush();
+    const fullFrame = subscribeFrames().at(-1);
+    expect(fullFrame?.params).toEqual({ thread_id: "t1", last_seq: 9 });
+    expect(fullFrame?.params).not.toHaveProperty("limit");
+    socket.deliver({
+      jsonrpc: "2.0",
+      id: fullFrame?.id,
+      result: { ok: true },
+    });
+    await fullCall;
+  });
+
+  it("http_client_list_turns_pages_with_before_ordinal_and_limit", async () => {
+    const page = turnRange("t1", 41, 42);
+    const paged = captureHttp({ turns: page });
+    await expect(
+      paged.client.listTurns("t1", { before_ordinal: 81, limit: 80 }),
+    ).resolves.toEqual(page);
+    expect(paged.calls[0]?.url).toBe(
+      "https://host.example/api/threads/t1/turns?before_ordinal=81&limit=80",
+    );
+    expect(paged.calls[0]?.init.method).toBe("GET");
+
+    const full = captureHttp({ turns: page });
+    await expect(full.client.listTurns("t1")).resolves.toEqual(page);
+    expect(full.calls[0]?.url).toBe(
+      "https://host.example/api/threads/t1/turns",
+    );
+  });
+
+  it("snapshot_tracks_truncated_window_and_loads_older_pages", async () => {
+    const store = createBraidStore();
+    store.applySnapshot(
+      "hostA",
+      "t1",
+      snapshotWithTurns("t1", turnRange("t1", 21, 120), {
+        turns_truncated: true,
+        oldest_turn_ordinal: 21,
+      }),
+    );
+    expect(hostState(store)?.hasOlderTurnsByThread.t1).toBe(true);
+    expect(ordinals(store)[0]).toBe(21);
+    expect(ordinals(store).at(-1)).toBe(120);
+
+    const fetchPage = vi.fn(
+      async (query: { before_ordinal: number; limit: number }) => {
+        expect(query).toEqual({
+          before_ordinal: 21,
+          limit: OLDER_TURNS_PAGE_SIZE,
+        });
+        return turnRange("t1", 1, 20);
+      },
+    );
+    await store.loadOlderTurns("hostA", "t1", fetchPage);
+    expect(fetchPage).toHaveBeenCalledTimes(1);
+    expect(ordinals(store)).toEqual(
+      Array.from({ length: 120 }, (_, index) => index + 1),
+    );
+    expect(hostState(store)?.hasOlderTurnsByThread.t1).toBe(false);
+  });
+
+  it("load_older_turns_dedupes_in_flight_and_stops_at_full_history", async () => {
+    const store = createBraidStore();
+    store.applySnapshot(
+      "hostA",
+      "t1",
+      snapshotWithTurns("t1", turnRange("t1", 81, 160), {
+        turns_truncated: true,
+        oldest_turn_ordinal: 81,
+      }),
+    );
+    let resolvePage: ((turns: Turn[]) => void) | undefined;
+    const fetchPage = vi.fn(
+      () =>
+        new Promise<Turn[]>((resolve) => {
+          resolvePage = resolve;
+        }),
+    );
+    const first = store.loadOlderTurns("hostA", "t1", fetchPage);
+    const second = store.loadOlderTurns("hostA", "t1", fetchPage);
+    expect(fetchPage).toHaveBeenCalledTimes(1);
+    expect(fetchPage).toHaveBeenCalledWith({
+      before_ordinal: 81,
+      limit: OLDER_TURNS_PAGE_SIZE,
+    });
+    resolvePage?.(turnRange("t1", 1, 80));
+    await Promise.all([first, second]);
+    expect(ordinals(store)).toEqual(
+      Array.from({ length: 160 }, (_, index) => index + 1),
+    );
+    // A full page leaves another page possible; the empty next page ends it.
+    expect(hostState(store)?.hasOlderTurnsByThread.t1).toBe(true);
+    const empty = vi.fn(async () => [] as Turn[]);
+    await store.loadOlderTurns("hostA", "t1", empty);
+    expect(empty).toHaveBeenCalledWith({
+      before_ordinal: 1,
+      limit: OLDER_TURNS_PAGE_SIZE,
+    });
+    expect(hostState(store)?.hasOlderTurnsByThread.t1).toBe(false);
+    await store.loadOlderTurns("hostA", "t1", empty);
+    expect(empty).toHaveBeenCalledTimes(1);
+  });
+
+  it("reduced_snapshot_preserves_loaded_older_pages_until_reset", async () => {
+    const store = createBraidStore();
+    store.applySnapshot(
+      "hostA",
+      "t1",
+      snapshotWithTurns("t1", turnRange("t1", 21, 120), {
+        turns_truncated: true,
+        oldest_turn_ordinal: 21,
+      }),
+    );
+    await store.loadOlderTurns("hostA", "t1", async () =>
+      turnRange("t1", 1, 20),
+    );
+    expect(hostState(store)?.hasOlderTurnsByThread.t1).toBe(false);
+
+    // A background repair whose window shifted forward keeps the older pages
+    // and the turn that just left the window.
+    store.applySnapshot(
+      "hostA",
+      "t1",
+      snapshotWithTurns("t1", turnRange("t1", 22, 121), {
+        turns_truncated: true,
+        oldest_turn_ordinal: 22,
+        committed_seq: 5,
+      }),
+    );
+    expect(ordinals(store)).toEqual(
+      Array.from({ length: 121 }, (_, index) => index + 1),
+    );
+    expect(hostState(store)?.hasOlderTurnsByThread.t1).toBe(false);
+
+    // A replay-truncated snapshot is an authoritative reset: older pages go.
+    store.applySnapshot(
+      "hostA",
+      "t1",
+      snapshotWithTurns("t1", turnRange("t1", 100, 140), {
+        turns_truncated: true,
+        oldest_turn_ordinal: 100,
+        replay_truncated: true,
+        committed_seq: 9,
+      }),
+    );
+    expect(ordinals(store)[0]).toBe(100);
+    expect(ordinals(store).at(-1)).toBe(140);
+    expect(hostState(store)?.hasOlderTurnsByThread.t1).toBe(true);
+
+    // An explicit reset rebuilds the window the same way.
+    store.applySnapshot(
+      "hostA",
+      "t1",
+      snapshotWithTurns("t1", turnRange("t1", 110, 150), {
+        turns_truncated: true,
+        oldest_turn_ordinal: 110,
+        committed_seq: 10,
+      }),
+      { reset: true },
+    );
+    expect(ordinals(store)[0]).toBe(110);
+    expect(ordinals(store).at(-1)).toBe(150);
+    expect(hostState(store)?.hasOlderTurnsByThread.t1).toBe(true);
+  });
+
+  it("recent_thread_cache_is_lru_and_evicts_older_slices", () => {
+    const store = createBraidStore();
+    const total = RECENT_THREAD_CACHE_LIMIT + 2;
+    for (let index = 0; index < total; index += 1) {
+      const id = `t${index}`;
+      store.applySnapshot(
+        "hostA",
+        id,
+        snapshotWithTurns(id, [turn(`turn-${id}`, id, 1)]),
+      );
+    }
+    const host = () => hostState(store);
+    expect(host()?.recentThreadIds).toEqual(
+      Array.from(
+        { length: RECENT_THREAD_CACHE_LIMIT },
+        (_, index) => `t${index + 2}`,
+      ),
+    );
+    expect(host()?.turnsByThread.t0).toBeUndefined();
+    expect(host()?.turnsByThread.t1).toBeUndefined();
+    expect(host()?.turnsByThread.t2?.map((item) => item.turn_id)).toEqual([
+      "turn-t2",
+    ]);
+    // The thread row survives its cached-slice eviction.
+    expect(host()?.threads.map((item) => item.thread_id)).toContain("t0");
+
+    const cached = host()?.turnsByThread.t2;
+    store.touchThread("hostA", "t2");
+    expect(host()?.recentThreadIds.at(-1)).toBe("t2");
+    store.applySnapshot(
+      "hostA",
+      "t-extra",
+      snapshotWithTurns("t-extra", [turn("turn-extra", "t-extra", 1)]),
+    );
+    expect(host()?.turnsByThread.t2).toBe(cached);
+    expect(host()?.turnsByThread.t3).toBeUndefined();
   });
 });
 

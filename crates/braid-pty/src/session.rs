@@ -18,6 +18,7 @@ use braid_core::ports::{PortError, QuickActionRunnerPort, QuickActionSpawnReques
 use braid_protocol::domain::QuickActionCommand;
 use braid_protocol::http::{PtySessionInfo, PtySessionStatus, PtySessionsResponse};
 use portable_pty::{ChildKiller, CommandBuilder, MasterPty, PtySize, native_pty_system};
+use rand::RngCore;
 use tokio::sync::{mpsc, oneshot};
 
 use crate::coalescer::{OutputSink, coalesce, raw_channel};
@@ -36,6 +37,8 @@ const DEFAULT_COLS: u16 = 80;
 const DEFAULT_ROWS: u16 = 24;
 /// Chunk size a session reader pulls from the terminal.
 const READ_CHUNK: usize = 8 * 1024;
+/// Random bytes behind a session identifier, giving 128 bits of unguessable entropy.
+const SESSION_ID_BYTES: usize = 16;
 
 /// Time a terminated process group gets to exit after `SIGTERM` before `SIGKILL` follows.
 #[cfg(unix)]
@@ -218,6 +221,27 @@ impl PtyManager {
     /// Attach to a session, replaying its retained backlog first.
     pub async fn attach(&self, session_id: &str) -> Result<PtyAttachment, PtyError> {
         let session = self.session(session_id)?;
+        self.attach_session(&session)
+    }
+
+    /// Attach to a session only when `workspace_id` owns it.
+    ///
+    /// A mismatched workspace is answered exactly like an unknown session so one workspace cannot
+    /// probe another workspace's identifiers or steal its terminal stream.
+    pub async fn attach_in_workspace(
+        &self,
+        workspace_id: &str,
+        session_id: &str,
+    ) -> Result<PtyAttachment, PtyError> {
+        let session = self.session(session_id)?;
+        if session.workspace_id != workspace_id {
+            return Err(unknown_session(session_id));
+        }
+        self.attach_session(&session)
+    }
+
+    /// Subscribe to one already-authorized session, replaying its retained backlog.
+    fn attach_session(&self, session: &PtySession) -> Result<PtyAttachment, PtyError> {
         let output = session.sink.subscribe();
         let mut exit_code = None;
         if !session.is_running() {
@@ -229,6 +253,13 @@ impl PtyManager {
             output,
             exit_code,
         })
+    }
+
+    /// The workspace that owns `session_id`, when the session is still retained.
+    pub async fn workspace_of(&self, session_id: &str) -> Option<String> {
+        self.session(session_id)
+            .ok()
+            .map(|session| session.workspace_id.clone())
     }
 
     /// Write operator input to the child's terminal.
@@ -276,10 +307,37 @@ impl PtyManager {
 
     /// Terminate one session's child tree and forget it.
     pub async fn close_session(&self, session_id: &str) -> Result<(), PtyError> {
+        self.close_session_in_scope(None, session_id).await
+    }
+
+    /// Terminate one session's child tree only when `workspace_id` owns it.
+    pub async fn close_session_in_workspace(
+        &self,
+        workspace_id: &str,
+        session_id: &str,
+    ) -> Result<(), PtyError> {
+        self.close_session_in_scope(Some(workspace_id), session_id)
+            .await
+    }
+
+    async fn close_session_in_scope(
+        &self,
+        workspace_id: Option<&str>,
+        session_id: &str,
+    ) -> Result<(), PtyError> {
         let session = {
             let mut sessions = lock(&self.sessions);
             self.prune(&mut sessions);
-            sessions.remove(session_id)
+            match workspace_id {
+                Some(workspace_id)
+                    if sessions
+                        .get(session_id)
+                        .is_some_and(|session| session.workspace_id != workspace_id) =>
+                {
+                    return Err(unknown_session(session_id));
+                }
+                _ => sessions.remove(session_id),
+            }
         };
         let session = session.ok_or_else(|| unknown_session(session_id))?;
         session.terminate();
@@ -360,8 +418,12 @@ impl PtyManager {
             .map_err(|error| PtyError::internal(format!("write terminal: {error}")))?;
 
         let seq = self.next_seq.fetch_add(1, Ordering::Relaxed);
+        let mut session_id = random_session_id();
+        while sessions.contains_key(&session_id) {
+            session_id = random_session_id();
+        }
         let session = Arc::new(PtySession {
-            id: uuid_like_id(seq),
+            id: session_id,
             workspace_id: workspace_id.to_owned(),
             seq,
             pid: child.process_id().map(|pid| pid as i32),
@@ -533,9 +595,11 @@ fn shell_program() -> String {
         .unwrap_or_else(|| "/bin/sh".to_owned())
 }
 
-/// A session identifier that is stable for the manager and unique per process run.
-fn uuid_like_id(seq: u64) -> String {
-    format!("pty-{:x}-{seq:x}", std::process::id())
+/// A session identifier carrying 128 bits of randomness as 32 lowercase hex characters.
+fn random_session_id() -> String {
+    let mut bytes = [0u8; SESSION_ID_BYTES];
+    rand::rng().fill_bytes(&mut bytes);
+    hex::encode(bytes)
 }
 
 /// The child's process group, but only when it is a real group other than this host's own.

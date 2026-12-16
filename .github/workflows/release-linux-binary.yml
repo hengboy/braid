@@ -20,13 +20,24 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 45
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
+
+      # The runner image's preinstalled SDKs otherwise exhaust the disk during the release build.
+      - name: Free disk space
+        run: |
+          sudo rm -rf /usr/local/lib/android \
+            /usr/share/dotnet \
+            /opt/ghc \
+            /opt/hostedtoolcache/CodeQL \
+            /usr/local/share/boost \
+            /usr/local/.ghcup
+          df -h /
 
       # No `version` here: pnpm 12 comes from `packageManager` in package.json.
       - name: Install pnpm
-        uses: pnpm/action-setup@v4
+        uses: pnpm/action-setup@v6
 
-      - uses: actions/setup-node@v4
+      - uses: actions/setup-node@v7
         with:
           node-version: 26
           cache: pnpm
@@ -137,7 +148,7 @@ jobs:
           echo "embedded single-binary smoke passed from $stage"
 
       - name: Upload the Linux binary
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: braid-linux-x86_64
           path: ${{ runner.temp }}/braid-stage/braid

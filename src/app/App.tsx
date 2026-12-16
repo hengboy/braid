@@ -1,11 +1,11 @@
-import type { DiffQueryParams } from "@braid/client-runtime";
+import type { DiffQueryParams, TurnsQuery } from "@braid/client-runtime";
 import {
   asRecord,
+  type BraidState,
   type BraidStoreApi,
   type ComposerDefaultPreferences,
   checkpointKeys,
   DEFAULT_NEW_THREAD_SHORTCUT,
-  type HostState,
   HttpError,
   NO_PROJECT_ID,
   type PendingHostApproval,
@@ -16,6 +16,8 @@ import {
 import type {
   Activity,
   AgentExtensionList,
+  Approval,
+  ApprovalDecision,
   AttachmentInfo,
   AuthTokenInfo,
   BackgroundTaskSummary,
@@ -28,7 +30,6 @@ import type {
   FileSearchResponse,
   FsListResponse,
   HealthResponse,
-  HostDescriptor,
   InitProjectRequest,
   PaginatedDiffResponse,
   PairRequest,
@@ -49,7 +50,6 @@ import type {
   ThreadSearchResult,
   ThreadSubscribeResult,
   Turn,
-  TurnHotSnapshot,
   UpdateProjectRequest,
   UpdateRemoteHostRequest,
   UsageSummary,
@@ -58,13 +58,16 @@ import type {
 import { useQuery, useQueryClient } from "@tanstack/react-query";
 import { FolderPlus, PanelLeft, SquarePen } from "lucide-react";
 import {
+  type ComponentType,
+  lazy,
+  type ReactNode,
+  Suspense,
   useCallback,
   useEffect,
   useMemo,
   useReducer,
   useRef,
   useState,
-  useSyncExternalStore,
 } from "react";
 import { Group, Panel, Separator, usePanelRef } from "react-resizable-panels";
 import {
@@ -74,18 +77,17 @@ import {
 import { Button } from "../components/ui/button";
 import { Dialog } from "../components/ui/dialog";
 import { useEscapeDismiss } from "../components/ui/escape-layer";
-import { buildPaletteItems, CommandPalette } from "../features/command-palette";
+import { buildPaletteItems } from "../features/command-palette/paletteItems";
 import { HostHeader } from "../features/host-status/HostHeader";
 import { SidebarProviderUpdatePill } from "../features/host-status/SidebarProviderUpdatePill";
 import { useUpdateCenter } from "../features/host-status/useUpdateCenter";
-import {
-  type HostConnectionStatus,
-  HostSettingsDialog,
-  HostSwitcher,
-  type HostSwitcherHost,
-  RemoteHostDialog,
-  type RemoteHostDialogMode,
+import type {
+  HostConnectionStatus,
+  HostSwitcherHost,
+  RemoteHostDialogMode,
 } from "../features/hosts";
+import { HostSwitcher } from "../features/hosts/HostSwitcher";
+import { RemoteHostDialog } from "../features/hosts/RemoteHostDialog";
 import { PairDialog } from "../features/pairing/PairDialog";
 import { NewProjectDialog } from "../features/projects/NewProjectDialog";
 import { ProjectPickerDialog } from "../features/projects/ProjectPickerDialog";
@@ -95,14 +97,15 @@ import {
   type SidebarTool,
 } from "../features/projects/SidebarFooter";
 import { SidebarProjectFilter } from "../features/projects/SidebarProjectFilter";
-import { WorkbenchPanel } from "../features/review";
 import { useThreadDraftIds } from "../features/thread/composer-drafts";
 import { resolveComposerDefaults } from "../features/thread/composerDefaults";
-import { SubagentPanel } from "../features/thread/SubagentPanel";
 import type { ThreadErrorHint } from "../features/thread/ThreadErrorPeek";
 import { ThreadErrorHintsProvider } from "../features/thread/ThreadListColumn";
 import { ThreadSearchDialog } from "../features/thread/ThreadSearchDialog";
-import { ThreadWorkspace } from "../features/thread/ThreadWorkspace";
+import {
+  ThreadWorkspace,
+  type ThreadWorkspaceProps,
+} from "../features/thread/ThreadWorkspace";
 import { useThreadCompletion } from "../features/thread/thread-completion";
 import { groupThreadsByProject } from "../features/thread/thread-sections";
 import { turnErrorReason } from "../features/thread/turn-error";
@@ -121,6 +124,7 @@ import {
   buildApprovalPopoverRows,
   useApprovalPopover,
 } from "./use-approval-popover";
+import { useBraidSlice } from "./use-braid-slice";
 import { useDesktopEnvironment } from "./use-desktop-environment";
 import {
   placeholderWorkspace,
@@ -173,7 +177,7 @@ export type AppHttp = {
   getProjectPullRequests?: (projectId: string) => Promise<ProjectPullRequests>;
   /** Live open issues of one project, or its unavailable state. */
   getProjectIssues?: (projectId: string) => Promise<ProjectIssues>;
-  listTurns: (threadId: string) => Promise<Turn[]>;
+  listTurns: (threadId: string, query?: TurnsQuery) => Promise<Turn[]>;
   getBlob: (sha256: string) => Promise<Blob>;
   /** Reads one workspace file as raw bytes for the preview surfaces. */
   getWorkspaceFile?: (workspaceId: string, path: string) => Promise<Blob>;
@@ -413,37 +417,233 @@ function isThreadSubscribeResult(
 }
 
 /**
+ * Heavy right-pane and dialog surfaces load as separate chunks at their mount
+ * points. Feature `index.ts` barrels keep their synchronous exports for direct
+ * consumers; the workbench imports the modules through `React.lazy` and warms
+ * them on pointer/focus/key intent so opening one rarely shows the fallback.
+ */
+const importWorkbenchPanel = () =>
+  import("../features/review/WorkbenchPanel").then((module) => ({
+    default: module.WorkbenchPanel,
+  }));
+const importSubagentPanel = () =>
+  import("../features/thread/SubagentPanel").then((module) => ({
+    default: module.SubagentPanel,
+  }));
+const importCommandPalette = () =>
+  import("../features/command-palette/CommandPalette").then((module) => ({
+    default: module.CommandPalette,
+  }));
+const importHostSettingsDialog = () =>
+  import("../features/hosts/HostSettingsDialog").then((module) => ({
+    default: module.HostSettingsDialog,
+  }));
+
+/**
+ * A React.lazy panel with an explicit preload. Once the chunk promise has
+ * resolved, a later mount renders the loaded component synchronously instead
+ * of paying one extra Suspense pass.
+ */
+function lazyWithPreload<P extends object>(
+  loader: () => Promise<{ default: ComponentType<P> }>,
+): { Component: ComponentType<P>; preload: () => void } {
+  // React.lazy already caches the module promise. The wrapper only exposes the same
+  // loader for eager warm-up, so the rendered element type is always React's lazy
+  // component rather than a custom wrapper whose identity can drift under compilation.
+  const Lazy = lazy(loader);
+  return {
+    Component: Lazy,
+    preload: () => {
+      void loader();
+    },
+  };
+}
+
+const workbenchPanel = lazyWithPreload(importWorkbenchPanel);
+const subagentPanel = lazyWithPreload(importSubagentPanel);
+const commandPalette = lazyWithPreload(importCommandPalette);
+const hostSettingsDialog = lazyWithPreload(importHostSettingsDialog);
+const WorkbenchPanel = workbenchPanel.Component;
+const SubagentPanel = subagentPanel.Component;
+const CommandPalette = commandPalette.Component;
+const HostSettingsDialog = hostSettingsDialog.Component;
+
+function preloadLazyPanels(): void {
+  workbenchPanel.preload();
+  subagentPanel.preload();
+  commandPalette.preload();
+  hostSettingsDialog.preload();
+}
+
+// Start the async chunk warm-up with the module, before the first interaction.
+preloadLazyPanels();
+
+/** Stable empty references so missing slices never jitter memoized children. */
+const EMPTY_PROJECTS: Project[] = [];
+const EMPTY_THREADS: Thread[] = [];
+const EMPTY_ARCHIVED_THREADS: Record<string, Thread> = {};
+const EMPTY_TURNS: Turn[] = [];
+const EMPTY_APPROVALS: Approval[] = [];
+const EMPTY_ATTACHMENTS: AttachmentInfo[] = [];
+const EMPTY_ACTIVITIES: Activity[] = [];
+const EMPTY_SUBAGENTS: SubagentSummary[] = [];
+const EMPTY_BACKGROUND_TASKS: BackgroundTaskSummary[] = [];
+const EMPTY_SUBAGENT_ITEMS: Record<string, SubagentItem[]> = {};
+const EMPTY_WORKSPACES_BY_PROJECT: Record<string, Workspace[]> = {};
+const EMPTY_TURNS_BY_THREAD: Record<string, Turn[]> = {};
+const EMPTY_HAS_OLDER_TURNS: Record<string, boolean> = {};
+const EMPTY_QUEUED_TURNS: Record<string, Turn[]> = {};
+const EMPTY_APPROVALS_BY_THREAD: Record<string, Approval[]> = {};
+const EMPTY_ATTACHMENTS_BY_THREAD: Record<string, AttachmentInfo[]> = {};
+const EMPTY_ACTIVITIES_BY_THREAD: Record<string, Activity[]> = {};
+const EMPTY_SUBAGENTS_BY_THREAD: Record<string, SubagentSummary[]> = {};
+const EMPTY_BACKGROUND_BY_THREAD: Record<string, BackgroundTaskSummary[]> = {};
+
+/** Projects only the per-host thread status lists completion tracking reads. */
+function selectCompletionHosts(
+  state: BraidState,
+): Record<string, { threads: Thread[] }> {
+  const result: Record<string, { threads: Thread[] }> = {};
+  for (const [hostId, host] of Object.entries(state.hosts)) {
+    result[hostId] = { threads: host.threads };
+  }
+  return result;
+}
+
+function sameCompletionHosts(
+  left: Record<string, { threads: Thread[] }>,
+  right: Record<string, { threads: Thread[] }>,
+): boolean {
+  const leftKeys = Object.keys(left);
+  if (leftKeys.length !== Object.keys(right).length) {
+    return false;
+  }
+  for (const key of leftKeys) {
+    if (left[key]?.threads !== right[key]?.threads) {
+      return false;
+    }
+  }
+  return true;
+}
+
+/**
+ * Subscribes the live hot snapshot for the selected thread here instead of in
+ * `App`, so a streaming delta re-renders only the workspace and timeline while
+ * the root layout, sidebar and dialogs stay untouched.
+ */
+function HotThreadWorkspace({
+  store,
+  hostId,
+  hotThreadId,
+  ...props
+}: Omit<ThreadWorkspaceProps, "hot"> & {
+  store: BraidStoreApi;
+  hostId: string;
+  hotThreadId?: string;
+}) {
+  const hot = useBraidSlice(store, (state) =>
+    hotThreadId ? state.hosts[hostId]?.hotByThread[hotThreadId] : undefined,
+  );
+  return <ThreadWorkspace {...props} hot={hot} />;
+}
+
+/**
  * Root workbench. It subscribes to the shared client store through
- * `useSyncExternalStore`, loads the REST projections through TanStack Query,
  * and wires RPC commands, thread subscriptions and committed event
  * application. Query results are invalidated only after a mutation, never for
  * streaming deltas, which arrive over the event stream instead.
  */
 export function App({ client, manager }: AppProps) {
-  const state = useSyncExternalStore(
-    client.store.subscribe,
-    client.store.getState,
-    client.store.getState,
-  );
   const queryClient = useQueryClient();
-  const host: HostState | undefined = state.hosts[client.hostId];
-  const descriptor: HostDescriptor | undefined = host?.descriptor;
-  const projects = host?.projects ?? [];
+  const store = client.store;
+  const hostId = client.hostId;
+  // Each slice keeps its own reference; an update to another host or slice
+  // (including streaming hot deltas) never re-renders the root workbench.
+  const preferences = useBraidSlice(store, (state) => state.preferences);
+  const descriptor = useBraidSlice(
+    store,
+    (state) => state.hosts[hostId]?.descriptor,
+  );
+  const projects = useBraidSlice(
+    store,
+    (state) => state.hosts[hostId]?.projects ?? EMPTY_PROJECTS,
+  );
+  const hostThreads = useBraidSlice(
+    store,
+    (state) => state.hosts[hostId]?.threads ?? EMPTY_THREADS,
+  );
+  const archivedThreads = useBraidSlice(
+    store,
+    (state) => state.hosts[hostId]?.archivedThreads ?? EMPTY_ARCHIVED_THREADS,
+  );
+  const workspacesByProject = useBraidSlice(
+    store,
+    (state) =>
+      state.hosts[hostId]?.workspacesByProject ?? EMPTY_WORKSPACES_BY_PROJECT,
+  );
+  const turnsByThread = useBraidSlice(
+    store,
+    (state) => state.hosts[hostId]?.turnsByThread ?? EMPTY_TURNS_BY_THREAD,
+  );
+  const hasOlderTurnsByThread = useBraidSlice(
+    store,
+    (state) =>
+      state.hosts[hostId]?.hasOlderTurnsByThread ?? EMPTY_HAS_OLDER_TURNS,
+  );
+  const queuedTurnsByThread = useBraidSlice(
+    store,
+    (state) => state.hosts[hostId]?.queuedTurns ?? EMPTY_QUEUED_TURNS,
+  );
+  const approvalsByThread = useBraidSlice(
+    store,
+    (state) =>
+      state.hosts[hostId]?.approvalsByThread ?? EMPTY_APPROVALS_BY_THREAD,
+  );
+  const attachmentsByThread = useBraidSlice(
+    store,
+    (state) =>
+      state.hosts[hostId]?.attachmentsByThread ?? EMPTY_ATTACHMENTS_BY_THREAD,
+  );
+  const activitiesByThread = useBraidSlice(
+    store,
+    (state) =>
+      state.hosts[hostId]?.activitiesByThread ?? EMPTY_ACTIVITIES_BY_THREAD,
+  );
+  const subagentRunsByThread = useBraidSlice(
+    store,
+    (state) =>
+      state.hosts[hostId]?.subagentRunsByThread ?? EMPTY_SUBAGENTS_BY_THREAD,
+  );
+  const backgroundTasksByThread = useBraidSlice(
+    store,
+    (state) =>
+      state.hosts[hostId]?.backgroundTasksByThread ??
+      EMPTY_BACKGROUND_BY_THREAD,
+  );
+  const subagentItemsByRun = useBraidSlice(
+    store,
+    (state) => state.hosts[hostId]?.subagentItemsByRun ?? EMPTY_SUBAGENT_ITEMS,
+  );
   // An archived row never reaches the visible groups or the implicit selection
   // fallback, but an explicit selection may still name one: opening an archived
   // thread from the Archived group shows it read-only without unarchiving it.
   const threads = useMemo(
     () =>
-      (host?.threads ?? []).filter(
+      hostThreads.filter(
         (thread) =>
           thread.archived_at === null || thread.archived_at === undefined,
       ),
-    [host?.threads],
+    [hostThreads],
   );
   // A finished run stays "Done" on its card until the reader opens that
   // conversation; the marks live in browser storage so a reload keeps them.
-  const { marksByHost, markSeen } = useThreadCompletion(state.hosts);
-  const hostCompletionMarks = marksByHost[client.hostId];
+  const completionHosts = useBraidSlice(
+    store,
+    selectCompletionHosts,
+    sameCompletionHosts,
+  );
+  const { marksByHost, markSeen } = useThreadCompletion(completionHosts);
+  const hostCompletionMarks = marksByHost[hostId];
   const doneThreadIds = useMemo(
     () => new Set(Object.keys(hostCompletionMarks ?? {})),
     [hostCompletionMarks],
@@ -454,7 +654,7 @@ export function App({ client, manager }: AppProps) {
   // failed turn of the active host's per-thread turn list.
   const threadErrorHints = useMemo<Record<string, ThreadErrorHint>>(() => {
     const hints: Record<string, ThreadErrorHint> = {};
-    for (const [threadId, turns] of Object.entries(host?.turnsByThread ?? {})) {
+    for (const [threadId, turns] of Object.entries(turnsByThread)) {
       let latest: Turn | null = null;
       for (const turn of turns) {
         if (turn.status !== "failed") {
@@ -480,12 +680,12 @@ export function App({ client, manager }: AppProps) {
       };
     }
     return hints;
-  }, [host?.turnsByThread]);
+  }, [turnsByThread]);
   /** Chosen project ids; an empty list keeps every project in view. */
   const [filterProjectIds, setFilterProjectIds] = useState<string[]>([]);
   const archivedRows = useMemo(
-    () => Object.values(host?.archivedThreads ?? {}),
-    [host?.archivedThreads],
+    () => Object.values(archivedThreads),
+    [archivedThreads],
   );
   // Every known row, archived included, so an explicit selection resolves to
   // the same workspace identity the row reports.
@@ -514,7 +714,6 @@ export function App({ client, manager }: AppProps) {
   };
   const noProjectVisible =
     filterProjectIds.length === 0 || filterProjectIds.includes(NO_PROJECT_ID);
-  const preferences = state.preferences;
   // A fresh draft and a newly created thread both start from the last-used
   // posture the active host can still offer.
   const resolvedComposerDefaults = useMemo(
@@ -548,6 +747,12 @@ export function App({ client, manager }: AppProps) {
 
   const { macTitlebar } = useDesktopEnvironment(manager, totalPendingApprovals);
   const theme = useTheme();
+
+  // Warm the lazy right-pane and dialog chunks after first paint so opening
+  // one is immediate while the initial workbench bundle stays small.
+  useEffect(() => {
+    preloadLazyPanels();
+  }, []);
 
   // Pending approvals across every pooled host become reminder rows. The
   // manager owns that list outside the single-client store, so the host version
@@ -764,6 +969,8 @@ export function App({ client, manager }: AppProps) {
           if (keyboardHandlers.current.paletteBlocked) {
             return;
           }
+          // Warm the palette chunk before the state update opens it.
+          commandPalette.preload();
           event.preventDefault();
           keyboardHandlers.current.togglePalette();
           return;
@@ -863,34 +1070,42 @@ export function App({ client, manager }: AppProps) {
     manager,
   });
   const turns = selectedThreadId
-    ? (host?.turnsByThread[selectedThreadId] ?? [])
-    : [];
+    ? (turnsByThread[selectedThreadId] ?? EMPTY_TURNS)
+    : EMPTY_TURNS;
+  const hasOlderTurns = selectedThreadId
+    ? (hasOlderTurnsByThread[selectedThreadId] ?? false)
+    : false;
+  const loadOlderTurns = useCallback(() => {
+    if (!selectedThreadId) {
+      return;
+    }
+    void store
+      .loadOlderTurns(hostId, selectedThreadId, (query) =>
+        client.http.listTurns(selectedThreadId, query),
+      )
+      .catch(() => undefined);
+  }, [client, hostId, selectedThreadId, store]);
   const queuedTurns = selectedThreadId
-    ? (host?.queuedTurns[selectedThreadId] ?? [])
-    : [];
+    ? (queuedTurnsByThread[selectedThreadId] ?? EMPTY_TURNS)
+    : EMPTY_TURNS;
   // Every recorded approval reaches the timeline so a resolved tool request
   // keeps its outcome visible for the turn it belongs to; the pending-only
   // surfaces filter for themselves.
   const approvals = selectedThreadId
-    ? (host?.approvalsByThread[selectedThreadId] ?? [])
-    : [];
-  const hot: TurnHotSnapshot | undefined = selectedThreadId
-    ? host?.hotByThread[selectedThreadId]
-    : undefined;
+    ? (approvalsByThread[selectedThreadId] ?? EMPTY_APPROVALS)
+    : EMPTY_APPROVALS;
   const attachments = selectedThreadId
-    ? (host?.attachmentsByThread[selectedThreadId] ?? [])
-    : [];
+    ? (attachmentsByThread[selectedThreadId] ?? EMPTY_ATTACHMENTS)
+    : EMPTY_ATTACHMENTS;
   const activities: Activity[] = selectedThreadId
-    ? (host?.activitiesByThread[selectedThreadId] ?? [])
-    : [];
+    ? (activitiesByThread[selectedThreadId] ?? EMPTY_ACTIVITIES)
+    : EMPTY_ACTIVITIES;
   const subagents: SubagentSummary[] = selectedThreadId
-    ? (host?.subagentRunsByThread?.[selectedThreadId] ?? [])
-    : [];
+    ? (subagentRunsByThread[selectedThreadId] ?? EMPTY_SUBAGENTS)
+    : EMPTY_SUBAGENTS;
   const backgroundTasks: BackgroundTaskSummary[] = selectedThreadId
-    ? (host?.backgroundTasksByThread?.[selectedThreadId] ?? [])
-    : [];
-  const subagentItemsByRun: Record<string, SubagentItem[]> =
-    host?.subagentItemsByRun ?? {};
+    ? (backgroundTasksByThread[selectedThreadId] ?? EMPTY_BACKGROUND_TASKS)
+    : EMPTY_BACKGROUND_TASKS;
   const activeTurn =
     turns.find((turn) => ACTIVE_STATUSES.has(turn.status)) ?? undefined;
   useTrayMenu({
@@ -928,12 +1143,11 @@ export function App({ client, manager }: AppProps) {
     for (const row of workspacesQuery.data ?? []) {
       byId.set(row.workspace_id, row);
     }
-    for (const row of host?.workspacesByProject[selectedProjectId ?? ""] ??
-      []) {
+    for (const row of workspacesByProject[selectedProjectId ?? ""] ?? []) {
       byId.set(row.workspace_id, row);
     }
     return [...byId.values()];
-  }, [host?.workspacesByProject, selectedProjectId, workspacesQuery.data]);
+  }, [workspacesByProject, selectedProjectId, workspacesQuery.data]);
 
   const sidebarWorkspacesById = useMemo(() => {
     const byId: Record<string, Workspace> = {};
@@ -943,13 +1157,13 @@ export function App({ client, manager }: AppProps) {
     for (const row of workspacesQuery.data ?? []) {
       byId[row.workspace_id] = row;
     }
-    for (const rows of Object.values(host?.workspacesByProject ?? {})) {
+    for (const rows of Object.values(workspacesByProject)) {
       for (const row of rows) {
         byId[row.workspace_id] = row;
       }
     }
     return byId;
-  }, [host?.workspacesByProject, sidebarWorkspaces, workspacesQuery.data]);
+  }, [workspacesByProject, sidebarWorkspaces, workspacesQuery.data]);
 
   const activeHostName =
     managedHosts.find((row) => row.hostId === client.hostId)?.displayName ??
@@ -1169,6 +1383,10 @@ export function App({ client, manager }: AppProps) {
     if (!selectedThreadId) {
       return;
     }
+    // A cached thread renders from its retained slices at once; this touch
+    // keeps it in the visited LRU while the subscription repairs it in the
+    // background.
+    client.store.touchThread(client.hostId, selectedThreadId);
     const subscribe = client.subscribeThread?.bind(client);
     if (!subscribe) {
       return;
@@ -1235,14 +1453,75 @@ export function App({ client, manager }: AppProps) {
   const runCommand = async (
     command: Record<string, unknown>,
   ): Promise<unknown> => {
+    // Send, cancel and approval decisions echo locally at once; the host event
+    // later confirms them and a rejected command rolls the optimistic state back.
+    let rollback: (() => void) | undefined;
+    if (command.method === "approval_respond") {
+      const decision = asRecord(command.decision) as ApprovalDecision | null;
+      if (
+        typeof command.thread_id === "string" &&
+        typeof command.approval_id === "string" &&
+        decision
+      ) {
+        rollback = client.store.beginOptimisticApproval(
+          client.hostId,
+          command.thread_id,
+          command.approval_id,
+          decision,
+        );
+      }
+    } else if (command.method === "turn_cancel") {
+      if (
+        typeof command.thread_id === "string" &&
+        typeof command.turn_id === "string"
+      ) {
+        rollback = client.store.beginOptimisticCancel(
+          client.hostId,
+          command.thread_id,
+          command.turn_id,
+        );
+      }
+    } else if (command.method === "message_submit") {
+      const message = asRecord(command.message);
+      if (
+        typeof command.thread_id === "string" &&
+        message &&
+        typeof message.text === "string"
+      ) {
+        const attachments = Array.isArray(message.attachments)
+          ? message.attachments.filter(
+              (item): item is string => typeof item === "string",
+            )
+          : [];
+        rollback = client.store.beginOptimisticMessage(
+          client.hostId,
+          command.thread_id,
+          { text: message.text, attachments },
+        );
+      }
+    }
+    const reject = (result: unknown): boolean => {
+      const record = asRecord(result);
+      return (
+        record?.ok === false ||
+        record?.status === "rejected" ||
+        record?.status === "failed"
+      );
+    };
     try {
       const result = await client.submit({
         ...command,
         command_id: nextCommandId(),
       });
+      if (reject(result) || command.method === "message_submit") {
+        // A send's placeholder lives only for the round trip; the committed
+        // turn event owns the real row once the host has accepted it.
+        rollback?.();
+      }
       refreshWorkspaceProjection(command);
       return result;
     } catch (error) {
+      rollback?.();
       // An approval decision reports its failure on the surface that owns the
       // request, so the workbench banner does not repeat the same message.
       if (command.method !== "approval_respond") {
@@ -1313,7 +1592,7 @@ export function App({ client, manager }: AppProps) {
     setCommandError,
     setNewProjectOpen,
     threadsByProject,
-    turnsByThread: host?.turnsByThread,
+    turnsByThread,
   });
 
   /**
@@ -1614,11 +1893,13 @@ export function App({ client, manager }: AppProps) {
   };
 
   const openSettings = () => {
+    hostSettingsDialog.preload();
     setFocusedProjectId(null);
     setSettingsOpen(true);
   };
 
   const openProjectSettings = (projectId: string) => {
+    hostSettingsDialog.preload();
     setFocusedProjectId(projectId);
     setSettingsOpen(true);
   };
@@ -2007,7 +2288,7 @@ export function App({ client, manager }: AppProps) {
             hostName={activeHostName}
             providers={descriptor?.available_providers}
             workspacesById={sidebarWorkspacesById}
-            activitiesByThread={host?.activitiesByThread}
+            activitiesByThread={activitiesByThread}
             capabilities={descriptor?.capabilities}
             remoteFs={remoteFs}
             noProjectThreads={
@@ -2140,18 +2421,22 @@ export function App({ client, manager }: AppProps) {
     // The home draft owns the project/No Project entries, so a host that has
     // finished loading with no project still gets it instead of a bare pane.
     (!projectsQuery.isPending && knownProjects.length === 0) ? (
-      <ThreadWorkspace
+      <HotThreadWorkspace
         // A host switch replaces the pane, while the workspace itself stays
         // mounted across thread switches so a timeline link can select a fork
         // without discarding the pane element; thread-local state and the
         // composer reset from the selected-thread effects below.
         key={client.hostId}
+        store={client.store}
+        hostId={client.hostId}
+        hotThreadId={selectedThread?.thread_id}
         descriptor={descriptor}
         thread={selectedThread}
         turns={turns}
+        hasOlderTurns={hasOlderTurns}
+        onLoadOlderTurns={loadOlderTurns}
         queuedTurns={queuedTurns}
         approvals={approvals}
-        hot={hot}
         activeTurn={activeTurn}
         onComposerSubmit={submitMessage}
         onCommand={runCommand}
@@ -2169,7 +2454,6 @@ export function App({ client, manager }: AppProps) {
         onRefreshProjectBranches={projectBranchesQuery.refetch}
         attachments={attachments}
         activities={activities}
-        workspaceExclusive={workspaceExclusive}
         onLoadAgentExtensions={loadAgentExtensions}
         subagents={subagents}
         subagentItemsByRun={subagentItemsByRun}
@@ -2181,9 +2465,6 @@ export function App({ client, manager }: AppProps) {
         onOpenFile={openFile}
         onOpenSubagent={openSubagent}
         backgroundTasks={backgroundTasks}
-        supportsBackgroundTasks={
-          descriptor?.capabilities.supports_background_tasks === true
-        }
         onOpenBackgroundTask={handleOpenBackgroundTask}
         onOpenToolCall={openToolCall}
         onOpenBlob={openBlob}
@@ -2244,7 +2525,12 @@ export function App({ client, manager }: AppProps) {
 
   const resolveOpenTool = useCallback(
     (toolCallId: string) => {
-      const liveMatch = hot?.active_tools.find(
+      const liveHot = selectedThreadId
+        ? client.store.getState().hosts[client.hostId]?.hotByThread[
+            selectedThreadId
+          ]
+        : undefined;
+      const liveMatch = liveHot?.active_tools.find(
         (tool) => tool.tool_call_id === toolCallId,
       );
       if (liveMatch) {
@@ -2260,7 +2546,7 @@ export function App({ client, manager }: AppProps) {
       }
       return undefined;
     },
-    [hot?.active_tools, turns],
+    [client, selectedThreadId, turns],
   );
 
   const resolveOpenAttachment = useCallback(
@@ -2297,86 +2583,99 @@ export function App({ client, manager }: AppProps) {
   );
 
   const drawerBody = drawerTargetVisible ? (
-    <WorkbenchPanel
-      open
-      tabs={workbenchTabs}
-      activeTabId={activeTabId}
-      client={client}
-      projectId={drawerProjectId ?? undefined}
-      threadId={selectedThread?.thread_id}
-      workspace={workspace ?? undefined}
-      workspaceExclusive={workspaceExclusive}
-      checkpoints={checkpointsQuery.data ?? []}
-      onGenerateCommitMessage={generateCommitMessage}
-      onActivateTab={activateTab}
-      onCloseTab={closeTab}
-      onCloseOtherTabs={closeOtherTabs}
-      onCloseTabsToRight={closeTabsToRight}
-      onCloseAllTabs={closeAllTabs}
-      onOpenDiff={openDiff}
-      onOpenFiles={openFiles}
-      onOpenFile={openFile}
-      onOpenBlob={openBlob}
-      expanded={drawerExpanded}
-      onToggleExpand={toggleDrawerWidth}
-      onCommand={runCommand}
-      files={drawerFiles}
-      getBlob={(sha256) => client.http.getBlob(sha256)}
-      getAttachmentBlob={getAttachment}
-      resolveTool={resolveOpenTool}
-      resolveAttachment={resolveOpenAttachment}
-      resolveSubagentMeta={resolveSubagentMeta}
-      resolveBackgroundTask={resolveBackgroundTask}
-      renderSubagent={(tab) => {
-        const run = subagents.find(
-          (candidate) => candidate.subagent_id === tab.subagentId,
-        );
-        const items = subagentItemsByRun[tab.subagentId] ?? [];
-        const launcherTool = run?.parent_tool_call_id
-          ? resolveOpenTool(run.parent_tool_call_id)
-          : undefined;
-        let promptFallback: string | null = null;
-        if (!run?.prompt && launcherTool?.input) {
-          try {
-            const parsed = JSON.parse(launcherTool.input) as Record<
-              string,
-              unknown
-            >;
-            if (typeof parsed.prompt === "string" && parsed.prompt.trim()) {
-              promptFallback = parsed.prompt.trim();
+    <Suspense
+      fallback={
+        <div
+          className="min-h-0 flex-1 border-l border-border bg-surface/60"
+          aria-hidden="true"
+        />
+      }
+    >
+      <WorkbenchPanel
+        open
+        tabs={workbenchTabs}
+        activeTabId={activeTabId}
+        client={client}
+        projectId={drawerProjectId ?? undefined}
+        threadId={selectedThread?.thread_id}
+        workspace={workspace ?? undefined}
+        workspaceExclusive={workspaceExclusive}
+        checkpoints={checkpointsQuery.data ?? []}
+        onGenerateCommitMessage={generateCommitMessage}
+        onActivateTab={activateTab}
+        onCloseTab={closeTab}
+        onCloseOtherTabs={closeOtherTabs}
+        onCloseTabsToRight={closeTabsToRight}
+        onCloseAllTabs={closeAllTabs}
+        onOpenDiff={openDiff}
+        onOpenFiles={openFiles}
+        onOpenFile={openFile}
+        onOpenBlob={openBlob}
+        expanded={drawerExpanded}
+        onToggleExpand={toggleDrawerWidth}
+        onCommand={runCommand}
+        files={drawerFiles}
+        getBlob={(sha256) => client.http.getBlob(sha256)}
+        getAttachmentBlob={getAttachment}
+        resolveTool={resolveOpenTool}
+        resolveAttachment={resolveOpenAttachment}
+        resolveSubagentMeta={resolveSubagentMeta}
+        resolveBackgroundTask={resolveBackgroundTask}
+        renderSubagent={(tab) => {
+          const run = subagents.find(
+            (candidate) => candidate.subagent_id === tab.subagentId,
+          );
+          const items = subagentItemsByRun[tab.subagentId] ?? [];
+          const launcherTool = run?.parent_tool_call_id
+            ? resolveOpenTool(run.parent_tool_call_id)
+            : undefined;
+          let promptFallback: string | null = null;
+          if (!run?.prompt && launcherTool?.input) {
+            try {
+              const parsed = JSON.parse(launcherTool.input) as Record<
+                string,
+                unknown
+              >;
+              if (typeof parsed.prompt === "string" && parsed.prompt.trim()) {
+                promptFallback = parsed.prompt.trim();
+              }
+            } catch {
+              // Ignore non-JSON tool input.
             }
-          } catch {
-            // Ignore non-JSON tool input.
           }
-        }
-        return (
-          <SubagentPanel
-            key={tab.subagentId}
-            embedded
-            threadId={tab.threadId}
-            subagentId={tab.subagentId}
-            run={run}
-            promptFallback={promptFallback}
-            items={items}
-            approvals={approvals}
-            onCommand={runCommand}
-            onLoadHistory={loadSubagentHistory}
-            onGetBlob={(sha256) => client.http.getBlob(sha256)}
-            workspace={workspace}
-            onGetWorkspaceFile={
-              client.http.getWorkspaceFile
-                ? (workspaceId, path) =>
-                    client.http.getWorkspaceFile?.(workspaceId, path) ??
-                    Promise.reject(new Error("Workspace file read unavailable"))
-                : undefined
-            }
-            onOpenFile={openFile}
-            onOpenDiff={openDiff}
-            onOpenBlob={openBlob}
-          />
-        );
-      }}
-    />
+          return (
+            <Suspense fallback={null}>
+              <SubagentPanel
+                key={tab.subagentId}
+                embedded
+                threadId={tab.threadId}
+                subagentId={tab.subagentId}
+                run={run}
+                promptFallback={promptFallback}
+                items={items}
+                approvals={approvals}
+                onCommand={runCommand}
+                onLoadHistory={loadSubagentHistory}
+                onGetBlob={(sha256) => client.http.getBlob(sha256)}
+                workspace={workspace}
+                onGetWorkspaceFile={
+                  client.http.getWorkspaceFile
+                    ? (workspaceId, path) =>
+                        client.http.getWorkspaceFile?.(workspaceId, path) ??
+                        Promise.reject(
+                          new Error("Workspace file read unavailable"),
+                        )
+                    : undefined
+                }
+                onOpenFile={openFile}
+                onOpenDiff={openDiff}
+                onOpenBlob={openBlob}
+              />
+            </Suspense>
+          );
+        }}
+      />
+    </Suspense>
   ) : null;
 
   // Palette entries derive from the same handlers the sidebar, header and
@@ -2433,6 +2732,8 @@ export function App({ client, manager }: AppProps) {
     <div
       className="relative flex h-screen flex-col bg-background text-foreground"
       data-titlebar={macTitlebar ? "macos" : undefined}
+      onPointerEnter={preloadLazyPanels}
+      onFocusCapture={preloadLazyPanels}
     >
       {!sidebarVisible ? (
         <div
@@ -2609,11 +2910,15 @@ export function App({ client, manager }: AppProps) {
           </Button>
         </div>
       </Dialog>
-      <CommandPalette
-        open={paletteOpen}
-        items={paletteItems}
-        onOpenChange={setPaletteOpen}
-      />
+      {paletteOpen ? (
+        <Suspense fallback={null}>
+          <CommandPalette
+            open
+            items={paletteItems}
+            onOpenChange={setPaletteOpen}
+          />
+        </Suspense>
+      ) : null}
       <ThreadSearchDialog
         open={searchOpen}
         onOpenChange={setSearchOpen}
@@ -2624,42 +2929,48 @@ export function App({ client, manager }: AppProps) {
         noProjectLabel={noProjectProject?.name ?? "No Project"}
         onSelect={openSearchResult}
       />
-      <HostSettingsDialog
-        // Device rows and their pending request belong to one host at a time.
-        key={client.hostId}
-        open={settingsOpen}
-        hostId={client.hostId}
-        checks={updateCenter.checks}
-        availableProviders={descriptor?.available_providers}
-        providerChecking={updateCenter.checking}
-        providerCheckError={updateCenter.checkError}
-        providerJob={updateCenter.providerJob}
-        providerStartError={updateCenter.startError}
-        providerError={updateCenter.providerError}
-        providerRunningId={updateCenter.runningProviderId}
-        onStartProviderUpdate={updateCenter.startProviderUpdate}
-        onCheckProviders={updateCenter.checkProviders}
-        loadTokens={deviceSettings.loadTokens}
-        onRevoke={deviceSettings.revokeToken}
-        downloadDiagnostics={deviceSettings.downloadDiagnostics}
-        projects={knownProjects}
-        focusedProjectId={focusedProjectId}
-        onToggleAutoWorktree={toggleAutoWorktree}
-        themePreference={theme.preference}
-        onThemePreferenceChange={theme.setPreference}
-        newThreadShortcut={
-          preferences.shortcuts?.newThread ?? DEFAULT_NEW_THREAD_SHORTCUT
-        }
-        onChangeNewThreadShortcut={(shortcut) =>
-          client.store.setPreferences({ shortcuts: { newThread: shortcut } })
-        }
-        seasonalEffects={seasonalEffects}
-        onSeasonalEffectsChange={setSeasonalEffects}
-        onClose={() => {
-          setSettingsOpen(false);
-          setFocusedProjectId(null);
-        }}
-      />
+      {settingsOpen ? (
+        <Suspense fallback={null}>
+          <HostSettingsDialog
+            // Device rows and their pending request belong to one host at a time.
+            key={client.hostId}
+            open
+            hostId={client.hostId}
+            checks={updateCenter.checks}
+            availableProviders={descriptor?.available_providers}
+            providerChecking={updateCenter.checking}
+            providerCheckError={updateCenter.checkError}
+            providerJob={updateCenter.providerJob}
+            providerStartError={updateCenter.startError}
+            providerError={updateCenter.providerError}
+            providerRunningId={updateCenter.runningProviderId}
+            onStartProviderUpdate={updateCenter.startProviderUpdate}
+            onCheckProviders={updateCenter.checkProviders}
+            loadTokens={deviceSettings.loadTokens}
+            onRevoke={deviceSettings.revokeToken}
+            downloadDiagnostics={deviceSettings.downloadDiagnostics}
+            projects={knownProjects}
+            focusedProjectId={focusedProjectId}
+            onToggleAutoWorktree={toggleAutoWorktree}
+            themePreference={theme.preference}
+            onThemePreferenceChange={theme.setPreference}
+            newThreadShortcut={
+              preferences.shortcuts?.newThread ?? DEFAULT_NEW_THREAD_SHORTCUT
+            }
+            onChangeNewThreadShortcut={(shortcut) =>
+              client.store.setPreferences({
+                shortcuts: { newThread: shortcut },
+              })
+            }
+            seasonalEffects={seasonalEffects}
+            onSeasonalEffectsChange={setSeasonalEffects}
+            onClose={() => {
+              setSettingsOpen(false);
+              setFocusedProjectId(null);
+            }}
+          />
+        </Suspense>
+      ) : null}
       {hostDialog ? (
         <RemoteHostDialog
           key={`${hostDialog.mode}:${hostDialog.hostId ?? "new"}`}

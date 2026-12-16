@@ -11,7 +11,7 @@ use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::Duration;
 
 use async_trait::async_trait;
-use braid_protocol::domain::ApprovalDecision;
+use braid_protocol::domain::{ApprovalDecision, BackgroundTaskSummary};
 use braid_protocol::host::{
     ModelDescriptor, ProviderCapabilities, ProviderHealth, ProviderHealthStatus, ProviderSummary,
 };
@@ -64,6 +64,7 @@ struct MockState {
     cancelled: HashSet<String>,
     closed_sessions: Vec<String>,
     forked_sessions: Vec<String>,
+    background_task_cancels: Vec<String>,
     rewinds: Vec<(String, u64)>,
     lightweights: VecDeque<Result<String, String>>,
     lightweight_requests: Vec<LightweightRequest>,
@@ -86,6 +87,8 @@ struct MockShared {
     gate_open: AtomicBool,
     start_call_gate_open: AtomicBool,
     cancel_gate_open: AtomicBool,
+    can_cancel_background_tasks: AtomicBool,
+    fail_background_task_cancel: AtomicBool,
 }
 
 /// A provider adapter that records calls and plays queued scripts.
@@ -111,6 +114,8 @@ impl MockProvider {
                 gate_open: AtomicBool::new(false),
                 start_call_gate_open: AtomicBool::new(false),
                 cancel_gate_open: AtomicBool::new(false),
+                can_cancel_background_tasks: AtomicBool::new(false),
+                fail_background_task_cancel: AtomicBool::new(false),
             }),
         }
     }
@@ -192,6 +197,25 @@ impl MockProvider {
     /// Rewind requests received as `(session_id, num_turns)`, in arrival order.
     pub fn rewind_calls(&self) -> Vec<(String, u64)> {
         lock(&self.shared.state).rewinds.clone()
+    }
+
+    /// Advertise per-task background cancellation from [`ProviderAdapter::can_cancel_background_task`].
+    pub fn set_can_cancel_background_tasks(&self, enabled: bool) {
+        self.shared
+            .can_cancel_background_tasks
+            .store(enabled, Ordering::SeqCst);
+    }
+
+    /// Make [`ProviderAdapter::cancel_background_task`] fail with a provider error.
+    pub fn set_fail_background_task_cancel(&self, fail: bool) {
+        self.shared
+            .fail_background_task_cancel
+            .store(fail, Ordering::SeqCst);
+    }
+
+    /// Background task ids this provider was asked to cancel, in arrival order.
+    pub fn background_task_cancels(&self) -> Vec<String> {
+        lock(&self.shared.state).background_task_cancels.clone()
     }
 
     /// Queue the answer of the next lightweight text request; an unqueued request is unsupported.
@@ -315,6 +339,42 @@ impl ProviderAdapter for MockProvider {
         _request_id: &str,
         _answers: UserInputAnswers,
     ) -> Result<(), AdapterError> {
+        Ok(())
+    }
+
+    fn can_cancel_background_task(&self, _task: &BackgroundTaskSummary) -> bool {
+        self.shared
+            .can_cancel_background_tasks
+            .load(Ordering::SeqCst)
+    }
+
+    async fn cancel_background_task(
+        &self,
+        _handle: &TurnHandle,
+        task_id: &str,
+    ) -> Result<(), AdapterError> {
+        if self
+            .shared
+            .fail_background_task_cancel
+            .load(Ordering::SeqCst)
+        {
+            return Err(AdapterError::Protocol(
+                "mock provider rejected the background task cancel".to_owned(),
+            ));
+        }
+        if !self
+            .shared
+            .can_cancel_background_tasks
+            .load(Ordering::SeqCst)
+        {
+            return Err(AdapterError::Unsupported(format!(
+                "{} does not support cancelling background tasks",
+                self.provider_id
+            )));
+        }
+        self.state()
+            .background_task_cancels
+            .push(task_id.to_owned());
         Ok(())
     }
 

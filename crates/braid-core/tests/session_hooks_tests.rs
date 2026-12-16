@@ -77,10 +77,15 @@ async fn thread_started_reaches_a_host_hook() {
 
     let effect_file = dir.path().join("started.json");
     let mut captured = None;
-    for _ in 0..200 {
+    for _ in 0..500 {
+        // The hook shell creates the file before the redirection writes the payload; accept only
+        // a non-empty document so a mid-write read cannot fail JSON parsing.
         if effect_file.exists() {
-            captured = Some(std::fs::read_to_string(&effect_file).expect("hook output"));
-            break;
+            let output = std::fs::read_to_string(&effect_file).expect("hook output");
+            if !output.trim().is_empty() {
+                captured = Some(output);
+                break;
+            }
         }
         tokio::time::sleep(std::time::Duration::from_millis(10)).await;
     }
@@ -158,12 +163,20 @@ async fn checkout_hooks_reach_a_host_hook() {
     let pushed_path = dir.path().join("pushed.json");
     let mut committed = None;
     let mut pushed = None;
-    for _ in 0..200 {
+    for _ in 0..500 {
+        // The hook shell creates each file before its redirection writes the payload, so a file
+        // that exists may still be empty; accept it only once the payload has landed.
         if committed.is_none() && committed_path.exists() {
-            committed = Some(std::fs::read_to_string(&committed_path).expect("committed output"));
+            let output = std::fs::read_to_string(&committed_path).expect("committed output");
+            if !output.trim().is_empty() {
+                committed = Some(output);
+            }
         }
         if pushed.is_none() && pushed_path.exists() {
-            pushed = Some(std::fs::read_to_string(&pushed_path).expect("pushed output"));
+            let output = std::fs::read_to_string(&pushed_path).expect("pushed output");
+            if !output.trim().is_empty() {
+                pushed = Some(output);
+            }
         }
         if committed.is_some() && pushed.is_some() {
             break;

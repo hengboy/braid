@@ -16,6 +16,7 @@ use braid_core::ports::{
     AdapterError, NormalizedAgentEvent, ProviderAdapter, SteerAck, SteerInput, TurnContext,
     TurnHandle, UserInputAnswers,
 };
+use braid_core::redaction::redact;
 use braid_protocol::domain::{
     ApprovalDecision, ApprovalKind, ApprovalOutcome, ApprovalRequest, InteractionMode,
     PermissionMode, SubagentCapabilities, SubagentItemKind, SubagentStatus, ToolCallStatus,
@@ -47,6 +48,22 @@ const REPLY_TIMEOUT: Duration = Duration::from_secs(30);
 /// Upper bound on `model/list` pages one discovery reads, so a hostile or buggy provider cannot
 /// keep pagination running forever.
 const MAX_MODEL_PAGES: usize = 64;
+
+/// Maximum UTF-8 byte length of a provider-supplied message emitted by this adapter.
+const MAX_PROVIDER_MESSAGE_BYTES: usize = 4 * 1024;
+
+/// Masks credentials and bounds the length of a provider-supplied message before it is emitted.
+fn sanitize_provider_message(message: &str) -> String {
+    let redacted = redact(message);
+    if redacted.len() <= MAX_PROVIDER_MESSAGE_BYTES {
+        return redacted;
+    }
+    let mut end = MAX_PROVIDER_MESSAGE_BYTES;
+    while !redacted.is_char_boundary(end) {
+        end -= 1;
+    }
+    redacted[..end].to_owned()
+}
 
 /// Model id of the neutral descriptor used when the CLI reports no model at all.
 const DEFAULT_MODEL_ID: &str = "codex/default";
@@ -1258,7 +1275,7 @@ async fn handle_frame(
                 send(
                     tx,
                     NormalizedAgentEvent::AuthRequired {
-                        message: format!("{code}: {message}"),
+                        message: sanitize_provider_message(&format!("{code}: {message}")),
                     },
                 )
                 .await;
@@ -1267,7 +1284,7 @@ async fn handle_frame(
                     tx,
                     NormalizedAgentEvent::TurnFailed {
                         error_code: code,
-                        message,
+                        message: sanitize_provider_message(&message),
                     },
                 )
                 .await;
@@ -1455,5 +1472,24 @@ fn codex_child_capabilities() -> SubagentCapabilities {
         cancel: false,
         child_approval: false,
         session_fork: false,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn provider_messages_are_redacted_and_bounded() {
+        let token = "0123456789abcdef".repeat(4);
+        let message = format!("Bearer {token} and api_key={token}");
+        let sanitized = sanitize_provider_message(&message);
+        assert!(!sanitized.contains(&token), "{sanitized}");
+        assert!(sanitized.contains("[redacted]"), "{sanitized}");
+
+        let long = "é".repeat(MAX_PROVIDER_MESSAGE_BYTES);
+        let bounded = sanitize_provider_message(&long);
+        assert!(bounded.len() <= MAX_PROVIDER_MESSAGE_BYTES);
+        assert!(!bounded.is_empty());
     }
 }

@@ -21,8 +21,9 @@ use braid_core::ports::{
     NormalizedAgentEvent, ProviderAdapter, ResolvedAttachment, TurnContext, UserInputAnswers,
 };
 use braid_protocol::domain::{
-    ApprovalDecision, ApprovalKind, ApprovalOutcome, BackgroundTaskStatus, InteractionMode,
-    PermissionMode, SubagentItemKind, SubagentStatus, ToolCallStatus, UserMessage,
+    ApprovalDecision, ApprovalKind, ApprovalOutcome, BackgroundTaskSource, BackgroundTaskStatus,
+    BackgroundTaskSummary, InteractionMode, PermissionMode, SubagentItemKind, SubagentStatus,
+    ToolCallStatus, UserMessage,
 };
 use futures_util::StreamExt;
 use serde_json::{Value, json};
@@ -110,6 +111,8 @@ struct MockState {
     interrupt_responses: Arc<Mutex<VecDeque<Value>>>,
     /// Per-session status overrides for `POST /api/session/{id}/interrupt`.
     interrupt_failures: Arc<Mutex<HashMap<String, StatusCode>>>,
+    /// Status override for `POST /api/experimental/job/{id}/cancel`; absent means 200.
+    job_cancel_failure: Arc<Mutex<Option<StatusCode>>>,
     /// Title a `GET /api/session/{id}` answers with; absent until configured, so the route 404s.
     session_title: Arc<Mutex<Option<String>>>,
 }
@@ -369,6 +372,29 @@ async fn interrupt(
     StatusCode::OK.into_response()
 }
 
+/// Answers `POST /api/experimental/job/{id}/cancel`, recording the request and its path.
+async fn job_cancel(
+    State(state): State<MockState>,
+    AxumPath(id): AxumPath<String>,
+    headers: HeaderMap,
+) -> Response {
+    if !auth_ok(&state, &headers) {
+        return StatusCode::UNAUTHORIZED.into_response();
+    }
+    record(
+        &state,
+        &headers,
+        "POST",
+        format!("/api/experimental/job/{id}/cancel"),
+        String::new(),
+    )
+    .await;
+    match *state.job_cancel_failure.lock().await {
+        Some(status) => status.into_response(),
+        None => StatusCode::OK.into_response(),
+    }
+}
+
 async fn fork(
     State(state): State<MockState>,
     AxumPath(id): AxumPath<String>,
@@ -513,6 +539,11 @@ impl MockServer {
             .await
             .insert(session_id.to_owned(), status);
     }
+
+    /// Makes the background-job cancel endpoint answer the given failure status.
+    async fn fail_job_cancel(&self, status: StatusCode) {
+        *self.state.job_cancel_failure.lock().await = Some(status);
+    }
 }
 
 impl Drop for MockServer {
@@ -539,6 +570,7 @@ async fn start_mock(password: &str, script: Vec<String>, recovered: &str) -> Moc
         prompt_responses: Arc::new(Mutex::new(VecDeque::new())),
         interrupt_responses: Arc::new(Mutex::new(VecDeque::new())),
         interrupt_failures: Arc::new(Mutex::new(HashMap::new())),
+        job_cancel_failure: Arc::new(Mutex::new(None)),
         session_title: Arc::new(Mutex::new(None)),
     };
     let app = Router::new()
@@ -557,6 +589,7 @@ async fn start_mock(password: &str, script: Vec<String>, recovered: &str) -> Moc
         .route("/api/session/{id}/form/{form_id}/reply", post(form_reply))
         .route("/api/session/{id}/interrupt", post(interrupt))
         .route("/api/session/{id}/fork", post(fork))
+        .route("/api/experimental/job/{id}/cancel", post(job_cancel))
         .route("/api/session/{id}/message", get(message))
         .with_state(state.clone());
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
@@ -586,6 +619,28 @@ fn permission(request_id: &str) -> String {
         },
     })
     .to_string()
+}
+
+/// Waits for one recorded request, because a bounded side effect may land just after the event that
+/// caused it.
+async fn wait_for_request(server: &MockServer, method: &str, path: &str) {
+    tokio::time::timeout(Duration::from_secs(2), async {
+        loop {
+            if server
+                .state
+                .requests
+                .lock()
+                .await
+                .iter()
+                .any(|entry| entry.method == method && entry.path == path)
+            {
+                return;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .unwrap_or_else(|_| panic!("`{method} {path}` was never posted to the mock server"));
 }
 
 async fn collect_to_completion(
@@ -1465,6 +1520,110 @@ async fn fork_returns_new_session_and_cancel_posts_interrupt_without_completion(
     );
 }
 
+#[test]
+fn can_cancel_background_task_accepts_only_running_provider_jobs() {
+    let adapter = OpenCodeAdapter::new();
+    let task = |status: BackgroundTaskStatus, source: BackgroundTaskSource| BackgroundTaskSummary {
+        status,
+        source,
+        ..BackgroundTaskSummary::default()
+    };
+
+    assert!(
+        adapter.can_cancel_background_task(&task(
+            BackgroundTaskStatus::Running,
+            BackgroundTaskSource::ProviderJob
+        )),
+        "a running provider job must offer the stop affordance"
+    );
+    for status in [
+        BackgroundTaskStatus::Completed,
+        BackgroundTaskStatus::Failed,
+        BackgroundTaskStatus::Cancelled,
+    ] {
+        assert!(
+            !adapter.can_cancel_background_task(&task(status, BackgroundTaskSource::ProviderJob)),
+            "a terminal provider job ({status:?}) must not offer the stop affordance"
+        );
+    }
+    assert!(
+        !adapter.can_cancel_background_task(&task(
+            BackgroundTaskStatus::Running,
+            BackgroundTaskSource::ProviderTool
+        )),
+        "a tool-derived task has no per-task stop endpoint"
+    );
+}
+
+#[tokio::test]
+async fn cancel_background_task_posts_the_job_cancel_endpoint() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let server = start_mock("secret", Vec::new(), "recovered final").await;
+    let adapter = OpenCodeAdapter::new()
+        .with_server_url(server.url.clone())
+        .with_password("secret".to_owned());
+    let (tx, mut rx) = mpsc::channel(64);
+    let handle = adapter
+        .start_turn(ctx(dir.path(), None), tx)
+        .await
+        .expect("start job cancel turn");
+    let _session_id = wait_started(&mut rx).await;
+
+    adapter
+        .cancel_background_task(&handle, "job-7")
+        .await
+        .expect("cancel background job");
+
+    let requests = server.state.requests.lock().await;
+    let posted: Vec<&Recorded> = requests
+        .iter()
+        .filter(|entry| entry.path == "/api/experimental/job/job-7/cancel")
+        .collect();
+    assert_eq!(
+        posted.len(),
+        1,
+        "cancel must post exactly once: {requests:?}"
+    );
+    assert_eq!(posted[0].method, "POST", "cancel must post: {requests:?}");
+    drop(requests);
+    adapter.cancel(&handle).await.expect("cancel turn");
+}
+
+#[tokio::test]
+async fn cancel_background_task_surfaces_an_http_failure() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let server = start_mock("secret", Vec::new(), "recovered final").await;
+    server.fail_job_cancel(StatusCode::NOT_FOUND).await;
+    let adapter = OpenCodeAdapter::new()
+        .with_server_url(server.url.clone())
+        .with_password("secret".to_owned());
+    let (tx, mut rx) = mpsc::channel(64);
+    let handle = adapter
+        .start_turn(ctx(dir.path(), None), tx)
+        .await
+        .expect("start failed job cancel turn");
+    let _session_id = wait_started(&mut rx).await;
+
+    let error = adapter
+        .cancel_background_task(&handle, "job-7")
+        .await
+        .expect_err("a refused cancel must surface an error");
+    assert!(
+        !matches!(error, braid_core::ports::AdapterError::Unsupported(_)),
+        "a refused cancel must be a real failure: {error:?}"
+    );
+
+    let requests = server.state.requests.lock().await;
+    assert!(
+        requests
+            .iter()
+            .any(|entry| entry.path == "/api/experimental/job/job-7/cancel"),
+        "the refused cancel must still have been posted: {requests:?}"
+    );
+    drop(requests);
+    adapter.cancel(&handle).await.expect("cancel turn");
+}
+
 #[cfg(unix)]
 #[tokio::test]
 async fn managed_mode_parses_stdout_and_close_session_keeps_the_shared_child() {
@@ -2206,6 +2365,9 @@ async fn stalled_event_stream_fails_turn_without_terminating_the_shared_server()
     .await
     .expect("streaming watchdog should fail the stalled turn within the bound");
     assert_eq!(error_code, "streaming_timeout", "unexpected failure code");
+    // A timed-out execution must not stay running behind the shared server: the session would keep
+    // ignoring later prompts. The interrupt is posted right after the failure event.
+    wait_for_request(&server, "POST", "/api/session/session-1/interrupt").await;
     assert!(
         !server.task.is_finished(),
         "watchdog must not terminate the attached mock server"
@@ -2227,6 +2389,60 @@ async fn stalled_event_stream_fails_turn_without_terminating_the_shared_server()
             .any(|event| matches!(event, NormalizedAgentEvent::TurnCompleted { .. })),
         "second turn should complete on the shared server: {events:?}"
     );
+}
+
+#[tokio::test]
+async fn foreign_session_traffic_does_not_extend_the_turn_silence_budget() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    // Empty script: this turn stays silent after `server.connected`, while another client of the
+    // same server keeps the shared event stream busy for longer than the whole budget.
+    let server = start_mock("secret", vec![], "recovered final").await;
+    let adapter = OpenCodeAdapter::new()
+        .with_server_url(server.url.clone())
+        .with_password("secret".to_owned())
+        .with_watchdog_timeouts(
+            Duration::from_millis(300),
+            Duration::from_secs(2),
+            Duration::from_secs(2),
+        );
+    let (tx, mut rx) = mpsc::channel(64);
+    adapter
+        .start_turn(ctx(dir.path(), None), tx)
+        .await
+        .expect("start quiet turn");
+
+    let events = server.state.events.clone();
+    let noise = tokio::spawn(async move {
+        for _ in 0..70 {
+            let _ = events.send(
+                json!({
+                    "type": "session.text.delta",
+                    "data": {
+                        "sessionID": "other-session",
+                        "assistantMessageID": "msg-other",
+                        "ordinal": 0,
+                        "delta": "noise",
+                    },
+                })
+                .to_string(),
+            );
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+    });
+
+    let error_code = tokio::time::timeout(Duration::from_millis(2500), async {
+        loop {
+            match rx.recv().await {
+                Some(NormalizedAgentEvent::TurnFailed { error_code, .. }) => break error_code,
+                Some(_) => {}
+                None => panic!("quiet turn event stream closed before a failure event"),
+            }
+        }
+    })
+    .await
+    .expect("foreign frames on the shared stream must not reset this turn's silence budget");
+    noise.abort();
+    assert_eq!(error_code, "streaming_timeout", "unexpected failure code");
 }
 
 #[tokio::test]

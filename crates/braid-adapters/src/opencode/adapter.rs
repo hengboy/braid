@@ -26,9 +26,11 @@ use braid_core::ports::{
     AdapterError, NormalizedAgentEvent, ProviderAdapter, SteerAck, SteerInput, TurnContext,
     TurnHandle, UserInputAnswers,
 };
+use braid_core::redaction::redact;
 use braid_protocol::domain::{
-    ApprovalDecision, ApprovalKind, ApprovalRequest, BackgroundTaskStatus, PermissionMode,
-    SubagentCapabilities, SubagentItemKind, SubagentStatus, TurnUsage,
+    ApprovalDecision, ApprovalKind, ApprovalRequest, BackgroundTaskSource, BackgroundTaskStatus,
+    BackgroundTaskSummary, PermissionMode, SubagentCapabilities, SubagentItemKind, SubagentStatus,
+    TurnUsage,
 };
 use braid_protocol::host::{
     ModelDescriptor, ProviderCapabilities, ProviderHealth, ProviderHealthStatus,
@@ -59,6 +61,22 @@ const ATTACHED_URL_ENV: &str = "OPENCODE_SERVER_URL";
 /// Environment variable holding that server's password.
 const PASSWORD_ENV: &str = "OPENCODE_SERVER_PASSWORD";
 
+/// Maximum UTF-8 byte length of a provider-supplied message emitted by this adapter.
+const MAX_PROVIDER_MESSAGE_BYTES: usize = 4 * 1024;
+
+/// Masks credentials and bounds the length of a provider-supplied message before it is emitted.
+fn sanitize_provider_message(message: &str) -> String {
+    let redacted = redact(message);
+    if redacted.len() <= MAX_PROVIDER_MESSAGE_BYTES {
+        return redacted;
+    }
+    let mut end = MAX_PROVIDER_MESSAGE_BYTES;
+    while !redacted.is_char_boundary(end) {
+        end -= 1;
+    }
+    redacted[..end].to_owned()
+}
+
 /// Argument vector that starts a loopback server on an arbitrary port.
 const MANAGED_ARGS: [&str; 5] = ["serve", "--hostname", "127.0.0.1", "--port", "0"];
 
@@ -74,6 +92,12 @@ const TITLE_TIMEOUT: Duration = Duration::from_secs(2);
 
 /// Longest time one best-effort session interrupt may spend before cancel moves on.
 const INTERRUPT_TIMEOUT: Duration = Duration::from_secs(3);
+
+/// Longest time one background-job cancel may spend before the command reports failure.
+///
+/// The runtime rejects `background_task_cancel` when this call fails, so the budget stays short: a
+/// provider that never answers must not leave the task's stop pending indefinitely.
+const JOB_CANCEL_TIMEOUT: Duration = Duration::from_secs(3);
 
 /// Longest time discovery keeps polling a model catalog the server still reports as empty.
 const CATALOG_TIMEOUT: Duration = Duration::from_secs(4);
@@ -94,6 +118,21 @@ const CATALOG_RETRY_INTERVAL: Duration = Duration::from_millis(250);
 /// child session or background job going idle; the grace only covers a wake that follows that
 /// terminal frame after the adapter already saw the parent execution finish.
 const TURN_WAKE_GRACE: Duration = Duration::from_secs(5);
+
+/// Per-turn cap on the assistant text kept to suppress a recovered answer prefix.
+const MAX_STREAMED_TEXT_BYTES: usize = 1024 * 1024;
+
+/// Capacity caps for one turn's subagent bookkeeping.
+const MAX_PENDING_LAUNCHES: usize = 256;
+const MAX_TRACKED_CHILDREN: usize = 128;
+const MAX_RETAINED_FINISHED_CHILDREN: usize = 32;
+const MAX_TRACKED_TOOL_NAMES: usize = 512;
+
+/// How long a completed turn stays available for late replies before it is evicted.
+const COMPLETED_TURN_GRACE: Duration = Duration::from_secs(60);
+
+/// Hard cap on turns tracked per adapter, bounding memory when many turns complete quickly.
+const MAX_TRACKED_TURNS: usize = 64;
 
 /// Base URL and credentials of one OpenCode server.
 struct ServerEndpoint {
@@ -181,6 +220,12 @@ struct ToolResultOutcome {
 
 impl SubagentTracker {
     fn record_tool_name(&mut self, tool_call_id: String, name: String) {
+        if !self.tool_names.contains_key(&tool_call_id)
+            && self.tool_names.len() >= MAX_TRACKED_TOOL_NAMES
+            && let Some(key) = self.tool_names.keys().next().cloned()
+        {
+            self.tool_names.remove(&key);
+        }
         self.tool_names.insert(tool_call_id, name);
     }
 
@@ -228,6 +273,9 @@ impl SubagentTracker {
                 }
                 return;
             }
+        }
+        if self.launches.len() >= MAX_PENDING_LAUNCHES {
+            self.launches.pop_front();
         }
         self.launches.push_back(launch);
     }
@@ -302,6 +350,20 @@ impl SubagentTracker {
             self.remove_launch(tool_call_id);
             self.tool_call_to_child
                 .insert(tool_call_id.clone(), session_id.to_owned());
+        }
+        // A finished child no longer needs an unmatched launch, but completed runs stay briefly
+        // so a follow-up round can reopen the same provider session; keep that set bounded.
+        if !self.children.contains_key(session_id) && self.children.len() >= MAX_TRACKED_CHILDREN {
+            let victim = self
+                .children
+                .iter()
+                .find(|(_, run)| run.completed)
+                .or_else(|| self.children.iter().find(|(_, run)| run.ended))
+                .or_else(|| self.children.iter().next())
+                .map(|(id, _)| id.clone());
+            if let Some(victim) = victim {
+                self.children.remove(&victim);
+            }
         }
         let (tool_finished, background, result_preview) = match pending {
             Some(result) => (
@@ -449,12 +511,31 @@ impl SubagentTracker {
         }
         run.completed = true;
         run.ended = true;
-        Some(FinishedChild {
+        let finished = FinishedChild {
             subagent_id: session_id.to_owned(),
             status,
             result_preview: result_preview.or_else(|| run.result_preview.take()),
             error_code,
-        })
+        };
+        // A finished child no longer needs an unmatched launch or stale tool names; completed runs
+        // remain briefly so a follow-up round can reopen the same provider session, but the number
+        // kept is bounded.
+        let parent_tool_call_id = run.parent_tool_call_id.clone();
+        if let Some(tool_call_id) = parent_tool_call_id {
+            self.launches
+                .retain(|launch| launch.tool_call_id != tool_call_id);
+        }
+        let mut completed: Vec<String> = self
+            .children
+            .iter()
+            .filter(|(_, run)| run.completed)
+            .map(|(id, _)| id.clone())
+            .collect();
+        while completed.len() > MAX_RETAINED_FINISHED_CHILDREN {
+            let victim = completed.remove(0);
+            self.children.remove(&victim);
+        }
+        Some(finished)
     }
 
     /// Applies one launcher tool completion to its child run.
@@ -640,17 +721,41 @@ struct TurnRuntime {
 
 impl TurnRuntime {
     fn record_streamed(&self, text: &str) {
-        self.streamed_text
+        let mut streamed = self
+            .streamed_text
             .lock()
-            .unwrap_or_else(|poison| poison.into_inner())
-            .push_str(text);
+            .unwrap_or_else(|poison| poison.into_inner());
+        let remaining = MAX_STREAMED_TEXT_BYTES.saturating_sub(streamed.len());
+        if remaining == 0 {
+            return;
+        }
+        if text.len() <= remaining {
+            streamed.push_str(text);
+            return;
+        }
+        let mut end = remaining;
+        while end > 0 && !text.is_char_boundary(end) {
+            end -= 1;
+        }
+        streamed.push_str(&text[..end]);
     }
 
+    /// Consumes the streamed prefix once, so the recovered answer compares against it only once.
     fn streamed(&self) -> String {
-        self.streamed_text
+        std::mem::take(
+            &mut *self
+                .streamed_text
+                .lock()
+                .unwrap_or_else(|poison| poison.into_inner()),
+        )
+    }
+
+    /// Releases the streamed prefix once the turn no longer needs it for reconciliation.
+    fn clear_streamed(&self) {
+        *self
+            .streamed_text
             .lock()
-            .unwrap_or_else(|poison| poison.into_inner())
-            .clone()
+            .unwrap_or_else(|poison| poison.into_inner()) = String::new();
     }
 
     fn record_usage(&self, usage: &Option<TurnUsage>) {
@@ -855,26 +960,47 @@ impl TurnRuntime {
     }
 }
 
+/// One tracked turn with its last access for LRU eviction.
+struct TurnEntry {
+    runtime: Arc<TurnRuntime>,
+    last_used: Instant,
+}
+
 /// Live turns of one adapter instance, keyed by Braid turn id.
 #[derive(Default)]
 struct TurnTable {
-    turns: Mutex<HashMap<String, Arc<TurnRuntime>>>,
+    turns: Mutex<HashMap<String, TurnEntry>>,
 }
 
 impl TurnTable {
     fn insert(&self, turn_id: String, runtime: Arc<TurnRuntime>) {
-        self.turns
+        let mut turns = self
+            .turns
             .lock()
-            .unwrap_or_else(|poison| poison.into_inner())
-            .insert(turn_id, runtime);
+            .unwrap_or_else(|poison| poison.into_inner());
+        Self::prune_locked(&mut turns);
+        if turns.len() >= MAX_TRACKED_TURNS {
+            Self::evict_one(&mut turns, Some(turn_id.as_str()));
+        }
+        turns.insert(
+            turn_id,
+            TurnEntry {
+                runtime,
+                last_used: Instant::now(),
+            },
+        );
+        Self::prune_locked(&mut turns);
     }
 
     fn get(&self, turn_id: &str) -> Option<Arc<TurnRuntime>> {
-        self.turns
+        let mut turns = self
+            .turns
             .lock()
-            .unwrap_or_else(|poison| poison.into_inner())
-            .get(turn_id)
-            .cloned()
+            .unwrap_or_else(|poison| poison.into_inner());
+        Self::prune_locked(&mut turns);
+        let entry = turns.get_mut(turn_id)?;
+        entry.last_used = Instant::now();
+        Some(Arc::clone(&entry.runtime))
     }
 
     fn remove(&self, turn_id: &str) -> Option<Arc<TurnRuntime>> {
@@ -882,6 +1008,40 @@ impl TurnTable {
             .lock()
             .unwrap_or_else(|poison| poison.into_inner())
             .remove(turn_id)
+            .map(|entry| entry.runtime)
+    }
+
+    fn clear(&self) {
+        self.turns
+            .lock()
+            .unwrap_or_else(|poison| poison.into_inner())
+            .clear();
+    }
+
+    /// Drops completed turns past their grace window and enforces the hard capacity cap.
+    fn prune_locked(turns: &mut HashMap<String, TurnEntry>) {
+        turns.retain(|_, entry| match entry.runtime.monitor.finished_at() {
+            Some(finished_at) => finished_at.elapsed() < COMPLETED_TURN_GRACE,
+            None => true,
+        });
+        while turns.len() > MAX_TRACKED_TURNS {
+            if !Self::evict_one(turns, None) {
+                break;
+            }
+        }
+    }
+
+    /// Evicts one entry, preferring completed turns and then the least recently used one.
+    fn evict_one(turns: &mut HashMap<String, TurnEntry>, keep: Option<&str>) -> bool {
+        let victim = turns
+            .iter()
+            .filter(|(id, _)| Some(id.as_str()) != keep)
+            .min_by_key(|(_, entry)| {
+                let finished = entry.runtime.monitor.is_finished();
+                (!finished, entry.last_used)
+            })
+            .map(|(id, _)| id.clone());
+        victim.is_some_and(|id| turns.remove(&id).is_some())
     }
 
     /// Whether every tracked turn has finished and exhausted its idle budget.
@@ -892,7 +1052,7 @@ impl TurnTable {
             .lock()
             .unwrap_or_else(|poison| poison.into_inner())
             .values()
-            .all(|runtime| runtime.monitor.idle_wait(idle) == Some(Duration::ZERO))
+            .all(|entry| entry.runtime.monitor.idle_wait(idle) == Some(Duration::ZERO))
     }
 
     /// Removes and returns the turns bound to one provider session.
@@ -903,11 +1063,11 @@ impl TurnTable {
             .unwrap_or_else(|poison| poison.into_inner());
         let ids: Vec<String> = turns
             .iter()
-            .filter(|(_, runtime)| runtime.session.as_deref() == Some(session))
+            .filter(|(_, entry)| entry.runtime.session.as_deref() == Some(session))
             .map(|(turn_id, _)| turn_id.clone())
             .collect();
         ids.into_iter()
-            .filter_map(|turn_id| turns.remove(&turn_id))
+            .filter_map(|turn_id| turns.remove(&turn_id).map(|entry| entry.runtime))
             .collect()
     }
 }
@@ -923,7 +1083,7 @@ pub struct OpenCodeAdapter {
     turns: Arc<TurnTable>,
     /// Sessions whose previous turn received an interrupt whose asynchronous terminal frame may
     /// still arrive after the next turn subscribes to the shared event stream.
-    pending_interrupts: Mutex<HashSet<String>>,
+    pending_interrupts: Arc<Mutex<HashSet<String>>>,
     /// Idle budget after which a managed server with no active turn is reaped.
     idle_reap: Duration,
     /// Time a managed server was last spawned or reused, so a fresh sink is never reaped at once.
@@ -960,7 +1120,7 @@ impl OpenCodeAdapter {
             managed: AsyncMutex::new(None),
             watchdog: WatchdogTimeouts::default(),
             turns: Arc::new(TurnTable::default()),
-            pending_interrupts: Mutex::new(HashSet::new()),
+            pending_interrupts: Arc::new(Mutex::new(HashSet::new())),
             idle_reap: process::DEFAULT_IDLE_REAP,
             last_used: Mutex::new(Instant::now()),
             extension_home: braid_core::storage::default_home_directory(),
@@ -1531,56 +1691,56 @@ impl OpenCodeAdapter {
         }
         catalog
     }
+}
 
-    /// Posts one best-effort session interrupt with a short timeout.
-    ///
-    /// A 404/409 means the session already finished or is gone, which is idempotent for a cancel;
-    /// any other transport or status failure is logged and never blocks the rest of the cancel.
-    async fn interrupt_session_best_effort(
-        &self,
-        endpoint: &Arc<ServerEndpoint>,
-        session_id: &str,
-        context: &str,
-    ) -> Option<Value> {
-        let path = format!("/api/session/{session_id}/interrupt");
-        let outcome = tokio::time::timeout(INTERRUPT_TIMEOUT, async {
-            let response = self
-                .request(endpoint, reqwest::Method::POST, &path)
-                .send()
-                .await?;
-            let status = response.status();
-            let text = response.text().await.unwrap_or_default();
-            Ok::<_, reqwest::Error>((status, text))
-        })
-        .await;
-        let (status, text) = match outcome {
-            Ok(Ok(result)) => result,
-            Ok(Err(error)) => {
-                tracing::warn!(%session_id, context, %error, "opencode interrupt failed");
-                return None;
-            }
-            Err(_) => {
-                tracing::warn!(%session_id, context, "opencode interrupt timed out");
-                return None;
-            }
-        };
-        if status == reqwest::StatusCode::NOT_FOUND || status == reqwest::StatusCode::CONFLICT {
-            tracing::debug!(%session_id, context, %status, "opencode session already settled");
+/// Posts one best-effort session interrupt with a short timeout.
+///
+/// A 404/409 means the session already finished or is gone, which is idempotent for a cancel; any
+/// other transport or status failure is logged and never blocks the rest of the caller. It is a
+/// free function so the turn watchdog can stop a timed-out execution without holding the adapter.
+async fn interrupt_session_best_effort(
+    client: &reqwest::Client,
+    endpoint: &ServerEndpoint,
+    session_id: &str,
+    context: &str,
+) -> Option<Value> {
+    let path = format!("/api/session/{session_id}/interrupt");
+    let outcome = tokio::time::timeout(INTERRUPT_TIMEOUT, async {
+        let response = authorized(client, endpoint, reqwest::Method::POST, &path)
+            .send()
+            .await?;
+        let status = response.status();
+        let text = response.text().await.unwrap_or_default();
+        Ok::<_, reqwest::Error>((status, text))
+    })
+    .await;
+    let (status, text) = match outcome {
+        Ok(Ok(result)) => result,
+        Ok(Err(error)) => {
+            tracing::warn!(%session_id, context, %error, "opencode interrupt failed");
             return None;
         }
-        if !status.is_success() {
-            tracing::warn!(%session_id, context, %status, "opencode interrupt was refused");
+        Err(_) => {
+            tracing::warn!(%session_id, context, "opencode interrupt timed out");
             return None;
         }
-        if text.trim().is_empty() {
-            return Some(Value::Null);
-        }
-        match serde_json::from_str(&text) {
-            Ok(value) => Some(value),
-            Err(error) => {
-                tracing::warn!(%session_id, context, %error, "opencode interrupt answered non-JSON");
-                None
-            }
+    };
+    if status == reqwest::StatusCode::NOT_FOUND || status == reqwest::StatusCode::CONFLICT {
+        tracing::debug!(%session_id, context, %status, "opencode session already settled");
+        return None;
+    }
+    if !status.is_success() {
+        tracing::warn!(%session_id, context, %status, "opencode interrupt was refused");
+        return None;
+    }
+    if text.trim().is_empty() {
+        return Some(Value::Null);
+    }
+    match serde_json::from_str(&text) {
+        Ok(value) => Some(value),
+        Err(error) => {
+            tracing::warn!(%session_id, context, %error, "opencode interrupt answered non-JSON");
+            None
         }
     }
 }
@@ -1794,7 +1954,12 @@ impl ProviderAdapter for OpenCodeAdapter {
             .abort
             .lock()
             .unwrap_or_else(|poison| poison.into_inner()) = Some(handle.abort_handle());
-        spawn_turn_watchdog(runtime.clone(), self.watchdog, tx);
+        spawn_turn_watchdog(
+            runtime.clone(),
+            self.watchdog,
+            tx,
+            Arc::clone(&self.pending_interrupts),
+        );
 
         Ok(TurnHandle {
             thread_id: ctx.thread_id,
@@ -1841,9 +2006,9 @@ impl ProviderAdapter for OpenCodeAdapter {
             return Ok(());
         };
         let endpoint = Arc::clone(&runtime.endpoint);
-        if let Some(response) = self
-            .interrupt_session_best_effort(&endpoint, &session, "parent interrupt")
-            .await
+        if let Some(response) =
+            interrupt_session_best_effort(&self.client, &endpoint, &session, "parent interrupt")
+                .await
             && protocol::interrupt_acknowledged(&response)
         {
             self.mark_pending_interrupt(&session);
@@ -1854,8 +2019,13 @@ impl ProviderAdapter for OpenCodeAdapter {
             let interrupts = child_ids.iter().map(|child| {
                 let endpoint = Arc::clone(&endpoint);
                 async move {
-                    self.interrupt_session_best_effort(&endpoint, child, "child interrupt")
-                        .await;
+                    interrupt_session_best_effort(
+                        &self.client,
+                        &endpoint,
+                        child,
+                        "child interrupt",
+                    )
+                    .await;
                 }
             });
             futures_util::future::join_all(interrupts).await;
@@ -1914,6 +2084,50 @@ impl ProviderAdapter for OpenCodeAdapter {
         )
         .await?;
         Ok(())
+    }
+
+    /// Only a provider-native background job has a per-task stop in OpenCode.
+    ///
+    /// The job id is the task id, so a tool-derived task — even one reported through the same job
+    /// stream — has no endpoint of its own and keeps the stop affordance hidden.
+    fn can_cancel_background_task(&self, task: &BackgroundTaskSummary) -> bool {
+        task.status == BackgroundTaskStatus::Running
+            && task.source == BackgroundTaskSource::ProviderJob
+    }
+
+    async fn cancel_background_task(
+        &self,
+        handle: &TurnHandle,
+        task_id: &str,
+    ) -> Result<(), AdapterError> {
+        let runtime = self
+            .turns
+            .get(&handle.turn_id)
+            .ok_or_else(|| AdapterError::Internal(format!("unknown turn {}", handle.turn_id)))?;
+        let path = format!(
+            "/api/experimental/job/{}/cancel",
+            encode_path_segment(task_id)
+        );
+        // The provider owns the job's final state and publishes an `experimental.job.updated`
+        // frame after accepting this request, so a success only reports that the cancel was
+        // accepted and never waits for that frame.
+        let cancelled = tokio::time::timeout(
+            JOB_CANCEL_TIMEOUT,
+            self.call(
+                &runtime.endpoint,
+                reqwest::Method::POST,
+                &path,
+                None,
+                "cancel background job",
+            ),
+        )
+        .await;
+        match cancelled {
+            Ok(result) => result.map(|_| ()),
+            Err(_) => Err(AdapterError::Io(format!(
+                "opencode cancel background job {task_id} timed out"
+            ))),
+        }
     }
 
     async fn respond_approval(
@@ -2066,6 +2280,8 @@ impl ProviderAdapter for OpenCodeAdapter {
         }
         if let Some(server) = managed.take() {
             server.process.terminate().await;
+            // The server is gone, so no late reply can resolve against its sessions.
+            self.turns.clear();
         }
     }
 }
@@ -2225,14 +2441,15 @@ async fn ingest(
     let Ok(frame) = serde_json::from_str::<Value>(payload) else {
         return false;
     };
-    runtime.monitor.touch();
-    // The shared event stream also carries other Braid turns of the same server, so only this
-    // turn's own parent, child and child-announcement frames reset its quiet window.
+    // The shared event stream also carries other Braid turns and unrelated clients of the same
+    // server, so only this turn's own parent, child and child-announcement frames reset its quiet
+    // window: a foreign frame proves the server is alive, never that this turn is.
     let owner = protocol::frame_session(&frame);
     if owner == Some(session_id)
         || owner.is_some_and(|owner| runtime.subagents(|tracker| tracker.is_child(owner)))
         || protocol::child_session(&frame, session_id).is_some()
     {
+        runtime.monitor.touch();
         runtime.touch_own();
     }
     match gate {
@@ -2247,10 +2464,13 @@ async fn ingest(
                 flush_subagent_text(text, tx).await;
                 finish_open_children(runtime, SubagentStatus::Failed, tx).await;
                 runtime.monitor.finish();
+                runtime.clear_streamed();
                 let _ = tx
                     .send(NormalizedAgentEvent::TurnFailed {
                         error_code: "execution_interrupted".to_owned(),
-                        message: "opencode prompt was cancelled before delivery".to_owned(),
+                        message: sanitize_provider_message(
+                            "opencode prompt was cancelled before delivery",
+                        ),
                     })
                     .await;
                 return true;
@@ -2464,6 +2684,7 @@ async fn ingest(
             flush_subagent_text(text, tx).await;
             finish_open_children(runtime, SubagentStatus::Failed, tx).await;
             runtime.monitor.finish();
+            runtime.clear_streamed();
             true
         }
         _ => false,
@@ -2614,6 +2835,7 @@ async fn publish_turn_completed(
 ) {
     finish_open_children(runtime, SubagentStatus::Completed, tx).await;
     runtime.monitor.finish();
+    runtime.clear_streamed();
     publish_session_title(&runtime.client, &runtime.endpoint, session_id, tx).await;
     let _ = tx
         .send(NormalizedAgentEvent::TurnCompleted {
@@ -2679,11 +2901,14 @@ fn silence_failure(
 /// Fails a turn whose stream stayed silent past the current stage's budget.
 ///
 /// Only this turn is failed: its reader is aborted and the shared server keeps serving sibling and
-/// later turns, which is why no process is terminated here.
+/// later turns, which is why no process is terminated here. The provider execution itself is
+/// interrupted, because a session left running after a timed-out turn ignores every later prompt
+/// and turns each of them into another timeout.
 fn spawn_turn_watchdog(
     runtime: Arc<TurnRuntime>,
     timeouts: WatchdogTimeouts,
     tx: mpsc::Sender<NormalizedAgentEvent>,
+    pending_interrupts: Arc<Mutex<HashSet<String>>>,
 ) {
     tokio::spawn(async move {
         let shortest = timeouts
@@ -2711,11 +2936,15 @@ fn spawn_turn_watchdog(
                 return;
             }
             monitor.finish();
+            runtime.clear_streamed();
             let error_code = stage.timeout_error_code().to_owned();
             let _ = tx
                 .send(NormalizedAgentEvent::TurnFailed {
                     error_code,
-                    message: format!("opencode produced no output for {} ms", limit.as_millis()),
+                    message: sanitize_provider_message(&format!(
+                        "opencode produced no output for {} ms",
+                        limit.as_millis()
+                    )),
                 })
                 .await;
             if let Some(abort) = runtime
@@ -2725,6 +2954,23 @@ fn spawn_turn_watchdog(
                 .take()
             {
                 abort.abort();
+            }
+            if let Some(session) = runtime.session.clone()
+                && let Some(response) = interrupt_session_best_effort(
+                    &runtime.client,
+                    &runtime.endpoint,
+                    &session,
+                    "watchdog interrupt",
+                )
+                .await
+                && protocol::interrupt_acknowledged(&response)
+            {
+                // The interrupt's own trailing frame may reach the next turn's stream, so the
+                // session is remembered exactly as an operator cancel remembers it.
+                pending_interrupts
+                    .lock()
+                    .unwrap_or_else(|poison| poison.into_inner())
+                    .insert(session);
             }
             return;
         }
@@ -2769,6 +3015,7 @@ async fn reconcile(
             .await;
     }
     runtime.monitor.finish();
+    runtime.clear_streamed();
     // The provider may generate its title just after the turn stream closes, so the session is
     // read again here before the turn completes.
     publish_session_title(client, endpoint, session_id, tx).await;
@@ -2833,8 +3080,8 @@ async fn ensure_success(
         return Ok(response);
     }
     if status == reqwest::StatusCode::UNAUTHORIZED {
-        return Err(AdapterError::AuthRequired(format!(
-            "opencode {context} rejected the server password"
+        return Err(AdapterError::AuthRequired(sanitize_provider_message(
+            &format!("opencode {context} rejected the server password"),
         )));
     }
     let detail: String = response
@@ -2844,9 +3091,9 @@ async fn ensure_success(
         .chars()
         .take(200)
         .collect();
-    Err(AdapterError::Protocol(format!(
+    Err(AdapterError::Protocol(sanitize_provider_message(&format!(
         "opencode {context} failed with {status}: {detail}"
-    )))
+    ))))
 }
 
 /// The neutral descriptor offered when the server catalog cannot be read.
@@ -2860,6 +3107,22 @@ fn fallback_model() -> ModelDescriptor {
         reasoning_efforts: vec!["low".to_owned(), "medium".to_owned(), "high".to_owned()],
         default_reasoning_effort: Some("medium".to_owned()),
     }
+}
+
+/// Percent-encodes one provider-supplied identifier for use as a single URL path segment.
+///
+/// Only the unreserved set stays literal, so an id carrying a separator or reserved character can
+/// never change the shape of the request path.
+fn encode_path_segment(segment: &str) -> String {
+    let mut encoded = String::with_capacity(segment.len());
+    for byte in segment.as_bytes() {
+        if byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'.' | b'_' | b'~') {
+            encoded.push(*byte as char);
+        } else {
+            encoded.push_str(&format!("%{byte:02X}"));
+        }
+    }
+    encoded
 }
 
 /// Resolves the provider session a reply belongs to, preferring the live turn's own session.
@@ -2895,6 +3158,110 @@ mod tests {
         );
     }
 
+    fn test_runtime() -> Arc<TurnRuntime> {
+        Arc::new(TurnRuntime {
+            endpoint: Arc::new(ServerEndpoint {
+                base_url: "http://127.0.0.1".to_owned(),
+                password: None,
+            }),
+            session: Some("session".to_owned()),
+            monitor: Arc::new(ActivityMonitor::new()),
+            streamed_text: Mutex::new(String::new()),
+            last_usage: Mutex::new(None),
+            form_fields: Mutex::new(HashMap::new()),
+            subagents: Mutex::new(SubagentTracker::default()),
+            jobs: Mutex::new(HashSet::new()),
+            approval_sessions: Mutex::new(HashMap::new()),
+            abort: Mutex::new(None),
+            client: reqwest::Client::new(),
+            parent_idle: AtomicBool::new(false),
+            wake_generation: AtomicU64::new(0),
+            wake_grace: Mutex::new(None),
+            completion_claimed: AtomicBool::new(false),
+            last_own_frame: Mutex::new(Instant::now()),
+        })
+    }
+
+    #[test]
+    fn streamed_text_is_bounded_and_consumed_once() {
+        let runtime = test_runtime();
+        let chunk = "é".repeat(MAX_STREAMED_TEXT_BYTES);
+        runtime.record_streamed(&chunk);
+        runtime.record_streamed("trailing");
+        let streamed = runtime.streamed();
+        assert!(streamed.len() <= MAX_STREAMED_TEXT_BYTES);
+        assert!(!streamed.is_empty());
+        assert!(
+            runtime.streamed().is_empty(),
+            "the streamed prefix is cleared once consumed by reconciliation"
+        );
+
+        runtime.record_streamed("more");
+        runtime.clear_streamed();
+        assert!(runtime.streamed().is_empty());
+    }
+
+    #[test]
+    fn subagent_tracker_caps_its_collections_and_prunes_finished_children() {
+        let mut tracker = SubagentTracker::default();
+        for index in 0..(MAX_TRACKED_TOOL_NAMES * 3) {
+            tracker.record_tool_name(format!("tool-{index}"), "task".to_owned());
+        }
+        assert!(tracker.tool_names.len() <= MAX_TRACKED_TOOL_NAMES);
+
+        for index in 0..(MAX_PENDING_LAUNCHES * 3) {
+            tracker.record_launch(protocol::PendingLaunch {
+                tool_call_id: format!("call-{index}"),
+                title: "task".to_owned(),
+                prompt: "prompt".to_owned(),
+            });
+        }
+        assert_eq!(tracker.launches.len(), MAX_PENDING_LAUNCHES);
+
+        for index in 0..(MAX_TRACKED_CHILDREN * 3) {
+            tracker.start_child(&format!("child-{index}"), "child");
+        }
+        assert!(tracker.children.len() <= MAX_TRACKED_CHILDREN);
+
+        let mut finished = SubagentTracker::default();
+        for index in 0..200 {
+            let session = format!("finished-{index}");
+            finished.start_child(&session, "child");
+            assert!(
+                finished
+                    .finish(&session, SubagentStatus::Completed, None, None)
+                    .is_some()
+            );
+            assert!(finished.children.len() <= MAX_RETAINED_FINISHED_CHILDREN);
+        }
+    }
+
+    #[test]
+    fn turn_table_evicts_completed_turns_past_capacity() {
+        let table = TurnTable::default();
+        for index in 0..200 {
+            let runtime = test_runtime();
+            runtime.monitor.finish();
+            table.insert(format!("turn-{index}"), runtime);
+        }
+        let len = table
+            .turns
+            .lock()
+            .unwrap_or_else(|poison| poison.into_inner())
+            .len();
+        assert!(len <= MAX_TRACKED_TURNS);
+        assert!(table.get("turn-0").is_none());
+        assert!(table.get("turn-199").is_some());
+
+        table.clear();
+        let len = table
+            .turns
+            .lock()
+            .unwrap_or_else(|poison| poison.into_inner())
+            .len();
+        assert_eq!(len, 0);
+    }
+
     #[test]
     fn a_stage_without_a_budget_never_expires() {
         let timeouts = WatchdogTimeouts::default();
@@ -2913,5 +3280,19 @@ mod tests {
             ),
             None
         );
+    }
+
+    #[test]
+    fn provider_messages_are_redacted_and_bounded() {
+        let token = "0123456789abcdef".repeat(4);
+        let message = format!("server rejected api_key={token}");
+        let sanitized = sanitize_provider_message(&message);
+        assert!(!sanitized.contains(&token), "{sanitized}");
+        assert!(sanitized.contains("[redacted]"), "{sanitized}");
+
+        let long = "é".repeat(MAX_PROVIDER_MESSAGE_BYTES);
+        let bounded = sanitize_provider_message(&long);
+        assert!(bounded.len() <= MAX_PROVIDER_MESSAGE_BYTES);
+        assert!(!bounded.is_empty());
     }
 }

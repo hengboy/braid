@@ -491,7 +491,7 @@ describe("multi-host and phase 3 workbench", () => {
     );
 
     fireEvent.click(await screen.findByRole("button", { name: /settings/i }));
-    const settingsDialog = screen.getByRole("dialog");
+    const settingsDialog = await screen.findByRole("dialog");
     expect(
       within(settingsDialog).getByRole("heading", { name: "Devices" }),
     ).toBeInTheDocument();
@@ -3211,6 +3211,7 @@ describe("Step 8 arrangement on the active host", () => {
       background_tasks: [],
       activities: [],
       replay_truncated: false,
+      turns_truncated: false,
       committed_seq: 1,
       hot: null,
     });

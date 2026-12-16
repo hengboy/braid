@@ -18,7 +18,7 @@ use tokio::sync::{Mutex as AsyncMutex, broadcast};
 
 use crate::error::CoreError;
 use crate::runtime::hot_buffer::ActiveTurnBuffer;
-use crate::storage::{APPROVAL_COLUMNS, Storage, approval_from_row};
+use crate::storage::{APPROVAL_COLUMNS, Storage, ThreadSubscriptionSnapshot, approval_from_row};
 
 /// Broadcast capacity used by [`EventBus::new`].
 ///
@@ -49,6 +49,13 @@ pub trait StreamSnapshotReader: Send + Sync {
 
     /// Approvals of a thread that are still waiting for a decision.
     async fn list_pending_approvals(&self, thread_id: &str) -> Result<Vec<Approval>, CoreError>;
+
+    /// Retention floor below which committed events may have been pruned.
+    ///
+    /// Readers that do not persist an event log keep the default `0`, meaning no gap is possible.
+    async fn min_retained_seq(&self) -> Result<i64, CoreError> {
+        Ok(0)
+    }
 }
 
 /// Event types a bounded web subscription skips when it replays from the start of a thread.
@@ -328,6 +335,7 @@ impl EventBus {
         let replay = storage
             .events_after(&thread_stream_id(thread_id), last_seq, committed_seq)
             .await?;
+        let replay_truncated = last_seq > 0 && last_seq < storage.min_retained_seq().await?;
         Ok(Subscription {
             thread_id: thread_id.to_owned(),
             rx,
@@ -335,7 +343,7 @@ impl EventBus {
             hot,
             approvals,
             replay,
-            replay_truncated: false,
+            replay_truncated,
         })
     }
 
@@ -378,6 +386,72 @@ impl EventBus {
             replay,
             replay_truncated,
         })
+    }
+
+    /// Open a bounded subscription and its durable snapshot inside one read transaction.
+    ///
+    /// The live receiver attaches before the read-only transaction starts, preserving the
+    /// attach-before-read order; the transaction then reads the thread header, paged turns,
+    /// queued turns, approvals, action approvals, attachments, subagents, background tasks,
+    /// activities, committed watermark and bounded replay from one consistent WAL snapshot. The hot
+    /// buffer and in-memory approval mirror are consulted afterwards in the same order as
+    /// [`EventBus::open_subscription_bounded`], and the snapshot's replay is moved into the
+    /// subscription so the caller receives both without copying event payloads.
+    pub async fn open_subscription_bounded_snapshot(
+        &self,
+        storage: &Storage,
+        thread_id: &str,
+        last_seq: i64,
+        max_replay: usize,
+        skip_streaming_noise: bool,
+        turn_limit: Option<u32>,
+    ) -> Result<(Subscription, ThreadSubscriptionSnapshot), CoreError> {
+        let exclude: &[&str] = if skip_streaming_noise {
+            STREAMING_NOISE_EVENT_TYPES
+        } else {
+            &[]
+        };
+        let rx = self.subscribe_raw();
+        let mut snapshot = storage
+            .read_thread_subscription_snapshot(thread_id, turn_limit, last_seq, max_replay, exclude)
+            .await?;
+        let buffer = self.state().buffers.get(thread_id).cloned();
+        let hot_guard = match &buffer {
+            Some(buffer) => Some(buffer.lock().await),
+            None => None,
+        };
+        let replay_truncated = snapshot.replay_truncated;
+        let (hot, approvals) = {
+            let mut state = self.state();
+            let known = state.committed.get(thread_id).copied().unwrap_or_default();
+            if snapshot.committed_seq > known {
+                state
+                    .committed
+                    .insert(thread_id.to_owned(), snapshot.committed_seq);
+            }
+            let hot = hot_guard.as_ref().map(|guard| guard.snapshot());
+            let approvals = state
+                .pending_approvals
+                .get(thread_id)
+                .cloned()
+                .unwrap_or_default();
+            (hot, approvals)
+        };
+        drop(hot_guard);
+        let replay = std::mem::take(&mut snapshot.replay);
+        let subscription = Subscription {
+            thread_id: thread_id.to_owned(),
+            rx,
+            // The receiver attached before the snapshot transaction started, so any frame committed
+            // after the snapshot's read view is still queued and delivered live. Bounding delivery
+            // by the snapshot watermark keeps `replay` and the live filter exact for the same view.
+            committed_seq: snapshot.committed_seq,
+            hot,
+            approvals,
+            replay,
+            replay_truncated,
+        };
+        Ok((subscription, snapshot))
     }
 
     /// Attach a live receiver and read the watermark, hot snapshot and pending approvals as one

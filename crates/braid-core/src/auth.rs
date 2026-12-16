@@ -181,11 +181,18 @@ impl TokenService {
             None => true,
         };
         if refresh_due {
-            sqlx::query("UPDATE auth_tokens SET last_used_at = ? WHERE token_id = ?")
+            let update = sqlx::query("UPDATE auth_tokens SET last_used_at = ? WHERE token_id = ?")
                 .bind(now)
                 .bind(&token_id)
                 .execute(self.storage.write_pool())
-                .await?;
+                .await;
+            if let Err(error) = update {
+                tracing::warn!(
+                    token_id = %token_id,
+                    error = %error,
+                    "failed to refresh device token last_used_at"
+                );
+            }
         }
 
         Ok(Some(AuthContext {

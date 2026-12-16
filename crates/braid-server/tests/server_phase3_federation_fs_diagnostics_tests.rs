@@ -235,6 +235,7 @@ async fn new_rig(host_kind: HostKind, roots: Vec<PathBuf>, data_dir: Option<Path
         },
         ServerCollaborators {
             host_registry: Some(registry.clone()),
+            pairing_redemption_timeout: Duration::from_millis(100),
             allowed_project_roots: roots,
             data_dir: data_dir.clone(),
             supports_sdk_bridge: true,
@@ -2785,4 +2786,239 @@ async fn archived_threads_route_lists_archives_and_excludes_them_from_normal_lis
             .all(|t| t["thread_id"] != json!(rig.thread_id)),
         "recent thread listing must exclude archived threads"
     );
+}
+
+// WP-7: a huge directory listing is capped instead of returning every entry.
+#[tokio::test]
+async fn fs_list_caps_large_directory_entries() {
+    let root = TempDir::new().expect("project root");
+    for index in 0..1050 {
+        std::fs::write(root.path().join(format!("file-{index:04}.txt")), b"x")
+            .expect("write fixture file");
+    }
+    let r = new_rig(
+        HostKind::RemoteHeadless,
+        vec![root.path().to_path_buf()],
+        None,
+    )
+    .await;
+    let router = build_router(r.state.clone());
+    let listed = http(
+        router,
+        with_bearer(request("GET", "/api/fs/list"), MEMORY_TOKEN),
+    )
+    .await;
+    assert_eq!(listed.status(), StatusCode::OK);
+    let listed: FsListResponse = serde_json::from_value(body_json(listed).await).expect("fs list");
+    assert_eq!(
+        listed.entries.len(),
+        1000,
+        "a directory listing must be capped at 1000 entries"
+    );
+    assert_eq!(listed.entries[0].name, "file-0000.txt");
+}
+
+// WP-7: one token hammering fs/list hits the per-token bucket and answers 429.
+#[tokio::test]
+async fn fs_list_rate_limits_a_hammering_token() {
+    let root = TempDir::new().expect("project root");
+    let r = new_rig(
+        HostKind::RemoteHeadless,
+        vec![root.path().to_path_buf()],
+        None,
+    )
+    .await;
+    let router = build_router(r.state.clone());
+    let mut limited_body = None;
+    for _ in 0..64 {
+        let response = http(
+            router.clone(),
+            with_bearer(request("GET", "/api/fs/list"), MEMORY_TOKEN),
+        )
+        .await;
+        if response.status() == StatusCode::TOO_MANY_REQUESTS {
+            limited_body = Some(body_json(response).await);
+            break;
+        }
+        assert_eq!(response.status(), StatusCode::OK);
+    }
+    let body = limited_body.expect("hammering fs/list must eventually return 429");
+    assert_eq!(body["code"], json!("rate_limited"), "{body}");
+}
+
+struct CspTestAssets;
+
+impl braid_server::StaticAssets for CspTestAssets {
+    fn get(&self, path: &str) -> Option<(&'static [u8], &'static str)> {
+        match path {
+            "index.html" => Some((
+                b"<!doctype html><title>braid csp</title>",
+                "text/html; charset=utf-8",
+            )),
+            _ => None,
+        }
+    }
+}
+
+fn assert_strict_csp(headers: &Response<Body>, label: &str) {
+    let csp = headers
+        .headers()
+        .get("content-security-policy")
+        .and_then(|value| value.to_str().ok())
+        .unwrap_or_default();
+    assert!(
+        csp.contains("default-src 'self'"),
+        "{label}: missing default-src: {csp}"
+    );
+    assert!(
+        csp.contains("object-src 'none'"),
+        "{label}: missing object-src: {csp}"
+    );
+    assert!(
+        csp.contains("frame-ancestors 'none'"),
+        "{label}: missing frame-ancestors: {csp}"
+    );
+    assert!(
+        csp.contains("connect-src 'self'"),
+        "{label}: missing same-origin connect-src: {csp}"
+    );
+    assert!(
+        csp.contains("https://peer.example:8443") && csp.contains("wss://peer.example:8443"),
+        "{label}: enabled peer origins must be allowed: {csp}"
+    );
+    assert!(
+        !csp.contains("http: https: ws: wss:"),
+        "{label}: CSP must not open connect-src to every origin: {csp}"
+    );
+    assert!(
+        !csp.contains("disabled.example"),
+        "{label}: a disabled peer must not be allowed: {csp}"
+    );
+}
+
+// WP-7: hosted SPA HTML (web_dist and embedded) carries a strict CSP built from enabled peers.
+#[tokio::test]
+async fn static_html_responses_carry_strict_csp_with_registered_peer_origins() {
+    let r = new_rig(HostKind::RemoteHeadless, Vec::new(), None).await;
+    r.registry
+        .create(NewRemoteHost {
+            display_name: "Enabled peer".to_owned(),
+            base_url: "https://peer.example:8443/api".to_owned(),
+            token: "a".repeat(64),
+            token_id: None,
+        })
+        .await
+        .expect("enabled peer");
+    r.registry
+        .create(NewRemoteHost {
+            display_name: "Disabled peer".to_owned(),
+            base_url: "http://disabled.example:9000".to_owned(),
+            token: "b".repeat(64),
+            token_id: Some("disabled-token".to_owned()),
+        })
+        .await
+        .expect("disabled peer");
+    let disabled = r
+        .registry
+        .list()
+        .await
+        .expect("list hosts")
+        .into_iter()
+        .find(|host| host.display_name == "Disabled peer")
+        .expect("disabled peer row");
+    r.registry
+        .update(
+            &disabled.host_id,
+            braid_core::host_registry::RemoteHostUpdate {
+                enabled: Some(false),
+                ..Default::default()
+            },
+        )
+        .await
+        .expect("disable peer");
+
+    let dist = TempDir::new().expect("dist dir");
+    std::fs::create_dir_all(dist.path().join("assets")).expect("assets dir");
+    std::fs::write(
+        dist.path().join("index.html"),
+        "<!doctype html><title>web dist</title>",
+    )
+    .expect("index");
+    std::fs::write(dist.path().join("assets/app.js"), "console.log('braid');").expect("asset");
+
+    let web_config = ServerConfig {
+        web_dist: Some(dist.path().to_path_buf()),
+        ..r.state.config.clone()
+    };
+    let web_state = ServerState::with_collaborators(
+        r.storage.clone(),
+        r.tokens.clone(),
+        r.pairing.clone(),
+        BlobStore::new(r.dir.path().join("blobs")),
+        r.runtime.clone(),
+        r.providers.clone(),
+        r.identity.clone(),
+        web_config,
+        ServerCollaborators {
+            host_registry: Some(r.registry.clone()),
+            data_dir: r.data_dir.clone(),
+            ..Default::default()
+        },
+    );
+    let router = build_router(web_state);
+    for path in ["/", "/projects/demo"] {
+        let response = http(router.clone(), request("GET", path)).await;
+        assert_eq!(response.status(), StatusCode::OK, "{path}");
+        assert_strict_csp(&response, path);
+    }
+    let asset = http(router, request("GET", "/assets/app.js")).await;
+    assert_eq!(asset.status(), StatusCode::OK);
+
+    let embedded_config = ServerConfig {
+        web_dist: None,
+        ..r.state.config.clone()
+    };
+    let embedded_state = ServerState::with_collaborators(
+        r.storage.clone(),
+        r.tokens.clone(),
+        r.pairing.clone(),
+        BlobStore::new(r.dir.path().join("blobs")),
+        r.runtime.clone(),
+        r.providers.clone(),
+        r.identity.clone(),
+        embedded_config,
+        ServerCollaborators {
+            host_registry: Some(r.registry.clone()),
+            data_dir: r.data_dir.clone(),
+            embedded_web: Some(Arc::new(CspTestAssets)),
+            ..Default::default()
+        },
+    );
+    let embedded_router = build_router(embedded_state);
+    let embedded = http(embedded_router, request("GET", "/")).await;
+    assert_eq!(embedded.status(), StatusCode::OK);
+    assert_strict_csp(&embedded, "embedded index");
+}
+
+// WP-7: commit-message drafting is token-bucket limited per token even before project lookup.
+#[tokio::test]
+async fn commit_message_rate_limits_a_hammering_token() {
+    let r = new_rig(HostKind::RemoteHeadless, Vec::new(), None).await;
+    let router = build_router(r.state.clone());
+    let path = "/api/projects/missing/commit-message";
+    let mut limited_body = None;
+    for _ in 0..16 {
+        let response = http(
+            router.clone(),
+            with_bearer(json_request("POST", path, json!({})), MEMORY_TOKEN),
+        )
+        .await;
+        if response.status() == StatusCode::TOO_MANY_REQUESTS {
+            limited_body = Some(body_json(response).await);
+            break;
+        }
+        assert_eq!(response.status(), StatusCode::NOT_FOUND);
+    }
+    let body = limited_body.expect("hammering commit-message must eventually return 429");
+    assert_eq!(body["code"], json!("rate_limited"), "{body}");
 }

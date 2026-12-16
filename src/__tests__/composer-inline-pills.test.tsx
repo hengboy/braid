@@ -180,6 +180,20 @@ describe("ComposerInput inline pills", () => {
     expect(currentValue()).toBe("hello\nworld");
   });
 
+  it("keeps a pasted trailing newline as an empty last line for the next keystroke", async () => {
+    const user = userEvent.setup();
+    render(<Harness />);
+    const field = messageField();
+
+    await user.click(field);
+    await user.paste("line one\n");
+    expect(field.querySelector("[data-composer-placeholder]")).not.toBeNull();
+
+    await user.keyboard("next");
+
+    expect(currentValue()).toBe("line one\nnext");
+  });
+
   it("forwards clipboard files to the paste handler instead of text", () => {
     const onPasteFiles = vi.fn();
     const file = new File(["image"], "shot.png", { type: "image/png" });

@@ -28,6 +28,7 @@ const GH_TIMEOUT: Duration = Duration::from_secs(10);
 /// GitHub CLI implementation of the bounded project forge read port.
 pub struct GitForgeReadService {
     gh_executable: PathBuf,
+    timeout: Duration,
 }
 
 impl GitForgeReadService {
@@ -35,6 +36,7 @@ impl GitForgeReadService {
     pub fn new() -> Self {
         Self {
             gh_executable: PathBuf::from("gh"),
+            timeout: GH_TIMEOUT,
         }
     }
 
@@ -43,7 +45,16 @@ impl GitForgeReadService {
     /// A host injects an explicit path when its client lives outside `PATH`, and a test injects a
     /// script to keep the forge interaction deterministic.
     pub fn with_gh_executable(gh_executable: PathBuf) -> Self {
-        Self { gh_executable }
+        Self {
+            gh_executable,
+            timeout: GH_TIMEOUT,
+        }
+    }
+
+    /// Build with an explicit per-invocation timeout instead of [`GH_TIMEOUT`].
+    pub fn with_timeout(mut self, timeout: Duration) -> Self {
+        self.timeout = timeout;
+        self
     }
 }
 
@@ -60,13 +71,19 @@ impl ForgeReadPort for GitForgeReadService {
         request: ForgeReadRequest,
     ) -> Result<Vec<PullRequestSummary>, PortError> {
         let gh = self.gh_executable.clone();
-        let rows = read_json(gh, request.repository_root, ForgeKind::PullRequests).await?;
+        let rows = read_json(
+            gh,
+            self.timeout,
+            request.repository_root,
+            ForgeKind::PullRequests,
+        )
+        .await?;
         parse_pull_requests(&rows)
     }
 
     async fn issues(&self, request: ForgeReadRequest) -> Result<Vec<IssueSummary>, PortError> {
         let gh = self.gh_executable.clone();
-        let rows = read_json(gh, request.repository_root, ForgeKind::Issues).await?;
+        let rows = read_json(gh, self.timeout, request.repository_root, ForgeKind::Issues).await?;
         parse_issues(&rows)
     }
 }
@@ -101,7 +118,12 @@ impl ForgeKind {
     }
 }
 
-async fn read_json(gh: PathBuf, root: PathBuf, kind: ForgeKind) -> Result<Vec<Value>, PortError> {
+async fn read_json(
+    gh: PathBuf,
+    timeout: Duration,
+    root: PathBuf,
+    kind: ForgeKind,
+) -> Result<Vec<Value>, PortError> {
     let origin_root = root.clone();
     tokio::task::spawn_blocking(move || ensure_github_origin(&origin_root, kind))
         .await
@@ -111,7 +133,7 @@ async fn read_json(gh: PathBuf, root: PathBuf, kind: ForgeKind) -> Result<Vec<Va
                 format!("{} task failed: {error}", kind.context()),
             )
         })??;
-    run_command(&gh, &root, kind).await
+    run_command(&gh, timeout, &root, kind).await
 }
 
 /// Run `gh` under a bounded timeout and decode its document.
@@ -119,7 +141,12 @@ async fn read_json(gh: PathBuf, root: PathBuf, kind: ForgeKind) -> Result<Vec<Va
 /// `wait_with_output` drains stdout and stderr concurrently while the child runs, so a document
 /// above the OS pipe buffer never blocks the child; the budget is enforced around that wait and
 /// the child is killed if it outlives the budget.
-async fn run_command(gh: &Path, root: &Path, kind: ForgeKind) -> Result<Vec<Value>, PortError> {
+async fn run_command(
+    gh: &Path,
+    timeout: Duration,
+    root: &Path,
+    kind: ForgeKind,
+) -> Result<Vec<Value>, PortError> {
     let mut command = Command::new(gh);
     command
         .args(kind.arguments())
@@ -138,7 +165,7 @@ async fn run_command(gh: &Path, root: &Path, kind: ForgeKind) -> Result<Vec<Valu
             format!("{} could not start gh: {error}", kind.context()),
         )
     })?;
-    let output = match tokio::time::timeout(GH_TIMEOUT, child.wait_with_output()).await {
+    let output = match tokio::time::timeout(timeout, child.wait_with_output()).await {
         Ok(Ok(output)) => output,
         Ok(Err(error)) => {
             return Err(PortError::new(
@@ -152,7 +179,7 @@ async fn run_command(gh: &Path, root: &Path, kind: ForgeKind) -> Result<Vec<Valu
                 format!(
                     "{} timed out after {} seconds",
                     kind.context(),
-                    GH_TIMEOUT.as_secs()
+                    timeout.as_secs_f64()
                 ),
             ));
         }

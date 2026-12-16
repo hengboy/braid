@@ -2,6 +2,7 @@ import type {
   ActionApproval,
   Activity,
   Approval,
+  ApprovalDecision,
   AttachmentInfo,
   BackgroundTaskSummary,
   CheckpointRecord,
@@ -160,6 +161,10 @@ export type HostState = {
   /** Archived threads keyed by id, kept out of the visible project lists. */
   archivedThreads: Record<string, Thread>;
   turnsByThread: Record<string, Turn[]>;
+  /** Whether un-loaded turns precede the loaded window, keyed by thread id. */
+  hasOlderTurnsByThread: Record<string, boolean>;
+  /** Recently visited thread ids on this host, least recently used first. */
+  recentThreadIds: string[];
   queuedTurns: Record<string, Turn[]>;
   activeTurns: Record<string, Turn[]>;
   approvalsByThread: Record<string, Approval[]>;
@@ -186,6 +191,8 @@ export type HostState = {
   actionApprovalsByWorkspace: Record<string, ActionApproval[]>;
   /** Bumped whenever the host reports file changes for a workspace. */
   fileChangesVersionByWorkspace: Record<string, number>;
+  /** Turns whose cancel command was sent but not yet confirmed by the host. */
+  optimisticCancels?: Record<string, Record<string, true>>;
 };
 
 /** Root client state: per-host namespaces plus device-local preferences. */
@@ -226,11 +233,57 @@ export type BraidStoreApi = StoreApi<BraidState> & {
    * subscribers at most once and firing resync handlers after state commits.
    */
   applyEvents(hostId: HostId, envelopes: readonly EventEnvelope[]): void;
+  /**
+   * Shows a submitted message immediately as a local optimistic turn. The
+   * returned rollback removes it when the host rejects the command.
+   */
+  beginOptimisticMessage(
+    hostId: HostId,
+    threadId: string,
+    message: { text: string; attachments: string[] },
+  ): () => void;
+  /** Marks a turn cancelled locally until the host confirms or rejects it. */
+  beginOptimisticCancel(
+    hostId: HostId,
+    threadId: string,
+    turnId: string,
+  ): () => void;
+  /** Shows an approval decision resolved locally until the host answers. */
+  beginOptimisticApproval(
+    hostId: HostId,
+    threadId: string,
+    approvalId: string,
+    decision: ApprovalDecision,
+  ): () => void;
   applySnapshot(
     hostId: HostId,
     threadId: string,
     snapshot: ThreadSubscribeResult,
+    options?: {
+      /** Rebuild the loaded window from this snapshot instead of merging older pages. */
+      reset?: boolean;
+    },
   ): void;
+  /**
+   * Marks a thread as recently visited, keeping a bounded LRU of per-thread
+   * cached slices so switching back renders immediately while background
+   * subscription repairs it. Least recently visited threads lose their cached
+   * slices once the limit is exceeded.
+   */
+  touchThread(hostId: HostId, threadId: string): void;
+  /**
+   * Requests the page of turns older than the loaded window through the
+   * supplied host reader and prepends it, updating `hasOlderTurnsByThread`.
+   */
+  loadOlderTurns(
+    hostId: HostId,
+    threadId: string,
+    fetchPage: (query: {
+      before_ordinal: number;
+      limit: number;
+    }) => Promise<Turn[]>,
+    limit?: number,
+  ): Promise<void>;
   /** Applies a committed reorder result, keeping queue positions dense. */
   applyQueueReorder(hostId: HostId, result: QueueReorderResult): void;
   /** Merges one authoritative child history read into its thread slice. */
@@ -270,6 +323,64 @@ const TERMINAL_TURN_STATUSES: ReadonlySet<Turn["status"]> = new Set([
   "failed",
   "cancelled",
 ]);
+
+/**
+ * Client-side memory bounds aligned with the host hot buffer: one live turn
+ * may keep at most 4 MiB of text/reasoning, and an overflowed stream retains
+ * only its newest 64 KiB tail window.
+ */
+export const MAX_HOT_SNAPSHOT_BYTES = 4 * 1024 * 1024;
+export const HOT_TAIL_WINDOW_BYTES = 64 * 1024;
+/** Maximum number of visited threads whose slices remain cached per host. */
+export const RECENT_THREAD_CACHE_LIMIT = 12;
+/** Turns requested per older-history page. */
+export const OLDER_TURNS_PAGE_SIZE = 80;
+
+/** Keeps the newest `limit` UTF-16 code units, never splitting a surrogate pair. */
+function tailWindow(value: string, limit: number): string {
+  if (value.length <= limit) {
+    return value;
+  }
+  let start = value.length - limit;
+  const code = value.charCodeAt(start);
+  if (code >= 0xdc00 && code <= 0xdfff) {
+    start += 1;
+  }
+  return value.slice(start);
+}
+
+/** Applies the shared 4 MiB cap and 64 KiB tail window to a hot snapshot. */
+function capHotSnapshot(snapshot: TurnHotSnapshot): TurnHotSnapshot {
+  const itemsBytes = snapshot.items
+    ? snapshot.items.reduce(
+        (total, item) => total + (item.text ? item.text.length : 0),
+        0,
+      )
+    : 0;
+  const total = snapshot.text.length + snapshot.reasoning.length + itemsBytes;
+  if (total <= MAX_HOT_SNAPSHOT_BYTES) {
+    return snapshot;
+  }
+  const text = tailWindow(snapshot.text, HOT_TAIL_WINDOW_BYTES);
+  const reasoning = tailWindow(snapshot.reasoning, HOT_TAIL_WINDOW_BYTES);
+  let items = snapshot.items ?? null;
+  if (items && itemsBytes > MAX_HOT_SNAPSHOT_BYTES) {
+    // Keep the item structure but bound oversized text payloads to the tail.
+    items = items.map((item) =>
+      item.text && item.text.length > HOT_TAIL_WINDOW_BYTES
+        ? { ...item, text: tailWindow(item.text, HOT_TAIL_WINDOW_BYTES) }
+        : item,
+    );
+  }
+  return {
+    ...snapshot,
+    text,
+    reasoning,
+    items,
+    approx_bytes: text.length + reasoning.length,
+    overflow_truncated: true,
+  };
+}
 
 /** Host streams name threads as `thread:<id>`; state keys use the bare id. */
 const THREAD_STREAM_PREFIX = "thread:";
@@ -674,6 +785,8 @@ function emptyHostState(): HostState {
     threads: [],
     archivedThreads: {},
     turnsByThread: {},
+    hasOlderTurnsByThread: {},
+    recentThreadIds: [],
     queuedTurns: {},
     activeTurns: {},
     approvalsByThread: {},
@@ -796,6 +909,10 @@ function withoutThread(host: HostState, threadId: string): HostState {
     threads: host.threads.filter((thread) => thread.thread_id !== threadId),
     archivedThreads,
     turnsByThread: omit(host.turnsByThread),
+    hasOlderTurnsByThread: omit(host.hasOlderTurnsByThread ?? {}),
+    recentThreadIds: (host.recentThreadIds ?? []).filter(
+      (id) => id !== threadId,
+    ),
     queuedTurns: omit(host.queuedTurns),
     activeTurns: omit(host.activeTurns),
     approvalsByThread: omit(host.approvalsByThread),
@@ -810,6 +927,90 @@ function withoutThread(host: HostState, threadId: string): HostState {
     pullRequestsByThread: omit(host.pullRequestsByThread),
     lastSeqByThread: omit(host.lastSeqByThread),
   };
+}
+
+/**
+ * Drops the cached per-thread slices of a thread without touching its thread
+ * row or committed sequence watermark, so an LRU eviction preserves discovery
+ * and reconnect cursors while releasing history memory.
+ */
+function withoutThreadCache(host: HostState, threadId: string): HostState {
+  const omit = <T>(
+    record: Record<string, T> | undefined,
+  ): Record<string, T> => {
+    if (!record || !(threadId in record)) {
+      return record ?? {};
+    }
+    const next = { ...record };
+    delete next[threadId];
+    return next;
+  };
+  const hasKey =
+    threadId in host.turnsByThread ||
+    threadId in host.queuedTurns ||
+    threadId in host.activeTurns ||
+    threadId in host.approvalsByThread ||
+    threadId in host.activitiesByThread ||
+    threadId in host.subagentRunsByThread ||
+    threadId in host.backgroundTasksByThread ||
+    threadId in host.checkpointByThread ||
+    threadId in host.checkpointsByThread ||
+    threadId in host.hotByThread ||
+    threadId in host.attachmentsByThread ||
+    threadId in host.pullRequestsByThread ||
+    threadId in (host.hasOlderTurnsByThread ?? {});
+  if (!hasKey) {
+    return host;
+  }
+  const items = { ...host.subagentItemsByRun };
+  for (const run of host.subagentRunsByThread[threadId] ?? []) {
+    delete items[run.subagent_id];
+  }
+  const optimisticCancels = host.optimisticCancels
+    ? { ...host.optimisticCancels }
+    : undefined;
+  if (optimisticCancels) {
+    delete optimisticCancels[threadId];
+  }
+  return {
+    ...host,
+    turnsByThread: omit(host.turnsByThread),
+    hasOlderTurnsByThread: omit(host.hasOlderTurnsByThread),
+    queuedTurns: omit(host.queuedTurns),
+    activeTurns: omit(host.activeTurns),
+    approvalsByThread: omit(host.approvalsByThread),
+    activitiesByThread: omit(host.activitiesByThread),
+    subagentRunsByThread: omit(host.subagentRunsByThread),
+    backgroundTasksByThread: omit(host.backgroundTasksByThread),
+    subagentItemsByRun: items,
+    checkpointByThread: omit(host.checkpointByThread),
+    checkpointsByThread: omit(host.checkpointsByThread),
+    hotByThread: omit(host.hotByThread),
+    attachmentsByThread: omit(host.attachmentsByThread),
+    pullRequestsByThread: omit(host.pullRequestsByThread),
+    optimisticCancels,
+  };
+}
+
+/**
+ * Moves a thread to the most-recent end of the visited LRU and evicts the
+ * cached slices of threads beyond {@link RECENT_THREAD_CACHE_LIMIT}.
+ */
+function withTouchedThread(host: HostState, threadId: string): HostState {
+  const order = host.recentThreadIds ?? [];
+  if (order[order.length - 1] === threadId) {
+    return host;
+  }
+  const next = [...order.filter((id) => id !== threadId), threadId];
+  const evicted = next.splice(
+    0,
+    Math.max(0, next.length - RECENT_THREAD_CACHE_LIMIT),
+  );
+  let touched: HostState = { ...host, recentThreadIds: next };
+  for (const id of evicted) {
+    touched = withoutThreadCache(touched, id);
+  }
+  return touched;
 }
 
 /**
@@ -1636,6 +1837,17 @@ function appendHotSubagentItem(host: HostState, run: SubagentRun): HostState {
   };
 }
 
+function isTerminalTurn(
+  host: HostState,
+  threadId: string,
+  turnId: string,
+): boolean {
+  const turn = (host.turnsByThread[normalizeThreadKey(threadId)] ?? []).find(
+    (item) => item.turn_id === turnId,
+  );
+  return Boolean(turn && TERMINAL_TURN_STATUSES.has(turn.status));
+}
+
 function applyHotDelta(
   host: HostState,
   threadId: string,
@@ -1645,6 +1857,9 @@ function applyHotDelta(
   kind: "text" | "reasoning",
   segmentId?: string | null,
 ): HostState | null {
+  if (isTerminalTurn(host, threadId, turnId)) {
+    return null;
+  }
   const existing = host.hotByThread[threadId];
   const base: TurnHotSnapshot =
     existing && existing.turn_id === turnId
@@ -1706,7 +1921,204 @@ function applyHotDelta(
           items,
           approx_bytes: base.approx_bytes + text.length,
         };
-  return { ...host, hotByThread: { ...host.hotByThread, [threadId]: next } };
+  return {
+    ...host,
+    hotByThread: { ...host.hotByThread, [threadId]: capHotSnapshot(next) },
+  };
+}
+
+/**
+ * Mutable accumulator for hot text/reasoning deltas inside one event batch.
+ * Text chunks and item text chunks append in O(1), and the joined snapshot is
+ * produced once when the batch commits.
+ */
+type HotAccumulator = {
+  threadId: string;
+  snapshot: TurnHotSnapshot;
+  textParts: string[];
+  reasoningParts: string[];
+  textLength: number;
+  textLastChar: string;
+  reasoningLength: number;
+  reasoningLastChar: string;
+  items: TurnItem[];
+  itemTargetIndex: number;
+  itemParts: string[];
+  finishedAt: number;
+  deltaSeq: number;
+  approxBytes: number;
+  dirty: boolean;
+};
+
+function createHotAccumulator(
+  base: TurnHotSnapshot,
+  now: number,
+): HotAccumulator {
+  const items = base.items ? base.items.slice() : [];
+  return {
+    threadId: "",
+    snapshot: { ...base },
+    textParts: base.text.length > 0 ? [base.text] : [],
+    reasoningParts: base.reasoning.length > 0 ? [base.reasoning] : [],
+    textLength: base.text.length,
+    textLastChar: base.text.slice(-1),
+    reasoningLength: base.reasoning.length,
+    reasoningLastChar: base.reasoning.slice(-1),
+    items,
+    itemTargetIndex: -1,
+    itemParts: [],
+    finishedAt: now,
+    deltaSeq: base.delta_seq,
+    approxBytes: base.approx_bytes,
+    dirty: false,
+  };
+}
+
+function finalizeHotAccumulatorItem(acc: HotAccumulator): void {
+  if (acc.itemTargetIndex < 0) {
+    return;
+  }
+  const item = acc.items[acc.itemTargetIndex];
+  if (item) {
+    acc.items[acc.itemTargetIndex] = {
+      ...item,
+      text: (item.text ?? "") + acc.itemParts.join(""),
+      finished_at: acc.finishedAt,
+    };
+  }
+  acc.itemTargetIndex = -1;
+  acc.itemParts = [];
+}
+
+function appendHotDeltaToAccumulator(
+  acc: HotAccumulator,
+  turnId: string,
+  deltaSeq: number,
+  text: string,
+  kind: "text" | "reasoning",
+  segmentId: string | null | undefined,
+  now: number,
+): void {
+  if (deltaSeq <= acc.deltaSeq) {
+    return;
+  }
+  const itemKind = kind === "text" ? "assistant_text" : "reasoning";
+  const seedText = kind === "text" ? acc.snapshot.text : acc.snapshot.reasoning;
+  if (
+    acc.items.length === 0 &&
+    acc.itemTargetIndex < 0 &&
+    seedText.length > 0
+  ) {
+    const baseText = acc.snapshot.text;
+    const baseReasoning = acc.snapshot.reasoning;
+    acc.items.push({
+      item_id: `${turnId}:item:0`,
+      ordinal: 0,
+      kind: itemKind,
+      segment_id: segmentId ?? null,
+      text: seedText,
+      tool_call_id: null,
+      approval_id: null,
+      subagent_id: null,
+      payload: null,
+      created_at: now,
+      finished_at: now,
+    });
+    // Seeded item text is the base text; avoid appending it twice when the
+    // accumulator already held it as a flat seed.
+    if (kind === "text") {
+      acc.snapshot.text = baseText;
+    } else {
+      acc.snapshot.reasoning = baseReasoning;
+    }
+  }
+  const normalizedSegment = segmentId ?? null;
+  const lastIndex = acc.items.length - 1;
+  const last = lastIndex >= 0 ? acc.items[lastIndex] : undefined;
+  const canAppend =
+    last !== undefined &&
+    last.kind === itemKind &&
+    (normalizedSegment === null ||
+      (last.segment_id ?? null) === normalizedSegment);
+  let startedNew = false;
+  if (canAppend && lastIndex >= 0) {
+    if (acc.itemTargetIndex !== lastIndex) {
+      finalizeHotAccumulatorItem(acc);
+      acc.items[lastIndex] = { ...last };
+      acc.itemTargetIndex = lastIndex;
+      acc.itemParts = [];
+    }
+  } else {
+    finalizeHotAccumulatorItem(acc);
+    const ordinal = acc.items.length;
+    acc.items.push({
+      item_id: `${turnId}:item:${ordinal}`,
+      ordinal,
+      kind: itemKind,
+      segment_id: normalizedSegment,
+      text: "",
+      tool_call_id: null,
+      approval_id: null,
+      subagent_id: null,
+      payload: null,
+      created_at: now,
+      finished_at: now,
+    });
+    acc.itemTargetIndex = ordinal;
+    acc.itemParts = [];
+    startedNew = true;
+  }
+  acc.itemParts.push(text);
+  acc.finishedAt = now;
+  acc.dirty = true;
+  acc.deltaSeq = deltaSeq;
+  acc.approxBytes += text.length;
+  if (kind === "text") {
+    if (
+      startedNew &&
+      acc.textLength > 0 &&
+      acc.textLastChar !== "\n" &&
+      !text.startsWith("\n")
+    ) {
+      acc.textParts.push("\n\n");
+      acc.textLength += 2;
+      acc.textLastChar = "\n";
+    }
+    acc.textParts.push(text);
+    acc.textLength += text.length;
+    if (text.length > 0) {
+      acc.textLastChar = text.slice(-1);
+    }
+  } else {
+    if (
+      startedNew &&
+      acc.reasoningLength > 0 &&
+      acc.reasoningLastChar !== "\n" &&
+      !text.startsWith("\n")
+    ) {
+      acc.reasoningParts.push("\n\n");
+      acc.reasoningLength += 2;
+      acc.reasoningLastChar = "\n";
+    }
+    acc.reasoningParts.push(text);
+    acc.reasoningLength += text.length;
+    if (text.length > 0) {
+      acc.reasoningLastChar = text.slice(-1);
+    }
+  }
+}
+
+function flushHotAccumulator(acc: HotAccumulator): TurnHotSnapshot {
+  finalizeHotAccumulatorItem(acc);
+  const snapshot = acc.snapshot;
+  snapshot.text = acc.textParts.join("");
+  snapshot.reasoning = acc.reasoningParts.join("");
+  if (acc.items.length > 0) {
+    snapshot.items = acc.items;
+  }
+  snapshot.delta_seq = acc.deltaSeq;
+  snapshot.approx_bytes = acc.approxBytes;
+  return capHotSnapshot(snapshot);
 }
 
 function reduceEvent(
@@ -1813,12 +2225,23 @@ function reduceEvent(
       return withBackgroundTask(applied, event.task);
     case "turn_queued":
     case "turn_started":
-      return syncTurnCollections(applied, event.turn.thread_id, event.turn);
+      return syncTurnCollections(
+        withoutOptimisticTurns(applied, event.turn.thread_id),
+        event.turn.thread_id,
+        event.turn,
+      );
     case "turn_updated":
     case "turn_completed": {
       const threadId = normalizeThreadKey(event.turn.thread_id);
+      const previous = findTurn(applied, threadId, event.turn.turn_id);
       const next = syncTurnCollections(applied, threadId, event.turn);
-      const terminalStatus = threadStatusForTurn(event.turn.status);
+      // A queued turn is a future message, so ending it (a queue delete) says
+      // nothing about the run the thread is actually on; only the host's own
+      // thread_updated may change that status.
+      const terminalStatus =
+        previous?.status === "queued"
+          ? null
+          : threadStatusForTurn(event.turn.status);
       const synced = terminalStatus
         ? withThreadStatus(next, threadId, terminalStatus)
         : next;
@@ -1845,7 +2268,7 @@ function reduceEvent(
         ...applied,
         hotByThread: {
           ...applied.hotByThread,
-          [normalizeThreadKey(event.thread_id)]: event.snapshot,
+          [normalizeThreadKey(event.thread_id)]: capHotSnapshot(event.snapshot),
         },
       };
     case "tool_progress": {
@@ -1985,22 +2408,103 @@ function mergeActivities(
   return merged.sort((left, right) => left.created_at - right.created_at);
 }
 
+/** Orders turns by their committed ordinal, then creation time. */
+function compareTurns(left: Turn, right: Turn): number {
+  return left.ordinal - right.ordinal || left.created_at - right.created_at;
+}
+
+/** Lowest non-optimistic ordinal of a loaded turn list, if any. */
+function oldestTurnOrdinal(turns: readonly Turn[]): number | null {
+  let oldest: number | null = null;
+  for (const turn of turns) {
+    if (turn.turn_id.startsWith(OPTIMISTIC_TURN_PREFIX)) {
+      continue;
+    }
+    if (oldest === null || turn.ordinal < oldest) {
+      oldest = turn.ordinal;
+    }
+  }
+  return oldest;
+}
+
+/**
+ * Merges a subscription snapshot's newest turn window with the turn state the
+ * client already holds. By default already-loaded older pages stay in front of
+ * the window and live turns newer than the snapshot survive, so a background
+ * repair after switching back to a cached thread never discards history. A
+ * replay-truncated snapshot or an explicit reset replaces the window instead.
+ */
+function mergeSnapshotTurns(
+  existing: readonly Turn[],
+  snapshot: ThreadSubscribeResult,
+  reset: boolean,
+  previousHasOlder: boolean,
+): { turns: Turn[]; hasOlderTurns: boolean } {
+  const snapshotTurns = snapshot.turns;
+  if (reset) {
+    return {
+      turns: snapshotTurns,
+      hasOlderTurns: snapshot.turns_truncated === true,
+    };
+  }
+  if (snapshotTurns.length === 0) {
+    return { turns: [], hasOlderTurns: false };
+  }
+  const snapshotIds = new Set(snapshotTurns.map((turn) => turn.turn_id));
+  const boundary =
+    snapshot.oldest_turn_ordinal ??
+    snapshotTurns.reduce(
+      (oldest, turn) => Math.min(oldest, turn.ordinal),
+      snapshotTurns[0]?.ordinal ?? 0,
+    );
+  const snapshotNewest = snapshotTurns.reduce(
+    (newest, turn) => Math.max(newest, turn.ordinal),
+    snapshotTurns[0]?.ordinal ?? 0,
+  );
+  const older = existing.filter(
+    (turn) => !snapshotIds.has(turn.turn_id) && turn.ordinal < boundary,
+  );
+  const newer = existing.filter(
+    (turn) => !snapshotIds.has(turn.turn_id) && turn.ordinal > snapshotNewest,
+  );
+  const turns = [...older, ...snapshotTurns, ...newer].sort(compareTurns);
+  if (snapshot.turns_truncated !== true) {
+    return { turns, hasOlderTurns: false };
+  }
+  // Older pages connect to the snapshot window only when they reach right up
+  // to its oldest ordinal; otherwise an unloaded gap remains above the window.
+  const olderNewest = older.reduce(
+    (newest, turn) => Math.max(newest, turn.ordinal),
+    Number.NEGATIVE_INFINITY,
+  );
+  const connectedOlder = older.length > 0 && olderNewest === boundary - 1;
+  return {
+    turns,
+    hasOlderTurns: connectedOlder ? previousHasOlder : true,
+  };
+}
+
 function reduceSnapshot(
   host: HostState,
   rawThreadId: string,
   snapshot: ThreadSubscribeResult,
+  options?: { reset?: boolean },
 ): HostState {
   const threadId = normalizeThreadKey(rawThreadId);
+  const reset = options?.reset === true || snapshot.replay_truncated === true;
   const next = withThread(host, snapshot.thread);
   const previousHot = host.hotByThread[threadId];
   const snapshotHot = snapshot.hot;
   const hot =
+    !reset &&
     snapshotHot &&
     previousHot &&
     previousHot.turn_id === snapshotHot.turn_id &&
     previousHot.delta_seq > snapshotHot.delta_seq
       ? previousHot
-      : snapshotHot;
+      : snapshotHot
+        ? capHotSnapshot(snapshotHot)
+        : snapshotHot;
   const hotByThread = { ...next.hotByThread };
   if (hot) {
     hotByThread[threadId] = hot;
@@ -2026,10 +2530,25 @@ function reduceSnapshot(
           ),
         }
       : withSubagents.activitiesByThread;
+  const previousTurns = host.turnsByThread[threadId] ?? [];
+  const previousHasOlder = host.hasOlderTurnsByThread?.[threadId] ?? false;
+  const mergedTurns = mergeSnapshotTurns(
+    previousTurns,
+    snapshot,
+    reset,
+    previousHasOlder,
+  );
   return {
     ...withSubagents,
     activitiesByThread,
-    turnsByThread: { ...next.turnsByThread, [threadId]: snapshot.turns },
+    turnsByThread: {
+      ...next.turnsByThread,
+      [threadId]: mergedTurns.turns,
+    },
+    hasOlderTurnsByThread: {
+      ...next.hasOlderTurnsByThread,
+      [threadId]: mergedTurns.hasOlderTurns,
+    },
     queuedTurns: { ...next.queuedTurns, [threadId]: snapshot.queued_turns },
     activeTurns: {
       ...next.activeTurns,
@@ -2064,6 +2583,44 @@ function reduceSnapshot(
   };
 }
 
+const OPTIMISTIC_TURN_PREFIX = "optimistic:";
+let optimisticTurnCounter = 0;
+
+/** Drops local optimistic prompt placeholders once a real turn arrives. */
+function withoutOptimisticTurns(host: HostState, threadId: string): HostState {
+  const key = normalizeThreadKey(threadId);
+  const turns = host.turnsByThread[key];
+  if (
+    !turns ||
+    !turns.some((turn) => turn.turn_id.startsWith(OPTIMISTIC_TURN_PREFIX))
+  ) {
+    return host;
+  }
+  return {
+    ...host,
+    turnsByThread: {
+      ...host.turnsByThread,
+      [key]: turns.filter(
+        (turn) => !turn.turn_id.startsWith(OPTIMISTIC_TURN_PREFIX),
+      ),
+    },
+  };
+}
+
+function optimisticTurnStatus(
+  outcome: ApprovalDecision["outcome"],
+): Approval["status"] {
+  switch (outcome) {
+    case "approved":
+    case "denied":
+    case "answered":
+    case "cancelled":
+      return outcome;
+    default:
+      return "pending";
+  }
+}
+
 /**
  * Creates the multi-host client store. Every mutation takes an explicit
  * `hostId`, so state can never leak between hosts, and preferences are the only
@@ -2071,6 +2628,8 @@ function reduceSnapshot(
  */
 export function createBraidStore(): BraidStoreApi {
   const resyncHandlers = new Set<ResyncHandler>();
+  /** Threads with an older-turn page request already in flight, keyed by host. */
+  const olderTurnLoads = new Set<string>();
   /** Threads announced by a live `thread_created` frame, keyed by host. */
   const liveCreatedThreads = new Map<HostId, Set<string>>();
   const createdLive = (hostId: HostId): Set<string> => {
@@ -2131,15 +2690,46 @@ export function createBraidStore(): BraidStoreApi {
       liveCreated.length = 0;
       resyncThreads.length = 0;
       seenResync.clear();
-      let current = initialHost;
+      let draft: HostState | null = null;
+      let ownedHotMap: Record<string, TurnHotSnapshot> | null = null;
       let anyChanged = false;
-      for (const envelope of envelopes) {
-        const next = reduceEvent(current, envelope);
-        if (!next) {
-          continue;
+      const hotAccumulators = new Map<string, HotAccumulator>();
+      const now = Date.now();
+      const ensureDraft = (): HostState => {
+        if (!draft) {
+          draft = { ...initialHost };
         }
-        current = next;
-        anyChanged = true;
+        return draft;
+      };
+      const writeHot = (
+        threadId: string,
+        snapshot: TurnHotSnapshot | null,
+      ): void => {
+        const host = ensureDraft();
+        if (host.hotByThread !== ownedHotMap) {
+          host.hotByThread = { ...host.hotByThread };
+          ownedHotMap = host.hotByThread;
+        }
+        if (snapshot === null) {
+          delete host.hotByThread[threadId];
+        } else {
+          host.hotByThread[threadId] = snapshot;
+        }
+      };
+      const flushAccumulators = (): void => {
+        if (hotAccumulators.size === 0) {
+          return;
+        }
+        for (const [threadId, acc] of hotAccumulators) {
+          if (!acc.dirty) {
+            continue;
+          }
+          writeHot(threadId, flushHotAccumulator(acc));
+          anyChanged = true;
+        }
+        hotAccumulators.clear();
+      };
+      const recordMeta = (envelope: EventEnvelope): void => {
         const { event } = envelope;
         if (event.type === "thread_created") {
           liveCreated.push(normalizeThreadKey(event.thread.thread_id));
@@ -2150,8 +2740,58 @@ export function createBraidStore(): BraidStoreApi {
             resyncThreads.push(threadId);
           }
         }
+      };
+      for (const envelope of envelopes) {
+        const { event } = envelope;
+        if (event.type === "text_delta" || event.type === "reasoning_delta") {
+          const threadId = normalizeThreadKey(event.thread_id);
+          const currentHost = ensureDraft();
+          if (isTerminalTurn(currentHost, threadId, event.turn_id)) {
+            continue;
+          }
+          let acc = hotAccumulators.get(threadId);
+          if (!acc || acc.snapshot.turn_id !== event.turn_id) {
+            if (acc && acc.dirty) {
+              writeHot(threadId, flushHotAccumulator(acc));
+            }
+            const existing = currentHost.hotByThread[threadId];
+            const base =
+              existing && existing.turn_id === event.turn_id
+                ? existing
+                : emptyHotSnapshot(event.turn_id);
+            acc = createHotAccumulator(base, now);
+            acc.threadId = threadId;
+            hotAccumulators.set(threadId, acc);
+          }
+          const beforeSeq = acc.deltaSeq;
+          const kind = event.type === "text_delta" ? "text" : "reasoning";
+          appendHotDeltaToAccumulator(
+            acc,
+            event.turn_id,
+            event.delta_seq,
+            event.text,
+            kind,
+            event.segment_id,
+            now,
+          );
+          if (acc.deltaSeq !== beforeSeq) {
+            anyChanged = true;
+          }
+          continue;
+        }
+        flushAccumulators();
+        const host = ensureDraft();
+        const next = reduceEvent(host, envelope);
+        if (!next) {
+          continue;
+        }
+        Object.assign(host, next);
+        ownedHotMap = null;
+        anyChanged = true;
+        recordMeta(envelope);
       }
-      return anyChanged ? current : null;
+      flushAccumulators();
+      return anyChanged ? draft : null;
     });
     if (!changed) {
       return;
@@ -2216,8 +2856,232 @@ export function createBraidStore(): BraidStoreApi {
     applyEvent(hostId, envelope) {
       applyEvents(hostId, [envelope]);
     },
-    applySnapshot(hostId, threadId, snapshot) {
-      updateHost(hostId, (host) => reduceSnapshot(host, threadId, snapshot));
+    beginOptimisticMessage(hostId, threadId, message) {
+      const key = normalizeThreadKey(threadId);
+      optimisticTurnCounter += 1;
+      const turnId = `${OPTIMISTIC_TURN_PREFIX}${optimisticTurnCounter}`;
+      const now = Date.now();
+      updateHost(hostId, (host) => {
+        const thread = host.threads.find((item) => item.thread_id === key);
+        const existing = host.turnsByThread[key] ?? [];
+        const optimistic: Turn = {
+          turn_id: turnId,
+          thread_id: key,
+          ordinal:
+            existing.reduce((max, turn) => Math.max(max, turn.ordinal), 0) + 1,
+          status: "unknown",
+          queue_position: null,
+          steer_when_ready_turn_id: null,
+          provider: thread?.provider ?? "",
+          model: thread?.model ?? "",
+          reasoning_effort: thread?.reasoning_effort ?? null,
+          user_message: {
+            text: message.text,
+            attachments: message.attachments,
+          },
+          usage: null,
+          error_code: null,
+          created_at: now,
+          started_at: null,
+          finished_at: null,
+          tool_calls: [],
+        };
+        return {
+          ...host,
+          turnsByThread: {
+            ...host.turnsByThread,
+            [key]: [...existing, optimistic],
+          },
+        };
+      });
+      return () => {
+        updateHost(hostId, (host) => {
+          const turns = host.turnsByThread[key];
+          if (!turns?.some((turn) => turn.turn_id === turnId)) {
+            return null;
+          }
+          return {
+            ...host,
+            turnsByThread: {
+              ...host.turnsByThread,
+              [key]: turns.filter((turn) => turn.turn_id !== turnId),
+            },
+          };
+        });
+      };
+    },
+    beginOptimisticCancel(hostId, threadId, turnId) {
+      const key = normalizeThreadKey(threadId);
+      updateHost(hostId, (host) => {
+        const turns = host.turnsByThread[key];
+        const turn = turns?.find((item) => item.turn_id === turnId);
+        if (
+          !turn ||
+          TERMINAL_TURN_STATUSES.has(turn.status) ||
+          turn.status === "queued"
+        ) {
+          return null;
+        }
+        const current = host.optimisticCancels?.[key] ?? {};
+        if (current[turnId]) {
+          return null;
+        }
+        return {
+          ...host,
+          optimisticCancels: {
+            ...host.optimisticCancels,
+            [key]: { ...current, [turnId]: true },
+          },
+        };
+      });
+      return () => {
+        updateHost(hostId, (host) => {
+          const current = host.optimisticCancels?.[key];
+          if (!current?.[turnId]) {
+            return null;
+          }
+          const next = { ...current };
+          delete next[turnId];
+          const optimisticCancels = { ...host.optimisticCancels };
+          if (Object.keys(next).length === 0) {
+            delete optimisticCancels[key];
+          } else {
+            optimisticCancels[key] = next;
+          }
+          return { ...host, optimisticCancels };
+        });
+      };
+    },
+    beginOptimisticApproval(hostId, threadId, approvalId, decision) {
+      const key = normalizeThreadKey(threadId);
+      const status = optimisticTurnStatus(decision.outcome);
+      let previous: Approval | undefined;
+      let resolvedAt = 0;
+      updateHost(hostId, (host) => {
+        const list = host.approvalsByThread[key] ?? [];
+        const index = list.findIndex(
+          (approval) => approval.approval_id === approvalId,
+        );
+        if (index < 0) {
+          return null;
+        }
+        const approval = list[index];
+        if (!approval || approval.status !== "pending") {
+          return null;
+        }
+        previous = approval;
+        resolvedAt = Date.now();
+        const nextList = list.slice();
+        nextList[index] = {
+          ...approval,
+          status,
+          decision,
+          resolved_at: resolvedAt,
+        };
+        return {
+          ...host,
+          approvalsByThread: {
+            ...host.approvalsByThread,
+            [key]: nextList,
+          },
+        };
+      });
+      return () => {
+        if (!previous) {
+          return;
+        }
+        const restore = previous;
+        updateHost(hostId, (host) => {
+          const list = host.approvalsByThread[key] ?? [];
+          const index = list.findIndex(
+            (approval) =>
+              approval.approval_id === approvalId &&
+              approval.resolved_at === resolvedAt,
+          );
+          if (index < 0) {
+            return null;
+          }
+          const nextList = list.slice();
+          nextList[index] = restore;
+          return {
+            ...host,
+            approvalsByThread: {
+              ...host.approvalsByThread,
+              [key]: nextList,
+            },
+          };
+        });
+      };
+    },
+    applySnapshot(hostId, threadId, snapshot, options) {
+      const key = normalizeThreadKey(threadId);
+      updateHost(hostId, (host) =>
+        reduceSnapshot(
+          withTouchedThread(host, key),
+          threadId,
+          snapshot,
+          options,
+        ),
+      );
+    },
+    touchThread(hostId, threadId) {
+      const key = normalizeThreadKey(threadId);
+      updateHost(hostId, (host) => {
+        const touched = withTouchedThread(host, key);
+        return touched === host ? null : touched;
+      });
+    },
+    loadOlderTurns(hostId, threadId, fetchPage, limit = OLDER_TURNS_PAGE_SIZE) {
+      const key = normalizeThreadKey(threadId);
+      const flightKey = `${hostId}\u0000${key}`;
+      if (olderTurnLoads.has(flightKey)) {
+        return Promise.resolve();
+      }
+      const current = store.getState().hosts[hostId];
+      if (!current) {
+        return Promise.resolve();
+      }
+      if (current.hasOlderTurnsByThread?.[key] !== true) {
+        return Promise.resolve();
+      }
+      const oldest = oldestTurnOrdinal(current.turnsByThread[key] ?? []);
+      if (oldest === null) {
+        return Promise.resolve();
+      }
+      olderTurnLoads.add(flightKey);
+      return (async () => {
+        try {
+          const page = await fetchPage({
+            before_ordinal: oldest,
+            limit,
+          });
+          updateHost(hostId, (host) => {
+            const existing = host.turnsByThread[key] ?? [];
+            const existingIds = new Set(existing.map((turn) => turn.turn_id));
+            const boundary = oldestTurnOrdinal(existing) ?? oldest;
+            const older = page
+              .filter(
+                (turn) =>
+                  !existingIds.has(turn.turn_id) && turn.ordinal < boundary,
+              )
+              .sort(compareTurns);
+            const hasMore = page.length >= limit && older.length > 0;
+            return {
+              ...host,
+              turnsByThread: {
+                ...host.turnsByThread,
+                [key]: [...older, ...existing].sort(compareTurns),
+              },
+              hasOlderTurnsByThread: {
+                ...host.hasOlderTurnsByThread,
+                [key]: hasMore,
+              },
+            };
+          });
+        } finally {
+          olderTurnLoads.delete(flightKey);
+        }
+      })();
     },
     applyQueueReorder(hostId, result) {
       const threadId = normalizeThreadKey(result.thread_id);
