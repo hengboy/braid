@@ -78,6 +78,10 @@ export type ComposerSeasonalEffectProps = {
  * The frost inside the card is a separate clipped layer, because the composer's
  * form must never clip the menus that open upward from it.
  *
+ * Every layer paints at a negative z inside the composer column's isolated
+ * stacking context, so the queue bar, the pending-question panels, the form and
+ * its upward menus all stay above the decoration instead of beneath it.
+ *
  * Once the fade-out ends the layers are replaced by `null`, so the disabled
  * state keeps no canvas, frame loop, observer or media-query listener alive.
  */
@@ -153,7 +157,7 @@ function SeasonalLayers({
         aria-hidden="true"
         data-composer-seasonal-stage={theme}
         data-hidden={exiting ? "true" : undefined}
-        className="composer-seasonal-stage pointer-events-none absolute -inset-x-6 z-10 h-[152px]"
+        className="composer-seasonal-stage pointer-events-none absolute -inset-x-6 z-[-10] h-[152px]"
         style={{ bottom: "calc(100% - 14px)" }}
       >
         <canvas ref={snowRef} className="block size-full" />
@@ -162,7 +166,7 @@ function SeasonalLayers({
         aria-hidden="true"
         data-composer-seasonal-cap={theme}
         data-hidden={exiting ? "true" : undefined}
-        className="composer-seasonal-cap pointer-events-none absolute inset-x-0 z-[12] h-[18px]"
+        className="composer-seasonal-cap pointer-events-none absolute inset-x-0 z-[-10] h-[18px]"
         style={{ bottom: "calc(100% - 6px)" }}
       >
         <canvas ref={capRef} className="block size-full" />
@@ -171,7 +175,7 @@ function SeasonalLayers({
         <div
           data-composer-seasonal-dismiss={theme}
           data-hidden={exiting ? "true" : undefined}
-          className="composer-seasonal-dismiss absolute right-0.5 z-20 flex flex-col-reverse items-end gap-1.5"
+          className="composer-seasonal-dismiss absolute right-0.5 z-[-1] flex flex-col-reverse items-end gap-1.5"
           style={{ bottom: "calc(100% + 22px)" }}
         >
           <button

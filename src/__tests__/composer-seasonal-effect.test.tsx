@@ -1,4 +1,4 @@
-import type { Thread } from "@braid/protocol-ts";
+import type { Thread, Turn } from "@braid/protocol-ts";
 import {
   act,
   fireEvent,
@@ -15,6 +15,7 @@ import {
   ComposerFrostLayer,
   ComposerSeasonalEffect,
 } from "../features/thread/ComposerSeasonalEffect";
+import { ThreadWorkspace } from "../features/thread/ThreadWorkspace";
 import { ThemeProvider, useTheme } from "../lib/theme";
 import { makeHostDescriptor } from "./host-fixtures";
 import {
@@ -42,6 +43,27 @@ function threadFixture(): Thread {
     queued_count: 0,
     last_event_seq: 0,
     updated_at: 1,
+  };
+}
+
+function queuedTurnFixture(): Turn {
+  return {
+    turn_id: "turn-queued",
+    thread_id: "thread-snow",
+    ordinal: 1,
+    status: "queued",
+    queue_position: 1,
+    steer_when_ready_turn_id: null,
+    provider: "codex",
+    model: "codex-model-1",
+    reasoning_effort: null,
+    user_message: { text: "queued message", attachments: [] },
+    tool_calls: [],
+    usage: null,
+    error_code: null,
+    created_at: 1,
+    started_at: 1,
+    finished_at: 2,
   };
 }
 
@@ -118,6 +140,25 @@ describe("composer seasonal effect", () => {
     expect(
       screen.getByRole("button", { name: "Hide Seasonal Effects" }),
     ).toBeInTheDocument();
+  });
+
+  it("paints every decorative layer below the composer column content", () => {
+    render(<ComposerHarness onDisable={vi.fn()} />);
+
+    const stage = document.querySelector<HTMLElement>(
+      "[data-composer-seasonal-stage]",
+    );
+    const cap = document.querySelector<HTMLElement>(
+      "[data-composer-seasonal-cap]",
+    );
+    const dismiss = document.querySelector<HTMLElement>(
+      "[data-composer-seasonal-dismiss]",
+    );
+    // Negative z inside the column's isolated stacking context is what keeps
+    // the queue bar, the pending panels, the form and its z-30 menus above.
+    expect(stage?.className).toContain("z-[-10]");
+    expect(cap?.className).toContain("z-[-10]");
+    expect(dismiss?.className).toContain("z-[-1]");
   });
 
   it("reports a dismissal through the corner control", () => {
@@ -318,5 +359,32 @@ describe("composer seasonal effect integration", () => {
       window.localStorage.getItem("braid.preferences") ?? "{}",
     ) as { appearance?: { seasonalEffects?: boolean } };
     expect(restored.appearance?.seasonalEffects).toBe(true);
+  });
+
+  it("isolates the composer column and withholds the dismissal above a visible queue", () => {
+    render(
+      <ThreadWorkspace
+        thread={{ ...threadFixture(), queue_held: true, queued_count: 1 }}
+        turns={[]}
+        queuedTurns={[queuedTurnFixture()]}
+        approvals={[]}
+        onComposerSubmit={vi.fn()}
+        onCommand={() => undefined}
+        onGetBlob={async () => new Blob()}
+        reviewOpen={false}
+        onToggleReview={() => undefined}
+        seasonalEffects
+        onDisableSeasonalEffects={vi.fn()}
+      />,
+    );
+
+    expect(screen.getByLabelText("Queued turns")).toBeInTheDocument();
+    expect(
+      screen.queryByRole("button", { name: "Hide Seasonal Effects" }),
+    ).toBeNull();
+    const field = screen.getByRole("textbox", { name: "Message" });
+    // The negative-z decoration only stays behind the queue when the composer
+    // column owns the stacking context.
+    expect(field.closest("form")?.closest("div.isolate")).not.toBeNull();
   });
 });
