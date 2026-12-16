@@ -473,7 +473,9 @@
   /*
    * Composer seasonal effect. The snowfall and the snow cap sit outside the
    * composer card while the frost is clipped inside it. The dismissal control
-   * reveals itself only while the composer is hovered or focused.
+   * reveals itself only while the pointer is over the card's top-right corner
+   * (or the control itself has keyboard focus), never merely because the
+   * message input is focused.
    * Every transition is decorative and collapses under reduced motion.
    */
   .composer-seasonal-stage {
@@ -530,8 +532,7 @@
   }
 
   .composer-seasonal-dismiss:focus-within,
-  .composer-seasonal:hover .composer-seasonal-dismiss,
-  .composer-seasonal:focus-within .composer-seasonal-dismiss {
+  .composer-seasonal-dismiss[data-revealed="true"] {
     opacity: 1;
     pointer-events: auto;
     transform: translateY(0);
