@@ -472,6 +472,18 @@ fn t6_worktree_git_works_but_hooks_and_main_tree_stay_closed() {
     );
     assert_allowed(&output, "git status");
 
+    case("T6 commit and branch update inside a real worktree");
+    let commit_script = format!(
+        "/bin/echo two >> b.txt && '{}' add b.txt && \
+         '{}' -c user.email=test@example.com -c user.name=Tester commit -qm two && \
+         '{}' branch -f merged-target HEAD",
+        git.binary.display(),
+        git.binary.display(),
+        git.binary.display()
+    );
+    let output = run(&fixture, &policy, &git.worktree, &commit_script);
+    assert_allowed(&output, "worktree commit and branch update");
+
     case("T6 write <common>/hooks/post-checkout");
     let output = run(
         &fixture,
@@ -937,12 +949,21 @@ fn decide_honours_worktree_git_metadata() {
         ),
         "worktree gitdir must be read-write"
     );
-    // The shared object store, refs and HEAD are readable and never writable.
+    // The shared object store, refs and logs are writable: git commit, branch updates and merges
+    // write loose objects, branch refs and reflogs in the common repository.
     for path in [
         git.common.join("objects/ab/cdef0123"),
         git.common.join("refs/heads/wt-branch"),
-        git.common.join("HEAD"),
+        git.common.join("logs/refs/heads/wt-branch"),
     ] {
+        assert!(
+            matches!(policy.decide(&path), PathDecision::AllowReadWrite { .. }),
+            "{} must be read-write",
+            path.display()
+        );
+    }
+    // The shared HEAD and packed refs stay readable and never writable.
+    for path in [git.common.join("HEAD"), git.common.join("info/exclude")] {
         assert!(
             matches!(policy.decide(&path), PathDecision::AllowRead { .. }),
             "{} must be read-only",
@@ -1148,6 +1169,195 @@ fn decide_grants_workspace_and_runtime_and_readonly_roots() {
         policy.decide(&fixture.workspace.join(".braid/config.toml")),
         PathDecision::AllowRead { .. }
     ));
+}
+
+#[test]
+fn global_developer_toolchains_stay_readable_but_not_writable() {
+    let fixture = Fixture::new();
+    let policy = fixture.policy();
+    for path in [
+        "/Library/Developer/CommandLineTools/usr/bin/clang",
+        "/Library/Developer/CommandLineTools/SDKs/MacOSX.sdk/usr/lib/libSystem.tbd",
+        "/Applications/Xcode.app/Contents/Developer/Toolchains/XcodeDefault.xctoolchain/usr/bin/clang",
+        "/Applications/Xcode.app/Contents/Developer/Platforms/MacOSX.platform/Developer/SDKs/MacOSX.sdk/usr/lib/libSystem.tbd",
+        "/private/var/db/xcode_select_link",
+    ] {
+        assert!(
+            matches!(
+                policy.decide(Path::new(path)),
+                PathDecision::AllowRead { .. }
+            ),
+            "global developer path {path} must be readable"
+        );
+    }
+    let profile = policy.sbpl_profile();
+    for root in [
+        "/Library/Developer",
+        "/Library/Developer/CommandLineTools",
+        "/Applications",
+        "/Applications/Xcode.app",
+    ] {
+        let expected = format!("(allow file-read* (subpath \"{root}\")");
+        assert!(
+            profile.contains(&expected),
+            "profile missing read-only root {root}: {profile}"
+        );
+        assert!(
+            !profile
+                .lines()
+                .filter(|line| line.starts_with("(allow file-read* file-write*"))
+                .any(|line| line.contains(&format!("(subpath \"{root}\")"))),
+            "global developer root {root} must not become writable"
+        );
+    }
+}
+
+#[test]
+fn global_command_runtimes_are_readable_but_not_writable() {
+    let fixture = Fixture::new();
+    let policy = fixture.policy();
+    for path in [
+        fixture.home.join("go/bin/tool"),
+        fixture.home.join("go/pkg/mod/cache/download/example.zip"),
+        fixture
+            .home
+            .join(".sdkman/candidates/java/current/bin/java"),
+        fixture
+            .home
+            .join(".sdkman/candidates/maven/current/bin/mvn"),
+        fixture
+            .home
+            .join(".local/state/fnm_multishells/123_456/bin/node"),
+        fixture
+            .home
+            .join(".m2/repository/org/example/app/1.0/app.jar"),
+        fixture.home.join(".gradle/caches/modules-2/example.jar"),
+        fixture.home.join(".npm/_cacache/index-v5/example"),
+        fixture.home.join(".orbstack/bin/docker"),
+        fixture
+            .home
+            .join(".antigravity/antigravity/bin/antigravity"),
+        fixture
+            .home
+            .join("Library/Application Support/JetBrains/Toolbox/scripts/idea"),
+        PathBuf::from("/Library/Java/JavaVirtualMachines/temurin-21.jdk/Contents/Home/bin/java"),
+    ] {
+        assert!(
+            matches!(policy.decide(&path), PathDecision::AllowRead { .. }),
+            "global command runtime {} must be readable",
+            path.display()
+        );
+    }
+    let profile = policy.sbpl_profile();
+    for root in [
+        fixture.home.join(".sdkman"),
+        fixture.home.join(".local/state/fnm_multishells"),
+        fixture.home.join("go"),
+        fixture.home.join(".m2"),
+        fixture.home.join(".orbstack"),
+        PathBuf::from("/Library/Java"),
+    ] {
+        let expected = format!("(allow file-read* (subpath \"{}\")", root.display());
+        assert!(
+            profile.contains(&expected),
+            "profile missing read-only root {}: {profile}",
+            root.display()
+        );
+        assert!(
+            !profile
+                .lines()
+                .filter(|line| line.starts_with("(allow file-read* file-write*"))
+                .any(|line| line.contains(&format!("(subpath \"{}\")", root.display()))),
+            "global command root {} must not become writable",
+            root.display()
+        );
+    }
+}
+
+#[test]
+fn global_shared_skills_stay_readable_without_opening_another_providers_credentials() {
+    let fixture = Fixture::new();
+    let shared_skill = fixture.home.join(".agents/skills/bro/SKILL.md");
+    let claude_skill = fixture.home.join(".claude/skills/shared/SKILL.md");
+    write(&shared_skill, "---\nname: bro\n---\n");
+    write(&claude_skill, "---\nname: shared\n---\n");
+
+    let codex = fixture.policy();
+    assert!(
+        matches!(codex.decide(&shared_skill), PathDecision::AllowRead { .. }),
+        "Codex global skill under ~/.agents/skills must be readable"
+    );
+    assert!(
+        matches!(
+            codex.decide(&fixture.home.join(".claude/.credentials.json")),
+            PathDecision::Deny {
+                reason: DenyReason::HardDeny(_),
+                ..
+            }
+        ),
+        "Codex must still hard-deny Claude credentials"
+    );
+
+    let mut input = fixture.input("opencode");
+    input.session_runtime = fixture.runtime.clone();
+    let opencode = fixture.compile(input);
+    for path in [&shared_skill, &claude_skill] {
+        assert!(
+            matches!(opencode.decide(path), PathDecision::AllowRead { .. }),
+            "OpenCode global skill {} must be readable",
+            path.display()
+        );
+    }
+    for path in [
+        fixture.home.join(".claude"),
+        fixture.home.join(".claude/.credentials.json"),
+    ] {
+        assert!(
+            matches!(
+                opencode.decide(&path),
+                PathDecision::Deny {
+                    reason: DenyReason::HardDeny(_),
+                    ..
+                }
+            ),
+            "{} must stay a hard deny",
+            path.display()
+        );
+    }
+
+    let profile = opencode.sbpl_profile();
+    let skills = fixture.home.join(".claude/skills");
+    let skills_subpath = format!("(subpath \"{}\")", skills.display());
+    assert!(
+        profile
+            .lines()
+            .any(|line| line.starts_with("(allow file-read*") && line.contains(&skills_subpath)),
+        "the shared skills directory must be allowed read-only: {profile}"
+    );
+    let credentials = fixture.home.join(".claude/.credentials.json");
+    let credentials_literal = format!("(literal \"{}\")", credentials.display());
+    assert!(
+        profile
+            .lines()
+            .filter(|line| line.starts_with("(deny "))
+            .any(|line| line.contains(&credentials_literal)),
+        "the credential file must stay denied: {profile}"
+    );
+    let claude_root = format!("(subpath \"{}\")", fixture.home.join(".claude").display());
+    assert!(
+        !profile
+            .lines()
+            .any(|line| line.starts_with("(deny ") && line.contains(&claude_root)),
+        "no deny may cover the shared skills exception: {profile}"
+    );
+    let opencode_args = opencode.bwrap_args();
+    let skills_text = skills.to_string_lossy().into_owned();
+    assert!(
+        opencode_args.windows(3).any(|window| {
+            window[0] == "--ro-bind" && window[1] == skills_text && window[2] == skills_text
+        }),
+        "Linux sandbox must bind the shared skills directory read-only"
+    );
 }
 
 #[test]

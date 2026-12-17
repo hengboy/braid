@@ -122,7 +122,7 @@ pub(crate) fn compile(inputs: &ProfileInputs<'_>) -> String {
         body.push_str(&rule("allow", "file-read*", set));
     }
 
-    // 4. Read-write sets: the workspace, the session runtime, grants and the worktree gitdir.
+    // 4. Read-write sets: the workspace, the session runtime, grants and the worktree/shared git metadata.
     for set in inputs.read_write {
         body.push_str(&rule("allow", "file-read* file-write*", set));
     }

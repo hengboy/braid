@@ -1,8 +1,9 @@
 //! The provider-owned runtime surface each session needs, and nothing more.
 //!
 //! A provider CLI cannot start without its own configuration and login state, so its own directory
-//! is granted read-write. Every *other* provider's directory is a hard deny: a Codex session must
-//! never read Claude's login state, and vice versa.
+//! is granted read-write. Shared user-scoped skill directories are granted read-only so a global
+//! skill or command still loads under the sandbox. Every *other* provider's directory is a hard
+//! deny: a Codex session must never read Claude's login state, and vice versa.
 
 use std::path::{Path, PathBuf};
 
@@ -27,7 +28,10 @@ impl ProviderRuntimeProfile {
     pub fn for_provider(provider: &str, home: &Path) -> Self {
         let mut profile = Self::default();
         match provider {
-            "codex" => profile.read_write.push(home.join(".codex")),
+            "codex" => {
+                profile.read_write.push(home.join(".codex"));
+                profile.read_only.push(home.join(".agents/skills"));
+            }
             "claude" | "claude_sdk" => {
                 profile.read_write.push(home.join(".claude"));
                 profile.read_write.push(home.join(".claude.json"));
@@ -42,6 +46,8 @@ impl ProviderRuntimeProfile {
                 ] {
                     profile.read_write.push(home.join(relative));
                 }
+                profile.read_only.push(home.join(".claude/skills"));
+                profile.read_only.push(home.join(".agents/skills"));
             }
             "antigravity" | "gemini" => profile.read_write.push(home.join(".gemini")),
             _ => {}
@@ -62,17 +68,24 @@ mod tests {
             vec![PathBuf::from("/home/tester/.codex")]
         );
         assert_eq!(
+            ProviderRuntimeProfile::for_provider("codex", home).read_only,
+            vec![PathBuf::from("/home/tester/.agents/skills")]
+        );
+        assert_eq!(
             ProviderRuntimeProfile::for_provider("claude", home).read_write,
             vec![
                 PathBuf::from("/home/tester/.claude"),
                 PathBuf::from("/home/tester/.claude.json"),
             ]
         );
+        let opencode = ProviderRuntimeProfile::for_provider("opencode", home);
+        assert_eq!(opencode.read_write.len(), 5);
         assert_eq!(
-            ProviderRuntimeProfile::for_provider("opencode", home)
-                .read_write
-                .len(),
-            5
+            opencode.read_only,
+            vec![
+                PathBuf::from("/home/tester/.claude/skills"),
+                PathBuf::from("/home/tester/.agents/skills"),
+            ]
         );
         assert!(
             ProviderRuntimeProfile::for_provider("acp", home)

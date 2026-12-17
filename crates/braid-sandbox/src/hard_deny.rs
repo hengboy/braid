@@ -43,6 +43,8 @@ pub(crate) struct HardDenyInputs<'a> {
 #[derive(Debug)]
 pub(crate) struct HardDeny {
     rules: Vec<(RootSet, &'static str)>,
+    /// Own provider roots that carve an exception out of another provider's directory.
+    provider_exemptions: Vec<RootSet>,
     workspace: Option<RootSet>,
     worktrees_root: Option<RootSet>,
     loose_root: Option<RootSet>,
@@ -114,6 +116,12 @@ impl HardDeny {
 
         // Cross-provider configuration: every other provider's runtime profile.
         let own = ProviderRuntimeProfile::for_provider(input.provider, home);
+        let provider_exemptions: Vec<RootSet> = own
+            .read_write
+            .iter()
+            .chain(own.read_only.iter())
+            .filter_map(|path| RootSet::any(path))
+            .collect();
         for provider in KNOWN_PROVIDERS {
             if *provider == input.provider {
                 continue;
@@ -148,11 +156,22 @@ impl HardDeny {
         // `(deny file-read* (literal "/"))` rule would break the child during startup: dyld reads
         // the root inode before any provider code runs, so the process aborts instead of running
         // under the sandbox.
-        let mut snapshot: Vec<RootSet> = rules
-            .iter()
-            .filter(|(_, reason)| *reason != "coarse root")
-            .map(|(set, _)| set.clone())
-            .collect();
+        let mut snapshot: Vec<RootSet> = Vec::new();
+        for (set, reason) in &rules {
+            if *reason == "coarse root" {
+                continue;
+            }
+            if *reason == "another provider's configuration"
+                && provider_exemptions.iter().any(|allowed| {
+                    allowed.display() != set.display()
+                        && allowed.display().starts_with(set.display())
+                })
+            {
+                push_denies_except(&mut snapshot, set.display(), &provider_exemptions);
+                continue;
+            }
+            push_unique(&mut snapshot, set.clone());
+        }
         for root in ["worktrees", "loose"] {
             let container = braid.join(root);
             if let Some(set) = RootSet::exact(&container) {
@@ -200,6 +219,7 @@ impl HardDeny {
 
         Self {
             rules,
+            provider_exemptions,
             workspace: input.workspace.cloned(),
             worktrees_root,
             loose_root,
@@ -213,9 +233,18 @@ impl HardDeny {
     /// `Some(reason)` when no grant can open `path`.
     pub(crate) fn check(&self, path: &Path) -> Option<&'static str> {
         for (set, reason) in &self.rules {
-            if set.matches(path) {
-                return Some(reason);
+            if !set.matches(path) {
+                continue;
             }
+            if *reason == "another provider's configuration"
+                && self
+                    .provider_exemptions
+                    .iter()
+                    .any(|allowed| allowed.matches(path))
+            {
+                continue;
+            }
+            return Some(reason);
         }
         let in_workspace = self.workspace.as_ref().is_some_and(|set| set.matches(path));
         for root in [&self.worktrees_root, &self.loose_root]
@@ -284,6 +313,27 @@ impl HardDeny {
             }
         }
         seen.len()
+    }
+}
+
+/// Deny every existing child of `dir` except paths covered by an exemption, descending into an
+/// ancestor of an exemption without denying the exemption itself.
+fn push_denies_except(snapshot: &mut Vec<RootSet>, dir: &Path, exemptions: &[RootSet]) {
+    for child in children(dir) {
+        if exemptions.iter().any(|allowed| allowed.matches(&child)) {
+            continue;
+        }
+        let contains_exemption = exemptions.iter().any(|allowed| {
+            allowed
+                .all_forms()
+                .iter()
+                .any(|form| form.starts_with(&child))
+        });
+        if contains_exemption && child.is_dir() {
+            push_denies_except(snapshot, &child, exemptions);
+        } else if let Some(set) = RootSet::any(&child) {
+            push_unique(snapshot, set);
+        }
     }
 }
 

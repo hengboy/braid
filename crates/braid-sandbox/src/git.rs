@@ -1,11 +1,12 @@
 //! Worktree Git metadata boundaries.
 //!
 //! A worktree's `.git` is a file pointing at `<main>/.git/worktrees/<name>`, whose `commondir` file
-//! points back at `<main>/.git`. Git needs both to answer `status` and `diff`, so the worktree's own
-//! gitdir is read-write while the shared object store and refs are read-only. Everything that could
-//! turn a read into code execution or a delayed escape stays closed: `hooks/` is never readable,
-//! `config` and `config.worktree` are never writable, and the main repository working tree stays
-//! outside every grant.
+//! points back at `<main>/.git`. Git needs both to answer `status`, `diff`, `commit` and merge:
+//! the worktree's own gitdir and the shared object store, refs and logs are read-write, while the
+//! shared `HEAD`, info, shallow metadata, `packed-refs` and config stay read-only. Everything that
+//! could turn a read into code execution or a delayed escape stays closed: `hooks/` is never
+//! readable, `config` and `config.worktree` are never writable, sibling worktree metadata stays
+//! outside the scope and the main repository working tree stays outside every grant.
 //!
 //! When `.git` cannot be parsed the whole layout is unavailable and the main repository is never
 //! opened; the workspace itself keeps working.
@@ -18,7 +19,9 @@ use crate::paths::{RootSet, absolute};
 pub(crate) struct GitFacts {
     /// `<main>/.git/worktrees/<name>`: read-write.
     pub(crate) worktree_gitdir: Option<RootSet>,
-    /// Shared object store, refs, `HEAD`, `info`, `logs`: read-only.
+    /// Shared object store, refs and logs: read-write for commits, branch updates and merges.
+    pub(crate) shared_write: Vec<RootSet>,
+    /// Shared `HEAD`, info, `packed-refs` and `shallow`: read-only.
     pub(crate) read_only: Vec<RootSet>,
     /// Paths that are readable but never writable (`config`, `config.worktree`).
     pub(crate) write_protected: Vec<RootSet>,
@@ -56,12 +59,14 @@ pub(crate) fn parse(workspace_root: &Path) -> GitFacts {
     for path in [
         common.join("objects"),
         common.join("refs"),
-        common.join("info"),
         common.join("logs"),
     ] {
         if let Some(set) = RootSet::dir(&path) {
-            facts.read_only.push(set);
+            facts.shared_write.push(set);
         }
+    }
+    if let Some(set) = RootSet::dir(&common.join("info")) {
+        facts.read_only.push(set);
     }
     for path in [
         common.join("packed-refs"),

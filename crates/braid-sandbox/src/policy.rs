@@ -113,6 +113,16 @@ const SYSTEM_ROOTS: &[&str] = &[
     "/Library/Apple",
     "/Library/Preferences",
     "/Library/Keychains",
+    // Global macOS developer toolchains: Command Line Tools, Xcode and the developer-directory
+    // selection link. Compilers, linkers and SDKs live here; `cc`, `ld` and the `xcode-select`
+    // shims cannot run when this read-only environment is denied.
+    "/Library/Developer",
+    "/Library/Developer/CommandLineTools",
+    "/Library/Java",
+    "/Applications",
+    "/Applications/Xcode.app",
+    "/Applications/Xcode-beta.app",
+    "/private/var/db/xcode_select_link",
     "/etc",
     "/private/etc/ssl",
     // `xcode-select` resolves the Apple git shim through this directory; without it `/usr/bin/git`
@@ -141,9 +151,19 @@ const HOME_TOOLCHAINS: &[&str] = &[
     ".local/share/mise",
     ".local/bin",
     ".local/share/fnm",
+    ".local/state/fnm_multishells",
+    ".local/share/uv",
     ".opencode",
     ".bun",
     ".deno",
+    ".sdkman",
+    ".m2",
+    ".gradle",
+    ".npm",
+    "go",
+    ".antigravity",
+    ".orbstack",
+    "Library/Application Support/JetBrains/Toolbox/scripts",
 ];
 
 impl SessionIsolationPolicy {
@@ -204,6 +224,9 @@ impl SessionIsolationPolicy {
             push_any(&mut read_write, path);
         }
         if let Some(set) = &git.worktree_gitdir {
+            push_unique(&mut read_write, set.clone());
+        }
+        for set in &git.shared_write {
             push_unique(&mut read_write, set.clone());
         }
         let mut grants = Vec::new();
@@ -336,7 +359,7 @@ impl SessionIsolationPolicy {
                 });
             }
         }
-        // The provider runtime profile and the worktree gitdir live here.
+        // The provider runtime profile, the worktree gitdir and the shared git write roots live here.
         if self.read_write.iter().any(|set| set.matches(path)) {
             return Ok(Access::Write);
         }
