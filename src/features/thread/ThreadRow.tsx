@@ -33,7 +33,7 @@ import { cn } from "@/lib/utils";
 import { ThreadActionsMenu, type ThreadCopyTarget } from "./ThreadActionsMenu";
 import { type ThreadErrorHint, ThreadErrorPeek } from "./ThreadErrorPeek";
 import { ProjectBadge, threadStatusLabel } from "./thread-card-meta";
-import type { StatusDot } from "./thread-sections";
+import { type StatusDot, threadDisplayTitle } from "./thread-sections";
 
 const MONTHS = [
   "Jan",
@@ -339,7 +339,7 @@ export function ThreadRow({
     setEditing(true);
   }, [renameRequest, thread.title, t]);
 
-  const title = thread.title.trim() || t("New thread");
+  const title = threadDisplayTitle(thread.title, t);
   const archived =
     thread.archived_at !== null && thread.archived_at !== undefined;
   const pinned = thread.pinned_at !== null && thread.pinned_at !== undefined;
@@ -396,7 +396,7 @@ export function ThreadRow({
   const inlineStatusSignal = canPeekError ? null : statusSignal;
 
   const beginRename = () => {
-    setDraft(title);
+    setDraft(thread.title.trim() || t("New thread"));
     setEditing(true);
   };
 

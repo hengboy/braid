@@ -9,6 +9,7 @@ import { projectLabel } from "@/lib/projects";
 import { cn } from "@/lib/utils";
 import { formatRelativeActivity } from "./ThreadRow";
 import { ScratchProjectIcon } from "./thread-card-meta";
+import { threadDisplayTitle } from "./thread-sections";
 import { type ThreadSearchHttp, useThreadSearch } from "./useThreadSearch";
 
 const RECENT_LIMIT = 50;
@@ -230,7 +231,7 @@ export function ThreadSearchDialog({
                   className="size-4 shrink-0 text-muted-foreground"
                 />
                 <span className="min-w-0 flex-1 truncate text-sm text-foreground">
-                  {row.title.trim() || t("New thread")}
+                  {threadDisplayTitle(row.title, t)}
                 </span>
                 <span className="flex max-w-[45%] shrink-0 items-center gap-1 truncate text-xs text-muted-foreground">
                   {row.project_id === NO_PROJECT_ID ? (

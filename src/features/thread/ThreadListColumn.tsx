@@ -47,6 +47,7 @@ import {
   nextArchivedCount,
   type StatusDot,
   statusDot,
+  threadDisplayTitle,
 } from "./thread-sections";
 
 export { formatRelativeActivity } from "./ThreadRow";
@@ -384,10 +385,7 @@ export function ThreadListColumn({
   const titlesById = useMemo(
     () =>
       new Map(
-        allRows.map((row) => [
-          row.thread_id,
-          row.title.trim() || t("New thread"),
-        ]),
+        allRows.map((row) => [row.thread_id, threadDisplayTitle(row.title, t)]),
       ),
     [allRows, t, language],
   );

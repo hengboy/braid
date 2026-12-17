@@ -71,7 +71,7 @@ import { SubagentPanel } from "./SubagentPanel";
 import { latestSessionArtifacts } from "./session-artifacts";
 import { latestSessionTodos } from "./session-todos";
 import { ProjectBadge, ScratchProjectIcon } from "./thread-card-meta";
-import { isUnstartedThread } from "./thread-sections";
+import { isUnstartedThread, threadDisplayTitle } from "./thread-sections";
 import { type PushPreviewSource, usePushPreview } from "./usePushPreview";
 import {
   type SessionChangesSource,
@@ -1499,10 +1499,10 @@ export function ThreadWorkspace({
                     onClick={beginTitleEdit}
                     className="block max-w-full truncate rounded-sm text-left transition-colors hover:text-foreground/80 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-focus"
                   >
-                    {thread.title.trim() || t("New thread")}
+                    {threadDisplayTitle(thread.title, t)}
                   </button>
                 ) : (
-                  thread.title.trim() || t("New thread")
+                  threadDisplayTitle(thread.title, t)
                 )}
               </h1>
             ) : (

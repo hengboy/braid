@@ -13,6 +13,7 @@ import {
   nextArchivedCount,
   orderPinnedThreads,
   statusDot,
+  threadDisplayTitle,
 } from "../features/thread/thread-sections";
 
 /**
@@ -462,5 +463,16 @@ describe("unstarted conversation classification", () => {
   it("lets a known empty turn list confirm the draft and a known turn list deny it", () => {
     expect(isUnstartedThread(draft(), [])).toBe(true);
     expect(isUnstartedThread(draft({ title: "Named" }), [])).toBe(false);
+  });
+
+  it("renders the host placeholder as the localized untitled label", () => {
+    const t = ((source: string) =>
+      source === "New thread" ? "新会话" : source) as Parameters<
+      typeof threadDisplayTitle
+    >[1];
+    expect(threadDisplayTitle("New Thread", t)).toBe("新会话");
+    expect(threadDisplayTitle("  New Thread ", t)).toBe("新会话");
+    expect(threadDisplayTitle("", t)).toBe("新会话");
+    expect(threadDisplayTitle("Named thread", t)).toBe("Named thread");
   });
 });
