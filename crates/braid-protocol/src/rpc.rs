@@ -899,7 +899,7 @@ pub struct TurnHotSnapshot {
     pub delta_seq: u64,
     #[serde(default)]
     pub base_seq: i64,
-    /// Host receipt time of this turn's first streamed output token, when one arrived.
+    /// Host receipt time of this turn's first observable model output, when one arrived.
     #[serde(default)]
     #[ts(optional = nullable)]
     pub first_token_at: Option<i64>,

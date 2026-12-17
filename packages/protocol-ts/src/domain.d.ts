@@ -463,7 +463,8 @@ export type Turn = { turn_id: string, thread_id: string, ordinal: number, status
  */
 error_message?: string | null, created_at: number, started_at: number | null, finished_at: number | null, 
 /**
- * Host receipt time of the first streamed output token (text or reasoning), used for TTFT.
+ * Host receipt time of the first observable model output (text, reasoning, tool call or
+ * approval request), used for TTFT.
  */
 first_token_at?: number | null, assistant_message?: string | null, reasoning_summary?: string | null, assistant_blob_sha256?: string | null, checkpoint_id?: string | null, tool_calls: Array<ToolCallProgress>, items?: Array<TurnItem> | null, rolled_back_at?: number | null, rolled_back_by_checkpoint_id?: string | null, };
 

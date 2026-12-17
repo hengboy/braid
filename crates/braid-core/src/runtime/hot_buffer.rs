@@ -326,6 +326,16 @@ impl ActiveTurnBuffer {
         self.first_token_at
     }
 
+    /// Mark the turn's first observable provider output at `now`, if none arrived yet.
+    ///
+    /// The first provider output can be streamed text, reasoning, a tool call or an approval
+    /// request; all of them end the time-to-first-token window.
+    pub fn mark_first_token(&mut self, now: i64) {
+        if self.first_token_at.is_none() {
+            self.first_token_at = Some(now);
+        }
+    }
+
     /// Approximate bytes currently buffered.
     pub fn approx_bytes(&self) -> usize {
         self.approx_bytes
@@ -382,8 +392,8 @@ impl ActiveTurnBuffer {
         segment_id: Option<&str>,
         now: i64,
     ) -> Result<ServerEvent, CoreError> {
-        if self.first_token_at.is_none() && !text.is_empty() {
-            self.first_token_at = Some(now);
+        if !text.is_empty() {
+            self.mark_first_token(now);
         }
         self.delta_seq = self.delta_seq.saturating_add(1);
         let delta_seq = self.delta_seq;
@@ -419,8 +429,8 @@ impl ActiveTurnBuffer {
         segment_id: Option<&str>,
         now: i64,
     ) -> Result<ServerEvent, CoreError> {
-        if self.first_token_at.is_none() && !text.is_empty() {
-            self.first_token_at = Some(now);
+        if !text.is_empty() {
+            self.mark_first_token(now);
         }
         self.delta_seq = self.delta_seq.saturating_add(1);
         let delta_seq = self.delta_seq;
@@ -445,6 +455,7 @@ impl ActiveTurnBuffer {
 
     /// Record a pending user-input question at its true timeline position.
     pub fn record_user_question_requested(&mut self, approval: &Approval, now: i64) {
+        self.mark_first_token(now);
         if self
             .items
             .iter()
@@ -502,6 +513,7 @@ impl ActiveTurnBuffer {
 
     /// Record a delegated subagent launch at its true timeline position.
     pub fn record_subagent_started(&mut self, subagent_id: &str, now: i64) {
+        self.mark_first_token(now);
         if self
             .items
             .iter()
@@ -578,6 +590,7 @@ impl ActiveTurnBuffer {
         input: &Value,
         started_at: i64,
     ) -> ToolCallProgress {
+        self.mark_first_token(started_at);
         let classified = classify(name, input);
         let progress = ToolCallProgress {
             tool_call_id: tool_call_id.to_owned(),
