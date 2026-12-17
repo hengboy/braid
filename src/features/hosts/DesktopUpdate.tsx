@@ -1,69 +1,21 @@
 import { CheckCircle2, Download, Loader2, TriangleAlert } from "lucide-react";
-import {
-  type ReactElement,
-  type ReactNode,
-  useEffect,
-  useRef,
-  useState,
-} from "react";
+import type { ReactElement, ReactNode } from "react";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
-import { failureOr } from "@/lib/errors";
+import type { AppUpdateProgress } from "@/platform";
+import { downloadLabel, downloadPercent } from "./appUpdateProgress";
 import {
-  type AppUpdateInfo,
-  type AppUpdateProgress,
-  getPlatform,
-  type Platform,
-  platformMode,
-} from "@/platform";
-
-const CHECK_FALLBACK =
-  "Could not check for updates. Check your network and try again.";
-const INSTALL_FALLBACK =
-  "Could not install the update. Check your network and try again.";
-const RESTART_FALLBACK = "Could not restart Braid.";
-
-type UpdatePhase =
-  | { kind: "idle" }
-  | { kind: "checking" }
-  | { kind: "up_to_date" }
-  | { kind: "available"; info: AppUpdateInfo }
-  | { kind: "downloading"; info: AppUpdateInfo; progress: AppUpdateProgress }
-  | { kind: "restart"; info: AppUpdateInfo }
-  | { kind: "error"; message: string };
-
-function formatByteCount(bytes: number): string {
-  if (!Number.isFinite(bytes) || bytes <= 0) {
-    return "0 B";
-  }
-  if (bytes < 1024) {
-    return `${Math.round(bytes)} B`;
-  }
-  const units = ["KB", "MB", "GB"];
-  let value = bytes / 1024;
-  let index = 0;
-  while (value >= 1024 && index < units.length - 1) {
-    value /= 1024;
-    index += 1;
-  }
-  return `${value.toFixed(1)} ${units[index]}`;
-}
+  type DesktopUpdateController,
+  useDesktopUpdate,
+} from "./useDesktopUpdate";
 
 function DownloadProgress({
   progress,
 }: {
   progress: AppUpdateProgress;
 }): ReactElement {
-  const length = progress.contentLength;
-  const known = length !== null && length > 0;
-  const percent = known
-    ? Math.min(
-        100,
-        Math.max(0, Math.round((progress.downloaded / (length ?? 1)) * 100)),
-      )
-    : null;
-  const label =
-    percent !== null ? `${percent}%` : formatByteCount(progress.downloaded);
+  const percent = downloadPercent(progress);
+  const label = downloadLabel(progress);
   return (
     <div className="flex flex-col gap-2">
       <div
@@ -91,146 +43,29 @@ function DownloadProgress({
  * the optional Tauri updater bridge lazily and hides completely in browser
  * mode or when the running adapter has no update methods.
  */
-export function DesktopUpdateCard(): ReactElement | null {
-  const [platform, setPlatformState] = useState<Platform | null>(null);
-  const [phase, setPhase] = useState<UpdatePhase>({ kind: "idle" });
-  const [busy, setBusy] = useState(false);
-  const mountedRef = useRef(true);
-  const busyRef = useRef(false);
+export function DesktopUpdateCard({
+  update,
+}: {
+  update?: DesktopUpdateController;
+}): ReactElement | null {
+  if (update) {
+    return <DesktopUpdateView update={update} />;
+  }
+  return <StandaloneDesktopUpdateCard />;
+}
 
-  useEffect(() => {
-    mountedRef.current = true;
-    let active = true;
-    if (platformMode !== "tauri") {
-      return () => {
-        active = false;
-        mountedRef.current = false;
-      };
-    }
-    void getPlatform()
-      .then((resolved) => {
-        if (!active || !mountedRef.current) {
-          return;
-        }
-        if (typeof resolved.checkAppUpdate === "function") {
-          setPlatformState(resolved);
-        }
-      })
-      .catch(() => {
-        // An unavailable desktop bridge leaves the card hidden.
-      });
-    return () => {
-      active = false;
-      mountedRef.current = false;
-    };
-  }, []);
+function StandaloneDesktopUpdateCard(): ReactElement | null {
+  const update = useDesktopUpdate({ autoCheck: false });
+  return <DesktopUpdateView update={update} />;
+}
 
-  const checkForUpdates = async (): Promise<void> => {
-    const current = platform;
-    const check = current?.checkAppUpdate;
-    if (!current || typeof check !== "function" || busyRef.current) {
-      return;
-    }
-    busyRef.current = true;
-    setBusy(true);
-    setPhase({ kind: "checking" });
-    try {
-      const info = await check.call(current);
-      if (!mountedRef.current) {
-        return;
-      }
-      setPhase(
-        info === null ? { kind: "up_to_date" } : { kind: "available", info },
-      );
-    } catch (error) {
-      if (!mountedRef.current) {
-        return;
-      }
-      setPhase({ kind: "error", message: failureOr(error, CHECK_FALLBACK) });
-    } finally {
-      busyRef.current = false;
-      if (mountedRef.current) {
-        setBusy(false);
-      }
-    }
-  };
-
-  const installUpdate = async (info: AppUpdateInfo): Promise<void> => {
-    const current = platform;
-    const install = current?.downloadAndInstallAppUpdate;
-    if (!current || typeof install !== "function") {
-      setPhase({
-        kind: "error",
-        message: "This build cannot install desktop updates.",
-      });
-      return;
-    }
-    if (busyRef.current) {
-      return;
-    }
-    busyRef.current = true;
-    setBusy(true);
-    setPhase({
-      kind: "downloading",
-      info,
-      progress: { downloaded: 0, contentLength: null },
-    });
-    try {
-      await install.call(current, (progress) => {
-        if (!mountedRef.current) {
-          return;
-        }
-        setPhase((currentPhase) =>
-          currentPhase.kind === "downloading"
-            ? { ...currentPhase, progress }
-            : currentPhase,
-        );
-      });
-      if (!mountedRef.current) {
-        return;
-      }
-      setPhase({ kind: "restart", info });
-    } catch (error) {
-      if (!mountedRef.current) {
-        return;
-      }
-      setPhase({ kind: "error", message: failureOr(error, INSTALL_FALLBACK) });
-    } finally {
-      busyRef.current = false;
-      if (mountedRef.current) {
-        setBusy(false);
-      }
-    }
-  };
-
-  const restartApp = async (): Promise<void> => {
-    const current = platform;
-    const relaunch = current?.relaunchApp;
-    if (!current || typeof relaunch !== "function") {
-      setPhase({ kind: "error", message: RESTART_FALLBACK });
-      return;
-    }
-    if (busyRef.current) {
-      return;
-    }
-    busyRef.current = true;
-    setBusy(true);
-    try {
-      await relaunch.call(current);
-    } catch (error) {
-      if (!mountedRef.current) {
-        return;
-      }
-      setPhase({ kind: "error", message: failureOr(error, RESTART_FALLBACK) });
-    } finally {
-      busyRef.current = false;
-      if (mountedRef.current) {
-        setBusy(false);
-      }
-    }
-  };
-
-  if (!platform) {
+function DesktopUpdateView({
+  update,
+}: {
+  update: DesktopUpdateController;
+}): ReactElement | null {
+  const { phase, busy } = update;
+  if (!update.supported) {
     return null;
   }
 
@@ -258,7 +93,7 @@ export function DesktopUpdateCard(): ReactElement | null {
               size="sm"
               variant="secondary"
               disabled={busy}
-              onClick={() => void checkForUpdates()}
+              onClick={() => void update.checkForUpdates()}
             >
               Check for updates
             </Button>
@@ -300,7 +135,7 @@ export function DesktopUpdateCard(): ReactElement | null {
               size="sm"
               variant="secondary"
               disabled={busy}
-              onClick={() => void checkForUpdates()}
+              onClick={() => void update.checkForUpdates()}
             >
               Check again
             </Button>
@@ -331,7 +166,7 @@ export function DesktopUpdateCard(): ReactElement | null {
             <Button
               size="sm"
               disabled={busy}
-              onClick={() => void installUpdate(phase.info)}
+              onClick={() => void update.installUpdate(phase.info)}
             >
               Install update
             </Button>
@@ -376,7 +211,11 @@ export function DesktopUpdateCard(): ReactElement | null {
             Restart Braid to finish installing.
           </p>
           <div className="flex justify-end">
-            <Button size="sm" disabled={busy} onClick={() => void restartApp()}>
+            <Button
+              size="sm"
+              disabled={busy}
+              onClick={() => void update.restartApp()}
+            >
               Restart Braid
             </Button>
           </div>
@@ -401,7 +240,7 @@ export function DesktopUpdateCard(): ReactElement | null {
               size="sm"
               variant="secondary"
               disabled={busy}
-              onClick={() => void checkForUpdates()}
+              onClick={() => void update.retry()}
             >
               Try again
             </Button>

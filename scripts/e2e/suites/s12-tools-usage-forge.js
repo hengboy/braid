@@ -218,6 +218,73 @@ export default defineSuite({
           },
           { page },
         );
+
+        await ctx.step(
+          "S12-C01-S04",
+          "Open the footer update center and close it",
+          async ({ check }) => {
+            const actions = page.locator(
+              'fieldset[aria-label="Sidebar actions"]',
+            );
+            const buttons = actions.getByRole("button");
+            const labels = await buttons.evaluateAll((nodes) =>
+              nodes.map((node) => node.getAttribute("aria-label") ?? ""),
+            );
+            check(
+              labels.join("|") ===
+                "Pull requests|Issues|Usage|Updates|Settings",
+              `The footer groups changed order: ${JSON.stringify(labels)}`,
+            );
+            check(
+              (await page
+                .getByRole("button", { name: "Provider updates", exact: true })
+                .count()) === 0,
+              "The removed provider update pill is still rendered.",
+            );
+            const trigger = sidebarTool(page, "Updates");
+            await trigger.click();
+            const dialog = page.getByRole("dialog", {
+              name: "Updates",
+              exact: true,
+            });
+            await dialog.waitFor({
+              state: "visible",
+              timeout: DEFAULT_TIMEOUT,
+            });
+            check(
+              (await trigger.getAttribute("aria-expanded")) === "true",
+              "The Updates trigger did not report its open popover.",
+            );
+            check(
+              await dialog
+                .getByRole("heading", { name: "Agent tools", exact: true })
+                .isVisible(),
+              "The update center did not render the Agent tools section.",
+            );
+            check(
+              await dialog
+                .locator("header")
+                .getByRole("button", {
+                  name: "Check all updates",
+                  exact: true,
+                })
+                .isVisible(),
+              "The update center is missing its refresh control.",
+            );
+            await dialog
+              .getByRole("button", { name: "Close updates", exact: true })
+              .click();
+            await dialog.waitFor({
+              state: "hidden",
+              timeout: DEFAULT_TIMEOUT,
+            });
+            check(
+              (await trigger.getAttribute("aria-expanded")) === "false",
+              "Closing the update center left the trigger expanded.",
+            );
+          },
+          { page },
+        );
       },
     }),
     defineCase({

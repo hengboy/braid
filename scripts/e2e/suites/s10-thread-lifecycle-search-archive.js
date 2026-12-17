@@ -303,9 +303,21 @@ export default defineSuite({
               () =>
                 document.querySelectorAll(
                   '[data-thread-card][aria-current="true"]',
-                ).length === 1,
+                ).length === 0,
               undefined,
               { timeout: DEFAULT_TIMEOUT },
+            );
+            const draft = page.getByText(
+              `What should we build in ${PROJECT}?`,
+              { exact: true },
+            );
+            await draft.waitFor({
+              state: "visible",
+              timeout: DEFAULT_TIMEOUT,
+            });
+            check(
+              await draft.isVisible(),
+              "Deleting the viewed thread did not return to its project New Thread draft.",
             );
             const projected = await apiJson(
               page,

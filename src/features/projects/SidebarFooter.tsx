@@ -5,6 +5,7 @@ import {
   GitPullRequest,
   Settings,
 } from "lucide-react";
+import type { ReactNode } from "react";
 
 /** Host-wide tool pages the footer can open in the workspace pane. */
 export type SidebarTool = "usage" | "pull-requests" | "issues";
@@ -23,13 +24,16 @@ export type SidebarFooterProps = {
   /** An accepted arrangement that can still be reversed. */
   undoNotice?: SidebarUndoNotice | null;
   onUndo?: () => void;
+  /** Fixed control mounted in the right system group before Settings. */
+  updateControl?: ReactNode;
   onOpenSettings: () => void;
 };
 
 /**
- * Fixed footer of the sidebar navigation. A left-aligned group of tool pages
- * and Settings stays reachable from every sidebar state, a transient undo
- * notice sits above it, and the right half stays empty for later controls.
+ * Fixed footer of the sidebar navigation. The left group holds the work tool
+ * pages (Pull requests, Issues, Usage); the right group holds system entries:
+ * the fixed updates slot supplied by the caller and Settings. A transient undo
+ * notice sits above the row.
  */
 export function SidebarFooter({
   capabilities,
@@ -37,6 +41,7 @@ export function SidebarFooter({
   onOpenTool,
   undoNotice = null,
   onUndo,
+  updateControl,
   onOpenSettings,
 }: SidebarFooterProps) {
   const controlClass =
@@ -61,52 +66,56 @@ export function SidebarFooter({
       ) : null}
       <fieldset
         aria-label="Sidebar actions"
-        className="m-0 flex min-w-0 items-center justify-start gap-0.5 border-0 p-0"
+        className="m-0 flex min-w-0 items-center justify-between gap-0.5 border-0 p-0"
       >
-        <button
-          type="button"
-          aria-label="Settings"
-          title="Settings"
-          onClick={onOpenSettings}
-          className={controlClass}
-        >
-          <Settings aria-hidden="true" className="size-4" />
-        </button>
-        {capabilities?.supports_pr_sync === true ? (
+        <div className="flex min-w-0 items-center gap-0.5">
+          {capabilities?.supports_pr_sync === true ? (
+            <button
+              type="button"
+              aria-label="Pull requests"
+              title="Pull requests"
+              aria-pressed={activeTool === "pull-requests"}
+              onClick={() => onOpenTool?.("pull-requests")}
+              className={controlClass}
+            >
+              <GitPullRequest aria-hidden="true" className="size-4" />
+            </button>
+          ) : null}
+          {capabilities?.supports_issue_sync === true ? (
+            <button
+              type="button"
+              aria-label="Issues"
+              title="Issues"
+              aria-pressed={activeTool === "issues"}
+              onClick={() => onOpenTool?.("issues")}
+              className={controlClass}
+            >
+              <CircleDot aria-hidden="true" className="size-4" />
+            </button>
+          ) : null}
           <button
             type="button"
-            aria-label="Pull requests"
-            title="Pull requests"
-            aria-pressed={activeTool === "pull-requests"}
-            onClick={() => onOpenTool?.("pull-requests")}
+            aria-label="Usage"
+            title="Usage"
+            aria-pressed={activeTool === "usage"}
+            onClick={() => onOpenTool?.("usage")}
             className={controlClass}
           >
-            <GitPullRequest aria-hidden="true" className="size-4" />
+            <ChartNoAxesColumn aria-hidden="true" className="size-4" />
           </button>
-        ) : null}
-        {capabilities?.supports_issue_sync === true ? (
+        </div>
+        <div className="flex shrink-0 items-center gap-0.5">
+          {updateControl}
           <button
             type="button"
-            aria-label="Issues"
-            title="Issues"
-            aria-pressed={activeTool === "issues"}
-            onClick={() => onOpenTool?.("issues")}
+            aria-label="Settings"
+            title="Settings"
+            onClick={onOpenSettings}
             className={controlClass}
           >
-            <CircleDot aria-hidden="true" className="size-4" />
+            <Settings aria-hidden="true" className="size-4" />
           </button>
-        ) : null}
-        <button
-          type="button"
-          aria-label="Usage"
-          title="Usage"
-          aria-pressed={activeTool === "usage"}
-          onClick={() => onOpenTool?.("usage")}
-          className={controlClass}
-        >
-          <ChartNoAxesColumn aria-hidden="true" className="size-4" />
-        </button>
-        <span aria-hidden="true" className="flex-1" />
+        </div>
       </fieldset>
     </div>
   );

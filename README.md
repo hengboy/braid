@@ -615,10 +615,11 @@ Archived section above the footer.
   Pull requests and Issues read live forge data per project and gate on `supports_pr_sync` and
   `supports_issue_sync`; an older peer without a bit hides that entry, and a missing or
   unauthenticated `gh`, a non-GitHub remote or a timeout renders an explicit unavailable state
-  instead of a page failure. The footer keeps Settings, Pull requests, Issues and Usage as a
-  left-aligned group of icon-only buttons, each with an accessible name and a matching title, and
-  leaves its right half empty; approvals stay reachable from the composer host switcher and the
-  command palette. Settings is a two-pane dialog with nine categories — Appearance, Composer,
+  instead of a page failure. The footer keeps the Settings, Pull requests, Issues and Usage work tools
+  as a left-aligned group of icon-only buttons beside the right-aligned Updates entry; the work tools
+  and Settings each have an accessible name and a matching title, while Updates has the accessible
+  name `Updates` and a dynamic status title; approvals stay reachable from the composer host switcher
+  and the command palette. Settings is a two-pane dialog with nine categories — Appearance, Composer,
   Shortcuts, Notifications, Projects, Providers, Hosts, Devices and About & Diagnostics — holding the
   theme and Seasonal Effects switches, new-draft composer defaults and favorite models, keyboard
   chords, desktop notification preferences, per-project Auto worktree, provider updates, remote-host
@@ -632,7 +633,8 @@ Archived section above the footer.
 - **Desktop update.** The desktop shell registers the Tauri updater and process plugins, grants
   `updater:default` and `process:allow-restart`, and reports OS, architecture and the Apple-Silicon
   hardware flag through `desktop_environment`. Braid's own app-update check, install and restart
-  controls render in Settings → About & Diagnostics on desktop only, and a browser build hides them.
+  controls render in Settings → About & Diagnostics and in the sidebar Updates popover on desktop
+  only; a browser build hides the Braid app row while still showing Agent CLI provider updates.
   Settings → Providers shows provider versions, state, command confirmation, job output and
   unsupported rows.
 
@@ -858,8 +860,9 @@ site; the client-runtime regression test enumerates every prototype method of al
 - Provider updates execute a real, compiled command against a globally installed CLI and are
   reported, never rolled back; ACP agents and the Claude Agent SDK bridge stay unsupported because
   they have no update descriptor.
-- The signed desktop update path renders only in Settings → About & Diagnostics on desktop, which
-  checks, installs and relaunches a signed build; a browser build hides it. The release endpoint and
+- The signed desktop update path renders in Settings → About & Diagnostics and the sidebar Updates
+  popover on desktop, which check, install and relaunch a signed build; a browser build hides the
+  Braid app row while still showing Agent CLI provider updates. The release endpoint and
   signing key remain build-time inputs through the documented
   `src-tauri/tauri.updater.example.json` shape, and CI still does not exercise a signed download.
 - Sidebar search is a bounded `LIKE` read over titles and persisted turn text (at most 50 rows); it
