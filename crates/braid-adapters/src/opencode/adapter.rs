@@ -1072,6 +1072,13 @@ impl TurnTable {
     }
 }
 
+/// Last permission rules and model reference known to be applied to one OpenCode session.
+#[derive(Clone, PartialEq)]
+struct SessionSetup {
+    permissions: Value,
+    model: Option<Value>,
+}
+
 /// Drives an OpenCode v2 server over its HTTP and server-sent-event surface.
 pub struct OpenCodeAdapter {
     attached_url: Option<String>,
@@ -1084,6 +1091,9 @@ pub struct OpenCodeAdapter {
     /// Sessions whose previous turn received an interrupt whose asynchronous terminal frame may
     /// still arrive after the next turn subscribes to the shared event stream.
     pending_interrupts: Arc<Mutex<HashSet<String>>>,
+    /// Permission model state already applied per session, so unchanged turns skip both HTTP
+    /// updates on the pre-prompt critical path.
+    session_setups: Mutex<HashMap<String, SessionSetup>>,
     /// Idle budget after which a managed server with no active turn is reaped.
     idle_reap: Duration,
     /// Time a managed server was last spawned or reused, so a fresh sink is never reaped at once.
@@ -1121,6 +1131,7 @@ impl OpenCodeAdapter {
             watchdog: WatchdogTimeouts::default(),
             turns: Arc::new(TurnTable::default()),
             pending_interrupts: Arc::new(Mutex::new(HashSet::new())),
+            session_setups: Mutex::new(HashMap::new()),
             idle_reap: process::DEFAULT_IDLE_REAP,
             last_used: Mutex::new(Instant::now()),
             extension_home: braid_core::storage::default_home_directory(),
@@ -1515,15 +1526,14 @@ impl OpenCodeAdapter {
         &self,
         endpoint: &ServerEndpoint,
         ctx: &TurnContext,
+        setup: &SessionSetup,
     ) -> Result<String, AdapterError> {
         let mut body = json!({
             "location": { "directory": ctx.cwd.to_string_lossy() },
-            "permissions": protocol::permission_rules(ctx.permission_mode),
+            "permissions": setup.permissions,
         });
-        if let Some(reference) =
-            protocol::model_reference(&ctx.model, ctx.reasoning_effort.as_deref())
-        {
-            body["model"] = reference;
+        if let Some(reference) = &setup.model {
+            body["model"] = reference.clone();
         }
         let response = self
             .call(
@@ -1534,30 +1544,33 @@ impl OpenCodeAdapter {
                 "create session",
             )
             .await?;
-        protocol::session_id_of(&response)
-            .ok_or_else(|| AdapterError::Protocol("opencode session response has no id".to_owned()))
+        let session_id = protocol::session_id_of(&response).ok_or_else(|| {
+            AdapterError::Protocol("opencode session response has no id".to_owned())
+        })?;
+        self.record_session_setup(&session_id, setup.clone());
+        Ok(session_id)
     }
 
-    /// Applies the turn's permission mode to an existing session before its prompt.
+    /// Applies the requested permission rules to an existing session.
     async fn update_permissions(
         &self,
         endpoint: &ServerEndpoint,
         session_id: &str,
-        mode: PermissionMode,
+        permissions: &Value,
     ) -> Result<(), AdapterError> {
         let path = format!("/api/session/{session_id}");
         self.call(
             endpoint,
             reqwest::Method::PATCH,
             &path,
-            Some(&json!({ "permissions": protocol::permission_rules(mode) })),
+            Some(&json!({ "permissions": permissions })),
             "update session permissions",
         )
         .await?;
         Ok(())
     }
 
-    /// Applies a provider-qualified model selection to an existing session before its prompt.
+    /// Applies a provider-qualified model selection to an existing session.
     async fn update_model(
         &self,
         endpoint: &ServerEndpoint,
@@ -1573,6 +1586,85 @@ impl OpenCodeAdapter {
             "update session model",
         )
         .await?;
+        Ok(())
+    }
+
+    fn desired_session_setup(ctx: &TurnContext) -> SessionSetup {
+        SessionSetup {
+            permissions: protocol::permission_rules(ctx.permission_mode),
+            model: protocol::model_reference(&ctx.model, ctx.reasoning_effort.as_deref()),
+        }
+    }
+
+    fn record_session_setup(&self, session_id: &str, setup: SessionSetup) {
+        self.session_setups
+            .lock()
+            .unwrap_or_else(|poison| poison.into_inner())
+            .insert(session_id.to_owned(), setup);
+    }
+
+    fn forget_session_setup(&self, session_id: &str) {
+        self.session_setups
+            .lock()
+            .unwrap_or_else(|poison| poison.into_inner())
+            .remove(session_id);
+    }
+
+    /// Brings an existing session's permission and model state to the turn's request.
+    ///
+    /// A session whose state already matches skips both requests; when one or both changed, the
+    /// changed requests run concurrently instead of serially before the prompt.
+    async fn sync_session_setup(
+        &self,
+        endpoint: &ServerEndpoint,
+        session_id: &str,
+        desired: &SessionSetup,
+    ) -> Result<(), AdapterError> {
+        let cached = self
+            .session_setups
+            .lock()
+            .unwrap_or_else(|poison| poison.into_inner())
+            .get(session_id)
+            .cloned();
+        if cached.as_ref() == Some(desired) {
+            return Ok(());
+        }
+        let update_permissions = cached
+            .as_ref()
+            .is_none_or(|known| known.permissions != desired.permissions);
+        let update_model = cached
+            .as_ref()
+            .is_none_or(|known| known.model != desired.model && desired.model.is_some());
+        let outcome = match (update_permissions, update_model) {
+            (true, true) => {
+                let (permissions, model) = tokio::join!(
+                    self.update_permissions(endpoint, session_id, &desired.permissions),
+                    async {
+                        match &desired.model {
+                            Some(reference) => {
+                                self.update_model(endpoint, session_id, reference).await
+                            }
+                            None => Ok(()),
+                        }
+                    },
+                );
+                permissions.and(model)
+            }
+            (true, false) => {
+                self.update_permissions(endpoint, session_id, &desired.permissions)
+                    .await
+            }
+            (false, true) => match &desired.model {
+                Some(reference) => self.update_model(endpoint, session_id, reference).await,
+                None => Ok(()),
+            },
+            (false, false) => Ok(()),
+        };
+        if outcome.is_err() {
+            self.forget_session_setup(session_id);
+            return outcome;
+        }
+        self.record_session_setup(session_id, desired.clone());
         Ok(())
     }
 
@@ -1846,19 +1938,23 @@ impl ProviderAdapter for OpenCodeAdapter {
         tx: mpsc::Sender<NormalizedAgentEvent>,
     ) -> Result<TurnHandle, AdapterError> {
         let endpoint = self.endpoint(&ctx).await?;
-        let response = self
-            .request(&endpoint, reqwest::Method::GET, "/api/event")
-            .send()
-            .await
-            .map_err(|error| AdapterError::Io(format!("opencode event stream: {error}")))?;
-        let response = ensure_success(response, "event stream").await?;
-        let mut stream = Box::pin(response.bytes_stream());
-
-        // The server only publishes to a stream that already reported `server.connected`, so the
-        // prompt is sent after that frame instead of before the subscription exists.
-        let mut decoder = protocol::SseDecoder::default();
-        let mut pending = Vec::new();
+        // The event subscription and the session setup are independent; starting both at once
+        // overlaps the server handshake with the permission/model updates instead of running them
+        // serially before the prompt.
+        let desired_setup = Self::desired_session_setup(&ctx);
         let connect = async {
+            let response = self
+                .request(&endpoint, reqwest::Method::GET, "/api/event")
+                .send()
+                .await
+                .map_err(|error| AdapterError::Io(format!("opencode event stream: {error}")))?;
+            let response = ensure_success(response, "event stream").await?;
+            let mut stream = Box::pin(response.bytes_stream());
+
+            // The server only publishes to a stream that already reported `server.connected`, so
+            // the prompt is sent after that frame instead of before the subscription exists.
+            let mut decoder = protocol::SseDecoder::default();
+            let mut pending = Vec::new();
             loop {
                 let chunk = match stream.next().await {
                     Some(Ok(chunk)) => chunk,
@@ -1873,35 +1969,36 @@ impl ProviderAdapter for OpenCodeAdapter {
                 };
                 for payload in decoder.push(&String::from_utf8_lossy(&chunk)) {
                     if protocol::is_connected(&payload) {
-                        return Ok(());
+                        return Ok((stream, decoder, pending));
                     }
                     pending.push(payload);
                 }
             }
         };
-        match tokio::time::timeout(CONNECT_TIMEOUT, connect).await {
-            Ok(Ok(())) => {}
+        let prepare_session = async {
+            match ctx.provider_session_id.clone() {
+                Some(session) => {
+                    self.sync_session_setup(&endpoint, &session, &desired_setup)
+                        .await?;
+                    Ok(session)
+                }
+                None => self.create_session(&endpoint, &ctx, &desired_setup).await,
+            }
+        };
+        let (connected, prepared_session) = tokio::join!(
+            tokio::time::timeout(CONNECT_TIMEOUT, connect),
+            prepare_session
+        );
+        let (stream, decoder, pending) = match connected {
+            Ok(Ok(connected)) => connected,
             Ok(Err(error)) => return Err(error),
             Err(_) => {
                 return Err(AdapterError::Io(
                     "opencode event stream never reported `server.connected`".to_owned(),
                 ));
             }
-        }
-
-        let session_id = match ctx.provider_session_id.clone() {
-            Some(session) => {
-                self.update_permissions(&endpoint, &session, ctx.permission_mode)
-                    .await?;
-                if let Some(reference) =
-                    protocol::model_reference(&ctx.model, ctx.reasoning_effort.as_deref())
-                {
-                    self.update_model(&endpoint, &session, &reference).await?;
-                }
-                session
-            }
-            None => self.create_session(&endpoint, &ctx).await?,
         };
+        let session_id = prepared_session?;
         let _ = tx
             .send(NormalizedAgentEvent::TurnStarted {
                 provider_session_id: Some(session_id.clone()),
@@ -2228,6 +2325,7 @@ impl ProviderAdapter for OpenCodeAdapter {
 
     async fn close_session(&self, session_id: &str) -> Result<(), AdapterError> {
         self.take_pending_interrupt(session_id);
+        self.forget_session_setup(session_id);
         for runtime in self.turns.take_session(session_id) {
             runtime.monitor.cancel();
             if let Some(abort) = runtime

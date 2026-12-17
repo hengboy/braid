@@ -7,6 +7,15 @@ import type { EventEnvelope } from "@braid/protocol-ts";
  */
 export const EVENT_BATCH_WINDOW_MS = 16;
 
+/** First streamed delta of a turn (`delta_seq === 1`) bypasses the batch window for TTFT. */
+function isFirstTurnDelta(envelope: EventEnvelope): boolean {
+  const event = envelope.event;
+  return (
+    (event.type === "text_delta" || event.type === "reasoning_delta") &&
+    event.delta_seq === 1
+  );
+}
+
 /** Buffers host event frames and delivers them in ordered batches. */
 export type EventBatcher = {
   push(envelope: EventEnvelope): void;
@@ -46,6 +55,10 @@ export function createEventBatcher(
         return;
       }
       queue.push(envelope);
+      if (isFirstTurnDelta(envelope) && timer === null) {
+        flush();
+        return;
+      }
       if (timer === null) {
         timer = setTimeout(flush, intervalMs);
       }

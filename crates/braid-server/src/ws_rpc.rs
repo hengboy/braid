@@ -787,7 +787,17 @@ fn spawn_forwarder(
                 Err(broadcast::error::RecvError::Lagged(_)) => lagged = true,
                 Err(broadcast::error::RecvError::Closed) => break,
             }
-            if !delta_coalesce.is_zero() {
+            // The first output delta of a turn (delta_seq 1) and any non-delta event are written
+            // without waiting for the coalescing window; only later deltas wait to batch.
+            let wait_for_batch = pending.first().is_some_and(|envelope| {
+                matches!(
+                    &envelope.event,
+                    ServerEvent::TextDelta { delta_seq, .. }
+                        | ServerEvent::ReasoningDelta { delta_seq, .. }
+                        if *delta_seq > 1
+                )
+            });
+            if !delta_coalesce.is_zero() && wait_for_batch {
                 tokio::time::sleep(delta_coalesce).await;
             }
             loop {
