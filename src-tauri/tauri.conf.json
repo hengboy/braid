@@ -29,13 +29,17 @@
   },
   "plugins": {
     "updater": {
-      "endpoints": [],
-      "pubkey": ""
+      "active": true,
+      "endpoints": [
+        "https://github.com/hengboy/braid/releases/latest/download/latest.json"
+      ],
+      "pubkey": "dW50cnVzdGVkIGNvbW1lbnQ6IG1pbmlzaWduIHB1YmxpYyBrZXk6IEJGNkNGNkQ2QUJFOTNCQjYKUldTMk8rbXIxdlpzdjNGeUxQWWNuSDBSS1k3cHBuekxFLzhwS3VEbUNhRTB5eVMybFlDanZyYncK"
     }
   },
   "bundle": {
     "active": true,
     "targets": "all",
+    "createUpdaterArtifacts": true,
     "icon": [
       "icons/32x32.png",
       "icons/128x128.png",
