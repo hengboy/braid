@@ -822,6 +822,27 @@ impl Actor {
             dispatch_policy::decide(active_turn.as_ref(), &caps, &request, &thread.provider);
 
         let ordinal = turns.iter().map(|turn| turn.ordinal).max().unwrap_or(0) + 1;
+        // A thread still carrying the placeholder gets its local title as soon as the first
+        // message is accepted, so a long first turn never leaves the sidebar on `New Thread`.
+        // Provider-suggested titles arrive later as automatic renames and still win, while an
+        // operator-locked title stays untouched.
+        if ordinal == 1
+            && thread_after.title == super::NEW_THREAD_TITLE
+            && !title_is_locked(transaction, &thread.thread_id).await?
+        {
+            let derived = handoff::derive_title(&params.message.text);
+            if !derived.is_empty() {
+                sqlx::query(
+                    "UPDATE proj_threads SET title = ?, updated_at = ? WHERE thread_id = ?",
+                )
+                .bind(&derived)
+                .bind(now)
+                .bind(&thread.thread_id)
+                .execute(&mut **transaction)
+                .await?;
+                thread_after.title = derived;
+            }
+        }
         let model = params.model.clone().unwrap_or_else(|| thread.model.clone());
         let effort = params
             .reasoning_effort

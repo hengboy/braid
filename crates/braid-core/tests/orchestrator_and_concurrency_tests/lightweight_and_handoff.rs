@@ -426,7 +426,7 @@ async fn local_derivation_fills_the_new_thread_placeholder() {
             "local-title-message",
             message(
                 &tid,
-                "Fix the flaky checkpoint tests please",
+                "```rust\nfn main() {}\n```",
                 DispatchMode::StartImmediately,
                 DeliveryIntent::Auto,
                 None,
@@ -439,11 +439,188 @@ async fn local_derivation_fills_the_new_thread_placeholder() {
     assert_eq!(first.status, CommandStatus::Accepted);
     assert!(
         drive_title(&rig.storage, &rig.handle, &tid, "会话标题").await,
-        "the derived title must replace the placeholder"
+        "the completed reply must fill a placeholder the prompt cannot title"
     );
     assert!(
         rig.codex.lightweight_requests().is_empty(),
         "local derivation must not call a model"
+    );
+    rig.handle.shutdown().await;
+}
+
+#[tokio::test]
+async fn first_message_derives_the_title_immediately_and_provider_title_still_wins() {
+    let rig = HandoffRig::new(fast_runtime_config()).await;
+    let pid = rig
+        .storage
+        .list_projects()
+        .await
+        .expect("projects")
+        .into_iter()
+        .next()
+        .expect("project")
+        .project_id;
+    let created = rig
+        .handle
+        .submit(envelope(
+            "instant-title-create",
+            Command::ThreadCreate(ThreadCreateParams {
+                project_id: pid,
+                title: String::new(),
+                provider: "codex".to_owned(),
+                model: "model-a".to_owned(),
+                reasoning_effort: None,
+                permission_mode: PermissionMode::Supervised,
+                interaction_mode: InteractionMode::Normal,
+                workspace_mode: None,
+                worktree_base_branch: None,
+            }),
+        ))
+        .await
+        .expect("thread create");
+    assert_eq!(created.status, CommandStatus::Accepted);
+    let tid = created.data["thread_id"]
+        .as_str()
+        .expect("thread id")
+        .to_owned();
+
+    rig.codex.queue_turn(MockTurnScript {
+        gate_start: true,
+        events: vec![NormalizedAgentEvent::TitleSuggested {
+            title: "Provider refined title".to_owned(),
+        }],
+        ..Default::default()
+    });
+    let first = rig
+        .handle
+        .submit(envelope(
+            "instant-title-message",
+            message(
+                &tid,
+                "Fix the flaky checkpoint tests please",
+                DispatchMode::StartImmediately,
+                DeliveryIntent::Auto,
+                None,
+                None,
+                None,
+            ),
+        ))
+        .await
+        .expect("message submit");
+    assert_eq!(first.status, CommandStatus::Accepted);
+    let thread = rig
+        .storage
+        .get_thread(&tid)
+        .await
+        .expect("thread lookup")
+        .expect("thread exists");
+    assert_eq!(
+        thread.title, "Fix the flaky checkpoint tests please",
+        "the first accepted message must replace the placeholder before the provider starts"
+    );
+    let events = rig
+        .storage
+        .events_after(&format!("thread:{tid}"), 0, i64::MAX)
+        .await
+        .expect("events");
+    assert!(
+        events.iter().any(|entry| matches!(
+            &entry.event,
+            ServerEvent::ThreadUpdated { thread }
+                if thread.title == "Fix the flaky checkpoint tests please"
+        )),
+        "the committed thread stream must carry the derived title immediately"
+    );
+
+    rig.codex.release_start();
+    assert!(
+        wait_for_title(&rig, "Provider refined title").await,
+        "a later provider title must still replace the local title"
+    );
+    rig.handle.shutdown().await;
+}
+
+#[tokio::test]
+async fn first_message_keeps_a_manual_title_lock() {
+    let rig = HandoffRig::new(fast_runtime_config()).await;
+    let pid = rig
+        .storage
+        .list_projects()
+        .await
+        .expect("projects")
+        .into_iter()
+        .next()
+        .expect("project")
+        .project_id;
+    let created = rig
+        .handle
+        .submit(envelope(
+            "locked-title-create",
+            Command::ThreadCreate(ThreadCreateParams {
+                project_id: pid,
+                title: String::new(),
+                provider: "codex".to_owned(),
+                model: "model-a".to_owned(),
+                reasoning_effort: None,
+                permission_mode: PermissionMode::Supervised,
+                interaction_mode: InteractionMode::Normal,
+                workspace_mode: None,
+                worktree_base_branch: None,
+            }),
+        ))
+        .await
+        .expect("thread create");
+    assert_eq!(created.status, CommandStatus::Accepted);
+    let tid = created.data["thread_id"]
+        .as_str()
+        .expect("thread id")
+        .to_owned();
+    let renamed = rig
+        .handle
+        .submit(envelope(
+            "locked-title-rename",
+            Command::ThreadRename {
+                thread_id: tid.clone(),
+                title: "Manual title".to_owned(),
+            },
+        ))
+        .await
+        .expect("rename submit");
+    assert_eq!(renamed.status, CommandStatus::Accepted);
+
+    rig.codex
+        .queue_turn(assistant_script("Assistant reply title"));
+    let first = rig
+        .handle
+        .submit(envelope(
+            "locked-title-message",
+            message(
+                &tid,
+                "Fix the flaky checkpoint tests please",
+                DispatchMode::StartImmediately,
+                DeliveryIntent::Auto,
+                None,
+                None,
+                None,
+            ),
+        ))
+        .await
+        .expect("message submit");
+    assert_eq!(first.status, CommandStatus::Accepted);
+    let turn_id = first.data["turn_id"].as_str().expect("turn id").to_owned();
+    assert!(
+        wait_for_turn_completion(&rig.storage, &turn_id).await,
+        "the turn must finish"
+    );
+    let thread = rig
+        .storage
+        .get_thread(&tid)
+        .await
+        .expect("thread lookup")
+        .expect("thread exists");
+    assert_eq!(
+        thread.title, "Manual title",
+        "a locked title must not be replaced by the prompt derivation"
     );
     rig.handle.shutdown().await;
 }
@@ -599,7 +776,7 @@ async fn empty_provider_title_keeps_the_current_title() {
 }
 
 #[tokio::test]
-async fn untitled_thread_keeps_new_thread_placeholder() {
+async fn untitled_thread_takes_its_title_from_the_first_prompt() {
     let dir = tempfile::tempdir().expect("temp dir");
     let provider = Arc::new(MockProvider::new("codex", caps(true, true, true)));
     let (storage, handle) =
@@ -665,8 +842,8 @@ async fn untitled_thread_keeps_new_thread_placeholder() {
         .expect("thread lookup")
         .expect("thread exists");
     assert_eq!(
-        thread.title, "New Thread",
-        "the first prompt must not become the title"
+        thread.title, "first prompt without a provider title",
+        "the first prompt must title the thread before the provider reports one"
     );
     handle.shutdown().await;
 }

@@ -76,6 +76,18 @@ export function isWorkingSectionStatus(status: Thread["status"]): boolean {
 export const NEW_THREAD_PLACEHOLDER = "New Thread";
 
 /**
+ * Title a row or header shows for a thread. The host's placeholder is storage
+ * state rather than operator-facing copy, so it renders as the localized
+ * untitled label alongside empty titles.
+ */
+export function threadDisplayTitle(title: string, t: Translate): string {
+  const trimmed = title.trim();
+  return trimmed.length === 0 || trimmed === NEW_THREAD_PLACEHOLDER
+    ? t("New thread")
+    : trimmed;
+}
+
+/**
  * Whether a thread is still waiting for its first message. Until a native or
  * derived title arrives the host keeps the `New Thread` placeholder, so an idle
  * row that still carries it is a draft that New Thread can resume instead of
