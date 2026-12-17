@@ -1133,6 +1133,11 @@ export function VirtualTimeline({
       promptText?: string | null;
       /** True while the segment belongs to the live hot snapshot. */
       streaming?: boolean;
+      /** Turn-level TTFT / TPS inputs shown on this bubble's action bar. */
+      tokenSpeed?: {
+        firstTokenAt?: number | null;
+        outputTokens?: number | null;
+      };
       /** Unified delivery card facts for the turn's final answer. */
       completionMeta?: {
         durationLabel: string | null;
@@ -1164,6 +1169,8 @@ export function VirtualTimeline({
             key={segment.id}
             author="assistant"
             text={segment.text}
+            startedAt={options.startedAt}
+            finishedAt={options.finishedAt}
             enhanceCompletionReport={segment.isFinal}
             promptText={options.promptText}
             timestamp={
@@ -1173,6 +1180,9 @@ export function VirtualTimeline({
             }
             blobSha256={segment.isFinal ? options.finalBlobSha256 : null}
             streaming={options.streaming === true && !segment.isFinal}
+            firstTokenAt={options.tokenSpeed?.firstTokenAt ?? null}
+            outputTokens={options.tokenSpeed?.outputTokens ?? null}
+            showTokenSpeed={options.tokenSpeed !== undefined}
             completionMeta={
               segment.isFinal ? options.completionMeta : undefined
             }
@@ -1353,6 +1363,13 @@ export function VirtualTimeline({
                 finalTimestamp: turn.finished_at ?? turn.started_at,
                 finalBlobSha256: turn.assistant_blob_sha256,
                 promptText: turn.user_message.text,
+                tokenSpeed:
+                  segment.kind === "assistant_text" && segment.isFinal
+                    ? {
+                        firstTokenAt: turn.first_token_at ?? null,
+                        outputTokens: turn.usage?.output_tokens ?? null,
+                      }
+                    : undefined,
                 completionMeta:
                   segment.kind === "assistant_text" && segment.isFinal
                     ? completionMeta
@@ -1452,6 +1469,11 @@ export function VirtualTimeline({
           segment.kind === "tool_group" ? index : lastIndex,
         -1,
       );
+      const lastAssistantTextIndex = hotSegments.reduce(
+        (lastIndex, segment, index) =>
+          segment.kind === "assistant_text" ? index : lastIndex,
+        -1,
+      );
       return (
         <div className="flex flex-col gap-2 py-2">
           {hotSegments.map((segment, index) =>
@@ -1466,6 +1488,13 @@ export function VirtualTimeline({
                 liveKey: `${hot.turn_id}:live-tools`,
                 promptText: runningTurn?.user_message.text ?? null,
                 streaming: true,
+                tokenSpeed:
+                  index === lastAssistantTextIndex
+                    ? {
+                        firstTokenAt: hot.first_token_at ?? null,
+                        outputTokens: null,
+                      }
+                    : undefined,
               },
             ),
           )}

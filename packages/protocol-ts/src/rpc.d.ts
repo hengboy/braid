@@ -189,7 +189,11 @@ oldest_turn_ordinal?: number | null, };
 /**
  * The active-turn hot buffer snapshot returned when subscribing mid-stream.
  */
-export type TurnHotSnapshot = { turn_id: string, delta_seq: number, base_seq: number, text: string, reasoning: string, active_tools: Array<ToolCallProgress>, items?: Array<TurnItem> | null, approx_bytes: number, overflow_blob_sha256: string | null, overflow_truncated: boolean, };
+export type TurnHotSnapshot = { turn_id: string, delta_seq: number, base_seq: number, 
+/**
+ * Host receipt time of this turn's first streamed output token, when one arrived.
+ */
+first_token_at?: number | null, text: string, reasoning: string, active_tools: Array<ToolCallProgress>, items?: Array<TurnItem> | null, approx_bytes: number, overflow_blob_sha256: string | null, overflow_truncated: boolean, };
 
 /**
  * Whether an installed built-in provider can be updated, or why it cannot be checked.

@@ -494,6 +494,7 @@ describe("client runtime", () => {
     store.applyEvent("hostA", delta(3, "c"));
     expect(host()?.hotByThread.t1?.text).toBe("abc");
     expect(host()?.hotByThread.t1?.delta_seq).toBe(3);
+    expect(host()?.hotByThread.t1?.first_token_at).toEqual(expect.any(Number));
 
     store.applyEvent(
       "hostA",

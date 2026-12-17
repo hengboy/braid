@@ -478,6 +478,28 @@ async fn hot_snapshot_reports_turn_id_and_delta_seq() {
 }
 
 #[tokio::test]
+async fn first_streamed_output_sets_first_token_time_once() {
+    let dir = tempfile::tempdir().expect("temp dir");
+    let mut buf = buffer(dir.path(), "t-1", "turn-1");
+    assert_eq!(buf.first_token_at(), None);
+
+    buf.push_reasoning_segment("thinking", None, 1_100)
+        .await
+        .expect("push reasoning");
+    assert_eq!(buf.first_token_at(), Some(1_100));
+
+    buf.push_text_segment("answer", None, 1_500)
+        .await
+        .expect("push answer");
+    assert_eq!(
+        buf.first_token_at(),
+        Some(1_100),
+        "later text must not move the first-token timestamp"
+    );
+    assert_eq!(buf.snapshot().first_token_at, Some(1_100));
+}
+
+#[tokio::test]
 async fn subscribe_before_snapshot_replays_gap_and_dedupes() {
     let dir = tempfile::tempdir().expect("temp dir");
     let storage = open_storage(dir.path()).await;

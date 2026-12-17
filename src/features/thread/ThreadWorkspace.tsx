@@ -45,6 +45,11 @@ import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import { Card, CardContent, CardHeader, CardTitle } from "@/components/ui/card";
 import { useEscapeDismiss } from "@/components/ui/escape-layer";
+import {
+  formatTps,
+  formatTtft,
+  summarizeSessionSpeed,
+} from "@/lib/token-speed";
 import { cn } from "@/lib/utils";
 import type { HostConnectionStatus } from "../hosts";
 import { verdictFromPreflight } from "./authorized-paths";
@@ -911,6 +916,8 @@ export function ThreadWorkspace({
       thread?.status === "preparing" ||
       thread?.status === "waiting_approval",
   );
+  const sessionSpeed = useMemo(() => summarizeSessionSpeed(turns), [turns]);
+
   // A provider without in-turn steering turns promotion into an interrupt and restart, so the
   // queue action names that destructive effect instead of advertising a send-into-turn merge.
   const activeProviderSupportsSteering = descriptor?.available_providers.find(
@@ -1507,6 +1514,29 @@ export function ThreadWorkspace({
             )}
           </div>
           <div className="ml-auto flex min-w-0 shrink-0 items-center gap-1 text-xs text-muted-foreground">
+            <div
+              className="mr-1 flex items-center gap-1"
+              data-testid="session-token-speed"
+            >
+              <span
+                className="inline-flex items-center gap-1 rounded-md border border-border/60 bg-surface-muted/60 px-1.5 py-0.5 text-2xs whitespace-nowrap text-muted-foreground tabular-nums"
+                title="Session TTFT: median of completed turns"
+              >
+                <span className="font-medium tracking-wide">TTFT</span>
+                <span className="font-semibold text-foreground">
+                  {formatTtft(sessionSpeed.ttftMs)}
+                </span>
+              </span>
+              <span
+                className="inline-flex items-center gap-1 rounded-md border border-border/60 bg-surface-muted/60 px-1.5 py-0.5 text-2xs whitespace-nowrap text-muted-foreground tabular-nums"
+                title="Session TPS: output tokens divided by total generation time across completed turns"
+              >
+                <span className="font-medium tracking-wide">TPS</span>
+                <span className="font-semibold text-foreground">
+                  {formatTps(sessionSpeed.tps)}
+                </span>
+              </span>
+            </div>
             <Button
               size="sm"
               variant="ghost"

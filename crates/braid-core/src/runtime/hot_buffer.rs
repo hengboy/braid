@@ -251,6 +251,8 @@ pub struct ActiveTurnBuffer {
     overflow_blob_sha256: Option<String>,
     reasoning_blob_sha256: Option<String>,
     overflow_truncated: bool,
+    /// Receipt time of the first streamed text or reasoning delta (TTFT numerator).
+    first_token_at: Option<i64>,
     checkpoint_pending: bool,
     text_overflow: Option<AppendSink>,
     reasoning_overflow: Option<AppendSink>,
@@ -288,6 +290,7 @@ impl ActiveTurnBuffer {
             overflow_blob_sha256: None,
             reasoning_blob_sha256: None,
             overflow_truncated: false,
+            first_token_at: None,
             checkpoint_pending: false,
             text_overflow: None,
             reasoning_overflow: None,
@@ -316,6 +319,11 @@ impl ActiveTurnBuffer {
     /// Monotonic transient sequence of this turn.
     pub fn delta_seq(&self) -> u64 {
         self.delta_seq
+    }
+
+    /// Host receipt time of this turn's first streamed output token, when one arrived.
+    pub fn first_token_at(&self) -> Option<i64> {
+        self.first_token_at
     }
 
     /// Approximate bytes currently buffered.
@@ -374,6 +382,9 @@ impl ActiveTurnBuffer {
         segment_id: Option<&str>,
         now: i64,
     ) -> Result<ServerEvent, CoreError> {
+        if self.first_token_at.is_none() && !text.is_empty() {
+            self.first_token_at = Some(now);
+        }
         self.delta_seq = self.delta_seq.saturating_add(1);
         let delta_seq = self.delta_seq;
         let started_new = self.append_text_item(TurnItemKind::AssistantText, text, segment_id, now);
@@ -408,6 +419,9 @@ impl ActiveTurnBuffer {
         segment_id: Option<&str>,
         now: i64,
     ) -> Result<ServerEvent, CoreError> {
+        if self.first_token_at.is_none() && !text.is_empty() {
+            self.first_token_at = Some(now);
+        }
         self.delta_seq = self.delta_seq.saturating_add(1);
         let delta_seq = self.delta_seq;
         let started_new = self.append_text_item(TurnItemKind::Reasoning, text, segment_id, now);
@@ -901,6 +915,7 @@ impl ActiveTurnBuffer {
             turn_id: self.turn_id.clone(),
             delta_seq: self.delta_seq,
             base_seq: self.base_seq,
+            first_token_at: self.first_token_at,
             text: self.text.clone(),
             reasoning: self.reasoning.clone(),
             active_tools: self.active_tools.clone(),

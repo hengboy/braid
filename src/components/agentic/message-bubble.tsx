@@ -1,5 +1,6 @@
 import type { AttachmentInfo, ToolCallProgress } from "@braid/protocol-ts";
-import { memo, type ReactNode, useCallback, useState } from "react";
+import { memo, type ReactNode, useCallback, useEffect, useState } from "react";
+import { formatTps, formatTtft } from "../../lib/token-speed";
 import { cn } from "../../lib/utils";
 import { AttachmentChip } from "./attachment-chip";
 import { BlobOutput } from "./blob-output";
@@ -43,6 +44,12 @@ export type MessageBubbleProps = {
   getAttachment?: (attachmentId: string) => Promise<Blob>;
   /** Message clock time shown beside the copy action; omitted when unknown. */
   timestamp?: number | null;
+  /** Host receipt time of the turn's first output token, for TTFT. */
+  firstTokenAt?: number | null;
+  /** The turn's output token count, for TPS once the turn finished. */
+  outputTokens?: number | null;
+  /** Whether this bubble carries the turn's TTFT / TPS metrics. */
+  showTokenSpeed?: boolean;
   /**
    * The turn's user prompt, used to name a saved reply. Absent on callers that
    * never offer the save action.
@@ -123,6 +130,9 @@ export const MessageBubble = memo(function MessageBubble({
   attachments,
   getAttachment,
   timestamp,
+  firstTokenAt,
+  outputTokens,
+  showTokenSpeed = false,
   promptText,
   enhanceCompletionReport = true,
   streaming = false,
@@ -133,6 +143,31 @@ export const MessageBubble = memo(function MessageBubble({
   const isAssistant = author === "assistant";
   const [messageExpanded, setMessageExpanded] = useState(false);
   const timeLabel = formatMessageTime(timestamp);
+  const waitingForFirstToken =
+    isAssistant && streaming && startedAt != null && firstTokenAt == null;
+  const [waitTick, setWaitTick] = useState(() => Date.now());
+  useEffect(() => {
+    if (!waitingForFirstToken) {
+      return;
+    }
+    setWaitTick(Date.now());
+    const timer = window.setInterval(() => setWaitTick(Date.now()), 100);
+    return () => window.clearInterval(timer);
+  }, [waitingForFirstToken]);
+  const ttftMs =
+    startedAt != null && firstTokenAt != null && firstTokenAt >= startedAt
+      ? firstTokenAt - startedAt
+      : waitingForFirstToken && startedAt != null
+        ? Math.max(0, waitTick - startedAt)
+        : null;
+  const tps =
+    firstTokenAt != null &&
+    finishedAt != null &&
+    finishedAt > firstTokenAt &&
+    outputTokens != null &&
+    outputTokens > 0
+      ? outputTokens / ((finishedAt - firstTokenAt) / 1000)
+      : null;
   const collapsible = !isAssistant && text.length > LONG_MESSAGE_THRESHOLD;
   const showsAttachments =
     !isAssistant && attachments && attachments.length > 0 && getAttachment;
@@ -253,7 +288,7 @@ export const MessageBubble = memo(function MessageBubble({
         </div>
       ) : null}
       {isAssistant && text ? (
-        <div className="flex items-center gap-1 pt-0.5 opacity-0 transition-opacity duration-150 group-hover/assistant:opacity-100 focus-within:opacity-100">
+        <div className="flex items-center gap-1 pt-0.5">
           <CopyButton text={text} iconOnly />
           {promptText !== undefined ? (
             <SaveMarkdownButton content={text} promptText={promptText} />
@@ -262,6 +297,30 @@ export const MessageBubble = memo(function MessageBubble({
             <time className="text-2xs whitespace-nowrap text-muted-foreground">
               {timeLabel}
             </time>
+          ) : null}
+          {showTokenSpeed ? (
+            <>
+              <span
+                className="inline-flex items-center gap-1 rounded-md border border-border/60 bg-surface-muted/60 px-1.5 py-0.5 text-2xs whitespace-nowrap text-muted-foreground tabular-nums"
+                title="Time to first token: first output token receipt minus turn start"
+                data-testid="turn-ttft"
+              >
+                <span className="font-medium tracking-wide">TTFT</span>
+                <span className="font-semibold text-foreground">
+                  {formatTtft(ttftMs)}
+                </span>
+              </span>
+              <span
+                className="inline-flex items-center gap-1 rounded-md border border-border/60 bg-surface-muted/60 px-1.5 py-0.5 text-2xs whitespace-nowrap text-muted-foreground tabular-nums"
+                title="Output tokens per second from first token to completion"
+                data-testid="turn-tps"
+              >
+                <span className="font-medium tracking-wide">TPS</span>
+                <span className="font-semibold text-foreground">
+                  {formatTps(tps)}
+                </span>
+              </span>
+            </>
           ) : null}
         </div>
       ) : null}

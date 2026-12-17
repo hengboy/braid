@@ -56,9 +56,9 @@ pub(crate) const THREAD_COLUMNS: &str = "thread_id, project_id, workspace_id, ti
 /// Selected columns of a persisted turn, in the order [`turn_from_row`] reads them.
 pub(crate) const TURN_COLUMNS: &str = "turn_id, thread_id, ordinal, status, queue_position, \
      steer_when_ready_turn_id, provider, model, reasoning_effort, user_message_json, usage_json, \
-     error_code, error_message, created_at, started_at, finished_at, checkpoint_id, \
-     assistant_message, reasoning_summary, assistant_blob_sha256, tool_calls_json, items_json, \
-     rolled_back_at, rolled_back_by_checkpoint_id";
+     error_code, error_message, created_at, started_at, finished_at, first_token_at, \
+     checkpoint_id, assistant_message, reasoning_summary, assistant_blob_sha256, tool_calls_json, \
+     items_json, rolled_back_at, rolled_back_by_checkpoint_id";
 
 /// Selected columns of a persisted approval, in the order [`approval_from_row`] reads them.
 pub(crate) const APPROVAL_COLUMNS: &str = "approval_id, thread_id, turn_id, kind, status, \
@@ -2693,6 +2693,7 @@ impl Storage {
         items: &[TurnItem],
         usage: Option<&TurnUsage>,
         error_code: Option<&str>,
+        first_token_at: Option<i64>,
         finished_at: i64,
     ) -> Result<Turn, CoreError> {
         let tool_calls_json = serde_json::to_string(tool_calls)?;
@@ -2704,7 +2705,8 @@ impl Storage {
         sqlx::query(
             "UPDATE proj_turns SET status = ?, assistant_message = ?, reasoning_summary = ?, \
              assistant_blob_sha256 = ?, tool_calls_json = ?, items_json = ?, usage_json = ?, \
-             error_code = ?, finished_at = ? WHERE turn_id = ?",
+             error_code = ?, first_token_at = COALESCE(first_token_at, ?), finished_at = ? \
+             WHERE turn_id = ?",
         )
         .bind(status.as_str())
         .bind(assistant_message)
@@ -2714,6 +2716,7 @@ impl Storage {
         .bind(&items_json)
         .bind(usage_json)
         .bind(error_code)
+        .bind(first_token_at)
         .bind(finished_at)
         .bind(turn_id)
         .execute(&mut **transaction)
@@ -3826,6 +3829,7 @@ pub(crate) fn turn_from_row(row: &SqliteRow) -> Result<Turn, CoreError> {
         created_at: row.try_get("created_at")?,
         started_at: row.try_get("started_at")?,
         finished_at: row.try_get("finished_at")?,
+        first_token_at: row.try_get("first_token_at")?,
         assistant_message: row.try_get("assistant_message")?,
         reasoning_summary: row.try_get("reasoning_summary")?,
         assistant_blob_sha256: row.try_get("assistant_blob_sha256")?,

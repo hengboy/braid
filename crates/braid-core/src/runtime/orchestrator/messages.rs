@@ -1159,6 +1159,7 @@ impl Actor {
             let PreparedTerminalOutputs {
                 outputs,
                 seal_failures,
+                first_token_at,
             } = match prepared {
                 Some(prepared) => prepared,
                 None => {
@@ -1177,6 +1178,7 @@ impl Actor {
                 &outputs.items,
                 None,
                 turn.error_code.as_deref(),
+                first_token_at,
                 now,
             )
             .await?;
@@ -1342,6 +1344,7 @@ impl Actor {
                 &[],
                 None,
                 turn.error_code.as_deref(),
+                None,
                 now,
             )
             .await?;
@@ -1409,6 +1412,7 @@ impl Actor {
             &[],
             None,
             turn.error_code.as_deref(),
+            None,
             now,
         )
         .await?;
@@ -1983,6 +1987,7 @@ impl Actor {
         let PreparedTerminalOutputs {
             outputs,
             seal_failures,
+            first_token_at,
         } = match prepared {
             Some(prepared) => prepared,
             None => {
@@ -2001,6 +2006,7 @@ impl Actor {
             &outputs.items,
             None,
             target.error_code.as_deref(),
+            first_token_at,
             now,
         )
         .await?;

@@ -128,6 +128,53 @@ async fn seed_thread(storage: &Storage) {
 }
 
 #[tokio::test]
+async fn update_turn_outputs_persists_first_token_at() {
+    let dir = tempfile::tempdir().expect("temp dir");
+    let storage = open_storage(dir.path()).await;
+    seed_thread(&storage).await;
+    let turn_id = "turn-first-token";
+    insert_turn_row(
+        &storage,
+        turn_id,
+        "thread-error-message",
+        0,
+        "running",
+        1_000,
+    )
+    .await;
+    let mut transaction = storage
+        .write_pool()
+        .begin()
+        .await
+        .expect("begin transaction");
+    let updated = Storage::update_turn_outputs_in_tx(
+        &mut transaction,
+        turn_id,
+        TurnStatus::Completed,
+        Some("answer"),
+        None,
+        None,
+        &[],
+        &[],
+        None,
+        None,
+        Some(1_240),
+        2_000,
+    )
+    .await
+    .expect("complete turn");
+    assert_eq!(updated.first_token_at, Some(1_240));
+    transaction.commit().await.expect("commit transaction");
+
+    let fetched = storage
+        .get_turn(turn_id)
+        .await
+        .expect("get turn")
+        .expect("turn exists");
+    assert_eq!(fetched.first_token_at, Some(1_240));
+}
+
+#[tokio::test]
 async fn set_turn_error_message_in_tx_records_message_on_failed_turn() {
     let dir = tempfile::tempdir().expect("temp dir");
     let storage = open_storage(dir.path()).await;
@@ -160,6 +207,7 @@ async fn set_turn_error_message_in_tx_records_message_on_failed_turn() {
         &[],
         None,
         Some("provider_error"),
+        None,
         2_000,
     )
     .await

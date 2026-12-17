@@ -860,6 +860,7 @@ function emptyHotSnapshot(turnId: string): TurnHotSnapshot {
     turn_id: turnId,
     delta_seq: 0,
     base_seq: 0,
+    first_token_at: null,
     text: "",
     reasoning: "",
     active_tools: [],
@@ -2005,11 +2006,14 @@ function applyHotDelta(
     !delta.startsWith("\n")
       ? `${current}\n\n${delta}`
       : current + delta;
+  const now = Date.now();
+  const firstTokenAt = base.first_token_at ?? now;
   const next: TurnHotSnapshot =
     kind === "text"
       ? {
           ...base,
           delta_seq: deltaSeq,
+          first_token_at: firstTokenAt,
           text: joinFlat(base.text, text),
           items,
           approx_bytes: base.approx_bytes + text.length,
@@ -2017,6 +2021,7 @@ function applyHotDelta(
       : {
           ...base,
           delta_seq: deltaSeq,
+          first_token_at: firstTokenAt,
           reasoning: joinFlat(base.reasoning, text),
           items,
           approx_bytes: base.approx_bytes + text.length,
@@ -2101,6 +2106,9 @@ function appendHotDeltaToAccumulator(
 ): void {
   if (deltaSeq <= acc.deltaSeq) {
     return;
+  }
+  if (acc.snapshot.first_token_at == null) {
+    acc.snapshot.first_token_at = now;
   }
   const itemKind = kind === "text" ? "assistant_text" : "reasoning";
   const seedText = kind === "text" ? acc.snapshot.text : acc.snapshot.reasoning;

@@ -1420,6 +1420,7 @@ impl Actor {
         let PreparedTerminalOutputs {
             outputs,
             seal_failures,
+            first_token_at,
         } = self
             .prepare_terminal_outputs(&thread_id, &turn_id, TerminalSealMode::Completed)
             .await;
@@ -1452,6 +1453,7 @@ impl Actor {
             &outputs.items,
             usage.as_ref(),
             None,
+            first_token_at,
             now,
         )
         .await?;
@@ -1697,6 +1699,7 @@ impl Actor {
         let PreparedTerminalOutputs {
             outputs,
             seal_failures,
+            first_token_at,
         } = self
             .prepare_terminal_outputs(&thread_id, &turn_id, TerminalSealMode::Prefix)
             .await;
@@ -1727,6 +1730,7 @@ impl Actor {
             &outputs.items,
             None,
             Some(&error_code),
+            first_token_at,
             now,
         )
         .await?;
@@ -1908,6 +1912,7 @@ impl Actor {
         let PreparedTerminalOutputs {
             outputs,
             seal_failures,
+            first_token_at,
         } = self
             .prepare_terminal_outputs(&thread_id, &turn_id, TerminalSealMode::Prefix)
             .await;
@@ -1924,6 +1929,7 @@ impl Actor {
             &outputs.items,
             None,
             Some("auth_required"),
+            first_token_at,
             now,
         )
         .await?;
@@ -2722,6 +2728,7 @@ impl Actor {
                 items: guard.items(),
             },
             seal_failures,
+            first_token_at: guard.first_token_at(),
         }
     }
     /// Whether this turn's live buffer proves the provider streamed no answer text.

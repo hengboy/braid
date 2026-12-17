@@ -2340,6 +2340,7 @@ impl Actor {
                     &[],
                     None,
                     turn.error_code.as_deref(),
+                    None,
                     now,
                 )
                 .await?;

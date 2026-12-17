@@ -17,6 +17,7 @@ pub(super) struct BufferedOutputs {
 pub(super) struct PreparedTerminalOutputs {
     pub(super) outputs: BufferedOutputs,
     pub(super) seal_failures: Vec<String>,
+    pub(super) first_token_at: Option<i64>,
 }
 
 /// Timeline activity warning that a terminal output blob could not be sealed.
@@ -772,6 +773,7 @@ pub(super) fn build_turn(
         created_at: now,
         started_at: None,
         finished_at: None,
+        first_token_at: None,
         assistant_message: None,
         reasoning_summary: None,
         assistant_blob_sha256: None,

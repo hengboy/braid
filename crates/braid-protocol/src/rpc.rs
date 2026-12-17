@@ -892,6 +892,10 @@ pub struct TurnHotSnapshot {
     pub delta_seq: u64,
     #[serde(default)]
     pub base_seq: i64,
+    /// Host receipt time of this turn's first streamed output token, when one arrived.
+    #[serde(default)]
+    #[ts(optional = nullable)]
+    pub first_token_at: Option<i64>,
     pub text: String,
     pub reasoning: String,
     pub active_tools: Vec<ToolCallProgress>,

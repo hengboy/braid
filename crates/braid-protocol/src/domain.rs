@@ -594,6 +594,10 @@ pub struct Turn {
     pub created_at: i64,
     pub started_at: Option<i64>,
     pub finished_at: Option<i64>,
+    /// Host receipt time of the first streamed output token (text or reasoning), used for TTFT.
+    #[serde(default)]
+    #[ts(optional = nullable)]
+    pub first_token_at: Option<i64>,
     #[serde(default)]
     #[ts(optional = nullable)]
     pub assistant_message: Option<String>,
