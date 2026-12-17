@@ -35,15 +35,20 @@ pub(super) async fn subscribe_snapshot(
             turn_limit,
         )
         .await?;
-    let mut approvals = live.approvals.clone();
-    for approval in snapshot.pending_approvals {
+    let mut approvals = snapshot.approvals;
+    for approval in &live.approvals {
         if !approvals
             .iter()
             .any(|known| known.approval_id == approval.approval_id)
         {
-            approvals.push(approval);
+            approvals.push(approval.clone());
         }
     }
+    approvals.sort_by(|left, right| {
+        left.created_at
+            .cmp(&right.created_at)
+            .then_with(|| left.approval_id.cmp(&right.approval_id))
+    });
     let hot = bus.hot_snapshot(thread_id).or(live.hot.clone());
     live.hot = hot.clone();
     let result = ThreadSubscribeResult {

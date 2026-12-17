@@ -966,3 +966,515 @@ async fn plan_interaction_override_preserves_supervised_permission_and_reaches_p
     assert_eq!(context.interaction_mode, InteractionMode::Plan);
     rig.handle.shutdown().await;
 }
+
+#[tokio::test]
+async fn cancel_releases_slot_even_when_provider_stream_stays_open() {
+    let dir = tempfile::tempdir().expect("temp dir");
+    let provider = Arc::new(MockProvider::new("codex", caps(true, true, true)));
+    provider.queue_turn(MockTurnScript {
+        hold_until_cancel: true,
+        gate_cancel: true,
+        ..Default::default()
+    });
+    let (storage, handle) = runtime(dir.path(), vec![provider.clone()]).await;
+    let pid = project(&storage).await;
+    let tid = create_thread(
+        &handle,
+        "thread-cancel-open-stream",
+        &pid,
+        "codex",
+        PermissionMode::Supervised,
+        InteractionMode::Normal,
+    )
+    .await;
+    let first = handle
+        .submit(envelope(
+            "m-1",
+            message(
+                &tid,
+                "first",
+                DispatchMode::StartImmediately,
+                DeliveryIntent::Auto,
+                None,
+                None,
+                None,
+            ),
+        ))
+        .await
+        .expect("first submit");
+    assert_eq!(first.status, CommandStatus::Accepted);
+    let first_id = first.data["turn_id"].as_str().expect("turn id").to_owned();
+    let wait_storage = storage.clone();
+    let wait_first = first_id.clone();
+    assert!(
+        wait_until(move || {
+            let storage = wait_storage.clone();
+            let id = wait_first.clone();
+            async move { turn_status(&storage, &id).await == Some(TurnStatus::Running) }
+        })
+        .await,
+        "the first turn must be running before it is cancelled"
+    );
+
+    let cancel = handle
+        .submit(envelope(
+            "cancel-1",
+            Command::TurnCancel {
+                thread_id: tid.clone(),
+                turn_id: first_id.clone(),
+                hold_queue: false,
+            },
+        ))
+        .await
+        .expect("cancel submit");
+    assert_eq!(cancel.status, CommandStatus::Accepted);
+    assert!(
+        wait_until(|| {
+            let provider = provider.clone();
+            async move { provider.cancel_calls() >= 1 }
+        })
+        .await,
+        "the provider cancellation must be requested"
+    );
+
+    // The mock provider keeps its event stream open after cancel because its cancel gate is never
+    // released; the worker must still release its slot and finish the cancellation.
+    let second = handle
+        .submit(envelope(
+            "m-2",
+            message(
+                &tid,
+                "second",
+                DispatchMode::StartImmediately,
+                DeliveryIntent::Auto,
+                None,
+                None,
+                None,
+            ),
+        ))
+        .await
+        .expect("second submit");
+    assert_eq!(second.status, CommandStatus::Accepted);
+    let second_id = second.data["turn_id"]
+        .as_str()
+        .or_else(|| second.data["queued_turn_id"].as_str())
+        .expect("second turn id")
+        .to_owned();
+    let wait_storage = storage.clone();
+    let wait_second = second_id.clone();
+    assert!(
+        wait_until(move || {
+            let storage = wait_storage.clone();
+            let id = wait_second.clone();
+            async move { turn_status(&storage, &id).await == Some(TurnStatus::Completed) }
+        })
+        .await,
+        "the message after a cancelled turn must start without releasing the cancel gate"
+    );
+    assert_eq!(provider.start_calls(), 2);
+    assert!(
+        storage
+            .list_queued_turns(&tid)
+            .await
+            .expect("queued")
+            .is_empty()
+    );
+    handle.shutdown().await;
+}
+
+#[tokio::test]
+async fn queued_message_dispatches_when_terminal_turn_slot_releases() {
+    let dir = tempfile::tempdir().expect("temp dir");
+    let provider = GatedCancelProvider::new(caps(true, true, true));
+    provider.queue_turn(MockTurnScript {
+        hold_until_cancel: true,
+        ..Default::default()
+    });
+    let registry: Arc<dyn ProviderRegistry> = Arc::new(GatedCancelRegistry {
+        provider: provider.clone(),
+    });
+    let (storage, handle) =
+        runtime_with_registry(dir.path(), registry, RuntimeConfig::default()).await;
+    let pid = project(&storage).await;
+    let tid = create_thread(
+        &handle,
+        "thread-slot-release",
+        &pid,
+        "codex",
+        PermissionMode::Supervised,
+        InteractionMode::Normal,
+    )
+    .await;
+    let first = handle
+        .submit(envelope(
+            "m-1",
+            message(
+                &tid,
+                "first",
+                DispatchMode::StartImmediately,
+                DeliveryIntent::Auto,
+                None,
+                None,
+                None,
+            ),
+        ))
+        .await
+        .expect("first submit");
+    let first_id = first.data["turn_id"].as_str().expect("turn id").to_owned();
+    let wait_storage = storage.clone();
+    let wait_first = first_id.clone();
+    assert!(
+        wait_until(move || {
+            let storage = wait_storage.clone();
+            let id = wait_first.clone();
+            async move { turn_status(&storage, &id).await == Some(TurnStatus::Running) }
+        })
+        .await,
+        "the first turn must be running"
+    );
+
+    let cancel = handle
+        .submit(envelope(
+            "cancel-1",
+            Command::TurnCancel {
+                thread_id: tid.clone(),
+                turn_id: first_id.clone(),
+                hold_queue: false,
+            },
+        ))
+        .await
+        .expect("cancel submit");
+    assert_eq!(cancel.status, CommandStatus::Accepted);
+    provider.wait_cancel_entered().await;
+
+    // The cancelled turn is terminal in SQLite while its worker still awaits adapter.cancel.
+    let queued = handle
+        .submit(envelope(
+            "m-2",
+            message(
+                &tid,
+                "queue during stopping",
+                DispatchMode::StartImmediately,
+                DeliveryIntent::Auto,
+                None,
+                None,
+                None,
+            ),
+        ))
+        .await
+        .expect("second submit");
+    assert_eq!(queued.status, CommandStatus::Accepted);
+    assert_eq!(queued.data["dispatch"], "queue_after_active");
+    let queued_id = queued.data["queued_turn_id"]
+        .as_str()
+        .expect("queued turn id")
+        .to_owned();
+    assert_eq!(
+        turn_status(&storage, &queued_id).await,
+        Some(TurnStatus::Queued)
+    );
+    let thread = storage
+        .get_thread(&tid)
+        .await
+        .expect("thread lookup")
+        .expect("thread exists");
+    assert_eq!(thread.status, ThreadStatus::Idle);
+    assert!(!thread.queue_held);
+    assert_eq!(thread.queued_count, 1);
+
+    provider.release_cancel();
+    let wait_storage = storage.clone();
+    let wait_queued = queued_id.clone();
+    assert!(
+        wait_until(move || {
+            let storage = wait_storage.clone();
+            let id = wait_queued.clone();
+            async move { turn_status(&storage, &id).await == Some(TurnStatus::Completed) }
+        })
+        .await,
+        "the queued turn must dispatch once the stale terminal slot is released"
+    );
+    assert_eq!(provider.inner().start_calls(), 2);
+    assert!(
+        storage
+            .list_queued_turns(&tid)
+            .await
+            .expect("queued")
+            .is_empty()
+    );
+    handle.shutdown().await;
+}
+
+#[tokio::test]
+async fn cancel_with_staged_turn_demotes_and_starts_when_unheld() {
+    let rig = Rig::new(caps(true, true, true), Some(gated())).await;
+    let first = rig.send("m-1", "first").await;
+    let first_id = first.data["turn_id"].as_str().expect("turn id").to_owned();
+    assert!(rig.status(&first_id, TurnStatus::Preparing).await);
+    let staged = rig.steer("m-2", "staged follow-up").await;
+    assert_eq!(staged.data["dispatch"], "stage_for_ready");
+    let staged_id = staged.data["queued_turn_id"]
+        .as_str()
+        .expect("staged turn id")
+        .to_owned();
+    // The follow-up turn must stay gated until the test releases it, so the preparing state is
+    // observable rather than racing a default mock completion.
+    rig.provider.queue_turn(gated());
+
+    let cancel = rig
+        .submit(
+            "cancel-staged",
+            Command::TurnCancel {
+                thread_id: rig.tid.clone(),
+                turn_id: first_id.clone(),
+                hold_queue: false,
+            },
+        )
+        .await;
+    assert_eq!(cancel.status, CommandStatus::Accepted);
+    assert_eq!(
+        turn_status(&rig.storage, &first_id).await,
+        Some(TurnStatus::Cancelled)
+    );
+    let staged_turn = rig
+        .storage
+        .get_turn(&staged_id)
+        .await
+        .expect("staged lookup")
+        .expect("staged exists");
+    assert_eq!(staged_turn.status, TurnStatus::Preparing);
+    assert_eq!(staged_turn.steer_when_ready_turn_id, None);
+    assert_eq!(staged_turn.queue_position, None);
+    let thread = rig
+        .storage
+        .get_thread(&rig.tid)
+        .await
+        .expect("thread lookup")
+        .expect("thread exists");
+    assert_eq!(thread.status, ThreadStatus::Preparing);
+    assert!(!thread.queue_held);
+    assert_eq!(thread.queued_count, 0);
+    assert!(rig.start_calls(2).await);
+    rig.provider.release_start();
+    assert!(rig.status(&staged_id, TurnStatus::Completed).await);
+    rig.handle.shutdown().await;
+}
+
+#[tokio::test]
+async fn cancel_with_staged_turn_holds_demoted_queue() {
+    let rig = Rig::new(caps(true, true, true), Some(gated())).await;
+    let first = rig.send("m-1", "first").await;
+    let first_id = first.data["turn_id"].as_str().expect("turn id").to_owned();
+    assert!(rig.status(&first_id, TurnStatus::Preparing).await);
+    let staged = rig.steer("m-2", "staged follow-up").await;
+    assert_eq!(staged.data["dispatch"], "stage_for_ready");
+    let staged_id = staged.data["queued_turn_id"]
+        .as_str()
+        .expect("staged turn id")
+        .to_owned();
+
+    let cancel = rig
+        .submit(
+            "cancel-staged-held",
+            Command::TurnCancel {
+                thread_id: rig.tid.clone(),
+                turn_id: first_id.clone(),
+                hold_queue: true,
+            },
+        )
+        .await;
+    assert_eq!(cancel.status, CommandStatus::Accepted);
+    let staged_turn = rig
+        .storage
+        .get_turn(&staged_id)
+        .await
+        .expect("staged lookup")
+        .expect("staged exists");
+    assert_eq!(staged_turn.status, TurnStatus::Queued);
+    assert_eq!(staged_turn.steer_when_ready_turn_id, None);
+    assert_eq!(staged_turn.queue_position, Some(1));
+    let thread = rig
+        .storage
+        .get_thread(&rig.tid)
+        .await
+        .expect("thread lookup")
+        .expect("thread exists");
+    assert_eq!(thread.status, ThreadStatus::Idle);
+    assert!(thread.queue_held);
+    assert_eq!(thread.queued_count, 1);
+    assert_eq!(rig.provider.start_calls(), 1);
+    assert!(
+        committed_payloads(&rig.storage, &rig.tid, "turn_updated")
+            .await
+            .iter()
+            .any(|payload| {
+                payload["turn"]["turn_id"].as_str() == Some(staged_id.as_str())
+                    && payload["turn"]["status"].as_str() == Some("queued")
+                    && payload["turn"]["steer_when_ready_turn_id"].is_null()
+            }),
+        "the demoted staged turn must be emitted as an ordinary queued turn"
+    );
+    assert!(
+        committed_payloads(&rig.storage, &rig.tid, "queue_changed")
+            .await
+            .iter()
+            .any(|payload| {
+                payload["queue_held"].as_bool() == Some(true)
+                    && payload["queued_turn_ids"].as_array().is_some_and(|ids| {
+                        ids.iter().any(|id| id.as_str() == Some(staged_id.as_str()))
+                    })
+            }),
+        "the held queue must report the demoted turn"
+    );
+    rig.handle.shutdown().await;
+}
+
+#[tokio::test]
+async fn promote_start_immediately_emits_fresh_queued_count() {
+    let dir = tempfile::tempdir().expect("temp dir");
+    let provider = Arc::new(MockProvider::new("codex", caps(true, true, true)));
+    provider.queue_turn(gated());
+    let (storage, handle) = runtime(dir.path(), vec![provider.clone()]).await;
+    let pid = project(&storage).await;
+    let tid = create_thread(
+        &handle,
+        "thread-promote-start",
+        &pid,
+        "codex",
+        PermissionMode::Supervised,
+        InteractionMode::Normal,
+    )
+    .await;
+    let now = now_ms();
+    let msg = json!({"text": "queued", "attachments": []}).to_string();
+    for (turn_id, position) in [("turn-queued-a", 1), ("turn-queued-b", 2)] {
+        storage
+            .execute_write(&format!(
+                "INSERT INTO proj_turns \
+                 (turn_id, thread_id, ordinal, status, queue_position, steer_when_ready_turn_id, \
+                  provider, model, user_message_json, created_at) \
+                 VALUES ('{turn_id}', '{tid}', {position}, 'queued', {position}, NULL, 'codex', \
+                  'model-a', '{msg}', {now})"
+            ))
+            .await
+            .expect("seed queued turn");
+    }
+    storage
+        .execute_write(&format!(
+            "UPDATE proj_threads SET queue_held = 1 WHERE thread_id = '{tid}'"
+        ))
+        .await
+        .expect("hold queue");
+    let marker = max_event_seq(&storage).await;
+    let promoted = handle
+        .submit(envelope(
+            "promote-a",
+            Command::QueuedTurnPromoteToSteer {
+                thread_id: tid.clone(),
+                turn_id: "turn-queued-a".to_owned(),
+            },
+        ))
+        .await
+        .expect("promote submit");
+    assert_eq!(promoted.status, CommandStatus::Accepted);
+    assert_eq!(promoted.data["dispatch"], "start_immediately");
+    let updates = committed_thread_updates(&storage, &tid).await;
+    assert!(
+        updates.iter().any(|update| {
+            update.seq > marker
+                && update.thread.status == ThreadStatus::Preparing
+                && update.thread.queued_count == 1
+                && !update.thread.queue_held
+        }),
+        "the promote ThreadUpdated must carry the fresh remaining queued count"
+    );
+    assert!(rig_start_calls(&provider, 1).await);
+    handle.shutdown().await;
+}
+
+async fn rig_start_calls(provider: &Arc<MockProvider>, expected: usize) -> bool {
+    wait_until(|| {
+        let provider = provider.clone();
+        async move { provider.start_calls() >= expected }
+    })
+    .await
+}
+
+#[tokio::test]
+async fn promote_restart_active_emits_fresh_queued_count() {
+    let rig = Rig::new(caps(false, true, true), Some(gated())).await;
+    let first = rig.send("m-1", "first").await;
+    let first_id = first.data["turn_id"].as_str().expect("turn id").to_owned();
+    assert!(rig.status(&first_id, TurnStatus::Preparing).await);
+    let queued = rig.queue("m-2", "queued replacement").await;
+    assert_eq!(queued.data["dispatch"], "queue_after_active");
+    let queued_id = queued.data["queued_turn_id"]
+        .as_str()
+        .expect("queued id")
+        .to_owned();
+    let marker = max_event_seq(&rig.storage).await;
+    let promoted = rig
+        .submit(
+            "promote-restart",
+            Command::QueuedTurnPromoteToSteer {
+                thread_id: rig.tid.clone(),
+                turn_id: queued_id.clone(),
+            },
+        )
+        .await;
+    assert_eq!(promoted.status, CommandStatus::Accepted);
+    assert_eq!(promoted.data["dispatch"], "restart_active");
+    let updates = committed_thread_updates(&rig.storage, &rig.tid).await;
+    assert!(
+        updates.iter().any(|update| {
+            update.seq > marker
+                && update.thread.status == ThreadStatus::Preparing
+                && update.thread.queued_count == 0
+        }),
+        "the restart promote ThreadUpdated must carry the fresh remaining queued count"
+    );
+    assert!(rig.start_calls(2).await);
+    rig.handle.shutdown().await;
+}
+
+#[tokio::test]
+async fn agent_turn_started_emits_fresh_queued_count_after_staged_promotion_and_demotion() {
+    let script = MockTurnScript {
+        gate_start: true,
+        hold_until_cancel: true,
+        ..Default::default()
+    };
+    let rig = Rig::new(caps(true, true, true), Some(script)).await;
+    let first = rig.send("m-1", "first").await;
+    let first_id = first.data["turn_id"].as_str().expect("turn id").to_owned();
+    assert!(rig.status(&first_id, TurnStatus::Preparing).await);
+    let staged_one = rig.steer("m-2", "stage one").await;
+    assert_eq!(staged_one.data["dispatch"], "stage_for_ready");
+    let staged_two = rig.steer("m-3", "stage two").await;
+    assert_eq!(staged_two.data["dispatch"], "stage_for_ready");
+    let demoted_id = staged_two.data["queued_turn_id"]
+        .as_str()
+        .expect("staged turn id")
+        .to_owned();
+    let marker = max_event_seq(&rig.storage).await;
+    rig.provider.release_start();
+    assert!(rig.steered("stage one").await);
+    let updates = committed_thread_updates(&rig.storage, &rig.tid).await;
+    assert!(
+        updates.iter().any(|update| {
+            update.seq > marker
+                && update.thread.status == ThreadStatus::Working
+                && update.thread.queued_count == 1
+        }),
+        "the turn-started ThreadUpdated must carry the fresh queued count after staged changes"
+    );
+    let demoted = rig
+        .storage
+        .get_turn(&demoted_id)
+        .await
+        .expect("demoted lookup")
+        .expect("demoted exists");
+    assert_eq!(demoted.status, TurnStatus::Queued);
+    assert_eq!(demoted.steer_when_ready_turn_id, None);
+    rig.handle.shutdown().await;
+}

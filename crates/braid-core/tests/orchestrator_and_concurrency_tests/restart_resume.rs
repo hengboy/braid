@@ -638,3 +638,92 @@ async fn startup_resume_honours_budget_and_concurrency_limit() {
         provider.max_concurrent_starts()
     );
 }
+
+#[tokio::test]
+async fn startup_dispatches_idle_unheld_queue_and_keeps_held_queue() {
+    let dir = tempfile::tempdir().expect("temp dir");
+    let provider = Arc::new(MockProvider::new("codex", caps(true, true, true)));
+    let (storage, handle) =
+        runtime_with_config(dir.path(), vec![provider], RuntimeConfig::default()).await;
+    let pid = project(&storage).await;
+    let unheld_tid = create_thread(
+        &handle,
+        "thread-create-unheld",
+        &pid,
+        "codex",
+        PermissionMode::Supervised,
+        InteractionMode::Normal,
+    )
+    .await;
+    let held_tid = create_thread(
+        &handle,
+        "thread-create-held",
+        &pid,
+        "codex",
+        PermissionMode::Supervised,
+        InteractionMode::Normal,
+    )
+    .await;
+    let now = now_ms();
+    let message_json = json!({ "text": "legacy queued message", "attachments": [] }).to_string();
+    for (thread_id, turn_id, queue_held) in [
+        (&unheld_tid, "turn-legacy-unheld", 0),
+        (&held_tid, "turn-legacy-held", 1),
+    ] {
+        storage
+            .execute_write(&format!(
+                "UPDATE proj_threads SET status = 'idle', queue_held = {queue_held} \
+                 WHERE thread_id = '{thread_id}'"
+            ))
+            .await
+            .expect("seed thread queue state");
+        storage
+            .execute_write(&format!(
+                "INSERT INTO proj_turns \
+                 (turn_id, thread_id, ordinal, status, queue_position, steer_when_ready_turn_id, \
+                  provider, model, user_message_json, created_at) \
+                 VALUES ('{turn_id}', '{thread_id}', 1, 'queued', 1, NULL, 'codex', 'model-a', \
+                  '{message_json}', {now})"
+            ))
+            .await
+            .expect("seed queued turn");
+    }
+    handle.shutdown().await;
+
+    let provider2 = Arc::new(MockProvider::new("codex", caps(true, true, true)));
+    let (storage2, handle2) = runtime_with_config(
+        dir.path(),
+        vec![provider2.clone()],
+        RuntimeConfig::default(),
+    )
+    .await;
+    handle2
+        .reconcile_and_resume()
+        .await
+        .expect("reconcile and resume");
+    let wait_storage = storage2.clone();
+    assert!(
+        wait_until(move || {
+            let storage = wait_storage.clone();
+            async move {
+                turn_status(&storage, "turn-legacy-unheld").await == Some(TurnStatus::Completed)
+            }
+        })
+        .await,
+        "a legacy idle thread with an unheld queued turn must dispatch at startup"
+    );
+    assert_eq!(provider2.start_calls(), 1);
+    assert_eq!(
+        turn_status(&storage2, "turn-legacy-held").await,
+        Some(TurnStatus::Queued),
+        "a held queue must remain held at startup"
+    );
+    let held_thread = storage2
+        .get_thread(&held_tid)
+        .await
+        .expect("held thread lookup")
+        .expect("held thread exists");
+    assert!(held_thread.queue_held);
+    assert_eq!(held_thread.queued_count, 1);
+    handle2.shutdown().await;
+}

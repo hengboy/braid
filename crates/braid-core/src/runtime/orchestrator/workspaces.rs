@@ -2378,6 +2378,14 @@ impl Actor {
         let workspaces = self.storage.list_active_worktree_workspaces().await?;
         let mut reconciled = 0usize;
         for workspace in workspaces {
+            if startup_checkout_parent_missing(&workspace) {
+                tracing::warn!(
+                    workspace_id = %workspace.workspace_id,
+                    path = %workspace.worktree_path,
+                    "skipping startup cleanup: checkout parent directory is unavailable"
+                );
+                continue;
+            }
             if !checkout_is_removed(&workspace) {
                 continue;
             }

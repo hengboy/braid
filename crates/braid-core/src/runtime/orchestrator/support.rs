@@ -183,6 +183,18 @@ pub(super) fn checkout_is_removed(workspace: &Workspace) -> bool {
         && !Path::new(&workspace.worktree_path).is_dir()
 }
 
+/// Whether an active worktree's checkout looks missing because its parent directory is unavailable.
+///
+/// An unmounted or temporarily unavailable worktree root makes the checkout path absent even though
+/// the persisted work is valid, so startup reconciliation and resume must leave it untouched. A
+/// missing leaf under an existing parent is still a real removal.
+pub(super) fn startup_checkout_parent_missing(workspace: &Workspace) -> bool {
+    checkout_is_removed(workspace)
+        && Path::new(&workspace.worktree_path)
+            .parent()
+            .is_some_and(|parent| !parent.is_dir())
+}
+
 /// Identifier of a project's main workspace.
 pub(super) async fn main_workspace_id(
     transaction: &mut Transaction<'_, Sqlite>,
@@ -305,7 +317,11 @@ pub(super) async fn attachments_belong_to_thread(
     Ok(true)
 }
 
-/// The oldest active turn of a thread, or a terminal turn whose provider run is still supervised.
+/// The oldest active turn of a thread, or the newest terminal turn while its provider run is
+/// still supervised.
+///
+/// Only the newest non-queued terminal turn may count as stopping: an older terminal turn whose
+/// slot was left supervised must never block a thread whose newer turn has already finished.
 pub(super) fn active_turn(
     turns: &[Turn],
     is_supervised: impl Fn(&str) -> bool,
@@ -323,8 +339,9 @@ pub(super) fn active_turn(
         .or_else(|| {
             turns
                 .iter()
-                .filter(|turn| is_terminal(turn.status) && is_supervised(&turn.turn_id))
-                .min_by_key(|turn| turn.ordinal)
+                .filter(|turn| is_terminal(turn.status))
+                .max_by_key(|turn| turn.ordinal)
+                .filter(|turn| is_supervised(&turn.turn_id))
                 .map(|turn| ActiveTurn {
                     turn_id: turn.turn_id.clone(),
                     status: turn.status,
@@ -500,9 +517,13 @@ pub(super) async fn plan_resume_interrupted_turn(
     let Some(thread) = load_thread(transaction, thread_id).await? else {
         return Ok(None);
     };
-    if thread.archived_at.is_some()
-        || !workspace_is_active(transaction, &thread.workspace_id).await?
-    {
+    if thread.archived_at.is_some() {
+        return Ok(None);
+    }
+    let Some(workspace) = load_workspace(transaction, &thread.workspace_id).await? else {
+        return Ok(None);
+    };
+    if workspace.status != WorkspaceStatus::Active || startup_checkout_parent_missing(&workspace) {
         return Ok(None);
     }
     let Some(turn) = load_turn(transaction, turn_id).await? else {
