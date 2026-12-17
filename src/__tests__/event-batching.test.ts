@@ -33,10 +33,10 @@ describe("event batcher", () => {
     });
 
     const frames = [
-      textDelta(1, "a"),
-      textDelta(2, "b"),
-      textDelta(3, "c"),
-      textDelta(4, "d"),
+      textDelta(2, "a"),
+      textDelta(3, "b"),
+      textDelta(4, "c"),
+      textDelta(5, "d"),
     ];
     for (const frame of frames) {
       batcher.push(frame);
@@ -50,11 +50,30 @@ describe("event batcher", () => {
     expect(batches[0]).toEqual(frames);
 
     // A second burst starts a fresh 16ms window.
-    const nextFrame = textDelta(5, "e");
+    const nextFrame = textDelta(6, "e");
     batcher.push(nextFrame);
     vi.advanceTimersByTime(EVENT_BATCH_WINDOW_MS);
     expect(batches).toHaveLength(2);
     expect(batches[1]).toEqual([nextFrame]);
+  });
+
+  it("flushes the first delta of a turn immediately for TTFT", () => {
+    vi.useFakeTimers();
+    const batches: EventEnvelope[][] = [];
+    const batcher = createEventBatcher((batch) => {
+      batches.push([...batch]);
+    });
+
+    const first = textDelta(1, "first");
+    batcher.push(first);
+    expect(batches).toEqual([[first]]);
+
+    const second = textDelta(2, " later");
+    const third = textDelta(3, " tail");
+    batcher.push(second);
+    batcher.push(third);
+    vi.advanceTimersByTime(EVENT_BATCH_WINDOW_MS);
+    expect(batches).toEqual([[first], [second, third]]);
   });
 
   it("flushes buffered frames immediately on flush() and ignores empty flushes", () => {
@@ -65,8 +84,8 @@ describe("event batcher", () => {
     batcher.flush();
     expect(onFlush).not.toHaveBeenCalled();
 
-    const first = textDelta(1, "x");
-    const second = textDelta(2, "y");
+    const first = textDelta(2, "x");
+    const second = textDelta(3, "y");
     batcher.push(first);
     batcher.push(second);
     batcher.flush();
@@ -84,15 +103,15 @@ describe("event batcher", () => {
     const onFlush = vi.fn();
     const batcher = createEventBatcher(onFlush);
 
-    batcher.push(textDelta(1, "dropped-1"));
-    batcher.push(textDelta(2, "dropped-2"));
+    batcher.push(textDelta(2, "dropped-1"));
+    batcher.push(textDelta(3, "dropped-2"));
     batcher.dispose();
 
     vi.advanceTimersByTime(EVENT_BATCH_WINDOW_MS * 2);
     expect(onFlush).not.toHaveBeenCalled();
 
     // Pushes and manual flushes after dispose are no-ops.
-    batcher.push(textDelta(3, "ignored"));
+    batcher.push(textDelta(4, "ignored"));
     batcher.flush();
     vi.advanceTimersByTime(EVENT_BATCH_WINDOW_MS * 2);
     expect(onFlush).not.toHaveBeenCalled();
@@ -110,16 +129,16 @@ describe("event batcher", () => {
       store.applyEvents("hostA", batch);
     });
 
-    batcher.push(textDelta(1, "foo"));
-    batcher.push(textDelta(2, " "));
-    batcher.push(textDelta(3, "bar"));
+    batcher.push(textDelta(2, "foo"));
+    batcher.push(textDelta(3, " "));
+    batcher.push(textDelta(4, "bar"));
 
     expect(notifications).toBe(0);
     vi.advanceTimersByTime(EVENT_BATCH_WINDOW_MS);
 
     expect(notifications).toBe(1);
     expect(store.getState().hosts.hostA?.hotByThread.t1?.text).toBe("foo bar");
-    expect(store.getState().hosts.hostA?.hotByThread.t1?.delta_seq).toBe(3);
+    expect(store.getState().hosts.hostA?.hotByThread.t1?.delta_seq).toBe(4);
 
     batcher.dispose();
     unsubscribe();
@@ -138,7 +157,7 @@ describe("event batcher", () => {
       store.applyEvents("hostA", batch);
     });
     const frames = Array.from({ length: 50 }, (_, index) =>
-      textDelta(index + 1, `${index + 1},`),
+      textDelta(index + 2, `${index + 1},`),
     );
     for (const frame of frames) {
       batcher.push(frame);
@@ -149,7 +168,7 @@ describe("event batcher", () => {
     expect(notifications).toBe(1);
     expect(stateBuilds).toBe(1);
     const hot = store.getState().hosts.hostA?.hotByThread.t1;
-    expect(hot?.delta_seq).toBe(50);
+    expect(hot?.delta_seq).toBe(51);
     expect(hot?.text).toBe(frames.map((_, index) => `${index + 1},`).join(""));
     batcher.dispose();
     unsubscribe();

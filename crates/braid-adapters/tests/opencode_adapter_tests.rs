@@ -3035,6 +3035,89 @@ async fn v2_resumed_session_updates_permissions_and_model_before_prompt() {
 }
 
 #[tokio::test]
+async fn v2_unchanged_session_skips_redundant_setup_and_changes_only_the_delta() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let server = start_mock("secret", succeeded_script(), "recovered final").await;
+    let adapter = OpenCodeAdapter::new()
+        .with_server_url(server.url.clone())
+        .with_password("secret".to_owned());
+
+    async fn run_turn(adapter: &OpenCodeAdapter, turn: TurnContext) {
+        let (tx, mut rx) = mpsc::channel(64);
+        adapter
+            .start_turn(turn, tx)
+            .await
+            .expect("start resumed turn");
+        let _ = collect_to_completion(&mut rx).await;
+    }
+
+    let mut first = ctx(dir.path(), Some("session-1"));
+    first.model = "gateway/deepseek-v4.1-flash".to_owned();
+    first.reasoning_effort = Some("high".to_owned());
+    first.permission_mode = PermissionMode::FullAccess;
+    run_turn(&adapter, first.clone()).await;
+
+    // An identical follow-up must not repeat either setup request.
+    run_turn(&adapter, first.clone()).await;
+    {
+        let requests = server.state.requests.lock().await;
+        let count = |method: &str, path: &str| {
+            requests
+                .iter()
+                .filter(|request| request.method == method && request.path == path)
+                .count()
+        };
+        assert_eq!(count("PATCH", "/api/session/session-1"), 1);
+        assert_eq!(count("POST", "/api/session/session-1/model"), 1);
+        assert_eq!(count("POST", "/api/session/session-1/prompt"), 2);
+    }
+
+    // Changing only the permission mode updates only permissions.
+    let mut permission_changed = first.clone();
+    permission_changed.permission_mode = PermissionMode::Supervised;
+    run_turn(&adapter, permission_changed.clone()).await;
+    {
+        let requests = server.state.requests.lock().await;
+        let count = |method: &str, path: &str| {
+            requests
+                .iter()
+                .filter(|request| request.method == method && request.path == path)
+                .count()
+        };
+        assert_eq!(count("PATCH", "/api/session/session-1"), 2);
+        assert_eq!(count("POST", "/api/session/session-1/model"), 1);
+        assert_eq!(count("POST", "/api/session/session-1/prompt"), 3);
+        let last_permission = requests
+            .iter()
+            .rfind(|request| request.method == "PATCH")
+            .expect("permission patch");
+        assert_eq!(
+            recorded_json(last_permission)["permissions"],
+            json!([{"action":"*","resource":"*","effect":"ask"}]),
+            "permission change must send the new mode"
+        );
+    }
+
+    // Changing only the model updates only the model.
+    let mut model_changed = permission_changed;
+    model_changed.model = "gateway/glm-5.3".to_owned();
+    model_changed.reasoning_effort = Some("low".to_owned());
+    run_turn(&adapter, model_changed).await;
+    {
+        let requests = server.state.requests.lock().await;
+        let count = |method: &str, path: &str| {
+            requests
+                .iter()
+                .filter(|request| request.method == method && request.path == path)
+                .count()
+        };
+        assert_eq!(count("PATCH", "/api/session/session-1"), 2);
+        assert_eq!(count("POST", "/api/session/session-1/model"), 2);
+        assert_eq!(count("POST", "/api/session/session-1/prompt"), 4);
+    }
+}
+
+#[tokio::test]
 async fn v2_prompt_carries_text_and_percent_encoded_files_only() {
     let dir = tempfile::tempdir().expect("tempdir");
     let server = start_mock("secret", succeeded_script(), "recovered final").await;
