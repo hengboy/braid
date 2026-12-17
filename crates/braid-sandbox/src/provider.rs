@@ -38,6 +38,7 @@ impl ProviderRuntimeProfile {
                     ".local/share/opencode",
                     ".local/state/opencode",
                     ".local/cache/opencode",
+                    ".cache/opencode",
                 ] {
                     profile.read_write.push(home.join(relative));
                 }
@@ -71,7 +72,7 @@ mod tests {
             ProviderRuntimeProfile::for_provider("opencode", home)
                 .read_write
                 .len(),
-            4
+            5
         );
         assert!(
             ProviderRuntimeProfile::for_provider("acp", home)

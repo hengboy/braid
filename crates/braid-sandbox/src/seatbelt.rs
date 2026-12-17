@@ -13,6 +13,26 @@ use crate::paths::RootSet;
 /// The message the kernel stamps on every denial this profile produces.
 pub(crate) const DENY_MESSAGE: &str = "braid-sandbox-deny";
 
+/// Explicit Mach services a CLI login session may look up. No wildcard and no Apple Events or
+/// keychain-access services: each entry is a named bootstrap service a Node/Go runtime needs.
+const MACH_LOOKUP_SERVICES: &[&str] = &[
+    "com.apple.system.logger",
+    "com.apple.logd",
+    "com.apple.system.notification_center",
+    "com.apple.system.opendirectoryd.libinfo",
+    "com.apple.system.opendirectoryd.membership",
+    "com.apple.bsd.dirhelper",
+    "com.apple.cfprefsd.agent",
+    "com.apple.SecurityServer",
+    "com.apple.trustd.agent",
+    "com.apple.mDNSResponder",
+    "com.apple.securityd.xpc",
+    "com.apple.coreservices.launchservicesd",
+    "com.apple.distributed_notifications@Uv3",
+    "com.apple.audio.systemsoundserver",
+    "com.apple.PowerManagement.control",
+];
+
 pub(crate) struct ProfileInputs<'a> {
     pub(crate) read_only: &'a [RootSet],
     pub(crate) read_write: &'a [RootSet],
@@ -29,32 +49,57 @@ pub(crate) fn compile(inputs: &ProfileInputs<'_>) -> String {
         "(deny default (with message \"{DENY_MESSAGE}\"))\n"
     ));
 
-    // 1. Process, IPC and device baseline: enough to exec a CLI, write to a terminal and talk to the
-    //    three Mach services a login session needs. `appleevent-send` and `lsopen` stay closed.
-    body.push_str("(allow process*)\n");
-    body.push_str("(allow signal (target self))\n");
+    // 1. Process, IPC and device baseline. This is the minimal set a Node or Go CLI needs to
+    //    start, spawn helpers, read system facts and talk to a login-session Mach service.
+    //    `appleevent-send` and `lsopen` stay closed.
+    body.push_str("(allow process-exec)\n");
+    body.push_str("(allow process-fork)\n");
+    body.push_str("(allow process-info* (target same-sandbox))\n");
+    body.push_str("(allow mach-priv-task-port (target same-sandbox))\n");
+    body.push_str("(allow signal (target same-sandbox))\n");
     body.push_str("(allow sysctl-read)\n");
-    for service in [
-        "com.apple.system.logger",
-        "com.apple.cfprefsd.agent",
-        "com.apple.SecurityServer",
-    ] {
+    body.push_str("(allow sysctl-write (sysctl-name \"kern.tcsm_enable\"))\n");
+    body.push_str("(allow file-ioctl)\n");
+    body.push_str("(allow ipc-posix-shm)\n");
+    body.push_str("(allow ipc-posix-sem)\n");
+    body.push_str("(allow user-preference-read)\n");
+    body.push_str("(allow system-info)\n");
+    body.push_str("(allow distributed-notification-post)\n");
+    for service in MACH_LOOKUP_SERVICES {
         body.push_str(&format!(
             "(allow mach-lookup (global-name \"{service}\"))\n"
         ));
     }
-    body.push_str(
-        "(allow file-read* (literal \"/dev/null\") (literal \"/dev/zero\") \
-         (literal \"/dev/random\") (literal \"/dev/urandom\") (literal \"/dev/tty\"))\n",
-    );
-    body.push_str("(allow file-write* (literal \"/dev/null\") (literal \"/dev/tty\"))\n");
+    body.push_str("(allow file-read* file-write* (subpath \"/dev\"))\n");
     body.push_str("(allow network*)\n");
-    body.push_str("(allow ipc-posix-shm)\n");
-    body.push_str("(allow file-ioctl)\n");
+    body.push_str("(allow system-socket (socket-domain AF_UNIX))\n");
+    body.push_str("(allow system-socket (socket-domain AF_SYSTEM) (socket-protocol 2))\n");
     // The root inode itself must be readable: dyld aborts the child during startup otherwise, before
     // any policy rule can be evaluated. Reading `/` lists no directory the caller may not list, and
     // `/` is still denied as a mount target by the hard-deny set.
     body.push_str("(allow file-read* (literal \"/\"))\n");
+    // macOS aliases these roots through symlinks (`/tmp` -> `/private/tmp`); traversing a path below
+    // them needs metadata on the link and its target, but never the directory data itself.
+    for path in [
+        "/tmp",
+        "/private/tmp",
+        "/var",
+        "/private/var",
+        "/etc",
+        "/private/etc",
+    ] {
+        body.push_str(&format!(
+            "(allow file-read-metadata (literal {}))\n",
+            literal(Path::new(path))
+        ));
+    }
+    // Cache paths are only probed for existence/metadata; reads and writes stay denied.
+    body.push_str("(allow file-read-metadata (subpath \"/private/var/folders\"))\n");
+    // Claude's per-uid temporary directory. The regex is deliberately narrow: only `claude-<uid>`
+    // directories and their children become writable, never the rest of `/tmp`.
+    body.push_str(
+        "(allow file-read* file-write* (regex #\"^/(private/)?tmp/claude-[0-9]+(/|$)\"))\n",
+    );
 
     // 2. Ancestor traversal: metadata only, never data, and never a rule for `/`.
     let mut ancestors: BTreeSet<PathBuf> = BTreeSet::new();

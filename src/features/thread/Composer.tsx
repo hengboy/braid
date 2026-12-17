@@ -20,6 +20,7 @@ import type {
   ProjectBranchesResponse,
   QuickPresetDir,
   SessionAccessScope,
+  SessionIsolationMode,
   Thread,
   Workspace,
 } from "@braid/protocol-ts";
@@ -33,6 +34,8 @@ import {
   Monitor,
   Paperclip,
   Plus,
+  Shield,
+  ShieldAlert,
   Sparkles,
   Square,
   SquareSlash,
@@ -51,6 +54,7 @@ import { AttachmentChip } from "@/components/agentic/attachment-chip";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import { cn } from "@/lib/utils";
+import { AccessScopeSection } from "./AccessScopeSection";
 import {
   composeExtensionMessage,
   extensionToken,
@@ -118,6 +122,14 @@ export type ComposerDraft = {
     access_mode: PathAccessMode;
     scope: PathGrantScope;
   }[];
+  /** Draft-only RO/RW grants to attach to the created thread before its first message. */
+  draftPathGrants?: {
+    path: string;
+    access_mode: PathAccessMode;
+    source: PathGrantSource;
+  }[];
+  /** Draft-only SSH agent capability to enable on the created thread. */
+  draftSshAgentAccess?: boolean;
 };
 
 /**
@@ -249,6 +261,8 @@ export type ComposerProps = {
   accessScope?: SessionAccessScope | null;
   /** One-click directories the authorized-paths panel offers. */
   quickPresets?: QuickPresetDir[];
+  /** Asked when the authorized-paths panel opens, so a draft can backfill presets. */
+  onQuickPresetsNeeded?: () => void;
   onAddPathGrant?: (
     path: string,
     accessMode: PathAccessMode,
@@ -260,12 +274,11 @@ export type ComposerProps = {
   ) => void | Promise<unknown>;
   onRevokePathGrant?: (grantId: string) => void | Promise<unknown>;
   onSetSshAgentAccess?: (enabled: boolean) => void | Promise<unknown>;
+  onSetIsolationMode?: (mode: SessionIsolationMode) => void | Promise<unknown>;
   /** Host-authoritative check of one pasted or typed path. */
   onPreflightPath?: (path: string) => Promise<PathPreflightResult>;
   /** Opens the host's native picker for a custom pre-authorized path. */
   onPickExternalPath?: (kind: "file" | "directory") => Promise<string | null>;
-  /** Monotonic signal that opens the authorized-paths modal when it changes. */
-  openAuthorizedPathsSignal?: number;
 };
 
 /** One selectable model of an agent provider in the composer cascade. */
@@ -590,13 +603,14 @@ export function Composer({
   onDisableSeasonalEffects,
   accessScope = null,
   quickPresets = [],
+  onQuickPresetsNeeded,
   onAddPathGrant,
   onUpdatePathGrantMode,
   onRevokePathGrant,
   onSetSshAgentAccess,
+  onSetIsolationMode,
   onPreflightPath,
   onPickExternalPath,
-  openAuthorizedPathsSignal,
 }: ComposerProps) {
   const [providerId, setProviderId] = useState(
     (restorePosture ? initialInput?.providerId : undefined) ??
@@ -673,19 +687,18 @@ export function Composer({
   // the current draft, the host's authoritative overrides and the tokens the
   // operator chose to send as text only.
   const [grantsOpen, setGrantsOpen] = useState(false);
-  useEffect(() => {
-    if (
-      openAuthorizedPathsSignal !== undefined &&
-      openAuthorizedPathsSignal > 0
-    ) {
-      setGrantsOpen(true);
-    }
-  }, [openAuthorizedPathsSignal]);
+  const openGrants = () => {
+    onQuickPresetsNeeded?.();
+    setGrantsOpen(true);
+  };
   const [detected, setDetected] = useState<DetectedPath[]>([]);
   const [hostVerdicts, setHostVerdicts] = useState<
     Record<string, Omit<DetectedPath, "raw">>
   >({});
   const [dismissedPaths, setDismissedPaths] = useState<ReadonlySet<string>>(
+    () => new Set(),
+  );
+  const [confirmedPaths, setConfirmedPaths] = useState<ReadonlySet<string>>(
     () => new Set(),
   );
   const compact = useCompactViewport();
@@ -784,27 +797,48 @@ export function Composer({
     );
   }, [text, accessScope]);
 
-  // The host preflight is authoritative; the last local verdict stays visible
-  // until the debounced answer lands.
+  const removeConfirmedPath = (raw: string) => {
+    setConfirmedPaths((current) => {
+      if (!current.has(raw)) {
+        return current;
+      }
+      const next = new Set(current);
+      next.delete(raw);
+      return next;
+    });
+  };
+
+  // The host preflight is authoritative; while the debounced answer is in
+  // flight the path stays pending and cannot be confirmed or submitted.
   useEffect(() => {
     if (!onPreflightPath) {
       setHostVerdicts({});
       return;
     }
-    const requested = detected.map((item) => item.raw);
-    if (requested.length === 0) {
+    if (detected.length === 0) {
       setHostVerdicts({});
       return;
     }
     let cancelled = false;
     const timer = window.setTimeout(() => {
-      for (const raw of requested) {
+      for (const item of detected) {
+        const raw = item.raw;
         void onPreflightPath(raw)
           .then((result) => {
             if (cancelled) {
               return;
             }
             const verdict = verdictFromPreflight(result, raw);
+            if (verdict.verdict !== "grantable") {
+              setConfirmedPaths((current) => {
+                if (!current.has(raw)) {
+                  return current;
+                }
+                const next = new Set(current);
+                next.delete(raw);
+                return next;
+              });
+            }
             setHostVerdicts((current) =>
               current[raw]?.verdict === verdict.verdict &&
               current[raw]?.canonical === verdict.canonical &&
@@ -813,7 +847,27 @@ export function Composer({
                 : { ...current, [raw]: verdict },
             );
           })
-          .catch(() => undefined);
+          .catch(() => {
+            if (cancelled) {
+              return;
+            }
+            setConfirmedPaths((current) => {
+              if (!current.has(raw)) {
+                return current;
+              }
+              const next = new Set(current);
+              next.delete(raw);
+              return next;
+            });
+            setHostVerdicts((current) => ({
+              ...current,
+              [raw]: {
+                canonical: item.canonical,
+                verdict: "blocked",
+                reason: "Host preflight failed",
+              },
+            }));
+          });
       }
     }, 250);
     return () => {
@@ -822,7 +876,45 @@ export function Composer({
     };
   }, [detected, onPreflightPath]);
 
+  // A confirmation or dismissal belongs to one raw token; when the detected
+  // tokens change, keep only the ones still present in the draft.
+  useEffect(() => {
+    const raws = new Set(detected.map((item) => item.raw));
+    setConfirmedPaths((current) => {
+      let changed = false;
+      const next = new Set<string>();
+      for (const raw of current) {
+        if (raws.has(raw)) {
+          next.add(raw);
+        } else {
+          changed = true;
+        }
+      }
+      return changed ? next : current;
+    });
+    setDismissedPaths((current) => {
+      let changed = false;
+      const next = new Set<string>();
+      for (const raw of current) {
+        if (raws.has(raw)) {
+          next.add(raw);
+        } else {
+          changed = true;
+        }
+      }
+      return changed ? next : current;
+    });
+  }, [detected]);
+
   const sessionGrants = accessScope?.grants ?? [];
+  const effectiveAccessScope: SessionAccessScope = accessScope ?? {
+    thread_id: thread.thread_id,
+    workspace_root: null,
+    isolation_mode: "strict",
+    ssh_agent_access: false,
+    policy_epoch: 0,
+    grants: [],
+  };
   const effectiveDetected = detected.map((item) => ({
     ...item,
     ...(hostVerdicts[item.raw] ?? {}),
@@ -1364,10 +1456,19 @@ export function Composer({
     if (!message || readOnly) {
       return;
     }
-    // Every visible, grantable path becomes a read-only session grant; a
-    // dismissed or hard-denied token never reaches the host.
-    const confirmedPathGrants = visibleDetected
-      .filter((item) => item.verdict === "ok")
+    // Every confirmed, host-approved grantable path becomes a read-only session
+    // grant; a pending, dismissed, blocked or unconfirmed token never reaches
+    // the host, so typing a path alone can never grant access.
+    const confirmedPathGrants = effectiveDetected
+      .filter((item) => {
+        const host = hostVerdicts[item.raw];
+        return (
+          confirmedPaths.has(item.raw) &&
+          host !== undefined &&
+          host.verdict === "grantable" &&
+          item.verdict === "grantable"
+        );
+      })
       .map((item) => ({
         path: item.canonical,
         access_mode: "read_only" as const,
@@ -1384,6 +1485,7 @@ export function Composer({
       setAttachments([]);
       setSelectedExtensions([]);
       setDismissedPaths(new Set());
+      setConfirmedPaths(new Set());
       // The accepted submission clears the owner's copy too, even when the
       // composer unmounted while the host acknowledged it.
       onInputChange?.({
@@ -1711,7 +1813,8 @@ export function Composer({
       {visibleDetected.length > 0 ? (
         <div className="mb-1.5 flex flex-wrap items-center gap-1.5">
           {visibleDetected.map((item) => {
-            if (item.verdict === "hard_deny") {
+            const host = hostVerdicts[item.raw];
+            if (item.verdict === "blocked") {
               return (
                 <Badge
                   key={item.raw}
@@ -1742,16 +1845,64 @@ export function Composer({
                 </Badge>
               );
             }
+            if (onPreflightPath && !host) {
+              return (
+                <Badge
+                  key={item.raw}
+                  tone="neutral"
+                  className="gap-1.5 px-2.5 py-1"
+                >
+                  <code className="font-mono">
+                    {shortenHome(item.canonical)}
+                  </code>
+                  <span>Checking host policy…</span>
+                </Badge>
+              );
+            }
+            if (confirmedPaths.has(item.raw)) {
+              return (
+                <Badge
+                  key={item.raw}
+                  tone="success"
+                  className="gap-1.5 px-2.5 py-1"
+                >
+                  <span>Read-only access for this session</span>
+                  <code className="font-mono font-medium">
+                    {shortenHome(item.canonical)}
+                  </code>
+                  <button
+                    type="button"
+                    className="ml-1 cursor-pointer underline opacity-80 hover:opacity-100"
+                    onClick={() => {
+                      removeConfirmedPath(item.raw);
+                      setDismissedPaths((current) =>
+                        new Set(current).add(item.raw),
+                      );
+                    }}
+                  >
+                    Dismiss
+                  </button>
+                </Badge>
+              );
+            }
             return (
               <Badge
                 key={item.raw}
-                tone="success"
+                tone="neutral"
                 className="gap-1.5 px-2.5 py-1"
               >
-                <span>Read-only access for this session</span>
-                <code className="font-mono font-medium">
-                  {shortenHome(item.canonical)}
-                </code>
+                <code className="font-mono">{shortenHome(item.canonical)}</code>
+                <button
+                  type="button"
+                  className="ml-1 cursor-pointer underline opacity-90 hover:opacity-100"
+                  onClick={() =>
+                    setConfirmedPaths((current) =>
+                      new Set(current).add(item.raw),
+                    )
+                  }
+                >
+                  Allow RO
+                </button>
                 <button
                   type="button"
                   className="ml-1 cursor-pointer underline opacity-80 hover:opacity-100"
@@ -1761,7 +1912,7 @@ export function Composer({
                     )
                   }
                 >
-                  Text only
+                  Dismiss
                 </button>
               </Badge>
             );
@@ -2583,7 +2734,7 @@ export function Composer({
                   htmlFor="composer-attach"
                   className={cn(
                     CONTEXT_BUTTON,
-                    "w-6 justify-center px-0",
+                    "size-7 justify-center px-0",
                     readOnly
                       ? "cursor-not-allowed opacity-45"
                       : "cursor-pointer",
@@ -2619,142 +2770,46 @@ export function Composer({
                 />
               </>
             ) : null}
-            <div className="relative group/grant">
+            <div className="relative group/access-scope">
               <button
                 type="button"
-                aria-label="Authorized paths"
-                aria-haspopup="dialog"
-                aria-expanded={grantsOpen}
-                className="inline-flex h-6 min-w-6 cursor-pointer items-center justify-center gap-1 rounded-md px-1 text-muted-foreground transition-colors hover:bg-surface-muted hover:text-foreground focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-focus"
-                onClick={() => setGrantsOpen(true)}
+                aria-label="Access Scope"
+                data-testid="composer-access-scope-button"
+                className="inline-flex h-7 min-w-7 cursor-pointer items-center justify-center gap-1 rounded-md px-1 text-muted-foreground transition-colors hover:bg-surface-muted hover:text-foreground focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-focus"
               >
-                <svg
-                  data-icon={
-                    sessionGrants.length > 0 ? "folder-unlock" : "folder-lock"
-                  }
-                  aria-hidden="true"
-                  className="size-3.5 shrink-0"
-                  viewBox="0 0 24 24"
-                  fill="none"
-                  stroke="currentColor"
-                  strokeWidth={2}
-                  strokeLinecap="round"
-                  strokeLinejoin="round"
-                >
-                  {sessionGrants.length > 0 ? (
-                    <>
-                      <path d="M10 20H4a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h3.9a2 2 0 0 1 1.69.9l.81 1.2a2 2 0 0 0 1.67.9H20a2 2 0 0 1 2 2v1.5" />
-                      <rect width="8" height="5" x="14" y="17" rx="1" />
-                      <path d="M16 17v-2.2a2.2 2.2 0 0 1 4.1-1.1" />
-                    </>
-                  ) : (
-                    <>
-                      <path d="M10 20H4a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h3.9a2 2 0 0 1 1.69.9l.81 1.2a2 2 0 0 0 1.67.9H20a2 2 0 0 1 2 2v2.5" />
-                      <rect width="8" height="5" x="14" y="17" rx="1" />
-                      <path d="M20 17v-2a2 2 0 1 0-4 0v2" />
-                    </>
-                  )}
-                </svg>
+                {effectiveAccessScope.isolation_mode ===
+                "unrestricted_override" ? (
+                  <ShieldAlert
+                    aria-hidden="true"
+                    data-icon="shield-alert"
+                    className="size-3.5 shrink-0 text-danger"
+                  />
+                ) : (
+                  <Shield
+                    aria-hidden="true"
+                    data-icon="shield"
+                    className="size-3.5 shrink-0"
+                  />
+                )}
                 {sessionGrants.length > 0 ? (
                   <span className="font-mono text-[11px] leading-none tabular-nums">
                     {sessionGrants.length}
                   </span>
                 ) : null}
               </button>
-              <div className="invisible pointer-events-none absolute bottom-full left-0 z-30 pb-2 opacity-0 transition-all duration-150 group-hover/grant:visible group-hover/grant:pointer-events-auto group-hover/grant:opacity-100 focus-within:visible focus-within:pointer-events-auto focus-within:opacity-100">
-                <div className="w-72 rounded-lg border border-border-strong bg-surface-raised p-2.5 text-xs shadow-2xl">
-                  {sessionGrants.length > 0 ? (
-                    <>
-                      <div className="mb-1.5 flex items-center justify-between gap-2 border-b border-border pb-1.5">
-                        <span className="font-semibold text-foreground">
-                          Authorized Paths{" "}
-                          <span className="font-normal text-muted-foreground tabular-nums">
-                            ({sessionGrants.length})
-                          </span>
-                        </span>
-                        <button
-                          type="button"
-                          className="cursor-pointer text-[11px] font-medium text-accent hover:underline"
-                          onClick={() => setGrantsOpen(true)}
-                        >
-                          Manage
-                        </button>
-                      </div>
-                      <div className="max-h-48 space-y-1 overflow-y-auto">
-                        {sessionGrants.map((grant) => (
-                          <div
-                            key={grant.grant_id}
-                            className="flex items-center justify-between gap-1.5 rounded-md px-1.5 py-1 transition-colors hover:bg-surface-muted"
-                          >
-                            <span
-                              className="min-w-0 flex-1 truncate font-mono text-[11px] text-foreground"
-                              title={grant.canonical_path}
-                            >
-                              {shortenHome(grant.canonical_path)}
-                            </span>
-                            <button
-                              type="button"
-                              title="Toggle RO / RW"
-                              className={cn(
-                                "shrink-0 cursor-pointer rounded border px-1 font-mono text-[10px]",
-                                grant.access_mode === "read_write"
-                                  ? "border-warning/30 bg-warning-surface text-warning"
-                                  : "border-accent/30 bg-accent/15 text-accent",
-                              )}
-                              onClick={() => {
-                                const nextMode: PathAccessMode =
-                                  grant.access_mode === "read_write"
-                                    ? "read_only"
-                                    : "read_write";
-                                void onUpdatePathGrantMode?.(
-                                  grant.grant_id,
-                                  nextMode,
-                                );
-                              }}
-                            >
-                              {grant.access_mode === "read_write" ? "RW" : "RO"}
-                            </button>
-                            <button
-                              type="button"
-                              aria-label={`Revoke ${shortenHome(grant.canonical_path)}`}
-                              title="Revoke access"
-                              className="inline-flex size-5 shrink-0 cursor-pointer items-center justify-center rounded text-xs hover:text-danger"
-                              onClick={() =>
-                                void onRevokePathGrant?.(grant.grant_id)
-                              }
-                            >
-                              ×
-                            </button>
-                          </div>
-                        ))}
-                      </div>
-                      <button
-                        type="button"
-                        className="mt-2 h-7 w-full cursor-pointer rounded-md border border-border text-[11px] font-medium text-foreground hover:bg-surface-muted"
-                        onClick={() => setGrantsOpen(true)}
-                      >
-                        + Add paths
-                      </button>
-                    </>
-                  ) : (
-                    <>
-                      <div className="mb-1.5 flex items-center justify-between gap-2 border-b border-border pb-1.5">
-                        <span className="font-semibold text-foreground">
-                          Authorized Paths
-                        </span>
-                      </div>
-                      <div className="text-[11px] leading-relaxed text-muted-foreground">
-                        Restricted to this session workspace only.
-                      </div>
-                      <button
-                        type="button"
-                        className="mt-2 h-7 w-full cursor-pointer rounded-md border border-border text-[11px] font-medium text-foreground hover:bg-surface-muted"
-                        onClick={() => setGrantsOpen(true)}
-                      >
-                        + Add paths
-                      </button>
-                    </>
-                  )}
+              <div className="invisible pointer-events-none absolute bottom-full left-0 z-30 pb-2 opacity-0 transition-all duration-150 group-hover/access-scope:visible group-hover/access-scope:pointer-events-auto group-hover/access-scope:opacity-100 focus-within:visible focus-within:pointer-events-auto focus-within:opacity-100">
+                <div
+                  data-testid="composer-access-scope-popover"
+                  className="max-h-[70vh] w-80 max-w-[calc(100vw-2rem)] overflow-y-auto rounded-lg border border-border-strong bg-surface-raised p-2.5 text-xs shadow-2xl"
+                >
+                  <AccessScopeSection
+                    scope={effectiveAccessScope}
+                    onUpdatePathGrantMode={onUpdatePathGrantMode}
+                    onRevokePathGrant={onRevokePathGrant}
+                    onSetSshAgentAccess={onSetSshAgentAccess}
+                    onSetIsolationMode={onSetIsolationMode}
+                    onOpenAuthorizedPaths={openGrants}
+                  />
                 </div>
               </div>
             </div>

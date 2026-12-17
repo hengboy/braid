@@ -259,7 +259,7 @@ impl ManagedProcess {
     ) -> Result<(Arc<Self>, ProcessIo), AdapterError> {
         let wrapper = sandbox
             .filter(|policy| !policy.is_unrestricted())
-            .and_then(|policy| policy.command_wrapper());
+            .and_then(|policy| policy.command_wrapper_for(program));
         let mut command = match &wrapper {
             Some(wrapper) => {
                 let mut command = tokio::process::Command::new(&wrapper.program);

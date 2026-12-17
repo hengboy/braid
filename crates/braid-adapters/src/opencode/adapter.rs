@@ -1231,7 +1231,7 @@ impl OpenCodeAdapter {
                 password: self.password.clone(),
             }));
         }
-        let key = isolation_key(ctx.isolation.as_deref());
+        let key = isolation_key(ctx.isolation.as_deref(), self.executable_program.as_deref());
         self.managed_endpoint(&key, &ctx.cwd, &ctx.env, ctx.isolation.as_deref())
             .await
     }
@@ -3170,12 +3170,18 @@ fn normalize_url(url: &str) -> String {
 /// Sandboxed turns get one server per thread and per compiled policy body, so a grant change or a
 /// revocation that yields a new Seatbelt/bwrap body starts a fresh server instead of reusing one
 /// whose OS sandbox was built under the old rules. Unisolated turns keep the shared server.
-fn isolation_key(policy: Option<&braid_sandbox::SessionIsolationPolicy>) -> String {
+fn isolation_key(
+    policy: Option<&braid_sandbox::SessionIsolationPolicy>,
+    program: Option<&Path>,
+) -> String {
     use std::hash::{Hash, Hasher};
     match policy.filter(|policy| !policy.is_unrestricted()) {
         Some(policy) => {
             let mut hasher = std::collections::hash_map::DefaultHasher::new();
-            match policy.command_wrapper() {
+            let program = program
+                .map(|program| program.to_string_lossy().into_owned())
+                .unwrap_or_default();
+            match policy.command_wrapper_for(&program) {
                 Some(wrapper) => {
                     wrapper.program.hash(&mut hasher);
                     for arg in &wrapper.args {

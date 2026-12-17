@@ -1470,9 +1470,20 @@ impl Actor {
     pub(super) async fn plan_path_preflight_check(
         &self,
         transaction: &mut Transaction<'_, Sqlite>,
-        thread_id: &str,
+        thread_id: &Option<String>,
         path: &str,
     ) -> Result<Outcome, CoreError> {
+        let session_runtime_root = self
+            .storage
+            .data_dir()
+            .join(crate::isolation::SESSION_RUNTIME_DIR);
+        let Some(thread_id) = thread_id.as_deref().filter(|id| !id.is_empty()) else {
+            let result =
+                crate::isolation::preflight_host(path, &self.isolation, &session_runtime_root);
+            let mut outcome = Outcome::accepted(String::new());
+            outcome.data = serde_json::to_value(&result)?;
+            return Ok(outcome);
+        };
         let Some(thread) = load_thread(transaction, thread_id).await? else {
             return Ok(thread_not_found(thread_id));
         };
@@ -1480,10 +1491,6 @@ impl Actor {
             return Ok(thread_not_found(thread_id));
         };
         let scope = crate::isolation::load_access_scope(transaction, thread_id).await?;
-        let session_runtime_root = self
-            .storage
-            .data_dir()
-            .join(crate::isolation::SESSION_RUNTIME_DIR);
         let result = crate::isolation::preflight(
             path,
             Path::new(&workspace.worktree_path),

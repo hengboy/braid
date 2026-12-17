@@ -7,6 +7,7 @@ import { Shield } from "lucide-react";
 import { useState } from "react";
 import { Badge } from "@/components/ui/badge";
 import { cn } from "@/lib/utils";
+import { shortenHome } from "./authorized-paths";
 
 export type AccessScopeSectionProps = {
   /** Effective isolation scope of the selected thread; absent hides the section. */
@@ -21,12 +22,6 @@ export type AccessScopeSectionProps = {
   /** Opens the composer's authorized-paths modal for quick multi-select. */
   onOpenAuthorizedPaths?: () => void;
 };
-
-/** Length-preserving `~/` shortening for a home-prefixed path. */
-function shortPath(path: string): string {
-  const match = path.match(/^(\/Users|\/home)\/[^/]+/u);
-  return match ? `~${path.slice(match[0].length)}` : path;
-}
 
 /**
  * Session Access Scope card: the inherent workspace, authorized external paths,
@@ -47,25 +42,9 @@ export function AccessScopeSection({
   const grants = scope.grants;
   const sshEnabled = scope.ssh_agent_access;
   const unrestricted = scope.isolation_mode === "unrestricted_override";
-  const toggleIsolation = () => {
-    if (unrestricted) {
-      setConfirmingUnrestricted(false);
-      void onSetIsolationMode?.("strict");
-      return;
-    }
-    if (!confirmingUnrestricted) {
-      setConfirmingUnrestricted(true);
-      return;
-    }
-    setConfirmingUnrestricted(false);
-    void onSetIsolationMode?.("unrestricted_override");
-  };
   return (
-    <div
-      className="border-t border-border"
-      data-testid="session-context-access-scope"
-    >
-      <div className="flex min-w-0 items-center gap-1.5 px-2.5 pt-2 pb-1.5">
+    <div data-testid="access-scope-section" className="flex flex-col gap-2">
+      <div className="flex min-w-0 items-center gap-1.5">
         <Shield
           aria-hidden="true"
           className="size-3.5 shrink-0 text-muted-foreground"
@@ -77,42 +56,54 @@ export function AccessScopeSection({
           <button
             type="button"
             onClick={onOpenAuthorizedPaths}
-            className="ml-auto shrink-0 text-[11px] font-medium text-accent hover:underline"
+            className="ml-auto shrink-0 cursor-pointer text-[11px] font-medium text-accent hover:underline"
           >
-            + Quick Add
+            Manage
           </button>
         ) : null}
       </div>
-      <div className="flex flex-col gap-2 px-2.5 pb-2.5">
-        <div className="flex flex-col gap-1 rounded-lg border border-border bg-surface px-2.5 py-2">
-          <div className="flex items-center justify-between gap-1 text-xs">
-            <span className="truncate font-medium text-foreground">
-              Current session workspace
-            </span>
-            <Badge
-              tone="neutral"
-              className="shrink-0 px-1.5 py-0 font-mono text-[10px]"
-            >
-              RW · inherent
-            </Badge>
-          </div>
-          <p className="text-[11px] text-muted-foreground">
-            Other sessions, $HOME and ~/.braid core state are blocked.
-          </p>
-        </div>
 
-        <div className="flex flex-col gap-1.5">
-          <div className="flex items-center justify-between text-[11px] text-muted-foreground">
-            <span>{`Authorized paths (${grants.length})`}</span>
+      <div className="flex flex-col gap-1 rounded-lg border border-border bg-surface px-2.5 py-2">
+        <div className="flex items-center justify-between gap-1 text-xs">
+          <span className="truncate font-medium text-foreground">
+            Current session workspace
+          </span>
+          <Badge
+            tone={unrestricted ? "danger" : "neutral"}
+            className="shrink-0 px-1.5 py-0 font-mono text-[10px]"
+          >
+            {unrestricted ? "Unrestricted" : "RW · inherent"}
+          </Badge>
+        </div>
+        <p className="text-[11px] text-muted-foreground">
+          {unrestricted
+            ? "Full host filesystem access, including $HOME and other sessions."
+            : "Other sessions, $HOME and ~/.braid core state are blocked."}
+        </p>
+      </div>
+
+      <div className="flex flex-col gap-1.5">
+        <div className="flex items-center justify-between text-[11px] text-muted-foreground">
+          <span>{`Authorized Paths (${grants.length})`}</span>
+          {grants.length > 0 ? (
             <span className="text-[10px]">Click to switch RO/RW</span>
+          ) : null}
+        </div>
+        {grants.length === 0 ? (
+          <div className="flex flex-col gap-2 rounded-lg border border-dashed border-border px-2.5 py-3 text-center text-[11px] text-muted-foreground">
+            <span>Restricted to this session workspace only.</span>
+            {onOpenAuthorizedPaths ? (
+              <button
+                type="button"
+                onClick={onOpenAuthorizedPaths}
+                className="h-7 w-full cursor-pointer rounded-md border border-border text-[11px] font-medium text-foreground hover:bg-surface-muted"
+              >
+                + Add paths
+              </button>
+            ) : null}
           </div>
-          {grants.length === 0 ? (
-            <div className="rounded-lg border border-dashed border-border px-2.5 py-3 text-center text-[11px] text-muted-foreground">
-              No extra paths authorized yet.
-              <br />
-              Use + Quick Add to pre-authorize.
-            </div>
-          ) : (
+        ) : (
+          <>
             <ul className="flex flex-col gap-1.5">
               {grants.map((grant) => {
                 const readWrite = grant.access_mode === "read_write";
@@ -126,7 +117,7 @@ export function AccessScopeSection({
                         title={grant.canonical_path}
                         className="min-w-0 flex-1 truncate font-mono text-[11px] text-foreground"
                       >
-                        {shortPath(grant.canonical_path)}
+                        {shortenHome(grant.canonical_path)}
                       </span>
                       <div className="flex shrink-0 items-center gap-1">
                         <button
@@ -169,73 +160,102 @@ export function AccessScopeSection({
                 );
               })}
             </ul>
-          )}
-        </div>
+            {onOpenAuthorizedPaths ? (
+              <button
+                type="button"
+                onClick={onOpenAuthorizedPaths}
+                className="h-7 w-full cursor-pointer rounded-md border border-border text-[11px] font-medium text-foreground hover:bg-surface-muted"
+              >
+                + Add paths
+              </button>
+            ) : null}
+          </>
+        )}
+      </div>
 
-        <div className="flex flex-col gap-1.5 rounded-lg border border-border bg-surface px-2.5 py-2">
-          <div className="flex items-center justify-between gap-2">
-            <span className="truncate text-xs font-medium text-foreground">
-              SSH Agent Access
-            </span>
-            <button
-              type="button"
-              role="switch"
-              aria-checked={sshEnabled}
-              aria-label="SSH Agent Access"
-              onClick={() => void onSetSshAgentAccess?.(!sshEnabled)}
-              className={cn(
-                "relative h-4 w-8 shrink-0 cursor-pointer rounded-full p-0.5 transition-colors",
-                sshEnabled ? "bg-accent" : "bg-border-strong",
-              )}
-            >
-              <span
-                className={cn(
-                  "block size-3 rounded-full bg-white transition-transform",
-                  sshEnabled && "translate-x-4",
-                )}
-              />
-            </button>
-          </div>
-          <p className="text-[11px] leading-snug text-muted-foreground">
-            {sshEnabled
-              ? "On: read-only ~/.ssh/config and ssh-agent signing; private keys stay blocked."
-              : "Off: ~/.ssh/config and ssh-agent are unavailable."}
-          </p>
-        </div>
-
-        <div className="border-t border-border pt-2">
+      <div className="flex flex-col gap-1.5 rounded-lg border border-border bg-surface px-2.5 py-2">
+        <div className="flex items-center justify-between gap-2">
+          <span className="truncate text-xs font-medium text-foreground">
+            SSH Agent Access
+          </span>
           <button
             type="button"
-            onClick={toggleIsolation}
-            disabled={!onSetIsolationMode}
-            className="flex w-full cursor-pointer items-center justify-between rounded-md px-2 py-1.5 text-[11px] font-medium text-muted-foreground transition-colors hover:bg-surface-muted hover:text-foreground"
+            role="switch"
+            aria-checked={sshEnabled}
+            aria-label="SSH Agent Access"
+            onClick={() => void onSetSshAgentAccess?.(!sshEnabled)}
+            className={cn(
+              "relative h-4 w-8 shrink-0 cursor-pointer rounded-full p-0.5 transition-colors",
+              sshEnabled ? "bg-accent" : "bg-border-strong",
+            )}
           >
-            <span>
-              {unrestricted
-                ? "Restore workspace isolation"
-                : confirmingUnrestricted
-                  ? "Confirm disable isolation"
-                  : "Disable isolation (escape hatch)"}
-            </span>
             <span
               className={cn(
-                "text-[10px]",
-                unrestricted
-                  ? "font-semibold text-danger"
-                  : confirmingUnrestricted
-                    ? "text-warning"
-                    : "text-muted-foreground",
+                "block size-3 rounded-full bg-white transition-transform",
+                sshEnabled && "translate-x-4",
               )}
-            >
-              {unrestricted
-                ? "Off"
-                : confirmingUnrestricted
-                  ? "Confirm"
-                  : "Protected"}
-            </span>
+            />
           </button>
         </div>
+        <p className="text-[11px] leading-snug text-muted-foreground">
+          {sshEnabled
+            ? "On: read-only ~/.ssh/config and ssh-agent signing."
+            : "Off: ~/.ssh/config and ssh-agent are unavailable."}
+        </p>
+        <span className="w-fit rounded border border-success/30 bg-success-surface px-1.5 py-0 text-[10px] font-medium text-success">
+          Private keys stay blocked
+        </span>
       </div>
+
+      {onSetIsolationMode ? (
+        <div className="border-t border-border pt-2">
+          {unrestricted ? (
+            <button
+              type="button"
+              onClick={() => {
+                setConfirmingUnrestricted(false);
+                void onSetIsolationMode("strict");
+              }}
+              className="flex w-full cursor-pointer items-center justify-between rounded-md px-2 py-1.5 text-[11px] font-medium text-muted-foreground transition-colors hover:bg-surface-muted hover:text-foreground"
+            >
+              <span>Restore workspace isolation</span>
+              <span className="text-[10px] font-semibold text-danger">Off</span>
+            </button>
+          ) : confirmingUnrestricted ? (
+            <div className="flex flex-col gap-1">
+              <button
+                type="button"
+                onClick={() => {
+                  setConfirmingUnrestricted(false);
+                  void onSetIsolationMode("unrestricted_override");
+                }}
+                className="flex w-full cursor-pointer items-center justify-between rounded-md px-2 py-1.5 text-[11px] font-medium text-muted-foreground transition-colors hover:bg-surface-muted hover:text-foreground"
+              >
+                <span>Confirm disable isolation</span>
+                <span className="text-[10px] text-warning">Confirm</span>
+              </button>
+              <button
+                type="button"
+                onClick={() => setConfirmingUnrestricted(false)}
+                className="flex w-full cursor-pointer items-center justify-center rounded-md px-2 py-1.5 text-[11px] font-medium text-muted-foreground transition-colors hover:bg-surface-muted hover:text-foreground"
+              >
+                Cancel
+              </button>
+            </div>
+          ) : (
+            <button
+              type="button"
+              onClick={() => setConfirmingUnrestricted(true)}
+              className="flex w-full cursor-pointer items-center justify-between rounded-md px-2 py-1.5 text-[11px] font-medium text-muted-foreground transition-colors hover:bg-surface-muted hover:text-foreground"
+            >
+              <span>Disable isolation (escape hatch)</span>
+              <span className="text-[10px] text-muted-foreground">
+                Protected
+              </span>
+            </button>
+          )}
+        </div>
+      ) : null}
     </div>
   );
 }

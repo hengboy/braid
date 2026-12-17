@@ -19,6 +19,7 @@ import type {
   QuickPresetDir,
   SessionAccessScope,
   SessionIsolationMode,
+  SessionPathGrant,
   SubagentItem,
   SubagentSummary,
   Thread,
@@ -46,6 +47,7 @@ import { Card, CardContent, CardHeader, CardTitle } from "@/components/ui/card";
 import { useEscapeDismiss } from "@/components/ui/escape-layer";
 import { cn } from "@/lib/utils";
 import type { HostConnectionStatus } from "../hosts";
+import { verdictFromPreflight } from "./authorized-paths";
 import {
   Composer,
   type ComposerDraft,
@@ -501,6 +503,35 @@ export function ThreadWorkspace({
   const pendingQuestionContainerRef = useRef<HTMLDivElement>(null);
   /** Set by Escape so the input's blur does not commit the abandoned draft. */
   const cancellingTitleEdit = useRef(false);
+  /**
+   * The workbench loads quick-grant presets when the selected thread changes.
+   * A fresh draft never changes that selection, so a load that raced the
+   * still-opening socket would leave the panel empty forever; backfill the
+   * presets the first time the authorized-paths panel opens.
+   */
+  const presetsRequestedRef = useRef(false);
+  const onCommandRef = useRef(onCommand);
+  onCommandRef.current = onCommand;
+  // Draft-only path grants, shipped after the thread is created.
+  const [draftPathGrants, setDraftPathGrants] = useState<SessionPathGrant[]>(
+    [],
+  );
+  /** Draft-only SSH agent capability, applied after the thread is created. */
+  const [draftSshAgentAccess, setDraftSshAgentAccess] = useState(false);
+  const requestQuickPresets = useCallback(() => {
+    if (presetsRequestedRef.current || quickPresets.length > 0) {
+      return;
+    }
+    presetsRequestedRef.current = true;
+    void Promise.resolve(
+      onCommandRef.current({
+        method: "quick_grant_presets_list",
+        thread_id: null,
+      }),
+    ).catch(() => {
+      presetsRequestedRef.current = false;
+    });
+  }, [quickPresets.length]);
 
   const focusPendingQuestionPanel = useCallback(() => {
     const container = pendingQuestionContainerRef.current;
@@ -803,6 +834,57 @@ export function ThreadWorkspace({
     updated_at: 0,
   };
 
+  const draftWorkspaceRoot = useMemo(
+    () =>
+      selectedProjectId && selectedProjectId !== NO_PROJECT_ID
+        ? (projects?.find((project) => project.project_id === selectedProjectId)
+            ?.root_path ?? null)
+        : null,
+    [projects, selectedProjectId],
+  );
+  const draftAccessScope = useMemo<SessionAccessScope>(
+    () => ({
+      thread_id: "",
+      workspace_root: draftWorkspaceRoot,
+      isolation_mode: "strict",
+      ssh_agent_access: draftSshAgentAccess,
+      policy_epoch: draftPathGrants.length,
+      grants: draftPathGrants,
+    }),
+    [draftPathGrants, draftSshAgentAccess, draftWorkspaceRoot],
+  );
+  /** Attaches the draft's local pre-authorizations to the created thread. */
+  const submitDraft = (
+    draft: ComposerDraft,
+  ): ReturnType<typeof onComposerSubmit> => {
+    const enriched: ComposerDraft = {
+      ...draft,
+      ...(draftPathGrants.length > 0
+        ? {
+            draftPathGrants: draftPathGrants.map((grant) => ({
+              path: grant.canonical_path,
+              access_mode: grant.access_mode,
+              source: grant.source,
+            })),
+          }
+        : {}),
+      ...(draftSshAgentAccess ? { draftSshAgentAccess: true } : {}),
+    };
+    const clearLocalDraft = (
+      accepted: Awaited<ReturnType<typeof onComposerSubmit>>,
+    ) => {
+      if (accepted !== false) {
+        setDraftPathGrants([]);
+        setDraftSshAgentAccess(false);
+      }
+      return accepted;
+    };
+    const outcome = onComposerSubmit(enriched);
+    return outcome instanceof Promise
+      ? outcome.then(clearLocalDraft)
+      : clearLocalDraft(outcome);
+  };
+
   // A turn is in flight while the thread reports one or carries a live turn.
   // Computed before the draft branch so the stop-notice effects below share it.
   const running = Boolean(
@@ -819,54 +901,27 @@ export function ThreadWorkspace({
   const runningSubagents = subagents.filter(
     (run) => run.status === "running",
   ).length;
-  const [grantModalSignal, setGrantModalSignal] = useState(0);
-  const accessThreadId = thread?.thread_id ?? "";
+  const accessThreadId = thread?.thread_id ?? null;
   const runAccessCommand = (command: Record<string, unknown>) =>
     Promise.resolve(onCommand(command));
-  const addPathGrant = (
-    path: string,
-    accessMode: PathAccessMode,
-    source: PathGrantSource,
-  ) =>
-    runAccessCommand({
-      method: "thread_path_grant_add",
-      thread_id: accessThreadId,
-      path,
-      access_mode: accessMode,
-      scope: "session",
-      source,
-    });
-  const updatePathGrantMode = (grantId: string, accessMode: PathAccessMode) =>
-    runAccessCommand({
-      method: "thread_path_grant_update_mode",
-      thread_id: accessThreadId,
-      grant_id: grantId,
-      access_mode: accessMode,
-    });
-  const revokePathGrant = (grantId: string) =>
-    runAccessCommand({
-      method: "thread_path_grant_revoke",
-      thread_id: accessThreadId,
-      grant_id: grantId,
-    });
-  const setSshAgentAccess = (enabled: boolean) =>
-    runAccessCommand({
-      method: "thread_isolation_update",
-      thread_id: accessThreadId,
-      ssh_agent_access: enabled,
-    });
-  const setIsolationMode = (mode: SessionIsolationMode) =>
-    runAccessCommand({
-      method: "thread_isolation_update",
-      thread_id: accessThreadId,
-      isolation_mode: mode,
-    });
   const preflightPath = async (path: string): Promise<PathPreflightResult> => {
-    const result = await runAccessCommand({
-      method: "path_preflight_check",
-      thread_id: accessThreadId,
-      path,
-    });
+    let result: unknown;
+    try {
+      result = await runAccessCommand({
+        method: "path_preflight_check",
+        thread_id: accessThreadId,
+        path,
+      });
+    } catch {
+      return {
+        requested_path: path,
+        canonical_path: null,
+        allowed: false,
+        is_directory: false,
+        rule: "blocked",
+        reason: "Host preflight failed",
+      };
+    }
     const record =
       typeof result === "object" && result !== null
         ? (result as Record<string, unknown>)
@@ -879,6 +934,7 @@ export function ThreadWorkspace({
         ? record.data
         : record;
     if (
+      record?.ok !== false &&
       payload &&
       typeof payload === "object" &&
       "allowed" in (payload as Record<string, unknown>) &&
@@ -889,12 +945,123 @@ export function ThreadWorkspace({
     return {
       requested_path: path,
       canonical_path: null,
-      allowed: true,
+      allowed: false,
       is_directory: false,
-      rule: "outside_scope",
-      reason: null,
+      rule: "blocked",
+      reason: "Host preflight failed",
     };
   };
+  const addPathGrant = async (
+    path: string,
+    accessMode: PathAccessMode,
+    source: PathGrantSource,
+  ) => {
+    if (accessThreadId === null) {
+      const result = await preflightPath(path);
+      const verdict = verdictFromPreflight(result, path);
+      if (verdict.verdict === "blocked") {
+        return;
+      }
+      const canonical = result.canonical_path ?? null;
+      if (canonical === null) {
+        return;
+      }
+      const now = Math.floor(Date.now() / 1000);
+      setDraftPathGrants((current) => {
+        const existing = current.find(
+          (grant) => grant.canonical_path === canonical,
+        );
+        if (existing) {
+          return current.map((grant) =>
+            grant.grant_id === existing.grant_id
+              ? {
+                  ...grant,
+                  access_mode: accessMode,
+                  source,
+                  updated_at: now,
+                }
+              : grant,
+          );
+        }
+        if (verdict.verdict === "already") {
+          return current;
+        }
+        return [
+          ...current,
+          {
+            grant_id: `draft:${canonical}`,
+            canonical_path: canonical,
+            is_directory: result.is_directory,
+            access_mode: accessMode,
+            scope: "session",
+            source,
+            source_turn_id: null,
+            policy_epoch: 0,
+            created_at: now,
+            updated_at: now,
+          },
+        ];
+      });
+      return;
+    }
+    return runAccessCommand({
+      method: "thread_path_grant_add",
+      thread_id: accessThreadId,
+      path,
+      access_mode: accessMode,
+      scope: "session",
+      source,
+    });
+  };
+  const updatePathGrantMode = (grantId: string, accessMode: PathAccessMode) => {
+    if (accessThreadId === null) {
+      const now = Math.floor(Date.now() / 1000);
+      setDraftPathGrants((current) =>
+        current.map((grant) =>
+          grant.grant_id === grantId
+            ? { ...grant, access_mode: accessMode, updated_at: now }
+            : grant,
+        ),
+      );
+      return Promise.resolve();
+    }
+    return runAccessCommand({
+      method: "thread_path_grant_update_mode",
+      thread_id: accessThreadId,
+      grant_id: grantId,
+      access_mode: accessMode,
+    });
+  };
+  const revokePathGrant = (grantId: string) => {
+    if (accessThreadId === null) {
+      setDraftPathGrants((current) =>
+        current.filter((grant) => grant.grant_id !== grantId),
+      );
+      return Promise.resolve();
+    }
+    return runAccessCommand({
+      method: "thread_path_grant_revoke",
+      thread_id: accessThreadId,
+      grant_id: grantId,
+    });
+  };
+  const setSshAgentAccess = (enabled: boolean) => {
+    if (accessThreadId === null) {
+      setDraftSshAgentAccess(enabled);
+      return Promise.resolve();
+    }
+    return runAccessCommand({
+      method: "thread_isolation_update",
+      thread_id: accessThreadId,
+      ssh_agent_access: enabled,
+    });
+  };
+  const setIsolationMode = (mode: SessionIsolationMode) =>
+    runAccessCommand({
+      method: "thread_isolation_update",
+      thread_id: accessThreadId ?? "",
+      isolation_mode: mode,
+    });
   const capabilities = descriptor?.capabilities;
   const sandboxDegraded =
     capabilities?.workspace_isolation === true &&
@@ -1060,7 +1227,7 @@ export function ThreadWorkspace({
                 projectBranchesFetching={projectBranchesFetching}
                 projectBranchesError={projectBranchesError}
                 onRefreshProjectBranches={onRefreshProjectBranches}
-                onSubmit={onComposerSubmit}
+                onSubmit={submitDraft}
                 onUploadAttachment={onUploadAttachment}
                 onGetAttachment={onGetAttachment}
                 hosts={hosts}
@@ -1089,14 +1256,15 @@ export function ThreadWorkspace({
                 onInputChange={rememberComposerInput}
                 seasonalEffects={seasonalEffects}
                 onDisableSeasonalEffects={onDisableSeasonalEffects}
+                accessScope={draftAccessScope}
                 quickPresets={quickPresets}
+                onQuickPresetsNeeded={requestQuickPresets}
                 onAddPathGrant={addPathGrant}
                 onUpdatePathGrantMode={updatePathGrantMode}
                 onRevokePathGrant={revokePathGrant}
                 onSetSshAgentAccess={setSshAgentAccess}
                 onPreflightPath={preflightPath}
                 onPickExternalPath={onPickExternalPath}
-                openAuthorizedPathsSignal={grantModalSignal}
               />
             </div>
           ) : null}
@@ -1380,13 +1548,14 @@ export function ThreadWorkspace({
                   <CardHeader>
                     <CardTitle>Workspace isolation disabled</CardTitle>
                   </CardHeader>
-                  <CardContent className="flex items-center justify-between gap-3">
-                    <span>
+                  <CardContent className="flex flex-wrap items-center justify-between gap-3">
+                    <span className="min-w-0 flex-1">
                       This session&apos;s agent has full host filesystem access,
                       including $HOME and other sessions.
                     </span>
                     <Button
                       size="sm"
+                      className="shrink-0 whitespace-nowrap"
                       onClick={() => void setIsolationMode("strict")}
                     >
                       Restore workspace isolation
@@ -1581,14 +1750,6 @@ export function ThreadWorkspace({
                 backgroundTasks={backgroundTasks}
                 onOpenBackgroundTask={openBackgroundTaskFromPanel}
                 onCancelBackgroundTask={cancelBackgroundTaskFromPanel}
-                accessScope={accessScope}
-                onUpdatePathGrantMode={updatePathGrantMode}
-                onRevokePathGrant={revokePathGrant}
-                onSetSshAgentAccess={setSshAgentAccess}
-                onSetIsolationMode={setIsolationMode}
-                onOpenAuthorizedPaths={() =>
-                  setGrantModalSignal((value) => value + 1)
-                }
               />
             </div>
           </div>
@@ -1702,13 +1863,14 @@ export function ThreadWorkspace({
               }
               accessScope={accessScope}
               quickPresets={quickPresets}
+              onQuickPresetsNeeded={requestQuickPresets}
               onAddPathGrant={addPathGrant}
               onUpdatePathGrantMode={updatePathGrantMode}
               onRevokePathGrant={revokePathGrant}
               onSetSshAgentAccess={setSshAgentAccess}
+              onSetIsolationMode={setIsolationMode}
               onPreflightPath={preflightPath}
               onPickExternalPath={onPickExternalPath}
-              openAuthorizedPathsSignal={grantModalSignal}
             />
           </div>
         )}

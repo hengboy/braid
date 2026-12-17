@@ -566,73 +566,109 @@ pub fn preflight_with_home(
         ),
     };
     let expanded = expand_home(requested, home);
-    let exists = expanded.exists();
     let decision = policy.decide(&expanded);
-    let workspace_canonical =
-        std::fs::canonicalize(workspace_root).unwrap_or_else(|_| workspace_root.to_path_buf());
     match decision {
         PathDecision::AllowReadWrite { canonical } | PathDecision::AllowRead { canonical } => {
-            let in_workspace = canonical.starts_with(&workspace_canonical);
-            let granted = scope.grants.iter().any(|grant| {
-                let grant_path = Path::new(&grant.canonical_path);
-                if grant.is_directory {
-                    canonical.starts_with(grant_path)
-                } else {
-                    canonical == grant_path
-                }
-            });
-            let rule = if in_workspace {
-                "workspace"
-            } else if granted {
-                "granted"
-            } else {
-                "read_only_runtime"
-            };
             PathPreflightResult {
                 requested_path: requested.to_owned(),
                 canonical_path: Some(canonical.to_string_lossy().into_owned()),
                 allowed: true,
                 is_directory: canonical.is_dir(),
-                rule: rule.to_owned(),
+                rule: "already_covered".to_owned(),
                 reason: None,
             }
         }
-        PathDecision::Deny { canonical, reason } => {
-            let (rule, reason_text) = match reason {
-                DenyReason::HardDeny(detail) => ("hard_deny", Some(detail)),
-                DenyReason::OutsideScope => (
-                    "outside_scope",
-                    Some("path is outside this session's workspace and grants".to_owned()),
-                ),
-                DenyReason::Missing => ("missing", Some("path does not exist".to_owned())),
-            };
-            let canonical_path = canonical.map(|path| path.to_string_lossy().into_owned());
-            PathPreflightResult {
-                requested_path: requested.to_owned(),
-                canonical_path,
-                allowed: false,
-                is_directory: false,
-                rule: rule.to_owned(),
-                reason: reason_text,
+        PathDecision::Deny { canonical, reason } => match reason {
+            DenyReason::HardDeny(detail) => blocked(requested, canonical, Some(detail)),
+            DenyReason::Missing => blocked(requested, None, Some("path does not exist".to_owned())),
+            DenyReason::OutsideScope => {
+                if let Some(grant_reason) = policy.grant_deny_reason(&expanded) {
+                    return blocked(
+                        requested,
+                        if expanded.exists() { canonical } else { None },
+                        Some(grant_reason),
+                    );
+                }
+                if !expanded.exists() {
+                    return blocked(requested, None, Some("path does not exist".to_owned()));
+                }
+                match canonical {
+                    Some(canonical) => PathPreflightResult {
+                        requested_path: requested.to_owned(),
+                        canonical_path: Some(canonical.to_string_lossy().into_owned()),
+                        allowed: true,
+                        is_directory: canonical.is_dir(),
+                        rule: "grantable".to_owned(),
+                        reason: None,
+                    },
+                    None => blocked(requested, None, Some("path does not exist".to_owned())),
+                }
             }
-        }
+        },
     }
-    .with_missing(exists)
 }
 
-trait PreflightMissing {
-    fn with_missing(self, exists: bool) -> Self;
+fn blocked(
+    requested: &str,
+    canonical: Option<PathBuf>,
+    reason: Option<String>,
+) -> PathPreflightResult {
+    let is_directory = canonical.as_ref().is_some_and(|path| path.is_dir());
+    PathPreflightResult {
+        requested_path: requested.to_owned(),
+        canonical_path: canonical.map(|path| path.to_string_lossy().into_owned()),
+        allowed: false,
+        is_directory,
+        rule: "blocked".to_owned(),
+        reason,
+    }
 }
 
-impl PreflightMissing for PathPreflightResult {
-    fn with_missing(mut self, exists: bool) -> Self {
-        if !exists && self.rule != "hard_deny" {
-            self.allowed = false;
-            self.rule = "missing".to_owned();
-            self.reason = Some("path does not exist".to_owned());
-        }
-        self
-    }
+/// Host-level preflight with no session workspace or grants: answers whether the operator can
+/// grant the path and whether it is blocked by host-level hard-deny rules.
+pub fn preflight_host(
+    requested: &str,
+    config: &IsolationConfig,
+    session_runtime_root: &Path,
+) -> PathPreflightResult {
+    let home = home_directory();
+    preflight_host_inner(requested, config, session_runtime_root, home.as_deref())
+}
+
+/// Same as [`preflight_host`] with an explicit home, for deterministic tests.
+pub fn preflight_host_with_home(
+    requested: &str,
+    config: &IsolationConfig,
+    session_runtime_root: &Path,
+    home: &Path,
+) -> PathPreflightResult {
+    preflight_host_inner(requested, config, session_runtime_root, Some(home))
+}
+
+fn preflight_host_inner(
+    requested: &str,
+    config: &IsolationConfig,
+    session_runtime_root: &Path,
+    home: Option<&Path>,
+) -> PathPreflightResult {
+    let scope = SessionAccessScope {
+        thread_id: "host-preflight".to_owned(),
+        workspace_root: None,
+        isolation_mode: SessionIsolationMode::Strict,
+        ssh_agent_access: false,
+        policy_epoch: 0,
+        grants: Vec::new(),
+    };
+    // Synthetic workspace that never exists, so host-level preflight has no workspace scope.
+    let dummy_workspace = session_runtime_root.join(".host-preflight-no-workspace");
+    preflight_with_home(
+        requested,
+        &dummy_workspace,
+        &scope,
+        config,
+        session_runtime_root,
+        home,
+    )
 }
 
 /// Quick-grant presets: existing default home directories followed by configured presets.

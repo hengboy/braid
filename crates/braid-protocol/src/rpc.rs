@@ -344,9 +344,12 @@ pub enum Command {
         #[ts(optional = nullable)]
         ssh_agent_access: Option<bool>,
     },
-    /// Probe whether a path is reachable under the thread's current policy.
+    /// Probe whether a path is reachable under the thread's current policy, or grantable when no
+    /// thread is supplied.
     PathPreflightCheck {
-        thread_id: String,
+        #[serde(default)]
+        #[ts(optional = nullable)]
+        thread_id: Option<String>,
         path: String,
     },
     /// List the directories offered as one-click path grants.
@@ -567,7 +570,8 @@ enum KnownCommand {
         ssh_agent_access: Option<bool>,
     },
     PathPreflightCheck {
-        thread_id: String,
+        #[serde(default)]
+        thread_id: Option<String>,
         path: String,
     },
     QuickGrantPresetsList {

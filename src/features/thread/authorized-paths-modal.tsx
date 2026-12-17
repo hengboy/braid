@@ -141,15 +141,17 @@ export function AuthorizedPathsModal({
   const [query, setQuery] = useState("");
   const [defaultMode, setDefaultMode] = useState<PathAccessMode>("read_only");
   const [customPath, setCustomPath] = useState("");
+  const [customPreflightPending, setCustomPreflightPending] = useState(false);
   const [customVerdict, setCustomVerdict] = useState<Omit<
     DetectedPath,
     "raw"
   > | null>(null);
 
-  // The local hint paints immediately; the host answer overrides it after the
-  // short debounce whenever the wiring provides a preflight.
+  // The local hint paints immediately; when the host wiring provides a
+  // preflight, the pending state blocks Add until the host answers.
   useEffect(() => {
     const path = customPath.trim();
+    setCustomPreflightPending(false);
     if (path === "") {
       setCustomVerdict(null);
       return;
@@ -158,15 +160,27 @@ export function AuthorizedPathsModal({
     if (!onPreflightPath) {
       return;
     }
+    setCustomPreflightPending(true);
+    setCustomVerdict(null);
     let cancelled = false;
     const timer = window.setTimeout(() => {
       void onPreflightPath(path)
         .then((result) => {
           if (!cancelled) {
             setCustomVerdict(verdictFromPreflight(result, path));
+            setCustomPreflightPending(false);
           }
         })
-        .catch(() => undefined);
+        .catch(() => {
+          if (!cancelled) {
+            setCustomVerdict({
+              canonical: path,
+              verdict: "blocked",
+              reason: "Host preflight failed",
+            });
+            setCustomPreflightPending(false);
+          }
+        });
     }, 250);
     return () => {
       cancelled = true;
@@ -208,13 +222,21 @@ export function AuthorizedPathsModal({
   const browse = () => {
     void onPickExternalPath?.("directory").then((picked) => {
       if (picked) {
+        if (onPreflightPath) {
+          setCustomPreflightPending(true);
+          setCustomVerdict(null);
+        }
         setCustomPath(picked);
       }
     });
   };
 
   const addCustom = () => {
-    if (!customVerdict || customVerdict.verdict !== "ok") {
+    if (
+      customPreflightPending ||
+      !customVerdict ||
+      customVerdict.verdict !== "grantable"
+    ) {
       return;
     }
     void onAddPathGrant?.(
@@ -349,7 +371,16 @@ export function AuthorizedPathsModal({
             aria-label="Custom path"
             placeholder="Absolute path, e.g. /Users/you/data/reports or try ~/.ssh/id_ed25519"
             value={customPath}
-            onChange={(event) => setCustomPath(event.target.value)}
+            onChange={(event) => {
+              const next = event.target.value;
+              if (onPreflightPath && next.trim() !== "") {
+                setCustomPreflightPending(true);
+                setCustomVerdict(null);
+              } else {
+                setCustomPreflightPending(false);
+              }
+              setCustomPath(next);
+            }}
             className="h-8 flex-1 font-mono text-xs"
           />
           <Button
@@ -365,25 +396,32 @@ export function AuthorizedPathsModal({
             type="button"
             size="sm"
             className="h-8 shrink-0 px-3 text-xs"
-            disabled={customVerdict?.verdict !== "ok"}
+            disabled={
+              customPreflightPending || customVerdict?.verdict !== "grantable"
+            }
+            aria-busy={customPreflightPending || undefined}
             onClick={addCustom}
           >
             Add
           </Button>
         </div>
-        {customVerdict ? (
+        {customPreflightPending ? (
+          <div className="mt-2 rounded-md border border-border bg-surface-muted px-2.5 py-1.5 text-xs text-muted-foreground">
+            Checking path…
+          </div>
+        ) : customVerdict ? (
           <div
             className={cn(
               "mt-2 rounded-md border px-2.5 py-1.5 text-xs",
-              customVerdict.verdict === "hard_deny"
+              customVerdict.verdict === "blocked"
                 ? "border-danger/30 bg-danger-surface text-danger"
                 : customVerdict.verdict === "already"
                   ? "border-border bg-surface-muted text-muted-foreground"
                   : "border-success/30 bg-success-surface text-success",
             )}
           >
-            {customVerdict.verdict === "hard_deny"
-              ? `Blocked: ${customVerdict.reason ?? "blocked by host policy"}`
+            {customVerdict.verdict === "blocked"
+              ? `Blocked by host policy: ${customVerdict.reason ?? "blocked by host policy"}`
               : customVerdict.verdict === "already"
                 ? (customVerdict.reason ??
                   "Already in the current session scope.")

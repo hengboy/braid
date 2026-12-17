@@ -192,7 +192,7 @@ export type PathPreflightResult = { requested_path: string,
  */
 canonical_path?: string | null, allowed: boolean, is_directory: boolean, 
 /**
- * "workspace" | "granted" | "hard_deny" | "outside_scope" | "missing"
+ * "already_covered" | "grantable" | "blocked"
  */
 rule: string, reason?: string | null, };
 

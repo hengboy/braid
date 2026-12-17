@@ -1087,28 +1087,27 @@ export function App({ client, manager }: AppProps) {
     manager,
   });
   useEffect(() => {
-    if (!selectedThreadId) {
-      return;
-    }
     let cancelled = false;
-    const loadScope = async () => {
-      try {
-        const result = await client.submit({
-          method: "thread_access_scope_get",
-          thread_id: selectedThreadId,
-          command_id: nextCommandId(),
-        });
-        const scope = extractAccessScopeResult(result);
-        if (!cancelled && scope) {
-          client.store.setAccessScope(hostId, scope);
+    const loadAccess = async () => {
+      if (selectedThreadId) {
+        try {
+          const result = await client.submit({
+            method: "thread_access_scope_get",
+            thread_id: selectedThreadId,
+            command_id: nextCommandId(),
+          });
+          const scope = extractAccessScopeResult(result);
+          if (!cancelled && scope) {
+            client.store.setAccessScope(hostId, scope);
+          }
+        } catch {
+          // A host without isolation support keeps the section hidden.
         }
-      } catch {
-        // A host without isolation support keeps the section hidden.
       }
       try {
         const result = await client.submit({
           method: "quick_grant_presets_list",
-          thread_id: selectedThreadId,
+          thread_id: selectedThreadId ?? null,
           command_id: nextCommandId(),
         });
         const presets = extractQuickPresetsResult(result);
@@ -1119,7 +1118,7 @@ export function App({ client, manager }: AppProps) {
         // Presets stay empty when the host cannot list them.
       }
     };
-    void loadScope();
+    void loadAccess();
     return () => {
       cancelled = true;
     };
@@ -2989,15 +2988,13 @@ export function App({ client, manager }: AppProps) {
           </Button>
         </div>
       </Dialog>
-      {paletteOpen ? (
-        <Suspense fallback={null}>
-          <CommandPalette
-            open
-            items={paletteItems}
-            onOpenChange={setPaletteOpen}
-          />
-        </Suspense>
-      ) : null}
+      <Suspense fallback={null}>
+        <CommandPalette
+          open={paletteOpen}
+          items={paletteItems}
+          onOpenChange={setPaletteOpen}
+        />
+      </Suspense>
       <ThreadSearchDialog
         open={searchOpen}
         onOpenChange={setSearchOpen}

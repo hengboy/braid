@@ -6,7 +6,7 @@ import type {
 } from "@braid/protocol-ts";
 
 /** Quick, non-authoritative classification of one detected path. */
-export type PastedPathVerdict = "ok" | "already" | "hard_deny";
+export type PastedPathVerdict = "grantable" | "already" | "blocked";
 
 /** One absolute path token found in composer text, with its local hint. */
 export type DetectedPath = {
@@ -176,12 +176,16 @@ export function verdictFromPreflight(
   raw: string,
 ): Omit<DetectedPath, "raw"> {
   const canonical = result.canonical_path ?? normalizeToken(raw);
+  const rule = result.rule;
   const verdict: PastedPathVerdict =
-    result.rule === "hard_deny" || result.allowed === false
-      ? "hard_deny"
-      : result.rule === "granted" || result.rule === "workspace"
+    rule === "blocked" || rule === "hard_deny" || result.allowed === false
+      ? "blocked"
+      : rule === "already_covered" ||
+          rule === "workspace" ||
+          rule === "granted" ||
+          rule === "read_only_runtime"
         ? "already"
-        : "ok";
+        : "grantable";
   return { canonical, verdict, reason: result.reason ?? null };
 }
 
@@ -197,7 +201,7 @@ export function localPathVerdict(
   const canonical = normalizeToken(raw);
   const denied = hardDenyReason(canonical, workspaceRoot);
   if (denied !== null) {
-    return { canonical, verdict: "hard_deny", reason: denied };
+    return { canonical, verdict: "blocked", reason: denied };
   }
   if (grants.some((grant) => grantCovers(canonical, grant))) {
     return {
@@ -206,5 +210,5 @@ export function localPathVerdict(
       reason: "Already in the current session scope.",
     };
   }
-  return { canonical, verdict: "ok", reason: null };
+  return { canonical, verdict: "grantable", reason: null };
 }

@@ -551,6 +551,167 @@ fn t7_tmp_and_outside_files_are_unreachable() {
 
 #[cfg(target_os = "macos")]
 #[test]
+fn dns_configuration_is_readable_while_tmp_stays_narrow() {
+    if !sandbox_available() {
+        return;
+    }
+    let fixture = Fixture::new();
+    let policy = fixture.policy();
+
+    case("read /etc/hosts");
+    let output = run(&fixture, &policy, &fixture.workspace, "/bin/cat /etc/hosts");
+    assert_allowed(&output, "/etc/hosts read");
+    assert!(!output.stdout.is_empty());
+
+    case("read /etc/resolv.conf");
+    let output = run(
+        &fixture,
+        &policy,
+        &fixture.workspace,
+        "/bin/cat /etc/resolv.conf",
+    );
+    assert_allowed(&output, "/etc/resolv.conf read");
+
+    case("write a generic /tmp probe");
+    let probe = format!("/tmp/braid-sandbox-probe-{}", std::process::id());
+    let output = run(
+        &fixture,
+        &policy,
+        &fixture.workspace,
+        &format!("echo probe > '{probe}'"),
+    );
+    assert_denied(&output, "generic tmp write");
+    let _ = fs::remove_file(&probe);
+
+    case("write under /tmp/claude-<uid>");
+    let tag = format!("braid-claude-probe-{}", std::process::id());
+    let script = format!(
+        "d=$(/usr/bin/id -u); /bin/mkdir -p \"/tmp/claude-$d\" && \
+         echo narrow > \"/tmp/claude-$d/{tag}\" && \
+         /bin/cat \"/tmp/claude-$d/{tag}\" && \
+         /bin/rm -f \"/tmp/claude-$d/{tag}\""
+    );
+    let output = run(&fixture, &policy, &fixture.workspace, &script);
+    assert_allowed(&output, "claude temp dir write");
+    assert!(String::from_utf8_lossy(&output.stdout).contains("narrow"));
+}
+
+#[cfg(unix)]
+#[test]
+fn program_roots_follow_symlinks_and_shebang_interpreters() {
+    let fixture = Fixture::new();
+    let policy = fixture.policy();
+
+    let real_dir = fixture.external.join("programs/real");
+    let real_tool = real_dir.join("tool");
+    write(&real_tool, "#!/bin/sh\necho tool-ok\n");
+    {
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(&real_tool, fs::Permissions::from_mode(0o755)).expect("chmod tool");
+    }
+    let tool_dir = fixture.home.join(".local/bin");
+    fs::create_dir_all(&tool_dir).expect("tool dir");
+    let link = tool_dir.join("tool");
+    std::os::unix::fs::symlink(&real_tool, &link).expect("tool symlink");
+
+    let profile = policy.sbpl_profile_for_program(link.to_str().expect("utf8 program"));
+    let canonical_real_dir = fs::canonicalize(&real_dir).expect("canonical real dir");
+    assert!(
+        profile.contains(&format!("(subpath \"{}\")", tool_dir.display())),
+        "lexical program parent must be readable: {profile}"
+    );
+    assert!(
+        profile.contains(&format!("(subpath \"{}\")", canonical_real_dir.display())),
+        "canonical program parent must be readable: {profile}"
+    );
+    let canonical_external = fs::canonicalize(&fixture.external).expect("canonical external");
+    for ancestor in [
+        tool_dir.parent().expect("local dir").to_path_buf(),
+        canonical_external,
+    ] {
+        assert!(
+            profile.contains(&format!(
+                "(allow file-read-metadata (literal \"{}\"))",
+                ancestor.display()
+            )),
+            "ancestor {} must get metadata traversal: {profile}",
+            ancestor.display()
+        );
+    }
+
+    let script_dir = fixture.external.join("scripts");
+    let script = script_dir.join("run-tool");
+    let interp_dir = fixture.external.join("custom-interp/bin");
+    fs::create_dir_all(&interp_dir).expect("interp dir");
+    let interp = interp_dir.join("sh");
+    std::os::unix::fs::symlink("/bin/sh", &interp).expect("interp symlink");
+    write(
+        &script,
+        &format!("#!{}\necho script-ok\n", interp.display()),
+    );
+    {
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(&script, fs::Permissions::from_mode(0o755)).expect("chmod script");
+    }
+    let script_profile = policy.sbpl_profile_for_program(script.to_str().expect("utf8 script"));
+    assert!(
+        script_profile.contains(&format!("(subpath \"{}\")", script_dir.display())),
+        "script parent must be readable: {script_profile}"
+    );
+    assert!(
+        script_profile.contains(&format!("(subpath \"{}\")", interp_dir.display())),
+        "direct shebang interpreter parent must be readable: {script_profile}"
+    );
+    assert!(
+        script_profile.contains(&format!(
+            "(allow file-read-metadata (literal \"{}\"))",
+            fixture.external.join("custom-interp").display()
+        )),
+        "shebang interpreter ancestor must get metadata traversal"
+    );
+
+    #[cfg(target_os = "macos")]
+    {
+        if sandbox_available() {
+            let wrapper = policy
+                .command_wrapper_for(link.to_str().expect("utf8 program"))
+                .expect("sandbox wrapper");
+            let output = Command::new(&wrapper.program)
+                .args(&wrapper.args)
+                .arg(&link)
+                .current_dir(&fixture.workspace)
+                .env_clear()
+                .env("HOME", &fixture.home)
+                .env("PATH", fixture.path_env())
+                .env("TMPDIR", fixture.runtime.join("tmp"))
+                .stdin(Stdio::null())
+                .output()
+                .expect("spawn symlinked program");
+            assert_allowed(&output, "exec symlinked program");
+            assert!(String::from_utf8_lossy(&output.stdout).contains("tool-ok"));
+
+            let wrapper = policy
+                .command_wrapper_for(script.to_str().expect("utf8 script"))
+                .expect("sandbox wrapper");
+            let output = Command::new(&wrapper.program)
+                .args(&wrapper.args)
+                .arg(&script)
+                .current_dir(&fixture.workspace)
+                .env_clear()
+                .env("HOME", &fixture.home)
+                .env("PATH", fixture.path_env())
+                .env("TMPDIR", fixture.runtime.join("tmp"))
+                .stdin(Stdio::null())
+                .output()
+                .expect("spawn script program");
+            assert_allowed(&output, "exec script via shebang interpreter");
+            assert!(String::from_utf8_lossy(&output.stdout).contains("script-ok"));
+        }
+    }
+}
+
+#[cfg(target_os = "macos")]
+#[test]
 fn t8_and_t13_read_only_grant_is_readable_and_never_writable() {
     if !sandbox_available() {
         return;
@@ -1129,6 +1290,195 @@ fn dangling_symlinks_fail_closed() {
             canonical: None,
             reason: DenyReason::Missing,
         }
+    );
+}
+
+#[test]
+fn profile_allows_runtime_baseline_and_closes_high_risk_interfaces() {
+    let fixture = Fixture::new();
+    let mut input = fixture.input("claude");
+    input.session_runtime = fixture.runtime.clone();
+    let policy = fixture.compile(input);
+    let profile = policy.sbpl_profile();
+
+    for expected in [
+        "(allow network*)",
+        "(allow mach-lookup (global-name \"com.apple.mDNSResponder\"))",
+        "(allow mach-lookup (global-name \"com.apple.trustd.agent\"))",
+        "(allow mach-lookup (global-name \"com.apple.SecurityServer\"))",
+        "(allow mach-lookup (global-name \"com.apple.securityd.xpc\"))",
+        "(allow mach-lookup (global-name \"com.apple.system.notification_center\"))",
+        "(allow mach-lookup (global-name \"com.apple.logd\"))",
+        "(allow sysctl-write (sysctl-name \"kern.tcsm_enable\"))",
+        "(allow process-info* (target same-sandbox))",
+        "(allow ipc-posix-sem)",
+        "(allow user-preference-read)",
+        "(allow system-info)",
+        "(allow file-read* file-write* (subpath \"/dev\"))",
+        "(allow file-read-metadata (subpath \"/private/var/folders\"))",
+        "(allow file-read* file-write* (regex #\"^/(private/)?tmp/claude-[0-9]+(/|$)\"))",
+        "(subpath \"/Library/Preferences\")",
+        "(subpath \"/Library/Keychains\")",
+        "(literal \"/etc/hosts\")",
+        "(literal \"/etc/resolv.conf\")",
+        "(subpath \"/etc\")",
+        "(subpath \"/private/etc\")",
+    ] {
+        assert!(
+            profile.contains(expected),
+            "profile missing {expected}\n{profile}"
+        );
+    }
+    for path in ["/etc/hosts", "/etc/resolv.conf"] {
+        if let Ok(canonical) = fs::canonicalize(path) {
+            let needle = format!("(literal \"{}\")", canonical.display());
+            assert!(
+                profile.contains(&needle),
+                "canonical form {needle} for {path} must be allowed"
+            );
+        }
+    }
+
+    assert!(
+        !profile.contains("(allow appleevent-send"),
+        "Apple Events must stay closed"
+    );
+    assert!(
+        !profile.contains("(allow lsopen"),
+        "lsopen must stay closed"
+    );
+    let home_keychain = fixture.home.join("Library/Keychains");
+    assert!(
+        !profile
+            .lines()
+            .filter(|line| line.starts_with("(allow "))
+            .any(|line| line.contains(&home_keychain.display().to_string())),
+        "the user keychain must never be allowed"
+    );
+    assert!(
+        profile
+            .lines()
+            .filter(|line| line.starts_with("(deny file-read* file-write*"))
+            .any(|line| line.contains(&home_keychain.display().to_string())),
+        "the user keychain must stay in the hard-deny set"
+    );
+    let last = profile.lines().last().expect("last rule");
+    assert!(last.starts_with("(deny "), "denials must stay last: {last}");
+    assert!(!profile.contains(&format!(
+        "(allow file-read* (subpath \"{}\"))",
+        fixture.home.display()
+    )));
+}
+
+#[cfg(unix)]
+#[test]
+fn symlinked_provider_profile_allows_both_forms_and_other_providers_stay_denied() {
+    let dir = tempfile::tempdir().expect("temp dir");
+    let root = dir.path();
+    let home = root.join("home");
+    let workspace = home.join("workspace");
+    let runtime = home.join("runtime");
+    fs::create_dir_all(&workspace).expect("workspace");
+    fs::create_dir_all(runtime.join("tmp")).expect("runtime");
+    write(&workspace.join("own.txt"), "own");
+
+    // Keep the real provider directory outside the fixture tree so its ancestors are introduced
+    // only by the provider profile's canonical form.
+    let provider_root = tempfile::tempdir().expect("provider temp dir");
+    let real_claude = provider_root.path().join("real-claude");
+    write(&real_claude.join(".credentials.json"), "claude login");
+    let canonical_claude = fs::canonicalize(&real_claude).expect("canonical real claude");
+    let provider_parent = canonical_claude
+        .parent()
+        .expect("provider parent")
+        .to_path_buf();
+    std::os::unix::fs::symlink(&real_claude, home.join(".claude")).expect("claude symlink");
+
+    let input = |provider: &str| IsolationPolicyInput {
+        thread_id: "thread-a".to_string(),
+        workspace_root: workspace.clone(),
+        session_runtime: runtime.clone(),
+        provider: provider.to_string(),
+        extra_readonly_roots: Vec::new(),
+        extra_hard_deny: Vec::new(),
+        grants: Vec::new(),
+        ssh_agent_access: false,
+        unrestricted: false,
+    };
+
+    let claude = SessionIsolationPolicy::compile_with_home(input("claude"), &home);
+    let lexical = home.join(".claude");
+    let profile = claude.sbpl_profile();
+    for path in [&lexical, &canonical_claude] {
+        let subpath = format!("(subpath \"{}\")", path.display());
+        assert!(
+            profile.contains(&subpath),
+            "missing {subpath} in claude profile"
+        );
+        let read_write = profile
+            .lines()
+            .find(|line| {
+                line.starts_with("(allow file-read* file-write*") && line.contains(&subpath)
+            })
+            .expect("read-write rule for provider path");
+        assert!(
+            read_write.contains(&subpath),
+            "provider path must be read-write: {read_write}"
+        );
+    }
+    assert!(
+        profile.contains(&format!(
+            "(allow file-read-metadata (literal \"{}\"))",
+            provider_parent.display()
+        )),
+        "real provider parent must get metadata traversal: {profile}"
+    );
+    assert!(matches!(
+        claude.decide(&lexical.join(".credentials.json")),
+        PathDecision::AllowReadWrite { .. }
+    ));
+    assert!(matches!(
+        claude.decide(&canonical_claude.join(".credentials.json")),
+        PathDecision::AllowReadWrite { .. }
+    ));
+
+    let codex = SessionIsolationPolicy::compile_with_home(input("codex"), &home);
+    let codex_profile = codex.sbpl_profile();
+    for path in [&lexical, &canonical_claude] {
+        let denied = codex_profile
+            .lines()
+            .filter(|line| line.starts_with("(deny file-read* file-write*"))
+            .any(|line| {
+                line.contains(&format!("(subpath \"{}\")", path.display()))
+                    || line.contains(&format!("(literal \"{}\")", path.display()))
+            });
+        assert!(
+            denied,
+            "codex profile must hard-deny {} in both spellings",
+            path.display()
+        );
+    }
+    for path in [
+        lexical.join(".credentials.json"),
+        canonical_claude.join(".credentials.json"),
+    ] {
+        match codex.decide(&path) {
+            PathDecision::Deny {
+                reason: DenyReason::HardDeny(_),
+                ..
+            } => {}
+            other => panic!(
+                "{} must be a cross-provider hard deny, got {other:?}",
+                path.display()
+            ),
+        }
+    }
+    // The codex profile grants its own provider directory, not Claude's.
+    assert!(
+        !codex_profile.lines().any(|line| {
+            line.starts_with("(allow ") && line.contains(&canonical_claude.display().to_string())
+        }),
+        "codex must not allow the real Claude directory"
     );
 }
 

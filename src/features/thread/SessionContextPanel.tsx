@@ -1,8 +1,5 @@
 import type {
   BackgroundTaskSummary,
-  PathAccessMode,
-  SessionAccessScope,
-  SessionIsolationMode,
   SubagentSummary,
   ToolTodoItem,
   Workspace,
@@ -33,7 +30,6 @@ import { Badge } from "@/components/ui/badge";
 import { backgroundTaskCategoryLabel } from "@/lib/background-tasks";
 import { cn } from "@/lib/utils";
 import type { HostConnectionStatus } from "../hosts";
-import { AccessScopeSection } from "./AccessScopeSection";
 import type { SessionArtifact } from "./session-artifacts";
 import { formatRelativeActivity } from "./ThreadRow";
 import type { SessionPushPreview } from "./usePushPreview";
@@ -90,16 +86,6 @@ export type SessionContextPanelProps = {
   onCancelBackgroundTask?: (
     task: BackgroundTaskSummary,
   ) => Promise<unknown> | unknown;
-  /** Effective isolation scope of the selected thread. */
-  accessScope?: SessionAccessScope | null;
-  onUpdatePathGrantMode?: (
-    grantId: string,
-    accessMode: PathAccessMode,
-  ) => void | Promise<unknown>;
-  onRevokePathGrant?: (grantId: string) => void | Promise<unknown>;
-  onSetSshAgentAccess?: (enabled: boolean) => void | Promise<unknown>;
-  onSetIsolationMode?: (mode: SessionIsolationMode) => void | Promise<unknown>;
-  onOpenAuthorizedPaths?: () => void;
 };
 
 /** Tone of the read-only host status dot. */
@@ -316,12 +302,6 @@ export function SessionContextPanel({
   backgroundTasks = [],
   onOpenBackgroundTask,
   onCancelBackgroundTask,
-  accessScope = null,
-  onUpdatePathGrantMode,
-  onRevokePathGrant,
-  onSetSshAgentAccess,
-  onSetIsolationMode,
-  onOpenAuthorizedPaths,
 }: SessionContextPanelProps) {
   const [historyOpen, setHistoryOpen] = useState(false);
   const [pushOpen, setPushOpen] = useState(false);
@@ -627,15 +607,6 @@ export function SessionContextPanel({
           ) : null}
         </div>
       ) : null}
-
-      <AccessScopeSection
-        scope={accessScope}
-        onUpdatePathGrantMode={onUpdatePathGrantMode}
-        onRevokePathGrant={onRevokePathGrant}
-        onSetSshAgentAccess={onSetSshAgentAccess}
-        onSetIsolationMode={onSetIsolationMode}
-        onOpenAuthorizedPaths={onOpenAuthorizedPaths}
-      />
 
       {workspace && badge && workspace.kind !== "unknown" ? (
         <div

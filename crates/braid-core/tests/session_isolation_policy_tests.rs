@@ -6,8 +6,8 @@ use std::time::Duration;
 use braid_core::config::{IsolationConfig, IsolationQuickPreset};
 use braid_core::error::CoreError;
 use braid_core::isolation::{
-    self, NewPathGrant, build_session_policy_with_home, preflight_with_home, project_attachments,
-    quick_presets,
+    self, NewPathGrant, build_session_policy_with_home, preflight_host_with_home,
+    preflight_with_home, project_attachments, quick_presets,
 };
 use braid_core::ports::ResolvedAttachment;
 use braid_core::storage::{Storage, StorageConfig};
@@ -71,7 +71,7 @@ fn empty_scope(workspace_root: &Path) -> SessionAccessScope {
 }
 
 #[test]
-fn preflight_classifies_workspace_granted_hard_denied_and_missing() {
+fn preflight_classifies_already_covered_grantable_and_blocked() {
     let temp = tempfile::tempdir().expect("tempdir");
     let home = temp.path().join("home");
     let workspace = temp.path().join("worktree");
@@ -80,22 +80,34 @@ fn preflight_classifies_workspace_granted_hard_denied_and_missing() {
     std::fs::create_dir_all(&workspace).unwrap();
     std::fs::create_dir_all(&external).unwrap();
     std::fs::create_dir_all(home.join(".ssh")).unwrap();
+    std::fs::create_dir_all(home.join("Library")).unwrap();
     std::fs::write(workspace.join("lib.rs"), "fn main() {}").unwrap();
     std::fs::write(external.join("spec.md"), "spec").unwrap();
     std::fs::write(home.join(".ssh").join("id_ed25519"), "secret").unwrap();
 
     let config = IsolationConfig::default();
     let mut scope = empty_scope(&workspace);
-    let granted = preflight_with_home(
-        &external.join("spec.md").to_string_lossy(),
+    let external_file = external.join("spec.md");
+    let grantable = preflight_with_home(
+        &external_file.to_string_lossy(),
         &workspace,
         &scope,
         &config,
         &runtime,
         Some(&home),
     );
-    assert_eq!(granted.rule, "outside_scope");
-    assert!(!granted.allowed);
+    assert_eq!(grantable.rule, "grantable");
+    assert!(grantable.allowed);
+    assert_eq!(
+        grantable.canonical_path.as_deref(),
+        Some(
+            std::fs::canonicalize(&external_file)
+                .unwrap()
+                .to_string_lossy()
+                .as_ref()
+        )
+    );
+    assert_eq!(grantable.reason, None);
 
     scope.grants.push(braid_protocol::domain::SessionPathGrant {
         grant_id: "g1".to_owned(),
@@ -113,15 +125,16 @@ fn preflight_classifies_workspace_granted_hard_denied_and_missing() {
         updated_at: 1,
     });
     let granted = preflight_with_home(
-        &external.join("spec.md").to_string_lossy(),
+        &external_file.to_string_lossy(),
         &workspace,
         &scope,
         &config,
         &runtime,
         Some(&home),
     );
-    assert_eq!(granted.rule, "granted");
+    assert_eq!(granted.rule, "already_covered");
     assert!(granted.allowed);
+    assert_eq!(granted.reason, None);
 
     let workspace_file = preflight_with_home(
         &workspace.join("lib.rs").to_string_lossy(),
@@ -131,7 +144,7 @@ fn preflight_classifies_workspace_granted_hard_denied_and_missing() {
         &runtime,
         Some(&home),
     );
-    assert_eq!(workspace_file.rule, "workspace");
+    assert_eq!(workspace_file.rule, "already_covered");
     assert!(workspace_file.allowed);
 
     let hard_denied = preflight_with_home(
@@ -142,8 +155,9 @@ fn preflight_classifies_workspace_granted_hard_denied_and_missing() {
         &runtime,
         Some(&home),
     );
-    assert_eq!(hard_denied.rule, "hard_deny");
+    assert_eq!(hard_denied.rule, "blocked");
     assert!(!hard_denied.allowed);
+    assert!(hard_denied.reason.is_some());
 
     let missing = preflight_with_home(
         &temp.path().join("does-not-exist").to_string_lossy(),
@@ -153,8 +167,14 @@ fn preflight_classifies_workspace_granted_hard_denied_and_missing() {
         &runtime,
         Some(&home),
     );
-    assert_eq!(missing.rule, "missing");
+    assert_eq!(missing.rule, "blocked");
     assert!(!missing.allowed);
+    assert!(
+        missing
+            .reason
+            .as_deref()
+            .is_some_and(|reason| reason.contains("exist"))
+    );
 
     let home_root = preflight_with_home(
         &home.to_string_lossy(),
@@ -164,8 +184,94 @@ fn preflight_classifies_workspace_granted_hard_denied_and_missing() {
         &runtime,
         Some(&home),
     );
-    assert_eq!(home_root.rule, "hard_deny");
+    assert_eq!(home_root.rule, "blocked");
     assert!(!home_root.allowed);
+
+    let enclosing_protected = preflight_with_home(
+        &home.join("Library").to_string_lossy(),
+        &workspace,
+        &scope,
+        &config,
+        &runtime,
+        Some(&home),
+    );
+    assert_eq!(enclosing_protected.rule, "blocked");
+    assert!(!enclosing_protected.allowed);
+}
+
+#[test]
+fn host_preflight_without_thread_classifies_grantable_and_blocked() {
+    let temp = tempfile::tempdir().expect("tempdir");
+    let home = temp.path().join("home");
+    let external = temp.path().join("external");
+    let runtime = temp.path().join("runtime");
+    std::fs::create_dir_all(&external).unwrap();
+    std::fs::create_dir_all(home.join(".braid")).unwrap();
+    std::fs::create_dir_all(home.join(".ssh")).unwrap();
+    std::fs::create_dir_all(home.join("Library")).unwrap();
+    std::fs::write(external.join("spec.md"), "spec").unwrap();
+    std::fs::write(home.join(".braid").join("braid.db"), "db").unwrap();
+    std::fs::write(home.join(".ssh").join("id_ed25519"), "secret").unwrap();
+
+    let config = IsolationConfig::default();
+    let external_file = external.join("spec.md");
+    let grantable =
+        preflight_host_with_home(&external_file.to_string_lossy(), &config, &runtime, &home);
+    assert_eq!(grantable.rule, "grantable");
+    assert!(grantable.allowed);
+    assert!(grantable.canonical_path.is_some());
+    assert!(!grantable.is_directory);
+    assert_eq!(grantable.reason, None);
+
+    let grantable_dir =
+        preflight_host_with_home(&external.to_string_lossy(), &config, &runtime, &home);
+    assert_eq!(grantable_dir.rule, "grantable");
+    assert!(grantable_dir.allowed);
+    assert!(grantable_dir.is_directory);
+
+    for blocked_path in [
+        "/Users".to_owned(),
+        home.join(".braid")
+            .join("braid.db")
+            .to_string_lossy()
+            .into_owned(),
+        home.join(".ssh")
+            .join("id_ed25519")
+            .to_string_lossy()
+            .into_owned(),
+        home.join("Library").to_string_lossy().into_owned(),
+        home.to_string_lossy().into_owned(),
+    ] {
+        let blocked = preflight_host_with_home(&blocked_path, &config, &runtime, &home);
+        assert_eq!(blocked.rule, "blocked", "path {blocked_path}");
+        assert!(!blocked.allowed, "path {blocked_path}");
+        assert!(blocked.reason.is_some(), "path {blocked_path}");
+    }
+
+    let missing = preflight_host_with_home(
+        &temp.path().join("does-not-exist").to_string_lossy(),
+        &config,
+        &runtime,
+        &home,
+    );
+    assert_eq!(missing.rule, "blocked");
+    assert!(!missing.allowed);
+    assert!(
+        missing
+            .reason
+            .as_deref()
+            .is_some_and(|reason| reason.contains("exist"))
+    );
+
+    let relative = preflight_host_with_home("relative/path", &config, &runtime, &home);
+    assert_eq!(relative.rule, "blocked");
+    assert!(!relative.allowed);
+    assert!(
+        relative
+            .reason
+            .as_deref()
+            .is_some_and(|reason| reason.contains("absolute"))
+    );
 }
 
 #[tokio::test]

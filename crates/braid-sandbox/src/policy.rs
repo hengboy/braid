@@ -1,5 +1,6 @@
 //! The compiled session policy: one immutable object that answers decisions and emits sandbox bodies.
 
+use std::io::Read;
 use std::path::{Path, PathBuf};
 
 use crate::bwrap;
@@ -110,12 +111,25 @@ const SYSTEM_ROOTS: &[&str] = &[
     "/bin",
     "/sbin",
     "/Library/Apple",
+    "/Library/Preferences",
+    "/Library/Keychains",
+    "/etc",
     "/private/etc/ssl",
     // `xcode-select` resolves the Apple git shim through this directory; without it `/usr/bin/git`
     // refuses to start inside the sandbox even though the developer dir itself is readable.
     "/private/var/select",
     "/opt/homebrew",
     "/opt/local",
+];
+
+/// DNS and resolver configuration files: exact, read-only and canonicalized (`/etc` is a symlink to
+/// `/private/etc`, and `/etc/resolv.conf` resolves to `/private/var/run/resolv.conf`).
+const DNS_ETC_ROOTS: &[&str] = &[
+    "/etc/hosts",
+    "/etc/resolv.conf",
+    "/etc/nsswitch.conf",
+    "/etc/protocols",
+    "/etc/services",
 ];
 
 /// Toolchain roots inside `$HOME`, read-only.
@@ -125,6 +139,9 @@ const HOME_TOOLCHAINS: &[&str] = &[
     ".nvm",
     ".pyenv",
     ".local/share/mise",
+    ".local/bin",
+    ".local/share/fnm",
+    ".opencode",
     ".bun",
     ".deno",
 ];
@@ -159,6 +176,9 @@ impl SessionIsolationPolicy {
         let mut read_only: Vec<RootSet> = Vec::new();
         for root in SYSTEM_ROOTS {
             push_dir(&mut read_only, Path::new(root));
+        }
+        for root in DNS_ETC_ROOTS {
+            push_exact(&mut read_only, Path::new(root));
         }
         for relative in HOME_TOOLCHAINS {
             push_dir(&mut read_only, &home.join(relative));
@@ -355,6 +375,17 @@ impl SessionIsolationPolicy {
         })
     }
 
+    /// The macOS Seatbelt body for this policy plus the runtime roots of `program`.
+    pub fn sbpl_profile_for_program(&self, program: &str) -> String {
+        let read_only = self.read_only_for_program(program);
+        seatbelt::compile(&ProfileInputs {
+            read_only: &read_only,
+            read_write: &self.read_write,
+            deny_all: self.hard_deny.snapshot(),
+            deny_write: &self.write_protected,
+        })
+    }
+
     /// The Linux Bubblewrap argument vector for this policy.
     pub fn bwrap_args(&self) -> Vec<String> {
         bwrap::args(
@@ -368,8 +399,38 @@ impl SessionIsolationPolicy {
         )
     }
 
+    fn bwrap_args_for_program(&self, program: &str) -> Vec<String> {
+        let read_only = self.read_only_for_program(program);
+        bwrap::args(
+            &ProfileInputs {
+                read_only: &read_only,
+                read_write: &self.read_write,
+                deny_all: self.hard_deny.snapshot(),
+                deny_write: &self.write_protected,
+            },
+            &self.home,
+        )
+    }
+
+    fn read_only_for_program(&self, program: &str) -> Vec<RootSet> {
+        let mut read_only = self.read_only.clone();
+        for set in program_roots(program) {
+            push_unique(&mut read_only, set);
+        }
+        read_only
+    }
+
     /// The executable and arguments that wrap a provider spawn, when this host can enforce one.
     pub fn command_wrapper(&self) -> Option<SandboxCommand> {
+        self.command_wrapper_inner(None)
+    }
+
+    /// The wrapper for one concrete `program`, whose resolved runtime roots are added read-only.
+    pub fn command_wrapper_for(&self, program: &str) -> Option<SandboxCommand> {
+        self.command_wrapper_inner(Some(program))
+    }
+
+    fn command_wrapper_inner(&self, program: Option<&str>) -> Option<SandboxCommand> {
         if self.unrestricted {
             return None;
         }
@@ -377,11 +438,20 @@ impl SessionIsolationPolicy {
         match capability.active()? {
             BackendKind::Seatbelt => Some(SandboxCommand {
                 program: "/usr/bin/sandbox-exec".to_string(),
-                args: vec!["-p".to_string(), self.sbpl_profile()],
+                args: vec![
+                    "-p".to_string(),
+                    match program {
+                        Some(program) => self.sbpl_profile_for_program(program),
+                        None => self.sbpl_profile(),
+                    },
+                ],
             }),
             BackendKind::Bubblewrap => Some(SandboxCommand {
                 program: "bwrap".to_string(),
-                args: self.bwrap_args(),
+                args: match program {
+                    Some(program) => self.bwrap_args_for_program(program),
+                    None => self.bwrap_args(),
+                },
             }),
             BackendKind::Landlock | BackendKind::Degraded | BackendKind::Disabled => None,
         }
@@ -528,4 +598,103 @@ fn grant_set(grant: &PathGrantSpec) -> Option<RootSet> {
     } else {
         RootSet::exact(&grant.path)
     }
+}
+
+/// Read-only roots a program needs at runtime: the directory holding the executable and, for a
+/// script with a `#!` line, the directory holding its interpreter. Both the lexical and canonical
+/// spellings contribute so a symlinked toolchain path works the same as its real target.
+fn program_roots(program: &str) -> Vec<RootSet> {
+    let mut roots = Vec::new();
+    let Some(path) = resolve_program(program) else {
+        return roots;
+    };
+    push_program_path(&mut roots, &path);
+    for interpreter in shebang_interpreters(&path) {
+        if let Some(interpreter) = resolve_program(&interpreter) {
+            push_program_path(&mut roots, &interpreter);
+        }
+    }
+    roots
+}
+
+/// Resolves a program the way `execvp` does: a path with a separator is used as given, a bare name
+/// is searched on `PATH`. The lexical candidate is preserved so the parent root carries both its
+/// lexical and canonical forms.
+fn resolve_program(program: &str) -> Option<PathBuf> {
+    if program.is_empty() {
+        return None;
+    }
+    let candidate = Path::new(program);
+    if candidate.is_absolute() || program.contains('/') {
+        let lexical = if candidate.is_absolute() {
+            absolute(candidate)?
+        } else {
+            let cwd = std::env::current_dir().ok()?;
+            absolute(&cwd.join(candidate))?
+        };
+        return lexical.exists().then_some(lexical);
+    }
+    let path = std::env::var_os("PATH")?;
+    for dir in std::env::split_paths(&path) {
+        let candidate = dir.join(program);
+        if candidate.is_file() {
+            return absolute(&candidate);
+        }
+    }
+    None
+}
+
+fn push_program_path(roots: &mut Vec<RootSet>, program: &Path) {
+    if let Some(parent) = program.parent() {
+        push_program_dir(roots, parent);
+    }
+    if let Some(canonical) = resolve_canonical(program)
+        && let Some(parent) = canonical.parent()
+    {
+        push_program_dir(roots, parent);
+    }
+}
+
+fn push_program_dir(roots: &mut Vec<RootSet>, dir: &Path) {
+    if dir.as_os_str().is_empty() || dir == Path::new("/") {
+        return;
+    }
+    push_dir(roots, dir);
+}
+
+/// Interpreter commands named by a script's `#!` line, including the command after `/usr/bin/env`.
+fn shebang_interpreters(program: &Path) -> Vec<String> {
+    let Ok(mut file) = std::fs::File::open(program) else {
+        return Vec::new();
+    };
+    let mut buffer = [0u8; 512];
+    let Ok(read) = file.read(&mut buffer) else {
+        return Vec::new();
+    };
+    let bytes = &buffer[..read];
+    if !bytes.starts_with(b"#!") {
+        return Vec::new();
+    }
+    let first_line = bytes.split(|byte| *byte == b'\n').next().unwrap_or(bytes);
+    let text = String::from_utf8_lossy(first_line);
+    let text = text.trim_start_matches("#!").trim();
+    let mut tokens = text.split_whitespace();
+    let Some(interpreter) = tokens.next() else {
+        return Vec::new();
+    };
+    let mut interpreters = vec![interpreter.to_owned()];
+    if Path::new(interpreter)
+        .file_name()
+        .and_then(|name| name.to_str())
+        == Some("env")
+    {
+        for token in tokens {
+            if token.starts_with('-') || token.contains('=') {
+                continue;
+            }
+            interpreters.push(token.to_owned());
+            break;
+        }
+    }
+    interpreters
 }

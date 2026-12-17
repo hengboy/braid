@@ -616,7 +616,10 @@ export class RpcClient {
   }
 
   /** Probes one path against the session's effective policy before granting it. */
-  preflightPath(threadId: string, path: string): Promise<PathPreflightResult> {
+  preflightPath(
+    threadId: string | null,
+    path: string,
+  ): Promise<PathPreflightResult> {
     return this.request<PathPreflightResult>("path_preflight_check", {
       thread_id: threadId,
       path,

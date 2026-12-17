@@ -292,7 +292,7 @@ pub struct PathPreflightResult {
     pub canonical_path: Option<String>,
     pub allowed: bool,
     pub is_directory: bool,
-    /// "workspace" | "granted" | "hard_deny" | "outside_scope" | "missing"
+    /// "already_covered" | "grantable" | "blocked"
     pub rule: String,
     #[serde(default)]
     #[ts(optional = nullable)]
