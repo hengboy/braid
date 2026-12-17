@@ -122,6 +122,48 @@ function emptyGlobalState(): HostGlobalState {
  */
 const REPLACEMENT_ATTEMPTS = 5;
 
+/** Dedicated browser storage key for the chosen active host id only. */
+const ACTIVE_HOST_STORAGE_KEY = "braid.active-host";
+
+function activeHostStorage(): Storage | null {
+  if (typeof window === "undefined") {
+    return null;
+  }
+  try {
+    return window.localStorage ?? null;
+  } catch {
+    return null;
+  }
+}
+
+function readStoredActiveHost(): string | null {
+  const storage = activeHostStorage();
+  if (!storage) {
+    return null;
+  }
+  try {
+    const hostId = storage.getItem(ACTIVE_HOST_STORAGE_KEY);
+    if (!hostId || hostId.length > 256) {
+      return null;
+    }
+    return hostId;
+  } catch {
+    return null;
+  }
+}
+
+function writeStoredActiveHost(hostId: string): void {
+  const storage = activeHostStorage();
+  if (!storage) {
+    return;
+  }
+  try {
+    storage.setItem(ACTIVE_HOST_STORAGE_KEY, hostId);
+  } catch {
+    // Storage may be unavailable or full; selection still lives in memory.
+  }
+}
+
 function failureMessage(cause: unknown): string {
   if (cause instanceof Error && cause.message.length > 0) {
     return cause.message;
@@ -247,6 +289,7 @@ export class HostManager {
       return false;
     }
     this.activeHost = hostId;
+    writeStoredActiveHost(hostId);
     this.notify();
     return true;
   }
@@ -276,6 +319,40 @@ export class HostManager {
     if (this.options.platformMode === "desktop") {
       await this.refreshHosts();
     }
+    this.restoreActiveHost();
+  }
+
+  /**
+   * Restores the stored active host after startup connections are settled.
+   * A stored host that is no longer pooled or connected falls back to local and
+   * overwrites the stored selection so an unavailable peer is not retried.
+   */
+  private restoreActiveHost(): void {
+    const stored = readStoredActiveHost();
+    if (stored === null) {
+      return;
+    }
+    const localHostId = this.options.local.hostId;
+    if (stored === localHostId) {
+      if (this.activeHost !== localHostId) {
+        this.activeHost = localHostId;
+        this.notify();
+      }
+      return;
+    }
+    const connection = this.connections.get(stored);
+    if (connection !== undefined && connection.status === "connected") {
+      if (this.activeHost !== stored) {
+        this.activeHost = stored;
+        this.notify();
+      }
+      return;
+    }
+    if (this.activeHost !== localHostId) {
+      this.activeHost = localHostId;
+    }
+    writeStoredActiveHost(localHostId);
+    this.notify();
   }
 
   /** Closes every connection, cancels reconnects and clears latency probes. */
@@ -678,6 +755,7 @@ export class HostManager {
     connection?.rpc.close();
     if (this.activeHost === hostId) {
       this.activeHost = this.options.local.hostId;
+      writeStoredActiveHost(this.options.local.hostId);
     }
     this.notify();
   }

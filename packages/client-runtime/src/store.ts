@@ -863,29 +863,47 @@ function withoutHotSnapshot(host: HostState, threadId: string): HostState {
 }
 
 /**
- * Upserts one thread row. An archived row leaves the visible project lists and
- * is retained separately; clearing its archive marker moves it back.
+ * Upserts one thread row. A live event carries its envelope's committed seq:
+ * when present, it wins unless the known row is already past that seq, so an
+ * older fixture timestamp cannot reject a fresh event while a stale replay or
+ * global-summary copy still cannot regress live state. Without an event seq
+ * (snapshot and HTTP merges) the newer row by `last_event_seq` then `updated_at`
+ * wins. An archived chosen row leaves the visible project lists and is retained
+ * separately; clearing its archive marker moves it back.
  */
-function withThread(host: HostState, thread: Thread): HostState {
+function withThread(
+  host: HostState,
+  incoming: Thread,
+  eventSeq?: number,
+): HostState {
+  const id = incoming.thread_id;
+  const current =
+    host.threads.find((item) => item.thread_id === id) ??
+    host.archivedThreads[id];
+  let thread: Thread;
+  if (eventSeq !== undefined && eventSeq > 0) {
+    thread =
+      current !== undefined && current.last_event_seq > eventSeq
+        ? current
+        : incoming;
+  } else {
+    thread = current ? preferNewerThread(current, incoming) : incoming;
+  }
   const archivedThreads = { ...host.archivedThreads };
-  const index = host.threads.findIndex(
-    (item) => item.thread_id === thread.thread_id,
-  );
-  const threads =
-    index === -1
-      ? [...host.threads, thread]
-      : host.threads.map((item) =>
-          item.thread_id === thread.thread_id ? thread : item,
-        );
   if (thread.archived_at !== null && thread.archived_at !== undefined) {
-    archivedThreads[thread.thread_id] = thread;
+    archivedThreads[id] = thread;
     return {
       ...host,
-      threads: threads.filter((item) => item.thread_id !== thread.thread_id),
+      threads: host.threads.filter((item) => item.thread_id !== id),
       archivedThreads,
     };
   }
-  delete archivedThreads[thread.thread_id];
+  delete archivedThreads[id];
+  const index = host.threads.findIndex((item) => item.thread_id === id);
+  const threads =
+    index === -1
+      ? [...host.threads, thread]
+      : host.threads.map((item) => (item.thread_id === id ? thread : item));
   return { ...host, threads, archivedThreads };
 }
 
@@ -1101,11 +1119,18 @@ function mergeThreadSnapshot(
     incoming.map((thread) => [thread.thread_id, thread] as const),
   );
   const threads: Thread[] = [];
+  const archivedThreads = { ...host.archivedThreads };
   for (const existing of host.threads) {
     const next = pending.get(existing.thread_id);
     if (next) {
       pending.delete(existing.thread_id);
-      threads.push(preferNewerThread(existing, next));
+      const chosen = preferNewerThread(existing, next);
+      if (chosen.archived_at !== null && chosen.archived_at !== undefined) {
+        archivedThreads[chosen.thread_id] = chosen;
+      } else {
+        delete archivedThreads[chosen.thread_id];
+        threads.push(chosen);
+      }
       continue;
     }
     if (existing.project_id === "") {
@@ -1121,10 +1146,15 @@ function mergeThreadSnapshot(
       threads.push(existing);
     }
   }
-  threads.push(...pending.values());
-  const archivedThreads = { ...host.archivedThreads };
-  for (const thread of incoming) {
-    delete archivedThreads[thread.thread_id];
+  for (const [threadId, next] of pending) {
+    const archived = host.archivedThreads[threadId];
+    const chosen = archived ? preferNewerThread(archived, next) : next;
+    if (chosen.archived_at !== null && chosen.archived_at !== undefined) {
+      archivedThreads[threadId] = chosen;
+    } else {
+      delete archivedThreads[threadId];
+      threads.push(chosen);
+    }
   }
   return { ...host, threads, archivedThreads };
 }
@@ -2225,7 +2255,7 @@ function reduceEvent(
     case "thread_created":
     case "thread_updated":
     case "thread_renamed":
-      return withThread(applied, event.thread);
+      return withThread(applied, event.thread, seq);
     case "thread_deleted":
       return withoutThread(applied, normalizeThreadKey(event.thread_id));
     case "project_deleted":

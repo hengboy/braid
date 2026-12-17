@@ -606,6 +606,71 @@ describe("HostManager connection pool", () => {
       expect(value).not.toMatch(/[0-9a-f]{64}/i);
     }
   });
+
+  it("desktop_restores_persisted_remote_active_host_after_reload", async () => {
+    const first = createHarness({ platformMode: "desktop" });
+    await first.start();
+    expect(first.manager.select("remote-1")).toBe(true);
+    expect(window.localStorage.getItem("braid.active-host")).toBe("remote-1");
+    first.manager.stop();
+
+    const second = createHarness({ platformMode: "desktop" });
+    await second.start();
+    expect(second.manager.activeHostId).toBe("remote-1");
+    expect(window.localStorage.getItem("braid.active-host")).toBe("remote-1");
+  });
+
+  it("desktop_falls_back_to_local_when_persisted_host_is_unavailable", async () => {
+    window.localStorage.setItem("braid.active-host", "remote-1");
+    const disabled = createHarness({
+      platformMode: "desktop",
+      listHosts: () => [
+        { ...remoteSummary("remote-1"), enabled: false },
+        remoteSummary("remote-2"),
+      ],
+    });
+    await disabled.start();
+    expect(disabled.manager.activeHostId).toBe("local");
+    expect(window.localStorage.getItem("braid.active-host")).toBe("local");
+    disabled.manager.stop();
+
+    window.localStorage.setItem("braid.active-host", "remote-1");
+    const removed = createHarness({
+      platformMode: "desktop",
+      listHosts: () => [remoteSummary("remote-2")],
+    });
+    await removed.start();
+    expect(removed.manager.activeHostId).toBe("local");
+    expect(window.localStorage.getItem("braid.active-host")).toBe("local");
+    removed.manager.stop();
+
+    window.localStorage.setItem("braid.active-host", "remote-1");
+    const failed = createHarness({
+      platformMode: "desktop",
+      failCredentials: (hostId) => hostId === "remote-1",
+    });
+    await failed.start();
+    expect(failed.manager.activeHostId).toBe("local");
+    expect(window.localStorage.getItem("braid.active-host")).toBe("local");
+  });
+
+  it("disposing_active_remote_syncs_persisted_fallback_to_local", async () => {
+    const hosts = [remoteSummary("remote-1"), remoteSummary("remote-2")];
+    const h = createHarness({
+      platformMode: "desktop",
+      listHosts: () => hosts,
+    });
+    const api = futureApi(h.manager);
+    await h.start();
+    h.manager.select("remote-1");
+    expect(window.localStorage.getItem("braid.active-host")).toBe("remote-1");
+
+    hosts[0] = { ...remoteSummary("remote-1"), enabled: false, updated_at: 2 };
+    await refreshPool(h, api, hosts);
+
+    expect(h.manager.activeHostId).toBe("local");
+    expect(window.localStorage.getItem("braid.active-host")).toBe("local");
+  });
 });
 
 describe("HostManager reconnect global subscription", () => {
