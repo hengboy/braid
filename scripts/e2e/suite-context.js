@@ -167,11 +167,17 @@ class CaseContext {
     };
   }
 
-  async newPage({ viewport, authenticated = true, host } = {}) {
+  async newPage({
+    viewport,
+    authenticated = true,
+    host,
+    bypassCSP = false,
+  } = {}) {
     const targetHost = host ?? this.sandbox.primaryHost ?? null;
     const context = await this.browser.newContext({
       viewport: viewport ?? { width: 1440, height: 900 },
       acceptDownloads: true,
+      bypassCSP,
     });
     this.contexts.push(context);
     const pages = context.pages();

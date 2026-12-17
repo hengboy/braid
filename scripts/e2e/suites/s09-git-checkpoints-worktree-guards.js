@@ -131,6 +131,18 @@ async function startWorktreeThread(page, projectId, prompt) {
   await page
     .locator('[data-testid="session-context-panel"]')
     .waitFor({ state: "visible", timeout: LONG_TIMEOUT });
+  // Wait for the committed turn snapshot after the reload so the checkpoint
+  // restore command can name the turn that owns the checkpoint.
+  await page.waitForFunction(
+    (expected) => {
+      const text =
+        document.querySelector('section[aria-label="Thread workspace"]')
+          ?.textContent ?? "";
+      return text.includes(expected) && text.includes("hello from fake");
+    },
+    prompt,
+    { timeout: LONG_TIMEOUT },
+  );
   return { thread, workspace, path: workspace.worktree_path };
 }
 
@@ -168,10 +180,6 @@ export default defineSuite({
               rows.length >= 1,
               "The turn must commit at least one checkpoint.",
             );
-            await page
-              .getByRole("button", { name: "Restore checkpoint", exact: true })
-              .first()
-              .waitFor({ state: "visible", timeout: DEFAULT_TIMEOUT });
             tracked = path.join(worktree, "tracked-added.txt");
             untracked = path.join(worktree, "untracked-added.txt");
           },
@@ -187,7 +195,7 @@ export default defineSuite({
             writeFileSync(untracked, "untracked after checkpoint\n");
             await openReview(page, "diff");
             await page
-              .getByText("Restore checkpoint", { exact: true })
+              .getByRole("button", { name: "Restore", exact: true })
               .first()
               .click();
             await waitForFs(
@@ -268,9 +276,25 @@ export default defineSuite({
           "The next checkpoint reports the skipped path",
           async ({ check }) => {
             writeFileSync(skippedFile, Buffer.alloc(4096, 0x5a));
-            const before = await helloCount(page);
+            const beforeResponses = await page.evaluate(
+              () =>
+                (
+                  document.querySelector(
+                    'section[aria-label="Thread workspace"]',
+                  )?.textContent ?? ""
+                ).match(/hello from fake/g)?.length ?? 0,
+            );
             await submitViaForm(page, "checkpoint turn two");
-            await waitHello(page, before + 1);
+            await page.waitForFunction(
+              (target) =>
+                (
+                  document.querySelector(
+                    'section[aria-label="Thread workspace"]',
+                  )?.textContent ?? ""
+                ).match(/hello from fake/g)?.length >= target,
+              beforeResponses + 1,
+              { timeout: LONG_TIMEOUT },
+            );
             await waitForThreadIdle(page);
             await waitForBodyText(
               page,
