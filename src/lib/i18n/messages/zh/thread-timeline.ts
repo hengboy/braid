@@ -100,7 +100,6 @@ export const zhThreadTimeline: Record<string, string> = {
   "No OS sandbox engine is active on this host; only application-level path guards protect the workspace. Set fail_closed = true in config.toml to refuse unsandboxed turns.":
     "此主机未启用操作系统沙箱引擎；仅有应用层路径守卫保护工作区。在 config.toml 中设置 fail_closed = true 可拒绝无沙箱的轮次。",
   "No Project": "无项目",
-  "No subagents": "暂无子代理",
   Offline: "离线",
   "Open fork": "打开分叉",
   "Open in Review": "在审查中打开",

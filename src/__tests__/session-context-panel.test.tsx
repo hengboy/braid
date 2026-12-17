@@ -461,15 +461,15 @@ describe("session context panel", () => {
     ).toHaveLength(0);
   });
 
-  it("shows a plain empty line when the conversation launched no subagents", async () => {
+  it("hides the Subagents section when the conversation launched no subagents", async () => {
     const client = createFakeClient();
     client.store.setHostDescriptor(client.hostId, hostDescriptor());
     seedOpenThread(client, { turns: [usageTurn()] });
     renderApp(client);
     await openThread("Auth refactor");
-    expect(
-      within(contextPanel()).getByText("No subagents"),
-    ).toBeInTheDocument();
+    const panel = contextPanel();
+    expect(within(panel).queryByText("Subagents")).toBeNull();
+    expect(within(panel).queryByText("No subagents")).toBeNull();
   });
 
   it("renders the latest todo list with a progress count and per-step status", async () => {
@@ -650,17 +650,17 @@ describe("session context panel", () => {
     ).toBeNull();
   });
 
-  it("renders the card and its empty subagent line for a zero-turn conversation", async () => {
+  it("renders the card without a Subagents section for a zero-turn conversation", async () => {
     const client = createFakeClient();
     client.store.setHostDescriptor(client.hostId, hostDescriptor());
     seedOpenThread(client, { thread: { title: "Empty chat" } });
     renderApp(client);
     await openThread("Empty chat");
 
-    expect(contextPanel()).toBeInTheDocument();
-    expect(
-      within(contextPanel()).getByText("No subagents"),
-    ).toBeInTheDocument();
+    const panel = contextPanel();
+    expect(panel).toBeInTheDocument();
+    expect(within(panel).queryByText("Subagents")).toBeNull();
+    expect(within(panel).queryByText("No subagents")).toBeNull();
   });
 
   it("keeps the composer on the workspace axis, outside the context column", async () => {

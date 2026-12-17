@@ -827,53 +827,103 @@ export function SessionContextPanel({
         </div>
       ) : null}
 
-      <div className="border-t border-border">
-        <div className="flex items-center gap-1.5 px-2.5 py-2">
-          <span className="text-xs font-semibold text-foreground">
-            {t("Subagents")}
-          </span>
-          {running.length > 0 ? (
-            <span className="text-2xs text-muted-foreground">
-              {t("{count} running", { count: running.length })}
+      {subagents.length > 0 ? (
+        <div className="border-t border-border">
+          <div className="flex items-center gap-1.5 px-2.5 py-2">
+            <span className="text-xs font-semibold text-foreground">
+              {t("Subagents")}
             </span>
-          ) : null}
-        </div>
-        {subagents.length === 0 ? (
-          <p className="px-2.5 pb-2 text-xs text-muted-foreground">
-            {t("No subagents")}
-          </p>
-        ) : (
-          <>
             {running.length > 0 ? (
-              <ul aria-label={t("Running subagents")} className="flex flex-col">
-                {running.map((run) => {
-                  const progress = runningProgress(run);
-                  return (
+              <span className="text-2xs text-muted-foreground">
+                {t("{count} running", { count: running.length })}
+              </span>
+            ) : null}
+          </div>
+          {running.length > 0 ? (
+            <ul aria-label={t("Running subagents")} className="flex flex-col">
+              {running.map((run) => {
+                const progress = runningProgress(run);
+                return (
+                  <li key={run.subagent_id}>
+                    <button
+                      type="button"
+                      data-session-context-running-run={run.subagent_id}
+                      title={run.title.trim() || run.subagent_id}
+                      onClick={() => onOpenSubagent(run.subagent_id, run.title)}
+                      className={cn(
+                        "flex w-full cursor-pointer gap-1.5 rounded-sm px-2.5 py-1.5 text-left transition-colors hover:bg-surface-muted focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-focus",
+                        progress ? "items-start" : "items-center",
+                      )}
+                    >
+                      <span className={progress ? "mt-1 flex" : "flex"}>
+                        <SubagentStatusDot run={run} />
+                      </span>
+                      <span className="flex min-w-0 flex-1 flex-col">
+                        <span className="min-w-0 truncate text-xs font-medium text-foreground">
+                          {run.title.trim() || run.subagent_id}
+                        </span>
+                        {progress ? (
+                          <span className="min-w-0 truncate text-[0.7rem] text-muted-foreground">
+                            {progress}
+                          </span>
+                        ) : null}
+                      </span>
+                      <span className="shrink-0 text-[0.7rem] text-muted-foreground tabular-nums">
+                        {formatElapsed(
+                          run.started_at,
+                          run.finished_at,
+                          undefined,
+                          t,
+                        )}
+                      </span>
+                    </button>
+                  </li>
+                );
+              })}
+            </ul>
+          ) : null}
+          {history.length > 0 ? (
+            <div className="border-t border-border">
+              <button
+                type="button"
+                aria-expanded={historyOpen}
+                data-session-context-history-toggle
+                onClick={() => setHistoryOpen((open) => !open)}
+                className="flex w-full cursor-pointer items-center gap-1.5 px-2.5 py-1.5 text-left text-xs text-muted-foreground transition-colors hover:bg-surface-muted hover:text-foreground focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-focus"
+              >
+                {t("History ({count})", { count: history.length })}
+                {historyOpen ? (
+                  <ChevronDown
+                    aria-hidden="true"
+                    className="ml-auto size-3 shrink-0"
+                  />
+                ) : (
+                  <ChevronRight
+                    aria-hidden="true"
+                    className="ml-auto size-3 shrink-0"
+                  />
+                )}
+              </button>
+              {historyOpen ? (
+                <ul
+                  aria-label={t("Subagent history")}
+                  data-session-context-history
+                  className="max-h-60 overflow-y-auto overscroll-y-none border-t border-border"
+                >
+                  {history.map((run) => (
                     <li key={run.subagent_id}>
                       <button
                         type="button"
-                        data-session-context-running-run={run.subagent_id}
+                        data-session-context-history-run={run.subagent_id}
                         title={run.title.trim() || run.subagent_id}
                         onClick={() =>
                           onOpenSubagent(run.subagent_id, run.title)
                         }
-                        className={cn(
-                          "flex w-full cursor-pointer gap-1.5 rounded-sm px-2.5 py-1.5 text-left transition-colors hover:bg-surface-muted focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-focus",
-                          progress ? "items-start" : "items-center",
-                        )}
+                        className="flex w-full cursor-pointer items-center gap-1.5 rounded-sm px-2.5 py-1.5 text-left transition-colors hover:bg-surface-muted focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-focus"
                       >
-                        <span className={progress ? "mt-1 flex" : "flex"}>
-                          <SubagentStatusDot run={run} />
-                        </span>
-                        <span className="flex min-w-0 flex-1 flex-col">
-                          <span className="min-w-0 truncate text-xs font-medium text-foreground">
-                            {run.title.trim() || run.subagent_id}
-                          </span>
-                          {progress ? (
-                            <span className="min-w-0 truncate text-[0.7rem] text-muted-foreground">
-                              {progress}
-                            </span>
-                          ) : null}
+                        <SubagentStatusDot run={run} />
+                        <span className="min-w-0 flex-1 truncate text-xs text-foreground">
+                          {run.title.trim() || run.subagent_id}
                         </span>
                         <span className="shrink-0 text-[0.7rem] text-muted-foreground tabular-nums">
                           {formatElapsed(
@@ -885,71 +935,13 @@ export function SessionContextPanel({
                         </span>
                       </button>
                     </li>
-                  );
-                })}
-              </ul>
-            ) : null}
-            {history.length > 0 ? (
-              <div className="border-t border-border">
-                <button
-                  type="button"
-                  aria-expanded={historyOpen}
-                  data-session-context-history-toggle
-                  onClick={() => setHistoryOpen((open) => !open)}
-                  className="flex w-full cursor-pointer items-center gap-1.5 px-2.5 py-1.5 text-left text-xs text-muted-foreground transition-colors hover:bg-surface-muted hover:text-foreground focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-focus"
-                >
-                  {t("History ({count})", { count: history.length })}
-                  {historyOpen ? (
-                    <ChevronDown
-                      aria-hidden="true"
-                      className="ml-auto size-3 shrink-0"
-                    />
-                  ) : (
-                    <ChevronRight
-                      aria-hidden="true"
-                      className="ml-auto size-3 shrink-0"
-                    />
-                  )}
-                </button>
-                {historyOpen ? (
-                  <ul
-                    aria-label={t("Subagent history")}
-                    data-session-context-history
-                    className="max-h-60 overflow-y-auto overscroll-y-none border-t border-border"
-                  >
-                    {history.map((run) => (
-                      <li key={run.subagent_id}>
-                        <button
-                          type="button"
-                          data-session-context-history-run={run.subagent_id}
-                          title={run.title.trim() || run.subagent_id}
-                          onClick={() =>
-                            onOpenSubagent(run.subagent_id, run.title)
-                          }
-                          className="flex w-full cursor-pointer items-center gap-1.5 rounded-sm px-2.5 py-1.5 text-left transition-colors hover:bg-surface-muted focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-focus"
-                        >
-                          <SubagentStatusDot run={run} />
-                          <span className="min-w-0 flex-1 truncate text-xs text-foreground">
-                            {run.title.trim() || run.subagent_id}
-                          </span>
-                          <span className="shrink-0 text-[0.7rem] text-muted-foreground tabular-nums">
-                            {formatElapsed(
-                              run.started_at,
-                              run.finished_at,
-                              undefined,
-                              t,
-                            )}
-                          </span>
-                        </button>
-                      </li>
-                    ))}
-                  </ul>
-                ) : null}
-              </div>
-            ) : null}
-          </>
-        )}
-      </div>
+                  ))}
+                </ul>
+              ) : null}
+            </div>
+          ) : null}
+        </div>
+      ) : null}
 
       {showsBackgroundTasks ? (
         <div
