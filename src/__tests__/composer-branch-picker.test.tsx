@@ -290,6 +290,48 @@ describe("draft branch picker", () => {
     expect(checkbox).toHaveTextContent(/no branches yet/i);
   });
 
+  it("opens the same draft branch picker from the sidebar project-row New thread icon", async () => {
+    const user = userEvent.setup();
+    const client = createFakeClient();
+    client.store.setHostDescriptor(client.hostId, hostDescriptor());
+    client.http.listProjects.mockResolvedValue([project()]);
+    const existing = seedThread(
+      client,
+      thread({ thread_id: "thread-existing", title: "Auth refactor" }),
+    );
+    client.http.listThreads.mockResolvedValue([existing]);
+    client.http.listWorkspaces.mockResolvedValue([
+      workspaceFixture({ kind: "main", branch_name: "main" }),
+    ]);
+    client.http.getProjectBranches.mockResolvedValue(branchesFixture);
+    renderApp(client);
+    await screen.findByText("Auth refactor");
+
+    const sidebar = await screen.findByRole("complementary", {
+      name: /projects/i,
+    });
+    await user.click(
+      within(sidebar).getByRole("button", { name: "New thread in braid" }),
+    );
+
+    // The project-row icon lands on the same threadless draft as the top New
+    // Thread picker instead of creating or resuming a bound thread.
+    await screen.findByText("What should we build in braid?");
+    expect(dispatched(client, "thread_create")).toHaveLength(0);
+    const picker = await openPicker(user);
+    expect(branchOptions().map((option) => option.textContent)).toEqual([
+      expect.stringContaining("main"),
+      expect.stringContaining("feature/new"),
+      expect.stringContaining("feature/older"),
+      expect.stringContaining("ancient"),
+    ]);
+    expect(
+      within(picker).getByRole("menuitemcheckbox", {
+        name: /start in a new isolated worktree/i,
+      }),
+    ).toBeInTheDocument();
+  });
+
   it("keeps the bound-thread branch menu unchanged", async () => {
     const user = userEvent.setup();
     const client = createFakeClient();

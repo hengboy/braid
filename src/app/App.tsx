@@ -1609,6 +1609,23 @@ export function App({ client, manager }: AppProps) {
   }, [setProjectPickerOpen]);
 
   /**
+   * Opens the threadless New Thread draft for one project, the same target a
+   * project-picker row chooses. Project-row and picker entry points share this
+   * so both land on the draft branch picker instead of creating a bound thread.
+   */
+  const openNewThreadDraft = useCallback(
+    (projectId: string) => {
+      // A host-wide tool page must be replaced by the draft it targets.
+      setToolPage(null);
+      revealProject(projectId);
+      setNewThreadProjectId(projectId);
+      setExplicitProjectId(projectId);
+      setAtHome(true);
+    },
+    [revealProject, setAtHome, setExplicitProjectId, setNewThreadProjectId],
+  );
+
+  /**
    * The New Thread chord opens the same picker as the sidebar control. Both
    * the blocking surfaces and the resolved chord are read through a ref so the
    * document listener never re-registers as settings or the picker change.
@@ -2274,9 +2291,7 @@ export function App({ client, manager }: AppProps) {
               setNewThreadProjectId(projectId);
             }}
             onSelectThread={selectThread}
-            onCreateThread={(projectId) =>
-              void newThreadForProject(projectId, "auto")
-            }
+            onCreateThread={openNewThreadDraft}
             onOpenProjectSettings={openProjectSettings}
             onDeleteProject={requestProjectDelete}
             onRevealProject={(project) =>
@@ -3032,11 +3047,7 @@ export function App({ client, manager }: AppProps) {
         projects={knownProjects}
         selectedProjectId={newThreadProjectTarget}
         onSelectProject={(projectId) => {
-          // A host-wide tool page must be replaced by the draft it targets.
-          setToolPage(null);
-          setNewThreadProjectId(projectId);
-          setExplicitProjectId(projectId);
-          setAtHome(true);
+          openNewThreadDraft(projectId);
           setProjectPickerOpen(false);
         }}
         onSelectNoProject={() => {
