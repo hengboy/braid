@@ -20,6 +20,7 @@ import { describe, expect, it } from "vitest";
 
 import { SubagentPanel } from "@/features/thread/SubagentPanel";
 import { VirtualTimeline } from "@/features/thread/VirtualTimeline";
+import { translate } from "@/lib/i18n";
 
 function rawSource(module: Record<string, string>): string {
   return Object.values(module)[0] ?? "";
@@ -491,7 +492,9 @@ describe("session detail UI polish", () => {
     );
     expect(sources.bubble).not.toContain("checkpointId");
     expect(sources.bubble).not.toContain("onRestoreCheckpoint");
-    expect(sources.diff).toContain('aria-label="Checkpoint"');
+    expect(sources.diff).toContain('aria-label={t("Checkpoint")}');
+    expect(translate("zh", "Checkpoint")).not.toBe("Checkpoint");
+    expect(translate("zh", "Checkpoint")).not.toHaveLength(0);
     expect(sources.diff).toContain("Restore conversation only");
     expect(sources.diff).toContain("Undo");
 

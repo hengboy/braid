@@ -2,6 +2,7 @@ import { asRecord, type PendingHostApproval } from "@braid/client-runtime";
 import type { ApprovalRequest, Thread } from "@braid/protocol-ts";
 import { useEffect, useRef } from "react";
 import type { HostSwitcherHost } from "../features/hosts";
+import { type Translate, translate } from "../lib/i18n";
 import {
   type ApprovalPopoverEntry,
   getPlatform,
@@ -11,6 +12,9 @@ import type { AppHostManager } from "./App";
 
 /** Debounce that merges approvals arriving together into one popover. */
 export const APPROVAL_POPOVER_DEBOUNCE_MS = 1_500;
+
+/** English fallback for callers that do not supply a translator. */
+const english: Translate = (source, vars) => translate("en", source, vars);
 
 /** Fallback detail when neither a question nor a tool names the action. */
 const FALLBACK_DETAIL = "Open Braid to review the approval";
@@ -92,23 +96,33 @@ function questionCount(payload: unknown): number {
 }
 
 /** Human description of a question, its fallbacks and its question count. */
-function questionDetail(request: ApprovalRequest, payload: unknown): string {
+function questionDetail(
+  request: ApprovalRequest,
+  payload: unknown,
+  t: Translate,
+): string {
   const question =
     questionText(payload) ||
     (request.command ? collapse(request.command) : "") ||
     request.tool_name?.trim() ||
-    FALLBACK_DETAIL;
+    t(FALLBACK_DETAIL);
   const count = questionCount(payload);
-  return count > 1 ? `${question} (${count} questions)` : question;
+  return count > 1
+    ? t("{question} ({count} questions)", { question, count })
+    : question;
 }
 
 /** Human description of a tool approval, including its subagent origin. */
-function toolDetail(request: ApprovalRequest, subagent: boolean): string {
+function toolDetail(
+  request: ApprovalRequest,
+  subagent: boolean,
+  t: Translate,
+): string {
   const tool = request.tool_name?.trim();
-  const name = tool !== undefined && tool.length > 0 ? tool : "Tool";
+  const name = tool !== undefined && tool.length > 0 ? tool : t("Tool");
   const command = request.command ? collapse(request.command) : "";
   const detail = command.length > 0 ? `${name}: ${command}` : name;
-  return subagent ? `Subagent · ${detail}` : detail;
+  return subagent ? t("Subagent · {detail}", { detail }) : detail;
 }
 
 /**
@@ -120,7 +134,9 @@ export function buildApprovalPopoverRows(input: {
   pending: readonly PendingHostApproval[];
   hosts: readonly HostSwitcherHost[];
   threads: readonly Thread[];
+  t?: Translate;
 }): ApprovalPopoverRow[] {
+  const t = input.t ?? english;
   const hostNames = new Map(
     input.hosts.map((host) => [host.hostId, host.displayName] as const),
   );
@@ -131,8 +147,8 @@ export function buildApprovalPopoverRows(input: {
     const thread = threadsById.get(approval.thread_id);
     const detail =
       approval.kind === "user_input_question"
-        ? questionDetail(approval.request, approval.request.payload)
-        : toolDetail(approval.request, approval.subagent_id != null);
+        ? questionDetail(approval.request, approval.request.payload, t)
+        : toolDetail(approval.request, approval.subagent_id != null, t);
     return {
       approvalId: approval.approval_id,
       hostId,

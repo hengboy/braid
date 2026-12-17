@@ -114,6 +114,12 @@ import { groupThreadsByProject } from "../features/thread/thread-sections";
 import { turnErrorReason } from "../features/thread/turn-error";
 import { IssuesPanel, PullRequestsPanel, UsagePanel } from "../features/tools";
 import { describeError } from "../lib/errors";
+import {
+  I18nProvider,
+  type Language,
+  normalizeLanguage,
+  useI18n,
+} from "../lib/i18n";
 import { useTheme } from "../lib/theme";
 import type { ApprovalOpenTarget, TrayAction } from "../platform";
 import { getPlatform, platformMode } from "../platform";
@@ -563,6 +569,40 @@ function HotThreadWorkspace({
  * streaming deltas, which arrive over the event stream instead.
  */
 export function App({ client, manager }: AppProps) {
+  const languagePreference = useBraidSlice(client.store, (state) =>
+    normalizeLanguage(state.preferences.language),
+  );
+  const handleLanguageChange = useCallback(
+    (next: Language) => {
+      client.store.setPreferences({ language: normalizeLanguage(next) });
+    },
+    [client.store],
+  );
+  return (
+    <I18nProvider
+      language={languagePreference}
+      onLanguageChange={handleLanguageChange}
+    >
+      <AppContent
+        client={client}
+        manager={manager}
+        languagePreference={languagePreference}
+        onLanguagePreferenceChange={handleLanguageChange}
+      />
+    </I18nProvider>
+  );
+}
+
+function AppContent({
+  client,
+  manager,
+  languagePreference,
+  onLanguagePreferenceChange,
+}: AppProps & {
+  languagePreference: Language;
+  onLanguagePreferenceChange: (language: Language) => void;
+}) {
+  const { language, t } = useI18n();
   const queryClient = useQueryClient();
   const store = client.store;
   const hostId = client.hostId;
@@ -691,14 +731,14 @@ export function App({ client, manager }: AppProps) {
         continue;
       }
       hints[threadId] = {
-        reason: turnErrorReason(latest),
+        reason: turnErrorReason(latest, t),
         code: latest.error_code ?? null,
         ordinal: latest.ordinal,
         finishedAt: latest.finished_at ?? null,
       };
     }
     return hints;
-  }, [turnsByThread]);
+  }, [turnsByThread, language]);
   /** Chosen project ids; an empty list keeps every project in view. */
   const [filterProjectIds, setFilterProjectIds] = useState<string[]>([]);
   const archivedRows = useMemo(
@@ -781,8 +821,9 @@ export function App({ client, manager }: AppProps) {
         pending: manager ? manager.pendingApprovals() : [],
         hosts: manager ? manager.hosts() : [],
         threads,
+        t,
       }),
-    [manager, hostVersion, threads],
+    [manager, hostVersion, threads, t, language],
   );
   useApprovalPopover({ manager, entries: approvalPopoverRows });
 
@@ -855,7 +896,7 @@ export function App({ client, manager }: AppProps) {
     }
     const controls = Array.from(
       container.querySelectorAll<HTMLButtonElement>(
-        'button[aria-label="Back"], button[aria-label="Forward"]',
+        `button[aria-label="Back"], button[aria-label="${t("Back")}"], button[aria-label="Forward"], button[aria-label="${t("Forward")}"]`,
       ),
     );
     for (const control of controls) {
@@ -866,7 +907,7 @@ export function App({ client, manager }: AppProps) {
         control.hidden = false;
       }
     };
-  }, [toolPage]);
+  }, [toolPage, t]);
 
   /** Expands a project group so a target conversation becomes visible. */
   const revealProject = (projectId: string) => {
@@ -1952,7 +1993,7 @@ export function App({ client, manager }: AppProps) {
       device_name: "browser",
     });
     if (!response.token_id) {
-      throw new Error("pairing response did not include a token id");
+      throw new Error(t("pairing response did not include a token id"));
     }
     // The session cookie is HttpOnly; reconnecting is what authenticates the
     // WebSocket, and the project query then hydrates the host descriptor.
@@ -2175,7 +2216,7 @@ export function App({ client, manager }: AppProps) {
         const threadId = selectedThread?.thread_id ?? "";
         const uploaded = await client.http.uploadAttachment?.(threadId, file);
         if (!uploaded) {
-          throw new Error("attachment upload is unavailable");
+          throw new Error(t("attachment upload is unavailable"));
         }
         // The persisted row is committed on the thread stream, which a client
         // without a live subscription would not see; caching it here keeps the
@@ -2187,12 +2228,12 @@ export function App({ client, manager }: AppProps) {
   const getAttachment = client.http.getAttachment
     ? (attachmentId: string) =>
         client.http.getAttachment?.(attachmentId) ??
-        Promise.reject(new Error("attachment download is unavailable"))
+        Promise.reject(new Error(t("attachment download is unavailable")))
     : undefined;
   const getWorkspaceFile = client.http.getWorkspaceFile
     ? (workspaceId: string, path: string) =>
         client.http.getWorkspaceFile?.(workspaceId, path) ??
-        Promise.reject(new Error("workspace file read is unavailable"))
+        Promise.reject(new Error(t("workspace file read is unavailable")))
     : undefined;
 
   // The slash menu asks for the selected agent's catalog whenever it opens;
@@ -2248,7 +2289,7 @@ export function App({ client, manager }: AppProps) {
   const projectsHeading = (
     <div className="flex shrink-0 items-center gap-1">
       <h2 className="min-w-0 flex-1 truncate px-2 text-[0.65rem] font-semibold tracking-widest text-muted-foreground uppercase">
-        Projects
+        {t("Projects")}
       </h2>
       <SidebarProjectFilter
         projects={knownProjects}
@@ -2256,7 +2297,7 @@ export function App({ client, manager }: AppProps) {
         showNoProject={threads.some(
           (thread) => thread.project_id === NO_PROJECT_ID,
         )}
-        noProjectLabel={noProjectProject?.name ?? "No Project"}
+        noProjectLabel={noProjectProject?.name ?? t("No Project")}
         onSelectionChange={setFilterProjectIds}
         onAddProject={() => setNewProjectOpen(true)}
         onCreateThread={(projectId) =>
@@ -2274,8 +2315,8 @@ export function App({ client, manager }: AppProps) {
       />
       <button
         type="button"
-        aria-label="Add project"
-        title="Add project"
+        aria-label={t("Add project")}
+        title={t("Add project")}
         onClick={() => setNewProjectOpen(true)}
         className="inline-flex size-7 shrink-0 items-center justify-center rounded-sm text-muted-foreground transition-colors hover:bg-surface-muted hover:text-foreground focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-focus"
       >
@@ -2286,7 +2327,7 @@ export function App({ client, manager }: AppProps) {
 
   const sidebarBody = (
     <aside
-      aria-label="Projects"
+      aria-label={t("Projects")}
       className="flex h-full min-h-0 flex-col overflow-hidden bg-surface"
     >
       <div className="flex items-center justify-end border-b border-border px-3 py-1 min-[901px]:hidden">
@@ -2296,7 +2337,7 @@ export function App({ client, manager }: AppProps) {
           className="px-1.5"
           onClick={() => setSidebarCollapsed(true)}
         >
-          Hide sidebar
+          {t("Hide sidebar")}
         </Button>
       </div>
       <div className="relative shrink-0" ref={hostSwitcherRef}>
@@ -2322,12 +2363,12 @@ export function App({ client, manager }: AppProps) {
         <Button
           size="sm"
           variant="secondary"
-          title="New thread"
+          title={t("New thread")}
           onClick={openNewThreadPicker}
           className="w-full shrink-0 justify-start gap-1.5"
         >
           <SquarePen aria-hidden="true" className="size-3.5 shrink-0" />
-          New Thread
+          {t("New Thread")}
         </Button>
       </div>
       <div className="flex min-h-0 flex-1 flex-col">
@@ -2435,7 +2476,7 @@ export function App({ client, manager }: AppProps) {
   const headerProjectId = selectedThread?.project_id ?? newThreadProjectTarget;
   const headerProjectName = headerProjectId
     ? headerProjectId === NO_PROJECT_ID
-      ? (noProjectProject?.name ?? "No Project")
+      ? (noProjectProject?.name ?? t("No Project"))
       : knownProjects.find((project) => project.project_id === headerProjectId)
           ?.name
     : undefined;
@@ -2599,7 +2640,7 @@ export function App({ client, manager }: AppProps) {
       />
     ) : (
       <section
-        aria-label="Workspace"
+        aria-label={t("Workspace")}
         className="flex h-full min-h-0 min-w-0 flex-1 flex-col"
       />
     ));
@@ -2744,7 +2785,7 @@ export function App({ client, manager }: AppProps) {
                     ? (workspaceId, path) =>
                         client.http.getWorkspaceFile?.(workspaceId, path) ??
                         Promise.reject(
-                          new Error("Workspace file read unavailable"),
+                          new Error(t("Workspace file read unavailable")),
                         )
                     : undefined
                 }
@@ -2775,6 +2816,7 @@ export function App({ client, manager }: AppProps) {
       hostId: row.hostId,
       displayName: row.displayName,
     })),
+    t,
     handlers: {
       new_thread: () => void newThread("auto"),
       add_project: () => void openNewProject(),
@@ -2824,7 +2866,7 @@ export function App({ client, manager }: AppProps) {
         >
           <button
             type="button"
-            aria-label="Show sidebar"
+            aria-label={t("Show sidebar")}
             onClick={() => setSidebarCollapsed(false)}
             className="flex size-6 items-center justify-center rounded-sm transition-colors hover:bg-surface-muted hover:text-foreground focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-focus"
           >
@@ -2843,7 +2885,7 @@ export function App({ client, manager }: AppProps) {
             variant="ghost"
             onClick={() => setCommandError(null)}
           >
-            Dismiss
+            {t("Dismiss")}
           </Button>
         </div>
       ) : null}
@@ -2919,7 +2961,7 @@ export function App({ client, manager }: AppProps) {
                 {sidebarBody}
               </Panel>
               <Separator
-                aria-label="Resize sidebar"
+                aria-label={t("Resize sidebar")}
                 data-sidebar-resize="true"
                 disableDoubleClick
                 onDoubleClick={resetSidebarWidth}
@@ -2967,10 +3009,13 @@ export function App({ client, manager }: AppProps) {
             cancelProjectDelete();
           }
         }}
-        title="Delete project"
+        title={t("Delete project")}
         description={
           pendingProjectDelete
-            ? `Remove ${pendingProjectDelete.name} from Braid? Its threads and checkpoints are deleted; files on disk stay.`
+            ? t(
+                "Remove {name} from Braid? Its threads and checkpoints are deleted; files on disk stay.",
+                { name: pendingProjectDelete.name },
+              )
             : undefined
         }
       >
@@ -2980,14 +3025,14 @@ export function App({ client, manager }: AppProps) {
             variant="secondary"
             onClick={() => cancelProjectDelete()}
           >
-            Cancel
+            {t("Cancel")}
           </Button>
           <Button
             size="sm"
             variant="danger"
             onClick={() => void confirmProjectDelete()}
           >
-            Delete project
+            {t("Delete project")}
           </Button>
         </div>
       </Dialog>
@@ -3005,7 +3050,7 @@ export function App({ client, manager }: AppProps) {
         loadedThreads={knownThreadRows}
         projectIds={filterProjectIds.length > 0 ? filterProjectIds : undefined}
         projects={knownProjects}
-        noProjectLabel={noProjectProject?.name ?? "No Project"}
+        noProjectLabel={noProjectProject?.name ?? t("No Project")}
         onSelect={openSearchResult}
       />
       {settingsOpen ? (
@@ -3057,6 +3102,8 @@ export function App({ client, manager }: AppProps) {
             onToggleAutoWorktree={toggleAutoWorktree}
             themePreference={theme.preference}
             onThemePreferenceChange={theme.setPreference}
+            languagePreference={languagePreference}
+            onLanguagePreferenceChange={onLanguagePreferenceChange}
             newThreadShortcut={
               preferences.shortcuts?.newThread ?? DEFAULT_NEW_THREAD_SHORTCUT
             }

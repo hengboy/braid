@@ -1,5 +1,6 @@
 import { Brain, ChevronRight } from "lucide-react";
 import { useState } from "react";
+import { useT } from "@/lib/i18n";
 import { cn } from "@/lib/utils";
 import { MarkdownText } from "./markdown-text";
 import { formatMessageTime } from "./message-bubble";
@@ -41,9 +42,10 @@ export function ThoughtRow({
    */
   variant?: "timeline" | "nested";
 }) {
+  const t = useT();
   const [open, setOpen] = useState(defaultExpanded);
   const preview = flattenThoughtPreview(reasoning);
-  const label = live ? "Thinking" : "Thought";
+  const label = live ? t("Thinking") : t("Thought");
   const collapsedText = preview || label;
   const timeLabel = formatMessageTime(timestamp);
   const isTimeline = variant === "timeline";
@@ -58,7 +60,7 @@ export function ThoughtRow({
       className="group/thought min-w-0 px-0.5 py-0.5"
     >
       <summary
-        aria-label={open ? "Hide full reasoning" : "Show full reasoning"}
+        aria-label={open ? t("Hide full reasoning") : t("Show full reasoning")}
         className="flex min-h-6 w-full cursor-pointer list-none items-center gap-1.5 rounded-md py-0.5 text-left text-sm leading-relaxed text-muted-foreground select-none transition-colors hover:text-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-focus/70 [&::-webkit-details-marker]:hidden"
       >
         <span className="flex w-6 shrink-0 items-center justify-center">
@@ -106,7 +108,7 @@ export function ThoughtRow({
             )}
           </>
         )}
-        {live ? <span className="sr-only">Live</span> : null}
+        {live ? <span className="sr-only">{t("Live")}</span> : null}
         <span className="flex shrink-0 items-center gap-2 pl-2">
           {timeLabel ? (
             <time className="text-xs tabular-nums whitespace-nowrap text-muted-foreground/70 opacity-0 transition-opacity duration-150 group-hover/thought:opacity-100 group-focus-within/thought:opacity-100">

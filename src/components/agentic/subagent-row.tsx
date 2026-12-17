@@ -1,4 +1,5 @@
 import type { SubagentSummary } from "@braid/protocol-ts";
+import { type Translate, translate, useT } from "@/lib/i18n";
 import { cn } from "@/lib/utils";
 import type { BadgeTone } from "../ui/badge";
 import { RunningActivity } from "./running-activity";
@@ -43,6 +44,7 @@ export function formatElapsed(
   startedAt: number,
   finishedAt?: number | null,
   now = Date.now(),
+  t: Translate = (source, vars) => translate("en", source, vars),
 ): string {
   const start = Number.isFinite(startedAt) ? startedAt : now;
   const end = Number.isFinite(finishedAt ?? Number.NaN)
@@ -50,27 +52,28 @@ export function formatElapsed(
     : now;
   const seconds = Math.max(0, Math.round((end - start) / 1000));
   if (seconds < 60) {
-    return `${seconds}s`;
+    return t("{seconds}s", { seconds });
   }
   const minutes = Math.floor(seconds / 60);
   const remainder = seconds % 60;
   if (minutes < 60) {
-    return `${minutes}m ${remainder}s`;
+    return t("{minutes}m {seconds}s", { minutes, seconds: remainder });
   }
   const hours = Math.floor(minutes / 60);
-  return `${hours}h ${minutes % 60}m`;
+  return t("{hours}h {minutes}m", { hours, minutes: minutes % 60 });
 }
 
 /** One status marker shared by the child view and the session context card. */
 export function SubagentStatusDot({ run }: { run: SubagentSummary }) {
+  const t = useT();
   const status = statusOf(run);
   if (run.status === "running") {
     return (
       <span
         data-subagent-status
         role="img"
-        aria-label={status.label}
-        title={status.label}
+        aria-label={t(status.label)}
+        title={t(status.label)}
         className="inline-flex shrink-0 items-center"
       >
         <RunningActivity />
@@ -81,8 +84,8 @@ export function SubagentStatusDot({ run }: { run: SubagentSummary }) {
     <span
       data-subagent-status
       role="img"
-      aria-label={status.label}
-      title={status.label}
+      aria-label={t(status.label)}
+      title={t(status.label)}
       className={cn("inline-block size-2 shrink-0 rounded-full", status.dot)}
     />
   );

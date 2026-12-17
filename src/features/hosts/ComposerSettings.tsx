@@ -7,6 +7,7 @@ import { Plus, X } from "lucide-react";
 import { useState } from "react";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
+import { useT } from "@/lib/i18n";
 import { cn } from "@/lib/utils";
 import {
   PERMISSION_MODE_OPTIONS,
@@ -44,6 +45,7 @@ export function ComposerSettingsPanel({
   favoriteModels,
   onToggleFavoriteModel,
 }: ComposerSettingsPanelProps) {
+  const t = useT();
   const [selectedAddIndex, setSelectedAddIndex] = useState(0);
   const providers = availableProviders ?? [];
   const favorites = favoriteModels ?? [];
@@ -56,11 +58,11 @@ export function ComposerSettingsPanel({
     return (
       <section className="flex flex-col gap-2">
         <h3 className="text-xs font-semibold tracking-wide text-foreground uppercase">
-          New draft defaults
+          {t("New draft defaults")}
         </h3>
         <div className="rounded-md border border-border bg-surface p-3">
           <p className="text-xs text-muted-foreground">
-            No models are available on this host.
+            {t("No models are available on this host.")}
           </p>
         </div>
       </section>
@@ -175,11 +177,12 @@ export function ComposerSettingsPanel({
     <div className="flex flex-col gap-4">
       <section className="flex flex-col gap-2">
         <h3 className="text-xs font-semibold tracking-wide text-foreground uppercase">
-          New draft defaults
+          {t("New draft defaults")}
         </h3>
         <p className="text-xs text-muted-foreground">
-          The starting posture for every new draft on this host. You can still
-          change it per thread.
+          {t(
+            "The starting posture for every new draft on this host. You can still change it per thread.",
+          )}
         </p>
         <div className="flex flex-col gap-3 rounded-md border border-border bg-surface p-3">
           <div className="grid grid-cols-3 gap-2">
@@ -188,7 +191,7 @@ export function ComposerSettingsPanel({
                 htmlFor="settings-composer-provider"
                 className="text-xs font-medium text-muted-foreground"
               >
-                Provider
+                {t("Provider")}
               </label>
               <select
                 id="settings-composer-provider"
@@ -212,7 +215,7 @@ export function ComposerSettingsPanel({
                 htmlFor="settings-composer-model"
                 className="text-xs font-medium text-muted-foreground"
               >
-                Model
+                {t("Model")}
               </label>
               <select
                 id="settings-composer-model"
@@ -233,7 +236,7 @@ export function ComposerSettingsPanel({
                 htmlFor="settings-composer-effort"
                 className="text-xs font-medium text-muted-foreground"
               >
-                Reasoning effort
+                {t("Reasoning effort")}
               </label>
               <select
                 id="settings-composer-effort"
@@ -242,7 +245,7 @@ export function ComposerSettingsPanel({
                 disabled={!editable || !reasoningSupported}
                 onChange={(event) => handleEffortChange(event.target.value)}
               >
-                <option value="">Model default</option>
+                <option value="">{t("Model default")}</option>
                 {reasoningSupported
                   ? (currentModel?.reasoning_efforts ?? []).map((effort) => (
                       <option key={effort} value={effort}>
@@ -255,11 +258,11 @@ export function ComposerSettingsPanel({
           </div>
           <div className="flex flex-col gap-1.5">
             <span className="text-xs font-medium text-muted-foreground">
-              Default permission mode
+              {t("Default permission mode")}
             </span>
             <div
               role="radiogroup"
-              aria-label="Default permission mode"
+              aria-label={t("Default permission mode")}
               className="grid grid-cols-2 gap-2"
             >
               {permissionOptions.map((option) => {
@@ -280,7 +283,7 @@ export function ComposerSettingsPanel({
                       type="radio"
                       name="settings-composer-permission"
                       value={option.value}
-                      aria-label={option.label}
+                      aria-label={t(option.label)}
                       checked={selected}
                       disabled={!editable}
                       onChange={() =>
@@ -300,10 +303,10 @@ export function ComposerSettingsPanel({
                     />
                     <span className="flex min-w-0 flex-col gap-0.5">
                       <span className="text-xs font-medium text-foreground">
-                        {option.label}
+                        {t(option.label)}
                       </span>
                       <span className="text-[0.65rem] text-muted-foreground">
-                        {option.description}
+                        {t(option.description)}
                       </span>
                     </span>
                   </label>
@@ -314,34 +317,39 @@ export function ComposerSettingsPanel({
           {resolved.permissionMode === "full_access" ? (
             <div className="rounded-md border border-warning/30 bg-warning-surface px-2.5 py-2 text-xs text-warning">
               <p className="font-medium">
-                Full Access skips all permission checks.
+                {t("Full Access skips all permission checks.")}
               </p>
               <p className="mt-0.5">
-                Every new draft will start in this mode; change it before
-                sending if you do not mean it.
+                {t(
+                  "Every new draft will start in this mode; change it before sending if you do not mean it.",
+                )}
               </p>
             </div>
           ) : null}
           <p className="text-[0.65rem] text-muted-foreground">
-            New drafts start in this mode. You can change it per thread before
-            sending.
+            {t(
+              "New drafts start in this mode. You can change it per thread before sending.",
+            )}
           </p>
         </div>
       </section>
       <section className="flex flex-col gap-2">
         <div className="flex items-center justify-between gap-2">
           <h3 className="text-xs font-semibold tracking-wide text-foreground uppercase">
-            Favorite models
+            {t("Favorite models")}
           </h3>
-          <Badge tone="neutral">{favorites.length} pinned</Badge>
+          <Badge tone="neutral">
+            {t("{count} pinned", { count: favorites.length })}
+          </Badge>
         </div>
         <p className="text-xs text-muted-foreground">
-          Shown first in the composer model picker on this host.
+          {t("Shown first in the composer model picker on this host.")}
         </p>
         {resolvedFavorites.length === 0 ? (
           <p className="text-xs text-muted-foreground">
-            No favorite models yet. Pick one below to pin it in the composer
-            model picker.
+            {t(
+              "No favorite models yet. Pick one below to pin it in the composer model picker.",
+            )}
           </p>
         ) : (
           <ul className="flex flex-col gap-2">
@@ -368,8 +376,10 @@ export function ComposerSettingsPanel({
                     size="sm"
                     variant="ghost"
                     className="h-7 w-7 shrink-0 px-0"
-                    aria-label={`Remove ${model.display_name} from favorites`}
-                    title="Remove favorite"
+                    aria-label={t("Remove {name} from favorites", {
+                      name: model.display_name,
+                    })}
+                    title={t("Remove favorite")}
                     disabled={onToggleFavoriteModel === undefined}
                     onClick={() =>
                       onToggleFavoriteModel?.(
@@ -388,7 +398,7 @@ export function ComposerSettingsPanel({
         <div className="flex flex-col gap-1.5">
           <div className="flex items-center gap-2">
             <select
-              aria-label="Add favorite model"
+              aria-label={t("Add favorite model")}
               className={SELECT_CLASS}
               value={addablePairs.length > 0 ? String(addIndex) : ""}
               disabled={addablePairs.length === 0}
@@ -420,12 +430,12 @@ export function ComposerSettingsPanel({
               }}
             >
               <Plus aria-hidden="true" className="size-3.5" />
-              Add favorite
+              {t("Add favorite")}
             </Button>
           </div>
           {addablePairs.length === 0 ? (
             <p className="text-xs text-muted-foreground">
-              All available models are already in your favorites.
+              {t("All available models are already in your favorites.")}
             </p>
           ) : null}
         </div>

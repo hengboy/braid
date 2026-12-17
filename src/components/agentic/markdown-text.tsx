@@ -24,6 +24,7 @@ import {
 import type { Components } from "react-markdown";
 import Markdown from "react-markdown";
 import remarkGfm from "remark-gfm";
+import { useT } from "../../lib/i18n";
 import { cn } from "../../lib/utils";
 import { CommitFileListCard } from "./changed-files-summary";
 import { CodeBlock } from "./code-block";
@@ -239,6 +240,7 @@ function textOf(node: unknown): string {
  * active source is ever created.
  */
 function MarkdownImage({ src, alt }: { src?: string; alt?: string }) {
+  const t = useT();
   const [open, setOpen] = useState(false);
   const safe = typeof src === "string" && REMOTE_IMAGE.test(src) ? src : null;
   if (!safe) {
@@ -249,7 +251,9 @@ function MarkdownImage({ src, alt }: { src?: string; alt?: string }) {
     <>
       <button
         type="button"
-        aria-label={`Open image: ${label || "image"}`}
+        aria-label={t("Open image: {name}", {
+          name: label || t("image"),
+        })}
         className="my-1 block max-w-full cursor-zoom-in"
         onClick={() => setOpen(true)}
       >
@@ -423,6 +427,7 @@ function parseGitHubAlert(children: ReactNode): {
 }
 
 function MarkdownBlockquote({ children }: { children?: ReactNode }) {
+  const t = useT();
   const alert = parseGitHubAlert(children);
   if (alert) {
     const meta = GITHUB_ALERT_META[alert.kind];
@@ -443,7 +448,7 @@ function MarkdownBlockquote({ children }: { children?: ReactNode }) {
           )}
         >
           <Icon className="size-3.5 shrink-0" aria-hidden="true" />
-          <span>{meta.label}</span>
+          <span>{t(meta.label)}</span>
         </div>
         <div className="text-foreground/85">{alert.body}</div>
       </blockquote>
@@ -500,6 +505,7 @@ function FilePill({
   target: PillTarget;
   handlers: PillHandlers;
 }) {
+  const t = useT();
   const label = pillLabel(target.path);
   if (target.kind === "diff") {
     const openDiff = handlers.onOpenDiff;
@@ -510,7 +516,7 @@ function FilePill({
       <button
         type="button"
         title={target.path}
-        aria-label={`Open review diff for ${target.path}`}
+        aria-label={t("Open review diff for {path}", { path: target.path })}
         className={PILL_CLASS}
         onClick={() => openDiff(target.path)}
       >
@@ -530,7 +536,7 @@ function FilePill({
     <button
       type="button"
       title={target.path}
-      aria-label={`Open ${target.path} in a tab`}
+      aria-label={t("Open {path} in a tab", { path: target.path })}
       className={PILL_CLASS}
       onClick={(event) =>
         openFile(target.path, target.line, {
@@ -699,17 +705,22 @@ function ChangedFilesBlock({
   components: Components;
   onOpenDiff?: (path?: string | null) => void;
 }) {
+  const t = useT();
   return (
     <div className="my-2.5 rounded-lg border border-border/60 bg-surface/65 px-3 py-2">
       <div className="mb-1.5 flex items-center justify-between gap-2 text-xs font-medium text-muted-foreground">
-        <span>{`Changed files · ${segment.paths.length} files`}</span>
+        <span>
+          {t("Changed files · {count} files", {
+            count: segment.paths.length,
+          })}
+        </span>
         {onOpenDiff ? (
           <button
             type="button"
             className="rounded-md px-1.5 py-0.5 text-2xs text-accent transition-colors hover:bg-accent/10 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-focus/70"
             onClick={() => onOpenDiff()}
           >
-            Open full diff
+            {t("Open full diff")}
           </button>
         ) : null}
       </div>
@@ -753,6 +764,7 @@ function CompletionReportBlock({
   onOpenDiff?: (path?: string | null) => void;
   onFocusChangedFiles?: () => void;
 }) {
+  const t = useT();
   const [evidenceOpen, setEvidenceOpen] = useState(false);
   const signals = useMemo(
     () => extractVerificationSignals(report.evidence),
@@ -777,7 +789,7 @@ function CompletionReportBlock({
           <div className="flex flex-wrap items-center gap-2">
             <span className="inline-flex shrink-0 items-center gap-1.5 rounded-md border border-success/40 bg-success-surface px-2 py-0.5 text-xs font-semibold text-success">
               <Check aria-hidden="true" className="size-3" />
-              <span>Done</span>
+              <span>{t("Done")}</span>
             </span>
             {commitSha ? (
               <span className="inline-flex items-center gap-1 rounded-md border border-border bg-surface-muted px-1.5 py-0.5 font-mono text-3xs text-muted-foreground">
@@ -798,13 +810,19 @@ function CompletionReportBlock({
                 type="button"
                 onClick={onFocusChangedFiles}
                 disabled={!onFocusChangedFiles}
-                title="Filter the changed files by subagent"
+                title={t("Filter the changed files by subagent")}
                 className="inline-flex items-center gap-1 rounded transition-colors enabled:hover:text-foreground disabled:cursor-default"
               >
                 <GitFork aria-hidden="true" className="size-3" />
-                {meta.subagentCount} subagent
-                {meta.subagentCount === 1 ? "" : "s"} (
-                {meta.editedSubagentCount ?? 0} edited)
+                {meta.subagentCount === 1
+                  ? t("{count} subagent ({edited} edited)", {
+                      count: meta.subagentCount,
+                      edited: meta.editedSubagentCount ?? 0,
+                    })
+                  : t("{count} subagents ({edited} edited)", {
+                      count: meta.subagentCount,
+                      edited: meta.editedSubagentCount ?? 0,
+                    })}
               </button>
             ) : null}
             {meta?.changedFileCount ? (
@@ -815,8 +833,9 @@ function CompletionReportBlock({
                 className="inline-flex items-center gap-1 rounded transition-colors enabled:hover:text-foreground disabled:cursor-default"
               >
                 <FileDiff aria-hidden="true" className="size-3" />
-                {meta.changedFileCount} file
-                {meta.changedFileCount === 1 ? "" : "s"}
+                {meta.changedFileCount === 1
+                  ? t("{count} file", { count: meta.changedFileCount })
+                  : t("{count} files", { count: meta.changedFileCount })}
               </button>
             ) : null}
             {meta?.finishedLabel ? (
@@ -834,7 +853,7 @@ function CompletionReportBlock({
       {report.summary ? (
         <section className="border-b border-border/60 px-3.5 py-2.5">
           <p className="mb-1.5 text-3xs font-semibold tracking-[0.06em] text-muted-foreground uppercase">
-            Summary
+            {t("Summary")}
           </p>
           <MarkdownText
             text={report.summary}
@@ -853,7 +872,7 @@ function CompletionReportBlock({
                 className="size-3.5 shrink-0 text-success"
               />
               <span className="font-medium text-foreground/85">
-                No blocking open items
+                {t("No blocking open items")}
               </span>
               <span className="min-w-0 truncate">· {openItems[0]}</span>
             </div>
@@ -862,13 +881,13 @@ function CompletionReportBlock({
               <div className="mb-1.5 flex items-center justify-between gap-2">
                 <span className="inline-flex items-center gap-1.5 text-xs font-semibold text-warning">
                   <AlertCircle aria-hidden="true" className="size-3.5" />
-                  <span>Open items</span>
+                  <span>{t("Open items")}</span>
                   <span className="rounded-full bg-warning/15 px-1.5 font-mono text-3xs">
                     {openItems.length}
                   </span>
                 </span>
                 <span className="text-3xs text-muted-foreground">
-                  Follow-ups / notes
+                  {t("Follow-ups / notes")}
                 </span>
               </div>
               <ol className="flex flex-col gap-1">
@@ -927,8 +946,13 @@ function CompletionReportBlock({
                 )}
               />
               <span>
-                Verification details ({report.evidenceCount}{" "}
-                {report.evidenceCount === 1 ? "item" : "items"})
+                {report.evidenceCount === 1
+                  ? t("Verification details ({count} item)", {
+                      count: report.evidenceCount,
+                    })
+                  : t("Verification details ({count} items)", {
+                      count: report.evidenceCount,
+                    })}
               </span>
             </button>
           </div>
@@ -1302,6 +1326,7 @@ function OversizedMarkdown({
   onOpenFile?: OpenFileHandler;
   onOpenDiff?: (path?: string | null) => void;
 }) {
+  const t = useT();
   const [formatted, setFormatted] = useState(false);
   if (formatted) {
     return (
@@ -1331,7 +1356,9 @@ function OversizedMarkdown({
         className="self-start text-xs text-muted-foreground underline underline-offset-2 transition-colors hover:text-foreground"
         onClick={() => setFormatted(true)}
       >
-        Render formatted Markdown ({Math.round(text.length / 1024)} KB)
+        {t("Render formatted Markdown ({size} KB)", {
+          size: Math.round(text.length / 1024),
+        })}
       </button>
     </div>
   );

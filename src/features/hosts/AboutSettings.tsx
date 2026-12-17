@@ -2,6 +2,7 @@ import type { HostDescriptor, HostKind } from "@braid/protocol-ts";
 import { FileText } from "lucide-react";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
+import { type Translate, useT } from "@/lib/i18n";
 import { DesktopUpdateCard } from "./DesktopUpdate";
 
 export type AboutSettingsPanelProps = {
@@ -11,12 +12,12 @@ export type AboutSettingsPanelProps = {
   onExport: () => void;
 };
 
-function hostKindLabel(kind: HostKind): string {
+function hostKindLabel(kind: HostKind, t: Translate): string {
   switch (kind) {
     case "local_embedded":
-      return "local embedded";
+      return t("local embedded");
     case "remote_headless":
-      return "remote headless";
+      return t("remote headless");
     default:
       return kind;
   }
@@ -32,6 +33,7 @@ export function AboutSettingsPanel({
   exportError,
   onExport,
 }: AboutSettingsPanelProps) {
+  const t = useT();
   const version = descriptor?.server_version;
   const kind = descriptor?.kind;
   return (
@@ -39,11 +41,11 @@ export function AboutSettingsPanel({
       <section className="flex flex-col gap-2">
         <div className="flex items-center justify-between gap-2">
           <h3 className="text-xs font-semibold tracking-wide text-foreground uppercase">
-            About Braid
+            {t("About Braid")}
           </h3>
           {descriptor ? (
             <Badge tone="neutral">
-              {descriptor.kind === "local_embedded" ? "Local" : "Remote"}
+              {descriptor.kind === "local_embedded" ? t("Local") : t("Remote")}
             </Badge>
           ) : null}
         </div>
@@ -61,35 +63,37 @@ export function AboutSettingsPanel({
               </span>
               <span className="truncate text-xs text-muted-foreground">
                 {kind
-                  ? `${hostKindLabel(kind)} host`
-                  : "Host details unavailable"}
+                  ? t("{kind} host", { kind: hostKindLabel(kind, t) })
+                  : t("Host details unavailable")}
               </span>
             </div>
           </div>
           <dl className="grid grid-cols-[7rem_minmax(0,1fr)] gap-x-4 gap-y-2 border-t border-border pt-3 text-xs">
-            <dt className="text-muted-foreground">Host</dt>
+            <dt className="text-muted-foreground">{t("Host")}</dt>
             <dd className="min-w-0 text-foreground">
-              {descriptor?.display_name ?? "Unavailable"}
+              {descriptor?.display_name ?? t("Unavailable")}
             </dd>
-            <dt className="text-muted-foreground">Host ID</dt>
+            <dt className="text-muted-foreground">{t("Host ID")}</dt>
             <dd className="min-w-0 font-mono break-all text-foreground">
-              {descriptor?.host_id ?? "Unavailable"}
+              {descriptor?.host_id ?? t("Unavailable")}
             </dd>
-            <dt className="text-muted-foreground">Host version</dt>
-            <dd className="text-foreground">{version ?? "Unavailable"}</dd>
-            <dt className="text-muted-foreground">Protocol</dt>
+            <dt className="text-muted-foreground">{t("Host version")}</dt>
+            <dd className="text-foreground">{version ?? t("Unavailable")}</dd>
+            <dt className="text-muted-foreground">{t("Protocol")}</dt>
             <dd className="text-foreground">
-              {descriptor ? String(descriptor.protocol_version) : "Unavailable"}
+              {descriptor
+                ? String(descriptor.protocol_version)
+                : t("Unavailable")}
             </dd>
-            <dt className="text-muted-foreground">Environment</dt>
+            <dt className="text-muted-foreground">{t("Environment")}</dt>
             <dd className="text-foreground">
               {descriptor
                 ? `${descriptor.os} · ${descriptor.arch}`
-                : "Unavailable"}
+                : t("Unavailable")}
             </dd>
-            <dt className="text-muted-foreground">Host kind</dt>
+            <dt className="text-muted-foreground">{t("Host kind")}</dt>
             <dd className="text-foreground">
-              {kind ? hostKindLabel(kind) : "Unavailable"}
+              {kind ? hostKindLabel(kind, t) : t("Unavailable")}
             </dd>
           </dl>
         </div>
@@ -97,7 +101,7 @@ export function AboutSettingsPanel({
       <DesktopUpdateCard />
       <section className="flex flex-col gap-2">
         <h3 className="text-xs font-semibold tracking-wide text-foreground uppercase">
-          Support bundle
+          {t("Support bundle")}
         </h3>
         <div className="flex flex-col gap-3 rounded-md border border-border bg-surface p-3">
           <div className="flex items-start gap-3">
@@ -107,11 +111,12 @@ export function AboutSettingsPanel({
             />
             <div className="flex min-w-0 flex-col gap-0.5">
               <span className="text-sm font-medium text-foreground">
-                Diagnostics bundle
+                {t("Diagnostics bundle")}
               </span>
               <span className="text-xs text-muted-foreground">
-                Redacted host configuration, recent logs and runtime counters.
-                Nothing from project files is included.
+                {t(
+                  "Redacted host configuration, recent logs and runtime counters. Nothing from project files is included.",
+                )}
               </span>
             </div>
           </div>
@@ -127,10 +132,10 @@ export function AboutSettingsPanel({
               disabled={exporting}
               onClick={onExport}
             >
-              {exporting ? "Exporting…" : "Export diagnostics"}
+              {exporting ? t("Exporting…") : t("Export diagnostics")}
             </Button>
             <span className="text-[0.65rem] text-muted-foreground">
-              Saved to Downloads. No credentials are included.
+              {t("Saved to Downloads. No credentials are included.")}
             </span>
           </div>
         </div>

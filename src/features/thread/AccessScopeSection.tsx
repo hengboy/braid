@@ -6,6 +6,7 @@ import type {
 import { Shield } from "lucide-react";
 import { useState } from "react";
 import { Badge } from "@/components/ui/badge";
+import { useT } from "@/lib/i18n";
 import { cn } from "@/lib/utils";
 import { shortenHome } from "./authorized-paths";
 
@@ -35,6 +36,7 @@ export function AccessScopeSection({
   onSetIsolationMode,
   onOpenAuthorizedPaths,
 }: AccessScopeSectionProps) {
+  const t = useT();
   const [confirmingUnrestricted, setConfirmingUnrestricted] = useState(false);
   if (!scope) {
     return null;
@@ -50,7 +52,7 @@ export function AccessScopeSection({
           className="size-3.5 shrink-0 text-muted-foreground"
         />
         <span className="text-xs font-semibold text-foreground">
-          Access Scope
+          {t("Access Scope")}
         </span>
         {onOpenAuthorizedPaths ? (
           <button
@@ -58,7 +60,7 @@ export function AccessScopeSection({
             onClick={onOpenAuthorizedPaths}
             className="ml-auto shrink-0 cursor-pointer text-[11px] font-medium text-accent hover:underline"
           >
-            Manage
+            {t("Manage")}
           </button>
         ) : null}
       </div>
@@ -66,39 +68,43 @@ export function AccessScopeSection({
       <div className="flex flex-col gap-1 rounded-lg border border-border bg-surface px-2.5 py-2">
         <div className="flex items-center justify-between gap-1 text-xs">
           <span className="truncate font-medium text-foreground">
-            Current session workspace
+            {t("Current session workspace")}
           </span>
           <Badge
             tone={unrestricted ? "danger" : "neutral"}
             className="shrink-0 px-1.5 py-0 font-mono text-[10px]"
           >
-            {unrestricted ? "Unrestricted" : "RW · inherent"}
+            {unrestricted ? t("Unrestricted") : t("RW · inherent")}
           </Badge>
         </div>
         <p className="text-[11px] text-muted-foreground">
           {unrestricted
-            ? "Full host filesystem access, including $HOME and other sessions."
-            : "Other sessions, $HOME and ~/.braid core state are blocked."}
+            ? t(
+                "Full host filesystem access, including $HOME and other sessions.",
+              )
+            : t("Other sessions, $HOME and ~/.braid core state are blocked.")}
         </p>
       </div>
 
       <div className="flex flex-col gap-1.5">
         <div className="flex items-center justify-between text-[11px] text-muted-foreground">
-          <span>{`Authorized Paths (${grants.length})`}</span>
+          <span>
+            {t("Authorized Paths ({count})", { count: grants.length })}
+          </span>
           {grants.length > 0 ? (
-            <span className="text-[10px]">Click to switch RO/RW</span>
+            <span className="text-[10px]">{t("Click to switch RO/RW")}</span>
           ) : null}
         </div>
         {grants.length === 0 ? (
           <div className="flex flex-col gap-2 rounded-lg border border-dashed border-border px-2.5 py-3 text-center text-[11px] text-muted-foreground">
-            <span>Restricted to this session workspace only.</span>
+            <span>{t("Restricted to this session workspace only.")}</span>
             {onOpenAuthorizedPaths ? (
               <button
                 type="button"
                 onClick={onOpenAuthorizedPaths}
                 className="h-7 w-full cursor-pointer rounded-md border border-border text-[11px] font-medium text-foreground hover:bg-surface-muted"
               >
-                + Add paths
+                {t("+ Add paths")}
               </button>
             ) : null}
           </div>
@@ -122,8 +128,10 @@ export function AccessScopeSection({
                       <div className="flex shrink-0 items-center gap-1">
                         <button
                           type="button"
-                          aria-label={`Toggle access mode for ${grant.canonical_path}`}
-                          title="Switch RO / RW"
+                          aria-label={t("Toggle access mode for {path}", {
+                            path: grant.canonical_path,
+                          })}
+                          title={t("Switch RO / RW")}
                           onClick={() =>
                             void onUpdatePathGrantMode?.(
                               grant.grant_id,
@@ -137,12 +145,14 @@ export function AccessScopeSection({
                               : "border border-accent/30 bg-accent/15 text-accent",
                           )}
                         >
-                          {readWrite ? "RW" : "RO"}
+                          {readWrite ? t("RW") : t("RO")}
                         </button>
                         <button
                           type="button"
-                          aria-label={`Revoke ${grant.canonical_path}`}
-                          title="Revoke access"
+                          aria-label={t("Revoke {path}", {
+                            path: grant.canonical_path,
+                          })}
+                          title={t("Revoke access")}
                           onClick={() =>
                             void onRevokePathGrant?.(grant.grant_id)
                           }
@@ -153,7 +163,7 @@ export function AccessScopeSection({
                       </div>
                     </div>
                     <span className="text-[10px] text-muted-foreground">
-                      {grant.is_directory ? "Directory" : "File"} ·{" "}
+                      {grant.is_directory ? t("Directory") : t("File")} ·{" "}
                       {grant.source.replace(/_/gu, " ")}
                     </span>
                   </li>
@@ -166,7 +176,7 @@ export function AccessScopeSection({
                 onClick={onOpenAuthorizedPaths}
                 className="h-7 w-full cursor-pointer rounded-md border border-border text-[11px] font-medium text-foreground hover:bg-surface-muted"
               >
-                + Add paths
+                {t("+ Add paths")}
               </button>
             ) : null}
           </>
@@ -176,13 +186,13 @@ export function AccessScopeSection({
       <div className="flex flex-col gap-1.5 rounded-lg border border-border bg-surface px-2.5 py-2">
         <div className="flex items-center justify-between gap-2">
           <span className="truncate text-xs font-medium text-foreground">
-            SSH Agent Access
+            {t("SSH Agent Access")}
           </span>
           <button
             type="button"
             role="switch"
             aria-checked={sshEnabled}
-            aria-label="SSH Agent Access"
+            aria-label={t("SSH Agent Access")}
             onClick={() => void onSetSshAgentAccess?.(!sshEnabled)}
             className={cn(
               "relative h-4 w-8 shrink-0 cursor-pointer rounded-full p-0.5 transition-colors",
@@ -199,11 +209,11 @@ export function AccessScopeSection({
         </div>
         <p className="text-[11px] leading-snug text-muted-foreground">
           {sshEnabled
-            ? "On: read-only ~/.ssh/config and ssh-agent signing."
-            : "Off: ~/.ssh/config and ssh-agent are unavailable."}
+            ? t("On: read-only ~/.ssh/config and ssh-agent signing.")
+            : t("Off: ~/.ssh/config and ssh-agent are unavailable.")}
         </p>
         <span className="w-fit rounded border border-success/30 bg-success-surface px-1.5 py-0 text-[10px] font-medium text-success">
-          Private keys stay blocked
+          {t("Private keys stay blocked")}
         </span>
       </div>
 
@@ -218,8 +228,10 @@ export function AccessScopeSection({
               }}
               className="flex w-full cursor-pointer items-center justify-between rounded-md px-2 py-1.5 text-[11px] font-medium text-muted-foreground transition-colors hover:bg-surface-muted hover:text-foreground"
             >
-              <span>Restore workspace isolation</span>
-              <span className="text-[10px] font-semibold text-danger">Off</span>
+              <span>{t("Restore workspace isolation")}</span>
+              <span className="text-[10px] font-semibold text-danger">
+                {t("Off")}
+              </span>
             </button>
           ) : confirmingUnrestricted ? (
             <div className="flex flex-col gap-1">
@@ -231,15 +243,15 @@ export function AccessScopeSection({
                 }}
                 className="flex w-full cursor-pointer items-center justify-between rounded-md px-2 py-1.5 text-[11px] font-medium text-muted-foreground transition-colors hover:bg-surface-muted hover:text-foreground"
               >
-                <span>Confirm disable isolation</span>
-                <span className="text-[10px] text-warning">Confirm</span>
+                <span>{t("Confirm disable isolation")}</span>
+                <span className="text-[10px] text-warning">{t("Confirm")}</span>
               </button>
               <button
                 type="button"
                 onClick={() => setConfirmingUnrestricted(false)}
                 className="flex w-full cursor-pointer items-center justify-center rounded-md px-2 py-1.5 text-[11px] font-medium text-muted-foreground transition-colors hover:bg-surface-muted hover:text-foreground"
               >
-                Cancel
+                {t("Cancel")}
               </button>
             </div>
           ) : (
@@ -248,9 +260,9 @@ export function AccessScopeSection({
               onClick={() => setConfirmingUnrestricted(true)}
               className="flex w-full cursor-pointer items-center justify-between rounded-md px-2 py-1.5 text-[11px] font-medium text-muted-foreground transition-colors hover:bg-surface-muted hover:text-foreground"
             >
-              <span>Disable isolation (escape hatch)</span>
+              <span>{t("Disable isolation (escape hatch)")}</span>
               <span className="text-[10px] text-muted-foreground">
-                Protected
+                {t("Protected")}
               </span>
             </button>
           )}

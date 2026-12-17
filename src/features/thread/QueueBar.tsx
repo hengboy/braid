@@ -19,6 +19,7 @@ import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import { Dialog } from "@/components/ui/dialog";
 import { describeError, failureOf } from "@/lib/errors";
+import { useT } from "@/lib/i18n";
 import { cn } from "@/lib/utils";
 
 export type QueueBarProps = {
@@ -84,6 +85,7 @@ export function QueueBar({
   supportsActiveSteering = true,
   runningSubagents = 0,
 }: QueueBarProps) {
+  const t = useT();
   const [editingTurnId, setEditingTurnId] = useState<string | null>(null);
   const [draft, setDraft] = useState<Draft>({ text: "", attachments: [] });
   const [uploadError, setUploadError] = useState<string | null>(null);
@@ -197,14 +199,22 @@ export function QueueBar({
     ),
   );
   const interruptAndRun = supportsActiveSteering === false;
-  const promoteLabel = interruptAndRun
-    ? "Interrupt & run now"
-    : "Promote to steer";
+  const promoteLabel = t(
+    interruptAndRun ? "Interrupt & run now" : "Promote to steer",
+  );
   const promoteTitle = interruptAndRun
     ? runningSubagents > 0
-      ? `Interrupt & run now: stops the current turn and ${runningSubagents} running ${runningSubagents === 1 ? "subagent" : "subagents"}`
-      : "Interrupt & run now: stops the current turn"
-    : "Promote to steer";
+      ? runningSubagents === 1
+        ? t(
+            "Interrupt & run now: stops the current turn and {count} running subagent",
+            { count: runningSubagents },
+          )
+        : t(
+            "Interrupt & run now: stops the current turn and {count} running subagents",
+            { count: runningSubagents },
+          )
+      : t("Interrupt & run now: stops the current turn")
+    : t("Promote to steer");
 
   const startEditing = (turn: Turn) => {
     setUploadError(null);
@@ -234,7 +244,7 @@ export function QueueBar({
   const save = async (turn: Turn) => {
     const text = draft.text.trim();
     if (!text) {
-      setSaveError("Enter a message before saving the queued turn.");
+      setSaveError(t("Enter a message before saving the queued turn."));
       return;
     }
     setSaving(true);
@@ -251,7 +261,7 @@ export function QueueBar({
           ),
         },
       });
-      const failure = failureOf(result);
+      const failure = failureOf(result, t);
       if (failure) {
         setSaveError(failure);
         return;
@@ -284,7 +294,7 @@ export function QueueBar({
         }));
       })
       .catch(() => {
-        setUploadError("Could not upload the attachment.");
+        setUploadError(t("Could not upload the attachment."));
       });
   };
 
@@ -315,7 +325,7 @@ export function QueueBar({
         thread_id: thread.thread_id,
         ordered_turn_ids: orderedIds,
       });
-      const failure = failureOf(result);
+      const failure = failureOf(result, t);
       if (failure) {
         setOptimisticOrder(null);
         setOrderError(failure);
@@ -389,13 +399,13 @@ export function QueueBar({
     <>
       <section
         ref={sectionRef}
-        aria-label="Queued turns"
+        aria-label={t("Queued turns")}
         aria-busy={syncing}
         className="mx-auto mb-1 flex w-full max-w-3xl flex-col rounded-xl border border-border/70 bg-surface-muted/40 px-2 py-1.5"
       >
         <div className="flex items-center gap-1.5 px-1 pb-1">
           <span className="text-[0.7rem] font-medium tracking-wide text-muted-foreground uppercase">
-            Queued
+            {t("Queued")}
           </span>
           <Badge tone="info">{queuedTurns.length}</Badge>
           {syncing || saved ? (
@@ -409,10 +419,10 @@ export function QueueBar({
                     aria-hidden="true"
                     className="size-3.5 animate-spin"
                   />
-                  Saving order…
+                  {t("Saving order…")}
                 </>
               ) : (
-                "Order saved"
+                t("Order saved")
               )}
             </span>
           ) : null}
@@ -421,8 +431,8 @@ export function QueueBar({
               size="sm"
               variant="ghost"
               className={cn(ROW_ACTION, "ml-auto")}
-              aria-label="Resume queue"
-              title="Resume queue"
+              aria-label={t("Resume queue")}
+              title={t("Resume queue")}
               onClick={() =>
                 onCommand({
                   method: "queue_resume",
@@ -441,11 +451,11 @@ export function QueueBar({
             className="mx-1 mb-1 flex items-center gap-2 rounded-md border border-danger/40 bg-danger/10 px-2 py-1 text-xs text-danger"
           >
             <span className="min-w-0 flex-1 truncate">
-              Order not saved: {orderError}
+              {t("Order not saved: {error}", { error: orderError })}
             </span>
             {lastAttempt ? (
               <Button size="sm" variant="outline" onClick={retryOrder}>
-                Retry
+                {t("Retry")}
               </Button>
             ) : null}
           </div>
@@ -519,7 +529,7 @@ export function QueueBar({
                 {editing ? (
                   <div className="flex flex-col gap-1.5 py-0.5">
                     <textarea
-                      aria-label="Queued message"
+                      aria-label={t("Queued message")}
                       className={cn(
                         "min-h-16 w-full resize-y rounded-lg border border-border/70 bg-surface/60 px-2.5 py-1.5 text-sm text-foreground transition-colors",
                         "hover:border-border-strong",
@@ -541,7 +551,7 @@ export function QueueBar({
                           <input
                             ref={fileInput}
                             type="file"
-                            aria-label="Attach file to queued message"
+                            aria-label={t("Attach file to queued message")}
                             className="sr-only"
                             onChange={(event) =>
                               void upload(event.target.files)
@@ -551,8 +561,8 @@ export function QueueBar({
                             size="sm"
                             variant="ghost"
                             className={ROW_ACTION}
-                            aria-label="Add attachment"
-                            title="Attach file"
+                            aria-label={t("Add attachment")}
+                            title={t("Attach file")}
                             onClick={() => fileInput.current?.click()}
                           >
                             <Paperclip
@@ -568,8 +578,8 @@ export function QueueBar({
                           variant="ghost"
                           className={ROW_ACTION}
                           disabled={saving}
-                          aria-label="Save"
-                          title="Save"
+                          aria-label={t("Save")}
+                          title={t("Save")}
                           onClick={() => void save(turn)}
                         >
                           <Check aria-hidden="true" className="size-3.5" />
@@ -578,8 +588,8 @@ export function QueueBar({
                           size="sm"
                           variant="ghost"
                           className={ROW_ACTION}
-                          aria-label="Cancel editing"
-                          title="Cancel editing"
+                          aria-label={t("Cancel editing")}
+                          title={t("Cancel editing")}
                           onClick={stopEditing}
                         >
                           <X aria-hidden="true" className="size-3.5" />
@@ -637,7 +647,7 @@ export function QueueBar({
                         setDraggingId(null);
                         setDropTarget(null);
                       }}
-                      title="Drag to reorder"
+                      title={t("Drag to reorder")}
                       aria-hidden="true"
                       className="flex shrink-0 cursor-grab items-center text-muted-foreground active:cursor-grabbing"
                     >
@@ -662,7 +672,7 @@ export function QueueBar({
                       {turn.user_message.text ? (
                         <CopyButton
                           text={turn.user_message.text}
-                          label="Copy queued message"
+                          label={t("Copy queued message")}
                           iconOnly
                           className={ROW_ACTION}
                         />
@@ -671,8 +681,8 @@ export function QueueBar({
                         size="sm"
                         variant="ghost"
                         className={ROW_ACTION}
-                        aria-label="Edit"
-                        title="Edit"
+                        aria-label={t("Edit")}
+                        title={t("Edit")}
                         onClick={() => startEditing(turn)}
                       >
                         <Pencil aria-hidden="true" className="size-3.5" />
@@ -684,8 +694,8 @@ export function QueueBar({
                             variant="ghost"
                             className={ROW_ACTION}
                             disabled={syncing}
-                            aria-label="Move up"
-                            title="Move up"
+                            aria-label={t("Move up")}
+                            title={t("Move up")}
                             onClick={() => move(index, index - 1)}
                           >
                             <ArrowUp aria-hidden="true" className="size-3.5" />
@@ -697,8 +707,8 @@ export function QueueBar({
                             variant="ghost"
                             className={ROW_ACTION}
                             disabled={syncing}
-                            aria-label="Move down"
-                            title="Move down"
+                            aria-label={t("Move down")}
+                            title={t("Move down")}
                             onClick={() => move(index, index + 1)}
                           >
                             <ArrowDown
@@ -731,8 +741,8 @@ export function QueueBar({
                         size="sm"
                         variant="ghost"
                         className={cn(ROW_ACTION, "hover:text-danger")}
-                        aria-label="Delete"
-                        title="Delete queued message"
+                        aria-label={t("Delete")}
+                        title={t("Delete queued message")}
                         onClick={() => setDeleteTurnId(turn.turn_id)}
                       >
                         <Trash2 aria-hidden="true" className="size-3.5" />
@@ -752,8 +762,10 @@ export function QueueBar({
             setDeleteTurnId(null);
           }
         }}
-        title="Delete queued message"
-        description="This message is still waiting in the queue. Deleting it will not send it, and this cannot be undone."
+        title={t("Delete queued message")}
+        description={t(
+          "This message is still waiting in the queue. Deleting it will not send it, and this cannot be undone.",
+        )}
       >
         {deleteTarget ? (
           <>
@@ -766,7 +778,7 @@ export function QueueBar({
                 variant="outline"
                 onClick={() => setDeleteTurnId(null)}
               >
-                Cancel
+                {t("Cancel")}
               </Button>
               <Button
                 size="sm"
@@ -780,7 +792,7 @@ export function QueueBar({
                   });
                 }}
               >
-                Delete message
+                {t("Delete message")}
               </Button>
             </div>
           </>

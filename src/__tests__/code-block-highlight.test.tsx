@@ -1,5 +1,6 @@
 import { act, render } from "@testing-library/react";
 import { afterEach, describe, expect, it, vi } from "vitest";
+import { I18nProvider } from "../lib/i18n";
 
 type Posted = Record<string, unknown>;
 
@@ -22,6 +23,19 @@ class ControlledWorker {
 describe("CodeBlock highlighting", () => {
   afterEach(() => {
     vi.useRealTimers();
+  });
+
+  it("keeps the English unlabelled fence label and localizes it in Chinese", async () => {
+    const { CodeBlock } = await import("../components/agentic/code-block");
+    const english = render(<CodeBlock code={"echo hi\n"} />);
+    expect(english.container.textContent).toContain("code");
+    const chinese = render(
+      <I18nProvider language="zh">
+        <CodeBlock code={"echo hi\n"} />
+      </I18nProvider>,
+    );
+    expect(chinese.container.textContent).toContain("代码");
+    expect(chinese.container.textContent).not.toContain("code");
   });
 
   it("debounces requests by 150ms and keeps previous tokens visible until the new answer arrives", async () => {

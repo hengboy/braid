@@ -28,6 +28,7 @@ import {
 import { TerminalRunningIcon } from "@/components/agentic/terminal-running-icon";
 import { Badge } from "@/components/ui/badge";
 import { backgroundTaskCategoryLabel } from "@/lib/background-tasks";
+import { type Translate, useT } from "@/lib/i18n";
 import { cn } from "@/lib/utils";
 import type { HostConnectionStatus } from "../hosts";
 import type { SessionArtifact } from "./session-artifacts";
@@ -146,12 +147,15 @@ function historyTime(run: SubagentSummary): number {
   return run.finished_at ?? run.started_at;
 }
 
-function backgroundTaskDuration(task: BackgroundTaskSummary): string {
+function backgroundTaskDuration(
+  task: BackgroundTaskSummary,
+  t: Translate,
+): string {
   const end =
     task.status === "running"
       ? task.finished_at
       : (task.finished_at ?? task.updated_at);
-  return formatElapsed(task.started_at, end);
+  return formatElapsed(task.started_at, end, undefined, t);
 }
 
 function backgroundTaskCommandPreview(
@@ -191,6 +195,7 @@ function BackgroundTaskRow({
   /** This task's stop was already sent and the host has not answered yet. */
   cancelling: boolean;
 }) {
+  const t = useT();
   const title = task.title.trim() || task.task_id;
   const commandPreview = backgroundTaskCommandPreview(task);
   // The host marks the tasks its provider can stop individually; the row only
@@ -223,7 +228,7 @@ function BackgroundTaskRow({
               {title}
             </span>
             <span className="shrink-0 text-[0.7rem] text-muted-foreground tabular-nums">
-              {backgroundTaskDuration(task)}
+              {backgroundTaskDuration(task, t)}
             </span>
           </span>
           <span className="flex min-w-0 items-center gap-1.5">
@@ -231,7 +236,7 @@ function BackgroundTaskRow({
               tone={running ? "info" : "neutral"}
               className="shrink-0 px-1 text-[0.575rem] leading-[13px]"
             >
-              {backgroundTaskCategoryLabel(task)}
+              {backgroundTaskCategoryLabel(task, t)}
             </Badge>
             {commandPreview ? (
               <span className="min-w-0 flex-1 truncate font-mono text-[0.65rem] text-muted-foreground">
@@ -245,8 +250,11 @@ function BackgroundTaskRow({
         <button
           type="button"
           data-session-context-bg-task-stop={task.task_id}
-          aria-label={`Stop ${title}`}
-          title={`Stop ${title} — stops only this background task; the turn and other work keep running.`}
+          aria-label={t("Stop {title}", { title })}
+          title={t(
+            "Stop {title} — stops only this background task; the turn and other work keep running.",
+            { title },
+          )}
           disabled={cancelling}
           onClick={() => onCancel?.(task)}
           className="mt-1 mr-1 flex shrink-0 cursor-pointer items-center justify-center rounded-sm p-1 text-muted-foreground transition-colors hover:bg-surface-muted hover:text-foreground focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-focus disabled:cursor-not-allowed disabled:opacity-45"
@@ -303,6 +311,7 @@ export function SessionContextPanel({
   onOpenBackgroundTask,
   onCancelBackgroundTask,
 }: SessionContextPanelProps) {
+  const t = useT();
   const [historyOpen, setHistoryOpen] = useState(false);
   const [pushOpen, setPushOpen] = useState(false);
   const [backgroundTasksOpen, setBackgroundTasksOpen] = useState(true);
@@ -376,7 +385,7 @@ export function SessionContextPanel({
       release();
     }
   };
-  const statusLabel = hostStatus ? HOST_STATUS_LABEL[hostStatus] : "Unknown";
+  const statusLabel = t(hostStatus ? HOST_STATUS_LABEL[hostStatus] : "Unknown");
   const statusTone = hostStatus
     ? HOST_STATUS_TONE[hostStatus]
     : "bg-muted-foreground";
@@ -411,6 +420,10 @@ export function SessionContextPanel({
         changes != null && push?.state === "ready" && push.ahead === 0
         ? { label: "Pushed", tone: "success" }
         : { label: "Committed", tone: "info" };
+  const fileCountLabel =
+    changeTotals.files === 1
+      ? t("1 file")
+      : t("{count} files", { count: changeTotals.files });
   const taskSteps = todos ?? [];
   const completedSteps = taskSteps.filter(
     (step) => step.status === "completed",
@@ -456,7 +469,7 @@ export function SessionContextPanel({
           <button
             type="button"
             data-testid="session-context-changes-open"
-            title="Open in Review"
+            title={t("Open in Review")}
             onClick={onOpenChanges}
             className="flex w-full cursor-pointer items-center gap-1 px-2.5 py-2 text-left text-xs transition-colors hover:bg-surface-muted focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-focus"
           >
@@ -464,27 +477,29 @@ export function SessionContextPanel({
               aria-hidden="true"
               className="size-3.5 shrink-0 text-muted-foreground"
             />
-            <span className="text-muted-foreground">Changes</span>
+            <span className="text-muted-foreground">{t("Changes")}</span>
             <Badge
               tone={changeBadge.tone}
               data-testid="session-context-changes-status"
               className="px-1 text-[0.575rem] leading-[13px]"
             >
-              {changeBadge.label}
+              {t(changeBadge.label)}
             </Badge>
             <span
               title={
                 mergeConflict
-                  ? `Merge conflict on ${mergeConflict.target_branch}`
-                  : `${changeTotals.files} ${changeTotals.files === 1 ? "file" : "files"}`
+                  ? t("Merge conflict on {branch}", {
+                      branch: mergeConflict.target_branch,
+                    })
+                  : fileCountLabel
               }
               className="min-w-0 truncate text-[11px] text-muted-foreground"
             >
               {mergeConflict
-                ? `conflict on ${mergeConflict.target_branch}`
-                : changeTotals.files === 1
-                  ? "1 file"
-                  : `${changeTotals.files} files`}
+                ? t("conflict on {branch}", {
+                    branch: mergeConflict.target_branch,
+                  })
+                : fileCountLabel}
             </span>
             <span className="ml-auto flex shrink-0 items-center gap-1.5 tabular-nums">
               <span
@@ -521,7 +536,7 @@ export function SessionContextPanel({
               className="size-3.5 shrink-0 text-muted-foreground"
             />
             <span className="min-w-0 truncate text-xs text-foreground">
-              Push Repository
+              {t("Push Repository")}
             </span>
             <ChevronRight
               aria-hidden="true"
@@ -546,30 +561,30 @@ export function SessionContextPanel({
                 </span>
                 <CopyButton
                   text={remote}
-                  label="Copy remote URL"
+                  label={t("Copy remote URL")}
                   iconOnly
                   className="ml-auto shrink-0"
                 />
               </div>
               {push.state === "loading" ? (
                 <p className="px-2.5 pb-2 text-[0.7rem] text-muted-foreground">
-                  Reading commits…
+                  {t("Reading commits…")}
                 </p>
               ) : push.state === "error" ? (
                 <p className="px-2.5 pb-2 text-[0.7rem] text-muted-foreground">
-                  Could not read the push preview.
+                  {t("Could not read the push preview.")}
                 </p>
               ) : push.ahead === 0 ? (
                 <p className="px-2.5 pb-2 text-[0.7rem] text-muted-foreground">
-                  Everything up to date.
+                  {t("Everything up to date.")}
                 </p>
               ) : (
                 <>
                   <p className="px-2.5 pb-1 text-[0.625rem] tracking-wide text-muted-foreground uppercase">
-                    {`To push · ${push.ahead} commits`}
+                    {t("To push · {count} commits", { count: push.ahead })}
                   </p>
                   <ul
-                    aria-label="Commits to push"
+                    aria-label={t("Commits to push")}
                     data-testid="session-context-push-commits"
                     className="max-h-[148px] overflow-y-auto overscroll-y-none pb-1.5"
                   >
@@ -591,6 +606,7 @@ export function SessionContextPanel({
                           {formatRelativeActivity(
                             commit.committed_at,
                             Date.now(),
+                            t,
                           )}
                         </span>
                       </li>
@@ -598,7 +614,9 @@ export function SessionContextPanel({
                   </ul>
                   {push.has_more && push.ahead > push.commits.length ? (
                     <p className="px-2.5 pb-1.5 text-[0.65rem] text-muted-foreground">
-                      {`+${push.ahead - push.commits.length} more`}
+                      {t("+{count} more", {
+                        count: push.ahead - push.commits.length,
+                      })}
                     </p>
                   ) : null}
                 </>
@@ -621,11 +639,14 @@ export function SessionContextPanel({
             {worktreeBase ? (
               <span
                 data-testid="session-context-worktree"
-                title={`${branchName || "No branch"} · ${workspace.worktree_path}`}
+                title={`${branchName || t("No branch")} · ${workspace.worktree_path}`}
                 className="min-w-0 truncate font-mono text-[0.7rem] text-foreground"
               >
-                {`From ${worktreeBase}`}
-                <span className="text-muted-foreground"> (worktree)</span>
+                {t("From {branch}", { branch: worktreeBase })}
+                <span className="text-muted-foreground">
+                  {" "}
+                  {t("(worktree)")}
+                </span>
               </span>
             ) : (
               <span
@@ -633,7 +654,7 @@ export function SessionContextPanel({
                 title={branchName || undefined}
                 className="min-w-0 truncate font-mono text-[0.7rem] text-foreground"
               >
-                {branchName || "No branch"}
+                {branchName || t("No branch")}
               </span>
             )}
             <Badge
@@ -641,7 +662,7 @@ export function SessionContextPanel({
               data-testid="session-context-workspace-kind"
               className="ml-auto shrink-0 px-1.5 py-0 text-[0.6rem]"
             >
-              {badge.label}
+              {t(badge.label)}
             </Badge>
           </div>
         </div>
@@ -657,7 +678,9 @@ export function SessionContextPanel({
               aria-hidden="true"
               className="size-3.5 shrink-0 text-muted-foreground"
             />
-            <span className="text-xs font-semibold text-foreground">Steps</span>
+            <span className="text-xs font-semibold text-foreground">
+              {t("Steps")}
+            </span>
             <span
               data-testid="session-context-tasks-count"
               className="ml-auto shrink-0 text-[0.7rem] text-muted-foreground tabular-nums"
@@ -676,7 +699,7 @@ export function SessionContextPanel({
             />
           </div>
           <ul
-            aria-label="Steps"
+            aria-label={t("Steps")}
             data-testid="session-context-tasks-list"
             className="max-h-[176px] overflow-y-auto overscroll-y-none px-1.5 pb-2"
           >
@@ -717,7 +740,7 @@ export function SessionContextPanel({
                     tone={stepBadge.tone}
                     className="shrink-0 px-1 text-[0.575rem] leading-[13px]"
                   >
-                    {stepBadge.label}
+                    {t(stepBadge.label)}
                   </Badge>
                 </li>
               );
@@ -743,7 +766,7 @@ export function SessionContextPanel({
               className="size-3.5 shrink-0 text-muted-foreground"
             />
             <span className="text-xs font-semibold text-foreground">
-              Artifacts
+              {t("Artifacts")}
             </span>
             <span
               data-testid="session-context-artifacts-count"
@@ -761,7 +784,7 @@ export function SessionContextPanel({
           </button>
           {artifactsOpen ? (
             <ul
-              aria-label="Artifacts"
+              aria-label={t("Artifacts")}
               data-testid="session-context-artifacts-list"
               className="max-h-[176px] overflow-y-auto overscroll-y-none px-1.5 pb-2"
             >
@@ -789,7 +812,11 @@ export function SessionContextPanel({
                         </span>
                       </span>
                       <span className="shrink-0 text-[0.7rem] text-muted-foreground tabular-nums">
-                        {formatRelativeActivity(artifact.updatedAt, Date.now())}
+                        {formatRelativeActivity(
+                          artifact.updatedAt,
+                          Date.now(),
+                          t,
+                        )}
                       </span>
                     </button>
                   </li>
@@ -803,22 +830,22 @@ export function SessionContextPanel({
       <div className="border-t border-border">
         <div className="flex items-center gap-1.5 px-2.5 py-2">
           <span className="text-xs font-semibold text-foreground">
-            Subagents
+            {t("Subagents")}
           </span>
           {running.length > 0 ? (
             <span className="text-2xs text-muted-foreground">
-              {running.length} running
+              {t("{count} running", { count: running.length })}
             </span>
           ) : null}
         </div>
         {subagents.length === 0 ? (
           <p className="px-2.5 pb-2 text-xs text-muted-foreground">
-            No subagents
+            {t("No subagents")}
           </p>
         ) : (
           <>
             {running.length > 0 ? (
-              <ul aria-label="Running subagents" className="flex flex-col">
+              <ul aria-label={t("Running subagents")} className="flex flex-col">
                 {running.map((run) => {
                   const progress = runningProgress(run);
                   return (
@@ -849,7 +876,12 @@ export function SessionContextPanel({
                           ) : null}
                         </span>
                         <span className="shrink-0 text-[0.7rem] text-muted-foreground tabular-nums">
-                          {formatElapsed(run.started_at, run.finished_at)}
+                          {formatElapsed(
+                            run.started_at,
+                            run.finished_at,
+                            undefined,
+                            t,
+                          )}
                         </span>
                       </button>
                     </li>
@@ -866,7 +898,7 @@ export function SessionContextPanel({
                   onClick={() => setHistoryOpen((open) => !open)}
                   className="flex w-full cursor-pointer items-center gap-1.5 px-2.5 py-1.5 text-left text-xs text-muted-foreground transition-colors hover:bg-surface-muted hover:text-foreground focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-focus"
                 >
-                  History ({history.length})
+                  {t("History ({count})", { count: history.length })}
                   {historyOpen ? (
                     <ChevronDown
                       aria-hidden="true"
@@ -881,7 +913,7 @@ export function SessionContextPanel({
                 </button>
                 {historyOpen ? (
                   <ul
-                    aria-label="Subagent history"
+                    aria-label={t("Subagent history")}
                     data-session-context-history
                     className="max-h-60 overflow-y-auto overscroll-y-none border-t border-border"
                   >
@@ -901,7 +933,12 @@ export function SessionContextPanel({
                             {run.title.trim() || run.subagent_id}
                           </span>
                           <span className="shrink-0 text-[0.7rem] text-muted-foreground tabular-nums">
-                            {formatElapsed(run.started_at, run.finished_at)}
+                            {formatElapsed(
+                              run.started_at,
+                              run.finished_at,
+                              undefined,
+                              t,
+                            )}
                           </span>
                         </button>
                       </li>
@@ -927,7 +964,7 @@ export function SessionContextPanel({
             className="flex w-full cursor-pointer items-center gap-1.5 px-2.5 py-2 text-left text-xs transition-colors hover:bg-surface-muted focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-focus"
           >
             <span className="min-w-0 flex-1 truncate text-xs font-semibold text-foreground">
-              Background Tasks
+              {t("Background Tasks")}
             </span>
             {runningBackgroundTasks.length > 0 ? (
               <Badge
@@ -936,14 +973,16 @@ export function SessionContextPanel({
                 className="shrink-0 gap-1 px-1.5 py-0 text-[0.575rem] leading-[13px]"
               >
                 <TerminalRunningIcon className="size-3" />
-                {`${runningBackgroundTasks.length} running`}
+                {t("{count} running", {
+                  count: runningBackgroundTasks.length,
+                })}
               </Badge>
             ) : (
               <span
                 data-testid="session-context-background-tasks-summary"
                 className="shrink-0 text-2xs text-muted-foreground"
               >
-                0 running
+                {t("0 running")}
               </span>
             )}
             <ChevronRight
@@ -961,7 +1000,7 @@ export function SessionContextPanel({
             >
               {runningBackgroundTasks.length > 0 ? (
                 <ul
-                  aria-label="Running background tasks"
+                  aria-label={t("Running background tasks")}
                   className="flex flex-col"
                 >
                   {runningBackgroundTasks.map((task) => (
@@ -992,7 +1031,9 @@ export function SessionContextPanel({
                     className="flex w-full cursor-pointer items-center gap-1.5 px-2.5 py-1.5 text-left text-xs text-muted-foreground transition-colors hover:bg-surface-muted hover:text-foreground focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-focus"
                   >
                     <span className="min-w-0 flex-1 truncate">
-                      {`History (${historyBackgroundTasks.length})`}
+                      {t("History ({count})", {
+                        count: historyBackgroundTasks.length,
+                      })}
                     </span>
                     <ChevronRight
                       aria-hidden="true"
@@ -1004,7 +1045,7 @@ export function SessionContextPanel({
                   </button>
                   {backgroundHistoryOpen ? (
                     <ul
-                      aria-label="Background task history"
+                      aria-label={t("Background task history")}
                       data-session-context-bg-history
                       className="flex flex-col border-t border-border"
                     >

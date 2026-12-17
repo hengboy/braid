@@ -30,6 +30,7 @@ import {
   upsertTab,
   type WorkbenchTab,
 } from "../features/review";
+import { useI18n } from "../lib/i18n";
 
 /**
  * The drawer is sized against the horizontal area left of it (the group minus
@@ -183,7 +184,14 @@ function sanitizeTab(value: unknown): WorkbenchTab | null {
       if (!threadId || !sha256) {
         return null;
       }
-      return { id, kind: "blob", threadId, sha256, title };
+      return {
+        id,
+        kind: "blob",
+        threadId,
+        sha256,
+        title,
+        ...(value.defaultTitle === true ? { defaultTitle: true } : {}),
+      };
     }
     case "attachment": {
       const threadId = nonEmptyString(value.threadId);
@@ -452,6 +460,7 @@ export function useReviewDrawer(input: {
     toolPage,
     workspace,
   } = input;
+  const { language, t } = useI18n();
 
   const [tabsByScope, setTabsByScope] = useState<
     Record<string, ScopedTabState>
@@ -569,7 +578,7 @@ export function useReviewDrawer(input: {
         if (projectFileRead && drawerProjectId) {
           return projectFileRead(drawerProjectId, target);
         }
-        return Promise.reject(new Error("file read is unavailable"));
+        return Promise.reject(new Error(t("file read is unavailable")));
       },
       search:
         drawerWorkspaceId && workspaceSearch
@@ -588,6 +597,8 @@ export function useReviewDrawer(input: {
     projectSearch,
     workspaceFileRead,
     workspaceSearch,
+    t,
+    language,
   ]);
 
   const canOpenFiles = Boolean(fileScope && fileScopeId && drawerFiles);
@@ -670,14 +681,14 @@ export function useReviewDrawer(input: {
           id: diffTabId(workspace.workspace_id),
           kind: "diff",
           workspaceId: workspace.workspace_id,
-          title: "Review",
+          title: t("Review"),
           focusPath: normalized,
           checkpointId: checkpointId ?? undefined,
           focusNonce: 1,
         }),
       );
     },
-    [canOpenDiff, drawerFilesRoot, updateCurrentScope, workspace],
+    [canOpenDiff, drawerFilesRoot, updateCurrentScope, workspace, t],
   );
 
   const openFiles = useCallback(() => {
@@ -690,10 +701,10 @@ export function useReviewDrawer(input: {
         kind: "files",
         scope: fileScope,
         scopeId: fileScopeId,
-        title: "Files",
+        title: t("Files"),
       }),
     );
-  }, [canOpenFiles, fileScope, fileScopeId, updateCurrentScope]);
+  }, [canOpenFiles, fileScope, fileScopeId, updateCurrentScope, t]);
 
   const openFile = useCallback(
     (rawPath: string, line?: number | null) => {
@@ -784,17 +795,19 @@ export function useReviewDrawer(input: {
       if (!selectedThread || !sha256) {
         return;
       }
+      const trimmedTitle = title.trim();
       updateCurrentScope((current) =>
         upsertTab(current, {
           id: blobTabId(selectedThread.thread_id, sha256),
           kind: "blob",
           threadId: selectedThread.thread_id,
           sha256,
-          title: title.trim() || "Output",
+          title: trimmedTitle || t("Output"),
+          defaultTitle: trimmedTitle.length === 0,
         }),
       );
     },
-    [selectedThread, updateCurrentScope],
+    [selectedThread, updateCurrentScope, t],
   );
 
   const openAttachment = useCallback(

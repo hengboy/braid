@@ -1,5 +1,6 @@
 import { X } from "lucide-react";
 import { useEffect, useRef, useState } from "react";
+import { useT } from "@/lib/i18n";
 import { useResolvedTheme } from "@/lib/theme";
 import {
   prefersReducedMotion,
@@ -109,6 +110,7 @@ function SeasonalLayers({
   exiting: boolean;
   onDisable?: () => void;
 }) {
+  const t = useT();
   const theme = useResolvedTheme();
   const reducedMotion = usePrefersReducedMotion();
   const stageRef = useRef<HTMLDivElement | null>(null);
@@ -223,14 +225,14 @@ function SeasonalLayers({
         >
           <button
             type="button"
-            aria-label={SEASONAL_EFFECTS_DISMISS_LABEL}
+            aria-label={t(SEASONAL_EFFECTS_DISMISS_LABEL)}
             className="composer-seasonal-dismiss-btn inline-flex size-6 items-center justify-center rounded-full border"
             onClick={() => onDisable()}
           >
             <X aria-hidden="true" className="size-3" />
           </button>
           <span role="tooltip" className="composer-seasonal-tooltip">
-            {SEASONAL_EFFECTS_DISMISS_LABEL}
+            {t(SEASONAL_EFFECTS_DISMISS_LABEL)}
           </span>
         </div>
       ) : null}

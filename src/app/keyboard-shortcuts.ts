@@ -14,6 +14,10 @@ import {
   type ShortcutChord,
   serializeShortcut,
 } from "@braid/client-runtime";
+import { type Translate, translate } from "../lib/i18n";
+
+/** English fallback for callers that do not supply a translator. */
+const english: Translate = (source, vars) => translate("en", source, vars);
 
 /** Whether the workbench runs on macOS, where `Mod` means Command. */
 export function isMacPlatform(): boolean {
@@ -171,6 +175,10 @@ const RESERVED_NEW_THREAD_SHORTCUTS: Readonly<Record<string, string>> = {
 };
 
 /** Why a chord may not be bound to New Thread, or `null` when it is free. */
-export function reservedShortcutReason(stored: string): string | null {
-  return RESERVED_NEW_THREAD_SHORTCUTS[stored] ?? null;
+export function reservedShortcutReason(
+  stored: string,
+  t: Translate = english,
+): string | null {
+  const reason = RESERVED_NEW_THREAD_SHORTCUTS[stored];
+  return reason === undefined ? null : t(reason);
 }

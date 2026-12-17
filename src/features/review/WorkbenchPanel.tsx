@@ -30,6 +30,7 @@ import { BackgroundTaskStatusIcon } from "@/components/agentic/background-task-s
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import { ContextMenu, ContextMenuItem } from "@/components/ui/context-menu";
+import { type Translate, useT } from "@/lib/i18n";
 import { cn } from "@/lib/utils";
 import { BackgroundTaskPane } from "./BackgroundTaskPane";
 import {
@@ -120,10 +121,10 @@ type CommitMessageState =
   | { status: "empty" }
   | { status: "error"; message: string };
 
-function commitMessageFailure(error: unknown): string {
+function commitMessageFailure(error: unknown, t: Translate): string {
   return error instanceof Error && error.message
     ? error.message
-    : "Could not generate a commit message.";
+    : t("Could not generate a commit message.");
 }
 
 /** Whether a stored diff view preference applies. */
@@ -253,6 +254,7 @@ export function WorkbenchPanel({
   resolveBackgroundTask,
   renderSubagent,
 }: WorkbenchPanelProps) {
+  const t = useT();
   const [view, setView] = useState<DiffViewSettings>(() =>
     readDiffView(client),
   );
@@ -336,7 +338,10 @@ export function WorkbenchPanel({
     } catch (error) {
       setCommitMessage({
         scope: threadScope,
-        state: { status: "error", message: commitMessageFailure(error) },
+        state: {
+          status: "error",
+          message: commitMessageFailure(error, t),
+        },
       });
     }
   };
@@ -394,7 +399,7 @@ export function WorkbenchPanel({
 
   return (
     <section
-      aria-label="Workbench panel"
+      aria-label={t("Workbench panel")}
       data-width={widthExpanded ? "expanded" : "compact"}
       className="flex h-full min-h-0 flex-col border-l border-border bg-surface/60"
     >
@@ -409,19 +414,19 @@ export function WorkbenchPanel({
             variant="ghost"
             onClick={() => setBanner({ scope: threadScope, message: null })}
           >
-            Dismiss
+            {t("Dismiss")}
           </Button>
         </div>
       ) : null}
 
       <div
         role="toolbar"
-        aria-label="Workbench header"
+        aria-label={t("Workbench header")}
         className="flex shrink-0 items-center gap-1 border-b border-border bg-surface/80 px-2 py-1.5"
       >
         <div
           role="tablist"
-          aria-label="Workbench tabs"
+          aria-label={t("Workbench tabs")}
           className="chat-code-scroll flex min-w-0 flex-1 items-center gap-1 overflow-x-auto"
         >
           {tabs.map((tab) => {
@@ -435,10 +440,17 @@ export function WorkbenchPanel({
                 ? resolveBackgroundTask?.(tab.taskId)
                 : undefined;
             const label =
-              (tab.kind === "subagent" && subagentMeta?.title?.trim()) ||
-              (tab.kind === "background_task" &&
-                backgroundTask?.title.trim()) ||
-              tab.title;
+              tab.kind === "diff"
+                ? t("Review")
+                : tab.kind === "files"
+                  ? t("Files")
+                  : tab.kind === "blob" && tab.defaultTitle === true
+                    ? t("Output")
+                    : (tab.kind === "subagent" &&
+                        subagentMeta?.title?.trim()) ||
+                      (tab.kind === "background_task" &&
+                        backgroundTask?.title.trim()) ||
+                      tab.title;
             const tooltip = tabTooltip(tab, label);
             const subagentRunning =
               tab.kind === "subagent" && subagentMeta?.status === "running";
@@ -495,13 +507,13 @@ export function WorkbenchPanel({
                   {subagentApproval ? (
                     <span
                       aria-hidden="true"
-                      title="Waiting approval"
+                      title={t("Waiting approval")}
                       className="size-1.5 shrink-0 rounded-full bg-warning"
                     />
                   ) : subagentRunning ? (
                     <span
                       aria-hidden="true"
-                      title="Running"
+                      title={t("Running")}
                       className="size-1.5 shrink-0 rounded-full bg-success"
                     />
                   ) : null}
@@ -509,8 +521,8 @@ export function WorkbenchPanel({
                 {onCloseTab ? (
                   <button
                     type="button"
-                    aria-label={`Close ${label}`}
-                    title={`Close ${label}`}
+                    aria-label={t("Close {label}", { label })}
+                    title={t("Close {label}", { label })}
                     className={cn(
                       "mr-1 flex size-4 shrink-0 items-center justify-center rounded-sm text-muted-foreground transition-colors",
                       "hover:bg-surface-muted hover:text-foreground focus-visible:outline-2 focus-visible:outline-offset-1 focus-visible:outline-accent",
@@ -534,7 +546,7 @@ export function WorkbenchPanel({
         <Button
           size="sm"
           variant="ghost"
-          aria-label={widthExpanded ? "Restore panel" : "Expand panel"}
+          aria-label={t(widthExpanded ? "Restore panel" : "Expand panel")}
           aria-pressed={widthExpanded}
           className="shrink-0 px-1.5"
           onClick={toggleWidth}
@@ -549,8 +561,8 @@ export function WorkbenchPanel({
           <Button
             size="sm"
             variant="ghost"
-            aria-label="Close panel"
-            title="Close all tabs"
+            aria-label={t("Close panel")}
+            title={t("Close all tabs")}
             className="shrink-0 px-1.5"
             onClick={onCloseAllTabs}
           >
@@ -572,8 +584,8 @@ export function WorkbenchPanel({
                     onClick={() => void generateCommitMessage()}
                   >
                     {commitState.status === "pending"
-                      ? "Generating commit message…"
-                      : "Generate commit message"}
+                      ? t("Generating commit message…")
+                      : t("Generate commit message")}
                   </Button>
                   {commitState.status === "ready" ? (
                     <Badge
@@ -595,7 +607,7 @@ export function WorkbenchPanel({
               ) : null}
               {commitState.status === "empty" ? (
                 <p className="text-xs text-muted-foreground">
-                  No uncommitted changes to summarize.
+                  {t("No uncommitted changes to summarize.")}
                 </p>
               ) : null}
               {commitState.status === "error" ? (
@@ -622,7 +634,7 @@ export function WorkbenchPanel({
           </>
         ) : (
           <p className="px-3 pt-2 text-xs text-muted-foreground">
-            Diff needs an active thread workspace.
+            {t("Diff needs an active thread workspace.")}
           </p>
         )
       ) : null}
@@ -632,7 +644,7 @@ export function WorkbenchPanel({
           <FilesPanel files={files} onOpenFile={onOpenFile} />
         ) : (
           <p className="px-3 pt-2 text-xs text-muted-foreground">
-            Files need a project or workspace.
+            {t("Files need a project or workspace.")}
           </p>
         )
       ) : null}
@@ -647,7 +659,7 @@ export function WorkbenchPanel({
           />
         ) : (
           <p className="px-3 pt-2 text-xs text-muted-foreground">
-            File preview is unavailable without a project or workspace.
+            {t("File preview is unavailable without a project or workspace.")}
           </p>
         )
       ) : null}
@@ -657,7 +669,7 @@ export function WorkbenchPanel({
           renderSubagent(activeTab)
         ) : (
           <p className="px-3 pt-2 text-xs text-muted-foreground">
-            Subagent view is unavailable here.
+            {t("Subagent view is unavailable here.")}
           </p>
         )
       ) : null}
@@ -713,7 +725,7 @@ export function WorkbenchPanel({
           })()
         ) : (
           <p className="px-3 pt-2 text-xs text-muted-foreground">
-            Attachment preview is unavailable here.
+            {t("Attachment preview is unavailable here.")}
           </p>
         )
       ) : null}
@@ -722,7 +734,7 @@ export function WorkbenchPanel({
         open={tabMenu !== null}
         x={tabMenu?.x ?? 0}
         y={tabMenu?.y ?? 0}
-        label="Tab actions"
+        label={t("Tab actions")}
         onClose={() => setTabMenu(null)}
       >
         <ContextMenuItem
@@ -734,7 +746,7 @@ export function WorkbenchPanel({
             setTabMenu(null);
           }}
         >
-          Close
+          {t("Close")}
         </ContextMenuItem>
         <ContextMenuItem
           disabled={!onCloseOtherTabs || !tabMenu || tabs.length <= 1}
@@ -745,7 +757,7 @@ export function WorkbenchPanel({
             setTabMenu(null);
           }}
         >
-          Close others
+          {t("Close others")}
         </ContextMenuItem>
         <ContextMenuItem
           disabled={
@@ -761,7 +773,7 @@ export function WorkbenchPanel({
             setTabMenu(null);
           }}
         >
-          Close tabs to the right
+          {t("Close tabs to the right")}
         </ContextMenuItem>
         <ContextMenuItem
           disabled={!onCloseAllTabs || tabs.length === 0}
@@ -770,7 +782,7 @@ export function WorkbenchPanel({
             setTabMenu(null);
           }}
         >
-          Close all
+          {t("Close all")}
         </ContextMenuItem>
       </ContextMenu>
     </section>

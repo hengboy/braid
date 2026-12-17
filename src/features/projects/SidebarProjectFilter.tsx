@@ -10,6 +10,7 @@ import {
   type ComboboxSelectionEvent,
 } from "@/components/ui/combobox";
 import { useEscapeDismiss } from "@/components/ui/escape-layer";
+import { useI18n } from "@/lib/i18n";
 import { cn } from "@/lib/utils";
 import { ProjectActionsMenu, ProjectBadge } from "../thread";
 
@@ -85,6 +86,7 @@ export function SidebarProjectFilter({
   activeHostId,
   onSelectHost,
 }: SidebarProjectFilterProps) {
+  const { language, t } = useI18n();
   const [open, setOpen] = useState(false);
   const [actionError, setActionError] = useState<string | null>(null);
   const [popupPosition, setPopupPosition] = useState<{
@@ -165,8 +167,9 @@ export function SidebarProjectFilter({
   };
 
   const options = useMemo<ComboboxOption[]>(() => {
+    const resolvedNoProjectLabel = t(noProjectLabel);
     const rows: ComboboxOption[] = [
-      { value: ALL_PROJECTS, label: "All projects" },
+      { value: ALL_PROJECTS, label: t("All projects") },
       ...projects.map((project) => ({
         value: project.project_id,
         label: project.name,
@@ -181,8 +184,10 @@ export function SidebarProjectFilter({
             {onCreateThread ? (
               <button
                 type="button"
-                aria-label={`New thread in ${project.name}`}
-                title="New Thread"
+                aria-label={t("New thread in {project}", {
+                  project: project.name,
+                })}
+                title={t("New Thread")}
                 onClick={(event) => {
                   event.stopPropagation();
                   setOpen(false);
@@ -219,18 +224,20 @@ export function SidebarProjectFilter({
     if (showNoProject) {
       rows.push({
         value: NO_PROJECT_ID,
-        label: noProjectLabel,
+        label: resolvedNoProjectLabel,
         leading: (
           <ProjectBadge
             projectId={NO_PROJECT_ID}
-            projectName={noProjectLabel}
+            projectName={resolvedNoProjectLabel}
           />
         ),
         trailing: onCreateThread ? (
           <button
             type="button"
-            aria-label={`New thread in ${noProjectLabel}`}
-            title="New Thread"
+            aria-label={t("New thread in {project}", {
+              project: resolvedNoProjectLabel,
+            })}
+            title={t("New Thread")}
             onClick={(event) => {
               event.stopPropagation();
               setOpen(false);
@@ -253,6 +260,8 @@ export function SidebarProjectFilter({
     projects,
     showNoProject,
     showRevealInFinder,
+    t,
+    language,
   ]);
 
   const selected =
@@ -277,8 +286,8 @@ export function SidebarProjectFilter({
     <div ref={rootRef} className="relative shrink-0">
       <button
         type="button"
-        aria-label="Project filter"
-        title="Project filter"
+        aria-label={t("Project filter")}
+        title={t("Project filter")}
         aria-haspopup="dialog"
         aria-expanded={open}
         onClick={() => setOpen((current) => !current)}
@@ -309,7 +318,7 @@ export function SidebarProjectFilter({
             <div
               ref={popupRef}
               role="dialog"
-              aria-label="Project filter"
+              aria-label={t("Project filter")}
               style={{
                 top: popupPosition.top,
                 left: popupPosition.left,
@@ -319,14 +328,14 @@ export function SidebarProjectFilter({
             >
               {hosts.length > 1 ? (
                 <section
-                  aria-label="Hosts"
+                  aria-label={t("Hosts")}
                   className="flex flex-col gap-1.5 border-b border-border/60 pb-2"
                 >
                   <h3 className="px-0.5 text-[10px] font-semibold tracking-widest text-muted-foreground uppercase">
-                    Hosts
+                    {t("Hosts")}
                   </h3>
                   <fieldset
-                    aria-label="Switch host"
+                    aria-label={t("Switch host")}
                     className="m-0 flex min-w-0 flex-wrap gap-1 border-0 p-0"
                   >
                     {hosts.map((host) => {
@@ -338,12 +347,12 @@ export function SidebarProjectFilter({
                       const reason =
                         host.credentialError ??
                         (!host.enabled
-                          ? "Disabled"
+                          ? t("Disabled")
                           : host.status === "incompatible"
-                            ? "Incompatible"
+                            ? t("Incompatible")
                             : host.status === "offline"
-                              ? "Offline"
-                              : "Connecting");
+                              ? t("Offline")
+                              : t("Connecting"));
                       const dotClass =
                         host.status === "connected"
                           ? "bg-success"
@@ -361,9 +370,9 @@ export function SidebarProjectFilter({
                           aria-disabled={selectable ? undefined : "true"}
                           title={
                             isCurrent
-                              ? "Current host"
+                              ? t("Current host")
                               : selectable
-                                ? "Switch to this host"
+                                ? t("Switch to this host")
                                 : reason
                           }
                           onClick={() => {
@@ -393,15 +402,15 @@ export function SidebarProjectFilter({
                 </section>
               ) : null}
               <Combobox
-                searchLabel="Search projects"
-                listLabel="Projects"
+                searchLabel={t("Search projects")}
+                listLabel={t("Projects")}
                 options={options}
                 selected={selected}
                 onSelect={select}
               />
               {actionError ? (
                 <p role="alert" className="px-2 text-[11px] text-danger">
-                  {actionError}
+                  {t(actionError)}
                 </p>
               ) : null}
               <Button
@@ -415,7 +424,7 @@ export function SidebarProjectFilter({
                 }}
               >
                 <Plus aria-hidden="true" className="size-3.5" />
-                Add project
+                {t("Add project")}
               </Button>
             </div>,
             document.body,

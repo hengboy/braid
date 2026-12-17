@@ -28,6 +28,7 @@ import { RunningActivity } from "@/components/agentic/running-activity";
 import { Button } from "@/components/ui/button";
 import { Dialog } from "@/components/ui/dialog";
 import { PreviewCard } from "@/components/ui/preview-card";
+import { type Translate, useT } from "@/lib/i18n";
 import { cn } from "@/lib/utils";
 import { ThreadActionsMenu, type ThreadCopyTarget } from "./ThreadActionsMenu";
 import { type ThreadErrorHint, ThreadErrorPeek } from "./ThreadErrorPeek";
@@ -89,8 +90,18 @@ const MARK_TONES: Record<CardMark, string> = {
 };
 
 /** The chip label of one mark; only a queue carries a count. */
-function cardMarkLabel(mark: CardMark, queuedCount: number): string {
-  return mark === "queued" ? `Queued ${queuedCount}` : MARK_LABELS[mark];
+function cardMarkLabel(
+  mark: CardMark,
+  queuedCount: number,
+  t?: Translate,
+): string {
+  if (mark !== "queued") {
+    const label = MARK_LABELS[mark];
+    return t ? t(label) : label;
+  }
+  return t
+    ? t("Queued {count}", { count: queuedCount })
+    : `Queued ${queuedCount}`;
 }
 
 /**
@@ -120,18 +131,21 @@ function CardMarkChip({
             : mark === "done"
               ? Check
               : CirclePause;
+  const t = useT();
   const title =
     mark === "conflict"
-      ? `Merge conflict on ${targetBranch}`
+      ? t("Merge conflict on {branch}", { branch: targetBranch })
       : mark === "waiting_approval"
-        ? "Waiting for approval"
+        ? t("Waiting for approval")
         : mark === "queued"
-          ? `${queuedCount} queued turn${queuedCount === 1 ? "" : "s"}`
+          ? queuedCount === 1
+            ? t("{count} queued turn", { count: queuedCount })
+            : t("{count} queued turns", { count: queuedCount })
           : mark === "draft"
-            ? "Unsent draft"
+            ? t("Unsent draft")
             : mark === "done"
-              ? "Run finished"
-              : "Host restarted during this run";
+              ? t("Run finished")
+              : t("Host restarted during this run");
   return (
     <span
       data-thread-run-state={mark}
@@ -142,7 +156,7 @@ function CardMarkChip({
       )}
     >
       <Icon aria-hidden="true" className="size-3" />
-      <span>{cardMarkLabel(mark, queuedCount)}</span>
+      <span>{cardMarkLabel(mark, queuedCount, t)}</span>
     </span>
   );
 }
@@ -155,26 +169,31 @@ function CardMarkChip({
 export function formatRelativeActivity(
   updatedAt: number,
   nowMs: number,
+  t?: Translate,
 ): string {
   if (!Number.isFinite(updatedAt) || updatedAt <= 0) {
     return "";
   }
   const diff = nowMs - updatedAt;
   if (diff < MINUTE_MS) {
-    return "now";
+    return t ? t("now") : "now";
   }
   if (diff < HOUR_MS) {
-    return `${Math.floor(diff / MINUTE_MS)}m`;
+    const minutes = Math.floor(diff / MINUTE_MS);
+    return t ? t("{minutes}m", { minutes }) : `${minutes}m`;
   }
   if (diff < DAY_MS) {
-    return `${Math.floor(diff / HOUR_MS)}h`;
+    const hours = Math.floor(diff / HOUR_MS);
+    return t ? t("{hours}h", { hours }) : `${hours}h`;
   }
   if (diff < 7 * DAY_MS) {
-    return `${Math.floor(diff / DAY_MS)}d`;
+    const days = Math.floor(diff / DAY_MS);
+    return t ? t("{days}d", { days }) : `${days}d`;
   }
   const updated = new Date(updatedAt);
   const now = new Date(nowMs);
-  const label = `${MONTHS[updated.getMonth()]} ${updated.getDate()}`;
+  const month = MONTHS[updated.getMonth()];
+  const label = `${t ? t(month) : month} ${updated.getDate()}`;
   return updated.getFullYear() === now.getFullYear()
     ? label
     : `${label}, ${updated.getFullYear()}`;
@@ -279,6 +298,7 @@ export function ThreadRow({
   onRename,
   onDelete,
 }: ThreadRowProps) {
+  const t = useT();
   const [editing, setEditing] = useState(false);
   const [draft, setDraft] = useState("");
   const [copyError, setCopyError] = useState<string | null>(null);
@@ -315,19 +335,19 @@ export function ThreadRow({
       return;
     }
     seenRenameRequest.current = renameRequest;
-    setDraft(thread.title.trim() || "New thread");
+    setDraft(thread.title.trim() || t("New thread"));
     setEditing(true);
-  }, [renameRequest, thread.title]);
+  }, [renameRequest, thread.title, t]);
 
-  const title = thread.title.trim() || "New thread";
+  const title = thread.title.trim() || t("New thread");
   const archived =
     thread.archived_at !== null && thread.archived_at !== undefined;
   const pinned = thread.pinned_at !== null && thread.pinned_at !== undefined;
   const activity =
     thread.updated_at < MIN_ACTIVITY_MS
       ? ""
-      : formatRelativeActivity(thread.updated_at, nowMs);
-  const hostLabel = hostName?.trim() || "This host";
+      : formatRelativeActivity(thread.updated_at, nowMs, t);
+  const hostLabel = hostName?.trim() || t("This host");
   const effectiveBranch = branchName?.trim() || null;
   const effectiveReasoningEffort = reasoningEffortLabel?.trim() || null;
   const showHandoffMark =
@@ -352,10 +372,10 @@ export function ThreadRow({
   const showStatusInPreview = mark !== null || thread.status !== "idle";
   const previewStatusLabel =
     mark === null
-      ? threadStatusLabel(thread.status)
+      ? threadStatusLabel(thread.status, t)
       : mark === "conflict"
-        ? "Merge conflict"
-        : cardMarkLabel(mark, queuedCount);
+        ? t("Merge conflict")
+        : cardMarkLabel(mark, queuedCount, t);
   // A queued or drafted conversation may still be working, so those marks keep
   // the breathing dot beside them; every other mark replaces it.
   const showsLeadingStatusDot =
@@ -403,7 +423,7 @@ export function ThreadRow({
       await navigator.clipboard.writeText(value);
       setCopyError(null);
     } catch {
-      setCopyError("Could not copy the thread details to the clipboard.");
+      setCopyError(t("Could not copy the thread details to the clipboard."));
     }
   };
 
@@ -417,25 +437,25 @@ export function ThreadRow({
       </p>
       <dl className="flex flex-col gap-1.5 text-xs text-muted-foreground">
         <div className="flex items-center gap-2">
-          <dt className="sr-only">Project</dt>
+          <dt className="sr-only">{t("Project")}</dt>
           <ProjectBadge projectId={projectId} projectName={projectName} />
           <dd className="min-w-0 truncate">{projectName}</dd>
         </div>
         <div className="flex items-center gap-2">
-          <dt className="sr-only">Host</dt>
+          <dt className="sr-only">{t("Host")}</dt>
           <Laptop aria-hidden="true" className="size-3.5 shrink-0" />
           <dd className="min-w-0 truncate">{hostLabel}</dd>
         </div>
         {effectiveBranch ? (
           <div data-preview-field="branch" className="flex items-center gap-2">
-            <dt className="sr-only">Branch</dt>
+            <dt className="sr-only">{t("Branch")}</dt>
             <GitBranch aria-hidden="true" className="size-3.5 shrink-0" />
             <dd className="min-w-0 truncate">{effectiveBranch}</dd>
           </div>
         ) : null}
         {modelLabel ? (
           <div data-preview-field="model" className="flex items-center gap-2">
-            <dt className="sr-only">Model</dt>
+            <dt className="sr-only">{t("Model")}</dt>
             <AgentLogo
               providerId={thread.provider}
               className="size-3.5 shrink-0"
@@ -448,32 +468,36 @@ export function ThreadRow({
             data-preview-field="reasoning-effort"
             className="flex items-center gap-2"
           >
-            <dt className="sr-only">Reasoning effort</dt>
+            <dt className="sr-only">{t("Reasoning effort")}</dt>
             <Brain aria-hidden="true" className="size-3.5 shrink-0" />
             <dd className="min-w-0 truncate">{effectiveReasoningEffort}</dd>
           </div>
         ) : null}
         {handedOffFromLabel ? (
           <div className="flex items-center gap-2">
-            <dt className="sr-only">Handoff</dt>
+            <dt className="sr-only">{t("Handoff")}</dt>
             <ArrowLeftRight aria-hidden="true" className="size-3.5 shrink-0" />
             <dd className="min-w-0 truncate">
-              Handed off from {handedOffFromLabel}
+              {t("Handed off from {provider}", {
+                provider: handedOffFromLabel,
+              })}
             </dd>
           </div>
         ) : null}
         {thread.forked_from_thread_id ? (
           <div className="flex items-center gap-2">
-            <dt className="sr-only">Fork</dt>
+            <dt className="sr-only">{t("Fork")}</dt>
             <GitFork aria-hidden="true" className="size-3.5 shrink-0" />
             <dd className="min-w-0 truncate">
-              Forked from {forkSourceTitle?.trim() || "previous thread"}
+              {t("Forked from {title}", {
+                title: forkSourceTitle?.trim() || t("previous thread"),
+              })}
             </dd>
           </div>
         ) : null}
         {showStatusInPreview ? (
           <div className="flex items-center gap-2">
-            <dt className="sr-only">Status</dt>
+            <dt className="sr-only">{t("Status")}</dt>
             {statusDot === "accent" ? (
               <RunningActivity className="mx-1" />
             ) : (
@@ -623,7 +647,7 @@ export function ThreadRow({
             <form onSubmit={submitRename}>
               <input
                 ref={renameInputRef}
-                aria-label="Thread title"
+                aria-label={t("Thread title")}
                 value={draft}
                 onChange={(event) => setDraft(event.target.value)}
                 onKeyDown={(event) => {
@@ -699,8 +723,8 @@ export function ThreadRow({
           <button
             ref={errorDotRef}
             type="button"
-            aria-label="查看失败原因"
-            title="查看失败原因"
+            aria-label={t("View failure reason")}
+            title={t("View failure reason")}
             data-testid="thread-error-dot"
             data-status-signal={statusDot}
             aria-expanded={peekOpen}
@@ -752,8 +776,8 @@ export function ThreadRow({
             {archived ? (
               <button
                 type="button"
-                aria-label="Unarchive thread"
-                title="Unarchive thread"
+                aria-label={t("Unarchive thread")}
+                title={t("Unarchive thread")}
                 onClick={(event) => {
                   event.stopPropagation();
                   onUnarchive?.(thread.thread_id);
@@ -769,8 +793,8 @@ export function ThreadRow({
             ) : (
               <button
                 type="button"
-                aria-label="Archive thread"
-                title="Archive thread"
+                aria-label={t("Archive thread")}
+                title={t("Archive thread")}
                 onClick={(event) => {
                   event.stopPropagation();
                   onArchive?.(thread.thread_id);
@@ -812,8 +836,11 @@ export function ThreadRow({
               setConfirmingDelete(false);
             }
           }}
-          title="Delete thread"
-          description={`Delete "${title}" and its turns? This cannot be undone.`}
+          title={t("Delete thread")}
+          description={t(
+            'Delete "{title}" and its turns? This cannot be undone.',
+            { title },
+          )}
         >
           <div className="flex justify-end gap-2">
             <Button
@@ -821,7 +848,7 @@ export function ThreadRow({
               size="sm"
               onClick={() => setConfirmingDelete(false)}
             >
-              Cancel
+              {t("Cancel")}
             </Button>
             <Button
               variant="danger"
@@ -831,7 +858,7 @@ export function ThreadRow({
                 onDelete?.(thread.thread_id);
               }}
             >
-              Delete thread
+              {t("Delete thread")}
             </Button>
           </div>
         </Dialog>

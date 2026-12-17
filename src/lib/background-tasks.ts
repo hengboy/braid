@@ -3,6 +3,9 @@ import type {
   BackgroundTaskSource,
   BackgroundTaskSummary,
 } from "@braid/protocol-ts";
+import { type Translate, translate } from "@/lib/i18n";
+
+const englishT: Translate = (source, vars) => translate("en", source, vars);
 
 const KIND_LABEL: Record<BackgroundTaskKind, string> = {
   cli_delegation: "CLI delegation",
@@ -21,52 +24,60 @@ const SOURCE_LABEL: Record<BackgroundTaskSource, string> = {
 };
 
 /** Friendly label for a background task kind when no host badge is supplied. */
-export function backgroundTaskKindLabel(kind: BackgroundTaskKind): string {
-  return KIND_LABEL[kind] ?? KIND_LABEL.unknown;
+export function backgroundTaskKindLabel(
+  kind: BackgroundTaskKind,
+  t: Translate = englishT,
+): string {
+  return t(KIND_LABEL[kind] ?? KIND_LABEL.unknown);
 }
 
 /** Short category tag shown beside a background task. */
 export function backgroundTaskCategoryLabel(
   task: Pick<BackgroundTaskSummary, "badge" | "kind">,
+  t: Translate = englishT,
 ): string {
   const badge = task.badge?.trim();
-  return badge ? badge : backgroundTaskKindLabel(task.kind);
+  return badge ? badge : backgroundTaskKindLabel(task.kind, t);
 }
 
 /** Display label and badge tone for a background task lifecycle state. */
 export function backgroundTaskStatusSummary(
   task: Pick<BackgroundTaskSummary, "status" | "exit_code">,
+  t: Translate = englishT,
 ): {
   label: string;
   tone: "info" | "success" | "danger" | "neutral";
 } {
   switch (task.status) {
     case "running":
-      return { label: "Running", tone: "info" };
+      return { label: t("Running"), tone: "info" };
     case "completed":
       return {
         label:
           task.exit_code != null
-            ? `Completed · exit ${task.exit_code}`
-            : "Completed",
+            ? t("Completed · exit {code}", { code: task.exit_code })
+            : t("Completed"),
         tone: "success",
       };
     case "failed":
       return {
         label:
-          task.exit_code != null ? `Failed · exit ${task.exit_code}` : "Failed",
+          task.exit_code != null
+            ? t("Failed · exit {code}", { code: task.exit_code })
+            : t("Failed"),
         tone: "danger",
       };
     case "cancelled":
-      return { label: "Cancelled", tone: "neutral" };
+      return { label: t("Cancelled"), tone: "neutral" };
     default:
-      return { label: "Unknown", tone: "neutral" };
+      return { label: t("Unknown"), tone: "neutral" };
   }
 }
 
 /** Friendly label of the host surface that observed the task. */
 export function backgroundTaskSourceLabel(
   source: BackgroundTaskSource,
+  t: Translate = englishT,
 ): string {
-  return SOURCE_LABEL[source] ?? SOURCE_LABEL.unknown;
+  return t(SOURCE_LABEL[source] ?? SOURCE_LABEL.unknown);
 }

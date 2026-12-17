@@ -1,5 +1,6 @@
 import { useEffect, useRef } from "react";
 import { createPortal } from "react-dom";
+import { useT } from "../../lib/i18n";
 import { Button } from "../ui/button";
 import { useEscapeDismiss } from "../ui/escape-layer";
 
@@ -17,6 +18,7 @@ export function ImageLightbox({
   alt?: string;
   onClose: () => void;
 }) {
+  const t = useT();
   const closeRef = useRef<HTMLButtonElement | null>(null);
   const onCloseRef = useRef(onClose);
   onCloseRef.current = onClose;
@@ -39,7 +41,7 @@ export function ImageLightbox({
       <div
         role="dialog"
         aria-modal="true"
-        aria-label={alt ? `Image: ${alt}` : "Image preview"}
+        aria-label={alt ? t("Image: {alt}", { alt }) : t("Image preview")}
         className="relative flex max-h-full max-w-full flex-col items-center gap-3"
       >
         <img
@@ -49,7 +51,7 @@ export function ImageLightbox({
           className="max-h-[80vh] max-w-[90vw] rounded-md border border-border-strong object-contain"
         />
         <Button ref={closeRef} size="sm" variant="secondary" onClick={onClose}>
-          Close
+          {t("Close")}
         </Button>
       </div>
     </div>,

@@ -7,6 +7,7 @@ import { useState } from "react";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import { Dialog } from "@/components/ui/dialog";
+import { useT } from "@/lib/i18n";
 import { providerFallbackName } from "@/lib/providers";
 
 /** A rejected provider update start and its display message. */
@@ -83,6 +84,7 @@ export function ProviderSettingsPanel({
   onStart,
   onCheck,
 }: ProviderSettingsPanelProps) {
+  const t = useT();
   const [confirming, setConfirming] = useState<Row | null>(null);
 
   const names = new Map(
@@ -129,7 +131,7 @@ export function ProviderSettingsPanel({
     <section className="flex flex-col gap-2">
       <div className="flex items-center justify-between gap-2">
         <h3 className="text-xs font-semibold tracking-wide text-foreground uppercase">
-          Providers
+          {t("Providers")}
         </h3>
         <Button
           size="sm"
@@ -137,11 +139,13 @@ export function ProviderSettingsPanel({
           disabled={checking || onCheck === undefined}
           onClick={() => void onCheck?.()}
         >
-          Check for provider updates
+          {t("Check for provider updates")}
         </Button>
       </div>
       {checking ? (
-        <p className="text-xs text-muted-foreground">Checking providers…</p>
+        <p className="text-xs text-muted-foreground">
+          {t("Checking providers…")}
+        </p>
       ) : null}
       {checkError ? (
         <p role="alert" className="text-xs text-danger">
@@ -150,7 +154,7 @@ export function ProviderSettingsPanel({
       ) : null}
       {rows.length === 0 ? (
         <p className="text-xs text-muted-foreground">
-          No providers are installed on this host.
+          {t("No providers are installed on this host.")}
         </p>
       ) : (
         <ul className="flex flex-col gap-2">
@@ -172,8 +176,10 @@ export function ProviderSettingsPanel({
                       {row.name}
                     </span>
                     <span className="text-xs text-muted-foreground">
-                      Installed {check.installed_version ?? "unknown"} · Latest{" "}
-                      {check.latest_version ?? "unknown"}
+                      {t("Installed {installed} · Latest {latest}", {
+                        installed: check.installed_version ?? t("unknown"),
+                        latest: check.latest_version ?? t("unknown"),
+                      })}
                     </span>
                   </div>
                   <Badge
@@ -185,7 +191,7 @@ export function ProviderSettingsPanel({
                           : "neutral"
                     }
                   >
-                    {availabilityLabel(check.availability)}
+                    {t(availabilityLabel(check.availability))}
                   </Badge>
                 </div>
                 {updateAvailable ? (
@@ -208,11 +214,11 @@ export function ProviderSettingsPanel({
                     <Button
                       size="sm"
                       variant="secondary"
-                      aria-label={`Update ${row.name}`}
+                      aria-label={t("Update {name}", { name: row.name })}
                       disabled={runningProviderId !== null}
                       onClick={() => setConfirming(row)}
                     >
-                      Update {row.name}
+                      {t("Update {name}", { name: row.name })}
                     </Button>
                   </div>
                 ) : null}
@@ -228,11 +234,13 @@ export function ProviderSettingsPanel({
       ) : null}
       {job && job.status !== "running" ? (
         <section
-          aria-label="Update output"
+          aria-label={t("Update output")}
           className="flex flex-col gap-1 rounded-md border border-border p-2"
         >
           <p className="text-xs font-medium text-foreground">
-            {job.status === "succeeded" ? "Succeeded" : jobLabel(job.status)}
+            {job.status === "succeeded"
+              ? t("Succeeded")
+              : t(jobLabel(job.status))}
             {job.status === "failed" ? "" : null}
           </p>
           {job.output_tail ? (
@@ -249,12 +257,18 @@ export function ProviderSettingsPanel({
             setConfirming(null);
           }
         }}
-        title="Confirm provider update"
-        description="The host runs exactly the displayed command and verifies the fetched version afterwards."
+        title={t("Confirm provider update")}
+        description={t(
+          "The host runs exactly the displayed command and verifies the fetched version afterwards.",
+        )}
       >
         {confirming ? (
           <div className="flex flex-col gap-2 text-xs text-muted-foreground">
-            <p>Update {confirming.name} with this command?</p>
+            <p>
+              {t("Update {name} with this command?", {
+                name: confirming.name,
+              })}
+            </p>
             <code className="break-all select-all text-foreground">
               {confirming.check.command}
             </code>
@@ -267,10 +281,10 @@ export function ProviderSettingsPanel({
                 variant="ghost"
                 onClick={() => setConfirming(null)}
               >
-                Cancel
+                {t("Cancel")}
               </Button>
               <Button size="sm" onClick={confirm}>
-                Confirm update
+                {t("Confirm update")}
               </Button>
             </div>
           </div>

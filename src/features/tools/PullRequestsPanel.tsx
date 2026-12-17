@@ -3,6 +3,7 @@ import { useQueries, useQueryClient } from "@tanstack/react-query";
 import { ArrowLeft, ExternalLink } from "lucide-react";
 import { useState } from "react";
 import { Button } from "@/components/ui/button";
+import { useT } from "@/lib/i18n";
 import {
   ALL_PROJECTS,
   buildToolListSections,
@@ -42,6 +43,7 @@ export function PullRequestsPanel({
   http,
   onBack,
 }: PullRequestsPanelProps) {
+  const t = useT();
   const queryClient = useQueryClient();
   const [search, setSearch] = useState("");
   const [sort, setSort] = useState<SortOrder>(SORT_RECENT);
@@ -78,15 +80,20 @@ export function PullRequestsPanel({
 
   return (
     <section
-      aria-label="Pull requests"
+      aria-label={t("Pull requests")}
       className="flex h-full min-h-0 flex-col overflow-y-auto bg-background p-4"
     >
       <div className="flex items-center gap-2">
-        <Button size="sm" variant="ghost" aria-label="Back" onClick={onBack}>
+        <Button
+          size="sm"
+          variant="ghost"
+          aria-label={t("Back")}
+          onClick={onBack}
+        >
           <ArrowLeft aria-hidden="true" className="size-4" />
-          Back
+          {t("Back")}
         </Button>
-        <h2 className="text-sm font-semibold">Pull requests</h2>
+        <h2 className="text-sm font-semibold">{t("Pull requests")}</h2>
         <Button
           size="sm"
           variant="ghost"
@@ -94,7 +101,7 @@ export function PullRequestsPanel({
           disabled={!available}
           onClick={refresh}
         >
-          Refresh
+          {t("Refresh")}
         </Button>
       </div>
 
@@ -106,21 +113,21 @@ export function PullRequestsPanel({
         projectFilter={projectFilter}
         onProjectFilterChange={setProjectFilter}
         projects={projects}
-        searchLabel="Search pull requests"
-        sortLabel="Sort pull requests"
+        searchLabel={t("Search pull requests")}
+        sortLabel={t("Sort pull requests")}
       />
 
       {!available ? (
         <p className="mt-4 text-sm text-muted-foreground">
-          Pull requests are unavailable on this host.
+          {t("Pull requests are unavailable on this host.")}
         </p>
       ) : projects.length === 0 ? (
         <p className="mt-4 text-sm text-muted-foreground">
-          No projects to read.
+          {t("No projects to read.")}
         </p>
       ) : noMatches ? (
         <p className="mt-4 text-sm text-muted-foreground">
-          No matching pull requests.
+          {t("No matching pull requests.")}
         </p>
       ) : (
         <div className="mt-4 flex flex-col gap-5">
@@ -128,7 +135,9 @@ export function PullRequestsPanel({
             return (
               <section
                 key={project.project_id}
-                aria-label={`${project.name} pull requests`}
+                aria-label={t("{project} pull requests", {
+                  project: project.name,
+                })}
                 className="flex flex-col gap-2"
               >
                 <h3 className="text-xs font-semibold tracking-wide text-muted-foreground uppercase">
@@ -136,10 +145,12 @@ export function PullRequestsPanel({
                 </h3>
                 {unavailable ? (
                   <p className="text-sm text-muted-foreground">
-                    Pull requests are unavailable for this project.
+                    {t("Pull requests are unavailable for this project.")}
                   </p>
                 ) : !data || result?.isPending ? (
-                  <p className="text-sm text-muted-foreground">Loading…</p>
+                  <p className="text-sm text-muted-foreground">
+                    {t("Loading…")}
+                  </p>
                 ) : rows.length > 0 ? (
                   <ul className="flex flex-col gap-2">
                     {rows.map((pullRequest) => (
@@ -181,7 +192,7 @@ export function PullRequestsPanel({
                   </ul>
                 ) : (
                   <p className="text-sm text-muted-foreground">
-                    No open pull requests.
+                    {t("No open pull requests.")}
                   </p>
                 )}
               </section>

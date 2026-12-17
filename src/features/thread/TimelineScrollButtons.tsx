@@ -1,5 +1,6 @@
 import { ArrowDownToLine, ArrowUpToLine } from "lucide-react";
 import { type RefObject, useEffect, useState } from "react";
+import { useT } from "@/lib/i18n";
 import { cn } from "@/lib/utils";
 
 export type TimelineScrollButtonsProps = {
@@ -52,6 +53,7 @@ export function TimelineScrollButtons({
   onScrollToTop,
   onScrollToBottom,
 }: TimelineScrollButtonsProps) {
+  const t = useT();
   const [edges, setEdges] = useState<ScrollEdgeState>(INITIAL_STATE);
 
   useEffect(() => {
@@ -114,8 +116,8 @@ export function TimelineScrollButtons({
     <>
       <button
         type="button"
-        aria-label="Scroll to top"
-        title="Scroll to top"
+        aria-label={t("Scroll to top")}
+        title={t("Scroll to top")}
         data-scroll-edge="top"
         data-hidden={topHidden ? "true" : "false"}
         aria-hidden={topHidden ? true : undefined}
@@ -138,8 +140,8 @@ export function TimelineScrollButtons({
       </button>
       <button
         type="button"
-        aria-label="Scroll to bottom"
-        title="Scroll to bottom"
+        aria-label={t("Scroll to bottom")}
+        title={t("Scroll to bottom")}
         data-scroll-edge="bottom"
         data-hidden={bottomHidden ? "true" : "false"}
         aria-hidden={bottomHidden ? true : undefined}

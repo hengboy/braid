@@ -56,6 +56,93 @@ describe("shared work-log clock", () => {
     ).toHaveLength(2);
   });
 
+  it("suppresses a sub-second Chinese live work-log duration until it reaches a full tick", async () => {
+    vi.useFakeTimers();
+    vi.setSystemTime(new Date("2026-12-15T12:00:00Z"));
+    const { I18nProvider } = await import("../lib/i18n");
+    const { WorkLog } = await import("../components/agentic/work-log");
+    const startedAt = Date.now() - 400;
+    const { container } = render(
+      <I18nProvider language="zh">
+        <WorkLog tools={[runningTool("call-zh")]} live startedAt={startedAt} />
+      </I18nProvider>,
+    );
+    const header = () => container.querySelector("[data-work-log-summary]");
+    expect(header()?.textContent).toContain("工作中");
+    expect(header()?.textContent).not.toContain("毫秒");
+
+    act(() => {
+      vi.advanceTimersByTime(2000);
+    });
+    expect(header()?.textContent).toContain("2.4 秒");
+    expect(header()?.getAttribute("aria-label")).toContain("2.4 秒");
+  });
+
+  it("suppresses a sub-second Chinese live tool-group duration until it reaches a full tick", async () => {
+    vi.useFakeTimers();
+    vi.setSystemTime(new Date("2026-12-15T12:00:00Z"));
+    const { I18nProvider } = await import("../lib/i18n");
+    const { ToolGroupRow } = await import("../components/agentic/work-log");
+    const Row = ToolGroupRow as ComponentType<{
+      tools: ToolCallProgress[];
+      live?: boolean;
+      startedAt?: number;
+    }>;
+    const startedAt = Date.now() - 400;
+    const { container } = render(
+      <I18nProvider language="zh">
+        <Row
+          live
+          tools={[runningTool("call-zh-group")]}
+          startedAt={startedAt}
+        />
+      </I18nProvider>,
+    );
+    const header = () => container.querySelector("[data-work-log-summary]");
+    expect(header()?.textContent).toContain("工作中");
+    expect(header()?.textContent).not.toContain("毫秒");
+
+    act(() => {
+      vi.advanceTimersByTime(2000);
+    });
+    expect(header()?.textContent).toContain("2.4 秒");
+    expect(header()?.getAttribute("aria-label")).toContain("2.4 秒");
+  });
+
+  it("recomputes memoized work-log translations after a language switch", async () => {
+    const { I18nProvider } = await import("../lib/i18n");
+    const { WorkLog } = await import("../components/agentic/work-log");
+    const tools: ToolCallProgress[] = [
+      {
+        tool_call_id: "call-complete",
+        name: "bash",
+        status: "completed",
+        output_preview: null,
+        blob_sha256: null,
+        category: "command",
+        input: JSON.stringify({ command: "echo hi" }),
+        started_at: 1000,
+        finished_at: 2000,
+      },
+    ];
+    const { container, rerender } = render(
+      <I18nProvider language="en">
+        <WorkLog tools={tools} startedAt={1000} finishedAt={2000} />
+      </I18nProvider>,
+    );
+    const summary = () => container.querySelector("[data-work-log-summary]");
+    expect(summary()?.textContent).toContain("Ran 1 command");
+    expect(summary()?.textContent).toContain("Worked for");
+
+    rerender(
+      <I18nProvider language="zh">
+        <WorkLog tools={tools} startedAt={1000} finishedAt={2000} />
+      </I18nProvider>,
+    );
+    expect(summary()?.textContent).toContain("运行了 1 条命令");
+    expect(summary()?.textContent).toContain("已工作");
+  });
+
   it("uses one module-level Intl formatter for message timestamps", async () => {
     const { formatMessageTime } = await import(
       "../components/agentic/message-bubble"

@@ -6,6 +6,7 @@ import {
   Shield,
   ShieldOff,
 } from "lucide-react";
+import type { Translate } from "@/lib/i18n";
 
 /** A permission mode a provider can actually honour; `unknown` is excluded. */
 export type SupportedPermissionMode = Exclude<PermissionMode, "unknown">;
@@ -113,9 +114,13 @@ export function permissionModeOption(
 export function permissionModeDisabledReason(
   value: SupportedPermissionMode,
   supported: readonly SupportedPermissionMode[],
+  t?: Translate,
 ): string | null {
   if (supported.includes(value)) {
     return null;
   }
-  return `This agent does not offer ${permissionModeOption(value).label}.`;
+  const label = permissionModeOption(value).label;
+  return t
+    ? t("This agent does not offer {mode}.", { mode: t(label) })
+    : `This agent does not offer ${label}.`;
 }

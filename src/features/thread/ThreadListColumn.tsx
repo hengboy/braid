@@ -19,6 +19,7 @@ import {
 } from "react";
 import { RunningActivity } from "@/components/agentic/running-activity";
 import { Button } from "@/components/ui/button";
+import { useI18n } from "@/lib/i18n";
 import { cn } from "@/lib/utils";
 import { ProjectActionsMenu } from "./ProjectActionsMenu";
 import { ThreadContextMenu } from "./ThreadContextMenu";
@@ -249,6 +250,7 @@ export function ThreadListColumn({
   onRenameThread,
   onDeleteThread,
 }: ThreadListColumnProps) {
+  const { language, t } = useI18n();
   const grouped = threadsByProject ?? groupThreadsByProject(threads ?? []);
   const errorHints = useContext(ThreadErrorHintsContext);
   const [nowMs, setNowMs] = useState(() => Date.now());
@@ -288,8 +290,8 @@ export function ThreadListColumn({
   }, [projects, grouped]);
 
   const noProjectPlaceholder: Project = useMemo(
-    () => noProjectProject ?? syntheticProject(NO_PROJECT_ID, "No Project"),
-    [noProjectProject],
+    () => noProjectProject ?? syntheticProject(NO_PROJECT_ID, t("No Project")),
+    [noProjectProject, t, language],
   );
 
   const projectById = useMemo(
@@ -337,8 +339,8 @@ export function ThreadListColumn({
   }, [flatThreads, workspacesById]);
 
   const projectGroups = useMemo(
-    () => buildProjectGroups(displayProjects, flatThreads),
-    [displayProjects, flatThreads],
+    () => buildProjectGroups(displayProjects, flatThreads, t),
+    [displayProjects, flatThreads, t, language],
   );
 
   const workingThreads = projectGroups.working;
@@ -382,9 +384,12 @@ export function ThreadListColumn({
   const titlesById = useMemo(
     () =>
       new Map(
-        allRows.map((row) => [row.thread_id, row.title.trim() || "New thread"]),
+        allRows.map((row) => [
+          row.thread_id,
+          row.title.trim() || t("New thread"),
+        ]),
       ),
-    [allRows],
+    [allRows, t, language],
   );
 
   const copyProjectName = async (project: Project) => {
@@ -392,7 +397,9 @@ export function ThreadListColumn({
       await navigator.clipboard.writeText(project.name);
       setProjectCopyError(null);
     } catch {
-      setProjectCopyError("Could not copy the project name to the clipboard.");
+      setProjectCopyError(
+        t("Could not copy the project name to the clipboard."),
+      );
     }
   };
 
@@ -409,12 +416,14 @@ export function ThreadListColumn({
       thread.provider,
       thread.model,
       providers,
+      t,
     );
     const reasoningEffortLabel = formatThreadReasoningEffort(
       thread.provider,
       thread.model,
       thread.reasoning_effort,
       providers,
+      t,
     );
     const handedOffFromProvider = extractHandoffFromProvider(
       activitiesByThread?.[thread.thread_id],
@@ -569,17 +578,17 @@ export function ThreadListColumn({
 
   return (
     <section
-      aria-label="Threads"
+      aria-label={t("Threads")}
       className="flex min-h-0 w-full flex-1 flex-col gap-1.5"
     >
       {projectGroups.pinned.length === 0 ? null : (
         <section
-          aria-label="Pinned"
+          aria-label={t("Pinned")}
           data-inbox-section="pinned"
           className="flex shrink-0 flex-col gap-1.5"
         >
           <SectionHeader
-            title="Pinned"
+            title={t("Pinned")}
             count={projectGroups.pinned.length}
             dot={highestPriorityDot(projectGroups.pinned)}
           />
@@ -604,7 +613,7 @@ export function ThreadListColumn({
           <div id="sidebar-threads-list" className="flex flex-col gap-2">
             {projectGroups.groups.length === 0 ? (
               <p className="px-2 py-1 text-xs text-muted-foreground">
-                No projects yet.
+                {t("No projects yet.")}
               </p>
             ) : (
               <ul className="flex flex-col gap-2">
@@ -695,8 +704,12 @@ export function ThreadListColumn({
                             {onCreateThread ? (
                               <button
                                 type="button"
-                                aria-label={`New thread in ${group.name}`}
-                                title={`New thread in ${group.name}`}
+                                aria-label={t("New thread in {project}", {
+                                  project: group.name,
+                                })}
+                                title={t("New thread in {project}", {
+                                  project: group.name,
+                                })}
                                 onClick={(event) => {
                                   event.stopPropagation();
                                   onCreateThread(group.projectId);
@@ -738,7 +751,7 @@ export function ThreadListColumn({
                         >
                           {group.threads.length === 0 ? (
                             <p className="px-2 py-1 text-xs text-muted-foreground">
-                              No conversations yet.
+                              {t("No conversations yet.")}
                             </p>
                           ) : (
                             group.threads.map((thread) =>
@@ -763,12 +776,12 @@ export function ThreadListColumn({
         )}
         {workingThreads.length === 0 ? null : (
           <section
-            aria-label="Working"
+            aria-label={t("Working")}
             data-inbox-section="working"
             className="flex flex-col gap-1.5"
           >
             <SectionHeader
-              title="Working"
+              title={t("Working")}
               count={workingThreads.length}
               dot={highestPriorityDot(workingThreads)}
             />
@@ -779,7 +792,7 @@ export function ThreadListColumn({
         )}
       </div>
       <section
-        aria-label="Archived"
+        aria-label={t("Archived")}
         data-inbox-section="archived"
         onDragOver={(event) => {
           if (hasThreadDrag(event.dataTransfer)) {
@@ -793,7 +806,7 @@ export function ThreadListColumn({
           <div className="flex max-h-[45vh] flex-col gap-1.5 overflow-y-auto overscroll-y-none pr-0.5 pb-1">
             {archivedList.length === 0 ? (
               <p className="px-2 py-1 text-xs text-muted-foreground">
-                No archived threads.
+                {t("No archived threads.")}
               </p>
             ) : (
               <>
@@ -813,7 +826,7 @@ export function ThreadListColumn({
                       setArchivedShown((shown) => nextArchivedCount(shown))
                     }
                   >
-                    Show more
+                    {t("Show more")}
                   </Button>
                 ) : null}
               </>
@@ -830,7 +843,9 @@ export function ThreadListColumn({
             "text-muted-foreground hover:bg-surface-muted/60 hover:text-foreground",
           )}
         >
-          <span className="min-w-0 flex-1 truncate uppercase">Archived</span>
+          <span className="min-w-0 flex-1 truncate uppercase">
+            {t("Archived")}
+          </span>
           <span
             aria-hidden="true"
             className="shrink-0 text-xs tabular-nums text-muted-foreground/80"

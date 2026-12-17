@@ -6,6 +6,7 @@ import type {
 } from "@braid/protocol-ts";
 import { QueryClientContext, useQuery } from "@tanstack/react-query";
 import { useContext } from "react";
+import { useT } from "@/lib/i18n";
 import {
   sessionStandaloneClient,
   useWorkspaceChangeRefetch,
@@ -46,6 +47,7 @@ export function usePushPreview({
   workspace?: Workspace | null;
   enabled?: boolean;
 }): SessionPushPreview | null {
+  const t = useT();
   const hostId = source?.hostId ?? "";
   const getPushPreview = source?.getPushPreview;
   const workspaceId = workspace?.workspace_id ?? "";
@@ -63,7 +65,7 @@ export function usePushPreview({
       queryKey: [hostId, "workspace", workspaceId, "push"],
       queryFn: async (): Promise<PushPreviewResponse> => {
         if (!getPushPreview) {
-          throw new Error("This host does not expose a push preview.");
+          throw new Error(t("This host does not expose a push preview."));
         }
         return getPushPreview(workspaceId);
       },

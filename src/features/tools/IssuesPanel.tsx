@@ -3,6 +3,7 @@ import { useQueries, useQueryClient } from "@tanstack/react-query";
 import { ArrowLeft, ExternalLink } from "lucide-react";
 import { useState } from "react";
 import { Button } from "@/components/ui/button";
+import { useT } from "@/lib/i18n";
 import {
   ALL_PROJECTS,
   buildToolListSections,
@@ -41,6 +42,7 @@ export function IssuesPanel({
   http,
   onBack,
 }: IssuesPanelProps) {
+  const t = useT();
   const queryClient = useQueryClient();
   const [search, setSearch] = useState("");
   const [sort, setSort] = useState<SortOrder>(SORT_RECENT);
@@ -75,15 +77,20 @@ export function IssuesPanel({
 
   return (
     <section
-      aria-label="Issues"
+      aria-label={t("Issues")}
       className="flex h-full min-h-0 flex-col overflow-y-auto bg-background p-4"
     >
       <div className="flex items-center gap-2">
-        <Button size="sm" variant="ghost" aria-label="Back" onClick={onBack}>
+        <Button
+          size="sm"
+          variant="ghost"
+          aria-label={t("Back")}
+          onClick={onBack}
+        >
           <ArrowLeft aria-hidden="true" className="size-4" />
-          Back
+          {t("Back")}
         </Button>
-        <h2 className="text-sm font-semibold">Issues</h2>
+        <h2 className="text-sm font-semibold">{t("Issues")}</h2>
         <Button
           size="sm"
           variant="ghost"
@@ -91,7 +98,7 @@ export function IssuesPanel({
           disabled={!available}
           onClick={refresh}
         >
-          Refresh
+          {t("Refresh")}
         </Button>
       </div>
 
@@ -103,21 +110,21 @@ export function IssuesPanel({
         projectFilter={projectFilter}
         onProjectFilterChange={setProjectFilter}
         projects={projects}
-        searchLabel="Search issues"
-        sortLabel="Sort issues"
+        searchLabel={t("Search issues")}
+        sortLabel={t("Sort issues")}
       />
 
       {!available ? (
         <p className="mt-4 text-sm text-muted-foreground">
-          Issues are unavailable on this host.
+          {t("Issues are unavailable on this host.")}
         </p>
       ) : projects.length === 0 ? (
         <p className="mt-4 text-sm text-muted-foreground">
-          No projects to read.
+          {t("No projects to read.")}
         </p>
       ) : noMatches ? (
         <p className="mt-4 text-sm text-muted-foreground">
-          No matching issues.
+          {t("No matching issues.")}
         </p>
       ) : (
         <div className="mt-4 flex flex-col gap-5">
@@ -125,7 +132,7 @@ export function IssuesPanel({
             return (
               <section
                 key={project.project_id}
-                aria-label={`${project.name} issues`}
+                aria-label={t("{project} issues", { project: project.name })}
                 className="flex flex-col gap-2"
               >
                 <h3 className="text-xs font-semibold tracking-wide text-muted-foreground uppercase">
@@ -133,10 +140,12 @@ export function IssuesPanel({
                 </h3>
                 {unavailable ? (
                   <p className="text-sm text-muted-foreground">
-                    Issues are unavailable for this project.
+                    {t("Issues are unavailable for this project.")}
                   </p>
                 ) : !data || result?.isPending ? (
-                  <p className="text-sm text-muted-foreground">Loading…</p>
+                  <p className="text-sm text-muted-foreground">
+                    {t("Loading…")}
+                  </p>
                 ) : rows.length > 0 ? (
                   <ul className="flex flex-col gap-2">
                     {rows.map((issue) => (
@@ -174,7 +183,9 @@ export function IssuesPanel({
                           </div>
                           {issue.labels.length > 0 ? (
                             <ul
-                              aria-label={`${issue.title} labels`}
+                              aria-label={t("{title} labels", {
+                                title: issue.title,
+                              })}
                               className="flex flex-wrap gap-1"
                             >
                               {issue.labels.map((label) => (
@@ -193,7 +204,7 @@ export function IssuesPanel({
                   </ul>
                 ) : (
                   <p className="text-sm text-muted-foreground">
-                    No open issues.
+                    {t("No open issues.")}
                   </p>
                 )}
               </section>

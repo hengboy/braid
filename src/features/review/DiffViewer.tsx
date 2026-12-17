@@ -29,6 +29,7 @@ import { Button } from "@/components/ui/button";
 import { Dialog } from "@/components/ui/dialog";
 import { type HighlightToken, requestHighlight } from "@/lib/code-highlight";
 import { describeError } from "@/lib/errors";
+import { type Translate, useT } from "@/lib/i18n";
 import { useResolvedTheme } from "@/lib/theme";
 import { cn } from "@/lib/utils";
 import { AgentFilesRail } from "./AgentFilesRail";
@@ -241,8 +242,8 @@ function toSplitRows(lines: DiffLine[]): SplitRow[] {
 }
 
 /** `1 file` / `N files`, shared by the header stat pill and the rail. */
-function fileCountLabel(count: number): string {
-  return count === 1 ? "1 file" : `${count} files`;
+function fileCountLabel(count: number, t: Translate): string {
+  return count === 1 ? t("1 file") : t("{count} files", { count });
 }
 
 function languageFor(path: string): string {
@@ -412,6 +413,7 @@ function FileSection({
   collapsed: boolean;
   onToggle: () => void;
 }) {
+  const t = useT();
   const [visible, setVisible] = useState(false);
   const sectionRef = useRef<HTMLElement | null>(null);
   const totalLines = useMemo(
@@ -473,13 +475,13 @@ function FileSection({
   return (
     <section
       ref={sectionRef}
-      aria-label={`Diff for ${path}`}
+      aria-label={t("Diff for {path}", { path })}
       className="rounded-md border border-border bg-surface"
     >
       <button
         type="button"
         aria-expanded={!collapsed}
-        aria-label={`Toggle diff for ${path}`}
+        aria-label={t("Toggle diff for {path}", { path })}
         title={path}
         onClick={onToggle}
         className="sticky top-0 z-10 flex w-full items-center gap-2 rounded-t-md border-b border-border bg-surface px-2 py-1 text-left transition-colors hover:bg-surface-muted/60 focus-visible:outline-2 focus-visible:outline-offset-[-2px] focus-visible:outline-accent"
@@ -525,7 +527,10 @@ function FileSection({
       {!collapsed && limited.truncated ? (
         <div className="flex items-center justify-between gap-2 border-t border-border px-2 py-1.5 text-xs text-muted-foreground">
           <span>
-            Showing {limited.shown} of {totalLines} lines
+            {t("Showing {shown} of {total} lines", {
+              shown: limited.shown,
+              total: totalLines,
+            })}
           </span>
           <Button
             size="sm"
@@ -538,8 +543,12 @@ function FileSection({
               )
             }
           >
-            Show next{" "}
-            {Math.min(LARGE_DIFF_LINE_CHUNK, totalLines - limited.shown)} lines
+            {t("Show next {count} lines", {
+              count: Math.min(
+                LARGE_DIFF_LINE_CHUNK,
+                totalLines - limited.shown,
+              ),
+            })}
           </Button>
         </div>
       ) : null}
@@ -586,6 +595,7 @@ function prefixCode(message: string | null): string | null {
  */
 function commandFailure(
   value: unknown,
+  t: Translate = (source) => source,
 ): { code: string | null; message: string } | null {
   const record = asRecord(value);
   if (!record) {
@@ -602,7 +612,10 @@ function commandFailure(
       ? source.message
       : null;
   const code = canonicalCode(source?.code) ?? prefixCode(message);
-  return { code, message: message ?? code ?? "The host rejected the command." };
+  return {
+    code,
+    message: message ?? code ?? t("The host rejected the command."),
+  };
 }
 
 export type DiffViewerProps = {
@@ -665,6 +678,7 @@ export function DiffViewer({
   focusNonce,
   onError,
 }: DiffViewerProps) {
+  const t = useT();
   const [selection, setSelection] = useState<{
     scope: string;
     id: string | null;
@@ -763,11 +777,11 @@ export function DiffViewer({
     queryFn: ({ signal }) =>
       getDiff
         ? collectAllDiffPages(getDiff, projectId, diffParams, { signal })
-        : Promise.reject(new Error("This host does not expose diffs.")),
+        : Promise.reject(new Error(t("This host does not expose diffs."))),
     enabled: queriesEnabled,
   });
 
-  const diffFailure = commandFailure(diffQuery.error);
+  const diffFailure = commandFailure(diffQuery.error, t);
   const gitUnavailable =
     diffFailure?.code === "GitUnavailable" ||
     /git\s*unavailable|not a git/i.test(diffFailure?.message ?? "");
@@ -779,12 +793,12 @@ export function DiffViewer({
       return;
     }
     reportedQueryError.current = error;
-    const failure = commandFailure(error);
+    const failure = commandFailure(error, t);
     if (failure?.code === "GitUnavailable") {
       return;
     }
     onError?.(failure?.message ?? describeError(error));
-  }, [diffQuery.error, onError]);
+  }, [diffQuery.error, onError, t]);
 
   const lastFileChange = useRef({
     scope: scopeKey,
@@ -1118,7 +1132,7 @@ export function DiffViewer({
   };
 
   const handleWorkspaceResult = (result: unknown, offerForce = true) => {
-    const failure = commandFailure(result);
+    const failure = commandFailure(result, t);
     if (!failure) {
       return;
     }
@@ -1205,7 +1219,7 @@ export function DiffViewer({
       if (result === null) {
         return;
       }
-      const failure = commandFailure(result);
+      const failure = commandFailure(result, t);
       if (failure) {
         reportFailure(failure.message);
         return;
@@ -1234,7 +1248,7 @@ export function DiffViewer({
     }
     void (async () => {
       const result = await runCommand(pending.command);
-      const failure = result === null ? null : commandFailure(result);
+      const failure = result === null ? null : commandFailure(result, t);
       if (failure) {
         reportFailure(failure.message);
       }
@@ -1246,7 +1260,7 @@ export function DiffViewer({
       method: "checkpoint_undo_restore",
       thread_id: threadId,
     }).then((result) => {
-      const failure = commandFailure(result);
+      const failure = commandFailure(result, t);
       if (failure) {
         reportFailure(failure.message);
       }
@@ -1295,10 +1309,10 @@ export function DiffViewer({
     <div className="flex min-h-0 flex-1 flex-col overflow-hidden">
       <div className="flex flex-wrap items-center gap-2 border-b border-border bg-surface px-3 py-1.5">
         <span className="text-xs font-semibold text-foreground">
-          Files changed
+          {t("Files changed")}
         </span>
         <span className="inline-flex items-center gap-2 rounded-full border border-border bg-surface-muted px-2 py-0.5 text-[11px] text-muted-foreground">
-          <span>{fileCountLabel(totalFiles)}</span>
+          <span>{fileCountLabel(totalFiles, t)}</span>
           <span className="flex items-center gap-1 font-mono tabular-nums">
             <span className="text-success">+{totalAdditions}</span>
             <span className="text-danger">−{totalDeletions}</span>
@@ -1311,7 +1325,7 @@ export function DiffViewer({
             disabled={railFiles.length === 0 || allCollapsed}
             onClick={collapseAll}
           >
-            Collapse all
+            {t("Collapse all")}
           </Button>
           <Button
             size="sm"
@@ -1319,10 +1333,10 @@ export function DiffViewer({
             disabled={collapsed.size === 0}
             onClick={expandAll}
           >
-            Expand all
+            {t("Expand all")}
           </Button>
           <fieldset
-            aria-label="Diff view"
+            aria-label={t("Diff view")}
             className="m-0 inline-flex min-w-0 items-center gap-0.5 rounded-md border border-border bg-surface-muted p-0"
           >
             <button
@@ -1336,7 +1350,7 @@ export function DiffViewer({
                   : "text-muted-foreground hover:text-foreground",
               )}
             >
-              Unified
+              {t("Unified")}
             </button>
             <button
               type="button"
@@ -1349,14 +1363,14 @@ export function DiffViewer({
                   : "text-muted-foreground hover:text-foreground",
               )}
             >
-              Split
+              {t("Split")}
             </button>
           </fieldset>
           {checkpoints.length > 0 ? (
             <label className="flex items-center gap-1 text-xs text-muted-foreground">
-              Checkpoint
+              {t("Checkpoint")}
               <select
-                aria-label="Checkpoint"
+                aria-label={t("Checkpoint")}
                 className="rounded-md border border-border bg-surface px-1 py-0.5 text-xs text-foreground"
                 value={effectiveCheckpointId ?? ""}
                 onChange={(event) =>
@@ -1366,7 +1380,7 @@ export function DiffViewer({
                   })
                 }
               >
-                {live ? <option value="">Live workspace</option> : null}
+                {live ? <option value="">{t("Live workspace")}</option> : null}
                 {checkpoints.map((checkpoint) => (
                   <option
                     key={checkpoint.checkpoint_id}
@@ -1383,39 +1397,43 @@ export function DiffViewer({
 
       {inactive ? (
         <p className="border-b border-border bg-surface-muted px-3 py-1 text-xs text-muted-foreground">
-          This workspace is read-only. Historical checkpoint diffs stay
-          readable.
+          {t(
+            "This workspace is read-only. Historical checkpoint diffs stay readable.",
+          )}
           {workspace.status === "cleaned"
-            ? " Sending a message reopens its worktree."
+            ? ` ${t("Sending a message reopens its worktree.")}`
             : null}
         </p>
       ) : null}
       {inactive && !effectiveCheckpointId ? (
         <p className="border-b border-border bg-surface-muted px-3 py-1 text-xs text-muted-foreground">
-          No checkpoints are available for this read-only workspace, so there is
-          no historical diff to show.
+          {t(
+            "No checkpoints are available for this read-only workspace, so there is no historical diff to show.",
+          )}
         </p>
       ) : null}
       {!gitCheckout ? (
         <p className="border-b border-border bg-surface-muted px-3 py-1 text-xs text-muted-foreground">
-          This project is not a Git checkout, so diffs, Merge and Clean are
-          unavailable.
+          {t(
+            "This project is not a Git checkout, so diffs, Merge and Clean are unavailable.",
+          )}
         </p>
       ) : null}
       {!supportsDiff ? (
         <p className="border-b border-border bg-surface-muted px-3 py-1 text-xs text-muted-foreground">
-          Paginated diffs are unavailable on this host.
+          {t("Paginated diffs are unavailable on this host.")}
         </p>
       ) : null}
       {gitUnavailable ? (
         <p className="border-b border-border bg-surface-muted px-3 py-1 text-xs text-muted-foreground">
-          Git is unavailable for this workspace, so diff history cannot be
-          loaded.
+          {t(
+            "Git is unavailable for this workspace, so diff history cannot be loaded.",
+          )}
         </p>
       ) : null}
       {note ? (
         <p className="border-b border-border bg-surface-muted px-3 py-1 text-xs text-muted-foreground">
-          {note}
+          {t(note)}
         </p>
       ) : null}
 
@@ -1426,7 +1444,7 @@ export function DiffViewer({
           disabled={!canManageWorktree}
           onClick={mergeWorkspace}
         >
-          Merge
+          {t("Merge")}
         </Button>
         <Button
           size="sm"
@@ -1434,7 +1452,7 @@ export function DiffViewer({
           disabled={!canManageWorktree}
           onClick={finishWorkspace}
         >
-          Finish
+          {t("Finish")}
         </Button>
         <Button
           size="sm"
@@ -1442,7 +1460,7 @@ export function DiffViewer({
           disabled={!canManageWorktree}
           onClick={() => cleanWorkspace(false)}
         >
-          Clean
+          {t("Clean")}
         </Button>
         <Button
           size="sm"
@@ -1450,7 +1468,7 @@ export function DiffViewer({
           disabled={!reopenAvailable}
           onClick={reopenWorkspace}
         >
-          Reopen
+          {t("Reopen")}
         </Button>
         <span aria-hidden="true" className="mx-1 h-4 w-px bg-border" />
         <Button
@@ -1459,17 +1477,17 @@ export function DiffViewer({
           disabled={!fileRestoreAvailable}
           onClick={() => requestRestore("files_and_conversation")}
         >
-          {fileRestoreAvailable ? "Restore" : "Restore files"}
+          {fileRestoreAvailable ? t("Restore") : t("Restore files")}
         </Button>
         <Button
           size="sm"
           variant="ghost"
           onClick={() => requestRestore("conversation_only")}
         >
-          Restore conversation only
+          {t("Restore conversation only")}
         </Button>
         <Button size="sm" variant="ghost" onClick={undoRestore}>
-          Undo
+          {t("Undo")}
         </Button>
       </div>
 
@@ -1482,7 +1500,9 @@ export function DiffViewer({
         >
           {queriesEnabled && diffQuery.isPending && !bundle ? (
             <p className="text-xs text-muted-foreground">
-              {focusPath ? `Opening ${focusPath}…` : "Loading diff…"}
+              {focusPath
+                ? t("Opening {path}…", { path: focusPath })
+                : t("Loading diff…")}
             </p>
           ) : null}
           {focusMissing ? (
@@ -1490,12 +1510,14 @@ export function DiffViewer({
               role="status"
               className="rounded-md border border-border bg-surface-muted px-2 py-1 text-xs text-muted-foreground"
             >
-              {focusPath} is not in the current diff.
+              {t("{path} is not in the current diff.", {
+                path: focusPath,
+              })}
             </p>
           ) : null}
           {queriesEnabled && bundle && files.length === 0 ? (
             <p className="text-xs text-muted-foreground">
-              No changes in this workspace.
+              {t("No changes in this workspace.")}
             </p>
           ) : null}
           {files.map(({ patch, file }, index) => {
@@ -1528,7 +1550,7 @@ export function DiffViewer({
         <hr
           tabIndex={0}
           aria-orientation="vertical"
-          aria-label="Resize Agent Edit Files"
+          aria-label={t("Resize Agent Edit Files")}
           className="m-0 w-1.5 shrink-0 cursor-col-resize border-y-0 border-r-0 border-l border-border bg-transparent p-0 transition-colors hover:border-accent focus-visible:border-accent focus-visible:outline-none"
           onPointerDown={handleRailPointerDown}
           onPointerMove={handleRailPointerMove}
@@ -1560,14 +1582,16 @@ export function DiffViewer({
             setForceClean(false);
           }
         }}
-        title="Force clean workspace"
-        description="The worktree has changes that a normal clean refuses to discard. Forcing the clean removes those changes permanently."
+        title={t("Force clean workspace")}
+        description={t(
+          "The worktree has changes that a normal clean refuses to discard. Forcing the clean removes those changes permanently.",
+        )}
       >
         <div className="flex justify-end gap-2">
           <Button variant="outline" onClick={() => setForceClean(false)}>
-            Cancel
+            {t("Cancel")}
           </Button>
-          <Button onClick={forceCleanWorkspace}>Force clean</Button>
+          <Button onClick={forceCleanWorkspace}>{t("Force clean")}</Button>
         </div>
       </Dialog>
 
@@ -1578,8 +1602,10 @@ export function DiffViewer({
             setSkippedRestore(null);
           }
         }}
-        title="Confirm skipped files"
-        description="Paths skipped during checkpoint capture stay untouched on disk. If a skipped path overlaps the target tree it is overwritten by the restore and cannot be undone."
+        title={t("Confirm skipped files")}
+        description={t(
+          "Paths skipped during checkpoint capture stay untouched on disk. If a skipped path overlaps the target tree it is overwritten by the restore and cannot be undone.",
+        )}
       >
         <ul className="max-h-40 list-inside list-disc overflow-y-auto font-mono text-xs text-foreground">
           {(skippedRestore?.files ?? []).map((path) => (
@@ -1588,9 +1614,11 @@ export function DiffViewer({
         </ul>
         <div className="mt-2 flex justify-end gap-2">
           <Button variant="outline" onClick={() => setSkippedRestore(null)}>
-            Cancel
+            {t("Cancel")}
           </Button>
-          <Button onClick={confirmSkippedRestore}>Confirm restore</Button>
+          <Button onClick={confirmSkippedRestore}>
+            {t("Confirm restore")}
+          </Button>
         </div>
       </Dialog>
     </div>

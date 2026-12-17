@@ -1,5 +1,6 @@
 import type { AttachmentInfo, ToolCallProgress } from "@braid/protocol-ts";
 import { memo, type ReactNode, useCallback, useState } from "react";
+import { useT } from "../../lib/i18n";
 import { cn } from "../../lib/utils";
 import { AttachmentChip } from "./attachment-chip";
 import { BlobOutput } from "./blob-output";
@@ -130,6 +131,7 @@ export const MessageBubble = memo(function MessageBubble({
   completionFooter,
   onFocusChangedFiles,
 }: MessageBubbleProps) {
+  const t = useT();
   const isAssistant = author === "assistant";
   const [messageExpanded, setMessageExpanded] = useState(false);
   const timeLabel = formatMessageTime(timestamp);
@@ -160,7 +162,7 @@ export const MessageBubble = memo(function MessageBubble({
           : "group/user relative ml-auto max-w-[80%] gap-1.5 rounded-2xl rounded-tr-md border border-border/50 bg-surface-muted/90 px-3.5 py-2.5",
       )}
     >
-      <span className="sr-only">{isAssistant ? "Agent" : "You"}</span>
+      <span className="sr-only">{isAssistant ? t("Agent") : t("You")}</span>
       {hasWork ? (
         <WorkLog
           tools={tools ?? []}
@@ -212,7 +214,7 @@ export const MessageBubble = memo(function MessageBubble({
               className="self-start text-xs text-muted-foreground underline underline-offset-2 transition-colors hover:text-foreground"
               onClick={() => setMessageExpanded((current) => !current)}
             >
-              {messageExpanded ? "Show less" : "Show full message"}
+              {messageExpanded ? t("Show less") : t("Show full message")}
             </button>
           </div>
         ) : (
@@ -237,14 +239,14 @@ export const MessageBubble = memo(function MessageBubble({
       {isAssistant && blobSha256 && getBlob ? (
         <BlobOutput
           sha256={blobSha256}
-          label="Show full output"
+          label={t("Show full output")}
           getBlob={getBlob}
           onOpenBlob={onOpenBlob}
         />
       ) : null}
       {!isAssistant && text ? (
         <div className="absolute top-1/2 right-full flex -translate-y-1/2 items-center gap-1 pr-1.5 opacity-0 transition-opacity duration-150 group-hover/user:opacity-100 focus-within:opacity-100">
-          <CopyButton text={text} label="Copy your message" iconOnly />
+          <CopyButton text={text} label={t("Copy your message")} iconOnly />
           {timeLabel ? (
             <time className="text-2xs whitespace-nowrap text-muted-foreground">
               {timeLabel}

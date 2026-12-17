@@ -12,6 +12,7 @@ import {
   backgroundTaskSourceLabel,
   backgroundTaskStatusSummary,
 } from "@/lib/background-tasks";
+import { type Translate, useT } from "@/lib/i18n";
 import { cn } from "@/lib/utils";
 
 export type BackgroundTaskPaneProps = {
@@ -25,12 +26,12 @@ export type BackgroundTaskPaneProps = {
 
 type OutputView = "raw" | "rendered";
 
-function taskDuration(task: BackgroundTaskSummary): string {
+function taskDuration(task: BackgroundTaskSummary, t: Translate): string {
   const end =
     task.status === "running"
       ? task.finished_at
       : (task.finished_at ?? task.updated_at);
-  return formatElapsed(task.started_at, end);
+  return formatElapsed(task.started_at, end, undefined, t);
 }
 
 /**
@@ -43,6 +44,7 @@ export function BackgroundTaskPane({
   getBlob,
   onOpenBlob,
 }: BackgroundTaskPaneProps) {
+  const t = useT();
   const [selectedView, setSelectedView] = useState<OutputView | null>(null);
 
   if (!task) {
@@ -52,16 +54,16 @@ export function BackgroundTaskPane({
         className="min-h-0 flex-1 overflow-y-auto overscroll-y-none p-3"
       >
         <p className="text-xs text-muted-foreground">
-          Background task is no longer available in this thread.
+          {t("Background task is no longer available in this thread.")}
         </p>
       </div>
     );
   }
 
   const title = task.title.trim() || task.task_id;
-  const status = backgroundTaskStatusSummary(task);
-  const category = backgroundTaskCategoryLabel(task);
-  const source = backgroundTaskSourceLabel(task.source);
+  const status = backgroundTaskStatusSummary(task, t);
+  const category = backgroundTaskCategoryLabel(task, t);
+  const source = backgroundTaskSourceLabel(task.source, t);
   const command = task.command?.trim() ?? "";
   const cwd = task.cwd?.trim() ?? "";
   const outputText = task.output_preview ?? "";
@@ -109,7 +111,7 @@ export function BackgroundTaskPane({
                 data-testid="background-task-elapsed"
                 className="text-[0.7rem] text-muted-foreground tabular-nums"
               >
-                {taskDuration(task)}
+                {taskDuration(task, t)}
               </span>
               <span
                 data-testid="background-task-source"
@@ -130,8 +132,10 @@ export function BackgroundTaskPane({
             <CheckCircle2 aria-hidden="true" className="size-3.5 shrink-0" />
             <span>
               {task.turn_ordinal != null
-                ? `Returned to session · turn #${task.turn_ordinal}`
-                : "Returned to session"}
+                ? t("Returned to session · turn #{turn}", {
+                    turn: task.turn_ordinal,
+                  })
+                : t("Returned to session")}
             </span>
           </div>
         ) : null}
@@ -141,11 +145,13 @@ export function BackgroundTaskPane({
           className="flex flex-col gap-1.5 rounded-md border border-border bg-surface p-2.5"
         >
           <div className="flex items-center justify-between gap-2">
-            <h3 className="text-xs font-semibold text-foreground">Command</h3>
+            <h3 className="text-xs font-semibold text-foreground">
+              {t("Command")}
+            </h3>
             {command ? (
               <CopyButton
                 text={command}
-                label="Copy command"
+                label={t("Copy command")}
                 className="shrink-0"
               />
             ) : null}
@@ -165,7 +171,7 @@ export function BackgroundTaskPane({
             </pre>
           ) : (
             <p className="text-xs text-muted-foreground">
-              No command recorded.
+              {t("No command recorded.")}
             </p>
           )}
         </section>
@@ -176,10 +182,10 @@ export function BackgroundTaskPane({
         >
           <div className="flex flex-wrap items-center justify-between gap-2">
             <h3 className="text-xs font-semibold text-foreground">
-              Response / Output
+              {t("Response / Output")}
             </h3>
             <fieldset
-              aria-label="Output view"
+              aria-label={t("Output view")}
               className="m-0 inline-flex min-w-0 items-center rounded-md border border-border p-0.5"
             >
               <button
@@ -193,7 +199,7 @@ export function BackgroundTaskPane({
                     : "text-muted-foreground hover:text-foreground",
                 )}
               >
-                Raw Output
+                {t("Raw Output")}
               </button>
               <button
                 type="button"
@@ -206,7 +212,7 @@ export function BackgroundTaskPane({
                     : "text-muted-foreground hover:text-foreground",
                 )}
               >
-                Rendered
+                {t("Rendered")}
               </button>
             </fieldset>
           </div>
@@ -220,7 +226,7 @@ export function BackgroundTaskPane({
                 <MarkdownText text={outputText} />
               ) : (
                 <p className="text-xs text-muted-foreground">
-                  No output recorded.
+                  {t("No output recorded.")}
                 </p>
               )}
             </div>
@@ -228,12 +234,12 @@ export function BackgroundTaskPane({
             <div className="flex min-w-0 flex-col gap-1.5">
               <div className="flex items-center justify-between gap-2">
                 <span className="text-[0.7rem] font-medium text-muted-foreground">
-                  Raw Output
+                  {t("Raw Output")}
                 </span>
                 {hasOutput ? (
                   <CopyButton
                     text={outputText}
-                    label="Copy output"
+                    label={t("Copy output")}
                     className="shrink-0"
                   />
                 ) : null}
@@ -242,16 +248,18 @@ export function BackgroundTaskPane({
                 data-testid="background-task-output"
                 className="min-w-0 overflow-x-auto rounded-md border border-border bg-background p-3 font-mono text-xs whitespace-pre-wrap break-words text-foreground"
               >
-                {hasOutput ? outputText : "No output recorded."}
+                {hasOutput ? outputText : t("No output recorded.")}
               </pre>
               {task.output_blob_sha256 && task.output_truncated ? (
                 <BlobOutput
                   sha256={task.output_blob_sha256}
-                  label="Load full output"
+                  label={t("Load full output")}
                   getBlob={
                     getBlob ??
                     (() =>
-                      Promise.reject(new Error("Blob loader is unavailable")))
+                      Promise.reject(
+                        new Error(t("Blob loader is unavailable")),
+                      ))
                   }
                   onOpenBlob={onOpenBlob}
                 />

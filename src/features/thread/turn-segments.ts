@@ -9,6 +9,9 @@ import type {
 } from "@braid/protocol-ts";
 import { toolInputObject } from "@/components/agentic/tool-input";
 import { parseQuestionHistory } from "@/components/agentic/user-input-row";
+import { type Translate, translate } from "@/lib/i18n";
+
+const englishT: Translate = (source, vars) => translate("en", source, vars);
 
 export type RenderSegment =
   | {
@@ -140,12 +143,13 @@ function fallbackSubagentFromItem(
   item: TurnItem,
   threadId: string,
   turnId: string,
+  t: Translate,
 ): SubagentSummary {
   const payload = asRecord(item.payload);
   const title =
     (typeof item.text === "string" && item.text.trim()) ||
     (typeof payload?.title === "string" && payload.title.trim()) ||
-    "Subagent task";
+    t("Subagent task");
   const status =
     payload?.status === "completed" ||
     payload?.status === "failed" ||
@@ -203,6 +207,7 @@ function buildFromItems({
   subagents,
   fallbackText,
   live,
+  t,
 }: {
   threadId: string;
   turnId: string;
@@ -213,6 +218,7 @@ function buildFromItems({
   subagents: SubagentSummary[];
   fallbackText: string | null | undefined;
   live: boolean;
+  t: Translate;
 }): RenderSegment[] {
   const segments: RenderSegment[] = [];
   const toolById = new Map(
@@ -345,7 +351,7 @@ function buildFromItems({
             promptFallback: meta.promptFallback ?? item.text ?? null,
           });
         } else {
-          const fallback = fallbackSubagentFromItem(item, threadId, turnId);
+          const fallback = fallbackSubagentFromItem(item, threadId, turnId, t);
           consumedSubagentIds.add(fallback.subagent_id);
           segments.push({
             kind: "subagent",
@@ -442,11 +448,13 @@ export function buildPersistedTurnSegments({
   activities,
   pendingQuestions,
   subagents,
+  t = englishT,
 }: {
   turn: Turn;
   activities: Activity[];
   pendingQuestions: Approval[];
   subagents: SubagentSummary[];
+  t?: Translate;
 }): RenderSegment[] {
   const turnSubagents = subagents.filter(
     (run) => run.parent_turn_id === turn.turn_id,
@@ -466,6 +474,7 @@ export function buildPersistedTurnSegments({
       subagents: turnSubagents,
       fallbackText: turn.assistant_message,
       live: false,
+      t,
     });
   }
 
@@ -559,12 +568,14 @@ export function buildHotTurnSegments({
   activities,
   pendingQuestions,
   subagents,
+  t = englishT,
 }: {
   threadId: string;
   hot: TurnHotSnapshot;
   activities: Activity[];
   pendingQuestions: Approval[];
   subagents: SubagentSummary[];
+  t?: Translate;
 }): RenderSegment[] {
   const turnSubagents = subagents.filter(
     (run) => run.parent_turn_id === hot.turn_id,
@@ -584,6 +595,7 @@ export function buildHotTurnSegments({
       subagents: turnSubagents,
       fallbackText: hot.text,
       live: true,
+      t,
     });
   }
 

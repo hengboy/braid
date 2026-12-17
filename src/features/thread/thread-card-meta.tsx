@@ -6,6 +6,7 @@ import type {
 } from "@braid/protocol-ts";
 import { Folder } from "lucide-react";
 import type { ComponentProps } from "react";
+import type { Translate } from "@/lib/i18n";
 import { providerFallbackName } from "@/lib/providers";
 import { cn } from "@/lib/utils";
 
@@ -149,8 +150,9 @@ export function ProjectBadge({
 }
 
 /** Human-readable status text for one thread status. */
-export function threadStatusLabel(status: ThreadStatus): string {
-  return THREAD_STATUS_LABELS[status] ?? THREAD_STATUS_LABELS.unknown;
+export function threadStatusLabel(status: ThreadStatus, t?: Translate): string {
+  const label = THREAD_STATUS_LABELS[status] ?? THREAD_STATUS_LABELS.unknown;
+  return t ? t(label) : label;
 }
 
 /** Display name for a provider, preferring the host catalog over fallbacks. */
@@ -176,6 +178,7 @@ export function formatThreadModelName(
   providerId: string,
   modelId: string,
   providers?: readonly ProviderSummary[],
+  t?: Translate,
 ): string {
   const provider = providers?.find((item) => item.provider_id === providerId);
   const matchedModel = provider?.models.find(
@@ -197,7 +200,11 @@ export function formatThreadModelName(
       ) {
         label =
           rest === "default"
-            ? `${providerDisplayName(providerId, providers)} Default`
+            ? t
+              ? t("{provider} Default", {
+                  provider: providerDisplayName(providerId, providers),
+                })
+              : `${providerDisplayName(providerId, providers)} Default`
             : rest;
       }
     }
@@ -218,10 +225,15 @@ export function formatThreadReasoningEffort(
   modelId: string,
   reasoningEffort: string | null | undefined,
   providers?: readonly ProviderSummary[],
+  t?: Translate,
 ): string {
+  const label = (value: string) => {
+    const capitalized = capitalizeEffort(value);
+    return t ? t(capitalized) : capitalized;
+  };
   const explicit = reasoningEffort?.trim();
   if (explicit) {
-    return capitalizeEffort(explicit);
+    return label(explicit);
   }
   const provider = providers?.find((item) => item.provider_id === providerId);
   const matchedModel = provider?.models.find(
@@ -229,9 +241,9 @@ export function formatThreadReasoningEffort(
   );
   const modelDefault = matchedModel?.default_reasoning_effort?.trim();
   if (modelDefault) {
-    return capitalizeEffort(modelDefault);
+    return label(modelDefault);
   }
-  return "Default";
+  return t ? t("Default") : "Default";
 }
 
 /**
@@ -243,8 +255,9 @@ export function formatThreadModelLabel(
   modelId: string,
   reasoningEffort: string | null | undefined,
   providers?: readonly ProviderSummary[],
+  t?: Translate,
 ): string {
-  const label = formatThreadModelName(providerId, modelId, providers);
+  const label = formatThreadModelName(providerId, modelId, providers, t);
   const effort = reasoningEffort?.trim();
   if (effort && !label.toLowerCase().includes(effort.toLowerCase())) {
     return `${label} · ${effort}`;

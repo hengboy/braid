@@ -4,6 +4,7 @@ import { Folder, MessageSquare, Search, X } from "lucide-react";
 import { useEffect, useMemo, useRef, useState } from "react";
 import { Dialog } from "@/components/ui/dialog";
 import { Input } from "@/components/ui/input";
+import { useT } from "@/lib/i18n";
 import { projectLabel } from "@/lib/projects";
 import { cn } from "@/lib/utils";
 import { formatRelativeActivity } from "./ThreadRow";
@@ -57,6 +58,7 @@ export function ThreadSearchDialog({
   noProjectLabel,
   onSelect,
 }: ThreadSearchDialogProps) {
+  const t = useT();
   const search = useThreadSearch({ http, loadedThreads, projectIds });
   const { clear, query, setQuery, setHighlightedIndex } = search;
   const inputRef = useRef<HTMLInputElement | null>(null);
@@ -107,7 +109,7 @@ export function ThreadSearchDialog({
 
   const rows = active ? search.results : recent;
   const highlighted = active ? search.highlightedIndex : 0;
-  const listLabel = active ? "Search results" : "Recent conversations";
+  const listLabel = active ? t("Search results") : t("Recent conversations");
 
   const submit = (row: ThreadSearchResult | undefined) => {
     if (!row) {
@@ -121,7 +123,7 @@ export function ThreadSearchDialog({
     <Dialog
       open={open}
       onOpenChange={onOpenChange}
-      title="Search threads"
+      title={t("Search threads")}
       titleClassName="sr-only"
       bodyClassName="mt-0"
       className="top-[12%] w-[min(42rem,92vw)] translate-y-0 overflow-hidden p-0"
@@ -135,8 +137,8 @@ export function ThreadSearchDialog({
           <Input
             ref={inputRef}
             type="search"
-            aria-label="Search threads"
-            placeholder="Search conversations…"
+            aria-label={t("Search threads")}
+            placeholder={t("Search conversations…")}
             value={query}
             onChange={(event) => setQuery(event.target.value)}
             onKeyDown={(event) => {
@@ -175,8 +177,8 @@ export function ThreadSearchDialog({
           {query ? (
             <button
               type="button"
-              aria-label="Clear search"
-              title="Clear search"
+              aria-label={t("Clear search")}
+              title={t("Clear search")}
               onClick={clear}
               className="inline-flex size-6 shrink-0 items-center justify-center rounded-sm text-muted-foreground hover:bg-surface-muted hover:text-foreground focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-focus"
             >
@@ -196,7 +198,7 @@ export function ThreadSearchDialog({
           {rows.map((row, index) => {
             const archived =
               row.archived_at !== null && row.archived_at !== undefined;
-            const relative = formatRelativeActivity(row.updated_at, nowMs);
+            const relative = formatRelativeActivity(row.updated_at, nowMs, t);
             return (
               <div
                 key={row.thread_id}
@@ -228,7 +230,7 @@ export function ThreadSearchDialog({
                   className="size-4 shrink-0 text-muted-foreground"
                 />
                 <span className="min-w-0 flex-1 truncate text-sm text-foreground">
-                  {row.title.trim() || "New thread"}
+                  {row.title.trim() || t("New thread")}
                 </span>
                 <span className="flex max-w-[45%] shrink-0 items-center gap-1 truncate text-xs text-muted-foreground">
                   {row.project_id === NO_PROJECT_ID ? (
@@ -240,7 +242,7 @@ export function ThreadSearchDialog({
                     {projectLabel(row.project_id, projects, noProjectLabel)}
                   </span>
                   {archived ? (
-                    <span className="shrink-0">· Archived</span>
+                    <span className="shrink-0">· {t("Archived")}</span>
                   ) : null}
                 </span>
                 {relative ? (
@@ -257,12 +259,12 @@ export function ThreadSearchDialog({
               className="px-2 py-1 text-xs text-muted-foreground"
             >
               {active && search.mode === "searching"
-                ? "Searching…"
+                ? t("Searching…")
                 : active && search.mode === "error"
-                  ? "Search is unavailable on this host."
+                  ? t("Search is unavailable on this host.")
                   : active
-                    ? "No matching threads."
-                    : "No conversations yet."}
+                    ? t("No matching threads.")
+                    : t("No conversations yet.")}
             </div>
           ) : null}
         </div>

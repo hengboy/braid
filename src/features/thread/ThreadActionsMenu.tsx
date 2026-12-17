@@ -18,6 +18,7 @@ import {
   MenuSeparator,
   MenuSubmenu,
 } from "@/components/ui/menu";
+import { useT } from "@/lib/i18n";
 
 /** Clipboard values the row's Copy submenu offers. */
 export type ThreadCopyTarget =
@@ -58,9 +59,10 @@ export function ThreadActionsMenu({
   onDelete,
   onOpenChange,
 }: ThreadActionsMenuProps) {
+  const t = useT();
   return (
     <Menu
-      triggerLabel="Thread actions"
+      triggerLabel={t("Thread actions")}
       trigger={<MoreHorizontal aria-hidden="true" className="size-3.5" />}
       onOpenChange={onOpenChange}
     >
@@ -75,36 +77,36 @@ export function ThreadActionsMenu({
           }
           onClick={pinned ? onUnpin : onPin}
         >
-          {pinned ? "Unpin" : "Pin"}
+          {pinned ? t("Unpin") : t("Pin")}
         </MenuItem>
       )}
       <MenuItem icon={<Pencil className="size-3.5" />} onClick={onRename}>
-        Rename
+        {t("Rename")}
       </MenuItem>
-      <MenuSubmenu label="Copy" icon={<Copy className="size-3.5" />}>
+      <MenuSubmenu label={t("Copy")} icon={<Copy className="size-3.5" />}>
         <MenuItem
           icon={<MessageSquareText className="size-3.5" />}
           onClick={() => onCopy("thread_name")}
         >
-          Thread name
+          {t("Thread name")}
         </MenuItem>
         <MenuItem
           icon={<Hash className="size-3.5" />}
           onClick={() => onCopy("thread_id")}
         >
-          Thread ID
+          {t("Thread ID")}
         </MenuItem>
         <MenuItem
           icon={<Folder className="size-3.5" />}
           onClick={() => onCopy("project_name")}
         >
-          Project name
+          {t("Project name")}
         </MenuItem>
         <MenuItem
           icon={<FolderTree className="size-3.5" />}
           onClick={() => onCopy("project_path")}
         >
-          Project path
+          {t("Project path")}
         </MenuItem>
       </MenuSubmenu>
       <MenuItem
@@ -117,11 +119,11 @@ export function ThreadActionsMenu({
         }
         onClick={archived ? onUnarchive : onArchive}
       >
-        {archived ? "Unarchive" : "Archive"}
+        {archived ? t("Unarchive") : t("Archive")}
       </MenuItem>
       <MenuSeparator />
       <MenuItem icon={<Trash2 className="size-3.5" />} onClick={onDelete}>
-        Delete
+        {t("Delete")}
       </MenuItem>
     </Menu>
   );

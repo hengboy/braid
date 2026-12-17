@@ -1,3 +1,5 @@
+import type { Translate } from "@/lib/i18n";
+
 /**
  * Token-count formatting for the usage page. Compact numbers keep large totals
  * legible; `formatTokenCount` pairs the number with its unit.
@@ -27,6 +29,7 @@ export function formatTokenNumber(count: number): string {
 }
 
 /** The usage page's `<number> tokens` label. */
-export function formatTokenCount(count: number): string {
-  return `${formatTokenNumber(count)} tokens`;
+export function formatTokenCount(count: number, t?: Translate): string {
+  const number = formatTokenNumber(count);
+  return t ? t("{count} tokens", { count: number }) : `${number} tokens`;
 }

@@ -2,6 +2,7 @@ import type { Turn } from "@braid/protocol-ts";
 import { useState } from "react";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
+import { useT } from "@/lib/i18n";
 import { formatRelativeActivity } from "./ThreadRow";
 import { turnErrorReason, turnErrorReport, turnErrorTime } from "./turn-error";
 
@@ -23,23 +24,27 @@ export function TurnErrorCard({
   threadTitle,
   onRetry,
 }: TurnErrorCardProps) {
+  const t = useT();
   const [expanded, setExpanded] = useState(false);
   const [copyError, setCopyError] = useState<string | null>(null);
   const detailId = `turn-error-details-${turn.turn_id}`;
-  const reason = turnErrorReason(turn);
+  const reason = turnErrorReason(turn, t);
   const relativeTime = formatRelativeActivity(
     turn.finished_at ?? turn.created_at,
     Date.now(),
+    t,
   );
-  const timeLabel = relativeTime || turnErrorTime(turn);
-  const rawMessage = turn.error_message?.trim() ? turn.error_message : "（无）";
+  const timeLabel = relativeTime || turnErrorTime(turn, t);
+  const rawMessage = turn.error_message?.trim()
+    ? turn.error_message
+    : t("(None)");
 
   const copyText = async (value: string) => {
     try {
       await navigator.clipboard.writeText(value);
       setCopyError(null);
     } catch {
-      setCopyError("无法复制到剪贴板。");
+      setCopyError(t("Could not copy to clipboard."));
     }
   };
 
@@ -50,7 +55,7 @@ export function TurnErrorCard({
       className="rounded-md border border-danger/60 bg-danger-surface px-2.5 py-2 text-xs text-danger"
     >
       <div className="flex flex-wrap items-center gap-2">
-        <Badge tone="danger">ERROR</Badge>
+        <Badge tone="danger">{t("ERROR")}</Badge>
         <span
           data-testid="turn-error-reason"
           className="min-w-0 flex-1 break-words font-medium"
@@ -62,7 +67,10 @@ export function TurnErrorCard({
         data-testid="turn-error-meta"
         className="mt-1 text-[11px] text-danger/80"
       >
-        第 {turn.ordinal} 轮 · {timeLabel}
+        {t("Turn {ordinal} · {time}", {
+          ordinal: turn.ordinal,
+          time: timeLabel,
+        })}
       </p>
       <div className="mt-2 flex flex-wrap items-center gap-2">
         <Button
@@ -72,27 +80,27 @@ export function TurnErrorCard({
           aria-controls={detailId}
           onClick={() => setExpanded((current) => !current)}
         >
-          {expanded ? "收起详情" : "查看详情"}
+          {t(expanded ? "Hide details" : "Show details")}
         </Button>
         <Button
           size="sm"
           variant="ghost"
-          onClick={() => void copyText(turnErrorReason(turn))}
+          onClick={() => void copyText(turnErrorReason(turn, t))}
         >
-          复制原因
+          {t("Copy reason")}
         </Button>
         {expanded ? (
           <Button
             size="sm"
             variant="ghost"
-            onClick={() => void copyText(turnErrorReport(turn, threadTitle))}
+            onClick={() => void copyText(turnErrorReport(turn, threadTitle, t))}
           >
-            复制全部
+            {t("Copy all")}
           </Button>
         ) : null}
         {onRetry ? (
           <Button size="sm" variant="outline" onClick={() => onRetry(turn)}>
-            重试
+            {t("Retry")}
           </Button>
         ) : null}
       </div>
@@ -108,26 +116,28 @@ export function TurnErrorCard({
           className="mt-2 flex flex-col gap-2 border-t border-danger/30 pt-2"
         >
           <dl className="grid grid-cols-[auto_1fr] gap-x-2 gap-y-1 text-[11px]">
-            <dt className="text-danger/80">错误码</dt>
+            <dt className="text-danger/80">{t("Error code")}</dt>
             <dd className="min-w-0 break-words font-mono">
-              {turn.error_code?.trim() || "（无）"}
+              {turn.error_code?.trim() || t("(None)")}
             </dd>
-            <dt className="text-danger/80">时间</dt>
+            <dt className="text-danger/80">{t("Time")}</dt>
             <dd className="min-w-0 break-words font-mono">
-              {turnErrorTime(turn)}
+              {turnErrorTime(turn, t)}
             </dd>
-            <dt className="text-danger/80">轮次</dt>
-            <dd className="min-w-0 break-words">第 {turn.ordinal} 轮</dd>
-            <dt className="text-danger/80">提供方</dt>
+            <dt className="text-danger/80">{t("Turn")}</dt>
+            <dd className="min-w-0 break-words">
+              {t("Turn {ordinal}", { ordinal: turn.ordinal })}
+            </dd>
+            <dt className="text-danger/80">{t("Provider")}</dt>
             <dd className="min-w-0 break-words font-mono">{turn.provider}</dd>
-            <dt className="text-danger/80">模型</dt>
+            <dt className="text-danger/80">{t("Model")}</dt>
             <dd className="min-w-0 break-words font-mono">{turn.model}</dd>
           </dl>
           <pre className="max-h-48 overflow-auto whitespace-pre-wrap break-words rounded bg-surface-muted p-2 font-mono text-[11px] text-foreground">
             {rawMessage}
           </pre>
           <p className="text-[11px] text-muted-foreground">
-            详情来自宿主持久化的失败记录
+            {t("Details come from the failure record persisted by the host.")}
           </p>
         </div>
       ) : null}

@@ -1,5 +1,6 @@
 import { ArrowUpCircle, X } from "lucide-react";
 import { useEffect, useState } from "react";
+import { useT } from "@/lib/i18n";
 import type { ProviderUpdateRow } from "./useUpdateCenter";
 
 export type SidebarProviderUpdatePillProps = {
@@ -22,6 +23,7 @@ export function SidebarProviderUpdatePill({
   providers,
   onOpen,
 }: SidebarProviderUpdatePillProps) {
+  const t = useT();
   const [visible, setVisible] = useState(true);
   const [hovered, setHovered] = useState(false);
   const [focused, setFocused] = useState(false);
@@ -51,7 +53,7 @@ export function SidebarProviderUpdatePill({
     <div className="mx-2 mb-1 flex items-center gap-1 rounded-md border border-warning/40 bg-warning-surface px-1.5 py-1 text-[0.65rem] text-foreground">
       <button
         type="button"
-        aria-label="Provider updates"
+        aria-label={t("Provider updates")}
         onMouseEnter={() => setHovered(true)}
         onMouseLeave={() => setHovered(false)}
         onFocus={() => setFocused(true)}
@@ -64,19 +66,22 @@ export function SidebarProviderUpdatePill({
           className="size-3 shrink-0 text-warning"
         />
         <span className="min-w-0 truncate">
-          {providers
-            .map(
-              (provider) =>
-                `${provider.display_name} ${provider.latest_version ?? "update"}`,
-            )
-            .join(", ")}{" "}
-          available
+          {t("{providers} available", {
+            providers: providers
+              .map((provider) =>
+                t("{name} {version}", {
+                  name: provider.display_name,
+                  version: provider.latest_version ?? t("update"),
+                }),
+              )
+              .join(", "),
+          })}
         </span>
       </button>
       <button
         type="button"
-        aria-label="Dismiss provider update"
-        title="Dismiss provider update"
+        aria-label={t("Dismiss provider update")}
+        title={t("Dismiss provider update")}
         onClick={() => setVisible(false)}
         className="shrink-0 rounded-sm p-0.5 text-muted-foreground hover:bg-surface-muted hover:text-foreground focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-focus"
       >

@@ -1,6 +1,7 @@
 import { useEffect, useRef, useState } from "react";
 import { Badge } from "@/components/ui/badge";
 import { failureOr } from "@/lib/errors";
+import { useT } from "@/lib/i18n";
 import { cn } from "@/lib/utils";
 import {
   getPlatform,
@@ -88,6 +89,7 @@ const NOTIFICATION_RULES: readonly {
  * of inert switches. The fixed notification rules are always documented.
  */
 export function NotificationsSettingsPanel() {
+  const t = useT();
   const [loadState, setLoadState] = useState<LoadState>(
     platformMode === "tauri" ? "loading" : "unavailable",
   );
@@ -196,31 +198,33 @@ export function NotificationsSettingsPanel() {
     <section className="flex flex-col gap-4">
       <div className="rounded-md border border-accent/30 bg-accent/10 px-3 py-2 text-xs text-foreground">
         <p>
-          Desktop app only. Native banners and sounds observe the local embedded
-          host. Remote hosts rely on host-level hooks.
+          {t(
+            "Desktop app only. Native banners and sounds observe the local embedded host. Remote hosts rely on host-level hooks.",
+          )}
         </p>
       </div>
       {loadState === "unavailable" ? (
         <div className="rounded-md border border-border bg-surface-muted px-3 py-2 text-xs text-muted-foreground">
           <p>
-            Desktop notification preferences are only available in the Braid
-            desktop app.
+            {t(
+              "Desktop notification preferences are only available in the Braid desktop app.",
+            )}
           </p>
         </div>
       ) : (
         <section className="flex flex-col gap-2">
           <h3 className="text-xs font-semibold tracking-wide text-foreground uppercase">
-            Desktop notifications
+            {t("Desktop notifications")}
           </h3>
           {loadState === "loading" ? (
             <p className="text-xs text-muted-foreground">
-              Loading desktop notification preferences…
+              {t("Loading desktop notification preferences…")}
             </p>
           ) : (
             <>
               {error ? (
                 <p role="alert" className="text-xs text-danger">
-                  {error}
+                  {t(error)}
                 </p>
               ) : null}
               {preferences ? (
@@ -236,17 +240,17 @@ export function NotificationsSettingsPanel() {
                       >
                         <div className="flex min-w-0 flex-col gap-0.5">
                           <span className="text-sm font-medium text-foreground">
-                            {row.label}
+                            {t(row.label)}
                           </span>
                           <span className="text-xs text-muted-foreground">
-                            {row.description}
+                            {t(row.description)}
                           </span>
                         </div>
                         <button
                           type="button"
                           role="switch"
                           aria-checked={value}
-                          aria-label={row.label}
+                          aria-label={t(row.label)}
                           disabled={disabled}
                           onClick={() => void toggle(row.key)}
                           className={cn(
@@ -277,11 +281,12 @@ export function NotificationsSettingsPanel() {
       )}
       <section className="flex flex-col gap-2">
         <h3 className="text-xs font-semibold tracking-wide text-foreground uppercase">
-          When Braid notifies you
+          {t("When Braid notifies you")}
         </h3>
         <p className="text-xs text-muted-foreground">
-          Fixed rules from the desktop shell; approvals and questions stay in
-          the popover instead of a banner.
+          {t(
+            "Fixed rules from the desktop shell; approvals and questions stay in the popover instead of a banner.",
+          )}
         </p>
         <div className="overflow-hidden rounded-md border border-border bg-surface">
           <ul className="flex flex-col">
@@ -295,14 +300,14 @@ export function NotificationsSettingsPanel() {
               >
                 <div className="flex min-w-0 flex-col gap-0.5">
                   <span className="text-sm font-medium text-foreground">
-                    {rule.title}
+                    {t(rule.title)}
                   </span>
                   <span className="text-xs text-muted-foreground">
-                    {rule.description}
+                    {t(rule.description)}
                   </span>
                 </div>
                 <Badge tone={rule.tone} className="shrink-0">
-                  {rule.badge}
+                  {t(rule.badge)}
                 </Badge>
               </li>
             ))}

@@ -1,5 +1,6 @@
 import type { Approval, ApprovalDecision } from "@braid/protocol-ts";
 import { MessageCircleQuestion } from "lucide-react";
+import { useT } from "../../lib/i18n";
 import { QuestionnaireFields, readQuestionnaire } from "./questionnaire-card";
 
 export type PendingQuestionPanelProps = {
@@ -23,10 +24,11 @@ export function PendingQuestionPanel({
   onRespond,
   error,
 }: PendingQuestionPanelProps) {
-  const { fields } = readQuestionnaire(approval);
+  const t = useT();
+  const { fields } = readQuestionnaire(approval, t);
   return (
     <section
-      aria-label="Question from the agent"
+      aria-label={t("Question from the agent")}
       className="mx-auto mb-2 flex w-full max-w-3xl flex-col gap-2 rounded-card border border-accent/35 bg-surface-raised p-3"
     >
       <div className="flex items-center gap-2">
@@ -35,11 +37,11 @@ export function PendingQuestionPanel({
           className="size-4 shrink-0 text-accent"
         />
         <span className="text-xs font-medium text-foreground">
-          The agent has a question
+          {t("The agent has a question")}
         </span>
         {fields.length > 1 ? (
           <span className="text-2xs text-muted-foreground">
-            Answer one question at a time
+            {t("Answer one question at a time")}
           </span>
         ) : null}
       </div>

@@ -1,5 +1,6 @@
 import type { HostKind } from "@braid/protocol-ts";
 import { Badge, type BadgeTone } from "@/components/ui/badge";
+import { useT } from "@/lib/i18n";
 import { cn } from "@/lib/utils";
 
 /** Connection state the switcher reports for one host. */
@@ -61,15 +62,16 @@ export function HostSwitcher({
   activeHostId,
   onSelect,
 }: HostSwitcherProps) {
+  const t = useT();
   return (
     <section
       data-testid="host-switcher"
-      aria-label="Hosts"
+      aria-label={t("Hosts")}
       className="flex w-full flex-col gap-3 p-3"
     >
       <div className="flex items-center justify-between gap-3">
         <h2 className="text-[10px] font-semibold tracking-widest text-muted-foreground uppercase">
-          Hosts
+          {t("Hosts")}
         </h2>
       </div>
       <ul className="flex flex-col gap-1">
@@ -113,10 +115,10 @@ export function HostSwitcher({
                   </span>
                   <span className="flex flex-wrap items-center gap-1.5">
                     <Badge tone={remote ? "info" : "neutral"}>
-                      {remote ? "Remote" : "Local"}
+                      {remote ? t("Remote") : t("Local")}
                     </Badge>
                     <Badge tone={STATUS_TONES[host.status]}>
-                      {STATUS_LABELS[host.status]}
+                      {t(STATUS_LABELS[host.status])}
                     </Badge>
                     {host.rttMs !== undefined ? (
                       <span className="text-xs text-muted-foreground">
@@ -126,17 +128,19 @@ export function HostSwitcher({
                   </span>
                 </button>
                 {host.pendingApprovals > 0 ? (
-                  <Badge tone="warning">{host.pendingApprovals} pending</Badge>
+                  <Badge tone="warning">
+                    {t("{count} pending", { count: host.pendingApprovals })}
+                  </Badge>
                 ) : null}
               </div>
               {!host.enabled ? (
                 <p className="text-xs text-muted-foreground">
-                  Disabled. Enable this host to use it again.
+                  {t("Disabled. Enable this host to use it again.")}
                 </p>
               ) : null}
               {host.status === "incompatible" ? (
                 <p className="text-xs text-warning">
-                  Upgrade this host to match the workbench version.
+                  {t("Upgrade this host to match the workbench version.")}
                 </p>
               ) : null}
             </li>
@@ -146,7 +150,7 @@ export function HostSwitcher({
       {hosts.some((host) => (host.credentialError ?? null) !== null) ? (
         <fieldset className="flex flex-col gap-1 border-0 p-0">
           <legend className="px-1 text-xs text-muted-foreground">
-            Connection errors
+            {t("Connection errors")}
           </legend>
           {hosts.map((host) =>
             (host.credentialError ?? null) !== null ? (

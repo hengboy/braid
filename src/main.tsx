@@ -23,6 +23,7 @@ import { createEventBatcher } from "./app/event-batcher";
 import { AppProviders } from "./app/providers";
 import { ApprovalPopover } from "./features/approval-popover";
 import type { HostConnectionStatus, HostSwitcherHost } from "./features/hosts";
+import { I18nProvider, readStoredLanguage, translate } from "./lib/i18n";
 import { initializeTheme, ThemeProvider } from "./lib/theme";
 import { getPlatform, type Platform } from "./platform";
 import "./index.css";
@@ -61,15 +62,20 @@ function renderFatalFallback(
   if (!container) {
     return;
   }
-  const { message, detail } = formatErrorDetails(error);
+  const language = readStoredLanguage();
+  const { message, detail } = formatErrorDetails(error, (source, vars) =>
+    translate(language, source, vars),
+  );
   createRoot(container).render(
     <ThemeProvider>
-      <FatalShell
-        title="Braid failed to start"
-        message={message}
-        detail={detail}
-        onReload={() => reloadSurface(platform)}
-      />
+      <I18nProvider language={language}>
+        <FatalShell
+          title={translate(language, "Braid failed to start")}
+          message={message}
+          detail={detail}
+          onReload={() => reloadSurface(platform)}
+        />
+      </I18nProvider>
     </ThemeProvider>,
   );
 }
@@ -201,14 +207,19 @@ function bootstrapApprovalPopover(): boolean {
   }
   const container = document.getElementById("root");
   if (!container) {
-    throw new Error("missing #root mount point");
+    throw new Error(
+      translate(readStoredLanguage(), "missing #root mount point"),
+    );
   }
   // The window is borderless, so the page behind the card stays transparent.
   document.body.dataset.surface = "approval-popover";
+  const language = readStoredLanguage();
   createRoot(container).render(
     <StrictMode>
       <ThemeProvider>
-        <ApprovalPopover />
+        <I18nProvider language={language}>
+          <ApprovalPopover />
+        </I18nProvider>
       </ThemeProvider>
     </StrictMode>,
   );
@@ -218,7 +229,9 @@ function bootstrapApprovalPopover(): boolean {
 async function bootstrap(): Promise<void> {
   const container = document.getElementById("root");
   if (!container) {
-    throw new Error("missing #root mount point");
+    throw new Error(
+      translate(readStoredLanguage(), "missing #root mount point"),
+    );
   }
 
   const platform = await getPlatform();
@@ -479,28 +492,44 @@ async function bootstrap(): Promise<void> {
     addHost: (request: CreateRemoteHostRequest) => {
       const http = localHttp();
       if (!http) {
-        return Promise.reject(new Error("the local host is not connected"));
+        return Promise.reject(
+          new Error(
+            translate(readStoredLanguage(), "the local host is not connected"),
+          ),
+        );
       }
       return refreshAfter(http.createHost(request));
     },
     editHost: (hostId: string, request: UpdateRemoteHostRequest) => {
       const http = localHttp();
       if (!http) {
-        return Promise.reject(new Error("the local host is not connected"));
+        return Promise.reject(
+          new Error(
+            translate(readStoredLanguage(), "the local host is not connected"),
+          ),
+        );
       }
       return refreshAfter(http.updateHost(hostId, request));
     },
     toggleHost: (hostId: string, enabled: boolean) => {
       const http = localHttp();
       if (!http) {
-        return Promise.reject(new Error("the local host is not connected"));
+        return Promise.reject(
+          new Error(
+            translate(readStoredLanguage(), "the local host is not connected"),
+          ),
+        );
       }
       return refreshAfter(http.updateHost(hostId, { enabled }));
     },
     removeHost: (hostId: string) => {
       const http = localHttp();
       if (!http) {
-        return Promise.reject(new Error("the local host is not connected"));
+        return Promise.reject(
+          new Error(
+            translate(readStoredLanguage(), "the local host is not connected"),
+          ),
+        );
       }
       return refreshAfter(http.deleteHost(hostId));
     },

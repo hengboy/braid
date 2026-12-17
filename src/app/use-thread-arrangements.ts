@@ -1,6 +1,7 @@
 import { asRecord, type BraidStoreApi } from "@braid/client-runtime";
 import type { Thread } from "@braid/protocol-ts";
 import { useEffect, useRef, useState } from "react";
+import { useT } from "../lib/i18n";
 import {
   type ArrangementMethod,
   reduceUndoNotice,
@@ -34,6 +35,7 @@ export function useThreadArrangements(input: {
   runCommand: (command: Record<string, unknown>) => Promise<unknown>;
 }): ThreadArrangements {
   const { client, runCommand } = input;
+  const t = useT();
   const [undoNotice, setUndoNotice] = useState<UndoNotice | null>(null);
 
   // A notice belongs to the host that accepted the arrangement, so a host
@@ -80,6 +82,7 @@ export function useThreadArrangements(input: {
         threadIds,
       },
       Date.now(),
+      t,
     );
     setUndoNotice(notice);
   };

@@ -1,5 +1,6 @@
 import { Check, Download, Loader2 } from "lucide-react";
 import { useEffect, useRef, useState } from "react";
+import { useT } from "@/lib/i18n";
 import { suggestMarkdownFilename } from "@/lib/save-markdown";
 import { cn } from "@/lib/utils";
 import { getPlatform } from "@/platform";
@@ -17,6 +18,7 @@ const SAVED_FEEDBACK_MS = 1500;
 /** How long a failed save keeps its reason on screen. */
 const ERROR_FEEDBACK_MS = 5000;
 const FALLBACK_ERROR = "the file could not be written";
+// The source strings above are translated when rendered.
 /** Same 24px icon control as the copy button, so the footer stays one row. */
 const BUTTON_CLASS =
   "inline-flex h-6 w-6 items-center justify-center rounded-md text-2xs text-muted-foreground transition-colors hover:bg-surface-muted/60 hover:text-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-focus/70";
@@ -31,6 +33,7 @@ export function SaveMarkdownButton({
   content,
   promptText,
 }: SaveMarkdownButtonProps) {
+  const t = useT();
   const [saving, setSaving] = useState(false);
   const [saved, setSaved] = useState(false);
   const [error, setError] = useState<string | null>(null);
@@ -90,7 +93,7 @@ export function SaveMarkdownButton({
       setError(
         failure instanceof Error && failure.message
           ? failure.message
-          : FALLBACK_ERROR,
+          : t(FALLBACK_ERROR),
       );
       errorTimerRef.current = window.setTimeout(() => {
         errorTimerRef.current = null;
@@ -103,8 +106,8 @@ export function SaveMarkdownButton({
     <>
       <button
         type="button"
-        aria-label={LABEL}
-        title={LABEL}
+        aria-label={t(LABEL)}
+        title={t(LABEL)}
         disabled={saving}
         onClick={() => void save()}
         className={cn(BUTTON_CLASS, saving && "opacity-60")}
@@ -123,7 +126,7 @@ export function SaveMarkdownButton({
           data-save-markdown-error
           className="text-2xs text-danger"
         >
-          {`Save failed: ${error}`}
+          {t("Save failed: {error}", { error })}
         </span>
       ) : null}
     </>

@@ -4,6 +4,7 @@ import { Button } from "@/components/ui/button";
 import { Dialog } from "@/components/ui/dialog";
 import { Input } from "@/components/ui/input";
 import { failureOr } from "@/lib/errors";
+import { useT } from "@/lib/i18n";
 import { cn } from "@/lib/utils";
 import {
   RemoteDirectoryBrowser,
@@ -116,6 +117,7 @@ export function NewProjectDialog({
   pickDirectory,
   remoteFs,
 }: NewProjectDialogProps) {
+  const t = useT();
   const [view, setView] = useState<View>("sources");
   const [query, setQuery] = useState("");
   const [highlighted, setHighlighted] = useState(0);
@@ -194,7 +196,7 @@ export function NewProjectDialog({
         setParent(selected);
       }
     } catch (cause) {
-      setError(failureOr(cause, "Could not create the project."));
+      setError(failureOr(cause, t("Could not create the project.")));
     } finally {
       setBusy(false);
     }
@@ -218,14 +220,14 @@ export function NewProjectDialog({
       }
       const derived = lastPathSegment(chosen);
       if (!derived) {
-        setError("Choose a directory that has a name.");
+        setError(t("Choose a directory that has a name."));
         return;
       }
       await onCreate({ name: derived, root_path: chosen });
       setName("");
       onOpenChange(false);
     } catch (cause) {
-      setError(failureOr(cause, "Could not create the project."));
+      setError(failureOr(cause, t("Could not create the project.")));
     } finally {
       setBusy(false);
     }
@@ -260,7 +262,7 @@ export function NewProjectDialog({
       setName("");
       onOpenChange(false);
     } catch (cause) {
-      setError(failureOr(cause, "Could not create the project."));
+      setError(failureOr(cause, t("Could not create the project.")));
     } finally {
       setBusy(false);
     }
@@ -274,9 +276,9 @@ export function NewProjectDialog({
     const rootPath = path.trim();
     if (!canCreateExisting) {
       if (rootPath.length === 0) {
-        setError("Enter a directory path.");
+        setError(t("Enter a directory path."));
       } else {
-        setError("Choose a directory that has a name.");
+        setError(t("Choose a directory that has a name."));
       }
       return;
     }
@@ -286,7 +288,7 @@ export function NewProjectDialog({
       await onCreate({ name: existingName, root_path: rootPath });
       onOpenChange(false);
     } catch (cause) {
-      setError(failureOr(cause, "Could not create the project."));
+      setError(failureOr(cause, t("Could not create the project.")));
     } finally {
       setBusy(false);
     }
@@ -294,7 +296,7 @@ export function NewProjectDialog({
 
   const normalizedQuery = query.trim().toLowerCase();
   const visibleSources = SOURCE_OPTIONS.filter((option) =>
-    option.label.toLowerCase().includes(normalizedQuery),
+    t(option.label).toLowerCase().includes(normalizedQuery),
   );
   const activeIndex =
     visibleSources.length === 0
@@ -353,28 +355,31 @@ export function NewProjectDialog({
 
   const preview =
     defaults.kind === "loading"
-      ? "Loading project defaults…"
+      ? t("Loading project defaults…")
       : defaults.kind === "ready"
         ? parentDir.length === 0
-          ? "Choose a parent directory to continue."
+          ? t("Choose a parent directory to continue.")
           : typedName.length === 0
-            ? `Goes in ${parentDir}`
-            : `Creates ${parentDir}/${typedName}`
+            ? t("Goes in {parent}", { parent: parentDir })
+            : t("Creates {parent}/{name}", {
+                parent: parentDir,
+                name: typedName,
+              })
         : null;
 
   return (
     <Dialog
       open={open}
       onOpenChange={(next) => onOpenChange(next)}
-      title="Add project"
+      title={t("Add project")}
       className="w-[min(34rem,92vw)]"
     >
       {view === "sources" ? (
         <div className="flex flex-col gap-2">
           <Input
             role="combobox"
-            aria-label="Search sources"
-            placeholder="Search..."
+            aria-label={t("Search sources")}
+            placeholder={t("Search...")}
             aria-autocomplete="list"
             aria-expanded
             aria-controls={SOURCES_LIST_ID}
@@ -394,7 +399,7 @@ export function NewProjectDialog({
           <div
             id={SOURCES_LIST_ID}
             role="listbox"
-            aria-label="Sources"
+            aria-label={t("Sources")}
             className="max-h-[50vh] overflow-y-auto"
           >
             {visibleSources.map((option, index) => (
@@ -415,12 +420,12 @@ export function NewProjectDialog({
                 onMouseDown={(event) => event.preventDefault()}
                 onClick={() => activateSource(option)}
               >
-                {option.label}
+                {t(option.label)}
               </button>
             ))}
             {visibleSources.length === 0 ? (
               <p className="px-2 py-3 text-sm text-muted-foreground">
-                No results
+                {t("No results")}
               </p>
             ) : null}
           </div>
@@ -434,17 +439,17 @@ export function NewProjectDialog({
               role="status"
               className="rounded-md border border-warning/40 bg-warning-surface px-2 py-1 text-xs text-warning"
             >
-              {UNSUPPORTED_NOTICE}
+              {t(UNSUPPORTED_NOTICE)}
             </p>
           ) : null}
           <h3 className="text-sm font-semibold text-foreground">
-            {typedName || "New project"}
+            {typedName || t("New project")}
           </h3>
           <label
             className="text-xs text-muted-foreground"
             htmlFor="add-project-name"
           >
-            Project name
+            {t("Project name")}
           </label>
           <Input
             id="add-project-name"
@@ -463,7 +468,7 @@ export function NewProjectDialog({
           ) : null}
           <div className="flex flex-wrap gap-2">
             <Button onClick={() => void submitCreate()} disabled={!canCreate}>
-              Create
+              {t("Create")}
             </Button>
             <Button
               variant="outline"
@@ -473,10 +478,10 @@ export function NewProjectDialog({
                 setParentBrowsing(false);
               }}
             >
-              Change parent directory
+              {t("Change parent directory")}
             </Button>
             <Button variant="ghost" disabled={busy} onClick={enterSources}>
-              Back to sources
+              {t("Back to sources")}
             </Button>
           </div>
           {parentEditing ? (
@@ -485,7 +490,7 @@ export function NewProjectDialog({
                 className="text-xs text-muted-foreground"
                 htmlFor="add-project-parent"
               >
-                Parent directory
+                {t("Parent directory")}
               </label>
               <div className="flex gap-1">
                 <Input
@@ -510,7 +515,7 @@ export function NewProjectDialog({
                     disabled={busy}
                     onClick={() => void chooseParent()}
                   >
-                    Browse
+                    {t("Browse")}
                   </Button>
                 ) : remoteFs ? (
                   <Button
@@ -518,7 +523,7 @@ export function NewProjectDialog({
                     disabled={busy}
                     onClick={() => setParentBrowsing(true)}
                   >
-                    Browse
+                    {t("Browse")}
                   </Button>
                 ) : null}
               </div>
@@ -535,11 +540,11 @@ export function NewProjectDialog({
             </div>
           ) : null}
           <fieldset
-            aria-label="Options"
+            aria-label={t("Options")}
             className="flex flex-col gap-1 rounded-md border border-border p-2"
           >
             <legend className="px-1 text-[11px] font-medium tracking-wide text-muted-foreground uppercase">
-              Options
+              {t("Options")}
             </legend>
             <Button
               variant="ghost"
@@ -550,7 +555,7 @@ export function NewProjectDialog({
                 setError(null);
               }}
             >
-              Add existing project
+              {t("Add existing project")}
             </Button>
           </fieldset>
           {error ? (
@@ -564,13 +569,13 @@ export function NewProjectDialog({
       {view === "local-folder" ? (
         <div className="flex flex-col gap-2">
           <h3 className="text-sm font-semibold text-foreground">
-            Add existing project
+            {t("Add existing project")}
           </h3>
           <label
             className="text-xs text-muted-foreground"
             htmlFor="add-project-path"
           >
-            Directory path
+            {t("Directory path")}
           </label>
           <div className="flex gap-1">
             <Input
@@ -594,7 +599,7 @@ export function NewProjectDialog({
                 disabled={busy}
                 onClick={() => setBrowsing(true)}
               >
-                Browse
+                {t("Browse")}
               </Button>
             ) : null}
           </div>
@@ -615,13 +620,13 @@ export function NewProjectDialog({
           ) : null}
           <div className="flex flex-wrap gap-2">
             <Button variant="ghost" disabled={busy} onClick={enterSources}>
-              Back to sources
+              {t("Back to sources")}
             </Button>
             <Button
               disabled={!canCreateExisting}
               onClick={() => void submitExisting()}
             >
-              Create project
+              {t("Create project")}
             </Button>
           </div>
         </div>
@@ -630,7 +635,7 @@ export function NewProjectDialog({
       <div className="mt-3 flex flex-wrap gap-3 border-t border-border pt-2 text-[11px] text-muted-foreground">
         {KEYBOARD_HINTS.map((hint) => (
           <kbd key={hint} className="font-sans">
-            {hint}
+            {t(hint)}
           </kbd>
         ))}
       </div>

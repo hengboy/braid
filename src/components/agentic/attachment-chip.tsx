@@ -1,6 +1,7 @@
 import type { AttachmentInfo } from "@braid/protocol-ts";
 import { X } from "lucide-react";
 import { useEffect, useRef, useState } from "react";
+import { type Translate, useT } from "../../lib/i18n";
 import { cn } from "../../lib/utils";
 import { Badge } from "../ui/badge";
 import { Button } from "../ui/button";
@@ -21,14 +22,14 @@ export type AttachmentChipProps = {
  * Uppercase file type label: the file extension when it is short enough, else
  * the MIME subtype without parameters, else a generic fallback.
  */
-function fileTypeLabel(attachment: AttachmentInfo): string {
+function fileTypeLabel(attachment: AttachmentInfo, t: Translate): string {
   const dot = attachment.name.lastIndexOf(".");
   const extension = dot > 0 ? attachment.name.slice(dot + 1).toUpperCase() : "";
   if (extension.length > 0 && extension.length <= 5) {
     return extension;
   }
   const subtype = attachment.mime_type.split("/")[1]?.split(/[;+]/)[0]?.trim();
-  return subtype ? subtype.toUpperCase() : "FILE";
+  return subtype ? subtype.toUpperCase() : t("FILE");
 }
 
 /**
@@ -44,6 +45,7 @@ export function AttachmentChip({
   onRemove,
   className,
 }: AttachmentChipProps) {
+  const t = useT();
   const [thumbnailUrl, setThumbnailUrl] = useState<string | null>(null);
   const [thumbnailFailed, setThumbnailFailed] = useState(false);
   const [lightboxOpen, setLightboxOpen] = useState(false);
@@ -85,7 +87,7 @@ export function AttachmentChip({
     };
   }, [attachment.attachment_id, isImage]);
 
-  const typeLabel = fileTypeLabel(attachment);
+  const typeLabel = fileTypeLabel(attachment, t);
   const body = (
     <>
       <Badge tone="neutral" className="shrink-0">
@@ -108,7 +110,7 @@ export function AttachmentChip({
           {thumbnailUrl ? (
             <button
               type="button"
-              aria-label={`Open image ${attachment.name}`}
+              aria-label={t("Open image {name}", { name: attachment.name })}
               className="shrink-0 cursor-zoom-in"
               onClick={() => setLightboxOpen(true)}
             >
@@ -123,7 +125,9 @@ export function AttachmentChip({
               role="img"
               aria-label={attachment.name}
               title={
-                thumbnailFailed ? "Thumbnail unavailable" : "Loading thumbnail"
+                thumbnailFailed
+                  ? t("Thumbnail unavailable")
+                  : t("Loading thumbnail")
               }
               className="size-6 shrink-0 rounded bg-border"
             />
@@ -137,7 +141,7 @@ export function AttachmentChip({
       ) : onOpenAttachment ? (
         <button
           type="button"
-          aria-label={`Open ${attachment.name}`}
+          aria-label={t("Open {name}", { name: attachment.name })}
           className="flex min-w-0 items-center gap-1.5 rounded-full text-left"
           onClick={() => onOpenAttachment(attachment)}
         >
@@ -151,8 +155,8 @@ export function AttachmentChip({
           variant="ghost"
           size="sm"
           className="size-5 shrink-0 px-0"
-          aria-label={`Remove ${attachment.name}`}
-          title="Remove attachment"
+          aria-label={t("Remove {name}", { name: attachment.name })}
+          title={t("Remove attachment")}
           onClick={() => onRemove(attachment)}
         >
           <X aria-hidden="true" className="size-3" />

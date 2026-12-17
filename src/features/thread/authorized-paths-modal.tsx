@@ -12,6 +12,7 @@ import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import { Dialog } from "@/components/ui/dialog";
 import { Input } from "@/components/ui/input";
+import { useT } from "@/lib/i18n";
 import { cn } from "@/lib/utils";
 import {
   type DetectedPath,
@@ -53,6 +54,9 @@ type PathCardProps = {
 const CHECKBOX_BASE =
   "mt-0.5 flex size-4 shrink-0 items-center justify-center rounded-sm border";
 
+/** Local verdict copy is stored as source keys so it re-translates live. */
+type CustomPathVerdict = Omit<DetectedPath, "raw"> & { localReason?: boolean };
+
 /** One preset or registered-project row a click adds or revokes. */
 function PathCard({
   label,
@@ -63,6 +67,7 @@ function PathCard({
   unavailable = false,
   onClick,
 }: PathCardProps) {
+  const t = useT();
   return (
     <button
       type="button"
@@ -102,11 +107,11 @@ function PathCard({
                   : "border-accent/30 bg-accent/15 text-accent",
               )}
             >
-              {mode === "read_write" ? "RW" : "RO"}
+              {mode === "read_write" ? t("RW") : t("RO")}
             </span>
           ) : unavailable ? (
             <Badge tone="neutral" className="px-1.5 py-0 text-[10px]">
-              Unavailable
+              {t("Unavailable")}
             </Badge>
           ) : null}
         </span>
@@ -138,14 +143,14 @@ export function AuthorizedPathsModal({
   onPreflightPath,
   onPickExternalPath,
 }: AuthorizedPathsModalProps) {
+  const t = useT();
   const [query, setQuery] = useState("");
   const [defaultMode, setDefaultMode] = useState<PathAccessMode>("read_only");
   const [customPath, setCustomPath] = useState("");
   const [customPreflightPending, setCustomPreflightPending] = useState(false);
-  const [customVerdict, setCustomVerdict] = useState<Omit<
-    DetectedPath,
-    "raw"
-  > | null>(null);
+  const [customVerdict, setCustomVerdict] = useState<CustomPathVerdict | null>(
+    null,
+  );
 
   // The local hint paints immediately; when the host wiring provides a
   // preflight, the pending state blocks Add until the host answers.
@@ -156,7 +161,10 @@ export function AuthorizedPathsModal({
       setCustomVerdict(null);
       return;
     }
-    setCustomVerdict(localPathVerdict(path, grants, workspaceRoot));
+    setCustomVerdict({
+      ...localPathVerdict(path, grants, workspaceRoot),
+      localReason: true,
+    });
     if (!onPreflightPath) {
       return;
     }
@@ -177,6 +185,7 @@ export function AuthorizedPathsModal({
               canonical: path,
               verdict: "blocked",
               reason: "Host preflight failed",
+              localReason: true,
             });
             setCustomPreflightPending(false);
           }
@@ -202,6 +211,14 @@ export function AuthorizedPathsModal({
       project.project_id !== currentProjectId &&
       matches(project.name, project.root_path),
   );
+
+  const customReasonSource = customVerdict?.reason ?? null;
+  const renderedCustomReason =
+    customReasonSource === null
+      ? null
+      : customVerdict?.localReason
+        ? t(customReasonSource)
+        : customReasonSource;
 
   const activeGrant = (path: string) =>
     grants.find(
@@ -252,22 +269,26 @@ export function AuthorizedPathsModal({
     <Dialog
       open={open}
       onOpenChange={(next) => onOpenChange(next)}
-      title="Authorized Paths & Capabilities"
-      description="Pre-authorize paths for this session before the agent asks. Defaults to read-only and persists with this thread."
+      title={t("Authorized Paths & Capabilities")}
+      description={t(
+        "Pre-authorize paths for this session before the agent asks. Defaults to read-only and persists with this thread.",
+      )}
       className="w-[min(42rem,92vw)] max-h-[86vh] overflow-y-auto"
       bodyClassName="space-y-4"
     >
       <div className="flex flex-wrap items-center gap-2">
         <Input
           type="text"
-          aria-label="Search authorized paths"
-          placeholder="Search quick presets, registered projects, or paths..."
+          aria-label={t("Search authorized paths")}
+          placeholder={t(
+            "Search quick presets, registered projects, or paths...",
+          )}
           value={query}
           onChange={(event) => setQuery(event.target.value)}
           className="h-8 min-w-48 flex-1 text-xs"
         />
         <div className="flex items-center gap-1 text-xs">
-          <span className="text-muted-foreground">Default mode:</span>
+          <span className="text-muted-foreground">{t("Default mode:")}</span>
           <button
             type="button"
             aria-pressed={defaultMode === "read_only"}
@@ -279,7 +300,7 @@ export function AuthorizedPathsModal({
                 : "border-border text-foreground hover:bg-surface-muted",
             )}
           >
-            RO
+            {t("RO")}
           </button>
           <button
             type="button"
@@ -292,7 +313,7 @@ export function AuthorizedPathsModal({
                 : "border-border text-foreground hover:bg-surface-muted",
             )}
           >
-            RW
+            {t("RW")}
           </button>
         </div>
       </div>
@@ -300,10 +321,10 @@ export function AuthorizedPathsModal({
       <section>
         <div className="mb-2 flex items-center justify-between gap-2">
           <h3 className="text-[11px] font-semibold tracking-wider text-muted-foreground uppercase">
-            Quick Presets
+            {t("Quick Presets")}
           </h3>
           <span className="text-[11px] text-muted-foreground">
-            Entire $HOME cannot be granted
+            {t("Entire $HOME cannot be granted")}
           </span>
         </div>
         <div className="grid grid-cols-1 gap-2 sm:grid-cols-2">
@@ -325,7 +346,7 @@ export function AuthorizedPathsModal({
         </div>
         {visiblePresets.length === 0 ? (
           <p className="py-2 text-xs text-muted-foreground">
-            No matching presets.
+            {t("No matching presets.")}
           </p>
         ) : null}
       </section>
@@ -333,10 +354,10 @@ export function AuthorizedPathsModal({
       <section>
         <div className="mb-2 flex items-center justify-between gap-2">
           <h3 className="text-[11px] font-semibold tracking-wider text-muted-foreground uppercase">
-            Registered Projects
+            {t("Registered Projects")}
           </h3>
           <span className="text-[11px] text-muted-foreground">
-            Excludes other isolated worktrees
+            {t("Excludes other isolated worktrees")}
           </span>
         </div>
         <div className="grid grid-cols-1 gap-2 sm:grid-cols-2">
@@ -356,20 +377,22 @@ export function AuthorizedPathsModal({
         </div>
         {visibleProjects.length === 0 ? (
           <p className="py-2 text-xs text-muted-foreground">
-            No matching projects.
+            {t("No matching projects.")}
           </p>
         ) : null}
       </section>
 
       <section>
         <h3 className="mb-2 text-[11px] font-semibold tracking-wider text-muted-foreground uppercase">
-          Custom Path
+          {t("Custom Path")}
         </h3>
         <div className="flex gap-2">
           <Input
             type="text"
-            aria-label="Custom path"
-            placeholder="Absolute path, e.g. /Users/you/data/reports or try ~/.ssh/id_ed25519"
+            aria-label={t("Custom path")}
+            placeholder={t(
+              "Absolute path, e.g. /Users/you/data/reports or try ~/.ssh/id_ed25519",
+            )}
             value={customPath}
             onChange={(event) => {
               const next = event.target.value;
@@ -390,7 +413,7 @@ export function AuthorizedPathsModal({
             className="h-8 shrink-0 px-2.5 text-xs"
             onClick={browse}
           >
-            Browse...
+            {t("Browse...")}
           </Button>
           <Button
             type="button"
@@ -402,12 +425,12 @@ export function AuthorizedPathsModal({
             aria-busy={customPreflightPending || undefined}
             onClick={addCustom}
           >
-            Add
+            {t("Add")}
           </Button>
         </div>
         {customPreflightPending ? (
           <div className="mt-2 rounded-md border border-border bg-surface-muted px-2.5 py-1.5 text-xs text-muted-foreground">
-            Checking path…
+            {t("Checking path…")}
           </div>
         ) : customVerdict ? (
           <div
@@ -421,18 +444,22 @@ export function AuthorizedPathsModal({
             )}
           >
             {customVerdict.verdict === "blocked"
-              ? `Blocked by host policy: ${customVerdict.reason ?? "blocked by host policy"}`
+              ? t("Blocked by host policy: {reason}", {
+                  reason: renderedCustomReason ?? t("blocked by host policy"),
+                })
               : customVerdict.verdict === "already"
-                ? (customVerdict.reason ??
-                  "Already in the current session scope.")
-                : `Will be added as ${defaultMode === "read_write" ? "RW" : "RO"}`}
+                ? (renderedCustomReason ??
+                  t("Already in the current session scope."))
+                : t("Will be added as {mode}", {
+                    mode: defaultMode === "read_write" ? t("RW") : t("RO"),
+                  })}
           </div>
         ) : null}
       </section>
 
       <section>
         <h3 className="mb-2 text-[11px] font-semibold tracking-wider text-muted-foreground uppercase">
-          Session Capabilities
+          {t("Session Capabilities")}
         </h3>
         <button
           type="button"
@@ -456,18 +483,20 @@ export function AuthorizedPathsModal({
           <span className="min-w-0 flex-1">
             <span className="flex items-center gap-2">
               <span className="text-xs font-medium text-foreground">
-                SSH Agent Access
+                {t("SSH Agent Access")}
               </span>
               <Badge tone="success" className="px-1.5 py-0 text-[10px]">
-                Private keys blocked
+                {t("Private keys blocked")}
               </Badge>
             </span>
             <span className="mt-0.5 block text-[11px] leading-relaxed text-muted-foreground">
-              Read-only access to{" "}
+              {t("Read-only access to")}{" "}
               <code className="font-mono">~/.ssh/config</code>,{" "}
-              <code className="font-mono">known_hosts</code> and host{" "}
-              <code className="font-mono">SSH_AUTH_SOCK</code>. Local private
-              keys and existing ControlMaster sockets stay blocked.
+              <code className="font-mono">known_hosts</code>
+              {t(" and host")} <code className="font-mono">SSH_AUTH_SOCK</code>
+              {t(
+                ". Local private keys and existing ControlMaster sockets stay blocked.",
+              )}
             </span>
           </span>
         </button>
@@ -475,11 +504,13 @@ export function AuthorizedPathsModal({
 
       <div className="flex items-center justify-between gap-2 border-t border-border pt-2.5 text-xs">
         <div className="text-muted-foreground">
-          <strong className="text-foreground">{grants.length}</strong> paths
-          authorized · Persisted for this session, active on next turn
+          <strong className="text-foreground">{grants.length}</strong>{" "}
+          {t(
+            "paths authorized · Persisted for this session, active on next turn",
+          )}
         </div>
         <Button type="button" size="sm" onClick={() => onOpenChange(false)}>
-          Done
+          {t("Done")}
         </Button>
       </div>
     </Dialog>

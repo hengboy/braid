@@ -1,6 +1,7 @@
 import type { FsListResponse } from "@braid/protocol-ts";
 import { useEffect, useState } from "react";
 import { Button } from "@/components/ui/button";
+import { useT } from "@/lib/i18n";
 import { cn } from "@/lib/utils";
 
 /** Sandboxed listing surface backed by `GET /api/fs/list`. */
@@ -26,6 +27,7 @@ export function RemoteDirectoryBrowser({
   onSelect,
   onClose,
 }: RemoteDirectoryBrowserProps) {
+  const t = useT();
   const [listing, setListing] = useState<FsListResponse | null>(null);
   const [path, setPath] = useState("");
   const [loading, setLoading] = useState(true);
@@ -76,27 +78,27 @@ export function RemoteDirectoryBrowser({
 
   return (
     <section
-      aria-label="Remote directories"
+      aria-label={t("Remote directories")}
       className="flex flex-col gap-2 rounded-card border border-border bg-surface-raised p-2"
     >
       <div className="flex items-center justify-between gap-2">
         <h3 className="text-xs font-semibold text-foreground">
-          Remote directories
+          {t("Remote directories")}
         </h3>
         <Button variant="ghost" size="sm" onClick={onClose}>
-          Close
+          {t("Close")}
         </Button>
       </div>
       <p className="truncate text-xs text-muted-foreground" role="status">
-        {currentPath === "" ? "Allowed roots" : currentPath}
+        {currentPath === "" ? t("Allowed roots") : currentPath}
       </p>
       {error ? (
         <p role="alert" className="text-xs text-danger">
-          {error}
+          {t(error)}
         </p>
       ) : null}
       {loading ? (
-        <p className="text-xs text-muted-foreground">Loading…</p>
+        <p className="text-xs text-muted-foreground">{t("Loading…")}</p>
       ) : (
         <ul className="flex max-h-64 flex-col gap-1 overflow-y-auto">
           {parentPath ? (
@@ -106,7 +108,7 @@ export function RemoteDirectoryBrowser({
                 size="sm"
                 onClick={() => void navigate(parentPath)}
               >
-                Up
+                {t("Up")}
               </Button>
             </li>
           ) : null}
@@ -135,7 +137,7 @@ export function RemoteDirectoryBrowser({
           )}
           {!loading && entries.length === 0 && !error ? (
             <li className="px-2 py-1 text-xs text-muted-foreground">
-              No directories here.
+              {t("No directories here.")}
             </li>
           ) : null}
         </ul>
@@ -146,7 +148,7 @@ export function RemoteDirectoryBrowser({
         disabled={currentPath === ""}
         onClick={() => onSelect(currentPath)}
       >
-        Select this folder
+        {t("Select this folder")}
       </Button>
     </section>
   );

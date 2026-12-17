@@ -1,6 +1,7 @@
 import type { SubagentSummary } from "@braid/protocol-ts";
 import { Bot, ChevronRight } from "lucide-react";
 import { useState } from "react";
+import { type Translate, useT } from "@/lib/i18n";
 import { cn } from "@/lib/utils";
 import { MarkdownText } from "./markdown-text";
 
@@ -35,35 +36,40 @@ function inferDelegationRole(
   return "implementer";
 }
 
-function delegationVerb(role: string, running: boolean): string {
+function delegationVerb(role: string, running: boolean, t: Translate): string {
   switch (role) {
     case "scout":
     case "researcher":
     case "research":
-      return running ? "Delegating research" : "Delegated research";
+      return running ? t("Delegating research") : t("Delegated research");
     case "reviewer":
     case "spec-review":
     case "standards-review":
-      return running ? "Delegating review" : "Delegated review";
+      return running ? t("Delegating review") : t("Delegated review");
     case "test":
-      return running ? "Delegating verification" : "Delegated verification";
+      return running
+        ? t("Delegating verification")
+        : t("Delegated verification");
     default:
-      return running ? "Delegating implementation" : "Delegated implementation";
+      return running
+        ? t("Delegating implementation")
+        : t("Delegated implementation");
   }
 }
 
 function formatRunDuration(
   startedAt: number,
-  finishedAt?: number | null,
+  finishedAt: number | null | undefined,
+  t: Translate,
 ): string | null {
   if (!finishedAt || finishedAt < startedAt) {
     return null;
   }
   const ms = finishedAt - startedAt;
   if (ms < 1000) {
-    return `${ms}ms`;
+    return t("{ms}ms", { ms });
   }
-  return `${(ms / 1000).toFixed(1)}s`;
+  return t("{seconds}s", { seconds: (ms / 1000).toFixed(1) });
 }
 
 /**
@@ -83,14 +89,15 @@ export function SubagentDelegationRow({
   promptFallback?: string | null;
   onOpenSubagent?: (subagentId: string) => void;
 }) {
+  const t = useT();
   const [expanded, setExpanded] = useState(false);
   const running = run.status === "running";
   const failed = run.status === "failed";
   const cancelled = run.status === "cancelled";
   const prompt = (run.prompt || promptFallback || "").trim();
   const role = inferDelegationRole(run.title, prompt, roleHint);
-  const verb = delegationVerb(role, running);
-  const duration = formatRunDuration(run.started_at, run.finished_at);
+  const verb = delegationVerb(role, running, t);
+  const duration = formatRunDuration(run.started_at, run.finished_at, t);
 
   const promptPreview =
     prompt.length > 420 ? `${prompt.slice(0, 420)}…` : prompt;
@@ -134,7 +141,7 @@ export function SubagentDelegationRow({
             {verb}
           </span>
           <span className="min-w-0 flex-1 truncate text-foreground/90">
-            {run.title || "Subagent task"}
+            {run.title || t("Subagent task")}
           </span>
         </button>
 
@@ -145,15 +152,19 @@ export function SubagentDelegationRow({
                 aria-hidden="true"
                 className="size-1.5 rounded-full bg-accent animate-pulse"
               />
-              <span>Running</span>
+              <span>{t("Running")}</span>
             </span>
           ) : failed ? (
-            <span className="text-2xs font-medium text-danger">Failed</span>
+            <span className="text-2xs font-medium text-danger">
+              {t("Failed")}
+            </span>
           ) : cancelled ? (
-            <span className="text-2xs font-medium text-warning">Cancelled</span>
+            <span className="text-2xs font-medium text-warning">
+              {t("Cancelled")}
+            </span>
           ) : (
             <span className="text-2xs tabular-nums text-success">
-              Done{duration ? ` · ${duration}` : ""}
+              {duration ? t("Done · {duration}", { duration }) : t("Done")}
             </span>
           )}
           {onOpenSubagent ? (
@@ -167,15 +178,15 @@ export function SubagentDelegationRow({
                   : "hidden group-hover/timeline-row:inline-flex focus-visible:inline-flex",
               )}
             >
-              Open trace
+              {t("Open trace")}
             </button>
           ) : null}
           <button
             type="button"
             aria-label={
               expanded
-                ? "Collapse delegation details"
-                : "Expand delegation details"
+                ? t("Collapse delegation details")
+                : t("Expand delegation details")
             }
             aria-expanded={expanded}
             onClick={() => setExpanded((current) => !current)}
@@ -197,7 +208,7 @@ export function SubagentDelegationRow({
           {promptPreview ? (
             <div className="flex flex-col gap-1">
               <span className="text-3xs font-semibold tracking-wide text-muted-foreground uppercase">
-                Task
+                {t("Task")}
               </span>
               <p className="max-h-36 overflow-auto leading-relaxed whitespace-pre-wrap text-muted-foreground">
                 {promptPreview}
@@ -207,16 +218,16 @@ export function SubagentDelegationRow({
           {running ? (
             <div className="flex flex-col gap-1">
               <span className="text-3xs font-semibold tracking-wide text-muted-foreground uppercase">
-                Progress
+                {t("Progress")}
               </span>
               <p className="leading-relaxed text-foreground/90">
-                {run.progress?.trim() || "Subagent is running…"}
+                {run.progress?.trim() || t("Subagent is running…")}
               </p>
             </div>
           ) : resultPreview ? (
             <div className="flex flex-col gap-1">
               <span className="text-3xs font-semibold tracking-wide text-muted-foreground uppercase">
-                Result
+                {t("Result")}
               </span>
               <div className="max-h-44 overflow-auto">
                 <MarkdownText
@@ -229,12 +240,12 @@ export function SubagentDelegationRow({
           ) : (
             <p className="text-muted-foreground">
               {cancelled
-                ? "Cancelled before producing a final result."
+                ? t("Cancelled before producing a final result.")
                 : failed
                   ? run.error_code
-                    ? `Failed (${run.error_code}).`
-                    : "Failed before producing a final result."
-                  : 'Completed. Click "Open trace" to inspect the full run.'}
+                    ? t("Failed ({code}).", { code: run.error_code })
+                    : t("Failed before producing a final result.")
+                  : t('Completed. Click "Open trace" to inspect the full run.')}
             </p>
           )}
         </div>

@@ -1,4 +1,5 @@
 import { useState } from "react";
+import { useT } from "../../lib/i18n";
 import { Button } from "../ui/button";
 
 export type BlobOutputProps = {
@@ -26,6 +27,7 @@ export function BlobOutput({
   getBlob,
   onOpenBlob,
 }: BlobOutputProps) {
+  const t = useT();
   const [state, setState] = useState<BlobState>({ status: "idle" });
 
   const expand = async () => {
@@ -54,7 +56,7 @@ export function BlobOutput({
         {label}
       </Button>
       {state.status === "loading" ? (
-        <p className="text-xs text-muted-foreground">Loading output…</p>
+        <p className="text-xs text-muted-foreground">{t("Loading output…")}</p>
       ) : null}
       {state.status === "ready" ? (
         <pre className="max-h-64 overflow-auto rounded-md bg-surface-muted p-2 font-mono text-xs whitespace-pre-wrap text-foreground">
@@ -62,7 +64,9 @@ export function BlobOutput({
         </pre>
       ) : null}
       {state.status === "error" ? (
-        <p className="text-xs text-danger">Failed to load spilled output.</p>
+        <p className="text-xs text-danger">
+          {t("Failed to load spilled output.")}
+        </p>
       ) : null}
     </div>
   );

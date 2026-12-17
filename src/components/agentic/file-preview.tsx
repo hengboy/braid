@@ -7,6 +7,7 @@ import {
   useRef,
   useState,
 } from "react";
+import { useT } from "../../lib/i18n";
 import { Button } from "../ui/button";
 import { ImageLightbox } from "./image-lightbox";
 import type { OpenFileHandler } from "./open-file";
@@ -242,6 +243,7 @@ async function previewOf(path: string, blob: Blob): Promise<PreviewState> {
  * renders an explicit explanation instead of an empty or broken preview.
  */
 export function FilePreview({ path: rawPath }: { path: string | null }) {
+  const t = useT();
   const workspaceRoot = useWorkspaceRoot();
   const openFile = useOpenFile();
   const path = normalizeWorkspacePath(rawPath, workspaceRoot);
@@ -303,7 +305,7 @@ export function FilePreview({ path: rawPath }: { path: string | null }) {
     void loadRef.current();
   }, [path]);
 
-  const name = path ? baseName(path) : "workspace file";
+  const name = path ? baseName(path) : t("workspace file");
 
   return (
     <div className="flex min-w-0 flex-col gap-1">
@@ -315,13 +317,13 @@ export function FilePreview({ path: rawPath }: { path: string | null }) {
             className="self-start"
             onClick={() => void load()}
           >
-            Load preview
+            {t("Load preview")}
           </Button>
           {openFile ? (
             <Button
               size="sm"
               variant="ghost"
-              aria-label={`Open ${name} in tab`}
+              aria-label={t("Open {name} in tab", { name })}
               className="self-start"
               onClick={(event) =>
                 openFile(path, null, {
@@ -329,7 +331,7 @@ export function FilePreview({ path: rawPath }: { path: string | null }) {
                 })
               }
             >
-              Open in tab
+              {t("Open in tab")}
             </Button>
           ) : null}
         </div>
@@ -337,7 +339,7 @@ export function FilePreview({ path: rawPath }: { path: string | null }) {
         <Button
           size="sm"
           variant="ghost"
-          aria-label={`Open ${name} in tab`}
+          aria-label={t("Open {name} in tab", { name })}
           className="h-6 self-start px-2 text-2xs text-muted-foreground hover:text-foreground"
           onClick={(event) =>
             openFile(path, null, {
@@ -345,22 +347,22 @@ export function FilePreview({ path: rawPath }: { path: string | null }) {
             })
           }
         >
-          Open in tab
+          {t("Open in tab")}
         </Button>
       ) : null}
       {state.status === "loading" ? (
-        <p className="text-xs text-muted-foreground">Loading preview…</p>
+        <p className="text-xs text-muted-foreground">{t("Loading preview…")}</p>
       ) : null}
       {state.status === "message" ? (
         <p className="break-words text-xs text-muted-foreground">
-          {state.text}
+          {t(state.text)}
         </p>
       ) : null}
       {state.status === "image" ? (
         <>
           <button
             type="button"
-            aria-label={`Open image: ${name}`}
+            aria-label={t("Open image: {name}", { name })}
             className="max-w-full cursor-zoom-in self-start"
             onClick={() => setLightboxOpen(true)}
           >

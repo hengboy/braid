@@ -8,6 +8,7 @@ import {
 } from "@/components/agentic/file-preview";
 import { ToolCallInspector } from "@/components/agentic/tool-call-inspector";
 import { Button } from "@/components/ui/button";
+import { useT } from "@/lib/i18n";
 
 export type ToolCallPaneProps = {
   tool: ToolCallProgress | null;
@@ -32,10 +33,11 @@ export function ToolCallPane({
   workspaceFileFetcher,
   workspaceRoot = null,
 }: ToolCallPaneProps) {
+  const t = useT();
   if (!tool) {
     return (
       <div className="p-3 text-xs text-muted-foreground">
-        Tool call details are no longer available in this conversation.
+        {t("Tool call details are no longer available in this conversation.")}
       </div>
     );
   }
@@ -81,6 +83,7 @@ export function BlobViewerPane({
   title,
   getBlob,
 }: BlobViewerPaneProps) {
+  const t = useT();
   const [state, setState] = useState<BlobLoadState>({ status: "loading" });
   const [reloadNonce, setReloadNonce] = useState(0);
   const requestId = useRef(0);
@@ -129,7 +132,7 @@ export function BlobViewerPane({
         <Button
           size="sm"
           variant="ghost"
-          aria-label="Reload output"
+          aria-label={t("Reload output")}
           className="shrink-0 px-1.5"
           onClick={() => setReloadNonce((value) => value + 1)}
         >
@@ -138,19 +141,21 @@ export function BlobViewerPane({
       </div>
       <div className="min-h-0 flex-1 overflow-auto p-3">
         {state.status === "loading" ? (
-          <p className="text-xs text-muted-foreground">Loading output…</p>
+          <p className="text-xs text-muted-foreground">
+            {t("Loading output…")}
+          </p>
         ) : null}
         {state.status === "error" ? (
           <div className="flex flex-col items-start gap-2">
             <p role="alert" className="text-xs text-danger">
-              {state.message}
+              {t(state.message)}
             </p>
             <Button
               size="sm"
               variant="outline"
               onClick={() => setReloadNonce((value) => value + 1)}
             >
-              Retry
+              {t("Retry")}
             </Button>
           </div>
         ) : null}

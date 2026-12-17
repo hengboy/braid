@@ -1,5 +1,6 @@
 import type { Thread } from "@braid/protocol-ts";
 import { ContextMenu, ContextMenuItem } from "@/components/ui/context-menu";
+import { useT } from "@/lib/i18n";
 
 export type ThreadContextMenuProps = {
   open: boolean;
@@ -41,6 +42,7 @@ export function ThreadContextMenu({
   onArchive,
   onUnarchive,
 }: ThreadContextMenuProps) {
+  const t = useT();
   const ids = threads.map((thread) => thread.thread_id);
   const single = threads.length === 1 ? threads[0] : null;
   const allArchived = threads.every(archived);
@@ -55,8 +57,8 @@ export function ThreadContextMenu({
       y={y}
       label={
         threads.length > 1
-          ? `${threads.length} threads selected`
-          : "Thread actions"
+          ? t("{count} threads selected", { count: threads.length })
+          : t("Thread actions")
       }
       onClose={onClose}
     >
@@ -68,7 +70,7 @@ export function ThreadContextMenu({
               onRename(single.thread_id);
             }}
           >
-            Rename
+            {t("Rename")}
           </ContextMenuItem>
           {conflictThreadIds?.has(single.thread_id) ? (
             <ContextMenuItem
@@ -77,7 +79,7 @@ export function ThreadContextMenu({
                 onDismissMergeConflict?.(single.thread_id);
               }}
             >
-              Ignore merge conflict
+              {t("Ignore merge conflict")}
             </ContextMenuItem>
           ) : null}
           <hr className="my-1 h-px border-0 bg-border" />
@@ -94,7 +96,7 @@ export function ThreadContextMenu({
           }
         }}
       >
-        {allPinned ? "Unpin" : "Pin"}
+        {allPinned ? t("Unpin") : t("Pin")}
       </ContextMenuItem>
       <ContextMenuItem
         onClick={() => {
@@ -106,7 +108,7 @@ export function ThreadContextMenu({
           }
         }}
       >
-        {allArchived ? "Unarchive" : "Archive"}
+        {allArchived ? t("Unarchive") : t("Archive")}
       </ContextMenuItem>
     </ContextMenu>
   );

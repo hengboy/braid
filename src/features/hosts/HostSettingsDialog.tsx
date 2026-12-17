@@ -1,6 +1,7 @@
 import type {
   ComposerDefaultPreferences,
   FavoriteModelPreference,
+  LanguagePreference,
 } from "@braid/client-runtime";
 import type {
   AuthTokenInfo,
@@ -12,6 +13,7 @@ import type {
 } from "@braid/protocol-ts";
 import {
   Bell,
+  Check,
   Folder,
   Info,
   Keyboard,
@@ -37,6 +39,7 @@ import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import { Dialog } from "@/components/ui/dialog";
 import { failureOr } from "@/lib/errors";
+import { useT } from "@/lib/i18n";
 import type { ThemePreference } from "@/lib/theme";
 import { cn } from "@/lib/utils";
 import { AboutSettingsPanel } from "./AboutSettings";
@@ -101,6 +104,10 @@ export type HostSettingsDialogProps = {
   themePreference?: ThemePreference;
   /** Applies a new appearance preference. */
   onThemePreferenceChange?: (preference: ThemePreference) => void;
+  /** Persisted device-local language; defaults to English. */
+  languagePreference?: LanguagePreference;
+  /** Applies a new device-local language preference. */
+  onLanguagePreferenceChange?: (language: LanguagePreference) => void;
   /** Persisted New Thread chord; omitted keeps the Shortcuts group unmounted. */
   newThreadShortcut?: string;
   /** Applies a recorded New Thread chord. */
@@ -200,6 +207,15 @@ const APPEARANCE_OPTIONS: readonly {
   { value: "dark", label: "Dark", icon: Moon },
 ];
 
+const LANGUAGE_OPTIONS: readonly {
+  value: LanguagePreference;
+  label: string;
+  sublabel: string;
+}[] = [
+  { value: "en", label: "English", sublabel: "Default" },
+  { value: "zh", label: "简体中文", sublabel: "Chinese (Simplified)" },
+];
+
 const DOWNLOAD_URL_RELEASE_MS = 250;
 
 function saveDownload(blob: Blob, filename: string): void {
@@ -281,6 +297,8 @@ export function HostSettingsDialog({
   focusedProjectId,
   themePreference = "system",
   onThemePreferenceChange,
+  languagePreference = "en",
+  onLanguagePreferenceChange,
   newThreadShortcut,
   onChangeNewThreadShortcut,
   seasonalEffects = true,
@@ -298,6 +316,7 @@ export function HostSettingsDialog({
   onToggleHost,
   onRemoveHost,
 }: HostSettingsDialogProps) {
+  const t = useT();
   const [category, setCategory] = useState<SettingsCategory>(
     initialCategory ?? "appearance",
   );
@@ -512,8 +531,10 @@ export function HostSettingsDialog({
             </span>
             <span className="text-xs text-muted-foreground">
               {revokedAt === null
-                ? "Active"
-                : `Revoked ${new Date(revokedAt).toLocaleDateString()}`}
+                ? t("Active")
+                : t("Revoked {date}", {
+                    date: new Date(revokedAt).toLocaleDateString(),
+                  })}
             </span>
           </div>
           {confirming ? null : (
@@ -521,18 +542,20 @@ export function HostSettingsDialog({
               size="sm"
               variant="ghost"
               className="text-danger hover:bg-danger-surface hover:text-danger"
-              aria-label={`Revoke ${token.device_name}`}
+              aria-label={t("Revoke {name}", { name: token.device_name })}
               disabled={revokedAt !== null || revokingId === token.token_id}
               onClick={() => setConfirmingTokenId(token.token_id)}
             >
-              Revoke
+              {t("Revoke")}
             </Button>
           )}
         </div>
         {confirming ? (
           <div className="flex flex-col gap-2 border-t border-border pt-2">
             <p className="text-xs text-muted-foreground">
-              Revoke “{token.device_name}”? It will need to pair again.
+              {t("Revoke “{name}”? It will need to pair again.", {
+                name: token.device_name,
+              })}
             </p>
             <div className="flex justify-end gap-2">
               <Button
@@ -540,7 +563,7 @@ export function HostSettingsDialog({
                 variant="ghost"
                 onClick={() => setConfirmingTokenId(null)}
               >
-                Cancel
+                {t("Cancel")}
               </Button>
               <Button
                 size="sm"
@@ -548,7 +571,7 @@ export function HostSettingsDialog({
                 disabled={revokingId === token.token_id}
                 onClick={() => void revoke(token.token_id)}
               >
-                Revoke device
+                {t("Revoke device")}
               </Button>
             </div>
           </div>
@@ -564,18 +587,72 @@ export function HostSettingsDialog({
           <div className="flex flex-col gap-5">
             <section className="flex flex-col gap-2">
               <h3 className="text-xs font-semibold tracking-wide text-foreground uppercase">
-                Theme
+                {t("Language")}
+              </h3>
+              <p className="text-[0.65rem] text-muted-foreground">
+                {t("Display language for Braid's interface.")}
+              </p>
+              <fieldset
+                aria-label={t("Language")}
+                className="m-0 grid grid-cols-2 gap-2 border-0 p-0"
+              >
+                {LANGUAGE_OPTIONS.map(({ value, label, sublabel }) => {
+                  const selected = languagePreference === value;
+                  return (
+                    <button
+                      key={value}
+                      type="button"
+                      aria-pressed={selected}
+                      onClick={() => onLanguagePreferenceChange?.(value)}
+                      className={cn(
+                        "flex items-center gap-2 rounded-md border p-2 text-left text-xs font-medium transition-colors",
+                        "focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-focus",
+                        selected
+                          ? "border-accent bg-surface-raised text-foreground ring-2 ring-accent"
+                          : "border-border text-muted-foreground hover:border-border-strong hover:bg-surface-muted hover:text-foreground",
+                      )}
+                    >
+                      <span
+                        aria-hidden="true"
+                        className={cn(
+                          "flex size-4 shrink-0 items-center justify-center rounded-full border",
+                          selected
+                            ? "border-accent bg-accent text-accent-foreground"
+                            : "border-border bg-surface",
+                        )}
+                      >
+                        {selected ? <Check className="size-3" /> : null}
+                      </span>
+                      <span className="flex min-w-0 flex-col">
+                        <span className="truncate text-foreground">
+                          {label}
+                        </span>
+                        <span className="truncate text-[0.65rem] text-muted-foreground">
+                          {t(sublabel)}
+                        </span>
+                      </span>
+                    </button>
+                  );
+                })}
+              </fieldset>
+              <p className="text-[0.65rem] text-muted-foreground">
+                {t("Applies immediately and is saved on this device.")}
+              </p>
+            </section>
+            <section className="flex flex-col gap-2">
+              <h3 className="text-xs font-semibold tracking-wide text-foreground uppercase">
+                {t("Theme")}
               </h3>
               <div
                 role="toolbar"
-                aria-label="Appearance"
+                aria-label={t("Appearance")}
                 className="grid grid-cols-3 gap-2"
               >
                 {APPEARANCE_OPTIONS.map(({ value, label, icon: Icon }) => (
                   <button
                     key={value}
                     type="button"
-                    aria-label={label}
+                    aria-label={t(label)}
                     aria-pressed={themePreference === value}
                     onClick={() => onThemePreferenceChange?.(value)}
                     className={cn(
@@ -589,13 +666,13 @@ export function HostSettingsDialog({
                     <ThemePreview preference={value} />
                     <span className="inline-flex items-center gap-1.5">
                       <Icon aria-hidden="true" className="size-3.5" />
-                      {label}
+                      {t(label)}
                     </span>
                   </button>
                 ))}
               </div>
               <p className="text-[0.65rem] text-muted-foreground">
-                System follows your computer's appearance setting.
+                {t("System follows your computer's appearance setting.")}
               </p>
             </section>
             {onSeasonalEffectsChange ? (
@@ -607,17 +684,18 @@ export function HostSettingsDialog({
                   />
                   <div className="flex min-w-0 flex-col">
                     <span className="text-sm font-medium text-foreground">
-                      Seasonal Effects
+                      {t("Seasonal Effects")}
                     </span>
                     <span className="text-xs text-muted-foreground">
-                      Show gentle snowfall, a snow cap and corner frost in the
-                      composer.
+                      {t(
+                        "Show gentle snowfall, a snow cap and corner frost in the composer.",
+                      )}
                     </span>
                   </div>
                 </div>
                 <button
                   type="button"
-                  aria-label="Seasonal Effects"
+                  aria-label={t("Seasonal Effects")}
                   aria-pressed={seasonalEffects}
                   onClick={() => onSeasonalEffectsChange(!seasonalEffects)}
                   className={cn(
@@ -661,7 +739,7 @@ export function HostSettingsDialog({
           />
         ) : (
           <p className="text-xs text-muted-foreground">
-            Shortcut settings are not available on this host.
+            {t("Shortcut settings are not available on this host.")}
           </p>
         );
       case "notifications":
@@ -671,7 +749,7 @@ export function HostSettingsDialog({
           <section className="flex flex-col gap-3">
             <div className="flex items-center justify-between gap-2">
               <h3 className="text-xs font-semibold tracking-wide text-foreground uppercase">
-                Projects
+                {t("Projects")}
               </h3>
               <span className="text-xs text-muted-foreground">
                 {projects.length}
@@ -679,7 +757,7 @@ export function HostSettingsDialog({
             </div>
             {projects.length === 0 ? (
               <p className="text-xs text-muted-foreground">
-                No projects registered on this host.
+                {t("No projects registered on this host.")}
               </p>
             ) : (
               <ul className="flex flex-col gap-2">
@@ -718,11 +796,12 @@ export function HostSettingsDialog({
                       <div className="flex items-center justify-between gap-3 border-t border-border pt-3">
                         <div className="flex min-w-0 flex-col">
                           <span className="text-xs font-medium text-foreground">
-                            Auto worktree
+                            {t("Auto worktree")}
                           </span>
                           <span className="text-[0.65rem] text-muted-foreground">
-                            Automatically create an isolated Git worktree for
-                            new threads.
+                            {t(
+                              "Automatically create an isolated Git worktree for new threads.",
+                            )}
                           </span>
                         </div>
                         <label
@@ -732,7 +811,9 @@ export function HostSettingsDialog({
                           <input
                             id={`project-auto-worktree-${projectId}`}
                             type="checkbox"
-                            aria-label={`Auto worktree for ${project.name}`}
+                            aria-label={t("Auto worktree for {name}", {
+                              name: project.name,
+                            })}
                             className="peer sr-only"
                             checked={checked}
                             disabled={pending}
@@ -791,7 +872,7 @@ export function HostSettingsDialog({
           />
         ) : (
           <p className="text-xs text-muted-foreground">
-            Provider updates are not available for this host.
+            {t("Provider updates are not available for this host.")}
           </p>
         );
       case "hosts":
@@ -811,18 +892,20 @@ export function HostSettingsDialog({
           <section className="flex flex-col gap-3">
             <div className="flex items-center justify-between gap-2">
               <h3 className="text-xs font-semibold tracking-wide text-foreground uppercase">
-                Paired devices
+                {t("Paired devices")}
               </h3>
               <span className="text-xs text-muted-foreground">
-                {activeDevices.length} active
+                {t("{count} active", { count: activeDevices.length })}
               </span>
             </div>
             {loading ? (
-              <p className="text-xs text-muted-foreground">Loading devices…</p>
+              <p className="text-xs text-muted-foreground">
+                {t("Loading devices…")}
+              </p>
             ) : devices.length === 0 ? (
               loadError ? null : (
                 <p className="text-xs text-muted-foreground">
-                  No paired devices.
+                  {t("No paired devices.")}
                 </p>
               )
             ) : (
@@ -834,11 +917,11 @@ export function HostSettingsDialog({
                 ) : null}
                 {revokedDevices.length > 0 ? (
                   <section
-                    aria-label="Revoked devices"
+                    aria-label={t("Revoked devices")}
                     className="flex flex-col gap-2"
                   >
                     <h3 className="text-xs font-semibold tracking-wide text-muted-foreground uppercase">
-                      Revoked
+                      {t("Revoked")}
                     </h3>
                     <ul className="flex flex-col gap-2">
                       {revokedDevices.map(deviceRow)}
@@ -879,8 +962,8 @@ export function HostSettingsDialog({
           requestClose();
         }
       }}
-      title="Settings"
-      description="Projects, paired devices and host diagnostics."
+      title={t("Settings")}
+      description={t("Projects, paired devices and host diagnostics.")}
       bare
       className="flex h-[min(690px,86vh)] w-[min(1000px,94vw)] max-h-none max-w-none flex-row overflow-hidden p-0"
     >
@@ -888,7 +971,7 @@ export function HostSettingsDialog({
         <div className="flex flex-col gap-2 px-1 pb-3">
           <div className="flex items-center justify-between gap-2">
             <div className="text-base font-semibold text-foreground">
-              Settings
+              {t("Settings")}
             </div>
           </div>
           <div className="flex items-center gap-1.5 text-xs text-muted-foreground">
@@ -898,14 +981,14 @@ export function HostSettingsDialog({
             />
             <span
               className="truncate"
-              title={descriptor?.display_name ?? "Active host"}
+              title={descriptor?.display_name ?? t("Active host")}
             >
-              {descriptor?.display_name ?? "Active host"}
+              {descriptor?.display_name ?? t("Active host")}
             </span>
           </div>
         </div>
         <nav
-          aria-label="Settings categories"
+          aria-label={t("Settings categories")}
           className="flex min-h-0 flex-1 flex-col gap-0.5 overflow-y-auto"
         >
           {SETTINGS_CATEGORIES.map((entry) => {
@@ -926,7 +1009,9 @@ export function HostSettingsDialog({
                 )}
               >
                 <Icon aria-hidden="true" className="size-4 shrink-0" />
-                <span className="min-w-0 flex-1 truncate">{entry.label}</span>
+                <span className="min-w-0 flex-1 truncate">
+                  {t(entry.label)}
+                </span>
                 {count > 0 ? (
                   <span
                     aria-hidden="true"
@@ -941,10 +1026,10 @@ export function HostSettingsDialog({
         </nav>
         <div className="mt-auto flex flex-col gap-2 border-t border-border pt-3">
           <Button size="sm" className="w-full" onClick={requestClose}>
-            Done
+            {t("Done")}
           </Button>
           <p className="text-center text-[0.65rem] text-muted-foreground">
-            Braid {descriptor?.server_version ?? "local"}
+            Braid {descriptor?.server_version ?? t("local")}
           </p>
         </div>
       </aside>
@@ -952,17 +1037,17 @@ export function HostSettingsDialog({
         <header className="flex items-start justify-between gap-3 border-b border-border px-5 py-4">
           <div className="flex min-w-0 flex-col gap-1">
             <h2 className="text-base font-semibold text-foreground">
-              {activeCategory.label}
+              {t(activeCategory.label)}
             </h2>
             <p className="text-xs text-muted-foreground">
-              {activeCategory.description}
+              {t(activeCategory.description)}
             </p>
           </div>
           <Button
             size="sm"
             variant="ghost"
-            aria-label="Close settings"
-            title="Close"
+            aria-label={t("Close settings")}
+            title={t("Close")}
             className="size-7 shrink-0 px-0"
             onClick={requestClose}
           >

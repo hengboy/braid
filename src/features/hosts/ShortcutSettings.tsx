@@ -13,6 +13,7 @@ import {
   storedShortcutFromChord,
 } from "@/app/keyboard-shortcuts";
 import { Button } from "@/components/ui/button";
+import { useT } from "@/lib/i18n";
 import { cn } from "@/lib/utils";
 
 export type ShortcutSettingsProps = {
@@ -35,6 +36,7 @@ export function ShortcutSettings({
   newThreadShortcut,
   onChangeNewThreadShortcut,
 }: ShortcutSettingsProps) {
+  const t = useT();
   const [recording, setRecording] = useState(false);
   const [notice, setNotice] = useState<string | null>(null);
   const buttonRef = useRef<HTMLButtonElement | null>(null);
@@ -66,26 +68,28 @@ export function ShortcutSettings({
     }
     const chord = chordFromEvent(event.nativeEvent);
     if (!chord) {
-      setNotice("Hold Command or Control (or Option) with one key.");
+      setNotice(t("Hold Command or Control (or Option) with one key."));
       return;
     }
     const stored = storedShortcutFromChord(chord);
-    const reserved = reservedShortcutReason(stored);
+    const reserved = reservedShortcutReason(stored, t);
     if (reserved) {
-      setNotice(`${reserved} already uses that key combination.`);
+      setNotice(
+        t("{name} already uses that key combination.", { name: reserved }),
+      );
       return;
     }
     // A key the grammar cannot serialize back (a space, or `+` which is the
     // chord separator) would be dropped on reload, so it is refused here.
     if (parseShortcut(stored) === null) {
-      setNotice("That key cannot be bound. Try a letter, digit or symbol.");
+      setNotice(t("That key cannot be bound. Try a letter, digit or symbol."));
       return;
     }
     // A Shifted symbol reports its unshifted ASCII key, so a stored `Mod+?`
     // could never rebuild the event; Shift therefore binds letters and digits
     // only, where `Key*`/`Digit*` already describe the physical key.
     if (chord.shift && !/[a-z0-9]/i.test(chord.key)) {
-      setNotice("Shift works with letters and digits only.");
+      setNotice(t("Shift works with letters and digits only."));
       return;
     }
     onChangeNewThreadShortcut(stored);
@@ -100,16 +104,17 @@ export function ShortcutSettings({
   return (
     <section className="flex flex-col gap-2">
       <h3 className="text-xs font-semibold tracking-wide text-foreground uppercase">
-        Shortcuts
+        {t("Shortcuts")}
       </h3>
       <div className="flex items-center justify-between gap-3 rounded-md border border-border p-2">
         <div className="flex min-w-0 flex-col">
           <span className="text-sm font-medium text-foreground">
-            New thread
+            {t("New thread")}
           </span>
           <span className="text-xs text-muted-foreground">
-            Opens a conversation in the selected project, or in No Project when
-            the host lists none.
+            {t(
+              "Opens a conversation in the selected project, or in No Project when the host lists none.",
+            )}
           </span>
         </div>
         <div className="flex shrink-0 items-center gap-1">
@@ -117,7 +122,7 @@ export function ShortcutSettings({
             ref={buttonRef}
             size="sm"
             variant="secondary"
-            aria-label="Record new thread shortcut"
+            aria-label={t("Record new thread shortcut")}
             aria-pressed={recording}
             data-recording={recording ? "true" : undefined}
             className={cn(
@@ -134,13 +139,15 @@ export function ShortcutSettings({
               }
             }}
           >
-            {recording ? "Press keys…" : formatShortcut(newThreadShortcut, mac)}
+            {recording
+              ? t("Press keys…")
+              : formatShortcut(newThreadShortcut, mac)}
           </Button>
           <Button
             size="sm"
             variant="ghost"
-            aria-label="Reset new thread shortcut"
-            title="Reset to default"
+            aria-label={t("Reset new thread shortcut")}
+            title={t("Reset to default")}
             disabled={isDefault}
             onClick={reset}
           >
@@ -150,8 +157,10 @@ export function ShortcutSettings({
       </div>
       <p className="text-[0.65rem] text-muted-foreground">
         {recording
-          ? "Press Command or Control plus a key. Escape cancels."
-          : `Default ${formatShortcut(DEFAULT_NEW_THREAD_SHORTCUT, mac)}.`}
+          ? t("Press Command or Control plus a key. Escape cancels.")
+          : t("Default {shortcut}.", {
+              shortcut: formatShortcut(DEFAULT_NEW_THREAD_SHORTCUT, mac),
+            })}
       </p>
       {notice ? (
         <p className="text-xs text-danger" role="alert">

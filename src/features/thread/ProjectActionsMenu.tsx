@@ -6,6 +6,7 @@ import {
   Trash2,
 } from "lucide-react";
 import { Menu, MenuItem, MenuSeparator } from "@/components/ui/menu";
+import { useT } from "@/lib/i18n";
 
 export type ProjectActionsMenuProps = {
   /** Whether the active host can reveal its checkout in the file manager. */
@@ -28,31 +29,32 @@ export function ProjectActionsMenu({
   onRevealInFinder,
   onDelete,
 }: ProjectActionsMenuProps) {
+  const t = useT();
   return (
     <Menu
-      triggerLabel="Project actions"
+      triggerLabel={t("Project actions")}
       trigger={<MoreHorizontal aria-hidden="true" className="size-3.5" />}
     >
       <MenuItem icon={<Copy className="size-3.5" />} onClick={onCopyName}>
-        Copy Project Name
+        {t("Copy Project Name")}
       </MenuItem>
       <MenuItem
         icon={<Settings className="size-3.5" />}
         onClick={onOpenSettings}
       >
-        Project Settings
+        {t("Project Settings")}
       </MenuItem>
       {showRevealInFinder ? (
         <MenuItem
           icon={<FolderOpen className="size-3.5" />}
           onClick={onRevealInFinder}
         >
-          Reveal in Finder
+          {t("Reveal in Finder")}
         </MenuItem>
       ) : null}
       <MenuSeparator />
       <MenuItem icon={<Trash2 className="size-3.5" />} onClick={onDelete}>
-        Delete Project
+        {t("Delete Project")}
       </MenuItem>
     </Menu>
   );

@@ -3,6 +3,7 @@ import { Check, Plus } from "lucide-react";
 import { type KeyboardEvent, type ReactNode, useEffect, useState } from "react";
 import { Dialog } from "@/components/ui/dialog";
 import { Input } from "@/components/ui/input";
+import { useT } from "@/lib/i18n";
 import { cn } from "@/lib/utils";
 import { ProjectBadge, ScratchProjectIcon } from "../thread";
 
@@ -63,6 +64,7 @@ export function ProjectPickerDialog({
   onSelectNoProject,
   onCreateProject,
 }: ProjectPickerDialogProps): ReactNode {
+  const t = useT();
   const [query, setQuery] = useState("");
   const [highlighted, setHighlighted] = useState(0);
 
@@ -84,8 +86,8 @@ export function ProjectPickerDialog({
   );
   // The scratch space answers only to its own name, so searching for a project
   // does not leave an unrelated row above the results.
-  const showNoProject =
-    NO_PROJECT_LABEL.toLowerCase().includes(normalizedQuery);
+  const noProjectLabel = t(NO_PROJECT_LABEL);
+  const showNoProject = noProjectLabel.toLowerCase().includes(normalizedQuery);
   const rows: PickerRow[] = [
     ...(showNoProject ? [{ kind: "no-project" } as const] : []),
     ...visibleProjects.map(
@@ -165,15 +167,15 @@ export function ProjectPickerDialog({
     <Dialog
       open={open}
       onOpenChange={onOpenChange}
-      title="Choose project"
-      description="Pick an existing project or create a new one."
+      title={t("Choose project")}
+      description={t("Pick an existing project or create a new one.")}
       className="w-[min(30rem,92vw)]"
     >
       <div className="flex flex-col gap-2">
         <Input
           role="combobox"
-          aria-label="Search projects"
-          placeholder="Search projects..."
+          aria-label={t("Search projects")}
+          placeholder={t("Search projects...")}
           aria-autocomplete="list"
           aria-expanded
           aria-controls={OPTIONS_LIST_ID}
@@ -190,7 +192,7 @@ export function ProjectPickerDialog({
         />
         <div className="flex items-center justify-between px-2">
           <span className="text-[0.65rem] font-semibold tracking-widest text-muted-foreground uppercase">
-            Projects
+            {t("Projects")}
           </span>
           <span className="text-xs text-muted-foreground">
             {visibleProjects.length}
@@ -199,7 +201,7 @@ export function ProjectPickerDialog({
         <div
           id={OPTIONS_LIST_ID}
           role="listbox"
-          aria-label="Projects"
+          aria-label={t("Projects")}
           className="max-h-[50vh] overflow-y-auto"
         >
           {showNoProject ? (
@@ -217,10 +219,10 @@ export function ProjectPickerDialog({
               <ScratchProjectIcon className="size-4" />
               <span className="flex min-w-0 flex-1 flex-col">
                 <span className="truncate text-sm text-foreground">
-                  {NO_PROJECT_LABEL}
+                  {noProjectLabel}
                 </span>
                 <span className="truncate text-xs text-muted-foreground">
-                  Scratch workspace without a project
+                  {t("Scratch workspace without a project")}
                 </span>
               </span>
             </button>
@@ -265,8 +267,8 @@ export function ProjectPickerDialog({
           {visibleProjects.length === 0 ? (
             <p className="px-2 py-1 text-xs text-muted-foreground">
               {projects.length === 0
-                ? "No projects yet."
-                : "No matching projects."}
+                ? t("No projects yet.")
+                : t("No matching projects.")}
             </p>
           ) : null}
           <div className="my-1 border-t border-border" />
@@ -285,7 +287,7 @@ export function ProjectPickerDialog({
               aria-hidden="true"
               className="size-4 shrink-0 text-muted-foreground"
             />
-            <span className="truncate">New project</span>
+            <span className="truncate">{t("New project")}</span>
           </button>
         </div>
       </div>
@@ -293,7 +295,7 @@ export function ProjectPickerDialog({
       <div className="mt-3 flex flex-wrap gap-3 border-t border-border pt-2 text-[11px] text-muted-foreground">
         {KEYBOARD_HINTS.map((hint) => (
           <kbd key={hint} className="font-sans">
-            {hint}
+            {t(hint)}
           </kbd>
         ))}
       </div>
