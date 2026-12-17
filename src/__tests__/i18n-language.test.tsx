@@ -11,12 +11,7 @@ import {
   within,
 } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
-import {
-  type ReactElement,
-  useCallback,
-  useEffect,
-  useSyncExternalStore,
-} from "react";
+import { type ReactElement, useCallback, useSyncExternalStore } from "react";
 import { beforeEach, describe, expect, it, vi } from "vitest";
 import { HostSettingsDialog } from "../features/hosts/HostSettingsDialog";
 import {
@@ -86,19 +81,10 @@ function SettingsHarness({ store }: { store: BraidStoreApi }): ReactElement {
   );
 }
 
-function StableTProbe({
-  onT,
-  onEffect,
-}: {
-  onT: (t: Translate) => void;
-  onEffect: () => void;
-}) {
+function LanguageTProbe({ onT }: { onT: (t: Translate) => void }) {
   const t = useT();
   onT(t);
-  useEffect(() => {
-    onEffect();
-  }, [t]);
-  return <span data-testid="stable-heading">{t("Language")}</span>;
+  return <span data-testid="language-heading">{t("Language")}</span>;
 }
 
 beforeEach(() => {
@@ -186,49 +172,31 @@ describe("I18nProvider", () => {
     expect(onLanguageChange).toHaveBeenCalledWith("zh");
   });
 
-  it("keeps the t function identity stable across a language change", () => {
+  it("binds the t function to the active language on each switch", () => {
     const seen: Translate[] = [];
     const view = render(
       <I18nProvider language="en">
-        <StableTProbe onT={(t) => seen.push(t)} onEffect={() => {}} />
+        <LanguageTProbe onT={(t) => seen.push(t)} />
       </I18nProvider>,
     );
-    expect(screen.getByTestId("stable-heading")).toHaveTextContent("Language");
+    expect(screen.getByTestId("language-heading")).toHaveTextContent(
+      "Language",
+    );
     const initial = seen[0];
     expect(initial).toBeTypeOf("function");
+    expect(initial?.("Language")).toBe("Language");
 
     view.rerender(
       <I18nProvider language="zh">
-        <StableTProbe onT={(t) => seen.push(t)} onEffect={() => {}} />
+        <LanguageTProbe onT={(t) => seen.push(t)} />
       </I18nProvider>,
     );
 
-    expect(screen.getByTestId("stable-heading")).toHaveTextContent("语言");
-    expect(seen.length).toBeGreaterThan(1);
-    expect(seen.every((t) => t === initial)).toBe(true);
-    expect(seen[seen.length - 1]?.("Language")).toBe("语言");
-  });
-
-  it("does not re-run an effect that depends on t when the language changes", () => {
-    let effectRuns = 0;
-    const runEffect = () => {
-      effectRuns += 1;
-    };
-    const view = render(
-      <I18nProvider language="en">
-        <StableTProbe onT={() => {}} onEffect={runEffect} />
-      </I18nProvider>,
-    );
-    expect(effectRuns).toBe(1);
-
-    view.rerender(
-      <I18nProvider language="zh">
-        <StableTProbe onT={() => {}} onEffect={runEffect} />
-      </I18nProvider>,
-    );
-
-    expect(screen.getByTestId("stable-heading")).toHaveTextContent("语言");
-    expect(effectRuns).toBe(1);
+    expect(screen.getByTestId("language-heading")).toHaveTextContent("语言");
+    const latest = seen[seen.length - 1];
+    expect(latest).not.toBe(initial);
+    expect(latest?.("Language")).toBe("语言");
+    expect(initial?.("Language")).toBe("Language");
   });
 });
 

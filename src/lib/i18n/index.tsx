@@ -9,7 +9,6 @@ import {
   useCallback,
   useContext,
   useMemo,
-  useRef,
 } from "react";
 import { ZH_MESSAGES } from "./messages/zh";
 
@@ -115,14 +114,14 @@ export function I18nProvider({
     },
     [onLanguageChange],
   );
-  // `t` keeps one identity for the provider's lifetime so effects that list
-  // it as a dependency never re-run on a language switch; the ref carries the
-  // latest language into the next translation call.
-  const languageRef = useRef(current);
-  languageRef.current = current;
-  const t = useCallback<Translate>(
-    (source, vars) => translate(languageRef.current, source, vars),
-    [],
+  // `t` is bound to the active language on purpose: React Compiler caches
+  // rendered expressions by `t` identity, so a new identity on every language
+  // switch forces all memoized copy to re-evaluate. Effects with external side
+  // effects therefore keep translated source keys in state instead of listing
+  // `t` in their dependency arrays.
+  const t = useMemo<Translate>(
+    () => (source, vars) => translate(current, source, vars),
+    [current],
   );
   const value = useMemo<I18nContextValue>(
     () => ({ language: current, setLanguage, t }),
