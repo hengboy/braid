@@ -1686,6 +1686,10 @@ describe("session detail live state and assistant output", () => {
 });
 
 describe("subagent rows and child view", () => {
+  beforeEach(() => {
+    localStorage.clear();
+  });
+
   afterEach(() => {
     platformHarness.mode = "web";
   });

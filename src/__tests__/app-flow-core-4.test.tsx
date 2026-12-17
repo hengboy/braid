@@ -514,7 +514,10 @@ describe("Braid workbench app flow — part 4", () => {
     renderApp(client);
     await openThread("Timeline");
     expect(await screen.findByText("kept turn")).toBeInTheDocument();
-    expect(screen.queryByText("queued only")).not.toBeInTheDocument();
+    const timeline = screen.getByTestId("virtual-timeline-scroll");
+    const queue = screen.getByRole("region", { name: "Queued turns" });
+    expect(within(timeline).queryByText("queued only")).not.toBeInTheDocument();
+    expect(within(queue).getByText("queued only")).toBeInTheDocument();
 
     const activities: Activity[] = [
       {
@@ -550,7 +553,8 @@ describe("Braid workbench app flow — part 4", () => {
       await screen.findByText("Skipped files were not captured"),
     ).toBeInTheDocument();
     expect(screen.getByText("Checkpoint restored")).toBeInTheDocument();
-    expect(screen.queryByText("queued only")).not.toBeInTheDocument();
+    expect(within(timeline).queryByText("queued only")).not.toBeInTheDocument();
+    expect(within(queue).getByText("queued only")).toBeInTheDocument();
   });
 
   it("keeps no follow-up mode toggle across remount", async () => {
