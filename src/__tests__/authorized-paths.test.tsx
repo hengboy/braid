@@ -117,6 +117,11 @@ describe("authorized paths", () => {
       [],
     );
     expect(
+      detectAbsolutePaths(
+        "use /skill:worker and /command:review on /Users/me/notes/spec.md",
+      ),
+    ).toEqual(["/Users/me/notes/spec.md"]);
+    expect(
       localPathVerdict("~/.braid", scopeFixture().grants, "/Users/me/worktree")
         .verdict,
     ).toBe("blocked");
@@ -652,6 +657,45 @@ describe("authorized paths", () => {
     expect(screen.getByText("Blocked by host policy")).toBeInTheDocument();
     expect(
       screen.queryByRole("button", { name: "Allow RO" }),
+    ).not.toBeInTheDocument();
+  });
+
+  it("does not preflight extension tokens as filesystem paths", async () => {
+    const user = userEvent.setup();
+    const preflight = vi.fn(
+      async (path: string): Promise<PathPreflightResult> => ({
+        requested_path: path,
+        canonical_path: null,
+        allowed: false,
+        is_directory: false,
+        rule: "blocked",
+        reason: "path does not exist",
+      }),
+    );
+    render(
+      <Composer
+        thread={threadFixture}
+        descriptor={makeHostDescriptor({
+          capabilities: {
+            workspace_isolation: true,
+            session_path_grants: true,
+            sandbox_backend: "seatbelt",
+          },
+        })}
+        running={false}
+        onSubmit={vi.fn()}
+        accessScope={scopeFixture()}
+        onPreflightPath={preflight}
+      />,
+    );
+    await user.type(
+      screen.getByRole("textbox", { name: "Message" }),
+      "use /skill:worker and /command:review",
+    );
+    await new Promise((resolve) => setTimeout(resolve, 300));
+    expect(preflight).not.toHaveBeenCalled();
+    expect(
+      screen.queryByText("Blocked by host policy"),
     ).not.toBeInTheDocument();
   });
 

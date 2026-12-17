@@ -27,6 +27,8 @@ export type ConfirmedPathGrantDraft = {
 // `~`-relative or absolute tokens; a protocol separator (`//`) is not a path.
 const PATH_TOKEN = /(?:~\/|\/(?!\/))[^\s"'`，。！？；（）()]+/g;
 const TRAILING_PUNCTUATION = /[,.;:!?，。；：！？]+$/;
+// Composer extension tokens (`/skill:name`, `/command:name`) are invocations, not paths.
+const EXTENSION_TOKEN = /^\/(?:skill|command):[^\s/]+/;
 const HOME_PREFIX = /^(\/Users|\/home)\/[^/]+/;
 const MAX_DETECTED_PATHS = 6;
 
@@ -79,7 +81,7 @@ export function detectAbsolutePaths(text: string): string[] {
       continue;
     }
     const token = match[0].replace(TRAILING_PUNCTUATION, "");
-    if (token === "" || seen.has(token)) {
+    if (token === "" || EXTENSION_TOKEN.test(token) || seen.has(token)) {
       continue;
     }
     seen.add(token);
