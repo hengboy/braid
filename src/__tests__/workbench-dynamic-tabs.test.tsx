@@ -645,6 +645,29 @@ describe("dynamic multi-tab right workbench integration", () => {
               "- src/app.ts",
               "- src/utils.ts",
             ].join("\n"),
+            tool_calls: [
+              makeToolCall({
+                tool_call_id: "tool-edit-app",
+                name: "edit",
+                category: "file_change",
+                title: "Edit src/app.ts",
+                input: JSON.stringify({
+                  path: `${WORKTREE_ROOT}/src/app.ts`,
+                }),
+                output_preview: "Edited src/app.ts",
+                metadata: {
+                  files: [
+                    {
+                      path: `${WORKTREE_ROOT}/src/app.ts`,
+                      additions: 1,
+                      deletions: 0,
+                      diff: null,
+                    },
+                  ],
+                  todos: [],
+                },
+              }),
+            ],
           }),
         ],
       },
@@ -671,7 +694,7 @@ describe("dynamic multi-tab right workbench integration", () => {
     expect(await within(panel).findByText(/answer = 42/)).toBeInTheDocument();
 
     // The two-line path run renders as one changed-files block whose pill opens Review.
-    expect(screen.getByText(/Changed files/)).toHaveTextContent("2 files");
+    expect(screen.getByText("Changed files · 2 files")).toBeInTheDocument();
     await user.click(
       screen.getByRole("button", { name: "Open review diff for src/utils.ts" }),
     );

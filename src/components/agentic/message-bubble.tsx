@@ -49,10 +49,17 @@ export type MessageBubbleProps = {
    */
   promptText?: string | null;
   /**
-   * When true (default on assistant messages), separates glued `Status` blocks
-   * and formats structured completion reports with folded verification details.
+   * When true, separates glued `Status` blocks and formats structured
+   * completion reports with folded verification details. Off unless a caller
+   * explicitly enables it.
    */
   enhanceCompletionReport?: boolean;
+  /**
+   * When true (default), consecutive path lines and pure path fenced blocks may
+   * collapse into `Changed files` cards. Q&A turns pass false to keep file
+   * pills and ordinary code blocks.
+   */
+  summarizeChangedFiles?: boolean;
   /** True while this message is still streaming from the hot snapshot. */
   streaming?: boolean;
   /** Turn facts the unified delivery card shows beside a completion report. */
@@ -124,7 +131,8 @@ export const MessageBubble = memo(function MessageBubble({
   getAttachment,
   timestamp,
   promptText,
-  enhanceCompletionReport = true,
+  enhanceCompletionReport = false,
+  summarizeChangedFiles = true,
   streaming = false,
   completionMeta,
   completionFooter,
@@ -180,6 +188,7 @@ export const MessageBubble = memo(function MessageBubble({
           <MarkdownText
             text={text}
             enhanceCompletionReport={enhanceCompletionReport}
+            summarizeChangedFiles={summarizeChangedFiles}
             streaming={streaming}
             completionMeta={completionMeta}
             completionFooter={completionFooter}

@@ -40,8 +40,9 @@ import { Button } from "@/components/ui/button";
 import { cn } from "@/lib/utils";
 import {
   buildSessionChangedFilesIndex,
-  finalCompletedTurn,
+  latestImplementationTurn,
   turnChangedFiles,
+  turnHasImplementationChanges,
 } from "./session-changes";
 import { TimelineScrollButtons } from "./TimelineScrollButtons";
 import { TurnErrorCard } from "./TurnErrorCard";
@@ -754,7 +755,33 @@ export function VirtualTimeline({
       }),
     [turns, subagents, subagentItemsByRun, workspaceRoots],
   );
-  const finalTurn = useMemo(() => finalCompletedTurn(turns), [turns]);
+  const latestImplementation = useMemo(
+    () => latestImplementationTurn(turns, changedFilesIndex),
+    [turns, changedFilesIndex],
+  );
+  const rolledBackTurnIds = useMemo(
+    () =>
+      new Set(
+        turns
+          .filter((turn) => turn.rolled_back_at != null)
+          .map((turn) => turn.turn_id),
+      ),
+    [turns],
+  );
+  /** Whether the session index attributes any changed file to one child run. */
+  const runHasAttributedChanges = (run: SubagentSummary) => {
+    if (run.parent_turn_id && rolledBackTurnIds.has(run.parent_turn_id)) {
+      return false;
+    }
+    return (
+      (run.changed_files?.length ?? 0) > 0 ||
+      changedFilesIndex.session.some((file) =>
+        file.contributors.some(
+          (contributor) => contributor.subagentId === run.subagent_id,
+        ),
+      )
+    );
+  };
 
   const hotTurnId = hot?.turn_id ?? null;
   // The history list depends only on committed turns, approvals, activities
@@ -1133,6 +1160,8 @@ export function VirtualTimeline({
       promptText?: string | null;
       /** True while the segment belongs to the live hot snapshot. */
       streaming?: boolean;
+      /** Whether this turn performed implementation work that shows delivery chrome. */
+      implementationTurn?: boolean;
       /** Unified delivery card facts for the turn's final answer. */
       completionMeta?: {
         durationLabel: string | null;
@@ -1158,13 +1187,16 @@ export function VirtualTimeline({
             variant="timeline"
           />
         );
-      case "assistant_text":
+      case "assistant_text": {
+        const isDeliveryFinal =
+          segment.isFinal && options.implementationTurn === true;
         return (
           <MessageBubble
             key={segment.id}
             author="assistant"
             text={segment.text}
-            enhanceCompletionReport={segment.isFinal}
+            enhanceCompletionReport={isDeliveryFinal}
+            summarizeChangedFiles={isDeliveryFinal}
             promptText={options.promptText}
             timestamp={
               segment.isFinal
@@ -1174,13 +1206,13 @@ export function VirtualTimeline({
             blobSha256={segment.isFinal ? options.finalBlobSha256 : null}
             streaming={options.streaming === true && !segment.isFinal}
             completionMeta={
-              segment.isFinal ? options.completionMeta : undefined
+              isDeliveryFinal ? options.completionMeta : undefined
             }
             completionFooter={
-              segment.isFinal ? options.completionFooter : undefined
+              isDeliveryFinal ? options.completionFooter : undefined
             }
             onFocusChangedFiles={
-              segment.isFinal ? options.onFocusChangedFiles : undefined
+              isDeliveryFinal ? options.onFocusChangedFiles : undefined
             }
             getBlob={onGetBlob ?? unavailableBlob}
             onOpenDiff={openDiffPath}
@@ -1189,6 +1221,7 @@ export function VirtualTimeline({
             onOpenBlob={onOpenBlob}
           />
         );
+      }
       case "tool_group":
         return (
           <ToolGroupRow
@@ -1239,6 +1272,7 @@ export function VirtualTimeline({
             run={segment.run}
             roleHint={segment.roleHint}
             promptFallback={segment.promptFallback}
+            implementationChanges={runHasAttributedChanges(segment.run)}
             onOpenSubagent={onOpenSubagent}
           />
         );
@@ -1270,10 +1304,15 @@ export function VirtualTimeline({
     const turnFiles = isLiveTurn
       ? []
       : turnChangedFiles(changedFilesIndex, turn.turn_id);
-    const isFinalTurn = finalTurn?.turn_id === turn.turn_id;
+    const isImplementationTurn =
+      !isLiveTurn &&
+      turnHasImplementationChanges(turn, changedFilesIndex, subagents);
+    const isLatestImplementationTurn =
+      !isLiveTurn && latestImplementation?.turn_id === turn.turn_id;
     const turnPaths = new Set(turnFiles.map((file) => file.path));
     const sessionFiles =
-      isFinalTurn &&
+      isLatestImplementationTurn &&
+      turnFiles.length > 0 &&
       changedFilesIndex.session.some((file) => !turnPaths.has(file.path))
         ? changedFilesIndex.session
         : null;
@@ -1287,23 +1326,18 @@ export function VirtualTimeline({
       (segment) => segment.kind === "assistant_text" && segment.isFinal,
     );
     const hasReport =
+      isImplementationTurn &&
       finalTextSegment?.kind === "assistant_text" &&
       splitCompletionReport(finalTextSegment.text).report !== null;
-    const showChangedFiles =
-      !isLiveTurn &&
-      turn.status !== "running" &&
-      (turnFiles.length > 0 || Boolean(sessionFiles?.length));
-    const embedChangedFiles = showChangedFiles && hasReport;
+    const showChangedFiles = isImplementationTurn && turnFiles.length > 0;
+    const embedChangedFiles =
+      showChangedFiles && isImplementationTurn && hasReport;
     const changedFilesCard = showChangedFiles ? (
       <ChangedFilesSummaryCard
         files={turnFiles}
         sessionFiles={sessionFiles}
         subagents={turnChildren}
-        defaultScope={
-          turnFiles.length === 0 && (sessionFiles?.length ?? 0) > 0
-            ? "session"
-            : "turn"
-        }
+        defaultScope="turn"
         embed={embedChangedFiles}
         onOpenFile={onOpenFile}
         onOpenDiff={onOpenDiff}
@@ -1324,8 +1358,7 @@ export function VirtualTimeline({
       finishedLabel: formatMessageTime(turn.finished_at ?? turn.started_at),
       subagentCount: turnChildren.length,
       editedSubagentCount: editedChildren.length,
-      changedFileCount:
-        turnFiles.length > 0 ? turnFiles.length : (sessionFiles?.length ?? 0),
+      changedFileCount: turnFiles.length,
     };
     const focusChangedFiles = () =>
       setChangedFilesFocus((current) => ({
@@ -1353,16 +1386,23 @@ export function VirtualTimeline({
                 finalTimestamp: turn.finished_at ?? turn.started_at,
                 finalBlobSha256: turn.assistant_blob_sha256,
                 promptText: turn.user_message.text,
+                implementationTurn: isImplementationTurn,
                 completionMeta:
-                  segment.kind === "assistant_text" && segment.isFinal
+                  segment.kind === "assistant_text" &&
+                  segment.isFinal &&
+                  isImplementationTurn
                     ? completionMeta
                     : undefined,
                 completionFooter:
-                  segment.kind === "assistant_text" && segment.isFinal
+                  segment.kind === "assistant_text" &&
+                  segment.isFinal &&
+                  isImplementationTurn
                     ? completionFooter
                     : undefined,
                 onFocusChangedFiles:
-                  segment.kind === "assistant_text" && segment.isFinal
+                  segment.kind === "assistant_text" &&
+                  segment.isFinal &&
+                  isImplementationTurn
                     ? focusChangedFiles
                     : undefined,
               }),

@@ -126,6 +126,7 @@ export function ThoughtRow({
           <MarkdownText
             text={reasoning}
             className="text-xs leading-relaxed text-muted-foreground"
+            summarizeChangedFiles={false}
           />
         </div>
       ) : null}

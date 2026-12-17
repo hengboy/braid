@@ -76,11 +76,18 @@ export function SubagentDelegationRow({
   run,
   roleHint,
   promptFallback,
+  implementationChanges,
   onOpenSubagent,
 }: {
   run: SubagentSummary;
   roleHint?: string | null;
   promptFallback?: string | null;
+  /**
+   * Whether the parent attributed implementation changes to this run (its
+   * projection or the live child items fallback). Omitted falls back to the
+   * run's own `changed_files`.
+   */
+  implementationChanges?: boolean;
   onOpenSubagent?: (subagentId: string) => void;
 }) {
   const [expanded, setExpanded] = useState(false);
@@ -95,6 +102,8 @@ export function SubagentDelegationRow({
   const promptPreview =
     prompt.length > 420 ? `${prompt.slice(0, 420)}…` : prompt;
   const resultPreview = run.result_preview?.trim() ?? "";
+  const hasChangedFiles =
+    implementationChanges ?? (run.changed_files?.length ?? 0) > 0;
 
   return (
     <div
@@ -221,7 +230,8 @@ export function SubagentDelegationRow({
               <div className="max-h-44 overflow-auto">
                 <MarkdownText
                   text={resultPreview}
-                  enhanceCompletionReport
+                  enhanceCompletionReport={hasChangedFiles}
+                  summarizeChangedFiles={hasChangedFiles}
                   className="text-xs leading-relaxed"
                 />
               </div>

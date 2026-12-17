@@ -99,3 +99,51 @@ describe("aggregateAttributedChangedFiles", () => {
     expect(files[0]?.editCount).toBe(2);
   });
 });
+
+describe("non-completed file_change tools", () => {
+  it.each(["failed", "cancelled", "running", "unknown"] as const)(
+    "excludes a %s tool on both metadata and input-fallback paths",
+    (status) => {
+      const withMetadata: ToolCallProgress = {
+        ...fileChangeTool("/repo/src/meta.ts"),
+        status,
+      };
+      const withInputFallback: ToolCallProgress = {
+        ...fileChangeTool("/repo/src/fallback.ts"),
+        status,
+        metadata: { files: [], todos: [] },
+      };
+
+      expect(
+        aggregateChangedFiles([withMetadata, withInputFallback], ["/repo"]),
+      ).toEqual([]);
+      expect(
+        aggregateAttributedChangedFiles(
+          [withMetadata, withInputFallback],
+          ["/repo"],
+          { kind: "main", label: "Main" },
+        ),
+      ).toEqual([]);
+    },
+  );
+
+  it("keeps completed file_change tools alongside excluded ones", () => {
+    const failed: ToolCallProgress = {
+      ...fileChangeTool("/repo/src/failed.ts"),
+      status: "failed",
+    };
+    const completed = fileChangeTool("/repo/src/completed.ts");
+
+    expect(
+      aggregateChangedFiles([failed, completed], ["/repo"]).map(
+        (file) => file.path,
+      ),
+    ).toEqual(["src/completed.ts"]);
+    expect(
+      aggregateAttributedChangedFiles([failed, completed], ["/repo"], {
+        kind: "main",
+        label: "Main",
+      }).map((file) => file.path),
+    ).toEqual(["src/completed.ts"]);
+  });
+});

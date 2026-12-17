@@ -488,6 +488,8 @@ export function SubagentPanel({
       }),
     [changedFiles, run?.title, subagentId],
   );
+  const subagentHasChanges =
+    (run?.changed_files?.length ?? 0) > 0 || attributedChangedFiles.length > 0;
 
   const focusPendingQuestion = useCallback(() => {
     const container = pendingQuestionContainerRef.current;
@@ -744,7 +746,8 @@ export function SubagentPanel({
                   <MessageBubble
                     author="assistant"
                     text={run.result_preview}
-                    enhanceCompletionReport
+                    enhanceCompletionReport={subagentHasChanges}
+                    summarizeChangedFiles={subagentHasChanges}
                     timestamp={run.finished_at ?? run.started_at}
                     getBlob={onGetBlob}
                     onOpenFile={onOpenFile}
@@ -796,7 +799,12 @@ export function SubagentPanel({
                               author="assistant"
                               text={expansion?.text ?? segment.text}
                               enhanceCompletionReport={
-                                row.index === lastMessageIndex
+                                row.index === lastMessageIndex &&
+                                subagentHasChanges
+                              }
+                              summarizeChangedFiles={
+                                row.index === lastMessageIndex &&
+                                subagentHasChanges
                               }
                               timestamp={segment.item.created_at}
                               getBlob={onGetBlob}

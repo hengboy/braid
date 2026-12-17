@@ -227,7 +227,12 @@ describe("unified delivery card", () => {
     ].join("\n");
     const { container: blockContainer } = render(
       <VirtualTimeline
-        turns={[makeTurn({ assistant_message: plainBlock })]}
+        turns={[
+          makeTurn({
+            assistant_message: plainBlock,
+            tool_calls: [editTool("src/main.ts")],
+          }),
+        ]}
         workspace={WORKSPACE}
       />,
     );
@@ -241,7 +246,12 @@ describe("unified delivery card", () => {
 
     const { container: inlineContainer } = render(
       <VirtualTimeline
-        turns={[makeTurn({ assistant_message: plainInline })]}
+        turns={[
+          makeTurn({
+            assistant_message: plainInline,
+            tool_calls: [editTool("src/main.ts")],
+          }),
+        ]}
         workspace={WORKSPACE}
       />,
     );
@@ -252,32 +262,263 @@ describe("unified delivery card", () => {
     expect(inlineReport?.textContent).toContain("已提交并清理 worktree。");
   });
 
-  it("defaults the final turn without edits to the full session scope", () => {
+  it("keeps the scope switch on the latest implementation turn and leaves a trailing Q&A turn plain", () => {
     const first = makeTurn({
       turn_id: "turn-1",
       ordinal: 1,
       tool_calls: [editTool("src/main.ts")],
       assistant_message: "First turn.",
     });
-    const final = makeTurn({
+    const second = makeTurn({
       turn_id: "turn-2",
       ordinal: 2,
+      tool_calls: [editTool("src/other.ts")],
+      assistant_message: REPORT,
+    });
+    const qa = makeTurn({
+      turn_id: "turn-3",
+      ordinal: 3,
+      user_message: { text: "What changed?", attachments: [] },
       tool_calls: [],
       assistant_message: REPORT,
     });
     const { container } = render(
-      <VirtualTimeline turns={[first, final]} workspace={WORKSPACE} />,
+      <VirtualTimeline turns={[first, second, qa]} workspace={WORKSPACE} />,
+    );
+
+    const firstTurn = container.querySelector(
+      '[data-turn-id="turn-1"]',
+    ) as HTMLElement;
+    const firstSummary = firstTurn.querySelector(
+      "[data-changed-files-summary]",
+    ) as HTMLElement;
+    expect(firstSummary).not.toBeNull();
+    expect(firstSummary.textContent).toContain("main.ts");
+    expect(
+      within(firstSummary).queryByRole("button", { name: "Full session" }),
+    ).toBeNull();
+
+    const secondTurn = container.querySelector(
+      '[data-turn-id="turn-2"]',
+    ) as HTMLElement;
+    const report = secondTurn.querySelector("[data-completion-report]");
+    expect(report).not.toBeNull();
+    const card = report?.querySelector(
+      "[data-changed-files-summary]",
+    ) as HTMLElement;
+    expect(card).not.toBeNull();
+    expect(
+      within(card).getByRole("button", { name: "This turn" }),
+    ).toHaveAttribute("aria-pressed", "true");
+    expect(
+      within(card).getByRole("button", { name: "Full session" }),
+    ).not.toBeNull();
+
+    const qaTurn = container.querySelector(
+      '[data-turn-id="turn-3"]',
+    ) as HTMLElement;
+    expect(qaTurn.querySelector("[data-completion-report]")).toBeNull();
+    expect(qaTurn.querySelector("[data-changed-files-summary]")).toBeNull();
+    expect(qaTurn.textContent).not.toContain("Changed files");
+    expect(
+      within(qaTurn).getByRole("heading", { name: "Status" }),
+    ).toBeInTheDocument();
+    expect(qaTurn.textContent).toContain("Completed and commit: abc1234");
+  });
+
+  it("appends no Changed files card to a trailing no-edit follow-up turn", () => {
+    const implementation = makeTurn({
+      turn_id: "turn-1",
+      ordinal: 1,
+      tool_calls: [editTool("src/main.ts")],
+      assistant_message: "Implemented.",
+    });
+    const followUp = makeTurn({
+      turn_id: "turn-2",
+      ordinal: 2,
+      user_message: { text: "Summarize the change", attachments: [] },
+      tool_calls: [],
+      assistant_message: REPORT,
+    });
+    const { container } = render(
+      <VirtualTimeline
+        turns={[implementation, followUp]}
+        workspace={WORKSPACE}
+      />,
+    );
+
+    const implementationTurn = container.querySelector(
+      '[data-turn-id="turn-1"]',
+    ) as HTMLElement;
+    expect(
+      implementationTurn.querySelector("[data-changed-files-summary]"),
+    ).not.toBeNull();
+    const followUpTurn = container.querySelector(
+      '[data-turn-id="turn-2"]',
+    ) as HTMLElement;
+    expect(followUpTurn.querySelector("[data-completion-report]")).toBeNull();
+    expect(
+      followUpTurn.querySelector("[data-changed-files-summary]"),
+    ).toBeNull();
+    expect(followUpTurn.textContent).not.toContain("Changed files");
+  });
+
+  it("shows the delivery card for a parent turn whose files came from a subagent run", () => {
+    const parent = makeTurn({
+      turn_id: "turn-1",
+      ordinal: 1,
+      tool_calls: [],
+      assistant_message: REPORT,
+    });
+    const { container } = render(
+      <VirtualTimeline
+        turns={[parent]}
+        workspace={WORKSPACE}
+        subagents={[makeSubagent()]}
+      />,
     );
 
     const report = container.querySelector("[data-completion-report]");
-    const card = report?.querySelector("[data-changed-files-summary]");
+    expect(report).not.toBeNull();
+    const card = report?.querySelector(
+      "[data-changed-files-summary]",
+    ) as HTMLElement;
     expect(card).not.toBeNull();
-    expect(card?.textContent).toContain("1 file");
-    expect(card?.textContent).toContain("main.ts");
+    expect(card.textContent).toContain("shared.ts");
+    expect(card.textContent).toContain("1 file");
+  });
+
+  it("keeps a rolled-back parent turn's cards unmounted and its child files out of the session scope", async () => {
+    const user = userEvent.setup();
+    const first = makeTurn({
+      turn_id: "turn-1",
+      ordinal: 1,
+      tool_calls: [editTool("src/main.ts")],
+      assistant_message: "First implementation.",
+    });
+    const rolledBack = makeTurn({
+      turn_id: "turn-2",
+      ordinal: 2,
+      rolled_back_at: 1_700_000_020_000,
+      tool_calls: [],
+      assistant_message: REPORT,
+    });
+    const latest = makeTurn({
+      turn_id: "turn-3",
+      ordinal: 3,
+      tool_calls: [editTool("src/other.ts")],
+      assistant_message: "Latest implementation.",
+    });
+    const rolledBackChild = makeSubagent({
+      subagent_id: "sa-rolled-back",
+      parent_turn_id: "turn-2",
+      result_preview: [
+        REPORT,
+        "",
+        "```",
+        "src/rolled-back.ts",
+        "src/other.ts",
+        "```",
+      ].join("\n"),
+      changed_files: [
+        {
+          path: "/worktrees/braid/unified-card/src/rolled-back.ts",
+          additions: 1,
+          deletions: 0,
+          diff: "",
+          is_new: false,
+          edit_count: 1,
+        },
+      ],
+    });
+    const { container } = render(
+      <VirtualTimeline
+        turns={[first, rolledBack, latest]}
+        workspace={WORKSPACE}
+        subagents={[rolledBackChild]}
+      />,
+    );
+
+    expect(container.textContent).not.toContain("rolled-back.ts");
+
+    await user.click(
+      within(container).getByRole("button", { name: /1 rolled back turn/ }),
+    );
+    const rolledBackTurn = container.querySelector(
+      '[data-turn-id="turn-2"]',
+    ) as HTMLElement;
+    expect(rolledBackTurn).not.toBeNull();
     expect(
-      within(card as HTMLElement).getByRole("button", {
-        name: "Full session",
+      rolledBackTurn.querySelector("[data-changed-files-summary]"),
+    ).toBeNull();
+    expect(rolledBackTurn.querySelector("[data-completion-report]")).toBeNull();
+
+    const delegationRow = rolledBackTurn.querySelector(
+      '[data-subagent-delegation="sa-rolled-back"]',
+    ) as HTMLElement;
+    expect(delegationRow).not.toBeNull();
+    await user.click(
+      within(delegationRow).getByRole("button", {
+        name: "Expand delegation details",
       }),
-    ).toHaveAttribute("aria-pressed", "true");
+    );
+    expect(delegationRow.querySelector("[data-completion-report]")).toBeNull();
+    expect(
+      delegationRow.querySelector("[data-commit-files-summary]"),
+    ).toBeNull();
+    expect(delegationRow.textContent).not.toContain("Changed files");
+    expect(delegationRow.textContent).toContain("Completed and commit");
+
+    const latestTurn = container.querySelector(
+      '[data-turn-id="turn-3"]',
+    ) as HTMLElement;
+    const card = latestTurn.querySelector(
+      "[data-changed-files-summary]",
+    ) as HTMLElement;
+    expect(card).not.toBeNull();
+    await user.click(
+      within(card).getByRole("button", { name: "Full session" }),
+    );
+    expect(card.textContent).toContain("main.ts");
+    expect(card.textContent).not.toContain("rolled-back.ts");
+  });
+
+  it("keeps clickable path pills in a Q&A turn without adding a Changed files block", async () => {
+    const user = userEvent.setup();
+    const onOpenFile = vi.fn();
+    const qa = makeTurn({
+      turn_id: "turn-qa",
+      ordinal: 1,
+      user_message: { text: "Where is the entry point?", attachments: [] },
+      tool_calls: [],
+      assistant_message: [
+        "The entry point lives here:",
+        "",
+        "- src/app.ts",
+        "- src/utils.ts",
+      ].join("\n"),
+    });
+    const { container } = render(
+      <VirtualTimeline
+        turns={[qa]}
+        workspace={WORKSPACE}
+        onOpenFile={onOpenFile}
+      />,
+    );
+
+    const turn = container.querySelector(
+      '[data-turn-id="turn-qa"]',
+    ) as HTMLElement;
+    const pill = within(turn).getByRole("button", {
+      name: "Open src/app.ts in a tab",
+    });
+    await user.click(pill);
+    expect(onOpenFile).toHaveBeenCalledWith(
+      "src/app.ts",
+      null,
+      expect.anything(),
+    );
+    expect(turn.textContent).not.toContain("Changed files");
+    expect(turn.querySelector("[data-changed-files-summary]")).toBeNull();
   });
 });
