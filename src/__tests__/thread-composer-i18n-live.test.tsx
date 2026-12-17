@@ -83,6 +83,7 @@ function scopeFixture(): SessionAccessScope {
     workspace_root: "/Users/me/worktree",
     isolation_mode: "strict",
     ssh_agent_access: false,
+    capabilities: [],
     policy_epoch: 2,
     grants: [
       {

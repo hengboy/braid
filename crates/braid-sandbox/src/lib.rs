@@ -27,8 +27,8 @@ mod seatbelt;
 mod violation;
 
 pub use policy::{
-    AccessMode, DenyReason, IsolationPolicyInput, PathDecision, PathGrantSpec, SandboxCommand,
-    SessionIsolationPolicy,
+    AccessMode, DenyReason, IsolationPolicyInput, PathDecision, PathGrantSpec, SandboxCapabilities,
+    SandboxCommand, SessionIsolationPolicy,
 };
 pub use probe::{BackendKind, SandboxCapability, SandboxCapabilityStatus, probe_sandbox};
 pub use provider::ProviderRuntimeProfile;

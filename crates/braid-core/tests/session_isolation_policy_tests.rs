@@ -13,7 +13,7 @@ use braid_core::ports::ResolvedAttachment;
 use braid_core::storage::{Storage, StorageConfig};
 use braid_protocol::domain::{
     ConfirmedPathGrantInput, PathAccessMode, PathGrantScope, PathGrantSource, SessionAccessScope,
-    SessionIsolationMode,
+    SessionCapability, SessionIsolationMode,
 };
 
 fn storage_config(dir: &Path) -> StorageConfig {
@@ -65,6 +65,7 @@ fn empty_scope(workspace_root: &Path) -> SessionAccessScope {
         workspace_root: Some(workspace_root.to_string_lossy().into_owned()),
         isolation_mode: SessionIsolationMode::Strict,
         ssh_agent_access: false,
+        capabilities: Vec::new(),
         policy_epoch: 0,
         grants: Vec::new(),
     }
@@ -394,6 +395,55 @@ async fn grant_lifecycle_updates_mode_and_revokes() {
     let mut tx = storage.begin_write().await.unwrap();
     let missing = isolation::revoke_grant(&mut tx, "thread-p", &grant_id, 40).await;
     assert!(matches!(missing, Err(CoreError::NotFound)));
+}
+
+#[tokio::test]
+async fn isolation_state_persists_ordered_capabilities_and_legacy_ssh() {
+    let temp = tempfile::tempdir().expect("tempdir");
+    let data_dir = temp.path().join("data");
+    let workspace = temp.path().join("workspace");
+    std::fs::create_dir_all(&workspace).unwrap();
+    let storage = seeded_storage(&data_dir, &workspace).await;
+
+    let mut tx = storage.begin_write().await.unwrap();
+    let scope = isolation::set_isolation_state(
+        &mut tx,
+        "thread-p",
+        None,
+        None,
+        Some(vec![
+            SessionCapability::Browser,
+            SessionCapability::Docker,
+            SessionCapability::Unknown,
+            SessionCapability::Docker,
+        ]),
+        10,
+    )
+    .await
+    .expect("set capabilities");
+    tx.commit().await.unwrap();
+    assert_eq!(
+        scope.capabilities,
+        vec![SessionCapability::Docker, SessionCapability::Browser]
+    );
+    assert!(!scope.ssh_agent_access);
+    assert_eq!(scope.policy_epoch, 1);
+
+    let mut tx = storage.begin_write().await.unwrap();
+    let scope = isolation::set_isolation_state(&mut tx, "thread-p", None, Some(true), None, 20)
+        .await
+        .expect("enable legacy SSH access");
+    tx.commit().await.unwrap();
+    assert_eq!(
+        scope.capabilities,
+        vec![
+            SessionCapability::SshAgent,
+            SessionCapability::Docker,
+            SessionCapability::Browser
+        ]
+    );
+    assert!(scope.ssh_agent_access);
+    assert_eq!(scope.policy_epoch, 2);
 }
 
 #[test]

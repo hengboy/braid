@@ -1,6 +1,7 @@
 import type {
   PathAccessMode,
   SessionAccessScope,
+  SessionCapability,
   SessionIsolationMode,
 } from "@braid/protocol-ts";
 import { Shield } from "lucide-react";
@@ -9,6 +10,10 @@ import { Badge } from "@/components/ui/badge";
 import { useT } from "@/lib/i18n";
 import { cn } from "@/lib/utils";
 import { shortenHome } from "./authorized-paths";
+import {
+  SESSION_CAPABILITIES,
+  scopeSessionCapabilities,
+} from "./sessionCapabilities";
 
 export type AccessScopeSectionProps = {
   /** Effective isolation scope of the selected thread; absent hides the section. */
@@ -18,6 +23,10 @@ export type AccessScopeSectionProps = {
     accessMode: PathAccessMode,
   ) => void | Promise<unknown>;
   onRevokePathGrant?: (grantId: string) => void | Promise<unknown>;
+  onSetCapability?: (
+    capability: SessionCapability,
+    enabled: boolean,
+  ) => void | Promise<unknown>;
   onSetSshAgentAccess?: (enabled: boolean) => void | Promise<unknown>;
   onSetIsolationMode?: (mode: SessionIsolationMode) => void | Promise<unknown>;
   /** Opens the composer's authorized-paths modal for quick multi-select. */
@@ -32,6 +41,7 @@ export function AccessScopeSection({
   scope,
   onUpdatePathGrantMode,
   onRevokePathGrant,
+  onSetCapability,
   onSetSshAgentAccess,
   onSetIsolationMode,
   onOpenAuthorizedPaths,
@@ -42,8 +52,12 @@ export function AccessScopeSection({
     return null;
   }
   const grants = scope.grants;
-  const sshEnabled = scope.ssh_agent_access;
+  const capabilities = scopeSessionCapabilities(scope);
   const unrestricted = scope.isolation_mode === "unrestricted_override";
+  const toggleCapability = (capability: SessionCapability, enabled: boolean) =>
+    capability === "ssh_agent" && onSetSshAgentAccess
+      ? onSetSshAgentAccess(enabled)
+      : onSetCapability?.(capability, enabled);
   return (
     <div data-testid="access-scope-section" className="flex flex-col gap-2">
       <div className="flex min-w-0 items-center gap-1.5">
@@ -183,39 +197,50 @@ export function AccessScopeSection({
         )}
       </div>
 
-      <div className="flex flex-col gap-1.5 rounded-lg border border-border bg-surface px-2.5 py-2">
-        <div className="flex items-center justify-between gap-2">
-          <span className="truncate text-xs font-medium text-foreground">
-            {t("SSH Agent Access")}
-          </span>
-          <button
-            type="button"
-            role="switch"
-            aria-checked={sshEnabled}
-            aria-label={t("SSH Agent Access")}
-            onClick={() => void onSetSshAgentAccess?.(!sshEnabled)}
-            className={cn(
-              "relative h-4 w-8 shrink-0 cursor-pointer rounded-full p-0.5 transition-colors",
-              sshEnabled ? "bg-accent" : "bg-border-strong",
-            )}
+      {SESSION_CAPABILITIES.map((definition) => {
+        const enabled = capabilities.includes(definition.id);
+        const label = t(definition.label);
+        return (
+          <div
+            key={definition.id}
+            className="flex flex-col gap-1.5 rounded-lg border border-border bg-surface px-2.5 py-2"
           >
-            <span
-              className={cn(
-                "block size-3 rounded-full bg-white transition-transform",
-                sshEnabled && "translate-x-4",
-              )}
-            />
-          </button>
-        </div>
-        <p className="text-[11px] leading-snug text-muted-foreground">
-          {sshEnabled
-            ? t("On: read-only ~/.ssh/config and ssh-agent signing.")
-            : t("Off: ~/.ssh/config and ssh-agent are unavailable.")}
-        </p>
-        <span className="w-fit rounded border border-success/30 bg-success-surface px-1.5 py-0 text-[10px] font-medium text-success">
-          {t("Private keys stay blocked")}
-        </span>
-      </div>
+            <div className="flex items-center justify-between gap-2">
+              <span className="truncate text-xs font-medium text-foreground">
+                {label}
+              </span>
+              <button
+                type="button"
+                role="switch"
+                aria-checked={enabled}
+                aria-label={label}
+                onClick={() => void toggleCapability(definition.id, !enabled)}
+                className={cn(
+                  "relative h-4 w-8 shrink-0 cursor-pointer rounded-full p-0.5 transition-colors",
+                  enabled ? "bg-accent" : "bg-border-strong",
+                )}
+              >
+                <span
+                  className={cn(
+                    "block size-3 rounded-full bg-white transition-transform",
+                    enabled && "translate-x-4",
+                  )}
+                />
+              </button>
+            </div>
+            <p className="text-[11px] leading-snug text-muted-foreground">
+              {enabled
+                ? t(definition.descriptionOn)
+                : t(definition.descriptionOff)}
+            </p>
+            {definition.badge ? (
+              <span className="w-fit rounded border border-success/30 bg-success-surface px-1.5 py-0 text-[10px] font-medium text-success">
+                {t(definition.badge)}
+              </span>
+            ) : null}
+          </div>
+        );
+      })}
 
       {onSetIsolationMode ? (
         <div className="border-t border-border pt-2">

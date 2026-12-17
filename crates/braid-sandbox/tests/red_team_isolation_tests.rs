@@ -18,7 +18,7 @@ use std::process::Command;
 use std::process::{Output, Stdio};
 
 use braid_sandbox::{
-    AccessMode, DenyReason, IsolationPolicyInput, PathDecision, PathGrantSpec,
+    AccessMode, DenyReason, IsolationPolicyInput, PathDecision, PathGrantSpec, SandboxCapabilities,
     SessionIsolationPolicy, probe_sandbox,
 };
 
@@ -107,7 +107,7 @@ impl Fixture {
             extra_readonly_roots: Vec::new(),
             extra_hard_deny: Vec::new(),
             grants: Vec::new(),
-            ssh_agent_access: false,
+            capabilities: SandboxCapabilities::default(),
             unrestricted: false,
         }
     }
@@ -167,9 +167,34 @@ fn create_git_repo(root: &Path, home: &Path) -> Option<GitRepo> {
         ],
         &main,
     )?;
-    let worktree = root.join("git/wt");
+    let managed_root = home.join(".braid/worktrees/repo");
+    fs::create_dir_all(&managed_root).ok()?;
+    let worktree = managed_root.join("braid-thread-git");
     run(
-        &["worktree", "add", "-q", "../wt", "-b", "wt-branch"],
+        &[
+            "worktree",
+            "add",
+            "-q",
+            worktree.to_str()?,
+            "-b",
+            "wt-branch",
+        ],
+        &main,
+    )?;
+    run(
+        &["worktree", "lock", "--reason", "test", worktree.to_str()?],
+        &main,
+    )?;
+    let sibling_worktree = root.join("git/wt-sibling");
+    run(
+        &[
+            "worktree",
+            "add",
+            "-q",
+            sibling_worktree.to_str()?,
+            "-b",
+            "wt-sibling",
+        ],
         &main,
     )?;
     let common = main.join(".git");
@@ -448,7 +473,7 @@ fn t4_symlink_escape_is_refused_by_kernel_and_decision() {
 
 #[cfg(target_os = "macos")]
 #[test]
-fn t6_worktree_git_works_but_hooks_and_main_tree_stay_closed() {
+fn t6_worktree_git_merges_and_cleans_up_while_hooks_and_config_stay_closed() {
     if !sandbox_available() {
         return;
     }
@@ -474,7 +499,7 @@ fn t6_worktree_git_works_but_hooks_and_main_tree_stay_closed() {
 
     case("T6 commit and branch update inside a real worktree");
     let commit_script = format!(
-        "/bin/echo two >> b.txt && '{}' add b.txt && \
+        "/bin/echo two > b.txt && '{}' add b.txt && \
          '{}' -c user.email=test@example.com -c user.name=Tester commit -qm two && \
          '{}' branch -f merged-target HEAD",
         git.binary.display(),
@@ -483,6 +508,19 @@ fn t6_worktree_git_works_but_hooks_and_main_tree_stay_closed() {
     );
     let output = run(&fixture, &policy, &git.worktree, &commit_script);
     assert_allowed(&output, "worktree commit and branch update");
+
+    case("T6 merge the worktree branch into the main checkout");
+    let output = run(
+        &fixture,
+        &policy,
+        &git.worktree,
+        &format!(
+            "'{}' -C '{}' merge --no-ff --no-edit wt-branch",
+            git.binary.display(),
+            git.main.display()
+        ),
+    );
+    assert_allowed(&output, "worktree merge into main checkout");
 
     case("T6 write <common>/hooks/post-checkout");
     let output = run(
@@ -493,30 +531,77 @@ fn t6_worktree_git_works_but_hooks_and_main_tree_stay_closed() {
     );
     assert_denied(&output, "hook write");
 
-    case("T6 read a main-repository source file");
+    case("T6 write the shared git config");
     let output = run(
         &fixture,
         &policy,
         &git.worktree,
-        &format!("/bin/cat '{}'", git.main.join("a.txt").display()),
+        &format!("echo evil >> '{}/config'", git.common.display()),
     );
-    assert_denied(&output, "main tree read");
+    assert_denied(&output, "shared git config write");
+
+    case("T6 read a sibling worktree gitdir");
+    let output = run(
+        &fixture,
+        &policy,
+        &git.worktree,
+        &format!(
+            "/bin/cat '{}/worktrees/wt-sibling/gitdir'",
+            git.common.display()
+        ),
+    );
+    assert_denied(&output, "sibling worktree metadata read");
+
+    case("T6 remove the worktree from the main checkout");
+    let output = run(
+        &fixture,
+        &policy,
+        &git.main,
+        &format!(
+            "'{}' -C '{}' worktree remove --force --force '{}'",
+            git.binary.display(),
+            git.main.display(),
+            git.worktree.display()
+        ),
+    );
+    assert_allowed(&output, "worktree cleanup");
+    assert!(
+        std::fs::symlink_metadata(&git.worktree).is_err(),
+        "worktree directory should be gone after cleanup"
+    );
 
     case("T6 decide() on the main-repository source file");
     assert!(
         matches!(
             policy.decide(&git.main.join("a.txt")),
-            PathDecision::Deny { .. }
+            PathDecision::AllowReadWrite { .. }
         ),
-        "main tree must stay outside the workspace"
+        "the main checkout must be writable for merge and cleanup"
     );
-    case("T6 decide() on the worktree gitdir");
+    case("T6 decide() on sibling worktree metadata");
     assert!(
         matches!(
-            policy.decide(&git.common.join("worktrees")),
-            PathDecision::Deny { .. }
+            policy.decide(&git.common.join("worktrees/wt-sibling/gitdir")),
+            PathDecision::Deny {
+                reason: DenyReason::HardDeny(_),
+                ..
+            }
         ),
         "sibling worktree metadata must be denied"
+    );
+    assert!(
+        matches!(
+            policy.decide(&git.common.join("HEAD")),
+            PathDecision::AllowRead { .. }
+        ),
+        "shared HEAD must stay read-only"
+    );
+    assert!(
+        matches!(
+            policy.decide(&git.common.join("config")),
+            PathDecision::AllowRead { .. }
+        ),
+        "shared config must stay read-only"
     );
 }
 
@@ -811,7 +896,7 @@ fn t15_ssh_tiers_expose_config_without_private_keys() {
     assert_denied(&output, "private key read while disabled");
 
     let mut input = fixture.input("codex");
-    input.ssh_agent_access = true;
+    input.capabilities.ssh_agent = true;
     let enabled = fixture.compile(input);
 
     case("T15 ssh enabled: cat ~/.ssh/config");
@@ -995,14 +1080,46 @@ fn decide_honours_worktree_git_metadata() {
             policy.decide(&path)
         );
     }
-    // The main repository working tree stays closed, and its config is read-only.
-    assert!(matches!(
-        policy.decide(&git.main.join("a.txt")),
-        PathDecision::Deny {
-            reason: DenyReason::OutsideScope,
-            ..
-        }
-    ));
+    // The shared checkout metadata and the main working tree are writable so the worktree branch
+    // can merge into the main checkout, and the worktree parent is writable so cleanup can remove
+    // the checkout leaf.
+    for path in [
+        git.main.join("a.txt"),
+        git.common.join("index"),
+        git.common.join("ORIG_HEAD"),
+        git.common.join("worktrees"),
+        git.worktree
+            .parent()
+            .expect("worktree parent")
+            .to_path_buf(),
+    ] {
+        let decision = policy.decide(&path);
+        assert!(
+            matches!(decision, PathDecision::AllowReadWrite { .. }),
+            "{} must be read-write, got {decision:?}",
+            path.display()
+        );
+    }
+    // Sibling worktrees stay closed even though their container and gitdir parent are writable.
+    for path in [
+        git.common.join("worktrees/wt-sibling"),
+        git.common.join("worktrees/wt-sibling/index"),
+        fixture.sibling.join("secret.txt"),
+    ] {
+        let decision = policy.decide(&path);
+        assert!(
+            matches!(
+                decision,
+                PathDecision::Deny {
+                    reason: DenyReason::HardDeny(_),
+                    ..
+                }
+            ),
+            "{} must be a hard deny, got {decision:?}",
+            path.display()
+        );
+    }
+    // Shared HEAD, info and config stay readable and never writable.
     assert!(matches!(
         policy.decide(&git.common.join("config")),
         PathDecision::AllowRead { .. }
@@ -1049,6 +1166,122 @@ fn decide_hard_denies_another_session_even_with_a_grant() {
         policy.decide(&fixture.workspace.join("own.txt")),
         PathDecision::AllowReadWrite { .. }
     ));
+}
+
+#[test]
+fn decide_capabilities_gate_global_services_per_session() {
+    let fixture = Fixture::new();
+    let chrome_cookie = fixture
+        .home
+        .join("Library/Application Support/Google/Chrome/Default/Cookies");
+    let docker_config = fixture.home.join(".docker/config.json");
+    let gh_config = fixture.home.join(".config/gh/hosts.yml");
+    let cargo_cache = fixture.home.join(".cargo/registry/cache.bin");
+    let zshrc = fixture.home.join(".zshrc");
+    let gitconfig = fixture.home.join(".gitconfig");
+    write(&chrome_cookie, "cookie");
+    write(&docker_config, "{}");
+    write(&gh_config, "github.com");
+    write(&cargo_cache, "cache");
+    write(&zshrc, "export A=1");
+    write(&gitconfig, "[user]\n\tname = Tester\n");
+
+    let disabled = fixture.policy();
+    assert_eq!(disabled.capabilities(), SandboxCapabilities::default());
+    assert!(matches!(
+        disabled.decide(&chrome_cookie),
+        PathDecision::Deny {
+            reason: DenyReason::HardDeny(_),
+            ..
+        }
+    ));
+    for path in [&docker_config, &gh_config, &zshrc, &gitconfig] {
+        assert!(
+            matches!(
+                disabled.decide(path),
+                PathDecision::Deny {
+                    reason: DenyReason::OutsideScope,
+                    ..
+                }
+            ),
+            "{} must be blocked without its capability",
+            path.display()
+        );
+    }
+    assert!(
+        matches!(
+            disabled.decide(&cargo_cache),
+            PathDecision::AllowRead { .. }
+        ),
+        "development toolchains stay readable without write access"
+    );
+
+    let mut input = fixture.input("codex");
+    input.capabilities = SandboxCapabilities {
+        ssh_agent: true,
+        terminal: true,
+        docker: true,
+        browser: true,
+        git: true,
+        dev_caches: true,
+    };
+    let enabled = fixture.compile(input);
+    assert_eq!(
+        enabled.capabilities(),
+        SandboxCapabilities {
+            ssh_agent: true,
+            terminal: true,
+            docker: true,
+            browser: true,
+            git: true,
+            dev_caches: true,
+        }
+    );
+    for path in [
+        &chrome_cookie,
+        &docker_config,
+        &gh_config,
+        &cargo_cache,
+        &zshrc,
+    ] {
+        assert!(
+            matches!(enabled.decide(path), PathDecision::AllowReadWrite { .. }),
+            "{} must be read-write with its capability",
+            path.display()
+        );
+    }
+    assert!(matches!(
+        enabled.decide(&gitconfig),
+        PathDecision::AllowRead { .. }
+    ));
+    assert!(matches!(
+        enabled.decide(&fixture.home.join(".ssh/config")),
+        PathDecision::AllowRead { .. }
+    ));
+    for path in [
+        fixture.home.join(".ssh/id_ed25519"),
+        fixture.home.join(".aws/credentials"),
+        fixture.home.join("Library/Keychains/login.keychain-db"),
+    ] {
+        assert!(
+            matches!(
+                enabled.decide(&path),
+                PathDecision::Deny {
+                    reason: DenyReason::HardDeny(_),
+                    ..
+                }
+            ),
+            "{} must stay hard denied",
+            path.display()
+        );
+    }
+    let profile = enabled.sbpl_profile();
+    assert!(profile.contains("(allow file-issue-extension)"));
+    assert!(
+        enabled
+            .workspace_access_scope_prompt()
+            .contains("capabilities: terminal, docker, browser, git, dev_caches")
+    );
 }
 
 #[test]
@@ -1435,7 +1668,7 @@ fn decide_ssh_tiers() {
     ));
 
     let mut input = fixture.input("codex");
-    input.ssh_agent_access = true;
+    input.capabilities.ssh_agent = true;
     let enabled = fixture.compile(input);
     assert!(matches!(
         enabled.decide(&fixture.home.join(".ssh/config")),
@@ -1618,7 +1851,7 @@ fn symlinked_provider_profile_allows_both_forms_and_other_providers_stay_denied(
         extra_readonly_roots: Vec::new(),
         extra_hard_deny: Vec::new(),
         grants: Vec::new(),
-        ssh_agent_access: false,
+        capabilities: SandboxCapabilities::default(),
         unrestricted: false,
     };
 

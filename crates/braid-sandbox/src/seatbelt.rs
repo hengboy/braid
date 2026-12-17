@@ -40,6 +40,8 @@ pub(crate) struct ProfileInputs<'a> {
     pub(crate) deny_all: &'a [RootSet],
     /// Readable but never writable: `.git/config`, `.braid/config.toml`.
     pub(crate) deny_write: &'a [RootSet],
+    /// Authorized browser capability: allow Chrome's own sandbox-extension handoff.
+    pub(crate) browser_access: bool,
 }
 
 pub(crate) fn compile(inputs: &ProfileInputs<'_>) -> String {
@@ -74,6 +76,20 @@ pub(crate) fn compile(inputs: &ProfileInputs<'_>) -> String {
     body.push_str("(allow network*)\n");
     body.push_str("(allow system-socket (socket-domain AF_UNIX))\n");
     body.push_str("(allow system-socket (socket-domain AF_SYSTEM) (socket-protocol 2))\n");
+    if inputs.browser_access {
+        body.push_str("(allow file-issue-extension)\n");
+        body.push_str("(allow mach-register)\n");
+        for service in [
+            "com.apple.windowserver.active",
+            "com.apple.WindowServer",
+            "com.apple.dock.server",
+            "com.apple.launchservices.secure",
+        ] {
+            body.push_str(&format!(
+                "(allow mach-lookup (global-name \"{service}\"))\n"
+            ));
+        }
+    }
     // The root inode itself must be readable: dyld aborts the child during startup otherwise, before
     // any policy rule can be evaluated. Reading `/` lists no directory the caller may not list, and
     // `/` is still denied as a mount target by the hard-deny set.
@@ -198,6 +214,7 @@ mod tests {
             read_write: &allow,
             deny_all: &deny,
             deny_write: &deny,
+            browser_access: false,
         });
         assert!(
             body.starts_with("(version 1)\n(deny default (with message \"braid-sandbox-deny\"))\n")

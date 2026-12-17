@@ -4,6 +4,7 @@ import type {
   PathPreflightResult,
   Project,
   QuickPresetDir,
+  SessionCapability,
   SessionPathGrant,
 } from "@braid/protocol-ts";
 import { Check } from "lucide-react";
@@ -20,6 +21,10 @@ import {
   shortenHome,
   verdictFromPreflight,
 } from "./authorized-paths";
+import {
+  normalizeSessionCapabilities,
+  SESSION_CAPABILITIES,
+} from "./sessionCapabilities";
 
 export type AuthorizedPathsModalProps = {
   open: boolean;
@@ -29,6 +34,8 @@ export type AuthorizedPathsModalProps = {
   projects?: Project[];
   currentProjectId?: string | null;
   sshAgentAccess: boolean;
+  /** Full effective capability list; falls back to the legacy SSH flag when omitted. */
+  capabilities?: readonly SessionCapability[];
   workspaceRoot: string | null;
   onAddPathGrant?: (
     path: string,
@@ -36,6 +43,10 @@ export type AuthorizedPathsModalProps = {
     source: PathGrantSource,
   ) => void | Promise<unknown>;
   onRevokePathGrant?: (grantId: string) => void | Promise<unknown>;
+  onSetCapability?: (
+    capability: SessionCapability,
+    enabled: boolean,
+  ) => void | Promise<unknown>;
   onSetSshAgentAccess?: (enabled: boolean) => void | Promise<unknown>;
   onPreflightPath?: (path: string) => Promise<PathPreflightResult>;
   onPickExternalPath?: (kind: "file" | "directory") => Promise<string | null>;
@@ -136,14 +147,23 @@ export function AuthorizedPathsModal({
   projects = [],
   currentProjectId = null,
   sshAgentAccess,
+  capabilities,
   workspaceRoot,
   onAddPathGrant,
   onRevokePathGrant,
+  onSetCapability,
   onSetSshAgentAccess,
   onPreflightPath,
   onPickExternalPath,
 }: AuthorizedPathsModalProps) {
   const t = useT();
+  const enabledCapabilities = normalizeSessionCapabilities(
+    capabilities ?? (sshAgentAccess ? ["ssh_agent"] : []),
+  );
+  const toggleCapability = (capability: SessionCapability, enabled: boolean) =>
+    capability === "ssh_agent" && onSetSshAgentAccess
+      ? onSetSshAgentAccess(enabled)
+      : onSetCapability?.(capability, enabled);
   const [query, setQuery] = useState("");
   const [defaultMode, setDefaultMode] = useState<PathAccessMode>("read_only");
   const [customPath, setCustomPath] = useState("");
@@ -461,45 +481,53 @@ export function AuthorizedPathsModal({
         <h3 className="mb-2 text-[11px] font-semibold tracking-wider text-muted-foreground uppercase">
           {t("Session Capabilities")}
         </h3>
-        <button
-          type="button"
-          aria-pressed={sshAgentAccess}
-          onClick={() => void onSetSshAgentAccess?.(!sshAgentAccess)}
-          className="flex w-full cursor-pointer items-start gap-2.5 rounded-lg border border-border bg-surface px-3 py-2.5 text-left transition-colors hover:border-border-strong"
-        >
-          <span
-            aria-hidden="true"
-            className={cn(
-              CHECKBOX_BASE,
-              sshAgentAccess
-                ? "border-accent bg-accent text-accent-foreground"
-                : "border-border-strong bg-surface-raised",
-            )}
-          >
-            {sshAgentAccess ? (
-              <Check className="size-3" strokeWidth={3} />
-            ) : null}
-          </span>
-          <span className="min-w-0 flex-1">
-            <span className="flex items-center gap-2">
-              <span className="text-xs font-medium text-foreground">
-                {t("SSH Agent Access")}
-              </span>
-              <Badge tone="success" className="px-1.5 py-0 text-[10px]">
-                {t("Private keys blocked")}
-              </Badge>
-            </span>
-            <span className="mt-0.5 block text-[11px] leading-relaxed text-muted-foreground">
-              {t("Read-only access to")}{" "}
-              <code className="font-mono">~/.ssh/config</code>,{" "}
-              <code className="font-mono">known_hosts</code>
-              {t(" and host")} <code className="font-mono">SSH_AUTH_SOCK</code>
-              {t(
-                ". Local private keys and existing ControlMaster sockets stay blocked.",
-              )}
-            </span>
-          </span>
-        </button>
+        <div className="grid grid-cols-1 gap-2 sm:grid-cols-2">
+          {SESSION_CAPABILITIES.map((definition) => {
+            const enabled = enabledCapabilities.includes(definition.id);
+            const label = t(definition.label);
+            return (
+              <button
+                key={definition.id}
+                type="button"
+                aria-pressed={enabled}
+                aria-label={label}
+                onClick={() => void toggleCapability(definition.id, !enabled)}
+                className="flex w-full cursor-pointer items-start gap-2.5 rounded-lg border border-border bg-surface px-3 py-2.5 text-left transition-colors hover:border-border-strong"
+              >
+                <span
+                  aria-hidden="true"
+                  className={cn(
+                    CHECKBOX_BASE,
+                    enabled
+                      ? "border-accent bg-accent text-accent-foreground"
+                      : "border-border-strong bg-surface-raised",
+                  )}
+                >
+                  {enabled ? (
+                    <Check className="size-3" strokeWidth={3} />
+                  ) : null}
+                </span>
+                <span className="min-w-0 flex-1">
+                  <span className="flex flex-wrap items-center gap-2">
+                    <span className="text-xs font-medium text-foreground">
+                      {label}
+                    </span>
+                    {definition.badge ? (
+                      <Badge tone="success" className="px-1.5 py-0 text-[10px]">
+                        {t(definition.modalBadge ?? definition.badge)}
+                      </Badge>
+                    ) : null}
+                  </span>
+                  <span className="mt-0.5 block text-[11px] leading-relaxed text-muted-foreground">
+                    {enabled
+                      ? t(definition.descriptionOn)
+                      : t(definition.descriptionOff)}
+                  </span>
+                </span>
+              </button>
+            );
+          })}
+        </div>
       </section>
 
       <div className="flex items-center justify-between gap-2 border-t border-border pt-2.5 text-xs">

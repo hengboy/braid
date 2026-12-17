@@ -6784,6 +6784,7 @@ function accessScope(
     workspace_root: `/repo/${threadId}`,
     isolation_mode: "strict",
     ssh_agent_access: false,
+    capabilities: [],
     policy_epoch: 1,
     grants: [],
     ...overrides,
@@ -6956,6 +6957,17 @@ describe("session workspace isolation client surface", () => {
       thread_id: "t1",
       isolation_mode: null,
       ssh_agent_access: true,
+    });
+
+    const capabilityUpdate = await sendCommand(ws, () =>
+      client.updateThreadIsolation({
+        threadId: "t1",
+        capabilities: ["ssh_agent", "docker", "browser"],
+      }),
+    );
+    expect(capabilityUpdate.frame.params).toEqual({
+      thread_id: "t1",
+      capabilities: ["ssh_agent", "docker", "browser"],
     });
 
     const probe = await sendCommand(ws, () =>

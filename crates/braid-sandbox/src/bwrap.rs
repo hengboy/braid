@@ -103,6 +103,7 @@ mod tests {
                 read_write: &allow,
                 deny_all: &[],
                 deny_write: &protected,
+                browser_access: false,
             },
             &home,
         );

@@ -592,7 +592,20 @@ export function useProjectActions(input: {
           return false;
         }
       }
-      if (draft.draftSshAgentAccess) {
+      if ((draft.draftCapabilities?.length ?? 0) > 0) {
+        const updated = await runCommand({
+          method: "thread_isolation_update",
+          thread_id: created.thread_id,
+          capabilities: draft.draftCapabilities,
+        });
+        if (rejectedCommand(updated)) {
+          setCommandError(
+            failureOf(updated, t) ??
+              t("Session capabilities could not be updated."),
+          );
+          return false;
+        }
+      } else if (draft.draftSshAgentAccess) {
         const updated = await runCommand({
           method: "thread_isolation_update",
           thread_id: created.thread_id,

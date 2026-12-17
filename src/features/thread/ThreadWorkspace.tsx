@@ -18,6 +18,7 @@ import type {
   ProjectBranchesResponse,
   QuickPresetDir,
   SessionAccessScope,
+  SessionCapability,
   SessionIsolationMode,
   SessionPathGrant,
   SubagentItem,
@@ -70,6 +71,10 @@ import { SessionContextPanel } from "./SessionContextPanel";
 import { SubagentPanel } from "./SubagentPanel";
 import { latestSessionArtifacts } from "./session-artifacts";
 import { latestSessionTodos } from "./session-todos";
+import {
+  scopeSessionCapabilities,
+  toggleSessionCapability,
+} from "./sessionCapabilities";
 import { ProjectBadge, ScratchProjectIcon } from "./thread-card-meta";
 import { isUnstartedThread, threadDisplayTitle } from "./thread-sections";
 import { type PushPreviewSource, usePushPreview } from "./usePushPreview";
@@ -543,8 +548,10 @@ export function ThreadWorkspace({
   const [draftPathGrants, setDraftPathGrants] = useState<SessionPathGrant[]>(
     [],
   );
-  /** Draft-only SSH agent capability, applied after the thread is created. */
-  const [draftSshAgentAccess, setDraftSshAgentAccess] = useState(false);
+  /** Draft-only host capabilities, applied after the thread is created. */
+  const [draftCapabilities, setDraftCapabilities] = useState<
+    SessionCapability[]
+  >([]);
   const requestQuickPresets = useCallback(() => {
     if (presetsRequestedRef.current || quickPresets.length > 0) {
       return;
@@ -874,11 +881,12 @@ export function ThreadWorkspace({
       thread_id: "",
       workspace_root: draftWorkspaceRoot,
       isolation_mode: "strict",
-      ssh_agent_access: draftSshAgentAccess,
+      ssh_agent_access: draftCapabilities.includes("ssh_agent"),
+      capabilities: draftCapabilities,
       policy_epoch: draftPathGrants.length,
       grants: draftPathGrants,
     }),
-    [draftPathGrants, draftSshAgentAccess, draftWorkspaceRoot],
+    [draftCapabilities, draftPathGrants, draftWorkspaceRoot],
   );
   /** Attaches the draft's local pre-authorizations to the created thread. */
   const submitDraft = (
@@ -895,14 +903,19 @@ export function ThreadWorkspace({
             })),
           }
         : {}),
-      ...(draftSshAgentAccess ? { draftSshAgentAccess: true } : {}),
+      ...(draftCapabilities.length > 0
+        ? { draftCapabilities: [...draftCapabilities] }
+        : {}),
+      ...(draftCapabilities.includes("ssh_agent")
+        ? { draftSshAgentAccess: true }
+        : {}),
     };
     const clearLocalDraft = (
       accepted: Awaited<ReturnType<typeof onComposerSubmit>>,
     ) => {
       if (accepted !== false) {
         setDraftPathGrants([]);
-        setDraftSshAgentAccess(false);
+        setDraftCapabilities([]);
       }
       return accepted;
     };
@@ -1074,15 +1087,25 @@ export function ThreadWorkspace({
       grant_id: grantId,
     });
   };
-  const setSshAgentAccess = (enabled: boolean) => {
+  const setCapabilityAccess = (
+    capability: SessionCapability,
+    enabled: boolean,
+  ) => {
     if (accessThreadId === null) {
-      setDraftSshAgentAccess(enabled);
+      setDraftCapabilities((current) =>
+        toggleSessionCapability(current, capability, enabled),
+      );
       return Promise.resolve();
     }
+    const next = toggleSessionCapability(
+      scopeSessionCapabilities(accessScope),
+      capability,
+      enabled,
+    );
     return runAccessCommand({
       method: "thread_isolation_update",
       thread_id: accessThreadId,
-      ssh_agent_access: enabled,
+      capabilities: next,
     });
   };
   const setIsolationMode = (mode: SessionIsolationMode) =>
@@ -1299,7 +1322,7 @@ export function ThreadWorkspace({
                 onAddPathGrant={addPathGrant}
                 onUpdatePathGrantMode={updatePathGrantMode}
                 onRevokePathGrant={revokePathGrant}
-                onSetSshAgentAccess={setSshAgentAccess}
+                onSetCapability={setCapabilityAccess}
                 onPreflightPath={preflightPath}
                 onPickExternalPath={onPickExternalPath}
               />
@@ -1944,7 +1967,7 @@ export function ThreadWorkspace({
               onAddPathGrant={addPathGrant}
               onUpdatePathGrantMode={updatePathGrantMode}
               onRevokePathGrant={revokePathGrant}
-              onSetSshAgentAccess={setSshAgentAccess}
+              onSetCapability={setCapabilityAccess}
               onSetIsolationMode={setIsolationMode}
               onPreflightPath={preflightPath}
               onPickExternalPath={onPickExternalPath}

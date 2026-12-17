@@ -8,8 +8,8 @@ use crate::domain::{
     ActionApproval, ActionApprovalOutcome, Activity, Approval, ApprovalDecision,
     BackgroundTaskSummary, ConfirmedPathGrantInput, DeliveryIntent, DispatchMode, InteractionMode,
     PathAccessMode, PathGrantScope, PathGrantSource, PermissionMode, RestoreMode, ServerEvent,
-    SessionIsolationMode, SubagentItem, SubagentRun, SubagentSummary, Thread, ToolCallProgress,
-    Turn, TurnItem, UserMessage, WorkspaceMode,
+    SessionCapability, SessionIsolationMode, SubagentItem, SubagentRun, SubagentSummary, Thread,
+    ToolCallProgress, Turn, TurnItem, UserMessage, WorkspaceMode,
 };
 use crate::host::{HostDescriptor, ProviderSummary};
 use crate::http::{AttachmentInfo, ErrorBody};
@@ -334,7 +334,7 @@ pub enum Command {
         thread_id: String,
         grant_id: String,
     },
-    /// Change the isolation mode or SSH agent access of a thread.
+    /// Change the isolation mode, capability set or legacy SSH agent access of a thread.
     ThreadIsolationUpdate {
         thread_id: String,
         #[serde(default)]
@@ -343,6 +343,9 @@ pub enum Command {
         #[serde(default)]
         #[ts(optional = nullable)]
         ssh_agent_access: Option<bool>,
+        #[serde(default)]
+        #[ts(optional = nullable)]
+        capabilities: Option<Vec<SessionCapability>>,
     },
     /// Probe whether a path is reachable under the thread's current policy, or grantable when no
     /// thread is supplied.
@@ -568,6 +571,8 @@ enum KnownCommand {
         isolation_mode: Option<SessionIsolationMode>,
         #[serde(default)]
         ssh_agent_access: Option<bool>,
+        #[serde(default)]
+        capabilities: Option<Vec<SessionCapability>>,
     },
     PathPreflightCheck {
         #[serde(default)]
@@ -780,10 +785,12 @@ impl From<KnownCommand> for Command {
                 thread_id,
                 isolation_mode,
                 ssh_agent_access,
+                capabilities,
             } => Self::ThreadIsolationUpdate {
                 thread_id,
                 isolation_mode,
                 ssh_agent_access,
+                capabilities,
             },
             KnownCommand::PathPreflightCheck { thread_id, path } => {
                 Self::PathPreflightCheck { thread_id, path }

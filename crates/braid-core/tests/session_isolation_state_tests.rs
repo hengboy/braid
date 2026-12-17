@@ -140,6 +140,7 @@ async fn migration_creates_the_isolation_tables_with_expected_columns() {
                 "thread_id",
                 "isolation_mode",
                 "ssh_agent_access",
+                "capabilities_json",
                 "policy_epoch",
                 "updated_at",
             ],

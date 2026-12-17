@@ -28,6 +28,20 @@ pub struct PathGrantSpec {
     pub is_directory: bool,
 }
 
+/// Per-session host capabilities compiled into the sandbox boundary.
+///
+/// Every capability defaults to off so global tools, software and services stay blocked until the
+/// operator authorizes them for one session.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct SandboxCapabilities {
+    pub ssh_agent: bool,
+    pub terminal: bool,
+    pub docker: bool,
+    pub browser: bool,
+    pub git: bool,
+    pub dev_caches: bool,
+}
+
 /// Everything the host knows when it compiles one turn's isolation policy.
 #[derive(Debug, Clone)]
 pub struct IsolationPolicyInput {
@@ -38,7 +52,7 @@ pub struct IsolationPolicyInput {
     pub extra_readonly_roots: Vec<PathBuf>,
     pub extra_hard_deny: Vec<PathBuf>,
     pub grants: Vec<PathGrantSpec>,
-    pub ssh_agent_access: bool,
+    pub capabilities: SandboxCapabilities,
     pub unrestricted: bool,
 }
 
@@ -99,7 +113,7 @@ pub struct SessionIsolationPolicy {
     /// Paths inside the workspace that are readable but never writable.
     write_protected: Vec<RootSet>,
     hard_deny: HardDeny,
-    ssh_agent_access: bool,
+    capabilities: SandboxCapabilities,
     unrestricted: bool,
     backend: BackendKind,
 }
@@ -226,7 +240,25 @@ impl SessionIsolationPolicy {
         if let Some(set) = &git.worktree_gitdir {
             push_unique(&mut read_write, set.clone());
         }
+        if let Some(set) = &git.main_checkout {
+            push_unique(&mut read_write, set.clone());
+        }
         for set in &git.shared_write {
+            push_unique(&mut read_write, set.clone());
+        }
+        let braid_worktrees = home.join(".braid/worktrees");
+        let workspace_parent = workspace_root
+            .parent()
+            .filter(|parent| {
+                parent.parent().is_some_and(|grand| {
+                    let grand = resolve_canonical(grand).unwrap_or_else(|| grand.to_path_buf());
+                    let root = resolve_canonical(&braid_worktrees)
+                        .unwrap_or_else(|| braid_worktrees.clone());
+                    grand == root
+                })
+            })
+            .and_then(RootSet::exact);
+        if let Some(set) = &workspace_parent {
             push_unique(&mut read_write, set.clone());
         }
         let mut grants = Vec::new();
@@ -244,6 +276,7 @@ impl SessionIsolationPolicy {
                 mode: grant.mode,
             });
         }
+        apply_capabilities(&home, input.capabilities, &mut read_only, &mut read_write);
         // Readable but never writable inside the workspace. `hooks` is not listed: it is a hard
         // deny for reads as well, because a hook is executable code.
         let mut write_protected = git.write_protected.clone();
@@ -267,7 +300,10 @@ impl SessionIsolationPolicy {
             provider: &input.provider,
             extra: &input.extra_hard_deny,
             git_hooks: &git.hard_deny,
-            ssh_agent_access: input.ssh_agent_access,
+            git_siblings: &git.sibling_worktrees,
+            workspace_parent: workspace_parent.as_ref(),
+            ssh_agent_access: input.capabilities.ssh_agent,
+            browser_access: input.capabilities.browser,
         });
         for set in hard_deny.ssh_readable() {
             push_unique(&mut read_only, set);
@@ -285,7 +321,7 @@ impl SessionIsolationPolicy {
             read_write,
             write_protected,
             hard_deny,
-            ssh_agent_access: input.ssh_agent_access,
+            capabilities: input.capabilities,
             unrestricted: input.unrestricted,
             backend: probe_sandbox().backend,
         }
@@ -337,9 +373,10 @@ impl SessionIsolationPolicy {
     }
 
     fn access(&self, path: &Path) -> Result<Access, DenyReason> {
+        let protected = self.write_protected.iter().any(|set| set.matches(path));
         if self.workspace.as_ref().is_some_and(|set| set.matches(path)) {
             // Inside the workspace everything is read-write except the delayed-escape paths.
-            if self.write_protected.iter().any(|set| set.matches(path)) {
+            if protected {
                 return Ok(Access::Read);
             }
             return Ok(Access::Write);
@@ -353,15 +390,23 @@ impl SessionIsolationPolicy {
         }
         for grant in &self.grants {
             if grant.set.matches(path) {
-                return Ok(match grant.mode {
-                    AccessMode::ReadWrite => Access::Write,
-                    AccessMode::ReadOnly => Access::Read,
+                return Ok(if protected {
+                    Access::Read
+                } else {
+                    match grant.mode {
+                        AccessMode::ReadWrite => Access::Write,
+                        AccessMode::ReadOnly => Access::Read,
+                    }
                 });
             }
         }
         // The provider runtime profile, the worktree gitdir and the shared git write roots live here.
         if self.read_write.iter().any(|set| set.matches(path)) {
-            return Ok(Access::Write);
+            return Ok(if protected {
+                Access::Read
+            } else {
+                Access::Write
+            });
         }
         if self.read_only.iter().any(|set| set.matches(path)) {
             return Ok(Access::Read);
@@ -395,6 +440,7 @@ impl SessionIsolationPolicy {
             read_write: &self.read_write,
             deny_all: self.hard_deny.snapshot(),
             deny_write: &self.write_protected,
+            browser_access: self.capabilities.browser,
         })
     }
 
@@ -406,6 +452,7 @@ impl SessionIsolationPolicy {
             read_write: &self.read_write,
             deny_all: self.hard_deny.snapshot(),
             deny_write: &self.write_protected,
+            browser_access: self.capabilities.browser,
         })
     }
 
@@ -417,6 +464,7 @@ impl SessionIsolationPolicy {
                 read_write: &self.read_write,
                 deny_all: self.hard_deny.snapshot(),
                 deny_write: &self.write_protected,
+                browser_access: self.capabilities.browser,
             },
             &self.home,
         )
@@ -430,6 +478,7 @@ impl SessionIsolationPolicy {
                 read_write: &self.read_write,
                 deny_all: self.hard_deny.snapshot(),
                 deny_write: &self.write_protected,
+                browser_access: self.capabilities.browser,
             },
             &self.home,
         )
@@ -536,12 +585,31 @@ impl SessionIsolationPolicy {
         }
         lines.push(format!(
             "ssh_agent: {} (private keys blocked)",
-            if self.ssh_agent_access {
+            if self.capabilities.ssh_agent {
                 "enabled"
             } else {
                 "disabled"
             }
         ));
+        let mut services: Vec<&str> = Vec::new();
+        if self.capabilities.terminal {
+            services.push("terminal");
+        }
+        if self.capabilities.docker {
+            services.push("docker");
+        }
+        if self.capabilities.browser {
+            services.push("browser");
+        }
+        if self.capabilities.git {
+            services.push("git");
+        }
+        if self.capabilities.dev_caches {
+            services.push("dev_caches");
+        }
+        if !services.is_empty() {
+            lines.push(format!("capabilities: {}", services.join(", ")));
+        }
         lines.push(format!(
             "hard_deny: {} protected paths (other sessions, ~/.braid core state, credentials, $HOME root)",
             self.hard_deny.len()
@@ -575,9 +643,14 @@ impl SessionIsolationPolicy {
         self.backend
     }
 
+    /// Authorized capabilities of this session.
+    pub fn capabilities(&self) -> SandboxCapabilities {
+        self.capabilities
+    }
+
     /// The host `SSH_AUTH_SOCK`, exposed only when this session holds the SSH capability.
     pub fn ssh_agent_socket(&self) -> Option<PathBuf> {
-        if !self.ssh_agent_access {
+        if !self.capabilities.ssh_agent {
             return None;
         }
         // `SSH_AUTH_SOCK` is the only way macOS and Linux name the agent socket.
@@ -620,6 +693,116 @@ fn grant_set(grant: &PathGrantSpec) -> Option<RootSet> {
         RootSet::dir(&grant.path)
     } else {
         RootSet::exact(&grant.path)
+    }
+}
+
+/// Add the paths and services one session authorized on top of the default boundary.
+fn apply_capabilities(
+    home: &Path,
+    capabilities: SandboxCapabilities,
+    read_only: &mut Vec<RootSet>,
+    read_write: &mut Vec<RootSet>,
+) {
+    if capabilities.terminal {
+        for relative in [
+            ".zshrc",
+            ".zprofile",
+            ".zshenv",
+            ".zlogin",
+            ".zlogout",
+            ".bashrc",
+            ".bash_profile",
+            ".bash_login",
+            ".profile",
+            ".zsh_history",
+            ".bash_history",
+            ".inputrc",
+            ".editrc",
+        ] {
+            push_exact(read_write, &home.join(relative));
+        }
+        for relative in [".config/fish", ".local/share/fish", ".config/zsh"] {
+            push_dir(read_write, &home.join(relative));
+        }
+        push_dir(read_only, &home.join(".oh-my-zsh"));
+    }
+    if capabilities.docker {
+        for relative in [
+            ".docker",
+            ".orbstack/run",
+            ".colima",
+            ".local/share/containers",
+        ] {
+            push_dir(read_write, &home.join(relative));
+        }
+        for socket in [
+            "/var/run/docker.sock",
+            "/private/var/run/docker.sock",
+            "/run/docker.sock",
+            "/var/run/podman/podman.sock",
+            "/run/podman/podman.sock",
+        ] {
+            push_exact(read_write, Path::new(socket));
+        }
+        for relative in [
+            ".docker/run/docker.sock",
+            ".colima/default/docker.sock",
+            ".colima/docker.sock",
+            ".orbstack/run/docker.sock",
+        ] {
+            push_exact(read_write, &home.join(relative));
+        }
+    }
+    if capabilities.browser {
+        // Chrome and Chromium put ProcessSingleton sockets in the Darwin user temp directory; the
+        // default profile additionally lives under BROWSER_PROFILES (hard-denied without this
+        // capability).
+        push_dir(read_write, Path::new("/var/folders"));
+        for profile in crate::hard_deny::BROWSER_PROFILES {
+            push_dir(
+                read_write,
+                &home.join("Library/Application Support").join(profile),
+            );
+            push_dir(read_write, &home.join("Library/Caches").join(profile));
+        }
+        for relative in [
+            "Library/Caches/ms-playwright",
+            "Library/Caches/puppeteer",
+            ".cache/ms-playwright",
+            ".cache/puppeteer",
+        ] {
+            push_dir(read_only, &home.join(relative));
+        }
+    }
+    if capabilities.git {
+        for relative in [".config/gh", "Library/Caches/gh", ".cache/gh"] {
+            push_dir(read_write, &home.join(relative));
+        }
+        push_exact(read_write, &home.join(".git-credentials"));
+        for relative in [".gitconfig", ".config/git"] {
+            push_any(read_only, &home.join(relative));
+        }
+    }
+    if capabilities.dev_caches {
+        for relative in [
+            ".cargo",
+            ".rustup",
+            ".npm",
+            ".pnpm-store",
+            ".local/share/pnpm",
+            ".cache/pnpm",
+            ".cache/uv",
+            ".local/share/uv",
+            ".cache/pip",
+            ".bun",
+            ".deno",
+            ".gradle",
+            ".m2",
+            ".pyenv",
+            "go",
+        ] {
+            push_dir(read_write, &home.join(relative));
+        }
     }
 }
 

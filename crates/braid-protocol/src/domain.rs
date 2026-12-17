@@ -221,6 +221,19 @@ wire_enum! {
 }
 
 wire_enum! {
+    /// Host service or shared toolchain the operator may authorize for one session.
+    #[ts(export_to = "../../packages/protocol-ts/src/domain.d.ts")]
+    SessionCapability {
+        SshAgent => "ssh_agent",
+        Terminal => "terminal",
+        Docker => "docker",
+        Browser => "browser",
+        Git => "git",
+        DevCaches => "dev_caches",
+    }
+}
+
+wire_enum! {
     /// Operating-system sandbox backend enforcing a session's isolation.
     #[ts(export_to = "../../packages/protocol-ts/src/domain.d.ts")]
     SandboxBackendKind {
@@ -265,6 +278,9 @@ pub struct SessionAccessScope {
     pub workspace_root: Option<String>,
     pub isolation_mode: SessionIsolationMode,
     pub ssh_agent_access: bool,
+    /// Authorized host capabilities; `ssh_agent_access` mirrors `ssh_agent` in this list.
+    #[serde(default)]
+    pub capabilities: Vec<SessionCapability>,
     pub policy_epoch: u64,
     pub grants: Vec<SessionPathGrant>,
 }

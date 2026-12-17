@@ -32,6 +32,7 @@ export const zhShell: Record<string, string> = {
   "project updates are unavailable": "项目更新不可用",
   "The host rejected the new thread.": "主机拒绝了新建对话。",
   "The path grant could not be added.": "无法添加路径授权。",
+  "Session capabilities could not be updated.": "无法更新会话能力。",
   "SSH agent access could not be enabled.": "无法启用 SSH agent 访问。",
   "The message could not be sent.": "无法发送消息。",
   "The host rejected the command.": "主机拒绝了该命令。",

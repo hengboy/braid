@@ -301,6 +301,16 @@ impl ManagedProcess {
                     format!("ssh -o ControlPath={}", dir.join("%C").display()),
                 );
             }
+            if policy.capabilities().docker {
+                for key in ["DOCKER_HOST", "DOCKER_CONTEXT"] {
+                    if let Some(value) = std::env::var_os(key) {
+                        command.env(key, value);
+                    }
+                }
+            } else {
+                command.env_remove("DOCKER_HOST");
+                command.env_remove("DOCKER_CONTEXT");
+            }
         }
 
         #[cfg(unix)]

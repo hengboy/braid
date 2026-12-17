@@ -140,6 +140,31 @@ export const zhThreadComposer: Record<string, string> = {
   Off: "关闭",
   "Off: ~/.ssh/config and ssh-agent are unavailable.":
     "关闭：~/.ssh/config 和 ssh-agent 不可用。",
+  "Browser Access": "浏览器访问",
+  "On: browser temp files, profiles, caches and automation browsers.":
+    "开启：可使用浏览器临时文件、用户配置、缓存和自动化浏览器。",
+  "Off: browser profiles, temp sockets and automation browser caches are unavailable.":
+    "关闭：浏览器用户配置、临时 socket 和自动化浏览器缓存不可用。",
+  "Docker Access": "Docker 访问",
+  "On: Docker, OrbStack, Colima and Podman sockets, clients and ~/.docker.":
+    "开启：可使用 Docker、OrbStack、Colima、Podman 的 socket、客户端和 ~/.docker。",
+  "Off: container sockets, clients and ~/.docker are unavailable.":
+    "关闭：容器 socket、客户端和 ~/.docker 不可用。",
+  "Terminal Access": "终端访问",
+  "On: shell profiles, startup files and history are available.":
+    "开启：可使用 shell 配置、启动文件和历史记录。",
+  "Off: shell profiles, startup files and shell history are unavailable.":
+    "关闭：shell 配置、启动文件和 shell 历史记录不可用。",
+  "Git & GitHub CLI": "Git 与 GitHub CLI",
+  "On: ~/.gitconfig, git credentials and ~/.config/gh are available.":
+    "开启：可使用 ~/.gitconfig、git 凭据和 ~/.config/gh。",
+  "Off: git credential configs and GitHub CLI config are unavailable.":
+    "关闭：git 凭据配置和 GitHub CLI 配置不可用。",
+  "Development Caches": "开发缓存",
+  "On: writable Cargo, Go, npm, pnpm, uv, Gradle and Maven caches.":
+    "开启：Cargo、Go、npm、pnpm、uv、Gradle 和 Maven 缓存可写。",
+  "Off: development tool caches stay read-only or unavailable.":
+    "关闭：开发工具缓存保持只读或不可用。",
   "On: read-only ~/.ssh/config and ssh-agent signing.":
     "开启：只读访问 ~/.ssh/config，并允许 ssh-agent 签名。",
   "Other session workspaces are permanently blocked.":

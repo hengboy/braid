@@ -126,6 +126,7 @@ impl Actor {
                 thread_id,
                 None,
                 Some(true),
+                None,
                 now,
             )
             .await?;

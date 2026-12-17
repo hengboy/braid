@@ -55,6 +55,7 @@ function scopeFixture(
     workspace_root: "/Users/me/worktree",
     isolation_mode: "strict",
     ssh_agent_access: false,
+    capabilities: [],
     policy_epoch: 2,
     grants: [
       {
@@ -183,18 +184,20 @@ describe("authorized paths", () => {
     ).toBe("blocked");
   });
 
-  it("renders the access scope card with grant toggles, SSH switch and escape hatch", async () => {
+  it("renders the access scope card with grant toggles, capability switches and escape hatch", async () => {
     const user = userEvent.setup();
     const onOpenAuthorizedPaths = vi.fn();
     const onUpdatePathGrantMode = vi.fn();
     const onRevokePathGrant = vi.fn();
     const onSetSshAgentAccess = vi.fn();
+    const onSetCapability = vi.fn();
     const onSetIsolationMode = vi.fn();
     const { rerender } = render(
       <AccessScopeSection
         scope={scopeFixture()}
         onUpdatePathGrantMode={onUpdatePathGrantMode}
         onRevokePathGrant={onRevokePathGrant}
+        onSetCapability={onSetCapability}
         onSetSshAgentAccess={onSetSshAgentAccess}
         onSetIsolationMode={onSetIsolationMode}
         onOpenAuthorizedPaths={onOpenAuthorizedPaths}
@@ -211,6 +214,15 @@ describe("authorized paths", () => {
     expect(screen.getByText("Authorized Paths (2)")).toBeInTheDocument();
     expect(screen.getByText("SSH Agent Access")).toBeInTheDocument();
     expect(screen.getByText("Private keys stay blocked")).toBeInTheDocument();
+    for (const label of [
+      "Terminal Access",
+      "Docker Access",
+      "Browser Access",
+      "Git & GitHub CLI",
+      "Development Caches",
+    ]) {
+      expect(screen.getByText(label)).toBeInTheDocument();
+    }
 
     await user.click(screen.getByRole("button", { name: "Manage" }));
     expect(onOpenAuthorizedPaths).toHaveBeenCalled();
@@ -231,6 +243,9 @@ describe("authorized paths", () => {
 
     await user.click(screen.getByRole("switch", { name: "SSH Agent Access" }));
     expect(onSetSshAgentAccess).toHaveBeenCalledWith(true);
+
+    await user.click(screen.getByRole("switch", { name: "Docker Access" }));
+    expect(onSetCapability).toHaveBeenCalledWith("docker", true);
 
     const escapeButton = screen.getByRole("button", {
       name: /Disable isolation/i,

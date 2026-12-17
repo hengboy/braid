@@ -1433,13 +1433,14 @@ impl Actor {
         thread_id: &str,
         isolation_mode: Option<braid_protocol::domain::SessionIsolationMode>,
         ssh_agent_access: Option<bool>,
+        capabilities: Option<Vec<SessionCapability>>,
         now: i64,
     ) -> Result<Outcome, CoreError> {
-        if isolation_mode.is_none() && ssh_agent_access.is_none() {
+        if isolation_mode.is_none() && ssh_agent_access.is_none() && capabilities.is_none() {
             return Ok(Outcome::rejected_with(
                 thread_id,
                 ErrorCode::ValidationFailed,
-                "thread_isolation_update needs isolation_mode or ssh_agent_access",
+                "thread_isolation_update needs isolation_mode, ssh_agent_access or capabilities",
             ));
         }
         match crate::isolation::set_isolation_state(
@@ -1447,6 +1448,7 @@ impl Actor {
             thread_id,
             isolation_mode,
             ssh_agent_access,
+            capabilities,
             now,
         )
         .await

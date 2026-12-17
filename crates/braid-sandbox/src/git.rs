@@ -2,31 +2,36 @@
 //!
 //! A worktree's `.git` is a file pointing at `<main>/.git/worktrees/<name>`, whose `commondir` file
 //! points back at `<main>/.git`. Git needs both to answer `status`, `diff`, `commit` and merge:
-//! the worktree's own gitdir and the shared object store, refs and logs are read-write, while the
-//! shared `HEAD`, info, shallow metadata, `packed-refs` and config stay read-only. Everything that
-//! could turn a read into code execution or a delayed escape stays closed: `hooks/` is never
-//! readable, `config` and `config.worktree` are never writable, sibling worktree metadata stays
-//! outside the scope and the main repository working tree stays outside every grant.
+//! the worktree's own gitdir, the shared object store, refs and logs and the main checkout are
+//! read-write so a session can merge its branch back into the main checkout, while the shared
+//! `HEAD`, info, shallow metadata, `packed-refs` and config stay read-only. Everything that could
+//! turn a read into code execution or a delayed escape stays closed: `hooks/` is never readable,
+//! `config` and `config.worktree` are never writable and sibling worktree metadata stays outside
+//! the scope.
 //!
 //! When `.git` cannot be parsed the whole layout is unavailable and the main repository is never
 //! opened; the workspace itself keeps working.
 
 use std::path::{Path, PathBuf};
 
-use crate::paths::{RootSet, absolute};
+use crate::paths::{RootSet, absolute, children};
 
 #[derive(Debug, Default)]
 pub(crate) struct GitFacts {
     /// `<main>/.git/worktrees/<name>`: read-write.
     pub(crate) worktree_gitdir: Option<RootSet>,
+    /// The main checkout (`<main>`): read-write so merges and cleanups run in the main checkout.
+    pub(crate) main_checkout: Option<RootSet>,
     /// Shared object store, refs and logs: read-write for commits, branch updates and merges.
     pub(crate) shared_write: Vec<RootSet>,
-    /// Shared `HEAD`, info, `packed-refs` and `shallow`: read-only.
+    /// Shared `HEAD`, info, `packed-refs` and `shallow`, plus config: read-only.
     pub(crate) read_only: Vec<RootSet>,
-    /// Paths that are readable but never writable (`config`, `config.worktree`).
+    /// Paths that are readable but never writable (`config`, `HEAD`, `packed-refs`, info).
     pub(crate) write_protected: Vec<RootSet>,
     /// `hooks/`: never readable, never writable.
     pub(crate) hard_deny: Vec<RootSet>,
+    /// Sibling worktree gitdirs under `<common>/worktrees/`: never readable or writable.
+    pub(crate) sibling_worktrees: Vec<RootSet>,
 }
 
 pub(crate) fn parse(workspace_root: &Path) -> GitFacts {
@@ -54,6 +59,11 @@ pub(crate) fn parse(workspace_root: &Path) -> GitFacts {
 
     let mut facts = GitFacts {
         worktree_gitdir: RootSet::dir(&gitdir),
+        main_checkout: common
+            .file_name()
+            .is_some_and(|name| name == ".git")
+            .then(|| common.parent().and_then(RootSet::dir))
+            .flatten(),
         ..GitFacts::default()
     };
     for path in [
@@ -66,7 +76,8 @@ pub(crate) fn parse(workspace_root: &Path) -> GitFacts {
         }
     }
     if let Some(set) = RootSet::dir(&common.join("info")) {
-        facts.read_only.push(set);
+        facts.read_only.push(set.clone());
+        facts.write_protected.push(set);
     }
     for path in [
         common.join("packed-refs"),
@@ -74,7 +85,8 @@ pub(crate) fn parse(workspace_root: &Path) -> GitFacts {
         common.join("shallow"),
     ] {
         if let Some(set) = RootSet::if_exists(&path, true) {
-            facts.read_only.push(set);
+            facts.read_only.push(set.clone());
+            facts.write_protected.push(set);
         }
     }
     for path in [common.join("config"), common.join("config.worktree")] {
@@ -88,6 +100,17 @@ pub(crate) fn parse(workspace_root: &Path) -> GitFacts {
     for hooks in [common.join("hooks"), gitdir.join("hooks")] {
         if let Some(set) = RootSet::dir(&hooks) {
             facts.hard_deny.push(set);
+        }
+    }
+    // The main checkout is writable now, which also opens `<common>/worktrees`; keep every other
+    // session's gitdir closed while leaving the parent removable for `git worktree remove`.
+    let own_gitdir = std::fs::canonicalize(&gitdir).unwrap_or_else(|_| gitdir.clone());
+    for sibling in children(&common.join("worktrees")) {
+        let canonical = std::fs::canonicalize(&sibling).unwrap_or_else(|_| sibling.clone());
+        if canonical != own_gitdir
+            && let Some(set) = RootSet::dir(&sibling)
+        {
+            facts.sibling_worktrees.push(set);
         }
     }
     facts

@@ -9,11 +9,11 @@ use std::path::{Path, PathBuf};
 
 use braid_protocol::domain::{
     ConfirmedPathGrantInput, PathAccessMode, PathGrantScope, PathGrantSource, PathPreflightResult,
-    QuickPresetDir, SandboxViolationRecord, SessionAccessScope, SessionIsolationMode,
-    SessionPathGrant,
+    QuickPresetDir, SandboxViolationRecord, SessionAccessScope, SessionCapability,
+    SessionIsolationMode, SessionPathGrant,
 };
 use braid_sandbox::{
-    AccessMode, DenyReason, IsolationPolicyInput, PathDecision, PathGrantSpec,
+    AccessMode, DenyReason, IsolationPolicyInput, PathDecision, PathGrantSpec, SandboxCapabilities,
     SessionIsolationPolicy,
 };
 use sqlx::{Row, Sqlite, Transaction};
@@ -24,6 +24,60 @@ use crate::ports::ResolvedAttachment;
 
 /// Directory under the host data directory holding per-session runtime projections.
 pub const SESSION_RUNTIME_DIR: &str = "session-runtime";
+
+/// Canonical display and storage order of every session capability.
+pub const ALL_SESSION_CAPABILITIES: [SessionCapability; 6] = [
+    SessionCapability::SshAgent,
+    SessionCapability::Terminal,
+    SessionCapability::Docker,
+    SessionCapability::Browser,
+    SessionCapability::Git,
+    SessionCapability::DevCaches,
+];
+
+/// Filter unknown values, deduplicate and order a capability list canonically.
+pub fn normalize_capabilities<I>(values: I) -> Vec<SessionCapability>
+where
+    I: IntoIterator<Item = SessionCapability>,
+{
+    let mut present = std::collections::HashSet::new();
+    for value in values {
+        if value != SessionCapability::Unknown {
+            present.insert(value);
+        }
+    }
+    ALL_SESSION_CAPABILITIES
+        .into_iter()
+        .filter(|capability| present.contains(capability))
+        .collect()
+}
+
+/// Decode the persisted capability list, including legacy `ssh_agent_access` rows.
+pub fn decode_capabilities(raw: Option<&str>, legacy_ssh: bool) -> Vec<SessionCapability> {
+    let mut values: Vec<SessionCapability> = raw
+        .and_then(|text| serde_json::from_str::<Vec<SessionCapability>>(text).ok())
+        .unwrap_or_default();
+    if legacy_ssh {
+        values.push(SessionCapability::SshAgent);
+    }
+    normalize_capabilities(values)
+}
+
+fn sandbox_capabilities(capabilities: &[SessionCapability]) -> SandboxCapabilities {
+    SandboxCapabilities {
+        ssh_agent: capabilities.contains(&SessionCapability::SshAgent),
+        terminal: capabilities.contains(&SessionCapability::Terminal),
+        docker: capabilities.contains(&SessionCapability::Docker),
+        browser: capabilities.contains(&SessionCapability::Browser),
+        git: capabilities.contains(&SessionCapability::Git),
+        dev_caches: capabilities.contains(&SessionCapability::DevCaches),
+    }
+}
+
+fn capabilities_json(capabilities: &[SessionCapability]) -> String {
+    serde_json::to_string(&normalize_capabilities(capabilities.iter().copied()))
+        .unwrap_or_else(|_| "[]".to_owned())
+}
 
 /// Newly requested path grant before canonicalization and persistence.
 #[derive(Debug, Clone)]
@@ -77,25 +131,27 @@ pub async fn load_access_scope(
     let workspace_root = workspace_root.ok_or(CoreError::NotFound)?;
 
     let state = sqlx::query(
-        "SELECT isolation_mode, ssh_agent_access, policy_epoch \
+        "SELECT isolation_mode, ssh_agent_access, capabilities_json, policy_epoch \
          FROM proj_session_isolation_state WHERE thread_id = ?",
     )
     .bind(thread_id)
     .fetch_optional(&mut **tx)
     .await?;
-    let (isolation_mode, ssh_agent_access, policy_epoch) = match state {
+    let (isolation_mode, capabilities, policy_epoch) = match state {
         Some(row) => {
             let raw_mode: String = row.try_get("isolation_mode")?;
-            let ssh: i64 = row.try_get("ssh_agent_access")?;
+            let legacy_ssh: i64 = row.try_get("ssh_agent_access")?;
+            let raw_capabilities: String = row.try_get("capabilities_json")?;
             let epoch: i64 = row.try_get("policy_epoch")?;
             (
                 decode_wire_enum::<SessionIsolationMode>(&raw_mode)?,
-                ssh != 0,
+                decode_capabilities(Some(&raw_capabilities), legacy_ssh != 0),
                 epoch.max(0) as u64,
             )
         }
-        None => (SessionIsolationMode::Strict, false, 0),
+        None => (SessionIsolationMode::Strict, Vec::new(), 0),
     };
+    let ssh_agent_access = capabilities.contains(&SessionCapability::SshAgent);
 
     let rows = sqlx::query(
         "SELECT grant_id, canonical_path, is_directory, access_mode, scope, source, \
@@ -135,6 +191,7 @@ pub async fn load_access_scope(
         workspace_root: Some(workspace_root),
         isolation_mode,
         ssh_agent_access,
+        capabilities,
         policy_epoch,
         grants,
     })
@@ -337,32 +394,49 @@ pub async fn revoke_grant(
     load_access_scope(tx, thread_id).await
 }
 
-/// Update the session's isolation mode and/or SSH agent capability.
+/// Update the session's isolation mode and/or authorized capabilities.
+///
+/// `capabilities` replaces the full capability set when supplied; the legacy `ssh_agent_access`
+/// flag then toggles only the SSH agent entry so old clients keep working.
 pub async fn set_isolation_state(
     tx: &mut Transaction<'_, Sqlite>,
     thread_id: &str,
     isolation_mode: Option<SessionIsolationMode>,
     ssh_agent_access: Option<bool>,
+    capabilities: Option<Vec<SessionCapability>>,
     now: i64,
 ) -> Result<SessionAccessScope, CoreError> {
     let current = load_access_scope(tx, thread_id).await?;
     let next_mode = isolation_mode.unwrap_or(current.isolation_mode);
-    let next_ssh = ssh_agent_access.unwrap_or(current.ssh_agent_access);
-    if next_mode == current.isolation_mode && next_ssh == current.ssh_agent_access {
+    let mut next_capabilities = match capabilities {
+        Some(list) => normalize_capabilities(list),
+        None => current.capabilities.clone(),
+    };
+    if let Some(enabled) = ssh_agent_access {
+        let has_ssh = next_capabilities.contains(&SessionCapability::SshAgent);
+        if enabled && !has_ssh {
+            next_capabilities.push(SessionCapability::SshAgent);
+        } else if !enabled && has_ssh {
+            next_capabilities.retain(|capability| *capability != SessionCapability::SshAgent);
+        }
+        next_capabilities = normalize_capabilities(next_capabilities);
+    }
+    let next_ssh = next_capabilities.contains(&SessionCapability::SshAgent);
+    if next_mode == current.isolation_mode && next_capabilities == current.capabilities {
         return Ok(current);
     }
-    let epoch = bump_policy_epoch(tx, thread_id, now).await?;
+    let _epoch = bump_policy_epoch(tx, thread_id, now).await?;
     sqlx::query(
         "UPDATE proj_session_isolation_state SET isolation_mode = ?, ssh_agent_access = ?, \
-         updated_at = ? WHERE thread_id = ?",
+         capabilities_json = ?, updated_at = ? WHERE thread_id = ?",
     )
     .bind(next_mode.as_str())
     .bind(i64::from(next_ssh))
+    .bind(capabilities_json(&next_capabilities))
     .bind(now)
     .bind(thread_id)
     .execute(&mut **tx)
     .await?;
-    let _ = epoch;
     load_access_scope(tx, thread_id).await
 }
 
@@ -469,7 +543,7 @@ pub fn build_session_policy(
             extra_readonly_roots: config.extra_readonly_toolchains.clone(),
             extra_hard_deny: config.extra_hard_deny_paths.clone(),
             grants: grant_specs(scope),
-            ssh_agent_access: scope.ssh_agent_access,
+            capabilities: sandbox_capabilities(&scope.capabilities),
             unrestricted: !config.enabled
                 || scope.isolation_mode == SessionIsolationMode::UnrestrictedOverride,
         }),
@@ -495,7 +569,7 @@ pub fn build_session_policy_with_home(
             extra_readonly_roots: config.extra_readonly_toolchains.clone(),
             extra_hard_deny: config.extra_hard_deny_paths.clone(),
             grants: grant_specs(scope),
-            ssh_agent_access: scope.ssh_agent_access,
+            capabilities: sandbox_capabilities(&scope.capabilities),
             unrestricted: !config.enabled
                 || scope.isolation_mode == SessionIsolationMode::UnrestrictedOverride,
         },
@@ -656,6 +730,7 @@ fn preflight_host_inner(
         workspace_root: None,
         isolation_mode: SessionIsolationMode::Strict,
         ssh_agent_access: false,
+        capabilities: Vec::new(),
         policy_epoch: 0,
         grants: Vec::new(),
     };

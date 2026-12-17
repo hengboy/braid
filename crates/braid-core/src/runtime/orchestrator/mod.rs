@@ -20,12 +20,12 @@ use braid_protocol::domain::{
     BackgroundTaskSummary, CheckpointKind, CheckpointRecord, CheckpointRestoreResult,
     CheckpointUndoResult, ContextCompactionPayload, MergeConflict, PromoteDispatchOutcome,
     PromoteToSteerResult, QueueReorderResult, QuickActionCommand, QuickActionRunResult,
-    QuickActionTrustStatus, RestoreMode, ServerEvent, SubagentCapabilities, SubagentItem,
-    SubagentItemKind, SubagentRun, SubagentStatus, Thread, ThreadStatus, ToolCallMetadata,
-    ToolCallProgress, ToolCallStatus, TrustWarning, Turn, TurnStatus, UserMessage, Workspace,
-    WorkspaceCleanResult, WorkspaceFinishResult, WorkspaceKind, WorkspaceMergeResult,
-    WorkspaceMode, WorkspaceReopenResult, WorkspaceStatus, WorktreeSetupAction,
-    WorktreeSetupPayload, WorktreeSetupStatus,
+    QuickActionTrustStatus, RestoreMode, ServerEvent, SessionCapability, SubagentCapabilities,
+    SubagentItem, SubagentItemKind, SubagentRun, SubagentStatus, Thread, ThreadStatus,
+    ToolCallMetadata, ToolCallProgress, ToolCallStatus, TrustWarning, Turn, TurnStatus,
+    UserMessage, Workspace, WorkspaceCleanResult, WorkspaceFinishResult, WorkspaceKind,
+    WorkspaceMergeResult, WorkspaceMode, WorkspaceReopenResult, WorkspaceStatus,
+    WorktreeSetupAction, WorktreeSetupPayload, WorktreeSetupStatus,
 };
 use braid_protocol::error::ErrorCode;
 use braid_protocol::http::{ErrorBody, PullRequestRecord, TextGenerationSource};
@@ -1888,12 +1888,14 @@ impl Actor {
                 thread_id,
                 isolation_mode,
                 ssh_agent_access,
+                capabilities,
             } => {
                 self.plan_isolation_update(
                     &mut transaction,
                     &thread_id,
                     isolation_mode,
                     ssh_agent_access,
+                    capabilities,
                     now,
                 )
                 .await?

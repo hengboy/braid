@@ -20,6 +20,7 @@ import type {
   ProjectBranchesResponse,
   QuickPresetDir,
   SessionAccessScope,
+  SessionCapability,
   SessionIsolationMode,
   Thread,
   Workspace,
@@ -92,6 +93,7 @@ import {
   type SupportedPermissionMode,
   supportedPermissionModes,
 } from "./permissionModes";
+import { scopeSessionCapabilities } from "./sessionCapabilities";
 import { ScratchProjectIcon } from "./thread-card-meta";
 import {
   hasThreadDrag,
@@ -131,6 +133,8 @@ export type ComposerDraft = {
   }[];
   /** Draft-only SSH agent capability to enable on the created thread. */
   draftSshAgentAccess?: boolean;
+  /** Draft-only host capabilities to enable on the created thread. */
+  draftCapabilities?: SessionCapability[];
 };
 
 /**
@@ -274,6 +278,10 @@ export type ComposerProps = {
     accessMode: PathAccessMode,
   ) => void | Promise<unknown>;
   onRevokePathGrant?: (grantId: string) => void | Promise<unknown>;
+  onSetCapability?: (
+    capability: SessionCapability,
+    enabled: boolean,
+  ) => void | Promise<unknown>;
   onSetSshAgentAccess?: (enabled: boolean) => void | Promise<unknown>;
   onSetIsolationMode?: (mode: SessionIsolationMode) => void | Promise<unknown>;
   /** Host-authoritative check of one pasted or typed path. */
@@ -627,6 +635,7 @@ export function Composer({
   onAddPathGrant,
   onUpdatePathGrantMode,
   onRevokePathGrant,
+  onSetCapability,
   onSetSshAgentAccess,
   onSetIsolationMode,
   onPreflightPath,
@@ -933,6 +942,7 @@ export function Composer({
     workspace_root: null,
     isolation_mode: "strict",
     ssh_agent_access: false,
+    capabilities: [],
     policy_epoch: 0,
     grants: [],
   };
@@ -2839,6 +2849,7 @@ export function Composer({
                     scope={effectiveAccessScope}
                     onUpdatePathGrantMode={onUpdatePathGrantMode}
                     onRevokePathGrant={onRevokePathGrant}
+                    onSetCapability={onSetCapability}
                     onSetSshAgentAccess={onSetSshAgentAccess}
                     onSetIsolationMode={onSetIsolationMode}
                     onOpenAuthorizedPaths={openGrants}
@@ -3153,10 +3164,12 @@ export function Composer({
         quickPresets={quickPresets}
         projects={projects}
         currentProjectId={thread.project_id}
-        sshAgentAccess={accessScope?.ssh_agent_access ?? false}
+        sshAgentAccess={effectiveAccessScope.ssh_agent_access}
+        capabilities={scopeSessionCapabilities(effectiveAccessScope)}
         workspaceRoot={accessScope?.workspace_root ?? null}
         onAddPathGrant={onAddPathGrant}
         onRevokePathGrant={onRevokePathGrant}
+        onSetCapability={onSetCapability}
         onSetSshAgentAccess={onSetSshAgentAccess}
         onPreflightPath={onPreflightPath}
         onPickExternalPath={onPickExternalPath}

@@ -22,6 +22,7 @@ import type {
   RpcId,
   ServerEvent,
   SessionAccessScope,
+  SessionCapability,
   SessionIsolationMode,
   SubagentHistoryResult,
   Thread,
@@ -604,6 +605,7 @@ export class RpcClient {
     threadId: string;
     isolationMode?: SessionIsolationMode | null;
     sshAgentAccess?: boolean | null;
+    capabilities?: SessionCapability[] | null;
   }): Promise<SessionAccessScope> {
     const payload: Record<string, unknown> = { thread_id: params.threadId };
     if (params.isolationMode !== undefined) {
@@ -611,6 +613,9 @@ export class RpcClient {
     }
     if (params.sshAgentAccess !== undefined) {
       payload.ssh_agent_access = params.sshAgentAccess;
+    }
+    if (params.capabilities !== undefined) {
+      payload.capabilities = params.capabilities;
     }
     return this.request<SessionAccessScope>("thread_isolation_update", payload);
   }

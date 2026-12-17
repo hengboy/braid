@@ -10,10 +10,10 @@ use braid_protocol::domain::{
     ApprovalDecision, ApprovalKind, ApprovalRequest, ApprovalStatus, BackgroundTaskKind,
     BackgroundTaskSource, BackgroundTaskStatus, BackgroundTaskSummary, CheckpointKind,
     InteractionMode, MergeConflict, PermissionMode, Project, QuickActionCommand,
-    SandboxViolationRecord, ServerEvent, SessionAccessScope, SessionIsolationMode,
-    SessionPathGrant, SubagentCapabilities, SubagentItem, SubagentItemKind, SubagentRun,
-    SubagentStatus, SubagentSummary, Thread, ThreadStatus, ToolCallProgress, Turn, TurnItem,
-    TurnStatus, TurnUsage, UserMessage, Workspace, WorkspaceKind, WorkspaceStatus,
+    SandboxViolationRecord, ServerEvent, SessionAccessScope, SessionCapability,
+    SessionIsolationMode, SessionPathGrant, SubagentCapabilities, SubagentItem, SubagentItemKind,
+    SubagentRun, SubagentStatus, SubagentSummary, Thread, ThreadStatus, ToolCallProgress, Turn,
+    TurnItem, TurnStatus, TurnUsage, UserMessage, Workspace, WorkspaceKind, WorkspaceStatus,
 };
 use braid_protocol::http::{
     AttachmentInfo, ThreadMatchKind, ThreadSearchResponse, ThreadSearchResult, UsageBucket,
@@ -1704,22 +1704,26 @@ impl Storage {
         let state_rows = self
             .fetch_all_read(
                 sqlx::query(
-                    "SELECT isolation_mode, ssh_agent_access, policy_epoch \
+                    "SELECT isolation_mode, ssh_agent_access, capabilities_json, policy_epoch \
                      FROM proj_session_isolation_state WHERE thread_id = ?",
                 )
                 .bind(thread_id),
             )
             .await?;
-        let (isolation_mode, ssh_agent_access, policy_epoch) = match state_rows.first() {
+        let (isolation_mode, capabilities, policy_epoch) = match state_rows.first() {
             Some(row) => (
                 decode_wire_enum::<SessionIsolationMode>(
                     &row.try_get::<String, _>("isolation_mode")?,
                 )?,
-                row.try_get::<i64, _>("ssh_agent_access")? != 0,
+                crate::isolation::decode_capabilities(
+                    Some(&row.try_get::<String, _>("capabilities_json")?),
+                    row.try_get::<i64, _>("ssh_agent_access")? != 0,
+                ),
                 row.try_get::<i64, _>("policy_epoch")?,
             ),
-            None => (SessionIsolationMode::Strict, false, 0),
+            None => (SessionIsolationMode::Strict, Vec::new(), 0),
         };
+        let ssh_agent_access = capabilities.contains(&SessionCapability::SshAgent);
         let grant_rows = self
             .fetch_all_read(
                 sqlx::query(
@@ -1741,6 +1745,7 @@ impl Storage {
             workspace_root: Some(workspace_root.to_string_lossy().into_owned()),
             isolation_mode,
             ssh_agent_access,
+            capabilities,
             policy_epoch: non_negative_epoch(policy_epoch, "policy epoch")?,
             grants,
         })

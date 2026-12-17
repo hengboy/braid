@@ -17,7 +17,7 @@ const CREDENTIAL_FILES: &[&str] = &[".netrc", ".npmrc"];
 const CREDENTIAL_DIRS: &[&str] = &[".aws", ".gnupg", ".config/gcloud", ".azure", ".kube"];
 
 /// macOS browser profiles under `~/Library/Application Support`.
-const BROWSER_PROFILES: &[&str] = &[
+pub(crate) const BROWSER_PROFILES: &[&str] = &[
     "Google/Chrome",
     "Firefox",
     "Microsoft Edge",
@@ -37,7 +37,12 @@ pub(crate) struct HardDenyInputs<'a> {
     pub(crate) extra: &'a [PathBuf],
     /// Hooks directories parsed out of the worktree git metadata.
     pub(crate) git_hooks: &'a [RootSet],
+    /// Sibling worktree gitdirs parsed out of the shared git metadata.
+    pub(crate) git_siblings: &'a [RootSet],
+    /// Exact parent directory of a managed worktree, writable so the checkout can remove itself.
+    pub(crate) workspace_parent: Option<&'a RootSet>,
     pub(crate) ssh_agent_access: bool,
+    pub(crate) browser_access: bool,
 }
 
 #[derive(Debug)]
@@ -46,6 +51,7 @@ pub(crate) struct HardDeny {
     /// Own provider roots that carve an exception out of another provider's directory.
     provider_exemptions: Vec<RootSet>,
     workspace: Option<RootSet>,
+    workspace_parent: Option<RootSet>,
     worktrees_root: Option<RootSet>,
     loose_root: Option<RootSet>,
     session_runtime_root: Option<RootSet>,
@@ -99,13 +105,15 @@ impl HardDeny {
         for file in CREDENTIAL_FILES {
             record(&mut rules, &home.join(file), true, "credential store");
         }
-        for profile in BROWSER_PROFILES {
-            record(
-                &mut rules,
-                &home.join("Library/Application Support").join(profile),
-                false,
-                "credential store",
-            );
+        if !input.browser_access {
+            for profile in BROWSER_PROFILES {
+                record(
+                    &mut rules,
+                    &home.join("Library/Application Support").join(profile),
+                    false,
+                    "credential store",
+                );
+            }
         }
         record(
             &mut rules,
@@ -216,11 +224,16 @@ impl HardDeny {
             rules.push((set.clone(), "git hooks"));
             push_unique(&mut snapshot, set.clone());
         }
+        for set in input.git_siblings {
+            rules.push((set.clone(), "another session's workspace"));
+            push_unique(&mut snapshot, set.clone());
+        }
 
         Self {
             rules,
             provider_exemptions,
             workspace: input.workspace.cloned(),
+            workspace_parent: input.workspace_parent.cloned(),
             worktrees_root,
             loose_root,
             session_runtime_root,
@@ -247,11 +260,15 @@ impl HardDeny {
             return Some(reason);
         }
         let in_workspace = self.workspace.as_ref().is_some_and(|set| set.matches(path));
+        let managed_parent = self
+            .workspace_parent
+            .as_ref()
+            .is_some_and(|set| set.matches(path));
         for root in [&self.worktrees_root, &self.loose_root]
             .into_iter()
             .flatten()
         {
-            if root.matches(path) && !in_workspace {
+            if root.matches(path) && !in_workspace && !managed_parent {
                 return Some("another session's workspace");
             }
         }
