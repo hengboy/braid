@@ -11,9 +11,16 @@ import type {
   DispatchMode,
   HostDescriptor,
   InteractionMode,
+  PathAccessMode,
+  PathGrantScope,
+  PathGrantSource,
+  PathPreflightResult,
   PermissionMode,
   Project,
   ProjectBranchesResponse,
+  QuickPresetDir,
+  SessionAccessScope,
+  SessionIsolationMode,
   Thread,
   Workspace,
 } from "@braid/protocol-ts";
@@ -27,6 +34,8 @@ import {
   Monitor,
   Paperclip,
   Plus,
+  Shield,
+  ShieldAlert,
   Sparkles,
   Square,
   SquareSlash,
@@ -45,6 +54,7 @@ import { AttachmentChip } from "@/components/agentic/attachment-chip";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import { cn } from "@/lib/utils";
+import { AccessScopeSection } from "./AccessScopeSection";
 import {
   composeExtensionMessage,
   extensionToken,
@@ -53,6 +63,14 @@ import {
   matchSlashTrigger,
   removeExtensionTokens,
 } from "./agentExtensions";
+import {
+  type DetectedPath,
+  detectAbsolutePaths,
+  localPathVerdict,
+  shortenHome,
+  verdictFromPreflight,
+} from "./authorized-paths";
+import { AuthorizedPathsModal } from "./authorized-paths-modal";
 import {
   ComposerInput,
   type ComposerInputCaret,
@@ -95,6 +113,23 @@ export type ComposerDraft = {
   worktree?: boolean;
   /** Local branch the new worktree forks from; only sent with `worktree`. */
   worktreeBaseBranch?: string;
+  /**
+   * Read-only grants the composer confirmed for this submission. Omitted when
+   * the message names no grantable path.
+   */
+  confirmedPathGrants?: {
+    path: string;
+    access_mode: PathAccessMode;
+    scope: PathGrantScope;
+  }[];
+  /** Draft-only RO/RW grants to attach to the created thread before its first message. */
+  draftPathGrants?: {
+    path: string;
+    access_mode: PathAccessMode;
+    source: PathGrantSource;
+  }[];
+  /** Draft-only SSH agent capability to enable on the created thread. */
+  draftSshAgentAccess?: boolean;
 };
 
 /**
@@ -222,6 +257,28 @@ export type ComposerProps = {
   seasonalEffects?: boolean;
   /** Persists the seasonal effect's dismissal from the corner control. */
   onDisableSeasonalEffects?: () => void;
+  /** Effective sandbox grants and capabilities of this thread's session. */
+  accessScope?: SessionAccessScope | null;
+  /** One-click directories the authorized-paths panel offers. */
+  quickPresets?: QuickPresetDir[];
+  /** Asked when the authorized-paths panel opens, so a draft can backfill presets. */
+  onQuickPresetsNeeded?: () => void;
+  onAddPathGrant?: (
+    path: string,
+    accessMode: PathAccessMode,
+    source: PathGrantSource,
+  ) => void | Promise<unknown>;
+  onUpdatePathGrantMode?: (
+    grantId: string,
+    accessMode: PathAccessMode,
+  ) => void | Promise<unknown>;
+  onRevokePathGrant?: (grantId: string) => void | Promise<unknown>;
+  onSetSshAgentAccess?: (enabled: boolean) => void | Promise<unknown>;
+  onSetIsolationMode?: (mode: SessionIsolationMode) => void | Promise<unknown>;
+  /** Host-authoritative check of one pasted or typed path. */
+  onPreflightPath?: (path: string) => Promise<PathPreflightResult>;
+  /** Opens the host's native picker for a custom pre-authorized path. */
+  onPickExternalPath?: (kind: "file" | "directory") => Promise<string | null>;
 };
 
 /** One selectable model of an agent provider in the composer cascade. */
@@ -544,6 +601,16 @@ export function Composer({
   focusOnMount = false,
   seasonalEffects = true,
   onDisableSeasonalEffects,
+  accessScope = null,
+  quickPresets = [],
+  onQuickPresetsNeeded,
+  onAddPathGrant,
+  onUpdatePathGrantMode,
+  onRevokePathGrant,
+  onSetSshAgentAccess,
+  onSetIsolationMode,
+  onPreflightPath,
+  onPickExternalPath,
 }: ComposerProps) {
   const [providerId, setProviderId] = useState(
     (restorePosture ? initialInput?.providerId : undefined) ??
@@ -616,6 +683,24 @@ export function Composer({
     column: "agent" | "model" | "effort";
     nonce: number;
   } | null>(null);
+  // Authorized-paths state: the panel's visibility, the lexical detections of
+  // the current draft, the host's authoritative overrides and the tokens the
+  // operator chose to send as text only.
+  const [grantsOpen, setGrantsOpen] = useState(false);
+  const openGrants = () => {
+    onQuickPresetsNeeded?.();
+    setGrantsOpen(true);
+  };
+  const [detected, setDetected] = useState<DetectedPath[]>([]);
+  const [hostVerdicts, setHostVerdicts] = useState<
+    Record<string, Omit<DetectedPath, "raw">>
+  >({});
+  const [dismissedPaths, setDismissedPaths] = useState<ReadonlySet<string>>(
+    () => new Set(),
+  );
+  const [confirmedPaths, setConfirmedPaths] = useState<ReadonlySet<string>>(
+    () => new Set(),
+  );
   const compact = useCompactViewport();
   // Desktop management path; derived here because the dismissal effects below
   // need it before the render-time host rows are computed.
@@ -698,6 +783,145 @@ export function Composer({
       onCloseHosts?.();
     }
   }, [hideContextBar, hostsOpen, onCloseHosts]);
+
+  // Lexical path detection follows the draft text and the session grants, so a
+  // newly granted directory immediately renders as "already in scope".
+  useEffect(() => {
+    const scopeGrants = accessScope?.grants ?? [];
+    const workspaceRoot = accessScope?.workspace_root ?? null;
+    setDetected(
+      detectAbsolutePaths(text).map((raw) => ({
+        raw,
+        ...localPathVerdict(raw, scopeGrants, workspaceRoot),
+      })),
+    );
+  }, [text, accessScope]);
+
+  const removeConfirmedPath = (raw: string) => {
+    setConfirmedPaths((current) => {
+      if (!current.has(raw)) {
+        return current;
+      }
+      const next = new Set(current);
+      next.delete(raw);
+      return next;
+    });
+  };
+
+  // The host preflight is authoritative; while the debounced answer is in
+  // flight the path stays pending and cannot be confirmed or submitted.
+  useEffect(() => {
+    if (!onPreflightPath) {
+      setHostVerdicts({});
+      return;
+    }
+    if (detected.length === 0) {
+      setHostVerdicts({});
+      return;
+    }
+    let cancelled = false;
+    const timer = window.setTimeout(() => {
+      for (const item of detected) {
+        const raw = item.raw;
+        void onPreflightPath(raw)
+          .then((result) => {
+            if (cancelled) {
+              return;
+            }
+            const verdict = verdictFromPreflight(result, raw);
+            if (verdict.verdict !== "grantable") {
+              setConfirmedPaths((current) => {
+                if (!current.has(raw)) {
+                  return current;
+                }
+                const next = new Set(current);
+                next.delete(raw);
+                return next;
+              });
+            }
+            setHostVerdicts((current) =>
+              current[raw]?.verdict === verdict.verdict &&
+              current[raw]?.canonical === verdict.canonical &&
+              current[raw]?.reason === verdict.reason
+                ? current
+                : { ...current, [raw]: verdict },
+            );
+          })
+          .catch(() => {
+            if (cancelled) {
+              return;
+            }
+            setConfirmedPaths((current) => {
+              if (!current.has(raw)) {
+                return current;
+              }
+              const next = new Set(current);
+              next.delete(raw);
+              return next;
+            });
+            setHostVerdicts((current) => ({
+              ...current,
+              [raw]: {
+                canonical: item.canonical,
+                verdict: "blocked",
+                reason: "Host preflight failed",
+              },
+            }));
+          });
+      }
+    }, 250);
+    return () => {
+      cancelled = true;
+      window.clearTimeout(timer);
+    };
+  }, [detected, onPreflightPath]);
+
+  // A confirmation or dismissal belongs to one raw token; when the detected
+  // tokens change, keep only the ones still present in the draft.
+  useEffect(() => {
+    const raws = new Set(detected.map((item) => item.raw));
+    setConfirmedPaths((current) => {
+      let changed = false;
+      const next = new Set<string>();
+      for (const raw of current) {
+        if (raws.has(raw)) {
+          next.add(raw);
+        } else {
+          changed = true;
+        }
+      }
+      return changed ? next : current;
+    });
+    setDismissedPaths((current) => {
+      let changed = false;
+      const next = new Set<string>();
+      for (const raw of current) {
+        if (raws.has(raw)) {
+          next.add(raw);
+        } else {
+          changed = true;
+        }
+      }
+      return changed ? next : current;
+    });
+  }, [detected]);
+
+  const sessionGrants = accessScope?.grants ?? [];
+  const effectiveAccessScope: SessionAccessScope = accessScope ?? {
+    thread_id: thread.thread_id,
+    workspace_root: null,
+    isolation_mode: "strict",
+    ssh_agent_access: false,
+    policy_epoch: 0,
+    grants: [],
+  };
+  const effectiveDetected = detected.map((item) => ({
+    ...item,
+    ...(hostVerdicts[item.raw] ?? {}),
+  }));
+  const visibleDetected = effectiveDetected.filter(
+    (item) => !dismissedPaths.has(item.raw),
+  );
 
   // Column traversal focuses the first option of the requested column after the
   // state update has rendered that column.
@@ -1232,6 +1456,24 @@ export function Composer({
     if (!message || readOnly) {
       return;
     }
+    // Every confirmed, host-approved grantable path becomes a read-only session
+    // grant; a pending, dismissed, blocked or unconfirmed token never reaches
+    // the host, so typing a path alone can never grant access.
+    const confirmedPathGrants = effectiveDetected
+      .filter((item) => {
+        const host = hostVerdicts[item.raw];
+        return (
+          confirmedPaths.has(item.raw) &&
+          host !== undefined &&
+          host.verdict === "grantable" &&
+          item.verdict === "grantable"
+        );
+      })
+      .map((item) => ({
+        path: item.canonical,
+        access_mode: "read_only" as const,
+        scope: "session" as const,
+      }));
     // A running turn always queues this follow-up behind the active one; the
     // send control itself becomes the stop control while it runs.
     const dispatchMode: DispatchMode = running
@@ -1242,6 +1484,8 @@ export function Composer({
       rewrite("", 0);
       setAttachments([]);
       setSelectedExtensions([]);
+      setDismissedPaths(new Set());
+      setConfirmedPaths(new Set());
       // The accepted submission clears the owner's copy too, even when the
       // composer unmounted while the host acknowledged it.
       onInputChange?.({
@@ -1280,6 +1524,7 @@ export function Composer({
         ...(draftBranchPicker && worktreeOn
           ? { worktree: true, worktreeBaseBranch: selectedBase || undefined }
           : {}),
+        ...(confirmedPathGrants.length > 0 ? { confirmedPathGrants } : {}),
       });
     } catch {
       // A synchronous rejection leaves the draft intact for a retry.
@@ -1565,6 +1810,115 @@ export function Composer({
         enabled={seasonalEffects}
         onDisable={onDisableSeasonalEffects}
       />
+      {visibleDetected.length > 0 ? (
+        <div className="mb-1.5 flex flex-wrap items-center gap-1.5">
+          {visibleDetected.map((item) => {
+            const host = hostVerdicts[item.raw];
+            if (item.verdict === "blocked") {
+              return (
+                <Badge
+                  key={item.raw}
+                  tone="danger"
+                  className="gap-1.5 px-2.5 py-1"
+                >
+                  <span>Blocked by host policy</span>
+                  <code className="font-mono">
+                    {shortenHome(item.canonical)}
+                  </code>
+                  {item.reason ? (
+                    <span className="opacity-90">· {item.reason}</span>
+                  ) : null}
+                </Badge>
+              );
+            }
+            if (item.verdict === "already") {
+              return (
+                <Badge
+                  key={item.raw}
+                  tone="neutral"
+                  className="gap-1.5 px-2.5 py-1"
+                >
+                  <span>Already in scope</span>
+                  <code className="font-mono">
+                    {shortenHome(item.canonical)}
+                  </code>
+                </Badge>
+              );
+            }
+            if (onPreflightPath && !host) {
+              return (
+                <Badge
+                  key={item.raw}
+                  tone="neutral"
+                  className="gap-1.5 px-2.5 py-1"
+                >
+                  <code className="font-mono">
+                    {shortenHome(item.canonical)}
+                  </code>
+                  <span>Checking host policy…</span>
+                </Badge>
+              );
+            }
+            if (confirmedPaths.has(item.raw)) {
+              return (
+                <Badge
+                  key={item.raw}
+                  tone="success"
+                  className="gap-1.5 px-2.5 py-1"
+                >
+                  <span>Read-only access for this session</span>
+                  <code className="font-mono font-medium">
+                    {shortenHome(item.canonical)}
+                  </code>
+                  <button
+                    type="button"
+                    className="ml-1 cursor-pointer underline opacity-80 hover:opacity-100"
+                    onClick={() => {
+                      removeConfirmedPath(item.raw);
+                      setDismissedPaths((current) =>
+                        new Set(current).add(item.raw),
+                      );
+                    }}
+                  >
+                    Dismiss
+                  </button>
+                </Badge>
+              );
+            }
+            return (
+              <Badge
+                key={item.raw}
+                tone="neutral"
+                className="gap-1.5 px-2.5 py-1"
+              >
+                <code className="font-mono">{shortenHome(item.canonical)}</code>
+                <button
+                  type="button"
+                  className="ml-1 cursor-pointer underline opacity-90 hover:opacity-100"
+                  onClick={() =>
+                    setConfirmedPaths((current) =>
+                      new Set(current).add(item.raw),
+                    )
+                  }
+                >
+                  Allow RO
+                </button>
+                <button
+                  type="button"
+                  className="ml-1 cursor-pointer underline opacity-80 hover:opacity-100"
+                  onClick={() =>
+                    setDismissedPaths((current) =>
+                      new Set(current).add(item.raw),
+                    )
+                  }
+                >
+                  Dismiss
+                </button>
+              </Badge>
+            );
+          })}
+        </div>
+      ) : null}
       <form
         className="relative flex w-full flex-col gap-2 rounded-xl border border-border bg-surface-raised/95 px-3 py-2.5 shadow-2xl backdrop-blur"
         onSubmit={(event) => {
@@ -2380,7 +2734,7 @@ export function Composer({
                   htmlFor="composer-attach"
                   className={cn(
                     CONTEXT_BUTTON,
-                    "w-6 justify-center px-0",
+                    "size-7 justify-center px-0",
                     readOnly
                       ? "cursor-not-allowed opacity-45"
                       : "cursor-pointer",
@@ -2416,6 +2770,49 @@ export function Composer({
                 />
               </>
             ) : null}
+            <div className="relative group/access-scope">
+              <button
+                type="button"
+                aria-label="Access Scope"
+                data-testid="composer-access-scope-button"
+                className="inline-flex h-7 min-w-7 cursor-pointer items-center justify-center gap-1 rounded-md px-1 text-muted-foreground transition-colors hover:bg-surface-muted hover:text-foreground focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-focus"
+              >
+                {effectiveAccessScope.isolation_mode ===
+                "unrestricted_override" ? (
+                  <ShieldAlert
+                    aria-hidden="true"
+                    data-icon="shield-alert"
+                    className="size-3.5 shrink-0 text-danger"
+                  />
+                ) : (
+                  <Shield
+                    aria-hidden="true"
+                    data-icon="shield"
+                    className="size-3.5 shrink-0"
+                  />
+                )}
+                {sessionGrants.length > 0 ? (
+                  <span className="font-mono text-[11px] leading-none tabular-nums">
+                    {sessionGrants.length}
+                  </span>
+                ) : null}
+              </button>
+              <div className="invisible pointer-events-none absolute bottom-full left-0 z-30 pb-2 opacity-0 transition-all duration-150 group-hover/access-scope:visible group-hover/access-scope:pointer-events-auto group-hover/access-scope:opacity-100 focus-within:visible focus-within:pointer-events-auto focus-within:opacity-100">
+                <div
+                  data-testid="composer-access-scope-popover"
+                  className="max-h-[70vh] w-80 max-w-[calc(100vw-2rem)] overflow-y-auto rounded-lg border border-border-strong bg-surface-raised p-2.5 text-xs shadow-2xl"
+                >
+                  <AccessScopeSection
+                    scope={effectiveAccessScope}
+                    onUpdatePathGrantMode={onUpdatePathGrantMode}
+                    onRevokePathGrant={onRevokePathGrant}
+                    onSetSshAgentAccess={onSetSshAgentAccess}
+                    onSetIsolationMode={onSetIsolationMode}
+                    onOpenAuthorizedPaths={openGrants}
+                  />
+                </div>
+              </div>
+            </div>
           </div>
 
           <div className="relative" ref={modelMenuRef}>
@@ -2705,6 +3102,21 @@ export function Composer({
           </div>
         </div>
       </form>
+      <AuthorizedPathsModal
+        open={grantsOpen}
+        onOpenChange={setGrantsOpen}
+        grants={sessionGrants}
+        quickPresets={quickPresets}
+        projects={projects}
+        currentProjectId={thread.project_id}
+        sshAgentAccess={accessScope?.ssh_agent_access ?? false}
+        workspaceRoot={accessScope?.workspace_root ?? null}
+        onAddPathGrant={onAddPathGrant}
+        onRevokePathGrant={onRevokePathGrant}
+        onSetSshAgentAccess={onSetSshAgentAccess}
+        onPreflightPath={onPreflightPath}
+        onPickExternalPath={onPickExternalPath}
+      />
     </div>
   );
 }

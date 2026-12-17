@@ -979,14 +979,15 @@ impl ProviderAdapter for ClaudeCliAdapter {
         let program = self.program()?;
         let args = self.turn_args(&ctx);
         // Encode attachments before spawning so an unreadable blob never leaves an orphan child.
-        let content = protocol::user_content(&ctx.user_message.text, &ctx.resolved_attachments)?;
+        let content = protocol::user_content(&ctx.provider_user_text(), &ctx.resolved_attachments)?;
         // Session-scoped variables are merged over the adapter defaults and applied to the child
         // only, so two sessions can hold distinct provider state without touching the host env.
         let mut env = self.env.clone();
         env.extend(ctx.env.iter().cloned());
-        let (process, io) = ManagedProcess::spawn(&program, &args, &ctx.cwd, &env)?;
+        let (process, io) =
+            ManagedProcess::spawn_with(&program, &args, &ctx.cwd, &env, ctx.isolation.as_deref())?;
         let monitor = Arc::new(ActivityMonitor::new());
-        process::spawn_stderr_drain(
+        process::spawn_stderr_drain_with_violations(
             io.stderr,
             "claude",
             Some(StderrAuthProbe {
@@ -994,6 +995,7 @@ impl ProviderAdapter for ClaudeCliAdapter {
                 process: process.clone(),
                 monitor: monitor.clone(),
             }),
+            Some(tx.clone()),
         );
 
         let mut stdin = io.stdin;

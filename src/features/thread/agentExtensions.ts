@@ -22,6 +22,11 @@ export function matchSlashTrigger(
     return null;
   }
   const query = match[2] ?? "";
+  // A path such as `/Users/me/file` or `/private/tmp/x` contains a second
+  // slash; it is a path, never a slash command, so the menu stays closed.
+  if (query.includes("/")) {
+    return null;
+  }
   return { start: before.length - query.length - 1, query };
 }
 

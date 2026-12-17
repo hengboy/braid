@@ -501,6 +501,9 @@ export function useProjectActions(input: {
         provider: draft.provider,
         model: draft.model,
         reasoning_effort: draft.reasoningEffort,
+        ...(draft.confirmedPathGrants && draft.confirmedPathGrants.length > 0
+          ? { confirmed_path_grants: draft.confirmedPathGrants }
+          : {}),
       });
       return Promise.resolve(true);
     }
@@ -563,6 +566,43 @@ export function useProjectActions(input: {
       // project's projection refetches now instead of waiting for the first
       // message to be accepted.
       void refreshProjectProjections(projectId);
+      const rejectedCommand = (result: unknown): boolean => {
+        const record = asRecord(result);
+        return (
+          record?.ok === false ||
+          record?.status === "rejected" ||
+          record?.status === "failed"
+        );
+      };
+      for (const grant of draft.draftPathGrants ?? []) {
+        const added = await runCommand({
+          method: "thread_path_grant_add",
+          thread_id: created.thread_id,
+          path: grant.path,
+          access_mode: grant.access_mode,
+          scope: "session",
+          source: grant.source,
+        });
+        if (rejectedCommand(added)) {
+          setCommandError(
+            failureOf(added) ?? "The path grant could not be added.",
+          );
+          return false;
+        }
+      }
+      if (draft.draftSshAgentAccess) {
+        const updated = await runCommand({
+          method: "thread_isolation_update",
+          thread_id: created.thread_id,
+          ssh_agent_access: true,
+        });
+        if (rejectedCommand(updated)) {
+          setCommandError(
+            failureOf(updated) ?? "SSH agent access could not be enabled.",
+          );
+          return false;
+        }
+      }
       const submitted = await runCommand({
         method: "message_submit",
         thread_id: created.thread_id,
@@ -574,6 +614,9 @@ export function useProjectActions(input: {
         provider: draft.provider,
         model: draft.model,
         reasoning_effort: draft.reasoningEffort,
+        ...(draft.confirmedPathGrants && draft.confirmedPathGrants.length > 0
+          ? { confirmed_path_grants: draft.confirmedPathGrants }
+          : {}),
       });
       if (asRecord(submitted)?.ok === false) {
         setCommandError(

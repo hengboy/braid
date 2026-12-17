@@ -14,6 +14,7 @@ import {
   mkdirSync,
   mkdtempSync,
   readdirSync,
+  realpathSync,
   rmSync,
   statSync,
   writeFileSync,
@@ -183,14 +184,28 @@ export async function freeLoopbackPort() {
   });
 }
 
+/** TOML lines of the isolation section every sandbox host config carries. */
+function isolationConfigLines(presetShare) {
+  return [
+    "[isolation]",
+    "enabled = true",
+    `quick_presets = [{ id = "e2e-preset", label = "E2E Preset", path = ${JSON.stringify(presetShare)} }]`,
+  ];
+}
+
 /** Writes the host configuration that confines this sandbox. */
-function writeHostConfig(home, projectsRoot) {
+function writeHostConfig(
+  home,
+  { allowedRoots, projectsDirectory, presetShare },
+) {
   const dataDir = path.join(home, ".braid");
   mkdirSync(dataDir, { recursive: true });
   const config = [
-    `allowed_project_roots = [${JSON.stringify(home)}, ${JSON.stringify(projectsRoot)}]`,
-    `projects_directory = ${JSON.stringify(projectsRoot)}`,
+    `allowed_project_roots = [${allowedRoots.map((root) => JSON.stringify(root)).join(", ")}]`,
+    `projects_directory = ${JSON.stringify(projectsDirectory)}`,
     "checkpoint_max_file_bytes = 1024",
+    "",
+    ...isolationConfigLines(presetShare),
     "",
   ].join("\n");
   writeFileSync(path.join(dataDir, "config.toml"), config);
@@ -292,7 +307,9 @@ export async function createSandbox({
     .toISOString()
     .replace(/[-:]/g, "")
     .replace(/\..*/, "");
-  const root = mkdtempSync(path.join(tmpdir(), `braid-e2e-run-${stamp}-`));
+  const root = realpathSync(
+    mkdtempSync(path.join(tmpdir(), `braid-e2e-run-${stamp}-`)),
+  );
   const home = path.join(root, "home");
   const projectsRoot = path.join(root, "projects");
   const repoRootPath = path.join(projectsRoot, "e2e-repo");
@@ -302,6 +319,7 @@ export async function createSandbox({
   const controlDir = path.join(root, "control");
   const hostLogDir = logDir ?? path.join(root, "logs");
   const binDir = path.join(root, "bin");
+  const presetShare = path.join(root, "preset-share");
 
   for (const dir of [
     home,
@@ -310,10 +328,19 @@ export async function createSandbox({
     controlDir,
     hostLogDir,
     binDir,
+    presetShare,
   ]) {
     mkdirSync(dir, { recursive: true });
   }
-  writeHostConfig(home, projectsRoot);
+  writeFileSync(
+    path.join(presetShare, "README.txt"),
+    "Preset directory shared by the E2E quick-create sweep.\n",
+  );
+  writeHostConfig(home, {
+    allowedRoots: [home, projectsRoot],
+    projectsDirectory: projectsRoot,
+    presetShare,
+  });
   createE2eRepo(repoRootPath, originRoot);
   createPlainDir(plainRoot);
 
@@ -479,6 +506,7 @@ export async function createSandbox({
     binary: stagedBinary,
     controlDir,
     binDir,
+    presetShare,
     logDir: hostLogDir,
     providers,
     artifacts,
@@ -492,16 +520,11 @@ export async function createSandbox({
     startHost,
     createHome(name = "peer") {
       const peerHome = path.join(root, `home-${name}`);
-      mkdirSync(path.join(peerHome, ".braid"), { recursive: true });
-      writeFileSync(
-        path.join(peerHome, ".braid", "config.toml"),
-        [
-          `allowed_project_roots = [${JSON.stringify(peerHome)}, ${JSON.stringify(projectsRoot)}]`,
-          `projects_directory = ${JSON.stringify(path.join(peerHome, "projects"))}`,
-          "checkpoint_max_file_bytes = 1024",
-          "",
-        ].join("\n"),
-      );
+      writeHostConfig(peerHome, {
+        allowedRoots: [peerHome, projectsRoot],
+        projectsDirectory: path.join(peerHome, "projects"),
+        presetShare,
+      });
       return peerHome;
     },
     git(args, cwd = repoRootPath) {

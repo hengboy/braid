@@ -185,6 +185,7 @@ fn message(
         reasoning_effort: None,
         permission_mode: permission_override,
         interaction_mode: interaction_override,
+        confirmed_path_grants: Vec::new(),
     })
 }
 
@@ -489,6 +490,7 @@ fn decision(outcome: ApprovalOutcome) -> ApprovalDecision {
         answer: None,
         answers: None,
         answers_grouped: None,
+        path_grant_decision: None,
     }
 }
 

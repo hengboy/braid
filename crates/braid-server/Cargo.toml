@@ -11,6 +11,7 @@ braid-adapters.workspace = true
 braid-core.workspace = true
 braid-git.workspace = true
 braid-protocol.workspace = true
+braid-sandbox.workspace = true
 braid-pty.workspace = true
 axum.workspace = true
 futures-util.workspace = true

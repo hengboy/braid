@@ -1286,3 +1286,228 @@ pub(super) async fn apply_prepared_setup_actions(
     push_worktree_setup_card(thread, workspace, setup_actions, now, outcome)?;
     Ok(())
 }
+
+/// Session workspace isolation commands: access scope reads, path grants and isolation switches.
+impl Actor {
+    pub(super) async fn plan_access_scope_get(
+        &self,
+        transaction: &mut Transaction<'_, Sqlite>,
+        thread_id: &str,
+    ) -> Result<Outcome, CoreError> {
+        let scope = crate::isolation::load_access_scope(transaction, thread_id).await?;
+        let mut outcome = Outcome::accepted(thread_id);
+        outcome.data = serde_json::to_value(&scope)?;
+        Ok(outcome)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(super) async fn plan_path_grant_add(
+        &self,
+        transaction: &mut Transaction<'_, Sqlite>,
+        thread_id: &str,
+        path: String,
+        access_mode: braid_protocol::domain::PathAccessMode,
+        scope: braid_protocol::domain::PathGrantScope,
+        source: braid_protocol::domain::PathGrantSource,
+        now: i64,
+    ) -> Result<Outcome, CoreError> {
+        let Some(thread) = load_thread(transaction, thread_id).await? else {
+            return Ok(thread_not_found(thread_id));
+        };
+        let Some(workspace) = load_workspace(transaction, &thread.workspace_id).await? else {
+            return Ok(thread_not_found(thread_id));
+        };
+        let session_runtime_root = self
+            .storage
+            .data_dir()
+            .join(crate::isolation::SESSION_RUNTIME_DIR);
+        let grant = crate::isolation::NewPathGrant {
+            path,
+            is_directory: false,
+            access_mode,
+            scope,
+            source,
+            source_turn_id: None,
+        };
+        match crate::isolation::insert_path_grant(
+            transaction,
+            thread_id,
+            &thread.workspace_id,
+            Path::new(&workspace.worktree_path),
+            &self.isolation,
+            &session_runtime_root,
+            grant,
+            now,
+        )
+        .await
+        {
+            Ok(scope) => {
+                let mut outcome = Outcome::accepted(thread_id);
+                outcome.events.push((
+                    "thread_access_scope_updated",
+                    ServerEvent::ThreadAccessScopeUpdated {
+                        scope: scope.clone(),
+                    },
+                ));
+                outcome.data = serde_json::to_value(&scope)?;
+                Ok(outcome)
+            }
+            Err(CoreError::InvalidInput(message)) => Ok(Outcome::rejected_with(
+                thread_id,
+                ErrorCode::ValidationFailed,
+                message,
+            )),
+            Err(CoreError::NotFound) => Ok(thread_not_found(thread_id)),
+            Err(other) => Err(other),
+        }
+    }
+
+    pub(super) async fn plan_path_grant_update_mode(
+        &self,
+        transaction: &mut Transaction<'_, Sqlite>,
+        thread_id: &str,
+        grant_id: &str,
+        access_mode: braid_protocol::domain::PathAccessMode,
+        now: i64,
+    ) -> Result<Outcome, CoreError> {
+        match crate::isolation::update_grant_mode(
+            transaction,
+            thread_id,
+            grant_id,
+            access_mode,
+            now,
+        )
+        .await
+        {
+            Ok(scope) => {
+                let mut outcome = Outcome::accepted(thread_id);
+                outcome.events.push((
+                    "thread_access_scope_updated",
+                    ServerEvent::ThreadAccessScopeUpdated {
+                        scope: scope.clone(),
+                    },
+                ));
+                outcome.data = serde_json::to_value(&scope)?;
+                Ok(outcome)
+            }
+            Err(CoreError::NotFound) => Ok(Outcome::rejected_with(
+                thread_id,
+                ErrorCode::NotFound,
+                format!("path grant `{grant_id}` does not exist"),
+            )),
+            Err(other) => Err(other),
+        }
+    }
+
+    pub(super) async fn plan_path_grant_revoke(
+        &self,
+        transaction: &mut Transaction<'_, Sqlite>,
+        thread_id: &str,
+        grant_id: &str,
+        now: i64,
+    ) -> Result<Outcome, CoreError> {
+        match crate::isolation::revoke_grant(transaction, thread_id, grant_id, now).await {
+            Ok(scope) => {
+                let mut outcome = Outcome::accepted(thread_id);
+                outcome.events.push((
+                    "thread_access_scope_updated",
+                    ServerEvent::ThreadAccessScopeUpdated {
+                        scope: scope.clone(),
+                    },
+                ));
+                outcome.data = serde_json::to_value(&scope)?;
+                Ok(outcome)
+            }
+            Err(CoreError::NotFound) => Ok(Outcome::rejected_with(
+                thread_id,
+                ErrorCode::NotFound,
+                format!("path grant `{grant_id}` does not exist"),
+            )),
+            Err(other) => Err(other),
+        }
+    }
+
+    pub(super) async fn plan_isolation_update(
+        &self,
+        transaction: &mut Transaction<'_, Sqlite>,
+        thread_id: &str,
+        isolation_mode: Option<braid_protocol::domain::SessionIsolationMode>,
+        ssh_agent_access: Option<bool>,
+        now: i64,
+    ) -> Result<Outcome, CoreError> {
+        if isolation_mode.is_none() && ssh_agent_access.is_none() {
+            return Ok(Outcome::rejected_with(
+                thread_id,
+                ErrorCode::ValidationFailed,
+                "thread_isolation_update needs isolation_mode or ssh_agent_access",
+            ));
+        }
+        match crate::isolation::set_isolation_state(
+            transaction,
+            thread_id,
+            isolation_mode,
+            ssh_agent_access,
+            now,
+        )
+        .await
+        {
+            Ok(scope) => {
+                let mut outcome = Outcome::accepted(thread_id);
+                outcome.events.push((
+                    "thread_access_scope_updated",
+                    ServerEvent::ThreadAccessScopeUpdated {
+                        scope: scope.clone(),
+                    },
+                ));
+                outcome.data = serde_json::to_value(&scope)?;
+                Ok(outcome)
+            }
+            Err(CoreError::NotFound) => Ok(thread_not_found(thread_id)),
+            Err(other) => Err(other),
+        }
+    }
+
+    pub(super) async fn plan_path_preflight_check(
+        &self,
+        transaction: &mut Transaction<'_, Sqlite>,
+        thread_id: &Option<String>,
+        path: &str,
+    ) -> Result<Outcome, CoreError> {
+        let session_runtime_root = self
+            .storage
+            .data_dir()
+            .join(crate::isolation::SESSION_RUNTIME_DIR);
+        let Some(thread_id) = thread_id.as_deref().filter(|id| !id.is_empty()) else {
+            let result =
+                crate::isolation::preflight_host(path, &self.isolation, &session_runtime_root);
+            let mut outcome = Outcome::accepted(String::new());
+            outcome.data = serde_json::to_value(&result)?;
+            return Ok(outcome);
+        };
+        let Some(thread) = load_thread(transaction, thread_id).await? else {
+            return Ok(thread_not_found(thread_id));
+        };
+        let Some(workspace) = load_workspace(transaction, &thread.workspace_id).await? else {
+            return Ok(thread_not_found(thread_id));
+        };
+        let scope = crate::isolation::load_access_scope(transaction, thread_id).await?;
+        let result = crate::isolation::preflight(
+            path,
+            Path::new(&workspace.worktree_path),
+            &scope,
+            &self.isolation,
+            &session_runtime_root,
+        );
+        let mut outcome = Outcome::accepted(thread_id);
+        outcome.data = serde_json::to_value(&result)?;
+        Ok(outcome)
+    }
+
+    pub(super) async fn plan_quick_grant_presets_list(&self) -> Result<Outcome, CoreError> {
+        let home = crate::isolation::home_directory();
+        let presets = crate::isolation::quick_presets(&self.isolation, home.as_deref());
+        let mut outcome = Outcome::accepted(String::new());
+        outcome.data = serde_json::to_value(&presets)?;
+        Ok(outcome)
+    }
+}

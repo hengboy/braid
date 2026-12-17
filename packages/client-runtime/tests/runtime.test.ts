@@ -8,12 +8,16 @@ import type {
   FileSearchResponse,
   HostDescriptor,
   InitProjectRequest,
+  PathPreflightResult,
   Project,
   ProjectDefaultsResponse,
   ProjectIssues,
   ProjectPullRequests,
   ProviderSummary,
+  QuickPresetDir,
+  SandboxViolationRecord,
   ServerEvent,
+  SessionAccessScope,
   SubagentCapabilities,
   SubagentHistoryResult,
   SubagentItem,
@@ -43,6 +47,7 @@ import { parseShortcut, serializeShortcut } from "../src/shortcuts";
 import {
   type BraidStoreApi,
   createBraidStore,
+  MAX_SANDBOX_VIOLATIONS_PER_THREAD,
   OLDER_TURNS_PAGE_SIZE,
   RECENT_THREAD_CACHE_LIMIT,
 } from "../src/store";
@@ -6764,5 +6769,298 @@ describe("diff page walker", () => {
     expect(collected.truncated).toBe(true);
     expect(collected.files.map((file) => file.path)).toEqual(["a.ts"]);
     expect(getDiff).toHaveBeenCalledTimes(2);
+  });
+});
+
+// --- session workspace isolation client surface ---------------------------
+
+function accessScope(
+  threadId: string,
+  overrides: Partial<SessionAccessScope> = {},
+): SessionAccessScope {
+  return {
+    thread_id: threadId,
+    workspace_root: `/repo/${threadId}`,
+    isolation_mode: "strict",
+    ssh_agent_access: false,
+    policy_epoch: 1,
+    grants: [],
+    ...overrides,
+  };
+}
+
+function sandboxViolation(
+  violationId: string,
+  threadId: string,
+  createdAt = 1,
+): SandboxViolationRecord {
+  return {
+    violation_id: violationId,
+    thread_id: threadId,
+    turn_id: `turn-${threadId}`,
+    canonical_path: "/Users/dev/.ssh/id_ed25519",
+    operation: "read",
+    rule_hit: "hard_deny_credential",
+    created_at: createdAt,
+  };
+}
+
+/** Connected client whose echoed command results come from `results`. */
+function isolationClient(results: Record<string, unknown>) {
+  const sockets: FakeWebSocket[] = [];
+  const client = new RpcClient({
+    hostId: "hostA",
+    url: "ws://localhost/ws/rpc",
+    makeSocket: (url, protocols) => {
+      const socket = new FakeWebSocket(url, protocols);
+      socket.reply = (frame) =>
+        socket.deliver({
+          jsonrpc: "2.0",
+          id: frame.id,
+          result:
+            frame.method === "session.hello"
+              ? { host: hostDescriptor("hostA"), session_id: "s1" }
+              : (results[frame.method] ?? null),
+        });
+      sockets.push(socket);
+      queueMicrotask(() => socket.open());
+      return socket;
+    },
+  });
+  const socket = (): FakeWebSocket => {
+    const first = sockets[0];
+    if (!first) throw new Error("socket missing");
+    return first;
+  };
+  return { client, socket };
+}
+
+/** Sends one command through `send` and answers the frame it emitted. */
+async function sendCommand<T>(
+  socket: FakeWebSocket,
+  send: () => Promise<T>,
+): Promise<{ frame: SentFrame; value: T }> {
+  const before = socket.sent.length;
+  const pending = send();
+  const frame = socket.sent[before];
+  if (!frame) throw new Error("command frame was not sent");
+  socket.reply?.(frame);
+  return { frame, value: await pending };
+}
+
+describe("session workspace isolation client surface", () => {
+  it("rpc_client_sends_each_isolation_command_with_its_exact_payload", async () => {
+    const scope = accessScope("t1");
+    const granted = accessScope("t1", { policy_epoch: 2 });
+    const preflight: PathPreflightResult = {
+      requested_path: "/Users/dev/.ssh",
+      canonical_path: "/Users/dev/.ssh",
+      allowed: false,
+      is_directory: true,
+      rule: "hard_deny",
+      reason: "credential",
+    };
+    const presets: QuickPresetDir[] = [
+      { preset_id: "home", label: "Home", path: "/Users/dev", exists: true },
+    ];
+    const { client, socket } = isolationClient({
+      thread_access_scope_get: scope,
+      thread_path_grant_add: granted,
+      thread_path_grant_update_mode: granted,
+      thread_path_grant_revoke: scope,
+      thread_isolation_update: scope,
+      path_preflight_check: preflight,
+      quick_grant_presets_list: presets,
+    });
+    await expect(client.connect()).resolves.toMatchObject({ host_id: "hostA" });
+    const ws = socket();
+
+    const read = await sendCommand(ws, () => client.getThreadAccessScope("t1"));
+    expect(read.frame.method).toBe("thread_access_scope_get");
+    expect(read.frame.params).toEqual({ thread_id: "t1" });
+    expect(read.value).toEqual(scope);
+
+    // No explicit source is attributed to the pre-grant panel.
+    const panel = await sendCommand(ws, () =>
+      client.addThreadPathGrant({
+        threadId: "t1",
+        path: "/Users/dev/.ssh/id_ed25519",
+        accessMode: "read_only",
+        scope: "once",
+      }),
+    );
+    expect(panel.frame.method).toBe("thread_path_grant_add");
+    expect(panel.frame.params).toEqual({
+      thread_id: "t1",
+      path: "/Users/dev/.ssh/id_ed25519",
+      access_mode: "read_only",
+      scope: "once",
+      source: "pre_grant_panel",
+    });
+    expect(panel.value).toEqual(granted);
+
+    const sourced = await sendCommand(ws, () =>
+      client.addThreadPathGrant({
+        threadId: "t1",
+        path: "/repo/shared",
+        accessMode: "read_write",
+        scope: "session",
+        source: "approval_card",
+      }),
+    );
+    expect(sourced.frame.params).toEqual({
+      thread_id: "t1",
+      path: "/repo/shared",
+      access_mode: "read_write",
+      scope: "session",
+      source: "approval_card",
+    });
+
+    const mode = await sendCommand(ws, () =>
+      client.updateThreadPathGrantMode("t1", "grant-1", "read_write"),
+    );
+    expect(mode.frame.method).toBe("thread_path_grant_update_mode");
+    expect(mode.frame.params).toEqual({
+      thread_id: "t1",
+      grant_id: "grant-1",
+      access_mode: "read_write",
+    });
+    expect(mode.value).toEqual(granted);
+
+    const revoked = await sendCommand(ws, () =>
+      client.revokeThreadPathGrant("t1", "grant-1"),
+    );
+    expect(revoked.frame.method).toBe("thread_path_grant_revoke");
+    expect(revoked.frame.params).toEqual({
+      thread_id: "t1",
+      grant_id: "grant-1",
+    });
+    expect(revoked.value).toEqual(scope);
+
+    // Only supplied isolation fields travel; an omitted field stays untouched.
+    const isolation = await sendCommand(ws, () =>
+      client.updateThreadIsolation({ threadId: "t1" }),
+    );
+    expect(isolation.frame.method).toBe("thread_isolation_update");
+    expect(isolation.frame.params).toEqual({ thread_id: "t1" });
+
+    const cleared = await sendCommand(ws, () =>
+      client.updateThreadIsolation({
+        threadId: "t1",
+        isolationMode: null,
+        sshAgentAccess: true,
+      }),
+    );
+    expect(cleared.frame.params).toEqual({
+      thread_id: "t1",
+      isolation_mode: null,
+      ssh_agent_access: true,
+    });
+
+    const probe = await sendCommand(ws, () =>
+      client.preflightPath("t1", "/Users/dev/.ssh"),
+    );
+    expect(probe.frame.method).toBe("path_preflight_check");
+    expect(probe.frame.params).toEqual({
+      thread_id: "t1",
+      path: "/Users/dev/.ssh",
+    });
+    expect(probe.value).toEqual(preflight);
+
+    const home = await sendCommand(ws, () => client.listQuickGrantPresets());
+    expect(home.frame.method).toBe("quick_grant_presets_list");
+    expect(home.frame.params).toEqual({ thread_id: null });
+    expect(home.value).toEqual(presets);
+
+    const scoped = await sendCommand(ws, () =>
+      client.listQuickGrantPresets("t1"),
+    );
+    expect(scoped.frame.params).toEqual({ thread_id: "t1" });
+  });
+
+  it("store_projects_committed_access_scope_and_bounded_violations", () => {
+    const store = createBraidStore();
+    store.applyEvent(
+      "hostA",
+      envelope(1, "thread:t1", {
+        type: "thread_created",
+        thread: thread("t1"),
+      }),
+    );
+    const scope = accessScope("t1", {
+      isolation_mode: "unrestricted_override",
+      ssh_agent_access: true,
+      policy_epoch: 4,
+    });
+    store.applyEvent(
+      "hostA",
+      envelope(2, "thread:t1", { type: "thread_access_scope_updated", scope }),
+    );
+
+    let host = hostState(store);
+    expect(host?.accessScopeByThread.t1).toEqual(scope);
+    // A committed thread-scoped frame advances that thread's watermark.
+    expect(host?.lastSeqByThread.t1).toBe(2);
+
+    const observe = (seq: number, violation: SandboxViolationRecord) =>
+      store.applyEvent(
+        "hostA",
+        envelope(seq, "thread:t1", {
+          type: "sandbox_violation_observed",
+          thread_id: "t1",
+          turn_id: violation.turn_id,
+          violation,
+        }),
+      );
+
+    observe(3, sandboxViolation("v1", "t1"));
+    observe(4, sandboxViolation("v2", "t1"));
+    // A replayed id is dropped instead of appearing twice.
+    observe(5, sandboxViolation("v1", "t1"));
+    host = hostState(store);
+    expect(
+      host?.sandboxViolationsByThread.t1?.map((item) => item.violation_id),
+    ).toEqual(["v1", "v2"]);
+
+    for (let index = 3; index <= 62; index += 1) {
+      observe(5 + index, sandboxViolation(`v${index}`, "t1", index));
+    }
+    host = hostState(store);
+    const kept = host?.sandboxViolationsByThread.t1 ?? [];
+    expect(kept).toHaveLength(MAX_SANDBOX_VIOLATIONS_PER_THREAD);
+    // The newest denials survive; the oldest fall out of the cap.
+    expect(kept[0]?.violation_id).toBe("v13");
+    expect(kept.at(-1)?.violation_id).toBe("v62");
+    expect(host?.lastSeqByThread.t1).toBe(5 + 62);
+    expect(host?.sandboxViolationsByThread.t2).toBeUndefined();
+
+    store.applyEvent(
+      "hostA",
+      envelope(80, "thread:t1", { type: "thread_deleted", thread_id: "t1" }),
+    );
+    host = hostState(store);
+    expect(host?.accessScopeByThread.t1).toBeUndefined();
+    expect(host?.sandboxViolationsByThread.t1).toBeUndefined();
+  });
+
+  it("store_keeps_access_scope_and_quick_presets_isolated_by_host", () => {
+    const store = createBraidStore();
+    store.setHostDescriptor("hostA", hostDescriptor("hostA"));
+    store.setHostDescriptor("hostB", hostDescriptor("hostB"));
+    const scope = accessScope("t1");
+    const presets: QuickPresetDir[] = [
+      { preset_id: "home", label: "Home", path: "/Users/dev", exists: true },
+    ];
+
+    store.setAccessScope("hostA", scope);
+    store.setQuickPresets("hostA", presets);
+
+    expect(hostState(store, "hostA")?.accessScopeByThread.t1).toEqual(scope);
+    expect(hostState(store, "hostA")?.quickPresets).toEqual(presets);
+    expect(hostState(store, "hostB")?.accessScopeByThread).toEqual({});
+    expect(hostState(store, "hostB")?.quickPresets).toEqual([]);
+    // A host that never connected still reads the empty slice.
+    expect(hostState(store, "hostC")?.accessScopeByThread).toEqual({});
+    expect(hostState(store, "hostC")?.quickPresets).toEqual([]);
   });
 });

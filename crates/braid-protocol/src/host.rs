@@ -3,7 +3,7 @@
 use serde::{Deserialize, Serialize};
 use ts_rs::TS;
 
-use crate::domain::PermissionMode;
+use crate::domain::{PermissionMode, SandboxBackendKind};
 
 wire_enum! {
     /// How a client reaches this host.
@@ -143,6 +143,15 @@ pub struct HostCapabilities {
     /// Whether this host projects long-running work as background tasks.
     #[serde(default)]
     pub supports_background_tasks: bool,
+    /// Whether the host enforces a per-session OS filesystem sandbox.
+    #[serde(default)]
+    pub workspace_isolation: bool,
+    /// Whether a session keeps user-managed path grants.
+    #[serde(default)]
+    pub session_path_grants: bool,
+    /// Sandbox backend in force on this host.
+    #[serde(default)]
+    pub sandbox_backend: SandboxBackendKind,
 }
 
 /// A model offered by a provider, with its supported reasoning levels.

@@ -11,7 +11,7 @@ use axum::body::Body;
 use axum::http::{HeaderMap, HeaderValue, header};
 use braid_core::blob_store::BlobStore;
 use braid_core::error::CoreError;
-use futures_util::stream;
+use futures_util::{StreamExt, stream};
 use tokio::io::AsyncReadExt;
 
 /// Size of each chunk read from disk while streaming a download.
@@ -45,7 +45,10 @@ pub(crate) async fn file_body(path: &Path) -> Result<Body, CoreError> {
             }
             Err(error) => Some((Err(error), file)),
         }
-    });
+    })
+    // Compression middleware may poll a body once more after it reports EOF;
+    // a fused stream keeps that trailing poll a no-op instead of panicking.
+    .fuse();
     Ok(Body::from_stream(stream))
 }
 

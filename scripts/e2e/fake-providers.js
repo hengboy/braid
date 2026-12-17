@@ -10,6 +10,7 @@
 
 import {
   chmodSync,
+  copyFileSync,
   existsSync,
   mkdirSync,
   readFileSync,
@@ -100,7 +101,12 @@ export function createFakeProviders({
   logDir,
   live = false,
 }) {
-  const stateFile = path.join(controlDir, "provider-state.json");
+  // Everything a sandboxed provider child reads (state and fixtures) lives
+  // under the shim directory, which the host grants read-only as the
+  // program's directory.
+  const providersDir = path.join(binDir, "fake-providers");
+  mkdirSync(providersDir, { recursive: true });
+  const stateFile = path.join(providersDir, "provider-state.json");
   const ghCallsFile = path.join(logDir, "gh-calls.log");
   const defaultState = {
     codexMode: "fast",
@@ -133,7 +139,7 @@ export function createFakeProviders({
     };
   }
 
-  const codexFixture = path.join(
+  const codexFixtureSource = path.join(
     repoRoot,
     "crates",
     "braid-adapters",
@@ -141,7 +147,7 @@ export function createFakeProviders({
     "fixtures",
     "fake_codex_app_server.mjs",
   );
-  const claudeFixture = path.join(
+  const claudeFixtureSource = path.join(
     repoRoot,
     "crates",
     "braid-adapters",
@@ -150,16 +156,21 @@ export function createFakeProviders({
     "fake_claude_cli.mjs",
   );
   for (const [file, name] of [
-    [codexFixture, "fake_codex_app_server.mjs"],
-    [claudeFixture, "fake_claude_cli.mjs"],
+    [codexFixtureSource, "fake_codex_app_server.mjs"],
+    [claudeFixtureSource, "fake_claude_cli.mjs"],
   ]) {
     if (!existsSync(file)) throw new Error(`Missing ${name} at ${file}`);
   }
 
+  const codexFixture = path.join(providersDir, "fake_codex_app_server.mjs");
+  const claudeFixture = path.join(providersDir, "fake_claude_cli.mjs");
+  copyFileSync(codexFixtureSource, codexFixture);
+  copyFileSync(claudeFixtureSource, claudeFixture);
+
   // A delayed copy of the codex fixture is derived inside the sandbox so the
   // approval card stays visible long enough to interact with. The fixture in
   // the repository is never rewritten.
-  const originalSource = readFileSync(codexFixture, "utf8");
+  const originalSource = readFileSync(codexFixtureSource, "utf8");
   const asyncStart = originalSource.replace(
     "function handleTurnStart(id, params) {",
     "async function handleTurnStart(id, params) {\n  await new Promise((resolve) => setTimeout(resolve, 900));",
@@ -167,16 +178,20 @@ export function createFakeProviders({
   if (asyncStart === originalSource) {
     throw new Error("fake codex fixture no longer exposes handleTurnStart");
   }
-  const delayedFixture = path.join(controlDir, "fake_codex_delayed.mjs");
+  const delayedFixture = path.join(providersDir, "fake_codex_delayed.mjs");
   writeFileSync(delayedFixture, asyncStart);
 
-  const codexWrapper = path.join(binDir, "codex-wrapper.mjs");
-  writeFileSync(
-    codexWrapper,
+  // Extensionless shims are CommonJS, so they require builtins instead of
+  // using ESM imports. The shebang names the concrete Node executable so the
+  // sandbox policy grants that runtime directly, without a PATH lookup through
+  // a symlinked version-manager directory inside the deny-default profile.
+  const nodeShebang = `#!${process.execPath}`;
+  writeExecutable(
+    path.join(binDir, "codex"),
     [
-      "#!/usr/bin/env node",
-      'import { readFileSync } from "node:fs";',
-      'import { spawn } from "node:child_process";',
+      nodeShebang,
+      'const { readFileSync } = require("node:fs");',
+      'const { spawn } = require("node:child_process");',
       `const stateFile = ${JSON.stringify(stateFile)};`,
       `const fastFixture = ${JSON.stringify(codexFixture)};`,
       `const delayedFixture = ${JSON.stringify(delayedFixture)};`,
@@ -216,18 +231,13 @@ export function createFakeProviders({
       "",
     ].join("\n"),
   );
-  writeExecutable(
-    path.join(binDir, "codex"),
-    `#!/bin/sh\nexec node ${JSON.stringify(codexWrapper)} "$@"\n`,
-  );
 
-  const claudeWrapper = path.join(binDir, "claude-wrapper.mjs");
-  writeFileSync(
-    claudeWrapper,
+  writeExecutable(
+    path.join(binDir, "claude"),
     [
-      "#!/usr/bin/env node",
-      'import { readFileSync } from "node:fs";',
-      'import { spawn } from "node:child_process";',
+      nodeShebang,
+      'const { readFileSync } = require("node:fs");',
+      'const { spawn } = require("node:child_process");',
       `const stateFile = ${JSON.stringify(stateFile)};`,
       `const fixture = ${JSON.stringify(claudeFixture)};`,
       "function readState() {",
@@ -256,18 +266,13 @@ export function createFakeProviders({
       "",
     ].join("\n"),
   );
-  writeExecutable(
-    path.join(binDir, "claude"),
-    `#!/bin/sh\nexec node ${JSON.stringify(claudeWrapper)} "$@"\n`,
-  );
 
-  const ghWrapper = path.join(binDir, "gh-wrapper.mjs");
   const payload = ghPayload();
-  writeFileSync(
-    ghWrapper,
+  writeExecutable(
+    path.join(binDir, "gh"),
     [
-      "#!/usr/bin/env node",
-      'import { appendFileSync, readFileSync } from "node:fs";',
+      nodeShebang,
+      'const { appendFileSync, readFileSync } = require("node:fs");',
       `const stateFile = ${JSON.stringify(stateFile)};`,
       `const callsFile = ${JSON.stringify(ghCallsFile)};`,
       `const payload = ${JSON.stringify(payload)};`,
@@ -296,10 +301,6 @@ export function createFakeProviders({
       "process.exit(1);",
       "",
     ].join("\n"),
-  );
-  writeExecutable(
-    path.join(binDir, "gh"),
-    `#!/bin/sh\nexec node ${JSON.stringify(ghWrapper)} "$@"\n`,
   );
 
   const readState = () => {

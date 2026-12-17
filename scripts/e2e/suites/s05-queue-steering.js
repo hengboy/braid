@@ -312,7 +312,10 @@ export default defineSuite({
           "S05-C01-S05",
           "An HTML5 drag moves the last queued item to the front",
           async ({ check }) => {
-            await queueRows(page).nth(2).dragTo(queueRows(page).nth(0));
+            await queueRows(page)
+              .nth(2)
+              .locator('[title="Drag to reorder"]')
+              .dragTo(queueRows(page).nth(0));
             await page.waitForFunction(
               () =>
                 document
@@ -415,6 +418,20 @@ export default defineSuite({
               .filter({ hasText: "queued epsilon" })
               .getByRole("button", { name: "Delete", exact: true })
               .click();
+            const deleteDialog = page.getByRole("dialog", {
+              name: "Delete queued message",
+            });
+            await deleteDialog.waitFor({
+              state: "visible",
+              timeout: DEFAULT_TIMEOUT,
+            });
+            await deleteDialog
+              .getByRole("button", { name: "Delete message", exact: true })
+              .click();
+            await deleteDialog.waitFor({
+              state: "hidden",
+              timeout: DEFAULT_TIMEOUT,
+            });
             await page.waitForFunction(
               () =>
                 document.querySelectorAll(

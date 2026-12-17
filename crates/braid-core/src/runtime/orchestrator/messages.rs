@@ -673,6 +673,29 @@ impl Actor {
         let workspace = load_workspace(transaction, &thread.workspace_id)
             .await?
             .ok_or(CoreError::NotFound)?;
+        // Composer-confirmed path grants are persisted in the same transaction as the turn so the
+        // first dispatched provider already sees an updated policy epoch and sandbox body.
+        let confirmed_grants_applied = if params.confirmed_path_grants.is_empty() {
+            None
+        } else {
+            let session_runtime_root = self
+                .storage
+                .data_dir()
+                .join(crate::isolation::SESSION_RUNTIME_DIR);
+            Some(
+                crate::isolation::apply_confirmed_grants(
+                    transaction,
+                    &thread.thread_id,
+                    &workspace.workspace_id,
+                    std::path::Path::new(&workspace.worktree_path),
+                    &self.isolation,
+                    &session_runtime_root,
+                    &params.confirmed_path_grants,
+                    now,
+                )
+                .await?,
+            )
+        };
         let mut reopened_notices = Vec::new();
         let mut reopened_actions = Vec::new();
         let mut reopen_activity = None;
@@ -711,6 +734,16 @@ impl Actor {
             ));
         }
         let mut outcome = Outcome::accepted(thread.thread_id.clone());
+        if let Some(applied) = &confirmed_grants_applied
+            && applied.applied > 0
+        {
+            outcome.events.push((
+                "thread_access_scope_updated",
+                ServerEvent::ThreadAccessScopeUpdated {
+                    scope: applied.scope.clone(),
+                },
+            ));
+        }
         outcome.notices = reopened_notices;
         outcome.actions = reopened_actions;
         if let Some(activity) = reopen_activity {

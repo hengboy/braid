@@ -13,7 +13,10 @@ import type {
   PullRequestRecord,
   QueueReorderResult,
   QuickActionsResponse,
+  QuickPresetDir,
   RestoreMode,
+  SandboxViolationRecord,
+  SessionAccessScope,
   SubagentHistoryResult,
   SubagentItem,
   SubagentRun,
@@ -192,6 +195,12 @@ export type HostState = {
   actionApprovalsByWorkspace: Record<string, ActionApproval[]>;
   /** Bumped whenever the host reports file changes for a workspace. */
   fileChangesVersionByWorkspace: Record<string, number>;
+  /** Effective filesystem access the host enforces per session, keyed by thread id. */
+  accessScopeByThread: Record<string, SessionAccessScope>;
+  /** One-click directory presets the host offers for path grants. */
+  quickPresets: QuickPresetDir[];
+  /** Denied filesystem operations the sandbox reported, newest last per thread. */
+  sandboxViolationsByThread: Record<string, SandboxViolationRecord[]>;
   /** Turns whose cancel command was sent but not yet confirmed by the host. */
   optimisticCancels?: Record<string, Record<string, true>>;
 };
@@ -299,6 +308,10 @@ export type BraidStoreApi = StoreApi<BraidState> & {
     workspaceId: string,
     value: QuickActionsResponse,
   ): void;
+  /** Replaces one thread's effective filesystem access from a command answer. */
+  setAccessScope(hostId: HostId, scope: SessionAccessScope): void;
+  /** Replaces the host's one-click path grant presets. */
+  setQuickPresets(hostId: HostId, presets: QuickPresetDir[]): void;
   /** Merges non-sensitive layout, drawer and diff preferences. */
   setPreferences(patch: UiPreferences): void;
   setFollowUpBehavior(behavior: FollowUpBehavior): void;
@@ -806,6 +819,9 @@ function emptyHostState(): HostState {
     quickActionsVersionByWorkspace: {},
     actionApprovalsByWorkspace: {},
     fileChangesVersionByWorkspace: {},
+    accessScopeByThread: {},
+    quickPresets: [],
+    sandboxViolationsByThread: {},
   };
 }
 
@@ -945,6 +961,8 @@ function withoutThread(host: HostState, threadId: string): HostState {
     attachmentsByThread: omit(host.attachmentsByThread),
     pullRequestsByThread: omit(host.pullRequestsByThread),
     lastSeqByThread: omit(host.lastSeqByThread),
+    accessScopeByThread: omit(host.accessScopeByThread),
+    sandboxViolationsByThread: omit(host.sandboxViolationsByThread),
   };
 }
 
@@ -1634,6 +1652,49 @@ function bumpVersion(
   key: string,
 ): Record<string, number> {
   return { ...versions, [key]: (versions[key] ?? 0) + 1 };
+}
+
+/** Newest violations kept per thread; older denials fall out of the slice. */
+export const MAX_SANDBOX_VIOLATIONS_PER_THREAD = 50;
+
+/** Stores the scope the host just committed for one thread. */
+function withAccessScope(
+  host: HostState,
+  scope: SessionAccessScope,
+): HostState {
+  return {
+    ...host,
+    accessScopeByThread: {
+      ...host.accessScopeByThread,
+      [scope.thread_id]: scope,
+    },
+  };
+}
+
+/**
+ * Appends one observed violation, newest last, deduping by id and keeping only
+ * the newest {@link MAX_SANDBOX_VIOLATIONS_PER_THREAD} entries per thread.
+ */
+function withSandboxViolation(
+  host: HostState,
+  threadId: string,
+  violation: SandboxViolationRecord,
+): HostState {
+  const existing = host.sandboxViolationsByThread[threadId] ?? [];
+  if (existing.some((item) => item.violation_id === violation.violation_id)) {
+    return host;
+  }
+  const appended = [...existing, violation];
+  return {
+    ...host,
+    sandboxViolationsByThread: {
+      ...host.sandboxViolationsByThread,
+      [threadId]:
+        appended.length > MAX_SANDBOX_VIOLATIONS_PER_THREAD
+          ? appended.slice(-MAX_SANDBOX_VIOLATIONS_PER_THREAD)
+          : appended,
+    },
+  };
 }
 
 function groupActionApprovals(
@@ -2425,6 +2486,10 @@ function reduceEvent(
           event.workspace_id,
         ),
       };
+    case "thread_access_scope_updated":
+      return withAccessScope(applied, event.scope);
+    case "sandbox_violation_observed":
+      return withSandboxViolation(applied, event.thread_id, event.violation);
     default:
       return applied;
   }
@@ -3158,6 +3223,12 @@ export function createBraidStore(): BraidStoreApi {
           [workspaceId]: value.pending_approvals,
         },
       }));
+    },
+    setAccessScope(hostId, scope) {
+      updateHost(hostId, (host) => withAccessScope(host, scope));
+    },
+    setQuickPresets(hostId, presets) {
+      updateHost(hostId, (host) => ({ ...host, quickPresets: presets }));
     },
     setPreferences(patch) {
       const current = store.getState().preferences;

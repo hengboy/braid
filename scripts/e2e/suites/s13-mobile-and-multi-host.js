@@ -292,9 +292,15 @@ function installDesktopBridge({ endpoint }) {
 
 /** Opens the workbench as the desktop shell: bridge first, then navigation. */
 async function openDesktopWorkbench(ctx, local, pageErrors) {
+  // The real desktop shell runs under the Tauri CSP (connect-src permits
+  // ws:/wss:), while this emulated desktop page is served by the headless web
+  // host whose strict CSP lists only peers registered at document response
+  // time. Bypass CSP enforcement for this desktop-emulation context only; the
+  // production web CSP stays untouched.
   const page = await ctx.newPage({
     viewport: DESKTOP_VIEWPORT,
     authenticated: false,
+    bypassCSP: true,
   });
   page.on("pageerror", (error) => {
     pageErrors.push(String(error?.message ?? error));

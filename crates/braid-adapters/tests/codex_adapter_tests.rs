@@ -111,6 +111,7 @@ fn ctx(dir: &Path, session: Option<&str>) -> TurnContext {
         env: vec![],
         resolved_attachments: vec![],
         session_instructions: None,
+        isolation: None,
     }
 }
 
@@ -427,12 +428,16 @@ async fn start_turn_streams_text_and_propagates_effort() {
     );
     let wire = params.to_string();
     assert!(
-        wire.contains("\"untrusted\""),
-        "supervised mode must require approval for every command: {params}"
+        wire.contains("\"on-request\""),
+        "supervised mode asks the provider for on-request approvals: {params}"
     );
     assert!(
-        !wire.contains("on-request") && !wire.contains("\"never\""),
+        !wire.contains("\"never\""),
         "supervised mode must not allow commands without approval: {params}"
+    );
+    assert!(
+        wire.contains("\"read-only\""),
+        "supervised mode keeps a read-only provider sandbox: {params}"
     );
 }
 
@@ -2268,15 +2273,15 @@ fn ac023_codex_capabilities_report_child_events_and_existing_session_fork() {
 #[tokio::test]
 async fn normal_interaction_permission_modes_map_to_codex_policy_and_sandbox() {
     let cases = [
-        (PermissionMode::Supervised, "untrusted", "read-only"),
+        (PermissionMode::Supervised, "on-request", "read-only"),
         (
             PermissionMode::AutoAcceptEdits,
-            "untrusted",
+            "on-request",
             "workspace-write",
         ),
         (PermissionMode::Auto, "on-request", "workspace-write"),
         (PermissionMode::FullAccess, "never", "danger-full-access"),
-        (PermissionMode::Unknown, "untrusted", "read-only"),
+        (PermissionMode::Unknown, "on-request", "read-only"),
     ];
     for (index, (mode, approval_policy, sandbox)) in cases.into_iter().enumerate() {
         let dir = temp_dir(&format!("mode-{index}"));

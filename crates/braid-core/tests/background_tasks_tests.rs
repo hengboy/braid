@@ -153,6 +153,7 @@ impl Rig {
                     reasoning_effort: None,
                     permission_mode: None,
                     interaction_mode: None,
+                    confirmed_path_grants: Vec::new(),
                 }),
             ))
             .await

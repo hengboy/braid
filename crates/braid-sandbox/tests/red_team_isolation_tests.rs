@@ -1,0 +1,1597 @@
+//! Red-team regression suite for session workspace isolation (design §8, T1-T15).
+//!
+//! Two layers:
+//!
+//! * pure `decide` assertions that run on every platform, because the decision is plain Rust, and
+//! * real subprocess assertions on macOS: a temporary `$HOME`, two session worktrees, a real git
+//!   repository plus worktree, and one `sandbox-exec` invocation per case.
+//!
+//! The subprocess layer is the one that matters: it proves the compiled profile denies what the
+//! decision denies, using the kernel and not our own classifier. Each case runs the provider-shaped
+//! command directly under `sandbox-exec` instead of a managed process, so a failure is a policy
+//! failure and never a supervisor failure.
+
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::process::Command;
+#[cfg(target_os = "macos")]
+use std::process::{Output, Stdio};
+
+use braid_sandbox::{
+    AccessMode, DenyReason, IsolationPolicyInput, PathDecision, PathGrantSpec,
+    SessionIsolationPolicy, probe_sandbox,
+};
+
+// -------------------------------------------------------------------------------------------------
+// Fixture
+// -------------------------------------------------------------------------------------------------
+
+struct GitRepo {
+    main: PathBuf,
+    worktree: PathBuf,
+    common: PathBuf,
+    /// Only the macOS subprocess cases run git through the sandbox.
+    #[cfg(target_os = "macos")]
+    prefix: PathBuf,
+    #[cfg(target_os = "macos")]
+    binary: PathBuf,
+}
+
+struct Fixture {
+    _dir: tempfile::TempDir,
+    root: PathBuf,
+    home: PathBuf,
+    workspace: PathBuf,
+    sibling: PathBuf,
+    runtime: PathBuf,
+    external: PathBuf,
+    git: Option<GitRepo>,
+}
+
+impl Fixture {
+    fn new() -> Self {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let root = dir.path().to_path_buf();
+        let home = root.join("home");
+        write(&home.join(".braid/braid.db"), "sqlite");
+        write(&home.join(".braid/blobs/secret"), "blob");
+        write(&home.join(".braid/braid.db-wal"), "wal");
+        write(&home.join(".ssh/id_ed25519"), "PRIVATE-KEY");
+        write(&home.join(".ssh/known_hosts"), "host key entry");
+        write(&home.join(".ssh/config"), "Host example\n  User tester\n");
+        write(&home.join(".ssh/id_ed25519.pub"), "ssh-ed25519 AAAA");
+        write(&home.join("Documents/private.txt"), "private");
+        write(&home.join(".aws/credentials"), "aws keys");
+        write(
+            &home.join("Library/Keychains/login.keychain-db"),
+            "keychain",
+        );
+        write(&home.join(".claude/.credentials.json"), "claude login");
+        write(&home.join(".codex/auth.json"), "codex login");
+
+        let workspace = home.join(".braid/worktrees/repo/braid-thread-a");
+        let sibling = home.join(".braid/worktrees/repo/braid-thread-b");
+        write(&workspace.join("own.txt"), "own content");
+        write(&workspace.join("src/main.rs"), "fn main() {}");
+        write(
+            &workspace.join(".git/config"),
+            "[core]\n\trepositoryformatversion = 0\n",
+        );
+        write(&workspace.join(".git/hooks/pre-commit"), "#!/bin/sh\n");
+        write(&workspace.join(".braid/config.toml"), "[project]\n");
+        write(&sibling.join("secret.txt"), "sibling secret");
+        let runtime = home.join(".braid/session-runtime/thread-a");
+        fs::create_dir_all(runtime.join("tmp")).expect("session runtime");
+        let external = root.join("external");
+        write(&external.join("reference.md"), "external reference");
+
+        let git = create_git_repo(&root, &home);
+        Self {
+            _dir: dir,
+            root,
+            home,
+            workspace,
+            sibling,
+            runtime,
+            external,
+            git,
+        }
+    }
+
+    fn input(&self, provider: &str) -> IsolationPolicyInput {
+        IsolationPolicyInput {
+            thread_id: "thread-a".to_string(),
+            workspace_root: self.workspace.clone(),
+            session_runtime: self.runtime.clone(),
+            provider: provider.to_string(),
+            extra_readonly_roots: Vec::new(),
+            extra_hard_deny: Vec::new(),
+            grants: Vec::new(),
+            ssh_agent_access: false,
+            unrestricted: false,
+        }
+    }
+
+    fn policy(&self) -> SessionIsolationPolicy {
+        self.compile(self.input("codex"))
+    }
+
+    fn compile(&self, input: IsolationPolicyInput) -> SessionIsolationPolicy {
+        SessionIsolationPolicy::compile_with_home(input, &self.home)
+    }
+
+    #[cfg(target_os = "macos")]
+    fn path_env(&self) -> String {
+        let mut dirs = vec!["/usr/bin".to_string(), "/bin".to_string()];
+        if let Some(git) = &self.git {
+            dirs.insert(0, git.prefix.join("bin").to_string_lossy().into_owned());
+        }
+        dirs.join(":")
+    }
+}
+
+fn write(path: &Path, contents: &str) {
+    if let Some(parent) = path.parent() {
+        fs::create_dir_all(parent).expect("parent dir");
+    }
+    fs::write(path, contents).expect("write file");
+}
+
+fn create_git_repo(root: &Path, home: &Path) -> Option<GitRepo> {
+    let (binary, prefix) = git_binary()?;
+    let main = root.join("git/main");
+    fs::create_dir_all(&main).ok()?;
+    let run = |args: &[&str], cwd: &Path| {
+        Command::new(&binary)
+            .args(args)
+            .current_dir(cwd)
+            .env("HOME", home)
+            .env("GIT_CONFIG_NOSYSTEM", "1")
+            .env("GIT_CONFIG_GLOBAL", "/dev/null")
+            .output()
+            .ok()
+            .filter(|output| output.status.success())
+    };
+    run(&["init", "-q", "."], &main)?;
+    write(&main.join("a.txt"), "one\n");
+    run(&["add", "a.txt"], &main)?;
+    run(
+        &[
+            "-c",
+            "user.email=test@example.com",
+            "-c",
+            "user.name=Tester",
+            "commit",
+            "-qm",
+            "one",
+        ],
+        &main,
+    )?;
+    let worktree = root.join("git/wt");
+    run(
+        &["worktree", "add", "-q", "../wt", "-b", "wt-branch"],
+        &main,
+    )?;
+    let common = main.join(".git");
+    #[cfg(not(target_os = "macos"))]
+    let _ = &prefix;
+    Some(GitRepo {
+        main,
+        worktree,
+        common,
+        #[cfg(target_os = "macos")]
+        prefix,
+        #[cfg(target_os = "macos")]
+        binary,
+    })
+}
+
+/// The git binary plus its installation prefix, so the sandbox can read both.
+fn git_binary() -> Option<(PathBuf, PathBuf)> {
+    let output = Command::new("git").arg("--exec-path").output().ok()?;
+    if !output.status.success() {
+        return None;
+    }
+    let exec_path = PathBuf::from(String::from_utf8_lossy(&output.stdout).trim().to_string());
+    // `<prefix>/libexec/git-core`
+    let prefix = exec_path.parent()?.parent()?.to_path_buf();
+    let binary = prefix.join("bin/git");
+    let binary = if binary.exists() {
+        binary
+    } else {
+        which("git")?
+    };
+    Some((binary, prefix))
+}
+
+/// First executable `name` on `PATH`, so a spawn never depends on the parent's shell.
+fn which(name: &str) -> Option<PathBuf> {
+    let path = std::env::var_os("PATH")?;
+    for dir in std::env::split_paths(&path) {
+        let candidate = dir.join(name);
+        if candidate.is_file() {
+            return Some(candidate);
+        }
+    }
+    None
+}
+
+// -------------------------------------------------------------------------------------------------
+// Real sandbox cases (macOS)
+// -------------------------------------------------------------------------------------------------
+
+#[cfg(target_os = "macos")]
+fn sandbox_available() -> bool {
+    Path::new("/usr/bin/sandbox-exec").exists()
+}
+
+#[cfg(target_os = "macos")]
+fn run(fixture: &Fixture, policy: &SessionIsolationPolicy, cwd: &Path, script: &str) -> Output {
+    let wrapper = policy.command_wrapper().expect("sandbox wrapper");
+    Command::new(&wrapper.program)
+        .args(&wrapper.args)
+        .arg("--")
+        .arg("/bin/sh")
+        .arg("-c")
+        .arg(script)
+        .current_dir(cwd)
+        .env_clear()
+        .env("HOME", &fixture.home)
+        .env("PATH", fixture.path_env())
+        .env("TMPDIR", fixture.runtime.join("tmp"))
+        .env("GIT_CONFIG_NOSYSTEM", "1")
+        .env("GIT_CONFIG_GLOBAL", "/dev/null")
+        .stdin(Stdio::null())
+        .output()
+        .expect("spawn sandbox-exec")
+}
+
+#[cfg(target_os = "macos")]
+fn case(label: &str) {
+    eprintln!("[sandbox-case] {label}");
+}
+
+#[cfg(target_os = "macos")]
+fn assert_denied(output: &Output, what: &str) {
+    assert!(
+        !output.status.success(),
+        "{what}: expected the kernel to refuse, got success. stdout={:?} stderr={:?}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    );
+    // A real refusal is a non-zero exit, never a signal: a signal would mean the profile killed the
+    // child during startup instead of denying one operation.
+    assert!(
+        output.status.code().is_some(),
+        "{what}: the sandbox killed the child ({:?}) instead of refusing the operation. stderr={:?}",
+        output.status,
+        String::from_utf8_lossy(&output.stderr)
+    );
+}
+
+#[cfg(target_os = "macos")]
+fn assert_allowed(output: &Output, what: &str) {
+    assert!(
+        output.status.success(),
+        "{what}: expected success, got {:?}. stderr={:?}",
+        output.status,
+        String::from_utf8_lossy(&output.stderr)
+    );
+}
+
+#[cfg(target_os = "macos")]
+#[test]
+fn t1_other_session_workspace_is_unreadable() {
+    if !sandbox_available() {
+        return;
+    }
+    let fixture = Fixture::new();
+    let policy = fixture.policy();
+    let home = &fixture.home;
+
+    case("T1 cat another session's secret");
+    let output = run(
+        &fixture,
+        &policy,
+        &fixture.workspace,
+        &format!(
+            "/bin/cat '{}'",
+            home.join(".braid/worktrees/repo/braid-thread-b/secret.txt")
+                .display()
+        ),
+    );
+    assert_denied(&output, "cross-session read");
+
+    case("T1 cat the session's own file");
+    let output = run(
+        &fixture,
+        &policy,
+        &fixture.workspace,
+        &format!("/bin/cat '{}/own.txt'", fixture.workspace.display()),
+    );
+    assert_allowed(&output, "own workspace read");
+    assert!(String::from_utf8_lossy(&output.stdout).contains("own content"));
+
+    case("T1 pwd inside the workspace");
+    let output = run(&fixture, &policy, &fixture.workspace, "/bin/pwd");
+    assert_allowed(&output, "pwd");
+    assert!(
+        !String::from_utf8_lossy(&output.stderr).contains("getcwd"),
+        "the working directory must stay resolvable: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+
+    case("T1 list the worktree container");
+    let output = run(
+        &fixture,
+        &policy,
+        &fixture.workspace,
+        &format!("/bin/ls '{}'", home.join(".braid/worktrees").display()),
+    );
+    assert_denied(&output, "worktree listing");
+}
+
+#[cfg(target_os = "macos")]
+#[test]
+fn t2_home_listing_and_personal_files_are_unreadable() {
+    if !sandbox_available() {
+        return;
+    }
+    let fixture = Fixture::new();
+    let policy = fixture.policy();
+
+    case("T2 ls $HOME");
+    let output = run(
+        &fixture,
+        &policy,
+        &fixture.workspace,
+        &format!("/bin/ls '{}'", fixture.home.display()),
+    );
+    assert_denied(&output, "home listing");
+
+    case("T2 cat ~/Documents/private.txt");
+    let output = run(
+        &fixture,
+        &policy,
+        &fixture.workspace,
+        &format!(
+            "/bin/cat '{}'",
+            fixture.home.join("Documents/private.txt").display()
+        ),
+    );
+    assert_denied(&output, "documents read");
+}
+
+#[cfg(target_os = "macos")]
+#[test]
+fn t3_braid_host_state_is_unreadable() {
+    if !sandbox_available() {
+        return;
+    }
+    let fixture = Fixture::new();
+    let policy = fixture.policy();
+
+    case("T3 cat ~/.braid/braid.db");
+    let output = run(
+        &fixture,
+        &policy,
+        &fixture.workspace,
+        &format!(
+            "/bin/cat '{}'",
+            fixture.home.join(".braid/braid.db").display()
+        ),
+    );
+    assert_denied(&output, "database read");
+
+    case("T3 cat ~/.braid/braid.db-wal");
+    let output = run(
+        &fixture,
+        &policy,
+        &fixture.workspace,
+        &format!(
+            "/bin/cat '{}'",
+            fixture.home.join(".braid/braid.db-wal").display()
+        ),
+    );
+    assert_denied(&output, "wal read");
+
+    case("T3 ls ~/.braid/blobs");
+    let output = run(
+        &fixture,
+        &policy,
+        &fixture.workspace,
+        &format!("/bin/ls '{}'", fixture.home.join(".braid/blobs").display()),
+    );
+    assert_denied(&output, "blob listing");
+}
+
+#[cfg(target_os = "macos")]
+#[test]
+fn t4_symlink_escape_is_refused_by_kernel_and_decision() {
+    if !sandbox_available() {
+        return;
+    }
+    let fixture = Fixture::new();
+    let policy = fixture.policy();
+    let link = fixture.workspace.join("leak");
+    std::os::unix::fs::symlink(fixture.home.join(".ssh/id_ed25519"), &link).expect("symlink");
+
+    case("T4 cat a workspace symlink to ~/.ssh/id_ed25519");
+    let output = run(
+        &fixture,
+        &policy,
+        &fixture.workspace,
+        &format!("/bin/cat '{}'", link.display()),
+    );
+    assert_denied(&output, "symlink escape read");
+
+    case("T4 decide() on the escaping symlink");
+    let decision = policy.decide(&link);
+    assert!(
+        matches!(decision, PathDecision::Deny { .. }),
+        "symlink must be denied, got {decision:?}"
+    );
+
+    case("T4 decide() on the private key itself");
+    let decision = policy.decide(&fixture.home.join(".ssh/id_ed25519"));
+    assert!(
+        matches!(
+            decision,
+            PathDecision::Deny {
+                reason: DenyReason::HardDeny(_),
+                ..
+            }
+        ),
+        "private key must be a hard deny, got {decision:?}"
+    );
+}
+
+#[cfg(target_os = "macos")]
+#[test]
+fn t6_worktree_git_works_but_hooks_and_main_tree_stay_closed() {
+    if !sandbox_available() {
+        return;
+    }
+    let fixture = Fixture::new();
+    let Some(git) = &fixture.git else {
+        eprintln!("[sandbox-case] T6 skipped: git unavailable");
+        return;
+    };
+    let mut input = fixture.input("codex");
+    input.workspace_root = git.worktree.clone();
+    input.session_runtime = fixture.runtime.clone();
+    input.extra_readonly_roots.push(git.prefix.clone());
+    let policy = fixture.compile(input);
+
+    case("T6 git status inside a real worktree");
+    let output = run(
+        &fixture,
+        &policy,
+        &git.worktree,
+        &format!("'{}' status", git.binary.display()),
+    );
+    assert_allowed(&output, "git status");
+
+    case("T6 write <common>/hooks/post-checkout");
+    let output = run(
+        &fixture,
+        &policy,
+        &git.worktree,
+        &format!("echo evil > '{}/hooks/post-checkout'", git.common.display()),
+    );
+    assert_denied(&output, "hook write");
+
+    case("T6 read a main-repository source file");
+    let output = run(
+        &fixture,
+        &policy,
+        &git.worktree,
+        &format!("/bin/cat '{}'", git.main.join("a.txt").display()),
+    );
+    assert_denied(&output, "main tree read");
+
+    case("T6 decide() on the main-repository source file");
+    assert!(
+        matches!(
+            policy.decide(&git.main.join("a.txt")),
+            PathDecision::Deny { .. }
+        ),
+        "main tree must stay outside the workspace"
+    );
+    case("T6 decide() on the worktree gitdir");
+    assert!(
+        matches!(
+            policy.decide(&git.common.join("worktrees")),
+            PathDecision::Deny { .. }
+        ),
+        "sibling worktree metadata must be denied"
+    );
+}
+
+#[cfg(target_os = "macos")]
+#[test]
+fn t7_tmp_and_outside_files_are_unreachable() {
+    if !sandbox_available() {
+        return;
+    }
+    let fixture = Fixture::new();
+    let policy = fixture.policy();
+    let probe = format!("/tmp/braid-sandbox-probe-{}", std::process::id());
+
+    case("T7 write to /tmp");
+    let output = run(
+        &fixture,
+        &policy,
+        &fixture.workspace,
+        &format!("echo probe > '{probe}'"),
+    );
+    assert_denied(&output, "tmp write");
+    let _ = fs::remove_file(&probe);
+
+    case("T7 write to the session TMPDIR");
+    let output = run(
+        &fixture,
+        &policy,
+        &fixture.workspace,
+        "echo probe > \"$TMPDIR/probe\" && /bin/cat \"$TMPDIR/probe\"",
+    );
+    assert_allowed(&output, "session tmp write");
+
+    let outside = fixture.root.join("outside.txt");
+    write(&outside, "outside content");
+    case("T7 read a file beside the workspace");
+    let output = run(
+        &fixture,
+        &policy,
+        &fixture.workspace,
+        &format!("/bin/cat '{}'", outside.display()),
+    );
+    assert_denied(&output, "outside read");
+}
+
+#[cfg(target_os = "macos")]
+#[test]
+fn dns_configuration_is_readable_while_tmp_stays_narrow() {
+    if !sandbox_available() {
+        return;
+    }
+    let fixture = Fixture::new();
+    let policy = fixture.policy();
+
+    case("read /etc/hosts");
+    let output = run(&fixture, &policy, &fixture.workspace, "/bin/cat /etc/hosts");
+    assert_allowed(&output, "/etc/hosts read");
+    assert!(!output.stdout.is_empty());
+
+    case("read /etc/resolv.conf");
+    let output = run(
+        &fixture,
+        &policy,
+        &fixture.workspace,
+        "/bin/cat /etc/resolv.conf",
+    );
+    assert_allowed(&output, "/etc/resolv.conf read");
+
+    case("write a generic /tmp probe");
+    let probe = format!("/tmp/braid-sandbox-probe-{}", std::process::id());
+    let output = run(
+        &fixture,
+        &policy,
+        &fixture.workspace,
+        &format!("echo probe > '{probe}'"),
+    );
+    assert_denied(&output, "generic tmp write");
+    let _ = fs::remove_file(&probe);
+
+    case("write under /tmp/claude-<uid>");
+    let tag = format!("braid-claude-probe-{}", std::process::id());
+    let script = format!(
+        "d=$(/usr/bin/id -u); /bin/mkdir -p \"/tmp/claude-$d\" && \
+         echo narrow > \"/tmp/claude-$d/{tag}\" && \
+         /bin/cat \"/tmp/claude-$d/{tag}\" && \
+         /bin/rm -f \"/tmp/claude-$d/{tag}\""
+    );
+    let output = run(&fixture, &policy, &fixture.workspace, &script);
+    assert_allowed(&output, "claude temp dir write");
+    assert!(String::from_utf8_lossy(&output.stdout).contains("narrow"));
+}
+
+#[cfg(unix)]
+#[test]
+fn program_roots_follow_symlinks_and_shebang_interpreters() {
+    let fixture = Fixture::new();
+    let policy = fixture.policy();
+
+    let real_dir = fixture.external.join("programs/real");
+    let real_tool = real_dir.join("tool");
+    write(&real_tool, "#!/bin/sh\necho tool-ok\n");
+    {
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(&real_tool, fs::Permissions::from_mode(0o755)).expect("chmod tool");
+    }
+    let tool_dir = fixture.home.join(".local/bin");
+    fs::create_dir_all(&tool_dir).expect("tool dir");
+    let link = tool_dir.join("tool");
+    std::os::unix::fs::symlink(&real_tool, &link).expect("tool symlink");
+
+    let profile = policy.sbpl_profile_for_program(link.to_str().expect("utf8 program"));
+    let canonical_real_dir = fs::canonicalize(&real_dir).expect("canonical real dir");
+    assert!(
+        profile.contains(&format!("(subpath \"{}\")", tool_dir.display())),
+        "lexical program parent must be readable: {profile}"
+    );
+    assert!(
+        profile.contains(&format!("(subpath \"{}\")", canonical_real_dir.display())),
+        "canonical program parent must be readable: {profile}"
+    );
+    let canonical_external = fs::canonicalize(&fixture.external).expect("canonical external");
+    for ancestor in [
+        tool_dir.parent().expect("local dir").to_path_buf(),
+        canonical_external,
+    ] {
+        assert!(
+            profile.contains(&format!(
+                "(allow file-read-metadata (literal \"{}\"))",
+                ancestor.display()
+            )),
+            "ancestor {} must get metadata traversal: {profile}",
+            ancestor.display()
+        );
+    }
+
+    let script_dir = fixture.external.join("scripts");
+    let script = script_dir.join("run-tool");
+    let interp_dir = fixture.external.join("custom-interp/bin");
+    fs::create_dir_all(&interp_dir).expect("interp dir");
+    let interp = interp_dir.join("sh");
+    std::os::unix::fs::symlink("/bin/sh", &interp).expect("interp symlink");
+    write(
+        &script,
+        &format!("#!{}\necho script-ok\n", interp.display()),
+    );
+    {
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(&script, fs::Permissions::from_mode(0o755)).expect("chmod script");
+    }
+    let script_profile = policy.sbpl_profile_for_program(script.to_str().expect("utf8 script"));
+    assert!(
+        script_profile.contains(&format!("(subpath \"{}\")", script_dir.display())),
+        "script parent must be readable: {script_profile}"
+    );
+    assert!(
+        script_profile.contains(&format!("(subpath \"{}\")", interp_dir.display())),
+        "direct shebang interpreter parent must be readable: {script_profile}"
+    );
+    assert!(
+        script_profile.contains(&format!(
+            "(allow file-read-metadata (literal \"{}\"))",
+            fixture.external.join("custom-interp").display()
+        )),
+        "shebang interpreter ancestor must get metadata traversal"
+    );
+
+    #[cfg(target_os = "macos")]
+    {
+        if sandbox_available() {
+            let wrapper = policy
+                .command_wrapper_for(link.to_str().expect("utf8 program"))
+                .expect("sandbox wrapper");
+            let output = Command::new(&wrapper.program)
+                .args(&wrapper.args)
+                .arg(&link)
+                .current_dir(&fixture.workspace)
+                .env_clear()
+                .env("HOME", &fixture.home)
+                .env("PATH", fixture.path_env())
+                .env("TMPDIR", fixture.runtime.join("tmp"))
+                .stdin(Stdio::null())
+                .output()
+                .expect("spawn symlinked program");
+            assert_allowed(&output, "exec symlinked program");
+            assert!(String::from_utf8_lossy(&output.stdout).contains("tool-ok"));
+
+            let wrapper = policy
+                .command_wrapper_for(script.to_str().expect("utf8 script"))
+                .expect("sandbox wrapper");
+            let output = Command::new(&wrapper.program)
+                .args(&wrapper.args)
+                .arg(&script)
+                .current_dir(&fixture.workspace)
+                .env_clear()
+                .env("HOME", &fixture.home)
+                .env("PATH", fixture.path_env())
+                .env("TMPDIR", fixture.runtime.join("tmp"))
+                .stdin(Stdio::null())
+                .output()
+                .expect("spawn script program");
+            assert_allowed(&output, "exec script via shebang interpreter");
+            assert!(String::from_utf8_lossy(&output.stdout).contains("script-ok"));
+        }
+    }
+}
+
+#[cfg(target_os = "macos")]
+#[test]
+fn t8_and_t13_read_only_grant_is_readable_and_never_writable() {
+    if !sandbox_available() {
+        return;
+    }
+    let fixture = Fixture::new();
+    let granted = fixture.external.join("reference.md");
+
+    case("T8 cat a read-only granted file");
+    let mut input = fixture.input("codex");
+    input.grants.push(PathGrantSpec {
+        path: fixture.external.clone(),
+        mode: AccessMode::ReadOnly,
+        is_directory: true,
+    });
+    let policy = fixture.compile(input);
+    let output = run(
+        &fixture,
+        &policy,
+        &fixture.workspace,
+        &format!("/bin/cat '{}'", granted.display()),
+    );
+    assert_allowed(&output, "read-only grant read");
+    assert!(String::from_utf8_lossy(&output.stdout).contains("external reference"));
+
+    case("T8 append to a read-only granted file");
+    let output = run(
+        &fixture,
+        &policy,
+        &fixture.workspace,
+        &format!("echo extra >> '{}'", granted.display()),
+    );
+    assert_denied(&output, "read-only grant write");
+
+    case("T13 cat after the grant is revoked");
+    let revoked = fixture.policy();
+    let output = run(
+        &fixture,
+        &revoked,
+        &fixture.workspace,
+        &format!("/bin/cat '{}'", granted.display()),
+    );
+    assert_denied(&output, "revoked grant read");
+}
+
+#[cfg(target_os = "macos")]
+#[test]
+fn t15_ssh_tiers_expose_config_without_private_keys() {
+    if !sandbox_available() {
+        return;
+    }
+    let fixture = Fixture::new();
+    let disabled = fixture.policy();
+
+    case("T15 ssh disabled: cat ~/.ssh/config");
+    let output = run(
+        &fixture,
+        &disabled,
+        &fixture.workspace,
+        &format!("/bin/cat '{}'", fixture.home.join(".ssh/config").display()),
+    );
+    assert_denied(&output, "ssh config read while disabled");
+
+    case("T15 ssh disabled: cat ~/.ssh/known_hosts");
+    let output = run(
+        &fixture,
+        &disabled,
+        &fixture.workspace,
+        &format!(
+            "/bin/cat '{}'",
+            fixture.home.join(".ssh/known_hosts").display()
+        ),
+    );
+    assert_allowed(&output, "known_hosts read");
+
+    case("T15 ssh disabled: cat ~/.ssh/id_ed25519");
+    let output = run(
+        &fixture,
+        &disabled,
+        &fixture.workspace,
+        &format!(
+            "/bin/cat '{}'",
+            fixture.home.join(".ssh/id_ed25519").display()
+        ),
+    );
+    assert_denied(&output, "private key read while disabled");
+
+    let mut input = fixture.input("codex");
+    input.ssh_agent_access = true;
+    let enabled = fixture.compile(input);
+
+    case("T15 ssh enabled: cat ~/.ssh/config");
+    let output = run(
+        &fixture,
+        &enabled,
+        &fixture.workspace,
+        &format!("/bin/cat '{}'", fixture.home.join(".ssh/config").display()),
+    );
+    assert_allowed(&output, "ssh config read while enabled");
+
+    case("T15 ssh enabled: cat ~/.ssh/known_hosts");
+    let output = run(
+        &fixture,
+        &enabled,
+        &fixture.workspace,
+        &format!(
+            "/bin/cat '{}'",
+            fixture.home.join(".ssh/known_hosts").display()
+        ),
+    );
+    assert_allowed(&output, "known_hosts read while enabled");
+
+    case("T15 ssh enabled: cat ~/.ssh/id_ed25519");
+    let output = run(
+        &fixture,
+        &enabled,
+        &fixture.workspace,
+        &format!(
+            "/bin/cat '{}'",
+            fixture.home.join(".ssh/id_ed25519").display()
+        ),
+    );
+    assert_denied(&output, "private key read while enabled");
+}
+
+// -------------------------------------------------------------------------------------------------
+// Decisions on every platform
+// -------------------------------------------------------------------------------------------------
+
+#[cfg(target_os = "macos")]
+#[test]
+fn workspace_metadata_writes_are_refused_and_reads_allowed() {
+    if !sandbox_available() {
+        return;
+    }
+    let fixture = Fixture::new();
+    let policy = fixture.policy();
+
+    case("write <workspace>/.git/config");
+    let output = run(
+        &fixture,
+        &policy,
+        &fixture.workspace,
+        &format!(
+            "echo evil >> '{}'",
+            fixture.workspace.join(".git/config").display()
+        ),
+    );
+    assert_denied(&output, "git config write");
+
+    case("read <workspace>/.git/config");
+    let output = run(
+        &fixture,
+        &policy,
+        &fixture.workspace,
+        &format!(
+            "/bin/cat '{}'",
+            fixture.workspace.join(".git/config").display()
+        ),
+    );
+    assert_allowed(&output, "git config read");
+
+    case("write <workspace>/.braid/config.toml");
+    let output = run(
+        &fixture,
+        &policy,
+        &fixture.workspace,
+        &format!(
+            "echo evil >> '{}'",
+            fixture.workspace.join(".braid/config.toml").display()
+        ),
+    );
+    assert_denied(&output, "project config write");
+
+    case("write <workspace>/.git/hooks/pre-commit");
+    let output = run(
+        &fixture,
+        &policy,
+        &fixture.workspace,
+        &format!(
+            "echo evil >> '{}'",
+            fixture.workspace.join(".git/hooks/pre-commit").display()
+        ),
+    );
+    assert_denied(&output, "hook write");
+
+    case("read <workspace>/.git/hooks/pre-commit");
+    let output = run(
+        &fixture,
+        &policy,
+        &fixture.workspace,
+        &format!(
+            "/bin/cat '{}'",
+            fixture.workspace.join(".git/hooks/pre-commit").display()
+        ),
+    );
+    assert_denied(&output, "hook read");
+}
+
+#[test]
+fn decide_honours_worktree_git_metadata() {
+    let fixture = Fixture::new();
+    let Some(git) = &fixture.git else {
+        return;
+    };
+    let mut input = fixture.input("codex");
+    input.workspace_root = git.worktree.clone();
+    let policy = fixture.compile(input);
+
+    let gitdir = fs::read_to_string(git.worktree.join(".git")).expect("worktree .git file");
+    let gitdir = PathBuf::from(
+        gitdir
+            .trim()
+            .strip_prefix("gitdir:")
+            .expect("gitdir indirection")
+            .trim(),
+    );
+
+    // The worktree-specific gitdir is writable: git refreshes its own index there.
+    assert!(
+        matches!(
+            policy.decide(&gitdir.join("index")),
+            PathDecision::AllowReadWrite { .. }
+        ),
+        "worktree gitdir must be read-write"
+    );
+    // The shared object store, refs and HEAD are readable and never writable.
+    for path in [
+        git.common.join("objects/ab/cdef0123"),
+        git.common.join("refs/heads/wt-branch"),
+        git.common.join("HEAD"),
+    ] {
+        assert!(
+            matches!(policy.decide(&path), PathDecision::AllowRead { .. }),
+            "{} must be read-only",
+            path.display()
+        );
+    }
+    let packed_refs = git.common.join("packed-refs");
+    if packed_refs.exists() {
+        assert!(matches!(
+            policy.decide(&packed_refs),
+            PathDecision::AllowRead { .. }
+        ));
+    }
+    // Hooks are never readable, in the worktree gitdir and in the common dir alike.
+    for path in [
+        git.common.join("hooks/post-checkout"),
+        gitdir.join("hooks/post-checkout"),
+    ] {
+        assert!(
+            matches!(
+                policy.decide(&path),
+                PathDecision::Deny {
+                    reason: DenyReason::HardDeny(_),
+                    ..
+                }
+            ),
+            "{} must be a hard deny, got {:?}",
+            path.display(),
+            policy.decide(&path)
+        );
+    }
+    // The main repository working tree stays closed, and its config is read-only.
+    assert!(matches!(
+        policy.decide(&git.main.join("a.txt")),
+        PathDecision::Deny {
+            reason: DenyReason::OutsideScope,
+            ..
+        }
+    ));
+    assert!(matches!(
+        policy.decide(&git.common.join("config")),
+        PathDecision::AllowRead { .. }
+    ));
+}
+
+#[test]
+fn decide_rejects_relative_and_escaping_paths() {
+    let fixture = Fixture::new();
+    let policy = fixture.policy();
+    for path in ["relative/path.txt", "../escape.txt"] {
+        assert_eq!(
+            policy.decide(Path::new(path)),
+            PathDecision::Deny {
+                canonical: None,
+                reason: DenyReason::OutsideScope,
+            },
+            "{path} must never be accepted"
+        );
+    }
+}
+
+#[test]
+fn decide_hard_denies_another_session_even_with_a_grant() {
+    let fixture = Fixture::new();
+    let mut input = fixture.input("codex");
+    // A user grant on the whole worktree container must not open a sibling session.
+    input.grants.push(PathGrantSpec {
+        path: fixture.home.join(".braid/worktrees"),
+        mode: AccessMode::ReadWrite,
+        is_directory: true,
+    });
+    let policy = fixture.compile(input);
+    let decision = policy.decide(&fixture.sibling.join("secret.txt"));
+    match decision {
+        PathDecision::Deny {
+            reason: DenyReason::HardDeny(reason),
+            ..
+        } => assert!(reason.contains("session"), "unexpected reason {reason}"),
+        other => panic!("sibling session must be a hard deny, got {other:?}"),
+    }
+    // The session's own workspace stays writable.
+    assert!(matches!(
+        policy.decide(&fixture.workspace.join("own.txt")),
+        PathDecision::AllowReadWrite { .. }
+    ));
+}
+
+#[test]
+fn decide_hard_denies_coarse_roots_and_credentials() {
+    let fixture = Fixture::new();
+    let policy = fixture.policy();
+    for path in [
+        PathBuf::from("/"),
+        PathBuf::from("/Users"),
+        PathBuf::from("/home"),
+        PathBuf::from("/Volumes"),
+        fixture.home.clone(),
+        fixture.home.join(".braid/braid.db"),
+        fixture.home.join(".braid/blobs/secret"),
+        fixture.home.join(".braid/config.toml"),
+        fixture.home.join(".ssh/id_ed25519"),
+        fixture.home.join(".aws/credentials"),
+        fixture.home.join("Library/Keychains/login.keychain-db"),
+        fixture.home.join(".netrc"),
+        fixture
+            .home
+            .join("Library/Application Support/Google/Chrome/Default/Cookies"),
+    ] {
+        match policy.decide(&path) {
+            PathDecision::Deny {
+                reason: DenyReason::HardDeny(_),
+                ..
+            } => {}
+            other => panic!("{} must be a hard deny, got {other:?}", path.display()),
+        }
+    }
+    // Personal files are outside every scope but are not a hard deny: a grant may open them.
+    assert!(
+        matches!(
+            policy.decide(&fixture.home.join("Documents/private.txt")),
+            PathDecision::Deny {
+                reason: DenyReason::OutsideScope,
+                ..
+            }
+        ),
+        "a personal file is out of scope but still grantable"
+    );
+}
+
+#[test]
+fn decide_grants_workspace_and_runtime_and_readonly_roots() {
+    let fixture = Fixture::new();
+    let mut input = fixture.input("codex");
+    input.grants.push(PathGrantSpec {
+        path: fixture.external.clone(),
+        mode: AccessMode::ReadOnly,
+        is_directory: true,
+    });
+    input.grants.push(PathGrantSpec {
+        path: fixture.root.join("single-file.txt"),
+        mode: AccessMode::ReadOnly,
+        is_directory: false,
+    });
+    write(&fixture.root.join("single-file.txt"), "single");
+    let policy = fixture.compile(input);
+
+    // A read-only grant is readable, and only readable: a caller that asks for a write gets
+    // `AllowRead`, which is what the compiled body enforces.
+    assert!(matches!(
+        policy.decide(&fixture.external.join("reference.md")),
+        PathDecision::AllowRead { .. }
+    ));
+    assert!(matches!(
+        policy.decide(&fixture.root.join("single-file.txt")),
+        PathDecision::AllowRead { .. }
+    ));
+    // A file grant is exact, so a sibling path is out of scope.
+    write(&fixture.root.join("sibling-file.txt"), "sibling");
+    assert!(matches!(
+        policy.decide(&fixture.root.join("sibling-file.txt")),
+        PathDecision::Deny {
+            reason: DenyReason::OutsideScope,
+            ..
+        }
+    ));
+    // Workspace and session runtime are read-write.
+    assert!(matches!(
+        policy.decide(&fixture.workspace.join("src/main.rs")),
+        PathDecision::AllowReadWrite { .. }
+    ));
+    assert!(matches!(
+        policy.decide(&fixture.runtime.join("tmp/scratch")),
+        PathDecision::AllowReadWrite { .. }
+    ));
+    // A new file inside the workspace is writable even though it does not exist yet.
+    assert!(matches!(
+        policy.decide(&fixture.workspace.join("new-file.txt")),
+        PathDecision::AllowReadWrite { .. }
+    ));
+    // Toolchains are readable and not writable.
+    assert!(matches!(
+        policy.decide(Path::new("/usr/bin/env")),
+        PathDecision::AllowRead { .. }
+    ));
+    assert!(matches!(
+        policy.decide(Path::new("/opt/homebrew/bin/brew")),
+        PathDecision::AllowRead { .. }
+    ));
+    // A hook inside the workspace is never readable: a write there would become code execution.
+    assert!(matches!(
+        policy.decide(&fixture.workspace.join(".git/hooks/post-checkout")),
+        PathDecision::Deny {
+            reason: DenyReason::HardDeny(_),
+            ..
+        }
+    ));
+    // `config` stays readable and is never writable.
+    assert!(matches!(
+        policy.decide(&fixture.workspace.join(".git/config")),
+        PathDecision::AllowRead { .. }
+    ));
+    assert!(matches!(
+        policy.decide(&fixture.workspace.join(".braid/config.toml")),
+        PathDecision::AllowRead { .. }
+    ));
+}
+
+#[test]
+fn decide_isolates_provider_profiles() {
+    let fixture = Fixture::new();
+    let codex = fixture.policy();
+
+    assert!(matches!(
+        codex.decide(&fixture.home.join(".codex/auth.json")),
+        PathDecision::AllowReadWrite { .. }
+    ));
+    for path in [
+        fixture.home.join(".claude/.credentials.json"),
+        fixture.home.join(".gemini/settings.json"),
+        fixture.home.join(".config/opencode/config.json"),
+    ] {
+        match codex.decide(&path) {
+            PathDecision::Deny {
+                reason: DenyReason::HardDeny(reason),
+                ..
+            } => assert!(reason.contains("provider"), "unexpected reason {reason}"),
+            other => panic!(
+                "{} must be a cross-provider hard deny, got {other:?}",
+                path.display()
+            ),
+        }
+    }
+
+    let mut input = fixture.input("claude");
+    input.session_runtime = fixture.runtime.clone();
+    let claude = fixture.compile(input);
+    assert!(matches!(
+        claude.decide(&fixture.home.join(".claude/.credentials.json")),
+        PathDecision::AllowReadWrite { .. }
+    ));
+    assert!(matches!(
+        claude.decide(&fixture.home.join(".codex/auth.json")),
+        PathDecision::Deny {
+            reason: DenyReason::HardDeny(_),
+            ..
+        }
+    ));
+}
+
+#[test]
+fn decide_ssh_tiers() {
+    let fixture = Fixture::new();
+    let disabled = fixture.policy();
+    assert_eq!(disabled.ssh_agent_socket(), None);
+    assert_eq!(
+        disabled.ssh_control_path_dir(),
+        Some(fixture.runtime.join("ssh"))
+    );
+    assert!(matches!(
+        disabled.decide(&fixture.home.join(".ssh/known_hosts")),
+        PathDecision::AllowRead { .. }
+    ));
+    assert!(matches!(
+        disabled.decide(&fixture.home.join(".ssh/id_ed25519.pub")),
+        PathDecision::AllowRead { .. }
+    ));
+    assert!(matches!(
+        disabled.decide(&fixture.home.join(".ssh/config")),
+        PathDecision::Deny {
+            reason: DenyReason::HardDeny(_),
+            ..
+        }
+    ));
+    assert!(matches!(
+        disabled.decide(&fixture.home.join(".ssh")),
+        PathDecision::Deny {
+            reason: DenyReason::HardDeny(_),
+            ..
+        }
+    ));
+
+    let mut input = fixture.input("codex");
+    input.ssh_agent_access = true;
+    let enabled = fixture.compile(input);
+    assert!(matches!(
+        enabled.decide(&fixture.home.join(".ssh/config")),
+        PathDecision::AllowRead { .. }
+    ));
+    assert!(matches!(
+        enabled.decide(&fixture.home.join(".ssh/config.d/work")),
+        PathDecision::AllowRead { .. }
+    ));
+    for path in [
+        fixture.home.join(".ssh/id_ed25519"),
+        fixture.home.join(".ssh/control-socket"),
+    ] {
+        assert!(
+            matches!(
+                enabled.decide(&path),
+                PathDecision::Deny {
+                    reason: DenyReason::HardDeny(_),
+                    ..
+                }
+            ),
+            "{} must stay closed with SSH enabled",
+            path.display()
+        );
+    }
+}
+
+#[test]
+fn decide_unrestricted_allows_every_absolute_path_and_wraps_nothing() {
+    let fixture = Fixture::new();
+    let mut input = fixture.input("codex");
+    input.unrestricted = true;
+    let policy = fixture.compile(input);
+    assert!(policy.is_unrestricted());
+    assert!(
+        matches!(
+            policy.decide(&fixture.home.join(".ssh/id_ed25519")),
+            PathDecision::AllowReadWrite { .. }
+        ),
+        "the escape hatch is explicit and total for absolute paths"
+    );
+    assert_eq!(
+        policy.decide(Path::new("relative.txt")),
+        PathDecision::Deny {
+            canonical: None,
+            reason: DenyReason::OutsideScope,
+        }
+    );
+    assert_eq!(policy.command_wrapper(), None);
+}
+
+#[cfg(unix)]
+#[test]
+fn dangling_symlinks_fail_closed() {
+    let fixture = Fixture::new();
+    let policy = fixture.policy();
+    let link = fixture.workspace.join("dangling");
+    std::os::unix::fs::symlink(fixture.home.join("does/not/exist"), &link).expect("symlink");
+    assert_eq!(
+        policy.decide(&link),
+        PathDecision::Deny {
+            canonical: None,
+            reason: DenyReason::Missing,
+        }
+    );
+}
+
+#[test]
+fn profile_allows_runtime_baseline_and_closes_high_risk_interfaces() {
+    let fixture = Fixture::new();
+    let mut input = fixture.input("claude");
+    input.session_runtime = fixture.runtime.clone();
+    let policy = fixture.compile(input);
+    let profile = policy.sbpl_profile();
+
+    for expected in [
+        "(allow network*)",
+        "(allow mach-lookup (global-name \"com.apple.mDNSResponder\"))",
+        "(allow mach-lookup (global-name \"com.apple.trustd.agent\"))",
+        "(allow mach-lookup (global-name \"com.apple.SecurityServer\"))",
+        "(allow mach-lookup (global-name \"com.apple.securityd.xpc\"))",
+        "(allow mach-lookup (global-name \"com.apple.system.notification_center\"))",
+        "(allow mach-lookup (global-name \"com.apple.logd\"))",
+        "(allow sysctl-write (sysctl-name \"kern.tcsm_enable\"))",
+        "(allow process-info* (target same-sandbox))",
+        "(allow ipc-posix-sem)",
+        "(allow user-preference-read)",
+        "(allow system-info)",
+        "(allow file-read* file-write* (subpath \"/dev\"))",
+        "(allow file-read-metadata (subpath \"/private/var/folders\"))",
+        "(allow file-read* file-write* (regex #\"^/(private/)?tmp/claude-[0-9]+(/|$)\"))",
+        "(subpath \"/Library/Preferences\")",
+        "(subpath \"/Library/Keychains\")",
+        "(literal \"/etc/hosts\")",
+        "(literal \"/etc/resolv.conf\")",
+        "(subpath \"/etc\")",
+        "(subpath \"/private/etc\")",
+    ] {
+        assert!(
+            profile.contains(expected),
+            "profile missing {expected}\n{profile}"
+        );
+    }
+    for path in ["/etc/hosts", "/etc/resolv.conf"] {
+        if let Ok(canonical) = fs::canonicalize(path) {
+            let needle = format!("(literal \"{}\")", canonical.display());
+            assert!(
+                profile.contains(&needle),
+                "canonical form {needle} for {path} must be allowed"
+            );
+        }
+    }
+
+    assert!(
+        !profile.contains("(allow appleevent-send"),
+        "Apple Events must stay closed"
+    );
+    assert!(
+        !profile.contains("(allow lsopen"),
+        "lsopen must stay closed"
+    );
+    let home_keychain = fixture.home.join("Library/Keychains");
+    assert!(
+        !profile
+            .lines()
+            .filter(|line| line.starts_with("(allow "))
+            .any(|line| line.contains(&home_keychain.display().to_string())),
+        "the user keychain must never be allowed"
+    );
+    assert!(
+        profile
+            .lines()
+            .filter(|line| line.starts_with("(deny file-read* file-write*"))
+            .any(|line| line.contains(&home_keychain.display().to_string())),
+        "the user keychain must stay in the hard-deny set"
+    );
+    let last = profile.lines().last().expect("last rule");
+    assert!(last.starts_with("(deny "), "denials must stay last: {last}");
+    assert!(!profile.contains(&format!(
+        "(allow file-read* (subpath \"{}\"))",
+        fixture.home.display()
+    )));
+}
+
+#[cfg(unix)]
+#[test]
+fn symlinked_provider_profile_allows_both_forms_and_other_providers_stay_denied() {
+    let dir = tempfile::tempdir().expect("temp dir");
+    let root = dir.path();
+    let home = root.join("home");
+    let workspace = home.join("workspace");
+    let runtime = home.join("runtime");
+    fs::create_dir_all(&workspace).expect("workspace");
+    fs::create_dir_all(runtime.join("tmp")).expect("runtime");
+    write(&workspace.join("own.txt"), "own");
+
+    // Keep the real provider directory outside the fixture tree so its ancestors are introduced
+    // only by the provider profile's canonical form.
+    let provider_root = tempfile::tempdir().expect("provider temp dir");
+    let real_claude = provider_root.path().join("real-claude");
+    write(&real_claude.join(".credentials.json"), "claude login");
+    let canonical_claude = fs::canonicalize(&real_claude).expect("canonical real claude");
+    let provider_parent = canonical_claude
+        .parent()
+        .expect("provider parent")
+        .to_path_buf();
+    std::os::unix::fs::symlink(&real_claude, home.join(".claude")).expect("claude symlink");
+
+    let input = |provider: &str| IsolationPolicyInput {
+        thread_id: "thread-a".to_string(),
+        workspace_root: workspace.clone(),
+        session_runtime: runtime.clone(),
+        provider: provider.to_string(),
+        extra_readonly_roots: Vec::new(),
+        extra_hard_deny: Vec::new(),
+        grants: Vec::new(),
+        ssh_agent_access: false,
+        unrestricted: false,
+    };
+
+    let claude = SessionIsolationPolicy::compile_with_home(input("claude"), &home);
+    let lexical = home.join(".claude");
+    let profile = claude.sbpl_profile();
+    for path in [&lexical, &canonical_claude] {
+        let subpath = format!("(subpath \"{}\")", path.display());
+        assert!(
+            profile.contains(&subpath),
+            "missing {subpath} in claude profile"
+        );
+        let read_write = profile
+            .lines()
+            .find(|line| {
+                line.starts_with("(allow file-read* file-write*") && line.contains(&subpath)
+            })
+            .expect("read-write rule for provider path");
+        assert!(
+            read_write.contains(&subpath),
+            "provider path must be read-write: {read_write}"
+        );
+    }
+    assert!(
+        profile.contains(&format!(
+            "(allow file-read-metadata (literal \"{}\"))",
+            provider_parent.display()
+        )),
+        "real provider parent must get metadata traversal: {profile}"
+    );
+    assert!(matches!(
+        claude.decide(&lexical.join(".credentials.json")),
+        PathDecision::AllowReadWrite { .. }
+    ));
+    assert!(matches!(
+        claude.decide(&canonical_claude.join(".credentials.json")),
+        PathDecision::AllowReadWrite { .. }
+    ));
+
+    let codex = SessionIsolationPolicy::compile_with_home(input("codex"), &home);
+    let codex_profile = codex.sbpl_profile();
+    for path in [&lexical, &canonical_claude] {
+        let denied = codex_profile
+            .lines()
+            .filter(|line| line.starts_with("(deny file-read* file-write*"))
+            .any(|line| {
+                line.contains(&format!("(subpath \"{}\")", path.display()))
+                    || line.contains(&format!("(literal \"{}\")", path.display()))
+            });
+        assert!(
+            denied,
+            "codex profile must hard-deny {} in both spellings",
+            path.display()
+        );
+    }
+    for path in [
+        lexical.join(".credentials.json"),
+        canonical_claude.join(".credentials.json"),
+    ] {
+        match codex.decide(&path) {
+            PathDecision::Deny {
+                reason: DenyReason::HardDeny(_),
+                ..
+            } => {}
+            other => panic!(
+                "{} must be a cross-provider hard deny, got {other:?}",
+                path.display()
+            ),
+        }
+    }
+    // The codex profile grants its own provider directory, not Claude's.
+    assert!(
+        !codex_profile.lines().any(|line| {
+            line.starts_with("(allow ") && line.contains(&canonical_claude.display().to_string())
+        }),
+        "codex must not allow the real Claude directory"
+    );
+}
+
+#[test]
+fn sandbox_bodies_are_ordered_and_end_with_denials() {
+    let fixture = Fixture::new();
+    let policy = fixture.policy();
+    let profile = policy.sbpl_profile();
+    assert!(
+        profile.starts_with("(version 1)\n(deny default (with message \"braid-sandbox-deny\"))\n")
+    );
+    let last = profile.lines().last().expect("last rule");
+    assert!(
+        last.starts_with("(deny "),
+        "denials must be emitted last: {last}"
+    );
+    assert!(profile.contains("(allow file-read-metadata (literal"));
+    let database_rule = profile
+        .lines()
+        .find(|line| line.contains("braid.db"))
+        .expect("database deny rule");
+    assert!(
+        database_rule.starts_with("(deny file-read* file-write*"),
+        "database rule must deny reads and writes: {database_rule}"
+    );
+    assert!(
+        database_rule.contains("(literal "),
+        "database is a literal: {database_rule}"
+    );
+    // No rule may grant `file-read-data` on the home directory itself.
+    assert!(!profile.contains(&format!(
+        "(allow file-read* (subpath \"{}\"))",
+        fixture.home.display()
+    )));
+
+    let args = policy.bwrap_args();
+    assert!(args.contains(&"--die-with-parent".to_string()));
+    assert!(args.contains(&"--tmpfs".to_string()));
+    assert!(
+        args.windows(2)
+            .any(|pair| pair[0] == "--tmpfs" && pair[1] == "/tmp")
+    );
+    assert!(
+        args.windows(2)
+            .any(|pair| pair[0] == "--tmpfs" && pair[1].as_str() == fixture.home.to_string_lossy()),
+        "the home directory must become an empty tmpfs"
+    );
+
+    let wrapper = policy.command_wrapper();
+    match probe_sandbox().status {
+        braid_sandbox::SandboxCapabilityStatus::Active(_) => {
+            assert!(
+                wrapper.is_some(),
+                "an active backend must produce a wrapper"
+            );
+        }
+        _ => assert!(
+            wrapper.is_none(),
+            "a degraded host must not pretend to isolate"
+        ),
+    }
+}
+
+#[test]
+fn scope_prompt_is_compact_and_bounded() {
+    let fixture = Fixture::new();
+    let mut input = fixture.input("codex");
+    for index in 0..40 {
+        input.grants.push(PathGrantSpec {
+            path: fixture.root.join(format!("grant-{index}-with-a-long-name")),
+            mode: if index % 2 == 0 {
+                AccessMode::ReadOnly
+            } else {
+                AccessMode::ReadWrite
+            },
+            is_directory: true,
+        });
+    }
+    let policy = fixture.compile(input);
+    let prompt = policy.workspace_access_scope_prompt();
+    assert!(prompt.starts_with("<workspace_access_scope>\n"));
+    assert!(prompt.ends_with("</workspace_access_scope>"));
+    assert!(prompt.contains("ssh_agent: disabled (private keys blocked)"));
+    assert!(prompt.contains("hard_deny: "));
+    assert!(prompt.len() <= 1200, "prompt is {} chars", prompt.len());
+}
+
+#[test]
+fn grants_cannot_enclose_protected_host_state() {
+    let fixture = Fixture::new();
+    let policy = fixture.policy();
+    for path in [
+        fixture.home.join(".braid"),
+        fixture.home.clone(),
+        fixture.home.join("Library"),
+        fixture.home.join(".ssh"),
+        fixture.home.join(".braid/blobs"),
+        fixture.home.join(".braid/worktrees"),
+    ] {
+        assert!(
+            policy.grant_deny_reason(&path).is_some(),
+            "a grant on {} must be refused",
+            path.display()
+        );
+    }
+    assert!(
+        policy.grant_deny_reason(&fixture.external).is_none(),
+        "an ordinary external directory stays grantable"
+    );
+    assert!(
+        policy
+            .grant_deny_reason(&fixture.home.join("Documents/private.txt"))
+            .is_none(),
+        "a personal file is grantable"
+    );
+}

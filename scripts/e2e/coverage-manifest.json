@@ -1,9 +1,9 @@
 {
   "version": 1,
   "minimums": {
-    "suites": 13,
-    "cases": 43,
-    "screenshots": 165
+    "suites": 14,
+    "cases": 47,
+    "screenshots": 180
   },
   "features": {
     "src/features/approval-popover": ["S13"],
@@ -13,7 +13,16 @@
     "src/features/pairing": ["S01"],
     "src/features/projects": ["S02"],
     "src/features/review": ["S08"],
-    "src/features/thread": ["S03", "S04", "S05", "S06", "S07", "S09", "S10"],
+    "src/features/thread": [
+      "S03",
+      "S04",
+      "S05",
+      "S06",
+      "S07",
+      "S09",
+      "S10",
+      "S14"
+    ],
     "src/features/tools": ["S12"]
   }
 }

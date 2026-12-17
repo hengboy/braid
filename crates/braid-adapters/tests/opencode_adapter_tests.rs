@@ -47,6 +47,7 @@ fn ctx(dir: &Path, session: Option<&str>) -> TurnContext {
         env: Vec::new(),
         resolved_attachments: vec![],
         session_instructions: None,
+        isolation: None,
     }
 }
 
@@ -1147,7 +1148,9 @@ async fn approval_and_form_replies_use_v2_decision_and_answer_bodies() {
                                 .await
                                 .expect("respond user input");
                         }
-                        ApprovalKind::Unknown => {}
+                        ApprovalKind::PathAccess
+                        | ApprovalKind::SshAccess
+                        | ApprovalKind::Unknown => {}
                     }
                     seen += 1;
                 }

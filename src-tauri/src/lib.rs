@@ -559,6 +559,22 @@ async fn start_host(
 }
 
 /// Describe the embedded host the same way the WebSocket handshake does.
+/// Sandbox backend the desktop shell advertises; the embedded host runs `sandbox-exec` on macOS.
+fn desktop_sandbox_backend() -> braid_protocol::domain::SandboxBackendKind {
+    use braid_protocol::domain::SandboxBackendKind;
+    #[cfg(target_os = "macos")]
+    {
+        if std::path::Path::new("/usr/bin/sandbox-exec").exists() {
+            return SandboxBackendKind::Seatbelt;
+        }
+        SandboxBackendKind::Degraded
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        SandboxBackendKind::Unknown
+    }
+}
+
 fn host_descriptor(
     identity: &HostIdentity,
     providers: &dyn ProviderRegistry,
@@ -591,6 +607,9 @@ fn host_descriptor(
             supports_handoff: true,
             supports_workspace_reopen: true,
             supports_background_tasks: true,
+            workspace_isolation: true,
+            session_path_grants: true,
+            sandbox_backend: desktop_sandbox_backend(),
         },
     }
 }
@@ -680,6 +699,7 @@ pub fn run() {
         .invoke_handler(tauri::generate_handler![
             commands::get_local_host_endpoint,
             commands::pick_directory,
+            commands::pick_external_path,
             commands::save_text_file,
             commands::open_in_external_editor,
             commands::reveal_in_file_manager,

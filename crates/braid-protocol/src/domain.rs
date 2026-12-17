@@ -176,7 +176,164 @@ wire_enum! {
     ApprovalKind {
         ToolApproval => "tool_approval",
         UserInputQuestion => "user_input_question",
+        PathAccess => "path_access",
+        SshAccess => "ssh_access",
     }
+}
+
+wire_enum! {
+    /// Whether a granted path may only be read or may be written as well.
+    #[ts(export_to = "../../packages/protocol-ts/src/domain.d.ts")]
+    PathAccessMode {
+        ReadOnly => "read_only",
+        ReadWrite => "read_write",
+    }
+}
+
+wire_enum! {
+    /// How long a session path grant survives.
+    #[ts(export_to = "../../packages/protocol-ts/src/domain.d.ts")]
+    PathGrantScope {
+        Once => "once",
+        Session => "session",
+    }
+}
+
+wire_enum! {
+    /// Surface that produced a session path grant.
+    #[ts(export_to = "../../packages/protocol-ts/src/domain.d.ts")]
+    PathGrantSource {
+        PreGrantPanel => "pre_grant_panel",
+        ProjectRef => "project_ref",
+        UserTemplate => "user_template",
+        ComposerRef => "composer_ref",
+        ApprovalCard => "approval_card",
+    }
+}
+
+wire_enum! {
+    /// Whether a session runs inside the workspace sandbox or under an explicit override.
+    #[ts(export_to = "../../packages/protocol-ts/src/domain.d.ts")]
+    SessionIsolationMode {
+        Strict => "strict",
+        UnrestrictedOverride => "unrestricted_override",
+    }
+}
+
+wire_enum! {
+    /// Operating-system sandbox backend enforcing a session's isolation.
+    #[ts(export_to = "../../packages/protocol-ts/src/domain.d.ts")]
+    SandboxBackendKind {
+        Seatbelt => "seatbelt",
+        Bubblewrap => "bubblewrap",
+        Landlock => "landlock",
+        Degraded => "degraded",
+        Disabled => "disabled",
+    }
+}
+
+/// One path a session may reach outside its workspace, with the access it was given.
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Default, TS)]
+#[serde(default)]
+#[ts(export_to = "../../packages/protocol-ts/src/domain.d.ts")]
+pub struct SessionPathGrant {
+    pub grant_id: String,
+    pub canonical_path: String,
+    pub is_directory: bool,
+    pub access_mode: PathAccessMode,
+    pub scope: PathGrantScope,
+    pub source: PathGrantSource,
+    /// Turn whose approval or composer reference produced the grant, when one did.
+    #[serde(default)]
+    #[ts(optional = nullable)]
+    pub source_turn_id: Option<String>,
+    /// Policy generation the grant belongs to; any grant change bumps it.
+    pub policy_epoch: u64,
+    pub created_at: i64,
+    pub updated_at: i64,
+}
+
+/// The effective filesystem access of one session, as the host enforces it.
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Default, TS)]
+#[serde(default)]
+#[ts(export_to = "../../packages/protocol-ts/src/domain.d.ts")]
+pub struct SessionAccessScope {
+    pub thread_id: String,
+    /// Root the session's sandbox treats as its own workspace, when the thread has one.
+    #[serde(default)]
+    #[ts(optional = nullable)]
+    pub workspace_root: Option<String>,
+    pub isolation_mode: SessionIsolationMode,
+    pub ssh_agent_access: bool,
+    pub policy_epoch: u64,
+    pub grants: Vec<SessionPathGrant>,
+}
+
+/// The structured grant a path-access approval authorizes.
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Default, TS)]
+#[serde(default)]
+#[ts(export_to = "../../packages/protocol-ts/src/domain.d.ts")]
+pub struct PathGrantDecision {
+    pub canonical_path: String,
+    pub is_directory: bool,
+    pub access_mode: PathAccessMode,
+    pub scope: PathGrantScope,
+}
+
+/// The host's answer to a path probe from the composer or a pre-grant panel.
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Default, TS)]
+#[serde(default)]
+#[ts(export_to = "../../packages/protocol-ts/src/domain.d.ts")]
+pub struct PathPreflightResult {
+    pub requested_path: String,
+    /// Canonical form the host resolved, absent when the path does not exist.
+    #[serde(default)]
+    #[ts(optional = nullable)]
+    pub canonical_path: Option<String>,
+    pub allowed: bool,
+    pub is_directory: bool,
+    /// "already_covered" | "grantable" | "blocked"
+    pub rule: String,
+    #[serde(default)]
+    #[ts(optional = nullable)]
+    pub reason: Option<String>,
+}
+
+/// One directory a client offers as a one-click path grant.
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Default, TS)]
+#[serde(default)]
+#[ts(export_to = "../../packages/protocol-ts/src/domain.d.ts")]
+pub struct QuickPresetDir {
+    pub preset_id: String,
+    pub label: String,
+    pub path: String,
+    pub exists: bool,
+}
+
+/// A denied filesystem operation the sandbox observed during a turn.
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Default, TS)]
+#[serde(default)]
+#[ts(export_to = "../../packages/protocol-ts/src/domain.d.ts")]
+pub struct SandboxViolationRecord {
+    pub violation_id: String,
+    pub thread_id: String,
+    pub turn_id: String,
+    pub canonical_path: String,
+    /// "read" | "write" | "list" | "exec" | "ssh_agent"
+    pub operation: String,
+    /// "outside_workspace" | "hard_deny_other_session" | "hard_deny_host_state" | "hard_deny_credential" | "ssh_disabled"
+    pub rule_hit: String,
+    pub created_at: i64,
+}
+
+/// One path grant a client already confirmed in the same submission.
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Default, TS)]
+#[serde(default)]
+#[ts(export_to = "../../packages/protocol-ts/src/domain.d.ts")]
+pub struct ConfirmedPathGrantInput {
+    pub path: String,
+    pub access_mode: PathAccessMode,
+    pub scope: PathGrantScope,
 }
 
 wire_enum! {
@@ -535,6 +692,10 @@ pub struct ApprovalDecision {
     #[serde(default)]
     #[ts(optional = nullable)]
     pub answers_grouped: Option<Vec<Vec<String>>>,
+    /// Structured grant a path-access approval authorizes, when the client supplied one.
+    #[serde(default)]
+    #[ts(optional = nullable)]
+    pub path_grant_decision: Option<PathGrantDecision>,
 }
 
 /// Progress of a single tool invocation inside an active turn.
@@ -1422,6 +1583,16 @@ pub enum ServerEvent {
     ProvidersUpdated {
         providers: Vec<ProviderSummary>,
     },
+    /// The effective filesystem access or grants of a thread changed.
+    ThreadAccessScopeUpdated {
+        scope: SessionAccessScope,
+    },
+    /// The sandbox denied an operation during a turn.
+    SandboxViolationObserved {
+        thread_id: String,
+        turn_id: String,
+        violation: SandboxViolationRecord,
+    },
     /// Forward-compatibility fallback for event types introduced by a newer peer.
     #[default]
     Unknown,
@@ -1464,6 +1635,8 @@ const KNOWN_SERVER_EVENT_TAGS: &[&str] = &[
     "remote_hosts_updated",
     "background_task_updated",
     "providers_updated",
+    "thread_access_scope_updated",
+    "sandbox_violation_observed",
 ];
 
 /// Decodable mirror of the known [`ServerEvent`] variants.
@@ -1611,6 +1784,14 @@ enum KnownServerEvent {
     },
     ProvidersUpdated {
         providers: Vec<ProviderSummary>,
+    },
+    ThreadAccessScopeUpdated {
+        scope: SessionAccessScope,
+    },
+    SandboxViolationObserved {
+        thread_id: String,
+        turn_id: String,
+        violation: SandboxViolationRecord,
     },
 }
 
@@ -1776,6 +1957,18 @@ impl From<KnownServerEvent> for ServerEvent {
             KnownServerEvent::ProvidersUpdated { providers } => {
                 Self::ProvidersUpdated { providers }
             }
+            KnownServerEvent::ThreadAccessScopeUpdated { scope } => {
+                Self::ThreadAccessScopeUpdated { scope }
+            }
+            KnownServerEvent::SandboxViolationObserved {
+                thread_id,
+                turn_id,
+                violation,
+            } => Self::SandboxViolationObserved {
+                thread_id,
+                turn_id,
+                violation,
+            },
         }
     }
 }

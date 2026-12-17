@@ -6,8 +6,9 @@ use ts_rs::TS;
 
 use crate::domain::{
     ActionApproval, ActionApprovalOutcome, Activity, Approval, ApprovalDecision,
-    BackgroundTaskSummary, DeliveryIntent, DispatchMode, InteractionMode, PermissionMode,
-    RestoreMode, ServerEvent, SubagentItem, SubagentRun, SubagentSummary, Thread, ToolCallProgress,
+    BackgroundTaskSummary, ConfirmedPathGrantInput, DeliveryIntent, DispatchMode, InteractionMode,
+    PathAccessMode, PathGrantScope, PathGrantSource, PermissionMode, RestoreMode, ServerEvent,
+    SessionIsolationMode, SubagentItem, SubagentRun, SubagentSummary, Thread, ToolCallProgress,
     Turn, TurnItem, UserMessage, WorkspaceMode,
 };
 use crate::host::{HostDescriptor, ProviderSummary};
@@ -156,6 +157,9 @@ pub struct MessageSubmitParams {
     #[serde(default)]
     #[ts(optional = nullable)]
     pub interaction_mode: Option<InteractionMode>,
+    /// Path grants the client already confirmed for this submission.
+    #[serde(default)]
+    pub confirmed_path_grants: Vec<ConfirmedPathGrantInput>,
 }
 
 /// All client-to-host commands accepted over `/ws/rpc`.
@@ -307,6 +311,53 @@ pub enum Command {
         thread_id: String,
         task_id: String,
     },
+    /// Read the effective filesystem access scope and grants of a thread.
+    ThreadAccessScopeGet {
+        thread_id: String,
+    },
+    /// Add one session path grant.
+    ThreadPathGrantAdd {
+        thread_id: String,
+        path: String,
+        access_mode: PathAccessMode,
+        scope: PathGrantScope,
+        source: PathGrantSource,
+    },
+    /// Change the access mode of an existing session path grant.
+    ThreadPathGrantUpdateMode {
+        thread_id: String,
+        grant_id: String,
+        access_mode: PathAccessMode,
+    },
+    /// Revoke one session path grant.
+    ThreadPathGrantRevoke {
+        thread_id: String,
+        grant_id: String,
+    },
+    /// Change the isolation mode or SSH agent access of a thread.
+    ThreadIsolationUpdate {
+        thread_id: String,
+        #[serde(default)]
+        #[ts(optional = nullable)]
+        isolation_mode: Option<SessionIsolationMode>,
+        #[serde(default)]
+        #[ts(optional = nullable)]
+        ssh_agent_access: Option<bool>,
+    },
+    /// Probe whether a path is reachable under the thread's current policy, or grantable when no
+    /// thread is supplied.
+    PathPreflightCheck {
+        #[serde(default)]
+        #[ts(optional = nullable)]
+        thread_id: Option<String>,
+        path: String,
+    },
+    /// List the directories offered as one-click path grants.
+    QuickGrantPresetsList {
+        #[serde(default)]
+        #[ts(optional = nullable)]
+        thread_id: Option<String>,
+    },
     /// Forward-compatibility fallback for methods introduced by a newer client.
     #[default]
     Unknown,
@@ -348,6 +399,13 @@ const KNOWN_COMMAND_METHODS: &[&str] = &[
     "subagent_steer",
     "subagent_cancel",
     "background_task_cancel",
+    "thread_access_scope_get",
+    "thread_path_grant_add",
+    "thread_path_grant_update_mode",
+    "thread_path_grant_revoke",
+    "thread_isolation_update",
+    "path_preflight_check",
+    "quick_grant_presets_list",
 ];
 
 /// Decodable mirror of the known [`Command`] variants.
@@ -484,6 +542,41 @@ enum KnownCommand {
     BackgroundTaskCancel {
         thread_id: String,
         task_id: String,
+    },
+    ThreadAccessScopeGet {
+        thread_id: String,
+    },
+    ThreadPathGrantAdd {
+        thread_id: String,
+        path: String,
+        access_mode: PathAccessMode,
+        scope: PathGrantScope,
+        source: PathGrantSource,
+    },
+    ThreadPathGrantUpdateMode {
+        thread_id: String,
+        grant_id: String,
+        access_mode: PathAccessMode,
+    },
+    ThreadPathGrantRevoke {
+        thread_id: String,
+        grant_id: String,
+    },
+    ThreadIsolationUpdate {
+        thread_id: String,
+        #[serde(default)]
+        isolation_mode: Option<SessionIsolationMode>,
+        #[serde(default)]
+        ssh_agent_access: Option<bool>,
+    },
+    PathPreflightCheck {
+        #[serde(default)]
+        thread_id: Option<String>,
+        path: String,
+    },
+    QuickGrantPresetsList {
+        #[serde(default)]
+        thread_id: Option<String>,
     },
 }
 
@@ -650,6 +743,53 @@ impl From<KnownCommand> for Command {
             },
             KnownCommand::BackgroundTaskCancel { thread_id, task_id } => {
                 Self::BackgroundTaskCancel { thread_id, task_id }
+            }
+            KnownCommand::ThreadAccessScopeGet { thread_id } => {
+                Self::ThreadAccessScopeGet { thread_id }
+            }
+            KnownCommand::ThreadPathGrantAdd {
+                thread_id,
+                path,
+                access_mode,
+                scope,
+                source,
+            } => Self::ThreadPathGrantAdd {
+                thread_id,
+                path,
+                access_mode,
+                scope,
+                source,
+            },
+            KnownCommand::ThreadPathGrantUpdateMode {
+                thread_id,
+                grant_id,
+                access_mode,
+            } => Self::ThreadPathGrantUpdateMode {
+                thread_id,
+                grant_id,
+                access_mode,
+            },
+            KnownCommand::ThreadPathGrantRevoke {
+                thread_id,
+                grant_id,
+            } => Self::ThreadPathGrantRevoke {
+                thread_id,
+                grant_id,
+            },
+            KnownCommand::ThreadIsolationUpdate {
+                thread_id,
+                isolation_mode,
+                ssh_agent_access,
+            } => Self::ThreadIsolationUpdate {
+                thread_id,
+                isolation_mode,
+                ssh_agent_access,
+            },
+            KnownCommand::PathPreflightCheck { thread_id, path } => {
+                Self::PathPreflightCheck { thread_id, path }
+            }
+            KnownCommand::QuickGrantPresetsList { thread_id } => {
+                Self::QuickGrantPresetsList { thread_id }
             }
         }
     }

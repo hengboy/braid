@@ -49,6 +49,61 @@ pub struct AcpAgentConfig {
     pub args: Vec<String>,
 }
 
+/// How a path typed into the composer is confirmed before it becomes a session grant.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, serde::Deserialize, serde::Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ExplicitPathBehavior {
+    /// Offer a removable pill in the composer that the operator submits with the message.
+    #[default]
+    ComposerPill,
+    /// Always open the confirmation modal.
+    AlwaysModal,
+}
+
+/// One operator-defined directory offered as a one-click path grant.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct IsolationQuickPreset {
+    /// Identifier reported on the wire, derived from `label` when the file omits `id`.
+    pub preset_id: String,
+    /// Operator-facing name shown beside the built-in directories.
+    pub label: String,
+    /// Absolute directory the preset grants.
+    pub path: PathBuf,
+}
+
+/// Per-host workspace isolation posture from the `[isolation]` section.
+///
+/// Every key is optional; an absent section keeps the defaults below so an existing config file
+/// runs under the strict sandbox with the composer-pill path confirmation.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct IsolationConfig {
+    /// Enforce the OS sandbox for provider subprocesses.
+    pub enabled: bool,
+    /// Refuse to start a sandboxed turn when no OS backend is available.
+    pub fail_closed: bool,
+    /// Extra read-only toolchain roots.
+    pub extra_readonly_toolchains: Vec<PathBuf>,
+    /// Extra absolute paths denied to every session.
+    pub extra_hard_deny_paths: Vec<PathBuf>,
+    /// How a path typed in the composer is confirmed.
+    pub explicit_path_behavior: ExplicitPathBehavior,
+    /// Operator-defined quick presets shown beside the built-in directories.
+    pub quick_presets: Vec<IsolationQuickPreset>,
+}
+
+impl Default for IsolationConfig {
+    fn default() -> Self {
+        Self {
+            enabled: true,
+            fail_closed: false,
+            extra_readonly_toolchains: Vec::new(),
+            extra_hard_deny_paths: Vec::new(),
+            explicit_path_behavior: ExplicitPathBehavior::default(),
+            quick_presets: Vec::new(),
+        }
+    }
+}
+
 /// Tunables an operator may override for one host.
 ///
 /// The interval and timeout fields are all strictly positive; [`HostConfig::load_from`] rejects a
@@ -107,6 +162,8 @@ pub struct HostConfig {
     pub opencode_mcp: OpenCodeMcpPolicy,
     /// ACP agents configured for this host.
     pub acp_agents: Vec<AcpAgentConfig>,
+    /// Workspace isolation posture of this host.
+    pub isolation: IsolationConfig,
     /// Whether the Claude SDK bridge integration is enabled.
     pub sdk_bridge_enabled: bool,
     /// Override for the Claude SDK bridge executable.
@@ -151,6 +208,7 @@ impl Default for HostConfig {
             opencode_server_url: None,
             opencode_mcp: OpenCodeMcpPolicy::default(),
             acp_agents: Vec::new(),
+            isolation: IsolationConfig::default(),
             sdk_bridge_enabled: false,
             sdk_bridge_path: None,
             sdk_bridge_use_bundled_cli: false,
@@ -384,6 +442,7 @@ impl HostConfig {
         config.opencode_mcp =
             optional_mcp_policy(path, table, "opencode_mcp")?.unwrap_or(defaults.opencode_mcp);
         config.acp_agents = parse_acp_agents(path, table)?;
+        config.isolation = parse_isolation(path, table)?;
         config.sdk_bridge_enabled = optional_bool(path, table, "sdk_bridge_enabled")?
             .unwrap_or(defaults.sdk_bridge_enabled);
         config.sdk_bridge_path = match table.get("sdk_bridge_path") {
@@ -673,6 +732,150 @@ fn parse_acp_agents(path: &Path, table: &Table) -> Result<Vec<AcpAgentConfig>, C
         });
     }
     Ok(parsed)
+}
+
+/// Read the `[isolation]` section, rejecting a wrong-typed value and an unknown document string.
+///
+/// An absent section keeps every default; unknown keys inside the section are ignored so a newer
+/// config file stays readable.
+fn parse_isolation(path: &Path, table: &Table) -> Result<IsolationConfig, CoreError> {
+    let Some(value) = table.get("isolation") else {
+        return Ok(IsolationConfig::default());
+    };
+    let isolation = value
+        .as_table()
+        .ok_or_else(|| invalid(path, "key `isolation` must be a table"))?;
+    let defaults = IsolationConfig::default();
+    let mut config = defaults.clone();
+    config.enabled = isolation_bool(path, isolation, "enabled")?.unwrap_or(defaults.enabled);
+    config.fail_closed =
+        isolation_bool(path, isolation, "fail_closed")?.unwrap_or(defaults.fail_closed);
+    if let Some(paths) = isolation_path_list(path, isolation, "extra_readonly_toolchains")? {
+        config.extra_readonly_toolchains = paths;
+    }
+    if let Some(paths) = isolation_path_list(path, isolation, "extra_hard_deny_paths")? {
+        config.extra_hard_deny_paths = paths;
+    }
+    if let Some(value) = isolation.get("explicit_path_behavior") {
+        let raw = value.as_str().ok_or_else(|| {
+            invalid(
+                path,
+                "key `isolation.explicit_path_behavior` must be a string",
+            )
+        })?;
+        config.explicit_path_behavior = match raw {
+            "composer_pill" => ExplicitPathBehavior::ComposerPill,
+            "always_modal" => ExplicitPathBehavior::AlwaysModal,
+            _ => {
+                return Err(invalid(
+                    path,
+                    "key `isolation.explicit_path_behavior` must be `composer_pill` or \
+                     `always_modal`",
+                ));
+            }
+        };
+    }
+    config.quick_presets = parse_quick_presets(path, isolation)?;
+    Ok(config)
+}
+
+/// Read one optional boolean key of the `[isolation]` section.
+fn isolation_bool(path: &Path, table: &Table, key: &str) -> Result<Option<bool>, CoreError> {
+    match table.get(key) {
+        None => Ok(None),
+        Some(value) => value
+            .as_bool()
+            .map(Some)
+            .ok_or_else(|| invalid(path, &format!("key `isolation.{key}` must be a boolean"))),
+    }
+}
+
+/// Read one `[isolation]` array of absolute paths, keeping the configured order.
+fn isolation_path_list(
+    path: &Path,
+    table: &Table,
+    key: &str,
+) -> Result<Option<Vec<PathBuf>>, CoreError> {
+    let Some(value) = table.get(key) else {
+        return Ok(None);
+    };
+    let name = format!("isolation.{key}");
+    let items = value
+        .as_array()
+        .ok_or_else(|| invalid(path, &format!("key `{name}` must be an array of strings")))?;
+    let mut parsed = Vec::with_capacity(items.len());
+    for item in items {
+        parsed.push(absolute_directory(path, &name, item)?);
+    }
+    Ok(Some(parsed))
+}
+
+/// Read the `[isolation] quick_presets` array, rejecting an entry without `label` or `path`.
+///
+/// Unknown entry keys are ignored; a missing `id` is derived from the label.
+fn parse_quick_presets(path: &Path, table: &Table) -> Result<Vec<IsolationQuickPreset>, CoreError> {
+    let Some(value) = table.get("quick_presets") else {
+        return Ok(Vec::new());
+    };
+    let presets = value.as_array().ok_or_else(|| {
+        invalid(
+            path,
+            "key `isolation.quick_presets` must be an array of tables",
+        )
+    })?;
+    let mut parsed = Vec::with_capacity(presets.len());
+    for preset in presets {
+        let preset = preset.as_table().ok_or_else(|| {
+            invalid(
+                path,
+                "key `isolation.quick_presets` must contain only tables",
+            )
+        })?;
+        let label = required_string(path, preset, "isolation.quick_presets", "label")?;
+        let preset_id = match preset.get("id") {
+            Some(value) => value
+                .as_str()
+                .ok_or_else(|| {
+                    invalid(
+                        path,
+                        "each `isolation.quick_presets` entry needs a string `id`",
+                    )
+                })?
+                .to_string(),
+            None => preset_id_from_label(&label),
+        };
+        let preset_path = preset
+            .get("path")
+            .ok_or_else(|| {
+                invalid(
+                    path,
+                    "each `isolation.quick_presets` entry needs a string `path`",
+                )
+            })
+            .and_then(|value| absolute_directory(path, "isolation.quick_presets.path", value))?;
+        parsed.push(IsolationQuickPreset {
+            preset_id,
+            label,
+            path: preset_path,
+        });
+    }
+    Ok(parsed)
+}
+
+/// Derive a stable preset identifier from its label: lowercase alphanumerics, other runs a dash.
+fn preset_id_from_label(label: &str) -> String {
+    let mut id = String::with_capacity(label.len());
+    for character in label.chars() {
+        if character.is_alphanumeric() {
+            id.extend(character.to_lowercase());
+        } else if !id.is_empty() && !id.ends_with('-') {
+            id.push('-');
+        }
+    }
+    while id.ends_with('-') {
+        id.pop();
+    }
+    id
 }
 
 /// Read a required non-empty string field of one list entry.

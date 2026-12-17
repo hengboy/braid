@@ -460,6 +460,10 @@ export default defineSuite({
               .click();
             await panel.waitFor({ state: "hidden", timeout: DEFAULT_TIMEOUT });
             await waitHello(page, helloBefore + 2);
+            await page
+              .locator("[data-question-reply]")
+              .first()
+              .waitFor({ state: "visible", timeout: LONG_TIMEOUT });
             check(
               (await page.locator("[data-question-reply]").count()) >= 1,
               "The answered elicitation must leave an answered row.",

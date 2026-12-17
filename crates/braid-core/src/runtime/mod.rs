@@ -320,6 +320,8 @@ pub struct RuntimeConfig {
     pub hooks: Vec<hooks::HookSpec>,
     /// Upper bound on one fast-model short-text generation call.
     pub lightweight_generation_timeout: Duration,
+    /// Per-host workspace isolation posture from the `[isolation]` config section.
+    pub isolation: crate::config::IsolationConfig,
 }
 
 impl Default for RuntimeConfig {
@@ -352,6 +354,7 @@ impl Default for RuntimeConfig {
             // Short generated text must never hold a command or effect open indefinitely, so the
             // default budget falls back to local text after fifteen seconds.
             lightweight_generation_timeout: Duration::from_secs(15),
+            isolation: crate::config::IsolationConfig::default(),
         }
     }
 }

@@ -8,6 +8,7 @@ description = "Braid host core: SQLite persistence, host identity, blob storage 
 
 [dependencies]
 braid-protocol.workspace = true
+braid-sandbox.workspace = true
 anyhow.workspace = true
 async-trait.workspace = true
 base64.workspace = true

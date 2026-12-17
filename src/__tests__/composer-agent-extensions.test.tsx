@@ -10,6 +10,7 @@ import { describe, expect, it, vi } from "vitest";
 import {
   composeExtensionMessage,
   filterAgentExtensions,
+  matchSlashTrigger,
   removeExtensionTokens,
   splitExtensionSegments,
 } from "@/features/thread/agentExtensions";
@@ -154,6 +155,32 @@ function renderComposer(
   );
   return { onSubmit, onLoadAgentExtensions };
 }
+
+describe("matchSlashTrigger", () => {
+  it("triggers on slash commands but never on paths with a second slash", () => {
+    expect(matchSlashTrigger("/", 1)).toEqual({ start: 0, query: "" });
+    expect(matchSlashTrigger("/review", 7)).toEqual({
+      start: 0,
+      query: "review",
+    });
+    expect(matchSlashTrigger("/skill:foo", 10)).toEqual({
+      start: 0,
+      query: "skill:foo",
+    });
+    expect(matchSlashTrigger("run /rev", 8)).toEqual({
+      start: 4,
+      query: "rev",
+    });
+    expect(matchSlashTrigger("line\n/review", 12)).toEqual({
+      start: 5,
+      query: "review",
+    });
+    expect(matchSlashTrigger("/private/tmp/x", 14)).toBeNull();
+    expect(matchSlashTrigger("/Users/me/notes.md", 17)).toBeNull();
+    expect(matchSlashTrigger("see /Users/me/notes.md", 21)).toBeNull();
+    expect(matchSlashTrigger("word/notcommand", 15)).toBeNull();
+  });
+});
 
 describe("agent extension filtering", () => {
   it("matches only the type and name", () => {
@@ -439,6 +466,18 @@ describe("composer agent extensions", () => {
     await user.type(composer, "/");
     await screen.findByRole("listbox", { name: "Skills and commands" });
     expect(onLoadAgentExtensions).toHaveBeenLastCalledWith("claude");
+  });
+
+  it("keeps the slash menu closed for an absolute path", async () => {
+    const user = userEvent.setup();
+    renderComposer();
+    const composer = screen.getByLabelText("Message");
+
+    await user.type(composer, "/private/tmp/x");
+
+    expect(
+      screen.queryByRole("listbox", { name: "Skills and commands" }),
+    ).toBeNull();
   });
 
   it("keeps the slash menu closed when the provider cannot list extensions", async () => {

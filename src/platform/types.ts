@@ -130,6 +130,8 @@ export interface Platform {
   readonly mode: PlatformMode;
   getLocalHostEndpoint(): Promise<LocalHostEndpoint>;
   pickDirectory(): Promise<string | null>;
+  /** Opens the native picker for one external file or directory; `null` cancels. */
+  pickExternalPath(kind: "file" | "directory"): Promise<string | null>;
   /** Saves text through the host; `null` means the operator cancelled. */
   saveTextFile(request: SaveTextFileRequest): Promise<string | null>;
   openInExternalEditor(path: string): Promise<void>;

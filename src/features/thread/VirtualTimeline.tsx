@@ -1106,11 +1106,14 @@ export function VirtualTimeline({
     <ApprovalCard
       approval={approval}
       error={approvalErrors[approval.approval_id] ?? null}
-      onRespond={(outcome) =>
+      onRespond={(outcome, pathGrantDecision) =>
         respondToApproval(approval, {
           outcome,
           modified_input: null,
           answer: null,
+          ...(pathGrantDecision
+            ? { path_grant_decision: pathGrantDecision }
+            : {}),
         })
       }
     />

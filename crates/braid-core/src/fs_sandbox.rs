@@ -232,6 +232,40 @@ impl FsSandbox {
         Ok(canonical)
     }
 
+    /// Canonicalize a file path confined to the static roots plus active session path grants.
+    ///
+    /// A granted file or directory extends the readable boundary for the session that owns the
+    /// grant, so preview and external open agree with the scope the agent runs under.
+    pub fn canonical_with_grants(
+        &self,
+        requested: &str,
+        grants: &[braid_protocol::domain::SessionPathGrant],
+    ) -> Result<PathBuf, FsSandboxError> {
+        let requested_path = Path::new(requested);
+        if !requested_path.is_absolute()
+            || requested_path
+                .components()
+                .any(|component| component == Component::ParentDir)
+        {
+            return Err(FsSandboxError::Forbidden);
+        }
+        let canonical = std::fs::canonicalize(requested_path).map_err(map_io_error)?;
+        let roots = self.eligible_roots();
+        let in_root = roots.iter().any(|root| canonical.starts_with(root));
+        let in_grant = grants.iter().any(|grant| {
+            let path = Path::new(&grant.canonical_path);
+            if grant.is_directory {
+                canonical.starts_with(path)
+            } else {
+                canonical == path
+            }
+        });
+        if !in_root && !in_grant {
+            return Err(FsSandboxError::Forbidden);
+        }
+        Ok(canonical)
+    }
+
     /// Canonicalize the configured roots and keep the directories that still exist.
     fn eligible_roots(&self) -> Vec<PathBuf> {
         self.roots

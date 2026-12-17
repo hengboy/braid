@@ -23,6 +23,7 @@ use tokio::sync::{Mutex as AsyncMutex, Semaphore, mpsc, oneshot, watch};
 use tokio::task::{JoinHandle, JoinSet};
 
 use crate::blob_store::BlobStore;
+use crate::config::IsolationConfig;
 use crate::error::CoreError;
 use crate::ports::{
     AdapterError, NEW_SESSION_STEPS_INSTRUCTION, NormalizedAgentEvent, ProviderAdapter,
@@ -293,10 +294,13 @@ pub struct ActiveRunSupervisor {
     shutting_down: AtomicBool,
     /// Optional capacity limit for exclusive provider subprocesses; shared-server adapters skip it.
     process_slots: Mutex<Option<Arc<Semaphore>>>,
+    /// Per-host isolation posture compiled into every dispatched turn's policy.
+    isolation: IsolationConfig,
 }
 
 impl ActiveRunSupervisor {
     /// Assemble a supervisor; it stays inert until a turn is dispatched.
+    #[allow(clippy::too_many_arguments)]
     pub fn new(
         storage: Storage,
         providers: Arc<dyn ProviderRegistry>,
@@ -305,6 +309,7 @@ impl ActiveRunSupervisor {
         router: Arc<ApprovalRouter>,
         sink: Arc<dyn RuntimeSink>,
         limits: HotBufferLimits,
+        isolation: IsolationConfig,
     ) -> Arc<Self> {
         Arc::new(Self {
             storage,
@@ -314,6 +319,7 @@ impl ActiveRunSupervisor {
             router,
             sink,
             limits,
+            isolation,
             state: Arc::new(Mutex::new(SupervisorState {
                 slots: HashMap::new(),
                 shutdown: false,
@@ -491,6 +497,53 @@ impl ActiveRunSupervisor {
             self.remove_starting_if(&turn_id, generation);
             return;
         }
+        // The provider must run inside the exact checkout recorded for the thread: resolve both
+        // sides so a relative path, a symlink swap or a stale workspace row can never widen or
+        // redirect the working directory.
+        let canonical_cwd = match tokio::fs::canonicalize(&cwd).await {
+            Ok(path) => path,
+            Err(error) => {
+                self.report_failure(
+                    &turn_id,
+                    "workspace_invalid",
+                    format!("workspace directory cannot be resolved: {error}"),
+                )
+                .await;
+                self.remove_starting_if(&turn_id, generation);
+                return;
+            }
+        };
+        let recorded_root = self
+            .storage
+            .thread_workspace_root(&thread_id)
+            .await
+            .ok()
+            .flatten();
+        let Some(recorded_root) = recorded_root else {
+            self.report_failure(
+                &turn_id,
+                "workspace_invalid",
+                "thread workspace has no checkout path".to_owned(),
+            )
+            .await;
+            self.remove_starting_if(&turn_id, generation);
+            return;
+        };
+        let canonical_root = std::fs::canonicalize(&recorded_root).unwrap_or(recorded_root);
+        if canonical_cwd != canonical_root {
+            self.report_failure(
+                &turn_id,
+                "workspace_invalid",
+                format!(
+                    "workspace directory does not match the thread checkout: {}",
+                    cwd.display()
+                ),
+            )
+            .await;
+            self.remove_starting_if(&turn_id, generation);
+            return;
+        }
+        let cwd = canonical_cwd;
         let Some(adapter) = self.providers.get(&turn.provider) else {
             self.report_failure(
                 &turn_id,
@@ -558,7 +611,7 @@ impl ActiveRunSupervisor {
             });
         }
 
-        let resolved_attachments = match self
+        let mut resolved_attachments = match self
             .storage
             .resolve_attachments(&thread.thread_id, &dispatch_turn.user_message.attachments)
             .await
@@ -571,6 +624,64 @@ impl ActiveRunSupervisor {
                 return;
             }
         };
+
+        // Compile this turn's isolation policy from the persisted session scope. The policy is
+        // the single authority for both the OS sandbox body and the decision helpers.
+        let runtime_root = self
+            .storage
+            .data_dir()
+            .join(crate::isolation::SESSION_RUNTIME_DIR);
+        let scope = match self.storage.session_access_scope(&thread_id).await {
+            Ok(scope) => scope,
+            Err(error) => {
+                self.report_failure(&turn_id, "isolation_state_unavailable", error.to_string())
+                    .await;
+                self.remove_starting_if(&turn_id, generation);
+                return;
+            }
+        };
+        let policy = crate::isolation::build_session_policy(
+            &self.isolation,
+            &thread_id,
+            &cwd,
+            &runtime_root,
+            &turn.provider,
+            &scope,
+        );
+        if self.isolation.enabled && self.isolation.fail_closed && !policy.is_unrestricted() {
+            let capability = braid_sandbox::probe_sandbox();
+            if !matches!(
+                capability.status,
+                braid_sandbox::SandboxCapabilityStatus::Active(_)
+            ) {
+                let detail = match capability.status {
+                    braid_sandbox::SandboxCapabilityStatus::Degraded(reason) => reason,
+                    braid_sandbox::SandboxCapabilityStatus::Disabled => {
+                        "the OS sandbox is disabled".to_owned()
+                    }
+                    braid_sandbox::SandboxCapabilityStatus::Active(_) => String::new(),
+                };
+                self.report_failure(
+                    &turn_id,
+                    "sandbox_unavailable",
+                    format!("fail_closed requires an active OS sandbox: {detail}"),
+                )
+                .await;
+                self.remove_starting_if(&turn_id, generation);
+                return;
+            }
+        }
+        let session_runtime = policy.session_runtime_dir().to_path_buf();
+        let session_tmp = session_runtime.join("tmp");
+        let _ = std::fs::create_dir_all(&session_tmp);
+        if let Err(error) =
+            crate::isolation::project_attachments(&mut resolved_attachments, &session_runtime)
+        {
+            self.report_failure(&turn_id, "attachment_unavailable", error.to_string())
+                .await;
+            self.remove_starting_if(&turn_id, generation);
+            return;
+        }
 
         let session_instructions = (thread.provider_session_id.is_none()
             && !host_restart_continuation)
@@ -590,9 +701,13 @@ impl ActiveRunSupervisor {
             permission_mode: thread.permission_mode,
             interaction_mode: thread.interaction_mode,
             cwd,
-            env: Vec::new(),
+            env: vec![(
+                "TMPDIR".to_owned(),
+                session_tmp.to_string_lossy().into_owned(),
+            )],
             resolved_attachments,
             session_instructions,
+            isolation: Some(Arc::new(policy)),
         };
         let (events, mut received) = mpsc::channel(EVENT_CHANNEL_DEPTH);
         // Poll the provider start first when both it and a preexisting cancel are ready, so a fast
@@ -1353,6 +1468,7 @@ impl ActiveRunSupervisor {
                 answer: None,
                 answers: None,
                 answers_grouped: None,
+                path_grant_decision: None,
             };
             sqlx::query(
                 "UPDATE proj_approvals SET status = 'cancelled', decision_json = ?, resolved_at = ? \
