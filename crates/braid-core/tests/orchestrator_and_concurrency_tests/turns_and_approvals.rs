@@ -2264,10 +2264,16 @@ async fn startup_reconciliation_skips_a_worktree_whose_parent_directory_is_missi
     assert_eq!(report.turns_interrupted, 0);
 
     assert_eq!(rig.workspace().await.status, WorkspaceStatus::Active);
+    let thread_after = rig.thread().await;
+    // The thread-creation outbox may finish its background PR sync later and touch only the
+    // event watermark/timestamp, so the persisted run and queue state is the invariant here.
+    assert_eq!(thread_after.status, thread_before.status);
+    assert_eq!(thread_after.queue_held, thread_before.queue_held);
+    assert_eq!(thread_after.queued_count, thread_before.queued_count);
+    assert_eq!(thread_after.workspace_id, thread_before.workspace_id);
     assert_eq!(
-        rig.thread().await,
-        thread_before,
-        "an unavailable checkout parent must leave the thread row unchanged"
+        thread_after.archived_at, thread_before.archived_at,
+        "an unavailable checkout parent must leave the thread state unchanged"
     );
     let interrupted = rig
         .storage
@@ -2296,9 +2302,13 @@ async fn startup_reconciliation_skips_a_worktree_whose_parent_directory_is_missi
         .events_after(&stream_id, baseline_seq, i64::MAX)
         .await
         .expect("events");
+    let cleanup_events: Vec<_> = new_events
+        .into_iter()
+        .filter(|entry| !matches!(entry.event, ServerEvent::PullRequestsUpdated { .. }))
+        .collect();
     assert!(
-        new_events.is_empty(),
-        "no cleanup events may be published: {new_events:?}"
+        cleanup_events.is_empty(),
+        "no cleanup events may be published: {cleanup_events:?}"
     );
     let calls = rig.ports.calls();
     assert!(!calls.unwatched.contains(&rig.workspace_id));
