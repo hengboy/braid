@@ -2218,16 +2218,22 @@ async fn all_permission_modes_map_to_expected_claude_flags() {
 
 #[tokio::test]
 async fn session_instructions_append_system_prompt_without_touching_user_frame() {
-    for (instructions, expected) in [
+    for (session, instructions, expected) in [
         (
+            None,
             Some("Use the native steps tool."),
             Some("Use the native steps tool."),
         ),
-        (None, None),
+        (
+            Some("session-existing"),
+            Some("Use the native steps tool."),
+            Some("Use the native steps tool."),
+        ),
+        (None, None, None),
     ] {
         let dir = tempfile::tempdir().expect("tempdir");
         let log = dir.path().join("instructions.log");
-        let mut turn_ctx = ctx(dir.path(), None);
+        let mut turn_ctx = ctx(dir.path(), session);
         turn_ctx.session_instructions = instructions.map(str::to_owned);
 
         let (tx, mut rx) = mpsc::channel(64);

@@ -1498,12 +1498,18 @@ async fn acp_encodes_image_and_file_attachments_in_prompt_blocks() {
 }
 
 #[tokio::test]
-async fn acp_appends_session_instructions_as_a_trailing_text_block() {
-    for (index, (instructions, expected)) in [
-        (None, None),
+async fn acp_appends_session_instructions_only_on_a_fresh_session() {
+    for (index, (session, instructions, expected)) in [
+        (None, None, None),
         (
+            None,
             Some("Use the native steps tool."),
             Some("Use the native steps tool."),
+        ),
+        (
+            Some("existing-acp-session"),
+            Some("Use the native steps tool."),
+            None,
         ),
     ]
     .into_iter()
@@ -1513,7 +1519,13 @@ async fn acp_appends_session_instructions_as_a_trailing_text_block() {
         let log = dir.path().join(format!("instructions-{index}.log"));
         let acp = adapter();
         let mut turn_ctx = ctx(dir.path(), &log);
+        turn_ctx.provider_session_id = session.map(str::to_owned);
         turn_ctx.session_instructions = instructions.map(str::to_owned);
+        if session.is_some() {
+            turn_ctx
+                .env
+                .push(("FAKE_ACP_CAPABILITIES".to_owned(), "full".to_owned()));
+        }
         let (_handle, events) = turn_with(&acp, turn_ctx, Some(approved())).await;
         assert!(
             events

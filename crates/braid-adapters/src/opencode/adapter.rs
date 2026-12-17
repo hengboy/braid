@@ -1471,31 +1471,29 @@ impl OpenCodeAdapter {
         }))
     }
 
-    /// Environment the managed `opencode serve` starts with, including the MCP policy override.
+    /// Environment the managed `opencode serve` starts with, including the inline config document.
     ///
-    /// The user's config file is never modified: the policy is expressed as an inline config
-    /// document that OpenCode merges over that file. A document the host or the operator already
-    /// carries in `OPENCODE_CONFIG_CONTENT` is the merge base, so keys it declared are preserved.
+    /// The user's config file is never modified: the MCP policy overrides and the intrinsic
+    /// `experimental.todo` flag are expressed as one inline config document that OpenCode merges
+    /// over that file. A document the host or the operator already carries in
+    /// `OPENCODE_CONFIG_CONTENT` is the merge base, so keys it declared are preserved.
     fn managed_env(&self, env: &[(String, String)]) -> Vec<(String, String)> {
         let mut env = env.to_vec();
-        let Some(config_path) = self
+        let config_path = self
             .extension_home
             .as_ref()
-            .map(|home| home.join(mcp_policy::USER_CONFIG_RELATIVE_PATH))
-        else {
-            return env;
-        };
+            .map(|home| home.join(mcp_policy::USER_CONFIG_RELATIVE_PATH));
         let existing = env
             .iter()
             .rev()
             .find(|(key, _)| key == mcp_policy::CONFIG_CONTENT_ENV)
             .map(|(_, value)| value.clone())
             .or_else(|| std::env::var(mcp_policy::CONFIG_CONTENT_ENV).ok());
-        let Some(content) =
-            mcp_policy::config_content(self.mcp_policy, &config_path, existing.as_deref())
-        else {
-            return env;
-        };
+        let content = mcp_policy::managed_config_content(
+            self.mcp_policy,
+            config_path.as_deref(),
+            existing.as_deref(),
+        );
         env.push((mcp_policy::CONFIG_CONTENT_ENV.to_owned(), content));
         env
     }
@@ -1747,11 +1745,14 @@ impl OpenCodeAdapter {
             }
             // OpenCode v2 rejects unknown prompt fields, so a new-session instruction joins the
             // ordinary prompt text only after command routing and skill mentions were resolved
-            // from the original text, leaving every offset and the command payload unchanged.
-            if let Some(instruction) = ctx
-                .session_instructions
-                .as_deref()
-                .filter(|instruction| !instruction.is_empty())
+            // from the original text, leaving every offset and the command payload unchanged. A
+            // resumed session already carries the instruction in its conversation history, so it
+            // is not repeated into the prompt.
+            if ctx.provider_session_id.is_none()
+                && let Some(instruction) = ctx
+                    .session_instructions
+                    .as_deref()
+                    .filter(|instruction| !instruction.is_empty())
             {
                 body["text"] = json!(format!("{text}\n\n{instruction}"));
             }

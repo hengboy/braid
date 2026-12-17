@@ -136,8 +136,9 @@ async fn started_turn_resumes_with_session_and_continuation_prompt() {
         "the resumed turn continues in the same provider session"
     );
     assert_eq!(
-        context.session_instructions, None,
-        "a host-restart continuation of a started turn must not inject new-session instructions"
+        context.session_instructions.as_deref(),
+        Some(braid_core::ports::TURN_INSTRUCTIONS),
+        "a host-restart continuation still carries the turn instruction for per-process prompts"
     );
     assert_ne!(
         context.user_message.text, original_text,

@@ -2386,8 +2386,8 @@ async fn new_session_injects_steps_instructions_without_mutating_user_message() 
     let context = &contexts[0];
     assert_eq!(
         context.session_instructions.as_deref(),
-        Some(braid_core::ports::NEW_SESSION_STEPS_INSTRUCTION),
-        "a new provider session must receive the Steps instruction"
+        Some(braid_core::ports::TURN_INSTRUCTIONS),
+        "a new provider session must receive the turn instruction"
     );
     assert_eq!(
         context.user_message.text, original,
@@ -2408,15 +2408,16 @@ async fn new_session_injects_steps_instructions_without_mutating_user_message() 
     let raw_message: Value = serde_json::from_str(&raw[0]).expect("user message json");
     assert_eq!(raw_message["text"], json!(original));
     assert!(
-        !raw[0].contains("Task planning"),
+        !raw[0].contains(braid_core::ports::TURN_INSTRUCTIONS),
         "the injected instruction must never persist in proj_turns.user_message_json: {raw:?}"
     );
     handle.shutdown().await;
 }
 
-// REQ-002: once the thread carries a provider session id, follow-up turns stay untouched.
+// REQ-002: a resumed provider session still receives the instruction; adapters that persist it in
+// conversation history gate delivery themselves so it is not repeated there.
 #[tokio::test]
-async fn resumed_provider_session_keeps_session_instructions_absent() {
+async fn resumed_provider_session_also_receives_turn_instructions() {
     let dir = tempfile::tempdir().expect("temp dir");
     let provider = Arc::new(MockProvider::new("codex", caps(true, true, true)));
     let (storage, handle) = runtime(dir.path(), vec![provider.clone()]).await;
@@ -2492,8 +2493,9 @@ async fn resumed_provider_session_keeps_session_instructions_absent() {
         Some(format!("mock-session-{first_id}").as_str())
     );
     assert_eq!(
-        contexts[1].session_instructions, None,
-        "a resumed provider session must not receive the instruction again"
+        contexts[1].session_instructions.as_deref(),
+        Some(braid_core::ports::TURN_INSTRUCTIONS),
+        "a resumed turn must still carry the instruction for per-process system prompts"
     );
     assert_eq!(contexts[1].user_message.text, "follow up");
     handle.shutdown().await;
@@ -2547,7 +2549,7 @@ async fn provider_switch_injects_steps_instructions_for_the_new_session() {
     );
     assert_eq!(
         alpha.contexts()[0].session_instructions.as_deref(),
-        Some(braid_core::ports::NEW_SESSION_STEPS_INSTRUCTION)
+        Some(braid_core::ports::TURN_INSTRUCTIONS)
     );
 
     let switched = handle
@@ -2588,8 +2590,8 @@ async fn provider_switch_injects_steps_instructions_for_the_new_session() {
     );
     assert_eq!(
         beta_contexts[0].session_instructions.as_deref(),
-        Some(braid_core::ports::NEW_SESSION_STEPS_INSTRUCTION),
-        "the new provider session receives the Steps instruction once"
+        Some(braid_core::ports::TURN_INSTRUCTIONS),
+        "the new provider session receives the turn instruction"
     );
     assert!(
         beta_contexts[0]

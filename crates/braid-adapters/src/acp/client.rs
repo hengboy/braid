@@ -313,11 +313,17 @@ impl AcpClientEngine {
         )
         .await;
 
+        // The ACP prompt block persists in the session conversation, so the instruction is appended
+        // only on a fresh provider session; a resumed session already carries it in history.
+        let session_instructions = ctx
+            .session_instructions
+            .as_deref()
+            .filter(|_| ctx.provider_session_id.is_none());
         let prompt_blocks = match protocol::build_prompt_blocks(
             &ctx.provider_user_text(),
             &ctx.resolved_attachments,
             supports_image,
-            ctx.session_instructions.as_deref(),
+            session_instructions,
         ) {
             Ok(blocks) => blocks,
             Err(error) => {

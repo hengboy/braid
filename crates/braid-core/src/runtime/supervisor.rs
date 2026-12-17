@@ -26,8 +26,8 @@ use crate::blob_store::BlobStore;
 use crate::config::IsolationConfig;
 use crate::error::CoreError;
 use crate::ports::{
-    AdapterError, NEW_SESSION_STEPS_INSTRUCTION, NormalizedAgentEvent, ProviderAdapter,
-    ProviderRegistry, SteerAck, SteerInput, TurnContext, TurnHandle, UserInputAnswers,
+    AdapterError, NormalizedAgentEvent, ProviderAdapter, ProviderRegistry, SteerAck, SteerInput,
+    TURN_INSTRUCTIONS, TurnContext, TurnHandle, UserInputAnswers,
 };
 use crate::runtime::approval_router::ApprovalRouter;
 use crate::runtime::event_bus::{EventBus, thread_stream_id};
@@ -484,7 +484,7 @@ impl ActiveRunSupervisor {
             turn,
             cwd,
             handoff: handoff_plan,
-            host_restart_continuation,
+            host_restart_continuation: _host_restart_continuation,
         } = start;
         let thread_id = thread.thread_id.clone();
         if !cwd.is_dir() {
@@ -683,9 +683,9 @@ impl ActiveRunSupervisor {
             return;
         }
 
-        let session_instructions = (thread.provider_session_id.is_none()
-            && !host_restart_continuation)
-            .then(|| NEW_SESSION_STEPS_INSTRUCTION.to_owned());
+        // Every turn carries the instruction; each adapter decides whether its native channel needs
+        // it on a fresh session (persisted channels) or on every turn (per-process system prompts).
+        let session_instructions = Some(TURN_INSTRUCTIONS.to_owned());
         let synthetic_handle = TurnHandle {
             thread_id: thread.thread_id.clone(),
             turn_id: turn_id.clone(),

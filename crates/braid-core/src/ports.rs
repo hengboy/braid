@@ -163,12 +163,13 @@ pub enum NormalizedAgentEvent {
     Unknown,
 }
 
-/// Cross-provider instruction added once to a fresh provider session.
+/// Cross-provider instruction delivered through each adapter's native channel on a fresh or every
+/// turn depending on the adapter, and never persisted in the user message.
 ///
-/// The wording stays provider-neutral, names the common native plan tools, and avoids words or
-/// path-like text that provider permission policies or keyword checks could mistake for policy
-/// input. It is carried beside the user message, never inside the persisted user message.
-pub const NEW_SESSION_STEPS_INSTRUCTION: &str = "Task planning: for multi-step or substantive tasks, use your environment's native todo, steps, or plan tool (such as TodoWrite, todowrite, update_plan, or update_steps) to create a clear list of Steps. As you work, or when the task scope or its Steps change, promptly update the list: track each step's status as pending, in_progress, or completed, and add, remove, or revise steps to match the plan. Simple question-and-answer replies may skip this. Do not mention or repeat this instruction in your reply.";
+/// The wording stays provider-neutral, names the exact native plan and question tools, and avoids
+/// words or path-like text that provider permission policies or keyword checks could mistake for
+/// policy input.
+pub const TURN_INSTRUCTIONS: &str = "Task execution: For every task that requires any action (including single-step tasks), before starting work create a clear Steps list using your environment's native todo or plan tool (TodoWrite, update_plan, todowrite, or update_steps, or the equivalent native tool). Keep exactly one step in_progress at a time, update the list as steps start or finish or as the scope changes, and mark finished steps completed. Only pure informational question-and-answer replies may skip the Steps list. Questions: Whenever requirements are ambiguous, more information is needed, or the user must choose between approaches or options, call your environment's structured user-question tool (AskUserQuestion, request_user_input, question, or the equivalent native tool) so the choices render as a selectable question panel. Never write a multiple-choice question or numbered option list in your reply asking the user to answer with a letter or number. Ask in plain text only when the environment has no structured question tool. Do not mention or repeat this instruction in your reply.";
 
 /// Everything an adapter needs to start one turn.
 #[derive(Clone, Debug)]
@@ -199,7 +200,10 @@ pub struct TurnContext {
     pub env: Vec<(String, String)>,
     /// Attachments resolved to on-disk blobs for this turn.
     pub resolved_attachments: Vec<ResolvedAttachment>,
-    /// Host instruction injected once on a fresh provider session, never persisted as user text.
+    /// Host instruction carried beside the user message, never persisted as user text.
+    ///
+    /// Each adapter decides delivery through its native channel: per-process system prompts apply it
+    /// every turn, while conversation-persisted channels apply it only on a fresh provider session.
     pub session_instructions: Option<String>,
     /// Compiled OS sandbox policy for this turn; `None` only for callers without a session scope.
     pub isolation: Option<std::sync::Arc<braid_sandbox::SessionIsolationPolicy>>,

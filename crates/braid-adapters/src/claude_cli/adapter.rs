@@ -627,8 +627,9 @@ impl ClaudeCliAdapter {
         // Partial frames are the only source of live text and thinking, so they are requested on
         // every turn; the final `assistant` message is then deduplicated against them.
         args.push("--include-partial-messages".to_owned());
-        // A host instruction for a fresh session travels as an appended system prompt flag, so
-        // the stream-json user frame and its attachment blocks stay untouched.
+        // The host instruction travels as an appended system prompt flag on every turn, including
+        // `--resume`, because each CLI invocation rebuilds its system prompt; the stream-json user
+        // frame and its attachment blocks stay untouched.
         if let Some(instruction) = ctx
             .session_instructions
             .as_deref()

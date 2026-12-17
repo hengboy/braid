@@ -6127,15 +6127,19 @@ async fn managed_server_receives_the_configured_mcp_policy() {
         let _ = collect_to_completion(&mut rx).await;
 
         let recorded = std::fs::read_to_string(&out).expect("the fake server recorded its env");
+        let document: Value = serde_json::from_str(&recorded)
+            .unwrap_or_else(|error| panic!("{name} content is not JSON: {error}: {recorded}"));
+        assert_eq!(
+            document.pointer("/experimental/todo"),
+            Some(&json!(true)),
+            "`{name}` must enable the todowrite tool: {recorded}"
+        );
         match policy {
             OpenCodeMcpPolicy::Inherit => assert!(
-                recorded.is_empty(),
-                "`inherit` must not inject a config document: {recorded}"
+                document.get("mcp").is_none(),
+                "`inherit` must not add or disable any MCP server: {recorded}"
             ),
             OpenCodeMcpPolicy::RemoteOnly | OpenCodeMcpPolicy::Off => {
-                let document: Value = serde_json::from_str(&recorded).unwrap_or_else(|error| {
-                    panic!("{name} content is not JSON: {error}: {recorded}")
-                });
                 let servers = &document["mcp"]["servers"];
                 assert_eq!(
                     servers["local-tool"]["disabled"],
@@ -6156,6 +6160,41 @@ async fn managed_server_receives_the_configured_mcp_policy() {
         drop(adapter);
     }
 
+    // Without a discovered extension home there is no user config to merge, but the managed server
+    // still receives the document carrying the todo flag.
+    {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let server = start_mock("managed-pass", succeeded_script(), "recovered final").await;
+        let out = dir.path().join("no-home.env");
+        let executable = write_env_recording_managed_script(
+            dir.path(),
+            "fake-opencode-no-home.sh",
+            &server.url,
+            &out,
+        );
+        let adapter = OpenCodeAdapter::new()
+            .with_executable(executable)
+            .with_mcp_policy(OpenCodeMcpPolicy::Inherit);
+        let mut turn = ctx(dir.path(), None);
+        turn.env = vec![(CONFIG_CONTENT.to_owned(), String::new())];
+        let (tx, mut rx) = mpsc::channel(64);
+        adapter
+            .start_turn(turn, tx)
+            .await
+            .expect("start managed turn without extension home");
+        let _ = collect_to_completion(&mut rx).await;
+
+        let recorded = std::fs::read_to_string(&out).expect("the fake server recorded its env");
+        let document: Value = serde_json::from_str(&recorded)
+            .unwrap_or_else(|error| panic!("no-home content is not JSON: {error}: {recorded}"));
+        assert_eq!(
+            document.pointer("/experimental/todo"),
+            Some(&json!(true)),
+            "a managed server without an extension home still enables todowrite: {recorded}"
+        );
+        drop(adapter);
+    }
+
     assert_eq!(
         std::fs::read_to_string(&user_config).expect("read user config again"),
         before,
@@ -6164,12 +6203,18 @@ async fn managed_server_receives_the_configured_mcp_policy() {
 }
 
 #[tokio::test]
-async fn session_instructions_append_to_plain_prompt_and_none_stays_unchanged() {
-    for (instructions, expected_text) in [
-        (None, "hello"),
+async fn session_instructions_append_to_plain_prompt_on_a_fresh_session_only() {
+    for (session, instructions, expected_text) in [
+        (None, None, "hello"),
         (
+            None,
             Some("Use the native steps tool."),
             "hello\n\nUse the native steps tool.",
+        ),
+        (
+            Some("session-1"),
+            Some("Use the native steps tool."),
+            "hello",
         ),
     ] {
         let dir = tempfile::tempdir().expect("tempdir");
@@ -6185,7 +6230,7 @@ async fn session_instructions_append_to_plain_prompt_and_none_stays_unchanged() 
         let adapter = OpenCodeAdapter::new()
             .with_server_url(server.url.clone())
             .with_password("secret".to_owned());
-        let mut turn_ctx = ctx(dir.path(), None);
+        let mut turn_ctx = ctx(dir.path(), session);
         turn_ctx.session_instructions = instructions.map(str::to_owned);
         let (tx, mut rx) = mpsc::channel(64);
         adapter

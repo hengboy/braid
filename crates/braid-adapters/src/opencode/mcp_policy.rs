@@ -1,9 +1,9 @@
-//! MCP fan-out policy for the managed OpenCode server.
+//! Inline config policy for the managed OpenCode server.
 //!
-//! OpenCode starts every configured local MCP server as its own child process, once per directory
-//! a server opens. A host that only needs remote connectors therefore injects a generated
-//! `OPENCODE_CONFIG_CONTENT` document that disables the local commands, instead of editing the
-//! user's own config file: the file on disk always stays exactly as the user wrote it.
+//! Every managed `opencode serve` receives one generated `OPENCODE_CONFIG_CONTENT` document: it
+//! always enables the experimental `todowrite` tool (`experimental.todo = true`) so the model can
+//! maintain a Steps list, and it applies the host's MCP fan-out policy without editing the user's
+//! own config file: the file on disk always stays exactly as the user wrote it.
 
 use std::collections::BTreeMap;
 use std::path::Path;
@@ -17,60 +17,71 @@ pub(crate) const CONFIG_CONTENT_ENV: &str = "OPENCODE_CONFIG_CONTENT";
 /// User-scoped config file inside OpenCode's home, relative to the home directory.
 pub(crate) const USER_CONFIG_RELATIVE_PATH: &str = ".config/opencode/opencode.json";
 
-/// Builds the inline config document that applies `policy` to `user_config`.
+/// Builds the inline config document for a managed OpenCode server.
 ///
+/// The document always sets `experimental.todo = true`. When `policy` is not `Inherit`, the local
+/// (or, for `Off`, every) server declared by `user_config` and by `existing` is written back with
+/// `"disabled": true`, each repeating the `type` and `command`/`url` the provider schema requires.
 /// `existing` is the document the host already carries in `OPENCODE_CONFIG_CONTENT`, if any; its
 /// servers take precedence over the file exactly like OpenCode's own document order, and its other
-/// keys are preserved. Only the servers this policy disables are written back, each repeating the
-/// `type` and `command`/`url` the provider schema requires while gaining `"disabled": true`.
-///
-/// `None` means "inject nothing": the policy is `Inherit`, the user file is absent or unreadable, or
-/// no server has to be disabled.
-pub(crate) fn config_content(
+/// keys (including other `experimental` keys) are preserved. A missing or unreadable user config
+/// still yields the document with `experimental.todo`.
+pub(crate) fn managed_config_content(
     policy: OpenCodeMcpPolicy,
-    user_config: &Path,
+    user_config: Option<&Path>,
     existing: Option<&str>,
-) -> Option<String> {
-    if policy == OpenCodeMcpPolicy::Inherit {
-        return None;
-    }
-    let file: Value = serde_json::from_str(&std::fs::read_to_string(user_config).ok()?).ok()?;
+) -> String {
+    let file: Value = user_config
+        .and_then(|path| std::fs::read_to_string(path).ok())
+        .and_then(|text| serde_json::from_str(&text).ok())
+        .filter(Value::is_object)
+        .unwrap_or_else(|| json!({}));
     let mut document = existing
         .and_then(|text| serde_json::from_str::<Value>(text).ok())
         .filter(Value::is_object)
         .unwrap_or_else(|| json!({}));
 
-    let mut servers = servers_of(&file);
-    servers.extend(servers_of(&document));
-    // Only the server objects this policy disables are written back: the file and any project
-    // config still describe the rest, so unrelated overrides keep their own precedence.
-    let mut overrides = serde_json::Map::new();
-    for (name, mut server) in servers {
-        let local = server
-            .get("command")
-            .is_some_and(|command| !command.is_null());
-        if policy == OpenCodeMcpPolicy::Off || local {
-            server["disabled"] = json!(true);
-            overrides.insert(name, server);
+    if policy != OpenCodeMcpPolicy::Inherit {
+        let mut servers = servers_of(&file);
+        servers.extend(servers_of(&document));
+        // Only the server objects this policy disables are written back: the file and any project
+        // config still describe the rest, so unrelated overrides keep their own precedence.
+        let mut overrides = serde_json::Map::new();
+        for (name, mut server) in servers {
+            let local = server
+                .get("command")
+                .is_some_and(|command| !command.is_null());
+            if policy == OpenCodeMcpPolicy::Off || local {
+                server["disabled"] = json!(true);
+                overrides.insert(name, server);
+            }
+        }
+        if !overrides.is_empty() {
+            let mcp = object_at(document.as_object_mut().expect("object"), "mcp");
+            let servers = object_at(mcp, "servers");
+            for (name, server) in overrides {
+                servers.insert(name, server);
+            }
         }
     }
-    if overrides.is_empty() {
-        return None;
-    }
 
-    let mcp = document
-        .as_object_mut()?
-        .entry("mcp")
-        .or_insert_with(|| json!({}))
-        .as_object_mut()?;
-    let servers = mcp
-        .entry("servers")
-        .or_insert_with(|| json!({}))
-        .as_object_mut()?;
-    for (name, server) in overrides {
-        servers.insert(name, server);
+    let experimental = object_at(document.as_object_mut().expect("object"), "experimental");
+    experimental.insert("todo".to_owned(), json!(true));
+    document.to_string()
+}
+
+/// Returns the object under `key`, replacing a missing or non-object value with an empty object.
+fn object_at<'a>(
+    parent: &'a mut serde_json::Map<String, Value>,
+    key: &str,
+) -> &'a mut serde_json::Map<String, Value> {
+    let entry = parent.entry(key.to_owned()).or_insert_with(|| json!({}));
+    if !entry.is_object() {
+        *entry = json!({});
     }
-    Some(document.to_string())
+    entry
+        .as_object_mut()
+        .expect("value ensured to be an object")
 }
 
 /// Reads the `mcp.servers` object of one config document, empty when it declares none.
@@ -87,22 +98,27 @@ fn servers_of(document: &Value) -> BTreeMap<String, Value> {
         .unwrap_or_default()
 }
 
-/// Serializes one server map back into a JSON object, used by tests.
+/// Serializes one document into JSON, used by tests.
+#[cfg(test)]
+fn document_in(content: &str) -> Value {
+    serde_json::from_str(content).expect("generated config should be JSON")
+}
+
+/// Returns the `mcp.servers` object of a generated document, empty when it declares none.
 #[cfg(test)]
 fn servers_in(content: &str) -> serde_json::Map<String, Value> {
-    serde_json::from_str::<Value>(content)
-        .expect("generated config should be JSON")
+    document_in(content)
         .pointer("/mcp/servers")
         .and_then(Value::as_object)
         .cloned()
-        .expect("generated config should carry mcp.servers")
+        .unwrap_or_default()
 }
 
 #[cfg(test)]
 mod tests {
     use braid_core::config::OpenCodeMcpPolicy;
 
-    use super::{config_content, servers_in};
+    use super::{document_in, managed_config_content, servers_in};
 
     const USER_CONFIG: &str = r#"{
         "model": "gateway/deepseek-v4.1-flash",
@@ -128,13 +144,20 @@ mod tests {
         (dir, path)
     }
 
+    fn todo_enabled(content: &str) -> bool {
+        document_in(content).pointer("/experimental/todo") == Some(&serde_json::json!(true))
+    }
+
     #[test]
     fn remote_only_disables_local_servers_and_keeps_remote_ones() {
         let (_dir, path) = user_config(USER_CONFIG);
-        let content = config_content(OpenCodeMcpPolicy::RemoteOnly, &path, None)
-            .expect("remote-only must inject a document");
+        let content = managed_config_content(OpenCodeMcpPolicy::RemoteOnly, Some(&path), None);
         let servers = servers_in(&content);
 
+        assert!(
+            todo_enabled(&content),
+            "todo flag must be injected: {content}"
+        );
         assert_eq!(
             servers["local-tool"]["disabled"],
             serde_json::json!(true),
@@ -154,31 +177,45 @@ mod tests {
     #[test]
     fn off_disables_every_server() {
         let (_dir, path) = user_config(USER_CONFIG);
-        let content = config_content(OpenCodeMcpPolicy::Off, &path, None)
-            .expect("off must inject a document");
+        let content = managed_config_content(OpenCodeMcpPolicy::Off, Some(&path), None);
         let servers = servers_in(&content);
 
+        assert!(
+            todo_enabled(&content),
+            "todo flag must be injected: {content}"
+        );
         assert_eq!(servers["local-tool"]["disabled"], serde_json::json!(true));
         assert_eq!(servers["remote-tool"]["disabled"], serde_json::json!(true));
     }
 
     #[test]
-    fn inherit_injects_nothing() {
+    fn inherit_injects_todo_and_no_mcp_overrides() {
         let (_dir, path) = user_config(USER_CONFIG);
+        let content = managed_config_content(OpenCodeMcpPolicy::Inherit, Some(&path), None);
+        let document = document_in(&content);
         assert_eq!(
-            config_content(OpenCodeMcpPolicy::Inherit, &path, None),
-            None
+            document.pointer("/experimental/todo"),
+            Some(&serde_json::json!(true)),
+            "inherit still enables todo: {content}"
+        );
+        assert!(
+            document.get("mcp").is_none(),
+            "inherit must not add or disable any MCP server: {content}"
         );
     }
 
     #[test]
-    fn a_missing_user_config_injects_nothing() {
+    fn a_missing_user_config_still_injects_todo() {
         let dir = tempfile::tempdir().expect("tempdir");
         let path = dir.path().join("absent.json");
-        assert_eq!(
-            config_content(OpenCodeMcpPolicy::RemoteOnly, &path, None),
-            None,
-            "without a user config there is nothing to override"
+        let content = managed_config_content(OpenCodeMcpPolicy::RemoteOnly, Some(&path), None);
+        assert!(
+            todo_enabled(&content),
+            "todo flag must be injected: {content}"
+        );
+        assert!(
+            servers_in(&content).is_empty(),
+            "without a user config there is nothing to override: {content}"
         );
     }
 
@@ -196,11 +233,15 @@ mod tests {
                 }
             }
         }"#;
-        let content = config_content(OpenCodeMcpPolicy::RemoteOnly, &path, Some(existing))
-            .expect("a merged document must be injected");
+        let content =
+            managed_config_content(OpenCodeMcpPolicy::RemoteOnly, Some(&path), Some(existing));
         let servers = servers_in(&content);
-        let document: serde_json::Value = serde_json::from_str(&content).expect("json");
+        let document = document_in(&content);
 
+        assert!(
+            todo_enabled(&content),
+            "todo flag must be injected: {content}"
+        );
         assert_eq!(
             servers["local-tool"]["disabled"],
             serde_json::json!(true),
@@ -218,14 +259,48 @@ mod tests {
     }
 
     #[test]
-    fn a_config_without_local_servers_injects_nothing() {
+    fn existing_experimental_keys_are_preserved_while_todo_is_set() {
+        let (_dir, path) = user_config(USER_CONFIG);
+        let existing = r#"{ "experimental": { "hook": { "enabled": true } } }"#;
+        let content =
+            managed_config_content(OpenCodeMcpPolicy::Inherit, Some(&path), Some(existing));
+        let document = document_in(&content);
+        assert_eq!(
+            document.pointer("/experimental/hook/enabled"),
+            Some(&serde_json::json!(true)),
+            "existing experimental keys must be preserved: {content}"
+        );
+        assert_eq!(
+            document.pointer("/experimental/todo"),
+            Some(&serde_json::json!(true)),
+            "todo must be set alongside existing experimental keys: {content}"
+        );
+    }
+
+    #[test]
+    fn empty_or_invalid_existing_document_still_yields_todo() {
+        for existing in [Some(""), Some("not json")] {
+            let content = managed_config_content(OpenCodeMcpPolicy::RemoteOnly, None, existing);
+            assert!(
+                todo_enabled(&content),
+                "todo flag must be injected: {content}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_remote_only_config_still_gets_todo() {
         let (_dir, path) = user_config(
             r#"{ "mcp": { "servers": { "remote": { "type": "remote", "url": "https://x.test/mcp" } } } }"#,
         );
-        assert_eq!(
-            config_content(OpenCodeMcpPolicy::RemoteOnly, &path, None),
-            None,
-            "remote-only has nothing to change on a remote-only config"
+        let content = managed_config_content(OpenCodeMcpPolicy::RemoteOnly, Some(&path), None);
+        assert!(
+            todo_enabled(&content),
+            "todo flag must be injected: {content}"
+        );
+        assert!(
+            servers_in(&content).is_empty(),
+            "remote-only has nothing to change on a remote-only config: {content}"
         );
     }
 }
