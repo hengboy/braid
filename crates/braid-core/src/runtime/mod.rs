@@ -255,6 +255,12 @@ pub trait RuntimeSink: Send + Sync {
     async fn settle_handoff(&self, _handoff: SettledHandoff) -> bool {
         true
     }
+
+    /// Notify the actor that a supervised turn slot was released.
+    ///
+    /// A thread whose idle, unheld queue was waiting for the slot to clear can then dispatch its
+    /// oldest queued turn. A sink without an actor ignores the notice.
+    async fn turn_slot_released(&self, _thread_id: String) {}
 }
 
 /// Parse a persisted turn status without a JSON decode on the streaming path.

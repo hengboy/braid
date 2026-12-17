@@ -1551,6 +1551,81 @@ describe("client runtime", () => {
     expect(saved?.tool_calls).toEqual([toolCall]);
   });
 
+  it("store_stale_global_summary_thread_updated_cannot_regress_newer_row", () => {
+    const store = createBraidStore();
+    store.applyEvent(
+      "hostA",
+      envelope(1, "t1", {
+        type: "thread_updated",
+        thread: {
+          ...thread("t1"),
+          status: "running",
+          queued_count: 2,
+          queue_held: false,
+          last_event_seq: 7,
+          updated_at: 10,
+        },
+      }),
+    );
+    store.applyEvent(
+      "hostA",
+      envelope(2, "global", {
+        type: "thread_updated",
+        thread: {
+          ...thread("t1"),
+          status: "idle",
+          queued_count: 0,
+          queue_held: true,
+          last_event_seq: 3,
+          updated_at: 99,
+        },
+      }),
+    );
+    const row = hostState(store)?.threads.find((t) => t.thread_id === "t1");
+    expect(row?.status).toBe("running");
+    expect(row?.queued_count).toBe(2);
+    expect(row?.queue_held).toBe(false);
+    expect(row?.last_event_seq).toBe(7);
+  });
+
+  it("store_snapshot_thread_row_does_not_regress_newer_live_row", () => {
+    const store = createBraidStore();
+    store.applyEvent(
+      "hostA",
+      envelope(4, "t1", {
+        type: "thread_updated",
+        thread: {
+          ...thread("t1"),
+          status: "running",
+          queued_count: 2,
+          queue_held: false,
+          last_event_seq: 9,
+          updated_at: 20,
+        },
+      }),
+    );
+    store.applySnapshot("hostA", "t1", {
+      thread: {
+        ...thread("t1"),
+        status: "idle",
+        queued_count: 0,
+        queue_held: true,
+        last_event_seq: 5,
+        updated_at: 30,
+      },
+      turns: [],
+      queued_turns: [],
+      approvals: [],
+      committed_seq: 5,
+      hot: null,
+    });
+    const row = hostState(store)?.threads.find((t) => t.thread_id === "t1");
+    expect(row?.status).toBe("running");
+    expect(row?.queued_count).toBe(2);
+    expect(row?.queue_held).toBe(false);
+    expect(row?.last_event_seq).toBe(9);
+  });
+
   it("store_thread_updated_archived_at_removes_thread_from_project_list", () => {
     const store = createBraidStore();
     store.setProjects("hostA", [project("p1")]);
@@ -1580,6 +1655,75 @@ describe("client runtime", () => {
     );
     expect(host?.threads.map((item) => item.thread_id)).toContain("t-active");
     expect(JSON.stringify(host ?? {})).toContain('"archived_at":1234');
+
+    const unarchiveUpdate = {
+      type: "thread_updated",
+      thread: {
+        ...thread("t-archived", "p1"),
+        archived_at: null,
+        last_event_seq: 4,
+        updated_at: 4,
+      },
+    } as unknown as ServerEvent;
+    store.applyEvent("hostA", envelope(4, "t-archived", unarchiveUpdate));
+    const restored = hostState(store);
+    expect(restored?.threads.map((item) => item.thread_id)).toContain(
+      "t-archived",
+    );
+    expect(restored?.archivedThreads["t-archived"]).toBeUndefined();
+  });
+
+  it("store_stale_thread_update_cannot_archive_or_unarchive_newer_row", () => {
+    const store = createBraidStore();
+    store.applyEvent(
+      "hostA",
+      envelope(1, "t1", {
+        type: "thread_created",
+        thread: { ...thread("t1"), last_event_seq: 8, updated_at: 20 },
+      }),
+    );
+    const staleArchive = {
+      type: "thread_updated",
+      thread: {
+        ...thread("t1"),
+        archived_at: 1234,
+        last_event_seq: 3,
+        updated_at: 99,
+      },
+    } as unknown as ServerEvent;
+    store.applyEvent("hostA", envelope(2, "global", staleArchive));
+    expect(hostState(store)?.threads.map((t) => t.thread_id)).toContain("t1");
+    expect(hostState(store)?.archivedThreads.t1).toBeUndefined();
+
+    const newerArchive = {
+      type: "thread_updated",
+      thread: {
+        ...thread("t1"),
+        archived_at: 1234,
+        last_event_seq: 9,
+        updated_at: 21,
+      },
+    } as unknown as ServerEvent;
+    store.applyEvent("hostA", envelope(10, "t1", newerArchive));
+    expect(hostState(store)?.threads.map((t) => t.thread_id)).not.toContain(
+      "t1",
+    );
+    expect(hostState(store)?.archivedThreads.t1?.last_event_seq).toBe(9);
+
+    const staleUnarchive = {
+      type: "thread_updated",
+      thread: {
+        ...thread("t1"),
+        archived_at: null,
+        last_event_seq: 4,
+        updated_at: 99,
+      },
+    } as unknown as ServerEvent;
+    store.applyEvent("hostA", envelope(4, "global", staleUnarchive));
+    expect(hostState(store)?.threads.map((t) => t.thread_id)).not.toContain(
+      "t1",
+    );
+    expect(hostState(store)?.archivedThreads.t1?.last_event_seq).toBe(9);
   });
 
   it("store_thread_deleted_event_clears_thread_and_its_slices", () => {

@@ -86,9 +86,17 @@ async fn runtime_with_config(
     providers: Vec<Arc<MockProvider>>,
     config: RuntimeConfig,
 ) -> (Storage, RuntimeHandle) {
+    let registry: Arc<dyn ProviderRegistry> = Arc::new(MockRegistry::new(providers));
+    runtime_with_registry(dir, registry, config).await
+}
+
+async fn runtime_with_registry(
+    dir: &Path,
+    registry: Arc<dyn ProviderRegistry>,
+    config: RuntimeConfig,
+) -> (Storage, RuntimeHandle) {
     let storage = open_storage(dir).await;
     let blobs = BlobStore::new(dir.join("blobs"));
-    let registry: Arc<dyn ProviderRegistry> = Arc::new(MockRegistry::new(providers));
     let handle = Runtime::spawn(storage.clone(), registry, blobs, config)
         .await
         .expect("runtime should spawn");
@@ -1069,6 +1077,153 @@ struct DrivingRegistry {
 }
 
 impl ProviderRegistry for DrivingRegistry {
+    fn get(&self, provider_id: &str) -> Option<Arc<dyn ProviderAdapter>> {
+        (provider_id == self.provider.provider_id())
+            .then(|| self.provider.clone() as Arc<dyn ProviderAdapter>)
+    }
+
+    fn summaries(&self) -> Vec<ProviderSummary> {
+        Vec::new()
+    }
+}
+
+// Test-local adapter double: blocks a provider cancel until the test releases the gate, so a test
+// can observe a persisted terminal turn whose worker still holds its supervised slot.
+struct GatedCancelProvider {
+    inner: Arc<MockProvider>,
+    cancel_entered: AtomicBool,
+    cancel_gate_open: AtomicBool,
+    cancel_entered_notify: tokio::sync::Notify,
+    cancel_gate: tokio::sync::Notify,
+}
+
+impl GatedCancelProvider {
+    fn new(capabilities: ProviderCapabilities) -> Arc<Self> {
+        Arc::new(Self {
+            inner: Arc::new(MockProvider::new("codex", capabilities)),
+            cancel_entered: AtomicBool::new(false),
+            cancel_gate_open: AtomicBool::new(false),
+            cancel_entered_notify: tokio::sync::Notify::new(),
+            cancel_gate: tokio::sync::Notify::new(),
+        })
+    }
+
+    fn queue_turn(&self, script: MockTurnScript) {
+        self.inner.queue_turn(script);
+    }
+
+    fn inner(&self) -> &Arc<MockProvider> {
+        &self.inner
+    }
+
+    async fn wait_cancel_entered(&self) {
+        loop {
+            if self.cancel_entered.load(Ordering::SeqCst) {
+                return;
+            }
+            let notified = self.cancel_entered_notify.notified();
+            if self.cancel_entered.load(Ordering::SeqCst) {
+                return;
+            }
+            notified.await;
+        }
+    }
+
+    fn release_cancel(&self) {
+        self.cancel_gate_open.store(true, Ordering::SeqCst);
+        self.cancel_gate.notify_waiters();
+        self.cancel_gate.notify_one();
+    }
+}
+
+#[async_trait::async_trait]
+impl ProviderAdapter for GatedCancelProvider {
+    fn provider_id(&self) -> &'static str {
+        self.inner.provider_id()
+    }
+
+    fn capabilities(&self) -> ProviderCapabilities {
+        self.inner.capabilities()
+    }
+
+    async fn probe_health(&self) -> ProviderHealth {
+        self.inner.probe_health().await
+    }
+
+    async fn list_models(&self) -> Result<Vec<ModelDescriptor>, AdapterError> {
+        self.inner.list_models().await
+    }
+
+    async fn start_turn(
+        &self,
+        ctx: TurnContext,
+        tx: mpsc::Sender<NormalizedAgentEvent>,
+    ) -> Result<TurnHandle, AdapterError> {
+        self.inner.start_turn(ctx, tx).await
+    }
+
+    async fn steer_turn(
+        &self,
+        handle: &TurnHandle,
+        input: SteerInput,
+    ) -> Result<SteerAck, AdapterError> {
+        self.inner.steer_turn(handle, input).await
+    }
+
+    async fn cancel(&self, handle: &TurnHandle) -> Result<(), AdapterError> {
+        self.cancel_entered.store(true, Ordering::SeqCst);
+        self.cancel_entered_notify.notify_waiters();
+        self.cancel_entered_notify.notify_one();
+        while !self.cancel_gate_open.load(Ordering::SeqCst) {
+            let notified = self.cancel_gate.notified();
+            if self.cancel_gate_open.load(Ordering::SeqCst) {
+                break;
+            }
+            notified.await;
+        }
+        self.inner.cancel(handle).await
+    }
+
+    async fn respond_approval(
+        &self,
+        handle: &TurnHandle,
+        request_id: &str,
+        decision: ApprovalDecision,
+    ) -> Result<(), AdapterError> {
+        self.inner
+            .respond_approval(handle, request_id, decision)
+            .await
+    }
+
+    async fn respond_user_input(
+        &self,
+        handle: &TurnHandle,
+        request_id: &str,
+        answers: UserInputAnswers,
+    ) -> Result<(), AdapterError> {
+        self.inner
+            .respond_user_input(handle, request_id, answers)
+            .await
+    }
+
+    async fn fork_session(&self, session_id: &str) -> Result<String, AdapterError> {
+        self.inner.fork_session(session_id).await
+    }
+
+    async fn rewind(&self, session_id: &str, num_turns: u64) -> Result<(), AdapterError> {
+        self.inner.rewind(session_id, num_turns).await
+    }
+
+    async fn close_session(&self, session_id: &str) -> Result<(), AdapterError> {
+        self.inner.close_session(session_id).await
+    }
+}
+
+struct GatedCancelRegistry {
+    provider: Arc<GatedCancelProvider>,
+}
+
+impl ProviderRegistry for GatedCancelRegistry {
     fn get(&self, provider_id: &str) -> Option<Arc<dyn ProviderAdapter>> {
         (provider_id == self.provider.provider_id())
             .then(|| self.provider.clone() as Arc<dyn ProviderAdapter>)

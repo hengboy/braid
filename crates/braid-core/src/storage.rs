@@ -301,8 +301,9 @@ pub struct ThreadSubscriptionSnapshot {
     pub oldest_turn_ordinal: Option<i64>,
     /// Turns still waiting in the thread's queue, in dequeue order.
     pub queued_turns: Vec<Turn>,
-    /// Approvals of the thread that are still pending.
-    pub pending_approvals: Vec<Approval>,
+    /// Every persisted approval of the thread, resolved and cancelled included, ordered by
+    /// `created_at` and `approval_id`.
+    pub approvals: Vec<Approval>,
     /// Pending Quick Action approvals of the thread's workspace.
     pub action_approvals: Vec<ActionApproval>,
     /// Attachments attributed to the thread.
@@ -2962,13 +2963,13 @@ impl Storage {
 
         let approvals_sql = format!(
             "SELECT {APPROVAL_COLUMNS} FROM proj_approvals \
-             WHERE thread_id = ? AND status = 'pending' ORDER BY created_at, approval_id"
+             WHERE thread_id = ? ORDER BY created_at, approval_id"
         );
         let approval_rows = sqlx::query(AssertSqlSafe(approvals_sql))
             .bind(thread_id)
             .fetch_all(&mut *conn)
             .await?;
-        let pending_approvals: Vec<Approval> = approval_rows
+        let approvals: Vec<Approval> = approval_rows
             .iter()
             .map(approval_from_row)
             .collect::<Result<_, _>>()?;
@@ -3118,7 +3119,7 @@ impl Storage {
             turns_truncated,
             oldest_turn_ordinal,
             queued_turns,
-            pending_approvals,
+            approvals,
             action_approvals,
             attachments,
             subagents,

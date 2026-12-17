@@ -60,7 +60,161 @@ fn turn_interrupt_activity(
     }
 }
 
+/// Plan the dispatch of the oldest ordinary queued turn of an idle, unheld thread.
+///
+/// Returns `None` unless the thread is unarchived, its workspace is active, its queue is unheld,
+/// no turn is active and at least one queued turn exists. Orphaned staged turns are demoted to
+/// ordinary queued turns first so they can never stay hidden behind a finished target.
+pub(super) async fn plan_drain_idle_queue(
+    transaction: &mut Transaction<'_, Sqlite>,
+    thread_id: &str,
+    now: i64,
+) -> Result<Option<Outcome>, CoreError> {
+    let Some(thread) = load_thread(transaction, thread_id).await? else {
+        return Ok(None);
+    };
+    if thread.archived_at.is_some()
+        || thread.queue_held
+        || thread.status != ThreadStatus::Idle
+        || !workspace_is_active(transaction, &thread.workspace_id).await?
+    {
+        return Ok(None);
+    }
+    let turns = list_turns(transaction, thread_id).await?;
+    if turns.iter().any(|turn| is_active(turn.status)) {
+        return Ok(None);
+    }
+    let queued = list_staged_or_queue(transaction, thread_id).await?;
+    if queued.is_empty() {
+        return Ok(None);
+    }
+
+    let mut outcome = Outcome::accepted(thread_id);
+    let mut queue_changed = false;
+    let orphaned: Vec<Turn> = queued
+        .iter()
+        .filter(|turn| turn.steer_when_ready_turn_id.is_some())
+        .filter(|turn| {
+            let Some(target_id) = turn.steer_when_ready_turn_id.as_deref() else {
+                return false;
+            };
+            !turns
+                .iter()
+                .any(|candidate| candidate.turn_id == target_id && is_active(candidate.status))
+        })
+        .cloned()
+        .collect();
+    if !orphaned.is_empty() {
+        let demoted = demote_staged(transaction, thread_id, orphaned).await?;
+        for turn in demoted {
+            outcome
+                .events
+                .push(("turn_updated", ServerEvent::TurnUpdated { turn }));
+        }
+        queue_changed = true;
+    }
+
+    let has_ordinary = list_staged_or_queue(transaction, thread_id)
+        .await?
+        .iter()
+        .any(|turn| turn.steer_when_ready_turn_id.is_none());
+    let dequeued = if has_ordinary {
+        auto_dequeue(transaction, thread_id, now).await?
+    } else {
+        None
+    };
+    if let Some((next, thread_after)) = dequeued {
+        let cwd = thread_cwd(transaction, &thread_after).await?;
+        outcome.events.push((
+            "turn_started",
+            ServerEvent::TurnStarted { turn: next.clone() },
+        ));
+        outcome.events.push((
+            "thread_updated",
+            ServerEvent::ThreadUpdated {
+                thread: thread_after.clone(),
+            },
+        ));
+        outcome.actions.push(Action::Dispatch {
+            thread: Box::new(thread_after.clone()),
+            turn: Box::new(next),
+            cwd,
+            handoff: None,
+            host_restart_continuation: false,
+        });
+        let queued_turn_ids = queued_ids(transaction, thread_id).await?;
+        outcome.events.push((
+            "queue_changed",
+            ServerEvent::QueueChanged {
+                thread_id: thread_id.to_owned(),
+                queue_held: thread_after.queue_held,
+                queued_turn_ids,
+            },
+        ));
+    } else if queue_changed {
+        let thread_after = load_thread(transaction, thread_id)
+            .await?
+            .ok_or(CoreError::NotFound)?;
+        outcome.events.push((
+            "thread_updated",
+            ServerEvent::ThreadUpdated {
+                thread: thread_after.clone(),
+            },
+        ));
+        let queued_turn_ids = queued_ids(transaction, thread_id).await?;
+        outcome.events.push((
+            "queue_changed",
+            ServerEvent::QueueChanged {
+                thread_id: thread_id.to_owned(),
+                queue_held: thread_after.queue_held,
+                queued_turn_ids,
+            },
+        ));
+    } else {
+        return Ok(None);
+    }
+    Ok(Some(outcome))
+}
+
 impl Actor {
+    /// Commit and dispatch the oldest ordinary queued turn of an idle, unheld thread.
+    pub(super) async fn drain_idle_thread_queue(&self, thread_id: &str) -> Result<bool, CoreError> {
+        let now = crate::now_ms();
+        let mut transaction = self.storage.begin_write().await?;
+        let Some(outcome) = plan_drain_idle_queue(&mut transaction, thread_id, now).await? else {
+            transaction.rollback().await?;
+            return Ok(false);
+        };
+        let events = outcome.events;
+        let actions = outcome.actions;
+        self.finalize(transaction, thread_id, &events, None, now)
+            .await?;
+        self.execute(actions).await;
+        Ok(true)
+    }
+
+    /// Dispatch every legacy idle thread whose persisted queue is unheld and non-empty.
+    pub(super) async fn normalize_idle_queued_threads(&self) -> Result<usize, CoreError> {
+        let thread_ids: Vec<String> = sqlx::query_scalar(
+            "SELECT t.thread_id FROM proj_threads t \
+             WHERE t.archived_at IS NULL AND t.queue_held = 0 AND t.status = 'idle' \
+             AND EXISTS (SELECT 1 FROM proj_turns q WHERE q.thread_id = t.thread_id \
+                 AND q.status = 'queued') \
+             AND NOT EXISTS (SELECT 1 FROM proj_turns a WHERE a.thread_id = t.thread_id \
+                 AND a.status IN ('preparing', 'running', 'waiting_approval')) \
+             ORDER BY t.updated_at",
+        )
+        .fetch_all(self.storage.read_pool())
+        .await?;
+        let mut drained = 0;
+        for thread_id in thread_ids {
+            if self.drain_idle_thread_queue(&thread_id).await? {
+                drained += 1;
+            }
+        }
+        Ok(drained)
+    }
+
     /// Route one message submission, moving an automatic workspace reopen off the actor loop.
     pub(super) async fn handle_message_submit_command(
         &self,
@@ -616,31 +770,9 @@ impl Actor {
         let turns = list_turns(transaction, &thread.thread_id).await?;
         // A turn whose persisted status is already terminal but whose provider run is still
         // supervised is in stop teardown: the supervisor drops it only once the provider reports
-        // back or its process ends, so a concurrent submission must not start beside it.
-        let active_turn = turns
-            .iter()
-            .filter(|turn| is_active(turn.status))
-            .min_by_key(|turn| turn.ordinal)
-            .map(|turn| ActiveTurn {
-                turn_id: turn.turn_id.clone(),
-                status: turn.status,
-                provider: turn.provider.clone(),
-                stopping: false,
-            })
-            .or_else(|| {
-                turns
-                    .iter()
-                    .filter(|turn| {
-                        is_terminal(turn.status) && self.supervisor.is_active(&turn.turn_id)
-                    })
-                    .min_by_key(|turn| turn.ordinal)
-                    .map(|turn| ActiveTurn {
-                        turn_id: turn.turn_id.clone(),
-                        status: turn.status,
-                        provider: turn.provider.clone(),
-                        stopping: true,
-                    })
-            });
+        // back or its process ends, so a concurrent submission must not start beside it. Only the
+        // newest terminal turn can be stopping, so an older stale slot never blocks the thread.
+        let active_turn = active_turn(&turns, |turn_id| self.supervisor.is_active(turn_id));
         // Capabilities belong to the provider the submitted turn will actually run on.
         let caps = self
             .providers
@@ -835,8 +967,10 @@ impl Actor {
                 .bind(&thread.thread_id)
                 .execute(&mut **transaction)
                 .await?;
-                thread_after.queue_held = false;
-                thread_after.updated_at = now;
+                // Re-read after the insert so the emitted thread row carries the new queued count.
+                thread_after = load_thread(transaction, &thread.thread_id)
+                    .await?
+                    .ok_or(CoreError::NotFound)?;
 
                 let queued_turn_ids = queued_ids(transaction, &thread.thread_id).await?;
                 outcome.events.push((
@@ -856,6 +990,12 @@ impl Actor {
                         },
                     ));
                 }
+                outcome.events.push((
+                    "thread_updated",
+                    ServerEvent::ThreadUpdated {
+                        thread: thread_after.clone(),
+                    },
+                ));
                 outcome.events.push((
                     "queue_changed",
                     ServerEvent::QueueChanged {
@@ -1084,6 +1224,17 @@ impl Actor {
                 .push(("activity", ServerEvent::Activity { activity }));
 
             let mut dequeued = None;
+            // A staged message can never reach the cancelled turn, so it becomes an ordinary queued
+            // turn before the queue is drained or held, instead of keeping a marker that points at
+            // a finished turn.
+            let staged = list_staged(transaction, thread_id, turn_id).await?;
+            let demoted = demote_staged(transaction, thread_id, staged).await?;
+            for turn in &demoted {
+                outcome.events.push((
+                    "turn_updated",
+                    ServerEvent::TurnUpdated { turn: turn.clone() },
+                ));
+            }
             if !hold_queue {
                 dequeued = auto_dequeue(transaction, thread_id, now).await?;
             }
@@ -1108,15 +1259,13 @@ impl Actor {
                     thread: thread_after.clone(),
                 },
             ));
-            // A cancel that keeps the queue sends its one queue event here; demotion to a plain
-            // queue belongs to the failure paths, which can never hold a queue that way.
-            if hold_queue {
+            if held || !demoted.is_empty() || dequeued.is_some() {
                 let queued_turn_ids = queued_ids(transaction, thread_id).await?;
                 outcome.events.push((
                     "queue_changed",
                     ServerEvent::QueueChanged {
                         thread_id: thread_id.to_owned(),
-                        queue_held: held,
+                        queue_held: thread_after.queue_held,
                         queued_turn_ids,
                     },
                 ));
@@ -1673,12 +1822,9 @@ impl Actor {
                 let promoted = load_turn(transaction, turn_id)
                     .await?
                     .ok_or_else(|| CoreError::InvalidState("promoted turn vanished".to_owned()))?;
-                let mut thread_after = thread.clone();
-                thread_after.status = ThreadStatus::Preparing;
-                thread_after.provider = turn.provider.clone();
-                thread_after.model = turn.model.clone();
-                thread_after.reasoning_effort = turn.reasoning_effort.clone();
-                thread_after.updated_at = now;
+                let thread_after = load_thread(transaction, thread_id)
+                    .await?
+                    .ok_or(CoreError::NotFound)?;
                 let cwd = thread_cwd(transaction, &thread_after).await?;
                 outcome.events.push((
                     "turn_started",
@@ -1734,13 +1880,9 @@ impl Actor {
                 let promoted = load_turn(transaction, turn_id)
                     .await?
                     .ok_or_else(|| CoreError::InvalidState("promoted turn vanished".to_owned()))?;
-                let mut thread_after = thread.clone();
-                thread_after.status = ThreadStatus::Preparing;
-                thread_after.queue_held = false;
-                thread_after.provider = turn.provider.clone();
-                thread_after.model = turn.model.clone();
-                thread_after.reasoning_effort = turn.reasoning_effort.clone();
-                thread_after.updated_at = now;
+                let thread_after = load_thread(transaction, thread_id)
+                    .await?
+                    .ok_or(CoreError::NotFound)?;
                 let cwd = thread_cwd(transaction, &thread_after).await?;
                 outcome.events.push((
                     "turn_started",

@@ -40,6 +40,8 @@ use crate::storage::{Storage, THREAD_COLUMNS, thread_from_row};
 const EVENT_CHANNEL_DEPTH: usize = 1024;
 /// Depth of the per-turn worker operation channel.
 const OP_CHANNEL_DEPTH: usize = 64;
+/// Upper bound on waiting for a provider cancellation before the worker releases its slot.
+const CANCEL_TIMEOUT: Duration = Duration::from_secs(5);
 
 /// Counts produced by startup reconciliation.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -600,12 +602,17 @@ impl ActiveRunSupervisor {
             biased;
             result = adapter.start_turn(context, events) => result,
             _ = token.cancelled() => {
-                if !cleanup_started.swap(true, Ordering::SeqCst)
-                    && let Err(error) = adapter.cancel(&synthetic_handle).await
-                {
-                    tracing::warn!(%turn_id, %error, "cancelling a preempted provider start failed");
+                if !cleanup_started.swap(true, Ordering::SeqCst) {
+                    cancel_adapter_with_timeout(
+                        adapter.as_ref(),
+                        &synthetic_handle,
+                        &turn_id,
+                        "preempted provider start",
+                    )
+                    .await;
                 }
                 self.remove_starting_if(&turn_id, generation);
+                self.sink.turn_slot_released(thread_id.clone()).await;
                 return;
             }
         };
@@ -626,15 +633,20 @@ impl ActiveRunSupervisor {
         let stale = !self.generation_current(&turn_id, generation) || token.is_cancelled();
         let shutting_down = self.shutting_down.load(Ordering::SeqCst);
         if persisted_terminal || stale || shutting_down {
-            if !cleanup_started.swap(true, Ordering::SeqCst)
-                && let Err(error) = adapter.cancel(&handle).await
-            {
-                tracing::warn!(%turn_id, %error, "cancelling a stale late provider start failed");
+            if !cleanup_started.swap(true, Ordering::SeqCst) {
+                cancel_adapter_with_timeout(
+                    adapter.as_ref(),
+                    &handle,
+                    &turn_id,
+                    "stale late provider start",
+                )
+                .await;
             }
             if shutting_down && let Some(session_id) = handle.provider_session_id.as_deref() {
                 let _ = adapter.close_session(session_id).await;
             }
             self.remove_starting_if(&turn_id, generation);
+            self.sink.turn_slot_released(thread_id.clone()).await;
             return;
         }
 
@@ -678,10 +690,14 @@ impl ActiveRunSupervisor {
         let worker = match slot_outcome {
             Ok(worker) => worker,
             Err(()) => {
-                if !cleanup_started.swap(true, Ordering::SeqCst)
-                    && let Err(error) = adapter.cancel(&handle).await
-                {
-                    tracing::warn!(%turn_id, %error, "cancelling a turn whose slot vanished failed");
+                if !cleanup_started.swap(true, Ordering::SeqCst) {
+                    cancel_adapter_with_timeout(
+                        adapter.as_ref(),
+                        &handle,
+                        &turn_id,
+                        "turn whose slot vanished",
+                    )
+                    .await;
                 }
                 if self.shutting_down.load(Ordering::SeqCst)
                     && let Some(session_id) = handle.provider_session_id.as_deref()
@@ -689,6 +705,7 @@ impl ActiveRunSupervisor {
                     let _ = adapter.close_session(session_id).await;
                 }
                 self.remove_starting_if(&turn_id, generation);
+                self.sink.turn_slot_released(thread_id.clone()).await;
                 return;
             }
         };
@@ -696,10 +713,14 @@ impl ActiveRunSupervisor {
         if let Some(handoff) = settled_handoff {
             let accepted = self.sink.settle_handoff(handoff).await;
             if !accepted {
-                if !cleanup_started.swap(true, Ordering::SeqCst)
-                    && let Err(error) = adapter.cancel(&handle).await
-                {
-                    tracing::warn!(%turn_id, %error, "cancelling a turn whose handoff was rejected failed");
+                if !cleanup_started.swap(true, Ordering::SeqCst) {
+                    cancel_adapter_with_timeout(
+                        adapter.as_ref(),
+                        &handle,
+                        &turn_id,
+                        "turn whose handoff was rejected",
+                    )
+                    .await;
                 }
                 if self.shutting_down.load(Ordering::SeqCst)
                     && let Some(session_id) = handle.provider_session_id.as_deref()
@@ -712,6 +733,7 @@ impl ActiveRunSupervisor {
                 {
                     self.bus.remove_buffer(&thread_id);
                 }
+                self.sink.turn_slot_released(thread_id.clone()).await;
                 return;
             }
             if token.is_cancelled()
@@ -848,22 +870,23 @@ impl ActiveRunSupervisor {
             }
         }
 
-        let mut cancel_dispatched = false;
         let mut ops = JoinSet::new();
+        let mut cancelled_loop = false;
         loop {
             tokio::select! {
                 biased;
-                _ = token.cancelled(), if !cancel_dispatched => {
-                    cancel_dispatched = true;
+                _ = token.cancelled() => {
                     if !cleanup_started.swap(true, Ordering::SeqCst) {
-                        let cancel_adapter = forward_adapter.clone();
-                        let cancel_handle = forward_handle.clone();
-                        tokio::spawn(async move {
-                            if let Err(error) = cancel_adapter.cancel(&cancel_handle).await {
-                                tracing::warn!(%error, "cancelling a supervised turn failed");
-                            }
-                        });
+                        cancel_adapter_with_timeout(
+                            forward_adapter.as_ref(),
+                            &forward_handle,
+                            &turn_id,
+                            "supervised turn",
+                        )
+                        .await;
                     }
+                    cancelled_loop = true;
+                    break;
                 }
                 _ = &mut forward_done_rx => break,
                 op = op_rx.recv() => match op {
@@ -900,7 +923,19 @@ impl ActiveRunSupervisor {
             }
         }
         ops.abort_all();
+        if cancelled_loop {
+            // A cancellation that completes (or times out) releases the slot even when the
+            // provider stream stays open; the forwarder would otherwise keep the turn supervised
+            // forever. A natural completion leaves the buffer to the actor's terminal seal.
+            forwarder_abort.abort();
+            if let Some(current) = self.bus.buffer_for(&thread_id)
+                && Arc::ptr_eq(&current, &buffer)
+            {
+                self.bus.remove_buffer(&thread_id);
+            }
+        }
         self.remove_active_if(&turn_id, generation);
+        self.sink.turn_slot_released(thread_id).await;
     }
 
     async fn worker_exit_cleanup(
@@ -910,10 +945,14 @@ impl ActiveRunSupervisor {
         adapter: &Arc<dyn ProviderAdapter>,
         handle: &TurnHandle,
     ) {
-        if !context.cleanup_started.swap(true, Ordering::SeqCst)
-            && let Err(error) = adapter.cancel(handle).await
-        {
-            tracing::warn!(turn_id = %context.turn_id, %error, "cancelling a turn at worker exit failed");
+        if !context.cleanup_started.swap(true, Ordering::SeqCst) {
+            cancel_adapter_with_timeout(
+                adapter.as_ref(),
+                handle,
+                &context.turn_id,
+                "turn at worker exit",
+            )
+            .await;
         }
         if self.shutting_down.load(Ordering::SeqCst)
             && let Some(session_id) = handle.provider_session_id.as_deref()
@@ -930,6 +969,7 @@ impl ActiveRunSupervisor {
         {
             self.bus.remove_buffer(thread_id);
         }
+        self.sink.turn_slot_released(thread_id.to_owned()).await;
     }
 
     fn remove_starting_if(&self, turn_id: &str, generation: u64) {
@@ -1482,6 +1522,29 @@ async fn run_approval_op(
                 },
             )
             .await;
+    }
+}
+
+/// Ask an adapter to cancel one turn, bounded so a stuck provider can never pin its slot.
+async fn cancel_adapter_with_timeout(
+    adapter: &dyn ProviderAdapter,
+    handle: &TurnHandle,
+    turn_id: &str,
+    context: &'static str,
+) {
+    match tokio::time::timeout(CANCEL_TIMEOUT, adapter.cancel(handle)).await {
+        Ok(Ok(())) => {}
+        Ok(Err(error)) => {
+            tracing::warn!(%turn_id, %error, context, "cancelling a turn failed");
+        }
+        Err(_) => {
+            tracing::warn!(
+                %turn_id,
+                context,
+                timeout_ms = u64::try_from(CANCEL_TIMEOUT.as_millis()).unwrap_or(u64::MAX),
+                "cancelling a turn timed out"
+            );
+        }
     }
 }
 

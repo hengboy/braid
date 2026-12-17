@@ -409,9 +409,6 @@ impl Actor {
         .execute(&mut *transaction)
         .await?;
 
-        let current_thread = load_thread(&mut transaction, &thread_id)
-            .await?
-            .ok_or(CoreError::NotFound)?;
         let staged = list_staged(&mut transaction, &thread_id, &turn_id).await?;
         let mut events = vec![("turn_started", ServerEvent::TurnStarted { turn: updated })];
         let mut actions = Vec::new();
@@ -459,6 +456,10 @@ impl Actor {
         for turn in demoted {
             events.push(("turn_updated", ServerEvent::TurnUpdated { turn }));
         }
+        // Re-read after staged promotion/demotion so the emitted thread row carries a fresh count.
+        let current_thread = load_thread(&mut transaction, &thread_id)
+            .await?
+            .ok_or(CoreError::NotFound)?;
         events.push((
             "thread_updated",
             ServerEvent::ThreadUpdated {

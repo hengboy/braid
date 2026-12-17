@@ -226,27 +226,62 @@ async fn fresh_turn_context_has_empty_session_environment() {
 // queue, not steered into or started alongside the stopping turn.
 #[tokio::test]
 async fn stopping_teardown_forces_queued_submission_end_to_end() {
-    let rig = Rig::new(
-        caps(true, true, true),
-        Some(MockTurnScript {
-            gate_start: true,
-            hold_until_cancel: true,
-            gate_cancel: true,
-            ..Default::default()
-        }),
+    let dir = tempfile::tempdir().expect("temp dir");
+    let provider = GatedCancelProvider::new(caps(true, true, true));
+    provider.queue_turn(MockTurnScript {
+        gate_start: true,
+        hold_until_cancel: true,
+        ..Default::default()
+    });
+    let registry: Arc<dyn ProviderRegistry> = Arc::new(GatedCancelRegistry {
+        provider: provider.clone(),
+    });
+    let (storage, handle) =
+        runtime_with_registry(dir.path(), registry, RuntimeConfig::default()).await;
+    let pid = project(&storage).await;
+    let tid = create_thread(
+        &handle,
+        "thread-create",
+        &pid,
+        "codex",
+        PermissionMode::Supervised,
+        InteractionMode::Normal,
     )
     .await;
-    let first = rig.send("stop-first", "hold this turn").await;
+    let first = handle
+        .submit(envelope(
+            "stop-first",
+            message(
+                &tid,
+                "hold this turn",
+                DispatchMode::StartImmediately,
+                DeliveryIntent::Auto,
+                None,
+                None,
+                None,
+            ),
+        ))
+        .await
+        .expect("first submit");
     let first_id = first.data["turn_id"].as_str().expect("turn id").to_owned();
-    assert!(rig.active(&first_id).await);
-    rig.provider.release_start();
-    assert!(rig.status(&first_id, TurnStatus::Running).await);
+    provider.inner().release_start();
+    let wait_storage = storage.clone();
+    let wait_first = first_id.clone();
+    assert!(
+        wait_until(move || {
+            let storage = wait_storage.clone();
+            let id = wait_first.clone();
+            async move { turn_status(&storage, &id).await == Some(TurnStatus::Running) }
+        })
+        .await,
+        "the first turn must be running"
+    );
 
-    let handle = rig.handle.clone();
-    let cancel_thread = rig.tid.clone();
+    let cancel_handle = handle.clone();
+    let cancel_thread = tid.clone();
     let cancel_turn = first_id.clone();
     let cancel_task = tokio::spawn(async move {
-        handle
+        cancel_handle
             .submit(envelope(
                 "stop-cancel",
                 Command::TurnCancel {
@@ -258,22 +293,19 @@ async fn stopping_teardown_forces_queued_submission_end_to_end() {
             .await
             .expect("cancel submit")
     });
+    provider.wait_cancel_entered().await;
     assert!(
-        wait_until(|| {
-            let provider = rig.provider.clone();
-            async move { provider.cancel_calls() >= 1 }
-        })
-        .await,
-        "the provider cancel must be in flight"
+        provider.inner().cancel_calls() == 0,
+        "the provider cancel must still be in flight"
     );
 
     let cancel_response = cancel_task.await.expect("cancel task join");
     assert_eq!(cancel_response.status, CommandStatus::Accepted);
 
-    let handle = rig.handle.clone();
-    let submit_thread = rig.tid.clone();
+    let submit_handle = handle.clone();
+    let submit_thread = tid.clone();
     let submit_task = tokio::spawn(async move {
-        handle
+        submit_handle
             .submit(envelope(
                 "stop-during-teardown",
                 message(
@@ -298,8 +330,7 @@ async fn stopping_teardown_forces_queued_submission_end_to_end() {
         .as_str()
         .expect("queued turn id")
         .to_owned();
-    let queued = rig
-        .storage
+    let queued = storage
         .get_turn(&queued_id)
         .await
         .expect("queued lookup")
@@ -308,14 +339,17 @@ async fn stopping_teardown_forces_queued_submission_end_to_end() {
     assert_eq!(queued.user_message.text, "during teardown");
     assert!(queued.steer_when_ready_turn_id.is_none());
     assert_eq!(
-        rig.provider.start_calls(),
+        provider.inner().start_calls(),
         1,
         "no turn may start during teardown"
     );
 
-    rig.provider.release_cancel();
-    assert!(rig.status(&first_id, TurnStatus::Cancelled).await);
-    rig.handle.shutdown().await;
+    provider.release_cancel();
+    assert_eq!(
+        turn_status(&storage, &first_id).await,
+        Some(TurnStatus::Cancelled)
+    );
+    handle.shutdown().await;
 }
 
 // AC-005(d): auto delivery against a preparing, steering-capable turn stages until ready.
@@ -594,13 +628,21 @@ async fn answered_question_persists_answer_and_calls_respond_user_input() {
 
     rig.wait_for_completion(&turn_id).await;
     assert!(pending_approvals(&rig.storage, &rig.tid).await.is_empty());
-    assert!(
-        rig.handle
-            .subscribe_thread(&rig.tid, 0)
-            .await
-            .expect("subscribe")
-            .approvals
-            .is_empty()
+    let snapshot = rig
+        .handle
+        .subscribe_thread(&rig.tid, 0)
+        .await
+        .expect("subscribe");
+    let history = snapshot
+        .approvals
+        .iter()
+        .find(|entry| entry.approval_id == approval.approval_id)
+        .expect("the answered approval must remain in the subscription history");
+    assert_eq!(history.status, ApprovalStatus::Answered);
+    assert_eq!(
+        snapshot.approvals.len(),
+        1,
+        "the resolved approval must appear once in a fresh subscription"
     );
     rig.handle.shutdown().await;
 }
@@ -618,6 +660,24 @@ async fn approved_tool_approval_still_calls_respond_approval() {
     let approval = rig.wait_for_pending().await;
     assert_eq!(approval.kind, ApprovalKind::ToolApproval);
     let request_id = request_part(&approval.approval_id);
+    let pending_snapshot = rig
+        .handle
+        .subscribe_thread(&rig.tid, 0)
+        .await
+        .expect("pending subscribe");
+    assert_eq!(
+        pending_snapshot
+            .approvals
+            .iter()
+            .filter(|entry| entry.approval_id == approval.approval_id)
+            .count(),
+        1,
+        "a pending approval mirrored live must not be duplicated in the snapshot"
+    );
+    assert_eq!(
+        pending_snapshot.approvals[0].status,
+        ApprovalStatus::Pending
+    );
 
     let response = rig
         .submit(
@@ -657,6 +717,55 @@ async fn approved_tool_approval_still_calls_respond_approval() {
 
     rig.wait_for_completion(&turn_id).await;
     assert!(pending_approvals(&rig.storage, &rig.tid).await.is_empty());
+    let snapshot = rig
+        .handle
+        .subscribe_thread(&rig.tid, 0)
+        .await
+        .expect("subscribe after completion");
+    assert_eq!(
+        snapshot.approvals.len(),
+        1,
+        "the approved tool approval must appear once in a fresh subscription"
+    );
+    assert_eq!(snapshot.approvals[0].approval_id, approval.approval_id);
+    assert_eq!(snapshot.approvals[0].status, ApprovalStatus::Approved);
+    rig.handle.shutdown().await;
+}
+
+#[tokio::test]
+async fn subscription_snapshot_returns_full_approval_history_chronologically() {
+    let rig = Rig::new(caps(true, true, true), None).await;
+    let thread_id = rig.tid.replace('\'', "''");
+    rig.storage
+        .execute_write(&format!(
+            "INSERT INTO proj_turns \
+             (turn_id, thread_id, ordinal, status, provider, model, reasoning_effort, \
+              user_message_json, created_at, started_at, finished_at, assistant_message, \
+              tool_calls_json, items_json) \
+             VALUES ('turn-1', '{thread_id}', 0, 'completed', 'codex', 'model-a', NULL, \
+              '{{\"text\":\"seed\",\"attachments\":[]}}', 500, 500, 600, 'reply', '[]', '[]'); \
+             INSERT INTO proj_approvals \
+             (approval_id, thread_id, turn_id, kind, status, request_json, created_at) VALUES \
+             ('ap-late-b', '{thread_id}', 'turn-1', 'tool_approval', 'pending', '{{}}', 2000), \
+             ('ap-early', '{thread_id}', 'turn-1', 'tool_approval', 'approved', '{{}}', 1000), \
+             ('ap-late-a', '{thread_id}', 'turn-1', 'user_input_question', 'answered', '{{}}', 2000)"
+        ))
+        .await
+        .expect("seed approval history");
+    let snapshot = rig
+        .handle
+        .subscribe_thread(&rig.tid, 0)
+        .await
+        .expect("subscribe");
+    let ids: Vec<&str> = snapshot
+        .approvals
+        .iter()
+        .map(|approval| approval.approval_id.as_str())
+        .collect();
+    assert_eq!(ids, vec!["ap-early", "ap-late-a", "ap-late-b"]);
+    assert_eq!(snapshot.approvals[0].status, ApprovalStatus::Approved);
+    assert_eq!(snapshot.approvals[1].status, ApprovalStatus::Answered);
+    assert_eq!(snapshot.approvals[2].status, ApprovalStatus::Pending);
     rig.handle.shutdown().await;
 }
 
@@ -1721,6 +1830,16 @@ impl RemovedCheckoutRig {
         assert!(!self.worktree_path.is_dir());
     }
 
+    fn remove_checkout_parent(&self) {
+        let parent = self
+            .worktree_path
+            .parent()
+            .expect("checkout has a parent directory");
+        std::fs::remove_dir_all(parent).expect("remove the checkout parent");
+        assert!(!parent.is_dir());
+        assert!(!self.worktree_path.is_dir());
+    }
+
     /// Create a second worktree thread in its own project whose checkout stays on disk.
     async fn add_worktree_thread(&self, command_id: &str, root_dir: &str) -> (String, String) {
         let root = self._dir.path().join(root_dir);
@@ -2089,6 +2208,111 @@ async fn startup_reconciliation_cleans_a_removed_workspace_before_resume() {
         .await
         .expect("a second startup reconciliation");
     assert_eq!(removed_updates().await, 1);
+    rig.handle.shutdown().await;
+}
+
+// Startup must not destroy persisted work when the checkout parent directory is unavailable (for
+// example an unmounted external worktree root): the workspace stays active, the thread and queued
+// turn stay untouched, the interrupted turn stays interrupted instead of resuming, and no cleanup
+// events or actions are published.
+#[tokio::test]
+async fn startup_reconciliation_skips_a_worktree_whose_parent_directory_is_missing() {
+    let rig = RemovedCheckoutRig::new(None).await;
+    let now = now_ms();
+    let interrupted_id = "parent-missing-interrupted";
+    let queued_id = "parent-missing-queued";
+    let user_message = json!({ "text": "seeded turn", "attachments": [] }).to_string();
+    rig.storage
+        .execute_write(&format!(
+            "INSERT INTO proj_turns (turn_id, thread_id, ordinal, status, queue_position, \
+             steer_when_ready_turn_id, provider, model, reasoning_effort, user_message_json, \
+             created_at) VALUES \
+             ('{interrupted_id}', '{tid}', 1, 'interrupted', NULL, NULL, 'codex', 'model-a', \
+              NULL, '{user_message}', {now}), \
+             ('{queued_id}', '{tid}', 2, 'queued', 1, NULL, 'codex', 'model-a', NULL, \
+              '{user_message}', {now})",
+            tid = rig.tid
+        ))
+        .await
+        .expect("seed interrupted and queued turns");
+    rig.storage
+        .execute_write(&format!(
+            "UPDATE proj_threads SET status = 'interrupted', queue_held = 1 \
+             WHERE thread_id = '{}'",
+            rig.tid
+        ))
+        .await
+        .expect("mark thread interrupted");
+    let thread_before = rig.thread().await;
+
+    rig.remove_checkout_parent();
+    let stream_id = format!("thread:{}", rig.tid);
+    let baseline_seq = rig
+        .storage
+        .events_after(&stream_id, 0, i64::MAX)
+        .await
+        .expect("events")
+        .last()
+        .map(|entry| entry.seq)
+        .unwrap_or(0);
+
+    let report = rig
+        .handle
+        .reconcile_and_resume()
+        .await
+        .expect("startup reconciliation");
+    assert_eq!(report.turns_interrupted, 0);
+
+    assert_eq!(rig.workspace().await.status, WorkspaceStatus::Active);
+    let thread_after = rig.thread().await;
+    // The thread-creation outbox may finish its background PR sync later and touch only the
+    // event watermark/timestamp, so the persisted run and queue state is the invariant here.
+    assert_eq!(thread_after.status, thread_before.status);
+    assert_eq!(thread_after.queue_held, thread_before.queue_held);
+    assert_eq!(thread_after.queued_count, thread_before.queued_count);
+    assert_eq!(thread_after.workspace_id, thread_before.workspace_id);
+    assert_eq!(
+        thread_after.archived_at, thread_before.archived_at,
+        "an unavailable checkout parent must leave the thread state unchanged"
+    );
+    let interrupted = rig
+        .storage
+        .get_turn(interrupted_id)
+        .await
+        .expect("interrupted lookup")
+        .expect("interrupted row");
+    assert_eq!(interrupted.status, TurnStatus::Interrupted);
+    assert_eq!(interrupted.queue_position, None);
+    let queued = rig
+        .storage
+        .get_turn(queued_id)
+        .await
+        .expect("queued lookup")
+        .expect("queued row");
+    assert_eq!(queued.status, TurnStatus::Queued);
+    assert_eq!(queued.queue_position, Some(1));
+    assert_eq!(
+        rig.provider.inner.start_calls(),
+        0,
+        "an interrupted turn must not resume into an unavailable checkout parent"
+    );
+
+    let new_events = rig
+        .storage
+        .events_after(&stream_id, baseline_seq, i64::MAX)
+        .await
+        .expect("events");
+    let cleanup_events: Vec<_> = new_events
+        .into_iter()
+        .filter(|entry| !matches!(entry.event, ServerEvent::PullRequestsUpdated { .. }))
+        .collect();
+    assert!(
+        cleanup_events.is_empty(),
+        "no cleanup events may be published: {cleanup_events:?}"
+    );
+    let calls = rig.ports.calls();
+    assert!(!calls.unwatched.contains(&rig.workspace_id));
+    assert!(!calls.purged.contains(&rig.workspace_id));
     rig.handle.shutdown().await;
 }
 

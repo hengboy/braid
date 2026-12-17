@@ -47,8 +47,8 @@ import {
 } from "./Composer";
 import {
   clearThreadDraft,
-  readThreadDraft,
-  writeThreadDraft,
+  readThreadInput,
+  writeThreadInput,
 } from "./composer-drafts";
 import { resolveComposerDefaults } from "./composerDefaults";
 import { QueueBar } from "./QueueBar";
@@ -75,14 +75,32 @@ function hasComposerContent(input: ComposerInputState): boolean {
 }
 
 /**
- * Restores the browser-local unsent text for a conversation when the in-memory
- * cache has nothing, so a reload reopens the composer with the draft.
+ * Restores the browser-local unsent input for a conversation when the
+ * in-memory cache has nothing, so a reload reopens the composer with its
+ * message, attachments, picked extensions and posture.
  */
 function storedDraftInput(
   threadId: string,
 ): Partial<ComposerInputState> | undefined {
-  const text = readThreadDraft(threadId);
-  return text.trim() === "" ? undefined : { text };
+  const draft = readThreadInput(threadId);
+  if (!draft) {
+    return undefined;
+  }
+  return {
+    text: draft.text,
+    ...(draft.attachments ? { attachments: draft.attachments } : {}),
+    ...(draft.selectedExtensions
+      ? { selectedExtensions: draft.selectedExtensions }
+      : {}),
+    ...(draft.providerId !== undefined ? { providerId: draft.providerId } : {}),
+    ...(draft.modelId !== undefined ? { modelId: draft.modelId } : {}),
+    ...(draft.reasoningEffort !== undefined
+      ? { reasoningEffort: draft.reasoningEffort ?? "" }
+      : {}),
+    ...(draft.permissionMode !== undefined
+      ? { permissionMode: draft.permissionMode }
+      : {}),
+  };
 }
 
 export type ThreadWorkspaceProps = {
@@ -581,7 +599,7 @@ export function ThreadWorkspace({
         return;
       }
       composerInputsRef.current.set(threadId, input);
-      writeThreadDraft(threadId, input.text);
+      writeThreadInput(threadId, input);
     },
     [threadId],
   );
@@ -637,7 +655,7 @@ export function ThreadWorkspace({
       composerInputsRef.current.delete(transfer.sourceThreadId);
       clearThreadDraft(transfer.sourceThreadId);
     }
-    writeThreadDraft(threadId, transfer.input.text);
+    writeThreadInput(threadId, transfer.input);
     branchDraftTransferRef.current = null;
   }, [threadId]);
   // The workspace stays mounted across a host's thread switch, so the inline
@@ -1014,7 +1032,9 @@ export function ThreadWorkspace({
     !running &&
     approvals.length === 0 &&
     (activities ?? []).length === 0;
-  const queueVisible = queuedTurns.length > 0 && (thread.queue_held || running);
+  // Every queued turn stays visible, including on an idle unheld thread whose
+  // host is about to dispatch it; hiding the bar would strand the row.
+  const queueVisible = queuedTurns.length > 0;
   const cleaned = workspace?.status === "cleaned";
   const selectedSubagent = openSubagentId
     ? subagents.find((run) => run.subagent_id === openSubagentId)
@@ -1477,8 +1497,8 @@ export function ThreadWorkspace({
                 ))}
               </div>
             ) : null}
-            {/* A queue only exists behind a running turn or a held queue; once the
-                thread is idle and unheld the host dispatches queued rows at once. */}
+            {/* Queued turns render whenever they exist, including while the host
+                dispatches or resumes an idle unheld queue. */}
             {queueVisible ? (
               <QueueBar
                 thread={thread}

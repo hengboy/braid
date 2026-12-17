@@ -1,13 +1,69 @@
+import type {
+  AgentExtensionEntry,
+  AttachmentInfo,
+  PermissionMode,
+} from "@braid/protocol-ts";
 import { useSyncExternalStore } from "react";
 
 /**
- * Browser-local unsent composer text per conversation. It is recovery and
+ * Browser-local unsent composer state per conversation. It is recovery and
  * display state only: the host never sees a draft, nothing crosses clients, and
  * a missing or malformed entry simply starts the composer empty.
+ *
+ * `braid.composer-drafts` maps thread ids to entries. Older versions stored a
+ * bare draft string; those entries still parse as `{ text }`. New writes store
+ * one validated object carrying the message, attachments, picked agent
+ * extensions and posture (provider, model, effort, permission mode). No host
+ * credential is ever written here.
  */
 const STORAGE_KEY = "braid.composer-drafts";
 
-type DraftMap = Record<string, string>;
+const MAX_TEXT_LENGTH = 200_000;
+const MAX_ATTACHMENTS = 32;
+const MAX_EXTENSIONS = 64;
+const MAX_SHORT_STRING = 256;
+const MAX_MODEL_STRING = 512;
+
+const PERMISSION_MODES: ReadonlySet<PermissionMode> = new Set([
+  "supervised",
+  "auto_accept_edits",
+  "auto",
+  "full_access",
+]);
+const EXTENSION_KINDS: ReadonlySet<AgentExtensionEntry["kind"]> = new Set([
+  "skill",
+  "command",
+  "unknown",
+]);
+const EXTENSION_SOURCES: ReadonlySet<AgentExtensionEntry["source"]> = new Set([
+  "user",
+  "project",
+  "unknown",
+]);
+
+/** Validated persisted composer state for one conversation. */
+export type StoredThreadDraft = {
+  text: string;
+  attachments?: AttachmentInfo[];
+  selectedExtensions?: AgentExtensionEntry[];
+  providerId?: string;
+  modelId?: string;
+  reasoningEffort?: string | null;
+  permissionMode?: PermissionMode;
+};
+
+/** Shape captured by the composer for one conversation. */
+export type ThreadComposerInput = {
+  text: string;
+  attachments: AttachmentInfo[];
+  selectedExtensions: AgentExtensionEntry[];
+  providerId: string;
+  modelId: string;
+  reasoningEffort: string | null;
+  permissionMode: PermissionMode;
+};
+
+type DraftMap = Record<string, StoredThreadDraft>;
 
 const listeners = new Set<() => void>();
 
@@ -38,7 +94,214 @@ function readRaw(): string | null {
   }
 }
 
-/** Keeps string entries only, discarding malformed stored values. */
+function boundedString(value: unknown, max: number): string | undefined {
+  if (typeof value !== "string") {
+    return undefined;
+  }
+  return value.length > max ? value.slice(0, max) : value;
+}
+
+function nonEmptyString(value: unknown, max: number): string | undefined {
+  const text = boundedString(value, max);
+  return text !== undefined && text !== "" ? text : undefined;
+}
+
+function record(value: unknown): Record<string, unknown> | null {
+  if (value === null || typeof value !== "object" || Array.isArray(value)) {
+    return null;
+  }
+  return value as Record<string, unknown>;
+}
+
+/**
+ * Keeps the fields an attachment chip and message send need. Stale or partial
+ * metadata degrades to safe placeholder fields instead of breaking the draft.
+ */
+function parseAttachment(value: unknown): AttachmentInfo | null {
+  const raw = record(value);
+  if (!raw) {
+    return null;
+  }
+  const id = nonEmptyString(raw.attachment_id, MAX_SHORT_STRING);
+  if (!id) {
+    return null;
+  }
+  const name = nonEmptyString(raw.name, MAX_SHORT_STRING) ?? id;
+  return {
+    attachment_id: id,
+    thread_id: boundedString(raw.thread_id, MAX_SHORT_STRING) ?? "",
+    name,
+    mime_type:
+      nonEmptyString(raw.mime_type, MAX_SHORT_STRING) ??
+      "application/octet-stream",
+    size_bytes:
+      typeof raw.size_bytes === "number" &&
+      Number.isFinite(raw.size_bytes) &&
+      raw.size_bytes >= 0
+        ? raw.size_bytes
+        : 0,
+    sha256: boundedString(raw.sha256, MAX_SHORT_STRING) ?? "",
+    created_at:
+      typeof raw.created_at === "number" && Number.isFinite(raw.created_at)
+        ? raw.created_at
+        : 0,
+  };
+}
+
+function parseAttachments(value: unknown): AttachmentInfo[] | undefined {
+  if (!Array.isArray(value)) {
+    return undefined;
+  }
+  const attachments: AttachmentInfo[] = [];
+  const seen = new Set<string>();
+  for (const item of value) {
+    if (attachments.length >= MAX_ATTACHMENTS) {
+      break;
+    }
+    const attachment = parseAttachment(item);
+    if (!attachment || seen.has(attachment.attachment_id)) {
+      continue;
+    }
+    seen.add(attachment.attachment_id);
+    attachments.push(attachment);
+  }
+  return attachments;
+}
+
+function parseExtension(value: unknown): AgentExtensionEntry | null {
+  const raw = record(value);
+  if (!raw) {
+    return null;
+  }
+  const name = nonEmptyString(raw.name, MAX_SHORT_STRING);
+  const invocation = nonEmptyString(raw.invocation, MAX_SHORT_STRING);
+  if (!name || !invocation) {
+    return null;
+  }
+  return {
+    kind: EXTENSION_KINDS.has(raw.kind as AgentExtensionEntry["kind"])
+      ? (raw.kind as AgentExtensionEntry["kind"])
+      : "unknown",
+    name,
+    description: boundedString(raw.description, MAX_MODEL_STRING) ?? "",
+    source: EXTENSION_SOURCES.has(raw.source as AgentExtensionEntry["source"])
+      ? (raw.source as AgentExtensionEntry["source"])
+      : "unknown",
+    invocation,
+  };
+}
+
+function parseExtensions(value: unknown): AgentExtensionEntry[] | undefined {
+  if (!Array.isArray(value)) {
+    return undefined;
+  }
+  const extensions: AgentExtensionEntry[] = [];
+  for (const item of value) {
+    if (extensions.length >= MAX_EXTENSIONS) {
+      break;
+    }
+    const extension = parseExtension(item);
+    if (extension) {
+      extensions.push(extension);
+    }
+  }
+  return extensions;
+}
+
+function parsePermissionMode(value: unknown): PermissionMode | undefined {
+  return typeof value === "string" &&
+    PERMISSION_MODES.has(value as PermissionMode)
+    ? (value as PermissionMode)
+    : undefined;
+}
+
+/** Whether a stored draft carries anything the operator would notice losing. */
+function hasDraftContent(draft: StoredThreadDraft): boolean {
+  return (
+    draft.text.trim() !== "" ||
+    (draft.attachments?.length ?? 0) > 0 ||
+    (draft.selectedExtensions?.length ?? 0) > 0
+  );
+}
+
+/** Parses one stored entry: legacy string text or validated object state. */
+function parseEntry(value: unknown): StoredThreadDraft | null {
+  if (typeof value === "string") {
+    const text = boundedString(value, MAX_TEXT_LENGTH) ?? "";
+    return { text };
+  }
+  const raw = record(value);
+  if (!raw) {
+    return null;
+  }
+  const draft: StoredThreadDraft = {
+    text: boundedString(raw.text, MAX_TEXT_LENGTH) ?? "",
+  };
+  const attachments = parseAttachments(raw.attachments);
+  if (attachments) {
+    draft.attachments = attachments;
+  }
+  const selectedExtensions = parseExtensions(raw.selectedExtensions);
+  if (selectedExtensions) {
+    draft.selectedExtensions = selectedExtensions;
+  }
+  const providerId = nonEmptyString(raw.providerId, MAX_SHORT_STRING);
+  if (providerId !== undefined) {
+    draft.providerId = providerId;
+  }
+  const modelId = nonEmptyString(raw.modelId, MAX_MODEL_STRING);
+  if (modelId !== undefined) {
+    draft.modelId = modelId;
+  }
+  if (raw.reasoningEffort === null) {
+    draft.reasoningEffort = null;
+  } else {
+    const effort = boundedString(raw.reasoningEffort, MAX_SHORT_STRING);
+    if (effort !== undefined) {
+      draft.reasoningEffort = effort;
+    }
+  }
+  const permissionMode = parsePermissionMode(raw.permissionMode);
+  if (permissionMode !== undefined) {
+    draft.permissionMode = permissionMode;
+  }
+  if (!hasDraftContent(draft)) {
+    return null;
+  }
+  return draft;
+}
+
+/** Validates and bounds a composer input for persistence. */
+function normalizeInput(input: ThreadComposerInput): StoredThreadDraft {
+  const draft: StoredThreadDraft = {
+    text: boundedString(input.text, MAX_TEXT_LENGTH) ?? "",
+    attachments: parseAttachments(input.attachments) ?? [],
+    selectedExtensions: parseExtensions(input.selectedExtensions) ?? [],
+  };
+  const providerId = nonEmptyString(input.providerId, MAX_SHORT_STRING);
+  if (providerId !== undefined) {
+    draft.providerId = providerId;
+  }
+  const modelId = nonEmptyString(input.modelId, MAX_MODEL_STRING);
+  if (modelId !== undefined) {
+    draft.modelId = modelId;
+  }
+  if (input.reasoningEffort === null) {
+    draft.reasoningEffort = null;
+  } else {
+    const effort = boundedString(input.reasoningEffort, MAX_SHORT_STRING);
+    if (effort !== undefined) {
+      draft.reasoningEffort = effort;
+    }
+  }
+  const permissionMode = parsePermissionMode(input.permissionMode);
+  if (permissionMode !== undefined) {
+    draft.permissionMode = permissionMode;
+  }
+  return draft;
+}
+
+/** Keeps valid entries only, discarding malformed stored values. */
 function parseDrafts(raw: string | null): DraftMap {
   if (!raw) {
     return {};
@@ -49,13 +312,15 @@ function parseDrafts(raw: string | null): DraftMap {
   } catch {
     return {};
   }
-  if (parsed === null || typeof parsed !== "object" || Array.isArray(parsed)) {
+  const entries = record(parsed);
+  if (!entries) {
     return {};
   }
   const drafts: DraftMap = {};
-  for (const [threadId, value] of Object.entries(parsed)) {
-    if (typeof value === "string") {
-      drafts[threadId] = value;
+  for (const [threadId, value] of Object.entries(entries)) {
+    const draft = parseEntry(value);
+    if (draft) {
+      drafts[threadId] = draft;
     }
   }
   return drafts;
@@ -83,8 +348,8 @@ function writeDrafts(drafts: DraftMap): void {
 
 function draftIds(drafts: DraftMap): ReadonlySet<string> {
   const ids = new Set<string>();
-  for (const [threadId, text] of Object.entries(drafts)) {
-    if (text.trim() !== "") {
+  for (const [threadId, draft] of Object.entries(drafts)) {
+    if (hasDraftContent(draft)) {
       ids.add(threadId);
     }
   }
@@ -125,7 +390,7 @@ function getSnapshot(): ReadonlySet<string> {
     return cachedSnapshot.ids;
   }
   const ids = draftIds(parseDrafts(raw));
-  // Text edits rewrite the same ids; keep the previous snapshot in that case so
+  // Edits rewrite the same ids; keep the previous snapshot in that case so
   // subscribers re-render only when a thread gains or loses a draft.
   const stable =
     cachedSnapshot && sameIds(cachedSnapshot.ids, ids)
@@ -137,7 +402,47 @@ function getSnapshot(): ReadonlySet<string> {
 
 /** Reads the unsent text stored for one conversation. */
 export function readThreadDraft(threadId: string): string {
-  return readDrafts()[threadId] ?? "";
+  return readDrafts()[threadId]?.text ?? "";
+}
+
+/**
+ * Reads the full stored composer state for one conversation. Legacy string
+ * entries restore as text only; absent or empty entries return `undefined`.
+ */
+export function readThreadInput(
+  threadId: string,
+): StoredThreadDraft | undefined {
+  return readDrafts()[threadId];
+}
+
+/**
+ * Stores the full composer state for one conversation. A draft with no message,
+ * attachment or picked extension removes the entry instead.
+ */
+export function writeThreadInput(
+  threadId: string,
+  input: ThreadComposerInput,
+): void {
+  const drafts = readDrafts();
+  const before = drafts[threadId];
+  const hadDraft = before !== undefined && hasDraftContent(before);
+  const next = normalizeInput(input);
+  if (!hasDraftContent(next)) {
+    if (before === undefined) {
+      return;
+    }
+    delete drafts[threadId];
+    writeDrafts(drafts);
+    if (hadDraft) {
+      notify();
+    }
+    return;
+  }
+  drafts[threadId] = next;
+  writeDrafts(drafts);
+  if (!hadDraft) {
+    notify();
+  }
 }
 
 /**
@@ -147,7 +452,7 @@ export function readThreadDraft(threadId: string): string {
 export function writeThreadDraft(threadId: string, text: string): void {
   const drafts = readDrafts();
   const before = drafts[threadId];
-  const hadDraft = before !== undefined && before.trim() !== "";
+  const hadDraft = before !== undefined && hasDraftContent(before);
   if (text.trim() === "") {
     if (before === undefined) {
       return;
@@ -159,7 +464,7 @@ export function writeThreadDraft(threadId: string, text: string): void {
     }
     return;
   }
-  drafts[threadId] = text;
+  drafts[threadId] = { text: boundedString(text, MAX_TEXT_LENGTH) ?? "" };
   writeDrafts(drafts);
   if (!hadDraft) {
     notify();
@@ -175,7 +480,7 @@ export function clearThreadDraft(threadId: string): void {
   }
   delete drafts[threadId];
   writeDrafts(drafts);
-  if (before.trim() !== "") {
+  if (hasDraftContent(before)) {
     notify();
   }
 }

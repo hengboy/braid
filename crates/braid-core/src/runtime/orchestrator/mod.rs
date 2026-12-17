@@ -625,6 +625,18 @@ impl RuntimeHandle {
         response
             .await
             .map_err(|_| CoreError::InvalidState("runtime stopped before replying".to_owned()))??;
+        let (reply, response) = oneshot::channel();
+        self.tx
+            .send(RuntimeRequest::NormalizeQueuedThreads { reply })
+            .await
+            .map_err(|_| CoreError::InvalidState("runtime is not accepting commands".to_owned()))?;
+        let drained = response
+            .await
+            .map_err(|_| CoreError::InvalidState("runtime stopped before replying".to_owned()))??;
+        tracing::info!(
+            threads = drained,
+            "dispatched legacy idle threads with unheld queued turns"
+        );
         Ok(report)
     }
 }
@@ -711,6 +723,12 @@ enum RuntimeRequest {
     ResumeInterruptedTurns {
         reply: oneshot::Sender<Result<usize, CoreError>>,
     },
+    /// Dispatch legacy idle threads whose persisted queue is unheld and non-empty.
+    NormalizeQueuedThreads {
+        reply: oneshot::Sender<Result<usize, CoreError>>,
+    },
+    /// Notice from a worker that one supervised turn slot ended, so a waiting queue can drain.
+    TurnSlotReleased { thread_id: String },
     /// Mark every active worktree whose checkout was removed outside Braid as cleaned.
     ReconcileRemovedWorkspaces {
         reply: oneshot::Sender<Result<usize, CoreError>>,
@@ -853,6 +871,24 @@ impl RuntimeSink for ChannelSink {
             return false;
         }
         response.await.unwrap_or(false)
+    }
+
+    async fn turn_slot_released(&self, thread_id: String) {
+        // Worker cleanup must never wait on a busy or stopping actor; a full channel retries off
+        // the worker task and a closed one simply drops the notice.
+        match self
+            .tx
+            .try_send(RuntimeRequest::TurnSlotReleased { thread_id })
+        {
+            Ok(()) => {}
+            Err(mpsc::error::TrySendError::Full(request)) => {
+                let tx = self.tx.clone();
+                tokio::spawn(async move {
+                    let _ = tx.send(request).await;
+                });
+            }
+            Err(mpsc::error::TrySendError::Closed(_)) => {}
+        }
     }
 }
 
@@ -1479,6 +1515,19 @@ impl Actor {
                 RuntimeRequest::ResumeInterruptedTurns { reply } => {
                     let result = self.resume_interrupted_turns().await;
                     let _ = reply.send(result);
+                }
+                RuntimeRequest::NormalizeQueuedThreads { reply } => {
+                    let result = self.normalize_idle_queued_threads().await;
+                    let _ = reply.send(result);
+                }
+                RuntimeRequest::TurnSlotReleased { thread_id } => {
+                    if let Err(error) = self.drain_idle_thread_queue(&thread_id).await {
+                        tracing::warn!(
+                            %thread_id,
+                            %error,
+                            "draining a queued turn after slot release failed"
+                        );
+                    }
                 }
                 RuntimeRequest::ReconcileRemovedWorkspaces { reply } => {
                     let result = self.reconcile_removed_workspaces().await;

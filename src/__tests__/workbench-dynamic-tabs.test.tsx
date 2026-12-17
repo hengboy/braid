@@ -4,6 +4,12 @@ import { fireEvent, screen, waitFor, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { beforeEach, describe, expect, it, vi } from "vitest";
 import {
+  MAX_WORKBENCH_TAB_SCOPES,
+  MAX_WORKBENCH_TABS_PER_SCOPE,
+  MAX_WORKBENCH_TABS_STORAGE_BYTES,
+  WORKBENCH_TABS_STORAGE_KEY,
+} from "../app/use-review-drawer";
+import {
   attachmentTabId,
   blobTabId,
   diffTabId,
@@ -124,6 +130,11 @@ function setupFilesClient(client: ReturnType<typeof createFakeClient>) {
       type: "text/plain; charset=utf-8",
     });
   });
+}
+
+function storedScopes(): Record<string, ScopedTabState> {
+  const raw = localStorage.getItem(WORKBENCH_TABS_STORAGE_KEY);
+  return raw ? (JSON.parse(raw) as Record<string, ScopedTabState>) : {};
 }
 
 describe("dynamic workbench tab state machine", () => {
@@ -990,7 +1001,7 @@ describe("dynamic multi-tab right workbench integration", () => {
     );
   });
 
-  it("isolates tabs per thread in memory without persisting them to localStorage", async () => {
+  it("isolates tabs per thread in session and restores them from localStorage after reload", async () => {
     const user = userEvent.setup();
     const client = createFakeClient();
     client.store.setHostDescriptor(client.hostId, hostDescriptor());
@@ -1005,6 +1016,8 @@ describe("dynamic multi-tab right workbench integration", () => {
       workspace_id: "ws-b",
       title: "Thread Beta",
     });
+    const scopeA = `thread:${client.hostId}:thread-a`;
+    const scopeB = `thread:${client.hostId}:thread-b`;
     client.http.listThreads.mockResolvedValue([threadA, threadB]);
     client.http.listWorkspaces.mockResolvedValue([
       workspaceFixture({ workspace_id: "ws-a" }),
@@ -1044,6 +1057,12 @@ describe("dynamic multi-tab right workbench integration", () => {
     expect(within(panelB).getAllByRole("tab")).toHaveLength(1);
     expect(within(panelB).getByRole("tab", { name: "Files" })).toBeVisible();
 
+    await waitFor(() => {
+      const stored = storedScopes();
+      expect(stored[scopeA]?.tabs.map((tab) => tab.kind)).toEqual(["diff"]);
+      expect(stored[scopeB]?.tabs.map((tab) => tab.kind)).toEqual(["files"]);
+    });
+
     // Switch back to Thread Alpha -> Review tab is remembered in memory.
     await openThread("Thread Alpha");
     const restoredPanelA = await screen.findByRole("region", {
@@ -1054,13 +1073,428 @@ describe("dynamic multi-tab right workbench integration", () => {
       within(restoredPanelA).getByRole("tab", { name: "Review" }),
     ).toBeVisible();
 
-    // Simulate reload (unmount + remount): tabs are in-memory only and must not persist.
+    // Simulate reload (unmount + remount): each thread's tabs restore from storage.
     firstRender.unmount();
     renderApp(client);
     await openThread("Thread Alpha");
+    const reloadedPanelA = await screen.findByRole("region", {
+      name: "Workbench panel",
+    });
+    expect(within(reloadedPanelA).getAllByRole("tab")).toHaveLength(1);
+    expect(
+      within(reloadedPanelA).getByRole("tab", { name: "Review" }),
+    ).toHaveAttribute("aria-selected", "true");
+
+    await openThread("Thread Beta");
+    await waitFor(() => {
+      const panel = screen.getByRole("region", { name: "Workbench panel" });
+      expect(within(panel).getAllByRole("tab")).toHaveLength(1);
+      expect(within(panel).getByRole("tab", { name: "Files" })).toHaveAttribute(
+        "aria-selected",
+        "true",
+      );
+    });
+  });
+
+  it("removes a stored scope when its last tab closes", async () => {
+    const user = userEvent.setup();
+    const client = createFakeClient();
+    client.store.setHostDescriptor(client.hostId, hostDescriptor());
+    client.http.listProjects.mockResolvedValue([project()]);
+    const threadA = thread({
+      thread_id: "thread-a",
+      workspace_id: "ws-a",
+      title: "Thread Alpha",
+    });
+    const threadB = thread({
+      thread_id: "thread-b",
+      workspace_id: "ws-b",
+      title: "Thread Beta",
+    });
+    const scopeA = `thread:${client.hostId}:thread-a`;
+    const scopeB = `thread:${client.hostId}:thread-b`;
+    client.http.listThreads.mockResolvedValue([threadA, threadB]);
+    client.http.listWorkspaces.mockResolvedValue([
+      workspaceFixture({ workspace_id: "ws-a" }),
+      workspaceFixture({ workspace_id: "ws-b" }),
+    ]);
+    setupFilesClient(client);
+    seedThread(client, threadA, {
+      turns: [persistedTurn({ turn_id: "t-a", thread_id: "thread-a" })],
+    });
+    seedThread(client, threadB, {
+      turns: [persistedTurn({ turn_id: "t-b", thread_id: "thread-b" })],
+    });
+
+    renderApp(client);
+    await openThread("Thread Alpha");
+    await user.click(screen.getByRole("button", { name: "Review" }));
+    await screen.findByRole("region", { name: "Workbench panel" });
+
+    await openThread("Thread Beta");
+    await user.click(screen.getByRole("button", { name: "Files" }));
+    await screen.findByRole("region", { name: "Workbench panel" });
+
+    await waitFor(() => {
+      const stored = storedScopes();
+      expect(stored[scopeA]).toBeDefined();
+      expect(stored[scopeB]).toBeDefined();
+    });
+
+    // Closing Thread Alpha's sole tab removes only its scope entry.
+    await openThread("Thread Alpha");
+    await waitFor(() =>
+      expect(
+        within(
+          screen.getByRole("region", { name: "Workbench panel" }),
+        ).getByRole("tab", { name: "Review" }),
+      ).toHaveAttribute("aria-selected", "true"),
+    );
+    await user.click(screen.getByRole("button", { name: "Review" }));
+    await waitFor(() =>
+      expect(
+        screen.queryByRole("region", { name: "Workbench panel" }),
+      ).toBeNull(),
+    );
+    await waitFor(() => {
+      const stored = storedScopes();
+      expect(stored[scopeA]).toBeUndefined();
+      expect(stored[scopeB]?.tabs.map((tab) => tab.kind)).toEqual(["files"]);
+    });
+  });
+
+  it("recovers from corrupt storage and drops unknown, malformed, and payload-bearing tabs", async () => {
+    const user = userEvent.setup();
+    const client = createFakeClient();
+    client.store.setHostDescriptor(client.hostId, hostDescriptor());
+    client.http.listProjects.mockResolvedValue([project()]);
+    client.http.listThreads.mockResolvedValue([thread()]);
+    setupFilesClient(client);
+    seedThread(client, {}, { turns: [persistedTurn()] });
+    const scope = `thread:${client.hostId}:thread-1`;
+
+    localStorage.setItem(WORKBENCH_TABS_STORAGE_KEY, "{not-json");
+    const firstRender = renderApp(client);
+    await openThread("Auth refactor");
     expect(
       screen.queryByRole("region", { name: "Workbench panel" }),
     ).toBeNull();
+    await user.click(screen.getByRole("button", { name: "Review" }));
+    await screen.findByRole("region", { name: "Workbench panel" });
+    await waitFor(() => {
+      expect(storedScopes()[scope]?.tabs.map((tab) => tab.kind)).toEqual([
+        "diff",
+      ]);
+    });
+
+    firstRender.unmount();
+    localStorage.setItem(
+      WORKBENCH_TABS_STORAGE_KEY,
+      JSON.stringify({
+        [scope]: {
+          tabs: [
+            {
+              id: "subagent:thread-1:sub-1",
+              kind: "subagent",
+              threadId: "thread-1",
+              subagentId: "sub-1",
+              title: "Sub",
+            },
+            { id: "bad-kind", kind: "mystery", title: "Bad" },
+            { id: "bad-diff", kind: "diff", title: "Review" },
+            {
+              id: "bad-file",
+              kind: "file",
+              scope: "galaxy",
+              scopeId: "ws-1",
+              path: "app.ts",
+              title: "app.ts",
+            },
+            null,
+            "not-a-tab",
+            {
+              id: "tool:thread-1:t1",
+              kind: "tool",
+              threadId: "thread-1",
+              toolCallId: "t1",
+              title: "Run tests",
+              tool: { input: "token=secret-token" },
+            },
+            {
+              id: "files:workspace:ws-1",
+              kind: "files",
+              scope: "workspace",
+              scopeId: "ws-1",
+              title: "Files",
+              token: "secret-token",
+            },
+          ],
+          activeTabId: "missing-tab",
+        },
+      }),
+    );
+
+    renderApp(client);
+    await openThread("Auth refactor");
+    const restored = await screen.findByRole("region", {
+      name: "Workbench panel",
+    });
+    expect(within(restored).getAllByRole("tab")).toHaveLength(3);
+    expect(within(restored).getByRole("tab", { name: "Sub" })).toBeVisible();
+    expect(
+      within(restored).getByRole("tab", { name: "Run tests" }),
+    ).toBeVisible();
+    expect(
+      within(restored).getByRole("tab", { name: "Files" }),
+    ).toHaveAttribute("aria-selected", "true");
+    expect(within(restored).queryByRole("tab", { name: "Bad" })).toBeNull();
+
+    await waitFor(() => {
+      const raw = localStorage.getItem(WORKBENCH_TABS_STORAGE_KEY) ?? "";
+      expect(raw).not.toContain("secret-token");
+      expect(raw).not.toContain("mystery");
+      expect(storedScopes()[scope]).toEqual({
+        tabs: [
+          {
+            id: "subagent:thread-1:sub-1",
+            kind: "subagent",
+            threadId: "thread-1",
+            subagentId: "sub-1",
+            title: "Sub",
+          },
+          {
+            id: "tool:thread-1:t1",
+            kind: "tool",
+            threadId: "thread-1",
+            toolCallId: "t1",
+            title: "Run tests",
+          },
+          {
+            id: "files:workspace:ws-1",
+            kind: "files",
+            scope: "workspace",
+            scopeId: "ws-1",
+            title: "Files",
+          },
+        ],
+        activeTabId: "files:workspace:ws-1",
+      });
+    });
+  });
+
+  it("bounds restored tabs per scope and keeps the active tab surviving", async () => {
+    const client = createFakeClient();
+    client.store.setHostDescriptor(client.hostId, hostDescriptor());
+    client.http.listProjects.mockResolvedValue([project()]);
+    client.http.listThreads.mockResolvedValue([thread()]);
+    setupFilesClient(client);
+    seedThread(client, {}, { turns: [persistedTurn()] });
+    const scope = `thread:${client.hostId}:thread-1`;
+    const totalTabs = MAX_WORKBENCH_TABS_PER_SCOPE + 4;
+    const tabs = Array.from({ length: totalTabs }, (_, index) => ({
+      id: fileTabId("workspace", "ws-1", `file-${index}.ts`),
+      kind: "file" as const,
+      scope: "workspace" as const,
+      scopeId: "ws-1",
+      path: `file-${index}.ts`,
+      title: `file-${index}.ts`,
+    }));
+    localStorage.setItem(
+      WORKBENCH_TABS_STORAGE_KEY,
+      JSON.stringify({
+        [scope]: { tabs, activeTabId: tabs[0].id },
+      }),
+    );
+
+    renderApp(client);
+    await openThread("Auth refactor");
+    const panel = await screen.findByRole("region", {
+      name: "Workbench panel",
+    });
+    expect(within(panel).getAllByRole("tab")).toHaveLength(
+      MAX_WORKBENCH_TABS_PER_SCOPE,
+    );
+    expect(
+      within(panel).getByRole("tab", { name: `file-${totalTabs - 1}.ts` }),
+    ).toHaveAttribute("aria-selected", "true");
+    await waitFor(() => {
+      const stored = storedScopes()[scope];
+      expect(stored?.tabs).toHaveLength(MAX_WORKBENCH_TABS_PER_SCOPE);
+      expect(stored?.tabs[0].id).toBe(
+        tabs[totalTabs - MAX_WORKBENCH_TABS_PER_SCOPE].id,
+      );
+      expect(stored?.activeTabId).toBe(tabs[totalTabs - 1].id);
+    });
+  });
+
+  it("bounds stored scopes, drops malformed scopes, and ignores oversized storage", async () => {
+    const client = createFakeClient();
+    client.store.setHostDescriptor(client.hostId, hostDescriptor());
+    client.http.listProjects.mockResolvedValue([project()]);
+    client.http.listThreads.mockResolvedValue([thread()]);
+    setupFilesClient(client);
+    seedThread(client, {}, { turns: [persistedTurn()] });
+    const scope = `thread:${client.hostId}:thread-1`;
+    const ghostCount = MAX_WORKBENCH_TAB_SCOPES + 2;
+    const stored: Record<string, unknown> = {};
+    for (let index = 0; index < ghostCount; index += 1) {
+      stored[`thread:${client.hostId}:ghost-${index}`] = {
+        tabs: [
+          {
+            id: filesTabId("workspace", `ghost-${index}`),
+            kind: "files",
+            scope: "workspace",
+            scopeId: `ghost-${index}`,
+            title: "Files",
+          },
+        ],
+        activeTabId: filesTabId("workspace", `ghost-${index}`),
+      };
+    }
+    stored[`thread:${client.hostId}:broken`] = {
+      tabs: "not-an-array",
+      activeTabId: null,
+    };
+    stored["bad:key"] = {
+      tabs: [],
+      activeTabId: null,
+    };
+    stored[scope] = {
+      tabs: [
+        {
+          id: diffTabId("ws-1"),
+          kind: "diff",
+          workspaceId: "ws-1",
+          title: "Review",
+        },
+      ],
+      activeTabId: diffTabId("ws-1"),
+    };
+    localStorage.setItem(WORKBENCH_TABS_STORAGE_KEY, JSON.stringify(stored));
+
+    const firstRender = renderApp(client);
+    await openThread("Auth refactor");
+    const panel = await screen.findByRole("region", {
+      name: "Workbench panel",
+    });
+    expect(within(panel).getByRole("tab", { name: "Review" })).toBeVisible();
+    await waitFor(() => {
+      const keys = Object.keys(storedScopes());
+      expect(keys.length).toBeLessThanOrEqual(MAX_WORKBENCH_TAB_SCOPES);
+      expect(keys).toContain(scope);
+      expect(keys).not.toContain(`thread:${client.hostId}:broken`);
+      expect(keys).not.toContain("bad:key");
+    });
+
+    firstRender.unmount();
+    localStorage.setItem(
+      WORKBENCH_TABS_STORAGE_KEY,
+      JSON.stringify({
+        [scope]: {
+          tabs: [
+            {
+              id: diffTabId("ws-1"),
+              kind: "diff",
+              workspaceId: "ws-1",
+              title: "x".repeat(MAX_WORKBENCH_TABS_STORAGE_BYTES),
+            },
+          ],
+          activeTabId: diffTabId("ws-1"),
+        },
+      }),
+    );
+    renderApp(client);
+    await openThread("Auth refactor");
+    expect(
+      screen.queryByRole("region", { name: "Workbench panel" }),
+    ).toBeNull();
+    await waitFor(() =>
+      expect(localStorage.getItem(WORKBENCH_TABS_STORAGE_KEY)).toBeNull(),
+    );
+  });
+
+  it("isolates restored tabs per host and scope, including drafts", async () => {
+    const client = createFakeClient();
+    client.store.setHostDescriptor(client.hostId, hostDescriptor());
+    client.http.listProjects.mockResolvedValue([project()]);
+    client.http.listThreads.mockResolvedValue([thread()]);
+    setupFilesClient(client);
+    seedThread(client, {}, { turns: [persistedTurn()] });
+    const localScope = `thread:${client.hostId}:thread-1`;
+    const remoteScope = "thread:remote-host:thread-1";
+    const draftScope = `draft:${client.hostId}:proj-1`;
+    localStorage.setItem(
+      WORKBENCH_TABS_STORAGE_KEY,
+      JSON.stringify({
+        [localScope]: {
+          tabs: [
+            {
+              id: diffTabId("ws-1"),
+              kind: "diff",
+              workspaceId: "ws-1",
+              title: "Review",
+            },
+          ],
+          activeTabId: diffTabId("ws-1"),
+        },
+        [remoteScope]: {
+          tabs: [
+            {
+              id: filesTabId("workspace", "ws-remote"),
+              kind: "files",
+              scope: "workspace",
+              scopeId: "ws-remote",
+              title: "Files",
+            },
+          ],
+          activeTabId: filesTabId("workspace", "ws-remote"),
+        },
+        [draftScope]: {
+          tabs: [
+            {
+              id: filesTabId("project", "proj-1"),
+              kind: "files",
+              scope: "project",
+              scopeId: "proj-1",
+              title: "Files",
+            },
+          ],
+          activeTabId: filesTabId("project", "proj-1"),
+        },
+      }),
+    );
+
+    renderApp(client);
+    // The fresh mount lands on the project draft; only its scope restores.
+    await waitFor(() => {
+      const draftPanel = screen.getByRole("region", {
+        name: "Workbench panel",
+      });
+      expect(within(draftPanel).getAllByRole("tab")).toHaveLength(1);
+      expect(
+        within(draftPanel).getByRole("tab", { name: "Files" }),
+      ).toHaveAttribute("aria-selected", "true");
+    });
+
+    await openThread("Auth refactor");
+    await waitFor(() => {
+      const panel = screen.getByRole("region", {
+        name: "Workbench panel",
+      });
+      expect(within(panel).getAllByRole("tab")).toHaveLength(1);
+      expect(
+        within(panel).getByRole("tab", { name: "Review" }),
+      ).toHaveAttribute("aria-selected", "true");
+      expect(within(panel).queryByRole("tab", { name: "Files" })).toBeNull();
+    });
+
+    const stored = storedScopes();
+    expect(stored[remoteScope]?.tabs.map((tab) => tab.id)).toEqual([
+      filesTabId("workspace", "ws-remote"),
+    ]);
+    expect(stored[draftScope]?.tabs.map((tab) => tab.id)).toEqual([
+      filesTabId("project", "proj-1"),
+    ]);
   });
 
   it("supports subagent tabs on No Project threads while hiding Review and Files", async () => {

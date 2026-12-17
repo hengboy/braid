@@ -58,6 +58,10 @@ import {
   type WorkbenchTab,
 } from "../features/review";
 import { Composer, type ComposerProps } from "../features/thread/Composer";
+import {
+  readThreadInput,
+  writeThreadInput,
+} from "../features/thread/composer-drafts";
 import { QueueBar } from "../features/thread/QueueBar";
 import { ThreadWorkspace } from "../features/thread/ThreadWorkspace";
 import { VirtualTimeline } from "../features/thread/VirtualTimeline";
@@ -959,11 +963,10 @@ describe("review workbench, queue and attachments", () => {
     seed(reloaded);
     renderApp(reloaded);
     await openThread(user, "Queue audit");
-    // Dynamic tabs stay in memory only, so a reload starts cleanly with no tabs open.
+    // Dynamic tabs persist per scope, so a reload restores the open Review tab.
     expect(
-      screen.queryByRole("region", { name: "Workbench panel" }),
-    ).toBeNull();
-    await user.click(screen.getByRole("button", { name: /^review$/i }));
+      await screen.findByRole("region", { name: "Workbench panel" }),
+    ).toBeInTheDocument();
     expect(await screen.findByRole("tab", { name: "Review" })).toHaveAttribute(
       "aria-selected",
       "true",
@@ -2049,6 +2052,256 @@ describe("review workbench, queue and attachments", () => {
     expect(await screen.findByText("rolled prompt")).toBeInTheDocument();
     expect(screen.queryByText("hidden prompt")).not.toBeInTheDocument();
     expect(screen.getByText(/rolled back/i)).toBeInTheDocument();
+  });
+
+  it("keeps the queue bar visible for an idle unheld thread with queued turns", () => {
+    const queued = turnFixture({
+      turn_id: "q-idle",
+      status: "queued",
+      queue_position: 1,
+      user_message: { text: "stranded queued prompt", attachments: [] },
+    });
+    const { rerender } = render(
+      <ThreadWorkspace
+        thread={threadFixture({ status: "idle", queue_held: false })}
+        turns={[]}
+        queuedTurns={[queued]}
+        approvals={[]}
+        onComposerSubmit={vi.fn()}
+        onCommand={vi.fn()}
+        onGetBlob={async () => new Blob()}
+        reviewOpen={false}
+        onToggleReview={() => undefined}
+      />,
+    );
+    const queue = screen.getByRole("region", { name: "Queued turns" });
+    expect(
+      within(queue).getByText("stranded queued prompt"),
+    ).toBeInTheDocument();
+    expect(
+      screen.queryByRole("button", { name: "Resume queue" }),
+    ).not.toBeInTheDocument();
+
+    // A held queue keeps both the visible rows and its resume action.
+    rerender(
+      <ThreadWorkspace
+        thread={threadFixture({ status: "idle", queue_held: true })}
+        turns={[]}
+        queuedTurns={[queued]}
+        approvals={[]}
+        onComposerSubmit={vi.fn()}
+        onCommand={vi.fn()}
+        onGetBlob={async () => new Blob()}
+        reviewOpen={false}
+        onToggleReview={() => undefined}
+      />,
+    );
+    expect(
+      screen.getByRole("region", { name: "Queued turns" }),
+    ).toBeInTheDocument();
+    expect(
+      screen.getByRole("button", { name: "Resume queue" }),
+    ).toBeInTheDocument();
+  });
+
+  it("persists and restores full composer input across remounts", async () => {
+    const user = userEvent.setup();
+    const richDescriptor = descriptor();
+    richDescriptor.available_providers = [
+      {
+        provider_id: "codex",
+        display_name: "Codex",
+        version: null,
+        health: { status: "ready", detail: null },
+        capabilities: {
+          supports_active_steering: true,
+          supports_queued_messages: true,
+          supports_interrupt_restart: true,
+          supports_active_approval: true,
+          supports_reasoning_effort: true,
+          supports_plan_mode: true,
+          supports_session_resume: true,
+          supports_agent_extensions: true,
+          supports_subagent_events: false,
+          supports_subagent_steer: false,
+          supports_subagent_cancel: false,
+          supports_child_approval: false,
+          supports_session_fork: false,
+          permission_modes: ["supervised", "full_access"],
+        },
+        models: [
+          {
+            model_id: "codex-model-1",
+            display_name: "Codex Model",
+            reasoning_efforts: ["low", "high"],
+            default_reasoning_effort: "low",
+          },
+        ],
+      },
+    ];
+    const extension = {
+      kind: "command" as const,
+      name: "review",
+      description: "Review code.",
+      source: "project" as const,
+      invocation: "/prompts:review",
+    };
+    const attachment = attachmentFixture("att-draft");
+    const onUploadAttachment = vi.fn(async (_file: File) => attachment);
+    const renderWorkspace = () =>
+      render(
+        <ThreadWorkspace
+          thread={threadFixture({ status: "idle", queue_held: false })}
+          turns={[]}
+          queuedTurns={[]}
+          approvals={[]}
+          descriptor={richDescriptor}
+          onUploadAttachment={onUploadAttachment}
+          onGetAttachment={async () => new Blob(["body"])}
+          onLoadAgentExtensions={async () => ({
+            supported: true,
+            extensions: [extension],
+          })}
+          onComposerSubmit={vi.fn()}
+          onCommand={vi.fn()}
+          onGetBlob={async () => new Blob()}
+          reviewOpen={false}
+          onToggleReview={() => undefined}
+        />,
+      );
+
+    const first = renderWorkspace();
+    const composer = screen.getByLabelText("Message");
+    await user.type(composer, "keep this /rev");
+    const list = await screen.findByRole("listbox", {
+      name: "Skills and commands",
+    });
+    await user.click(within(list).getByRole("option", { name: /review/i }));
+    await user.upload(
+      screen.getByLabelText("Attach file to message"),
+      new File(["body"], "notes.txt", { type: "text/plain" }),
+    );
+    await user.click(screen.getByRole("button", { name: "Local Permissions" }));
+    await user.click(screen.getByRole("button", { name: "Full Access" }));
+    await waitFor(() => expect(screen.getByTitle("notes.txt")).toBeVisible());
+
+    await waitFor(() =>
+      expect(readThreadInput("thread-1")).toEqual(
+        expect.objectContaining({
+          text: expect.stringContaining("keep this"),
+          attachments: [attachment],
+          selectedExtensions: [extension],
+          providerId: "codex",
+          modelId: "codex-model-1",
+          reasoningEffort: "medium",
+          permissionMode: "full_access",
+        }),
+      ),
+    );
+    first.unmount();
+
+    renderWorkspace();
+    const restored = screen.getByLabelText("Message");
+    await waitFor(() => expect(restored.textContent).toContain("keep this"));
+    expect(screen.getByTitle("notes.txt")).toBeInTheDocument();
+    expect(
+      document.querySelector('[data-token="/command:review"]'),
+    ).not.toBeNull();
+    expect(
+      screen.getByRole("button", { name: "Local Permissions" }),
+    ).toHaveTextContent("Full Access");
+  });
+
+  it("round-trips seeded composer attachments, extensions and posture from storage", async () => {
+    const attachment = attachmentFixture("att-seeded");
+    const extension = {
+      kind: "skill" as const,
+      name: "bro",
+      description: "Plain language.",
+      source: "user" as const,
+      invocation: "$bro",
+    };
+    writeThreadInput("thread-1", {
+      text: "seeded draft /skill:bro",
+      attachments: [attachment],
+      selectedExtensions: [extension],
+      providerId: "codex",
+      modelId: "codex-model-1",
+      reasoningEffort: "high",
+      permissionMode: "auto",
+    });
+    const richDescriptor = descriptor();
+    richDescriptor.available_providers = [
+      {
+        provider_id: "codex",
+        display_name: "Codex",
+        version: null,
+        health: { status: "ready", detail: null },
+        capabilities: {
+          supports_active_steering: true,
+          supports_queued_messages: true,
+          supports_interrupt_restart: true,
+          supports_active_approval: true,
+          supports_reasoning_effort: true,
+          supports_plan_mode: true,
+          supports_session_resume: true,
+          supports_agent_extensions: true,
+          supports_subagent_events: false,
+          supports_subagent_steer: false,
+          supports_subagent_cancel: false,
+          supports_child_approval: false,
+          supports_session_fork: false,
+          permission_modes: ["supervised", "auto"],
+        },
+        models: [
+          {
+            model_id: "codex-model-1",
+            display_name: "Codex Model",
+            reasoning_efforts: ["low", "high"],
+            default_reasoning_effort: "low",
+          },
+        ],
+      },
+    ];
+    render(
+      <ThreadWorkspace
+        thread={threadFixture({
+          status: "idle",
+          queue_held: false,
+          provider: "codex",
+          model: "codex-model-1",
+          reasoning_effort: "low",
+          permission_mode: "supervised",
+        })}
+        turns={[
+          turnFixture({
+            turn_id: "prior",
+            user_message: { text: "prior prompt", attachments: [] },
+          }),
+        ]}
+        queuedTurns={[]}
+        approvals={[]}
+        descriptor={richDescriptor}
+        onGetAttachment={async () => new Blob(["body"])}
+        onComposerSubmit={vi.fn()}
+        onCommand={vi.fn()}
+        onGetBlob={async () => new Blob()}
+        reviewOpen={false}
+        onToggleReview={() => undefined}
+      />,
+    );
+    const restored = screen.getByLabelText("Message");
+    await waitFor(() => expect(restored.textContent).toContain("seeded draft"));
+    expect(screen.getByTitle("notes.txt")).toBeInTheDocument();
+    expect(document.querySelector('[data-token="/skill:bro"]')).not.toBeNull();
+    await waitFor(() =>
+      expect(screen.getByRole("button", { name: "Models" })).toHaveTextContent(
+        "High",
+      ),
+    );
+    expect(
+      screen.getByRole("button", { name: "Local Permissions" }),
+    ).toHaveTextContent("Auto");
   });
 
   it("queue bar edits, cancels, reorders, promotes and resumes", async () => {

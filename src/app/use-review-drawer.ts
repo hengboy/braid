@@ -41,6 +41,309 @@ export const DRAWER_COMPACT_REGION_PERCENT = 30;
 export const DRAWER_MIN_REGION_PERCENT = 30;
 export const DRAWER_MAX_REGION_PERCENT = 70;
 
+export const WORKBENCH_TABS_STORAGE_KEY = "braid.workbench-tabs";
+export const MAX_WORKBENCH_TAB_SCOPES = 24;
+export const MAX_WORKBENCH_TABS_PER_SCOPE = 20;
+export const MAX_WORKBENCH_TABS_STORAGE_BYTES = 128 * 1024;
+
+const MAX_SCOPE_KEY_LENGTH = 512;
+
+const textEncoder =
+  typeof TextEncoder === "undefined" ? null : new TextEncoder();
+
+function serializedByteLength(value: string): number {
+  return textEncoder ? textEncoder.encode(value).length : value.length;
+}
+
+function isRecord(value: unknown): value is Record<string, unknown> {
+  return typeof value === "object" && value !== null && !Array.isArray(value);
+}
+
+function storage(): Storage | null {
+  if (typeof window === "undefined") {
+    return null;
+  }
+  try {
+    return window.localStorage ?? null;
+  } catch {
+    return null;
+  }
+}
+
+function isValidScopeKey(key: string): boolean {
+  return (
+    key.length > 0 &&
+    key.length <= MAX_SCOPE_KEY_LENGTH &&
+    /^(thread|draft):[^:]+:.+$/.test(key)
+  );
+}
+
+function nonEmptyString(value: unknown): string | null {
+  return typeof value === "string" && value.length > 0 ? value : null;
+}
+
+function fileScope(value: unknown): FileTabScope | null {
+  return value === "workspace" || value === "project" ? value : null;
+}
+
+function sanitizeTab(value: unknown): WorkbenchTab | null {
+  if (!isRecord(value)) {
+    return null;
+  }
+  const id = nonEmptyString(value.id);
+  const title = nonEmptyString(value.title);
+  if (!id || !title) {
+    return null;
+  }
+  switch (value.kind) {
+    case "diff": {
+      const workspaceId = nonEmptyString(value.workspaceId);
+      if (!workspaceId) {
+        return null;
+      }
+      return {
+        id,
+        kind: "diff",
+        workspaceId,
+        title,
+        focusPath:
+          typeof value.focusPath === "string" || value.focusPath === null
+            ? value.focusPath
+            : undefined,
+        checkpointId:
+          typeof value.checkpointId === "string" || value.checkpointId === null
+            ? value.checkpointId
+            : undefined,
+        focusNonce:
+          typeof value.focusNonce === "number" &&
+          Number.isFinite(value.focusNonce)
+            ? value.focusNonce
+            : undefined,
+      };
+    }
+    case "files": {
+      const scope = fileScope(value.scope);
+      const scopeId = nonEmptyString(value.scopeId);
+      if (!scope || !scopeId) {
+        return null;
+      }
+      return { id, kind: "files", scope, scopeId, title };
+    }
+    case "file": {
+      const scope = fileScope(value.scope);
+      const scopeId = nonEmptyString(value.scopeId);
+      const path = nonEmptyString(value.path);
+      if (!scope || !scopeId || !path) {
+        return null;
+      }
+      return {
+        id,
+        kind: "file",
+        scope,
+        scopeId,
+        path,
+        title,
+        line:
+          typeof value.line === "number" && Number.isFinite(value.line)
+            ? value.line
+            : value.line === null
+              ? null
+              : undefined,
+      };
+    }
+    case "subagent": {
+      const threadId = nonEmptyString(value.threadId);
+      const subagentId = nonEmptyString(value.subagentId);
+      if (!threadId || !subagentId) {
+        return null;
+      }
+      return { id, kind: "subagent", threadId, subagentId, title };
+    }
+    case "background_task": {
+      const threadId = nonEmptyString(value.threadId);
+      const taskId = nonEmptyString(value.taskId);
+      if (!threadId || !taskId) {
+        return null;
+      }
+      return { id, kind: "background_task", threadId, taskId, title };
+    }
+    case "tool": {
+      const threadId = nonEmptyString(value.threadId);
+      const toolCallId = nonEmptyString(value.toolCallId);
+      if (!threadId || !toolCallId) {
+        return null;
+      }
+      // Tool payloads are re-resolved from the thread history; persisting them
+      // would duplicate potentially sensitive command input/output.
+      return { id, kind: "tool", threadId, toolCallId, title };
+    }
+    case "blob": {
+      const threadId = nonEmptyString(value.threadId);
+      const sha256 = nonEmptyString(value.sha256);
+      if (!threadId || !sha256) {
+        return null;
+      }
+      return { id, kind: "blob", threadId, sha256, title };
+    }
+    case "attachment": {
+      const threadId = nonEmptyString(value.threadId);
+      const attachmentId = nonEmptyString(value.attachmentId);
+      if (!threadId || !attachmentId) {
+        return null;
+      }
+      return { id, kind: "attachment", threadId, attachmentId, title };
+    }
+    default:
+      return null;
+  }
+}
+
+function normalizeScopedTabs(
+  rawTabs: unknown,
+  rawActiveTabId: unknown,
+): ScopedTabState | null {
+  if (!Array.isArray(rawTabs)) {
+    return null;
+  }
+  const tabs: WorkbenchTab[] = [];
+  const seen = new Set<string>();
+  for (const entry of rawTabs) {
+    const tab = sanitizeTab(entry);
+    if (!tab || seen.has(tab.id)) {
+      continue;
+    }
+    seen.add(tab.id);
+    tabs.push(tab);
+  }
+  const bounded =
+    tabs.length > MAX_WORKBENCH_TABS_PER_SCOPE
+      ? tabs.slice(tabs.length - MAX_WORKBENCH_TABS_PER_SCOPE)
+      : tabs;
+  if (bounded.length === 0) {
+    return null;
+  }
+  const activeTabId =
+    typeof rawActiveTabId === "string" &&
+    bounded.some((tab) => tab.id === rawActiveTabId)
+      ? rawActiveTabId
+      : bounded[bounded.length - 1].id;
+  return { tabs: bounded, activeTabId };
+}
+
+function readStoredTabs(): Record<string, ScopedTabState> {
+  const store = storage();
+  if (!store) {
+    return {};
+  }
+  let raw: string | null;
+  try {
+    raw = store.getItem(WORKBENCH_TABS_STORAGE_KEY);
+  } catch {
+    return {};
+  }
+  if (
+    !raw ||
+    raw.length > MAX_WORKBENCH_TABS_STORAGE_BYTES ||
+    serializedByteLength(raw) > MAX_WORKBENCH_TABS_STORAGE_BYTES
+  ) {
+    return {};
+  }
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(raw);
+  } catch {
+    return {};
+  }
+  if (!isRecord(parsed)) {
+    return {};
+  }
+  const entries = Object.entries(parsed).filter(([key]) =>
+    isValidScopeKey(key),
+  );
+  const boundedEntries =
+    entries.length > MAX_WORKBENCH_TAB_SCOPES
+      ? entries.slice(entries.length - MAX_WORKBENCH_TAB_SCOPES)
+      : entries;
+  const stored: Record<string, ScopedTabState> = {};
+  for (const [key, value] of boundedEntries) {
+    if (!isRecord(value)) {
+      continue;
+    }
+    const state = normalizeScopedTabs(value.tabs, value.activeTabId);
+    if (state) {
+      stored[key] = state;
+    }
+  }
+  return stored;
+}
+
+function serializeScopedTabs(
+  scopes: Record<string, ScopedTabState>,
+): string | null {
+  const entries: Array<[string, ScopedTabState]> = [];
+  for (const [key, state] of Object.entries(scopes)) {
+    if (!isValidScopeKey(key)) {
+      continue;
+    }
+    const normalized = normalizeScopedTabs(state.tabs, state.activeTabId);
+    if (normalized) {
+      entries.push([key, normalized]);
+    }
+  }
+  const boundedEntries =
+    entries.length > MAX_WORKBENCH_TAB_SCOPES
+      ? entries.slice(entries.length - MAX_WORKBENCH_TAB_SCOPES)
+      : entries;
+  if (boundedEntries.length === 0) {
+    return null;
+  }
+  let serialized = JSON.stringify(Object.fromEntries(boundedEntries));
+  while (serializedByteLength(serialized) > MAX_WORKBENCH_TABS_STORAGE_BYTES) {
+    if (boundedEntries.length > 1) {
+      boundedEntries.shift();
+      serialized = JSON.stringify(Object.fromEntries(boundedEntries));
+      continue;
+    }
+    const [key, state] = boundedEntries[0];
+    if (state.tabs.length <= 1) {
+      return null;
+    }
+    const normalized = normalizeScopedTabs(
+      state.tabs.slice(1),
+      state.activeTabId,
+    );
+    if (!normalized) {
+      return null;
+    }
+    boundedEntries[0] = [key, normalized];
+    serialized = JSON.stringify(Object.fromEntries(boundedEntries));
+  }
+  return serialized;
+}
+
+function persistScopedTabs(scopes: Record<string, ScopedTabState>): void {
+  const store = storage();
+  if (!store) {
+    return;
+  }
+  const serialized = serializeScopedTabs(scopes);
+  try {
+    const current = store.getItem(WORKBENCH_TABS_STORAGE_KEY);
+    if (serialized === null) {
+      if (current !== null) {
+        store.removeItem(WORKBENCH_TABS_STORAGE_KEY);
+      }
+      return;
+    }
+    if (current === serialized) {
+      return;
+    }
+    store.setItem(WORKBENCH_TABS_STORAGE_KEY, serialized);
+  } catch {
+    // A full or blocked storage drops persistence without breaking the drawer.
+  }
+}
+
 /**
  * Converts a percentage of the region right of the sidebar into a percentage
  * of the whole resize group. Returns null when the group or region has no
@@ -123,8 +426,8 @@ export type ReviewDrawer = {
  * Owns the dynamic right-hand multi-tab workbench state.
  *
  * Tabs are strictly dynamic (no fixed/pinned surfaces), isolated per thread
- * (or per project while composing a draft), and kept in memory only for the
- * current runtime session so reloading starts clean with the panel hidden.
+ * (or per project while composing a draft), and persisted per scope in
+ * localStorage so reloading/restarting restores the selected scope's stack.
  */
 export function useReviewDrawer(input: {
   client: DrawerClient;
@@ -152,8 +455,12 @@ export function useReviewDrawer(input: {
 
   const [tabsByScope, setTabsByScope] = useState<
     Record<string, ScopedTabState>
-  >({});
+  >(() => readStoredTabs());
   const [drawerExpanded, setDrawerExpanded] = useState(false);
+
+  useEffect(() => {
+    persistScopedTabs(tabsByScope);
+  }, [tabsByScope]);
 
   const hostKey = client.hostId ?? "local";
   const drawerProjectId =
