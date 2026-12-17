@@ -785,6 +785,295 @@ describe("thread row lifecycle actions", () => {
     expect(dispatched(client, "thread_delete")).toHaveLength(1);
     expect(within(sidebar).getByText("Fallback thread")).toBeInTheDocument();
   });
+
+  function viewedThreadClient(): FakeClient {
+    const client = createFakeClient();
+    client.store.setHostDescriptor(client.hostId, hostDescriptor());
+    client.http.listProjects.mockResolvedValue([project()]);
+    client.http.listThreads.mockResolvedValue([
+      thread({ thread_id: "thread-1", title: "Auth refactor", updated_at: 30 }),
+      thread({
+        thread_id: "thread-2",
+        title: "Fallback thread",
+        updated_at: 20,
+      }),
+    ]);
+    client.http.listWorkspaces.mockResolvedValue([workspaceFixture()]);
+    seedThread(
+      client,
+      { thread_id: "thread-1", title: "Auth refactor", updated_at: 30 },
+      {
+        turns: [persistedTurn({ thread_id: "thread-1", turn_id: "turn-1" })],
+      },
+    );
+    seedThread(
+      client,
+      { thread_id: "thread-2", title: "Fallback thread", updated_at: 20 },
+      {
+        turns: [persistedTurn({ thread_id: "thread-2", turn_id: "turn-2" })],
+      },
+    );
+    return client;
+  }
+
+  it("returns to the project New Thread draft when the viewed thread is archived", async () => {
+    const user = userEvent.setup();
+    const client = viewedThreadClient();
+    renderApp(client);
+    await openThread("Auth refactor");
+    const workspace = screen.getByRole("region", {
+      name: /thread workspace/i,
+    });
+    const controls = await rowControls(
+      user,
+      threadCard("Auth refactor"),
+      "Auth refactor",
+    );
+    await user.click(controls.archive);
+    await waitFor(() =>
+      expect(dispatched(client, "thread_archive")).toEqual([
+        expect.objectContaining({
+          method: "thread_archive",
+          thread_id: "thread-1",
+        }),
+      ]),
+    );
+    act(() => {
+      client.emit({
+        seq: 23,
+        stream_id: "thread:thread-1",
+        event: {
+          type: "thread_updated",
+          thread: {
+            ...thread({
+              thread_id: "thread-1",
+              title: "Auth refactor",
+              updated_at: 30,
+            }),
+            archived_at: 23,
+          },
+        } as unknown as EventEnvelope["event"],
+      });
+    });
+    await waitFor(() =>
+      expect(
+        within(workspace).getByText("What should we build in braid?"),
+      ).toBeInTheDocument(),
+    );
+    expect(
+      within(workspace).queryByRole("heading", { name: "Auth refactor" }),
+    ).toBeNull();
+    expect(
+      within(workspace).queryByRole("heading", { name: "Fallback thread" }),
+    ).toBeNull();
+  });
+
+  it("returns to the project New Thread draft when the viewed thread is deleted", async () => {
+    const user = userEvent.setup();
+    const client = viewedThreadClient();
+    renderApp(client);
+    await openThread("Auth refactor");
+    const workspace = screen.getByRole("region", {
+      name: /thread workspace/i,
+    });
+    await openActions(user, threadCard("Auth refactor"), "Auth refactor");
+    await chooseEntry(user, "Delete");
+    const dialog = await screen.findByRole("dialog", { name: "Delete thread" });
+    await user.click(
+      within(dialog).getByRole("button", { name: /^delete thread$/i }),
+    );
+    await waitFor(() =>
+      expect(dispatched(client, "thread_delete")).toEqual([
+        expect.objectContaining({
+          method: "thread_delete",
+          thread_id: "thread-1",
+        }),
+      ]),
+    );
+    act(() => {
+      client.emit({
+        seq: 24,
+        stream_id: "thread:thread-1",
+        event: {
+          type: "thread_deleted",
+          thread_id: "thread-1",
+        } as unknown as EventEnvelope["event"],
+      });
+    });
+    await waitFor(() =>
+      expect(
+        within(workspace).getByText("What should we build in braid?"),
+      ).toBeInTheDocument(),
+    );
+    expect(
+      within(workspace).queryByRole("heading", { name: "Fallback thread" }),
+    ).toBeNull();
+  });
+
+  it("returns to the No Project New Thread draft when a viewed No Project thread is deleted", async () => {
+    const user = userEvent.setup();
+    const client = createFakeClient();
+    client.store.setHostDescriptor(client.hostId, hostDescriptor());
+    client.http.listProjects.mockResolvedValue([project()]);
+    client.http.getNoProject.mockResolvedValue(noProjectProject());
+    client.http.listThreads.mockImplementation(async (projectId: string) =>
+      projectId === "no-project"
+        ? [
+            thread({
+              thread_id: "thread-scratch",
+              project_id: "no-project",
+              title: "Scratch work",
+              updated_at: 30,
+            }),
+          ]
+        : [],
+    );
+    client.http.listWorkspaces.mockResolvedValue([
+      workspaceFixture({ project_id: "no-project" }),
+    ]);
+    seedThread(
+      client,
+      {
+        thread_id: "thread-scratch",
+        project_id: "no-project",
+        title: "Scratch work",
+        updated_at: 30,
+      },
+      {
+        turns: [
+          persistedTurn({
+            thread_id: "thread-scratch",
+            turn_id: "turn-scratch",
+          }),
+        ],
+      },
+    );
+    renderApp(client);
+    await openThread("Scratch work");
+    const workspace = screen.getByRole("region", {
+      name: /thread workspace/i,
+    });
+    await openActions(user, threadCard("Scratch work"), "Scratch work");
+    await chooseEntry(user, "Delete");
+    const dialog = await screen.findByRole("dialog", { name: "Delete thread" });
+    await user.click(
+      within(dialog).getByRole("button", { name: /^delete thread$/i }),
+    );
+    await waitFor(() =>
+      expect(dispatched(client, "thread_delete")).toEqual([
+        expect.objectContaining({
+          method: "thread_delete",
+          thread_id: "thread-scratch",
+        }),
+      ]),
+    );
+    act(() => {
+      client.emit({
+        seq: 26,
+        stream_id: "thread:thread-scratch",
+        event: {
+          type: "thread_deleted",
+          thread_id: "thread-scratch",
+        } as unknown as EventEnvelope["event"],
+      });
+    });
+    await waitFor(() =>
+      expect(
+        within(workspace).getByText("Hey, what should we build today?"),
+      ).toBeInTheDocument(),
+    );
+    expect(
+      within(workspace).queryByRole("heading", { name: "Scratch work" }),
+    ).toBeNull();
+  });
+
+  it("returns to the project New Thread draft when a viewed archived thread is deleted", async () => {
+    const user = userEvent.setup();
+    const client = createFakeClient();
+    client.store.setHostDescriptor(client.hostId, hostDescriptor());
+    client.http.listProjects.mockResolvedValue([project()]);
+    client.http.listThreads.mockResolvedValue([]);
+    client.http.listWorkspaces.mockResolvedValue([workspaceFixture()]);
+    const archived = {
+      ...thread({
+        thread_id: "thread-archived",
+        title: "Archived braid thread",
+        updated_at: 30,
+      }),
+      archived_at: 30,
+    };
+    Object.assign(client.http, {
+      listArchivedThreads: vi.fn(async () => [archived]),
+    });
+    seedThread(client, archived, {
+      turns: [
+        persistedTurn({
+          thread_id: "thread-archived",
+          turn_id: "turn-archived",
+        }),
+      ],
+    });
+    renderApp(client);
+    const sidebar = await screen.findByRole("complementary", {
+      name: /projects/i,
+    });
+    const region = await within(sidebar).findByRole("region", {
+      name: "Archived",
+    });
+    const header = within(region).getByRole("button", { name: "Archived" });
+    if (header.getAttribute("aria-expanded") === "false") {
+      await user.click(header);
+    }
+    const card = within(region)
+      .getByText("Archived braid thread")
+      .closest("[data-thread-card]") as HTMLElement;
+    await user.click(
+      within(card).getByRole("button", { name: "Archived braid thread" }),
+    );
+    const workspace = screen.getByRole("region", {
+      name: /thread workspace/i,
+    });
+    await within(workspace).findByRole("heading", {
+      name: "Archived braid thread",
+    });
+    await user.hover(card);
+    await user.click(
+      within(card).getByRole("button", { name: "Thread actions" }),
+    );
+    await chooseEntry(user, "Delete");
+    const dialog = await screen.findByRole("dialog", { name: "Delete thread" });
+    await user.click(
+      within(dialog).getByRole("button", { name: /^delete thread$/i }),
+    );
+    await waitFor(() =>
+      expect(dispatched(client, "thread_delete")).toEqual([
+        expect.objectContaining({
+          method: "thread_delete",
+          thread_id: "thread-archived",
+        }),
+      ]),
+    );
+    act(() => {
+      client.emit({
+        seq: 25,
+        stream_id: "thread:thread-archived",
+        event: {
+          type: "thread_deleted",
+          thread_id: "thread-archived",
+        } as unknown as EventEnvelope["event"],
+      });
+    });
+    await waitFor(() =>
+      expect(
+        within(workspace).getByText("What should we build in braid?"),
+      ).toBeInTheDocument(),
+    );
+    expect(
+      within(workspace).queryByRole("heading", {
+        name: "Archived braid thread",
+      }),
+    ).toBeNull();
+  });
 });
 
 describe("project row lifecycle actions", () => {

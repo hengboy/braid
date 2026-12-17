@@ -1058,6 +1058,7 @@ export function App({ client, manager }: AppProps) {
     newThreadProjectTarget,
     historyAvailability,
     selectThread,
+    openNewThreadDraft,
     goToHome,
     navigateBack,
     navigateForward,
@@ -1607,23 +1608,6 @@ export function App({ client, manager }: AppProps) {
   const openNewThreadPicker = useCallback(() => {
     setProjectPickerOpen(true);
   }, [setProjectPickerOpen]);
-
-  /**
-   * Opens the threadless New Thread draft for one project, the same target a
-   * project-picker row chooses. Project-row and picker entry points share this
-   * so both land on the draft branch picker instead of creating a bound thread.
-   */
-  const openNewThreadDraft = useCallback(
-    (projectId: string) => {
-      // A host-wide tool page must be replaced by the draft it targets.
-      setToolPage(null);
-      revealProject(projectId);
-      setNewThreadProjectId(projectId);
-      setExplicitProjectId(projectId);
-      setAtHome(true);
-    },
-    [revealProject, setAtHome, setExplicitProjectId, setNewThreadProjectId],
-  );
 
   /**
    * The New Thread chord opens the same picker as the sidebar control. Both

@@ -66,6 +66,7 @@ export type ThreadNavigation = {
   newThreadProjectTarget: string | null;
   historyAvailability: { canBack: boolean; canForward: boolean };
   selectThread: (threadId: string, projectId: string) => void;
+  openNewThreadDraft: (projectId: string) => void;
   goToHome: () => void;
   navigateBack: () => void;
   navigateForward: () => void;
@@ -217,6 +218,16 @@ export function useThreadNavigation(input: {
     }
   };
 
+  /** Opens the threadless New Thread draft targeting one project. */
+  const openNewThreadDraft = (projectId: string) => {
+    leaveToolPage();
+    revealProject(projectId);
+    setNewThreadProjectId(projectId);
+    setExplicitProjectId(projectId);
+    setExplicitThreadId(null);
+    setAtHome(true);
+  };
+
   /** Returns the New Thread action to the No Project draft workspace. */
   const goToHome = () => {
     setAtHome(true);
@@ -312,6 +323,55 @@ export function useThreadNavigation(input: {
     [knownThreadRows, selectedThreadId],
   );
 
+  // A thread the workspace is showing that becomes archived or leaves the
+  // known rows (deleted) returns the operator to the New Thread draft of the
+  // project the row belonged to. Explicitly selecting an already-archived row
+  // stays a read-only visit until that row is deleted; deleting its project is
+  // a project transition, and host switches own their own landing.
+  const viewedThread = useRef<{
+    hostId: string;
+    threadId: string;
+    projectId: string;
+    archived: boolean;
+  } | null>(null);
+  useEffect(() => {
+    const isArchivedRow = (row: Thread) =>
+      row.archived_at !== null && row.archived_at !== undefined;
+    const previous = viewedThread.current;
+    if (previous && previous.hostId === client.hostId) {
+      const projectExists =
+        previous.projectId === NO_PROJECT_ID ||
+        knownProjects.some(
+          (project) => project.project_id === previous.projectId,
+        );
+      if (projectExists) {
+        const row = knownThreadRows.find(
+          (thread) => thread.thread_id === previous.threadId,
+        );
+        const archivedNow = row !== undefined && isArchivedRow(row);
+        if (row === undefined || (!previous.archived && archivedNow)) {
+          openNewThreadDraft(previous.projectId);
+          viewedThread.current = null;
+          return;
+        }
+      }
+    }
+    viewedThread.current = selectedThread
+      ? {
+          hostId: client.hostId,
+          threadId: selectedThread.thread_id,
+          projectId: selectedThread.project_id,
+          archived: isArchivedRow(selectedThread),
+        }
+      : null;
+  }, [
+    client.hostId,
+    knownProjects,
+    knownThreadRows,
+    openNewThreadDraft,
+    selectedThread,
+  ]);
+
   // Every rendered thread selection enters the bounded history once. A
   // selection restored by Back or Forward is skipped so the forward branch it
   // came from survives.
@@ -387,6 +447,7 @@ export function useThreadNavigation(input: {
     newThreadProjectTarget,
     historyAvailability,
     selectThread,
+    openNewThreadDraft,
     goToHome,
     navigateBack,
     navigateForward,
