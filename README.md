@@ -862,9 +862,12 @@ site; the client-runtime regression test enumerates every prototype method of al
   they have no update descriptor.
 - The signed desktop update path renders in Settings → About & Diagnostics and the sidebar Updates
   popover on desktop, which check, install and relaunch a signed build; a browser build hides the
-  Braid app row while still showing Agent CLI provider updates. The release endpoint and
-  signing key remain build-time inputs through the documented
-  `src-tauri/tauri.updater.example.json` shape, and CI still does not exercise a signed download.
+  Braid app row while still showing Agent CLI provider updates. The committed desktop config
+  points the updater at `https://github.com/hengboy/braid/releases/latest/download/latest.json`
+  with its public minisign key and enables signed updater artifacts; tagged releases are published
+  by `.github/workflows/release.yml` from repository signing secrets, while nightly builds stay
+  prereleases outside `releases/latest`. `src-tauri/tauri.updater.example.json` documents the
+  shape for another release host.
 - Sidebar search is a bounded `LIKE` read over titles and persisted turn text (at most 50 rows); it
   is not full-text search. Usage covers at most the trailing 365 days. Pull-request and issue pages
   need an authenticated `gh` and a GitHub remote, and otherwise show their explicit unavailable state.

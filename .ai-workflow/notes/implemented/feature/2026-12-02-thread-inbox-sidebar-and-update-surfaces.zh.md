@@ -19,7 +19,7 @@ Status: implemented
 - 行支持 Cmd/Ctrl 与 Shift 多选、悬停与焦点操作、单个与批量上下文菜单、置顶/取消置顶、稍后提醒/唤醒、重命名、归档/取消归档与删除，以及拖到 Archived 的 HTML5 拖拽。把拖拽的行放到撰写器上，会在光标处为每行插入一个 `braid-ctx://v1/thread/<id>` 引用。一个八秒的临时撤销提示通过 `Mod+Z` 反向最近一次被接受的置顶、稍后提醒、归档或批量逆操作，错误横幅优先于该提示。通过搜索或 Archived 分组选中的已归档行会打开其已存轮次，而隐藏的 No Project 空间保持评审抽屉关闭。
 - 页脚是一行纯图标控件：Usage、Pull requests、Issues、Settings 与 Approvals，每个控件都带有无障碍名称与匹配的 title，待处理审批徽标位于 Approvals 图标上，临时撤销提示位于该行上方。Usage、Pull requests 与 Issues 作为工作区面板工具页打开，并隐藏评审抽屉直到 Back 恢复它。Usage 通过已知项目与 No Project 标签解析项目名；Pull requests 以 `supports_pr_sync` 门控，Issues 以 `supports_issue_sync` 门控，二者都提供手动刷新、逐项目的不可用状态与外部链接，缺少能力位的宿主隐藏该入口。
 - Provider 维护只暴露三个编译内置描述符：`codex update`、`claude update` 与 `opencode upgrade`。客户端看到确切的命令，并只能以匹配的命令摘要启动；provider 必须已安装且就绪。最新版本查询使用各 provider 自己的分发端点，受四秒预算与十分钟缓存约束；OpenCode 的 provider 摘要与健康详情携带的是所附服务器 URL 或可执行文件路径而非版本，因此其已安装版本与更新后校验都来自一次有界的 `opencode --version` 探测，而其他 provider 的二者都使用适配器健康探测。一个宿主级槽位串行执行任务，任务上限十五分钟并保留 16 KiB 输出尾部，只有该版本探测报告至少达到期望的最新版本后才发布成功。OpenCode 成功会附带服务端重启建议；ACP 智能体与 Claude Agent SDK 桥接没有描述符，报告不支持。
-- 桌面外壳注册 Tauri updater 与 process 插件，授予 `updater:default` 与 `process:allow-restart`，并通过 `desktop_environment` 报告操作系统、架构与机器的 Apple Silicon 标志。设置 → Providers 显示版本、状态、确切命令、确认、任务输出与不支持的行；侧边栏提示条提供 provider 与应用更新、发布说明、字节进度、重新启动，以及先运行 provider 再运行应用、遇到首个失败即停止的 Update everything 流程。在 Apple Silicon 硬件上运行的 x86_64 构建会显示非阻塞的架构警告。提交的 `tauri.conf.json` 不含发布端点或密钥；`src-tauri/tauri.updater.example.json` 记录签名发布所需的 `plugins.updater.endpoints`、`plugins.updater.pubkey` 与 `bundle.createUpdaterArtifacts` 输入。
+- 桌面外壳注册 Tauri updater 与 process 插件，授予 `updater:default` 与 `process:allow-restart`，并通过 `desktop_environment` 报告操作系统、架构与机器的 Apple Silicon 标志。设置 → Providers 显示版本、状态、确切命令、确认、任务输出与不支持的行；侧边栏提示条提供 provider 与应用更新、发布说明、字节进度、重新启动，以及先运行 provider 再运行应用、遇到首个失败即停止的 Update everything 流程。在 Apple Silicon 硬件上运行的 x86_64 构建会显示非阻塞的架构警告。提交的 `tauri.conf.json` 将更新器指向 GitHub 的 `releases/latest/download/latest.json` 源并带有公开 minisign 公钥，同时启用签名更新产物；`.github/workflows/release.yml` 使用仓库签名密钥构建打标签发布并把每晚构建保持为预发布，而 `src-tauri/tauri.updater.example.json` 记录其他发布主机所需的相同输入。
 
 ## Alternatives considered
 
@@ -41,7 +41,7 @@ Status: implemented
 - 搜索是有界的 `LIKE` 读取而非全文检索：50 行上限、转义通配符、线程去重与标题优先排序让响应与扫描保持有界，而未来的全文索引是文档化的扩展路径。
 - 代码托管页面降级而非失败：缺失或未登录的 `gh`、非 GitHub 远端或超时都变成明确的不可用状态，旧对等宿主通过缺失的能力位隐藏该页面。
 - Provider 更新会改动全局安装的 CLI：摘要不匹配、槽位忙碌、provider 未就绪或命令失败都只报告，绝不静默重试或回滚，成功只在更新后校验通过时存在。未来的回滚能力需要保留产物与逐 provider 安装器，本次改动不作此承诺。
-- 已签名的桌面更新在平台边界之后端到端接通，但真实的发布端点、签名密钥与签名下载/安装/重启冒烟仍是外部发布基础设施。为真实发布重新引入该能力，意味着填写文档化的示例配置、用签名密钥构建更新产物，并先运行该手动签名冒烟，才能声称该路径已被证明。
+- 已签名的桌面更新在平台边界之后端到端接通，提交的配置指向 GitHub 发布源，`.github/workflows/release.yml` 使用仓库签名密钥构建打标签发布与预发布每晚构建；真实的签名下载/安装/重启冒烟仍需要已发布的签名版本，并且必须在声称该路径已被证明之前通过。
 - 侧边栏以常驻界面换取悬停、焦点与上下文控件，因此控件保持键盘可达，破坏性操作始终确认，撤销提示绝不阻塞错误横幅。
 - 扁平收件箱、文件夹排列、Working 层架与持久化的 `sidebar` 偏好组已由[按项目分组的侧边栏与固定归档页脚记录](2026-12-04-project-grouped-sidebar.md)取代；本记录中的持久置顶/稍后提醒/归档、搜索、工具页与更新决定仍然有效。
 - No Project 仍是上下文而非仓库：它在其拥有已列出线程时作为最后一个项目分组出现，仅在此时出现在项目筛选中，且其行从不打开评审抽屉。
