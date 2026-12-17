@@ -48,6 +48,7 @@ import {
 } from "@/components/agentic/work-log";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
+import { describeError, failureOf } from "@/lib/errors";
 import { cn } from "@/lib/utils";
 import {
   buildSubagentSegments,
@@ -331,6 +332,8 @@ export function SubagentPanel({
   const [loadError, setLoadError] = useState<string | null>(null);
   const [expanded, setExpanded] = useState<Record<string, Expansion>>({});
   const [draft, setDraft] = useState("");
+  const [steerSending, setSteerSending] = useState(false);
+  const [steerError, setSteerError] = useState<string | null>(null);
   const [approvalErrors, setApprovalErrors] = useState<Record<string, string>>(
     {},
   );
@@ -566,21 +569,40 @@ export function SubagentPanel({
     })();
   };
 
-  const sendSteer = () => {
+  const sendSteer = async () => {
     const text = draft.trim();
-    if (!text || !actionable || !run?.capabilities.steer) {
+    if (!text || !actionable || !run?.capabilities.steer || steerSending) {
       return;
     }
-    setDraft("");
-    if (textareaRef.current) {
-      textareaRef.current.style.height = "auto";
+    setSteerSending(true);
+    setSteerError(null);
+    try {
+      const result = await onCommand?.({
+        method: "subagent_steer",
+        thread_id: threadId,
+        subagent_id: subagentId,
+        text,
+      });
+      const failure =
+        failureOf(result) ??
+        (typeof result === "object" &&
+        result !== null &&
+        (result as Record<string, unknown>).status === "rejected"
+          ? "The host rejected the steer."
+          : null);
+      if (failure) {
+        setSteerError(failure);
+        return;
+      }
+      setDraft("");
+      if (textareaRef.current) {
+        textareaRef.current.style.height = "auto";
+      }
+    } catch (error) {
+      setSteerError(describeError(error, "The steer could not be sent."));
+    } finally {
+      setSteerSending(false);
     }
-    void onCommand?.({
-      method: "subagent_steer",
-      thread_id: threadId,
-      subagent_id: subagentId,
-      text,
-    });
   };
 
   const cancelRun = () => {
@@ -601,7 +623,7 @@ export function SubagentPanel({
   const openDiffPath = onOpenDiff
     ? (path: string) => onOpenDiff(path)
     : undefined;
-  const canSendSteer = Boolean(draft.trim());
+  const canSendSteer = Boolean(draft.trim()) && !steerSending;
 
   return (
     <FilePreviewProvider
@@ -934,7 +956,7 @@ export function SubagentPanel({
                 className="mx-auto flex w-full max-w-3xl flex-col rounded-2xl border border-border/80 bg-surface-raised/95 px-3 py-2 shadow-sm transition-colors focus-within:border-border-strong"
                 onSubmit={(event) => {
                   event.preventDefault();
-                  sendSteer();
+                  void sendSteer();
                 }}
               >
                 {run?.capabilities.steer ? (
@@ -942,8 +964,9 @@ export function SubagentPanel({
                     ref={textareaRef}
                     rows={1}
                     aria-label="Steer subagent"
-                    placeholder="Steer this subagent…"
+                    placeholder="Add guidance to this running subagent…"
                     value={draft}
+                    disabled={steerSending}
                     onChange={(event) => {
                       setDraft(event.target.value);
                       event.currentTarget.style.height = "auto";
@@ -959,16 +982,21 @@ export function SubagentPanel({
                         !event.nativeEvent.isComposing
                       ) {
                         event.preventDefault();
-                        sendSteer();
+                        void sendSteer();
                       }
                     }}
-                    className="max-h-40 min-h-7 w-full resize-none bg-transparent py-1 text-sm leading-relaxed text-foreground placeholder:text-muted-foreground/75 focus:outline-none"
+                    className="max-h-40 min-h-7 w-full resize-none bg-transparent py-1 text-sm leading-relaxed text-foreground placeholder:text-muted-foreground/75 focus:outline-none disabled:opacity-60"
                   />
+                ) : null}
+                {steerError ? (
+                  <p role="alert" className="pt-1 text-xs text-danger">
+                    {steerError}
+                  </p>
                 ) : null}
                 <div className="flex items-center justify-between gap-2 pt-1">
                   <span className="truncate text-2xs text-muted-foreground/75">
                     {run?.capabilities.steer
-                      ? "Enter to steer · Shift+Enter for newline"
+                      ? "Current run only · Enter to steer · Shift+Enter for newline"
                       : "Subagent is running"}
                   </span>
                   <div className="flex shrink-0 items-center gap-1.5">

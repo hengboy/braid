@@ -1,5 +1,11 @@
 import type { SubagentItem, SubagentSummary } from "@braid/protocol-ts";
-import { render, screen, waitFor } from "@testing-library/react";
+import {
+  act,
+  fireEvent,
+  render,
+  screen,
+  waitFor,
+} from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { describe, expect, it, vi } from "vitest";
 import { SubagentPanel } from "../features/thread/SubagentPanel";
@@ -415,5 +421,92 @@ describe("subagent panel rendering", () => {
       subagent_id: SUBAGENT_ID,
       text: "Focus on types",
     });
+  });
+
+  it("keeps the steer draft and reports a rejected steer so it can be retried", async () => {
+    const user = userEvent.setup();
+    const onCommand = vi
+      .fn()
+      .mockResolvedValueOnce({
+        command_id: "cmd-1",
+        status: "rejected",
+        data: null,
+        error: {
+          code: "invalid_state",
+          message: "subagent run is no longer actionable",
+        },
+      })
+      .mockResolvedValueOnce({
+        command_id: "cmd-2",
+        status: "accepted",
+        data: {},
+        error: null,
+      });
+
+    render(
+      <SubagentPanel
+        threadId={THREAD_ID}
+        subagentId={SUBAGENT_ID}
+        run={run({ status: "running", item_count: 0, last_sequence: 0 })}
+        items={[]}
+        approvals={[]}
+        onCommand={onCommand}
+      />,
+    );
+
+    const textarea = screen.getByRole("textbox", { name: "Steer subagent" });
+    await user.type(textarea, "Focus on types{Enter}");
+    expect(await screen.findByRole("alert")).toHaveTextContent(
+      "subagent run is no longer actionable",
+    );
+    expect(textarea).toHaveValue("Focus on types");
+
+    const send = screen.getByRole("button", { name: "Send steer" });
+    expect(send).toBeEnabled();
+    await user.click(send);
+    await waitFor(() => expect(onCommand).toHaveBeenCalledTimes(2));
+    await waitFor(() => expect(textarea).toHaveValue(""));
+    expect(screen.queryByRole("alert")).toBeNull();
+  });
+
+  it("disables steer submission while a steer is in flight and ignores repeats", async () => {
+    const user = userEvent.setup();
+    let settle: (value: unknown) => void = () => {};
+    const pending = new Promise((resolve) => {
+      settle = resolve;
+    });
+    const onCommand = vi.fn(() => pending);
+
+    render(
+      <SubagentPanel
+        threadId={THREAD_ID}
+        subagentId={SUBAGENT_ID}
+        run={run({ status: "running", item_count: 0, last_sequence: 0 })}
+        items={[]}
+        approvals={[]}
+        onCommand={onCommand}
+      />,
+    );
+
+    const textarea = screen.getByRole("textbox", { name: "Steer subagent" });
+    await user.type(textarea, "Focus on types{Enter}");
+    await waitFor(() => expect(textarea).toBeDisabled());
+    const send = screen.getByRole("button", { name: "Send steer" });
+    expect(send).toBeDisabled();
+    expect(onCommand).toHaveBeenCalledTimes(1);
+
+    fireEvent.submit(textarea.closest("form") as HTMLFormElement);
+    expect(onCommand).toHaveBeenCalledTimes(1);
+
+    await act(async () => {
+      settle({
+        command_id: "cmd-1",
+        status: "accepted",
+        data: {},
+        error: null,
+      });
+    });
+    await waitFor(() => expect(textarea).toBeEnabled());
+    await waitFor(() => expect(textarea).toHaveValue(""));
   });
 });
