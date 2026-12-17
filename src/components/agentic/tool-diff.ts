@@ -353,7 +353,7 @@ function toolFileDiffs(
   tool: ToolCallProgress,
   workspaceRoot?: WorkspaceRoots,
 ): FileDiffEntry[] {
-  if (tool.category !== "file_change") {
+  if (tool.category !== "file_change" || tool.status !== "completed") {
     return [];
   }
   const hasRoots = normalizeRoots(workspaceRoot).length > 0;

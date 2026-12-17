@@ -62,7 +62,8 @@ function subagentChangedFiles(
  * A child's host projection wins over live items, so a reopened historical
  * thread never needs an N+1 history read; live items only fill a run whose
  * completion frame arrived before the host projected its files. Turn rows take
- * the main turn's own tools plus every child run launched by that turn.
+ * the main turn's own tools plus every child run launched by that turn. A
+ * child run whose parent turn was rolled back is skipped entirely.
  */
 export function buildSessionChangedFilesIndex({
   turns,
@@ -89,8 +90,14 @@ export function buildSessionChangedFilesIndex({
     return map;
   };
 
+  const rolledBackTurnIds = new Set(
+    turns
+      .filter((turn) => turn.rolled_back_at != null)
+      .map((turn) => turn.turn_id),
+  );
+
   for (const turn of turns) {
-    if (turn.rolled_back_at != null) {
+    if (rolledBackTurnIds.has(turn.turn_id)) {
       continue;
     }
     const main = aggregateAttributedChangedFiles(turn.tool_calls ?? [], roots, {
@@ -104,6 +111,9 @@ export function buildSessionChangedFilesIndex({
   }
 
   for (const run of subagents) {
+    if (run.parent_turn_id && rolledBackTurnIds.has(run.parent_turn_id)) {
+      continue;
+    }
     const files = subagentChangedFiles(
       run,
       subagentItemsByRun[run.subagent_id],
@@ -137,14 +147,61 @@ export function turnChangedFiles(
   return index.byTurn[turnId] ?? [];
 }
 
-/** The newest completed turn that can carry the final delivery card. */
-export function finalCompletedTurn(turns: readonly Turn[]): Turn | undefined {
-  for (let index = turns.length - 1; index >= 0; index -= 1) {
-    const turn = turns[index];
+/**
+ * Whether a turn represents implementation work that should surface the
+ * "Changed files" / delivery summary: it wrote files itself, a child run it
+ * launched wrote files, or it has completed file-change tools that the index
+ * did not capture (e.g. unnormalized paths). Rolled-back and running turns
+ * never qualify.
+ */
+export function turnHasImplementationChanges(
+  turn: Turn,
+  index: SessionChangedFilesIndex,
+  subagents: readonly SubagentSummary[] = [],
+): boolean {
+  if (turn.rolled_back_at != null || turn.status === "running") {
+    return false;
+  }
+  if ((index.byTurn[turn.turn_id]?.length ?? 0) > 0) {
+    return true;
+  }
+  if (
+    (turn.tool_calls ?? []).some(
+      (tool) => tool.category === "file_change" && tool.status === "completed",
+    )
+  ) {
+    return true;
+  }
+  if (
+    subagents.some(
+      (run) =>
+        run.parent_turn_id === turn.turn_id &&
+        (run.changed_files?.length ?? 0) > 0,
+    )
+  ) {
+    return true;
+  }
+  return false;
+}
+
+/**
+ * The newest completed, non-queued, non-rolled-back turn that owns displayable
+ * indexed changed files. This turn backs the Changed files card and its
+ * `This turn / Full session` switch; a turn that has no indexed files (even
+ * when `turnHasImplementationChanges` falls back to an out-of-workspace
+ * completed file_change tool) does not take over the session switch.
+ */
+export function latestImplementationTurn(
+  turns: readonly Turn[],
+  index: SessionChangedFilesIndex,
+): Turn | undefined {
+  for (let position = turns.length - 1; position >= 0; position -= 1) {
+    const turn = turns[position];
     if (
       turn.status === "completed" &&
       turn.rolled_back_at == null &&
-      turn.queue_position == null
+      turn.queue_position == null &&
+      (index.byTurn[turn.turn_id]?.length ?? 0) > 0
     ) {
       return turn;
     }

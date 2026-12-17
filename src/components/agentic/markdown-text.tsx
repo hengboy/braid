@@ -286,10 +286,12 @@ type PillHandlers = {
  */
 function SafeDetails({
   segment,
+  summarizeChangedFiles,
   onOpenFile,
   onOpenDiff,
 }: {
   segment: DetailsBlock;
+  summarizeChangedFiles: boolean;
   onOpenFile?: OpenFileHandler;
   onOpenDiff?: (path?: string | null) => void;
 }) {
@@ -306,6 +308,7 @@ function SafeDetails({
           text={segment.summary}
           inline
           className="text-xs"
+          summarizeChangedFiles={summarizeChangedFiles}
           onOpenFile={onOpenFile}
           onOpenDiff={onOpenDiff}
         />
@@ -314,6 +317,7 @@ function SafeDetails({
         <MarkdownText
           text={segment.body}
           className="text-xs"
+          summarizeChangedFiles={summarizeChangedFiles}
           onOpenFile={onOpenFile}
           onOpenDiff={onOpenDiff}
         />
@@ -589,7 +593,10 @@ function MarkdownLink({
  * `MarkdownText`'s `useMemo`, so the pill closures always match the current
  * callbacks.
  */
-function buildComponents(handlers: PillHandlers): Components {
+function buildComponents(
+  handlers: PillHandlers,
+  summarizeChangedFiles: boolean,
+): Components {
   return {
     h1: ({ children }) => <h1>{children}</h1>,
     h2: ({ children }) => <h2>{children}</h2>,
@@ -629,7 +636,7 @@ function buildComponents(handlers: PillHandlers): Components {
       );
       const title = titleMatch?.[1] ?? titleMatch?.[2] ?? titleMatch?.[3];
       const rawCode = textOf(props?.children ?? children);
-      if (!language && !title) {
+      if (summarizeChangedFiles && !language && !title) {
         const commitFiles = parseCommitFileList(rawCode);
         if (commitFiles) {
           return (
@@ -742,6 +749,7 @@ function CompletionReportBlock({
   report,
   meta,
   footer,
+  summarizeChangedFiles,
   onOpenFile,
   onOpenDiff,
   onFocusChangedFiles,
@@ -749,6 +757,7 @@ function CompletionReportBlock({
   report: CompletionReport;
   meta?: CompletionReportMeta;
   footer?: ReactNode;
+  summarizeChangedFiles: boolean;
   onOpenFile?: OpenFileHandler;
   onOpenDiff?: (path?: string | null) => void;
   onFocusChangedFiles?: () => void;
@@ -827,6 +836,7 @@ function CompletionReportBlock({
         <MarkdownText
           text={report.statusText}
           className="text-sm font-semibold text-foreground"
+          summarizeChangedFiles={summarizeChangedFiles}
           onOpenFile={onOpenFile}
           onOpenDiff={onOpenDiff}
         />
@@ -839,6 +849,7 @@ function CompletionReportBlock({
           <MarkdownText
             text={report.summary}
             className="text-sm"
+            summarizeChangedFiles={summarizeChangedFiles}
             onOpenFile={onOpenFile}
             onOpenDiff={onOpenDiff}
           />
@@ -884,6 +895,7 @@ function CompletionReportBlock({
                       text={item}
                       inline
                       className="min-w-0 text-xs"
+                      summarizeChangedFiles={summarizeChangedFiles}
                       onOpenFile={onOpenFile}
                       onOpenDiff={onOpenDiff}
                     />
@@ -937,6 +949,7 @@ function CompletionReportBlock({
               <MarkdownText
                 text={report.evidence}
                 className="text-xs text-muted-foreground"
+                summarizeChangedFiles={summarizeChangedFiles}
                 onOpenFile={onOpenFile}
                 onOpenDiff={onOpenDiff}
               />
@@ -976,11 +989,12 @@ function prepareMarkdown(
   inline: boolean,
   enhanceCompletionReport: boolean,
   scanning: boolean,
+  summarizeChangedFiles: boolean,
   useCache = true,
 ): PreparedMarkdown {
   const cacheable = useCache && text.length <= MAX_CACHED_TEXT_LENGTH;
   const cacheKey = cacheable
-    ? `${inline ? "1" : "0"}:${enhanceCompletionReport ? "1" : "0"}:${scanning ? "1" : "0"}:${text}`
+    ? `${inline ? "1" : "0"}:${enhanceCompletionReport ? "1" : "0"}:${scanning ? "1" : "0"}:${summarizeChangedFiles ? "1" : "0"}:${text}`
     : null;
   if (cacheKey !== null) {
     const cached = preprocessedCache.get(cacheKey);
@@ -1001,7 +1015,9 @@ function prepareMarkdown(
     segment.kind === "details"
       ? [{ kind: "details", segment }]
       : scanning
-        ? scanFilePathSegments(segment.text)
+        ? scanFilePathSegments(segment.text, {
+            summarizePathRuns: summarizeChangedFiles,
+          })
         : [{ kind: "markdown", markdown: segment.text }],
   );
   const segments: PreparedMarkdownSegment[] = [];
@@ -1188,6 +1204,7 @@ const StableMarkdownBlock = memo(function StableMarkdownBlock({
   components,
   inline,
   scanning,
+  summarizeChangedFiles,
   onOpenFile,
   onOpenDiff,
 }: {
@@ -1195,13 +1212,22 @@ const StableMarkdownBlock = memo(function StableMarkdownBlock({
   components: Components;
   inline: boolean;
   scanning: boolean;
+  summarizeChangedFiles: boolean;
   onOpenFile?: OpenFileHandler;
   onOpenDiff?: (path?: string | null) => void;
 }) {
   const escaped = useMemo(() => escapeLineLeadingHtml(block), [block]);
   const prepared = useMemo(
-    () => prepareMarkdown(block, inline, false, scanning, false),
-    [block, inline, scanning],
+    () =>
+      prepareMarkdown(
+        block,
+        inline,
+        false,
+        scanning,
+        summarizeChangedFiles,
+        false,
+      ),
+    [block, inline, scanning, summarizeChangedFiles],
   );
   // Path scanning and details are handled by the ordinary segment pipeline;
   // the escaped block is the fallback for the common paragraph/code case.
@@ -1228,6 +1254,7 @@ const StableMarkdownBlock = memo(function StableMarkdownBlock({
           <SafeDetails
             key={index}
             segment={segment.segment}
+            summarizeChangedFiles={summarizeChangedFiles}
             onOpenFile={onOpenFile}
             onOpenDiff={onOpenDiff}
           />
@@ -1244,6 +1271,7 @@ function ActiveStreamingTail({
   components,
   inline,
   scanning,
+  summarizeChangedFiles,
   onOpenFile,
   onOpenDiff,
 }: {
@@ -1252,6 +1280,7 @@ function ActiveStreamingTail({
   components: Components;
   inline: boolean;
   scanning: boolean;
+  summarizeChangedFiles: boolean;
   onOpenFile?: OpenFileHandler;
   onOpenDiff?: (path?: string | null) => void;
 }) {
@@ -1271,6 +1300,7 @@ function ActiveStreamingTail({
       components={components}
       inline={inline}
       scanning={scanning}
+      summarizeChangedFiles={summarizeChangedFiles}
       onOpenFile={onOpenFile}
       onOpenDiff={onOpenDiff}
     />
@@ -1282,6 +1312,7 @@ function OversizedMarkdown({
   text,
   inline,
   enhanceCompletionReport,
+  summarizeChangedFiles,
   completionMeta,
   completionFooter,
   onFocusChangedFiles,
@@ -1292,6 +1323,7 @@ function OversizedMarkdown({
   text: string;
   inline: boolean;
   enhanceCompletionReport: boolean;
+  summarizeChangedFiles: boolean;
   /** Turn facts the unified delivery card shows beside a report. */
   completionMeta?: CompletionReportMeta;
   /** Server content pinned to the bottom of the unified delivery card. */
@@ -1309,6 +1341,7 @@ function OversizedMarkdown({
         text={text}
         inline={inline}
         enhanceCompletionReport={enhanceCompletionReport}
+        summarizeChangedFiles={summarizeChangedFiles}
         completionMeta={completionMeta}
         completionFooter={completionFooter}
         onFocusChangedFiles={onFocusChangedFiles}
@@ -1341,6 +1374,7 @@ function MarkdownContent({
   text,
   inline,
   enhanceCompletionReport,
+  summarizeChangedFiles,
   completionMeta,
   completionFooter,
   onFocusChangedFiles,
@@ -1351,6 +1385,7 @@ function MarkdownContent({
   text: string;
   inline: boolean;
   enhanceCompletionReport: boolean;
+  summarizeChangedFiles: boolean;
   /** Turn facts the unified delivery card shows beside a report. */
   completionMeta?: CompletionReportMeta;
   /** Server content pinned to the bottom of the unified delivery card. */
@@ -1363,8 +1398,8 @@ function MarkdownContent({
 }) {
   const scanning = Boolean(onOpenFile || onOpenDiff);
   const components = useMemo(
-    () => buildComponents({ onOpenFile, onOpenDiff }),
-    [onOpenFile, onOpenDiff],
+    () => buildComponents({ onOpenFile, onOpenDiff }, summarizeChangedFiles),
+    [onOpenFile, onOpenDiff, summarizeChangedFiles],
   );
   const activeComponents = useMemo<Components>(
     () =>
@@ -1393,8 +1428,21 @@ function MarkdownContent({
     () =>
       streaming
         ? null
-        : prepareMarkdown(text, inline, enhanceCompletionReport, scanning),
-    [text, inline, enhanceCompletionReport, scanning, streaming],
+        : prepareMarkdown(
+            text,
+            inline,
+            enhanceCompletionReport,
+            scanning,
+            summarizeChangedFiles,
+          ),
+    [
+      text,
+      inline,
+      enhanceCompletionReport,
+      scanning,
+      summarizeChangedFiles,
+      streaming,
+    ],
   );
   return (
     <>
@@ -1407,6 +1455,7 @@ function MarkdownContent({
               components={activeComponents}
               inline={inline}
               scanning={scanning}
+              summarizeChangedFiles={summarizeChangedFiles}
               onOpenFile={onOpenFile}
               onOpenDiff={onOpenDiff}
             />
@@ -1417,6 +1466,7 @@ function MarkdownContent({
             components={activeComponents}
             inline={inline}
             scanning={scanning}
+            summarizeChangedFiles={summarizeChangedFiles}
             onOpenFile={onOpenFile}
             onOpenDiff={onOpenDiff}
           />
@@ -1428,6 +1478,7 @@ function MarkdownContent({
               <SafeDetails
                 key={index}
                 segment={segment.segment}
+                summarizeChangedFiles={summarizeChangedFiles}
                 onOpenFile={onOpenFile}
                 onOpenDiff={onOpenDiff}
               />
@@ -1451,6 +1502,7 @@ function MarkdownContent({
               report={prepared.report}
               meta={completionMeta}
               footer={completionFooter}
+              summarizeChangedFiles={summarizeChangedFiles}
               onFocusChangedFiles={onFocusChangedFiles}
               onOpenFile={onOpenFile}
               onOpenDiff={onOpenDiff}
@@ -1467,6 +1519,7 @@ export const MarkdownText = memo(function MarkdownText({
   className,
   inline = false,
   enhanceCompletionReport = false,
+  summarizeChangedFiles = true,
   completionMeta,
   completionFooter,
   onFocusChangedFiles,
@@ -1482,6 +1535,12 @@ export const MarkdownText = memo(function MarkdownText({
    * completion reports with scannable summary + folded verification details.
    */
   enhanceCompletionReport?: boolean;
+  /**
+   * When true (default), consecutive path lines and pure path fenced blocks
+   * may collapse into `Changed files` cards. When false, paths stay file pills
+   * or ordinary code blocks.
+   */
+  summarizeChangedFiles?: boolean;
   /** Turn facts the unified delivery card shows beside a report. */
   completionMeta?: CompletionReportMeta;
   /** Server content pinned to the bottom of the unified delivery card. */
@@ -1507,6 +1566,7 @@ export const MarkdownText = memo(function MarkdownText({
           text={text}
           inline={inline}
           enhanceCompletionReport={enhanceCompletionReport}
+          summarizeChangedFiles={summarizeChangedFiles}
           completionMeta={completionMeta}
           completionFooter={completionFooter}
           onFocusChangedFiles={onFocusChangedFiles}
@@ -1519,6 +1579,7 @@ export const MarkdownText = memo(function MarkdownText({
           text={text}
           inline={inline}
           enhanceCompletionReport={enhanceCompletionReport}
+          summarizeChangedFiles={summarizeChangedFiles}
           completionMeta={completionMeta}
           completionFooter={completionFooter}
           onFocusChangedFiles={onFocusChangedFiles}

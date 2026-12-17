@@ -7,6 +7,7 @@ import {
   within,
 } from "@testing-library/react";
 import { describe, expect, it, vi } from "vitest";
+import { ThoughtRow } from "@/components/agentic/thought-row";
 import {
   MarkdownText,
   STREAM_MARKDOWN_DEBOUNCE_MS,
@@ -859,6 +860,229 @@ describe("file path pills", () => {
     expect(within(container).queryAllByRole("button")).toHaveLength(0);
     expect(container.textContent).toContain("src/a.ts");
     expect(container.textContent).toContain("src/app/b.ts");
+  });
+});
+
+describe("summarizeChangedFiles control", () => {
+  it("keeps each path in a run as a clickable file pill when disabled", () => {
+    const onOpenFile = vi.fn();
+    const { container } = render(
+      <MarkdownText
+        text={["- src/a.ts", "- src/app/b.ts", "- src/app/c.ts"].join("\n")}
+        onOpenFile={onOpenFile}
+        summarizeChangedFiles={false}
+      />,
+    );
+
+    expect(screen.queryByText(/Changed files/)).not.toBeInTheDocument();
+    const pills = within(container).getAllByRole("button", {
+      name: /^Open .* in a tab$/,
+    });
+    expect(pills).toHaveLength(3);
+    expect(pills[0]).toHaveAccessibleName("Open src/a.ts in a tab");
+    expect(pills[0]?.textContent).toBe("a.ts");
+
+    fireEvent.click(pills[1]!);
+    expect(onOpenFile).toHaveBeenCalledWith("src/app/b.ts", null, {
+      external: false,
+    });
+  });
+
+  it("renders a pure path fenced block as an ordinary code block when disabled", () => {
+    const text = ["```", "src/a.ts", "src/app/b.ts", "```"].join("\n");
+    const { container, rerender } = render(
+      <MarkdownText text={text} summarizeChangedFiles={false} />,
+    );
+
+    expect(container.querySelector("[data-commit-files-summary]")).toBeNull();
+    expect(container.textContent).not.toContain("Changed files");
+    const code = container.querySelector("pre code");
+    expect(code).not.toBeNull();
+    expect(code?.textContent).toContain("src/a.ts");
+    expect(code?.textContent).toContain("src/app/b.ts");
+
+    rerender(<MarkdownText text={text} />);
+    expect(
+      container.querySelector("[data-commit-files-summary]"),
+    ).not.toBeNull();
+    expect(container.textContent).toContain("Changed files");
+  });
+
+  it("keeps prepareMarkdown cache results distinct for each summarizeChangedFiles value", () => {
+    const pathRun = ["- src/cache-one.ts", "- src/cache-two.ts"].join("\n");
+
+    const summarized = render(
+      <MarkdownText
+        text={pathRun}
+        onOpenFile={vi.fn()}
+        summarizeChangedFiles
+      />,
+    );
+    expect(summarized.getByText("Changed files · 2 files")).toBeInTheDocument();
+    summarized.unmount();
+
+    const pills = render(
+      <MarkdownText
+        text={pathRun}
+        onOpenFile={vi.fn()}
+        summarizeChangedFiles={false}
+      />,
+    );
+    expect(pills.queryByText(/Changed files/)).not.toBeInTheDocument();
+    expect(
+      pills.getByRole("button", { name: "Open src/cache-one.ts in a tab" }),
+    ).toBeInTheDocument();
+    pills.unmount();
+
+    // Reverse order on a second text proves the key differs in both directions.
+    const reverseText = [
+      "```",
+      "src/reverse-one.ts",
+      "src/reverse-two.ts",
+      "```",
+    ].join("\n");
+    const plain = render(
+      <MarkdownText text={reverseText} summarizeChangedFiles={false} />,
+    );
+    expect(
+      plain.container.querySelector("[data-commit-files-summary]"),
+    ).toBeNull();
+    plain.unmount();
+
+    const card = render(
+      <MarkdownText text={reverseText} summarizeChangedFiles />,
+    );
+    expect(
+      card.container.querySelector("[data-commit-files-summary]"),
+    ).not.toBeNull();
+  });
+
+  it("passes summarizeChangedFiles={false} through MessageBubble to the assistant body", () => {
+    const { container } = render(
+      <MessageBubble
+        author="assistant"
+        text={["- src/a.ts", "- src/b.ts"].join("\n")}
+        onOpenFile={vi.fn()}
+        summarizeChangedFiles={false}
+      />,
+    );
+
+    expect(screen.queryByText(/Changed files/)).not.toBeInTheDocument();
+    expect(
+      within(container).getByRole("button", { name: "Open src/a.ts in a tab" }),
+    ).toBeInTheDocument();
+  });
+
+  it("does not auto-format completion reports on MessageBubble unless enabled", () => {
+    const text = ["## Status", "Completed", "", "## Summary", "Done."].join(
+      "\n",
+    );
+
+    const plain = render(<MessageBubble author="assistant" text={text} />);
+    expect(
+      plain.container.querySelector("[data-completion-report]"),
+    ).toBeNull();
+    expect(plain.container.textContent).toContain("Completed");
+    plain.unmount();
+
+    const enhanced = render(
+      <MessageBubble author="assistant" text={text} enhanceCompletionReport />,
+    );
+    expect(
+      enhanced.container.querySelector("[data-completion-report]"),
+    ).not.toBeNull();
+    expect(enhanced.container.textContent).toContain("Completed");
+  });
+
+  it("inherits summarizeChangedFiles={false} into a details body path list", () => {
+    const { container } = render(
+      <MarkdownText
+        text={[
+          "<details>",
+          "<summary>More</summary>",
+          "- src/a.ts",
+          "- src/b.ts",
+          "</details>",
+        ].join("\n")}
+        summarizeChangedFiles={false}
+        onOpenFile={vi.fn()}
+      />,
+    );
+
+    expect(screen.queryByText(/Changed files/)).not.toBeInTheDocument();
+    expect(
+      within(container)
+        .getAllByRole("button", { name: /^Open .* in a tab$/ })
+        .map((pill) => pill.getAttribute("aria-label")),
+    ).toEqual(["Open src/a.ts in a tab", "Open src/b.ts in a tab"]);
+  });
+
+  it("inherits summarizeChangedFiles={false} into a details body path fenced block", () => {
+    const { container } = render(
+      <MarkdownText
+        text={[
+          "<details>",
+          "<summary>More</summary>",
+          "```",
+          "src/a.ts",
+          "src/b.ts",
+          "```",
+          "</details>",
+        ].join("\n")}
+        summarizeChangedFiles={false}
+      />,
+    );
+
+    expect(container.querySelector("[data-commit-files-summary]")).toBeNull();
+    expect(container.textContent).not.toContain("Changed files");
+    const code = container.querySelector("pre code");
+    expect(code).not.toBeNull();
+    expect(code?.textContent).toContain("src/a.ts");
+    expect(code?.textContent).toContain("src/b.ts");
+  });
+
+  it("never summarizes reasoning fenced paths into changed files", () => {
+    const reasoning = ["```", "src/a.ts", "src/b.ts", "```"].join("\n");
+    const { container } = render(
+      <ThoughtRow reasoning={reasoning} defaultExpanded />,
+    );
+
+    expect(container.querySelector("details")).toHaveAttribute("open");
+    expect(container.querySelector("[data-commit-files-summary]")).toBeNull();
+    expect(container.textContent).not.toContain("Changed files");
+    const code = container.querySelector("pre code");
+    expect(code).not.toBeNull();
+    expect(code?.textContent).toContain("src/a.ts");
+    expect(code?.textContent).toContain("src/b.ts");
+  });
+
+  it("passes summarizeChangedFiles={false} through CompletionReportBlock", () => {
+    const { container } = render(
+      <MarkdownText
+        text={[
+          "## Status",
+          "Done",
+          "",
+          "## Summary",
+          "- src/a.ts",
+          "- src/b.ts",
+        ].join("\n")}
+        enhanceCompletionReport
+        summarizeChangedFiles={false}
+        onOpenFile={vi.fn()}
+      />,
+    );
+
+    const report = container.querySelector("[data-completion-report]");
+    expect(report).not.toBeNull();
+    expect(
+      within(report as HTMLElement).queryByText(/Changed files/),
+    ).not.toBeInTheDocument();
+    expect(
+      within(report as HTMLElement)
+        .getAllByRole("button", { name: /^Open .* in a tab$/ })
+        .map((pill) => pill.getAttribute("aria-label")),
+    ).toEqual(["Open src/a.ts in a tab", "Open src/b.ts in a tab"]);
   });
 });
 

@@ -322,12 +322,28 @@ function rewriteSummaryLine(line: string, token: PathToken): string {
   );
 }
 
+/** Options controlling how a scan treats runs of path-led lines. */
+export type ScanFilePathOptions = {
+  /**
+   * When true (default), two or more consecutive path-led lines are lifted
+   * into a `summary` segment. When false every path line stays ordinary
+   * Markdown and becomes a file pill.
+   */
+  summarizePathRuns?: boolean;
+};
+
 /**
  * Splits Markdown into plain and summary runs. A summary run is two or more
  * consecutive path-led lines; a lone path line stays prose and gets a file
  * pill instead. Fenced blocks are copied untouched and never join a run.
+ * Passing `summarizePathRuns: false` keeps every path line as ordinary
+ * Markdown.
  */
-export function scanFilePathSegments(text: string): FilePathSegment[] {
+export function scanFilePathSegments(
+  text: string,
+  options: ScanFilePathOptions = {},
+): FilePathSegment[] {
+  const summarizePathRuns = options.summarizePathRuns ?? true;
   const lines = text.split("\n");
   const scannable: boolean[] = [];
   let fence: Fence = null;
@@ -337,7 +353,7 @@ export function scanFilePathSegments(text: string): FilePathSegment[] {
     scannable.push(!step.delimiter && step.fence === null);
   }
   const summaryTokens = lines.map((line, index) =>
-    scannable[index] ? summaryTokenAt(line) : null,
+    summarizePathRuns && scannable[index] ? summaryTokenAt(line) : null,
   );
 
   const segments: FilePathSegment[] = [];
