@@ -89,7 +89,16 @@ export function CommandPalette({
   // read the committed value rather than a captured render.
   const openRef = useRef(open);
   openRef.current = open;
+  const lastRenderedOpen = useRef(false);
+  if (open && !lastRenderedOpen.current) {
+    const active = document.activeElement;
+    if (active instanceof HTMLElement && !active.closest('[role="dialog"]')) {
+      previouslyFocused.current = active;
+    }
+  }
+  lastRenderedOpen.current = open;
   const focusTimer = useRef<number | null>(null);
+  const restoreTimer = useRef<number | null>(null);
 
   const cancelFocusRetry = () => {
     if (focusTimer.current !== null) {
@@ -144,10 +153,21 @@ export function CommandPalette({
   // the same commit that unmounts the dialog.
   useLayoutEffect(() => {
     if (open) {
+      if (restoreTimer.current !== null) {
+        window.clearTimeout(restoreTimer.current);
+        restoreTimer.current = null;
+      }
       if (!wasOpen.current) {
-        const active = document.activeElement;
-        previouslyFocused.current =
-          active instanceof HTMLElement ? active : null;
+        if (
+          previouslyFocused.current === null ||
+          !previouslyFocused.current.isConnected
+        ) {
+          const active = document.activeElement;
+          previouslyFocused.current =
+            active instanceof HTMLElement && !active.closest('[role="dialog"]')
+              ? active
+              : null;
+        }
         setQuery("");
         setHighlighted(0);
         startFocusRetry();
@@ -160,13 +180,41 @@ export function CommandPalette({
       previouslyFocused.current = null;
       if (target?.isConnected) {
         target.focus();
+        // The dialog primitive may restore its own focus target during its
+        // unmount cleanup; re-assert the opener on the next task.
+        restoreTimer.current = window.setTimeout(() => {
+          restoreTimer.current = null;
+          if (!openRef.current && target.isConnected) {
+            target.focus();
+          }
+        }, 0);
       }
     }
     wasOpen.current = open;
   });
 
-  // A pending retry must never outlive the palette itself.
-  useEffect(() => cancelFocusRetry, []);
+  // A pending retry must never outlive the palette itself. When the workbench
+  // conditionally unmounts the palette on close, restore focus from cleanup.
+  useEffect(
+    () => () => {
+      cancelFocusRetry();
+      if (restoreTimer.current !== null) {
+        window.clearTimeout(restoreTimer.current);
+        restoreTimer.current = null;
+      }
+      const target = previouslyFocused.current;
+      previouslyFocused.current = null;
+      if (target?.isConnected) {
+        target.focus();
+        window.setTimeout(() => {
+          if (target.isConnected) {
+            target.focus();
+          }
+        }, 0);
+      }
+    },
+    [],
+  );
 
   const normalizedQuery = query.trim().toLowerCase();
   const groups = useMemo(

@@ -84,6 +84,8 @@ export type SubagentPanelProps = {
   onOpenDiff?: (path?: string | null) => void;
   /** Opens spilled output in a dedicated blob tab. */
   onOpenBlob?: (sha256: string, title: string) => void;
+  /** Focuses the right-side browser tab on one isolated browser session. */
+  onOpenBrowserSession?: (sessionId: string) => void;
 };
 
 /** Row height used before a child segment reports its measured size. */
@@ -318,6 +320,7 @@ export function SubagentPanel({
   onOpenFile,
   onOpenDiff,
   onOpenBlob,
+  onOpenBrowserSession,
 }: SubagentPanelProps) {
   "use no memo";
   const scrollRef = useRef<HTMLDivElement | null>(null);
@@ -602,6 +605,13 @@ export function SubagentPanel({
     ? (path: string) => onOpenDiff(path)
     : undefined;
   const canSendSteer = Boolean(draft.trim());
+  const isolatedBrowserSessionId =
+    run && typeof run.browser_session_id === "string" && run.browser_session_id
+      ? run.browser_session_id
+      : null;
+  const showsBrowserIsolation = Boolean(
+    run && (run.browser_session_id || run.isolated_browser_only),
+  );
 
   return (
     <FilePreviewProvider
@@ -659,6 +669,27 @@ export function SubagentPanel({
                       ? "Stopped"
                       : "Unknown"}
             </Badge>
+          ) : null}
+          {showsBrowserIsolation ? (
+            <Badge
+              tone="info"
+              data-testid="subagent-browser-isolation-badge"
+              className="shrink-0"
+            >
+              隔离浏览器沙箱
+            </Badge>
+          ) : null}
+          {isolatedBrowserSessionId && onOpenBrowserSession ? (
+            <Button
+              size="sm"
+              variant="secondary"
+              aria-label="打开独占浏览器标签"
+              data-testid="subagent-open-browser-btn"
+              className="shrink-0"
+              onClick={() => onOpenBrowserSession(isolatedBrowserSessionId)}
+            >
+              打开独占浏览器标签
+            </Button>
           ) : null}
           <span data-subagent-elapsed className="text-xs text-muted-foreground">
             {run ? formatElapsed(run.started_at, run.finished_at) : "0s"}

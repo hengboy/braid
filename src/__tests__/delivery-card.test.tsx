@@ -120,6 +120,7 @@ function makeSubagent(
     },
     item_count: 0,
     last_sequence: 0,
+    isolated_browser_only: false,
     changed_files: [
       {
         path: "/worktrees/braid/unified-card/src/shared.ts",

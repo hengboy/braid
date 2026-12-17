@@ -1,0 +1,1841 @@
+//! Browser automation wire schema: spaces, sessions, snapshots, leases, policy, approvals, runtime
+//! management, WebSocket control frames and REST API DTOs.
+
+use std::collections::BTreeMap;
+
+use serde::{Deserialize, Serialize};
+use serde_json::Value;
+use ts_rs::TS;
+
+wire_enum! {
+    /// Lifecycle of one isolated browser space.
+    #[ts(export_to = "../../packages/protocol-ts/src/browser.d.ts")]
+    BrowserSpaceStatus {
+        Active => "active",
+        Idle => "idle",
+        Starting => "starting",
+        Crashed => "crashed",
+        Closed => "closed",
+    }
+}
+
+wire_enum! {
+    /// Whether a browser space renders a visible window or runs headless.
+    #[ts(export_to = "../../packages/protocol-ts/src/browser.d.ts")]
+    BrowserDisplayMode {
+        Headful => "headful",
+        Headless => "headless",
+    }
+}
+
+wire_enum! {
+    /// Lifecycle of one browser session.
+    #[ts(export_to = "../../packages/protocol-ts/src/browser.d.ts")]
+    BrowserSessionStatus {
+        Active => "active",
+        Idle => "idle",
+        WaitingHuman => "waiting_human",
+        Closed => "closed",
+        Crashed => "crashed",
+    }
+}
+
+wire_enum! {
+    /// Whether a control lease is held by a human or by an agent.
+    #[ts(export_to = "../../packages/protocol-ts/src/browser.d.ts")]
+    LeaseOwnerKind {
+        Human => "human",
+        Agent => "agent",
+    }
+}
+
+wire_enum! {
+    /// Lifecycle of one browser control lease.
+    #[ts(export_to = "../../packages/protocol-ts/src/browser.d.ts")]
+    LeaseStatus {
+        Active => "active",
+        Released => "released",
+        Expired => "expired",
+        Revoked => "revoked",
+    }
+}
+
+wire_enum! {
+    /// Shape of a browser snapshot capture.
+    #[ts(export_to = "../../packages/protocol-ts/src/browser.d.ts")]
+    BrowserSnapshotFormat {
+        AxTree => "ax_tree",
+        DomSnapshot => "dom_snapshot",
+        Combined => "combined",
+    }
+}
+
+wire_enum! {
+    /// Kind of one browser action recorded in the audit log.
+    #[ts(export_to = "../../packages/protocol-ts/src/browser.d.ts")]
+    BrowserActionKind {
+        Snapshot => "snapshot",
+        Navigate => "navigate",
+        Back => "back",
+        Forward => "forward",
+        Reload => "reload",
+        Click => "click",
+        /// The wire spelling is the single token `dblclick`, not `dbl_click`.
+        #[serde(rename = "dblclick")]
+        DblClick => "dblclick",
+        Hover => "hover",
+        Type => "type",
+        Press => "press",
+        Select => "select",
+        Scroll => "scroll",
+        Drag => "drag",
+        Wait => "wait",
+        Screenshot => "screenshot",
+        Network => "network",
+        Upload => "upload",
+        Download => "download",
+        ScriptEvaluate => "script_evaluate",
+        ControlAcquire => "control_acquire",
+        ControlRelease => "control_release",
+        RequestHuman => "request_human",
+    }
+}
+
+wire_enum! {
+    /// Outcome of one browser action.
+    #[ts(export_to = "../../packages/protocol-ts/src/browser.d.ts")]
+    BrowserActionResult {
+        Ok => "ok",
+        Denied => "denied",
+        Blocked => "blocked",
+        Failed => "failed",
+        WaitingApproval => "waiting_approval",
+        ControlRevoked => "control_revoked",
+        StaleSnapshot => "stale_snapshot",
+    }
+}
+
+wire_enum! {
+    /// Permission class a URL policy rule applies to.
+    #[ts(export_to = "../../packages/protocol-ts/src/browser.d.ts")]
+    BrowserActionPermission {
+        ReadUrl => "read_url",
+        ExecuteUrl => "execute_url",
+        DownloadUrl => "download_url",
+        UploadFile => "upload_file",
+    }
+}
+
+wire_enum! {
+    /// Decision a URL policy returns for a browser operation.
+    #[ts(export_to = "../../packages/protocol-ts/src/browser.d.ts")]
+    PolicyDecision {
+        Allow => "allow",
+        Ask => "ask",
+        Deny => "deny",
+    }
+}
+
+wire_enum! {
+    /// Lifecycle of one browser download.
+    #[ts(export_to = "../../packages/protocol-ts/src/browser.d.ts")]
+    BrowserDownloadStatus {
+        Pending => "pending",
+        PendingApproval => "pending_approval",
+        Downloading => "downloading",
+        Completed => "completed",
+        Denied => "denied",
+        Failed => "failed",
+        Cancelled => "cancelled",
+    }
+}
+
+wire_enum! {
+    /// Kind of browser action that needs explicit human approval.
+    #[ts(export_to = "../../packages/protocol-ts/src/browser.d.ts")]
+    BrowserApprovalActionKind {
+        UploadFile => "upload_file",
+        DownloadFile => "download_file",
+        ScriptEvaluation => "script_evaluation",
+        CrossOriginSubmit => "cross_origin_submit",
+        Payment => "payment",
+        RequestHuman => "request_human",
+    }
+}
+
+wire_enum! {
+    /// Resolution state of a browser approval request.
+    #[ts(export_to = "../../packages/protocol-ts/src/browser.d.ts")]
+    BrowserApprovalStatus {
+        Pending => "pending",
+        Approved => "approved",
+        Denied => "denied",
+        Expired => "expired",
+    }
+}
+
+wire_enum! {
+    /// Installation state of the managed browser runtime.
+    #[ts(export_to = "../../packages/protocol-ts/src/browser.d.ts")]
+    BrowserRuntimeInstallStatus {
+        NotInstalled => "not_installed",
+        Downloading => "downloading",
+        Verifying => "verifying",
+        Installing => "installing",
+        Ready => "ready",
+        Failed => "failed",
+    }
+}
+
+wire_enum! {
+    /// Stable machine-readable browser error identifiers shared with clients.
+    #[ts(export_to = "../../packages/protocol-ts/src/browser.d.ts")]
+    BrowserErrorCode {
+        ControlRevoked => "control_revoked",
+        StaleSnapshot => "stale_snapshot",
+        PolicyDenied => "policy_denied",
+        HumanHandoffRequired => "human_handoff_required",
+        ApprovalRequired => "approval_required",
+        SessionClosed => "session_closed",
+        UploadClearedOnCrossDomain => "upload_cleared_on_cross_domain",
+        ResourceLimitExceeded => "resource_limit_exceeded",
+        BrowserNotInstalled => "browser_not_installed",
+        InvalidRequest => "invalid_request",
+        NotFound => "not_found",
+        LeaseExpired => "lease_expired",
+        Internal => "internal",
+    }
+}
+
+wire_enum! {
+    /// Severity of one browser console entry.
+    #[ts(export_to = "../../packages/protocol-ts/src/browser.d.ts")]
+    BrowserConsoleLevel {
+        Debug => "debug",
+        Info => "info",
+        Warning => "warning",
+        Error => "error",
+    }
+}
+
+/// URL policy applied to operations inside one browser space.
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, TS)]
+#[serde(default)]
+#[ts(export_to = "../../packages/protocol-ts/src/browser.d.ts")]
+pub struct BrowserPolicy {
+    pub default_read: PolicyDecision,
+    pub default_execute: PolicyDecision,
+    pub default_download: PolicyDecision,
+    pub default_upload: PolicyDecision,
+    pub allow_script_evaluation: bool,
+    pub trusted_dev_origins: Vec<String>,
+    pub allowed_origins: Vec<String>,
+    pub blocked_origins: Vec<String>,
+    pub allowed_localhost_ports: Vec<u16>,
+    pub rules: Vec<UrlPolicyRule>,
+    pub updated_at: i64,
+}
+
+impl Default for BrowserPolicy {
+    fn default() -> Self {
+        Self {
+            default_read: PolicyDecision::Allow,
+            default_execute: PolicyDecision::Ask,
+            default_download: PolicyDecision::Ask,
+            default_upload: PolicyDecision::Ask,
+            allow_script_evaluation: false,
+            trusted_dev_origins: Vec::new(),
+            allowed_origins: Vec::new(),
+            blocked_origins: Vec::new(),
+            allowed_localhost_ports: Vec::new(),
+            rules: Vec::new(),
+            updated_at: 0,
+        }
+    }
+}
+
+/// One explicit URL pattern rule overriding the default policy decision.
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Default, TS)]
+#[serde(default)]
+#[ts(export_to = "../../packages/protocol-ts/src/browser.d.ts")]
+pub struct UrlPolicyRule {
+    pub rule_id: String,
+    pub url_pattern: String,
+    pub action: BrowserActionPermission,
+    pub decision: PolicyDecision,
+    #[serde(default)]
+    #[ts(optional = nullable)]
+    pub reason: Option<String>,
+}
+
+/// One isolated browser profile bound to a project.
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Default, TS)]
+#[serde(default)]
+#[ts(export_to = "../../packages/protocol-ts/src/browser.d.ts")]
+pub struct BrowserSpace {
+    pub space_id: String,
+    #[serde(default)]
+    #[ts(optional = nullable)]
+    pub project_id: Option<String>,
+    pub name: String,
+    pub profile_dir_name: String,
+    pub display_mode: BrowserDisplayMode,
+    pub policy: BrowserPolicy,
+    pub status: BrowserSpaceStatus,
+    #[serde(default)]
+    #[ts(optional = nullable)]
+    pub browser_version: Option<String>,
+    #[serde(default)]
+    #[ts(optional = nullable)]
+    pub pid: Option<u32>,
+    pub created_at: i64,
+    pub updated_at: i64,
+}
+
+/// One live browser page inside a space.
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Default, TS)]
+#[serde(default)]
+#[ts(export_to = "../../packages/protocol-ts/src/browser.d.ts")]
+pub struct BrowserSession {
+    pub session_id: String,
+    pub space_id: String,
+    #[serde(default)]
+    #[ts(optional = nullable)]
+    pub thread_id: Option<String>,
+    #[serde(default)]
+    #[ts(optional = nullable)]
+    pub target_id: Option<String>,
+    pub url: String,
+    pub title: String,
+    pub status: BrowserSessionStatus,
+    #[serde(default)]
+    #[ts(optional = nullable)]
+    pub last_snapshot_id: Option<String>,
+    pub created_at: i64,
+    pub updated_at: i64,
+}
+
+/// One fencing-token control lease over a browser session.
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Default, TS)]
+#[serde(default)]
+#[ts(export_to = "../../packages/protocol-ts/src/browser.d.ts")]
+pub struct ControlLease {
+    pub session_id: String,
+    pub lease_id: String,
+    pub owner_kind: LeaseOwnerKind,
+    pub owner_id: String,
+    pub fencing_token: u64,
+    pub status: LeaseStatus,
+    pub acquired_at: i64,
+    pub expires_at: i64,
+    pub updated_at: i64,
+}
+
+/// One interactive or visible node of a browser snapshot.
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Default, TS)]
+#[serde(default)]
+#[ts(export_to = "../../packages/protocol-ts/src/browser.d.ts")]
+pub struct BrowserSnapshotNode {
+    #[serde(rename = "ref")]
+    pub node_ref: String,
+    pub frame_id: String,
+    #[serde(default)]
+    #[ts(optional = nullable)]
+    pub backend_node_id: Option<i64>,
+    pub role: String,
+    pub name: String,
+    #[serde(default)]
+    #[ts(optional = nullable)]
+    pub value: Option<String>,
+    #[serde(default)]
+    #[ts(optional = nullable)]
+    pub url: Option<String>,
+    pub x: f64,
+    pub y: f64,
+    pub width: f64,
+    pub height: f64,
+    pub visible: bool,
+    pub interactive: bool,
+    pub disabled: bool,
+}
+
+/// A captured browser snapshot with generation metadata and optional diff.
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Default, TS)]
+#[serde(default)]
+#[ts(export_to = "../../packages/protocol-ts/src/browser.d.ts")]
+pub struct BrowserSnapshot {
+    pub snapshot_id: String,
+    pub session_id: String,
+    pub generation: u64,
+    pub url: String,
+    pub title: String,
+    pub format: BrowserSnapshotFormat,
+    pub nodes: Vec<BrowserSnapshotNode>,
+    pub node_count: u32,
+    pub text_excerpt: String,
+    pub text_truncated: bool,
+    #[serde(default)]
+    #[ts(optional = nullable)]
+    pub screenshot_blob_sha256: Option<String>,
+    pub captured_at: i64,
+    #[serde(default)]
+    #[ts(optional = nullable)]
+    pub diff: Option<BrowserSnapshotDiff>,
+}
+
+/// Difference between a browser snapshot and its base snapshot.
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Default, TS)]
+#[serde(default)]
+#[ts(export_to = "../../packages/protocol-ts/src/browser.d.ts")]
+pub struct BrowserSnapshotDiff {
+    pub base_snapshot_id: String,
+    pub added: Vec<BrowserSnapshotNode>,
+    pub removed_refs: Vec<String>,
+    pub changed: Vec<BrowserSnapshotNode>,
+    pub unchanged_count: u32,
+}
+
+/// Host-observed facts recorded with one browser action.
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Default, TS)]
+#[serde(default)]
+#[ts(export_to = "../../packages/protocol-ts/src/browser.d.ts")]
+pub struct BrowserHostFacts {
+    pub facts: Vec<String>,
+    #[serde(default)]
+    #[ts(optional = nullable)]
+    pub final_url: Option<String>,
+    #[serde(default)]
+    #[ts(optional = nullable)]
+    pub origin: Option<String>,
+    pub navigation_hops: Vec<String>,
+    pub blocked_redirect_count: u32,
+    pub uploads_cleared: bool,
+    /// Whether the host masked sensitive page pixels or snapshot content for this action.
+    #[serde(default)]
+    pub masked: bool,
+    #[serde(default)]
+    #[ts(optional = nullable)]
+    pub download_path: Option<String>,
+    #[serde(default)]
+    #[ts(optional = nullable)]
+    pub screenshot_blob_sha256: Option<String>,
+}
+
+/// One audited browser action with its computed result.
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Default, TS)]
+#[serde(default)]
+#[ts(export_to = "../../packages/protocol-ts/src/browser.d.ts")]
+pub struct BrowserAction {
+    pub action_id: String,
+    pub session_id: String,
+    #[serde(default)]
+    #[ts(optional = nullable)]
+    pub turn_id: Option<String>,
+    pub actor: String,
+    pub tool: String,
+    pub origin: String,
+    pub action_kind: BrowserActionKind,
+    pub input_digest: String,
+    pub result_status: BrowserActionResult,
+    pub host_facts: BrowserHostFacts,
+    #[serde(default)]
+    #[ts(optional = nullable)]
+    pub approval_id: Option<String>,
+    pub trace_id: String,
+    pub started_at: i64,
+    #[serde(default)]
+    #[ts(optional = nullable)]
+    pub finished_at: Option<i64>,
+}
+
+/// One download tracked by a browser session.
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq, Default, TS)]
+#[serde(default)]
+#[ts(export_to = "../../packages/protocol-ts/src/browser.d.ts")]
+pub struct BrowserDownload {
+    pub download_id: String,
+    pub session_id: String,
+    pub url: String,
+    #[serde(default)]
+    #[ts(optional = nullable)]
+    pub redirect_origin: Option<String>,
+    pub filename: String,
+    pub mime: String,
+    pub size_bytes: u64,
+    pub sandbox_path: String,
+    pub status: BrowserDownloadStatus,
+    #[serde(default)]
+    #[ts(optional = nullable)]
+    pub approval_id: Option<String>,
+    pub created_at: i64,
+    pub updated_at: i64,
+}
+
+/// One staged upload file waiting for submission.
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Default, TS)]
+#[serde(default)]
+#[ts(export_to = "../../packages/protocol-ts/src/browser.d.ts")]
+pub struct BrowserUploadStagedFile {
+    pub staged_file_id: String,
+    pub session_id: String,
+    pub filename: String,
+    pub mime: String,
+    pub size_bytes: u64,
+    pub sandbox_path: String,
+    pub sha256: String,
+    pub staged_at: i64,
+}
+
+/// One browser approval request awaiting a human decision.
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Default, TS)]
+#[serde(default)]
+#[ts(export_to = "../../packages/protocol-ts/src/browser.d.ts")]
+pub struct BrowserApproval {
+    pub approval_id: String,
+    pub session_id: String,
+    #[serde(default)]
+    #[ts(optional = nullable)]
+    pub thread_id: Option<String>,
+    #[serde(default)]
+    #[ts(optional = nullable)]
+    pub turn_id: Option<String>,
+    pub action_kind: BrowserApprovalActionKind,
+    pub target_origin: String,
+    #[ts(type = "unknown")]
+    pub payload_summary: Value,
+    pub status: BrowserApprovalStatus,
+    #[serde(default)]
+    #[ts(optional = nullable)]
+    pub decided_by: Option<String>,
+    pub created_at: i64,
+    #[serde(default)]
+    #[ts(optional = nullable)]
+    pub decided_at: Option<i64>,
+}
+
+/// One redacted network request observed by a browser session.
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq, Default, TS)]
+#[serde(default)]
+#[ts(export_to = "../../packages/protocol-ts/src/browser.d.ts")]
+pub struct BrowserNetworkEntry {
+    pub request_id: String,
+    pub session_id: String,
+    pub url: String,
+    pub method: String,
+    pub resource_type: String,
+    #[serde(default)]
+    #[ts(optional = nullable)]
+    pub status: Option<u16>,
+    #[serde(default)]
+    #[ts(optional = nullable)]
+    pub status_text: Option<String>,
+    #[serde(default)]
+    #[ts(optional = nullable)]
+    pub mime_type: Option<String>,
+    pub started_at: i64,
+    #[serde(default)]
+    #[ts(optional = nullable)]
+    pub duration_ms: Option<u64>,
+    pub failed: bool,
+    #[serde(default)]
+    #[ts(optional = nullable)]
+    pub failure_reason: Option<String>,
+    pub redacted_headers: BTreeMap<String, String>,
+}
+
+/// One console message captured from a browser session.
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Default, TS)]
+#[serde(default)]
+#[ts(export_to = "../../packages/protocol-ts/src/browser.d.ts")]
+pub struct BrowserConsoleEntry {
+    pub entry_id: String,
+    pub session_id: String,
+    pub level: BrowserConsoleLevel,
+    pub text: String,
+    #[serde(default)]
+    #[ts(optional = nullable)]
+    pub url: Option<String>,
+    #[serde(default)]
+    #[ts(optional = nullable)]
+    pub line: Option<u32>,
+    #[serde(default)]
+    #[ts(optional = nullable)]
+    pub column: Option<u32>,
+    pub timestamp: i64,
+}
+
+/// Progress of the managed browser runtime download and install.
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Default, TS)]
+#[serde(default)]
+#[ts(export_to = "../../packages/protocol-ts/src/browser.d.ts")]
+pub struct BrowserDownloadProgress {
+    pub runtime: BrowserRuntimeInstallStatus,
+    pub source: String,
+    #[serde(default)]
+    #[ts(optional = nullable)]
+    pub version: Option<String>,
+    pub bytes_downloaded: u64,
+    #[serde(default)]
+    #[ts(optional = nullable)]
+    pub total_bytes: Option<u64>,
+    #[serde(default)]
+    #[ts(optional = nullable)]
+    pub percent: Option<f64>,
+    #[serde(default)]
+    #[ts(optional = nullable)]
+    pub message: Option<String>,
+    #[serde(default)]
+    #[ts(optional = nullable)]
+    pub error: Option<String>,
+    #[serde(default)]
+    #[ts(optional = nullable)]
+    pub install_path: Option<String>,
+    pub updated_at: i64,
+}
+
+/// Discovery and runtime status of the managed browser engine.
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Default, TS)]
+#[serde(default)]
+#[ts(export_to = "../../packages/protocol-ts/src/browser.d.ts")]
+pub struct BrowserRuntimeStatus {
+    pub browser_found: bool,
+    pub engine: String,
+    #[serde(default)]
+    #[ts(optional = nullable)]
+    pub executable_path: Option<String>,
+    #[serde(default)]
+    #[ts(optional = nullable)]
+    pub installed_version: Option<String>,
+    pub source: String,
+    pub cft_available: bool,
+    pub cft_installed: bool,
+    #[serde(default)]
+    #[ts(optional = nullable)]
+    pub cft_version: Option<String>,
+    #[serde(default)]
+    #[ts(optional = nullable)]
+    pub cft_path: Option<String>,
+    pub download_in_progress: bool,
+    #[serde(default)]
+    #[ts(optional = nullable)]
+    pub download_progress: Option<BrowserDownloadProgress>,
+    pub platform: String,
+    #[serde(default)]
+    #[ts(optional = nullable)]
+    pub detail: Option<String>,
+    pub capabilities: BrowserCapabilities,
+}
+
+/// Browser-related capability bits advertised by a host.
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Default, TS)]
+#[serde(default)]
+#[ts(export_to = "../../packages/protocol-ts/src/browser.d.ts")]
+pub struct BrowserCapabilities {
+    pub supports_browser: bool,
+    pub browser_engine: String,
+    pub supports_native_browser_window: bool,
+    pub supports_browser_screencast: bool,
+    pub supports_browser_downloads: bool,
+    pub supports_browser_devtools: bool,
+    pub supports_cft_download: bool,
+}
+
+/// Magic prefix of a binary screencast frame header.
+pub const SCREENCAST_FRAME_MAGIC: [u8; 4] = *b"BRWF";
+
+/// Wire version of the binary screencast frame header.
+pub const SCREENCAST_FRAME_VERSION: u8 = 1;
+
+/// Header flag marking a keyframe.
+pub const SCREENCAST_FRAME_FLAG_KEYFRAME: u8 = 0x01;
+
+/// Codec byte for JPEG payloads.
+pub const SCREENCAST_FRAME_FORMAT_JPEG: u8 = 1;
+
+/// Codec byte for WebP payloads.
+pub const SCREENCAST_FRAME_FORMAT_WEBP: u8 = 2;
+
+/// Fixed byte length of [`ScreencastFrameHeader`].
+pub const SCREENCAST_FRAME_HEADER_LEN: usize = 29;
+
+/// Fixed-size little-endian header preceding binary screencast frame payloads.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ScreencastFrameHeader {
+    pub magic: [u8; 4],
+    pub version: u8,
+    pub flags: u8,
+    pub seq: u64,
+    pub width: u32,
+    pub height: u32,
+    pub dpr_x100: u16,
+    pub format: u8,
+    pub payload_len: u32,
+}
+
+impl ScreencastFrameHeader {
+    /// Encode this header into its 29-byte little-endian wire form.
+    pub fn encode(&self) -> [u8; SCREENCAST_FRAME_HEADER_LEN] {
+        let mut out = [0u8; SCREENCAST_FRAME_HEADER_LEN];
+        out[0..4].copy_from_slice(&self.magic);
+        out[4] = self.version;
+        out[5] = self.flags;
+        out[6..14].copy_from_slice(&self.seq.to_le_bytes());
+        out[14..18].copy_from_slice(&self.width.to_le_bytes());
+        out[18..22].copy_from_slice(&self.height.to_le_bytes());
+        out[22..24].copy_from_slice(&self.dpr_x100.to_le_bytes());
+        out[24] = self.format;
+        out[25..29].copy_from_slice(&self.payload_len.to_le_bytes());
+        out
+    }
+
+    /// Decode a header from the start of `bytes`, rejecting short input and bad magic or version.
+    pub fn decode(bytes: &[u8]) -> Option<Self> {
+        if bytes.len() < SCREENCAST_FRAME_HEADER_LEN {
+            return None;
+        }
+        let magic: [u8; 4] = bytes[0..4].try_into().ok()?;
+        if magic != SCREENCAST_FRAME_MAGIC {
+            return None;
+        }
+        let version = bytes[4];
+        if version != SCREENCAST_FRAME_VERSION {
+            return None;
+        }
+        Some(Self {
+            magic,
+            version,
+            flags: bytes[5],
+            seq: u64::from_le_bytes(bytes[6..14].try_into().ok()?),
+            width: u32::from_le_bytes(bytes[14..18].try_into().ok()?),
+            height: u32::from_le_bytes(bytes[18..22].try_into().ok()?),
+            dpr_x100: u16::from_le_bytes(bytes[22..24].try_into().ok()?),
+            format: bytes[24],
+            payload_len: u32::from_le_bytes(bytes[25..29].try_into().ok()?),
+        })
+    }
+}
+
+/// Pointer or keyboard input forwarded to a browser session window.
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Default, TS)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+#[ts(export_to = "../../packages/protocol-ts/src/browser.d.ts")]
+pub enum BrowserInputEvent {
+    Click {
+        x: f64,
+        y: f64,
+        #[serde(default)]
+        #[ts(optional = nullable)]
+        button: Option<String>,
+    },
+    DblClick {
+        x: f64,
+        y: f64,
+    },
+    Move {
+        x: f64,
+        y: f64,
+    },
+    Scroll {
+        x: f64,
+        y: f64,
+        delta_x: f64,
+        delta_y: f64,
+    },
+    Key {
+        key: String,
+        modifiers: Vec<String>,
+    },
+    Paste {
+        text: String,
+    },
+    Resize {
+        width: u32,
+        height: u32,
+    },
+    /// Forward-compatibility fallback for input kinds introduced by a newer client.
+    #[default]
+    #[serde(other)]
+    Unknown,
+}
+
+/// A browser control frame sent from a client to the host.
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Default, TS)]
+#[serde(tag = "type", rename_all = "snake_case")]
+#[ts(export_to = "../../packages/protocol-ts/src/browser.d.ts")]
+pub enum ClientToHost {
+    Subscribe {
+        session_id: String,
+    },
+    Unsubscribe {
+        session_id: String,
+    },
+    Ping,
+    TakeControl {
+        session_id: String,
+        #[serde(default)]
+        #[ts(optional = nullable)]
+        actor_id: Option<String>,
+    },
+    ReturnControl {
+        session_id: String,
+    },
+    OpenNativeWindow {
+        session_id: String,
+    },
+    StartScreencast {
+        session_id: String,
+        #[serde(default)]
+        #[ts(optional = nullable)]
+        max_width: Option<u32>,
+        #[serde(default)]
+        #[ts(optional = nullable)]
+        max_height: Option<u32>,
+        #[serde(default)]
+        #[ts(optional = nullable)]
+        max_fps: Option<u32>,
+        /// Device pixel ratio in hundredths (`200` = 2x Retina); omitted means `100`.
+        #[serde(default)]
+        #[ts(optional = nullable)]
+        dpr_x100: Option<u32>,
+    },
+    StopScreencast {
+        session_id: String,
+    },
+    Input {
+        session_id: String,
+        event: BrowserInputEvent,
+    },
+    /// Forward-compatibility fallback for frames introduced by a newer client.
+    #[default]
+    #[serde(other)]
+    Unknown,
+}
+
+/// A browser control frame pushed from the host to a client.
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Default, TS)]
+#[serde(tag = "type", rename_all = "snake_case")]
+#[ts(export_to = "../../packages/protocol-ts/src/browser.d.ts")]
+pub enum HostToClient {
+    Pong {
+        server_time: i64,
+    },
+    Subscribed {
+        session: BrowserSession,
+        #[serde(default)]
+        #[ts(optional = nullable)]
+        lease: Option<ControlLease>,
+    },
+    SessionUpdated {
+        session: BrowserSession,
+    },
+    LeaseChanged {
+        session_id: String,
+        #[serde(default)]
+        #[ts(optional = nullable)]
+        lease: Option<ControlLease>,
+    },
+    ApprovalRequested {
+        approval: BrowserApproval,
+    },
+    ApprovalResolved {
+        approval: BrowserApproval,
+    },
+    DownloadUpdated {
+        download: BrowserDownload,
+    },
+    RuntimeDownloadProgress {
+        progress: BrowserDownloadProgress,
+    },
+    ScreencastState {
+        session_id: String,
+        active: bool,
+        #[serde(default)]
+        #[ts(optional = nullable)]
+        max_width: Option<u32>,
+        #[serde(default)]
+        #[ts(optional = nullable)]
+        max_height: Option<u32>,
+    },
+    Error {
+        code: String,
+        message: String,
+    },
+    SubagentUpdated {
+        run: BrowserSubagentRun,
+    },
+    SubagentStepRecorded {
+        run_id: String,
+        step: BrowserSubagentStep,
+    },
+    /// Forward-compatibility fallback for frames introduced by a newer host.
+    #[default]
+    #[serde(other)]
+    Unknown,
+}
+
+/// Alias for browser frames sent from a client to the host.
+pub type BrowserClientToHost = ClientToHost;
+
+/// Alias for browser frames pushed from the host to a client.
+pub type BrowserHostToClient = HostToClient;
+
+/// Canonical name of browser control frames sent from a client to the host.
+pub type BrowserWsClientMessage = ClientToHost;
+
+/// Canonical name of browser control frames pushed from the host to a client.
+pub type BrowserWsServerMessage = HostToClient;
+
+/// Space listing returned by `GET /api/browser/spaces`.
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Default, TS)]
+#[serde(default)]
+#[ts(export_to = "../../packages/protocol-ts/src/browser.d.ts")]
+pub struct BrowserSpacesResponse {
+    pub spaces: Vec<BrowserSpace>,
+}
+
+/// Request body for creating a browser space.
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Default, TS)]
+#[serde(default)]
+#[ts(export_to = "../../packages/protocol-ts/src/browser.d.ts")]
+pub struct CreateBrowserSpaceRequest {
+    #[serde(default)]
+    #[ts(optional = nullable)]
+    pub project_id: Option<String>,
+    pub name: String,
+    pub display_mode: BrowserDisplayMode,
+    #[serde(default)]
+    #[ts(optional = nullable)]
+    pub policy: Option<BrowserPolicy>,
+}
+
+/// Request body for replacing a browser space policy.
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Default, TS)]
+#[serde(default)]
+#[ts(export_to = "../../packages/protocol-ts/src/browser.d.ts")]
+pub struct UpdateBrowserPolicyRequest {
+    pub policy: BrowserPolicy,
+}
+
+/// One browser space response.
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Default, TS)]
+#[serde(default)]
+#[ts(export_to = "../../packages/protocol-ts/src/browser.d.ts")]
+pub struct BrowserSpaceResponse {
+    pub space: BrowserSpace,
+}
+
+/// Session listing returned by `GET /api/browser/sessions`.
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Default, TS)]
+#[serde(default)]
+#[ts(export_to = "../../packages/protocol-ts/src/browser.d.ts")]
+pub struct BrowserSessionsResponse {
+    pub sessions: Vec<BrowserSession>,
+}
+
+/// Request body for opening a browser session in a space.
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Default, TS)]
+#[serde(default)]
+#[ts(export_to = "../../packages/protocol-ts/src/browser.d.ts")]
+pub struct OpenBrowserSessionRequest {
+    pub space_id: String,
+    #[serde(default)]
+    #[ts(optional = nullable)]
+    pub thread_id: Option<String>,
+    #[serde(default)]
+    #[ts(optional = nullable)]
+    pub url: Option<String>,
+}
+
+/// One browser session response.
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Default, TS)]
+#[serde(default)]
+#[ts(export_to = "../../packages/protocol-ts/src/browser.d.ts")]
+pub struct BrowserSessionResponse {
+    pub session: BrowserSession,
+}
+
+/// Request body for navigating a browser session.
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Default, TS)]
+#[serde(default)]
+#[ts(export_to = "../../packages/protocol-ts/src/browser.d.ts")]
+pub struct NavigateBrowserRequest {
+    pub url: String,
+}
+
+/// Navigation result carrying the updated session and optional snapshot.
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Default, TS)]
+#[serde(default)]
+#[ts(export_to = "../../packages/protocol-ts/src/browser.d.ts")]
+pub struct BrowserNavigateResponse {
+    pub session: BrowserSession,
+    #[serde(default)]
+    #[ts(optional = nullable)]
+    pub snapshot: Option<BrowserSnapshot>,
+}
+
+/// Request body for capturing a browser snapshot.
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Default, TS)]
+#[serde(default)]
+#[ts(export_to = "../../packages/protocol-ts/src/browser.d.ts")]
+pub struct BrowserSnapshotRequest {
+    pub include_diff: bool,
+    #[serde(default)]
+    #[ts(optional = nullable)]
+    pub max_nodes: Option<u32>,
+}
+
+/// One captured browser snapshot response.
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Default, TS)]
+#[serde(default)]
+#[ts(export_to = "../../packages/protocol-ts/src/browser.d.ts")]
+pub struct BrowserSnapshotResponse {
+    pub snapshot: BrowserSnapshot,
+}
+
+/// Request body for executing one browser action against a snapshot reference.
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Default, TS)]
+#[serde(default)]
+#[ts(export_to = "../../packages/protocol-ts/src/browser.d.ts")]
+pub struct BrowserActRequest {
+    pub fencing_token: u64,
+    pub snapshot_id: String,
+    #[serde(rename = "ref")]
+    pub node_ref: String,
+    pub kind: BrowserActionKind,
+    #[serde(default)]
+    #[ts(optional = nullable)]
+    pub text: Option<String>,
+    #[serde(default)]
+    #[ts(optional = nullable)]
+    pub url: Option<String>,
+    #[serde(default)]
+    #[ts(optional = nullable)]
+    pub x: Option<f64>,
+    #[serde(default)]
+    #[ts(optional = nullable)]
+    pub y: Option<f64>,
+    #[serde(default)]
+    #[ts(optional = nullable)]
+    pub delta_x: Option<f64>,
+    #[serde(default)]
+    #[ts(optional = nullable)]
+    pub delta_y: Option<f64>,
+    #[serde(default)]
+    #[ts(optional = nullable)]
+    pub key: Option<String>,
+    pub select_values: Vec<String>,
+    #[serde(default)]
+    #[ts(optional = nullable)]
+    pub wait_ms: Option<u64>,
+}
+
+/// Browser action result carrying the audited action and optional follow-up snapshot.
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Default, TS)]
+#[serde(default)]
+#[ts(export_to = "../../packages/protocol-ts/src/browser.d.ts")]
+pub struct BrowserActResponse {
+    pub action: BrowserAction,
+    #[serde(default)]
+    #[ts(optional = nullable)]
+    pub snapshot: Option<BrowserSnapshot>,
+}
+
+/// Request body for waiting on a browser page condition.
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Default, TS)]
+#[serde(default)]
+#[ts(export_to = "../../packages/protocol-ts/src/browser.d.ts")]
+pub struct BrowserWaitRequest {
+    #[serde(default)]
+    #[ts(optional = nullable)]
+    pub snapshot_id: Option<String>,
+    pub wait_for: String,
+    #[serde(default)]
+    #[ts(optional = nullable)]
+    pub timeout_ms: Option<u64>,
+}
+
+/// Browser wait result with the matched flag and optional action and snapshot.
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Default, TS)]
+#[serde(default)]
+#[ts(export_to = "../../packages/protocol-ts/src/browser.d.ts")]
+pub struct BrowserWaitResponse {
+    pub matched: bool,
+    #[serde(default)]
+    #[ts(optional = nullable)]
+    pub action: Option<BrowserAction>,
+    #[serde(default)]
+    #[ts(optional = nullable)]
+    pub snapshot: Option<BrowserSnapshot>,
+}
+
+/// Request body for capturing a browser screenshot.
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Default, TS)]
+#[serde(default)]
+#[ts(export_to = "../../packages/protocol-ts/src/browser.d.ts")]
+pub struct BrowserScreenshotRequest {
+    #[serde(default)]
+    #[serde(rename = "ref")]
+    #[ts(optional = nullable)]
+    pub node_ref: Option<String>,
+    pub full_page: bool,
+}
+
+/// Screenshot blob metadata returned by a browser screenshot request.
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Default, TS)]
+#[serde(default)]
+#[ts(export_to = "../../packages/protocol-ts/src/browser.d.ts")]
+pub struct BrowserScreenshotResponse {
+    pub blob_sha256: String,
+    pub mime: String,
+    pub width: u32,
+    pub height: u32,
+    #[serde(default)]
+    #[ts(optional = nullable)]
+    pub action: Option<BrowserAction>,
+}
+
+/// Network and console entries captured from a browser session.
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Default, TS)]
+#[serde(default)]
+#[ts(export_to = "../../packages/protocol-ts/src/browser.d.ts")]
+pub struct BrowserNetworkResponse {
+    pub entries: Vec<BrowserNetworkEntry>,
+    pub console: Vec<BrowserConsoleEntry>,
+}
+
+/// Request body for taking over control of a browser session.
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Default, TS)]
+#[serde(default)]
+#[ts(export_to = "../../packages/protocol-ts/src/browser.d.ts")]
+pub struct BrowserTakeoverRequest {
+    #[serde(default)]
+    #[ts(optional = nullable)]
+    pub actor_id: Option<String>,
+}
+
+/// Request body for releasing control of a browser session.
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Default, TS)]
+#[serde(default)]
+#[ts(export_to = "../../packages/protocol-ts/src/browser.d.ts")]
+pub struct BrowserReleaseControlRequest {
+    #[serde(default)]
+    #[ts(optional = nullable)]
+    pub actor_id: Option<String>,
+}
+
+/// Current control lease of one browser session.
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Default, TS)]
+#[serde(default)]
+#[ts(export_to = "../../packages/protocol-ts/src/browser.d.ts")]
+pub struct BrowserLeaseResponse {
+    pub session_id: String,
+    #[serde(default)]
+    #[ts(optional = nullable)]
+    pub lease: Option<ControlLease>,
+}
+
+/// Request body for staging one upload file.
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Default, TS)]
+#[serde(default)]
+#[ts(export_to = "../../packages/protocol-ts/src/browser.d.ts")]
+pub struct BrowserUploadStageRequest {
+    pub filename: String,
+    pub mime: String,
+    pub source_path: String,
+}
+
+/// Staged upload file listing of one browser session.
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Default, TS)]
+#[serde(default)]
+#[ts(export_to = "../../packages/protocol-ts/src/browser.d.ts")]
+pub struct BrowserUploadsResponse {
+    pub files: Vec<BrowserUploadStagedFile>,
+}
+
+/// Request body for submitting staged upload files to a file input.
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Default, TS)]
+#[serde(default)]
+#[ts(export_to = "../../packages/protocol-ts/src/browser.d.ts")]
+pub struct BrowserUploadSubmitRequest {
+    pub staged_file_ids: Vec<String>,
+    pub fencing_token: u64,
+}
+
+/// Result of submitting staged upload files.
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Default, TS)]
+#[serde(default)]
+#[ts(export_to = "../../packages/protocol-ts/src/browser.d.ts")]
+pub struct BrowserUploadSubmitResponse {
+    pub action: BrowserAction,
+    #[serde(default)]
+    #[ts(optional = nullable)]
+    pub approval_id: Option<String>,
+}
+
+/// Download listing of a browser session.
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Default, TS)]
+#[serde(default)]
+#[ts(export_to = "../../packages/protocol-ts/src/browser.d.ts")]
+pub struct BrowserDownloadsResponse {
+    pub downloads: Vec<BrowserDownload>,
+}
+
+/// One browser download response.
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Default, TS)]
+#[serde(default)]
+#[ts(export_to = "../../packages/protocol-ts/src/browser.d.ts")]
+pub struct BrowserDownloadResponse {
+    pub download: BrowserDownload,
+}
+
+/// Pending browser approval listing.
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Default, TS)]
+#[serde(default)]
+#[ts(export_to = "../../packages/protocol-ts/src/browser.d.ts")]
+pub struct BrowserApprovalsResponse {
+    pub approvals: Vec<BrowserApproval>,
+}
+
+/// Request body for resolving one browser approval.
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Default, TS)]
+#[serde(default)]
+#[ts(export_to = "../../packages/protocol-ts/src/browser.d.ts")]
+pub struct BrowserApprovalRespondRequest {
+    pub approved: bool,
+    #[serde(default)]
+    #[ts(optional = nullable)]
+    pub decided_by: Option<String>,
+}
+
+/// One resolved browser approval response.
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Default, TS)]
+#[serde(default)]
+#[ts(export_to = "../../packages/protocol-ts/src/browser.d.ts")]
+pub struct BrowserApprovalResponse {
+    pub approval: BrowserApproval,
+}
+
+/// Browser capabilities advertised by the host.
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Default, TS)]
+#[serde(default)]
+#[ts(export_to = "../../packages/protocol-ts/src/browser.d.ts")]
+pub struct BrowserCapabilitiesResponse {
+    pub capabilities: BrowserCapabilities,
+}
+
+/// Request body for preparing the managed browser runtime.
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Default, TS)]
+#[serde(default)]
+#[ts(export_to = "../../packages/protocol-ts/src/browser.d.ts")]
+pub struct BrowserPrepareRuntimeRequest {
+    #[serde(default)]
+    #[ts(optional = nullable)]
+    pub version: Option<String>,
+    pub force: bool,
+}
+
+/// Status of the managed browser runtime together with host capabilities.
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Default, TS)]
+#[serde(default)]
+#[ts(export_to = "../../packages/protocol-ts/src/browser.d.ts")]
+pub struct BrowserRuntimeStatusResponse {
+    pub status: BrowserRuntimeInstallStatus,
+    pub capabilities: BrowserCapabilities,
+    #[serde(default)]
+    #[ts(optional = nullable)]
+    pub progress: Option<BrowserDownloadProgress>,
+}
+
+/// Audited browser actions of a session.
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Default, TS)]
+#[serde(default)]
+#[ts(export_to = "../../packages/protocol-ts/src/browser.d.ts")]
+pub struct BrowserAuditResponse {
+    pub actions: Vec<BrowserAction>,
+}
+
+wire_enum! {
+    /// Lifecycle of one isolated browser subagent run.
+    #[ts(export_to = "../../packages/protocol-ts/src/browser.d.ts")]
+    BrowserSubagentStatus {
+        Running => "running",
+        WaitingHuman => "waiting_human",
+        Idle => "idle",
+        Completed => "completed",
+        Failed => "failed",
+        Cancelled => "cancelled",
+    }
+}
+
+/// Host-observed facts recorded for one browser subagent run.
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Default, TS)]
+#[serde(default)]
+#[ts(export_to = "../../packages/protocol-ts/src/browser.d.ts")]
+pub struct BrowserSubagentHostFacts {
+    pub visited_origins: Vec<String>,
+    pub blocked_origins: Vec<String>,
+    pub denied_approvals: u32,
+    pub masked_pages: u32,
+    pub uploads_cleared: u32,
+    pub action_count: u32,
+    pub final_url: String,
+    pub screenshot_blob_sha256s: Vec<String>,
+}
+
+/// One recorded step of a browser subagent run.
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Default, TS)]
+#[serde(default)]
+#[ts(export_to = "../../packages/protocol-ts/src/browser.d.ts")]
+pub struct BrowserSubagentStep {
+    pub step_id: String,
+    pub run_id: String,
+    pub seq: u32,
+    pub tool: String,
+    pub origin: String,
+    pub status: String,
+    pub summary: String,
+    #[serde(default)]
+    #[ts(optional = nullable)]
+    pub screenshot_blob_sha256: Option<String>,
+    pub host_facts: BrowserHostFacts,
+    pub created_at: i64,
+    pub duration_ms: u64,
+}
+
+/// One isolated browser subagent run bound to a space and session.
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Default, TS)]
+#[serde(default)]
+#[ts(export_to = "../../packages/protocol-ts/src/browser.d.ts")]
+pub struct BrowserSubagentRun {
+    pub run_id: String,
+    pub space_id: String,
+    pub session_id: String,
+    #[serde(default)]
+    #[ts(optional = nullable)]
+    pub project_id: Option<String>,
+    #[serde(default)]
+    #[ts(optional = nullable)]
+    pub thread_id: Option<String>,
+    #[serde(default)]
+    #[ts(optional = nullable)]
+    pub parent_turn_id: Option<String>,
+    pub actor: String,
+    pub task: String,
+    pub status: BrowserSubagentStatus,
+    #[serde(default)]
+    #[ts(optional = nullable)]
+    pub fencing_token: Option<u64>,
+    pub isolated_tools_only: bool,
+    pub step_count: u32,
+    pub final_url: String,
+    #[serde(default)]
+    #[ts(optional = nullable)]
+    pub untrusted_summary: Option<String>,
+    pub host_facts: BrowserSubagentHostFacts,
+    pub screenshot_blob_sha256s: Vec<String>,
+    #[serde(default)]
+    #[ts(optional = nullable)]
+    pub error: Option<String>,
+    pub created_at: i64,
+    pub updated_at: i64,
+    #[serde(default)]
+    #[ts(optional = nullable)]
+    pub finished_at: Option<i64>,
+}
+
+/// Request body for starting one browser subagent run.
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Default, TS)]
+#[serde(default)]
+#[ts(export_to = "../../packages/protocol-ts/src/browser.d.ts")]
+pub struct StartBrowserSubagentRequest {
+    #[serde(default)]
+    #[ts(optional = nullable)]
+    pub project_id: Option<String>,
+    #[serde(default)]
+    #[ts(optional = nullable)]
+    pub space_id: Option<String>,
+    #[serde(default)]
+    #[ts(optional = nullable)]
+    pub thread_id: Option<String>,
+    #[serde(default)]
+    #[ts(optional = nullable)]
+    pub parent_turn_id: Option<String>,
+    pub task: String,
+    #[serde(default)]
+    #[ts(optional = nullable)]
+    pub url: Option<String>,
+    #[serde(default)]
+    #[ts(optional = nullable)]
+    pub max_steps: Option<u32>,
+}
+
+/// Request body for sending a follow-up message to a browser subagent run.
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Default, TS)]
+#[serde(default)]
+#[ts(export_to = "../../packages/protocol-ts/src/browser.d.ts")]
+pub struct BrowserSubagentMessageRequest {
+    pub message: String,
+    #[serde(default)]
+    #[ts(optional = nullable)]
+    pub url: Option<String>,
+    #[serde(default)]
+    #[ts(optional = nullable)]
+    pub max_steps: Option<u32>,
+}
+
+/// One browser subagent run response.
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Default, TS)]
+#[serde(default)]
+#[ts(export_to = "../../packages/protocol-ts/src/browser.d.ts")]
+pub struct BrowserSubagentRunResponse {
+    pub run: BrowserSubagentRun,
+}
+
+/// Browser subagent run listing.
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Default, TS)]
+#[serde(default)]
+#[ts(export_to = "../../packages/protocol-ts/src/browser.d.ts")]
+pub struct BrowserSubagentRunsResponse {
+    pub runs: Vec<BrowserSubagentRun>,
+}
+
+/// One browser subagent run with its recorded steps.
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Default, TS)]
+#[serde(default)]
+#[ts(export_to = "../../packages/protocol-ts/src/browser.d.ts")]
+pub struct BrowserSubagentDetailResponse {
+    pub run: BrowserSubagentRun,
+    pub steps: Vec<BrowserSubagentStep>,
+}
+
+#[cfg(test)]
+mod tests {
+    use serde_json::json;
+
+    use super::*;
+    use crate::domain::ServerEvent;
+
+    #[test]
+    fn unknown_browser_enum_strings_degrade_to_unknown() {
+        let status: BrowserSpaceStatus = serde_json::from_value(json!("hibernating")).unwrap();
+        assert_eq!(status, BrowserSpaceStatus::Unknown);
+        let decision: PolicyDecision = serde_json::from_value(json!("maybe")).unwrap();
+        assert_eq!(decision, PolicyDecision::Unknown);
+        let session: BrowserSessionStatus = serde_json::from_value(json!("paused")).unwrap();
+        assert_eq!(session, BrowserSessionStatus::Unknown);
+    }
+
+    #[test]
+    fn known_browser_enum_strings_round_trip() {
+        assert_eq!(
+            serde_json::to_value(BrowserSpaceStatus::Active).unwrap(),
+            json!("active")
+        );
+        assert_eq!(
+            serde_json::to_value(PolicyDecision::Allow).unwrap(),
+            json!("allow")
+        );
+        assert_eq!(
+            serde_json::to_value(BrowserSessionStatus::WaitingHuman).unwrap(),
+            json!("waiting_human")
+        );
+        assert_eq!(
+            serde_json::from_value::<BrowserActionKind>(json!("dblclick")).unwrap(),
+            BrowserActionKind::DblClick
+        );
+        assert_eq!(
+            serde_json::to_value(BrowserActionKind::DblClick).unwrap(),
+            json!("dblclick")
+        );
+    }
+
+    #[test]
+    fn browser_policy_defaults_are_safe() {
+        let policy: BrowserPolicy = serde_json::from_value(json!({})).unwrap();
+        assert_eq!(policy, BrowserPolicy::default());
+        assert_eq!(policy.default_read, PolicyDecision::Allow);
+        assert_eq!(policy.default_execute, PolicyDecision::Ask);
+        assert_eq!(policy.default_download, PolicyDecision::Ask);
+        assert_eq!(policy.default_upload, PolicyDecision::Ask);
+        assert!(!policy.allow_script_evaluation);
+        assert!(policy.trusted_dev_origins.is_empty());
+        assert!(policy.allowed_origins.is_empty());
+        assert!(policy.blocked_origins.is_empty());
+        assert!(policy.allowed_localhost_ports.is_empty());
+        assert!(policy.rules.is_empty());
+        assert_eq!(policy.updated_at, 0);
+    }
+
+    #[test]
+    fn browser_capabilities_default_to_false_and_empty() {
+        let caps: BrowserCapabilities = serde_json::from_value(json!({})).unwrap();
+        assert_eq!(caps, BrowserCapabilities::default());
+        assert!(!caps.supports_browser);
+        assert!(caps.browser_engine.is_empty());
+        assert!(!caps.supports_native_browser_window);
+        assert!(!caps.supports_browser_screencast);
+        assert!(!caps.supports_browser_downloads);
+        assert!(!caps.supports_browser_devtools);
+        assert!(!caps.supports_cft_download);
+    }
+
+    #[test]
+    fn screencast_frame_header_round_trips() {
+        let header = ScreencastFrameHeader {
+            magic: SCREENCAST_FRAME_MAGIC,
+            version: SCREENCAST_FRAME_VERSION,
+            flags: SCREENCAST_FRAME_FLAG_KEYFRAME,
+            seq: 0x0102_0304_0506_0708,
+            width: 1280,
+            height: 720,
+            dpr_x100: 200,
+            format: SCREENCAST_FRAME_FORMAT_WEBP,
+            payload_len: 4096,
+        };
+        let encoded = header.encode();
+        assert_eq!(encoded.len(), SCREENCAST_FRAME_HEADER_LEN);
+        assert_eq!(&encoded[0..4], &SCREENCAST_FRAME_MAGIC);
+        assert_eq!(ScreencastFrameHeader::decode(&encoded), Some(header));
+    }
+
+    #[test]
+    fn screencast_frame_header_rejects_bad_input() {
+        let mut header = ScreencastFrameHeader {
+            magic: SCREENCAST_FRAME_MAGIC,
+            version: SCREENCAST_FRAME_VERSION,
+            flags: 0,
+            seq: 1,
+            width: 10,
+            height: 10,
+            dpr_x100: 100,
+            format: SCREENCAST_FRAME_FORMAT_JPEG,
+            payload_len: 3,
+        };
+        let mut encoded = header.encode();
+        encoded[0] = b'X';
+        assert_eq!(ScreencastFrameHeader::decode(&encoded), None);
+
+        let mut encoded = header.encode();
+        encoded[4] = 2;
+        assert_eq!(ScreencastFrameHeader::decode(&encoded), None);
+
+        assert_eq!(ScreencastFrameHeader::decode(&[0u8; 28]), None);
+
+        header.version = SCREENCAST_FRAME_VERSION;
+        assert_eq!(
+            ScreencastFrameHeader::decode(&header.encode()),
+            Some(header)
+        );
+    }
+
+    #[test]
+    fn browser_control_frames_unknown_tags_degrade_to_unknown() {
+        let client: ClientToHost =
+            serde_json::from_value(json!({ "type": "future_client_frame" })).unwrap();
+        assert_eq!(client, ClientToHost::Unknown);
+
+        let host: HostToClient =
+            serde_json::from_value(json!({ "type": "future_host_frame" })).unwrap();
+        assert_eq!(host, HostToClient::Unknown);
+
+        let input: BrowserInputEvent =
+            serde_json::from_value(json!({ "kind": "future_input" })).unwrap();
+        assert_eq!(input, BrowserInputEvent::Unknown);
+    }
+
+    #[test]
+    fn browser_control_frames_round_trip() {
+        let client: ClientToHost = serde_json::from_value(json!({
+            "type": "start_screencast",
+            "session_id": "s-1",
+            "max_width": 800
+        }))
+        .unwrap();
+        assert_eq!(
+            client,
+            ClientToHost::StartScreencast {
+                session_id: "s-1".to_owned(),
+                max_width: Some(800),
+                max_height: None,
+                max_fps: None,
+                dpr_x100: None,
+            }
+        );
+        assert_eq!(
+            serde_json::to_value(&client).unwrap(),
+            json!({
+                "type": "start_screencast",
+                "session_id": "s-1",
+                "max_width": 800,
+                "max_height": null,
+                "max_fps": null,
+                "dpr_x100": null
+            })
+        );
+        let retina: ClientToHost = serde_json::from_value(json!({
+            "type": "start_screencast",
+            "session_id": "s-1",
+            "max_width": 1280,
+            "max_height": 800,
+            "dpr_x100": 200
+        }))
+        .unwrap();
+        assert_eq!(
+            retina,
+            ClientToHost::StartScreencast {
+                session_id: "s-1".to_owned(),
+                max_width: Some(1280),
+                max_height: Some(800),
+                max_fps: None,
+                dpr_x100: Some(200),
+            }
+        );
+
+        let host: HostToClient = serde_json::from_value(json!({
+            "type": "error",
+            "code": "forbidden",
+            "message": "nope"
+        }))
+        .unwrap();
+        assert_eq!(
+            host,
+            HostToClient::Error {
+                code: "forbidden".to_owned(),
+                message: "nope".to_owned(),
+            }
+        );
+    }
+
+    #[test]
+    fn browser_snapshot_node_serializes_ref_field() {
+        let node = BrowserSnapshotNode {
+            node_ref: "n-1".to_owned(),
+            ..Default::default()
+        };
+        let value = serde_json::to_value(&node).unwrap();
+        assert_eq!(value["ref"], json!("n-1"));
+        assert!(value.get("node_ref").is_none());
+
+        let act: BrowserActRequest =
+            serde_json::from_value(json!({ "ref": "n-1", "kind": "click" })).unwrap();
+        assert_eq!(act.node_ref, "n-1");
+        assert_eq!(act.kind, BrowserActionKind::Click);
+    }
+
+    #[test]
+    fn browser_server_events_decode_known_and_unknown() {
+        let known: ServerEvent = serde_json::from_value(json!({
+            "type": "browser_session_updated",
+            "session": { "session_id": "s-1", "status": "active" }
+        }))
+        .unwrap();
+        assert!(matches!(known, ServerEvent::BrowserSessionUpdated { .. }));
+        let value = serde_json::to_value(&known).unwrap();
+        assert_eq!(value["type"], json!("browser_session_updated"));
+        assert_eq!(value["session"]["session_id"], json!("s-1"));
+
+        let lease: ServerEvent = serde_json::from_value(json!({
+            "type": "browser_lease_changed",
+            "session_id": "s-1"
+        }))
+        .unwrap();
+        assert_eq!(
+            lease,
+            ServerEvent::BrowserLeaseChanged {
+                session_id: "s-1".to_owned(),
+                lease: None,
+            }
+        );
+
+        let progress: ServerEvent = serde_json::from_value(json!({
+            "type": "browser_runtime_download_progress",
+            "progress": { "runtime": "downloading" }
+        }))
+        .unwrap();
+        assert!(matches!(
+            progress,
+            ServerEvent::BrowserRuntimeDownloadProgress { .. }
+        ));
+
+        let unknown: ServerEvent =
+            serde_json::from_value(json!({ "type": "browser_future_event" })).unwrap();
+        assert_eq!(unknown, ServerEvent::Unknown);
+    }
+
+    #[test]
+    fn browser_subagent_server_events_round_trip() {
+        let updated: ServerEvent = serde_json::from_value(json!({
+            "type": "browser_subagent_updated",
+            "run": { "run_id": "r-1", "status": "completed", "isolated_tools_only": true }
+        }))
+        .unwrap();
+        match &updated {
+            ServerEvent::BrowserSubagentUpdated { run } => {
+                assert_eq!(run.run_id, "r-1");
+                assert_eq!(run.status, BrowserSubagentStatus::Completed);
+                assert!(run.isolated_tools_only);
+            }
+            other => panic!("unexpected event: {other:?}"),
+        }
+        assert_eq!(
+            serde_json::to_value(&updated).unwrap()["type"],
+            json!("browser_subagent_updated")
+        );
+
+        let recorded: ServerEvent = serde_json::from_value(json!({
+            "type": "browser_subagent_step_recorded",
+            "run_id": "r-1",
+            "step": { "step_id": "st-1", "seq": 1, "tool": "browser_snapshot" }
+        }))
+        .unwrap();
+        match &recorded {
+            ServerEvent::BrowserSubagentStepRecorded { run_id, step } => {
+                assert_eq!(run_id, "r-1");
+                assert_eq!(step.step_id, "st-1");
+                assert_eq!(step.seq, 1);
+                assert_eq!(step.tool, "browser_snapshot");
+            }
+            other => panic!("unexpected event: {other:?}"),
+        }
+    }
+
+    #[test]
+    fn browser_subagent_status_round_trips_and_degrades() {
+        let unknown: BrowserSubagentStatus = serde_json::from_value(json!("paused")).unwrap();
+        assert_eq!(unknown, BrowserSubagentStatus::Unknown);
+        assert_eq!(
+            serde_json::to_value(BrowserSubagentStatus::WaitingHuman).unwrap(),
+            json!("waiting_human")
+        );
+        assert_eq!(
+            serde_json::from_value::<BrowserSubagentStatus>(json!("waiting_human")).unwrap(),
+            BrowserSubagentStatus::WaitingHuman
+        );
+        for (variant, text) in [
+            (BrowserSubagentStatus::Running, "running"),
+            (BrowserSubagentStatus::WaitingHuman, "waiting_human"),
+            (BrowserSubagentStatus::Idle, "idle"),
+            (BrowserSubagentStatus::Completed, "completed"),
+            (BrowserSubagentStatus::Failed, "failed"),
+            (BrowserSubagentStatus::Cancelled, "cancelled"),
+        ] {
+            assert_eq!(serde_json::to_value(variant).unwrap(), json!(text));
+            assert_eq!(
+                serde_json::from_value::<BrowserSubagentStatus>(json!(text)).unwrap(),
+                variant
+            );
+        }
+    }
+
+    #[test]
+    fn browser_subagent_dtos_default_and_round_trip_with_missing_fields() {
+        let run: BrowserSubagentRun = serde_json::from_value(json!({
+            "run_id": "r-1",
+            "space_id": "sp-1",
+            "session_id": "s-1",
+            "task": "open example",
+            "status": "running"
+        }))
+        .unwrap();
+        assert_eq!(run.run_id, "r-1");
+        assert_eq!(run.status, BrowserSubagentStatus::Running);
+        assert_eq!(run.project_id, None);
+        assert_eq!(run.fencing_token, None);
+        assert!(!run.isolated_tools_only);
+        assert_eq!(run.host_facts, BrowserSubagentHostFacts::default());
+        assert!(run.screenshot_blob_sha256s.is_empty());
+
+        let value = serde_json::to_value(&run).unwrap();
+        let decoded: BrowserSubagentRun = serde_json::from_value(value).unwrap();
+        assert_eq!(decoded, run);
+
+        let step: BrowserSubagentStep = serde_json::from_value(json!({
+            "step_id": "st-1",
+            "run_id": "r-1",
+            "tool": "browser_navigate"
+        }))
+        .unwrap();
+        assert_eq!(step.seq, 0);
+        assert_eq!(step.screenshot_blob_sha256, None);
+        assert_eq!(step.host_facts, BrowserHostFacts::default());
+        assert_eq!(
+            serde_json::from_value::<BrowserSubagentStep>(serde_json::to_value(&step).unwrap())
+                .unwrap(),
+            step
+        );
+
+        let start: StartBrowserSubagentRequest =
+            serde_json::from_value(json!({ "task": "open example" })).unwrap();
+        assert_eq!(start.task, "open example");
+        assert_eq!(start.space_id, None);
+        assert_eq!(start.max_steps, None);
+        assert_eq!(
+            serde_json::from_value::<StartBrowserSubagentRequest>(
+                serde_json::to_value(&start).unwrap()
+            )
+            .unwrap(),
+            start
+        );
+
+        let message: BrowserSubagentMessageRequest =
+            serde_json::from_value(json!({ "message": "next" })).unwrap();
+        assert_eq!(message.message, "next");
+        assert_eq!(message.url, None);
+        assert_eq!(
+            serde_json::from_value::<BrowserSubagentMessageRequest>(
+                serde_json::to_value(&message).unwrap()
+            )
+            .unwrap(),
+            message
+        );
+
+        let run_response: BrowserSubagentRunResponse =
+            serde_json::from_value(json!({ "run": { "run_id": "r-1" } })).unwrap();
+        assert_eq!(run_response.run.run_id, "r-1");
+
+        let runs_response: BrowserSubagentRunsResponse =
+            serde_json::from_value(json!({ "runs": [{ "run_id": "r-1" }] })).unwrap();
+        assert_eq!(runs_response.runs.len(), 1);
+
+        let detail: BrowserSubagentDetailResponse = serde_json::from_value(json!({
+            "run": { "run_id": "r-1" },
+            "steps": [{ "step_id": "st-1" }]
+        }))
+        .unwrap();
+        assert_eq!(detail.steps.len(), 1);
+    }
+
+    #[test]
+    fn browser_subagent_host_frames_decode() {
+        let updated: HostToClient = serde_json::from_value(json!({
+            "type": "subagent_updated",
+            "run": { "run_id": "r-1", "status": "waiting_human" }
+        }))
+        .unwrap();
+        match &updated {
+            HostToClient::SubagentUpdated { run } => {
+                assert_eq!(run.run_id, "r-1");
+                assert_eq!(run.status, BrowserSubagentStatus::WaitingHuman);
+            }
+            other => panic!("unexpected frame: {other:?}"),
+        }
+        let value = serde_json::to_value(&updated).unwrap();
+        assert_eq!(value["type"], json!("subagent_updated"));
+
+        let recorded: HostToClient = serde_json::from_value(json!({
+            "type": "subagent_step_recorded",
+            "run_id": "r-1",
+            "step": { "step_id": "st-1", "seq": 2 }
+        }))
+        .unwrap();
+        match &recorded {
+            HostToClient::SubagentStepRecorded { run_id, step } => {
+                assert_eq!(run_id, "r-1");
+                assert_eq!(step.step_id, "st-1");
+                assert_eq!(step.seq, 2);
+                assert_eq!(step.screenshot_blob_sha256, None);
+            }
+            other => panic!("unexpected frame: {other:?}"),
+        }
+    }
+}

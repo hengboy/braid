@@ -27,6 +27,7 @@ use braid_core::ports::{ProviderRegistry, QuickActionRunnerPort, SecretStore};
 use braid_core::runtime::{Runtime, RuntimeHandle};
 use braid_core::storage::{Storage, default_data_dir};
 use braid_git::{GitDiffService, WorkspaceWatcher};
+use braid_protocol::browser::BrowserCapabilities;
 use braid_protocol::host::{HostCapabilities, HostDescriptor, HostKind};
 use braid_protocol::{MIN_COMPATIBLE_PROTOCOL, PROTOCOL_VERSION};
 use braid_pty::PtyManager;
@@ -468,13 +469,6 @@ async fn start_host(
         assembly::spawn_workspace_bridge(storage.clone(), runtime_handle.clone(), &watcher);
 
     let origins = merge_origins(&config.allowed_origins);
-    let descriptor = host_descriptor(
-        &identity,
-        providers.providers.as_ref(),
-        max_attachment_bytes,
-        providers.supports_sdk_bridge,
-        !allowed_project_roots.is_empty(),
-    );
     let config = ServerConfig {
         bind: SocketAddr::from(([127, 0, 0, 1], 0)),
         web_dist: None,
@@ -525,6 +519,15 @@ async fn start_host(
             ..ServerCollaborators::default()
         },
     );
+    let browser = assembly::browser_gateway(&state);
+    let descriptor = host_descriptor(
+        &state.identity,
+        state.providers.as_ref(),
+        max_attachment_bytes,
+        providers.supports_sdk_bridge,
+        !allowed_project_roots.is_empty(),
+        browser.service().capabilities(),
+    );
     let server = serve(state)
         .await
         .context("bind the embedded host listener")?;
@@ -565,6 +568,7 @@ fn host_descriptor(
     max_attachment_bytes: u64,
     supports_sdk_bridge: bool,
     supports_remote_fs: bool,
+    browser: BrowserCapabilities,
 ) -> HostDescriptor {
     HostDescriptor {
         host_id: identity.host_id.clone(),
@@ -591,6 +595,13 @@ fn host_descriptor(
             supports_handoff: true,
             supports_workspace_reopen: true,
             supports_background_tasks: true,
+            supports_browser: browser.supports_browser,
+            supports_native_browser_window: browser.supports_native_browser_window,
+            supports_browser_screencast: browser.supports_browser_screencast,
+            supports_browser_downloads: browser.supports_browser_downloads,
+            supports_browser_devtools: browser.supports_browser_devtools,
+            supports_cft_download: browser.supports_cft_download,
+            browser_engine: browser.browser_engine,
         },
     }
 }
@@ -674,6 +685,7 @@ pub fn run() {
             commands::save_text_file,
             commands::open_in_external_editor,
             commands::reveal_in_file_manager,
+            commands::get_main_window_bounds,
             commands::window_control,
             commands::log_webview,
             commands::update_tray_badge,

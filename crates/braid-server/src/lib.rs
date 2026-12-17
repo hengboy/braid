@@ -10,6 +10,7 @@
 mod api_attachments;
 mod api_auth;
 mod api_blobs;
+mod api_browser;
 mod api_diagnostics;
 mod api_extensions;
 mod api_files;
@@ -24,8 +25,10 @@ mod api_usage;
 pub mod assembly;
 pub mod config;
 mod download;
+pub mod mcp;
 pub mod router;
 pub mod state;
+mod ws_browser;
 pub mod ws_pty;
 pub mod ws_rpc;
 

@@ -115,6 +115,14 @@ export type ReviewDrawer = {
   openToolCall: (tool: ToolCallProgress, title?: string) => void;
   openBlob: (sha256: string, title: string) => void;
   openAttachment: (attachment: AttachmentInfo) => void;
+  /** Whether the current scope can host a project-isolated browser tab. */
+  canOpenBrowser: boolean;
+  /** Whether the browser tab is the active visible drawer tab. */
+  browserActive: boolean;
+  /** Opens or focuses the project browser tab in the current scope. */
+  openBrowser: () => void;
+  /** Toolbar shortcut: focuses the browser tab, or closes it when it is the sole tab. */
+  toggleBrowserTab: () => void;
   toggleDrawerWidth: () => void;
   closeNarrowDrawer: () => void;
 };
@@ -512,6 +520,47 @@ export function useReviewDrawer(input: {
     [selectedThread, updateCurrentScope],
   );
 
+  const canOpenBrowser = Boolean(scopeKey);
+  const browserProjectName = drawerProjectId
+    ? knownProjects.find((project) => project.project_id === drawerProjectId)
+        ?.name
+    : undefined;
+
+  const openBrowser = useCallback(() => {
+    if (!scopeKey) {
+      return;
+    }
+    updateCurrentScope((current) =>
+      upsertTab(current, {
+        id: `browser:${scopeKey}`,
+        kind: "browser",
+        projectId: drawerProjectId,
+        threadId: selectedThread?.thread_id ?? null,
+        title: browserProjectName
+          ? `Browser · ${browserProjectName}`
+          : "Browser",
+      }),
+    );
+  }, [
+    browserProjectName,
+    drawerProjectId,
+    scopeKey,
+    selectedThread?.thread_id,
+    updateCurrentScope,
+  ]);
+
+  const toggleBrowserTab = useCallback(() => {
+    if (!scopeKey) {
+      return;
+    }
+    const targetId = `browser:${scopeKey}`;
+    if (tabs.length === 1 && activeTab?.id === targetId) {
+      closeTab(targetId);
+      return;
+    }
+    openBrowser();
+  }, [activeTab?.id, closeTab, openBrowser, scopeKey, tabs.length]);
+
   const toggleReviewTab = useCallback(() => {
     if (!canOpenDiff || !workspace) {
       return;
@@ -559,6 +608,7 @@ export function useReviewDrawer(input: {
 
   const diffActive = drawerTargetVisible && activeTab?.kind === "diff";
   const filesActive = drawerTargetVisible && activeTab?.kind === "files";
+  const browserActive = drawerTargetVisible && activeTab?.kind === "browser";
 
   return {
     tabs,
@@ -588,6 +638,10 @@ export function useReviewDrawer(input: {
     openToolCall,
     openBlob,
     openAttachment,
+    canOpenBrowser,
+    browserActive,
+    openBrowser,
+    toggleBrowserTab,
     toggleDrawerWidth,
     closeNarrowDrawer: closeAllTabs,
   };

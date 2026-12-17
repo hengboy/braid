@@ -8,7 +8,35 @@ export type HostCapabilities = { supports_pty: boolean, supports_steering: boole
 /**
  * Whether this host projects long-running work as background tasks.
  */
-supports_background_tasks: boolean, };
+supports_background_tasks: boolean, 
+/**
+ * Whether this host serves the browser automation surface.
+ */
+supports_browser: boolean, 
+/**
+ * Whether this host can open a native browser window.
+ */
+supports_native_browser_window: boolean, 
+/**
+ * Whether this host streams browser screencast frames.
+ */
+supports_browser_screencast: boolean, 
+/**
+ * Whether this host tracks browser downloads.
+ */
+supports_browser_downloads: boolean, 
+/**
+ * Whether this host exposes browser developer tools.
+ */
+supports_browser_devtools: boolean, 
+/**
+ * Whether this host can download the managed browser runtime.
+ */
+supports_cft_download: boolean, 
+/**
+ * Managed browser engine name advertised by this host.
+ */
+browser_engine: string, };
 
 /**
  * Host identity and capabilities exchanged during `session.hello`.

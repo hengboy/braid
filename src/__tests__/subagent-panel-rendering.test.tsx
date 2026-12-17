@@ -32,6 +32,7 @@ function run(overrides: Partial<SubagentSummary> = {}): SubagentSummary {
     },
     item_count: 0,
     last_sequence: 0,
+    isolated_browser_only: false,
     ...overrides,
   };
 }

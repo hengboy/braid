@@ -64,6 +64,10 @@ export function createWebAdapter(): Platform {
       }
       // Browsers own their window chrome; other actions stay no-ops.
     },
+    async getMainWindowBounds() {
+      // Browser tabs have no native browser window to dock beside.
+      return null;
+    },
     async logWebview(level, message, detail) {
       const fn =
         level === "error"

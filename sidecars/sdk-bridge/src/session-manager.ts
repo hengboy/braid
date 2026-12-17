@@ -257,14 +257,68 @@ interface TurnRuntime {
 export interface SessionManagerOptions {
   /** Host Claude Code executable, used unless a turn opts into the bundled CLI. */
   claudePath?: string;
-  /** Builds the in-process MCP server registered with every query. */
-  createMcpServer: () => unknown;
+  /** Optional legacy in-process MCP server builder kept for embedders and tests. */
+  createMcpServer?: () => unknown;
   queryFn: QueryFn;
   /** Registry key of the injected MCP server; defaults to `braid`. */
   mcpServerName?: string;
 }
 
 const DEFAULT_MCP_SERVER_NAME = "braid";
+const BROWSER_MCP_SERVER_NAME = "braid-browser";
+const RESTRICTED_DISALLOWED_TOOLS = [
+  "Bash",
+  "Edit",
+  "Write",
+  "Read",
+  "Glob",
+  "Grep",
+  "NotebookEdit",
+  "WebFetch",
+  "WebSearch",
+];
+
+/**
+ * Builds the host-forwarding `braid-browser` MCP server declaration for one
+ * turn from its host environment overlay, or null when no scoped token was
+ * injected. The host's loopback Streamable HTTP endpoint is preferred and the
+ * `braid mcp` stdio proxy is the fallback; no browser tool is implemented in
+ * this sidecar.
+ */
+export function browserMcpServer(
+  env: Record<string, string | undefined>,
+): Record<string, unknown> | null {
+  const token = env.BRAID_BROWSER_TOKEN;
+  if (!token) return null;
+  const rawUrl = env.BRAID_HOST_URL;
+  if (rawUrl) {
+    const base = rawUrl.replace(/\/+$/u, "");
+    return {
+      type: "http",
+      url: base.endsWith("/mcp") ? base : `${base}/mcp`,
+      headers: { Authorization: `Bearer ${token}` },
+    };
+  }
+  const serverEnv: Record<string, string> = {};
+  for (const key of [
+    "BRAID_HOST_URL",
+    "BRAID_BROWSER_TOKEN",
+    "BRAID_BROWSER_ACTOR",
+    "BRAID_PROJECT_ID",
+    "BRAID_BROWSER_SUBAGENT_ID",
+    "BRAID_BROWSER_RESTRICTED",
+    "BRAID_BROWSER_SESSION_IDS",
+  ]) {
+    const value = env[key];
+    if (value !== undefined) serverEnv[key] = value;
+  }
+  return {
+    type: "stdio",
+    command: env.BRAID_BIN || "braid",
+    args: ["mcp"],
+    env: serverEnv,
+  };
+}
 
 /**
  * Runs individual turns against the Claude Agent SDK.
@@ -415,10 +469,30 @@ export class SessionManager {
     controller: AbortController,
     emit: TurnEmitter,
   ): QueryOptions {
-    const canUseTool: CanUseToolFn = (toolName, input, opts) =>
-      params.permission_mode === "full_access"
+    const env = params.env ?? {};
+    const restricted = env.BRAID_BROWSER_RESTRICTED === "1";
+    const canUseTool: CanUseToolFn = (toolName, input, opts) => {
+      if (
+        restricted &&
+        !toolName.startsWith(`mcp__${BROWSER_MCP_SERVER_NAME}__`)
+      ) {
+        return Promise.resolve(
+          deniedPermission(
+            "restricted browser subagent may only use braid-browser tools",
+          ),
+        );
+      }
+      return params.permission_mode === "full_access"
         ? Promise.resolve({ behavior: "allow", updatedInput: input })
         : this.requestPermission(params.turn_id, toolName, input, opts, emit);
+    };
+    const mcpServers: Record<string, unknown> = {};
+    const browserServer = browserMcpServer(env);
+    if (browserServer) mcpServers[BROWSER_MCP_SERVER_NAME] = browserServer;
+    if (!restricted && this.options.createMcpServer) {
+      mcpServers[this.options.mcpServerName ?? DEFAULT_MCP_SERVER_NAME] =
+        this.options.createMcpServer();
+    }
     const options: QueryOptions = {
       cwd: params.cwd,
       env: { ...params.env },
@@ -428,11 +502,12 @@ export class SessionManager {
         autoAllowBashIfSandboxed: params.permission_mode === "full_access",
       },
       canUseTool,
-      mcpServers: {
-        [this.options.mcpServerName ?? DEFAULT_MCP_SERVER_NAME]:
-          this.options.createMcpServer(),
-      },
     };
+    if (Object.keys(mcpServers).length > 0) options.mcpServers = mcpServers;
+    if (restricted) {
+      options.allowedTools = [`mcp__${BROWSER_MCP_SERVER_NAME}__*`];
+      options.disallowedTools = RESTRICTED_DISALLOWED_TOOLS;
+    }
     if (params.hooks) options.hooks = normalizeHooks(params.hooks);
     if (params.session_instructions?.trim()) {
       options.appendSystemPrompt = params.session_instructions;

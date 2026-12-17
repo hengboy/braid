@@ -84,6 +84,7 @@ function makeSubagent(
     },
     item_count: 4,
     last_sequence: 4,
+    isolated_browser_only: false,
     ...overrides,
   };
 }

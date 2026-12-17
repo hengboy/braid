@@ -72,6 +72,15 @@ export type BlobTab = {
   title: string;
 };
 
+/** Project-scoped browser workbench tab, unique per workbench scope. */
+export type BrowserTab = {
+  id: string;
+  kind: "browser";
+  projectId?: string | null;
+  threadId?: string | null;
+  title: string;
+};
+
 /** Attachment preview tab, unique per thread + attachment id. */
 export type AttachmentTab = {
   id: string;
@@ -91,7 +100,8 @@ export type WorkbenchTab =
   | BackgroundTaskTab
   | ToolTab
   | BlobTab
-  | AttachmentTab;
+  | AttachmentTab
+  | BrowserTab;
 
 export type WorkbenchTabKind = WorkbenchTab["kind"];
 

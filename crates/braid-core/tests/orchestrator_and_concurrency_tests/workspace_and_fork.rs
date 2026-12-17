@@ -2011,6 +2011,9 @@ async fn startup_reconciliation_closes_nonterminal_subagent_runs() {
         item_count: 0,
         last_sequence: 0,
         changed_files: Vec::new(),
+        browser_session_id: None,
+        browser_run_id: None,
+        isolated_browser_only: false,
     };
     seed_running_child_run(&rig.storage, &run).await;
 

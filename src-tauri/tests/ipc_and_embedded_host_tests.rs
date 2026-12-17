@@ -446,6 +446,91 @@ fn a_worktrees_directory_that_encloses_the_data_directory_grants_no_exception() 
 }
 
 #[test]
+fn reveal_in_file_manager_spec_allows_only_browser_sandbox_downloads() {
+    let fixture = reveal_fixture();
+    let roots = [fixture.allowed_root.clone()];
+    let downloads_file = fixture
+        .data_dir
+        .join("browser-sandbox/session-1/downloads/dl-1/report.pdf");
+    fs::create_dir_all(downloads_file.parent().expect("download parent")).expect("downloads dir");
+    fs::write(&downloads_file, "download\n").expect("download file");
+    let canonical_download = fs::canonicalize(&downloads_file).expect("canonical download");
+    let canonical_download_text = canonical_download.to_string_lossy().into_owned();
+
+    let (_program, args) = commands::reveal_in_file_manager_spec(
+        &canonical_download_text,
+        &roots,
+        &fixture.data_dir,
+        &fixture.worktrees_directory,
+    )
+    .expect("quantified browser download must be revealable");
+    assert_eq!(args, vec![canonical_download_text.clone()]);
+    assert!(
+        commands::editor_launch_spec(
+            &canonical_download_text,
+            None,
+            &roots,
+            &fixture.data_dir,
+            &fixture.worktrees_directory,
+        )
+        .is_err(),
+        "downloads are reveal-only and must never be opened for editing or execution"
+    );
+
+    let upload_file = fixture
+        .data_dir
+        .join("browser-sandbox/session-1/uploads/secret.txt");
+    fs::create_dir_all(upload_file.parent().expect("upload parent")).expect("uploads dir");
+    fs::write(&upload_file, "upload\n").expect("upload file");
+    let canonical_upload = fs::canonicalize(upload_file).expect("canonical upload");
+    let err = commands::reveal_in_file_manager_spec(
+        &canonical_upload.to_string_lossy(),
+        &roots,
+        &fixture.data_dir,
+        &fixture.worktrees_directory,
+    )
+    .expect_err("browser upload staging must stay hidden from reveal");
+    assert!(
+        err.contains("host data directory"),
+        "unexpected error: {err}"
+    );
+
+    let traversal = downloads_file
+        .parent()
+        .expect("download parent")
+        .join("../uploads/secret.txt");
+    let err = commands::reveal_in_file_manager_spec(
+        &traversal.to_string_lossy(),
+        &roots,
+        &fixture.data_dir,
+        &fixture.worktrees_directory,
+    )
+    .expect_err("parent traversal must be rejected before canonicalization");
+    assert!(err.contains("without `..`"), "unexpected error: {err}");
+
+    #[cfg(unix)]
+    {
+        let outside = fixture.data_dir.join("secret.txt");
+        fs::write(&outside, "secret\n").expect("outside data-dir file");
+        let link = fixture
+            .data_dir
+            .join("browser-sandbox/session-1/downloads/escape.pdf");
+        std::os::unix::fs::symlink(&outside, &link).expect("symlink escape");
+        let err = commands::reveal_in_file_manager_spec(
+            &link.to_string_lossy(),
+            &roots,
+            &fixture.data_dir,
+            &fixture.worktrees_directory,
+        )
+        .expect_err("symlink escaping downloads must be rejected");
+        assert!(
+            err.contains("host data directory"),
+            "unexpected error: {err}"
+        );
+    }
+}
+
+#[test]
 fn reveal_in_file_manager_spec_builds_shell_free_platform_command() {
     let fixture = reveal_fixture();
     let roots = [fixture.allowed_root.clone()];

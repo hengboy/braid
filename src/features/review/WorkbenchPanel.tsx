@@ -1,3 +1,4 @@
+import type { BrowserClient } from "@braid/client-runtime";
 import type {
   AttachmentInfo,
   BackgroundTaskSummary,
@@ -12,6 +13,7 @@ import {
   FileDiff,
   FileText,
   FolderTree,
+  Globe,
   Maximize2,
   Minimize2,
   Paperclip,
@@ -31,6 +33,7 @@ import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import { ContextMenu, ContextMenuItem } from "@/components/ui/context-menu";
 import { cn } from "@/lib/utils";
+import { BrowserPanel } from "../browser";
 import { BackgroundTaskPane } from "./BackgroundTaskPane";
 import {
   DiffViewer,
@@ -110,6 +113,12 @@ export type WorkbenchPanelProps = {
   resolveBackgroundTask?: (taskId: string) => BackgroundTaskSummary | undefined;
   /** Renders the active subagent tab body (supplied by the app shell to avoid cross-feature imports). */
   renderSubagent?: (tab: SubagentTab) => ReactNode;
+  /** Optional browser REST/WS client built by the app shell with the host token. */
+  browserClient?: BrowserClient | null;
+  /** Display name of the project whose isolated Browser Space opens in a tab. */
+  browserProjectName?: string;
+  /** Isolated browser session the browser tab should focus on. */
+  focusBrowserSessionId?: string | null;
 };
 
 /** Commit-message generation progress of the active workspace scope. */
@@ -210,6 +219,13 @@ function TabLeadingIcon({
           className="size-3.5 shrink-0 text-muted-foreground"
         />
       );
+    case "browser":
+      return (
+        <Globe
+          aria-hidden="true"
+          className="size-3.5 shrink-0 text-muted-foreground"
+        />
+      );
   }
 }
 
@@ -252,6 +268,9 @@ export function WorkbenchPanel({
   resolveSubagentMeta,
   resolveBackgroundTask,
   renderSubagent,
+  browserClient,
+  browserProjectName,
+  focusBrowserSessionId,
 }: WorkbenchPanelProps) {
   const [view, setView] = useState<DiffViewSettings>(() =>
     readDiffView(client),
@@ -714,6 +733,29 @@ export function WorkbenchPanel({
         ) : (
           <p className="px-3 pt-2 text-xs text-muted-foreground">
             Attachment preview is unavailable here.
+          </p>
+        )
+      ) : null}
+
+      {activeTab.kind === "browser" ? (
+        client.hostId && client.store ? (
+          <BrowserPanel
+            key={activeTab.id}
+            client={{
+              hostId: client.hostId,
+              store: client.store,
+              baseUrl: client.baseUrl,
+              wsUrl: client.wsUrl,
+            }}
+            browserClient={browserClient}
+            projectId={activeTab.projectId ?? projectId ?? null}
+            projectName={browserProjectName}
+            threadId={activeTab.threadId ?? threadId ?? null}
+            focusSessionId={focusBrowserSessionId}
+          />
+        ) : (
+          <p className="px-3 pt-2 text-xs text-muted-foreground">
+            Browser panel needs a connected host.
           </p>
         )
       ) : null}

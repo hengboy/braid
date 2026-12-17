@@ -12,6 +12,7 @@ braid-core.workspace = true
 braid-git.workspace = true
 braid-protocol.workspace = true
 braid-pty.workspace = true
+braid-browser.workspace = true
 axum.workspace = true
 futures-util.workspace = true
 reqwest.workspace = true
@@ -24,6 +25,7 @@ tracing.workspace = true
 uuid.workspace = true
 
 [dev-dependencies]
+async-trait.workspace = true
 futures-util.workspace = true
 serde_json.workspace = true
 tempfile.workspace = true

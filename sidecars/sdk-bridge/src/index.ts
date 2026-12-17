@@ -1,17 +1,19 @@
 import { createInterface } from "node:readline";
 import type { Options } from "@anthropic-ai/claude-agent-sdk";
 import { query } from "@anthropic-ai/claude-agent-sdk";
-import { createSdkMcpServer } from "@anthropic-ai/claude-agent-sdk/core";
 import { createNdjsonBridge, SessionManager } from "./bridge";
 
 /**
  * Entry point: one long-lived process serving NDJSON over stdin/stdout for
  * every turn the host routes to the `claude_sdk` provider.
+ *
+ * Browser access is injected per turn through the host-provided environment
+ * overlay (`BRAID_HOST_URL` and `BRAID_BROWSER_TOKEN`); SessionManager forwards
+ * it to the host's Streamable HTTP `/mcp` or `braid mcp` stdio proxy instead
+ * of registering an empty in-process server.
  */
 const manager = new SessionManager({
   claudePath: process.env.BRAID_CLAUDE_PATH,
-  createMcpServer: () =>
-    createSdkMcpServer({ name: "braid", version: "0.1.0" }),
   // The manager builds a structural option object; the SDK owns the exact
   // declaration type, so the narrowing cast stays at this boundary.
   queryFn: ({ prompt, options }) =>

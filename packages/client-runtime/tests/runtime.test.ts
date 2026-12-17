@@ -5122,6 +5122,7 @@ function subagentRun(overrides: Partial<SubagentRun> = {}): SubagentRun {
     capabilities: subagentCapabilities(),
     item_count: 0,
     last_sequence: 0,
+    isolated_browser_only: false,
     ...overrides,
   };
 }

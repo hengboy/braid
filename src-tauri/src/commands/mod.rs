@@ -220,6 +220,41 @@ pub fn reveal_in_file_manager(
     )
 }
 
+/// Outer rectangle of the main workbench window in logical screen coordinates.
+#[derive(Clone, Copy, Debug, PartialEq, Serialize)]
+pub struct MainWindowBounds {
+    /// Horizontal screen coordinate of the window's left edge.
+    pub x: f64,
+    /// Vertical screen coordinate of the window's top edge.
+    pub y: f64,
+    /// Window width in logical pixels.
+    pub width: f64,
+    /// Window height in logical pixels.
+    pub height: f64,
+}
+
+/// Read the main window's outer rectangle without mutating or focusing it.
+///
+/// The managed browser window uses these bounds to dock beside the workbench on
+/// desktop hosts; browser tabs fall back to `null` in the web adapter.
+#[tauri::command]
+pub fn get_main_window_bounds(window: WebviewWindow) -> Result<MainWindowBounds, String> {
+    let position = window.outer_position().map_err(|error| error.to_string())?;
+    let size = window.outer_size().map_err(|error| error.to_string())?;
+    let scale = window.scale_factor().map_err(|error| error.to_string())?;
+    let factor = if scale.is_finite() && scale > 0.0 {
+        scale
+    } else {
+        1.0
+    };
+    Ok(MainWindowBounds {
+        x: f64::from(position.x) / factor,
+        y: f64::from(position.y) / factor,
+        width: f64::from(size.width) / factor,
+        height: f64::from(size.height) / factor,
+    })
+}
+
 /// Apply a window control action from the custom title bar or recovery shortcuts.
 #[tauri::command]
 pub fn window_control(window: WebviewWindow, action: String) -> Result<(), String> {
@@ -429,38 +464,13 @@ fn resolve_editor(editor: Option<&str>) -> Result<Option<ApprovedEditor>, String
 /// `data_dir`, which holds the host's own database, logs and credentials. The configured
 /// `worktrees_directory` is the one data-dir exception: it holds this host's own checkouts, which
 /// the workbench already browses, so opening or revealing a repository file there must work.
-fn canonical_editor_target(
+pub fn canonical_editor_target(
     path: &str,
     allowed_project_roots: &[PathBuf],
     data_dir: &Path,
     worktrees_directory: &Path,
 ) -> Result<PathBuf, String> {
-    if path.is_empty() {
-        return Err("path must not be empty".to_owned());
-    }
-    if path.trim() != path {
-        return Err("path must not start or end with whitespace".to_owned());
-    }
-    if path.chars().any(char::is_control) {
-        return Err("path must not contain control characters".to_owned());
-    }
-    if path.starts_with('-') {
-        return Err("path must not start with `-`".to_owned());
-    }
-    if has_url_scheme(path) {
-        return Err("path must be a filesystem path, not a URL".to_owned());
-    }
-
-    let requested = Path::new(path);
-    if !requested.is_absolute()
-        || requested
-            .components()
-            .any(|component| component == Component::ParentDir)
-    {
-        return Err("path must be an absolute path without `..`".to_owned());
-    }
-    let canonical = std::fs::canonicalize(requested)
-        .map_err(|error| format!("path `{path}` does not resolve: {error}"))?;
+    let canonical = canonicalize_plain_target(path)?;
 
     // The data directory wins over every allowed root: it can legitimately sit inside one. A
     // checkout under the configured worktrees directory is the single exception, because those
@@ -487,6 +497,62 @@ fn canonical_editor_target(
         .any(|root| canonical.starts_with(&root));
     if !inside_root {
         return Err("path is outside the allowed project roots".to_owned());
+    }
+    Ok(canonical)
+}
+
+/// Validate the plain-path syntax shared by editor and reveal targets, then canonicalize.
+fn canonicalize_plain_target(path: &str) -> Result<PathBuf, String> {
+    if path.is_empty() {
+        return Err("path must not be empty".to_owned());
+    }
+    if path.trim() != path {
+        return Err("path must not start or end with whitespace".to_owned());
+    }
+    if path.chars().any(char::is_control) {
+        return Err("path must not contain control characters".to_owned());
+    }
+    if path.starts_with('-') {
+        return Err("path must not start with `-`".to_owned());
+    }
+    if has_url_scheme(path) {
+        return Err("path must be a filesystem path, not a URL".to_owned());
+    }
+
+    let requested = Path::new(path);
+    if !requested.is_absolute()
+        || requested
+            .components()
+            .any(|component| component == Component::ParentDir)
+    {
+        return Err("path must be an absolute path without `..`".to_owned());
+    }
+    std::fs::canonicalize(requested)
+        .map_err(|error| format!("path `{path}` does not resolve: {error}"))
+}
+
+/// Allow reveal-only access to quarantined browser downloads under the data directory.
+///
+/// Only canonical paths inside `data_dir/browser-sandbox/<session>/downloads/` pass. Canonicalizing
+/// the requested path resolves symlinks first, so a link placed inside the sandbox cannot escape to
+/// another data-dir file; reveal never opens or executes the target itself.
+fn canonical_browser_download_target(path: &str, data_dir: &Path) -> Result<PathBuf, String> {
+    let canonical = canonicalize_plain_target(path)?;
+    let data_root = std::fs::canonicalize(data_dir)
+        .map_err(|error| format!("path `{path}` does not resolve: {error}"))?;
+    let sandbox_root = data_root.join("browser-sandbox");
+    let relative = canonical
+        .strip_prefix(&sandbox_root)
+        .map_err(|_| "path is outside the allowed project roots".to_owned())?;
+    let components: Vec<Component<'_>> = relative.components().collect();
+    let valid = components.len() >= 2
+        && matches!(components[0], Component::Normal(name) if !name.is_empty())
+        && matches!(components[1], Component::Normal(name) if name == "downloads");
+    if !valid {
+        return Err(
+            "path must be inside a browser sandbox downloads directory under the host data directory"
+                .to_owned(),
+        );
     }
     Ok(canonical)
 }
@@ -592,10 +658,9 @@ pub fn launch_editor(
 
 /// Build the shell-free command that reveals `path` in the platform file manager.
 ///
-/// The path is validated exactly like an editor target: a canonical, existing absolute path with no
-/// control characters, no leading `-`, no URL scheme, inside one of `allowed_project_roots` and
-/// outside `data_dir`, except inside the configured `worktrees_directory`. The single argument is
-/// the validated path, so the handler never runs through a shell and never receives an option.
+/// The path is validated like an editor target, plus the read-only exception for quarantined
+/// browser downloads under `data_dir/browser-sandbox/*/downloads/`. The single argument is the
+/// canonical validated path, so the handler never runs through a shell and never receives an option.
 pub fn reveal_in_file_manager_spec(
     path: &str,
     allowed_project_roots: &[PathBuf],
@@ -603,7 +668,10 @@ pub fn reveal_in_file_manager_spec(
     worktrees_directory: &Path,
 ) -> Result<(String, Vec<String>), String> {
     let canonical =
-        canonical_editor_target(path, allowed_project_roots, data_dir, worktrees_directory)?;
+        canonical_editor_target(path, allowed_project_roots, data_dir, worktrees_directory)
+            .or_else(|error| {
+                canonical_browser_download_target(path, data_dir).map_err(|_| error)
+            })?;
     let target = canonical.to_string_lossy().into_owned();
 
     #[cfg(target_os = "macos")]

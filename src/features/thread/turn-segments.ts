@@ -180,6 +180,7 @@ function fallbackSubagentFromItem(
     },
     item_count: 0,
     last_sequence: 0,
+    isolated_browser_only: false,
   };
 }
 

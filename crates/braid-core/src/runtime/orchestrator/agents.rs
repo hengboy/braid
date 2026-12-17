@@ -1003,6 +1003,9 @@ impl Actor {
                     item_count: 0,
                     last_sequence: 0,
                     changed_files: Vec::new(),
+                    browser_session_id: None,
+                    browser_run_id: None,
+                    isolated_browser_only: false,
                 };
                 Storage::insert_subagent_run_in_tx(&mut transaction, &run).await?;
                 run

@@ -4,6 +4,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use ts_rs::TS;
 
+use crate::browser::BrowserApproval;
 use crate::domain::{
     ActionApproval, ActionApprovalOutcome, Activity, Approval, ApprovalDecision,
     BackgroundTaskSummary, DeliveryIntent, DispatchMode, InteractionMode, PermissionMode,
@@ -824,6 +825,9 @@ pub struct GlobalSubscribeResult {
     pub pending_approvals: Vec<Approval>,
     pub pending_action_approvals: Vec<ActionApproval>,
     pub auth_required_threads: Vec<String>,
+    /// Pending browser approval requests across every browser session.
+    #[serde(default)]
+    pub pending_browser_approvals: Vec<BrowserApproval>,
 }
 
 /// The provider summaries returned by `provider_refresh`.

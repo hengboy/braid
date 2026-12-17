@@ -2825,7 +2825,10 @@ fn subagent_run_payload(status: &str) -> serde_json::Value {
             "session_fork": false
         },
         "item_count": 2,
-        "last_sequence": 2
+        "last_sequence": 2,
+        "browser_session_id": null,
+        "browser_run_id": null,
+        "isolated_browser_only": false
     })
 }
 

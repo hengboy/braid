@@ -8,6 +8,7 @@
 mod embedded_web;
 mod hooks;
 mod logging;
+mod mcp;
 mod secret_file;
 mod tools;
 
@@ -70,6 +71,8 @@ enum Command {
         #[command(subcommand)]
         action: hooks::HooksAction,
     },
+    /// Run a stdio MCP proxy forwarding to the host's `/mcp` endpoint.
+    Mcp,
 }
 
 /// Options of `braid serve`.
@@ -114,6 +117,7 @@ async fn main() -> Result<()> {
         Command::Auth { action } => run_auth(action, &data_dir).await,
         Command::Tools { action } => tools::run_tools(action, &data_dir).await,
         Command::Hooks { action } => hooks::run_hooks(action, &data_dir).await,
+        Command::Mcp => mcp::run_mcp(),
     };
     log_handle.flush();
     result

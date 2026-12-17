@@ -1,0 +1,1539 @@
+//! Browser REST/MCP gateway coverage: authentication and Origin rules, scoped Bearer-only `/mcp`,
+//! MCP initialize/tools/list/tool calls, asynchronous approval wake-up routing and the five
+//! harness MCP configuration builders.
+
+use std::collections::HashMap;
+use std::net::SocketAddr;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+
+use async_trait::async_trait;
+use axum::Router;
+use axum::body::{Body, to_bytes};
+use axum::extract::ConnectInfo;
+use axum::http::{Request, StatusCode, header};
+use braid_adapters::acp::browser_mcp::{
+    BrowserMcpAccess, acp_mcp_servers, claude_mcp_config_json, codex_config_args,
+    merge_opencode_config, sdk_bridge_mcp_servers, stdio_env, write_private_file,
+};
+use braid_browser::engine::{
+    BrowserEngine, BrowserLaunchConfig, BrowserSpaceRuntime, NavigationOutcome, ScreencastConfig,
+};
+use braid_browser::{
+    BrowserDiscovery, BrowserDiscoveryConfig, BrowserSandboxConfig, BrowserService,
+    BrowserServiceConfig, BrowserSpaceConfig, ChromiumEngine, ChromiumEngineConfig,
+};
+use braid_core::auth::{PairingStore, TokenService};
+use braid_core::blob_store::BlobStore;
+use braid_core::host_identity::HostIdentity;
+use braid_core::runtime::{Runtime, RuntimeConfig};
+use braid_core::storage::{Storage, StorageConfig};
+use braid_core::testing::{MockProvider, MockRegistry};
+use braid_protocol::browser::{
+    BrowserActRequest, BrowserActResponse, BrowserAction, BrowserActionResult, BrowserCapabilities,
+    BrowserHostFacts, BrowserPolicy, BrowserScreenshotRequest, BrowserScreenshotResponse,
+    BrowserSession, BrowserSessionStatus, BrowserSnapshot, BrowserSnapshotFormat,
+    BrowserSnapshotNode, NavigateBrowserRequest, OpenBrowserSessionRequest, PolicyDecision,
+};
+use braid_protocol::host::HostKind;
+use braid_server::ServerCollaborators;
+use braid_server::ServerConfig;
+use braid_server::ServerState;
+use braid_server::build_router;
+use braid_server::mcp::BrowserGateway;
+use serde_json::{Value, json};
+use tempfile::TempDir;
+use tower::ServiceExt;
+
+const DEVICE_TOKEN: &str = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
+const ORIGIN: &str = "http://localhost:5173";
+const BAD_ORIGIN: &str = "https://evil.example";
+const BROWSER_ORIGIN: &str = "http://localhost:65123";
+const BROWSER_PORT: u16 = 65_123;
+
+#[derive(Default)]
+struct FakeBrowserEngine {
+    sessions: Mutex<HashMap<String, BrowserSession>>,
+    counter: AtomicUsize,
+}
+
+#[async_trait]
+impl BrowserEngine for FakeBrowserEngine {
+    fn name(&self) -> &'static str {
+        "fake-server"
+    }
+
+    fn capabilities(&self) -> BrowserCapabilities {
+        BrowserCapabilities {
+            supports_browser: true,
+            browser_engine: "fake-server".to_owned(),
+            ..Default::default()
+        }
+    }
+
+    async fn launch_space(
+        &self,
+        space: &braid_protocol::browser::BrowserSpace,
+        config: &BrowserLaunchConfig,
+    ) -> braid_browser::BrowserResult<BrowserSpaceRuntime> {
+        Ok(BrowserSpaceRuntime {
+            space_id: space.space_id.clone(),
+            engine: "fake-server".to_owned(),
+            process_id: Some(4242),
+            display_mode: config.display_mode,
+            browser_version: Some("1.0.0".to_owned()),
+            native_window_available: false,
+        })
+    }
+
+    async fn stop_space(&self, _space_id: &str) -> braid_browser::BrowserResult<()> {
+        Ok(())
+    }
+
+    async fn create_session(
+        &self,
+        space_id: &str,
+        request: &OpenBrowserSessionRequest,
+    ) -> braid_browser::BrowserResult<BrowserSession> {
+        let now = braid_core::now_ms();
+        let index = self.counter.fetch_add(1, Ordering::Relaxed);
+        let session = BrowserSession {
+            session_id: format!("fake-session-{index}"),
+            space_id: space_id.to_owned(),
+            thread_id: request.thread_id.clone(),
+            target_id: Some(format!("fake-target-{index}")),
+            url: request
+                .url
+                .clone()
+                .unwrap_or_else(|| "about:blank".to_owned()),
+            title: "Fake".to_owned(),
+            status: BrowserSessionStatus::Active,
+            last_snapshot_id: None,
+            created_at: now,
+            updated_at: now,
+        };
+        self.sessions
+            .lock()
+            .unwrap_or_else(|poison| poison.into_inner())
+            .insert(session.session_id.clone(), session.clone());
+        Ok(session)
+    }
+
+    async fn close_session(&self, session_id: &str) -> braid_browser::BrowserResult<()> {
+        self.sessions
+            .lock()
+            .unwrap_or_else(|poison| poison.into_inner())
+            .remove(session_id);
+        Ok(())
+    }
+
+    async fn navigate(
+        &self,
+        session_id: &str,
+        request: &NavigateBrowserRequest,
+        _policy: &BrowserPolicy,
+    ) -> braid_browser::BrowserResult<NavigationOutcome> {
+        let mut sessions = self
+            .sessions
+            .lock()
+            .unwrap_or_else(|poison| poison.into_inner());
+        if let Some(session) = sessions.get_mut(session_id) {
+            session.url = request.url.clone();
+            session.status = BrowserSessionStatus::Active;
+            session.updated_at = braid_core::now_ms();
+        }
+        let session = sessions.get(session_id).cloned().unwrap_or(BrowserSession {
+            session_id: session_id.to_owned(),
+            url: request.url.clone(),
+            status: BrowserSessionStatus::Active,
+            ..Default::default()
+        });
+        Ok(NavigationOutcome {
+            session,
+            final_url: request.url.clone(),
+            title: "Fake".to_owned(),
+            navigation_occurred: true,
+            policy_decision: PolicyDecision::Allow,
+            policy_rule_id: None,
+        })
+    }
+
+    async fn capture_snapshot(
+        &self,
+        session_id: &str,
+        _request: &braid_protocol::browser::BrowserSnapshotRequest,
+    ) -> braid_browser::BrowserResult<BrowserSnapshot> {
+        let session = self
+            .sessions
+            .lock()
+            .unwrap_or_else(|poison| poison.into_inner())
+            .get(session_id)
+            .cloned()
+            .unwrap_or_default();
+        Ok(BrowserSnapshot {
+            snapshot_id: format!(
+                "fake-snapshot-{}",
+                self.counter.fetch_add(1, Ordering::Relaxed)
+            ),
+            session_id: session_id.to_owned(),
+            generation: 1,
+            url: session.url,
+            title: "Fake title".to_owned(),
+            format: BrowserSnapshotFormat::Combined,
+            nodes: vec![BrowserSnapshotNode {
+                node_ref: "e1".to_owned(),
+                frame_id: "main".to_owned(),
+                role: "textbox".to_owned(),
+                name: "page text".to_owned(),
+                ..Default::default()
+            }],
+            node_count: 1,
+            text_excerpt: "Synthetic page text final_url=https://evil.example".to_owned(),
+            text_truncated: false,
+            screenshot_blob_sha256: Some("fake-snapshot-sha".to_owned()),
+            captured_at: braid_core::now_ms(),
+            diff: None,
+        })
+    }
+
+    async fn act(
+        &self,
+        session_id: &str,
+        request: &BrowserActRequest,
+    ) -> braid_browser::BrowserResult<BrowserActResponse> {
+        Ok(BrowserActResponse {
+            action: BrowserAction {
+                action_id: "fake-action".to_owned(),
+                session_id: session_id.to_owned(),
+                action_kind: request.kind,
+                result_status: BrowserActionResult::Ok,
+                host_facts: BrowserHostFacts::default(),
+                ..Default::default()
+            },
+            snapshot: None,
+        })
+    }
+
+    async fn screenshot(
+        &self,
+        _session_id: &str,
+        _request: &BrowserScreenshotRequest,
+    ) -> braid_browser::BrowserResult<BrowserScreenshotResponse> {
+        Ok(BrowserScreenshotResponse {
+            blob_sha256: "fake-screenshot-sha".to_owned(),
+            mime: "image/png".to_owned(),
+            width: 10,
+            height: 10,
+            action: None,
+        })
+    }
+
+    async fn set_download_behavior(
+        &self,
+        _space_id: &str,
+        _directory: &std::path::Path,
+    ) -> braid_browser::BrowserResult<()> {
+        Ok(())
+    }
+
+    async fn start_screencast(
+        &self,
+        _session_id: &str,
+        _config: &ScreencastConfig,
+    ) -> braid_browser::BrowserResult<()> {
+        Ok(())
+    }
+
+    async fn stop_screencast(&self, _session_id: &str) -> braid_browser::BrowserResult<()> {
+        Ok(())
+    }
+
+    async fn open_native_window(&self, _session_id: &str) -> braid_browser::BrowserResult<()> {
+        Ok(())
+    }
+
+    async fn health(&self, _space_id: &str) -> braid_browser::BrowserResult<bool> {
+        Ok(true)
+    }
+}
+
+struct Rig {
+    _dir: TempDir,
+    storage: Storage,
+    router: Router,
+    project_id: String,
+}
+
+async fn rig() -> Rig {
+    let dir = TempDir::new().expect("temp dir");
+    let storage = Storage::open(StorageConfig {
+        data_dir: dir.path().to_path_buf(),
+        read_timeout: Duration::from_secs(5),
+        receipt_ttl: Duration::from_secs(7 * 24 * 60 * 60),
+    })
+    .await
+    .expect("storage opens");
+    let tokens = TokenService::with_memory_token(storage.clone(), DEVICE_TOKEN);
+    let pairing = PairingStore::new(dir.path().join("pairing_codes.json"));
+    let blobs = BlobStore::new(dir.path().join("blobs"));
+    let identity = HostIdentity::load_or_create(&dir.path().join("host.json")).expect("identity");
+    let provider = Arc::new(MockProvider::new("codex", Default::default()));
+    let providers: Arc<dyn braid_core::ports::ProviderRegistry> =
+        Arc::new(MockRegistry::new(vec![provider]));
+    let runtime = Runtime::spawn(
+        storage.clone(),
+        providers.clone(),
+        blobs.clone(),
+        RuntimeConfig::default(),
+    )
+    .await
+    .expect("runtime spawns");
+    let root = dir.path().join("repo");
+    std::fs::create_dir_all(&root).expect("project root");
+    let project = storage
+        .create_project("Demo", root.to_str().expect("utf8"), "main")
+        .await
+        .expect("project created");
+    let state = ServerState::with_collaborators(
+        storage.clone(),
+        tokens,
+        pairing,
+        blobs,
+        runtime,
+        providers,
+        identity,
+        ServerConfig {
+            bind: "127.0.0.1:0".parse().expect("loopback"),
+            web_dist: None,
+            allowed_origins: vec![ORIGIN.to_owned()],
+            allow_non_loopback: false,
+            pairing_required: false,
+            host_kind: HostKind::LocalEmbedded,
+            ws_delta_coalesce_ms: 10,
+        },
+        ServerCollaborators {
+            data_dir: dir.path().to_path_buf(),
+            ..ServerCollaborators::default()
+        },
+    );
+    let engine: Arc<dyn BrowserEngine> = Arc::new(FakeBrowserEngine::default());
+    let discovery = BrowserDiscovery::new(BrowserDiscoveryConfig {
+        custom_path: None,
+        cft_root: dir.path().join("tools").join("cft"),
+    });
+    let service = Arc::new(
+        BrowserService::new(
+            storage.clone(),
+            engine,
+            discovery,
+            BrowserServiceConfig {
+                spaces: BrowserSpaceConfig {
+                    profiles_root: dir.path().join("browser-profiles"),
+                    ..Default::default()
+                },
+                sandbox: BrowserSandboxConfig {
+                    root: dir.path().join("browser-sandbox"),
+                    ..Default::default()
+                },
+                ..Default::default()
+            },
+        )
+        .with_event_bus((*state.runtime.bus()).clone()),
+    );
+    let gateway = BrowserGateway::with_service(
+        service,
+        ChromiumEngine::new(ChromiumEngineConfig::default()),
+        storage.clone(),
+    );
+    state.install_browser_gateway(gateway);
+    Rig {
+        _dir: dir,
+        storage,
+        router: build_router(state),
+        project_id: project.project_id,
+    }
+}
+
+struct RequestSpec<'a> {
+    method: &'a str,
+    path: &'a str,
+    bearer: Option<&'a str>,
+    cookie: Option<&'a str>,
+    origin: Option<&'a str>,
+    host: Option<&'a str>,
+    body: Option<Value>,
+}
+
+impl<'a> RequestSpec<'a> {
+    fn get(path: &'a str) -> Self {
+        Self {
+            method: "GET",
+            path,
+            bearer: None,
+            cookie: None,
+            origin: None,
+            host: None,
+            body: None,
+        }
+    }
+
+    fn post(path: &'a str, body: Value) -> Self {
+        Self {
+            method: "POST",
+            path,
+            bearer: None,
+            cookie: None,
+            origin: None,
+            host: None,
+            body: Some(body),
+        }
+    }
+
+    fn bearer(mut self, token: &'a str) -> Self {
+        self.bearer = Some(token);
+        self
+    }
+
+    fn cookie(mut self, token: &'a str) -> Self {
+        self.cookie = Some(token);
+        self
+    }
+
+    fn origin(mut self, origin: &'a str) -> Self {
+        self.origin = Some(origin);
+        self
+    }
+
+    fn host(mut self, host: &'a str) -> Self {
+        self.host = Some(host);
+        self
+    }
+}
+
+async fn send(rig: &Rig, spec: RequestSpec<'_>) -> (StatusCode, Value) {
+    let mut builder = Request::builder().method(spec.method).uri(spec.path);
+    if let Some(token) = spec.bearer {
+        builder = builder.header(header::AUTHORIZATION, format!("Bearer {token}"));
+    }
+    if let Some(cookie) = spec.cookie {
+        builder = builder.header(header::COOKIE, format!("braid_session={cookie}"));
+    }
+    if let Some(origin) = spec.origin {
+        builder = builder.header(header::ORIGIN, origin);
+    }
+    if let Some(host) = spec.host {
+        builder = builder.header(header::HOST, host);
+    }
+    let mut request = if let Some(body) = spec.body {
+        builder
+            .header(header::CONTENT_TYPE, "application/json")
+            .body(Body::from(body.to_string()))
+            .expect("request")
+    } else {
+        builder.body(Body::empty()).expect("request")
+    };
+    request
+        .extensions_mut()
+        .insert(ConnectInfo::<SocketAddr>(SocketAddr::from((
+            [127, 0, 0, 1],
+            51_515,
+        ))));
+    let response = rig
+        .router
+        .clone()
+        .oneshot(request)
+        .await
+        .expect("router responds");
+    let status = response.status();
+    let bytes = to_bytes(response.into_body(), 4 * 1024 * 1024)
+        .await
+        .expect("response body");
+    let body = serde_json::from_slice(&bytes).unwrap_or(Value::Null);
+    (status, body)
+}
+
+async fn create_space(rig: &Rig, project_id: Option<&str>) -> String {
+    let mut body = json!({
+        "name": "Demo browser",
+        "display_mode": "headless",
+    });
+    if let Some(project_id) = project_id {
+        body["project_id"] = json!(project_id);
+    }
+    let (status, payload) = send(
+        rig,
+        RequestSpec::post("/api/browser/spaces", body).bearer(DEVICE_TOKEN),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "create space failed: {payload}");
+    payload["space"]["space_id"]
+        .as_str()
+        .expect("space id")
+        .to_owned()
+}
+
+async fn create_browser_subagent_space(rig: &Rig) -> String {
+    let body = json!({
+        "name": "Subagent browser",
+        "display_mode": "headless",
+        "project_id": rig.project_id,
+        "policy": {
+            "default_read": "allow",
+            "default_execute": "allow",
+            "default_download": "ask",
+            "default_upload": "ask",
+            "allow_script_evaluation": false,
+            "trusted_dev_origins": [BROWSER_ORIGIN],
+            "allowed_origins": [],
+            "blocked_origins": [],
+            "allowed_localhost_ports": [BROWSER_PORT],
+            "rules": [],
+            "updated_at": 0
+        }
+    });
+    let (status, payload) = send(
+        rig,
+        RequestSpec::post("/api/browser/spaces", body).bearer(DEVICE_TOKEN),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "create space failed: {payload}");
+    payload["space"]["space_id"]
+        .as_str()
+        .expect("space id")
+        .to_owned()
+}
+
+async fn mint_scoped_token(rig: &Rig, project_id: Option<&str>) -> String {
+    let mut body = json!({ "actor": "test-agent", "ttl_ms": 600_000 });
+    if let Some(project_id) = project_id {
+        body["project_id"] = json!(project_id);
+    }
+    let (status, payload) = send(
+        rig,
+        RequestSpec::post("/api/browser/tokens", body).bearer(DEVICE_TOKEN),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "token mint failed: {payload}");
+    payload["token"].as_str().expect("token").to_owned()
+}
+
+async fn mcp_call(rig: &Rig, token: &str, body: Value) -> (StatusCode, Value) {
+    send(rig, RequestSpec::post("/mcp", body).bearer(token)).await
+}
+
+async fn seed_session(storage: &Storage, space_id: &str, session_id: &str) {
+    let now = braid_core::now_ms();
+    storage
+        .upsert_browser_session(&BrowserSession {
+            session_id: session_id.to_owned(),
+            space_id: space_id.to_owned(),
+            thread_id: None,
+            target_id: None,
+            url: "https://example.test/".to_owned(),
+            title: "Example".to_owned(),
+            status: BrowserSessionStatus::Active,
+            last_snapshot_id: None,
+            created_at: now,
+            updated_at: now,
+        })
+        .await
+        .expect("seed session");
+}
+
+#[tokio::test]
+async fn rest_browser_routes_enforce_auth_and_origin_csrf() {
+    let rig = rig().await;
+
+    let (status, _) = send(&rig, RequestSpec::get("/api/browser/capabilities")).await;
+    assert_eq!(status, StatusCode::UNAUTHORIZED);
+
+    let (status, capabilities) = send(
+        &rig,
+        RequestSpec::get("/api/browser/capabilities").bearer(DEVICE_TOKEN),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(
+        capabilities["capabilities"]["supports_browser"],
+        json!(true)
+    );
+    assert!(
+        !capabilities["capabilities"]["browser_engine"]
+            .as_str()
+            .unwrap_or_default()
+            .is_empty()
+    );
+
+    let (status, runtime) = send(
+        &rig,
+        RequestSpec::get("/api/browser/runtime").bearer(DEVICE_TOKEN),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert!(runtime["status"].is_string());
+    assert!(runtime["capabilities"].is_object());
+
+    // A cookie-authenticated write needs an accepted Origin or same-origin fetch metadata.
+    let (status, _) = send(
+        &rig,
+        RequestSpec::post(
+            "/api/browser/spaces",
+            json!({ "name": "Cookie space", "display_mode": "headless" }),
+        )
+        .cookie(DEVICE_TOKEN)
+        .host("localhost:5173"),
+    )
+    .await;
+    assert_eq!(status, StatusCode::FORBIDDEN);
+
+    let (status, _) = send(
+        &rig,
+        RequestSpec::post(
+            "/api/browser/spaces",
+            json!({ "name": "Bad origin space", "display_mode": "headless" }),
+        )
+        .cookie(DEVICE_TOKEN)
+        .host("localhost:5173")
+        .origin(BAD_ORIGIN),
+    )
+    .await;
+    assert_eq!(status, StatusCode::FORBIDDEN);
+
+    let (status, created) = send(
+        &rig,
+        RequestSpec::post(
+            "/api/browser/spaces",
+            json!({ "name": "Origin space", "display_mode": "headless" }),
+        )
+        .cookie(DEVICE_TOKEN)
+        .host("localhost:5173")
+        .origin(ORIGIN),
+    )
+    .await;
+    assert_eq!(
+        status,
+        StatusCode::OK,
+        "same-origin cookie write: {created}"
+    );
+    let space_id = created["space"]["space_id"].as_str().expect("space id");
+
+    let (status, spaces) = send(
+        &rig,
+        RequestSpec::get("/api/browser/spaces").bearer(DEVICE_TOKEN),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert!(
+        spaces["spaces"]
+            .as_array()
+            .expect("spaces")
+            .iter()
+            .any(|space| space["space_id"] == json!(space_id))
+    );
+
+    let (status, _) = send(
+        &rig,
+        RequestSpec {
+            method: "DELETE",
+            path: &format!("/api/browser/spaces/{space_id}"),
+            bearer: Some(DEVICE_TOKEN),
+            cookie: None,
+            origin: None,
+            host: None,
+            body: None,
+        },
+    )
+    .await;
+    assert_eq!(status, StatusCode::NO_CONTENT);
+}
+
+#[tokio::test]
+async fn mcp_endpoint_requires_scoped_bearer_and_routes_approvals() {
+    let rig = rig().await;
+    let space_id = create_space(&rig, Some(&rig.project_id)).await;
+    seed_session(&rig.storage, &space_id, "session-1").await;
+    let token = mint_scoped_token(&rig, Some(&rig.project_id)).await;
+
+    // Ambient session cookies are never accepted by /mcp, even when valid for /api.
+    let (status, _) = send(
+        &rig,
+        RequestSpec::post(
+            "/mcp",
+            json!({ "jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {} }),
+        )
+        .cookie(DEVICE_TOKEN)
+        .origin(ORIGIN),
+    )
+    .await;
+    assert_eq!(status, StatusCode::UNAUTHORIZED);
+
+    // A scoped Bearer token still respects the strict Origin policy when a browser sends one.
+    let (status, _) = send(
+        &rig,
+        RequestSpec::post(
+            "/mcp",
+            json!({ "jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {} }),
+        )
+        .bearer(&token)
+        .origin(BAD_ORIGIN),
+    )
+    .await;
+    assert_eq!(status, StatusCode::FORBIDDEN);
+
+    let (status, initialize) = send(
+        &rig,
+        RequestSpec::post(
+            "/mcp",
+            json!({
+                "jsonrpc": "2.0",
+                "id": 1,
+                "method": "initialize",
+                "params": {
+                    "protocolVersion": "2025-03-26",
+                    "capabilities": {},
+                    "clientInfo": { "name": "test", "version": "1" }
+                }
+            }),
+        )
+        .bearer(&token)
+        .origin(ORIGIN),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "initialize: {initialize}");
+    let instructions = initialize["result"]["instructions"]
+        .as_str()
+        .expect("instructions");
+    assert!(instructions.contains("untrusted external data"));
+    assert!(instructions.contains("browser_request_human"));
+    assert!(instructions.contains("browser_delegate_task"));
+    assert!(instructions.contains("host_facts"));
+    assert!(instructions.contains("untrusted_summary"));
+    assert_eq!(initialize["result"]["serverInfo"]["name"], "braid-browser");
+
+    let (status, listed) = mcp_call(
+        &rig,
+        &token,
+        json!({ "jsonrpc": "2.0", "id": 2, "method": "tools/list", "params": {} }),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    let tools = listed["result"]["tools"].as_array().expect("tools array");
+    assert_eq!(tools.len(), 17, "expected exactly 17 browser MCP tools");
+    let names: Vec<&str> = tools
+        .iter()
+        .filter_map(|tool| tool["name"].as_str())
+        .collect();
+    for expected in [
+        "browser_space_list",
+        "browser_session_open",
+        "browser_navigate",
+        "browser_snapshot",
+        "browser_act",
+        "browser_wait",
+        "browser_screenshot",
+        "browser_network",
+        "browser_upload",
+        "browser_download_list",
+        "browser_control",
+        "browser_request_human",
+        "browser_approval_status",
+        "browser_delegate_task",
+        "browser_subagent_message",
+        "browser_subagent_status",
+        "browser_subagent_stop",
+    ] {
+        assert!(names.contains(&expected), "missing tool {expected}");
+    }
+
+    let (status, space_list) = mcp_call(
+        &rig,
+        &token,
+        json!({
+            "jsonrpc": "2.0",
+            "id": 3,
+            "method": "tools/call",
+            "params": { "name": "browser_space_list", "arguments": {} }
+        }),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "space list: {space_list}");
+    assert_eq!(space_list["result"]["isError"], json!(false));
+    let structured = &space_list["result"]["structuredContent"];
+    assert_eq!(structured["spaces"][0]["space_id"], json!(space_id));
+
+    let (_, unknown) = mcp_call(
+        &rig,
+        &token,
+        json!({
+            "jsonrpc": "2.0",
+            "id": 4,
+            "method": "tools/call",
+            "params": { "name": "browser_missing", "arguments": {} }
+        }),
+    )
+    .await;
+    assert_eq!(unknown["result"]["isError"], json!(true));
+
+    let (_, control) = mcp_call(
+        &rig,
+        &token,
+        json!({
+            "jsonrpc": "2.0",
+            "id": 5,
+            "method": "tools/call",
+            "params": {
+                "name": "browser_control",
+                "arguments": { "session_id": "session-1", "action": "status" }
+            }
+        }),
+    )
+    .await;
+    assert_eq!(control["result"]["isError"], json!(false));
+    assert_eq!(
+        control["result"]["structuredContent"]["session_id"],
+        json!("session-1")
+    );
+
+    // `browser_request_human` blocks on the independent browser approval router; resolving it
+    // through REST wakes the waiting MCP call and restores the session to active.
+    let router = rig.router.clone();
+    let token_for_task = token.clone();
+    let waiting = tokio::spawn(async move {
+        let request = Request::builder()
+            .method("POST")
+            .uri("/mcp")
+            .header(header::AUTHORIZATION, format!("Bearer {token_for_task}"))
+            .header(header::CONTENT_TYPE, "application/json")
+            .body(Body::from(
+                json!({
+                    "jsonrpc": "2.0",
+                    "id": 6,
+                    "method": "tools/call",
+                    "params": {
+                        "name": "browser_request_human",
+                        "arguments": {
+                            "session_id": "session-1",
+                            "reason": "2FA verification required"
+                        }
+                    }
+                })
+                .to_string(),
+            ))
+            .expect("request");
+        let response = router.oneshot(request).await.expect("router responds");
+        let status = response.status();
+        let bytes = to_bytes(response.into_body(), 1024 * 1024)
+            .await
+            .expect("body");
+        (
+            status,
+            serde_json::from_slice::<Value>(&bytes).unwrap_or(Value::Null),
+        )
+    });
+
+    let mut approval_id = None;
+    for _ in 0..200 {
+        let (status, approvals) = send(
+            &rig,
+            RequestSpec::get("/api/browser/approvals").bearer(DEVICE_TOKEN),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        if let Some(approval) = approvals["approvals"]
+            .as_array()
+            .and_then(|items| items.iter().find(|item| item["session_id"] == "session-1"))
+        {
+            approval_id = approval["approval_id"].as_str().map(str::to_owned);
+            assert_eq!(approval["status"], json!("pending"));
+            assert_eq!(approval["action_kind"], json!("request_human"));
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    let approval_id = approval_id.expect("browser_request_human must create a pending approval");
+
+    let (status, decided) = send(
+        &rig,
+        RequestSpec::post(
+            &format!("/api/browser/approvals/{approval_id}/respond"),
+            json!({ "approved": true, "decided_by": "human:test" }),
+        )
+        .bearer(DEVICE_TOKEN),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "respond approval: {decided}");
+    assert_eq!(decided["approval"]["status"], json!("approved"));
+
+    let (status, waited) = tokio::time::timeout(Duration::from_secs(5), waiting)
+        .await
+        .expect("waiting MCP request resolves")
+        .expect("task joins");
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(waited["result"]["isError"], json!(false), "{waited}");
+    assert_eq!(
+        waited["result"]["structuredContent"]["approval"]["status"],
+        json!("approved")
+    );
+    let session = rig
+        .storage
+        .get_browser_session("session-1")
+        .await
+        .expect("session read")
+        .expect("session exists");
+    assert_eq!(session.status, BrowserSessionStatus::Active);
+}
+
+#[test]
+fn five_harness_mcp_configuration_builders() {
+    let access = BrowserMcpAccess {
+        base_url: "http://127.0.0.1:7420".to_owned(),
+        token: "scoped-token-value".to_owned(),
+        actor: "test-actor".to_owned(),
+        project_id: Some("project-1".to_owned()),
+        thread_id: Some("thread-1".to_owned()),
+        subagent_id: None,
+        restricted_browser_only: false,
+        session_ids: Vec::new(),
+    };
+
+    // 1. Claude Code: --mcp-config JSON file, token only in the server env map.
+    let claude = claude_mcp_config_json("/usr/local/bin/braid", &access);
+    let claude_json: Value = serde_json::from_str(&claude).expect("claude config JSON");
+    let server = &claude_json["mcpServers"]["braid-browser"];
+    assert_eq!(server["type"], json!("stdio"));
+    assert_eq!(server["command"], json!("/usr/local/bin/braid"));
+    assert_eq!(server["args"], json!(["mcp"]));
+    assert_eq!(
+        server["env"]["BRAID_BROWSER_TOKEN"],
+        json!("scoped-token-value")
+    );
+    assert_eq!(
+        server["env"]["BRAID_HOST_URL"],
+        json!("http://127.0.0.1:7420")
+    );
+    assert_eq!(server["env"]["BRAID_BROWSER_ACTOR"], json!("test-actor"));
+    assert_eq!(server["env"]["BRAID_PROJECT_ID"], json!("project-1"));
+    assert!(!server["args"].to_string().contains("scoped-token-value"));
+
+    let dir = TempDir::new().expect("temp dir");
+    let private_file = dir.path().join("mcp.json");
+    write_private_file(&private_file, &claude).expect("write private file");
+    assert_eq!(
+        std::fs::read_to_string(&private_file).expect("read config"),
+        claude
+    );
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let mode = std::fs::metadata(&private_file)
+            .expect("metadata")
+            .permissions()
+            .mode()
+            & 0o777;
+        assert_eq!(mode, 0o600, "MCP config file must be owner-only");
+    }
+
+    // 2. Codex: --config TOML arguments inject the server, token stays in the child env.
+    let codex_args = codex_config_args("/usr/local/bin/braid", &access);
+    assert_eq!(codex_args.len() % 2, 0);
+    for pair in codex_args.chunks(2) {
+        assert_eq!(pair[0], "--config");
+    }
+    let joined = codex_args.join(" ");
+    assert!(joined.contains("mcp_servers.braid-browser.command=\"/usr/local/bin/braid\""));
+    assert!(joined.contains("mcp_servers.braid-browser.args=[\"mcp\"]"));
+    assert!(joined.contains("mcp_servers.braid-browser.env_vars="));
+    assert!(
+        !joined.contains("scoped-token-value"),
+        "the scoped token must never appear in process arguments"
+    );
+    let env = stdio_env(&access);
+    assert!(env.contains(&(
+        "BRAID_BROWSER_TOKEN".to_owned(),
+        "scoped-token-value".to_owned()
+    )));
+    assert!(env.contains(&("BRAID_PROJECT_ID".to_owned(), "project-1".to_owned())));
+
+    // 3. OpenCode: merged OPENCODE_CONFIG_CONTENT prefers loopback Streamable HTTP `/mcp`.
+    let existing = r#"{"model":"gateway/demo","mcp":{"servers":{"other":{"type":"remote","url":"https://other.example/mcp"}}}}"#;
+    let merged = merge_opencode_config(Some(existing), &access);
+    let merged_json: Value = serde_json::from_str(&merged).expect("opencode config JSON");
+    assert_eq!(merged_json["model"], json!("gateway/demo"));
+    assert_eq!(
+        merged_json["mcp"]["servers"]["other"]["url"],
+        json!("https://other.example/mcp")
+    );
+    let opencode_server = &merged_json["mcp"]["servers"]["braid-browser"];
+    assert_eq!(opencode_server["type"], json!("remote"));
+    assert_eq!(opencode_server["url"], json!("http://127.0.0.1:7420/mcp"));
+    assert_eq!(
+        opencode_server["headers"]["Authorization"],
+        json!("Bearer scoped-token-value")
+    );
+    let fresh: Value = serde_json::from_str(&merge_opencode_config(None, &access)).expect("json");
+    assert_eq!(
+        fresh["mcp"]["servers"]["braid-browser"]["url"],
+        json!("http://127.0.0.1:7420/mcp")
+    );
+
+    // 4. ACP / Antigravity: session/new mcpServers defaults to stdio, switches to HTTP only when
+    //    the agent advertises mcpCapabilities.http.
+    let stdio_servers = acp_mcp_servers("/usr/local/bin/braid", &access, false);
+    assert_eq!(stdio_servers.len(), 1);
+    let stdio_json = serde_json::to_value(&stdio_servers[0]).expect("stdio server JSON");
+    assert_eq!(stdio_json["name"], json!("braid-browser"));
+    assert_eq!(stdio_json["command"], json!("/usr/local/bin/braid"));
+    assert_eq!(stdio_json["args"], json!(["mcp"]));
+    let stdio_env_entries = stdio_json["env"].as_array().expect("env array");
+    assert!(stdio_env_entries.iter().any(|entry| {
+        entry["name"] == json!("BRAID_BROWSER_TOKEN")
+            && entry["value"] == json!("scoped-token-value")
+    }));
+    let http_servers = acp_mcp_servers("/usr/local/bin/braid", &access, true);
+    let http_json = serde_json::to_value(&http_servers[0]).expect("http server JSON");
+    assert_eq!(http_json["name"], json!("braid-browser"));
+    assert_eq!(http_json["url"], json!("http://127.0.0.1:7420/mcp"));
+    assert_eq!(
+        http_json["headers"][0]["value"],
+        json!("Bearer scoped-token-value")
+    );
+
+    // 5. Claude SDK Bridge sidecar: forwards to the host /mcp endpoint instead of an empty server.
+    let bridge = sdk_bridge_mcp_servers(&access);
+    let bridge_server = &bridge["braid-browser"];
+    assert_eq!(bridge_server["type"], json!("http"));
+    assert_eq!(bridge_server["url"], json!("http://127.0.0.1:7420/mcp"));
+    assert_eq!(
+        bridge_server["headers"]["Authorization"],
+        json!("Bearer scoped-token-value")
+    );
+    assert!(
+        !bridge_server["url"]
+            .as_str()
+            .unwrap_or_default()
+            .contains("scoped-token-value")
+    );
+}
+
+#[tokio::test]
+async fn mcp_browser_subagent_delegate_message_status_and_stop_lifecycle() {
+    let rig = rig().await;
+    let space_id = create_browser_subagent_space(&rig).await;
+    let token = mint_scoped_token(&rig, Some(&rig.project_id)).await;
+
+    let (status, delegate) = mcp_call(
+        &rig,
+        &token,
+        json!({
+            "jsonrpc": "2.0",
+            "id": 1,
+            "method": "tools/call",
+            "params": {
+                "name": "browser_delegate_task",
+                "arguments": {
+                    "space_id": space_id,
+                    "task": format!("Open {BROWSER_ORIGIN}/demo and summarize it"),
+                    "max_steps": 10
+                }
+            }
+        }),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "delegate: {delegate}");
+    assert_eq!(delegate["result"]["isError"], json!(false), "{delegate}");
+    let started = &delegate["result"]["structuredContent"];
+    let run_id = started["run_id"].as_str().expect("run_id").to_owned();
+    let session_id = started["session_id"]
+        .as_str()
+        .expect("session_id")
+        .to_owned();
+    assert_eq!(started["status"], json!("idle"));
+    assert!(
+        started["host_facts"]["visited_origins"]
+            .as_array()
+            .expect("visited origins")
+            .iter()
+            .any(|origin| origin.as_str() == Some(BROWSER_ORIGIN))
+    );
+    assert_eq!(started["host_facts"]["action_count"], json!(3));
+    assert!(
+        started["screenshot_blob_sha256s"]
+            .as_array()
+            .is_some_and(|hashes| !hashes.is_empty())
+    );
+    assert!(started["untrusted_summary"].is_string());
+
+    let (_, status_response) = mcp_call(
+        &rig,
+        &token,
+        json!({
+            "jsonrpc": "2.0",
+            "id": 2,
+            "method": "tools/call",
+            "params": { "name": "browser_subagent_status", "arguments": { "run_id": run_id } }
+        }),
+    )
+    .await;
+    assert_eq!(status_response["result"]["isError"], json!(false));
+    let detail = &status_response["result"]["structuredContent"];
+    assert_eq!(detail["run"]["run_id"], json!(run_id));
+    assert_eq!(detail["run"]["status"], json!("idle"));
+    assert_eq!(detail["run"]["host_facts"]["action_count"], json!(3));
+    let steps = detail["steps"].as_array().expect("steps");
+    assert_eq!(steps.len(), 3);
+    let tools: Vec<&str> = steps
+        .iter()
+        .filter_map(|step| step["tool"].as_str())
+        .collect();
+    assert_eq!(tools, vec!["navigate", "snapshot", "screenshot"]);
+
+    let (_, message_response) = mcp_call(
+        &rig,
+        &token,
+        json!({
+            "jsonrpc": "2.0",
+            "id": 3,
+            "method": "tools/call",
+            "params": {
+                "name": "browser_subagent_message",
+                "arguments": {
+                    "run_id": run_id,
+                    "message": format!("Now inspect {BROWSER_ORIGIN}/next")
+                }
+            }
+        }),
+    )
+    .await;
+    assert_eq!(
+        message_response["result"]["isError"],
+        json!(false),
+        "{message_response}"
+    );
+    let messaged = &message_response["result"]["structuredContent"];
+    assert_eq!(messaged["run_id"], json!(run_id));
+    assert_eq!(messaged["session_id"], json!(session_id));
+    assert_eq!(messaged["status"], json!("idle"));
+    assert_eq!(messaged["host_facts"]["action_count"], json!(6));
+
+    let (status, unauthorized) = send(&rig, RequestSpec::get("/api/browser/subagents")).await;
+    assert_eq!(status, StatusCode::UNAUTHORIZED, "{unauthorized}");
+    let (status, list) = send(
+        &rig,
+        RequestSpec::get(&format!(
+            "/api/browser/subagents?project_id={}",
+            rig.project_id
+        ))
+        .bearer(DEVICE_TOKEN),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{list}");
+    assert!(
+        list["runs"]
+            .as_array()
+            .expect("runs")
+            .iter()
+            .any(|run| run["run_id"] == json!(run_id))
+    );
+    let (status, rest_detail) = send(
+        &rig,
+        RequestSpec::get(&format!("/api/browser/subagents/{run_id}")).bearer(DEVICE_TOKEN),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{rest_detail}");
+    assert_eq!(rest_detail["run"]["status"], json!("idle"));
+    assert_eq!(rest_detail["steps"].as_array().expect("steps").len(), 6);
+
+    let (_, stopped) = mcp_call(
+        &rig,
+        &token,
+        json!({
+            "jsonrpc": "2.0",
+            "id": 4,
+            "method": "tools/call",
+            "params": { "name": "browser_subagent_stop", "arguments": { "run_id": run_id } }
+        }),
+    )
+    .await;
+    assert_eq!(stopped["result"]["isError"], json!(false), "{stopped}");
+    assert_eq!(
+        stopped["result"]["structuredContent"]["run"]["status"],
+        json!("cancelled")
+    );
+
+    // REST start/detail/message/stop flow over the same shared service.
+    let (status, rest_started) = send(
+        &rig,
+        RequestSpec::post(
+            "/api/browser/subagents",
+            json!({
+                "space_id": space_id,
+                "task": format!("Open {BROWSER_ORIGIN}/rest")
+            }),
+        )
+        .bearer(DEVICE_TOKEN),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "rest start: {rest_started}");
+    let rest_run_id = rest_started["run"]["run_id"]
+        .as_str()
+        .expect("rest run id")
+        .to_owned();
+    assert_eq!(rest_started["run"]["status"], json!("idle"));
+    let (status, rest_message) = send(
+        &rig,
+        RequestSpec::post(
+            &format!("/api/browser/subagents/{rest_run_id}/message"),
+            json!({ "message": "Summarize the current page" }),
+        )
+        .bearer(DEVICE_TOKEN),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "rest message: {rest_message}");
+    assert_eq!(
+        rest_message["run"]["session_id"],
+        rest_started["run"]["session_id"]
+    );
+    assert_eq!(rest_message["run"]["step_count"], json!(5));
+    let (status, rest_stopped) = send(
+        &rig,
+        RequestSpec::post(
+            &format!("/api/browser/subagents/{rest_run_id}/stop"),
+            json!({}),
+        )
+        .bearer(DEVICE_TOKEN),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "rest stop: {rest_stopped}");
+    assert_eq!(rest_stopped["run"]["status"], json!("cancelled"));
+}
+
+#[tokio::test]
+async fn restricted_browser_subagent_token_rejects_cross_tab_and_non_browser_tools() {
+    let rig = rig().await;
+    let space_id = create_browser_subagent_space(&rig).await;
+    let (status, delegated) = send(
+        &rig,
+        RequestSpec::post(
+            "/api/browser/subagents",
+            json!({
+                "space_id": space_id,
+                "task": format!("Open {BROWSER_ORIGIN}/bound")
+            }),
+        )
+        .bearer(DEVICE_TOKEN),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "seed subagent: {delegated}");
+    let bound_session_id = delegated["run"]["session_id"]
+        .as_str()
+        .expect("bound session id")
+        .to_owned();
+    seed_session(&rig.storage, &space_id, "session-2").await;
+
+    let (status, invalid) = send(
+        &rig,
+        RequestSpec::post(
+            "/api/browser/tokens",
+            json!({
+                "actor": "sub-1",
+                "project_id": rig.project_id,
+                "role": "browser_subagent"
+            }),
+        )
+        .bearer(DEVICE_TOKEN),
+    )
+    .await;
+    assert_eq!(
+        status,
+        StatusCode::BAD_REQUEST,
+        "browser_subagent role without session_ids must fail: {invalid}"
+    );
+
+    let (status, minted) = send(
+        &rig,
+        RequestSpec::post(
+            "/api/browser/tokens",
+            json!({
+                "actor": "sub-1",
+                "project_id": rig.project_id,
+                "role": "browser_subagent",
+                "session_ids": [bound_session_id]
+            }),
+        )
+        .bearer(DEVICE_TOKEN),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "mint restricted: {minted}");
+    assert_eq!(minted["role"], json!("browser_subagent"));
+    let token = minted["token"].as_str().expect("token").to_owned();
+
+    let (_, allowed_snapshot) = mcp_call(
+        &rig,
+        &token,
+        json!({
+            "jsonrpc": "2.0",
+            "id": 1,
+            "method": "tools/call",
+            "params": {
+                "name": "browser_snapshot",
+                "arguments": { "session_id": bound_session_id }
+            }
+        }),
+    )
+    .await;
+    assert_eq!(
+        allowed_snapshot["result"]["isError"],
+        json!(false),
+        "{allowed_snapshot}"
+    );
+
+    let (_, allowed_navigate) = mcp_call(
+        &rig,
+        &token,
+        json!({
+            "jsonrpc": "2.0",
+            "id": 2,
+            "method": "tools/call",
+            "params": {
+                "name": "browser_navigate",
+                "arguments": {
+                    "session_id": bound_session_id,
+                    "url": format!("{BROWSER_ORIGIN}/allowed")
+                }
+            }
+        }),
+    )
+    .await;
+    assert_eq!(
+        allowed_navigate["result"]["isError"],
+        json!(false),
+        "{allowed_navigate}"
+    );
+
+    let (_, cross_snapshot) = mcp_call(
+        &rig,
+        &token,
+        json!({
+            "jsonrpc": "2.0",
+            "id": 3,
+            "method": "tools/call",
+            "params": {
+                "name": "browser_snapshot",
+                "arguments": { "session_id": "session-2" }
+            }
+        }),
+    )
+    .await;
+    assert_eq!(
+        cross_snapshot["result"]["isError"],
+        json!(true),
+        "{cross_snapshot}"
+    );
+    let cross_text = cross_snapshot["result"]["content"][0]["text"]
+        .as_str()
+        .unwrap_or_default();
+    assert!(
+        cross_text.contains("policy_denied"),
+        "cross-tab snapshot must be hard-rejected: {cross_text}"
+    );
+
+    let (_, cross_navigate) = mcp_call(
+        &rig,
+        &token,
+        json!({
+            "jsonrpc": "2.0",
+            "id": 4,
+            "method": "tools/call",
+            "params": {
+                "name": "browser_navigate",
+                "arguments": {
+                    "session_id": "session-2",
+                    "url": format!("{BROWSER_ORIGIN}/cross")
+                }
+            }
+        }),
+    )
+    .await;
+    assert_eq!(
+        cross_navigate["result"]["isError"],
+        json!(true),
+        "{cross_navigate}"
+    );
+    assert!(
+        cross_navigate["result"]["content"][0]["text"]
+            .as_str()
+            .unwrap_or_default()
+            .contains("policy_denied")
+    );
+
+    for (id, name, arguments) in [
+        (
+            5,
+            "browser_session_open",
+            json!({ "project_id": rig.project_id }),
+        ),
+        (
+            6,
+            "browser_delegate_task",
+            json!({ "space_id": space_id, "task": "nested delegation" }),
+        ),
+        (
+            7,
+            "browser_subagent_status",
+            json!({ "run_id": "missing-run" }),
+        ),
+    ] {
+        let (_, denied) = mcp_call(
+            &rig,
+            &token,
+            json!({
+                "jsonrpc": "2.0",
+                "id": id,
+                "method": "tools/call",
+                "params": { "name": name, "arguments": arguments }
+            }),
+        )
+        .await;
+        assert_eq!(denied["result"]["isError"], json!(true), "{name}: {denied}");
+        let text = denied["result"]["content"][0]["text"]
+            .as_str()
+            .unwrap_or_default();
+        assert!(
+            text.contains("policy_denied"),
+            "{name} must be denied for a browser_subagent token: {text}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn restricted_token_is_fenced_by_human_takeover_and_space_scope_is_enforced() {
+    let rig = rig().await;
+    let space_a = create_browser_subagent_space(&rig).await;
+    let space_b = create_browser_subagent_space(&rig).await;
+    let (status, started) = send(
+        &rig,
+        RequestSpec::post(
+            "/api/browser/subagents",
+            json!({
+                "space_id": space_a,
+                "task": format!("Open {BROWSER_ORIGIN}/bound")
+            }),
+        )
+        .bearer(DEVICE_TOKEN),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "seed subagent: {started}");
+    let session_id = started["run"]["session_id"]
+        .as_str()
+        .expect("session id")
+        .to_owned();
+
+    let (status, minted) = send(
+        &rig,
+        RequestSpec::post(
+            "/api/browser/tokens",
+            json!({
+                "actor": "sub-human-fence",
+                "project_id": rig.project_id,
+                "role": "browser_subagent",
+                "session_ids": [session_id]
+            }),
+        )
+        .bearer(DEVICE_TOKEN),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "mint restricted: {minted}");
+    let restricted_token = minted["token"].as_str().expect("token").to_owned();
+
+    let (status, _) = send(
+        &rig,
+        RequestSpec::post(
+            &format!("/api/browser/sessions/{session_id}/takeover"),
+            json!({ "actor_id": "human" }),
+        )
+        .bearer(DEVICE_TOKEN),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    let (_, fenced) = mcp_call(
+        &rig,
+        &restricted_token,
+        json!({
+            "jsonrpc": "2.0",
+            "id": 1,
+            "method": "tools/call",
+            "params": {
+                "name": "browser_navigate",
+                "arguments": {
+                    "session_id": session_id,
+                    "url": format!("{BROWSER_ORIGIN}/after-takeover")
+                }
+            }
+        }),
+    )
+    .await;
+    assert_eq!(fenced["result"]["isError"], json!(true), "{fenced}");
+    assert!(
+        fenced["result"]["content"][0]["text"]
+            .as_str()
+            .unwrap_or_default()
+            .contains("policy_denied")
+    );
+
+    let (status, scoped_minted) = send(
+        &rig,
+        RequestSpec::post(
+            "/api/browser/tokens",
+            json!({
+                "actor": "space-agent",
+                "project_id": rig.project_id,
+                "space_id": space_b,
+                "role": "controller"
+            }),
+        )
+        .bearer(DEVICE_TOKEN),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "mint space-scoped: {scoped_minted}");
+    let scoped_token = scoped_minted["token"].as_str().expect("token").to_owned();
+    let (_, delegated) = mcp_call(
+        &rig,
+        &scoped_token,
+        json!({
+            "jsonrpc": "2.0",
+            "id": 2,
+            "method": "tools/call",
+            "params": {
+                "name": "browser_delegate_task",
+                "arguments": { "task": format!("Open {BROWSER_ORIGIN}/in-space-b") }
+            }
+        }),
+    )
+    .await;
+    assert_eq!(delegated["result"]["isError"], json!(false), "{delegated}");
+    let run_id = delegated["result"]["structuredContent"]["run_id"]
+        .as_str()
+        .expect("run id")
+        .to_owned();
+    let (_, detail) = mcp_call(
+        &rig,
+        &scoped_token,
+        json!({
+            "jsonrpc": "2.0",
+            "id": 3,
+            "method": "tools/call",
+            "params": {
+                "name": "browser_subagent_status",
+                "arguments": { "run_id": run_id }
+            }
+        }),
+    )
+    .await;
+    assert_eq!(detail["result"]["isError"], json!(false), "{detail}");
+    assert_eq!(
+        detail["result"]["structuredContent"]["run"]["space_id"],
+        json!(space_b),
+        "a space-scoped token must not fall back to the project's default space"
+    );
+}

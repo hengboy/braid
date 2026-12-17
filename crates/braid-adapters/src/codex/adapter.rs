@@ -34,6 +34,8 @@ use crate::process::{
     self, ActivityMonitor, ActivityStage, ManagedProcess, StderrAuthProbe, WatchdogTimeouts,
 };
 
+use crate::acp::browser_mcp::{self, BrowserMcpBinding};
+
 use super::protocol;
 
 /// Request id of the `initialize` handshake on a freshly spawned child.
@@ -370,7 +372,10 @@ impl CodexAdapter {
             mut stdin,
             mut stdout,
             stderr,
-        } = self.open_app_server(&std::env::temp_dir()).await.ok()?;
+        } = self
+            .open_app_server(&std::env::temp_dir(), &[], &[])
+            .await
+            .ok()?;
         process::spawn_stderr_drain(stderr, "codex", None);
         let catalog = collect_catalog(&mut stdin, &mut stdout).await;
         let models = if catalog.is_empty() {
@@ -401,11 +406,19 @@ impl CodexAdapter {
     /// Returns the managed child together with its protocol streams and stderr, so one-shot
     /// requests such as `thread/fork` and `thread/rollback` share the same startup path as a turn
     /// while each caller decides how to drain stderr.
-    async fn open_app_server(&self, cwd: &Path) -> Result<AppServer, AdapterError> {
+    async fn open_app_server(
+        &self,
+        cwd: &Path,
+        extra_env: &[(String, String)],
+        config_args: &[String],
+    ) -> Result<AppServer, AdapterError> {
         let program = self.program()?;
         let mut args = self.extra_args.clone();
+        args.extend(config_args.iter().cloned());
         args.push("app-server".to_owned());
-        let (process, io) = ManagedProcess::spawn(&program, &args, cwd, &self.env)?;
+        let mut env = self.env.clone();
+        env.extend(extra_env.iter().cloned());
+        let (process, io) = ManagedProcess::spawn(&program, &args, cwd, &env)?;
 
         let mut stdin = io.stdin;
         let mut stdout = io.stdout;
@@ -636,12 +649,43 @@ impl ProviderAdapter for CodexAdapter {
         }
 
         let monitor = Arc::new(ActivityMonitor::new());
+        let mut browser_binding = BrowserMcpBinding {
+            provider: "codex".to_owned(),
+            actor: "codex".to_owned(),
+            thread_id: Some(ctx.thread_id.clone()),
+            turn_id: Some(ctx.turn_id.clone()),
+            project_id: None,
+            subagent_id: None,
+            restricted_browser_only: false,
+            session_ids: Vec::new(),
+        };
+        browser_mcp::apply_env_restrictions(&mut browser_binding, &ctx.env);
+        let browser_access = browser_mcp::resolve_access(&browser_binding).await;
+        if browser_binding.restricted_browser_only && browser_access.is_none() {
+            return Err(AdapterError::Spawn(
+                "restricted browser subagent requires a valid single-session browser token"
+                    .to_owned(),
+            ));
+        }
+        let mut extra_env = ctx.env.clone();
+        let mut config_args = Vec::new();
+        if let Some(access) = browser_access.as_ref() {
+            extra_env.extend(browser_mcp::stdio_env(access));
+            let command = browser_mcp::resolve_braid_command();
+            config_args = if access.restricted_browser_only {
+                browser_mcp::codex_subagent_config_args(&command, access)
+            } else {
+                browser_mcp::codex_config_args(&command, access)
+            };
+        }
         let AppServer {
             process,
             mut stdin,
             mut stdout,
             stderr,
-        } = self.open_app_server(&ctx.cwd).await?;
+        } = self
+            .open_app_server(&ctx.cwd, &extra_env, &config_args)
+            .await?;
         process::spawn_stderr_drain(
             stderr,
             "codex",
@@ -820,7 +864,7 @@ impl ProviderAdapter for CodexAdapter {
             mut stdin,
             mut stdout,
             stderr,
-        } = self.open_app_server(&cwd).await?;
+        } = self.open_app_server(&cwd, &[], &[]).await?;
         process::spawn_stderr_drain(stderr, "codex", None);
         let outcome = exchange_request(
             &mut stdin,
@@ -852,7 +896,7 @@ impl ProviderAdapter for CodexAdapter {
             mut stdin,
             mut stdout,
             stderr,
-        } = self.open_app_server(&cwd).await?;
+        } = self.open_app_server(&cwd, &[], &[]).await?;
         process::spawn_stderr_drain(stderr, "codex", None);
         let outcome = exchange_request(
             &mut stdin,

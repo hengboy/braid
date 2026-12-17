@@ -101,6 +101,22 @@
       "expires_on": "2027-05-26"
     },
     {
+      "path": "crates/braid-adapters/src/acp/client.rs",
+      "kind": "rust-allow",
+      "max_count": 1,
+      "owner": "backend",
+      "reason": "ACP session establishment passes the transport, resumable session state and negotiated browser MCP servers explicitly on one ordered handshake path.",
+      "expires_on": "2027-06-30"
+    },
+    {
+      "path": "crates/braid-browser/src/service.rs",
+      "kind": "rust-allow",
+      "max_count": 2,
+      "owner": "backend",
+      "reason": "BrowserService URL policy and action auditing pass each authoritative field explicitly so callers cannot omit actor, approval or host-fact bindings.",
+      "expires_on": "2027-06-30"
+    },
+    {
       "path": "src/features/thread/ComposerInput.tsx",
       "kind": "biome-ignore",
       "max_count": 1,

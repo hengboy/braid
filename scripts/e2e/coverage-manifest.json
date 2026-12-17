@@ -1,12 +1,13 @@
 {
   "version": 1,
   "minimums": {
-    "suites": 13,
-    "cases": 43,
-    "screenshots": 165
+    "suites": 14,
+    "cases": 49,
+    "screenshots": 199
   },
   "features": {
     "src/features/approval-popover": ["S13"],
+    "src/features/browser": ["S14"],
     "src/features/command-palette": ["S11"],
     "src/features/host-status": ["S13"],
     "src/features/hosts": ["S13"],

@@ -23,14 +23,14 @@ macro_rules! wire_enum {
     (
         $(#[$meta:meta])*
         $name:ident {
-            $($variant:ident => $text:literal),+ $(,)?
+            $($(#[$variant_meta:meta])* $variant:ident => $text:literal),+ $(,)?
         }
     ) => {
         #[derive(serde::Serialize, Clone, Copy, Debug, PartialEq, Eq, Hash, ts_rs::TS)]
         $(#[$meta])*
         #[serde(rename_all = "snake_case")]
         pub enum $name {
-            $($variant,)+
+            $($(#[$variant_meta])* $variant,)+
             /// Forward-compatibility fallback for values introduced by a newer peer.
             Unknown,
         }
@@ -66,12 +66,14 @@ macro_rules! wire_enum {
     };
 }
 
+pub mod browser;
 pub mod domain;
 pub mod error;
 pub mod host;
 pub mod http;
 pub mod rpc;
 
+pub use browser::*;
 pub use domain::*;
 pub use error::*;
 pub use host::*;

@@ -30,6 +30,7 @@ use tokio::io::BufReader;
 use tokio::process::{ChildStdin, ChildStdout};
 use tokio::sync::{Mutex as AsyncMutex, mpsc};
 
+use crate::acp::browser_mcp::{self, BrowserMcpBinding};
 use crate::process::{
     self, ActivityMonitor, ActivityStage, ManagedProcess, StderrAuthProbe, WatchdogTimeouts,
 };
@@ -209,8 +210,32 @@ impl AcpClientEngine {
             stale.process.terminate().await;
         }
 
+        let mut browser_binding = BrowserMcpBinding {
+            provider: launch.provider_id.to_owned(),
+            actor: launch.provider_id.to_owned(),
+            thread_id: Some(ctx.thread_id.clone()),
+            turn_id: Some(ctx.turn_id.clone()),
+            project_id: None,
+            subagent_id: None,
+            restricted_browser_only: false,
+            session_ids: Vec::new(),
+        };
+        browser_mcp::apply_env_restrictions(&mut browser_binding, &ctx.env);
+        let browser_access = browser_mcp::resolve_access(&browser_binding).await;
+        if browser_binding.restricted_browser_only && browser_access.is_none() {
+            return Err(AdapterError::Spawn(
+                "restricted browser subagent requires a valid single-session browser token"
+                    .to_owned(),
+            ));
+        }
+        let mut child_env = ctx.env.clone();
+        if let Some(access) = browser_access.as_ref()
+            && access.restricted_browser_only
+        {
+            child_env.extend(browser_mcp::stdio_env(access));
+        }
         let (process, io) =
-            ManagedProcess::spawn(&launch.command, &launch.args, &ctx.cwd, &ctx.env)?;
+            ManagedProcess::spawn(&launch.command, &launch.args, &ctx.cwd, &child_env)?;
         let monitor = Arc::new(ActivityMonitor::new());
         process::spawn_stderr_drain(
             io.stderr,
@@ -259,6 +284,20 @@ impl AcpClientEngine {
         let supports_close = init_parsed
             .as_ref()
             .is_some_and(|resp| resp.agent_capabilities.session_capabilities.close.is_some());
+        let supports_mcp_http = init_parsed
+            .as_ref()
+            .is_some_and(|resp| resp.agent_capabilities.mcp_capabilities.http);
+        let mcp_servers = browser_access
+            .as_ref()
+            .map(|access| {
+                let command = browser_mcp::resolve_braid_command();
+                if access.restricted_browser_only {
+                    browser_mcp::acp_subagent_mcp_servers(&command, access, supports_mcp_http)
+                } else {
+                    browser_mcp::acp_mcp_servers(&command, access, supports_mcp_http)
+                }
+            })
+            .unwrap_or_default();
 
         let (session, session_result) = match establish_session(
             &mut stdin,
@@ -268,6 +307,7 @@ impl AcpClientEngine {
             &ctx.cwd,
             supports_resume,
             supports_load,
+            &mcp_servers,
         )
         .await
         {
@@ -561,6 +601,7 @@ impl AcpClientEngine {
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn establish_session(
     stdin: &mut ChildStdin,
     stdout: &mut BufReader<ChildStdout>,
@@ -569,6 +610,7 @@ async fn establish_session(
     cwd: &Path,
     supports_resume: bool,
     supports_load: bool,
+    mcp_servers: &[agent_client_protocol::v1::schema::McpServer],
 ) -> Result<(String, Option<Value>), AdapterError> {
     match existing_session {
         Some(existing) if supports_resume => {
@@ -591,7 +633,7 @@ async fn establish_session(
         None => {
             let id = *next_id;
             *next_id += 1;
-            let req = NewSessionRequest::new(cwd.to_path_buf());
+            let req = NewSessionRequest::new(cwd.to_path_buf()).mcp_servers(mcp_servers.to_vec());
             process::write_frame(stdin, &protocol::request_frame(id, &req)?).await?;
             let result = expect_response(stdout, id).await?;
             let session_id = protocol::extract_session_id(&result).ok_or_else(|| {

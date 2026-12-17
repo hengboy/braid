@@ -14,6 +14,7 @@ import type {
   LocalHostEndpoint,
   Platform,
   TrayAction,
+  WindowBounds,
 } from "./types";
 
 /** Payload the desktop shell returns from `get_local_host_endpoint`. */
@@ -65,6 +66,15 @@ export function createTauriAdapter(): Platform {
     revealInFileManager: (path) =>
       invoke<void>("reveal_in_file_manager", { path }),
     windowControl: (action) => invoke<void>("window_control", { action }),
+    getMainWindowBounds: async () => {
+      const bounds = await invoke<WindowBounds>("get_main_window_bounds");
+      return {
+        x: bounds.x,
+        y: bounds.y,
+        width: bounds.width,
+        height: bounds.height,
+      };
+    },
     logWebview: (level, message, detail) =>
       invoke<void>("log_webview", { level, message, detail }),
     updateTrayBadge: (count) => invoke<void>("update_tray_badge", { count }),

@@ -1,0 +1,39 @@
+//! Braid browser control plane.
+//!
+//! `braid-browser` is a pure-Rust L3 crate that owns isolated browser spaces, tab sessions,
+//! fencing-token control leases, structured snapshots, policy enforcement, upload/download
+//! sandboxing, action audit and the pluggable [`engine::BrowserEngine`] execution contract.
+//! It depends only on `braid-protocol` and `braid-core`; it never depends on Tauri or
+//! `braid-server`.
+
+pub mod audit;
+pub mod cdp;
+pub mod engine;
+pub mod error;
+pub mod lease;
+pub mod policy;
+pub mod sandbox;
+pub mod service;
+pub mod session;
+pub mod snapshot;
+pub mod space;
+pub mod subagent;
+
+pub use audit::BrowserAudit;
+pub use cdp::{
+    CdpClient, CdpError, CdpRequest, CdpResponse, CdpTransport, LoopbackWsTransport, PipeTransport,
+};
+pub use engine::{
+    BrowserDiscovery, BrowserDiscoveryConfig, BrowserEngine, BrowserInstallSource,
+    BrowserInstallation, BrowserLaunchConfig, BrowserSpaceRuntime, ChromiumEngine,
+    ChromiumEngineConfig, DownloadProgressSink, NavigationOutcome, ScreencastConfig,
+};
+pub use error::{BrowserError, BrowserResult};
+pub use lease::{BrowserLeaseManager, LeaseAcquireResult, LeaseConfig};
+pub use policy::{PolicyEngine, PolicyEvaluation};
+pub use sandbox::{BrowserSandbox, BrowserSandboxConfig};
+pub use service::{BrowserService, BrowserServiceConfig};
+pub use session::{BrowserSessionConfig, BrowserSessionManager};
+pub use snapshot::{SnapshotConfig, SnapshotEngine, SnapshotRequest};
+pub use space::{BrowserSpaceConfig, BrowserSpaceManager};
+pub use subagent::BrowserSubagentManager;

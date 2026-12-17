@@ -5,7 +5,18 @@ import type {
   ApprovalDecision,
   AttachmentInfo,
   BackgroundTaskSummary,
+  BrowserAction,
+  BrowserApproval,
+  BrowserDownload,
+  BrowserDownloadProgress,
+  BrowserNetworkResponse,
+  BrowserRuntimeStatusResponse,
+  BrowserSession,
+  BrowserSpace,
+  BrowserSubagentRun,
+  BrowserSubagentStep,
   CheckpointRecord,
+  ControlLease,
   EventEnvelope,
   HostDescriptor,
   PermissionMode,
@@ -150,12 +161,51 @@ export type UiPreferences = {
 const DEFAULT_SIDEBAR_COLLAPSED = false;
 
 /**
+ * Browser control-plane projection of one host: isolated spaces, live
+ * sessions, fencing-token leases, pending approvals, isolated downloads,
+ * redacted network/audit caches and managed runtime status.
+ */
+export type BrowserState = {
+  spaces: BrowserSpace[];
+  sessions: BrowserSession[];
+  leasesBySessionId: Record<string, ControlLease | null>;
+  approvalsById: Record<string, BrowserApproval>;
+  downloadsBySessionId: Record<string, BrowserDownload[]>;
+  auditBySessionId: Record<string, BrowserAction[]>;
+  networkBySessionId: Record<string, BrowserNetworkResponse>;
+  subagentsById: Record<string, BrowserSubagentRun>;
+  subagentStepsByRunId: Record<string, BrowserSubagentStep[]>;
+  runtimeStatus: BrowserRuntimeStatusResponse | null;
+  runtimeProgress: BrowserDownloadProgress | null;
+};
+
+function emptyBrowserState(): BrowserState {
+  return {
+    spaces: [],
+    sessions: [],
+    leasesBySessionId: {},
+    approvalsById: {},
+    downloadsBySessionId: {},
+    auditBySessionId: {},
+    networkBySessionId: {},
+    subagentsById: {},
+    subagentStepsByRunId: {},
+    runtimeStatus: null,
+    runtimeProgress: null,
+  };
+}
+
+/** Shared immutable empty browser slice for unconnected hosts and UI fallbacks. */
+export const EMPTY_BROWSER_STATE: BrowserState = emptyBrowserState();
+
+/**
  * All persisted and streamed state of one host. Slices are keyed by their
  * domain identifier so a host with many threads never mixes with another host.
  */
 export type HostState = {
   descriptor?: HostDescriptor;
   projects: Project[];
+  browser: BrowserState;
   /** Visible threads; an archived row lives only in `archivedThreads`. */
   threads: Thread[];
   /** Archived threads keyed by id, kept out of the visible project lists. */
@@ -297,6 +347,68 @@ export type BraidStoreApi = StoreApi<BraidState> & {
     hostId: HostId,
     workspaceId: string,
     value: QuickActionsResponse,
+  ): void;
+  /** Replaces the browser spaces slice of one host. */
+  setBrowserSpaces(hostId: HostId, spaces: BrowserSpace[]): void;
+  /** Replaces the browser sessions slice of one host. */
+  setBrowserSessions(hostId: HostId, sessions: BrowserSession[]): void;
+  /** Inserts or replaces one browser session row. */
+  upsertBrowserSession(hostId: HostId, session: BrowserSession): void;
+  /** Drops one browser session row after the host closed it. */
+  removeBrowserSession(hostId: HostId, sessionId: string): void;
+  /** Records the current control lease of one session, or clears it. */
+  setBrowserLease(
+    hostId: HostId,
+    sessionId: string,
+    lease: ControlLease | null,
+  ): void;
+  /** Inserts or replaces one browser approval request. */
+  setBrowserApproval(hostId: HostId, approval: BrowserApproval): void;
+  /** Replaces the isolated download list of one session. */
+  setBrowserDownloads(
+    hostId: HostId,
+    sessionId: string,
+    downloads: BrowserDownload[],
+  ): void;
+  /** Inserts or replaces one tracked download. */
+  upsertBrowserDownload(hostId: HostId, download: BrowserDownload): void;
+  /** Caches the redacted network and console entries of one session. */
+  setBrowserNetwork(
+    hostId: HostId,
+    sessionId: string,
+    network: BrowserNetworkResponse,
+  ): void;
+  /** Caches the audited action timeline of one session. */
+  setBrowserAudit(
+    hostId: HostId,
+    sessionId: string,
+    actions: BrowserAction[],
+  ): void;
+  /** Replaces the cached browser runtime status of one host. */
+  setBrowserRuntimeStatus(
+    hostId: HostId,
+    status: BrowserRuntimeStatusResponse | null,
+  ): void;
+  /** Records the latest managed runtime download progress. */
+  setBrowserRuntimeProgress(
+    hostId: HostId,
+    progress: BrowserDownloadProgress,
+  ): void;
+  /** Replaces the browser subagent run map of one host without touching steps. */
+  setBrowserSubagents(hostId: HostId, runs: BrowserSubagentRun[]): void;
+  /** Inserts or replaces one browser subagent run row. */
+  upsertBrowserSubagent(hostId: HostId, run: BrowserSubagentRun): void;
+  /** Upserts a subagent run and replaces its ordered step list. */
+  setBrowserSubagentDetail(
+    hostId: HostId,
+    run: BrowserSubagentRun,
+    steps: BrowserSubagentStep[],
+  ): void;
+  /** Inserts or replaces one recorded step of a subagent run. */
+  upsertBrowserSubagentStep(
+    hostId: HostId,
+    runId: string,
+    step: BrowserSubagentStep,
   ): void;
   /** Merges non-sensitive layout, drawer and diff preferences. */
   setPreferences(patch: UiPreferences): void;
@@ -782,6 +894,7 @@ function mergePreferences(
 function emptyHostState(): HostState {
   return {
     projects: [],
+    browser: emptyBrowserState(),
     threads: [],
     archivedThreads: {},
     turnsByThread: {},
@@ -2121,6 +2234,145 @@ function flushHotAccumulator(acc: HotAccumulator): TurnHotSnapshot {
   return capHotSnapshot(snapshot);
 }
 
+function upsertBrowserSpace(
+  state: BrowserState,
+  space: BrowserSpace,
+): BrowserState {
+  return {
+    ...state,
+    spaces: upsertById(state.spaces, space, (item) => item.space_id),
+  };
+}
+
+function upsertBrowserSession(
+  state: BrowserState,
+  session: BrowserSession,
+): BrowserState {
+  return {
+    ...state,
+    sessions: upsertById(state.sessions, session, (item) => item.session_id),
+  };
+}
+
+function withBrowserLease(
+  state: BrowserState,
+  sessionId: string,
+  lease: ControlLease | null,
+): BrowserState {
+  return {
+    ...state,
+    leasesBySessionId: { ...state.leasesBySessionId, [sessionId]: lease },
+  };
+}
+
+function upsertBrowserApproval(
+  state: BrowserState,
+  approval: BrowserApproval,
+): BrowserState {
+  return {
+    ...state,
+    approvalsById: {
+      ...state.approvalsById,
+      [approval.approval_id]: approval,
+    },
+  };
+}
+
+function upsertBrowserDownload(
+  state: BrowserState,
+  download: BrowserDownload,
+): BrowserState {
+  const sessionId = download.session_id;
+  return {
+    ...state,
+    downloadsBySessionId: {
+      ...state.downloadsBySessionId,
+      [sessionId]: upsertById(
+        state.downloadsBySessionId[sessionId] ?? [],
+        download,
+        (item) => item.download_id,
+      ),
+    },
+  };
+}
+
+function compareBrowserSubagentSteps(
+  left: BrowserSubagentStep,
+  right: BrowserSubagentStep,
+): number {
+  return left.seq - right.seq || left.step_id.localeCompare(right.step_id);
+}
+
+function upsertBrowserSubagent(
+  state: BrowserState,
+  run: BrowserSubagentRun,
+): BrowserState {
+  const existing = state.subagentsById[run.run_id];
+  if (existing && existing.updated_at > run.updated_at) {
+    return state;
+  }
+  return {
+    ...state,
+    subagentsById: { ...state.subagentsById, [run.run_id]: run },
+  };
+}
+
+function mergeBrowserSubagentDetailSteps(
+  existing: BrowserSubagentStep[] | undefined,
+  incoming: BrowserSubagentStep[],
+): BrowserSubagentStep[] {
+  const sortedIncoming = [...incoming].sort(compareBrowserSubagentSteps);
+  if (!existing || existing.length === 0) {
+    return sortedIncoming;
+  }
+  const incomingIds = new Set(incoming.map((step) => step.step_id));
+  const maxIncomingSeq = incoming.reduce(
+    (max, step) => Math.max(max, step.seq),
+    Number.NEGATIVE_INFINITY,
+  );
+  const preserved = existing.filter(
+    (step) => !incomingIds.has(step.step_id) && step.seq > maxIncomingSeq,
+  );
+  return [...sortedIncoming, ...preserved].sort(compareBrowserSubagentSteps);
+}
+
+function upsertBrowserSubagentStep(
+  state: BrowserState,
+  runId: string,
+  step: BrowserSubagentStep,
+): BrowserState {
+  const existing = state.subagentStepsByRunId[runId] ?? [];
+  const index = existing.findIndex((item) => item.step_id === step.step_id);
+  const updated =
+    index === -1
+      ? [...existing, step]
+      : existing.map((item) => (item.step_id === step.step_id ? step : item));
+  return {
+    ...state,
+    subagentStepsByRunId: {
+      ...state.subagentStepsByRunId,
+      [runId]: updated.sort(compareBrowserSubagentSteps),
+    },
+  };
+}
+
+function withBrowserRuntimeProgress(
+  state: BrowserState,
+  progress: BrowserDownloadProgress,
+): BrowserState {
+  return {
+    ...state,
+    runtimeProgress: progress,
+    runtimeStatus: state.runtimeStatus
+      ? {
+          ...state.runtimeStatus,
+          status: progress.runtime,
+          progress,
+        }
+      : state.runtimeStatus,
+  };
+}
+
 function reduceEvent(
   host: HostState,
   envelope: EventEnvelope,
@@ -2389,6 +2641,55 @@ function reduceEvent(
         quickActionsVersionByWorkspace: bumpVersion(
           applied.quickActionsVersionByWorkspace,
           event.workspace_id,
+        ),
+      };
+    case "browser_space_updated":
+      return {
+        ...applied,
+        browser: upsertBrowserSpace(applied.browser, event.space),
+      };
+    case "browser_session_updated":
+      return {
+        ...applied,
+        browser: upsertBrowserSession(applied.browser, event.session),
+      };
+    case "browser_lease_changed":
+      return {
+        ...applied,
+        browser: withBrowserLease(
+          applied.browser,
+          event.session_id,
+          event.lease ?? null,
+        ),
+      };
+    case "browser_approval_requested":
+    case "browser_approval_resolved":
+      return {
+        ...applied,
+        browser: upsertBrowserApproval(applied.browser, event.approval),
+      };
+    case "browser_download_updated":
+      return {
+        ...applied,
+        browser: upsertBrowserDownload(applied.browser, event.download),
+      };
+    case "browser_runtime_download_progress":
+      return {
+        ...applied,
+        browser: withBrowserRuntimeProgress(applied.browser, event.progress),
+      };
+    case "browser_subagent_updated":
+      return {
+        ...applied,
+        browser: upsertBrowserSubagent(applied.browser, event.run),
+      };
+    case "browser_subagent_step_recorded":
+      return {
+        ...applied,
+        browser: upsertBrowserSubagentStep(
+          applied.browser,
+          event.run_id,
+          event.step,
         ),
       };
     default:
@@ -3123,6 +3424,153 @@ export function createBraidStore(): BraidStoreApi {
           ...host.actionApprovalsByWorkspace,
           [workspaceId]: value.pending_approvals,
         },
+      }));
+    },
+    setBrowserSpaces(hostId, spaces) {
+      updateHost(hostId, (host) => ({
+        ...host,
+        browser: { ...host.browser, spaces },
+      }));
+    },
+    setBrowserSessions(hostId, sessions) {
+      updateHost(hostId, (host) => ({
+        ...host,
+        browser: { ...host.browser, sessions },
+      }));
+    },
+    upsertBrowserSession(hostId, session) {
+      updateHost(hostId, (host) => ({
+        ...host,
+        browser: upsertBrowserSession(host.browser, session),
+      }));
+    },
+    removeBrowserSession(hostId, sessionId) {
+      updateHost(hostId, (host) => {
+        if (
+          !host.browser.sessions.some((item) => item.session_id === sessionId)
+        ) {
+          return null;
+        }
+        const leasesBySessionId = { ...host.browser.leasesBySessionId };
+        delete leasesBySessionId[sessionId];
+        return {
+          ...host,
+          browser: {
+            ...host.browser,
+            sessions: host.browser.sessions.filter(
+              (item) => item.session_id !== sessionId,
+            ),
+            leasesBySessionId,
+          },
+        };
+      });
+    },
+    setBrowserLease(hostId, sessionId, lease) {
+      updateHost(hostId, (host) => ({
+        ...host,
+        browser: withBrowserLease(host.browser, sessionId, lease),
+      }));
+    },
+    setBrowserApproval(hostId, approval) {
+      updateHost(hostId, (host) => ({
+        ...host,
+        browser: upsertBrowserApproval(host.browser, approval),
+      }));
+    },
+    setBrowserDownloads(hostId, sessionId, downloads) {
+      updateHost(hostId, (host) => ({
+        ...host,
+        browser: {
+          ...host.browser,
+          downloadsBySessionId: {
+            ...host.browser.downloadsBySessionId,
+            [sessionId]: downloads,
+          },
+        },
+      }));
+    },
+    upsertBrowserDownload(hostId, download) {
+      updateHost(hostId, (host) => ({
+        ...host,
+        browser: upsertBrowserDownload(host.browser, download),
+      }));
+    },
+    setBrowserNetwork(hostId, sessionId, network) {
+      updateHost(hostId, (host) => ({
+        ...host,
+        browser: {
+          ...host.browser,
+          networkBySessionId: {
+            ...host.browser.networkBySessionId,
+            [sessionId]: network,
+          },
+        },
+      }));
+    },
+    setBrowserAudit(hostId, sessionId, actions) {
+      updateHost(hostId, (host) => ({
+        ...host,
+        browser: {
+          ...host.browser,
+          auditBySessionId: {
+            ...host.browser.auditBySessionId,
+            [sessionId]: actions,
+          },
+        },
+      }));
+    },
+    setBrowserRuntimeStatus(hostId, status) {
+      updateHost(hostId, (host) => {
+        const runtimeProgress =
+          status?.progress ?? host.browser.runtimeProgress;
+        return {
+          ...host,
+          browser: { ...host.browser, runtimeStatus: status, runtimeProgress },
+        };
+      });
+    },
+    setBrowserRuntimeProgress(hostId, progress) {
+      updateHost(hostId, (host) => ({
+        ...host,
+        browser: withBrowserRuntimeProgress(host.browser, progress),
+      }));
+    },
+    setBrowserSubagents(hostId, runs) {
+      updateHost(hostId, (host) => ({
+        ...host,
+        browser: {
+          ...host.browser,
+          subagentsById: Object.fromEntries(
+            runs.map((run) => [run.run_id, run] as const),
+          ),
+        },
+      }));
+    },
+    upsertBrowserSubagent(hostId, run) {
+      updateHost(hostId, (host) => ({
+        ...host,
+        browser: upsertBrowserSubagent(host.browser, run),
+      }));
+    },
+    setBrowserSubagentDetail(hostId, run, steps) {
+      updateHost(hostId, (host) => ({
+        ...host,
+        browser: {
+          ...upsertBrowserSubagent(host.browser, run),
+          subagentStepsByRunId: {
+            ...host.browser.subagentStepsByRunId,
+            [run.run_id]: mergeBrowserSubagentDetailSteps(
+              host.browser.subagentStepsByRunId[run.run_id],
+              steps,
+            ),
+          },
+        },
+      }));
+    },
+    upsertBrowserSubagentStep(hostId, runId, step) {
+      updateHost(hostId, (host) => ({
+        ...host,
+        browser: upsertBrowserSubagentStep(host.browser, runId, step),
       }));
     },
     setPreferences(patch) {

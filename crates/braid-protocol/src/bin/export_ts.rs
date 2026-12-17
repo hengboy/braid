@@ -9,6 +9,30 @@ use std::path::{Path, PathBuf};
 
 use ts_rs::{Config, TS};
 
+use braid_protocol::browser::{
+    BrowserActRequest, BrowserActResponse, BrowserAction, BrowserActionKind,
+    BrowserActionPermission, BrowserActionResult, BrowserApproval, BrowserApprovalActionKind,
+    BrowserApprovalRespondRequest, BrowserApprovalResponse, BrowserApprovalStatus,
+    BrowserApprovalsResponse, BrowserAuditResponse, BrowserCapabilities,
+    BrowserCapabilitiesResponse, BrowserConsoleEntry, BrowserConsoleLevel, BrowserDisplayMode,
+    BrowserDownload, BrowserDownloadProgress, BrowserDownloadResponse, BrowserDownloadStatus,
+    BrowserDownloadsResponse, BrowserErrorCode, BrowserHostFacts, BrowserInputEvent,
+    BrowserLeaseResponse, BrowserNavigateResponse, BrowserNetworkEntry, BrowserNetworkResponse,
+    BrowserPolicy, BrowserPrepareRuntimeRequest, BrowserReleaseControlRequest,
+    BrowserRuntimeInstallStatus, BrowserRuntimeStatus, BrowserRuntimeStatusResponse,
+    BrowserScreenshotRequest, BrowserScreenshotResponse, BrowserSession, BrowserSessionResponse,
+    BrowserSessionStatus, BrowserSessionsResponse, BrowserSnapshot, BrowserSnapshotDiff,
+    BrowserSnapshotFormat, BrowserSnapshotNode, BrowserSnapshotRequest, BrowserSnapshotResponse,
+    BrowserSpace, BrowserSpaceResponse, BrowserSpaceStatus, BrowserSpacesResponse,
+    BrowserSubagentDetailResponse, BrowserSubagentHostFacts, BrowserSubagentMessageRequest,
+    BrowserSubagentRun, BrowserSubagentRunResponse, BrowserSubagentRunsResponse,
+    BrowserSubagentStatus, BrowserSubagentStep, BrowserTakeoverRequest, BrowserUploadStageRequest,
+    BrowserUploadStagedFile, BrowserUploadSubmitRequest, BrowserUploadSubmitResponse,
+    BrowserUploadsResponse, BrowserWaitRequest, BrowserWaitResponse, ClientToHost, ControlLease,
+    CreateBrowserSpaceRequest, HostToClient, LeaseOwnerKind, LeaseStatus, NavigateBrowserRequest,
+    OpenBrowserSessionRequest, PolicyDecision, StartBrowserSubagentRequest,
+    UpdateBrowserPolicyRequest, UrlPolicyRule,
+};
 use braid_protocol::domain::{
     ActionApproval, ActionApprovalOutcome, ActionApprovalRespondResult, ActionApprovalStatus,
     Activity, ActivityKind, Approval, ApprovalDecision, ApprovalKind, ApprovalOutcome,
@@ -71,6 +95,7 @@ fn main() {
         .join("packages/protocol-ts/src");
 
     let files = vec![
+        ("browser.d.ts", browser_module(&cfg)),
         ("host.d.ts", host_module(&cfg)),
         ("domain.d.ts", domain_module(&cfg)),
         ("rpc.d.ts", rpc_module(&cfg)),
@@ -109,6 +134,98 @@ fn main() {
         }
         println!("protocol-ts: wrote {} generated files", files.len());
     }
+}
+
+fn browser_module(cfg: &Config) -> String {
+    let mut out = render_module(&[
+        chunk::<BrowserActRequest>(cfg),
+        chunk::<BrowserActResponse>(cfg),
+        chunk::<BrowserAction>(cfg),
+        chunk::<BrowserActionKind>(cfg),
+        chunk::<BrowserActionPermission>(cfg),
+        chunk::<BrowserActionResult>(cfg),
+        chunk::<BrowserApproval>(cfg),
+        chunk::<BrowserApprovalActionKind>(cfg),
+        chunk::<BrowserApprovalRespondRequest>(cfg),
+        chunk::<BrowserApprovalResponse>(cfg),
+        chunk::<BrowserApprovalStatus>(cfg),
+        chunk::<BrowserApprovalsResponse>(cfg),
+        chunk::<BrowserAuditResponse>(cfg),
+        chunk::<BrowserCapabilities>(cfg),
+        chunk::<BrowserCapabilitiesResponse>(cfg),
+        chunk::<BrowserConsoleEntry>(cfg),
+        chunk::<BrowserConsoleLevel>(cfg),
+        chunk::<BrowserDisplayMode>(cfg),
+        chunk::<BrowserDownload>(cfg),
+        chunk::<BrowserDownloadProgress>(cfg),
+        chunk::<BrowserDownloadResponse>(cfg),
+        chunk::<BrowserDownloadStatus>(cfg),
+        chunk::<BrowserDownloadsResponse>(cfg),
+        chunk::<BrowserErrorCode>(cfg),
+        chunk::<BrowserHostFacts>(cfg),
+        chunk::<BrowserInputEvent>(cfg),
+        chunk::<BrowserLeaseResponse>(cfg),
+        chunk::<BrowserNavigateResponse>(cfg),
+        chunk::<BrowserNetworkEntry>(cfg),
+        chunk::<BrowserNetworkResponse>(cfg),
+        chunk::<BrowserPolicy>(cfg),
+        chunk::<BrowserPrepareRuntimeRequest>(cfg),
+        chunk::<BrowserReleaseControlRequest>(cfg),
+        chunk::<BrowserRuntimeInstallStatus>(cfg),
+        chunk::<BrowserRuntimeStatus>(cfg),
+        chunk::<BrowserRuntimeStatusResponse>(cfg),
+        chunk::<BrowserScreenshotRequest>(cfg),
+        chunk::<BrowserScreenshotResponse>(cfg),
+        chunk::<BrowserSession>(cfg),
+        chunk::<BrowserSessionResponse>(cfg),
+        chunk::<BrowserSessionStatus>(cfg),
+        chunk::<BrowserSessionsResponse>(cfg),
+        chunk::<BrowserSnapshot>(cfg),
+        chunk::<BrowserSnapshotDiff>(cfg),
+        chunk::<BrowserSnapshotFormat>(cfg),
+        chunk::<BrowserSnapshotNode>(cfg),
+        chunk::<BrowserSnapshotRequest>(cfg),
+        chunk::<BrowserSnapshotResponse>(cfg),
+        chunk::<BrowserSpace>(cfg),
+        chunk::<BrowserSpaceResponse>(cfg),
+        chunk::<BrowserSpaceStatus>(cfg),
+        chunk::<BrowserSpacesResponse>(cfg),
+        chunk::<BrowserSubagentDetailResponse>(cfg),
+        chunk::<BrowserSubagentHostFacts>(cfg),
+        chunk::<BrowserSubagentMessageRequest>(cfg),
+        chunk::<BrowserSubagentRun>(cfg),
+        chunk::<BrowserSubagentRunResponse>(cfg),
+        chunk::<BrowserSubagentRunsResponse>(cfg),
+        chunk::<BrowserSubagentStatus>(cfg),
+        chunk::<BrowserSubagentStep>(cfg),
+        chunk::<BrowserTakeoverRequest>(cfg),
+        chunk::<BrowserUploadStageRequest>(cfg),
+        chunk::<BrowserUploadStagedFile>(cfg),
+        chunk::<BrowserUploadSubmitRequest>(cfg),
+        chunk::<BrowserUploadSubmitResponse>(cfg),
+        chunk::<BrowserUploadsResponse>(cfg),
+        chunk::<BrowserWaitRequest>(cfg),
+        chunk::<BrowserWaitResponse>(cfg),
+        chunk::<ClientToHost>(cfg),
+        chunk::<ControlLease>(cfg),
+        chunk::<CreateBrowserSpaceRequest>(cfg),
+        chunk::<HostToClient>(cfg),
+        chunk::<LeaseOwnerKind>(cfg),
+        chunk::<LeaseStatus>(cfg),
+        chunk::<NavigateBrowserRequest>(cfg),
+        chunk::<OpenBrowserSessionRequest>(cfg),
+        chunk::<PolicyDecision>(cfg),
+        chunk::<StartBrowserSubagentRequest>(cfg),
+        chunk::<UpdateBrowserPolicyRequest>(cfg),
+        chunk::<UrlPolicyRule>(cfg),
+    ]);
+    out.push_str(
+        "\n/** Canonical alias for browser control frames sent from a client to the host. */\n\
+         export type BrowserWsClientMessage = ClientToHost;\n\
+         /** Canonical alias for browser control frames pushed from the host to a client. */\n\
+         export type BrowserWsServerMessage = HostToClient;\n",
+    );
+    out
 }
 
 fn host_module(cfg: &Config) -> String {
@@ -314,6 +431,7 @@ fn index_module() -> String {
     let mut out = String::from(HEADER);
     out.push('\n');
     // Kept alphabetically sorted so `biome check`'s organize-exports assist passes.
+    out.push_str("export * from \"./browser\";\n");
     out.push_str("export * from \"./domain\";\n");
     out.push_str("export * from \"./error\";\n");
     out.push_str("export * from \"./host\";\n");
