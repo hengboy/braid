@@ -1322,7 +1322,6 @@ fn profile_allows_runtime_baseline_and_closes_high_risk_interfaces() {
         "(literal \"/etc/hosts\")",
         "(literal \"/etc/resolv.conf\")",
         "(subpath \"/etc\")",
-        "(subpath \"/private/etc\")",
     ] {
         assert!(
             profile.contains(expected),
@@ -1337,6 +1336,13 @@ fn profile_allows_runtime_baseline_and_closes_high_risk_interfaces() {
                 "canonical form {needle} for {path} must be allowed"
             );
         }
+    }
+    if let Ok(canonical) = fs::canonicalize("/etc") {
+        let needle = format!("(subpath \"{}\")", canonical.display());
+        assert!(
+            profile.contains(&needle),
+            "canonical form {needle} for /etc must be allowed"
+        );
     }
 
     assert!(
