@@ -2,8 +2,8 @@
   "version": 1,
   "minimums": {
     "suites": 14,
-    "cases": 47,
-    "screenshots": 180
+    "cases": 48,
+    "screenshots": 189
   },
   "features": {
     "src/features/approval-popover": ["S13"],

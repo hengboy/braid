@@ -303,9 +303,18 @@ export default defineSuite({
               () =>
                 document.querySelectorAll(
                   '[data-thread-card][aria-current="true"]',
-                ).length === 1,
+                ).length === 0 &&
+                (document.body.textContent ?? "").includes(
+                  "What should we build in e2e-repo?",
+                ),
               undefined,
               { timeout: DEFAULT_TIMEOUT },
+            );
+            check(
+              (await page
+                .locator('[data-thread-card][aria-current="true"]')
+                .count()) === 0,
+              "Deleting the viewed thread must leave no active thread card and show the project New Thread draft.",
             );
             const projected = await apiJson(
               page,
