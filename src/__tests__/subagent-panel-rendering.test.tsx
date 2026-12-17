@@ -8,6 +8,7 @@ import {
 } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { describe, expect, it, vi } from "vitest";
+import { I18nProvider, type Language } from "@/lib/i18n";
 import { SubagentPanel } from "../features/thread/SubagentPanel";
 import { buildSubagentSegments } from "../features/thread/subagent-segments";
 
@@ -508,5 +509,34 @@ describe("subagent panel rendering", () => {
     });
     await waitFor(() => expect(textarea).toBeEnabled());
     await waitFor(() => expect(textarea).toHaveValue(""));
+  });
+
+  it("retranslates the child-history fallback error on a language switch without reloading", async () => {
+    const onLoadHistory = vi.fn(async () => {
+      throw new Error();
+    });
+    const failedRun = run({ item_count: 1, last_sequence: 1 });
+    const tree = (language: Language) => (
+      <I18nProvider language={language}>
+        <SubagentPanel
+          threadId={THREAD_ID}
+          subagentId={SUBAGENT_ID}
+          run={failedRun}
+          items={[]}
+          approvals={[]}
+          onLoadHistory={onLoadHistory}
+        />
+      </I18nProvider>
+    );
+
+    const { rerender } = render(tree("en"));
+    expect(await screen.findByRole("alert")).toHaveTextContent(
+      "The child history could not be read.",
+    );
+    expect(onLoadHistory).toHaveBeenCalledTimes(1);
+
+    rerender(tree("zh"));
+    expect(screen.getByRole("alert")).toHaveTextContent("无法读取子级历史。");
+    expect(onLoadHistory).toHaveBeenCalledTimes(1);
   });
 });

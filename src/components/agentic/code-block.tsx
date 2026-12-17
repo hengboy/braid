@@ -14,6 +14,7 @@ import {
   type HighlightToken,
   requestHighlight,
 } from "../../lib/code-highlight";
+import { useT } from "../../lib/i18n";
 import { useResolvedTheme } from "../../lib/theme";
 import { cn } from "../../lib/utils";
 import { Button } from "../ui/button";
@@ -136,6 +137,7 @@ export function CodeBlock({
   title,
   className,
 }: CodeBlockProps) {
+  const t = useT();
   const [wrap, setWrap] = useState(false);
   const [copyState, setCopyState] = useState<CopyState>("idle");
   const [tokens, setTokens] = useState<HighlightToken[][] | null>(null);
@@ -143,7 +145,9 @@ export function CodeBlock({
   const resolved = useResolvedTheme();
   const source = useMemo(() => code.replace(/\n$/, ""), [code]);
   const blockKey = useId();
-  const label = title?.trim() || codeLanguageLabel(language);
+  const label =
+    title?.trim() ||
+    (language.trim() ? codeLanguageLabel(language) : t("code"));
 
   useEffect(() => {
     return () => {
@@ -234,12 +238,12 @@ export function CodeBlock({
         <div className="flex shrink-0 items-center gap-1" role="toolbar">
           {copyState === "failed" ? (
             <span role="status" className="text-2xs text-danger">
-              Copy failed
+              {t("Copy failed")}
             </span>
           ) : null}
           {copyState === "copied" ? (
             <span role="status" className="text-2xs text-success">
-              Copied
+              {t("Copied")}
             </span>
           ) : null}
           <Button
@@ -253,7 +257,7 @@ export function CodeBlock({
             onClick={() => setWrap((current) => !current)}
           >
             <WrapText className="size-3" aria-hidden="true" />
-            <span>Wrap</span>
+            <span>{t("Wrap")}</span>
           </Button>
           <Button
             size="sm"
@@ -266,7 +270,7 @@ export function CodeBlock({
             ) : (
               <Copy className="size-3" aria-hidden="true" />
             )}
-            <span>Copy</span>
+            <span>{t("Copy")}</span>
           </Button>
         </div>
       </div>

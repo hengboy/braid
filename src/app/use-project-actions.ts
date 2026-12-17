@@ -20,6 +20,7 @@ import {
   newestFirst,
 } from "../features/thread/thread-sections";
 import { describeError, failureOf } from "../lib/errors";
+import { useT } from "../lib/i18n";
 import { getPlatform } from "../platform";
 import type { BraidClient } from "./App";
 import { createdThreadFromCommand, nextCommandId } from "./command-results";
@@ -116,6 +117,7 @@ export function useProjectActions(input: {
     threadsByProject,
     turnsByThread,
   } = input;
+  const t = useT();
   const [pendingProjectDelete, setPendingProjectDelete] =
     useState<PendingProjectDelete | null>(null);
 
@@ -175,7 +177,7 @@ export function useProjectActions(input: {
       const existing = await client.http.getNoProject?.();
       const hidden = existing ?? (await client.http.ensureNoProject?.());
       if (!hidden) {
-        setCommandError("This host cannot open the No Project space.");
+        setCommandError(t("This host cannot open the No Project space."));
         return false;
       }
       queryClient.setQueryData(noProjectKey, hidden);
@@ -216,7 +218,7 @@ export function useProjectActions(input: {
   }> => {
     const load = client.http.getProjectDefaults;
     if (!load) {
-      throw new Error("New project creation is not supported on this host.");
+      throw new Error(t("New project creation is not supported on this host."));
     }
     const defaults = await load();
     return { default_projects_dir: defaults.default_projects_dir ?? null };
@@ -226,7 +228,7 @@ export function useProjectActions(input: {
   const initProjectFromDialog = async (request: InitProjectRequest) => {
     const init = client.http.initProject;
     if (!init) {
-      throw new Error("New project creation is not supported on this host.");
+      throw new Error(t("New project creation is not supported on this host."));
     }
     const created = await init(request);
     await adoptProject(created);
@@ -238,7 +240,7 @@ export function useProjectActions(input: {
   ): Promise<void> => {
     const update = client.http.updateProject;
     if (!update) {
-      throw new Error("project updates are unavailable");
+      throw new Error(t("project updates are unavailable"));
     }
     const updated = await update(projectId, { auto_worktree: enabled });
     const current =
@@ -263,7 +265,7 @@ export function useProjectActions(input: {
       }
       const hidden = await client.http.ensureNoProject?.();
       if (!hidden) {
-        setCommandError("This host cannot open the No Project space.");
+        setCommandError(t("This host cannot open the No Project space."));
         return false;
       }
       queryClient.setQueryData(noProjectKey, hidden);
@@ -308,9 +310,9 @@ export function useProjectActions(input: {
       // A rejected command is a receipt, not a thrown error: the host answers
       // `status: "rejected"` with the reason, so a caller that only catches
       // exceptions would drop the failure and leave the click silent.
-      const failure = failureOf(result);
+      const failure = failureOf(result, t);
       if (failure || asRecord(result)?.status === "rejected") {
-        setCommandError(failure ?? "The host rejected the new thread.");
+        setCommandError(failure ?? t("The host rejected the new thread."));
       }
       return;
     }
@@ -548,9 +550,9 @@ export function useProjectActions(input: {
       }
       const created = createdThreadFromCommand(result);
       if (!created) {
-        const failure = failureOf(result);
+        const failure = failureOf(result, t);
         if (failure || asRecord(result)?.status === "rejected") {
-          setCommandError(failure ?? "The host rejected the new thread.");
+          setCommandError(failure ?? t("The host rejected the new thread."));
         }
         return false;
       }
@@ -585,7 +587,7 @@ export function useProjectActions(input: {
         });
         if (rejectedCommand(added)) {
           setCommandError(
-            failureOf(added) ?? "The path grant could not be added.",
+            failureOf(added, t) ?? t("The path grant could not be added."),
           );
           return false;
         }
@@ -598,7 +600,8 @@ export function useProjectActions(input: {
         });
         if (rejectedCommand(updated)) {
           setCommandError(
-            failureOf(updated) ?? "SSH agent access could not be enabled.",
+            failureOf(updated, t) ??
+              t("SSH agent access could not be enabled."),
           );
           return false;
         }
@@ -621,7 +624,7 @@ export function useProjectActions(input: {
       if (asRecord(submitted)?.ok === false) {
         setCommandError(
           describeError(
-            asRecord(submitted)?.error ?? "The message could not be sent.",
+            asRecord(submitted)?.error ?? t("The message could not be sent."),
           ),
         );
         return false;

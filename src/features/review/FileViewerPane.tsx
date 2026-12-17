@@ -3,6 +3,7 @@ import { useCallback, useEffect, useRef, useState } from "react";
 import { CodeBlock } from "@/components/agentic/code-block";
 import { ImageLightbox } from "@/components/agentic/image-lightbox";
 import { Button } from "@/components/ui/button";
+import { useT } from "@/lib/i18n";
 import { FileKindIcon, fileKind } from "./fileIcons";
 
 export type FileViewerPaneProps = {
@@ -86,6 +87,7 @@ export function FileViewerPane({
   mimeTypeHint = null,
   blockActiveExtensions = true,
 }: FileViewerPaneProps) {
+  const t = useT();
   const [state, setState] = useState<ViewerState>({ status: "loading" });
   const [lightboxOpen, setLightboxOpen] = useState(false);
   const [reloadNonce, setReloadNonce] = useState(0);
@@ -191,17 +193,17 @@ export function FileViewerPane({
             <a
               href={downloadUrl}
               download={name}
-              aria-label={`Download ${name}`}
+              aria-label={t("Download {name}", { name })}
               className="inline-flex h-7 items-center gap-1 rounded-md px-2 text-xs text-muted-foreground hover:bg-surface-muted hover:text-foreground"
             >
               <Download aria-hidden="true" className="size-3.5" />
-              <span>Download</span>
+              <span>{t("Download")}</span>
             </a>
           ) : null}
           <Button
             size="sm"
             variant="ghost"
-            aria-label="Reload file"
+            aria-label={t("Reload file")}
             className="shrink-0 px-1.5"
             onClick={() => setReloadNonce((value) => value + 1)}
           >
@@ -212,20 +214,22 @@ export function FileViewerPane({
 
       <div className="min-h-0 flex-1 overflow-auto p-3">
         {state.status === "loading" ? (
-          <p className="text-xs text-muted-foreground">Loading preview…</p>
+          <p className="text-xs text-muted-foreground">
+            {t("Loading preview…")}
+          </p>
         ) : null}
 
         {state.status === "error" ? (
           <div className="flex flex-col items-start gap-2">
             <p role="alert" className="break-words text-xs text-danger">
-              {state.message}
+              {t(state.message)}
             </p>
             <Button
               size="sm"
               variant="outline"
               onClick={() => setReloadNonce((value) => value + 1)}
             >
-              Retry
+              {t("Retry")}
             </Button>
           </div>
         ) : null}
@@ -234,7 +238,7 @@ export function FileViewerPane({
           <div className="flex flex-col items-start gap-2">
             <button
               type="button"
-              aria-label={`Open image: ${name}`}
+              aria-label={t("Open image: {name}", { name })}
               className="max-w-full cursor-zoom-in"
               onClick={() => setLightboxOpen(true)}
             >
@@ -264,15 +268,15 @@ export function FileViewerPane({
         {state.status === "opaque" ? (
           <div className="flex flex-col items-start gap-2">
             <p className="break-words text-xs text-muted-foreground">
-              {state.reason}
+              {t(state.reason)}
             </p>
             <a
               href={state.url}
               download={name}
-              aria-label={`Download ${name}`}
+              aria-label={t("Download {name}", { name })}
               className="text-xs text-accent underline-offset-2 hover:underline"
             >
-              Download {name}
+              {t("Download {name}", { name })}
             </a>
           </div>
         ) : null}

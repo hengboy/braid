@@ -1,3 +1,5 @@
+import { readStoredLanguage, type Translate, translate } from "@/lib/i18n";
+
 /** One runnable entry offered by the command palette. */
 export type PaletteItem = {
   id: string;
@@ -20,7 +22,11 @@ export type BuildPaletteItemsInput = {
   threads: { thread_id: string; title: string }[];
   hosts?: { hostId: string; displayName: string }[];
   handlers: Record<string, (value?: string) => void>;
+  t?: Translate;
 };
+
+const defaultTranslate: Translate = (source, vars) =>
+  translate(readStoredLanguage(), source, vars);
 
 /**
  * Builds the palette entries from the workbench's current rows and handlers.
@@ -31,7 +37,14 @@ export type BuildPaletteItemsInput = {
 export function buildPaletteItems(
   input: BuildPaletteItemsInput,
 ): PaletteItem[] {
-  const { capabilities, projects, threads, hosts = [], handlers } = input;
+  const {
+    capabilities,
+    projects,
+    threads,
+    hosts = [],
+    handlers,
+    t = defaultTranslate,
+  } = input;
   const call = (key: string, value?: string): void => {
     const handler = handlers[key];
     if (handler) {
@@ -42,29 +55,29 @@ export function buildPaletteItems(
   const items: PaletteItem[] = [
     {
       id: "new_thread",
-      label: "New thread",
-      group: "Actions",
+      label: t("New thread"),
+      group: t("Actions"),
       keywords: ["create", "conversation", "compose"],
       run: () => call("new_thread"),
     },
     {
       id: "add_project",
-      label: "Add project",
-      group: "Actions",
+      label: t("Add project"),
+      group: t("Actions"),
       keywords: ["register", "folder", "workspace"],
       run: () => call("add_project"),
     },
     {
       id: "open_settings",
-      label: "Open settings",
-      group: "Actions",
+      label: t("Open settings"),
+      group: t("Actions"),
       keywords: ["preferences", "prefs", "configuration"],
       run: () => call("open_settings"),
     },
     {
       id: "usage",
-      label: "Usage",
-      group: "Navigate",
+      label: t("Usage"),
+      group: t("Navigate"),
       keywords: ["tokens", "cost", "stats"],
       run: () => call("usage"),
     },
@@ -73,8 +86,8 @@ export function buildPaletteItems(
   if (capabilities?.supports_pr_sync === true) {
     items.push({
       id: "pull_requests",
-      label: "Pull requests",
-      group: "Navigate",
+      label: t("Pull requests"),
+      group: t("Navigate"),
       keywords: ["prs", "pr", "review", "forge"],
       run: () => call("pull_requests"),
     });
@@ -82,8 +95,8 @@ export function buildPaletteItems(
   if (capabilities?.supports_issue_sync === true) {
     items.push({
       id: "issues",
-      label: "Issues",
-      group: "Navigate",
+      label: t("Issues"),
+      group: t("Navigate"),
       keywords: ["tickets", "forge", "bugs"],
       run: () => call("issues"),
     });
@@ -92,15 +105,15 @@ export function buildPaletteItems(
   items.push(
     {
       id: "open_files",
-      label: "Open Files",
-      group: "Navigate",
+      label: t("Open Files"),
+      group: t("Navigate"),
       keywords: ["files", "browse", "tree"],
       run: () => call("open_files"),
     },
     {
       id: "open_diff",
-      label: "Open Diff",
-      group: "Navigate",
+      label: t("Open Diff"),
+      group: t("Navigate"),
       keywords: ["changes", "patch", "review"],
       run: () => call("open_diff"),
     },
@@ -109,8 +122,8 @@ export function buildPaletteItems(
   for (const project of projects) {
     items.push({
       id: `open_project:${project.project_id}`,
-      label: `Open project ${project.name}`,
-      group: "Projects",
+      label: t("Open project {name}", { name: project.name }),
+      group: t("Projects"),
       run: () => call("open_project", project.project_id),
     });
   }
@@ -118,8 +131,8 @@ export function buildPaletteItems(
   for (const thread of threads) {
     items.push({
       id: `open_thread:${thread.thread_id}`,
-      label: `Open thread ${thread.title}`,
-      group: "Threads",
+      label: t("Open thread {name}", { name: thread.title }),
+      group: t("Threads"),
       run: () => call("open_thread", thread.thread_id),
     });
   }
@@ -127,8 +140,8 @@ export function buildPaletteItems(
   for (const host of hosts) {
     items.push({
       id: `switch_host:${host.hostId}`,
-      label: `Switch to ${host.displayName}`,
-      group: "Hosts",
+      label: t("Switch to {name}", { name: host.displayName }),
+      group: t("Hosts"),
       run: () => call("switch_host", host.hostId),
     });
   }

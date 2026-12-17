@@ -6,6 +6,7 @@ import {
   Settings,
 } from "lucide-react";
 import type { ReactNode } from "react";
+import { useT } from "@/lib/i18n";
 
 /** Host-wide tool pages the footer can open in the workspace pane. */
 export type SidebarTool = "usage" | "pull-requests" | "issues";
@@ -44,6 +45,7 @@ export function SidebarFooter({
   updateControl,
   onOpenSettings,
 }: SidebarFooterProps) {
+  const t = useT();
   const controlClass =
     "relative inline-flex size-7 shrink-0 items-center justify-center rounded-md text-muted-foreground transition-colors hover:bg-surface-muted hover:text-foreground focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-focus aria-pressed:bg-surface-muted aria-pressed:text-foreground";
 
@@ -60,20 +62,20 @@ export function SidebarFooter({
             onClick={onUndo}
             className="shrink-0 rounded-sm px-1 font-medium text-accent transition-colors hover:bg-surface-raised focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-focus"
           >
-            Undo
+            {t("Undo")}
           </button>
         </div>
       ) : null}
       <fieldset
-        aria-label="Sidebar actions"
+        aria-label={t("Sidebar actions")}
         className="m-0 flex min-w-0 items-center justify-between gap-0.5 border-0 p-0"
       >
         <div className="flex min-w-0 items-center gap-0.5">
           {capabilities?.supports_pr_sync === true ? (
             <button
               type="button"
-              aria-label="Pull requests"
-              title="Pull requests"
+              aria-label={t("Pull requests")}
+              title={t("Pull requests")}
               aria-pressed={activeTool === "pull-requests"}
               onClick={() => onOpenTool?.("pull-requests")}
               className={controlClass}
@@ -84,8 +86,8 @@ export function SidebarFooter({
           {capabilities?.supports_issue_sync === true ? (
             <button
               type="button"
-              aria-label="Issues"
-              title="Issues"
+              aria-label={t("Issues")}
+              title={t("Issues")}
               aria-pressed={activeTool === "issues"}
               onClick={() => onOpenTool?.("issues")}
               className={controlClass}
@@ -95,8 +97,8 @@ export function SidebarFooter({
           ) : null}
           <button
             type="button"
-            aria-label="Usage"
-            title="Usage"
+            aria-label={t("Usage")}
+            title={t("Usage")}
             aria-pressed={activeTool === "usage"}
             onClick={() => onOpenTool?.("usage")}
             className={controlClass}
@@ -108,8 +110,8 @@ export function SidebarFooter({
           {updateControl}
           <button
             type="button"
-            aria-label="Settings"
-            title="Settings"
+            aria-label={t("Settings")}
+            title={t("Settings")}
             onClick={onOpenSettings}
             className={controlClass}
           >

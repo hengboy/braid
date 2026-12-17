@@ -77,46 +77,50 @@ describe("timeline failed-turn error card", () => {
       expect(screen.getByTestId("turn-error-reason").textContent).toBe(
         "Rate limit exceeded: retry later",
       );
-      expect(card.textContent).toContain("第 2 轮");
+      expect(card.textContent).toContain("Turn 2");
       expect(card.textContent).not.toContain("Second line details");
       expect(screen.queryByTestId("turn-error-details")).toBeNull();
 
-      const toggle = within(card).getByRole("button", { name: "查看详情" });
+      const toggle = within(card).getByRole("button", { name: "Show details" });
       expect(toggle).toHaveAttribute("aria-expanded", "false");
       await user.click(toggle);
       expect(toggle).toHaveAttribute("aria-expanded", "true");
-      expect(toggle).toHaveTextContent("收起详情");
+      expect(toggle).toHaveTextContent("Hide details");
 
       const details = screen.getByTestId("turn-error-details");
       const isoTime = new Date(turn.finished_at as number).toISOString();
-      expect(details.textContent).toContain("错误码");
+      expect(details.textContent).toContain("Error code");
       expect(details.textContent).toContain("provider_error");
       expect(details.textContent).toContain(isoTime);
-      expect(details.textContent).toContain("第 2 轮");
+      expect(details.textContent).toContain("Turn 2");
       expect(details.textContent).toContain("anthropic");
       expect(details.textContent).toContain("claude-opus-4");
       expect(details.textContent).toContain(
         "Rate limit exceeded: retry later\nSecond line details",
       );
-      expect(details.textContent).toContain("详情来自宿主持久化的失败记录");
+      expect(details.textContent).toContain(
+        "Details come from the failure record persisted by the host.",
+      );
 
-      await user.click(within(card).getByRole("button", { name: "复制原因" }));
+      await user.click(
+        within(card).getByRole("button", { name: "Copy reason" }),
+      );
       expect(clipboard.writeText).toHaveBeenLastCalledWith(
         "Rate limit exceeded: retry later",
       );
 
       const expectedReport = [
-        "会话：Fix failed turn",
-        "原因：Rate limit exceeded: retry later",
-        "错误码：provider_error",
-        `时间：${isoTime}`,
-        "轮次：第 2 轮",
-        "提供方：anthropic",
-        "模型：claude-opus-4",
-        "原始报错：",
+        "Session: Fix failed turn",
+        "Reason: Rate limit exceeded: retry later",
+        "Error code: provider_error",
+        `Time: ${isoTime}`,
+        "Turn: 2",
+        "Provider: anthropic",
+        "Model: claude-opus-4",
+        "Raw error:",
         "Rate limit exceeded: retry later\nSecond line details",
       ].join("\n");
-      await user.click(within(card).getByRole("button", { name: "复制全部" }));
+      await user.click(within(card).getByRole("button", { name: "Copy all" }));
       expect(clipboard.writeText).toHaveBeenLastCalledWith(expectedReport);
 
       await user.click(toggle);
@@ -142,7 +146,7 @@ describe("timeline failed-turn error card", () => {
 
     const card = screen.getByTestId("turn-error-card");
     expect(card.textContent).toContain(
-      "这条失败发生在原因记录功能之前，只留下了错误码。",
+      "This failure happened before failure reasons were recorded, so only the error code was kept.",
     );
   });
 
@@ -160,7 +164,9 @@ describe("timeline failed-turn error card", () => {
     );
 
     const card = screen.getByTestId("turn-error-card");
-    expect(card.textContent).toContain("提供方未返回具体原因。");
+    expect(card.textContent).toContain(
+      "The provider did not report a specific reason.",
+    );
   });
 
   it("does not render an error card for auth_required failures", () => {
@@ -208,7 +214,7 @@ describe("timeline failed-turn error card", () => {
 
     render(<VirtualTimeline turns={[failed]} onRetryTurn={onRetryTurn} />);
 
-    await user.click(screen.getByRole("button", { name: "重试" }));
+    await user.click(screen.getByRole("button", { name: "Retry" }));
     expect(onRetryTurn).toHaveBeenCalledTimes(1);
     const retried = onRetryTurn.mock.calls[0]?.[0] as Turn;
     expect(retried.turn_id).toBe("turn-failed");
@@ -219,6 +225,6 @@ describe("timeline failed-turn error card", () => {
   it("hides the retry action when no retry handler is supplied", () => {
     render(<VirtualTimeline turns={[makeTurn()]} />);
 
-    expect(screen.queryByRole("button", { name: "重试" })).toBeNull();
+    expect(screen.queryByRole("button", { name: "Retry" })).toBeNull();
   });
 });

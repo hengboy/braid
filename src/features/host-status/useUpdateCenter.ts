@@ -7,7 +7,59 @@ import type {
 } from "@braid/protocol-ts";
 import { useCallback, useEffect, useRef, useState } from "react";
 import { describeError } from "@/lib/errors";
+import { type Translate, type TranslationVars, useT } from "@/lib/i18n";
 import { providerFallbackName } from "@/lib/providers";
+
+type SourceError = {
+  kind: "source";
+  source: string;
+  vars?: TranslationVars;
+};
+
+type LocalizedError =
+  | SourceError
+  | {
+      kind: "raw";
+      text: string;
+    };
+
+/** A Braid-owned update error that is translated when it is rendered. */
+class UpdateErrorMessage extends Error {
+  readonly source: string;
+  readonly vars?: TranslationVars;
+
+  constructor(source: string, vars?: TranslationVars) {
+    super(source);
+    this.name = "UpdateErrorMessage";
+    this.source = source;
+    this.vars = vars;
+  }
+}
+
+/** Keeps Braid-owned errors as source keys and host errors verbatim. */
+function toLocalizedError(error: unknown): LocalizedError | null {
+  if (error instanceof UpdateErrorMessage) {
+    return error.vars === undefined
+      ? { kind: "source", source: error.source }
+      : { kind: "source", source: error.source, vars: error.vars };
+  }
+  const text = describeError(error, "");
+  return text.length > 0 ? { kind: "raw", text } : null;
+}
+
+function resolveLocalizedError(
+  error: LocalizedError | null,
+  t: Translate,
+): string | null {
+  if (error === null) {
+    return null;
+  }
+  return error.kind === "source" ? t(error.source, error.vars) : error.text;
+}
+
+function resolveMessage(error: LocalizedError, t: Translate): string {
+  return error.kind === "source" ? t(error.source, error.vars) : error.text;
+}
 
 /** One provider row of the update surfaces, with its display label. */
 export type ProviderUpdateRow = ProviderUpdateCheck & {
@@ -76,7 +128,9 @@ function parseCheck(value: unknown): ProviderUpdateCheck[] {
   const record = asRecord(unwrapResult(value));
   const providers = record?.providers;
   if (!Array.isArray(providers)) {
-    throw new Error("The provider update check returned an invalid result.");
+    throw new UpdateErrorMessage(
+      "The provider update check returned an invalid result.",
+    );
   }
   return providers.flatMap((entry) => {
     const row = asRecord(entry);
@@ -108,7 +162,9 @@ type ParsedStart =
 function parseStart(value: unknown): ParsedStart {
   const record = asRecord(unwrapResult(value));
   if (!record) {
-    throw new Error("The provider update start returned an invalid result.");
+    throw new UpdateErrorMessage(
+      "The provider update start returned an invalid result.",
+    );
   }
   if (record.status === "accepted" && typeof record.job_id === "string") {
     return { status: "accepted", job_id: record.job_id };
@@ -119,7 +175,9 @@ function parseStart(value: unknown): ParsedStart {
       reason: typeof record.reason === "string" ? record.reason : "unavailable",
     };
   }
-  throw new Error("The provider update start returned an invalid result.");
+  throw new UpdateErrorMessage(
+    "The provider update start returned an invalid result.",
+  );
 }
 
 function parseJob(value: unknown): UpdateJob {
@@ -133,7 +191,9 @@ function parseJob(value: unknown): UpdateJob {
       record.status !== "failed" &&
       record.status !== "unknown")
   ) {
-    throw new Error("The provider update status returned an invalid result.");
+    throw new UpdateErrorMessage(
+      "The provider update status returned an invalid result.",
+    );
   }
   return {
     job_id: record.job_id,
@@ -148,18 +208,35 @@ function parseJob(value: unknown): UpdateJob {
   };
 }
 
-function startMessage(reason: string): string {
+function startMessage(reason: string): SourceError {
   switch (reason) {
     case "busy":
-      return "Another provider update is already running (busy).";
+      return {
+        kind: "source",
+        source: "Another provider update is already running (busy).",
+      };
     case "digest_mismatch":
-      return "The update command changed since it was checked (digest mismatch). Check again before updating.";
+      return {
+        kind: "source",
+        source:
+          "The update command changed since it was checked (digest mismatch). Check again before updating.",
+      };
     case "not_ready":
-      return "This provider is not ready for an update.";
+      return {
+        kind: "source",
+        source: "This provider is not ready for an update.",
+      };
     case "unsupported":
-      return "This provider does not support updates.";
+      return {
+        kind: "source",
+        source: "This provider does not support updates.",
+      };
     default:
-      return `The update could not start (${reason}).`;
+      return {
+        kind: "source",
+        source: "The update could not start ({reason}).",
+        vars: { reason },
+      };
   }
 }
 
@@ -225,12 +302,18 @@ export function useUpdateCenter(
   client: UpdateCenterClient,
   descriptor: HostDescriptor | undefined,
 ): UpdateCenter {
+  const t = useT();
   const [checks, setChecks] = useState<ProviderUpdateCheck[] | null>(null);
   const [checking, setChecking] = useState(false);
-  const [checkError, setCheckError] = useState<string | null>(null);
+  const [checkError, setCheckError] = useState<LocalizedError | null>(null);
   const [providerJob, setProviderJob] = useState<UpdateJob | null>(null);
-  const [providerError, setProviderError] = useState<string | null>(null);
-  const [startError, setStartError] = useState<ProviderStartError | null>(null);
+  const [providerError, setProviderError] = useState<LocalizedError | null>(
+    null,
+  );
+  const [startError, setStartError] = useState<{
+    providerId: string;
+    error: LocalizedError;
+  } | null>(null);
   const [runningProviderId, setRunningProviderId] = useState<string | null>(
     null,
   );
@@ -263,7 +346,7 @@ export function useUpdateCenter(
       setChecks(null);
       // A check that fails without a message stays silent instead of showing
       // generic request copy.
-      setCheckError(describeError(error, "") || null);
+      setCheckError(toLocalizedError(error));
     } finally {
       if (seq === sequence.current) {
         checkingRef.current = false;
@@ -320,8 +403,12 @@ export function useUpdateCenter(
   const startProviderUpdate = useCallback(
     async (check: ProviderUpdateCheck): Promise<ProviderUpdateOutcome> => {
       if (checkingRef.current || runningProviderRef.current !== null) {
-        const message = "Another provider update is already running.";
-        setStartError({ providerId: check.provider_id, message });
+        const error: LocalizedError = {
+          kind: "source",
+          source: "Another provider update is already running.",
+        };
+        const message = resolveMessage(error, t);
+        setStartError({ providerId: check.provider_id, error });
         return { ok: false, job: null, error: message };
       }
       if (
@@ -329,8 +416,12 @@ export function useUpdateCenter(
         !check.command ||
         !check.command_digest
       ) {
-        const message = "This provider has no confirmed update command.";
-        setStartError({ providerId: check.provider_id, message });
+        const error: LocalizedError = {
+          kind: "source",
+          source: "This provider has no confirmed update command.",
+        };
+        const message = resolveMessage(error, t);
+        setStartError({ providerId: check.provider_id, error });
         return { ok: false, job: null, error: message };
       }
       sequence.current += 1;
@@ -353,8 +444,9 @@ export function useUpdateCenter(
           return { ok: false, job: null, error: null };
         }
         if (start.status === "rejected") {
-          const message = startMessage(start.reason);
-          setStartError({ providerId: check.provider_id, message });
+          const error = startMessage(start.reason);
+          const message = resolveMessage(error, t);
+          setStartError({ providerId: check.provider_id, error });
           runningProviderRef.current = null;
           setRunningProviderId(null);
           return { ok: false, job: null, error: message };
@@ -371,32 +463,43 @@ export function useUpdateCenter(
           error: job?.status === "failed" ? job.output_tail : null,
         };
       } catch (error) {
-        const message = describeError(error, "");
+        const localized = toLocalizedError(error);
         if (seq === sequence.current) {
-          setProviderError(message || null);
+          setProviderError(localized);
           runningProviderRef.current = null;
           setRunningProviderId(null);
         }
-        return { ok: false, job: null, error: message || null };
+        return {
+          ok: false,
+          job: null,
+          error: resolveLocalizedError(localized, t),
+        };
       }
     },
-    [client, pollJob],
+    [client, pollJob, t],
   );
 
   const rows = providerRows(descriptor, checks);
   const behindProviders = rows.filter(
     (row) => row.availability === "available",
   );
+  const resolvedStartError: ProviderStartError | null =
+    startError === null
+      ? null
+      : {
+          providerId: startError.providerId,
+          message: resolveMessage(startError.error, t),
+        };
 
   return {
     checks,
     rows,
     behindProviders,
     checking,
-    checkError,
+    checkError: resolveLocalizedError(checkError, t),
     providerJob,
-    providerError,
-    startError,
+    providerError: resolveLocalizedError(providerError, t),
+    startError: resolvedStartError,
     runningProviderId,
     checkProviders,
     startProviderUpdate,

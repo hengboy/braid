@@ -1,6 +1,7 @@
 import { type RefObject, useEffect, useRef, useState } from "react";
 import { Button } from "@/components/ui/button";
 import { useEscapeDismiss } from "@/components/ui/escape-layer";
+import { type Translate, useT } from "@/lib/i18n";
 
 /** Reduced failure record of one thread's latest failed turn. */
 export type ThreadErrorHint = {
@@ -20,9 +21,9 @@ export type ThreadErrorPeekProps = {
   onClose: () => void;
 };
 
-function finishedAtLabel(value: number | null): string {
+function finishedAtLabel(value: number | null, t: Translate): string {
   if (value === null || !Number.isFinite(value) || value <= 0) {
-    return "未知";
+    return t("Unknown");
   }
   const date = new Date(value);
   return Number.isNaN(date.getTime()) ? String(value) : date.toISOString();
@@ -42,6 +43,7 @@ export function ThreadErrorPeek({
   onEnter,
   onClose,
 }: ThreadErrorPeekProps) {
+  const t = useT();
   const panelRef = useRef<HTMLDivElement>(null);
   const [copyError, setCopyError] = useState<string | null>(null);
 
@@ -83,7 +85,7 @@ export function ThreadErrorPeek({
       await navigator.clipboard.writeText(hint.reason);
       setCopyError(null);
     } catch {
-      setCopyError("无法复制到剪贴板。");
+      setCopyError(t("Could not copy to clipboard."));
     }
   };
 
@@ -91,7 +93,7 @@ export function ThreadErrorPeek({
     <div
       ref={panelRef}
       role="dialog"
-      aria-label="失败原因"
+      aria-label={t("Failure reason")}
       data-testid="thread-error-peek"
       className="absolute top-full left-2 z-50 mt-1 w-64 rounded-card border border-border-strong bg-surface-raised p-3 text-xs text-foreground shadow-2xl"
     >
@@ -109,17 +111,17 @@ export function ThreadErrorPeek({
         className="mt-1 text-[11px] text-muted-foreground"
       >
         {[
-          hint.code?.trim() || "（无）",
-          `第 ${hint.ordinal} 轮`,
-          finishedAtLabel(hint.finishedAt),
+          hint.code?.trim() || t("(None)"),
+          t("Turn {ordinal}", { ordinal: hint.ordinal }),
+          finishedAtLabel(hint.finishedAt, t),
         ].join(" · ")}
       </p>
       <div className="mt-2 flex flex-wrap items-center gap-2">
         <Button size="sm" variant="outline" onClick={onEnter}>
-          进入会话
+          {t("Open thread")}
         </Button>
         <Button size="sm" variant="ghost" onClick={() => void copyReason()}>
-          复制原因
+          {t("Copy reason")}
         </Button>
       </div>
       {copyError ? (

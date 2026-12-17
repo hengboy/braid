@@ -8,6 +8,7 @@ import {
 } from "react";
 import { Dialog } from "@/components/ui/dialog";
 import { Input } from "@/components/ui/input";
+import { useT } from "@/lib/i18n";
 import { cn } from "@/lib/utils";
 import type { PaletteItem } from "./paletteItems";
 
@@ -80,6 +81,7 @@ export function CommandPalette({
   items,
   onOpenChange,
 }: CommandPaletteProps) {
+  const t = useT();
   const [query, setQuery] = useState("");
   const [highlighted, setHighlighted] = useState(0);
   const inputRef = useRef<HTMLInputElement | null>(null);
@@ -229,14 +231,14 @@ export function CommandPalette({
     <Dialog
       open={open}
       onOpenChange={(next) => onOpenChange(next)}
-      title="Command palette"
+      title={t("Command palette")}
       className="top-[12%] w-[min(34rem,92vw)] translate-y-0"
     >
       <div className="flex flex-col gap-2">
         <Input
           ref={attachInput}
           role="combobox"
-          aria-label="Search commands"
+          aria-label={t("Search commands")}
           aria-autocomplete="list"
           aria-expanded={open}
           aria-controls="command-palette-list"
@@ -255,7 +257,7 @@ export function CommandPalette({
         <div
           id="command-palette-list"
           role="listbox"
-          aria-label="Commands"
+          aria-label={t("Commands")}
           className="max-h-[60vh] overflow-y-auto"
         >
           {groups.map((group) => (
@@ -295,7 +297,7 @@ export function CommandPalette({
           ))}
           {flatItems.length === 0 ? (
             <p className="px-2 py-3 text-sm text-muted-foreground">
-              No results
+              {t("No results")}
             </p>
           ) : null}
         </div>

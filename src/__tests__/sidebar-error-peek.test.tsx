@@ -7,7 +7,7 @@ import type {
   Turn,
   Workspace,
 } from "@braid/protocol-ts";
-import { render, screen, waitFor } from "@testing-library/react";
+import { act, render, screen, waitFor } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { describe, expect, it, vi } from "vitest";
 import { App } from "../app/App";
@@ -269,7 +269,9 @@ describe("sidebar error peek", () => {
       const row = card("err-thread");
       expect(screen.queryByTestId("thread-error-peek")).toBeNull();
 
-      const dot = screen.getByRole("button", { name: "查看失败原因" });
+      const dot = screen.getByRole("button", {
+        name: /failure reason|error reason/i,
+      });
       expect(dot).toHaveAttribute("data-testid", "thread-error-dot");
       // The affordance is a sibling button, not nested in the card's select button.
       expect(
@@ -283,14 +285,14 @@ describe("sidebar error peek", () => {
         "Rate limit exceeded: retry later",
       );
       expect(screen.getByTestId("thread-error-peek-meta").textContent).toBe(
-        `provider_error · 第 2 轮 · ${new Date(finishedAt).toISOString()}`,
+        `provider_error · Turn 2 · ${new Date(finishedAt).toISOString()}`,
       );
       expect(peek.textContent).not.toContain("Older failure");
       expect(peek.textContent).not.toContain("Second line details");
       // Opening the peek never selects the thread.
       expect(row).not.toHaveAttribute("aria-current", "true");
 
-      await user.click(screen.getByRole("button", { name: "复制原因" }));
+      await user.click(screen.getByRole("button", { name: "Copy reason" }));
       expect(clipboard.writeText).toHaveBeenLastCalledWith(
         "Rate limit exceeded: retry later",
       );
@@ -309,7 +311,7 @@ describe("sidebar error peek", () => {
 
       await user.click(dot);
       expect(screen.getByTestId("thread-error-peek")).toBeInTheDocument();
-      await user.click(screen.getByRole("button", { name: "进入会话" }));
+      await user.click(screen.getByRole("button", { name: "Open thread" }));
       await waitFor(() =>
         expect(screen.queryByTestId("thread-error-peek")).toBeNull(),
       );
@@ -377,12 +379,55 @@ describe("sidebar error peek", () => {
     });
 
     expect(screen.queryByTestId("thread-error-dot")).toBeNull();
-    expect(screen.queryByRole("button", { name: "查看失败原因" })).toBeNull();
+    expect(
+      screen.queryByRole("button", { name: /failure reason|error reason/i }),
+    ).toBeNull();
     expect(screen.queryByTestId("thread-error-peek")).toBeNull();
 
     const bareCard = card("error-no-hint");
     expect(bareCard).toHaveAttribute("data-status-dot", "danger");
     const signal = bareCard.querySelector('[data-status-signal="danger"]');
     expect(signal?.tagName).toBe("SPAN");
+  });
+
+  it("localizes the error peek fallback and updates when the language switches", async () => {
+    const user = userEvent.setup();
+    const { client } = createFakeClient();
+    client.store.setHostDescriptor(HOST_ID, descriptor());
+    client.http.listProjects.mockResolvedValue([project("proj-a", "Alpha")]);
+    seedThread(
+      client,
+      thread({
+        thread_id: "err-thread",
+        project_id: "proj-a",
+        title: "Broken thread",
+        status: "error",
+      }),
+      [
+        makeTurn({
+          turn_id: "turn-1",
+          thread_id: "err-thread",
+          ordinal: 1,
+          error_code: null,
+          error_message: null,
+        }),
+      ],
+    );
+
+    renderApp(client);
+    await waitFor(() => expect(card("err-thread")).not.toBeNull());
+    await user.click(screen.getByTestId("thread-error-dot"));
+    expect(screen.getByTestId("thread-error-peek-reason").textContent).toBe(
+      "The provider did not report a specific reason.",
+    );
+
+    act(() => {
+      client.store.setPreferences({ language: "zh" });
+    });
+    await waitFor(() =>
+      expect(screen.getByTestId("thread-error-peek-reason").textContent).toBe(
+        "提供方未返回具体原因。",
+      ),
+    );
   });
 });

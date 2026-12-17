@@ -13,6 +13,7 @@ import { type FormEvent, type ReactNode, useEffect, useState } from "react";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
 import { failureOr } from "@/lib/errors";
+import { useT } from "@/lib/i18n";
 import { getPlatform, type PlatformMode } from "@/platform";
 import { ThreadListColumn } from "../thread";
 import {
@@ -133,6 +134,7 @@ export function ProjectSidebar({
   onPinThread,
   onUnpinThread,
 }: ProjectSidebarProps) {
+  const t = useT();
   const [name, setName] = useState("");
   const [rootPath, setRootPath] = useState("");
   const [error, setError] = useState<string | null>(null);
@@ -178,7 +180,7 @@ export function ProjectSidebar({
         setRootPath(picked);
       }
     } catch {
-      setError("Could not open the directory picker.");
+      setError(t("Could not open the directory picker."));
     }
   };
 
@@ -191,7 +193,7 @@ export function ProjectSidebar({
   const submit = async (event: FormEvent<HTMLFormElement>) => {
     event.preventDefault();
     if (!name.trim() || !rootPath.trim()) {
-      setError("Project name and root path are required.");
+      setError(t("Project name and root path are required."));
       return;
     }
     setBusy(true);
@@ -210,27 +212,27 @@ export function ProjectSidebar({
     } catch (error) {
       // The host's rejection names the concrete policy failure, so it is shown
       // verbatim instead of a generic sentence the operator cannot act on.
-      setError(failureOr(error, "Could not create the project."));
+      setError(failureOr(error, t("Could not create the project.")));
     }
     setBusy(false);
   };
 
   return (
     <section
-      aria-label="Projects"
+      aria-label={t("Projects")}
       className="flex h-full min-h-0 w-full flex-col gap-2 px-2.5 pt-1"
     >
       {inlineForm ? (
         <div className="flex shrink-0 items-center justify-between gap-2 px-1.5">
           <span className="truncate text-[0.65rem] font-semibold tracking-widest text-muted-foreground uppercase">
-            Projects
+            {t("Projects")}
           </span>
           <Button
             size="sm"
             variant="ghost"
             className="size-6 shrink-0 p-0"
-            aria-label="Add project"
-            title="Add project"
+            aria-label={t("Add project")}
+            title={t("Add project")}
             aria-expanded={formVisible}
             aria-controls="add-project-form"
             onClick={() => {
@@ -253,7 +255,7 @@ export function ProjectSidebar({
             className="text-xs text-muted-foreground"
             htmlFor="project-name"
           >
-            Project name
+            {t("Project name")}
           </label>
           <Input
             id="project-name"
@@ -262,19 +264,19 @@ export function ProjectSidebar({
             autoComplete="off"
           />
           <label className="text-xs text-muted-foreground" htmlFor="root-path">
-            Root path
+            {t("Root path")}
           </label>
           <div className="flex gap-1">
             <Input
               id="root-path"
               value={rootPath}
               onChange={(event) => setRootPath(event.target.value)}
-              placeholder="/path/to/project"
+              placeholder={t("/path/to/project")}
               autoComplete="off"
             />
             {remoteBrowsing || nativeBrowsing ? (
               <Button variant="outline" onClick={() => void browse()}>
-                Browse
+                {t("Browse")}
               </Button>
             ) : null}
           </div>
@@ -286,7 +288,7 @@ export function ProjectSidebar({
             />
           ) : null}
           <Button type="submit" disabled={busy}>
-            Create Project
+            {t("Create Project")}
           </Button>
           {error ? (
             <p className="text-xs text-danger" role="alert">

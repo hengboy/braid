@@ -136,6 +136,16 @@ export type AppearancePreferences = {
   seasonalEffects?: boolean;
 };
 
+/** Device-local interface language; English is the default fallback. */
+export type LanguagePreference = "en" | "zh";
+
+/** Normalizes any stored or supplied value into a supported language. */
+export function normalizeLanguagePreference(
+  value: unknown,
+): LanguagePreference {
+  return value === "zh" ? "zh" : "en";
+}
+
 /**
  * Non-sensitive display preferences. They never contain credentials, and the
  * store drops any field it does not recognize before persisting.
@@ -149,6 +159,7 @@ export type UiPreferences = {
   favoriteModels?: FavoriteModelPreference[];
   composerDefaults?: ComposerDefaultPreferences;
   appearance?: AppearancePreferences;
+  language?: LanguagePreference;
 };
 
 const DEFAULT_SIDEBAR_COLLAPSED = false;
@@ -703,6 +714,9 @@ function readPreferences(): StoredPreferences {
   if (appearance) {
     preferences.appearance = appearance;
   }
+  if (parsed.language === "en" || parsed.language === "zh") {
+    preferences.language = parsed.language;
+  }
   return preferences;
 }
 
@@ -756,7 +770,14 @@ function writePreferences(preferences: StoredPreferences): void {
   if (appearance) {
     serialized.appearance = appearance;
   }
-  storage.setItem(PREFERENCES_KEY, JSON.stringify(serialized));
+  if (preferences.language !== undefined) {
+    serialized.language = normalizeLanguagePreference(preferences.language);
+  }
+  try {
+    storage.setItem(PREFERENCES_KEY, JSON.stringify(serialized));
+  } catch {
+    // Blocked or full storage keeps the choice session-only, never a failure.
+  }
 }
 
 /** Merges a preference patch group by group, keeping untouched groups intact. */
@@ -790,6 +811,10 @@ function mergePreferences(
     appearance: patch.appearance
       ? readAppearance({ ...current.appearance, ...patch.appearance })
       : current.appearance,
+    language:
+      patch.language !== undefined
+        ? normalizeLanguagePreference(patch.language)
+        : current.language,
   };
 }
 

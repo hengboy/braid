@@ -70,6 +70,8 @@ export type BlobTab = {
   threadId: string;
   sha256: string;
   title: string;
+  /** Whether `title` is the default placeholder rather than a caller label. */
+  defaultTitle?: boolean;
 };
 
 /** Attachment preview tab, unique per thread + attachment id. */

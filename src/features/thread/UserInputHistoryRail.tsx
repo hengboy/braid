@@ -9,6 +9,7 @@ import {
   useState,
 } from "react";
 import { PreviewCard } from "@/components/ui/preview-card";
+import { useT } from "@/lib/i18n";
 
 export type UserInputHistoryRailProps = {
   /** Committed turns of the selected thread, in conversation order. */
@@ -88,6 +89,7 @@ export function UserInputHistoryRail({
   resetKey,
   onSelect,
 }: UserInputHistoryRailProps) {
+  const t = useT();
   const messages = useMemo(
     () =>
       turns.filter(
@@ -208,7 +210,7 @@ export function UserInputHistoryRail({
   return (
     <nav
       ref={navRef}
-      aria-label="User message history"
+      aria-label={t("User message history")}
       data-testid="user-input-history-rail"
       className="history-rail flex w-8 shrink-0 flex-col overflow-y-auto py-4"
     >
@@ -248,7 +250,7 @@ export function UserInputHistoryRail({
                     ) : null}
                   </div>
                   <p className="line-clamp-3 whitespace-pre-wrap break-words font-medium text-xs leading-relaxed text-foreground">
-                    {text || "Attachment-only message"}
+                    {text || t("Attachment-only message")}
                   </p>
                   {reply ? (
                     <p className="line-clamp-2 whitespace-pre-wrap break-words border-l-2 border-border-strong/75 pl-2.5 text-xs text-muted-foreground">
@@ -261,8 +263,9 @@ export function UserInputHistoryRail({
                         aria-hidden="true"
                         className="size-3 shrink-0"
                       />
-                      {attachments}{" "}
-                      {attachments === 1 ? "attachment" : "attachments"}
+                      {attachments === 1
+                        ? t("{count} attachment", { count: attachments })
+                        : t("{count} attachments", { count: attachments })}
                     </span>
                   ) : null}
                 </div>
@@ -274,7 +277,7 @@ export function UserInputHistoryRail({
                   dotRefs.current[index] = node;
                 }}
                 aria-current={active ? "true" : undefined}
-                aria-label={`Jump to message ${index + 1}`}
+                aria-label={t("Jump to message {index}", { index: index + 1 })}
                 data-user-turn-id={turn.turn_id}
                 data-active={active ? "true" : undefined}
                 data-muted={active ? undefined : "true"}

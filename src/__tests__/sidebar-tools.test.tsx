@@ -17,6 +17,7 @@ import userEvent from "@testing-library/user-event";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { App } from "../app/App";
 import { AppProviders } from "../app/providers";
+import { translate } from "../lib/i18n";
 import { formatTokenCount, formatTokenNumber } from "../lib/usage";
 import type { AppUpdateInfo, DesktopEnvironment } from "../platform";
 import { makeHostDescriptor } from "./host-fixtures";
@@ -1576,6 +1577,11 @@ describe("sidebar tool pages", () => {
     expect(formatTokenNumber(Number.NaN)).toBe("0");
     expect(formatTokenNumber(-10)).toBe("0");
     expect(formatTokenCount(12_430_000)).toBe("12.43M tokens");
+    expect(
+      formatTokenCount(12_430_000, (source, vars) =>
+        translate("zh", source, vars),
+      ),
+    ).toBe("12.43M 个 Token");
 
     const user = userEvent.setup();
     const client = createFakeClient();

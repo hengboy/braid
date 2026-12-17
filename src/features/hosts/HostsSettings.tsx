@@ -2,6 +2,7 @@ import type { HostDescriptor } from "@braid/protocol-ts";
 import { AlertTriangle, Monitor, Plus, Server } from "lucide-react";
 import { Badge, type BadgeTone } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
+import { useT } from "@/lib/i18n";
 import { cn } from "@/lib/utils";
 import type { HostSwitcherHost } from "./HostSwitcher";
 
@@ -52,14 +53,15 @@ function HostSettingsCard({
   onToggleHost?: (hostId: string, enabled: boolean) => void;
   onRemoveHost?: (hostId: string) => void;
 }) {
+  const t = useT();
   const remote = host.kind === "remote_headless";
   const active = host.hostId === activeHostId;
   const credentialError = host.credentialError ?? null;
   const status = hostStatusBadge(host);
   const Icon = remote ? Server : Monitor;
-  const name = host.displayName.trim() || host.hostId || "This host";
+  const name = host.displayName.trim() || host.hostId || t("This host");
 
-  let meta = "Embedded host on this device";
+  let meta = t("Embedded host on this device");
   if (remote) {
     const parts: string[] = [];
     if (host.baseUrl) {
@@ -90,10 +92,10 @@ function HostSettingsCard({
             </span>
             <span className="flex flex-wrap items-center gap-1.5">
               <Badge tone={remote ? "info" : "neutral"}>
-                {remote ? "Remote" : "Local"}
+                {remote ? t("Remote") : t("Local")}
               </Badge>
-              {active ? <Badge tone="info">Active host</Badge> : null}
-              <Badge tone={status.tone}>{status.label}</Badge>
+              {active ? <Badge tone="info">{t("Active host")}</Badge> : null}
+              <Badge tone={status.tone}>{t(status.label)}</Badge>
             </span>
           </div>
         </div>
@@ -105,7 +107,7 @@ function HostSettingsCard({
               disabled={onEditHost === undefined}
               onClick={() => onEditHost?.(host.hostId)}
             >
-              Edit
+              {t("Edit")}
             </Button>
             <Button
               size="sm"
@@ -113,7 +115,7 @@ function HostSettingsCard({
               disabled={onToggleHost === undefined}
               onClick={() => onToggleHost?.(host.hostId, !host.enabled)}
             >
-              {host.enabled ? "Disable" : "Enable"}
+              {host.enabled ? t("Disable") : t("Enable")}
             </Button>
             <Button
               size="sm"
@@ -122,7 +124,7 @@ function HostSettingsCard({
               disabled={onRemoveHost === undefined}
               onClick={() => onRemoveHost?.(host.hostId)}
             >
-              Remove
+              {t("Remove")}
             </Button>
           </div>
         ) : null}
@@ -141,7 +143,7 @@ function HostSettingsCard({
       </span>
       {host.status === "incompatible" ? (
         <p className="text-xs text-warning">
-          Upgrade this host to match the workbench version.
+          {t("Upgrade this host to match the workbench version.")}
         </p>
       ) : null}
     </li>
@@ -153,10 +155,11 @@ function BrowserLocalHostCard({
 }: {
   descriptor?: HostDescriptor | null;
 }) {
+  const t = useT();
   const remote = descriptor?.kind === "remote_headless";
   const Icon = remote ? Server : Monitor;
   const name =
-    descriptor?.display_name.trim() || descriptor?.host_id || "This host";
+    descriptor?.display_name.trim() || descriptor?.host_id || t("This host");
   const meta = descriptor
     ? `${descriptor.os} · ${descriptor.arch} · braid ${descriptor.server_version}`
     : null;
@@ -173,15 +176,15 @@ function BrowserLocalHostCard({
               {name}
             </span>
             <span className="flex flex-wrap items-center gap-1.5">
-              <Badge tone="info">Active host</Badge>
+              <Badge tone="info">{t("Active host")}</Badge>
               <Badge tone={remote ? "info" : "neutral"}>
-                {remote ? "Remote" : "Local"}
+                {remote ? t("Remote") : t("Local")}
               </Badge>
             </span>
           </div>
         </div>
         <span className="font-mono text-xs break-all text-muted-foreground">
-          Embedded host on this device
+          {t("Embedded host on this device")}
         </span>
         {meta ? (
           <span className="font-mono text-xs break-all text-muted-foreground">
@@ -208,6 +211,7 @@ export function HostsSettingsPanel({
   onToggleHost,
   onRemoveHost,
 }: HostsSettingsPanelProps) {
+  const t = useT();
   const hostList = hosts ?? null;
   const localHosts =
     hostList?.filter((host) => host.kind === "local_embedded") ?? [];
@@ -218,12 +222,12 @@ export function HostsSettingsPanel({
     <section className="flex flex-col gap-3">
       <div className="flex items-center justify-between gap-2">
         <h3 className="text-xs font-semibold tracking-wide text-foreground uppercase">
-          Hosts
+          {t("Hosts")}
         </h3>
         {hostList !== null && onAddHost ? (
           <Button size="sm" variant="outline" onClick={() => onAddHost()}>
             <Plus aria-hidden="true" className="size-3.5" />
-            Add remote host
+            {t("Add remote host")}
           </Button>
         ) : null}
       </div>
@@ -231,9 +235,9 @@ export function HostsSettingsPanel({
         <>
           <div className="rounded-md border border-accent/30 bg-accent/10 px-3 py-2 text-xs text-foreground">
             <p>
-              Remote host management is desktop-only. Browser builds keep only
-              the active host; the composer host switcher stays the quick way to
-              switch.
+              {t(
+                "Remote host management is desktop-only. Browser builds keep only the active host; the composer host switcher stays the quick way to switch.",
+              )}
             </p>
           </div>
           <BrowserLocalHostCard descriptor={descriptor} />
@@ -243,9 +247,11 @@ export function HostsSettingsPanel({
           <div className="flex flex-col gap-2">
             <div className="flex items-center gap-2">
               <h4 className="text-[10px] font-semibold tracking-widest text-muted-foreground uppercase">
-                This host
+                {t("This host")}
               </h4>
-              <span className="text-[10px] text-muted-foreground">local</span>
+              <span className="text-[10px] text-muted-foreground">
+                {t("local")}
+              </span>
             </div>
             <ul className="flex flex-col gap-2">
               {localHosts.map((host) => (
@@ -263,7 +269,7 @@ export function HostsSettingsPanel({
           <div className="flex flex-col gap-2">
             <div className="flex items-center gap-2">
               <h4 className="text-[10px] font-semibold tracking-widest text-muted-foreground uppercase">
-                Remote hosts
+                {t("Remote hosts")}
               </h4>
               <span className="text-[10px] text-muted-foreground">
                 {remoteHosts.length}
@@ -272,11 +278,12 @@ export function HostsSettingsPanel({
             {remoteHosts.length === 0 ? (
               <div className="flex flex-col gap-1 rounded-md border border-dashed border-border bg-surface p-3">
                 <p className="text-xs font-medium text-foreground">
-                  No remote hosts yet.
+                  {t("No remote hosts yet.")}
                 </p>
                 <p className="text-xs text-muted-foreground">
-                  Add a remote host to reach another Braid workspace from this
-                  desktop app.
+                  {t(
+                    "Add a remote host to reach another Braid workspace from this desktop app.",
+                  )}
                 </p>
               </div>
             ) : (

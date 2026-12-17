@@ -1,6 +1,7 @@
 import type { SubagentSummary } from "@braid/protocol-ts";
 import { ChevronRight, FileDiff, FilePenLine } from "lucide-react";
 import { type ReactNode, useEffect, useState } from "react";
+import { type Translate, useT } from "@/lib/i18n";
 import { cn } from "@/lib/utils";
 import type { CommitFileEntry } from "./completion-report";
 import type { OpenFileHandler } from "./open-file";
@@ -13,10 +14,11 @@ import {
 
 /** Colorized unified git diff block shared by edit tool groups and changed-files cards. */
 export function UnifiedDiffView({ diff }: { diff: string }) {
+  const t = useT();
   if (!diff.trim()) {
     return (
       <p className="px-2.5 py-2 text-xs text-muted-foreground">
-        No unified diff available.
+        {t("No unified diff available.")}
       </p>
     );
   }
@@ -55,6 +57,7 @@ export function ExpandableFileDiffRow({
   onOpenFile?: OpenFileHandler;
   onOpenDiff?: (path: string) => void;
 }) {
+  const t = useT();
   const [open, setOpen] = useState(false);
   const { dir, base } = splitFilePath(entry.path);
   return (
@@ -82,12 +85,12 @@ export function ExpandableFileDiffRow({
         <span className="inline-flex shrink-0 items-center gap-2">
           {entry.isNew ? (
             <span className="rounded border border-success/35 bg-success-surface px-1 font-mono text-3xs text-success">
-              NEW
+              {t("NEW")}
             </span>
           ) : null}
           {entry.editCount > 1 ? (
             <span className="rounded border border-border bg-surface-muted px-1 font-mono text-3xs text-muted-foreground">
-              {entry.editCount} edits
+              {t("{count} edits", { count: entry.editCount })}
             </span>
           ) : null}
           <span className="inline-flex items-center gap-1 font-mono text-2xs tabular-nums">
@@ -108,7 +111,9 @@ export function ExpandableFileDiffRow({
           <div className="flex items-center justify-between gap-2 border-b border-border/70 bg-surface-muted/55 px-2.5 py-1.5 font-mono text-2xs text-muted-foreground">
             <span className="min-w-0 truncate">
               {entry.path}
-              {entry.editCount > 1 ? ` · ${entry.editCount} edits` : ""}
+              {entry.editCount > 1
+                ? t(" · {count} edits", { count: entry.editCount })
+                : ""}
             </span>
             <span className="inline-flex shrink-0 items-center gap-2">
               <span className="text-success">+{entry.additions}</span>
@@ -119,7 +124,7 @@ export function ExpandableFileDiffRow({
                   onClick={() => onOpenDiff(entry.path)}
                   className="rounded px-1.5 py-0.5 font-sans text-2xs font-medium text-accent transition-colors hover:bg-accent/15"
                 >
-                  Open diff
+                  {t("Open diff")}
                 </button>
               ) : null}
             </span>
@@ -136,15 +141,18 @@ export type ChangedFilesScope = "turn" | "session";
 type FileFilter = "all" | "main" | "subagents" | string;
 
 /** Short label of a contributor badge. */
-function contributorBadge(contributor: FileContributor): string {
+function contributorBadge(contributor: FileContributor, t: Translate): string {
   if (contributor.kind === "main") {
-    return "Main";
+    return t("Main");
   }
   return contributor.label;
 }
 
 /** Contributor label without a duplicate "Main" badge on a subagent row. */
-function contributorLabel(contributors: FileContributor[]): string | null {
+function contributorLabel(
+  contributors: FileContributor[],
+  t: Translate,
+): string | null {
   const subagents = contributors.filter(
     (contributor) => contributor.kind === "subagent",
   );
@@ -152,14 +160,14 @@ function contributorLabel(contributors: FileContributor[]): string | null {
     return subagents[0].label;
   }
   if (subagents.length > 1) {
-    return `${subagents.length} subagents`;
+    return t("{count} subagents", { count: subagents.length });
   }
   return null;
 }
 
 /** One contributor's operation name: a created file or an edit. */
-function operationLabel(contributor: FileContributor): string {
-  return contributor.isNew ? "created" : "edited";
+function operationLabel(contributor: FileContributor, t: Translate): string {
+  return contributor.isNew ? t("created") : t("edited");
 }
 
 /** Expanded file row: contributor detail, then one or more unified diffs. */
@@ -174,9 +182,10 @@ function AttributedFileRow({
   onOpenDiff?: (path: string) => void;
   onOpenSubagent?: (subagentId: string) => void;
 }) {
+  const t = useT();
   const [open, setOpen] = useState(false);
   const { dir, base } = splitFilePath(entry.path);
-  const subagentLabelText = contributorLabel(entry.contributors);
+  const subagentLabelText = contributorLabel(entry.contributors, t);
   const hasMain = entry.contributors.some(
     (contributor) => contributor.kind === "main",
   );
@@ -209,7 +218,7 @@ function AttributedFileRow({
         <span className="inline-flex shrink-0 items-center gap-1.5">
           {hasMain ? (
             <span className="rounded border border-border bg-surface-muted px-1 font-mono text-3xs text-foreground">
-              Main
+              {t("Main")}
             </span>
           ) : null}
           {subagentLabelText ? (
@@ -225,12 +234,12 @@ function AttributedFileRow({
           ) : null}
           {entry.isNew ? (
             <span className="rounded border border-success/35 bg-success-surface px-1 font-mono text-3xs text-success">
-              NEW
+              {t("NEW")}
             </span>
           ) : null}
           {entry.editCount > 1 ? (
             <span className="rounded border border-border bg-surface-muted px-1 font-mono text-3xs text-muted-foreground">
-              {entry.editCount} edits
+              {t("{count} edits", { count: entry.editCount })}
             </span>
           ) : null}
           <span className="inline-flex items-center gap-1 font-mono text-2xs tabular-nums">
@@ -250,7 +259,7 @@ function AttributedFileRow({
         <div className="mt-1 mb-1.5 ml-5 overflow-hidden rounded-lg border border-border/70 bg-surface">
           <div className="flex flex-wrap items-center gap-1.5 border-b border-border/70 bg-surface-muted/55 px-2.5 py-1.5 text-2xs">
             <span className="font-medium text-muted-foreground">
-              Contributors
+              {t("Contributors")}
             </span>
             {entry.contributors.map((contributor) => (
               <span
@@ -266,10 +275,10 @@ function AttributedFileRow({
                   )}
                   title={contributor.label}
                 >
-                  {contributorBadge(contributor)}
+                  {contributorBadge(contributor, t)}
                 </span>
                 <span className="font-mono text-muted-foreground">
-                  {operationLabel(contributor)} · {contributor.editCount}×
+                  {operationLabel(contributor, t)} · {contributor.editCount}×
                 </span>
                 <span className="inline-flex items-center gap-1 font-mono tabular-nums">
                   <span className="text-success">+{contributor.additions}</span>
@@ -283,7 +292,7 @@ function AttributedFileRow({
                     onClick={() => onOpenSubagent(contributor.subagentId ?? "")}
                     className="rounded px-1 font-sans text-3xs font-medium text-accent transition-colors hover:bg-accent/15"
                   >
-                    Open trace
+                    {t("Open trace")}
                   </button>
                 ) : null}
               </span>
@@ -295,7 +304,7 @@ function AttributedFileRow({
                 disabled={!onOpenDiff}
                 className="rounded px-1.5 py-0.5 font-sans text-2xs font-medium text-accent transition-colors hover:bg-accent/15 disabled:opacity-50"
               >
-                Open diff
+                {t("Open diff")}
               </button>
             </span>
           </div>
@@ -308,7 +317,7 @@ function AttributedFileRow({
                     key={`diff:${contributor.kind}:${contributor.subagentId ?? ""}`}
                   >
                     <div className="px-1.5 py-1 font-mono text-3xs text-muted-foreground">
-                      {contributorBadge(contributor)}
+                      {contributorBadge(contributor, t)}
                     </div>
                     <UnifiedDiffView diff={contributor.diff} />
                   </div>
@@ -400,6 +409,7 @@ export function ChangedFilesSummaryCard({
   /** A caller bump focused on the subagent filter (e.g. from the completion header). */
   focusRequest?: number;
 }) {
+  const t = useT();
   const scopeSwitch = Boolean(sessionFiles);
   const [expanded, setExpanded] = useState(defaultExpanded);
   const [scope, setScope] = useState<ChangedFilesScope>(
@@ -475,7 +485,7 @@ export function ChangedFilesSummaryCard({
   const subagentPills = subagents
     .map((run) => ({
       id: run.subagent_id,
-      label: run.title.trim() || "Subagent",
+      label: run.title.trim() || t("Subagent"),
       count: subagentContributors.get(run.subagent_id)?.count ?? 0,
     }))
     .sort((a, b) => b.count - a.count);
@@ -492,7 +502,7 @@ export function ChangedFilesSummaryCard({
   return (
     <section
       data-changed-files-summary
-      aria-label="Changed files"
+      aria-label={t("Changed files")}
       className={cn(
         "overflow-hidden",
         embed
@@ -511,21 +521,32 @@ export function ChangedFilesSummaryCard({
             aria-hidden="true"
             className="size-3.5 shrink-0 text-warning"
           />
-          <span>Changed files</span>
+          <span>{t("Changed files")}</span>
           <span className="font-normal text-muted-foreground">
-            {active.length} {active.length === 1 ? "file" : "files"}
+            {active.length === 1
+              ? t("{count} file", { count: active.length })
+              : t("{count} files", { count: active.length })}
           </span>
           {subagentFiles > 0 && hasSubagents ? (
             <span className="hidden font-normal text-muted-foreground sm:inline">
               {mainCount > 0 ? (
                 <>
-                  <span className="text-foreground/70">Main {mainCount}</span>
+                  <span className="text-foreground/70">
+                    {t("Main {count}", { count: mainCount })}
+                  </span>
                   <span className="px-1">·</span>
                 </>
               ) : null}
               <span>
-                {subagentContributors.size} subagent
-                {subagentContributors.size === 1 ? "" : "s"} ({subagentFiles})
+                {subagentContributors.size === 1
+                  ? t("{count} subagent ({files})", {
+                      count: subagentContributors.size,
+                      files: subagentFiles,
+                    })
+                  : t("{count} subagents ({files})", {
+                      count: subagentContributors.size,
+                      files: subagentFiles,
+                    })}
               </span>
             </span>
           ) : null}
@@ -556,13 +577,15 @@ export function ChangedFilesSummaryCard({
                       : "text-muted-foreground hover:text-foreground",
                   )}
                 >
-                  {value === "turn" ? "This turn" : "Full session"}
+                  {value === "turn" ? t("This turn") : t("Full session")}
                 </button>
               ))}
             </span>
           ) : null}
           <span
-            title="Tool edit volume; a worktree's net additions and deletions are in Open Review."
+            title={t(
+              "Tool edit volume; a worktree's net additions and deletions are in Open Review.",
+            )}
             className="inline-flex items-center gap-1.5 font-mono text-2xs tabular-nums"
           >
             <span className="text-success">+{totalAdditions}</span>
@@ -574,7 +597,7 @@ export function ChangedFilesSummaryCard({
               onClick={() => onOpenDiff()}
               className="rounded-md border border-accent/30 bg-accent/10 px-2 py-0.5 text-2xs font-medium text-accent transition-colors hover:bg-accent/15"
             >
-              Open Review
+              {t("Open Review")}
             </button>
           ) : null}
         </div>
@@ -587,14 +610,14 @@ export function ChangedFilesSummaryCard({
                 active={filter === "all"}
                 onClick={() => setFilter("all")}
               >
-                All ({active.length})
+                {t("All ({count})", { count: active.length })}
               </FilterPill>
               {mainCount > 0 ? (
                 <FilterPill
                   active={filter === "main"}
                   onClick={() => setFilter("main")}
                 >
-                  Main ({mainCount})
+                  {t("Main ({count})", { count: mainCount })}
                 </FilterPill>
               ) : null}
               <FilterPill
@@ -602,7 +625,7 @@ export function ChangedFilesSummaryCard({
                 tone="accent"
                 onClick={() => setFilter("subagents")}
               >
-                All Subagents ({subagentFiles})
+                {t("All Subagents ({count})", { count: subagentFiles })}
               </FilterPill>
               {limitedPills.map((pill) => (
                 <FilterPill
@@ -616,7 +639,9 @@ export function ChangedFilesSummaryCard({
                 >
                   <span className="max-w-[9rem] truncate">{pill.label}</span>
                   <span className="opacity-70">
-                    {pill.count > 0 ? `(${pill.count})` : "· 0"}
+                    {pill.count > 0
+                      ? t("({count})", { count: pill.count })
+                      : t("· 0")}
                   </span>
                 </FilterPill>
               ))}
@@ -626,8 +651,10 @@ export function ChangedFilesSummaryCard({
                   onClick={() => setShowAllSubagents((current) => !current)}
                 >
                   {showAllSubagents
-                    ? "Show fewer"
-                    : `More (${allPills.length - MAX_VISIBLE_SUBAGENT_PILLS})`}
+                    ? t("Show fewer")
+                    : t("More ({count})", {
+                        count: allPills.length - MAX_VISIBLE_SUBAGENT_PILLS,
+                      })}
                 </FilterPill>
               ) : null}
             </div>
@@ -646,8 +673,8 @@ export function ChangedFilesSummaryCard({
             <div className="flex flex-col items-start gap-2 px-2 py-2 text-xs text-muted-foreground">
               <span>
                 {scope === "turn"
-                  ? "This turn recorded no file edits."
-                  : "No file matched this filter."}
+                  ? t("This turn recorded no file edits.")
+                  : t("No file matched this filter.")}
               </span>
               {scope === "turn" && sessionFiles && sessionFiles.length > 0 ? (
                 <button
@@ -658,7 +685,9 @@ export function ChangedFilesSummaryCard({
                   }}
                   className="rounded-md border border-accent/30 bg-accent/10 px-2 py-0.5 text-2xs font-medium text-accent transition-colors hover:bg-accent/15"
                 >
-                  Show all {sessionFiles.length} session files
+                  {t("Show all {count} session files", {
+                    count: sessionFiles.length,
+                  })}
                 </button>
               ) : null}
             </div>
@@ -682,6 +711,7 @@ export function CommitFileListCard({
   onOpenFile?: OpenFileHandler;
   onOpenDiff?: (path?: string | null) => void;
 }) {
+  const t = useT();
   const [expanded, setExpanded] = useState(true);
   if (files.length === 0) {
     return null;
@@ -689,7 +719,7 @@ export function CommitFileListCard({
   return (
     <section
       data-commit-files-summary
-      aria-label="Changed files"
+      aria-label={t("Changed files")}
       className="my-2.5 overflow-hidden rounded-lg border border-border/75 bg-surface/80"
     >
       <div className="flex items-center justify-between gap-2 bg-surface-muted/45 px-3 py-2">
@@ -703,9 +733,11 @@ export function CommitFileListCard({
             aria-hidden="true"
             className="size-3.5 shrink-0 text-warning"
           />
-          <span>Changed files</span>
+          <span>{t("Changed files")}</span>
           <span className="font-normal text-muted-foreground">
-            {files.length} {files.length === 1 ? "file" : "files"}
+            {files.length === 1
+              ? t("{count} file", { count: files.length })
+              : t("{count} files", { count: files.length })}
           </span>
           <ChevronRight
             aria-hidden="true"
@@ -721,7 +753,7 @@ export function CommitFileListCard({
             onClick={() => onOpenDiff()}
             className="rounded-md border border-accent/30 bg-accent/10 px-2 py-0.5 text-2xs font-medium text-accent transition-colors hover:bg-accent/15"
           >
-            Open Review
+            {t("Open Review")}
           </button>
         ) : null}
       </div>
@@ -769,7 +801,7 @@ export function CommitFileListCard({
                 <span className="inline-flex shrink-0 items-center gap-1.5">
                   {file.isNew ? (
                     <span className="rounded border border-success/35 bg-success-surface px-1 font-mono text-3xs text-success">
-                      NEW
+                      {t("NEW")}
                     </span>
                   ) : null}
                   {file.note ? (

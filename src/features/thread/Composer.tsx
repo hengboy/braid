@@ -53,6 +53,7 @@ import { AgentLogo } from "@/components/agentic/agent-logo";
 import { AttachmentChip } from "@/components/agentic/attachment-chip";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
+import { type Translate, useT } from "@/lib/i18n";
 import { cn } from "@/lib/utils";
 import { AccessScopeSection } from "./AccessScopeSection";
 import {
@@ -410,10 +411,12 @@ function agentGroups(
 }
 
 /** Capitalizes an effort label for display without changing its wire value. */
-function formatReasoningEffortLabel(value: string): string {
-  return value === ""
-    ? "Default"
-    : value.charAt(0).toUpperCase() + value.slice(1);
+function formatReasoningEffortLabel(value: string, t?: Translate): string {
+  if (value === "") {
+    return t ? t("Default") : "Default";
+  }
+  const label = value.charAt(0).toUpperCase() + value.slice(1);
+  return t ? t(label) : label;
 }
 
 /**
@@ -526,27 +529,44 @@ const HOST_PANEL =
   "absolute bottom-full left-0 z-30 mb-1 w-[22rem] max-w-[calc(100vw-2rem)] max-h-[70vh] overflow-y-auto rounded-card border border-border-strong bg-surface-raised shadow-2xl";
 
 /** Compact relative age of a branch's last checkout, in whole seconds. */
-function formatBranchAge(lastUsedAt: number | null | undefined): string | null {
+function formatBranchAge(
+  lastUsedAt: number | null | undefined,
+  t?: Translate,
+): string | null {
   if (lastUsedAt === null || lastUsedAt === undefined) {
     return null;
   }
+  const say = (source: string, vars?: Record<string, string | number>) =>
+    t ? t(source, vars) : interpolateSource(source, vars);
   const seconds = Math.max(0, Math.floor(Date.now() / 1000) - lastUsedAt);
   if (seconds < 60) {
-    return "just now";
+    return say("just now");
   }
   const minutes = Math.floor(seconds / 60);
   if (minutes < 60) {
-    return `${minutes} min ago`;
+    return say("{minutes} min ago", { minutes });
   }
   const hours = Math.floor(minutes / 60);
   if (hours < 24) {
-    return `${hours} h ago`;
+    return say("{hours} h ago", { hours });
   }
   const days = Math.floor(hours / 24);
   if (days < 30) {
-    return `${days} d ago`;
+    return say("{days} d ago", { days });
   }
-  return `${Math.floor(days / 30)} mo ago`;
+  return say("{months} mo ago", { months: Math.floor(days / 30) });
+}
+
+function interpolateSource(
+  source: string,
+  vars?: Record<string, string | number>,
+): string {
+  if (!vars) {
+    return source;
+  }
+  return source.replace(/\{([^{}]+)\}/g, (match, name: string) =>
+    Object.hasOwn(vars, name) ? String(vars[name]) : match,
+  );
 }
 
 /**
@@ -612,6 +632,7 @@ export function Composer({
   onPreflightPath,
   onPickExternalPath,
 }: ComposerProps) {
+  const t = useT();
   const [providerId, setProviderId] = useState(
     (restorePosture ? initialInput?.providerId : undefined) ??
       defaults?.providerId ??
@@ -1175,7 +1196,7 @@ export function Composer({
   const activeHostName =
     hostRows.find((row) => row.hostId === activeHostId)?.displayName ??
     descriptor?.display_name ??
-    "This host";
+    t("This host");
   const hostInteractive =
     !hostManaged && hostRows.length > 1 && Boolean(onSelectHost); // An unprobed host still renders the readiness dot in the muted tone; a
   // probed host is ready only when every provider reports ready.
@@ -1192,15 +1213,15 @@ export function Composer({
   const hiddenSpace = thread.project_id === NO_PROJECT_ID;
   const selectedProjectName =
     selectedProjectId === NO_PROJECT_ID
-      ? "No Project"
+      ? t("No Project")
       : (projectRows.find((row) => row.project_id === selectedProjectId)
-          ?.name ?? "Project");
+          ?.name ?? t("Project"));
   const branchLabel =
     workspace?.branch_name?.trim() ||
     branchName?.trim() ||
     (workspace?.kind && workspace.kind !== "unknown"
       ? workspace.kind
-      : "No branch");
+      : t("No branch"));
   // The host can only cut a worktree from a Git repository; a probe that says
   // otherwise disables the start entry instead of letting the click fail later.
   const worktreeDisabled = repositoryAvailable === false;
@@ -1253,14 +1274,14 @@ export function Composer({
   // a non-repository over a transient load state.
   const branchPickerDisabledReason =
     repositoryAvailable === false || projectBranches?.is_repository === false
-      ? "Requires Git"
+      ? t("Requires Git")
       : projectBranchesFetching ||
           (projectBranches === null && !projectBranchesError)
-        ? "Loading…"
+        ? t("Loading…")
         : projectBranchesError
-          ? "Branch list unavailable"
+          ? t("Branch list unavailable")
           : orderedBranches.length === 0
-            ? "No branches yet"
+            ? t("No branches yet")
             : null;
   const branchPickerDisabled = branchPickerDisabledReason !== null;
   const showWorktreeTag = draftBranchPicker && worktreeOn;
@@ -1382,7 +1403,7 @@ export function Composer({
       return;
     }
     if (!attachmentsSupported) {
-      setUploadError("This host does not accept attachments.");
+      setUploadError(t("This host does not accept attachments."));
       return;
     }
     setUploadError(null);
@@ -1394,7 +1415,10 @@ export function Composer({
             file.size > maxAttachmentBytes
           ) {
             setUploadError(
-              `This file is ${file.size} bytes, above the host limit of ${maxAttachmentBytes} bytes.`,
+              t(
+                "This file is {size} bytes, above the host limit of {limit} bytes.",
+                { size: file.size, limit: maxAttachmentBytes },
+              ),
             );
             return;
           }
@@ -1402,7 +1426,7 @@ export function Composer({
             const uploaded = await onUploadAttachment(file);
             setAttachments((current) => [...current, uploaded]);
           } catch {
-            setUploadError("Could not upload the attachment.");
+            setUploadError(t("Could not upload the attachment."));
           }
         }),
       Promise.resolve(),
@@ -1550,7 +1574,7 @@ export function Composer({
   };
 
   const submitLabel =
-    draftBranchPicker && worktreeOn ? "Start in New Worktree" : "Send";
+    draftBranchPicker && worktreeOn ? t("Start in New Worktree") : t("Send");
 
   const toggleMenu = (next: Exclude<ContextMenu, null>) => {
     setMenu((current) => (current === next ? null : next));
@@ -1640,7 +1664,7 @@ export function Composer({
           <span
             data-agent-health="error"
             aria-hidden="true"
-            title="This agent needs attention"
+            title={t("This agent needs attention")}
             className="size-1.5 shrink-0 rounded-full bg-danger"
           />
         ) : null}
@@ -1666,7 +1690,7 @@ export function Composer({
       <div
         ref={effortsRef}
         role="listbox"
-        aria-label="Thinking effort"
+        aria-label={t("Thinking effort")}
         className={CASCADE_SCROLL}
       >
         {efforts.map((value) => {
@@ -1699,14 +1723,14 @@ export function Composer({
                 ) : null}
               </span>
               <span className="truncate">
-                {formatReasoningEffortLabel(value)}
+                {formatReasoningEffortLabel(value, t)}
               </span>
               {isDefault ? (
                 <span
                   aria-hidden="true"
                   className="ml-auto shrink-0 text-[10px] text-muted-foreground"
                 >
-                  Default
+                  {t("Default")}
                 </span>
               ) : null}
             </div>
@@ -1783,7 +1807,13 @@ export function Composer({
           </div>
           <button
             type="button"
-            aria-label={`${saved ? "Unfavorite" : "Favorite"} ${agent.label} ${model.label}${model.route ? ` (${model.route})` : ""}`}
+            aria-label={t(
+              saved ? "Unfavorite {agent} {model}" : "Favorite {agent} {model}",
+              {
+                agent: agent.label,
+                model: `${model.label}${model.route ? ` (${model.route})` : ""}`,
+              },
+            )}
             aria-pressed={saved}
             disabled={!onToggleFavoriteModel}
             className="shrink-0 rounded-sm p-1 text-muted-foreground hover:text-foreground focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-focus disabled:cursor-not-allowed disabled:opacity-45"
@@ -1821,12 +1851,12 @@ export function Composer({
                   tone="danger"
                   className="gap-1.5 px-2.5 py-1"
                 >
-                  <span>Blocked by host policy</span>
+                  <span>{t("Blocked by host policy")}</span>
                   <code className="font-mono">
                     {shortenHome(item.canonical)}
                   </code>
                   {item.reason ? (
-                    <span className="opacity-90">· {item.reason}</span>
+                    <span className="opacity-90">· {t(item.reason)}</span>
                   ) : null}
                 </Badge>
               );
@@ -1838,7 +1868,7 @@ export function Composer({
                   tone="neutral"
                   className="gap-1.5 px-2.5 py-1"
                 >
-                  <span>Already in scope</span>
+                  <span>{t("Already in scope")}</span>
                   <code className="font-mono">
                     {shortenHome(item.canonical)}
                   </code>
@@ -1855,7 +1885,7 @@ export function Composer({
                   <code className="font-mono">
                     {shortenHome(item.canonical)}
                   </code>
-                  <span>Checking host policy…</span>
+                  <span>{t("Checking host policy…")}</span>
                 </Badge>
               );
             }
@@ -1866,7 +1896,7 @@ export function Composer({
                   tone="success"
                   className="gap-1.5 px-2.5 py-1"
                 >
-                  <span>Read-only access for this session</span>
+                  <span>{t("Read-only access for this session")}</span>
                   <code className="font-mono font-medium">
                     {shortenHome(item.canonical)}
                   </code>
@@ -1880,7 +1910,7 @@ export function Composer({
                       );
                     }}
                   >
-                    Dismiss
+                    {t("Dismiss")}
                   </button>
                 </Badge>
               );
@@ -1901,7 +1931,7 @@ export function Composer({
                     )
                   }
                 >
-                  Allow RO
+                  {t("Allow RO")}
                 </button>
                 <button
                   type="button"
@@ -1912,7 +1942,7 @@ export function Composer({
                     )
                   }
                 >
-                  Dismiss
+                  {t("Dismiss")}
                 </button>
               </Badge>
             );
@@ -1954,7 +1984,7 @@ export function Composer({
             role="status"
             className="relative rounded-md border border-warning/60 bg-warning-surface px-2 py-1 text-xs text-warning"
           >
-            This workspace is read-only, so new messages are disabled.
+            {t("This workspace is read-only, so new messages are disabled.")}
           </p>
         ) : null}
 
@@ -1964,7 +1994,9 @@ export function Composer({
               {hostManaged ? (
                 <button
                   type="button"
-                  aria-label={`Switch host: ${activeHostName}`}
+                  aria-label={t("Switch host: {host}", {
+                    host: activeHostName,
+                  })}
                   aria-haspopup="dialog"
                   aria-expanded={hostsOpen}
                   className={CONTEXT_BUTTON}
@@ -2000,7 +2032,7 @@ export function Composer({
               ) : hostInteractive ? (
                 <button
                   type="button"
-                  aria-label="Host"
+                  aria-label={t("Host")}
                   aria-haspopup="listbox"
                   aria-expanded={menu === "host"}
                   className={CONTEXT_BUTTON}
@@ -2038,7 +2070,7 @@ export function Composer({
                 ) : null
               ) : menu === "host" ? (
                 <div className={CONTEXT_POPUP}>
-                  <div role="listbox" aria-label="Hosts">
+                  <div role="listbox" aria-label={t("Hosts")}>
                     {hostRows.map((row) => (
                       <div
                         key={row.hostId}
@@ -2069,7 +2101,7 @@ export function Composer({
             <div className="relative" ref={projectMenuRef}>
               <button
                 type="button"
-                aria-label="Project"
+                aria-label={t("Project")}
                 aria-haspopup={projectInteractive ? "listbox" : undefined}
                 aria-expanded={projectInteractive && menu === "project"}
                 className={CONTEXT_BUTTON}
@@ -2094,7 +2126,7 @@ export function Composer({
               </button>
               {projectInteractive && menu === "project" ? (
                 <div className={CONTEXT_POPUP}>
-                  <div role="listbox" aria-label="Projects">
+                  <div role="listbox" aria-label={t("Projects")}>
                     {projectRows.map((row) => (
                       <div
                         key={row.project_id}
@@ -2140,7 +2172,7 @@ export function Composer({
                       }}
                     >
                       <Plus aria-hidden="true" className="size-3" />
-                      <span className="truncate">New Project</span>
+                      <span className="truncate">{t("New Project")}</span>
                     </div>
                     <div
                       role="option"
@@ -2160,7 +2192,7 @@ export function Composer({
                       }}
                     >
                       <ScratchProjectIcon className="size-3" />
-                      <span className="truncate">No Project</span>
+                      <span className="truncate">{t("No Project")}</span>
                     </div>
                   </div>
                 </div>
@@ -2171,7 +2203,7 @@ export function Composer({
               <div className="relative" ref={branchMenuRef}>
                 <button
                   type="button"
-                  aria-label="Branch"
+                  aria-label={t("Branch")}
                   aria-haspopup="menu"
                   aria-expanded={menu === "branch"}
                   className={CONTEXT_BUTTON}
@@ -2192,7 +2224,7 @@ export function Composer({
                       data-testid="draft-worktree-tag"
                       className="shrink-0 text-[0.65rem] text-muted-foreground"
                     >
-                      new worktree
+                      {t("new worktree")}
                     </span>
                   ) : null}
                   <ChevronDown aria-hidden="true" className="size-3" />
@@ -2207,13 +2239,13 @@ export function Composer({
                     >
                       <div
                         role="dialog"
-                        aria-label="Branch picker"
+                        aria-label={t("Branch picker")}
                         className="flex flex-col gap-1"
                       >
                         <input
                           type="search"
-                          aria-label="Search branches"
-                          placeholder="Search branches"
+                          aria-label={t("Search branches")}
+                          placeholder={t("Search branches")}
                           value={branchQuery}
                           onChange={(event) =>
                             setBranchQuery(event.target.value)
@@ -2231,16 +2263,16 @@ export function Composer({
                         {projectBranchesFetching &&
                         orderedBranches.length === 0 ? (
                           <p className="px-2 py-1 text-[11px] text-muted-foreground">
-                            Loading branches…
+                            {t("Loading branches…")}
                           </p>
                         ) : null}
                         <div
                           role="listbox"
-                          aria-label="Branches"
+                          aria-label={t("Branches")}
                           className="max-h-60 overflow-y-auto overscroll-y-none"
                         >
                           {visibleBranches.map((branch) => {
-                            const age = formatBranchAge(branch.last_used_at);
+                            const age = formatBranchAge(branch.last_used_at, t);
                             const active = selectedBase === branch.name;
                             return (
                               <div
@@ -2269,7 +2301,7 @@ export function Composer({
                                 </span>
                                 {branch.is_default ? (
                                   <span className="shrink-0 text-[0.65rem] text-muted-foreground">
-                                    default
+                                    {t("default")}
                                   </span>
                                 ) : null}
                                 {age ? (
@@ -2293,20 +2325,20 @@ export function Composer({
                         repositoryAvailable !== false &&
                         projectBranches?.is_repository !== false ? (
                           <p className="px-2 py-1 text-[11px] text-muted-foreground">
-                            No branches yet
+                            {t("No branches yet")}
                           </p>
                         ) : null}
                         {projectBranchesError ? (
                           <div className="flex items-center gap-2 px-2 py-1 text-[11px] text-muted-foreground">
                             <span className="flex-1">
-                              Could not load branches.
+                              {t("Could not load branches.")}
                             </span>
                             <button
                               type="button"
                               className="rounded-sm border border-border px-1.5 py-0.5 text-[11px] text-foreground hover:bg-surface-muted focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-focus"
                               onClick={() => onRefreshProjectBranches?.()}
                             >
-                              Retry
+                              {t("Retry")}
                             </button>
                           </div>
                         ) : null}
@@ -2364,7 +2396,7 @@ export function Composer({
                             {worktreeOn ? <Check className="size-2.5" /> : null}
                           </span>
                           <span className="flex-1">
-                            Start in a New Isolated Worktree
+                            {t("Start in a New Isolated Worktree")}
                           </span>
                           {branchPickerDisabledReason ? (
                             <span className="text-[0.65rem] text-muted-foreground">
@@ -2381,7 +2413,7 @@ export function Composer({
                         "w-max max-w-[calc(100vw-2rem)] whitespace-nowrap",
                       )}
                     >
-                      <div role="menu" aria-label="Branch actions">
+                      <div role="menu" aria-label={t("Branch actions")}>
                         <div
                           role="menuitemradio"
                           aria-checked="true"
@@ -2396,7 +2428,7 @@ export function Composer({
                           }}
                         >
                           <span className="flex-1 truncate">
-                            Current branch
+                            {t("Current branch")}
                           </span>
                           <span className="max-w-60 truncate font-mono text-[0.65rem] text-muted-foreground">
                             {branchLabel}
@@ -2423,7 +2455,7 @@ export function Composer({
                                 }
                               }}
                             >
-                              Start new thread in project default
+                              {t("Start new thread in project default")}
                             </div>
                             <div
                               role="menuitem"
@@ -2436,7 +2468,7 @@ export function Composer({
                               tabIndex={worktreeDisabled ? -1 : 0}
                               title={
                                 worktreeDisabled
-                                  ? "This project is not a Git repository"
+                                  ? t("This project is not a Git repository")
                                   : undefined
                               }
                               className={cn(
@@ -2466,18 +2498,18 @@ export function Composer({
                               }}
                             >
                               <span className="flex-1">
-                                Start new thread in isolated worktree
+                                {t("Start new thread in isolated worktree")}
                               </span>
                               {worktreeDisabled ? (
                                 <span className="text-[0.65rem] text-muted-foreground">
-                                  Requires Git
+                                  {t("Requires Git")}
                                 </span>
                               ) : autoWorktreeDefault ? (
                                 <span
                                   aria-hidden="true"
                                   className="text-[0.65rem] text-muted-foreground"
                                 >
-                                  Default
+                                  {t("Default")}
                                 </span>
                               ) : null}
                             </div>
@@ -2500,7 +2532,7 @@ export function Composer({
                                 }
                               }}
                             >
-                              Start new thread in main checkout
+                              {t("Start new thread in main checkout")}
                             </div>
                           </>
                         ) : null}
@@ -2518,9 +2550,10 @@ export function Composer({
             data-testid="draft-branch-hint"
             className="relative text-[11px] leading-snug text-muted-foreground"
           >
-            <span className="font-mono">{selectedBase}</span> is only the base
-            for a new worktree; the conversation still starts in the main
-            workspace.
+            <span className="font-mono">{selectedBase}</span>{" "}
+            {t(
+              "is only the base for a new worktree; the conversation still starts in the main workspace.",
+            )}
           </p>
         ) : null}
         {attachments.length > 0 ? (
@@ -2553,19 +2586,19 @@ export function Composer({
             <div className="absolute bottom-full left-0 z-30 mb-1.5 max-h-72 w-full min-w-64 overflow-y-auto rounded-md border border-border-strong bg-surface-raised p-1 shadow-2xl">
               <div
                 role="listbox"
-                aria-label="Skills and commands"
+                aria-label={t("Skills and commands")}
                 ref={extensionListRef}
               >
                 {visibleExtensions.length === 0 ? (
                   <p className="px-2 py-1.5 text-xs text-muted-foreground">
                     {extensionLoading
-                      ? "Loading skills and commands…"
-                      : "No matching skills or commands."}
+                      ? t("Loading skills and commands…")
+                      : t("No matching skills or commands.")}
                   </p>
                 ) : null}
                 {visibleExtensions.map((entry, index) => {
                   const sourceLabel =
-                    entry.source === "project" ? "Project" : "User";
+                    entry.source === "project" ? t("Project") : t("User");
                   return (
                     <div
                       key={`${entry.kind}:${entry.source}:${entry.name}`}
@@ -2611,7 +2644,7 @@ export function Composer({
                         className="min-w-0 flex-1 truncate text-xs text-muted-foreground"
                         title={entry.description}
                       >
-                        {entry.description || "No description"}
+                        {entry.description || t("No description")}
                       </span>
                       <span className="shrink-0" title={sourceLabel}>
                         {entry.source === "project" ? (
@@ -2640,7 +2673,7 @@ export function Composer({
               tokens={selectedExtensions}
               revision={sync.revision}
               caret={sync.caret}
-              placeholder="Ask anything, @ to mention, / for actions"
+              placeholder={t("Ask anything, @ to mention, / for actions")}
               disabled={readOnly}
               focusOnMount={focusOnMount}
               onChange={(next, nextCaret) => {
@@ -2754,13 +2787,13 @@ export function Composer({
                   }}
                 >
                   <Paperclip aria-hidden="true" className="size-3.5" />
-                  <span className="sr-only">Attach</span>
+                  <span className="sr-only">{t("Attach")}</span>
                 </label>
                 <input
                   id="composer-attach"
                   type="file"
                   multiple
-                  aria-label="Attach file to message"
+                  aria-label={t("Attach file to message")}
                   className="sr-only"
                   disabled={readOnly}
                   onChange={(event) => {
@@ -2773,7 +2806,7 @@ export function Composer({
             <div className="relative group/access-scope">
               <button
                 type="button"
-                aria-label="Access Scope"
+                aria-label={t("Access Scope")}
                 data-testid="composer-access-scope-button"
                 className="inline-flex h-7 min-w-7 cursor-pointer items-center justify-center gap-1 rounded-md px-1 text-muted-foreground transition-colors hover:bg-surface-muted hover:text-foreground focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-focus"
               >
@@ -2819,8 +2852,8 @@ export function Composer({
             <button
               type="button"
               id="composer-model"
-              aria-label="Models"
-              title="Models"
+              aria-label={t("Models")}
+              title={t("Models")}
               aria-haspopup="listbox"
               aria-expanded={modelOpen}
               className={cn(CONTEXT_BUTTON, "max-w-80 text-foreground")}
@@ -2843,7 +2876,7 @@ export function Composer({
                   data-composer-effort
                   className="shrink-0 text-muted-foreground"
                 >
-                  · {formatReasoningEffortLabel(reasoning)}
+                  · {formatReasoningEffortLabel(reasoning, t)}
                 </span>
               ) : null}
               <ChevronDown aria-hidden="true" className="size-3" />
@@ -2856,16 +2889,16 @@ export function Composer({
                     CASCADE_COLUMN,
                   )}
                 >
-                  <div className={CASCADE_HEADING}>Agents</div>
+                  <div className={CASCADE_HEADING}>{t("Agents")}</div>
                   <div
                     ref={agentsRef}
                     role="listbox"
-                    aria-label="Agents"
+                    aria-label={t("Agents")}
                     className={CASCADE_SCROLL}
                   >
                     {renderAgentOption({
                       id: "favorites",
-                      label: "Favorites",
+                      label: t("Favorites"),
                       favorites: true,
                     })}
                     {agents.map((agent) =>
@@ -2879,18 +2912,21 @@ export function Composer({
                 </div>
                 <div className={cn("w-60 shrink-0 sm:w-72", CASCADE_COLUMN)}>
                   <div className={CASCADE_HEADING}>
-                    {modelGroup === "favorites" ? "Favorite Models" : "Models"}
+                    {modelGroup === "favorites"
+                      ? t("Favorite Models")
+                      : t("Models")}
                   </div>
                   <div
                     ref={modelsRef}
                     role="listbox"
-                    aria-label="Models"
+                    aria-label={t("Models")}
                     className={CASCADE_SCROLL}
                   >
                     {groupRows.length === 0 && modelGroup === "favorites" ? (
                       <p className="px-2 py-1 text-[11px] leading-snug text-muted-foreground">
-                        No favorite models yet. Click the star next to any model
-                        to pin it here.
+                        {t(
+                          "No favorite models yet. Click the star next to any model to pin it here.",
+                        )}
                       </p>
                     ) : (
                       groupRows.map((row) =>
@@ -2910,14 +2946,16 @@ export function Composer({
                       CASCADE_COLUMN,
                     )}
                   >
-                    <div className={CASCADE_HEADING}>Thinking effort</div>
+                    <div className={CASCADE_HEADING}>
+                      {t("Thinking effort")}
+                    </div>
                     {effortAgent &&
                     effortModelRow &&
                     effortValues.length > 0 ? (
                       renderEffortList(effortAgent, effortModelRow)
                     ) : (
                       <p className="min-h-0 flex-1 overflow-y-auto px-2 py-1 text-[11px] leading-snug text-muted-foreground">
-                        Click a model to choose its thinking effort.
+                        {t("Click a model to choose its thinking effort.")}
                       </p>
                     )}
                   </fieldset>
@@ -2935,14 +2973,14 @@ export function Composer({
                 className="h-6 px-1.5 text-xs font-normal text-muted-foreground hover:text-foreground"
                 onClick={onHoldQueue}
               >
-                Stop &amp; hold queue
+                {t("Stop & hold queue")}
               </Button>
             ) : null}
             <div className="relative" ref={permissionsMenuRef}>
               <button
                 type="button"
-                aria-label="Local Permissions"
-                title="Local Permissions"
+                aria-label={t("Local Permissions")}
+                title={t("Local Permissions")}
                 aria-haspopup="dialog"
                 aria-expanded={permissionsOpen}
                 className={cn(CONTEXT_BUTTON, "cursor-pointer")}
@@ -2959,18 +2997,18 @@ export function Composer({
                   className="size-3.5 shrink-0"
                 />
                 <span className="max-w-40 truncate">
-                  {permissionOption.label}
+                  {t(permissionOption.label)}
                 </span>
                 <ChevronDown aria-hidden="true" className="size-3" />
               </button>
               {permissionsOpen ? (
                 <div
                   role="dialog"
-                  aria-label="Permissions"
+                  aria-label={t("Permissions")}
                   className={PERMISSIONS_POPUP}
                 >
                   <div className="mb-1 border-b border-border px-2 pt-1 pb-1.5 text-[11px] text-muted-foreground">
-                    Local Permissions
+                    {t("Local Permissions")}
                   </div>
                   <div
                     ref={permissionsListRef}
@@ -2983,7 +3021,7 @@ export function Composer({
                         <button
                           key={option.value}
                           type="button"
-                          aria-label={option.label}
+                          aria-label={t(option.label)}
                           aria-pressed={selected}
                           aria-disabled={disabled ? "true" : undefined}
                           tabIndex={0}
@@ -3043,13 +3081,14 @@ export function Composer({
                           />
                           <span className="flex min-w-0 flex-1 flex-col">
                             <span className="text-xs font-medium text-foreground">
-                              {option.label}
+                              {t(option.label)}
                             </span>
                             <span className="text-[11px] leading-snug text-muted-foreground">
                               {permissionModeDisabledReason(
                                 option.value,
                                 supportedModes,
-                              ) ?? option.description}
+                                t,
+                              ) ?? t(option.description)}
                             </span>
                           </span>
                           {selected ? (
@@ -3064,8 +3103,13 @@ export function Composer({
                   </div>
                   {permissionFallback && requestedOption ? (
                     <p className="mt-1.5 px-2 text-[11px] leading-snug text-muted-foreground">
-                      This agent does not support {requestedOption.label}. Using{" "}
-                      {permissionOption.label} instead.
+                      {t(
+                        "This agent does not support {requested}. Using {active} instead.",
+                        {
+                          requested: t(requestedOption.label),
+                          active: t(permissionOption.label),
+                        },
+                      )}
                     </p>
                   ) : null}
                 </div>
@@ -3075,7 +3119,7 @@ export function Composer({
               type={running ? "button" : "submit"}
               size="sm"
               aria-label={
-                running ? (stopping ? "Stopping" : "Stop") : submitLabel
+                running ? (stopping ? t("Stopping") : t("Stop")) : submitLabel
               }
               disabled={readOnly || (running && (stopping || !onStop))}
               className={cn(
@@ -3096,7 +3140,7 @@ export function Composer({
                 <ArrowUp aria-hidden="true" className="size-4" />
               )}
               <span className="sr-only">
-                {running ? (stopping ? "Stopping" : "Stop") : submitLabel}
+                {running ? (stopping ? t("Stopping") : t("Stop")) : submitLabel}
               </span>
             </Button>
           </div>

@@ -14,6 +14,7 @@ import {
 } from "lucide-react";
 import { useCallback, useEffect, useRef, useState } from "react";
 import { Button } from "@/components/ui/button";
+import { useT } from "@/lib/i18n";
 import { cn } from "@/lib/utils";
 import { FileKindIcon, fileKind } from "./fileIcons";
 
@@ -114,6 +115,7 @@ function rejectionStatus(error: unknown): unknown {
  * when the host predates that route.
  */
 export function FilesPanel({ files, onOpenFile }: FilesPanelProps) {
+  const t = useT();
   const [directories, setDirectories] = useState<
     Record<string, DirectoryState>
   >({});
@@ -356,20 +358,20 @@ export function FilesPanel({ files, onOpenFile }: FilesPanelProps) {
     const state = directories[path];
     if (!state || state.status === "loading") {
       return (
-        <p className="px-2 py-1 text-xs text-muted-foreground">{LOADING}</p>
+        <p className="px-2 py-1 text-xs text-muted-foreground">{t(LOADING)}</p>
       );
     }
     if (state.status === "error") {
       return (
         <div className="flex items-center gap-2 px-2 py-1">
-          <p className="min-w-0 flex-1 text-xs text-danger">{LIST_ERROR}</p>
+          <p className="min-w-0 flex-1 text-xs text-danger">{t(LIST_ERROR)}</p>
           <Button
             size="sm"
             variant="outline"
             className="h-6 px-2 text-[0.7rem]"
             onClick={() => void loadDirectory(path)}
           >
-            Retry
+            {t("Retry")}
           </Button>
         </div>
       );
@@ -378,7 +380,7 @@ export function FilesPanel({ files, onOpenFile }: FilesPanelProps) {
     if (entries.length === 0) {
       return (
         <p className="px-2 py-1 text-xs text-muted-foreground">
-          {fallbackQuery ? NO_MATCHES : EMPTY}
+          {fallbackQuery ? t(NO_MATCHES) : t(EMPTY)}
         </p>
       );
     }
@@ -431,7 +433,9 @@ export function FilesPanel({ files, onOpenFile }: FilesPanelProps) {
   const renderSearchResults = (entries: FileSearchEntry[]) => {
     if (entries.length === 0) {
       return (
-        <p className="px-2 py-1 text-xs text-muted-foreground">{NO_MATCHES}</p>
+        <p className="px-2 py-1 text-xs text-muted-foreground">
+          {t(NO_MATCHES)}
+        </p>
       );
     }
     return (
@@ -470,7 +474,7 @@ export function FilesPanel({ files, onOpenFile }: FilesPanelProps) {
         <Button
           size="sm"
           variant="ghost"
-          aria-label="Refresh files"
+          aria-label={t("Refresh files")}
           className="shrink-0 px-1.5"
           onClick={refresh}
         >
@@ -483,8 +487,8 @@ export function FilesPanel({ files, onOpenFile }: FilesPanelProps) {
           />
           <input
             type="text"
-            aria-label="Search files"
-            placeholder="Search files"
+            aria-label={t("Search files")}
+            placeholder={t("Search files")}
             value={query}
             onChange={(event) => setQuery(event.target.value)}
             className="h-7 w-full rounded-md border border-border bg-surface pl-6 pr-2 text-xs text-foreground placeholder:text-muted-foreground focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-accent"
@@ -494,7 +498,7 @@ export function FilesPanel({ files, onOpenFile }: FilesPanelProps) {
           <Button
             size="sm"
             variant="ghost"
-            aria-label="Clear search"
+            aria-label={t("Clear search")}
             className="shrink-0 px-1.5"
             onClick={() => setQuery("")}
           >
@@ -506,8 +510,8 @@ export function FilesPanel({ files, onOpenFile }: FilesPanelProps) {
           variant="ghost"
           aria-label={
             expanded.size > 0
-              ? "Collapse all directories"
-              : "Expand all directories"
+              ? t("Collapse all directories")
+              : t("Expand all directories")
           }
           aria-pressed={expanded.size > 0}
           className="shrink-0 px-1.5"
@@ -522,11 +526,11 @@ export function FilesPanel({ files, onOpenFile }: FilesPanelProps) {
       </div>
       {showFallbackHint ? (
         <p className="px-2 pt-1 text-[0.7rem] text-muted-foreground">
-          {SEARCH_UNAVAILABLE}
+          {t(SEARCH_UNAVAILABLE)}
         </p>
       ) : null}
       {searching && searchState.status === "error" ? (
-        <p className="px-2 pt-1 text-xs text-danger">{SEARCH_ERROR}</p>
+        <p className="px-2 pt-1 text-xs text-danger">{t(SEARCH_ERROR)}</p>
       ) : null}
       <div className="min-h-0 flex-1 overflow-auto px-2 py-2">
         {searching &&
@@ -536,7 +540,7 @@ export function FilesPanel({ files, onOpenFile }: FilesPanelProps) {
             {renderSearchResults(searchState.entries)}
             {searchState.truncated ? (
               <p className="px-2 pt-1 text-[0.7rem] text-muted-foreground">
-                {SEARCH_TRUNCATED}
+                {t(SEARCH_TRUNCATED)}
               </p>
             ) : null}
           </>
@@ -549,11 +553,13 @@ export function FilesPanel({ files, onOpenFile }: FilesPanelProps) {
       {onOpenFile || preview.status === "idle" ? null : (
         <div className="max-h-[45%] shrink-0 overflow-auto border-t border-border px-2 py-2">
           {preview.status === "loading" ? (
-            <p className="text-xs text-muted-foreground">Loading preview…</p>
+            <p className="text-xs text-muted-foreground">
+              {t("Loading preview…")}
+            </p>
           ) : null}
           {preview.status === "message" ? (
             <p className="break-words text-xs text-muted-foreground">
-              {preview.text}
+              {t(preview.text)}
             </p>
           ) : null}
           {preview.status === "image" ? (
@@ -571,15 +577,15 @@ export function FilesPanel({ files, onOpenFile }: FilesPanelProps) {
           {preview.status === "opaque" ? (
             <div className="flex flex-col gap-1">
               <p className="break-words text-xs text-muted-foreground">
-                {OPAQUE}
+                {t(OPAQUE)}
               </p>
               <a
                 href={preview.url}
                 download={preview.name}
-                aria-label={`Download ${preview.name}`}
+                aria-label={t("Download {name}", { name: preview.name })}
                 className="self-start text-xs text-accent underline-offset-2 hover:underline"
               >
-                Download
+                {t("Download")}
               </a>
             </div>
           ) : null}

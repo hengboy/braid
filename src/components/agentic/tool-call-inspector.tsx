@@ -9,6 +9,7 @@ import {
   Loader2,
 } from "lucide-react";
 import { type ReactNode, useState } from "react";
+import { useT } from "@/lib/i18n";
 import { isHttpUrl } from "@/lib/url";
 import { Badge } from "../ui/badge";
 import { Button } from "../ui/button";
@@ -108,8 +109,9 @@ function CommandEvidence({
   getBlob?: (sha256: string) => Promise<Blob>;
   onOpenBlob?: (sha256: string, label: string) => void;
 }) {
+  const t = useT();
   const [copied, setCopied] = useState<"idle" | "ok" | "failed">("idle");
-  const command = valueOr(tool.input, NOT_PROVIDED);
+  const command = valueOr(tool.input, t(NOT_PROVIDED));
   const copy = async () => {
     if (!tool.input) {
       return;
@@ -123,7 +125,7 @@ function CommandEvidence({
   };
   return (
     <>
-      <Section label="Command">
+      <Section label={t("Command")}>
         <EvidenceCode
           text={command}
           language={tool.input ? "shellscript" : undefined}
@@ -141,21 +143,21 @@ function CommandEvidence({
             ) : (
               <Copy className="size-3" aria-hidden="true" />
             )}
-            <span>Copy command</span>
+            <span>{t("Copy command")}</span>
           </Button>
           {copied === "ok" ? (
-            <span className="text-2xs text-success">Copied</span>
+            <span className="text-2xs text-success">{t("Copied")}</span>
           ) : null}
           {copied === "failed" ? (
-            <span className="text-2xs text-danger">Copy failed</span>
+            <span className="text-2xs text-danger">{t("Copy failed")}</span>
           ) : null}
         </div>
       </Section>
-      <Section label="Terminal output">
+      <Section label={t("Terminal output")}>
         {tool.output_preview ? (
           <EvidenceCode text={tool.output_preview} />
         ) : (
-          <EmptyNote text={NO_CONTENT} />
+          <EmptyNote text={t(NO_CONTENT)} />
         )}
       </Section>
       {tool.exit_code != null ? (
@@ -163,17 +165,17 @@ function CommandEvidence({
           className="self-start"
           tone={tool.exit_code === 0 ? "success" : "danger"}
         >
-          exit {tool.exit_code}
+          {t("exit {code}", { code: tool.exit_code })}
         </Badge>
       ) : (
         <p className="text-xs text-muted-foreground">
-          Exit code {NOT_PROVIDED}
+          {t("Exit code {value}", { value: t(NOT_PROVIDED) })}
         </p>
       )}
       {tool.blob_sha256 && getBlob ? (
         <BlobOutput
           sha256={tool.blob_sha256}
-          label="Expand output"
+          label={t("Expand output")}
           getBlob={getBlob}
           onOpenBlob={onOpenBlob}
         />
@@ -191,31 +193,32 @@ function FileReadEvidence({
   getBlob?: (sha256: string) => Promise<Blob>;
   onOpenBlob?: (sha256: string, label: string) => void;
 }) {
+  const t = useT();
   const workspaceRoot = useWorkspaceRoot();
   const path = normalizeWorkspacePath(toolFilePath(tool), workspaceRoot);
   return (
     <>
-      <Section label="File path">
-        <EvidenceCode text={valueOr(path, NOT_PROVIDED)} />
+      <Section label={t("File path")}>
+        <EvidenceCode text={valueOr(path, t(NOT_PROVIDED))} />
       </Section>
-      <Section label="File preview">
+      <Section label={t("File preview")}>
         {path ? (
           <FilePreview path={path} />
         ) : (
-          <EmptyNote text="No workspace file path reported." />
+          <EmptyNote text={t("No workspace file path reported.")} />
         )}
       </Section>
-      <Section label="Content preview">
+      <Section label={t("Content preview")}>
         {tool.output_preview ? (
           <EvidenceCode text={tool.output_preview} />
         ) : (
-          <EmptyNote text={NO_CONTENT} />
+          <EmptyNote text={t(NO_CONTENT)} />
         )}
       </Section>
       {tool.blob_sha256 && getBlob ? (
         <BlobOutput
           sha256={tool.blob_sha256}
-          label="Expand content"
+          label={t("Expand content")}
           getBlob={getBlob}
           onOpenBlob={onOpenBlob}
         />
@@ -233,6 +236,7 @@ function FileChangeRow({
   onOpenFile?: OpenFileHandler;
   onOpenDiff?: (path: string) => void;
 }) {
+  const t = useT();
   const path = file.path;
   return (
     <div className="flex flex-col gap-1.5 rounded-lg border border-border/50 bg-surface/50 p-2.5">
@@ -240,7 +244,7 @@ function FileChangeRow({
         {onOpenFile ? (
           <button
             type="button"
-            aria-label={`Open ${path} in a tab`}
+            aria-label={t("Open {path} in a tab", { path })}
             title={path}
             onClick={(event) =>
               onOpenFile(path, null, {
@@ -264,7 +268,7 @@ function FileChangeRow({
           <UnifiedDiffView diff={file.diff} />
         </div>
       ) : (
-        <EmptyNote text="No diff text available." />
+        <EmptyNote text={t("No diff text available.")} />
       )}
       <Button
         size="sm"
@@ -274,7 +278,7 @@ function FileChangeRow({
         onClick={() => onOpenDiff?.(path)}
       >
         <FileDiff className="size-3" aria-hidden="true" />
-        <span>Open diff for {path}</span>
+        <span>{t("Open diff for {path}", { path })}</span>
       </Button>
     </div>
   );
@@ -289,12 +293,13 @@ function FileChangeEvidence({
   onOpenFile?: OpenFileHandler;
   onOpenDiff?: (path: string) => void;
 }) {
+  const t = useT();
   const workspaceRoot = useWorkspaceRoot();
   const files = extractToolFileDiffs(tool, workspaceRoot);
   return (
-    <Section label="Changed files">
+    <Section label={t("Changed files")}>
       {files.length === 0 ? (
-        <EmptyNote text="No file changes reported." />
+        <EmptyNote text={t("No file changes reported.")} />
       ) : (
         <div className="flex flex-col gap-2">
           {files.map((file) => (
@@ -318,16 +323,17 @@ function FileSearchEvidence({
   tool: ToolCallProgress;
   onOpenFile?: OpenFileHandler;
 }) {
+  const t = useT();
   const workspaceRoot = useWorkspaceRoot();
   const search = tool.metadata?.search;
   return (
     <>
-      <Section label="Pattern">
+      <Section label={t("Pattern")}>
         <EvidenceCode
-          text={valueOr(search?.pattern ?? tool.input, NOT_PROVIDED)}
+          text={valueOr(search?.pattern ?? tool.input, t(NOT_PROVIDED))}
         />
       </Section>
-      <Section label="Matches">
+      <Section label={t("Matches")}>
         {search && search.matches.length > 0 ? (
           <ul className="chat-code-scroll max-h-40 overflow-auto rounded-md border border-border/45 bg-surface/80 p-2 font-mono text-xs leading-relaxed text-foreground/90">
             {search.matches.map((match) => {
@@ -355,7 +361,7 @@ function FileSearchEvidence({
             })}
           </ul>
         ) : (
-          <EmptyNote text="No matches reported." />
+          <EmptyNote text={t("No matches reported.")} />
         )}
       </Section>
     </>
@@ -363,13 +369,16 @@ function FileSearchEvidence({
 }
 
 function WebSearchEvidence({ tool }: { tool: ToolCallProgress }) {
+  const t = useT();
   const web = tool.metadata?.web;
   return (
     <>
-      <Section label="Query">
-        <EvidenceCode text={valueOr(web?.query ?? tool.input, NOT_PROVIDED)} />
+      <Section label={t("Query")}>
+        <EvidenceCode
+          text={valueOr(web?.query ?? tool.input, t(NOT_PROVIDED))}
+        />
       </Section>
-      <Section label="Results">
+      <Section label={t("Results")}>
         {web && web.results.length > 0 ? (
           <ul className="flex flex-col gap-1.5">
             {web.results.map((result) => (
@@ -401,7 +410,7 @@ function WebSearchEvidence({ tool }: { tool: ToolCallProgress }) {
             ))}
           </ul>
         ) : (
-          <EmptyNote text="No results reported." />
+          <EmptyNote text={t("No results reported.")} />
         )}
       </Section>
     </>
@@ -409,11 +418,12 @@ function WebSearchEvidence({ tool }: { tool: ToolCallProgress }) {
 }
 
 function WebFetchEvidence({ tool }: { tool: ToolCallProgress }) {
+  const t = useT();
   const web = tool.metadata?.web;
   const url = web?.url ?? tool.input;
   return (
     <>
-      <Section label="URL">
+      <Section label={t("URL")}>
         {url ? (
           isHttpUrl(url) ? (
             <a
@@ -432,14 +442,14 @@ function WebFetchEvidence({ tool }: { tool: ToolCallProgress }) {
             <EvidenceCode text={url} />
           )
         ) : (
-          <EmptyNote text={NOT_PROVIDED} />
+          <EmptyNote text={t(NOT_PROVIDED)} />
         )}
       </Section>
-      <Section label="Fetched content">
+      <Section label={t("Fetched content")}>
         {web?.content ? (
           <EvidenceCode text={web.content} />
         ) : (
-          <EmptyNote text={NO_CONTENT} />
+          <EmptyNote text={t(NO_CONTENT)} />
         )}
       </Section>
     </>
@@ -454,11 +464,12 @@ const TODO_STATUS_LABEL: Record<string, string> = {
 };
 
 function TodoEvidence({ tool }: { tool: ToolCallProgress }) {
+  const t = useT();
   const todos = tool.metadata?.todos ?? [];
   return (
-    <Section label="Steps">
+    <Section label={t("Steps")}>
       {todos.length === 0 ? (
-        <EmptyNote text="No todo steps reported." />
+        <EmptyNote text={t("No todo steps reported.")} />
       ) : (
         <ul className="flex flex-col gap-1">
           {todos.map((todo) => (
@@ -494,7 +505,9 @@ function TodoEvidence({ tool }: { tool: ToolCallProgress }) {
                       : "neutral"
                 }
               >
-                {TODO_STATUS_LABEL[todo.status] ?? todo.status}
+                {TODO_STATUS_LABEL[todo.status]
+                  ? t(TODO_STATUS_LABEL[todo.status] ?? todo.status)
+                  : todo.status}
               </Badge>
             </li>
           ))}
@@ -505,19 +518,22 @@ function TodoEvidence({ tool }: { tool: ToolCallProgress }) {
 }
 
 function SubagentEvidence({ tool }: { tool: ToolCallProgress }) {
+  const t = useT();
   return (
     <>
-      <Section label="Subagent">
-        <EvidenceCode text={valueOr(tool.title ?? tool.name, NOT_PROVIDED)} />
+      <Section label={t("Subagent")}>
+        <EvidenceCode
+          text={valueOr(tool.title ?? tool.name, t(NOT_PROVIDED))}
+        />
       </Section>
-      <Section label="Prompt">
+      <Section label={t("Prompt")}>
         {tool.input ? (
           <EvidenceCode
             text={tool.input}
             language={looksLikeJson(tool.input) ? "json" : undefined}
           />
         ) : (
-          <EmptyNote text={NOT_PROVIDED} />
+          <EmptyNote text={t(NOT_PROVIDED)} />
         )}
       </Section>
     </>
@@ -525,6 +541,7 @@ function SubagentEvidence({ tool }: { tool: ToolCallProgress }) {
 }
 
 function SkillEvidence({ tool }: { tool: ToolCallProgress }) {
+  const t = useT();
   const skill = tool.metadata?.skill;
   const inputName = toolInputField(tool.input, ["id", "name", "skill"]);
   const outputName =
@@ -534,17 +551,17 @@ function SkillEvidence({ tool }: { tool: ToolCallProgress }) {
   const args = skill?.arguments ?? prettyToolInput(tool.input);
   return (
     <>
-      <Section label="Skill">
-        <EvidenceCode text={valueOr(resolvedName, NOT_PROVIDED)} />
+      <Section label={t("Skill")}>
+        <EvidenceCode text={valueOr(resolvedName, t(NOT_PROVIDED))} />
       </Section>
-      <Section label="Arguments">
+      <Section label={t("Arguments")}>
         {args ? (
           <EvidenceCode
             text={args}
             language={looksLikeJson(args) ? "json" : undefined}
           />
         ) : (
-          <EmptyNote text="No arguments provided." />
+          <EmptyNote text={t("No arguments provided.")} />
         )}
       </Section>
     </>
@@ -552,6 +569,7 @@ function SkillEvidence({ tool }: { tool: ToolCallProgress }) {
 }
 
 function GenericEvidence({ tool }: { tool: ToolCallProgress }) {
+  const t = useT();
   const workspaceRoot = useWorkspaceRoot();
   const path = normalizeWorkspacePath(toolFilePath(tool), workspaceRoot);
   const code = toolInputField(tool.input, ["code"]);
@@ -560,33 +578,33 @@ function GenericEvidence({ tool }: { tool: ToolCallProgress }) {
   return (
     <>
       {description ? (
-        <Section label="Description">
+        <Section label={t("Description")}>
           <p className="break-words text-xs leading-relaxed text-foreground/90">
             {description}
           </p>
         </Section>
       ) : null}
       {code ? (
-        <Section label="Code">
+        <Section label={t("Code")}>
           <EvidenceCode text={code} language="javascript" />
         </Section>
       ) : argumentsText ? (
-        <Section label="Arguments">
+        <Section label={t("Arguments")}>
           <EvidenceCode
             text={argumentsText}
             language={toolInputObject(tool.input) ? "json" : undefined}
           />
         </Section>
       ) : (
-        <EmptyNote text="No arguments provided." />
+        <EmptyNote text={t("No arguments provided.")} />
       )}
       {path ? (
-        <Section label="File preview">
+        <Section label={t("File preview")}>
           <FilePreview path={path} />
         </Section>
       ) : null}
       {tool.input_truncated ? (
-        <p className="text-xs text-warning">Arguments were truncated.</p>
+        <p className="text-xs text-warning">{t("Arguments were truncated.")}</p>
       ) : null}
     </>
   );
@@ -608,6 +626,7 @@ const PREVIEW_CATEGORIES: ReadonlySet<ToolCallCategory> = new Set([
  * name and the derived title, so a row never opens into an unexplained monospace blob.
  */
 function ToolHeader({ tool }: { tool: ToolCallProgress }) {
+  const t = useT();
   const category = tool.category ?? "unknown";
   return (
     <div className="flex flex-wrap items-center gap-x-2 gap-y-1 border-b border-border/40 pb-2">
@@ -615,10 +634,10 @@ function ToolHeader({ tool }: { tool: ToolCallProgress }) {
         tone="neutral"
         className="px-1.5 py-0 text-3xs tracking-[0.04em] uppercase"
       >
-        {TOOL_CATEGORY_LABEL[category]}
+        {t(TOOL_CATEGORY_LABEL[category])}
       </Badge>
       <span className="break-all font-mono text-2xs text-muted-foreground">
-        {valueOr(tool.name, "unknown")}
+        {valueOr(tool.name, t("unknown"))}
       </span>
     </div>
   );
@@ -636,6 +655,7 @@ export function ToolCallInspector({
   onOpenFile,
   onOpenBlob,
 }: ToolCallInspectorProps) {
+  const t = useT();
   const category = tool.category ?? "unknown";
   return (
     <div className="flex flex-col gap-2.5 text-xs">
@@ -673,14 +693,14 @@ export function ToolCallInspector({
         <GenericEvidence tool={tool} />
       ) : null}
       {category === "context_compaction" ? (
-        <Section label="Context compaction">
+        <Section label={t("Context compaction")}>
           <p className="text-xs text-muted-foreground">
-            {tool.output_preview ?? NO_CONTENT}
+            {tool.output_preview ?? t(NO_CONTENT)}
           </p>
         </Section>
       ) : null}
       {PREVIEW_CATEGORIES.has(category) && tool.output_preview ? (
-        <Section label="Output">
+        <Section label={t("Output")}>
           <EvidenceCode text={tool.output_preview} />
         </Section>
       ) : null}
@@ -690,13 +710,15 @@ export function ToolCallInspector({
       category !== "file_read" ? (
         <BlobOutput
           sha256={tool.blob_sha256}
-          label="Expand output"
+          label={t("Expand output")}
           getBlob={getBlob}
           onOpenBlob={onOpenBlob}
         />
       ) : null}
       {tool.status === "failed" ? (
-        <p className="text-xs text-danger">This tool reported a failure.</p>
+        <p className="text-xs text-danger">
+          {t("This tool reported a failure.")}
+        </p>
       ) : null}
     </div>
   );

@@ -1,4 +1,5 @@
 import { ChevronLeft, ChevronRight, PanelLeft, Search } from "lucide-react";
+import { useT } from "@/lib/i18n";
 import { cn } from "@/lib/utils";
 import { BrandMark } from "./BrandMark";
 
@@ -39,6 +40,7 @@ export function HostHeader({
   onCollapse,
   onSearch,
 }: HostHeaderProps) {
+  const t = useT();
   return (
     <header
       className={cn(
@@ -52,8 +54,8 @@ export function HostHeader({
       <BrandMark className="pointer-events-none size-5 shrink-0 select-none text-foreground/90" />
       <button
         type="button"
-        aria-label="Collapse sidebar"
-        title="Collapse sidebar"
+        aria-label={t("Collapse sidebar")}
+        title={t("Collapse sidebar")}
         onClick={onCollapse}
         className={cn(iconControlClass, "ml-auto")}
       >
@@ -62,8 +64,8 @@ export function HostHeader({
       <div className="flex shrink-0 items-center gap-0.5">
         <button
           type="button"
-          aria-label="Back"
-          title="Back"
+          aria-label={t("Back")}
+          title={t("Back")}
           disabled={!canGoBack}
           onClick={onBack}
           className={iconControlClass}
@@ -72,8 +74,8 @@ export function HostHeader({
         </button>
         <button
           type="button"
-          aria-label="Forward"
-          title="Forward"
+          aria-label={t("Forward")}
+          title={t("Forward")}
           disabled={!canGoForward}
           onClick={onForward}
           className={iconControlClass}
@@ -83,8 +85,8 @@ export function HostHeader({
       </div>
       <button
         type="button"
-        aria-label="Search threads"
-        title="Search threads"
+        aria-label={t("Search threads")}
+        title={t("Search threads")}
         onClick={onSearch}
         className={iconControlClass}
       >

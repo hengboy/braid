@@ -1,7 +1,14 @@
 import { NO_PROJECT_ID } from "@braid/client-runtime";
 import type { AttachmentInfo, ToolCallProgress } from "@braid/protocol-ts";
-import { fireEvent, screen, waitFor, within } from "@testing-library/react";
+import {
+  fireEvent,
+  render,
+  screen,
+  waitFor,
+  within,
+} from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
+import { useState } from "react";
 import { beforeEach, describe, expect, it, vi } from "vitest";
 import {
   MAX_WORKBENCH_TAB_SCOPES,
@@ -9,6 +16,7 @@ import {
   MAX_WORKBENCH_TABS_STORAGE_BYTES,
   WORKBENCH_TABS_STORAGE_KEY,
 } from "../app/use-review-drawer";
+import type { ReviewClient } from "../features/review/DiffViewer";
 import {
   attachmentTabId,
   blobTabId,
@@ -25,7 +33,10 @@ import {
   tabFileBaseName,
   toolTabId,
   upsertTab,
+  type WorkbenchTab,
 } from "../features/review/tabs";
+import { WorkbenchPanel } from "../features/review/WorkbenchPanel";
+import { I18nProvider, type Language } from "../lib/i18n";
 import {
   createFakeClient,
   hostDescriptor,
@@ -1648,5 +1659,93 @@ describe("dynamic multi-tab right workbench integration", () => {
     fireEvent.keyDown(document, { key: "t" });
     fireEvent.keyDown(document, { key: "q" });
     expect(within(panel).getAllByRole("tab")).toHaveLength(2);
+  });
+});
+
+describe("workbench tab localization", () => {
+  it("retranslates open Review and Files tab labels when the language switches", () => {
+    const tabs: WorkbenchTab[] = [
+      { id: "diff:ws-1", kind: "diff", workspaceId: "ws-1", title: "Review" },
+      {
+        id: "files:workspace:ws-1",
+        kind: "files",
+        scope: "workspace",
+        scopeId: "ws-1",
+        title: "Files",
+      },
+    ];
+    const client = { http: {} } as ReviewClient;
+
+    function Harness() {
+      const [language, setLanguage] = useState<Language>("en");
+      return (
+        <I18nProvider language={language} onLanguageChange={setLanguage}>
+          <button type="button" onClick={() => setLanguage("zh")}>
+            Switch language
+          </button>
+          <WorkbenchPanel
+            open
+            tabs={tabs}
+            activeTabId={tabs[0]?.id ?? null}
+            client={client}
+          />
+        </I18nProvider>
+      );
+    }
+
+    render(<Harness />);
+    expect(screen.getByRole("tab", { name: "Review" })).toBeInTheDocument();
+    expect(screen.getByRole("tab", { name: "Files" })).toBeInTheDocument();
+
+    fireEvent.click(screen.getByRole("button", { name: "Switch language" }));
+    expect(screen.getByRole("tab", { name: "审查" })).toBeInTheDocument();
+    expect(screen.getByRole("tab", { name: "文件" })).toBeInTheDocument();
+  });
+
+  it("retranslates a default-titled blob tab while keeping custom blob titles", () => {
+    const tabs: WorkbenchTab[] = [
+      {
+        id: "blob:thread-1:default",
+        kind: "blob",
+        threadId: "thread-1",
+        sha256: "a".repeat(64),
+        title: "Output",
+        defaultTitle: true,
+      },
+      {
+        id: "blob:thread-1:custom",
+        kind: "blob",
+        threadId: "thread-1",
+        sha256: "b".repeat(64),
+        title: "Custom log",
+        defaultTitle: false,
+      },
+    ];
+    const client = { http: {} } as ReviewClient;
+
+    function Harness() {
+      const [language, setLanguage] = useState<Language>("en");
+      return (
+        <I18nProvider language={language} onLanguageChange={setLanguage}>
+          <button type="button" onClick={() => setLanguage("zh")}>
+            Switch language
+          </button>
+          <WorkbenchPanel
+            open
+            tabs={tabs}
+            activeTabId={tabs[0]?.id ?? null}
+            client={client}
+          />
+        </I18nProvider>
+      );
+    }
+
+    render(<Harness />);
+    expect(screen.getByRole("tab", { name: "Output" })).toBeInTheDocument();
+    expect(screen.getByRole("tab", { name: "Custom log" })).toBeInTheDocument();
+
+    fireEvent.click(screen.getByRole("button", { name: "Switch language" }));
+    expect(screen.getByRole("tab", { name: "输出" })).toBeInTheDocument();
+    expect(screen.getByRole("tab", { name: "Custom log" })).toBeInTheDocument();
   });
 });

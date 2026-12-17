@@ -9,6 +9,7 @@ import { useQuery } from "@tanstack/react-query";
 import { ArrowLeft, ChartColumn, TriangleAlert } from "lucide-react";
 import { type ReactNode, useState } from "react";
 import { Button } from "@/components/ui/button";
+import { type Translate, useT } from "@/lib/i18n";
 import { projectLabel } from "@/lib/projects";
 import { formatTokenCount, formatTokenNumber } from "@/lib/usage";
 import { cn } from "@/lib/utils";
@@ -176,21 +177,30 @@ function addDays(date: Date, days: number): Date {
   return new Date(date.getTime() + days * 86_400_000);
 }
 
-function formatDay(date: Date): string {
-  return `${MONTHS[date.getUTCMonth()]} ${date.getUTCDate()}`;
+function formatDay(date: Date, t: Translate): string {
+  return t("{month} {day}", {
+    month: t(MONTHS[date.getUTCMonth()] ?? ""),
+    day: date.getUTCDate(),
+  });
 }
 
-function formatRange(start: Date, end: Date): string {
+function formatRange(start: Date, end: Date, t: Translate): string {
   if (start.getTime() === end.getTime()) {
-    return formatDay(start);
+    return formatDay(start, t);
   }
   if (
     start.getUTCFullYear() === end.getUTCFullYear() &&
     start.getUTCMonth() === end.getUTCMonth()
   ) {
-    return `${formatDay(start)}–${end.getUTCDate()}`;
+    return t("{start}–{day}", {
+      start: formatDay(start, t),
+      day: end.getUTCDate(),
+    });
   }
-  return `${formatDay(start)}–${formatDay(end)}`;
+  return t("{start}–{end}", {
+    start: formatDay(start, t),
+    end: formatDay(end, t),
+  });
 }
 
 function costStateOf(usage: TurnUsage, cost: UsageGroup["cost"]): CostState {
@@ -210,11 +220,13 @@ function costStateOf(usage: TurnUsage, cost: UsageGroup["cost"]): CostState {
   return { kind: "missing" };
 }
 
-function missingTurnsTitle(turns: number): string {
+function missingTurnsTitle(turns: number, t: Translate): string {
   if (turns <= 0) {
-    return "No cost reported for these turns";
+    return t("No cost reported for these turns");
   }
-  return `${turns} ${turns === 1 ? "turn" : "turns"} missing cost`;
+  return turns === 1
+    ? t("1 turn missing cost")
+    : t("{turns} turns missing cost", { turns });
 }
 
 function sharePercent(part: number, whole: number): string {
@@ -261,9 +273,10 @@ function StatePanel({
 }
 
 function UsageSkeleton() {
+  const t = useT();
   return (
     <div className="mt-4 flex flex-col gap-3.5" aria-busy="true">
-      <span className="sr-only">Loading usage…</span>
+      <span className="sr-only">{t("Loading usage…")}</span>
       <div className="grid grid-cols-2 gap-px overflow-hidden rounded-card border border-border bg-border">
         <div className="h-[82px] animate-pulse bg-surface-muted" />
         <div className="h-[82px] animate-pulse bg-surface-muted" />
@@ -279,6 +292,7 @@ function UsageSkeleton() {
 }
 
 function UsageHero({ data, view }: { data: UsageSummary; view: UsageView }) {
+  const t = useT();
   const showTokens = view !== "cost";
   const showCost = view !== "tokens";
   const totalTokens = finiteNonNegative(data.totals.total_tokens);
@@ -291,10 +305,13 @@ function UsageHero({ data, view }: { data: UsageSummary; view: UsageView }) {
   const missingTurns = data.cost.missing_turns;
   const missingExplanation =
     missingProviders > 0
-      ? `${missingProviders} of ${providerCount} providers missing cost`
+      ? t("{missing} of {total} providers missing cost", {
+          missing: missingProviders,
+          total: providerCount,
+        })
       : missingTurns > 0
-        ? `${missingTurns} turns missing cost`
-        : "No cost was reported for this period";
+        ? t("{turns} turns missing cost", { turns: missingTurns })
+        : t("No cost was reported for this period");
   const completeCost =
     data.totals.cost_usd !== null ? formatUsd(data.totals.cost_usd) : null;
   const reportedCost = finiteNonNegative(data.cost.reported_usd);
@@ -313,24 +330,26 @@ function UsageHero({ data, view }: { data: UsageSummary; view: UsageView }) {
       {showTokens ? (
         <div className="flex min-w-0 flex-col gap-1 bg-surface px-4 py-3.5">
           <span className="text-[9.5px] tracking-wider text-muted-foreground uppercase">
-            Total tokens
+            {t("Total tokens")}
           </span>
           <span className="text-[25px] leading-tight font-semibold tracking-tight tabular-nums">
             {formatTokenNumber(totalTokens)}{" "}
             <small className="text-xs font-medium tracking-normal text-muted-foreground">
-              tokens
+              {t("tokens")}
             </small>
           </span>
           <span className="text-[10.5px] tabular-nums text-muted-foreground">
-            in {formatTokenNumber(inputTokens)} · out{" "}
-            {formatTokenNumber(outputTokens)}
+            {t("in {input} · out {output}", {
+              input: formatTokenNumber(inputTokens),
+              output: formatTokenNumber(outputTokens),
+            })}
           </span>
         </div>
       ) : null}
       {showCost ? (
         <div className="flex min-w-0 flex-col gap-1 bg-surface px-4 py-3.5">
           <span className="text-[9.5px] tracking-wider text-muted-foreground uppercase">
-            Cost
+            {t("Cost")}
           </span>
           {completeCost !== null ? (
             <>
@@ -338,7 +357,9 @@ function UsageHero({ data, view }: { data: UsageSummary; view: UsageView }) {
                 {completeCost}
               </span>
               <span className="text-[10.5px] tabular-nums text-muted-foreground">
-                {`All ${providerCount} providers reported a cost`}
+                {t("All {count} providers reported a cost", {
+                  count: providerCount,
+                })}
               </span>
             </>
           ) : hasReportedCost ? (
@@ -346,18 +367,18 @@ function UsageHero({ data, view }: { data: UsageSummary; view: UsageView }) {
               <span className="text-[25px] leading-tight font-semibold tracking-tight tabular-nums">
                 {formatUsdValue(reportedCost)}{" "}
                 <small className="text-xs font-medium tracking-normal text-muted-foreground">
-                  reported
+                  {t("reported")}
                 </small>
               </span>
               <span className="text-[10.5px] tabular-nums text-muted-foreground">
-                <span className="text-warning">Partial</span>
-                {` · ${missingExplanation}`}
+                <span className="text-warning">{t("Partial")}</span>
+                {t(" · {detail}", { detail: missingExplanation })}
               </span>
             </>
           ) : (
             <>
               <span className="text-[17px] font-semibold tracking-normal text-warning">
-                Unavailable
+                {t("Unavailable")}
               </span>
               <span className="text-[10.5px] tabular-nums text-warning">
                 {missingExplanation}
@@ -387,6 +408,7 @@ function UsageRow({
   totalTokens: number;
   reportedCost: number;
 }) {
+  const t = useT();
   const tokens = finiteNonNegative(group.usage.total_tokens);
   const inputTokens = finiteNonNegative(group.usage.input_tokens);
   const outputTokens = finiteNonNegative(group.usage.output_tokens);
@@ -413,28 +435,32 @@ function UsageRow({
       topValue = (
         <span
           className="tabular-nums text-warning"
-          title={missingTurnsTitle(costState.missingTurns)}
+          title={missingTurnsTitle(costState.missingTurns, t)}
         >
-          {formatUsdValue(costState.amount)} reported
+          {t("{amount} reported", {
+            amount: formatUsdValue(costState.amount),
+          })}
         </span>
       );
     } else {
       topValue = (
         <span
           className="text-[10.5px] font-normal text-warning"
-          title="No cost reported for these turns"
+          title={t("No cost reported for these turns")}
         >
-          Cost unavailable
+          {t("Cost unavailable")}
         </span>
       );
     }
   } else {
-    topValue = <span className="tabular-nums">{formatTokenCount(tokens)}</span>;
+    topValue = (
+      <span className="tabular-nums">{formatTokenCount(tokens, t)}</span>
+    );
   }
 
   let subLeft: ReactNode;
   if (isCost) {
-    subLeft = <span className="truncate">{formatTokenCount(tokens)}</span>;
+    subLeft = <span className="truncate">{formatTokenCount(tokens, t)}</span>;
   } else if (view === "overview") {
     if (costState.kind === "complete") {
       subLeft = (
@@ -444,25 +470,30 @@ function UsageRow({
       subLeft = (
         <span
           className="truncate text-warning"
-          title={missingTurnsTitle(costState.missingTurns)}
+          title={missingTurnsTitle(costState.missingTurns, t)}
         >
-          {formatUsdValue(costState.amount)} reported
+          {t("{amount} reported", {
+            amount: formatUsdValue(costState.amount),
+          })}
         </span>
       );
     } else {
       subLeft = (
         <span
           className="truncate text-warning"
-          title="No cost reported for these turns"
+          title={t("No cost reported for these turns")}
         >
-          Cost unavailable
+          {t("Cost unavailable")}
         </span>
       );
     }
   } else {
     subLeft = (
       <span className="truncate">
-        {`in ${formatTokenNumber(inputTokens)} · out ${formatTokenNumber(outputTokens)}`}
+        {t("in {input} · out {output}", {
+          input: formatTokenNumber(inputTokens),
+          output: formatTokenNumber(outputTokens),
+        })}
       </span>
     );
   }
@@ -571,6 +602,7 @@ function UsageTrend({
   view: UsageView;
   onGranularityChange: (granularity: Granularity) => void;
 }) {
+  const t = useT();
   const isCost = view === "cost";
   const dailyStart =
     data.daily.length > 0 ? parseDayKey(data.daily[0].key) : null;
@@ -582,7 +614,7 @@ function UsageTrend({
   const labelFor = (bucket: UsageBucket): string => {
     const start = parseDayKey(bucket.key);
     if (granularity === "daily") {
-      return formatDay(start);
+      return formatDay(start, t);
     }
     const weekEnd = addDays(start, 6);
     const clampedStart =
@@ -591,13 +623,13 @@ function UsageTrend({
       dailyEnd && dailyEnd.getTime() < weekEnd.getTime() ? dailyEnd : weekEnd;
     const end =
       clampedEnd.getTime() < clampedStart.getTime() ? clampedStart : clampedEnd;
-    return formatRange(clampedStart, end);
+    return formatRange(clampedStart, end, t);
   };
   // Weekly labels clamp to the period's daily keys; fall back to week bounds
   // when an older host only returns weekly buckets.
   const rangeLabel =
     dailyStart && dailyEnd
-      ? formatRange(dailyStart, dailyEnd)
+      ? formatRange(dailyStart, dailyEnd, t)
       : buckets.length > 0
         ? formatRange(
             parseDayKey(buckets[0].key),
@@ -605,6 +637,7 @@ function UsageTrend({
               parseDayKey(buckets[buckets.length - 1].key),
               granularity === "weekly" ? 6 : 0,
             ),
+            t,
           )
         : "";
 
@@ -636,21 +669,25 @@ function UsageTrend({
     (sum, bucket) => sum + finiteNonNegative(bucket.cost.reported_turns),
     0,
   );
-  const granularityLabel = granularity === "daily" ? "Daily" : "Weekly";
-  const metricLabel = isCost ? "cost" : "tokens";
+  const granularityLabel = granularity === "daily" ? t("Daily") : t("Weekly");
+  const metricLabel = isCost ? t("cost") : t("tokens");
 
   return (
     <section className="flex min-w-0 flex-col gap-2 rounded-card border border-border bg-surface px-3.5 py-2.5">
       <div className="flex flex-wrap items-center gap-2">
         <h3 className="text-[9.5px] font-semibold tracking-wider text-muted-foreground uppercase">
-          Trend
+          {t("Trend")}
         </h3>
         <span className="text-[10.5px] text-muted-foreground">
-          {`${granularityLabel} ${metricLabel} · ${rangeLabel}`}
+          {t("{granularity} {metric} · {range}", {
+            granularity: granularityLabel,
+            metric: metricLabel,
+            range: rangeLabel,
+          })}
         </span>
         <div
           role="tablist"
-          aria-label="Usage trend granularity"
+          aria-label={t("Usage trend granularity")}
           className="ml-auto inline-flex items-center gap-0.5 rounded-lg border border-border bg-surface-muted p-0.5"
         >
           {GRANULARITY_TABS.map((tab) => {
@@ -670,7 +707,7 @@ function UsageTrend({
                 )}
                 onClick={() => onGranularityChange(tab.id)}
               >
-                {tab.label}
+                {t(tab.label)}
               </button>
             );
           })}
@@ -697,10 +734,17 @@ function UsageTrend({
               const costTip =
                 bucket.cost.missing_turns > 0
                   ? hasReportedCost
-                    ? `${formatUsdValue(reported)} reported (${bucket.cost.missing_turns} missing)`
-                    : "cost unavailable"
+                    ? t("{amount} reported ({turns} missing)", {
+                        amount: formatUsdValue(reported),
+                        turns: bucket.cost.missing_turns,
+                      })
+                    : t("cost unavailable")
                   : formatUsdValue(reported);
-              const tip = `${label} · ${formatTokenCount(tokens)} · ${costTip}`;
+              const tip = t("{label} · {tokens} · {cost}", {
+                label,
+                tokens: formatTokenCount(tokens, t),
+                cost: costTip,
+              });
               const height =
                 value > 0
                   ? Math.max(2, Math.round((value / scaleMax) * 100))
@@ -749,17 +793,17 @@ function UsageTrend({
           <div className="flex h-28 flex-1 items-center justify-center rounded-lg border border-dashed border-border text-[11px] text-muted-foreground">
             {isCost
               ? reportedTurns > 0
-                ? "Reported cost is $0.00 for this period."
-                : "No cost was reported in this period."
-              : "No tokens were used in this period."}
+                ? t("Reported cost is $0.00 for this period.")
+                : t("No cost was reported in this period.")
+              : t("No tokens were used in this period.")}
           </div>
         )}
       </div>
       {hasMissingCost ? (
         <p className="text-[10px] text-muted-foreground">
-          {
-            "Bars sum only the turns that reported a cost; zero-dollar buckets have no bar height."
-          }
+          {t(
+            "Bars sum only the turns that reported a cost; zero-dollar buckets have no bar height.",
+          )}
         </p>
       ) : null}
     </section>
@@ -781,6 +825,7 @@ function UsageReport({
   granularity: Granularity;
   onGranularityChange: (granularity: Granularity) => void;
 }) {
+  const t = useT();
   const buckets = granularity === "weekly" ? data.weekly : data.daily;
   const hasTrend = data.daily.length > 0 || data.weekly.length > 0;
   const anyMissingGroup = [
@@ -790,8 +835,12 @@ function UsageReport({
   ].some((group) => group.cost.missing_turns > 0);
   const legend =
     view === "cost"
-      ? `Bars rank reported cost · % is share of reported cost${anyMissingGroup ? " · missing rows have no bar" : ""}`
-      : "Bars rank tokens · % is share of tokens";
+      ? anyMissingGroup
+        ? t(
+            "Bars rank reported cost · % is share of reported cost · missing rows have no bar",
+          )
+        : t("Bars rank reported cost · % is share of reported cost")
+      : t("Bars rank tokens · % is share of tokens");
   const totalTokens = finiteNonNegative(data.totals.total_tokens);
   const reportedCost =
     Number.isFinite(data.cost.reported_usd) && data.cost.reported_usd > 0
@@ -812,7 +861,7 @@ function UsageReport({
       ) : null}
       <div className="flex flex-wrap items-baseline gap-2">
         <h2 className="text-[10px] font-semibold tracking-wider text-muted-foreground uppercase">
-          Distribution
+          {t("Distribution")}
         </h2>
         <span className="ml-auto text-[10px] text-muted-foreground">
           {legend}
@@ -820,7 +869,7 @@ function UsageReport({
       </div>
       <div className="grid grid-cols-[repeat(auto-fit,minmax(225px,1fr))] items-start gap-2.5">
         <UsageCard
-          title="Providers"
+          title={t("Providers")}
           groups={data.providers}
           label={(key) => key}
           view={view}
@@ -828,7 +877,7 @@ function UsageReport({
           reportedCost={reportedCost}
         />
         <UsageCard
-          title="Models"
+          title={t("Models")}
           groups={data.models}
           label={(key) => key}
           view={view}
@@ -836,16 +885,19 @@ function UsageReport({
           reportedCost={reportedCost}
         />
         <UsageCard
-          title="Projects"
+          title={t("Projects")}
           groups={data.projects}
-          label={(key) => projectLabel(key, projects)}
+          label={(key) => projectLabel(key, projects, t("No Project"))}
           view={view}
           totalTokens={totalTokens}
           reportedCost={reportedCost}
         />
       </div>
       <p className="my-0.5 text-[10.5px] leading-relaxed text-muted-foreground">
-        {`Usage covers the trailing ${days} days across every project on this host. Per-group costs are shown only when every included turn reports one; the cost total sums the turns that reported one.`}
+        {t(
+          "Usage covers the trailing {days} days across every project on this host. Per-group costs are shown only when every included turn reports one; the cost total sums the turns that reported one.",
+          { days },
+        )}
       </p>
     </div>
   );
@@ -862,6 +914,7 @@ export function UsagePanel({
   http,
   onBack,
 }: UsagePanelProps) {
+  const t = useT();
   const [days, setDays] = useState<number>(DEFAULT_PERIOD);
   const [view, setView] = useState<UsageView>("overview");
   const [granularityOverride, setGranularityOverride] =
@@ -893,24 +946,26 @@ export function UsagePanel({
 
   return (
     <section
-      aria-label="Usage"
+      aria-label={t("Usage")}
       className="flex h-full min-h-0 flex-col overflow-y-auto bg-background p-5"
     >
       <div className="flex flex-wrap items-center gap-2.5">
         <Button
           size="sm"
           variant="ghost"
-          aria-label="Back"
+          aria-label={t("Back")}
           className="-ml-1"
           onClick={onBack}
         >
           <ArrowLeft aria-hidden="true" className="size-4" />
-          Back
+          {t("Back")}
         </Button>
         <div className="min-w-0">
-          <h1 className="text-[17px] font-semibold tracking-tight">Usage</h1>
+          <h1 className="text-[17px] font-semibold tracking-tight">
+            {t("Usage")}
+          </h1>
           <p className="mt-0.5 text-[11px] text-muted-foreground">
-            Host-wide tokens and cost · Last {days} days
+            {t("Host-wide tokens and cost · Last {days} days", { days })}
           </p>
         </div>
         <div className="ml-auto flex flex-wrap items-center gap-0.5">
@@ -924,11 +979,11 @@ export function UsagePanel({
                 days === period &&
                   "bg-surface-muted font-medium text-foreground",
               )}
-              aria-label={`Last ${period} days`}
+              aria-label={t("Last {period} days", { period })}
               aria-pressed={days === period}
               onClick={() => selectPeriod(period)}
             >
-              Last {period} days
+              {t("Last {period} days", { period })}
             </Button>
           ))}
         </div>
@@ -937,7 +992,7 @@ export function UsagePanel({
       <div className="mt-3 flex flex-wrap items-center gap-2.5">
         <div
           role="tablist"
-          aria-label="Usage view"
+          aria-label={t("Usage view")}
           className="flex w-fit items-center gap-0.5 rounded-lg border border-border bg-surface-muted p-0.5"
         >
           {VIEW_TABS.map((tab) => {
@@ -957,43 +1012,45 @@ export function UsagePanel({
                 )}
                 onClick={() => setView(tab.id)}
               >
-                {tab.label}
+                {t(tab.label)}
               </button>
             );
           })}
         </div>
         <span className="ml-auto text-[10.5px] text-muted-foreground">
-          Cost comes from each turn's reported usage
+          {t("Cost comes from each turn's reported usage")}
         </span>
       </div>
 
       {!available ? (
         <StatePanel
           icon={<TriangleAlert aria-hidden="true" className="size-5" />}
-          title="Usage is unavailable on this host."
+          title={t("Usage is unavailable on this host.")}
         >
           <p>
-            This host does not expose usage reporting, so there is nothing to
-            show here.
+            {t(
+              "This host does not expose usage reporting, so there is nothing to show here.",
+            )}
           </p>
         </StatePanel>
       ) : query.isError ? (
         <StatePanel
           icon={<TriangleAlert aria-hidden="true" className="size-5" />}
-          title="Usage is unavailable on this host."
+          title={t("Usage is unavailable on this host.")}
           action={
             <Button
               size="sm"
               variant="secondary"
               onClick={() => void query.refetch()}
             >
-              Try again
+              {t("Try again")}
             </Button>
           }
         >
           <p>
-            The host did not answer the usage read. Pull requests and issues are
-            unaffected.
+            {t(
+              "The host did not answer the usage read. Pull requests and issues are unaffected.",
+            )}
           </p>
         </StatePanel>
       ) : query.isPending ? (
@@ -1001,11 +1058,12 @@ export function UsagePanel({
       ) : empty || !data ? (
         <StatePanel
           icon={<ChartColumn aria-hidden="true" className="size-5" />}
-          title={`No usage in the last ${days} days.`}
+          title={t("No usage in the last {days} days.", { days })}
         >
           <p>
-            Start a session on this host and token and cost totals will appear
-            here.
+            {t(
+              "Start a session on this host and token and cost totals will appear here.",
+            )}
           </p>
         </StatePanel>
       ) : (

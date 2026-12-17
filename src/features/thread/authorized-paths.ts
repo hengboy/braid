@@ -4,6 +4,7 @@ import type {
   PathPreflightResult,
   SessionPathGrant,
 } from "@braid/protocol-ts";
+import type { Translate } from "@/lib/i18n";
 
 /** Quick, non-authoritative classification of one detected path. */
 export type PastedPathVerdict = "grantable" | "already" | "blocked";
@@ -120,29 +121,35 @@ function atOrInside(path: string, root: string): boolean {
 function hardDenyReason(
   canonical: string,
   workspaceRoot: string | null,
+  t?: Translate,
 ): string | null {
+  const say = (source: string): string => (t ? t(source) : source);
   if (COARSE_ROOT_DENY.has(canonical)) {
-    return "Whole-root or $HOME grants are not allowed; pick a subdirectory.";
+    return say(
+      "Whole-root or $HOME grants are not allowed; pick a subdirectory.",
+    );
   }
   const home = homeRelative(canonical);
   if (home === null) {
     return null;
   }
   if (home === "~") {
-    return "Whole-root or $HOME grants are not allowed; pick a subdirectory.";
+    return say(
+      "Whole-root or $HOME grants are not allowed; pick a subdirectory.",
+    );
   }
   const root = workspaceRoot === null ? null : shortenHome(workspaceRoot);
   if (SESSION_WORKTREE_DENY.some((dir) => atOrInside(home, dir))) {
     if (root !== null && atOrInside(home, root)) {
       return null;
     }
-    return "Other session workspaces are permanently blocked.";
+    return say("Other session workspaces are permanently blocked.");
   }
   if (atOrInside(home, "~/.braid") || HOST_STATE_DENY.includes(home)) {
-    return "Braid host state and databases are permanently blocked.";
+    return say("Braid host state and databases are permanently blocked.");
   }
   if (CREDENTIAL_DENY.some((dir) => atOrInside(home, dir))) {
-    return "Credential stores and private keys are permanently blocked.";
+    return say("Credential stores and private keys are permanently blocked.");
   }
   return null;
 }
@@ -197,9 +204,10 @@ export function localPathVerdict(
   raw: string,
   grants: SessionPathGrant[],
   workspaceRoot: string | null,
+  t?: Translate,
 ): Omit<DetectedPath, "raw"> {
   const canonical = normalizeToken(raw);
-  const denied = hardDenyReason(canonical, workspaceRoot);
+  const denied = hardDenyReason(canonical, workspaceRoot, t);
   if (denied !== null) {
     return { canonical, verdict: "blocked", reason: denied };
   }
@@ -207,7 +215,9 @@ export function localPathVerdict(
     return {
       canonical,
       verdict: "already",
-      reason: "Already in the current session scope.",
+      reason: t
+        ? t("Already in the current session scope.")
+        : "Already in the current session scope.",
     };
   }
   return { canonical, verdict: "grantable", reason: null };

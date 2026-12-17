@@ -2,6 +2,7 @@ import type { DiffFileSummary } from "@braid/protocol-ts";
 import { X } from "lucide-react";
 import { type CSSProperties, useMemo, useState } from "react";
 import { Badge } from "@/components/ui/badge";
+import { type Translate, useT } from "@/lib/i18n";
 import { cn } from "@/lib/utils";
 import { FileKindIcon, fileKind } from "./fileIcons";
 
@@ -36,8 +37,8 @@ function directoryName(path: string): string {
   return parts.join("/");
 }
 
-function fileCountLabel(count: number): string {
-  return count === 1 ? "1 file" : `${count} files`;
+function fileCountLabel(count: number, t: Translate): string {
+  return count === 1 ? t("1 file") : t("{count} files", { count });
 }
 
 export function AgentFilesRail({
@@ -50,6 +51,7 @@ export function AgentFilesRail({
   totalDeletions,
   style,
 }: AgentFilesRailProps) {
+  const t = useT();
   const [filter, setFilter] = useState("");
   const additions =
     totalAdditions ?? files.reduce((sum, file) => sum + file.additions, 0);
@@ -71,13 +73,13 @@ export function AgentFilesRail({
 
   return (
     <aside
-      aria-label="Agent Edit Files"
+      aria-label={t("Agent Edit Files")}
       style={style}
       className="flex min-h-0 shrink-0 flex-col bg-surface"
     >
       <header className="flex items-center justify-between gap-2 border-b border-border px-2 py-1.5">
         <span className="text-xs font-semibold text-foreground">
-          Agent Edit Files
+          {t("Agent Edit Files")}
         </span>
         <Badge
           tone="neutral"
@@ -87,14 +89,14 @@ export function AgentFilesRail({
             ? "—"
             : query
               ? `${rows.length}/${files.length}`
-              : fileCountLabel(files.length)}
+              : fileCountLabel(files.length, t)}
         </Badge>
       </header>
       <div className="flex items-center gap-1 border-b border-border px-2 py-1">
         <input
           type="search"
-          aria-label="Filter Agent Edit Files"
-          placeholder="Filter files…"
+          aria-label={t("Filter Agent Edit Files")}
+          placeholder={t("Filter files…")}
           value={filter}
           onChange={(event) => setFilter(event.target.value)}
           className="min-w-0 flex-1 rounded border border-border bg-surface px-1.5 py-0.5 text-xs text-foreground placeholder:text-muted-foreground focus-visible:border-accent focus-visible:outline-none"
@@ -102,8 +104,8 @@ export function AgentFilesRail({
         {filter ? (
           <button
             type="button"
-            aria-label="Clear filter"
-            title="Clear filter"
+            aria-label={t("Clear filter")}
+            title={t("Clear filter")}
             onClick={() => setFilter("")}
             className="flex size-4 shrink-0 items-center justify-center rounded-sm text-muted-foreground transition-colors hover:bg-surface-muted hover:text-foreground focus-visible:outline-2 focus-visible:outline-offset-1 focus-visible:outline-accent"
           >
@@ -113,15 +115,19 @@ export function AgentFilesRail({
       </div>
       {loading ? (
         <div className="min-h-0 flex-1 overflow-y-auto px-2 py-1">
-          <p className="text-xs text-muted-foreground">Reading diff…</p>
+          <p className="text-xs text-muted-foreground">{t("Reading diff…")}</p>
         </div>
       ) : files.length === 0 ? (
         <div className="min-h-0 flex-1 overflow-y-auto px-2 py-1">
-          <p className="text-xs text-muted-foreground">No changed files.</p>
+          <p className="text-xs text-muted-foreground">
+            {t("No changed files.")}
+          </p>
         </div>
       ) : rows.length === 0 ? (
         <div className="min-h-0 flex-1 overflow-y-auto px-2 py-1">
-          <p className="text-xs text-muted-foreground">No matching files.</p>
+          <p className="text-xs text-muted-foreground">
+            {t("No matching files.")}
+          </p>
         </div>
       ) : (
         <ul className="min-h-0 flex-1 overflow-y-auto py-1">
@@ -189,12 +195,12 @@ export function AgentFilesRail({
       )}
       <footer className="flex items-center justify-between gap-2 border-t border-border px-2 py-1.5 text-[11px] text-muted-foreground">
         {loading ? (
-          <span>Reading diff…</span>
+          <span>{t("Reading diff…")}</span>
         ) : files.length === 0 ? (
-          <span>{fileCountLabel(0)}</span>
+          <span>{fileCountLabel(0, t)}</span>
         ) : (
           <>
-            <span>{fileCountLabel(count)}</span>
+            <span>{fileCountLabel(count, t)}</span>
             <span className="flex items-center gap-1 font-mono tabular-nums">
               <span className="text-success">+{additions}</span>
               <span className="text-danger">−{deletions}</span>

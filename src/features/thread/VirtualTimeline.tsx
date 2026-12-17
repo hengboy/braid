@@ -37,6 +37,7 @@ import {
 import { ToolGroupRow, WorkLog } from "@/components/agentic/work-log";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
+import { type Translate, useI18n, useT } from "@/lib/i18n";
 import { cn } from "@/lib/utils";
 import {
   buildSessionChangedFilesIndex,
@@ -146,15 +147,6 @@ const EMPTY_APPROVALS: Approval[] = [];
 const EMPTY_ATTACHMENTS: AttachmentInfo[] = [];
 const EMPTY_ACTIVITIES: Activity[] = [];
 const EMPTY_SUBAGENTS: SubagentSummary[] = [];
-
-/**
- * Blob reader for a timeline rendered without a host blob client. Tool rows
- * still show their structured evidence; expanding spilled output then reports
- * that the blob is unavailable instead of hiding the whole work log.
- */
-function unavailableBlob(): Promise<Blob> {
-  return Promise.reject(new Error("Tool output is unavailable."));
-}
 
 type RolledBackGroup = { type: "rolled-back"; turns: Turn[] };
 type TurnRow = {
@@ -312,8 +304,8 @@ function selectionChanged(previous: Turn, next: Turn): boolean {
 }
 
 /** Label of one side of a model-switch divider. */
-function selectionLabel(turn: Turn): string {
-  const model = turn.model || turn.provider || "unknown";
+function selectionLabel(turn: Turn, t: Translate): string {
+  const model = turn.model || turn.provider || t("unknown");
   return turn.reasoning_effort ? `${model} (${turn.reasoning_effort})` : model;
 }
 
@@ -481,20 +473,23 @@ function HandoffCard({
   expanded: boolean;
   onToggle: () => void;
 }) {
+  const t = useT();
   const handoff = asHandoffPayload(activity.payload);
   const details = handoff.summary;
   return (
     <div className="rounded-md border border-border bg-surface-muted px-2 py-1 text-xs">
       <div className="flex flex-wrap items-center gap-2">
-        <span className="font-semibold text-foreground">Provider handoff</span>
+        <span className="font-semibold text-foreground">
+          {t("Provider handoff")}
+        </span>
         <span className="flex items-center gap-1 text-muted-foreground">
-          <span>From</span>
+          <span>{t("From")}</span>
           <span className="font-mono text-foreground">
-            {handoff.previousProvider ?? "unknown"}
+            {handoff.previousProvider ?? t("unknown")}
           </span>
           <span aria-hidden="true">→</span>
           <span className="font-mono text-foreground">
-            {handoff.nextProvider ?? "unknown"}
+            {handoff.nextProvider ?? t("unknown")}
           </span>
         </span>
         {handoff.source ? (
@@ -511,7 +506,7 @@ function HandoffCard({
             aria-expanded={expanded}
             onClick={onToggle}
           >
-            {expanded ? "Hide summary" : "Show summary"}
+            {t(expanded ? "Hide summary" : "Show summary")}
           </Button>
         ) : null}
       </div>
@@ -531,14 +526,15 @@ function ModelSwitchDivider({
   previous: Turn;
   next: Turn;
 }) {
+  const t = useT();
   return (
     <div className="flex items-center justify-center gap-2 py-1 text-center text-xs text-muted-foreground">
       <span className="font-mono break-all text-foreground">
-        {selectionLabel(previous)}
+        {selectionLabel(previous, t)}
       </span>
       <span aria-hidden="true">→</span>
       <span className="font-mono break-all text-foreground">
-        {selectionLabel(next)}
+        {selectionLabel(next, t)}
       </span>
     </div>
   );
@@ -626,6 +622,7 @@ function ForkDivider({
   activity: Activity;
   onOpenFork?: (threadId: string) => void;
 }) {
+  const t = useT();
   const targetThreadId = asForkTarget(activity.payload);
   return (
     <div className="flex flex-wrap items-center justify-center gap-2 rounded-md border border-border bg-surface-muted px-2 py-1 text-center text-xs text-muted-foreground">
@@ -639,7 +636,7 @@ function ForkDivider({
           variant="outline"
           onClick={() => onOpenFork(targetThreadId)}
         >
-          Open fork
+          {t("Open fork")}
         </Button>
       ) : null}
     </div>
@@ -720,6 +717,11 @@ export function VirtualTimeline({
   onRetryTurn,
 }: VirtualTimelineProps) {
   "use no memo";
+  const { language, t } = useI18n();
+  const unavailableBlob = useCallback(
+    () => Promise.reject(new Error(t("Tool output is unavailable."))),
+    [t],
+  );
   const scrollRef = useRef<HTMLDivElement | null>(null);
   const [expandedGroups, setExpandedGroups] = useState<Record<string, boolean>>(
     {},
@@ -752,8 +754,9 @@ export function VirtualTimeline({
         subagents,
         subagentItemsByRun,
         workspaceRoots,
+        t,
       }),
-    [turns, subagents, subagentItemsByRun, workspaceRoots],
+    [turns, subagents, subagentItemsByRun, workspaceRoots, t, language],
   );
   const latestImplementation = useMemo(
     () => latestImplementationTurn(turns, changedFilesIndex),
@@ -854,8 +857,9 @@ export function VirtualTimeline({
       activities: hotRow.questionActivities,
       pendingQuestions: hotRow.pendingQuestions,
       subagents,
+      t,
     });
-  }, [hot, hotRow, runningTurn, subagents, threadId]);
+  }, [hot, hotRow, runningTurn, subagents, threadId, t, language]);
   const watchedAttachmentIds = new Set(
     turns.flatMap((turn) => turn.user_message.attachments),
   );
@@ -1093,7 +1097,7 @@ export function VirtualTimeline({
           approval_id: approval.approval_id,
           decision,
         });
-        const message = approvalFailureMessage(result);
+        const message = approvalFailureMessage(result, t);
         if (message !== null) {
           setApprovalErrors((current) => ({
             ...current,
@@ -1113,7 +1117,7 @@ export function VirtualTimeline({
         const message =
           error instanceof Error && error.message
             ? error.message
-            : "The decision could not be sent.";
+            : t("The decision could not be sent.");
         setApprovalErrors((current) => ({
           ...current,
           [approval.approval_id]: message,
@@ -1304,6 +1308,7 @@ export function VirtualTimeline({
           activities: row.activities,
           pendingQuestions: row.pendingQuestions,
           subagents,
+          t,
         });
     const otherActivities = row.activities.filter(
       (activity) => activity.kind !== "user_question",
@@ -1363,7 +1368,7 @@ export function VirtualTimeline({
     const completionMeta = {
       durationLabel:
         turn.started_at != null
-          ? formatElapsed(turn.started_at, turn.finished_at)
+          ? formatElapsed(turn.started_at, turn.finished_at, undefined, t)
           : null,
       finishedLabel: formatMessageTime(turn.finished_at ?? turn.started_at),
       subagentCount: turnChildren.length,
@@ -1430,7 +1435,7 @@ export function VirtualTimeline({
           turn.assistant_blob_sha256 ? (
           <BlobOutput
             sha256={turn.assistant_blob_sha256}
-            label="Show full output"
+            label={t("Show full output")}
             getBlob={onGetBlob ?? unavailableBlob}
             onOpenBlob={onOpenBlob}
           />
@@ -1441,7 +1446,7 @@ export function VirtualTimeline({
         turn.assistant_blob_sha256 ? (
           <BlobOutput
             sha256={turn.assistant_blob_sha256}
-            label="Show full output"
+            label={t("Show full output")}
             getBlob={onGetBlob ?? unavailableBlob}
             onOpenBlob={onOpenBlob}
           />
@@ -1556,7 +1561,7 @@ export function VirtualTimeline({
           {hot.overflow_blob_sha256 && onGetBlob ? (
             <BlobOutput
               sha256={hot.overflow_blob_sha256}
-              label="Show overflow output"
+              label={t("Show overflow output")}
               getBlob={onGetBlob}
               onOpenBlob={onOpenBlob}
             />
@@ -1576,8 +1581,9 @@ export function VirtualTimeline({
             setExpandedGroups((current) => ({ ...current, [key]: !open }))
           }
         >
-          {row.turns.length} rolled back{" "}
-          {row.turns.length === 1 ? "turn" : "turns"}
+          {row.turns.length === 1
+            ? t("{count} rolled back turn", { count: row.turns.length })
+            : t("{count} rolled back turns", { count: row.turns.length })}
         </button>
         {open
           ? row.turns.map((turn) => (

@@ -1,4 +1,5 @@
 import { asRecord } from "@braid/client-runtime";
+import type { Translate } from "./i18n";
 
 /**
  * The one human-readable text for a rejected command, `Error` or failure
@@ -39,7 +40,7 @@ export function failureOr(error: unknown, fallback: string): string {
  * A result is a failure when it reports `ok: false` or `status: "failed"`, or
  * when it carries a nested `error` object with a `message` or `code`.
  */
-export function failureOf(value: unknown): string | null {
+export function failureOf(value: unknown, t?: Translate): string | null {
   const record = asRecord(value);
   if (!record) {
     return null;
@@ -51,5 +52,6 @@ export function failureOf(value: unknown): string | null {
   if (!message && !code && !rejected) {
     return null;
   }
-  return message ?? code ?? "The host rejected the command.";
+  const fallback = "The host rejected the command.";
+  return message ?? code ?? (t ? t(fallback) : fallback);
 }

@@ -1,5 +1,6 @@
 import { X } from "lucide-react";
 import { useEffect, useLayoutEffect, useRef, useState } from "react";
+import { useT } from "@/lib/i18n";
 import {
   type ApprovalPopoverEntry,
   getPlatform,
@@ -27,6 +28,7 @@ function callPlatform(
  * close control hides the card. Native failures stay silent.
  */
 export function ApprovalPopover() {
+  const t = useT();
   const [entries, setEntries] = useState<ApprovalPopoverEntry[]>([]);
   const [loaded, setLoaded] = useState(false);
   const cardRef = useRef<HTMLElement | null>(null);
@@ -79,7 +81,7 @@ export function ApprovalPopover() {
     <aside
       ref={cardRef}
       data-testid="approval-popover"
-      aria-label="Pending approvals"
+      aria-label={t("Pending approvals")}
       className="rounded-xl border border-border bg-background/95 shadow-xl backdrop-blur"
       style={{ width: POPOVER_WIDTH }}
       onMouseEnter={() =>
@@ -91,12 +93,13 @@ export function ApprovalPopover() {
     >
       <header className="flex items-center justify-between gap-2 px-3 pt-2 pb-1">
         <span className="text-xs font-medium text-muted-foreground tabular-nums">
-          {entries.length} pending{" "}
-          {entries.length === 1 ? "approval" : "approvals"}
+          {entries.length === 1
+            ? t("{count} pending approval", { count: entries.length })
+            : t("{count} pending approvals", { count: entries.length })}
         </span>
         <button
           type="button"
-          aria-label="Close approval reminders"
+          aria-label={t("Close approval reminders")}
           onClick={() =>
             callPlatform((platform) => platform.hideApprovalPopover())
           }

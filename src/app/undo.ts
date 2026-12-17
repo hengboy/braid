@@ -1,3 +1,5 @@
+import { type Translate, translate } from "../lib/i18n";
+
 /**
  * Transient undo for sidebar arrangement operations. An accepted operation
  * reduces to one notice whose commands reverse the same thread set on the host
@@ -42,6 +44,9 @@ const INVERSES: Record<Exclude<ArrangementMethod, "thread_delete">, Inverse> = {
   thread_unarchive: { method: "thread_archive", summary: "Unarchived" },
 };
 
+/** English fallback for callers that do not supply a translator. */
+const english: Translate = (source, vars) => translate("en", source, vars);
+
 function inverseCommand(
   operation: ArrangementOperation,
   threadId: string,
@@ -62,6 +67,7 @@ export function reduceUndoNotice(
   _current: UndoNotice | null,
   operation: ArrangementOperation,
   nowMs: number,
+  t: Translate = english,
 ): UndoNotice | null {
   if (
     operation.method === "thread_delete" ||
@@ -71,8 +77,12 @@ export function reduceUndoNotice(
   }
   const inverse = INVERSES[operation.method];
   const count = operation.threadIds.length;
+  const summary = t(inverse.summary);
   return {
-    summary: `${inverse.summary} ${count} thread${count === 1 ? "" : "s"}`,
+    summary:
+      count === 1
+        ? t("{summary} {count} thread", { summary, count })
+        : t("{summary} {count} threads", { summary, count }),
     commands: operation.threadIds.map((threadId) =>
       inverseCommand(operation, threadId),
     ),

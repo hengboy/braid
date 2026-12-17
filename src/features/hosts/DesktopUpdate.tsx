@@ -2,6 +2,7 @@ import { CheckCircle2, Download, Loader2, TriangleAlert } from "lucide-react";
 import type { ReactElement, ReactNode } from "react";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
+import { useT } from "@/lib/i18n";
 import type { AppUpdateProgress } from "@/platform";
 import { downloadLabel, downloadPercent } from "./appUpdateProgress";
 import {
@@ -14,13 +15,14 @@ function DownloadProgress({
 }: {
   progress: AppUpdateProgress;
 }): ReactElement {
+  const t = useT();
   const percent = downloadPercent(progress);
   const label = downloadLabel(progress);
   return (
     <div className="flex flex-col gap-2">
       <div
         role="progressbar"
-        aria-label="Downloading Braid update"
+        aria-label={t("Downloading Braid update")}
         aria-valuemin={0}
         aria-valuemax={100}
         aria-valuenow={percent ?? undefined}
@@ -64,6 +66,7 @@ function DesktopUpdateView({
 }: {
   update: DesktopUpdateController;
 }): ReactElement | null {
+  const t = useT();
   const { phase, busy } = update;
   if (!update.supported) {
     return null;
@@ -81,10 +84,10 @@ function DesktopUpdateView({
             />
             <div className="flex min-w-0 flex-col gap-0.5">
               <span className="text-sm font-medium text-foreground">
-                Braid updates
+                {t("Braid updates")}
               </span>
               <span className="text-xs text-muted-foreground">
-                Check the signed release feed for a newer desktop build.
+                {t("Check the signed release feed for a newer desktop build.")}
               </span>
             </div>
           </div>
@@ -95,7 +98,7 @@ function DesktopUpdateView({
               disabled={busy}
               onClick={() => void update.checkForUpdates()}
             >
-              Check for updates
+              {t("Check for updates")}
             </Button>
           </div>
         </div>
@@ -106,9 +109,9 @@ function DesktopUpdateView({
         <div className="flex items-center justify-between gap-2 rounded-md border border-border bg-surface p-3">
           <div className="flex items-center gap-2 text-xs text-muted-foreground">
             <Loader2 aria-hidden="true" className="size-4 animate-spin" />
-            <span>Checking for updates…</span>
+            <span>{t("Checking for updates…")}</span>
           </div>
-          <Badge tone="neutral">Checking</Badge>
+          <Badge tone="neutral">{t("Checking")}</Badge>
         </div>
       );
       break;
@@ -122,13 +125,13 @@ function DesktopUpdateView({
                 className="mt-0.5 size-4 shrink-0 text-success"
               />
               <span className="text-sm font-medium text-foreground">
-                Braid is up to date
+                {t("Braid is up to date")}
               </span>
             </div>
-            <Badge tone="success">Up to date</Badge>
+            <Badge tone="success">{t("Up to date")}</Badge>
           </div>
           <p className="text-xs text-muted-foreground">
-            No newer desktop build is available.
+            {t("No newer desktop build is available.")}
           </p>
           <div className="flex justify-end">
             <Button
@@ -137,7 +140,7 @@ function DesktopUpdateView({
               disabled={busy}
               onClick={() => void update.checkForUpdates()}
             >
-              Check again
+              {t("Check again")}
             </Button>
           </div>
         </div>
@@ -149,7 +152,9 @@ function DesktopUpdateView({
           <div className="flex items-start justify-between gap-2">
             <div className="flex min-w-0 flex-col gap-1">
               <span className="text-sm font-medium text-foreground">
-                Braid {phase.info.version} is available
+                {t("Braid {version} is available", {
+                  version: phase.info.version,
+                })}
               </span>
               {phase.info.releaseNotes ? (
                 <p className="text-xs whitespace-pre-wrap text-muted-foreground">
@@ -157,18 +162,18 @@ function DesktopUpdateView({
                 </p>
               ) : null}
             </div>
-            <Badge tone="info">Update available</Badge>
+            <Badge tone="info">{t("Update available")}</Badge>
           </div>
           <div className="flex flex-wrap items-center justify-between gap-2">
             <span className="text-xs text-muted-foreground">
-              Installs the signed update, then asks you to restart.
+              {t("Installs the signed update, then asks you to restart.")}
             </span>
             <Button
               size="sm"
               disabled={busy}
               onClick={() => void update.installUpdate(phase.info)}
             >
-              Install update
+              {t("Install update")}
             </Button>
           </div>
         </div>
@@ -184,7 +189,9 @@ function DesktopUpdateView({
                 className="size-4 shrink-0 animate-spin text-muted-foreground"
               />
               <span className="truncate text-sm font-medium text-foreground">
-                Downloading Braid {phase.info.version}…
+                {t("Downloading Braid {version}…", {
+                  version: phase.info.version,
+                })}
               </span>
             </div>
           </div>
@@ -202,13 +209,15 @@ function DesktopUpdateView({
                 className="mt-0.5 size-4 shrink-0 text-success"
               />
               <span className="text-sm font-medium text-foreground">
-                Braid {phase.info.version} is ready to install
+                {t("Braid {version} is ready to install", {
+                  version: phase.info.version,
+                })}
               </span>
             </div>
-            <Badge tone="success">Downloaded</Badge>
+            <Badge tone="success">{t("Downloaded")}</Badge>
           </div>
           <p className="text-xs text-muted-foreground">
-            Restart Braid to finish installing.
+            {t("Restart Braid to finish installing.")}
           </p>
           <div className="flex justify-end">
             <Button
@@ -216,7 +225,7 @@ function DesktopUpdateView({
               disabled={busy}
               onClick={() => void update.restartApp()}
             >
-              Restart Braid
+              {t("Restart Braid")}
             </Button>
           </div>
         </div>
@@ -242,7 +251,7 @@ function DesktopUpdateView({
               disabled={busy}
               onClick={() => void update.retry()}
             >
-              Try again
+              {t("Try again")}
             </Button>
           </div>
         </div>
@@ -254,9 +263,9 @@ function DesktopUpdateView({
     <section className="flex flex-col gap-2">
       <div className="flex items-center justify-between gap-2">
         <h3 className="text-xs font-semibold tracking-wide text-foreground uppercase">
-          Desktop update
+          {t("Desktop update")}
         </h3>
-        <Badge tone="neutral">Desktop only</Badge>
+        <Badge tone="neutral">{t("Desktop only")}</Badge>
       </div>
       {body}
     </section>

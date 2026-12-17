@@ -1,21 +1,34 @@
 import { Component, type ErrorInfo, type ReactNode } from "react";
+import {
+  I18nProvider,
+  readStoredLanguage,
+  type Translate,
+  translate,
+  useT,
+} from "../lib/i18n";
 import type { Platform } from "../platform/types";
 
 const MAX_DETAIL_CHARS = 4000;
 
+/** English fallback for pure helpers called outside a provider. */
+const english: Translate = (source, vars) => translate("en", source, vars);
+
 /** Formats an arbitrary thrown value into a short headline plus stack/detail text. */
-export function formatErrorDetails(error: unknown): {
+export function formatErrorDetails(
+  error: unknown,
+  t: Translate = english,
+): {
   message: string;
   detail: string;
 } {
   if (error instanceof Error) {
-    const message = error.message || error.name || "Unexpected error";
+    const message = error.message || error.name || t("Unexpected error");
     const stack = error.stack ?? `${error.name}: ${message}`;
     return { message, detail: stack.slice(0, MAX_DETAIL_CHARS) };
   }
   const text = typeof error === "string" ? error : String(error);
   return {
-    message: text || "Unexpected error",
+    message: text || t("Unexpected error"),
     detail: text.slice(0, MAX_DETAIL_CHARS),
   };
 }
@@ -55,15 +68,17 @@ export type FatalShellProps = {
  * error or bootstrap fails, preventing a permanent unrecoverable blank screen.
  */
 export function FatalShell({
-  title = "Braid encountered a display error",
+  title,
   message,
   detail,
   onReload,
 }: FatalShellProps) {
+  const t = useT();
+  const resolvedTitle = title ?? t("Braid encountered a display error");
   const handleCopy = () => {
     const payload = detail
-      ? `${title}\n${message}\n\n${detail}`
-      : `${title}\n${message}`;
+      ? `${resolvedTitle}\n${message}\n\n${detail}`
+      : `${resolvedTitle}\n${message}`;
     if (typeof navigator !== "undefined" && navigator.clipboard?.writeText) {
       void navigator.clipboard.writeText(payload).catch(() => {});
     }
@@ -76,7 +91,9 @@ export function FatalShell({
     >
       <div className="flex w-full max-w-lg flex-col gap-4 rounded-xl border border-border bg-surface-muted/80 p-6 shadow-lg">
         <div className="flex flex-col gap-1">
-          <h1 className="text-base font-semibold text-foreground">{title}</h1>
+          <h1 className="text-base font-semibold text-foreground">
+            {resolvedTitle}
+          </h1>
           <p className="text-sm text-muted-foreground">{message}</p>
         </div>
         {detail ? (
@@ -90,14 +107,14 @@ export function FatalShell({
             onClick={onReload}
             className="rounded-md bg-primary px-3 py-1.5 text-xs font-medium text-primary-foreground transition-opacity hover:opacity-90"
           >
-            Reload window
+            {t("Reload window")}
           </button>
           <button
             type="button"
             onClick={handleCopy}
             className="rounded-md border border-border px-3 py-1.5 text-xs font-medium text-foreground transition-colors hover:bg-accent"
           >
-            Copy diagnostics
+            {t("Copy diagnostics")}
           </button>
         </div>
       </div>
@@ -139,16 +156,21 @@ export class WorkbenchErrorBoundary extends Component<
 
   render(): ReactNode {
     if (this.state.error) {
-      const { message, detail } = formatErrorDetails(this.state.error);
+      const language = readStoredLanguage();
+      const { message, detail } = formatErrorDetails(this.state.error, (s, v) =>
+        translate(language, s, v),
+      );
       const combinedDetail = this.state.componentStack
         ? `${detail}\n${this.state.componentStack}`.slice(0, MAX_DETAIL_CHARS)
         : detail;
       return (
-        <FatalShell
-          message={message}
-          detail={combinedDetail}
-          onReload={this.props.onReload}
-        />
+        <I18nProvider language={readStoredLanguage()}>
+          <FatalShell
+            message={message}
+            detail={combinedDetail}
+            onReload={this.props.onReload}
+          />
+        </I18nProvider>
       );
     }
     return this.props.children;

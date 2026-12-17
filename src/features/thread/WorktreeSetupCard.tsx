@@ -8,6 +8,7 @@ import { GitBranch } from "lucide-react";
 import { useEffect, useState } from "react";
 import { Badge, type BadgeTone } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
+import { useT } from "@/lib/i18n";
 
 export type WorktreeSetupCardProps = {
   activity: Activity;
@@ -24,6 +25,10 @@ export type WorktreeSetupCardProps = {
 };
 
 type DisplayStatus = WorktreeSetupStatus | "unavailable";
+
+type SetupTailError =
+  | { kind: "source"; source: string }
+  | { kind: "raw"; text: string };
 
 const STATUS: Record<DisplayStatus, { label: string; tone: BadgeTone }> = {
   running: { label: "In progress", tone: "info" },
@@ -81,8 +86,9 @@ function asWorktreeSetupPayload(payload: unknown): WorktreeSetupPayload | null {
 
 /** Status badge of one setup action; an unknown status stays neutral. */
 function SetupStatus({ status }: { status: DisplayStatus }) {
+  const t = useT();
   const descriptor = STATUS[status] ?? STATUS.unknown;
-  return <Badge tone={descriptor.tone}>{descriptor.label}</Badge>;
+  return <Badge tone={descriptor.tone}>{t(descriptor.label)}</Badge>;
 }
 
 /** Bounded tail of one retained setup PTY, streamed while expanded. */
@@ -96,8 +102,9 @@ function SetupTail({
     onChunk: (text: string) => void,
   ) => () => void;
 }) {
+  const t = useT();
   const [tail, setTail] = useState("");
-  const [error, setError] = useState<string | null>(null);
+  const [error, setError] = useState<SetupTailError | null>(null);
 
   useEffect(() => {
     let active = true;
@@ -111,8 +118,11 @@ function SetupTail({
     } catch (caught) {
       setError(
         caught instanceof Error && caught.message
-          ? caught.message
-          : "The setup output tail could not be read.",
+          ? { kind: "raw", text: caught.message }
+          : {
+              kind: "source",
+              source: "The setup output tail could not be read.",
+            },
       );
     }
     return () => {
@@ -129,10 +139,10 @@ function SetupTail({
         </pre>
       ) : error ? (
         <p role="alert" className="break-words text-danger">
-          {error}
+          {error.kind === "raw" ? error.text : t(error.source)}
         </p>
       ) : (
-        <p className="text-muted-foreground">Loading setup tail…</p>
+        <p className="text-muted-foreground">{t("Loading setup tail…")}</p>
       )}
     </div>
   );
@@ -152,12 +162,13 @@ export function WorktreeSetupCard({
   onCloseTerminal,
   onWatchTail,
 }: WorktreeSetupCardProps) {
+  const t = useT();
   const [expandedAction, setExpandedAction] = useState<string | null>(null);
   const setup = asWorktreeSetupPayload(activity.payload);
   if (!setup) {
     return (
       <div className="rounded-md border border-border bg-surface-muted px-2 py-1 text-xs text-muted-foreground">
-        Worktree setup details are unavailable.
+        {t("Worktree setup details are unavailable.")}
       </div>
     );
   }
@@ -181,7 +192,9 @@ export function WorktreeSetupCard({
           aria-hidden="true"
           className="size-3.5 shrink-0 text-muted-foreground"
         />
-        <span className="font-semibold text-foreground">Worktree setup</span>
+        <span className="font-semibold text-foreground">
+          {t("Worktree setup")}
+        </span>
       </div>
       <ol className="mt-2 flex flex-col gap-1">
         {setup.setup_actions.map((action) => {
@@ -214,7 +227,7 @@ export function WorktreeSetupCard({
                       setExpandedAction(expanded ? null : action.action_id)
                     }
                   >
-                    {expanded ? "Hide tail" : "Show tail"}
+                    {t(expanded ? "Hide tail" : "Show tail")}
                   </Button>
                 ) : null}
               </div>
@@ -228,8 +241,9 @@ export function WorktreeSetupCard({
               ) : null}
               {status === "unavailable" ? (
                 <p className="break-words text-muted-foreground">
-                  The setup output tail is unavailable because the terminal is
-                  no longer running.
+                  {t(
+                    "The setup output tail is unavailable because the terminal is no longer running.",
+                  )}
                   {action.reason ? ` ${action.reason}` : ""}
                 </p>
               ) : null}
@@ -237,8 +251,9 @@ export function WorktreeSetupCard({
               !action.output_available &&
               !action.pty_session_id ? (
                 <p className="break-words text-muted-foreground">
-                  The setup output tail is unavailable because no terminal was
-                  retained.
+                  {t(
+                    "The setup output tail is unavailable because no terminal was retained.",
+                  )}
                 </p>
               ) : null}
               {expanded &&
@@ -266,7 +281,7 @@ export function WorktreeSetupCard({
               }
             }}
           >
-            Cancel
+            {t("Cancel")}
           </Button>
         </div>
       ) : null}

@@ -1,6 +1,7 @@
 import { asRecord } from "@braid/client-runtime";
 import type { Approval, ApprovalDecision } from "@braid/protocol-ts";
 import { useId, useState } from "react";
+import { type Translate, translate, useT } from "../../lib/i18n";
 import { cn } from "../../lib/utils";
 import { Badge } from "../ui/badge";
 import { Button } from "../ui/button";
@@ -131,7 +132,11 @@ function markRecommended(
  * so a multi-field payload can never be answered partially. A question keeps the
  * typed-answer row unless the payload turns it off with `isOther: false`.
  */
-function readField(value: unknown, index: number): QuestionnaireField | null {
+function readField(
+  value: unknown,
+  index: number,
+  t: Translate,
+): QuestionnaireField | null {
   if (typeof value === "string") {
     return value.trim().length > 0
       ? {
@@ -165,7 +170,7 @@ function readField(value: unknown, index: number): QuestionnaireField | null {
   return {
     id,
     header: text(record.header),
-    text: labelText ?? `Question ${index + 1}`,
+    text: labelText ?? t("Question {number}", { number: index + 1 }),
     required: record.required !== false,
     options,
     multiple: record.multiSelect === true || record.type === "multiselect",
@@ -181,7 +186,10 @@ function readField(value: unknown, index: number): QuestionnaireField | null {
  * instead name one `question`/`prompt` with its `options`/`choices`, which is
  * read as one required field.
  */
-export function readQuestionnaire(approval: Approval): QuestionnaireContent {
+export function readQuestionnaire(
+  approval: Approval,
+  t: Translate = (source, vars) => translate("en", source, vars),
+): QuestionnaireContent {
   const payload = asRecord(approval.request.payload) ?? {};
   const listed = Array.isArray(payload.questions)
     ? payload.questions
@@ -190,7 +198,7 @@ export function readQuestionnaire(approval: Approval): QuestionnaireContent {
       : null;
   if (listed) {
     const fields = listed
-      .map((entry, index) => readField(entry, index))
+      .map((entry, index) => readField(entry, index, t))
       .filter((field): field is QuestionnaireField => field !== null);
     if (fields.length > 0) {
       return { fields };
@@ -202,7 +210,7 @@ export function readQuestionnaire(approval: Approval): QuestionnaireContent {
     text(payload.message) ??
     text(approval.request.command) ??
     text(approval.request.tool_name) ??
-    DEFAULT_QUESTION;
+    t(DEFAULT_QUESTION);
   const offered = readOptions(payload.options);
   return {
     fields: [
@@ -241,7 +249,8 @@ export function QuestionnaireFields({
   approval,
   onRespond,
 }: QuestionnaireFieldsProps) {
-  const { fields } = readQuestionnaire(approval);
+  const t = useT();
+  const { fields } = readQuestionnaire(approval, t);
   const [step, setStep] = useState(0);
   const [custom, setCustom] = useState<string[]>(() => fields.map(() => ""));
   const [picked, setPicked] = useState<number[][]>(() => fields.map(() => []));
@@ -343,7 +352,10 @@ export function QuestionnaireFields({
         </span>
         {fields.length > 1 ? (
           <span className="text-2xs font-medium whitespace-nowrap text-muted-foreground">
-            Question {active + 1} of {fields.length}
+            {t("Question {current} of {total}", {
+              current: active + 1,
+              total: fields.length,
+            })}
           </span>
         ) : null}
       </div>
@@ -388,7 +400,7 @@ export function QuestionnaireFields({
                       {option.label}
                     </span>
                     {option.recommended ? (
-                      <Badge tone="info">Recommended</Badge>
+                      <Badge tone="info">{t("Recommended")}</Badge>
                     ) : null}
                   </span>
                   {option.description ? (
@@ -402,7 +414,7 @@ export function QuestionnaireFields({
                       className="sr-only"
                     >
                       {[
-                        option.recommended ? "Recommended." : "",
+                        option.recommended ? t("Recommended.") : "",
                         option.description ?? "",
                       ].join(" ")}
                     </span>
@@ -440,8 +452,8 @@ export function QuestionnaireFields({
                 aria-label={field.text}
                 placeholder={
                   field.options.length > 0
-                    ? "Custom answer"
-                    : "Type your answer"
+                    ? t("Custom answer")
+                    : t("Type your answer")
                 }
                 className="h-7 w-full min-w-0 bg-transparent text-sm text-foreground outline-none placeholder:text-muted-foreground/60"
                 value={custom[active] ?? ""}
@@ -473,18 +485,18 @@ export function QuestionnaireFields({
       <div className="flex flex-wrap items-center gap-2">
         {active > 0 ? (
           <Button size="sm" variant="ghost" onClick={() => setStep(active - 1)}>
-            Back
+            {t("Back")}
           </Button>
         ) : null}
         <Button size="sm" disabled={!answered} onClick={advance}>
-          {last ? "Submit" : "Next"}
+          {last ? t("Submit") : t("Next")}
         </Button>
         <span className="text-2xs text-muted-foreground">
           {field.multiple
-            ? "Several options may be selected"
+            ? t("Several options may be selected")
             : field.options.length > 0
-              ? "Pick one or type your own"
-              : "An answer is required"}
+              ? t("Pick one or type your own")
+              : t("An answer is required")}
         </span>
       </div>
     </div>
@@ -505,10 +517,11 @@ export function QuestionnaireCard({
   approval,
   onRespond,
 }: QuestionnaireCardProps) {
+  const t = useT();
   return (
     <Card className="border-warning/60 bg-warning-surface">
       <CardHeader>
-        <CardTitle>Input requested</CardTitle>
+        <CardTitle>{t("Input requested")}</CardTitle>
         <span className="text-xs text-muted-foreground">{approval.kind}</span>
       </CardHeader>
       <CardContent className="flex flex-col gap-2">

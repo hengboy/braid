@@ -603,5 +603,121 @@ export default defineSuite({
         );
       },
     }),
+    defineCase({
+      id: "S11-C04",
+      title: "Language defaults to English, switches instantly and persists",
+      tags: ["settings"],
+      async run(ctx) {
+        const page = await ensureBaseline(ctx);
+
+        await ctx.step(
+          "S11-C04-S01",
+          "A fresh workbench defaults to English and exposes Language in Appearance",
+          async ({ check }) => {
+            const dialog = await openSettings(page);
+            const group = dialog.getByRole("group", { name: "Language" });
+            await group.waitFor({ state: "visible", timeout: DEFAULT_TIMEOUT });
+            const english = group.getByRole("button", { name: /^English/ });
+            const chinese = group.getByRole("button", { name: /简体中文/ });
+            check(
+              (await english.getAttribute("aria-pressed")) === "true",
+              "English must be the default active language.",
+            );
+            check(
+              (await chinese.getAttribute("aria-pressed")) === "false",
+              "Simplified Chinese must not be active on a fresh install.",
+            );
+            const prefs = await storedPreferences(page);
+            check(
+              prefs.language === undefined || prefs.language === "en",
+              "A fresh install should not store a non-English language preference.",
+            );
+          },
+          { page },
+        );
+
+        await ctx.step(
+          "S11-C04-S02",
+          "Switch to Simplified Chinese and apply it across the workbench immediately",
+          async ({ check }) => {
+            const dialog = page.getByRole("dialog");
+            const group = dialog.getByRole("group", { name: "Language" });
+            await group.getByRole("button", { name: /简体中文/ }).click();
+            await dialog
+              .getByRole("heading", { level: 2, name: "外观" })
+              .waitFor({ state: "visible", timeout: DEFAULT_TIMEOUT });
+            check(
+              (await storedPreferences(page)).language === "zh",
+              "Choosing Simplified Chinese must persist braid.preferences.language = 'zh'.",
+            );
+            check(
+              (await dialog.getByRole("button", { name: "完成" }).count()) ===
+                1,
+              "The Settings action should switch to Chinese immediately.",
+            );
+            await dialog.getByRole("button", { name: "完成" }).click();
+            await dialog.waitFor({
+              state: "hidden",
+              timeout: DEFAULT_TIMEOUT,
+            });
+            await page
+              .getByRole("button", { name: "设置", exact: true })
+              .waitFor({ state: "visible", timeout: DEFAULT_TIMEOUT });
+            await page
+              .getByRole("button", { name: "搜索会话", exact: true })
+              .first()
+              .waitFor({ state: "visible", timeout: DEFAULT_TIMEOUT });
+            check(
+              (await page
+                .getByRole("button", { name: "搜索会话", exact: true })
+                .count()) > 0,
+              "The sidebar header should switch to Chinese without a reload.",
+            );
+          },
+          { page },
+        );
+
+        await ctx.step(
+          "S11-C04-S03",
+          "Keep Chinese across a reload and switch back to English",
+          async ({ check }) => {
+            await page.reload({ waitUntil: "networkidle" });
+            await page
+              .getByRole("button", { name: "设置", exact: true })
+              .waitFor({ state: "visible", timeout: LONG_TIMEOUT });
+            check(
+              (await storedPreferences(page)).language === "zh",
+              "The language preference did not survive reload.",
+            );
+            await page
+              .getByRole("button", { name: "设置", exact: true })
+              .click();
+            const dialog = page.getByRole("dialog");
+            await dialog.waitFor({
+              state: "visible",
+              timeout: DEFAULT_TIMEOUT,
+            });
+            const group = dialog.getByRole("group", { name: "语言" });
+            await group.getByRole("button", { name: /^English/ }).click();
+            await dialog
+              .getByRole("heading", { level: 2, name: "Appearance" })
+              .waitFor({ state: "visible", timeout: DEFAULT_TIMEOUT });
+            check(
+              (await storedPreferences(page)).language === "en",
+              "Switching back to English must persist braid.preferences.language = 'en'.",
+            );
+            await dialog.getByRole("button", { name: "Done" }).click();
+            await dialog.waitFor({
+              state: "hidden",
+              timeout: DEFAULT_TIMEOUT,
+            });
+            await page
+              .getByRole("button", { name: "Settings", exact: true })
+              .waitFor({ state: "visible", timeout: DEFAULT_TIMEOUT });
+          },
+          { page },
+        );
+      },
+    }),
   ],
 });

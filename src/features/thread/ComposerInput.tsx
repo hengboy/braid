@@ -15,6 +15,7 @@ import {
   useState,
 } from "react";
 import { createPortal } from "react-dom";
+import { useT } from "@/lib/i18n";
 import { cn } from "@/lib/utils";
 import { extensionToken, splitExtensionSegments } from "./agentExtensions";
 
@@ -488,6 +489,7 @@ export function ComposerInput({
   onDrop,
   onPasteFiles,
 }: ComposerInputProps) {
+  const t = useT();
   const rootRef = useRef<HTMLDivElement>(null);
   const builtRevision = useRef<number | null>(null);
   const appliedNonce = useRef<number | null>(null);
@@ -678,7 +680,7 @@ export function ComposerInput({
       tabIndex={disabled ? -1 : 0}
       role="textbox"
       aria-multiline="true"
-      aria-label="Message"
+      aria-label={t("Message")}
       data-empty={value.length === 0 ? "true" : "false"}
       className={cn(
         ROOT_CLASSES,

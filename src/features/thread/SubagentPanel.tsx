@@ -49,6 +49,7 @@ import {
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import { describeError, failureOf } from "@/lib/errors";
+import { type Translate, useI18n, useT } from "@/lib/i18n";
 import { cn } from "@/lib/utils";
 import {
   buildSubagentSegments,
@@ -137,8 +138,11 @@ function readPromptFromHistoryResult(value: unknown): string | null {
     : null;
 }
 
-function buildResolvedQuestionPayload(approval: Approval): unknown | null {
-  const { fields } = readQuestionnaire(approval);
+function buildResolvedQuestionPayload(
+  approval: Approval,
+  t: Translate,
+): unknown | null {
+  const { fields } = readQuestionnaire(approval, t);
   const decision = approval.decision;
   const answers =
     decision?.answers && decision.answers.length > 0
@@ -163,6 +167,10 @@ function buildResolvedQuestionPayload(approval: Approval): unknown | null {
 /** One item's host-blob read, keyed by `item_id`. */
 type Expansion = { text?: string; loading?: boolean; error?: string };
 
+type LoadError =
+  | { kind: "source"; source: string }
+  | { kind: "raw"; text: string };
+
 /** The blob-expand affordance a host-truncated segment keeps until its text arrives. */
 function TruncationControl({
   truncated,
@@ -175,6 +183,7 @@ function TruncationControl({
   expansion: Expansion | undefined;
   onExpand: () => void;
 }) {
+  const t = useT();
   if (!truncated || expansion?.text !== undefined) {
     return null;
   }
@@ -186,7 +195,7 @@ function TruncationControl({
     );
   }
   if (!digest) {
-    return <span className="text-[0.7rem] text-warning">Truncated</span>;
+    return <span className="text-[0.7rem] text-warning">{t("Truncated")}</span>;
   }
   return (
     <Button
@@ -196,7 +205,7 @@ function TruncationControl({
       disabled={expansion?.loading}
       onClick={onExpand}
     >
-      Show full text
+      {t("Show full text")}
     </Button>
   );
 }
@@ -223,6 +232,7 @@ function ToolSegmentRow({
   onOpenFile?: OpenFileHandler;
   onOpenBlob?: (sha256: string, label: string) => void;
 }) {
+  const t = useT();
   const [open, setOpen] = useState(false);
   const workspaceRoot = useWorkspaceRoot();
   const tool = useMemo(
@@ -230,8 +240,8 @@ function ToolSegmentRow({
     [segment.item, expansion?.text],
   );
   const category = tool.category ?? "unknown";
-  const title = entryTitle(tool, workspaceRoot);
-  const detail = entryDetail(tool, workspaceRoot);
+  const title = entryTitle(tool, workspaceRoot, t);
+  const detail = entryDetail(tool, workspaceRoot, t);
   const diffTotals =
     category === "file_change" ? fileDiffTotals(tool, workspaceRoot) : null;
   const timeLabel = formatMessageTime(segment.item.created_at);
@@ -321,6 +331,7 @@ export function SubagentPanel({
   onOpenBlob,
 }: SubagentPanelProps) {
   "use no memo";
+  const { language, t } = useI18n();
   const scrollRef = useRef<HTMLDivElement | null>(null);
   const pendingQuestionContainerRef = useRef<HTMLDivElement | null>(null);
   const textareaRef = useRef<HTMLTextAreaElement | null>(null);
@@ -329,7 +340,7 @@ export function SubagentPanel({
     satisfied ? subagentId : null,
   );
   const [loadedPrompt, setLoadedPrompt] = useState<string | null>(null);
-  const [loadError, setLoadError] = useState<string | null>(null);
+  const [loadError, setLoadError] = useState<LoadError | null>(null);
   const [expanded, setExpanded] = useState<Record<string, Expansion>>({});
   const [draft, setDraft] = useState("");
   const [steerSending, setSteerSending] = useState(false);
@@ -363,8 +374,11 @@ export function SubagentPanel({
         if (active) {
           setLoadError(
             error instanceof Error && error.message
-              ? error.message
-              : "The child history could not be read.",
+              ? { kind: "raw", text: error.message }
+              : {
+                  kind: "source",
+                  source: "The child history could not be read.",
+                },
           );
         }
       })
@@ -484,9 +498,9 @@ export function SubagentPanel({
       attributeFileDiffs(changedFiles, {
         kind: "subagent",
         subagentId,
-        label: run?.title.trim() || "Subagent",
+        label: run?.title.trim() || t("Subagent"),
       }),
-    [changedFiles, run?.title, subagentId],
+    [changedFiles, run?.title, subagentId, t, language],
   );
   const subagentHasChanges =
     (run?.changed_files?.length ?? 0) > 0 || attributedChangedFiles.length > 0;
@@ -526,7 +540,7 @@ export function SubagentPanel({
             error:
               error instanceof Error && error.message
                 ? error.message
-                : "Could not load the full item.",
+                : t("Could not load the full item."),
           },
         }));
       });
@@ -547,7 +561,7 @@ export function SubagentPanel({
           approval_id: approval.approval_id,
           decision,
         });
-        const message = approvalFailureMessage(result);
+        const message = approvalFailureMessage(result, t);
         setApprovalErrors((current) => {
           if (message === null) {
             if (!(approval.approval_id in current)) {
@@ -565,7 +579,7 @@ export function SubagentPanel({
           [approval.approval_id]:
             error instanceof Error && error.message
               ? error.message
-              : "The decision could not be sent.",
+              : t("The decision could not be sent."),
         }));
       }
     })();
@@ -586,11 +600,11 @@ export function SubagentPanel({
         text,
       });
       const failure =
-        failureOf(result) ??
+        failureOf(result, t) ??
         (typeof result === "object" &&
         result !== null &&
         (result as Record<string, unknown>).status === "rejected"
-          ? "The host rejected the steer."
+          ? t("The host rejected the steer.")
           : null);
       if (failure) {
         setSteerError(failure);
@@ -601,7 +615,7 @@ export function SubagentPanel({
         textareaRef.current.style.height = "auto";
       }
     } catch (error) {
-      setSteerError(describeError(error, "The steer could not be sent."));
+      setSteerError(describeError(error, t("The steer could not be sent.")));
     } finally {
       setSteerSending(false);
     }
@@ -642,11 +656,11 @@ export function SubagentPanel({
             <Button
               size="sm"
               variant="ghost"
-              aria-label="Back to thread"
+              aria-label={t("Back to thread")}
               onClick={onClose}
             >
               <ArrowLeft aria-hidden="true" className="size-3.5" />
-              Back
+              {t("Back")}
             </Button>
           ) : null}
           {run?.provider ? (
@@ -674,38 +688,41 @@ export function SubagentPanel({
               }
             >
               {run.status === "running"
-                ? "Running"
+                ? t("Running")
                 : run.status === "completed"
-                  ? "Completed"
+                  ? t("Completed")
                   : run.status === "failed"
-                    ? "Failed"
+                    ? t("Failed")
                     : run.status === "cancelled"
-                      ? "Stopped"
-                      : "Unknown"}
+                      ? t("Stopped")
+                      : t("Unknown")}
             </Badge>
           ) : null}
           <span data-subagent-elapsed className="text-xs text-muted-foreground">
-            {run ? formatElapsed(run.started_at, run.finished_at) : "0s"}
+            {run
+              ? formatElapsed(run.started_at, run.finished_at, undefined, t)
+              : "0s"}
           </span>
         </div>
 
         {loadError ? (
           <p role="alert" className="mx-4 mt-2 text-xs text-danger">
-            {loadError}
+            {loadError.kind === "raw" ? loadError.text : t(loadError.source)}
           </p>
         ) : null}
         {!nativeEvents ? (
           <p className="mx-4 mt-2 rounded-md border border-border bg-surface-muted px-2 py-1 text-xs text-muted-foreground">
-            Read-only run: this provider does not stream child events, so only
-            the launch record and final result are available.
+            {t(
+              "Read-only run: this provider does not stream child events, so only the launch record and final result are available.",
+            )}
           </p>
         ) : ended ? (
           <p className="mx-4 mt-2 rounded-md border border-border bg-surface-muted px-2 py-1 text-xs text-muted-foreground">
-            This run has ended and is no longer actionable.
+            {t("This run has ended and is no longer actionable.")}
           </p>
         ) : !childApproval ? (
           <p className="mx-4 mt-2 rounded-md border border-border bg-surface-muted px-2 py-1 text-xs text-muted-foreground">
-            No child approval is available for this run.
+            {t("No child approval is available for this run.")}
           </p>
         ) : null}
 
@@ -756,7 +773,7 @@ export function SubagentPanel({
                   />
                 ) : !promptText ? (
                   <p className="py-4 text-xs text-muted-foreground">
-                    No child evidence yet.
+                    {t("No child evidence yet.")}
                   </p>
                 ) : null
               ) : (
@@ -869,7 +886,7 @@ export function SubagentPanel({
               {resolvedChildQuestions.length > 0 ? (
                 <div className="flex flex-col gap-1.5">
                   {resolvedChildQuestions.map((approval) => {
-                    const payload = buildResolvedQuestionPayload(approval);
+                    const payload = buildResolvedQuestionPayload(approval, t);
                     return payload ? (
                       <UserInputAnsweredRow
                         key={approval.approval_id}
@@ -971,8 +988,8 @@ export function SubagentPanel({
                   <textarea
                     ref={textareaRef}
                     rows={1}
-                    aria-label="Steer subagent"
-                    placeholder="Add guidance to this running subagent…"
+                    aria-label={t("Steer subagent")}
+                    placeholder={t("Add guidance to this running subagent…")}
                     value={draft}
                     disabled={steerSending}
                     onChange={(event) => {
@@ -1004,15 +1021,17 @@ export function SubagentPanel({
                 <div className="flex items-center justify-between gap-2 pt-1">
                   <span className="truncate text-2xs text-muted-foreground/75">
                     {run?.capabilities.steer
-                      ? "Current run only · Enter to steer · Shift+Enter for newline"
-                      : "Subagent is running"}
+                      ? t(
+                          "Current run only · Enter to steer · Shift+Enter for newline",
+                        )
+                      : t("Subagent is running")}
                   </span>
                   <div className="flex shrink-0 items-center gap-1.5">
                     {run?.capabilities.cancel ? (
                       <button
                         type="button"
-                        aria-label="Cancel subagent"
-                        title="Stop subagent"
+                        aria-label={t("Cancel subagent")}
+                        title={t("Stop subagent")}
                         onClick={cancelRun}
                         className="inline-flex size-7 items-center justify-center rounded-full bg-danger/90 text-white transition-colors hover:bg-danger focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-focus"
                       >
@@ -1025,8 +1044,8 @@ export function SubagentPanel({
                     {run?.capabilities.steer ? (
                       <button
                         type="submit"
-                        aria-label="Send steer"
-                        title="Send steer"
+                        aria-label={t("Send steer")}
+                        title={t("Send steer")}
                         disabled={!canSendSteer}
                         className={cn(
                           "inline-flex size-7 items-center justify-center rounded-full transition-colors focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-focus",

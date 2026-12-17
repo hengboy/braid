@@ -7,7 +7,10 @@ import {
   mergeAttributedFiles,
   toolFileChangeEntry,
 } from "@/components/agentic/tool-diff";
+import { type Translate, translate } from "@/lib/i18n";
 import { parseSubagentToolItem } from "./subagent-segments";
+
+const englishT: Translate = (source, vars) => translate("en", source, vars);
 
 /** Label of the main conversation's own edits. */
 export const MAIN_CONTRIBUTOR_LABEL = "Main";
@@ -19,13 +22,13 @@ export type SessionChangedFilesIndex = {
 };
 
 /** Display label of one child run, falling back to its prompt when untitled. */
-function subagentLabel(run: SubagentSummary): string {
+function subagentLabel(run: SubagentSummary, t: Translate): string {
   const title = run.title.trim();
   if (title) {
     return title;
   }
   const prompt = run.prompt?.trim().split("\n")[0]?.trim();
-  return prompt || "Subagent";
+  return prompt || t("Subagent");
 }
 
 /** Host-projected child edits, or the live items when the projection is still empty. */
@@ -33,12 +36,13 @@ function subagentChangedFiles(
   run: SubagentSummary,
   items: readonly SubagentItem[] | undefined,
   workspaceRoots: readonly string[],
+  t: Translate,
 ): AttributedFileDiff[] {
   const projected = run.changed_files ?? [];
   const identity = {
     kind: "subagent" as const,
     subagentId: run.subagent_id,
-    label: subagentLabel(run),
+    label: subagentLabel(run, t),
   };
   if (projected.length > 0) {
     const entries = projected
@@ -70,11 +74,13 @@ export function buildSessionChangedFilesIndex({
   subagents = [],
   subagentItemsByRun = {},
   workspaceRoots = [],
+  t = englishT,
 }: {
   turns: readonly Turn[];
   subagents?: readonly SubagentSummary[];
   subagentItemsByRun?: Record<string, SubagentItem[]>;
   workspaceRoots?: readonly (string | null | undefined)[];
+  t?: Translate;
 }): SessionChangedFilesIndex {
   const roots = workspaceRoots.filter(
     (root): root is string => typeof root === "string" && root.trim() !== "",
@@ -102,7 +108,7 @@ export function buildSessionChangedFilesIndex({
     }
     const main = aggregateAttributedChangedFiles(turn.tool_calls ?? [], roots, {
       kind: "main",
-      label: MAIN_CONTRIBUTOR_LABEL,
+      label: t("Main"),
       turnOrdinal: turn.ordinal,
     });
     mergeAttributedFiles(session, main);
@@ -118,6 +124,7 @@ export function buildSessionChangedFilesIndex({
       run,
       subagentItemsByRun[run.subagent_id],
       roots,
+      t,
     );
     if (files.length === 0) {
       continue;

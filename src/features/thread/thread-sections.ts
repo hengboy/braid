@@ -1,5 +1,6 @@
 import { NO_PROJECT_ID } from "@braid/client-runtime";
 import type { Project, Thread, Turn } from "@braid/protocol-ts";
+import type { Translate } from "@/lib/i18n";
 
 /** Highest-signal status color shared by rows and project headers. */
 export type StatusDot = "danger" | "warning" | "accent" | "none";
@@ -276,10 +277,13 @@ export function groupThreadsByProject(
   return grouped;
 }
 
-function projectName(projectId: string, explicitName?: string): string {
-  return (
-    explicitName ?? (projectId === NO_PROJECT_ID ? "No Project" : projectId)
-  );
+function projectName(
+  projectId: string,
+  explicitName?: string,
+  t?: Translate,
+): string {
+  const noProject = t ? t("No Project") : "No Project";
+  return explicitName ?? (projectId === NO_PROJECT_ID ? noProject : projectId);
 }
 
 function projectGroup(
@@ -306,6 +310,7 @@ function projectGroup(
 export function buildProjectGroups(
   projects: Project[],
   threads: Thread[],
+  t?: Translate,
 ): ProjectGroups {
   const byProject = new Map<string, Thread[]>();
   const pinned: Thread[] = [];
@@ -338,7 +343,7 @@ export function buildProjectGroups(
     groups.push(
       projectGroup(
         project.project_id,
-        projectName(project.project_id, project.name || undefined),
+        projectName(project.project_id, project.name || undefined, t),
         byProject.get(project.project_id) ?? [],
       ),
     );
@@ -347,7 +352,11 @@ export function buildProjectGroups(
   const scratchRows = byProject.get(NO_PROJECT_ID);
   if (scratchRows !== undefined && scratchRows.length > 0) {
     groups.push(
-      projectGroup(NO_PROJECT_ID, projectName(NO_PROJECT_ID), scratchRows),
+      projectGroup(
+        NO_PROJECT_ID,
+        projectName(NO_PROJECT_ID, undefined, t),
+        scratchRows,
+      ),
     );
   }
 

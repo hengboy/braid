@@ -45,6 +45,7 @@ import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import { Card, CardContent, CardHeader, CardTitle } from "@/components/ui/card";
 import { useEscapeDismiss } from "@/components/ui/escape-layer";
+import { useT } from "@/lib/i18n";
 import {
   formatTps,
   formatTtft,
@@ -336,8 +337,9 @@ const THREAD_STATUS: Record<
 
 /** Thread status label used by status-driven surfaces such as previews. */
 export function ThreadStatusBadge({ status }: { status: ThreadStatus }) {
+  const t = useT();
   const descriptor = THREAD_STATUS[status] ?? THREAD_STATUS.unknown;
-  return <Badge tone={descriptor.tone}>{descriptor.label}</Badge>;
+  return <Badge tone={descriptor.tone}>{t(descriptor.label)}</Badge>;
 }
 
 /**
@@ -356,6 +358,7 @@ function HeaderProjectEntry({
   projectName: string;
   onNewThreadInProject?: (projectId: string) => void;
 }) {
+  const t = useT();
   const badge = (
     <ProjectBadge
       projectId={projectId ?? projectName}
@@ -368,8 +371,8 @@ function HeaderProjectEntry({
       {projectId && onNewThreadInProject ? (
         <button
           type="button"
-          aria-label={`New thread in ${projectName}`}
-          title={`New thread in ${projectName}`}
+          aria-label={t("New thread in {project}", { project: projectName })}
+          title={t("New thread in {project}", { project: projectName })}
           onClick={() => onNewThreadInProject(projectId)}
           className={cn(
             "inline-flex min-w-0 max-w-40 items-center gap-1.5 rounded-sm transition-colors",
@@ -486,6 +489,7 @@ export function ThreadWorkspace({
   seasonalEffects,
   onDisableSeasonalEffects,
 }: ThreadWorkspaceProps) {
+  const t = useT();
   /**
    * The primary stop this workspace requested, bound to the thread that made
    * the request so a thread switch can never attribute it to another
@@ -806,7 +810,7 @@ export function ThreadWorkspace({
           approval_id: approval.approval_id,
           decision,
         });
-        const message = approvalFailureMessage(result);
+        const message = approvalFailureMessage(result, t);
         setQuestionErrors((current) => {
           if (message === null) {
             if (!(approval.approval_id in current)) {
@@ -822,7 +826,7 @@ export function ThreadWorkspace({
         const message =
           error instanceof Error && error.message
             ? error.message
-            : "The answer could not be sent.";
+            : t("The answer could not be sent.");
         setQuestionErrors((current) => ({
           ...current,
           [approval.approval_id]: message,
@@ -944,7 +948,7 @@ export function ThreadWorkspace({
         allowed: false,
         is_directory: false,
         rule: "blocked",
-        reason: "Host preflight failed",
+        reason: t("Host preflight failed"),
       };
     }
     const record =
@@ -973,7 +977,7 @@ export function ThreadWorkspace({
       allowed: false,
       is_directory: false,
       rule: "blocked",
-      reason: "Host preflight failed",
+      reason: t("Host preflight failed"),
     };
   };
   const addPathGrant = async (
@@ -1154,7 +1158,7 @@ export function ThreadWorkspace({
     return (
       <div className="flex h-full min-h-0 min-w-0 flex-1 flex-col">
         <section
-          aria-label="Thread workspace"
+          aria-label={t("Thread workspace")}
           className="flex h-full min-h-0 min-w-0 flex-1 flex-col"
         >
           {projectName || macTitlebar ? (
@@ -1171,16 +1175,16 @@ export function ThreadWorkspace({
                 />
               ) : null}
               <span className="min-w-0 truncate text-sm font-semibold">
-                New thread
+                {t("New thread")}
               </span>
               {selectedProjectId !== null &&
               selectedProjectId !== NO_PROJECT_ID ? (
                 <Button
                   size="sm"
                   variant="ghost"
-                  aria-label="Files"
+                  aria-label={t("Files")}
                   aria-expanded={filesOpen}
-                  title="Files"
+                  title={t("Files")}
                   className="ml-auto shrink-0"
                   onClick={onToggleFiles ?? onToggleReview}
                 >
@@ -1192,37 +1196,45 @@ export function ThreadWorkspace({
           <div className="flex min-h-0 flex-1 flex-col items-center justify-center gap-5 px-6 text-center">
             <img
               src="/favicon.svg"
-              alt="Braid"
+              alt={t("Braid")}
               className="size-20 shrink-0 invert opacity-80 sm:size-24"
             />
             <p className="max-w-2xl text-2xl font-semibold tracking-tight text-foreground sm:text-3xl">
               {draftProjectName
-                ? `What should we build in ${draftProjectName}?`
-                : "Hey, what should we build today?"}
+                ? t("What should we build in {project}?", {
+                    project: draftProjectName,
+                  })
+                : t("Hey, what should we build today?")}
             </p>
             <p className="max-w-md text-base text-muted-foreground">
               {draftProjectName
-                ? "Describe the task below and the agent will work in this project."
-                : "Choose a project, describe the task, and let the agents work."}
+                ? t(
+                    "Describe the task below and the agent will work in this project.",
+                  )
+                : t(
+                    "Choose a project, describe the task, and let the agents work.",
+                  )}
             </p>
             {draftProjectName ? null : (
               <div className="flex flex-wrap items-center justify-center gap-2">
                 {onOpenProjectPicker ? (
                   <Button onClick={() => onOpenProjectPicker()}>
                     <FolderOpen aria-hidden="true" className="size-4" />
-                    Choose project
+                    {t("Choose project")}
                   </Button>
                 ) : onNewProject ? (
-                  <Button onClick={() => onNewProject()}>Add project</Button>
+                  <Button onClick={() => onNewProject()}>
+                    {t("Add project")}
+                  </Button>
                 ) : null}
                 {!hasProjects && onSelectNoProject ? (
                   <Button
                     variant="secondary"
-                    aria-label="No Project"
+                    aria-label={t("No Project")}
                     onClick={() => void startInNoProject()}
                   >
                     <ScratchProjectIcon className="size-4" />
-                    No Project
+                    {t("No Project")}
                   </Button>
                 ) : null}
               </div>
@@ -1419,7 +1431,7 @@ export function ThreadWorkspace({
     hostName?.trim() ||
     descriptor?.display_name?.trim() ||
     hosts?.find((row) => row.hostId === activeHostId)?.displayName.trim() ||
-    "This host";
+    t("This host");
   // Standalone workspaces without a right-pane opener keep the inline child
   // pane, so the panel's rows fall back to the same local selection.
   const openSubagentFromPanel = onOpenSubagent
@@ -1461,7 +1473,7 @@ export function ThreadWorkspace({
   return (
     <div className="flex h-full min-h-0 min-w-0 flex-1 flex-col">
       <section
-        aria-label="Thread workspace"
+        aria-label={t("Thread workspace")}
         className="@container flex h-full min-h-0 min-w-0 flex-1 flex-col"
       >
         <div
@@ -1482,21 +1494,21 @@ export function ThreadWorkspace({
                 {onRenameThread ? (
                   <button
                     type="button"
-                    aria-label="Rename thread"
-                    title="Click to rename"
+                    aria-label={t("Rename thread")}
+                    title={t("Click to rename")}
                     onClick={beginTitleEdit}
                     className="block max-w-full truncate rounded-sm text-left transition-colors hover:text-foreground/80 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-focus"
                   >
-                    {thread.title.trim() || "New thread"}
+                    {thread.title.trim() || t("New thread")}
                   </button>
                 ) : (
-                  thread.title.trim() || "New thread"
+                  thread.title.trim() || t("New thread")
                 )}
               </h1>
             ) : (
               <input
                 ref={titleInputRef}
-                aria-label="Thread title"
+                aria-label={t("Thread title")}
                 className="h-7 min-w-0 flex-1 rounded-md border border-border bg-surface px-2 text-sm font-semibold text-foreground transition-colors hover:border-border-strong focus-visible:border-accent focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-focus aria-invalid:border-danger aria-invalid:focus-visible:outline-danger disabled:cursor-not-allowed disabled:opacity-45"
                 value={titleDraft}
                 onChange={(event) => setTitleDraft(event.target.value)}
@@ -1540,9 +1552,9 @@ export function ThreadWorkspace({
             <Button
               size="sm"
               variant="ghost"
-              aria-label="Session context"
+              aria-label={t("Session context")}
               aria-expanded={contextOpen}
-              title="Session context"
+              title={t("Session context")}
               onClick={() => setContextOpen((open) => !open)}
               className="@min-[720px]:hidden"
             >
@@ -1554,9 +1566,9 @@ export function ThreadWorkspace({
                   <Button
                     size="sm"
                     variant="ghost"
-                    aria-label="Files"
+                    aria-label={t("Files")}
                     aria-expanded={filesOpen}
-                    title="Files"
+                    title={t("Files")}
                     onClick={onToggleFiles}
                   >
                     <FolderTree aria-hidden="true" className="size-3.5" />
@@ -1565,9 +1577,9 @@ export function ThreadWorkspace({
                 <Button
                   size="sm"
                   variant="ghost"
-                  aria-label="Review"
+                  aria-label={t("Review")}
                   aria-expanded={reviewOpen}
-                  title="Review"
+                  title={t("Review")}
                   onClick={onToggleReview}
                 >
                   <PanelRight aria-hidden="true" className="size-3.5" />
@@ -1596,19 +1608,20 @@ export function ThreadWorkspace({
                   data-testid="isolation-disabled-banner"
                 >
                   <CardHeader>
-                    <CardTitle>Workspace isolation disabled</CardTitle>
+                    <CardTitle>{t("Workspace isolation disabled")}</CardTitle>
                   </CardHeader>
                   <CardContent className="flex flex-wrap items-center justify-between gap-3">
                     <span className="min-w-0 flex-1">
-                      This session&apos;s agent has full host filesystem access,
-                      including $HOME and other sessions.
+                      {t(
+                        "This session's agent has full host filesystem access, including $HOME and other sessions.",
+                      )}
                     </span>
                     <Button
                       size="sm"
                       className="shrink-0 whitespace-nowrap"
                       onClick={() => void setIsolationMode("strict")}
                     >
-                      Restore workspace isolation
+                      {t("Restore workspace isolation")}
                     </Button>
                   </CardContent>
                 </Card>
@@ -1618,36 +1631,37 @@ export function ThreadWorkspace({
                   data-testid="sandbox-degraded-banner"
                 >
                   <CardHeader>
-                    <CardTitle>Sandbox degraded mode</CardTitle>
+                    <CardTitle>{t("Sandbox degraded mode")}</CardTitle>
                   </CardHeader>
                   <CardContent>
-                    No OS sandbox engine is active on this host; only
-                    application-level path guards protect the workspace. Set
-                    fail_closed = true in config.toml to refuse unsandboxed
-                    turns.
+                    {t(
+                      "No OS sandbox engine is active on this host; only application-level path guards protect the workspace. Set fail_closed = true in config.toml to refuse unsandboxed turns.",
+                    )}
                   </CardContent>
                 </Card>
               ) : null}
               {thread.status === "interrupted" ? (
                 <Card className="mx-4 mt-2 border-warning/60 bg-warning-surface">
                   <CardHeader>
-                    <CardTitle>Turn interrupted</CardTitle>
+                    <CardTitle>{t("Turn interrupted")}</CardTitle>
                   </CardHeader>
                   <CardContent>
-                    The host restarted while this turn was running. Braid tries
-                    to resume it automatically on restart; otherwise, send a new
-                    message to continue the thread.
+                    {t(
+                      "The host restarted while this turn was running. Braid tries to resume it automatically on restart; otherwise, send a new message to continue the thread.",
+                    )}
                   </CardContent>
                 </Card>
               ) : null}
               {thread.status === "auth_required" ? (
                 <Card className="mx-4 mt-2 border-danger/60 bg-danger-surface">
                   <CardHeader>
-                    <CardTitle>Provider sign-in required</CardTitle>
+                    <CardTitle>{t("Provider sign-in required")}</CardTitle>
                   </CardHeader>
                   <CardContent>
-                    Sign in to {thread.provider} on the host, then retry the
-                    message.
+                    {t(
+                      "Sign in to {provider} on the host, then retry the message.",
+                      { provider: thread.provider },
+                    )}
                   </CardContent>
                 </Card>
               ) : null}
@@ -1655,8 +1669,12 @@ export function ThreadWorkspace({
                 <div className="mx-4 mt-2 flex flex-wrap items-center gap-2 rounded-md border border-border bg-surface-muted px-2 py-1 text-xs text-muted-foreground">
                   <p className="min-w-0 flex-1">
                     {descriptor?.capabilities.supports_workspace_reopen === true
-                      ? "This cleaned workspace reopens on the next message. Its branch and conversation are kept; files left uncommitted when the checkout was removed are not restored."
-                      : "This cleaned workspace is read-only. Its history and conversation-only rollback stay available."}
+                      ? t(
+                          "This cleaned workspace reopens on the next message. Its branch and conversation are kept; files left uncommitted when the checkout was removed are not restored.",
+                        )
+                      : t(
+                          "This cleaned workspace is read-only. Its history and conversation-only rollback stay available.",
+                        )}
                   </p>
                   {projectId &&
                   workspace &&
@@ -1673,7 +1691,7 @@ export function ThreadWorkspace({
                         });
                       }}
                     >
-                      Reopen worktree
+                      {t("Reopen worktree")}
                     </Button>
                   ) : null}
                 </div>
@@ -1704,18 +1722,24 @@ export function ThreadWorkspace({
                 <div className="flex min-h-0 flex-1 flex-col items-center justify-center gap-4 px-6 text-center">
                   <img
                     src="/favicon.svg"
-                    alt="Braid"
+                    alt={t("Braid")}
                     className="size-20 shrink-0 invert opacity-80 sm:size-24"
                   />
                   <p className="max-w-2xl text-2xl font-medium tracking-tight text-foreground">
                     {welcomeProjectName
-                      ? `What should we build in ${welcomeProjectName}?`
-                      : "Hey, what should we build today?"}
+                      ? t("What should we build in {project}?", {
+                          project: welcomeProjectName,
+                        })
+                      : t("Hey, what should we build today?")}
                   </p>
                   <p className="max-w-md text-base text-muted-foreground">
                     {welcomeProjectName
-                      ? "Describe the task below and the agent will work in this project."
-                      : "Choose a project, describe the task, and let the agents work."}
+                      ? t(
+                          "Describe the task below and the agent will work in this project.",
+                        )
+                      : t(
+                          "Choose a project, describe the task, and let the agents work.",
+                        )}
                   </p>
                 </div>
               ) : (
@@ -1860,12 +1884,12 @@ export function ThreadWorkspace({
                 className="mx-auto flex w-full max-w-3xl items-center justify-center gap-1.5 pb-2.5 text-xs text-muted-foreground"
               >
                 <span className="font-medium text-foreground">
-                  Run interrupted
+                  {t("Run interrupted")}
                 </span>
                 <span aria-hidden="true" className="text-border-strong">
                   ·
                 </span>
-                <span>Stopped by user</span>
+                <span>{t("Stopped by user")}</span>
               </div>
             ) : null}
             <Composer

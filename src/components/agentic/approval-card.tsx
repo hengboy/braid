@@ -4,6 +4,7 @@ import type {
   PathGrantDecision,
 } from "@braid/protocol-ts";
 import { useState } from "react";
+import { type Translate, translate, useT } from "../../lib/i18n";
 import { Badge } from "../ui/badge";
 import { Button } from "../ui/button";
 import { Card, CardContent, CardHeader, CardTitle } from "../ui/card";
@@ -90,7 +91,10 @@ function parentDirectory(path: string): string {
  * command runner returns as `{ ok: false, error }`. A successful result or a
  * surface without a command runner yields `null`.
  */
-export function approvalFailureMessage(result: unknown): string | null {
+export function approvalFailureMessage(
+  result: unknown,
+  t: Translate = (source, vars) => translate("en", source, vars),
+): string | null {
   if (typeof result !== "object" || result === null) {
     return null;
   }
@@ -101,7 +105,7 @@ export function approvalFailureMessage(result: unknown): string | null {
   const failure = record.error;
   return failure instanceof Error && failure.message
     ? failure.message
-    : "The host rejected the decision.";
+    : t("The host rejected the decision.");
 }
 
 /** Graded path-access approval card raised by the host's sandbox monitor. */
@@ -114,6 +118,7 @@ function PathAccessApproval({
   onRespond: ApprovalCardProps["onRespond"];
   resolved: boolean;
 }) {
+  const t = useT();
   const path = payloadString(approval.request.payload, "path") ?? "";
   const [confirmWrite, setConfirmWrite] = useState(false);
   const operation =
@@ -129,25 +134,26 @@ function PathAccessApproval({
   return (
     <Card className="border-warning/60 bg-warning-surface">
       <CardHeader>
-        <CardTitle>Outside workspace path access</CardTitle>
+        <CardTitle>{t("Outside workspace path access")}</CardTitle>
         <span className="flex flex-wrap items-center gap-1 text-xs text-muted-foreground">
-          <span>OS sandbox blocked</span>
-          <Badge tone="warning">Path approval</Badge>
-          <span aria-live="polite">{STATUS_LABEL[approval.status]}</span>
+          <span>{t("OS sandbox blocked")}</span>
+          <Badge tone="warning">{t("Path approval")}</Badge>
+          <span aria-live="polite">{t(STATUS_LABEL[approval.status])}</span>
         </span>
       </CardHeader>
       <CardContent className="flex flex-col gap-2">
         <p className="text-xs text-muted-foreground">
-          The agent tried to {operation} a path outside this session&apos;s
-          workspace and authorized directories. The path is already normalized
-          on the host.
+          {t(
+            "The agent tried to {operation} a path outside this session's workspace and authorized directories. The path is already normalized on the host.",
+            { operation },
+          )}
         </p>
         <pre className="overflow-auto rounded-md border border-border bg-surface px-2 py-1 font-mono text-xs break-all text-foreground whitespace-pre-wrap">
           {path}
         </pre>
         {reason ? (
           <p className="text-xs text-foreground">
-            <span className="text-muted-foreground">Trigger: </span>
+            <span className="text-muted-foreground">{t("Trigger:")} </span>
             {reason}
           </p>
         ) : null}
@@ -157,7 +163,7 @@ function PathAccessApproval({
             disabled={resolved}
             onClick={() => onRespond("approved", grant(directory, true))}
           >
-            Allow directory (read-only)
+            {t("Allow directory (read-only)")}
           </Button>
           <Button
             size="sm"
@@ -165,7 +171,7 @@ function PathAccessApproval({
             disabled={resolved}
             onClick={() => onRespond("approved", grant(path, false))}
           >
-            Allow this file (read-only)
+            {t("Allow this file (read-only)")}
           </Button>
           <Button
             size="sm"
@@ -185,7 +191,7 @@ function PathAccessApproval({
               });
             }}
           >
-            {confirmWrite ? "Confirm read/write" : "Allow read/write"}
+            {confirmWrite ? t("Confirm read/write") : t("Allow read/write")}
           </Button>
           <Button
             size="sm"
@@ -193,7 +199,7 @@ function PathAccessApproval({
             disabled={resolved}
             onClick={() => onRespond("denied")}
           >
-            Deny
+            {t("Deny")}
           </Button>
         </div>
       </CardContent>
@@ -211,30 +217,35 @@ function SshAccessApproval({
   onRespond: ApprovalCardProps["onRespond"];
   resolved: boolean;
 }) {
+  const t = useT();
   return (
     <Card className="border-warning/60 bg-warning-surface">
       <CardHeader>
-        <CardTitle>SSH agent access</CardTitle>
+        <CardTitle>{t("SSH agent access")}</CardTitle>
         <span className="flex flex-wrap items-center gap-1 text-xs text-muted-foreground">
-          <span>Capability upgrade</span>
-          <Badge tone="warning">SSH approval</Badge>
-          <span aria-live="polite">{STATUS_LABEL[approval.status]}</span>
+          <span>{t("Capability upgrade")}</span>
+          <Badge tone="warning">{t("SSH approval")}</Badge>
+          <span aria-live="polite">{t(STATUS_LABEL[approval.status])}</span>
         </span>
       </CardHeader>
       <CardContent className="flex flex-col gap-2">
         <div className="flex flex-col gap-1 rounded-md border border-border bg-surface px-2 py-1.5 text-xs">
           <p className="text-foreground">
-            Grants this session read-only access to{" "}
-            <code className="font-mono">~/.ssh/config</code>,{" "}
-            <code className="font-mono">known_hosts</code> and the host{" "}
-            <code className="font-mono">SSH_AUTH_SOCK</code> agent.
+            {t("Grants this session read-only access to")}{" "}
+            <code className="font-mono">~/.ssh/config</code>
+            {t(", ")}
+            <code className="font-mono">known_hosts</code> {t("and the host")}{" "}
+            <code className="font-mono">SSH_AUTH_SOCK</code> {t("agent.")}
           </p>
           <p className="text-success">
-            Local private keys and existing ControlMaster sockets stay blocked.
+            {t(
+              "Local private keys and existing ControlMaster sockets stay blocked.",
+            )}
           </p>
           <p className="text-warning">
-            Remote commands executed on a server are outside this machine&apos;s
-            workspace sandbox.
+            {t(
+              "Remote commands executed on a server are outside this machine's workspace sandbox.",
+            )}
           </p>
         </div>
         {approval.request.command ? (
@@ -248,7 +259,7 @@ function SshAccessApproval({
             disabled={resolved}
             onClick={() => onRespond("approved")}
           >
-            Allow SSH agent for this session
+            {t("Allow SSH agent for this session")}
           </Button>
           <Button
             size="sm"
@@ -256,7 +267,7 @@ function SshAccessApproval({
             disabled={resolved}
             onClick={() => onRespond("denied")}
           >
-            Deny
+            {t("Deny")}
           </Button>
         </div>
       </CardContent>
@@ -276,6 +287,7 @@ export function ApprovalCard({
   onRespond,
   error,
 }: ApprovalCardProps) {
+  const t = useT();
   const resolved = approval.status !== "pending";
   if (approval.kind === "path_access") {
     return (
@@ -302,20 +314,26 @@ export function ApprovalCard({
   return (
     <Card className="border-warning/60 bg-warning-surface">
       <CardHeader>
-        <CardTitle>Approval required</CardTitle>
+        <CardTitle>{t("Approval required")}</CardTitle>
         <span className="flex flex-wrap items-center gap-1 text-xs text-muted-foreground">
           <span>{approval.kind}</span>
-          {subagentId ? <Badge tone="info">Subagent {subagentId}</Badge> : null}
-          <span aria-live="polite">{STATUS_LABEL[approval.status]}</span>
+          {subagentId ? (
+            <Badge tone="info">{t("Subagent {id}", { id: subagentId })}</Badge>
+          ) : null}
+          <span aria-live="polite">{t(STATUS_LABEL[approval.status])}</span>
         </span>
       </CardHeader>
       <CardContent className="flex flex-col gap-2">
         {toolName ? (
-          <p className="text-xs text-muted-foreground">Tool: {toolName}</p>
+          <p className="text-xs text-muted-foreground">
+            {t("Tool: {name}", { name: toolName })}
+          </p>
         ) : null}
         {command ? (
           <div className="flex flex-col gap-1">
-            <span className="text-xs text-muted-foreground">Command</span>
+            <span className="text-xs text-muted-foreground">
+              {t("Command")}
+            </span>
             <pre className="max-h-40 overflow-auto rounded-md bg-surface px-2 py-1 font-mono text-xs text-foreground whitespace-pre-wrap">
               {command}
             </pre>
@@ -323,14 +341,14 @@ export function ApprovalCard({
         ) : null}
         {reason ? (
           <p className="text-xs text-foreground">
-            <span className="text-muted-foreground">Reason: </span>
+            <span className="text-muted-foreground">{t("Reason:")} </span>
             {reason}
           </p>
         ) : null}
         {serialized ? (
           <div className="flex flex-col gap-1">
             <span className="text-xs text-muted-foreground">
-              Request payload
+              {t("Request payload")}
             </span>
             <pre className="max-h-40 overflow-auto rounded-md bg-surface px-2 py-1 font-mono text-xs break-words text-foreground whitespace-pre-wrap">
               {serialized}
@@ -347,11 +365,13 @@ export function ApprovalCard({
             size="sm"
             disabled={resolved}
             aria-label={
-              subagentId ? `Approve ${approval.approval_id}` : undefined
+              subagentId
+                ? t("Approve {id}", { id: approval.approval_id })
+                : undefined
             }
             onClick={() => onRespond("approved")}
           >
-            Approve
+            {t("Approve")}
           </Button>
           <Button
             size="sm"
@@ -359,7 +379,7 @@ export function ApprovalCard({
             disabled={resolved}
             onClick={() => onRespond("denied")}
           >
-            Deny
+            {t("Deny")}
           </Button>
         </div>
       </CardContent>

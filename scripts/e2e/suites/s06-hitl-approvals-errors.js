@@ -586,7 +586,7 @@ export default defineSuite({
             );
             check(
               (await page
-                .getByRole("button", { name: "查看详情", exact: true })
+                .getByRole("button", { name: "Show details", exact: true })
                 .count()) === 1,
               "The error card must offer its detail disclosure.",
             );
@@ -599,7 +599,7 @@ export default defineSuite({
           "Expanded details and the copied reason match the record",
           async ({ check }) => {
             await page
-              .getByRole("button", { name: "查看详情", exact: true })
+              .getByRole("button", { name: "Show details", exact: true })
               .click();
             const details = page.locator('[data-testid="turn-error-details"]');
             await details.waitFor({
@@ -619,7 +619,7 @@ export default defineSuite({
               .context()
               .grantPermissions(["clipboard-read", "clipboard-write"]);
             await page
-              .getByRole("button", { name: "复制原因", exact: true })
+              .getByRole("button", { name: "Copy reason", exact: true })
               .first()
               .click();
             const copied = await page.evaluate(() =>
@@ -660,10 +660,10 @@ export default defineSuite({
                 (await page
                   .getByTestId("thread-error-peek-meta")
                   .textContent()) ?? ""
-              ).includes("第 1 轮"),
+              ).includes("Turn 1"),
               "The peek must name the failed turn ordinal.",
             );
-            await peek.getByRole("button", { name: "进入会话" }).click();
+            await peek.getByRole("button", { name: "Open thread" }).click();
             await peek.waitFor({ state: "hidden", timeout: DEFAULT_TIMEOUT });
           },
           { page },
@@ -675,7 +675,7 @@ export default defineSuite({
           async ({ check }) => {
             helloBefore = await helloCount(page);
             await page
-              .getByRole("button", { name: "重试", exact: true })
+              .getByRole("button", { name: "Retry", exact: true })
               .click();
             await waitHello(page, helloBefore + 1);
             check(

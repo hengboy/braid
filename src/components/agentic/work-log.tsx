@@ -16,6 +16,7 @@ import {
   X,
 } from "lucide-react";
 import { memo, useMemo, useState, useSyncExternalStore } from "react";
+import { type Translate, translate, useI18n, useT } from "../../lib/i18n";
 import { cn } from "../../lib/utils";
 import { Button } from "../ui/button";
 import { BlobOutput } from "./blob-output";
@@ -118,16 +119,16 @@ type CountKey =
   | "dynamic";
 
 const COUNT_LABEL: Record<CountKey, [string, string]> = {
-  command: ["command", "commands"],
-  file_change: ["edit", "edits"],
-  file_read: ["read", "reads"],
-  file_search: ["search", "searches"],
-  web_search: ["web search", "web searches"],
-  web_fetch: ["fetch", "fetches"],
-  subagent: ["subagent", "subagents"],
-  todo_list: ["todo", "todos"],
-  skill: ["skill", "skills"],
-  dynamic: ["dynamic tool", "dynamic tools"],
+  command: ["{count} command", "{count} commands"],
+  file_change: ["{count} edit", "{count} edits"],
+  file_read: ["{count} read", "{count} reads"],
+  file_search: ["{count} search", "{count} searches"],
+  web_search: ["{count} web search", "{count} web searches"],
+  web_fetch: ["{count} fetch", "{count} fetches"],
+  subagent: ["{count} subagent", "{count} subagents"],
+  todo_list: ["{count} todo", "{count} todos"],
+  skill: ["{count} skill", "{count} skills"],
+  dynamic: ["{count} dynamic tool", "{count} dynamic tools"],
 };
 
 /** Maps a category to its summary bucket; compaction is not a work category. */
@@ -155,50 +156,69 @@ function countKey(
   }
 }
 
-function plural(count: number, [one, many]: [string, string]): string {
-  return `${count} ${count === 1 ? one : many}`;
+function plural(
+  count: number,
+  [one, many]: [string, string],
+  t: Translate,
+): string {
+  return t(count === 1 ? one : many, { count });
 }
 
+const defaultTranslate: Translate = (source, vars) =>
+  translate("en", source, vars);
+
 /** Formats an elapsed millisecond span cleanly (ms / 1.2s / 12s / 2m 15s / 1h 2m). */
-export function formatWorkDuration(start: number, end: number): string {
+export function formatWorkDuration(
+  start: number,
+  end: number,
+  t: Translate = defaultTranslate,
+): string {
   const span = Math.max(0, end - start);
   if (span < 1000) {
-    return `${Math.round(span)}ms`;
+    return t("{ms}ms", { ms: Math.round(span) });
   }
   if (span < 10_000) {
     const tenths = Math.round(span / 100) / 10;
     if (tenths < 10) {
-      return `${tenths.toFixed(1)}s`;
+      return t("{seconds}s", { seconds: tenths.toFixed(1) });
     }
-    return "10s";
+    return t("{seconds}s", { seconds: 10 });
   }
   const totalSeconds = Math.round(span / 1000);
   if (totalSeconds < 60) {
-    return `${totalSeconds}s`;
+    return t("{seconds}s", { seconds: totalSeconds });
   }
   const totalMinutes = Math.floor(totalSeconds / 60);
   const seconds = totalSeconds % 60;
   if (totalMinutes < 60) {
-    return seconds > 0 ? `${totalMinutes}m ${seconds}s` : `${totalMinutes}m`;
+    return seconds > 0
+      ? t("{minutes}m {seconds}s", { minutes: totalMinutes, seconds })
+      : t("{minutes}m", { minutes: totalMinutes });
   }
   const hours = Math.floor(totalMinutes / 60);
   const minutes = totalMinutes % 60;
   if (minutes > 0 && seconds > 0) {
-    return `${hours}h ${minutes}m ${seconds}s`;
+    return t("{hours}h {minutes}m {seconds}s", { hours, minutes, seconds });
   }
   if (minutes > 0) {
-    return `${hours}h ${minutes}m`;
+    return t("{hours}h {minutes}m", { hours, minutes });
   }
-  return seconds > 0 ? `${hours}h ${seconds}s` : `${hours}h`;
+  return seconds > 0
+    ? t("{hours}h {seconds}s", { hours, seconds })
+    : t("{hours}h", { hours });
 }
 
 function elapsedDuration(
   tools: ToolCallProgress[],
   startedAt?: number | null,
   finishedAt?: number | null,
-): string | null {
+  t: Translate = defaultTranslate,
+): { text: string | null; subSecond: boolean } {
   if (startedAt != null && finishedAt != null) {
-    return formatWorkDuration(startedAt, finishedAt);
+    return {
+      text: formatWorkDuration(startedAt, finishedAt, t),
+      subSecond: Math.max(0, finishedAt - startedAt) < 1000,
+    };
   }
   const starts = tools
     .map((tool) => tool.started_at)
@@ -207,11 +227,14 @@ function elapsedDuration(
     .map((tool) => tool.finished_at)
     .filter((value): value is number => typeof value === "number");
   if (starts.length === 0 && finishes.length === 0) {
-    return null;
+    return { text: null, subSecond: false };
   }
   const start = starts.length > 0 ? Math.min(...starts) : Math.min(...finishes);
   const end = finishes.length > 0 ? Math.max(...finishes) : Math.max(...starts);
-  return formatWorkDuration(start, end);
+  return {
+    text: formatWorkDuration(start, end, t),
+    subSecond: Math.max(0, end - start) < 1000,
+  };
 }
 
 function collectCounts(tools: ToolCallProgress[]): Record<CountKey, number> {
@@ -236,36 +259,55 @@ function collectCounts(tools: ToolCallProgress[]): Record<CountKey, number> {
   return counts;
 }
 
-function summaryParts(counts: Record<CountKey, number>): string[] {
+function summaryParts(
+  counts: Record<CountKey, number>,
+  t: Translate,
+): string[] {
   return (Object.keys(counts) as CountKey[])
     .filter((key) => counts[key] > 0)
-    .map((key) => plural(counts[key], COUNT_LABEL[key]));
+    .map((key) => plural(counts[key], COUNT_LABEL[key], t));
 }
 
-function naturalClause(key: CountKey, count: number): string {
+function naturalClause(key: CountKey, count: number, t: Translate): string {
   switch (key) {
     case "command":
-      return count === 1 ? "ran 1 command" : `ran ${count} commands`;
+      return count === 1
+        ? t("ran 1 command")
+        : t("ran {count} commands", { count });
     case "file_change":
-      return count === 1 ? "changed 1 file" : `changed ${count} files`;
+      return count === 1
+        ? t("changed 1 file")
+        : t("changed {count} files", { count });
     case "file_read":
-      return count === 1 ? "read 1 file" : `read ${count} files`;
+      return count === 1
+        ? t("read 1 file")
+        : t("read {count} files", { count });
     case "file_search":
-      return count === 1 ? "searched code" : `searched code ${count} times`;
+      return count === 1
+        ? t("searched code")
+        : t("searched code {count} times", { count });
     case "web_search":
       return count === 1
-        ? "searched the web"
-        : `searched the web ${count} times`;
+        ? t("searched the web")
+        : t("searched the web {count} times", { count });
     case "web_fetch":
-      return count === 1 ? "fetched 1 page" : `fetched ${count} pages`;
+      return count === 1
+        ? t("fetched 1 page")
+        : t("fetched {count} pages", { count });
     case "subagent":
-      return count === 1 ? "ran 1 subagent" : `ran ${count} subagents`;
+      return count === 1
+        ? t("ran 1 subagent")
+        : t("ran {count} subagents", { count });
     case "todo_list":
-      return "updated tasks";
+      return t("updated tasks");
     case "skill":
-      return count === 1 ? "used 1 skill" : `used ${count} skills`;
+      return count === 1
+        ? t("used 1 skill")
+        : t("used {count} skills", { count });
     case "dynamic":
-      return count === 1 ? "used 1 tool" : `used ${count} tools`;
+      return count === 1
+        ? t("used 1 tool")
+        : t("used {count} tools", { count });
   }
 }
 
@@ -277,23 +319,32 @@ function capitalize(text: string): string {
 function naturalSummary(
   counts: Record<CountKey, number>,
   hasReasoning: boolean,
+  t: Translate,
 ): string {
   const active = (Object.keys(counts) as CountKey[]).filter(
     (key) => counts[key] > 0,
   );
   if (active.length === 0) {
-    return hasReasoning ? "Thought" : "";
+    return hasReasoning ? t("Thought") : "";
   }
   const clauses = active
     .slice(0, 2)
-    .map((key) => naturalClause(key, counts[key]));
+    .map((key) => naturalClause(key, counts[key], t));
   const extraCount = active
     .slice(2)
     .reduce((total, key) => total + counts[key], 0);
   const sentence =
-    clauses.length === 2 ? `${clauses[0]} and ${clauses[1]}` : clauses[0];
+    clauses.length === 2
+      ? t("{first} and {second}", {
+          first: clauses[0],
+          second: clauses[1],
+        })
+      : clauses[0];
   if (extraCount > 0) {
-    return `${capitalize(sentence)} (+${extraCount})`;
+    return t("{sentence} (+{count})", {
+      sentence: capitalize(sentence),
+      count: extraCount,
+    });
   }
   return capitalize(sentence);
 }
@@ -410,6 +461,7 @@ function questionPromptFromInput(
 export function entryTitle(
   tool: ToolCallProgress,
   workspaceRoot?: string | null,
+  t: Translate = defaultTranslate,
 ): string {
   const category = tool.category ?? "unknown";
   const rawTitle = stripWorkspaceFromText(
@@ -423,7 +475,9 @@ export function entryTitle(
     if (rawTitle && !isBareToolName(rawTitle, rawName)) {
       return rawTitle;
     }
-    return skillName ? `Skill · ${skillName}` : rawTitle || rawName || "Skill";
+    return skillName
+      ? t("Skill · {name}", { name: skillName })
+      : rawTitle || rawName || t("Skill");
   }
 
   if (rawTitle && !isBareToolName(rawTitle, rawName)) {
@@ -435,7 +489,7 @@ export function entryTitle(
     rawName.toLowerCase() === "askuserquestion"
   ) {
     const prompt = questionPromptFromInput(tool.input);
-    return prompt ? `Ask · ${prompt}` : "Ask user";
+    return prompt ? t("Ask · {prompt}", { prompt }) : t("Ask user");
   }
 
   switch (category) {
@@ -447,24 +501,24 @@ export function entryTitle(
         ? (normalizeWorkspacePath(path, workspaceRoot) ?? path)
         : null;
       return rel
-        ? `Read ${basenameOf(rel)}`
-        : rawTitle || rawName || "Read file";
+        ? t("Read {name}", { name: basenameOf(rel) })
+        : rawTitle || rawName || t("Read file");
     }
     case "file_change": {
       const firstPath = extractToolFileDiffs(tool, workspaceRoot)[0]?.path;
       if (firstPath) {
-        const verb = rawName.toLowerCase() === "write" ? "Write" : "Edit";
-        return `${verb} ${basenameOf(firstPath)}`;
+        const verb = rawName.toLowerCase() === "write" ? t("Write") : t("Edit");
+        return t("{verb} {name}", { verb, name: basenameOf(firstPath) });
       }
-      return rawTitle || rawName || "Edit file";
+      return rawTitle || rawName || t("Edit file");
     }
     case "file_search": {
       const pattern =
         tool.metadata?.search?.pattern?.trim() ||
         toolInputField(tool.input, ["pattern", "query", "include"]);
       return pattern
-        ? `Search "${pattern}"`
-        : rawTitle || rawName || "Search code";
+        ? t('Search "{pattern}"', { pattern })
+        : rawTitle || rawName || t("Search code");
     }
     case "command": {
       const desc = toolInputField(tool.input, ["description"]);
@@ -477,27 +531,31 @@ export function entryTitle(
         const firstLine = cmd.split("\n")[0]?.trim() ?? cmd;
         return firstLine.length > 72 ? `${firstLine.slice(0, 72)}…` : firstLine;
       }
-      return rawTitle || rawName || "Run command";
+      return rawTitle || rawName || t("Run command");
     }
     case "web_search": {
       const query =
         tool.metadata?.web?.query?.trim() ||
         toolInputField(tool.input, ["query", "q"]);
       return query
-        ? `Web search "${query}"`
-        : rawTitle || rawName || "Web search";
+        ? t('Web search "{query}"', { query })
+        : rawTitle || rawName || t("Web search");
     }
     case "web_fetch": {
       const url =
         tool.metadata?.web?.url?.trim() || toolInputField(tool.input, ["url"]);
-      return url ? `Fetch ${url}` : rawTitle || rawName || "Web fetch";
+      return url
+        ? t("Fetch {url}", { url })
+        : rawTitle || rawName || t("Web fetch");
     }
     case "todo_list":
       return tool.metadata?.todos?.length
-        ? `Update tasks (${tool.metadata.todos.length})`
-        : rawTitle || "Update tasks";
+        ? t("Update tasks ({count})", {
+            count: tool.metadata.todos.length,
+          })
+        : rawTitle || t("Update tasks");
     default:
-      return rawTitle || rawName || "Tool call";
+      return rawTitle || rawName || t("Tool call");
   }
 }
 
@@ -508,9 +566,10 @@ export function entryTitle(
 export function entryDetail(
   tool: ToolCallProgress,
   workspaceRoot?: string | null,
+  t: Translate = defaultTranslate,
 ): string | null {
   const category = tool.category ?? "unknown";
-  const title = entryTitle(tool, workspaceRoot);
+  const title = entryTitle(tool, workspaceRoot, t);
   const lowerTitle = title.toLowerCase();
   const inputObj = toolInputObject(tool.input);
 
@@ -583,7 +642,11 @@ export function entryDetail(
       }
       const matchCount = tool.metadata?.search?.matches?.length ?? 0;
       if (matchCount > 0) {
-        parts.push(`${matchCount} ${matchCount === 1 ? "match" : "matches"}`);
+        parts.push(
+          matchCount === 1
+            ? t("{count} match", { count: matchCount })
+            : t("{count} matches", { count: matchCount }),
+        );
       }
       return parts.length > 0 ? parts.join(" · ") : null;
     }
@@ -604,7 +667,7 @@ export function entryDetail(
         return query;
       }
       const count = tool.metadata?.web?.results?.length ?? 0;
-      return count > 0 ? `${count} results` : null;
+      return count > 0 ? t("{count} results", { count }) : null;
     }
     case "web_fetch": {
       const url = tool.metadata?.web?.url?.trim();
@@ -612,7 +675,7 @@ export function entryDetail(
     }
     case "todo_list":
       return tool.metadata?.todos?.length
-        ? `${tool.metadata.todos.length} steps`
+        ? t("{count} steps", { count: tool.metadata.todos.length })
         : null;
     default: {
       if (
@@ -633,16 +696,19 @@ export function entryDetail(
  * Friendly label of one invoked tool: its classified title, then a derived
  * detail, then the provider name, avoiding a detail already carried by the title.
  */
-function toolActivityLabel(tool: ToolCallProgress): string {
+function toolActivityLabel(
+  tool: ToolCallProgress,
+  t: Translate = defaultTranslate,
+): string {
   const title = tool.title?.trim();
-  const detail = entryDetail(tool);
+  const detail = entryDetail(tool, undefined, t);
   if (title) {
     if (detail && !title.toLowerCase().includes(detail.toLowerCase())) {
       return `${title} · ${detail}`;
     }
     return title;
   }
-  return detail || entryTitle(tool);
+  return detail || entryTitle(tool, undefined, t);
 }
 
 /**
@@ -650,7 +716,10 @@ function toolActivityLabel(tool: ToolCallProgress): string {
  * otherwise the last started call. Input order breaks ties, and a call without
  * a known start never outranks one that reported it.
  */
-function liveActivityLabel(tools: ToolCallProgress[]): string | null {
+function liveActivityLabel(
+  tools: ToolCallProgress[],
+  t: Translate = defaultTranslate,
+): string | null {
   if (tools.length === 0) {
     return null;
   }
@@ -661,7 +730,7 @@ function liveActivityLabel(tools: ToolCallProgress[]): string | null {
       startedValue(tool) >= startedValue(best) ? tool : best,
     );
   const running = tools.filter((tool) => tool.status === "running");
-  return toolActivityLabel(newest(running.length > 0 ? running : tools));
+  return toolActivityLabel(newest(running.length > 0 ? running : tools), t);
 }
 
 export function ToolCategoryIcon({
@@ -741,6 +810,7 @@ function EntryRow({
   onOpenToolCall?: (tool: ToolCallProgress, title?: string) => void;
   onOpenBlob?: (sha256: string, label: string) => void;
 }) {
+  const t = useT();
   const [open, setOpen] = useState(false);
   const workspaceRoot = useWorkspaceRoot();
   const category = tool.category ?? "unknown";
@@ -750,8 +820,8 @@ function EntryRow({
   const failed = tool.status === "failed";
   const diffTotals =
     category === "file_change" ? fileDiffTotals(tool, workspaceRoot) : null;
-  const title = entryTitle(tool, workspaceRoot);
-  const detail = entryDetail(tool, workspaceRoot);
+  const title = entryTitle(tool, workspaceRoot, t);
+  const detail = entryDetail(tool, workspaceRoot, t);
 
   return (
     <li data-tool-call-id={tool.tool_call_id} className="min-w-0">
@@ -794,10 +864,12 @@ function EntryRow({
           {failed ? (
             <span className="inline-flex shrink-0 items-center gap-0.5 text-2xs font-medium text-danger">
               <X className="size-3" aria-hidden="true" />
-              <span>failed</span>
+              <span>{t("failed")}</span>
             </span>
           ) : tool.status === "cancelled" ? (
-            <span className="shrink-0 text-2xs text-warning">cancelled</span>
+            <span className="shrink-0 text-2xs text-warning">
+              {t("cancelled")}
+            </span>
           ) : null}
           <ChevronRight
             aria-hidden="true"
@@ -810,8 +882,8 @@ function EntryRow({
         {onOpenToolCall ? (
           <button
             type="button"
-            aria-label={`Open details for ${title}`}
-            title="Open in tab"
+            aria-label={t("Open details for {title}", { title })}
+            title={t("Open in tab")}
             onClick={() => onOpenToolCall(tool, title)}
             className="flex size-6 shrink-0 items-center justify-center rounded-md text-muted-foreground/70 opacity-0 transition-opacity hover:bg-surface-muted hover:text-foreground group-hover/work-row:opacity-100 focus-visible:opacity-100 focus-visible:outline-2 focus-visible:outline-offset-1 focus-visible:outline-accent"
           >
@@ -829,7 +901,7 @@ function EntryRow({
           {tool.blob_sha256 && getBlob ? (
             <BlobOutput
               sha256={tool.blob_sha256}
-              label="Expand output"
+              label={t("Expand output")}
               getBlob={getBlob}
               onOpenBlob={onOpenBlob}
             />
@@ -873,6 +945,7 @@ export const WorkLog = memo(function WorkLog({
   onExpandedChange,
   live = false,
 }: WorkLogProps) {
+  const { language, t } = useI18n();
   const [expanded, setExpanded] = useState(defaultExpanded);
   const [windowStart, setWindowStart] = useState<number | null>(null);
   // The live fold shares one module-level second clock with every other live
@@ -882,16 +955,16 @@ export const WorkLog = memo(function WorkLog({
   const trimmedReasoning = reasoning?.trim() || "";
   const hasReasoning = trimmedReasoning.length > 0;
 
-  const { ordered, counts, parts, summaryText } = useMemo(() => {
+  const { ordered, parts, summaryText } = useMemo(() => {
     const sorted = chronological(tools);
     const nextCounts = collectCounts(tools);
     return {
       ordered: sorted,
       counts: nextCounts,
-      parts: summaryParts(nextCounts).join(" · "),
-      summaryText: naturalSummary(nextCounts, hasReasoning),
+      parts: summaryParts(nextCounts, t).join(" · "),
+      summaryText: naturalSummary(nextCounts, hasReasoning, t),
     };
-  }, [tools, hasReasoning]);
+  }, [tools, hasReasoning, t, language]);
 
   if (!live && tools.length === 0 && !hasReasoning) {
     return null;
@@ -904,30 +977,35 @@ export const WorkLog = memo(function WorkLog({
     windowStart === null ? initialStart : Math.min(windowStart, initialStart);
   const windowSize = Math.min(MAX_WINDOW, total);
   const entries = ordered.slice(start, start + windowSize);
-  const duration = elapsedDuration(
+  const { text: duration, subSecond: durationSubSecond } = elapsedDuration(
     tools,
     startedAt,
     finishedAt ?? (live ? liveNow : null),
+    t,
   );
   const isStopped = status === "cancelled" || status === "interrupted";
   // A sub-second live span would flicker "Working for 0ms"; wait for a full tick.
-  const liveDuration = duration && !duration.endsWith("ms") ? duration : null;
+  const liveDuration = duration && !durationSubSecond ? duration : null;
   const foldTitle = live
     ? liveDuration
-      ? `Working for ${liveDuration}`
-      : "Working"
+      ? t("Working for {duration}", { duration: liveDuration })
+      : t("Working")
     : isStopped
       ? duration
-        ? `Stopped after ${duration}`
-        : "Stopped"
+        ? t("Stopped after {duration}", { duration })
+        : t("Stopped")
       : duration
-        ? `Worked for ${duration}`
-        : "Worked";
+        ? t("Worked for {duration}", { duration })
+        : t("Worked");
   // Derived from the same tools the fold renders, so the live header always
   // names the latest invoked tool and the persisted fold stays unchanged.
-  const liveLabel = live ? liveActivityLabel(tools) : null;
+  const liveLabel = live ? liveActivityLabel(tools, t) : null;
 
-  const ariaLabel = `${foldTitle}. Work log: ${parts || (hasReasoning ? "reasoning" : "no tool calls")}. Elapsed ${duration ?? "no duration"}.`;
+  const ariaLabel = t("{title}. Work log: {work}. Elapsed {elapsed}.", {
+    title: foldTitle,
+    work: parts || (hasReasoning ? t("reasoning") : t("no tool calls")),
+    elapsed: duration ?? t("no duration"),
+  });
 
   return (
     <div className="flex flex-col gap-1" data-work-fold>
@@ -981,7 +1059,7 @@ export const WorkLog = memo(function WorkLog({
               className="h-6 self-start px-2 text-xs text-muted-foreground hover:text-foreground"
               onClick={() => setWindowStart(Math.max(0, start - PAGE_SIZE))}
             >
-              Show earlier entries
+              {t("Show earlier entries")}
             </Button>
           ) : null}
           {entries.length > 0 ? (
@@ -1045,6 +1123,7 @@ export const ToolGroupRow = memo(function ToolGroupRow({
   onOpenToolCall,
   onOpenBlob,
 }: ToolGroupRowProps) {
+  const { language, t } = useI18n();
   const [expanded, setExpanded] = useState(defaultExpanded);
   const [windowStart, setWindowStart] = useState<number | null>(null);
   const workspaceRoot = useWorkspaceRoot();
@@ -1075,35 +1154,42 @@ export const ToolGroupRow = memo(function ToolGroupRow({
       totalDeletions: deletions,
       ordered: sorted,
       counts: nextCounts,
-      parts: summaryParts(nextCounts).join(" · "),
+      parts: summaryParts(nextCounts, t).join(" · "),
     };
-  }, [isEditGroup, tools, workspaceRoot]);
+  }, [isEditGroup, tools, workspaceRoot, t, language]);
 
   if (tools.length === 0) {
     return null;
   }
-  const duration = elapsedDuration(
+  const { text: duration, subSecond: durationSubSecond } = elapsedDuration(
     ordered,
     startedAt,
     finishedAt ?? (hasRunning ? liveNow : null),
+    t,
   );
-  const liveDuration = duration && !duration.endsWith("ms") ? duration : null;
-  const liveLabel = hasRunning ? liveActivityLabel(ordered) : null;
-  const livePrefix = liveDuration ? `Working for ${liveDuration}` : "Working";
+  const liveDuration = duration && !durationSubSecond ? duration : null;
+  const liveLabel = hasRunning ? liveActivityLabel(ordered, t) : null;
+  const livePrefix = liveDuration
+    ? t("Working for {duration}", { duration: liveDuration })
+    : t("Working");
+  const liveHeader = liveLabel
+    ? t("{prefix} · {label}", { prefix: livePrefix, label: liveLabel })
+    : livePrefix;
 
   const headerLabel = isEditGroup
     ? hasRunning
-      ? liveLabel
-        ? `${livePrefix} · ${liveLabel}`
-        : livePrefix
+      ? liveHeader
       : changedFiles.length > 0
-        ? `Edited ${changedFiles.length} ${changedFiles.length === 1 ? "file" : "files"}`
-        : `Edited ${ordered.length} ${ordered.length === 1 ? "file" : "files"}`
+        ? changedFiles.length === 1
+          ? t("Edited {count} file", { count: changedFiles.length })
+          : t("Edited {count} files", { count: changedFiles.length })
+        : ordered.length === 1
+          ? t("Edited {count} file", { count: ordered.length })
+          : t("Edited {count} files", { count: ordered.length })
     : hasRunning
-      ? liveLabel
-        ? `${livePrefix} · ${liveLabel}`
-        : livePrefix
-      : naturalSummary(counts, false) || `Used ${ordered.length} tools`;
+      ? liveHeader
+      : naturalSummary(counts, false, t) ||
+        t("Used {count} tools", { count: ordered.length });
 
   const rowTimestamp =
     timestamp ??
@@ -1118,7 +1204,11 @@ export const ToolGroupRow = memo(function ToolGroupRow({
     windowStart === null ? initialStart : Math.min(windowStart, initialStart);
   const windowSize = Math.min(MAX_WINDOW, total);
   const entries = ordered.slice(start, start + windowSize);
-  const ariaLabel = `${headerLabel}. Work log: ${parts || "tool calls"}. Elapsed ${duration ?? "no duration"}.`;
+  const ariaLabel = t("{title}. Work log: {work}. Elapsed {elapsed}.", {
+    title: headerLabel,
+    work: parts || t("tool calls"),
+    elapsed: duration ?? t("no duration"),
+  });
 
   return (
     <div
@@ -1210,7 +1300,7 @@ export const ToolGroupRow = memo(function ToolGroupRow({
                   className="h-6 self-start px-2 text-xs text-muted-foreground hover:text-foreground"
                   onClick={() => setWindowStart(Math.max(0, start - PAGE_SIZE))}
                 >
-                  Show earlier entries
+                  {t("Show earlier entries")}
                 </Button>
               ) : null}
               <ul className="flex min-w-0 flex-col gap-0.5">

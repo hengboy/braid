@@ -1,5 +1,6 @@
 import type { Project } from "@braid/protocol-ts";
 import { Input } from "@/components/ui/input";
+import { useT } from "@/lib/i18n";
 
 /** Project filter value that keeps every project in scope. */
 export const ALL_PROJECTS = "all";
@@ -55,12 +56,13 @@ export function ToolListToolbar({
   /** Accessible name of the sort picker, such as `Sort pull requests`. */
   sortLabel: string;
 }) {
+  const t = useT();
   return (
     <div className="mt-3 flex flex-wrap items-center gap-2">
       <Input
         type="search"
         aria-label={searchLabel}
-        placeholder="Search titles…"
+        placeholder={t("Search titles…")}
         value={search}
         onChange={(event) => onSearchChange(event.target.value)}
         autoComplete="off"
@@ -72,16 +74,16 @@ export function ToolListToolbar({
         value={sort}
         onChange={(event) => onSortChange(event.target.value as SortOrder)}
       >
-        <option value={SORT_RECENT}>Recent</option>
-        <option value={SORT_TITLE}>Title</option>
+        <option value={SORT_RECENT}>{t("Recent")}</option>
+        <option value={SORT_TITLE}>{t("Title")}</option>
       </select>
       <select
-        aria-label="Filter projects"
+        aria-label={t("Filter projects")}
         className={PICKER_CLASS}
         value={projectFilter}
         onChange={(event) => onProjectFilterChange(event.target.value)}
       >
-        <option value={ALL_PROJECTS}>All projects</option>
+        <option value={ALL_PROJECTS}>{t("All projects")}</option>
         {projects.map((project) => (
           <option key={project.project_id} value={project.project_id}>
             {project.name}

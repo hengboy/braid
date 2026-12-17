@@ -6,6 +6,7 @@ import { useState } from "react";
 import { Button } from "@/components/ui/button";
 import { Dialog } from "@/components/ui/dialog";
 import { Input } from "@/components/ui/input";
+import { type Translate, useT } from "@/lib/i18n";
 import type { HostSwitcherHost } from "./HostSwitcher";
 
 /** What the dialog is about to do to the registry. */
@@ -68,6 +69,7 @@ export function RemoteHostDialog({
   onUpdate,
   onRemove,
 }: RemoteHostDialogProps) {
+  const t = useT();
   const [displayName, setDisplayName] = useState(host?.displayName ?? "");
   const [baseUrl, setBaseUrl] = useState(host?.baseUrl ?? "");
   const [pairingCode, setPairingCode] = useState("");
@@ -76,14 +78,14 @@ export function RemoteHostDialog({
   const [error, setError] = useState<string | null>(null);
   const [busy, setBusy] = useState(false);
 
-  const createRequest = (): CreateRemoteHostRequest | string => {
+  const createRequest = (t: Translate): CreateRemoteHostRequest | string => {
     const pairing = pairingCode.trim();
     const deviceToken = token.trim();
     if (pairing.length > 0 && deviceToken.length > 0) {
-      return "Supply either a pairing code or a device token, not both.";
+      return t("Supply either a pairing code or a device token, not both.");
     }
     if (pairing.length === 0 && deviceToken.length === 0) {
-      return "A pairing code or a device token is required.";
+      return t("A pairing code or a device token is required.");
     }
     const request: CreateRemoteHostRequest = {
       display_name: displayName.trim(),
@@ -97,7 +99,7 @@ export function RemoteHostDialog({
     return request;
   };
 
-  const updateRequest = (): UpdateRemoteHostRequest | string => {
+  const updateRequest = (t: Translate): UpdateRemoteHostRequest | string => {
     const request: UpdateRemoteHostRequest = {};
     const name = displayName.trim();
     if (name.length > 0 && name !== host?.displayName) {
@@ -120,7 +122,9 @@ export function RemoteHostDialog({
       storedOrigin !== null &&
       nextOrigin !== storedOrigin
     ) {
-      return "A new credential is required when the base URL moves to another origin.";
+      return t(
+        "A new credential is required when the base URL moves to another origin.",
+      );
     }
     if (Object.keys(request).length === 0) {
       return "";
@@ -135,11 +139,11 @@ export function RemoteHostDialog({
     setError(null);
     if (mode === "remove") {
       if (!host) {
-        setError("No remote host selected.");
+        setError(t("No remote host selected."));
         return;
       }
       if (!onRemove) {
-        setError("Remote host administration is unavailable.");
+        setError(t("Remote host administration is unavailable."));
         return;
       }
       setBusy(true);
@@ -155,10 +159,10 @@ export function RemoteHostDialog({
     }
     if (mode === "create") {
       if (!onCreate) {
-        setError("Remote host administration is unavailable.");
+        setError(t("Remote host administration is unavailable."));
         return;
       }
-      const request = createRequest();
+      const request = createRequest(t);
       if (typeof request === "string") {
         setError(request);
         return;
@@ -175,14 +179,14 @@ export function RemoteHostDialog({
       return;
     }
     if (!host) {
-      setError("No remote host selected.");
+      setError(t("No remote host selected."));
       return;
     }
     if (!onUpdate) {
-      setError("Remote host administration is unavailable.");
+      setError(t("Remote host administration is unavailable."));
       return;
     }
-    const request = updateRequest();
+    const request = updateRequest(t);
     if (typeof request === "string") {
       if (request.length > 0) {
         setError(request);
@@ -204,16 +208,18 @@ export function RemoteHostDialog({
 
   const title =
     mode === "create"
-      ? "Add remote host"
+      ? t("Add remote host")
       : mode === "edit"
-        ? "Edit remote host"
-        : "Remove remote host";
+        ? t("Edit remote host")
+        : t("Remove remote host");
   const description =
     mode === "create"
-      ? "Pair with a peer using a one-time pairing code or its device token."
+      ? t("Pair with a peer using a one-time pairing code or its device token.")
       : mode === "edit"
-        ? "Changes are saved on the local host and the peer is reconnected."
-        : "The peer is removed from this host registry. Its stored token is deleted.";
+        ? t("Changes are saved on the local host and the peer is reconnected.")
+        : t(
+            "The peer is removed from this host registry. Its stored token is deleted.",
+          );
 
   return (
     <Dialog
@@ -236,7 +242,7 @@ export function RemoteHostDialog({
       >
         {mode === "remove" ? (
           <p className="text-sm text-foreground">
-            Remove {host?.displayName ?? "this host"}?
+            {t("Remove {name}?", { name: host?.displayName ?? t("this host") })}
           </p>
         ) : (
           <>
@@ -245,7 +251,7 @@ export function RemoteHostDialog({
                 className="text-xs text-muted-foreground"
                 htmlFor="remote-host-name"
               >
-                Display name
+                {t("Display name")}
               </label>
               <Input
                 id="remote-host-name"
@@ -259,13 +265,13 @@ export function RemoteHostDialog({
                 className="text-xs text-muted-foreground"
                 htmlFor="remote-host-base-url"
               >
-                Base URL
+                {t("Base URL")}
               </label>
               <Input
                 id="remote-host-base-url"
                 value={baseUrl}
                 autoComplete="off"
-                placeholder="http://127.0.0.1:9101"
+                placeholder={t("http://127.0.0.1:9101")}
                 onChange={(event) => setBaseUrl(event.target.value)}
               />
             </div>
@@ -276,7 +282,7 @@ export function RemoteHostDialog({
                     className="text-xs text-muted-foreground"
                     htmlFor="remote-host-pairing-code"
                   >
-                    Pairing code
+                    {t("Pairing code")}
                   </label>
                   <Input
                     id="remote-host-pairing-code"
@@ -291,7 +297,7 @@ export function RemoteHostDialog({
                     className="text-xs text-muted-foreground"
                     htmlFor="remote-host-token"
                   >
-                    Token
+                    {t("Token")}
                   </label>
                   <Input
                     id="remote-host-token"
@@ -308,18 +314,18 @@ export function RemoteHostDialog({
                   className="text-xs text-muted-foreground"
                   htmlFor="remote-host-credential"
                 >
-                  Secret
+                  {t("Secret")}
                 </label>
                 <Input
                   id="remote-host-credential"
-                  aria-label="Secret (new device token)"
+                  aria-label={t("Secret (new device token)")}
                   type="password"
                   value={credential}
                   autoComplete="off"
                   onChange={(event) => setCredential(event.target.value)}
                 />
                 <p className="text-xs text-muted-foreground">
-                  Leave blank to keep the stored secret.
+                  {t("Leave blank to keep the stored secret.")}
                 </p>
               </div>
             )}
@@ -332,7 +338,7 @@ export function RemoteHostDialog({
         ) : null}
         <div className="flex justify-end gap-2">
           <Button size="sm" variant="ghost" onClick={() => onClose?.()}>
-            Cancel
+            {t("Cancel")}
           </Button>
           <Button
             size="sm"
@@ -341,10 +347,10 @@ export function RemoteHostDialog({
             disabled={busy}
           >
             {mode === "create"
-              ? "Add host"
+              ? t("Add host")
               : mode === "edit"
-                ? "Save"
-                : "Remove host"}
+                ? t("Save")
+                : t("Remove host")}
           </Button>
         </div>
       </form>
