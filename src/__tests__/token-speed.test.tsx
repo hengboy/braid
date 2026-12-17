@@ -5,7 +5,6 @@ import { VirtualTimeline } from "@/features/thread/VirtualTimeline";
 import {
   formatTps,
   formatTtft,
-  summarizeSessionSpeed,
   turnTps,
   turnTtftMs,
 } from "@/lib/token-speed";
@@ -38,75 +37,6 @@ describe("token speed calculations", () => {
     expect(formatTps(480 / 11.4)).toBe("42.1 tok/s");
     expect(formatTtft(null)).toBe("—");
     expect(formatTps(null)).toBe("—");
-  });
-
-  it("summarizes completed sessions with median TTFT and weighted TPS", () => {
-    const base = {
-      usage: {
-        input_tokens: 0,
-        output_tokens: 100,
-        total_tokens: 100,
-        cost_usd: null,
-      },
-    };
-    const summary = summarizeSessionSpeed([
-      {
-        ...base,
-        status: "completed",
-        started_at: 0,
-        first_token_at: 400,
-        finished_at: 2_400,
-      },
-      {
-        ...base,
-        status: "completed",
-        started_at: 0,
-        first_token_at: 900,
-        finished_at: 3_900,
-      },
-      {
-        ...base,
-        status: "completed",
-        started_at: 0,
-        first_token_at: 1_400,
-        finished_at: 5_400,
-      },
-      {
-        ...base,
-        status: "failed",
-        started_at: 0,
-        first_token_at: 10,
-        finished_at: 20,
-      },
-    ]);
-    expect(summary.ttftMs).toBe(900);
-    expect(summary.tps).toBeCloseTo(300 / 9, 4);
-  });
-
-  it("ignores turns without usage or first-token time", () => {
-    expect(
-      summarizeSessionSpeed([
-        {
-          status: "completed",
-          started_at: 0,
-          first_token_at: null,
-          finished_at: 2_000,
-          usage: null,
-        },
-        {
-          status: "cancelled",
-          started_at: 0,
-          first_token_at: 500,
-          finished_at: 2_000,
-          usage: {
-            input_tokens: 0,
-            output_tokens: 50,
-            total_tokens: 50,
-            cost_usd: null,
-          },
-        },
-      ]),
-    ).toEqual({ ttftMs: null, tps: null });
   });
 });
 

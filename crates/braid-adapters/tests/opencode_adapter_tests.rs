@@ -2239,6 +2239,89 @@ async fn usage_updated_before_completion_is_reflected_in_turn_usage() {
 }
 
 #[tokio::test]
+async fn cumulative_session_usage_is_reported_as_a_per_turn_delta() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let server = start_mock(
+        "secret",
+        vec![
+            json!({"type":"session.usage.updated","data":{"sessionID":"session-1","cost":0.25,"tokens":{"input":11,"output":22,"reasoning":0,"cache":{"read":0,"write":0}}}}).to_string(),
+            json!({"type":"session.execution.succeeded","data":{"sessionID":"session-1"}}).to_string(),
+        ],
+        "recovered final",
+    )
+    .await;
+    let adapter = OpenCodeAdapter::new()
+        .with_server_url(server.url.clone())
+        .with_password("secret".to_owned());
+    let (tx, mut rx) = mpsc::channel(64);
+    adapter
+        .start_turn(ctx(dir.path(), None), tx)
+        .await
+        .expect("start first turn");
+    let first = collect_to_completion(&mut rx).await;
+    assert!(
+        first.iter().any(|event| matches!(
+            event,
+            NormalizedAgentEvent::TurnCompleted { usage: Some(usage) }
+                if usage.input_tokens == 11
+                    && usage.output_tokens == 22
+                    && usage.total_tokens == 33
+                    && usage.cost_usd == Some(0.25)
+        )),
+        "first turn should report its own usage: {first:?}"
+    );
+
+    *server.state.script.lock().await = vec![
+        json!({"type":"session.usage.updated","data":{"sessionID":"session-1","cost":0.35,"tokens":{"input":13,"output":30,"reasoning":0,"cache":{"read":0,"write":0}}}}).to_string(),
+        json!({"type":"session.usage.updated","data":{"sessionID":"session-1","cost":0.5,"tokens":{"input":15,"output":40,"reasoning":0,"cache":{"read":0,"write":0}}}}).to_string(),
+        json!({"type":"session.execution.succeeded","data":{"sessionID":"session-1"}}).to_string(),
+    ];
+    let mut second_ctx = ctx(dir.path(), Some("session-1"));
+    second_ctx.turn_id = "turn-2".to_owned();
+    let (tx2, mut rx2) = mpsc::channel(64);
+    adapter
+        .start_turn(second_ctx, tx2)
+        .await
+        .expect("start second turn");
+    let second = collect_to_completion(&mut rx2).await;
+    assert!(
+        second.iter().any(|event| matches!(
+            event,
+            NormalizedAgentEvent::TurnCompleted { usage: Some(usage) }
+                if usage.input_tokens == 4
+                    && usage.output_tokens == 18
+                    && usage.total_tokens == 22
+                    && usage.cost_usd == Some(0.25)
+        )),
+        "second turn should subtract the session baseline: {second:?}"
+    );
+
+    *server.state.script.lock().await = vec![
+        json!({"type":"session.usage.updated","data":{"sessionID":"session-1","cost":0.1,"tokens":{"input":3,"output":6,"reasoning":0,"cache":{"read":0,"write":0}}}}).to_string(),
+        json!({"type":"session.execution.succeeded","data":{"sessionID":"session-1"}}).to_string(),
+    ];
+    let mut third_ctx = ctx(dir.path(), Some("session-1"));
+    third_ctx.turn_id = "turn-3".to_owned();
+    let (tx3, mut rx3) = mpsc::channel(64);
+    adapter
+        .start_turn(third_ctx, tx3)
+        .await
+        .expect("start third turn");
+    let third = collect_to_completion(&mut rx3).await;
+    assert!(
+        third.iter().any(|event| matches!(
+            event,
+            NormalizedAgentEvent::TurnCompleted { usage: Some(usage) }
+                if usage.input_tokens == 3
+                    && usage.output_tokens == 6
+                    && usage.total_tokens == 9
+                    && usage.cost_usd == Some(0.1)
+        )),
+        "a restarted server counter should not subtract above itself: {third:?}"
+    );
+}
+
+#[tokio::test]
 async fn failed_terminal_fails_turn_with_provider_code_and_message() {
     let dir = tempfile::tempdir().expect("tempdir");
     let server = start_mock(

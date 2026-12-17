@@ -814,10 +814,10 @@ fn background_ack_session_id(text: &str) -> Option<&str> {
 /// Parses the running token accounting a `session.usage.updated` frame carries.
 ///
 /// The server publishes cumulative usage for the session inside `data` before the completion
-/// frame, so the adapter keeps the newest value and lets a completion without its own accounting
-/// reuse it. The total is the sum of input and output tokens and the frame's `cost` is the cost in
-/// US dollars. A frame naming another session is ignored just like every other event of that
-/// foreign session.
+/// frame, so the adapter subtracts the usage already accumulated by earlier turns and lets a
+/// completion without its own accounting reuse that per-turn delta. The total is the sum of input
+/// and output tokens and the frame's `cost` is the cost in US dollars. A frame naming another
+/// session is ignored just like every other event of that foreign session.
 pub fn usage_update(frame: &Value, session_id: &str) -> Option<TurnUsage> {
     if frame.get("type").and_then(Value::as_str) != Some("session.usage.updated") {
         return None;

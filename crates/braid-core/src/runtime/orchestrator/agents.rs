@@ -1050,12 +1050,13 @@ impl Actor {
         )
         .await?;
         self.bus.insert_pending_approval(&approval);
-        if approval.kind == ApprovalKind::UserInputQuestion
-            && let Some(buffer) = self.bus.buffer_for(thread_id)
-        {
+        if let Some(buffer) = self.bus.buffer_for(thread_id) {
             let mut guard = buffer.lock().await;
             if guard.turn_id() == turn_id {
-                guard.record_user_question_requested(&approval, now);
+                guard.mark_first_token(now);
+                if approval.kind == ApprovalKind::UserInputQuestion {
+                    guard.record_user_question_requested(&approval, now);
+                }
             }
         }
         Ok(())

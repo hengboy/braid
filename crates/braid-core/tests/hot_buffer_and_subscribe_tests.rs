@@ -500,6 +500,31 @@ async fn first_streamed_output_sets_first_token_time_once() {
 }
 
 #[tokio::test]
+async fn first_tool_call_or_subagent_marks_first_token_time_once() {
+    let dir = tempfile::tempdir().expect("temp dir");
+    let mut buf = buffer(dir.path(), "t-1", "turn-1");
+    buf.tool_started_with_input("tool-1", "Bash", &serde_json::json!({}), 1_200);
+    assert_eq!(
+        buf.first_token_at(),
+        Some(1_200),
+        "a tool call is the first output when it precedes streamed text"
+    );
+
+    buf.push_text_segment("answer", None, 2_000)
+        .await
+        .expect("push answer");
+    assert_eq!(
+        buf.first_token_at(),
+        Some(1_200),
+        "later text must not move the first-token timestamp"
+    );
+
+    let mut subagent_buf = buffer(dir.path(), "t-2", "turn-2");
+    subagent_buf.record_subagent_started("sub-1", 900);
+    assert_eq!(subagent_buf.first_token_at(), Some(900));
+}
+
+#[tokio::test]
 async fn subscribe_before_snapshot_replays_gap_and_dedupes() {
     let dir = tempfile::tempdir().expect("temp dir");
     let storage = open_storage(dir.path()).await;

@@ -191,7 +191,7 @@ oldest_turn_ordinal?: number | null, };
  */
 export type TurnHotSnapshot = { turn_id: string, delta_seq: number, base_seq: number, 
 /**
- * Host receipt time of this turn's first streamed output token, when one arrived.
+ * Host receipt time of this turn's first observable model output, when one arrived.
  */
 first_token_at?: number | null, text: string, reasoning: string, active_tools: Array<ToolCallProgress>, items?: Array<TurnItem> | null, approx_bytes: number, overflow_blob_sha256: string | null, overflow_truncated: boolean, };
 
