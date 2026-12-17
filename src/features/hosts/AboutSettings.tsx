@@ -3,12 +3,14 @@ import { FileText } from "lucide-react";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import { DesktopUpdateCard } from "./DesktopUpdate";
+import type { DesktopUpdateController } from "./useDesktopUpdate";
 
 export type AboutSettingsPanelProps = {
   descriptor?: HostDescriptor | null;
   exporting: boolean;
   exportError: string | null;
   onExport: () => void;
+  desktopUpdate?: DesktopUpdateController;
 };
 
 function hostKindLabel(kind: HostKind): string {
@@ -31,6 +33,7 @@ export function AboutSettingsPanel({
   exporting,
   exportError,
   onExport,
+  desktopUpdate,
 }: AboutSettingsPanelProps) {
   const version = descriptor?.server_version;
   const kind = descriptor?.kind;
@@ -94,7 +97,7 @@ export function AboutSettingsPanel({
           </dl>
         </div>
       </section>
-      <DesktopUpdateCard />
+      <DesktopUpdateCard update={desktopUpdate} />
       <section className="flex flex-col gap-2">
         <h3 className="text-xs font-semibold tracking-wide text-foreground uppercase">
           Support bundle

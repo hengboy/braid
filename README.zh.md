@@ -37,8 +37,9 @@ Braid 已跑通完整的本地闭环：注册项目、创建线程、提交消�
 读取 pull request 栈、导出脱敏诊断信息，并在联邦宿主之间切换。会话视图新增分类工作日志、实时工作
 状态、工作区文件预览、多字段问题、父流子代理、工作树初始化、压缩与模型切换分隔线，以及带守卫的
 对话分叉。侧边栏是一份按项目分组的列表，归档区固定在页脚上方，支持持久置顶与归档、有界的标题与
-消息搜索、用量 / 拉取请求 / 议题工具页、临时撤销与撰写器引用；侧边栏只暴露受支持的 provider CLI
-更新，Braid 自身的应用更新检查、下载安装与重启控件只出现在桌面端的设置 → About & Diagnostics 中。
+消息搜索、用量 / 拉取请求 / 议题工具页、临时撤销与撰写器引用；侧边栏暴露受支持的 provider CLI
+更新，Braid 自身的应用更新检查、下载安装与重启控件同时出现在桌面端的设置 → About & Diagnostics
+与侧边栏 Updates 弹层中；浏览器构建隐藏 Braid 应用行，但仍显示 Agent CLI 的 provider 更新。
 数据库 schema 除迁移 `0009` 删除已下线的稍后提醒列
 之外保持追加式，因此未早于该迁移的旧构建仍能读取自己的行。
 
@@ -520,8 +521,9 @@ cargo tauri build                                # 需要 Tauri CLI
   的部分合计与缺失数量，Token 数字使用缩写；旧宿主响应缺少成本覆盖或趋势桶时仍能渲染摘要与卡片。Pull requests 与 Issues 按项目读取实时代码托管数据，分别以
   `supports_pr_sync` 与 `supports_issue_sync` 为门控；缺少对应能力位的旧对等宿主隐藏该入口，而缺失或
   未登录的 `gh`、非 GitHub 远端或超时都会显示明确的不可用状态，而不是页面失败。页脚把 Settings、
-  Pull requests、Issues 与 Usage 组成左对齐的纯图标按钮组，每个按钮都有无障碍名称与匹配的 title，
-  右半部分暂时留白；审批入口保留在撰写器的主机切换器与命令面板中。Settings 是两栏对话框，左栏按
+  Pull requests、Issues 与 Usage 工作工具组成左对齐的纯图标按钮组，右侧是 Updates 入口；工作工具与
+  Settings 各有无障碍名称与匹配的 title，Updates 的无障碍名称为 `Updates` 并带有动态状态 title；
+  审批入口保留在撰写器的主机切换器与命令面板中。Settings 是两栏对话框，左栏按
   顺序列出九个分组 —— Appearance、Composer、Shortcuts、Notifications、Projects、Providers、Hosts、
   Devices 与 About & Diagnostics —— 右栏按需呈现：主题与 Seasonal Effects 开关、新草稿的撰写器默认值
   与收藏模型、键盘快捷键、桌面通知偏好、按项目的 Auto worktree、provider 更新、远程宿主管理、带行内
@@ -533,8 +535,9 @@ cargo tauri build                                # 需要 Tauri CLI
   ACP 智能体与 Claude Agent SDK 桥接没有描述符，报告不支持。
 - **桌面更新。** 桌面外壳仍注册 Tauri updater 与 process 插件，授予 `updater:default` 与
   `process:allow-restart`，并通过 `desktop_environment` 报告操作系统、架构与 Apple Silicon 硬件标志。
-  Braid 自身的应用更新检查、下载安装与重启控件只在桌面端的设置 → About & Diagnostics 中呈现，
-  浏览器构建不渲染它们。设置 → Providers 显示 provider 的版本、状态、命令确认、任务输出与不支持的行。
+  Braid 自身的应用更新检查、下载安装与重启控件同时出现在桌面端的设置 → About & Diagnostics 与
+  侧边栏 Updates 弹层中；浏览器构建隐藏 Braid 应用行，但仍显示 Agent CLI 的 provider 更新。
+  设置 → Providers 显示 provider 的版本、状态、命令确认、任务输出与不支持的行。
 
 ## 桌面通知
 
@@ -725,8 +728,9 @@ bash scripts/verify-protocol-ts.sh             # 检查漂移并做类型检查
 - provider 探测有 4 秒启动预算；超时的探测转入后台继续，宿主描述会在之后刷新。
 - provider 更新会对全局安装的 CLI 执行真实的编译内置命令，只报告结果、绝不回滚；ACP 智能体与 Claude
   Agent SDK 桥接没有更新描述符，保持不支持。
-- 已签名的桌面更新路径只在桌面端的设置 → About & Diagnostics 中呈现，由那里检查、安装并重启签名构建；
-  浏览器构建隐藏该界面。发布端点与签名密钥仍是构建期输入，形态见文档化的
+- 已签名的桌面更新路径在桌面端的设置 → About & Diagnostics 与侧边栏 Updates 弹层中呈现，
+  由它们检查、安装并重启签名构建；浏览器构建隐藏 Braid 应用行，但仍显示 Agent CLI 的 provider 更新。
+  发布端点与签名密钥仍是构建期输入，形态见文档化的
   `src-tauri/tauri.updater.example.json`，CI 也仍不覆盖真实的签名下载。
 - 侧边栏搜索是对标题与已持久化轮次文本的有界 `LIKE` 读取（至多 50 行），不是全文搜索。用量最多覆盖
   最近 365 天。拉取请求与议题页需要已登录的 `gh` 与 GitHub 远端，否则显示明确的不可用状态。

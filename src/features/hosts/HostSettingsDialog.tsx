@@ -46,6 +46,7 @@ import { HostsSettingsPanel } from "./HostsSettings";
 import { NotificationsSettingsPanel } from "./NotificationsSettings";
 import { ProviderSettingsPanel } from "./ProviderSettingsPanel";
 import { ShortcutSettings } from "./ShortcutSettings";
+import type { DesktopUpdateController } from "./useDesktopUpdate";
 
 export type SettingsCategory =
   | "appearance"
@@ -123,6 +124,7 @@ export type HostSettingsDialogProps = {
   onEditHost?: (hostId: string) => void;
   onToggleHost?: (hostId: string, enabled: boolean) => void;
   onRemoveHost?: (hostId: string) => void;
+  desktopUpdate?: DesktopUpdateController;
 };
 
 type SettingsCategoryDefinition = {
@@ -297,6 +299,7 @@ export function HostSettingsDialog({
   onEditHost,
   onToggleHost,
   onRemoveHost,
+  desktopUpdate,
 }: HostSettingsDialogProps) {
   const [category, setCategory] = useState<SettingsCategory>(
     initialCategory ?? "appearance",
@@ -866,6 +869,7 @@ export function HostSettingsDialog({
             exporting={exporting}
             exportError={exportError}
             onExport={() => void exportBundle()}
+            desktopUpdate={desktopUpdate}
           />
         );
     }

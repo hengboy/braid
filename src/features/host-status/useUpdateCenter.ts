@@ -35,6 +35,8 @@ type UpdateCenterClient = {
 export type UpdateCenter = {
   /** Latest normalized provider check rows; null before the first answer. */
   checks: ProviderUpdateCheck[] | null;
+  /** Full provider rows for update surfaces, including unsupported entries. */
+  rows: ProviderUpdateRow[];
   /** Providers with an actually available update. */
   behindProviders: ProviderUpdateRow[];
   checking: boolean;
@@ -233,10 +235,16 @@ export function useUpdateCenter(
     null,
   );
   const sequence = useRef(0);
+  const runningProviderRef = useRef<string | null>(null);
+  const checkingRef = useRef(false);
 
   const checkProviders = useCallback(async () => {
+    if (runningProviderRef.current !== null) {
+      return;
+    }
     sequence.current += 1;
     const seq = sequence.current;
+    checkingRef.current = true;
     setChecking(true);
     setCheckError(null);
     try {
@@ -258,6 +266,7 @@ export function useUpdateCenter(
       setCheckError(describeError(error, "") || null);
     } finally {
       if (seq === sequence.current) {
+        checkingRef.current = false;
         setChecking(false);
       }
     }
@@ -268,11 +277,13 @@ export function useUpdateCenter(
   useEffect(() => {
     sequence.current += 1;
     setChecks(null);
+    checkingRef.current = false;
     setChecking(false);
     setCheckError(null);
     setProviderJob(null);
     setProviderError(null);
     setStartError(null);
+    runningProviderRef.current = null;
     setRunningProviderId(null);
     void checkProviders();
     return () => {
@@ -308,6 +319,11 @@ export function useUpdateCenter(
 
   const startProviderUpdate = useCallback(
     async (check: ProviderUpdateCheck): Promise<ProviderUpdateOutcome> => {
+      if (checkingRef.current || runningProviderRef.current !== null) {
+        const message = "Another provider update is already running.";
+        setStartError({ providerId: check.provider_id, message });
+        return { ok: false, job: null, error: message };
+      }
       if (
         check.availability !== "available" ||
         !check.command ||
@@ -322,6 +338,7 @@ export function useUpdateCenter(
       setStartError(null);
       setProviderError(null);
       setProviderJob(null);
+      runningProviderRef.current = check.provider_id;
       setRunningProviderId(check.provider_id);
       try {
         const start = parseStart(
@@ -338,6 +355,7 @@ export function useUpdateCenter(
         if (start.status === "rejected") {
           const message = startMessage(start.reason);
           setStartError({ providerId: check.provider_id, message });
+          runningProviderRef.current = null;
           setRunningProviderId(null);
           return { ok: false, job: null, error: message };
         }
@@ -345,6 +363,7 @@ export function useUpdateCenter(
         if (seq !== sequence.current) {
           return { ok: false, job, error: null };
         }
+        runningProviderRef.current = null;
         setRunningProviderId(null);
         return {
           ok: job?.status === "succeeded",
@@ -355,6 +374,7 @@ export function useUpdateCenter(
         const message = describeError(error, "");
         if (seq === sequence.current) {
           setProviderError(message || null);
+          runningProviderRef.current = null;
           setRunningProviderId(null);
         }
         return { ok: false, job: null, error: message || null };
@@ -370,6 +390,7 @@ export function useUpdateCenter(
 
   return {
     checks,
+    rows,
     behindProviders,
     checking,
     checkError,

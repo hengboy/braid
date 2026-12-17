@@ -3,6 +3,11 @@ export {
   type AboutSettingsPanelProps,
 } from "./AboutSettings";
 export {
+  downloadLabel,
+  downloadPercent,
+  formatByteCount,
+} from "./appUpdateProgress";
+export {
   ComposerSettingsPanel,
   type ComposerSettingsPanelProps,
 } from "./ComposerSettings";
@@ -32,3 +37,8 @@ export {
   ShortcutSettings,
   type ShortcutSettingsProps,
 } from "./ShortcutSettings";
+export {
+  type DesktopUpdateController,
+  type DesktopUpdatePhase,
+  useDesktopUpdate,
+} from "./useDesktopUpdate";

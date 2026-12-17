@@ -134,7 +134,9 @@ export function ProviderSettingsPanel({
         <Button
           size="sm"
           variant="outline"
-          disabled={checking || onCheck === undefined}
+          disabled={
+            checking || onCheck === undefined || runningProviderId !== null
+          }
           onClick={() => void onCheck?.()}
         >
           Check for provider updates
@@ -209,7 +211,7 @@ export function ProviderSettingsPanel({
                       size="sm"
                       variant="secondary"
                       aria-label={`Update ${row.name}`}
-                      disabled={runningProviderId !== null}
+                      disabled={checking || runningProviderId !== null}
                       onClick={() => setConfirming(row)}
                     >
                       Update {row.name}

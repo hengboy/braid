@@ -81,13 +81,14 @@ import { Dialog } from "../components/ui/dialog";
 import { useEscapeDismiss } from "../components/ui/escape-layer";
 import { buildPaletteItems } from "../features/command-palette/paletteItems";
 import { HostHeader } from "../features/host-status/HostHeader";
-import { SidebarProviderUpdatePill } from "../features/host-status/SidebarProviderUpdatePill";
+import { SidebarUpdateCenter } from "../features/host-status/SidebarUpdateCenter";
 import { useUpdateCenter } from "../features/host-status/useUpdateCenter";
-import type {
-  HostConnectionStatus,
-  HostSwitcherHost,
-  RemoteHostDialogMode,
-  SettingsCategory,
+import {
+  type HostConnectionStatus,
+  type HostSwitcherHost,
+  type RemoteHostDialogMode,
+  type SettingsCategory,
+  useDesktopUpdate,
 } from "../features/hosts";
 import { HostSwitcher } from "../features/hosts/HostSwitcher";
 import { RemoteHostDialog } from "../features/hosts/RemoteHostDialog";
@@ -2244,6 +2245,7 @@ export function App({ client, manager }: AppProps) {
   ) : undefined;
 
   const updateCenter = useUpdateCenter(client, descriptor);
+  const desktopUpdate = useDesktopUpdate({ autoCheck: true });
 
   const projectsHeading = (
     <div className="flex shrink-0 items-center gap-1">
@@ -2310,10 +2312,6 @@ export function App({ client, manager }: AppProps) {
           onSearch={() => setSearchOpen(true)}
         />
       </div>
-      <SidebarProviderUpdatePill
-        providers={updateCenter.behindProviders}
-        onOpen={openSettings}
-      />
       <div
         data-testid="sidebar-toolbar"
         data-fixed="true"
@@ -2391,6 +2389,13 @@ export function App({ client, manager }: AppProps) {
         onOpenTool={setToolPage}
         undoNotice={undoNotice ? { summary: undoNotice.summary } : null}
         onUndo={undoArrangement}
+        updateControl={
+          <SidebarUpdateCenter
+            key={client.hostId}
+            updateCenter={updateCenter}
+            appUpdate={desktopUpdate}
+          />
+        }
         onOpenSettings={openSettings}
       />
     </aside>
@@ -3049,6 +3054,7 @@ export function App({ client, manager }: AppProps) {
             providerRunningId={updateCenter.runningProviderId}
             onStartProviderUpdate={updateCenter.startProviderUpdate}
             onCheckProviders={updateCenter.checkProviders}
+            desktopUpdate={desktopUpdate}
             loadTokens={deviceSettings.loadTokens}
             onRevoke={deviceSettings.revokeToken}
             downloadDiagnostics={deviceSettings.downloadDiagnostics}

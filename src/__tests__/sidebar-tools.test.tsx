@@ -12,14 +12,7 @@ import type {
   UpdateJob,
   UsageSummary,
 } from "@braid/protocol-ts";
-import {
-  act,
-  fireEvent,
-  render,
-  screen,
-  waitFor,
-  within,
-} from "@testing-library/react";
+import { render, screen, waitFor, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { App } from "../app/App";
@@ -523,11 +516,19 @@ describe("sidebar tool pages", () => {
     expect(actionGroups).toHaveLength(1);
     const actionGroup = actionGroups[0];
     const actionButtons = within(actionGroup).getAllByRole("button");
-    expect(actionButtons).toHaveLength(4);
+    expect(actionButtons).toHaveLength(5);
+    expect(
+      actionButtons.map((button) => button.getAttribute("aria-label")),
+    ).toEqual(["Pull requests", "Issues", "Usage", "Updates", "Settings"]);
     for (const name of ["Settings", "Pull requests", "Issues", "Usage"]) {
       const button = within(actionGroup).getByRole("button", { name });
       expect(button).toHaveAttribute("title", name);
     }
+    const updatesButton = within(actionGroup).getByRole("button", {
+      name: "Updates",
+    });
+    expect(updatesButton).toHaveAttribute("aria-label", "Updates");
+    expect(updatesButton.getAttribute("title")).toBeTruthy();
     expect(
       within(actionGroup).queryByRole("button", { name: "Approvals" }),
     ).toBeNull();
@@ -2138,7 +2139,8 @@ describe("provider update chrome", () => {
     vi.useRealTimers();
   });
 
-  it("checks the active host on mount and renders a behind provider pill", async () => {
+  it("checks the active host on mount and lists behind providers in the update center", async () => {
+    const user = userEvent.setup();
     const client = createFakeClient();
     client.store.setHostDescriptor(HOST_ID, descriptor());
     programUpdates(client, {
@@ -2148,15 +2150,29 @@ describe("provider update chrome", () => {
     const rootSidebar = await sidebar();
 
     expect(
-      await within(rootSidebar).findByRole("button", {
-        name: "Provider updates",
-      }),
-    ).toBeInTheDocument();
+      within(rootSidebar).queryByRole("button", { name: "Provider updates" }),
+    ).toBeNull();
+    const trigger = within(rootSidebar).getByRole("button", {
+      name: "Updates",
+    });
+    expect(trigger).toBeInTheDocument();
     await waitFor(() =>
       expect(dispatched(client, "provider_update_check")).toHaveLength(1),
     );
-    expect(within(rootSidebar).getByText(/codex/i)).toBeInTheDocument();
-    expect(within(rootSidebar).getByText(/2\.0\.0/)).toBeInTheDocument();
+
+    await user.click(trigger);
+    const dialog = await screen.findByRole("dialog", { name: "Updates" });
+    const codexRow = providerRow(dialog, "codex");
+    expect(codexRow).toHaveTextContent("1.0.0");
+    expect(codexRow).toHaveTextContent("2.0.0");
+    expect(codexRow).toHaveTextContent("Update available");
+    expect(
+      within(codexRow).getByRole("button", { name: "Update Codex" }),
+    ).toBeInTheDocument();
+    expect(providerRow(dialog, "claude")).toHaveTextContent("Up to date");
+    expect(
+      within(dialog).getByRole("button", { name: "Update all (1)" }),
+    ).toBeInTheDocument();
   });
 
   it("re-checks provider updates on demand from Settings providers", async () => {
@@ -2193,7 +2209,8 @@ describe("provider update chrome", () => {
     );
   });
 
-  it("keeps the pill idle when every provider is current, unknown or unsupported", async () => {
+  it("keeps the update center idle when every provider is current, unknown or unsupported", async () => {
+    const user = userEvent.setup();
     const client = createFakeClient();
     client.store.setHostDescriptor(HOST_ID, descriptor());
     programUpdates(client, {
@@ -2206,12 +2223,25 @@ describe("provider update chrome", () => {
     await waitFor(() =>
       expect(dispatched(client, "provider_update_check")).toHaveLength(1),
     );
-    expect(
-      within(rootSidebar).queryByRole("button", { name: "Provider updates" }),
-    ).toBeNull();
+    const trigger = within(rootSidebar).getByRole("button", {
+      name: "Updates",
+    });
+    await waitFor(() =>
+      expect(trigger).toHaveAttribute("title", "All updates up to date"),
+    );
+    expect(trigger.querySelector("span")).toBeNull();
+
+    await user.click(trigger);
+    const dialog = await screen.findByRole("dialog", { name: "Updates" });
+    expect(providerRow(dialog, "codex")).toHaveTextContent("Up to date");
+    expect(providerRow(dialog, "claude")).toHaveTextContent("Unknown");
+    expect(dialog.querySelector('[data-provider-id="acp-custom"]')).toBeNull();
+    const buttons = within(dialog).getAllByRole("button");
+    expect(buttons[buttons.length - 1]).toHaveTextContent("Check all updates");
   });
 
   it("reports a failed check as unknown and keeps the footer usable", async () => {
+    const user = userEvent.setup();
     const client = createFakeClient();
     client.store.setHostDescriptor(HOST_ID, {
       ...descriptor(),
@@ -2227,11 +2257,25 @@ describe("provider update chrome", () => {
     await waitFor(() =>
       expect(dispatched(client, "provider_update_check")).toHaveLength(1),
     );
-    expect(
-      within(rootSidebar).queryByRole("button", { name: "Provider updates" }),
-    ).toBeNull();
+    const trigger = within(rootSidebar).getByRole("button", {
+      name: "Updates",
+    });
+    await waitFor(() =>
+      expect(trigger).toHaveAttribute("title", "An update failed"),
+    );
 
-    const user = userEvent.setup();
+    await user.click(trigger);
+    const updates = await screen.findByRole("dialog", { name: "Updates" });
+    expect(within(updates).getByRole("alert")).toHaveTextContent(
+      "500 provider check failed",
+    );
+    await user.click(
+      within(updates).getByRole("button", { name: "Close updates" }),
+    );
+    await waitFor(() =>
+      expect(screen.queryByRole("dialog", { name: "Updates" })).toBeNull(),
+    );
+
     await user.click(
       within(rootSidebar).getByRole("button", { name: "Settings" }),
     );
@@ -2246,7 +2290,7 @@ describe("provider update chrome", () => {
     expect(providerRow(settings, "codex")).toHaveTextContent(/unknown/i);
   });
 
-  it("opens Settings providers from the pill and starts only after confirmation", async () => {
+  it("opens Settings providers from the footer and starts only after confirmation", async () => {
     const user = userEvent.setup();
     const client = createFakeClient();
     client.store.setHostDescriptor(HOST_ID, {
@@ -2271,9 +2315,7 @@ describe("provider update chrome", () => {
     const rootSidebar = await sidebar();
 
     await user.click(
-      await within(rootSidebar).findByRole("button", {
-        name: "Provider updates",
-      }),
+      within(rootSidebar).getByRole("button", { name: "Settings" }),
     );
     const settings = await screen.findByRole("dialog", { name: "Settings" });
     await user.click(
@@ -2424,71 +2466,496 @@ describe("provider update chrome", () => {
     expect(dispatched(client, "provider_update_start")).toHaveLength(0);
   });
 
-  it("auto-dismisses the pill unless hovered or focused", async () => {
-    vi.useFakeTimers({ shouldAdvanceTime: true });
-    const client = createFakeClient();
-    client.store.setHostDescriptor(HOST_ID, descriptor());
-    programUpdates(client, { check: () => ({ providers: [behind()] }) });
-    const view = renderApp(client);
-    const pill = await screen.findByRole("button", {
-      name: "Provider updates",
-    });
-
-    fireEvent.mouseEnter(pill);
-    await act(async () => {
-      await vi.advanceTimersByTimeAsync(60_000);
-    });
-    expect(
-      screen.getByRole("button", { name: "Provider updates" }),
-    ).toBeInTheDocument();
-    fireEvent.mouseLeave(pill);
-    await act(async () => {
-      await vi.advanceTimersByTimeAsync(120_000);
-    });
-    expect(
-      screen.queryByRole("button", { name: "Provider updates" }),
-    ).toBeNull();
-    view.unmount();
-
-    const focused = createFakeClient();
-    focused.store.setHostDescriptor(HOST_ID, descriptor());
-    programUpdates(focused, { check: () => ({ providers: [behind()] }) });
-    renderApp(focused);
-    const secondPill = await screen.findByRole("button", {
-      name: "Provider updates",
-    });
-    secondPill.focus();
-    await act(async () => {
-      await vi.advanceTimersByTimeAsync(60_000);
-    });
-    expect(
-      screen.getByRole("button", { name: "Provider updates" }),
-    ).toBeInTheDocument();
-    secondPill.blur();
-    await act(async () => {
-      await vi.advanceTimersByTimeAsync(120_000);
-    });
-    expect(
-      screen.queryByRole("button", { name: "Provider updates" }),
-    ).toBeNull();
-  });
-
-  it("dismisses the pill explicitly", async () => {
+  it("updates a single agent tool from the update center", async () => {
     const user = userEvent.setup();
     const client = createFakeClient();
     client.store.setHostDescriptor(HOST_ID, descriptor());
-    programUpdates(client, { check: () => ({ providers: [behind()] }) });
-    renderApp(client);
-    const pill = await screen.findByRole("button", {
-      name: "Provider updates",
+    const statusResult = deferred<UpdateJob>();
+    programUpdates(client, {
+      check: () => ({ providers: [behind("codex")] }),
+      start: (params) => {
+        expect(params.provider_id).toBe("codex");
+        expect(params.command_digest).toBe(PROVIDER_DIGEST);
+        return { status: "accepted", job_id: "job-1" };
+      },
+      status: () => statusResult.promise,
     });
-    expect(pill).toBeInTheDocument();
+    renderApp(client);
+    const rootSidebar = await sidebar();
+    await waitFor(() =>
+      expect(dispatched(client, "provider_update_check")).toHaveLength(1),
+    );
+    const trigger = within(rootSidebar).getByRole("button", {
+      name: "Updates",
+    });
+    await user.click(trigger);
+    const dialog = await screen.findByRole("dialog", { name: "Updates" });
+    expect(within(dialog).queryByTestId("update-center-app")).toBeNull();
+
     await user.click(
-      screen.getByRole("button", { name: "Dismiss provider update" }),
+      within(providerRow(dialog, "codex")).getByRole("button", {
+        name: "Update Codex",
+      }),
+    );
+    await waitFor(() =>
+      expect(dispatched(client, "provider_update_start")).toHaveLength(1),
+    );
+    let row = providerRow(dialog, "codex");
+    expect(row).toHaveTextContent("Updating");
+    expect(
+      within(row).getByRole("button", { name: "Updating…" }),
+    ).toBeDisabled();
+
+    statusResult.resolve({
+      ...job("succeeded", "ok"),
+      restart_advisory: "Restart Codex to use the new CLI.",
+    });
+    await waitFor(() =>
+      expect(providerRow(dialog, "codex")).toHaveTextContent("Updated"),
+    );
+    row = providerRow(dialog, "codex");
+    expect(row).toHaveTextContent("2.0.0 (Up to date)");
+    expect(row).toHaveTextContent("Restart Codex to use the new CLI.");
+    expect(
+      within(row).queryByRole("button", { name: "Update Codex" }),
+    ).toBeNull();
+    await waitFor(() =>
+      expect(trigger).toHaveAttribute("title", "All updates up to date"),
+    );
+  });
+
+  it("updates the Braid app in parallel with serial agent tool updates", async () => {
+    const user = userEvent.setup();
+    platformHarness.mode = "tauri";
+    platformHarness.checkAppUpdate.mockResolvedValue({
+      currentVersion: "0.8.4",
+      version: "0.9.0",
+      date: null,
+      releaseNotes: null,
+    });
+    const download = deferred<void>();
+    platformHarness.downloadAndInstallAppUpdate.mockImplementation(
+      async (onProgress) => {
+        onProgress?.({ downloaded: 50, contentLength: 100 });
+        await download.promise;
+      },
+    );
+    const client = createFakeClient();
+    client.store.setHostDescriptor(HOST_ID, descriptor());
+    const jobs = new Map<string, ReturnType<typeof deferred<UpdateJob>>>();
+    const statusCalls: string[] = [];
+    let providerChecks = 0;
+    programUpdates(client, {
+      check: () => {
+        providerChecks += 1;
+        return providerChecks === 1
+          ? { providers: [behind("codex"), behind("claude")] }
+          : { providers: [current("codex"), current("claude")] };
+      },
+      start: (params) => {
+        const providerId = String(params.provider_id);
+        const jobId = `job-${providerId}`;
+        jobs.set(jobId, deferred<UpdateJob>());
+        return { status: "accepted", job_id: jobId };
+      },
+      status: (params) => {
+        const jobId = String(params.job_id);
+        statusCalls.push(jobId);
+        return jobs.get(jobId)?.promise ?? Promise.resolve(job("succeeded"));
+      },
+    });
+    renderApp(client);
+    const rootSidebar = await sidebar();
+    await waitFor(() =>
+      expect(platformHarness.checkAppUpdate).toHaveBeenCalledTimes(1),
+    );
+    await waitFor(() =>
+      expect(dispatched(client, "provider_update_check")).toHaveLength(1),
+    );
+    const trigger = within(rootSidebar).getByRole("button", {
+      name: "Updates",
+    });
+    await waitFor(() =>
+      expect(trigger).toHaveAttribute("title", "3 updates available"),
+    );
+    await user.click(trigger);
+    const dialog = await screen.findByRole("dialog", { name: "Updates" });
+    const appRow = within(dialog).getByTestId("update-center-app");
+    expect(appRow).toHaveTextContent("v0.8.4 → v0.9.0");
+    expect(
+      within(appRow).getByRole("button", { name: "Install update" }),
+    ).toBeInTheDocument();
+    const footerButton = () => {
+      const buttons = within(dialog).getAllByRole("button");
+      return buttons[buttons.length - 1];
+    };
+    expect(footerButton()).toHaveTextContent("Update all (3)");
+    await user.click(footerButton());
+
+    await waitFor(() =>
+      expect(platformHarness.downloadAndInstallAppUpdate).toHaveBeenCalledTimes(
+        1,
+      ),
+    );
+    await waitFor(() =>
+      expect(dispatched(client, "provider_update_start")).toHaveLength(1),
+    );
+    expect(dispatched(client, "provider_update_start")[0].provider_id).toBe(
+      "codex",
+    );
+    await waitFor(() => expect(statusCalls).toContain("job-codex"));
+    expect(dispatched(client, "provider_update_start")).toHaveLength(1);
+
+    jobs.get("job-codex")?.resolve({
+      ...job("succeeded", "ok"),
+      job_id: "job-codex",
+      provider_id: "codex",
+    });
+    await waitFor(() =>
+      expect(dispatched(client, "provider_update_start")).toHaveLength(2),
     );
     expect(
-      screen.queryByRole("button", { name: "Provider updates" }),
+      dispatched(client, "provider_update_start").map(
+        (record) => record.provider_id,
+      ),
+    ).toEqual(["codex", "claude"]);
+    await waitFor(() => expect(statusCalls).toContain("job-claude"));
+    jobs.get("job-claude")?.resolve({
+      ...job("succeeded", "ok"),
+      job_id: "job-claude",
+      provider_id: "claude",
+    });
+
+    download.resolve();
+    await waitFor(() =>
+      expect(within(dialog).getByTestId("update-center-app")).toHaveTextContent(
+        "Restart needed",
+      ),
+    );
+    expect(
+      within(appRow).getByRole("button", { name: "Restart Braid" }),
+    ).toBeInTheDocument();
+    await waitFor(() =>
+      expect(footerButton()).toHaveTextContent("Restart Braid"),
+    );
+    const headerRefresh = within(dialog).getAllByRole("button", {
+      name: "Check all updates",
+    })[0];
+    await waitFor(() => expect(headerRefresh).toBeEnabled());
+    await user.click(headerRefresh);
+    await waitFor(() =>
+      expect(dispatched(client, "provider_update_check")).toHaveLength(2),
+    );
+    await waitFor(() => expect(headerRefresh).toBeEnabled());
+    expect(within(dialog).getByTestId("update-center-app")).toHaveTextContent(
+      "Restart needed",
+    );
+    expect(
+      within(appRow).getByRole("button", { name: "Restart Braid" }),
+    ).toBeInTheDocument();
+    expect(footerButton()).toHaveTextContent("Restart Braid");
+    expect(platformHarness.checkAppUpdate).toHaveBeenCalledTimes(1);
+    await user.click(footerButton());
+    await waitFor(() =>
+      expect(platformHarness.relaunchApp).toHaveBeenCalledTimes(1),
+    );
+  });
+
+  it("re-checks provider updates from the update center header", async () => {
+    const user = userEvent.setup();
+    const client = createFakeClient();
+    client.store.setHostDescriptor(HOST_ID, descriptor());
+    programUpdates(client, {
+      check: () => ({ providers: [current("codex")] }),
+    });
+    renderApp(client);
+    const rootSidebar = await sidebar();
+    await waitFor(() =>
+      expect(dispatched(client, "provider_update_check")).toHaveLength(1),
+    );
+    const trigger = within(rootSidebar).getByRole("button", {
+      name: "Updates",
+    });
+    await waitFor(() =>
+      expect(trigger).toHaveAttribute("title", "All updates up to date"),
+    );
+    await user.click(trigger);
+    const dialog = await screen.findByRole("dialog", { name: "Updates" });
+    const headerRefresh = within(dialog).getAllByRole("button", {
+      name: "Check all updates",
+    })[0];
+    expect(headerRefresh).toBeEnabled();
+    await user.click(headerRefresh);
+    await waitFor(() =>
+      expect(dispatched(client, "provider_update_check")).toHaveLength(2),
+    );
+  });
+
+  it("disables per-row update actions while a provider check is in flight", async () => {
+    const user = userEvent.setup();
+    const client = createFakeClient();
+    client.store.setHostDescriptor(HOST_ID, descriptor());
+    let checkCount = 0;
+    const pending = deferred<unknown>();
+    programUpdates(client, {
+      check: () => {
+        checkCount += 1;
+        return checkCount === 1
+          ? { providers: [behind("codex")] }
+          : pending.promise;
+      },
+    });
+    renderApp(client);
+    const rootSidebar = await sidebar();
+    await waitFor(() =>
+      expect(dispatched(client, "provider_update_check")).toHaveLength(1),
+    );
+    const trigger = within(rootSidebar).getByRole("button", {
+      name: "Updates",
+    });
+    await waitFor(() =>
+      expect(trigger).toHaveAttribute("title", "1 update available"),
+    );
+    await user.click(trigger);
+    const dialog = await screen.findByRole("dialog", { name: "Updates" });
+    const updateButton = () =>
+      within(providerRow(dialog, "codex")).getByRole("button", {
+        name: "Update Codex",
+      });
+    expect(updateButton()).toBeEnabled();
+    const headerRefresh = within(dialog).getAllByRole("button", {
+      name: "Check all updates",
+    })[0];
+    await user.click(headerRefresh);
+    await waitFor(() =>
+      expect(dispatched(client, "provider_update_check")).toHaveLength(2),
+    );
+    await waitFor(() => expect(updateButton()).toBeDisabled());
+    pending.resolve({ providers: [behind("codex")] });
+    await waitFor(() => expect(updateButton()).toBeEnabled());
+  });
+
+  it("treats an available row without a confirmed command as unknown", async () => {
+    const user = userEvent.setup();
+    const client = createFakeClient();
+    client.store.setHostDescriptor(HOST_ID, {
+      ...descriptor(),
+      available_providers: [offer("codex", "Codex")],
+    });
+    programUpdates(client, {
+      check: () => ({
+        providers: [
+          {
+            provider_id: "codex",
+            installed_version: "1.0.0",
+            latest_version: "2.0.0",
+            availability: "available",
+            command: null,
+            command_digest: null,
+          },
+        ],
+      }),
+    });
+    renderApp(client);
+    const rootSidebar = await sidebar();
+    await waitFor(() =>
+      expect(dispatched(client, "provider_update_check")).toHaveLength(1),
+    );
+    const trigger = within(rootSidebar).getByRole("button", {
+      name: "Updates",
+    });
+    await waitFor(() =>
+      expect(trigger).toHaveAttribute("title", "All updates up to date"),
+    );
+    await user.click(trigger);
+    const dialog = await screen.findByRole("dialog", { name: "Updates" });
+    const row = providerRow(dialog, "codex");
+    expect(row).toHaveTextContent("Unknown");
+    expect(row).not.toHaveTextContent("Update available");
+    expect(
+      within(row).queryByRole("button", { name: "Update Codex" }),
     ).toBeNull();
+    const buttons = within(dialog).getAllByRole("button");
+    expect(buttons[buttons.length - 1]).toHaveTextContent("Check all updates");
+    expect(
+      within(dialog).queryByRole("button", { name: /Update all/ }),
+    ).toBeNull();
+  });
+
+  it("disables Settings provider checks while an update job runs and releases the busy state", async () => {
+    const user = userEvent.setup();
+    const client = createFakeClient();
+    client.store.setHostDescriptor(HOST_ID, {
+      ...descriptor(),
+      available_providers: [offer("codex", "Codex")],
+    });
+    const statusResult = deferred<UpdateJob>();
+    programUpdates(client, {
+      check: () => ({ providers: [behind("codex")] }),
+      start: () => ({ status: "accepted", job_id: "job-1" }),
+      status: () => statusResult.promise,
+    });
+    renderApp(client);
+    const rootSidebar = await sidebar();
+    await waitFor(() =>
+      expect(dispatched(client, "provider_update_check")).toHaveLength(1),
+    );
+    const trigger = within(rootSidebar).getByRole("button", {
+      name: "Updates",
+    });
+    await user.click(
+      within(rootSidebar).getByRole("button", { name: "Settings" }),
+    );
+    const settings = await screen.findByRole("dialog", { name: "Settings" });
+    await user.click(
+      within(settings).getByRole("button", { name: "Providers" }),
+    );
+    await within(settings).findByRole("heading", {
+      level: 3,
+      name: "Providers",
+    });
+    await user.click(
+      within(providerRow(settings, "codex")).getByRole("button", {
+        name: "Update Codex",
+      }),
+    );
+    const confirm = await screen.findByRole("dialog", {
+      name: "Confirm provider update",
+    });
+    await user.click(
+      within(confirm).getByRole("button", { name: "Confirm update" }),
+    );
+    await waitFor(() =>
+      expect(dispatched(client, "provider_update_start")).toHaveLength(1),
+    );
+    const checkButton = within(settings).getByRole("button", {
+      name: "Check for provider updates",
+    });
+    await waitFor(() => expect(checkButton).toBeDisabled());
+    expect(
+      within(providerRow(settings, "codex")).getByRole("button", {
+        name: "Update Codex",
+      }),
+    ).toBeDisabled();
+    await waitFor(() => expect(trigger).toHaveAttribute("title", "Updating…"));
+    await user.click(checkButton);
+    expect(dispatched(client, "provider_update_check")).toHaveLength(1);
+
+    statusResult.resolve(job("succeeded", "installed codex 2.0.0"));
+    expect(
+      await within(settings).findByRole("region", { name: "Update output" }),
+    ).toHaveTextContent("installed codex 2.0.0");
+    await waitFor(() => expect(checkButton).toBeEnabled());
+    await waitFor(() =>
+      expect(trigger).toHaveAttribute("title", "1 update available"),
+    );
+  });
+
+  it("clears a stale local result when provider checks change from Settings", async () => {
+    const user = userEvent.setup();
+    const client = createFakeClient();
+    client.store.setHostDescriptor(HOST_ID, descriptor());
+    programUpdates(client, {
+      check: () => ({ providers: [behind("codex")] }),
+      start: () => ({ status: "accepted", job_id: "job-1" }),
+      status: () => job("succeeded", "ok"),
+    });
+    renderApp(client);
+    const rootSidebar = await sidebar();
+    await waitFor(() =>
+      expect(dispatched(client, "provider_update_check")).toHaveLength(1),
+    );
+    const trigger = within(rootSidebar).getByRole("button", {
+      name: "Updates",
+    });
+    await waitFor(() =>
+      expect(trigger).toHaveAttribute("title", "1 update available"),
+    );
+    await user.click(trigger);
+    const dialog = await screen.findByRole("dialog", { name: "Updates" });
+    await user.click(
+      within(providerRow(dialog, "codex")).getByRole("button", {
+        name: "Update Codex",
+      }),
+    );
+    await waitFor(() =>
+      expect(providerRow(dialog, "codex")).toHaveTextContent("Updated"),
+    );
+    await user.click(
+      within(dialog).getByRole("button", { name: "Close updates" }),
+    );
+    await user.click(
+      within(rootSidebar).getByRole("button", { name: "Settings" }),
+    );
+    const settings = await screen.findByRole("dialog", { name: "Settings" });
+    await user.click(
+      within(settings).getByRole("button", { name: "Providers" }),
+    );
+    await within(settings).findByRole("heading", {
+      level: 3,
+      name: "Providers",
+    });
+    const checkButton = within(settings).getByRole("button", {
+      name: "Check for provider updates",
+    });
+    await waitFor(() => expect(checkButton).toBeEnabled());
+    await user.click(checkButton);
+    await waitFor(() =>
+      expect(dispatched(client, "provider_update_check")).toHaveLength(2),
+    );
+    await user.click(
+      within(settings).getByRole("button", { name: "Close settings" }),
+    );
+    await waitFor(() =>
+      expect(screen.queryByRole("dialog", { name: "Settings" })).toBeNull(),
+    );
+    await user.click(trigger);
+    const reopened = await screen.findByRole("dialog", { name: "Updates" });
+    const row = providerRow(reopened, "codex");
+    await waitFor(() => expect(row).toHaveTextContent("Update available"));
+    expect(
+      within(row).getByRole("button", { name: "Update Codex" }),
+    ).toBeInTheDocument();
+    const buttons = within(reopened).getAllByRole("button");
+    expect(buttons[buttons.length - 1]).toHaveTextContent("Update all (1)");
+  });
+
+  it("re-checks the Braid app from the update center header", async () => {
+    const user = userEvent.setup();
+    platformHarness.mode = "tauri";
+    platformHarness.checkAppUpdate.mockResolvedValue(null);
+    const client = createFakeClient();
+    client.store.setHostDescriptor(HOST_ID, descriptor());
+    programUpdates(client, {
+      check: () => ({ providers: [current("codex")] }),
+    });
+    renderApp(client);
+    const rootSidebar = await sidebar();
+    await waitFor(() =>
+      expect(platformHarness.checkAppUpdate).toHaveBeenCalledTimes(1),
+    );
+    await waitFor(() =>
+      expect(dispatched(client, "provider_update_check")).toHaveLength(1),
+    );
+    const trigger = within(rootSidebar).getByRole("button", {
+      name: "Updates",
+    });
+    await waitFor(() =>
+      expect(trigger).toHaveAttribute("title", "All updates up to date"),
+    );
+    await user.click(trigger);
+    const dialog = await screen.findByRole("dialog", { name: "Updates" });
+    const headerRefresh = within(dialog).getAllByRole("button", {
+      name: "Check all updates",
+    })[0];
+    await waitFor(() => expect(headerRefresh).toBeEnabled());
+    await user.click(headerRefresh);
+    await waitFor(() =>
+      expect(platformHarness.checkAppUpdate).toHaveBeenCalledTimes(2),
+    );
+    await waitFor(() =>
+      expect(dispatched(client, "provider_update_check")).toHaveLength(2),
+    );
   });
 });
 

@@ -3507,7 +3507,7 @@ describe("provider update host isolation", () => {
     await waitFor(() => expect(updateCalls(local)).toBe(1));
     expect(updateCalls(remote)).toBe(0);
     expect(
-      await screen.findByRole("button", { name: "Provider updates" }),
+      await screen.findByRole("button", { name: "Updates" }),
     ).toBeInTheDocument();
 
     act(() => {
