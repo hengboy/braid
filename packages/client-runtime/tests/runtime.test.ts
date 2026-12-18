@@ -7001,6 +7001,17 @@ describe("session workspace isolation client surface", () => {
     });
     expect(probe.value).toEqual(preflight);
 
+    const providerProbe = await sendCommand(ws, () =>
+      client.preflightPath("t1", "/Users/dev/.ssh", "claude"),
+    );
+    expect(providerProbe.frame.method).toBe("path_preflight_check");
+    expect(providerProbe.frame.params).toEqual({
+      thread_id: "t1",
+      path: "/Users/dev/.ssh",
+      provider: "claude",
+    });
+    expect(providerProbe.value).toEqual(preflight);
+
     const home = await sendCommand(ws, () => client.listQuickGrantPresets());
     expect(home.frame.method).toBe("quick_grant_presets_list");
     expect(home.frame.params).toEqual({ thread_id: null });

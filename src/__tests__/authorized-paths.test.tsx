@@ -17,7 +17,9 @@ import { ApprovalCard } from "../components/agentic/approval-card";
 import { AccessScopeSection } from "../features/thread/AccessScopeSection";
 import {
   detectAbsolutePaths,
+  isTranslatablePathReason,
   localPathVerdict,
+  reconcilePreflightWithScope,
   verdictFromPreflight,
 } from "../features/thread/authorized-paths";
 import { AuthorizedPathsModal } from "../features/thread/authorized-paths-modal";
@@ -137,6 +139,1114 @@ describe("authorized paths", () => {
         "/Users/me/worktree",
       ).verdict,
     ).toBe("blocked");
+  });
+
+  it("detects known authorized paths with spaces and parentheses as whole tokens", () => {
+    const known = ["/Users/me/My Dir/notes (1)"];
+    expect(
+      detectAbsolutePaths(
+        "check /Users/me/My Dir/notes (1)/file.txt now",
+        known,
+      ),
+    ).toEqual(["/Users/me/My Dir/notes (1)/file.txt"]);
+    expect(
+      detectAbsolutePaths("check /Users/me/My Dir/notes (1) now", known),
+    ).toEqual(["/Users/me/My Dir/notes (1)"]);
+    expect(
+      detectAbsolutePaths("check ~/My Dir/notes (1)/a.md now", known),
+    ).toEqual(["~/My Dir/notes (1)/a.md"]);
+    expect(
+      detectAbsolutePaths(
+        "see https://host.example/Users/me/My Dir/notes (1)",
+        known,
+      ),
+    ).toEqual([]);
+    expect(
+      detectAbsolutePaths("word/Users/me/My Dir/notes (1)", known),
+    ).toEqual([]);
+  });
+
+  it("keeps spaced continuation segments of a known path in one token", () => {
+    expect(
+      detectAbsolutePaths("/Users/me/My Docs (2026)/sub folder/spec.md", [
+        "/Users/me/My Docs (2026)",
+      ]),
+    ).toEqual(["/Users/me/My Docs (2026)/sub folder/spec.md"]);
+    expect(
+      detectAbsolutePaths("/Users/me/My Project/src/My File.ts", [
+        "/Users/me/My Project",
+      ]),
+    ).toEqual(["/Users/me/My Project/src/My File.ts"]);
+    expect(
+      detectAbsolutePaths("check /Users/me/My Dir/notes (1)/file.txt now", [
+        "/Users/me/My Dir/notes (1)",
+      ]),
+    ).toEqual(["/Users/me/My Dir/notes (1)/file.txt"]);
+  });
+
+  it("keeps sibling and prefixed tokens after a known path whole", () => {
+    const docsKnown = ["/Users/me/My Docs (2026)/notes"];
+    expect(
+      detectAbsolutePaths("/Users/me/My Docs (2026)/notes(1)", docsKnown),
+    ).toEqual(["/Users/me/My Docs (2026)/notes(1)"]);
+    expect(
+      localPathVerdict(
+        "/Users/me/My Docs (2026)/notes(1)",
+        [
+          {
+            ...scopeFixture().grants[0],
+            grant_id: "grant-notes",
+            canonical_path: "/Users/me/My Docs (2026)/notes",
+            is_directory: true,
+          },
+        ],
+        null,
+      ).verdict,
+    ).toBe("grantable");
+
+    const backendKnown = ["/Users/me/projects/backend"];
+    expect(
+      detectAbsolutePaths("/Users/me/projects/backend2", backendKnown),
+    ).toEqual(["/Users/me/projects/backend2"]);
+    expect(
+      detectAbsolutePaths("/Users/me/projects/backend.bak", backendKnown),
+    ).toEqual(["/Users/me/projects/backend.bak"]);
+    expect(
+      detectAbsolutePaths("/Users/me/projects/backend文档", backendKnown),
+    ).toEqual(["/Users/me/projects/backend文档"]);
+
+    expect(
+      detectAbsolutePaths("open /Users/me/My Dir(1)/file", [
+        "/Users/me/My Dir",
+      ]),
+    ).toEqual(["/Users/me/My Dir(1)/file"]);
+    expect(
+      detectAbsolutePaths("(see /Users/me/backend)", ["/Users/me/backend"]),
+    ).toEqual(["/Users/me/backend"]);
+  });
+
+  it("preserves trailing dot segments instead of trimming them as punctuation", () => {
+    const backendGrant = scopeFixture().grants[0];
+    expect(
+      detectAbsolutePaths("open /Users/me/projects/backend/..", [
+        "/Users/me/projects/backend",
+      ]),
+    ).toEqual(["/Users/me/projects/backend/.."]);
+    expect(
+      detectAbsolutePaths("open /Users/me/projects/backend/.", [
+        "/Users/me/projects/backend",
+      ]),
+    ).toEqual(["/Users/me/projects/backend/."]);
+    expect(
+      localPathVerdict("/Users/me/projects/backend/..", [backendGrant], null),
+    ).toMatchObject({
+      canonical: "/Users/me/projects",
+      verdict: "grantable",
+    });
+    expect(localPathVerdict("~/worktree/..", [], null).verdict).not.toBe(
+      "already",
+    );
+    const docsGrant = {
+      ...backendGrant,
+      grant_id: "grant-docs",
+      canonical_path: "/Users/me/My Docs (2026)",
+    };
+    const parent = localPathVerdict(
+      "/Users/me/My Docs (2026)/..",
+      [docsGrant],
+      null,
+    );
+    expect(parent.canonical).toBe("/Users/me");
+    expect(parent.verdict).not.toBe("already");
+    expect(
+      localPathVerdict(
+        "/Users/me/My Docs (2026)/../My Docs",
+        [docsGrant],
+        null,
+      ),
+    ).toMatchObject({
+      canonical: "/Users/me/My Docs",
+      verdict: "grantable",
+    });
+    expect(detectAbsolutePaths("read /Users/me/a.md.")).toEqual([
+      "/Users/me/a.md",
+    ]);
+    expect(detectAbsolutePaths("read /Users/me/a.md,")).toEqual([
+      "/Users/me/a.md",
+    ]);
+  });
+
+  it("keeps spaced sibling segments after a known path in one token", () => {
+    expect(
+      detectAbsolutePaths("open /Users/me/My Docs (2026)/spec.md", [
+        "/Users/me/My Docs",
+      ]),
+    ).toEqual(["/Users/me/My Docs (2026)/spec.md"]);
+    expect(
+      detectAbsolutePaths("open /Users/me/Documents/API-Specs copy/file.md", [
+        "/Users/me/Documents/API-Specs",
+      ]),
+    ).toEqual(["/Users/me/Documents/API-Specs"]);
+    const apiGrant = {
+      ...scopeFixture().grants[0],
+      grant_id: "grant-api",
+      canonical_path: "/Users/me/Documents/API-Specs",
+    };
+    expect(
+      localPathVerdict(
+        "/Users/me/Documents/API-Specs copy/file.md",
+        [apiGrant],
+        null,
+      ).verdict,
+    ).toBe("grantable");
+    expect(
+      detectAbsolutePaths("open /Users/me/projects/notes (1).md", [
+        "/Users/me/projects/notes",
+      ]),
+    ).toEqual(["/Users/me/projects/notes (1).md"]);
+    expect(
+      detectAbsolutePaths("check /Users/me/My Dir/notes (see note)", [
+        "/Users/me/My Dir/notes",
+      ]),
+    ).toEqual(["/Users/me/My Dir/notes"]);
+    expect(
+      detectAbsolutePaths("check /Users/me/My Dir/notes (1) now", [
+        "/Users/me/My Dir/notes (1)",
+      ]),
+    ).toEqual(["/Users/me/My Dir/notes (1)"]);
+  });
+
+  it("does not merge trailing prose, URLs or versions into a known path", () => {
+    const known = ["/Users/me/proj"];
+    for (const text of [
+      "review /Users/me/proj README.md",
+      "read /Users/me/proj https://example.com/x",
+      "in /Users/me/proj e.g. src/main.ts",
+      "open /Users/me/proj (v2.0)",
+    ]) {
+      expect(detectAbsolutePaths(text, known)).toEqual(["/Users/me/proj"]);
+    }
+    const projGrant = {
+      ...scopeFixture().grants[0],
+      grant_id: "grant-proj",
+      canonical_path: "/Users/me/proj",
+      is_directory: true,
+    };
+    const projTokens = [
+      "review /Users/me/proj README.md",
+      "read /Users/me/proj https://example.com/x",
+      "in /Users/me/proj e.g. src/main.ts",
+      "open /Users/me/proj (v2.0)",
+    ].flatMap((text) => detectAbsolutePaths(text, known));
+    expect(
+      projTokens.map(
+        (token) =>
+          localPathVerdict(token, [projGrant], "/Users/me/worktree").verdict,
+      ),
+    ).toEqual(["already", "already", "already", "already"]);
+
+    const workspaceTokens = detectAbsolutePaths("in /Users/me/worktree v2.0", [
+      "/Users/me/worktree",
+    ]);
+    expect(workspaceTokens).toEqual(["/Users/me/worktree"]);
+    expect(
+      workspaceTokens.map(
+        (token) => localPathVerdict(token, [], "/Users/me/worktree").verdict,
+      ),
+    ).toEqual(["already"]);
+  });
+
+  it("does not merge trailing URLs, filenames, versions or prose after continuation chunks", () => {
+    const known = ["/Users/me/worktree"];
+    for (const [text, expected] of [
+      [
+        "check /Users/me/worktree/src/App.tsx https://github.com/org/repo/pull/1",
+        "/Users/me/worktree/src/App.tsx",
+      ],
+      [
+        "check /Users/me/worktree/src/App.tsx README.md",
+        "/Users/me/worktree/src/App.tsx",
+      ],
+      [
+        "check /Users/me/worktree/src/App.tsx (v2.0)",
+        "/Users/me/worktree/src/App.tsx",
+      ],
+      ["open /Users/me/worktree/src e.g. foo", "/Users/me/worktree/src"],
+    ] as const) {
+      expect(detectAbsolutePaths(text, known)).toEqual([expected]);
+    }
+    const detected = detectAbsolutePaths(
+      "check /Users/me/projects/backend/src/App.tsx https://github.com/org/repo/pull/1",
+      ["/Users/me/projects/backend"],
+    );
+    expect(detected).toEqual(["/Users/me/projects/backend/src/App.tsx"]);
+    expect(
+      localPathVerdict(detected[0] ?? "", scopeFixture().grants, null).verdict,
+    ).toBe("already");
+  });
+
+  it("stops known-path continuations after ASCII sentence punctuation", () => {
+    const known = ["/Users/me/proj"];
+    for (const text of [
+      "open /Users/me/proj/sub. Then read",
+      "open /Users/me/proj/sub, then read",
+      "open /Users/me/proj/sub; then read",
+      "open /Users/me/proj/sub: then read",
+    ]) {
+      expect(detectAbsolutePaths(text, known)).toEqual(["/Users/me/proj/sub"]);
+    }
+    expect(
+      detectAbsolutePaths("open /Users/me/worktree/src. Then read", [
+        "/Users/me/worktree",
+      ]),
+    ).toEqual(["/Users/me/worktree/src"]);
+  });
+
+  it("does not treat non-numeric bracket annotations as known-path continuations", () => {
+    const workspaceKnown = ["/Users/me/worktree"];
+    expect(
+      detectAbsolutePaths(
+        "open /Users/me/worktree/src [read-only]",
+        workspaceKnown,
+      ),
+    ).toEqual(["/Users/me/worktree/src"]);
+    expect(
+      detectAbsolutePaths("open /Users/me/worktree/src [v2.0]", workspaceKnown),
+    ).toEqual(["/Users/me/worktree/src"]);
+    expect(
+      detectAbsolutePaths("open /Users/me/proj [tag], then /tmp/real.txt", [
+        "/Users/me/proj",
+      ]),
+    ).toEqual(["/Users/me/proj", "/tmp/real.txt"]);
+    expect(
+      detectAbsolutePaths("open /Users/me/My Docs [2026]", [
+        "/Users/me/My Docs",
+      ]),
+    ).toEqual(["/Users/me/My Docs [2026]"]);
+  });
+
+  it("keeps continuations with slash segments after bracketed or fullwidth-parenthesized names", () => {
+    const workspaceKnown = ["/Users/me/worktree"];
+    const texts = [
+      "open /Users/me/worktree/docs (final)/src/main.ts",
+      "open /Users/me/worktree/docs [draft]/src/main.ts",
+      "open /Users/me/worktree/docs（终稿）/src/main.ts",
+      "open /Users/me/worktree/docs （终稿）/src/main.ts",
+    ];
+    const expected = [
+      "/Users/me/worktree/docs (final)/src/main.ts",
+      "/Users/me/worktree/docs [draft]/src/main.ts",
+      "/Users/me/worktree/docs（终稿）/src/main.ts",
+      "/Users/me/worktree/docs （终稿）/src/main.ts",
+    ];
+    expect(
+      texts.map((text) => detectAbsolutePaths(text, workspaceKnown)),
+    ).toEqual(expected.map((token) => [token]));
+    for (const token of expected) {
+      expect(localPathVerdict(token, [], "/Users/me/worktree").verdict).toBe(
+        "already",
+      );
+    }
+    expect(
+      detectAbsolutePaths("open /Users/me/worktree/docs（终稿）/src/main.ts", [
+        "/Users/me/worktree/docs",
+      ]),
+    ).toEqual(["/Users/me/worktree/docs（终稿）/src/main.ts"]);
+    expect(
+      detectAbsolutePaths("open /Users/me/proj (v2.0)", ["/Users/me/proj"]),
+    ).toEqual(["/Users/me/proj"]);
+    expect(
+      detectAbsolutePaths(
+        "open /Users/me/worktree/src [read-only]",
+        workspaceKnown,
+      ),
+    ).toEqual(["/Users/me/worktree/src"]);
+    expect(
+      detectAbsolutePaths("open /Users/me/proj [tag], then /tmp/real.txt", [
+        "/Users/me/proj",
+      ]),
+    ).toEqual(["/Users/me/proj", "/tmp/real.txt"]);
+    expect(detectAbsolutePaths("(see /Users/me/a)", ["/Users/me/a"])).toEqual([
+      "/Users/me/a",
+    ]);
+  });
+
+  it("does not glue separated relative tokens or bracketed annotations/URLs onto a known path", () => {
+    const known = ["/Users/me/worktree", "/Users/me/proj"];
+    expect(
+      detectAbsolutePaths("compare /Users/me/projects/backend src/main.ts", [
+        "/Users/me/projects/backend",
+      ]),
+    ).toEqual(["/Users/me/projects/backend"]);
+    expect(
+      detectAbsolutePaths("请检查 /Users/me/worktree（只读）", known),
+    ).toEqual(["/Users/me/worktree"]);
+    expect(
+      detectAbsolutePaths(
+        "check /Users/me/worktree（见 /tmp/real.txt）",
+        known,
+      ),
+    ).toEqual(["/Users/me/worktree", "/tmp/real.txt"]);
+    expect(
+      detectAbsolutePaths("check /Users/me/worktree（/tmp/secret）", known),
+    ).toEqual(["/Users/me/worktree", "/tmp/secret"]);
+    expect(
+      detectAbsolutePaths("open /Users/me/worktree[read-only]", known),
+    ).toEqual(["/Users/me/worktree"]);
+    expect(detectAbsolutePaths("open /Users/me/worktree(v2.0)", known)).toEqual(
+      ["/Users/me/worktree"],
+    );
+    expect(
+      detectAbsolutePaths("see /Users/me/proj (https://example.com/x)", known),
+    ).toEqual(["/Users/me/proj"]);
+    expect(
+      detectAbsolutePaths("see /Users/me/proj（https://example.com/x）", known),
+    ).toEqual(["/Users/me/proj"]);
+    expect(
+      detectAbsolutePaths("see /Users/me/proj [https://example.com/x]", known),
+    ).toEqual(["/Users/me/proj"]);
+  });
+
+  it("keeps attached annotations, relative tokens and bracketed URLs out of known-path continuations", () => {
+    const workspaceKnown = ["/Users/me/worktree"];
+    expect(
+      detectAbsolutePaths("请检查 /Users/me/worktree（只读）", workspaceKnown),
+    ).toEqual(["/Users/me/worktree"]);
+    expect(
+      detectAbsolutePaths(
+        "check /Users/me/worktree（见 /tmp/real.txt）",
+        workspaceKnown,
+      ),
+    ).toEqual(["/Users/me/worktree", "/tmp/real.txt"]);
+    expect(
+      detectAbsolutePaths(
+        "check /Users/me/worktree（/tmp/secret）",
+        workspaceKnown,
+      ),
+    ).toEqual(["/Users/me/worktree", "/tmp/secret"]);
+    expect(
+      detectAbsolutePaths("open /Users/me/worktree[read-only]", workspaceKnown),
+    ).toEqual(["/Users/me/worktree"]);
+    expect(
+      detectAbsolutePaths("open /Users/me/worktree(v2.0)", workspaceKnown),
+    ).toEqual(["/Users/me/worktree"]);
+    expect(
+      detectAbsolutePaths("compare /Users/me/projects/backend src/main.ts", [
+        "/Users/me/projects/backend",
+      ]),
+    ).toEqual(["/Users/me/projects/backend"]);
+    const projKnown = ["/Users/me/proj"];
+    for (const text of [
+      "see /Users/me/proj (https://example.com/x)",
+      "see /Users/me/proj（https://example.com/x）",
+      "see /Users/me/proj [https://example.com/x]",
+    ]) {
+      expect(detectAbsolutePaths(text, projKnown)).toEqual(["/Users/me/proj"]);
+    }
+    expect(isTranslatablePathReason("path does not exist")).toBe(true);
+    expect(isTranslatablePathReason("path cannot be resolved")).toBe(true);
+    expect(isTranslatablePathReason("Blocked by host policy")).toBe(false);
+    expect(
+      isTranslatablePathReason(
+        "Credential stores and private keys are permanently blocked.",
+      ),
+    ).toBe(true);
+  });
+
+  it("keeps both quote characters inside a quoted or backticked path", () => {
+    expect(
+      detectAbsolutePaths(`open "/Users/me/John's Project/file.txt" now`),
+    ).toEqual(["/Users/me/John's Project/file.txt"]);
+    expect(
+      detectAbsolutePaths(`open '/Users/me/John"s Project/file.txt' now`),
+    ).toEqual(['/Users/me/John"s Project/file.txt']);
+    expect(
+      detectAbsolutePaths("open `/Users/me/John's Project/file.txt` now"),
+    ).toEqual(["/Users/me/John's Project/file.txt"]);
+    expect(
+      detectAbsolutePaths('open `/Users/me/John"s Project/file.txt` now'),
+    ).toEqual(['/Users/me/John"s Project/file.txt']);
+    expect(
+      detectAbsolutePaths(`open "~/My 'quoted' Dir/file.txt" now`),
+    ).toEqual(["~/My 'quoted' Dir/file.txt"]);
+    expect(
+      detectAbsolutePaths("open '/Users/me/Jane`s Project/file.txt' now"),
+    ).toEqual(["/Users/me/Jane`s Project/file.txt"]);
+  });
+
+  it("keeps whitespace-separated sibling absolute paths as separate tokens", () => {
+    const backendKnown = ["/Users/me/projects/backend"];
+    const backendGrant = scopeFixture().grants[0];
+    expect(
+      detectAbsolutePaths(
+        "compare /Users/me/projects/backend /etc/passwd",
+        backendKnown,
+      ),
+    ).toEqual(["/Users/me/projects/backend", "/etc/passwd"]);
+    const siblingTokens = detectAbsolutePaths(
+      "compare /Users/me/projects/backend /tmp/other.txt",
+      backendKnown,
+    );
+    expect(siblingTokens).toEqual([
+      "/Users/me/projects/backend",
+      "/tmp/other.txt",
+    ]);
+    expect(
+      siblingTokens.map(
+        (token) => localPathVerdict(token, [backendGrant], null).verdict,
+      ),
+    ).toEqual(["already", "grantable"]);
+    const spacedKnown = ["/Users/me/My Docs (2026)"];
+    expect(
+      detectAbsolutePaths(
+        "open /Users/me/My Docs (2026) /etc/passwd",
+        spacedKnown,
+      ),
+    ).toEqual(["/Users/me/My Docs (2026)", "/etc/passwd"]);
+    expect(
+      detectAbsolutePaths(
+        "/Users/me/My Docs (2026)/sub folder /etc/passwd",
+        spacedKnown,
+      ),
+    ).toEqual(["/Users/me/My Docs (2026)/sub folder", "/etc/passwd"]);
+  });
+
+  it("does not let URL- or word-suppressed known paths swallow following real paths", () => {
+    const singleKnown = ["/Users/me/a"];
+    expect(
+      detectAbsolutePaths(
+        "see https://host.example/Users/me/a /tmp/real.txt",
+        singleKnown,
+      ),
+    ).toEqual(["/tmp/real.txt"]);
+    expect(
+      detectAbsolutePaths("word/Users/me/a /tmp/real.txt", singleKnown),
+    ).toEqual(["/tmp/real.txt"]);
+    expect(
+      detectAbsolutePaths(
+        "see https://host.example/Users/me/a/file.txt",
+        singleKnown,
+      ),
+    ).toEqual([]);
+    const spacedKnown = ["/Users/me/My Dir/notes (1)"];
+    expect(
+      detectAbsolutePaths(
+        "word/Users/me/My Dir/notes (1)/file.txt",
+        spacedKnown,
+      ),
+    ).toEqual([]);
+    expect(
+      detectAbsolutePaths(
+        "see https://host.example/Users/me/My Dir/notes (1) /tmp/real.txt",
+        spacedKnown,
+      ),
+    ).toEqual(["/tmp/real.txt"]);
+  });
+
+  it("does not absorb prose after a trailing dot segment on a known path", () => {
+    const known = ["/Users/me/a"];
+    expect(detectAbsolutePaths("open /Users/me/a/.. please", known)).toEqual([
+      "/Users/me/a/..",
+    ]);
+    expect(detectAbsolutePaths("open /Users/me/a/.., please", known)).toEqual([
+      "/Users/me/a/..",
+    ]);
+    expect(detectAbsolutePaths("open /Users/me/a/. please", known)).toEqual([
+      "/Users/me/a/.",
+    ]);
+    expect(detectAbsolutePaths("/Users/me/a/../My File.ts", known)).toEqual([
+      "/Users/me/a/../My File.ts",
+    ]);
+  });
+
+  it("keeps spaced continuation words but drops trailing prose", () => {
+    const known = ["/Users/me/My Docs (2026)"];
+    expect(
+      detectAbsolutePaths(
+        "summarize /Users/me/My Docs (2026)/sub folder",
+        known,
+      ),
+    ).toEqual(["/Users/me/My Docs (2026)/sub folder"]);
+    expect(
+      detectAbsolutePaths("/Users/me/My Docs (2026)/notes (1)", known),
+    ).toEqual(["/Users/me/My Docs (2026)/notes (1)"]);
+    expect(
+      detectAbsolutePaths("/Users/me/My Docs (2026)/sub folder now", known),
+    ).toEqual(["/Users/me/My Docs (2026)/sub folder"]);
+    expect(
+      detectAbsolutePaths("/Users/me/My Docs (2026)/sub folder/", known),
+    ).toEqual(["/Users/me/My Docs (2026)/sub folder/"]);
+    expect(
+      detectAbsolutePaths("/Users/me/My Docs (2026)/sub folder/spec.md", known),
+    ).toEqual(["/Users/me/My Docs (2026)/sub folder/spec.md"]);
+    expect(
+      detectAbsolutePaths("check /Users/me/My Dir/notes (1)/file.txt now", [
+        "/Users/me/My Dir/notes (1)",
+      ]),
+    ).toEqual(["/Users/me/My Dir/notes (1)/file.txt"]);
+  });
+
+  it("suppresses continuation fragments inside URL- or word-adjacent known paths", () => {
+    const known = ["/Users/me/My Dir/notes (1)"];
+    expect(
+      detectAbsolutePaths(
+        "see https://host.example/Users/me/My Dir/notes (1)/file.txt now",
+        known,
+      ),
+    ).toEqual([]);
+    expect(
+      detectAbsolutePaths("word/Users/me/My Dir/notes (1)/file.txt", known),
+    ).toEqual([]);
+    expect(
+      detectAbsolutePaths("x/Users/me/My Dir/notes (1)/sub dir/a b.txt", known),
+    ).toEqual([]);
+    expect(
+      detectAbsolutePaths(
+        "see https://host.example/Users/me/My Dir/notes (1)/file.txt then /Users/me/real.md",
+        known,
+      ),
+    ).toEqual(["/Users/me/real.md"]);
+  });
+
+  it("detects quoted and backticked paths with spaces without known paths", () => {
+    expect(detectAbsolutePaths('open "/Users/me/My Dir/file.txt" now')).toEqual(
+      ["/Users/me/My Dir/file.txt"],
+    );
+    expect(detectAbsolutePaths("open `/Users/me/My Dir/file.txt` now")).toEqual(
+      ["/Users/me/My Dir/file.txt"],
+    );
+    expect(detectAbsolutePaths("open '~/My Dir/file.txt' now")).toEqual([
+      "~/My Dir/file.txt",
+    ]);
+    expect(
+      detectAbsolutePaths('"/Users/me/My Dir/file.txt" and /opt/a/b'),
+    ).toEqual(["/Users/me/My Dir/file.txt", "/opt/a/b"]);
+  });
+
+  it("does not treat relative ./ and ../ paths as absolute root paths", () => {
+    expect(detectAbsolutePaths("edit ./src/main.ts")).toEqual([]);
+    expect(detectAbsolutePaths("cat ../secrets.txt")).toEqual([]);
+    expect(
+      detectAbsolutePaths("run ./scripts/check-test-inventory.js"),
+    ).toEqual([]);
+    expect(
+      detectAbsolutePaths("read /Users/me/a.md and ~/notes/spec.md and /tmp/x"),
+    ).toEqual(["/Users/me/a.md", "~/notes/spec.md", "/tmp/x"]);
+    expect(
+      detectAbsolutePaths('open "/Users/me/a.md" and (see /opt/b/c) now'),
+    ).toEqual(["/Users/me/a.md", "/opt/b/c"]);
+  });
+
+  it("skips complete and incomplete extension tokens", () => {
+    expect(
+      detectAbsolutePaths(
+        "/skill /skill: /command /command: /skill:worker /command:review /command:prompts/review",
+      ),
+    ).toEqual([]);
+    expect(
+      detectAbsolutePaths("/skill /skill: then /Users/me/a.md and /command:"),
+    ).toEqual(["/Users/me/a.md"]);
+  });
+
+  it("ends path tokens before CJK enumeration and colon punctuation", () => {
+    expect(detectAbsolutePaths("可用 /command、/skill 查看")).toEqual([]);
+    expect(detectAbsolutePaths("输入 /command：说明 然后继续")).toEqual([]);
+    expect(detectAbsolutePaths("用 /skill、 调用")).toEqual([]);
+    expect(detectAbsolutePaths("查看 /Users/me/a.md、/Users/me/b.md")).toEqual([
+      "/Users/me/a.md",
+      "/Users/me/b.md",
+    ]);
+  });
+
+  it("stops path tokens and known continuations at Chinese quotation and bracket marks", () => {
+    const known = ["/Users/me/projects/backend"];
+    expect(
+      detectAbsolutePaths(
+        "请检查「/Users/me/projects/backend/src/main.rs」的改动",
+        known,
+      ),
+    ).toEqual(["/Users/me/projects/backend/src/main.rs"]);
+    expect(
+      localPathVerdict(
+        "/Users/me/projects/backend/src/main.rs",
+        scopeFixture().grants,
+        "/Users/me/worktree",
+      ).verdict,
+    ).toBe("already");
+    expect(
+      detectAbsolutePaths("请检查“/Users/me/notes/spec.md”的改动"),
+    ).toEqual(["/Users/me/notes/spec.md"]);
+    expect(detectAbsolutePaths("请检查“/Users/me/notes/spec.md”")).toEqual([
+      "/Users/me/notes/spec.md",
+    ]);
+    expect(detectAbsolutePaths("请检查「/Users/me/My Dir/file.md」")).toEqual([
+      "/Users/me/My Dir/file.md",
+    ]);
+    expect(detectAbsolutePaths("请检查“/Users/me/My Dir/file.md”")).toEqual([
+      "/Users/me/My Dir/file.md",
+    ]);
+    expect(detectAbsolutePaths("请检查『/Users/me/My Dir/file.md』")).toEqual([
+      "/Users/me/My Dir/file.md",
+    ]);
+    expect(detectAbsolutePaths("请检查《/Users/me/My Dir/file.md》")).toEqual([
+      "/Users/me/My Dir/file.md",
+    ]);
+  });
+
+  it("handles fullwidth parentheses and quotes without fabricating suffix fragments", () => {
+    expect(detectAbsolutePaths("请检查（/Users/me/a）")).toEqual([
+      "/Users/me/a",
+    ]);
+    expect(
+      detectAbsolutePaths("请检查（/Users/me/a）", ["/Users/me/a"]),
+    ).toEqual(["/Users/me/a"]);
+    expect(detectAbsolutePaths("请检查（见 /Users/me/a）")).toEqual([
+      "/Users/me/a",
+    ]);
+    expect(detectAbsolutePaths("请检查“/Users/me/a”和（/Users/me/b）")).toEqual(
+      ["/Users/me/a", "/Users/me/b"],
+    );
+    expect(
+      detectAbsolutePaths("open /Users/me/notes (final)/src/main.ts"),
+    ).toEqual(["/Users/me/notes"]);
+    expect(
+      detectAbsolutePaths("open /Users/me/notes [draft]/src/main.ts"),
+    ).toEqual(["/Users/me/notes"]);
+    expect(
+      detectAbsolutePaths("open /Users/me/notes（终稿）/src/main.ts"),
+    ).toEqual(["/Users/me/notes"]);
+  });
+
+  it("keeps balanced parentheses inside generic paths and trims unmatched trailing brackets", () => {
+    expect(
+      detectAbsolutePaths("look at /Users/me/notes(1)/a.md please"),
+    ).toEqual(["/Users/me/notes(1)/a.md"]);
+    expect(detectAbsolutePaths("(see /Users/me/a)")).toEqual(["/Users/me/a"]);
+    expect(detectAbsolutePaths("[see /Users/me/a]")).toEqual(["/Users/me/a"]);
+    expect(detectAbsolutePaths("(/Users/me/notes(1)/a.md)")).toEqual([
+      "/Users/me/notes(1)/a.md",
+    ]);
+  });
+
+  it("trims unmatched opening and embedded closing brackets from generic paths", () => {
+    expect(detectAbsolutePaths("open /tmp/foo(see note)")).toEqual([
+      "/tmp/foo",
+    ]);
+    expect(detectAbsolutePaths("open /Users/me/proj(见 /tmp/x)")).toEqual([
+      "/Users/me/proj",
+      "/tmp/x",
+    ]);
+    expect(detectAbsolutePaths("请检查(/tmp/foo)的改动")).toEqual(["/tmp/foo"]);
+    expect(
+      detectAbsolutePaths("look at /Users/me/notes(1)/a.md please"),
+    ).toEqual(["/Users/me/notes(1)/a.md"]);
+  });
+
+  it("normalizes dot segments and does not treat traversals as covered by directory grants", () => {
+    const grants = scopeFixture().grants;
+    const escaped = localPathVerdict(
+      "/Users/me/projects/backend/../secret",
+      grants,
+      "/Users/me/worktree",
+    );
+    expect(escaped.canonical).toBe("/Users/me/projects/secret");
+    expect(escaped.verdict).toBe("grantable");
+    expect(
+      localPathVerdict(
+        "/Users/me/projects/backend/./src/main.rs",
+        grants,
+        "/Users/me/worktree",
+      ).verdict,
+    ).toBe("already");
+    expect(
+      localPathVerdict(
+        "~/foo/../.ssh/id_ed25519",
+        grants,
+        "/Users/me/worktree",
+      ),
+    ).toMatchObject({
+      canonical: "~/.ssh/id_ed25519",
+      verdict: "blocked",
+    });
+    expect(
+      localPathVerdict("~/../.ssh/id_ed25519", grants, "/Users/me/worktree"),
+    ).toMatchObject({
+      canonical: "~/.ssh/id_ed25519",
+      verdict: "blocked",
+    });
+  });
+
+  it("treats the session workspace subtree as already in scope", () => {
+    const grants = scopeFixture().grants;
+    expect(
+      localPathVerdict("/Users/me/worktree", grants, "/Users/me/worktree"),
+    ).toEqual({
+      canonical: "/Users/me/worktree",
+      verdict: "already",
+      reason: "Already in the current session scope.",
+    });
+    expect(
+      localPathVerdict(
+        "/Users/me/worktree/src/main.ts",
+        grants,
+        "/Users/me/worktree",
+      ).verdict,
+    ).toBe("already");
+    expect(
+      localPathVerdict("~/worktree/src/main.ts", grants, "/Users/me/worktree")
+        .verdict,
+    ).toBe("already");
+    expect(
+      localPathVerdict(
+        "/Users/me/worktree-other/file",
+        grants,
+        "/Users/me/worktree",
+      ).verdict,
+    ).toBe("grantable");
+  });
+
+  it("does not conflate different users' home prefixes in coverage comparisons", () => {
+    const grants = scopeFixture().grants;
+    expect(
+      localPathVerdict(
+        "/Users/alice/worktree/file.txt",
+        [],
+        "/Users/me/worktree",
+      ).verdict,
+    ).toBe("grantable");
+    expect(
+      localPathVerdict("/Users/alice/projects/backend/file.txt", grants, null)
+        .verdict,
+    ).toBe("grantable");
+    const reconciled = reconcilePreflightWithScope(
+      {
+        requested_path: "/Users/me/data/link",
+        canonical_path: "/Users/alice/data/file.txt",
+        allowed: true,
+        is_directory: false,
+        rule: "grantable",
+        reason: null,
+      },
+      "/Users/me/data/link",
+      [
+        {
+          ...grants[0],
+          grant_id: "grant-data",
+          canonical_path: "/Users/me/data",
+        },
+      ],
+      "/Users/me/demo",
+    );
+    expect(reconciled.rule).toBe("grantable");
+    expect(reconciled.canonical_path).toBe("/Users/alice/data/file.txt");
+    expect(
+      localPathVerdict(
+        "~/projects/backend/src/main.rs",
+        grants,
+        "/Users/me/worktree",
+      ).verdict,
+    ).toBe("already");
+    expect(
+      localPathVerdict("~/worktree/src/main.ts", [], "/Users/me/worktree")
+        .verdict,
+    ).toBe("already");
+    expect(
+      localPathVerdict(
+        "/Users/alice/worktree/file.txt",
+        [],
+        "/home/me/worktree",
+      ).verdict,
+    ).toBe("grantable");
+  });
+
+  it("reconciles host preflight with draft scope", () => {
+    const grants = scopeFixture().grants;
+    const hostResult = (
+      overrides: Partial<PathPreflightResult> = {},
+    ): PathPreflightResult => ({
+      requested_path: "/Users/me/projects/backend/src/main.rs",
+      canonical_path: "/Users/me/projects/backend/src/main.rs",
+      allowed: true,
+      is_directory: false,
+      rule: "grantable",
+      reason: null,
+      ...overrides,
+    });
+
+    const covered = reconcilePreflightWithScope(
+      hostResult(),
+      "/Users/me/projects/backend/src/main.rs",
+      grants,
+      "/Users/me/worktree",
+    );
+    expect(covered.rule).toBe("already_covered");
+    expect(covered.canonical_path).toBe(
+      "/Users/me/projects/backend/src/main.rs",
+    );
+
+    const outside = reconcilePreflightWithScope(
+      hostResult({
+        requested_path: "/Users/me/notes/spec.md",
+        canonical_path: "/Users/me/notes/spec.md",
+      }),
+      "/Users/me/notes/spec.md",
+      grants,
+      "/Users/me/worktree",
+    );
+    expect(outside.rule).toBe("grantable");
+    expect(outside.allowed).toBe(true);
+
+    const blockedResult = hostResult({
+      requested_path: "/opt/secret/file",
+      canonical_path: "/opt/secret/file",
+      allowed: false,
+      rule: "blocked",
+      reason: "blocked by host",
+    });
+    expect(
+      reconcilePreflightWithScope(
+        blockedResult,
+        "/opt/secret/file",
+        grants,
+        "/Users/me/worktree",
+      ),
+    ).toBe(blockedResult);
+
+    const hardDenied = reconcilePreflightWithScope(
+      hostResult({
+        requested_path: "~/.ssh/id_ed25519",
+        canonical_path: "/Users/me/.ssh/id_ed25519",
+      }),
+      "~/.ssh/id_ed25519",
+      grants,
+      "/Users/me/worktree",
+    );
+    expect(hardDenied).toMatchObject({
+      allowed: false,
+      rule: "blocked",
+      canonical_path: "/Users/me/.ssh/id_ed25519",
+    });
+    expect(hardDenied.reason).toContain("Credential stores");
+
+    const workspace = reconcilePreflightWithScope(
+      hostResult({
+        requested_path: "/Users/me/worktree/src/main.ts",
+        canonical_path: "/Users/me/worktree/src/main.ts",
+      }),
+      "/Users/me/worktree/src/main.ts",
+      grants,
+      "/Users/me/worktree",
+    );
+    expect(workspace.rule).toBe("already_covered");
+  });
+
+  it("reconciles a path-does-not-exist block by the host canonical path, not the raw grant path", () => {
+    const draftGrant = {
+      ...scopeFixture().grants[0],
+      grant_id: "grant-data",
+      canonical_path: "/Users/me/data",
+    };
+    const escapedBlocked: PathPreflightResult = {
+      requested_path: "/Users/me/data/link/new.txt",
+      canonical_path: "/Users/me/secrets/new.txt",
+      allowed: false,
+      is_directory: false,
+      rule: "blocked",
+      reason: "path does not exist",
+    };
+    const escaped = reconcilePreflightWithScope(
+      escapedBlocked,
+      "/Users/me/data/link/new.txt",
+      [draftGrant],
+      "/Users/me/demo",
+    );
+    expect(escaped).toBe(escapedBlocked);
+    expect(escaped).toMatchObject({
+      allowed: false,
+      rule: "blocked",
+      canonical_path: "/Users/me/secrets/new.txt",
+      reason: "path does not exist",
+    });
+
+    const covered = reconcilePreflightWithScope(
+      {
+        requested_path: "/Users/me/data/link/new.txt",
+        canonical_path: "/Users/me/data/src/new.ts",
+        allowed: false,
+        is_directory: false,
+        rule: "blocked",
+        reason: "path does not exist",
+      },
+      "/Users/me/data/link/new.txt",
+      [draftGrant],
+      "/Users/me/demo",
+    );
+    expect(covered).toMatchObject({
+      allowed: true,
+      rule: "already_covered",
+      canonical_path: "/Users/me/data/src/new.ts",
+      reason: null,
+    });
+  });
+
+  it("keeps a locally authorized draft path allowed when the host reports path does not exist", () => {
+    const draftGrant = {
+      ...scopeFixture().grants[0],
+      grant_id: "grant-demo",
+      canonical_path: "/Users/me/demo",
+    };
+    const reconciled = reconcilePreflightWithScope(
+      {
+        requested_path: "/Users/me/demo/src/new.ts",
+        canonical_path: null,
+        allowed: false,
+        is_directory: false,
+        rule: "blocked",
+        reason: "path does not exist",
+      },
+      "/Users/me/demo/src/new.ts",
+      [draftGrant],
+      "/Users/me/demo",
+    );
+    expect(reconciled).toMatchObject({
+      allowed: true,
+      rule: "already_covered",
+      canonical_path: "/Users/me/demo/src/new.ts",
+      reason: null,
+    });
+
+    const workspaceReconciled = reconcilePreflightWithScope(
+      {
+        requested_path: "/Users/me/demo/src/new.ts",
+        canonical_path: null,
+        allowed: false,
+        is_directory: false,
+        rule: "blocked",
+        reason: "path does not exist",
+      },
+      "/Users/me/demo/src/new.ts",
+      [],
+      "/Users/me/demo",
+    );
+    expect(workspaceReconciled).toMatchObject({
+      allowed: true,
+      rule: "already_covered",
+      canonical_path: "/Users/me/demo/src/new.ts",
+      reason: null,
+    });
+
+    const credentialBlocked = reconcilePreflightWithScope(
+      {
+        requested_path: "~/.ssh/id_ed25519",
+        canonical_path: "/Users/me/.ssh/id_ed25519",
+        allowed: false,
+        is_directory: false,
+        rule: "blocked",
+        reason: "Credential stores and private keys are permanently blocked.",
+      },
+      "~/.ssh/id_ed25519",
+      [draftGrant],
+      "/Users/me/demo",
+    );
+    expect(credentialBlocked).toMatchObject({
+      allowed: false,
+      rule: "blocked",
+      reason: "Credential stores and private keys are permanently blocked.",
+    });
+
+    const hardDenyBlocked = reconcilePreflightWithScope(
+      {
+        requested_path: "/Users/me/demo/src/new.ts",
+        canonical_path: null,
+        allowed: false,
+        is_directory: false,
+        rule: "hard_deny",
+        reason: "blocked by host",
+      },
+      "/Users/me/demo/src/new.ts",
+      [draftGrant],
+      "/Users/me/demo",
+    );
+    expect(hardDenyBlocked).toMatchObject({
+      allowed: false,
+      rule: "hard_deny",
+      reason: "blocked by host",
+    });
+
+    const localBlocked = reconcilePreflightWithScope(
+      {
+        requested_path: "/Users/me/.ssh/new_key",
+        canonical_path: null,
+        allowed: false,
+        is_directory: false,
+        rule: "blocked",
+        reason: "path does not exist",
+      },
+      "/Users/me/.ssh/new_key",
+      [draftGrant],
+      "/Users/me/demo",
+    );
+    expect(localBlocked).toMatchObject({
+      allowed: false,
+      rule: "blocked",
+      reason: "path does not exist",
+    });
+  });
+
+  it("keeps host grantable when the canonical path escapes the draft grant or workspace", () => {
+    const grants = scopeFixture().grants;
+    const hostResult = (
+      requestedPath: string,
+      canonicalPath: string,
+    ): PathPreflightResult => ({
+      requested_path: requestedPath,
+      canonical_path: canonicalPath,
+      allowed: true,
+      is_directory: false,
+      rule: "grantable",
+      reason: null,
+    });
+
+    const escapedGrant = reconcilePreflightWithScope(
+      hostResult(
+        "/Users/me/projects/backend/link",
+        "/Users/me/secrets/escaped",
+      ),
+      "/Users/me/projects/backend/link",
+      grants,
+      "/Users/me/worktree",
+    );
+    expect(escapedGrant).toMatchObject({
+      rule: "grantable",
+      allowed: true,
+      canonical_path: "/Users/me/secrets/escaped",
+    });
+
+    const escapedWorkspace = reconcilePreflightWithScope(
+      hostResult("/Users/me/worktree/link", "/Users/me/secrets/escaped"),
+      "/Users/me/worktree/link",
+      grants,
+      "/Users/me/worktree",
+    );
+    expect(escapedWorkspace).toMatchObject({
+      rule: "grantable",
+      allowed: true,
+      canonical_path: "/Users/me/secrets/escaped",
+    });
+
+    const coveredCanonical = reconcilePreflightWithScope(
+      hostResult(
+        "/Users/me/projects/backend/link",
+        "/Users/me/projects/backend/src/main.rs",
+      ),
+      "/Users/me/projects/backend/link",
+      grants,
+      "/Users/me/worktree",
+    );
+    expect(coveredCanonical).toMatchObject({
+      rule: "already_covered",
+      canonical_path: "/Users/me/projects/backend/src/main.rs",
+    });
   });
 
   it("maps new and legacy preflight rules onto the three verdicts", () => {
@@ -884,6 +1994,38 @@ describe("authorized paths", () => {
     await user.type(input, "/Users/me/blocked");
     await screen.findByText("Blocked by host policy: blocked path");
     expect(screen.getByRole("button", { name: "Add" })).toBeDisabled();
+  });
+
+  it("keeps modal Add disabled when custom path preflight reports already covered", async () => {
+    const user = userEvent.setup();
+    const onAddPathGrant = vi.fn();
+    const preflight = vi.fn(
+      async (path: string): Promise<PathPreflightResult> => ({
+        requested_path: path,
+        canonical_path: path,
+        allowed: true,
+        is_directory: true,
+        rule: "already_covered",
+        reason: null,
+      }),
+    );
+    render(
+      <AuthorizedPathsModal
+        open
+        onOpenChange={vi.fn()}
+        grants={[scopeFixture().grants[0]]}
+        sshAgentAccess={false}
+        workspaceRoot={null}
+        onAddPathGrant={onAddPathGrant}
+        onPreflightPath={preflight}
+      />,
+    );
+    const input = screen.getByRole("textbox", { name: "Custom path" });
+    await user.type(input, "/Users/me/projects/backend/covered");
+    await screen.findByText("Already in the current session scope.");
+    expect(screen.getByRole("button", { name: "Add" })).toBeDisabled();
+    await user.click(screen.getByRole("button", { name: "Add" }));
+    expect(onAddPathGrant).not.toHaveBeenCalled();
   });
 });
 

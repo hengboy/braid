@@ -353,6 +353,9 @@ pub enum Command {
         #[serde(default)]
         #[ts(optional = nullable)]
         thread_id: Option<String>,
+        #[serde(default)]
+        #[ts(optional = nullable)]
+        provider: Option<String>,
         path: String,
     },
     /// List the directories offered as one-click path grants.
@@ -587,6 +590,8 @@ enum KnownCommand {
     PathPreflightCheck {
         #[serde(default)]
         thread_id: Option<String>,
+        #[serde(default)]
+        provider: Option<String>,
         path: String,
     },
     QuickGrantPresetsList {
@@ -808,9 +813,15 @@ impl From<KnownCommand> for Command {
                 ssh_agent_access,
                 capabilities,
             },
-            KnownCommand::PathPreflightCheck { thread_id, path } => {
-                Self::PathPreflightCheck { thread_id, path }
-            }
+            KnownCommand::PathPreflightCheck {
+                thread_id,
+                provider,
+                path,
+            } => Self::PathPreflightCheck {
+                thread_id,
+                provider,
+                path,
+            },
             KnownCommand::QuickGrantPresetsList { thread_id } => {
                 Self::QuickGrantPresetsList { thread_id }
             }

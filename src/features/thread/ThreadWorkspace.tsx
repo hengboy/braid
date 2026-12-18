@@ -56,7 +56,11 @@ import {
   type SetAccessScopeDefaultInput,
   type SetAccessScopeDefaultResult,
 } from "./AccessScopeSection";
-import { verdictFromPreflight } from "./authorized-paths";
+import {
+  localPathVerdict,
+  reconcilePreflightWithScope,
+  verdictFromPreflight,
+} from "./authorized-paths";
 import {
   Composer,
   type ComposerDraft,
@@ -1029,55 +1033,100 @@ export function ThreadWorkspace({
     (run) => run.status === "running",
   ).length;
   const accessThreadId = thread?.thread_id ?? null;
+  const accessScopeRef = useRef(accessScope);
+  accessScopeRef.current = accessScope;
   const runAccessCommand = (command: Record<string, unknown>) =>
     Promise.resolve(onCommand(command));
-  const preflightPath = async (path: string): Promise<PathPreflightResult> => {
-    let result: unknown;
-    try {
-      result = await runAccessCommand({
-        method: "path_preflight_check",
-        thread_id: accessThreadId,
-        path,
-      });
-    } catch {
-      return {
-        requested_path: path,
-        canonical_path: null,
-        allowed: false,
-        is_directory: false,
-        rule: "blocked",
-        reason: t("Host preflight failed"),
+  const preflightPath = useCallback(
+    async (path: string, provider?: string): Promise<PathPreflightResult> => {
+      const currentScope = accessScopeRef.current;
+      const localFailureResult = (): PathPreflightResult => {
+        const grants =
+          accessThreadId === null
+            ? draftPathGrants
+            : (currentScope?.grants ?? []);
+        const workspaceRoot =
+          accessThreadId === null
+            ? draftWorkspaceRoot
+            : (currentScope?.workspace_root ?? null);
+        const local = localPathVerdict(path, grants, workspaceRoot);
+        if (local.verdict === "already") {
+          return {
+            requested_path: path,
+            canonical_path: local.canonical,
+            allowed: true,
+            is_directory: false,
+            rule: "already_covered",
+            reason: null,
+          };
+        }
+        if (local.verdict === "blocked") {
+          return {
+            requested_path: path,
+            canonical_path: local.canonical,
+            allowed: false,
+            is_directory: false,
+            rule: "blocked",
+            reason: local.reason,
+          };
+        }
+        return {
+          requested_path: path,
+          canonical_path: null,
+          allowed: false,
+          is_directory: false,
+          rule: "blocked",
+          reason: "Host preflight failed",
+        };
       };
-    }
-    const record =
-      typeof result === "object" && result !== null
-        ? (result as Record<string, unknown>)
-        : null;
-    const payload =
-      record &&
-      "data" in record &&
-      record.data !== null &&
-      record.data !== undefined
-        ? record.data
-        : record;
-    if (
-      record?.ok !== false &&
-      payload &&
-      typeof payload === "object" &&
-      "allowed" in (payload as Record<string, unknown>) &&
-      "requested_path" in (payload as Record<string, unknown>)
-    ) {
-      return payload as PathPreflightResult;
-    }
-    return {
-      requested_path: path,
-      canonical_path: null,
-      allowed: false,
-      is_directory: false,
-      rule: "blocked",
-      reason: t("Host preflight failed"),
-    };
-  };
+      let result: unknown;
+      try {
+        const selectedProvider = provider?.trim();
+        result = await Promise.resolve(
+          onCommandRef.current({
+            method: "path_preflight_check",
+            thread_id: accessThreadId,
+            ...(accessThreadId !== null && selectedProvider
+              ? { provider: selectedProvider }
+              : {}),
+            path,
+          }),
+        );
+      } catch {
+        return localFailureResult();
+      }
+      const record =
+        typeof result === "object" && result !== null
+          ? (result as Record<string, unknown>)
+          : null;
+      const payload =
+        record &&
+        "data" in record &&
+        record.data !== null &&
+        record.data !== undefined
+          ? record.data
+          : record;
+      if (
+        record?.ok !== false &&
+        payload &&
+        typeof payload === "object" &&
+        "allowed" in (payload as Record<string, unknown>) &&
+        "requested_path" in (payload as Record<string, unknown>)
+      ) {
+        const preflight = payload as PathPreflightResult;
+        return accessThreadId === null
+          ? reconcilePreflightWithScope(
+              preflight,
+              path,
+              draftPathGrants,
+              draftWorkspaceRoot,
+            )
+          : preflight;
+      }
+      return localFailureResult();
+    },
+    [accessThreadId, draftPathGrants, draftWorkspaceRoot],
+  );
   const addPathGrant = async (
     path: string,
     accessMode: PathAccessMode,
@@ -1091,6 +1140,12 @@ export function ThreadWorkspace({
       }
       const canonical = result.canonical_path ?? null;
       if (canonical === null) {
+        return;
+      }
+      const hasExact = draftPathGrants.some(
+        (grant) => grant.canonical_path === canonical,
+      );
+      if (verdict.verdict === "already" && !hasExact && !result.is_directory) {
         return;
       }
       const now = Math.floor(Date.now() / 1000);
@@ -1110,9 +1165,6 @@ export function ThreadWorkspace({
                 }
               : grant,
           );
-        }
-        if (verdict.verdict === "already") {
-          return current;
         }
         return [
           ...current,

@@ -198,7 +198,7 @@ export type PathGrantSource = "pre_grant_panel" | "project_ref" | "user_template
  */
 export type PathPreflightResult = { requested_path: string, 
 /**
- * Canonical form the host resolved, absent when the path does not exist.
+ * Canonical form the host resolved: for a missing path, the nearest existing ancestor with the remaining components reattached; absent only when the path cannot be resolved (for example a dangling symlink).
  */
 canonical_path?: string | null, allowed: boolean, is_directory: boolean, 
 /**

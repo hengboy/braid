@@ -664,13 +664,88 @@ pub fn preflight_with_home(
     session_runtime_root: &Path,
     home: Option<&Path>,
 ) -> PathPreflightResult {
+    preflight_inner(
+        requested,
+        workspace_root,
+        scope,
+        config,
+        session_runtime_root,
+        "unknown",
+        home,
+    )
+}
+
+/// Same as [`preflight`], classifying against the given provider's runtime profile.
+pub fn preflight_for_provider(
+    requested: &str,
+    workspace_root: &Path,
+    scope: &SessionAccessScope,
+    config: &IsolationConfig,
+    session_runtime_root: &Path,
+    provider: &str,
+) -> PathPreflightResult {
+    let home = home_directory();
+    preflight_inner(
+        requested,
+        workspace_root,
+        scope,
+        config,
+        session_runtime_root,
+        provider,
+        home.as_deref(),
+    )
+}
+
+/// Same as [`preflight_for_provider`] with an explicit home, for deterministic tests.
+pub fn preflight_for_provider_with_home(
+    requested: &str,
+    workspace_root: &Path,
+    scope: &SessionAccessScope,
+    config: &IsolationConfig,
+    session_runtime_root: &Path,
+    provider: &str,
+    home: Option<&Path>,
+) -> PathPreflightResult {
+    preflight_inner(
+        requested,
+        workspace_root,
+        scope,
+        config,
+        session_runtime_root,
+        provider,
+        home,
+    )
+}
+
+/// Chooses the provider whose runtime profile classifies a path preflight: a non-empty requested
+/// provider wins over the thread's persisted provider so a switched composer posture is
+/// classified against the provider the next turn will run.
+pub fn effective_preflight_provider<'a>(
+    thread_provider: &'a str,
+    requested: Option<&'a str>,
+) -> &'a str {
+    requested
+        .map(str::trim)
+        .filter(|provider| !provider.is_empty())
+        .unwrap_or(thread_provider)
+}
+
+fn preflight_inner(
+    requested: &str,
+    workspace_root: &Path,
+    scope: &SessionAccessScope,
+    config: &IsolationConfig,
+    session_runtime_root: &Path,
+    provider: &str,
+    home: Option<&Path>,
+) -> PathPreflightResult {
     let policy = match home {
         Some(home) => build_session_policy_with_home(
             config,
             &scope.thread_id,
             workspace_root,
             session_runtime_root,
-            "unknown",
+            provider,
             scope,
             home,
         ),
@@ -679,7 +754,7 @@ pub fn preflight_with_home(
             &scope.thread_id,
             workspace_root,
             session_runtime_root,
-            "unknown",
+            provider,
             scope,
         ),
     };
@@ -698,7 +773,9 @@ pub fn preflight_with_home(
         }
         PathDecision::Deny { canonical, reason } => match reason {
             DenyReason::HardDeny(detail) => blocked(requested, canonical, Some(detail)),
-            DenyReason::Missing => blocked(requested, None, Some("path does not exist".to_owned())),
+            DenyReason::Missing => {
+                blocked(requested, None, Some("path cannot be resolved".to_owned()))
+            }
             DenyReason::OutsideScope => {
                 if let Some(grant_reason) = policy.grant_deny_reason(&expanded) {
                     return blocked(
@@ -708,7 +785,7 @@ pub fn preflight_with_home(
                     );
                 }
                 if !expanded.exists() {
-                    return blocked(requested, None, Some("path does not exist".to_owned()));
+                    return blocked(requested, canonical, Some("path does not exist".to_owned()));
                 }
                 match canonical {
                     Some(canonical) => PathPreflightResult {

@@ -626,9 +626,12 @@ export class RpcClient {
   preflightPath(
     threadId: string | null,
     path: string,
+    provider?: string | null,
   ): Promise<PathPreflightResult> {
+    const selectedProvider = provider?.trim();
     return this.request<PathPreflightResult>("path_preflight_check", {
       thread_id: threadId,
+      ...(selectedProvider ? { provider: selectedProvider } : {}),
       path,
     });
   }
