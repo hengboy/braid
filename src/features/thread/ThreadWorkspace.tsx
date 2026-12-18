@@ -225,6 +225,12 @@ export type ThreadWorkspaceProps = {
   hostName?: string;
   /** Connection state of the active host, shown as a read-only status dot. */
   hostStatus?: HostConnectionStatus;
+  /** First snapshot for the selected thread is still loading. */
+  stepsLoading?: boolean;
+  /** The selected thread projection may be stale after a sync failure. */
+  stepsStale?: boolean;
+  /** Re-subscribes the selected thread after a sync failure. */
+  onRetrySteps?: () => void;
   onSelectHost?: (hostId: string) => void;
   /** Desktop management path: the composer Host trigger opens the panel. */
   onToggleHosts?: () => void;
@@ -505,6 +511,9 @@ export function ThreadWorkspace({
   activeHostId,
   hostName,
   hostStatus,
+  stepsLoading,
+  stepsStale,
+  onRetrySteps,
   onSelectHost,
   onToggleHosts,
   hostsOpen,
@@ -1992,6 +2001,9 @@ export function ThreadWorkspace({
                 key={thread.thread_id}
                 hostName={contextHostName}
                 hostStatus={hostStatus}
+                stepsLoading={stepsLoading}
+                stepsStale={stepsStale}
+                onRetrySteps={onRetrySteps}
                 workspace={hiddenSpace ? null : workspace}
                 changes={sessionChanges}
                 onOpenChanges={openChangesFromPanel}

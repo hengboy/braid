@@ -123,6 +123,7 @@ export const zhThreadTimeline: Record<string, string> = {
   "Read-only run: this provider does not stream child events, so only the launch record and final result are available.":
     "只读运行：此提供方不流式传输子级事件，因此仅可查看启动记录和最终结果。",
   "Reading commits…": "正在读取提交…",
+  "Reading steps…": "正在读取步骤清单…",
   "Reason: {reason}": "原因：{reason}",
   Reconnecting: "重新连接中",
   "Rename thread": "重命名会话",
@@ -153,6 +154,7 @@ export const zhThreadTimeline: Record<string, string> = {
     "请在主机上登录 {provider}，然后重试消息。",
   "Steer subagent": "引导子代理",
   Steps: "步骤",
+  "Steps may be out of date.": "步骤状态可能不是最新",
   "Stop subagent": "停止子代理",
   "Stop {title}": "停止 {title}",
   "Stop {title} — stops only this background task; the turn and other work keep running.":
