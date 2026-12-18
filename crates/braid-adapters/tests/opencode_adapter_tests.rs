@@ -2239,6 +2239,44 @@ async fn usage_updated_before_completion_is_reflected_in_turn_usage() {
 }
 
 #[tokio::test]
+async fn step_ended_usage_is_summed_without_waiting_for_usage_updated() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    // The completion frame carries no usage and the ephemeral session.usage.updated broadcast is
+    // absent (or may arrive after completion); durable step.ended frames must supply the turn total.
+    let server = start_mock(
+        "secret",
+        vec![
+            json!({"type":"session.step.ended","data":{"sessionID":"session-2","assistantMessageID":"other","cost":99.0,"tokens":{"input":999,"output":999,"reasoning":0,"cache":{"read":0,"write":0}}}}).to_string(),
+            json!({"type":"session.step.ended","data":{"sessionID":"session-1","assistantMessageID":"msg-1","cost":0.25,"tokens":{"input":10,"output":20,"reasoning":3,"cache":{"read":0,"write":0}}}}).to_string(),
+            json!({"type":"session.step.ended","data":{"sessionID":"session-1","assistantMessageID":"msg-2","cost":0.5,"tokens":{"input":5,"output":30,"reasoning":0,"cache":{"read":0,"write":0}}}}).to_string(),
+            json!({"type":"session.execution.succeeded","data":{"sessionID":"session-1"}}).to_string(),
+        ],
+        "recovered final",
+    )
+    .await;
+    let adapter = OpenCodeAdapter::new()
+        .with_server_url(server.url.clone())
+        .with_password("secret".to_owned());
+    let (tx, mut rx) = mpsc::channel(64);
+    adapter
+        .start_turn(ctx(dir.path(), None), tx)
+        .await
+        .expect("start step usage turn");
+    let events = collect_to_completion(&mut rx).await;
+    assert!(
+        events.iter().any(|event| matches!(
+            event,
+            NormalizedAgentEvent::TurnCompleted { usage: Some(usage) }
+                if usage.input_tokens == 15
+                    && usage.output_tokens == 50
+                    && usage.total_tokens == 65
+                    && usage.cost_usd == Some(0.75)
+        )),
+        "TurnCompleted should sum durable step.ended usage for its own session: {events:?}"
+    );
+}
+
+#[tokio::test]
 async fn cumulative_session_usage_is_reported_as_a_per_turn_delta() {
     let dir = tempfile::tempdir().expect("tempdir");
     let server = start_mock(

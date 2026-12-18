@@ -41,9 +41,18 @@ export interface ReasoningDeltaEvent {
   segment_id?: string;
 }
 
+/** Token and cost accounting for a completed SDK turn. */
+export interface TurnUsage {
+  input_tokens: number;
+  output_tokens: number;
+  total_tokens: number;
+  cost_usd: number | null;
+}
+
 export interface TurnCompletedEvent {
   type: "turn.completed";
   turn_id: string;
+  usage?: TurnUsage;
 }
 
 export interface TurnFailedEvent {

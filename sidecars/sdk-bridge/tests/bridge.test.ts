@@ -1478,3 +1478,38 @@ test("post-terminal task notifications still publish without a second turn termi
   );
   expect(stops).toEqual(["task-cli-1"]);
 });
+
+test("completed result forwards SDK token usage", async () => {
+  const queryFn: SessionManagerOptions["queryFn"] = () =>
+    (async function* () {
+      yield textDelta("done");
+      yield {
+        type: "result",
+        subtype: "success",
+        result: "done",
+        total_cost_usd: 0.02,
+        usage: { input_tokens: 11, output_tokens: 7 },
+      };
+    })();
+  const manager = new SessionManager({
+    claudePath: HOST_CLI,
+    createMcpServer: () => ({ marker: "injected-mcp" }),
+    queryFn,
+  });
+  const events = await withTimeout(
+    runTurn(manager, paramsFor("turn-usage", "/a")),
+    2000,
+    "usage turn",
+  );
+  const completed = events.find((event) => event.type === "turn.completed");
+  expect(completed).toEqual({
+    type: "turn.completed",
+    turn_id: "turn-usage",
+    usage: {
+      input_tokens: 11,
+      output_tokens: 7,
+      total_tokens: 18,
+      cost_usd: 0.02,
+    },
+  });
+});

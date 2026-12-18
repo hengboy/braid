@@ -190,7 +190,6 @@ export const MessageBubble = memo(function MessageBubble({
     isAssistant && streaming && startedAt != null && firstTokenAt == null;
   const tps = computeTps({
     started_at: startedAt,
-    first_token_at: firstTokenAt,
     finished_at: finishedAt,
     output_tokens: outputTokens,
   });

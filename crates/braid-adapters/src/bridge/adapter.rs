@@ -24,7 +24,7 @@ use braid_core::ports::{
 use braid_protocol::domain::{
     ApprovalDecision, ApprovalKind, ApprovalOutcome, ApprovalRequest, BackgroundTaskStatus,
     BackgroundTaskSummary, PermissionMode, SubagentCapabilities, SubagentItemKind, SubagentStatus,
-    ToolCallMetadata, ToolCallStatus,
+    ToolCallMetadata, ToolCallStatus, TurnUsage,
 };
 use braid_protocol::host::{
     ModelDescriptor, ProviderCapabilities, ProviderHealth, ProviderHealthStatus,
@@ -681,7 +681,9 @@ async fn dispatch(turns: &TurnSenders, frame: &Value) {
                 .unwrap_or(false),
             reason: string_field(&params, frame, "reason").map(str::to_owned),
         },
-        "turn.completed" => NormalizedAgentEvent::TurnCompleted { usage: None },
+        "turn.completed" => NormalizedAgentEvent::TurnCompleted {
+            usage: usage(params.get("usage").or_else(|| frame.get("usage"))),
+        },
         "turn.failed" => NormalizedAgentEvent::TurnFailed {
             error_code: string_field(&params, frame, "error_code")
                 .or_else(|| string_field(&params, frame, "code"))
@@ -758,6 +760,24 @@ fn string_field<'a>(params: &'a Value, frame: &'a Value, key: &str) -> Option<&'
         .get(key)
         .and_then(Value::as_str)
         .or_else(|| frame.get(key).and_then(Value::as_str))
+}
+
+/// Maps the sidecar's `usage` payload into the shared token accounting shape.
+fn usage(value: Option<&Value>) -> Option<TurnUsage> {
+    let value = value?;
+    let input = value.get("input_tokens").and_then(Value::as_u64)?;
+    let output = value.get("output_tokens").and_then(Value::as_u64)?;
+    let total = value
+        .get("total_tokens")
+        .and_then(Value::as_u64)
+        .filter(|total| *total > 0)
+        .unwrap_or_else(|| input.saturating_add(output));
+    Some(TurnUsage {
+        input_tokens: input,
+        output_tokens: output,
+        total_tokens: total,
+        cost_usd: value.get("cost_usd").and_then(Value::as_f64),
+    })
 }
 
 /// Maps the sidecar's terminal tool status string into the shared status vocabulary.

@@ -24,6 +24,7 @@ export type {
   TurnCancelParams,
   TurnEvent,
   TurnParams,
+  TurnUsage,
 } from "./protocol";
 export type {
   CanUseToolFn,
