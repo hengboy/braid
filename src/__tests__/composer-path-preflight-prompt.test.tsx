@@ -391,7 +391,7 @@ describe("composer path preflight prompt", () => {
     ).not.toBeInTheDocument();
   });
 
-  it("does not preflight incomplete slash shortcuts", async () => {
+  it("does not preflight incomplete @ extension shortcuts", async () => {
     const user = userEvent.setup();
     const preflight = vi.fn(async (path: string) => grantableResult(path));
     render(
@@ -406,7 +406,7 @@ describe("composer path preflight prompt", () => {
     );
     await user.type(
       screen.getByRole("textbox", { name: "Message" }),
-      "try /skill: /skill /command: /command now",
+      "try @skill: @skill @command: @command now",
     );
     await act(async () => {
       await new Promise((resolve) => setTimeout(resolve, 320));
@@ -443,7 +443,7 @@ describe("composer path preflight prompt", () => {
     ).toBeInTheDocument();
   });
 
-  it("does not preflight the slash filter query while the extension menu is open", async () => {
+  it("does not preflight the @ filter query while the extension menu is open", async () => {
     const user = userEvent.setup();
     const preflight = vi.fn(async (path: string) => grantableResult(path));
     const onLoadAgentExtensions = vi.fn(async () => extensionList);
@@ -458,7 +458,7 @@ describe("composer path preflight prompt", () => {
         onPreflightPath={preflight}
       />,
     );
-    await user.type(screen.getByRole("textbox", { name: "Message" }), "/sk");
+    await user.type(screen.getByRole("textbox", { name: "Message" }), "@sk");
     expect(
       await screen.findByRole("listbox", { name: "Skills and commands" }),
     ).toBeInTheDocument();
@@ -474,7 +474,7 @@ describe("composer path preflight prompt", () => {
     ).not.toBeInTheDocument();
   });
 
-  it("does not preflight the rest of a path when the caret sits inside the slash token", async () => {
+  it("does not preflight the rest of a path when the caret sits inside the @ token", async () => {
     const user = userEvent.setup();
     const preflight = vi.fn(async (path: string) => grantableResult(path));
     const onLoadAgentExtensions = vi.fn(async () => extensionList);
@@ -490,7 +490,7 @@ describe("composer path preflight prompt", () => {
       />,
     );
     const input = screen.getByRole("textbox", { name: "Message" });
-    await user.type(input, "/tmp/foo");
+    await user.type(input, "@/tmp/foo");
     await user.keyboard("{ArrowLeft}{ArrowLeft}{ArrowLeft}{ArrowLeft}");
     expect(
       await screen.findByRole("listbox", { name: "Skills and commands" }),

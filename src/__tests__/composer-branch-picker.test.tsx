@@ -132,7 +132,7 @@ describe("draft branch picker", () => {
 
     await startWorktree(user, "feature/new");
     const composer = screen.getByPlaceholderText(
-      "Ask anything, @ to mention, / for actions",
+      "Ask anything, @ for skills and commands",
     );
     await user.type(composer, "start from the feature branch");
     await user.click(
@@ -173,7 +173,7 @@ describe("draft branch picker", () => {
     expect(screen.getByRole("button", { name: "Send" })).toBeInTheDocument();
 
     const composer = screen.getByPlaceholderText(
-      "Ask anything, @ to mention, / for actions",
+      "Ask anything, @ for skills and commands",
     );
     await user.type(composer, "plain draft");
     fireEvent.keyDown(composer, { key: "Enter" });

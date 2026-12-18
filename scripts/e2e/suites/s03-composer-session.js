@@ -1,7 +1,7 @@
 // S03 — Composer and session.
 //
 // The composer cascade, the local branch picker, draft input behaviour (newline
-// continuation, reload recovery, slash pills, attachments) and the Local
+// continuation, reload recovery, @ pills, attachments) and the Local
 // Permissions popover. The cascade and branch assertions are ported from the
 // proven pure-browser profile; the permission popover is driven through its
 // current dialog contract (`button[aria-pressed]` rows) because the shared
@@ -34,7 +34,7 @@ import { defineCase, defineSuite } from "../suite-context.js";
 
 const LONG_MODEL =
   "GPT-6 Codex Max Preview (2026-11-15, long-context agentic reasoning build)";
-const SKILL_TOKEN = "/skill:e2e-skill";
+const SKILL_TOKEN = "@skill:e2e-skill";
 const PNG_PIXEL = Buffer.from(
   "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8BQDwAEhQGAhKmMIQAAAABJRU5ErkJggg==",
   "base64",
@@ -63,7 +63,7 @@ async function composerText(locator) {
   });
 }
 
-/** Writes a project-scoped Codex skill the slash menu can list. */
+/** Writes a project-scoped Codex skill the @ menu can list. */
 function writeSkillProject(projectsRoot) {
   const root = path.join(projectsRoot, "skill-project");
   const skillDir = path.join(root, ".agents", "skills", "e2e-skill");
@@ -73,7 +73,7 @@ function writeSkillProject(projectsRoot) {
     [
       "---",
       "name: e2e-skill",
-      "description: Deterministic slash-menu skill for the browser E2E suites",
+      "description: Deterministic @-menu skill for the browser E2E suites",
       "---",
       "",
       "Skill body used by the S03 composer case.",
@@ -456,7 +456,7 @@ export default defineSuite({
     defineCase({
       id: "S03-C03",
       title:
-        "Composer newline continuation, draft recovery, slash pills and attachments",
+        "Composer newline continuation, draft recovery, @ pills and attachments",
       tags: ["composer", "attachments"],
       async run(ctx) {
         const page = await ensureBaseline(ctx);
@@ -551,7 +551,7 @@ export default defineSuite({
 
         await ctx.step(
           "S03-C03-S03",
-          "A slash command becomes one atomic composer pill",
+          "An @ shortcut becomes one atomic composer pill",
           async ({ check }) => {
             await selectCodexModel(page);
             await page.keyboard.press("Escape");
@@ -561,7 +561,7 @@ export default defineSuite({
               .catch(() => undefined);
             await textbox.fill("");
             await textbox.click();
-            await page.keyboard.type("/");
+            await page.keyboard.type("@");
             const menu = page.getByRole("listbox", {
               name: "Skills and commands",
             });
@@ -578,11 +578,11 @@ export default defineSuite({
             await pill.waitFor({ state: "visible", timeout: DEFAULT_TIMEOUT });
             check(
               (await pill.getAttribute("data-extension-kind")) === "skill",
-              "The slash pill lost its extension kind.",
+              "The @ pill lost its extension kind.",
             );
             check(
               (await pill.getAttribute("data-token")) === SKILL_TOKEN,
-              "The slash pill does not serialize the skill token.",
+              "The @ pill does not serialize the skill token.",
             );
           },
         );

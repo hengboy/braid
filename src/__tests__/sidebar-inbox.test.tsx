@@ -2940,7 +2940,7 @@ describe("project groups, sections and row interactions", () => {
     expect(within(root).getAllByText("one").length).toBeGreaterThan(0);
     expect(
       await screen.findByPlaceholderText(
-        "Ask anything, @ to mention, / for actions",
+        "Ask anything, @ for skills and commands",
       ),
     ).toBeInTheDocument();
 

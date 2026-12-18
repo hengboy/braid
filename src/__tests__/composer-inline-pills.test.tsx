@@ -54,7 +54,7 @@ function Harness({
 
   const insertToken = () => {
     const offset = insertAt ?? caretRef.current;
-    const token = "/command:review ";
+    const token = "@command:review ";
     const next = `${value.slice(0, offset)}${token}${value.slice(offset)}`;
     nonceRef.current += 1;
     caretRef.current = offset + token.length;
@@ -70,7 +70,7 @@ function Harness({
         tokens={[review]}
         revision={revision}
         caret={caret}
-        placeholder="Ask anything, @ to mention, / for actions"
+        placeholder="Ask anything, @ for skills and commands"
         onChange={handleChange}
         onCaretChange={handleCaretChange}
         onKeyDown={onKeyDown}
@@ -107,11 +107,11 @@ describe("ComposerInput inline pills", () => {
 
     const pill = pills[0] as HTMLElement;
     expect(pill).toHaveAttribute("data-extension-kind", "command");
-    expect(pill).toHaveAttribute("data-token", "/command:review");
+    expect(pill).toHaveAttribute("data-token", "@command:review");
     expect(pill.querySelector("svg")).not.toBeNull();
     expect(within(pill).getByText("review")).toBeInTheDocument();
-    expect(field.textContent).not.toContain("/command:review");
-    expect(currentValue()).toContain("/command:review");
+    expect(field.textContent).not.toContain("@command:review");
+    expect(currentValue()).toContain("@command:review");
   });
 
   it("appends typed text after a programmatic pill", async () => {
@@ -123,7 +123,7 @@ describe("ComposerInput inline pills", () => {
     await user.click(screen.getByRole("button", { name: "insert token" }));
     await user.keyboard("please");
 
-    expect(currentValue()).toContain("/command:review please");
+    expect(currentValue()).toContain("@command:review please");
     expect(container.querySelectorAll("[data-extension-kind]")).toHaveLength(1);
   });
 
@@ -132,11 +132,11 @@ describe("ComposerInput inline pills", () => {
     const { container } = render(<Harness initial="" insertAt={0} />);
 
     await user.click(screen.getByRole("button", { name: "insert token" }));
-    expect(currentValue()).toBe("/command:review ");
+    expect(currentValue()).toBe("@command:review ");
     expect(container.querySelector("[data-extension-kind]")).not.toBeNull();
 
     await user.keyboard("{Backspace}");
-    expect(currentValue()).toBe("/command:review");
+    expect(currentValue()).toBe("@command:review");
     expect(container.querySelector("[data-extension-kind]")).not.toBeNull();
 
     await user.keyboard("{Backspace}");
@@ -147,7 +147,7 @@ describe("ComposerInput inline pills", () => {
   it("removes a pill atomically with Delete before it", async () => {
     const user = userEvent.setup();
     const { container } = render(
-      <Harness initial="/command:review" initialCaret={0} />,
+      <Harness initial="@command:review" initialCaret={0} />,
     );
 
     expect(container.querySelector("[data-extension-kind]")).not.toBeNull();
@@ -269,7 +269,7 @@ describe("ComposerInput inline pills", () => {
         tokens={[review]}
         revision={0}
         caret={null}
-        placeholder="Ask anything, @ to mention, / for actions"
+        placeholder="Ask anything, @ for skills and commands"
         disabled
         onChange={onChange}
         onCaretChange={vi.fn()}

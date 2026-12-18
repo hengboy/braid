@@ -10,7 +10,7 @@ import {
   thread,
 } from "./support/app-flow-harness";
 
-const ASK_PLACEHOLDER = "Ask anything, @ to mention, / for actions";
+const ASK_PLACEHOLDER = "Ask anything, @ for skills and commands";
 
 /** The composer's Project control, which names the draft's target. */
 function draftProjectText(): string {

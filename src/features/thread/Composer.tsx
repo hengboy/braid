@@ -69,7 +69,7 @@ import {
   extensionToken,
   filterAgentExtensions,
   insertExtensionToken,
-  matchSlashTrigger,
+  matchExtensionTrigger,
   removeExtensionTokens,
 } from "./agentExtensions";
 import {
@@ -239,7 +239,7 @@ export type ComposerProps = {
   onRefreshProviders?: () => void;
   /**
    * Lists the skills and commands the selected agent loads for this thread's
-   * project. Absent, or a capability bit of false, keeps the slash menu hidden.
+   * project. Absent, or a capability bit of false, keeps the `@` menu hidden.
    */
   onLoadAgentExtensions?: (providerId: string) => Promise<AgentExtensionList>;
   /** Omits the top host, project and branch strip in a thread detail view. */
@@ -857,7 +857,7 @@ export function Composer({
   }, [hideContextBar, hostsOpen, onCloseHosts]);
 
   const capabilities = providerCapabilities(descriptor, providerId);
-  // The slash menu needs both a host that lists extensions and the provider
+  // The `@` menu needs both a host that lists extensions and the provider
   // capability bit, so an older peer never issues the request.
   const extensionsSupported =
     Boolean(onLoadAgentExtensions) &&
@@ -884,10 +884,10 @@ export function Composer({
     ];
     let scanText = text;
     if (extensionOpen && extensionsSupported) {
-      const trigger = matchSlashTrigger(text, caret);
+      const trigger = matchExtensionTrigger(text, caret);
       if (trigger) {
-        // Mask the whole whitespace-delimited token: a caret inside `/tmp/foo`
-        // matches only `/tmp`, and leaving `/foo` behind would preflight a
+        // Mask the whole whitespace-delimited token: a caret inside `@/tmp/foo`
+        // matches only `@/tmp`, and leaving `/foo` behind would preflight a
         // bogus root path. Later whitespace-separated paths stay untouched.
         let end = trigger.start + 1 + trigger.query.length;
         while (end < text.length && !/\s/u.test(text[end] ?? "")) {
@@ -1273,14 +1273,14 @@ export function Composer({
     defaultReasoningEffort,
   ]);
 
-  // A slash token at the caret opens the menu and asks the host once per
+  // An `@` token at the caret opens the menu and asks the host once per
   // provider; later opens reuse the loaded list.
   useEffect(() => {
     if (!extensionsSupported || readOnly) {
       setExtensionOpen(false);
       return;
     }
-    const trigger = matchSlashTrigger(text, caret);
+    const trigger = matchExtensionTrigger(text, caret);
     if (!trigger) {
       setExtensionOpen(false);
       return;
@@ -1596,9 +1596,9 @@ export function Composer({
     }));
   };
 
-  /** Replaces the typed `/query` with the visible token at that position. */
+  /** Replaces the typed `@query` with the visible token at that position. */
   const chooseExtension = (entry: AgentExtensionEntry) => {
-    const trigger = matchSlashTrigger(text, caret);
+    const trigger = matchExtensionTrigger(text, caret);
     if (trigger) {
       const next = insertExtensionToken(text, trigger, entry);
       rewrite(next.text, next.caret);
@@ -2786,7 +2786,7 @@ export function Composer({
                         />
                       )}
                       <span className="shrink-0 font-mono text-xs">
-                        <span className="text-muted-foreground">{`/${entry.kind}:`}</span>
+                        <span className="text-muted-foreground">{`@${entry.kind}:`}</span>
                         <span className="font-semibold text-foreground">
                           {entry.name}
                         </span>
@@ -2824,7 +2824,7 @@ export function Composer({
               tokens={selectedExtensions}
               revision={sync.revision}
               caret={sync.caret}
-              placeholder={t("Ask anything, @ to mention, / for actions")}
+              placeholder={t("Ask anything, @ for skills and commands")}
               disabled={readOnly}
               focusOnMount={focusOnMount}
               onChange={(next, nextCaret) => {
