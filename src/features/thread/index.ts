@@ -1,4 +1,12 @@
 export {
+  shortenHome,
+  verdictFromPreflight,
+} from "./authorized-paths";
+export {
+  AuthorizedPathsModal,
+  type AuthorizedPathsModalProps,
+} from "./authorized-paths-modal";
+export {
   type ResolvedComposerDefaults,
   resolveComposerDefaults,
 } from "./composerDefaults";
@@ -13,6 +21,11 @@ export {
   type SupportedPermissionMode,
   supportedPermissionModes,
 } from "./permissionModes";
+export {
+  normalizeSessionCapabilities,
+  SESSION_CAPABILITIES,
+  toggleSessionCapability,
+} from "./sessionCapabilities";
 export {
   formatRelativeActivity,
   type NewThreadWorkspaceMode,

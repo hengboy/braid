@@ -230,6 +230,7 @@ impl Runtime {
             checkpoint_max_untracked: config.checkpoint_max_untracked,
             lightweight_generation_timeout: config.lightweight_generation_timeout,
             isolation: config.isolation.clone(),
+            host_id: config.host_id.clone(),
             resume_semaphore: Arc::new(tokio::sync::Semaphore::new(
                 config.resume_max_concurrency.max(1),
             )),
@@ -953,6 +954,8 @@ pub(super) struct Outcome {
     events: Vec<(&'static str, ServerEvent)>,
     /// Workspace-scoped frames to publish once the transaction commits.
     notices: Vec<WorkspaceNotice>,
+    /// Host-scoped frames to publish once the transaction commits.
+    host_events: Vec<ServerEvent>,
     data: Value,
     actions: Vec<Action>,
     status: CommandStatus,
@@ -977,6 +980,7 @@ impl Outcome {
             thread_id: thread_id.into(),
             events: Vec::new(),
             notices: Vec::new(),
+            host_events: Vec::new(),
             data: Value::Null,
             actions: Vec::new(),
             status: CommandStatus::Accepted,
@@ -991,6 +995,7 @@ impl Outcome {
             thread_id: thread_id.into(),
             events: Vec::new(),
             notices: Vec::new(),
+            host_events: Vec::new(),
             data: json!({}),
             actions: Vec::new(),
             status: CommandStatus::Rejected,
@@ -1095,6 +1100,8 @@ struct Actor {
     lightweight_generation_timeout: Duration,
     /// Per-host isolation posture used by preflight and grant validation.
     isolation: IsolationConfig,
+    /// Stable host identity addressed by host-scoped events.
+    host_id: Option<String>,
     /// Bounds how many startup-resumed dispatches reach their provider at once.
     resume_semaphore: Arc<tokio::sync::Semaphore>,
     /// Largest number of interrupted turns one startup pass resumes.
@@ -1656,6 +1663,8 @@ impl Actor {
         }
         let notices = std::mem::take(&mut outcome.notices);
         self.publish_notices(notices).await;
+        let host_events = std::mem::take(&mut outcome.host_events);
+        self.publish_host_events(host_events);
         let actions = std::mem::take(&mut outcome.actions);
         self.execute(actions).await;
         Ok(CommandResponse {
@@ -1905,6 +1914,24 @@ impl Actor {
                     .await?
             }
             Command::QuickGrantPresetsList { .. } => self.plan_quick_grant_presets_list().await?,
+            Command::HostAccessScopeDefaultsGet => {
+                self.plan_host_access_scope_defaults_get(&mut transaction)
+                    .await?
+            }
+            Command::HostAccessScopeDefaultsUpdate {
+                grants,
+                capabilities,
+                expected_revision,
+            } => {
+                self.plan_host_access_scope_defaults_update(
+                    &mut transaction,
+                    grants,
+                    capabilities,
+                    expected_revision,
+                    now,
+                )
+                .await?
+            }
             // These commands are answered by an earlier branch or by the transport that owns the
             // connection.
             Command::SessionHello(_)
@@ -2012,6 +2039,8 @@ impl Actor {
         }
         let notices = std::mem::take(&mut outcome.notices);
         self.publish_notices(notices).await;
+        let host_events = std::mem::take(&mut outcome.host_events);
+        self.publish_host_events(host_events);
         let mut actions = std::mem::take(&mut outcome.actions);
         if outcome.status == CommandStatus::Accepted {
             if let Some((provider, session_id)) = prepared_thread_close {
@@ -2374,6 +2403,19 @@ impl Actor {
             }
             self.bus
                 .publish_workspace_event(&notice.workspace_id, &thread_ids, notice.event);
+        }
+    }
+
+    /// Publish committed host-scoped frames on the host stream after the transaction committed.
+    fn publish_host_events(&self, events: Vec<ServerEvent>) {
+        let host_id = self.host_id.as_deref().unwrap_or("local");
+        let stream_id = format!("host:{host_id}");
+        for event in events {
+            self.bus.broadcast(EventEnvelope {
+                seq: 0,
+                stream_id: stream_id.clone(),
+                event,
+            });
         }
     }
 

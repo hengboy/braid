@@ -555,6 +555,22 @@ impl Actor {
 
         let thread = created_thread(&plan, &workspace_id, now);
         insert_thread(transaction, &thread).await?;
+        if let Some(workspace) = load_workspace(transaction, &workspace_id).await? {
+            let session_runtime_root = self
+                .storage
+                .data_dir()
+                .join(crate::isolation::SESSION_RUNTIME_DIR);
+            crate::isolation::seed_session_defaults(
+                transaction,
+                &thread.thread_id,
+                &workspace_id,
+                Path::new(&workspace.worktree_path),
+                &session_runtime_root,
+                &self.isolation,
+                now,
+            )
+            .await?;
+        }
         let data = serde_json::to_value(&thread)?;
         let mut outcome = Outcome::accepted(thread.thread_id.clone());
         outcome.events.push((
@@ -1511,5 +1527,70 @@ impl Actor {
         let mut outcome = Outcome::accepted(String::new());
         outcome.data = serde_json::to_value(&presets)?;
         Ok(outcome)
+    }
+
+    pub(super) async fn plan_host_access_scope_defaults_get(
+        &self,
+        transaction: &mut Transaction<'_, Sqlite>,
+    ) -> Result<Outcome, CoreError> {
+        let mut defaults = crate::isolation::load_host_access_scope_defaults(transaction).await?;
+        defaults.locked = self.isolation.access_scope_defaults_locked;
+        let mut outcome = Outcome::accepted(String::new());
+        outcome.data = serde_json::to_value(&defaults)?;
+        Ok(outcome)
+    }
+
+    pub(super) async fn plan_host_access_scope_defaults_update(
+        &self,
+        transaction: &mut Transaction<'_, Sqlite>,
+        grants: Vec<braid_protocol::domain::AccessScopeDefaultGrant>,
+        capabilities: Vec<SessionCapability>,
+        expected_revision: u64,
+        now: i64,
+    ) -> Result<Outcome, CoreError> {
+        let session_runtime_root = self
+            .storage
+            .data_dir()
+            .join(crate::isolation::SESSION_RUNTIME_DIR);
+        match crate::isolation::replace_host_access_scope_defaults(
+            transaction,
+            &self.isolation,
+            &session_runtime_root,
+            grants,
+            capabilities,
+            expected_revision,
+            now,
+        )
+        .await
+        {
+            Ok(defaults) => {
+                let mut outcome = Outcome::accepted(String::new());
+                outcome
+                    .host_events
+                    .push(ServerEvent::HostAccessScopeDefaultsUpdated {
+                        defaults: defaults.clone(),
+                    });
+                outcome.data = serde_json::to_value(&defaults)?;
+                Ok(outcome)
+            }
+            Err(crate::isolation::HostAccessScopeDefaultsError::Locked) => {
+                Ok(Outcome::rejected_with(
+                    "",
+                    ErrorCode::Forbidden,
+                    "host access scope defaults are locked",
+                ))
+            }
+            Err(crate::isolation::HostAccessScopeDefaultsError::Conflict { current }) => {
+                Ok(Outcome::rejected_with(
+                    "",
+                    ErrorCode::Conflict,
+                    format!("host access scope defaults conflict: current revision {current}"),
+                ))
+            }
+            Err(crate::isolation::HostAccessScopeDefaultsError::Invalid(message)) => Ok(
+                Outcome::rejected_with("", ErrorCode::ValidationFailed, message),
+            ),
+            Err(crate::isolation::HostAccessScopeDefaultsError::Core(error)) => Err(error),
+        }
     }
 }

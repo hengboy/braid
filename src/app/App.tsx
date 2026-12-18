@@ -30,10 +30,12 @@ import type {
   FileSearchResponse,
   FsListResponse,
   HealthResponse,
+  HostAccessScopeDefaults,
   InitProjectRequest,
   PaginatedDiffResponse,
   PairRequest,
   PairResponse,
+  PathPreflightResult,
   Project,
   ProjectBranchesResponse,
   ProjectDefaultsResponse,
@@ -84,6 +86,8 @@ import { HostHeader } from "../features/host-status/HostHeader";
 import { SidebarUpdateCenter } from "../features/host-status/SidebarUpdateCenter";
 import { useUpdateCenter } from "../features/host-status/useUpdateCenter";
 import {
+  type HostAccessDefaultsUpdateInput,
+  type HostAccessDefaultsUpdateResult,
   type HostConnectionStatus,
   type HostSwitcherHost,
   type RemoteHostDialogMode,
@@ -114,7 +118,7 @@ import { useThreadCompletion } from "../features/thread/thread-completion";
 import { groupThreadsByProject } from "../features/thread/thread-sections";
 import { turnErrorReason } from "../features/thread/turn-error";
 import { IssuesPanel, PullRequestsPanel, UsagePanel } from "../features/tools";
-import { describeError } from "../lib/errors";
+import { describeError, failureOf } from "../lib/errors";
 import {
   I18nProvider,
   type Language,
@@ -125,7 +129,9 @@ import { useTheme } from "../lib/theme";
 import type { ApprovalOpenTarget, TrayAction } from "../platform";
 import { getPlatform, platformMode } from "../platform";
 import {
+  classifyHostAccessDefaultsError,
   extractAccessScopeResult,
+  extractHostAccessScopeDefaultsResult,
   extractQuickPresetsResult,
   nextCommandId,
 } from "./command-results";
@@ -510,6 +516,12 @@ const EMPTY_QUEUED_TURNS: Record<string, Turn[]> = {};
 const EMPTY_APPROVALS_BY_THREAD: Record<string, Approval[]> = {};
 const EMPTY_ATTACHMENTS_BY_THREAD: Record<string, AttachmentInfo[]> = {};
 const EMPTY_ACCESS_SCOPE_BY_THREAD: Record<string, SessionAccessScope> = {};
+const EMPTY_HOST_ACCESS_DEFAULTS: HostAccessScopeDefaults = {
+  grants: [],
+  capabilities: [],
+  revision: 0,
+  locked: false,
+};
 const EMPTY_QUICK_PRESETS: QuickPresetDir[] = [];
 const EMPTY_ACTIVITIES_BY_THREAD: Record<string, Activity[]> = {};
 const EMPTY_SUBAGENTS_BY_THREAD: Record<string, SubagentSummary[]> = {};
@@ -662,6 +674,12 @@ function AppContent({
   const quickPresets = useBraidSlice(
     store,
     (state) => state.hosts[hostId]?.quickPresets ?? EMPTY_QUICK_PRESETS,
+  );
+  const hostAccessDefaults = useBraidSlice(
+    store,
+    (state) =>
+      state.hosts[hostId]?.hostAccessScopeDefaults ??
+      EMPTY_HOST_ACCESS_DEFAULTS,
   );
   const activitiesByThread = useBraidSlice(
     store,
@@ -1169,6 +1187,29 @@ function AppContent({
       cancelled = true;
     };
   }, [client, hostId, selectedThreadId]);
+  useEffect(() => {
+    let cancelled = false;
+    const loadDefaults = async () => {
+      try {
+        const result = await client.submit({
+          method: "host_access_scope_defaults_get",
+          command_id: nextCommandId(),
+        });
+        const defaults = extractHostAccessScopeDefaultsResult(result);
+        if (!cancelled && defaults) {
+          client.store.setHostAccessDefaults(hostId, defaults);
+        }
+      } catch {
+        // A host without defaults support keeps the empty defaults.
+      }
+    };
+    void loadDefaults();
+    return () => {
+      cancelled = true;
+    };
+    // The descriptor appears once the host connection is ready and changes on
+    // reconnect; retry the read then instead of keeping a cold-start failure.
+  }, [client, hostId, descriptor]);
   const turns = selectedThreadId
     ? (turnsByThread[selectedThreadId] ?? EMPTY_TURNS)
     : EMPTY_TURNS;
@@ -1533,6 +1574,110 @@ function AppContent({
     } catch {
       return null;
     }
+  };
+
+  const refreshHostAccessDefaults = async (): Promise<
+    HostAccessScopeDefaults | undefined
+  > => {
+    try {
+      const latestResult = await client.submit({
+        method: "host_access_scope_defaults_get",
+        command_id: nextCommandId(),
+      });
+      const latest = extractHostAccessScopeDefaultsResult(latestResult);
+      if (latest) {
+        store.setHostAccessDefaults(hostId, latest);
+        return latest;
+      }
+    } catch {
+      // Keep the last defaults already in the store.
+    }
+    return undefined;
+  };
+
+  const updateHostAccessDefaults = async (
+    input: HostAccessDefaultsUpdateInput,
+  ): Promise<HostAccessDefaultsUpdateResult> => {
+    try {
+      const result = await client.submit({
+        method: "host_access_scope_defaults_update",
+        grants: input.grants,
+        capabilities: input.capabilities,
+        expected_revision: input.expectedRevision,
+        command_id: nextCommandId(),
+      });
+      const failure = failureOf(result, t);
+      const updated = extractHostAccessScopeDefaultsResult(result);
+      if (!failure && updated) {
+        store.setHostAccessDefaults(hostId, updated);
+        return { ok: true, defaults: updated };
+      }
+      const errorRecord = asRecord(result);
+      const message =
+        failure ??
+        describeError(errorRecord?.error ?? result, t("Save failed"));
+      const { conflict, forbidden } = classifyHostAccessDefaultsError(
+        errorRecord?.error ?? result,
+        message,
+      );
+      const latest = await refreshHostAccessDefaults();
+      return {
+        ok: false,
+        error: message,
+        conflict,
+        forbidden,
+        latest,
+      };
+    } catch (error) {
+      const message = describeError(error, t("Save failed"));
+      const { conflict, forbidden } = classifyHostAccessDefaultsError(
+        error,
+        message,
+      );
+      const latest = await refreshHostAccessDefaults();
+      return {
+        ok: false,
+        error: message,
+        conflict,
+        forbidden,
+        latest,
+      };
+    }
+  };
+
+  const preflightSettingsPath = async (
+    path: string,
+  ): Promise<PathPreflightResult> => {
+    const blocked = (reason: string): PathPreflightResult => ({
+      requested_path: path,
+      canonical_path: null,
+      allowed: false,
+      is_directory: false,
+      rule: "blocked",
+      reason,
+    });
+    try {
+      const result = await client.submit({
+        method: "path_preflight_check",
+        thread_id: null,
+        path,
+        command_id: nextCommandId(),
+      });
+      const record = asRecord(result);
+      const payload = asRecord(record?.data) ?? record;
+      if (
+        record?.ok !== false &&
+        record?.status !== "rejected" &&
+        payload &&
+        "allowed" in payload &&
+        "requested_path" in payload
+      ) {
+        return payload as unknown as PathPreflightResult;
+      }
+    } catch {
+      return blocked(t("Host preflight failed"));
+    }
+    return blocked(t("Host preflight failed"));
   };
 
   const refreshWorkspaceProjection = (command: Record<string, unknown>) => {
@@ -2571,6 +2716,8 @@ function AppContent({
             ? (accessScopeByThread[selectedThread.thread_id] ?? null)
             : null
         }
+        hostAccessDefaults={hostAccessDefaults}
+        onUpdateHostAccessDefaults={updateHostAccessDefaults}
         quickPresets={quickPresets}
         onPickExternalPath={pickExternalPath}
         draftBranch={draftBranch}
@@ -3073,6 +3220,11 @@ function AppContent({
             onComposerDefaultsChange={updateComposerDefaults}
             favoriteModels={preferences.favoriteModels}
             onToggleFavoriteModel={toggleFavoriteModel}
+            hostAccessDefaults={hostAccessDefaults}
+            onUpdateHostAccessDefaults={updateHostAccessDefaults}
+            onPreflightPath={preflightSettingsPath}
+            quickPresets={quickPresets}
+            onPickExternalPath={pickExternalPath}
             hosts={desktopHosts ? managedHosts : undefined}
             activeHostId={desktopHosts?.activeHostId?.() ?? client.hostId}
             onAddHost={

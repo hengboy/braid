@@ -1,4 +1,5 @@
 import type {
+  AccessScopeDefaultGrant,
   ActionApprovalOutcome,
   ActionApprovalRespondResult,
   ApprovalDecision,
@@ -7,6 +8,7 @@ import type {
   GlobalSubscribeResult,
   HelloParams,
   HelloResult,
+  HostAccessScopeDefaults,
   HostDescriptor,
   PathAccessMode,
   PathGrantScope,
@@ -636,6 +638,30 @@ export class RpcClient {
     return this.request<QuickPresetDir[]>("quick_grant_presets_list", {
       thread_id: threadId ?? null,
     });
+  }
+
+  /** Reads the host-wide default access scope new sessions inherit. */
+  getHostAccessScopeDefaults(): Promise<HostAccessScopeDefaults> {
+    return this.request<HostAccessScopeDefaults>(
+      "host_access_scope_defaults_get",
+      {},
+    );
+  }
+
+  /** Replaces the host-wide defaults, guarded by the revision last read. */
+  updateHostAccessScopeDefaults(params: {
+    grants: AccessScopeDefaultGrant[];
+    capabilities: SessionCapability[];
+    expectedRevision: number;
+  }): Promise<HostAccessScopeDefaults> {
+    return this.request<HostAccessScopeDefaults>(
+      "host_access_scope_defaults_update",
+      {
+        grants: params.grants,
+        capabilities: params.capabilities,
+        expected_revision: params.expectedRevision,
+      },
+    );
   }
 
   private protocols(): string[] {

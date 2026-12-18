@@ -10,25 +10,25 @@ use std::path::{Path, PathBuf};
 use ts_rs::{Config, TS};
 
 use braid_protocol::domain::{
-    ActionApproval, ActionApprovalOutcome, ActionApprovalRespondResult, ActionApprovalStatus,
-    Activity, ActivityKind, Approval, ApprovalDecision, ApprovalKind, ApprovalOutcome,
-    ApprovalRequest, ApprovalStatus, BackgroundTaskKind, BackgroundTaskSource,
+    AccessScopeDefaultGrant, ActionApproval, ActionApprovalOutcome, ActionApprovalRespondResult,
+    ActionApprovalStatus, Activity, ActivityKind, Approval, ApprovalDecision, ApprovalKind,
+    ApprovalOutcome, ApprovalRequest, ApprovalStatus, BackgroundTaskKind, BackgroundTaskSource,
     BackgroundTaskStatus, BackgroundTaskSummary, CheckpointKind, CheckpointRecord,
     CheckpointRestoreResult, CheckpointUndoResult, ConfirmedPathGrantInput,
-    ContextCompactionPayload, DeliveryIntent, DispatchMode, InteractionMode, MergeConflict,
-    PathAccessMode, PathGrantDecision, PathGrantScope, PathGrantSource, PathPreflightResult,
-    PermissionMode, Project, PromoteDispatchOutcome, PromoteToSteerResult, QueueReorderResult,
-    QuickActionCommand, QuickActionRunResult, QuickActionSummary, QuickActionTrustStatus,
-    QuickPresetDir, RestoreMode, SandboxBackendKind, SandboxViolationRecord, ServerEvent,
-    SessionAccessScope, SessionCapability, SessionIsolationMode, SessionPathGrant,
-    SubagentCapabilities, SubagentItem, SubagentItemKind, SubagentRun, SubagentStatus,
-    SubagentSummary, Thread, ThreadStatus, ToolCallCategory, ToolCallMetadata, ToolCallProgress,
-    ToolCallStatus, ToolCompactionMetadata, ToolFileChange, ToolSearchMetadata, ToolSkillMetadata,
-    ToolTodoItem, ToolTodoStatus, ToolWebMetadata, ToolWebResult, TrustWarning, Turn, TurnItem,
-    TurnItemKind, TurnStatus, TurnUsage, UserMessage, Workspace, WorkspaceCleanResult,
-    WorkspaceFinishResult, WorkspaceKind, WorkspaceMergeResult, WorkspaceMode,
-    WorkspaceReopenResult, WorkspaceStatus, WorktreeSetupAction, WorktreeSetupPayload,
-    WorktreeSetupStatus,
+    ContextCompactionPayload, DeliveryIntent, DispatchMode, HostAccessScopeDefaults,
+    InteractionMode, MergeConflict, PathAccessMode, PathGrantDecision, PathGrantScope,
+    PathGrantSource, PathPreflightResult, PermissionMode, Project, PromoteDispatchOutcome,
+    PromoteToSteerResult, QueueReorderResult, QuickActionCommand, QuickActionRunResult,
+    QuickActionSummary, QuickActionTrustStatus, QuickPresetDir, RestoreMode, SandboxBackendKind,
+    SandboxViolationRecord, ServerEvent, SessionAccessScope, SessionCapability,
+    SessionIsolationMode, SessionPathGrant, SubagentCapabilities, SubagentItem, SubagentItemKind,
+    SubagentRun, SubagentStatus, SubagentSummary, Thread, ThreadStatus, ToolCallCategory,
+    ToolCallMetadata, ToolCallProgress, ToolCallStatus, ToolCompactionMetadata, ToolFileChange,
+    ToolSearchMetadata, ToolSkillMetadata, ToolTodoItem, ToolTodoStatus, ToolWebMetadata,
+    ToolWebResult, TrustWarning, Turn, TurnItem, TurnItemKind, TurnStatus, TurnUsage, UserMessage,
+    Workspace, WorkspaceCleanResult, WorkspaceFinishResult, WorkspaceKind, WorkspaceMergeResult,
+    WorkspaceMode, WorkspaceReopenResult, WorkspaceStatus, WorktreeSetupAction,
+    WorktreeSetupPayload, WorktreeSetupStatus,
 };
 use braid_protocol::error::ErrorCode;
 use braid_protocol::host::{
@@ -131,6 +131,7 @@ fn host_module(cfg: &Config) -> String {
 
 fn domain_module(cfg: &Config) -> String {
     render_module(&[
+        chunk::<AccessScopeDefaultGrant>(cfg),
         chunk::<ActionApproval>(cfg),
         chunk::<ActionApprovalOutcome>(cfg),
         chunk::<ActionApprovalRespondResult>(cfg),
@@ -155,6 +156,7 @@ fn domain_module(cfg: &Config) -> String {
         chunk::<ConfirmedPathGrantInput>(cfg),
         chunk::<DeliveryIntent>(cfg),
         chunk::<DispatchMode>(cfg),
+        chunk::<HostAccessScopeDefaults>(cfg),
         chunk::<InteractionMode>(cfg),
         chunk::<MergeConflict>(cfg),
         chunk::<PathAccessMode>(cfg),

@@ -107,6 +107,46 @@ async function pause(ms: number): Promise<void> {
 }
 
 describe("live language switching for composer path hints", () => {
+  it("re-translates the Access Scope popover defaults status and actions live", async () => {
+    render(
+      <LanguageHarness initial="zh">
+        <Composer
+          thread={threadFixture}
+          running={false}
+          onSubmit={vi.fn()}
+          accessScope={scopeFixture()}
+          hostAccessDefaults={{
+            grants: [
+              {
+                canonical_path: "/Users/me/projects/backend",
+                is_directory: true,
+                access_mode: "read_only",
+              },
+            ],
+            capabilities: [],
+            revision: 1,
+            locked: false,
+          }}
+          onSetAccessScopeAsDefault={vi.fn()}
+        />
+      </LanguageHarness>,
+    );
+
+    fireEvent.click(screen.getByTestId("composer-access-scope-button"));
+    expect(await screen.findByText("继承自默认值")).toBeInTheDocument();
+    expect(screen.getByText("设为默认")).toBeInTheDocument();
+    expect(screen.getAllByText("仅本次会话").length).toBeGreaterThan(0);
+
+    fireEvent.click(screen.getByRole("button", { name: "switch language" }));
+
+    expect(
+      await screen.findByText("Inherited from defaults"),
+    ).toBeInTheDocument();
+    expect(screen.getByText("Set as default")).toBeInTheDocument();
+    expect(screen.getAllByText("This session only").length).toBeGreaterThan(0);
+    expect(screen.queryByText("继承自默认值")).not.toBeInTheDocument();
+  });
+
   it("re-translates a local blocked path hint without re-running host preflight", async () => {
     const preflight = vi.fn(
       (_path: string) =>

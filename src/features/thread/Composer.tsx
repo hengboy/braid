@@ -9,6 +9,7 @@ import type {
   AttachmentInfo,
   DeliveryIntent,
   DispatchMode,
+  HostAccessScopeDefaults,
   HostDescriptor,
   InteractionMode,
   PathAccessMode,
@@ -54,9 +55,14 @@ import { AgentLogo } from "@/components/agentic/agent-logo";
 import { AttachmentChip } from "@/components/agentic/attachment-chip";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
+import { useEscapeDismiss } from "@/components/ui/escape-layer";
 import { type Translate, useT } from "@/lib/i18n";
 import { cn } from "@/lib/utils";
-import { AccessScopeSection } from "./AccessScopeSection";
+import {
+  AccessScopeSection,
+  type SetAccessScopeDefaultInput,
+  type SetAccessScopeDefaultResult,
+} from "./AccessScopeSection";
 import {
   composeExtensionMessage,
   extensionToken,
@@ -284,6 +290,14 @@ export type ComposerProps = {
   ) => void | Promise<unknown>;
   onSetSshAgentAccess?: (enabled: boolean) => void | Promise<unknown>;
   onSetIsolationMode?: (mode: SessionIsolationMode) => void | Promise<unknown>;
+  /** Persisted host defaults inherited by new sessions. */
+  hostAccessDefaults?: HostAccessScopeDefaults | null;
+  /** Saves this session's paths and capabilities as the host defaults. */
+  onSetAccessScopeAsDefault?: (
+    input: SetAccessScopeDefaultInput,
+  ) => SetAccessScopeDefaultResult | Promise<SetAccessScopeDefaultResult>;
+  /** Restores this session to the current host defaults. */
+  onResetAccessScopeToDefaults?: () => void | Promise<unknown>;
   /** Host-authoritative check of one pasted or typed path. */
   onPreflightPath?: (path: string) => Promise<PathPreflightResult>;
   /** Opens the host's native picker for a custom pre-authorized path. */
@@ -638,6 +652,9 @@ export function Composer({
   onSetCapability,
   onSetSshAgentAccess,
   onSetIsolationMode,
+  hostAccessDefaults = null,
+  onSetAccessScopeAsDefault,
+  onResetAccessScopeToDefaults,
   onPreflightPath,
   onPickExternalPath,
 }: ComposerProps) {
@@ -716,6 +733,7 @@ export function Composer({
   // Authorized-paths state: the panel's visibility, the lexical detections of
   // the current draft, the host's authoritative overrides and the tokens the
   // operator chose to send as text only.
+  const [scopeOpen, setScopeOpen] = useState(false);
   const [grantsOpen, setGrantsOpen] = useState(false);
   const openGrants = () => {
     onQuickPresetsNeeded?.();
@@ -747,6 +765,7 @@ export function Composer({
   const modelsRef = useRef<HTMLDivElement | null>(null);
   const effortsRef = useRef<HTMLDivElement | null>(null);
   const extensionMenuRef = useRef<HTMLDivElement | null>(null);
+  const scopeMenuRef = useRef<HTMLDivElement | null>(null);
   const extensionListRef = useRef<HTMLDivElement | null>(null);
   const permissionsListRef = useRef<HTMLDivElement | null>(null);
   // The provider whose extension list is already requested or loaded.
@@ -789,6 +808,24 @@ export function Composer({
     document.addEventListener("pointerdown", dismissOutside);
     return () => document.removeEventListener("pointerdown", dismissOutside);
   }, []);
+
+  // The Access Scope popover is click-toggled: an outside mouse press closes
+  // it, and Escape dismisses it through the shared escape stack.
+  useEffect(() => {
+    if (!scopeOpen) {
+      return;
+    }
+    const dismissOutside = (event: MouseEvent) => {
+      const target = event.target as Node | null;
+      if (target && scopeMenuRef.current?.contains(target)) {
+        return;
+      }
+      setScopeOpen(false);
+    };
+    document.addEventListener("mousedown", dismissOutside);
+    return () => document.removeEventListener("mousedown", dismissOutside);
+  }, [scopeOpen]);
+  useEscapeDismiss(scopeOpen, () => setScopeOpen(false));
 
   // The managed host panel closes on an outside pointer press and stays open
   // for presses inside its own wrapper, so a switcher option still resolves.
@@ -1970,12 +2007,17 @@ export function Composer({
             return;
           }
           const menuWasOpen =
-            menu !== null || modelOpen || permissionsOpen || extensionOpen;
+            menu !== null ||
+            modelOpen ||
+            permissionsOpen ||
+            extensionOpen ||
+            scopeOpen;
           setMenu(null);
           setModelOpen(false);
           setEffortModel(null);
           setPermissionsOpen(false);
           setExtensionOpen(false);
+          setScopeOpen(false);
           // Consume the key only when a menu actually closed, so an Escape
           // with nothing open still reaches the surface behind the composer.
           if (menuWasOpen) {
@@ -2813,11 +2855,14 @@ export function Composer({
                 />
               </>
             ) : null}
-            <div className="relative group/access-scope">
+            <div className="relative" ref={scopeMenuRef}>
               <button
                 type="button"
                 aria-label={t("Access Scope")}
+                aria-haspopup="dialog"
+                aria-expanded={scopeOpen}
                 data-testid="composer-access-scope-button"
+                onClick={() => setScopeOpen((open) => !open)}
                 className="inline-flex h-7 min-w-7 cursor-pointer items-center justify-center gap-1 rounded-md px-1 text-muted-foreground transition-colors hover:bg-surface-muted hover:text-foreground focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-focus"
               >
                 {effectiveAccessScope.isolation_mode ===
@@ -2840,10 +2885,12 @@ export function Composer({
                   </span>
                 ) : null}
               </button>
-              <div className="invisible pointer-events-none absolute bottom-full left-0 z-30 pb-2 opacity-0 transition-all duration-150 group-hover/access-scope:visible group-hover/access-scope:pointer-events-auto group-hover/access-scope:opacity-100 focus-within:visible focus-within:pointer-events-auto focus-within:opacity-100">
+              {scopeOpen ? (
                 <div
+                  role="dialog"
+                  aria-label={t("Access Scope")}
                   data-testid="composer-access-scope-popover"
-                  className="max-h-[70vh] w-80 max-w-[calc(100vw-2rem)] overflow-y-auto rounded-lg border border-border-strong bg-surface-raised p-2.5 text-xs shadow-2xl"
+                  className="absolute bottom-full left-0 z-30 mb-2 w-[360px] max-w-[calc(100vw-2rem)] rounded-xl border border-border-strong bg-surface-raised text-xs shadow-2xl"
                 >
                   <AccessScopeSection
                     scope={effectiveAccessScope}
@@ -2853,9 +2900,12 @@ export function Composer({
                     onSetSshAgentAccess={onSetSshAgentAccess}
                     onSetIsolationMode={onSetIsolationMode}
                     onOpenAuthorizedPaths={openGrants}
+                    hostDefaults={hostAccessDefaults}
+                    onSetAsDefault={onSetAccessScopeAsDefault}
+                    onResetToDefaults={onResetAccessScopeToDefaults}
                   />
                 </div>
-              </div>
+              ) : null}
             </div>
           </div>
 

@@ -643,6 +643,7 @@ impl Actor {
                 thread_id: params.thread_id,
                 events: Vec::new(),
                 notices: Vec::new(),
+                host_events: Vec::new(),
                 data: json!({}),
                 actions: Vec::new(),
                 status: CommandStatus::Rejected,

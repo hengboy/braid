@@ -234,6 +234,20 @@ impl Actor {
             queued_count: 0,
         };
         insert_thread(&mut transaction, &target).await?;
+        let session_runtime_root = self
+            .storage
+            .data_dir()
+            .join(crate::isolation::SESSION_RUNTIME_DIR);
+        crate::isolation::seed_session_defaults(
+            &mut transaction,
+            &target.thread_id,
+            &target.workspace_id,
+            Path::new(&current_workspace.worktree_path),
+            &session_runtime_root,
+            &self.isolation,
+            now,
+        )
+        .await?;
         let mut copied_attachments: HashMap<String, String> = HashMap::new();
         for turn in &completed {
             for attachment_id in &turn.user_message.attachments {

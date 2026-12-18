@@ -23,9 +23,41 @@ import { describeError, failureOf } from "../lib/errors";
 import { useT } from "../lib/i18n";
 import { getPlatform } from "../platform";
 import type { BraidClient } from "./App";
-import { createdThreadFromCommand, nextCommandId } from "./command-results";
+import {
+  createdThreadFromCommand,
+  type DraftPathGrantSpec,
+  extractAccessScopeResult,
+  nextCommandId,
+  planDraftGrantChanges,
+} from "./command-results";
 
 type PendingProjectDelete = { projectId: string; name: string };
+
+/** Strips trailing slashes so workspace coverage comparisons match the host. */
+function trimTrailingSlashes(path: string): string {
+  return path.length > 1 ? path.replace(/\/+$/, "") : path;
+}
+
+/**
+ * Drops desired draft grants already covered by the session workspace root,
+ * matching host seeding, which skips workspace-covered defaults.
+ */
+function desiredGrantsOutsideWorkspace(
+  grants: readonly DraftPathGrantSpec[],
+  workspaceRoot: string | null | undefined,
+): DraftPathGrantSpec[] {
+  if (!workspaceRoot) {
+    return [...grants];
+  }
+  const root = trimTrailingSlashes(workspaceRoot);
+  return grants.filter((grant) => {
+    const path = trimTrailingSlashes(grant.path);
+    if (root === "/") {
+      return !path.startsWith("/");
+    }
+    return path !== root && !path.startsWith(`${root}/`);
+  });
+}
 
 export type ProjectActions = {
   adoptProject: (created: Project) => Promise<void>;
@@ -576,46 +608,122 @@ export function useProjectActions(input: {
           record?.status === "failed"
         );
       };
-      for (const grant of draft.draftPathGrants ?? []) {
-        const added = await runCommand({
-          method: "thread_path_grant_add",
-          thread_id: created.thread_id,
-          path: grant.path,
-          access_mode: grant.access_mode,
-          scope: "session",
-          source: grant.source,
-        });
-        if (rejectedCommand(added)) {
-          setCommandError(
-            failureOf(added, t) ?? t("The path grant could not be added."),
+      const runDraftScopeCommand = async (
+        command: Record<string, unknown>,
+        fallback: string,
+      ): Promise<boolean> => {
+        const result = await runCommand(command);
+        if (!rejectedCommand(result)) {
+          return true;
+        }
+        setCommandError(failureOf(result, t) ?? t(fallback));
+        return false;
+      };
+      const addDraftGrant = (grant: DraftPathGrantSpec) =>
+        runDraftScopeCommand(
+          {
+            method: "thread_path_grant_add",
+            thread_id: created.thread_id,
+            path: grant.path,
+            access_mode: grant.access_mode,
+            scope: "session",
+            source: grant.source,
+          },
+          "The path grant could not be added.",
+        );
+      if (draft.draftPathGrants !== undefined) {
+        const desiredGrants = draft.draftPathGrants;
+        const readScope = async () => {
+          try {
+            const scopeResult = await client.submit({
+              method: "thread_access_scope_get",
+              thread_id: created.thread_id,
+              command_id: nextCommandId(),
+            });
+            return rejectedCommand(scopeResult)
+              ? null
+              : extractAccessScopeResult(scopeResult);
+          } catch {
+            return null;
+          }
+        };
+        // The scope read is best-effort: bypass the error-setting runCommand
+        // wrapper so hosts without the command fall back to add-only silently,
+        // with one silent retry for a transient failure.
+        let scope = await readScope();
+        if (!scope) {
+          scope = await readScope();
+        }
+        if (scope) {
+          const plan = planDraftGrantChanges(
+            scope.grants,
+            desiredGrantsOutsideWorkspace(desiredGrants, scope.workspace_root),
           );
-          return false;
+          for (const grant of plan.revoke) {
+            if (
+              !(await runDraftScopeCommand(
+                {
+                  method: "thread_path_grant_revoke",
+                  thread_id: created.thread_id,
+                  grant_id: grant.grant_id,
+                },
+                "The path grant could not be added.",
+              ))
+            ) {
+              return false;
+            }
+          }
+          for (const grant of plan.updateMode) {
+            if (
+              !(await runDraftScopeCommand(
+                {
+                  method: "thread_path_grant_update_mode",
+                  thread_id: created.thread_id,
+                  grant_id: grant.grant_id,
+                  access_mode: grant.access_mode,
+                },
+                "The path grant could not be added.",
+              ))
+            ) {
+              return false;
+            }
+          }
+          for (const grant of plan.add) {
+            if (!(await addDraftGrant(grant))) {
+              return false;
+            }
+          }
+        } else {
+          // A host without a scope read still receives the desired additions.
+          for (const grant of desiredGrants) {
+            if (!(await addDraftGrant(grant))) {
+              return false;
+            }
+          }
         }
       }
-      if ((draft.draftCapabilities?.length ?? 0) > 0) {
-        const updated = await runCommand({
-          method: "thread_isolation_update",
-          thread_id: created.thread_id,
-          capabilities: draft.draftCapabilities,
-        });
-        if (rejectedCommand(updated)) {
-          setCommandError(
-            failureOf(updated, t) ??
-              t("Session capabilities could not be updated."),
-          );
+      if (draft.draftCapabilities !== undefined) {
+        const capabilitiesUpdated = await runDraftScopeCommand(
+          {
+            method: "thread_isolation_update",
+            thread_id: created.thread_id,
+            capabilities: draft.draftCapabilities,
+          },
+          "Session capabilities could not be updated.",
+        );
+        if (!capabilitiesUpdated) {
           return false;
         }
       } else if (draft.draftSshAgentAccess) {
-        const updated = await runCommand({
-          method: "thread_isolation_update",
-          thread_id: created.thread_id,
-          ssh_agent_access: true,
-        });
-        if (rejectedCommand(updated)) {
-          setCommandError(
-            failureOf(updated, t) ??
-              t("SSH agent access could not be enabled."),
-          );
+        const sshUpdated = await runDraftScopeCommand(
+          {
+            method: "thread_isolation_update",
+            thread_id: created.thread_id,
+            ssh_agent_access: true,
+          },
+          "SSH agent access could not be enabled.",
+        );
+        if (!sshUpdated) {
           return false;
         }
       }

@@ -712,6 +712,7 @@ pub(super) fn not_handled_by_runtime() -> Outcome {
         thread_id: String::new(),
         events: Vec::new(),
         notices: Vec::new(),
+        host_events: Vec::new(),
         data: json!({}),
         actions: Vec::new(),
         status: CommandStatus::Rejected,

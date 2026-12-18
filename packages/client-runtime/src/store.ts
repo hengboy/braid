@@ -7,6 +7,7 @@ import type {
   BackgroundTaskSummary,
   CheckpointRecord,
   EventEnvelope,
+  HostAccessScopeDefaults,
   HostDescriptor,
   PermissionMode,
   Project,
@@ -208,6 +209,8 @@ export type HostState = {
   fileChangesVersionByWorkspace: Record<string, number>;
   /** Effective filesystem access the host enforces per session, keyed by thread id. */
   accessScopeByThread: Record<string, SessionAccessScope>;
+  /** Host-wide defaults new sessions inherit until the operator changes them. */
+  hostAccessScopeDefaults: HostAccessScopeDefaults;
   /** One-click directory presets the host offers for path grants. */
   quickPresets: QuickPresetDir[];
   /** Denied filesystem operations the sandbox reported, newest last per thread. */
@@ -321,6 +324,11 @@ export type BraidStoreApi = StoreApi<BraidState> & {
   ): void;
   /** Replaces one thread's effective filesystem access from a command answer. */
   setAccessScope(hostId: HostId, scope: SessionAccessScope): void;
+  /** Replaces the host-wide default access scope from a command or event. */
+  setHostAccessDefaults(
+    hostId: HostId,
+    defaults: HostAccessScopeDefaults,
+  ): void;
   /** Replaces the host's one-click path grant presets. */
   setQuickPresets(hostId: HostId, presets: QuickPresetDir[]): void;
   /** Merges non-sensitive layout, drawer and diff preferences. */
@@ -845,6 +853,12 @@ function emptyHostState(): HostState {
     actionApprovalsByWorkspace: {},
     fileChangesVersionByWorkspace: {},
     accessScopeByThread: {},
+    hostAccessScopeDefaults: {
+      grants: [],
+      capabilities: [],
+      revision: 0,
+      locked: false,
+    },
     quickPresets: [],
     sandboxViolationsByThread: {},
   };
@@ -2275,6 +2289,15 @@ function reduceEvent(
     };
   }
 
+  // Host-scoped defaults arrive on the host stream with no thread scope, so
+  // they replace only the host-wide slice and never touch a thread watermark.
+  if (event.type === "host_access_scope_defaults_updated") {
+    return {
+      ...host,
+      hostAccessScopeDefaults: event.defaults,
+    };
+  }
+
   if (event.type === "text_delta") {
     return applyHotDelta(
       host,
@@ -3259,6 +3282,12 @@ export function createBraidStore(): BraidStoreApi {
     },
     setAccessScope(hostId, scope) {
       updateHost(hostId, (host) => withAccessScope(host, scope));
+    },
+    setHostAccessDefaults(hostId, defaults) {
+      updateHost(hostId, (host) => ({
+        ...host,
+        hostAccessScopeDefaults: defaults,
+      }));
     },
     setQuickPresets(hostId, presets) {
       updateHost(hostId, (host) => ({ ...host, quickPresets: presets }));

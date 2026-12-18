@@ -10,6 +10,7 @@ import type {
   ApprovalDecision,
   AttachmentInfo,
   BackgroundTaskSummary,
+  HostAccessScopeDefaults,
   HostDescriptor,
   PathAccessMode,
   PathGrantSource,
@@ -49,6 +50,11 @@ import { useEscapeDismiss } from "@/components/ui/escape-layer";
 import { useT } from "@/lib/i18n";
 import { cn } from "@/lib/utils";
 import type { HostConnectionStatus } from "../hosts";
+import {
+  defaultGrantsToSessionGrants,
+  type SetAccessScopeDefaultInput,
+  type SetAccessScopeDefaultResult,
+} from "./AccessScopeSection";
 import { verdictFromPreflight } from "./authorized-paths";
 import {
   Composer,
@@ -67,6 +73,7 @@ import { SubagentPanel } from "./SubagentPanel";
 import { latestSessionArtifacts } from "./session-artifacts";
 import { latestSessionTodos } from "./session-todos";
 import {
+  normalizeSessionCapabilities,
   scopeSessionCapabilities,
   toggleSessionCapability,
 } from "./sessionCapabilities";
@@ -268,6 +275,12 @@ export type ThreadWorkspaceProps = {
   onOpenSubagent?: (subagentId: string, title?: string) => void;
   /** Effective isolation scope of the selected thread, from the host store. */
   accessScope?: SessionAccessScope | null;
+  /** Persisted host defaults inherited by new sessions and the draft. */
+  hostAccessDefaults?: HostAccessScopeDefaults | null;
+  /** Saves session paths and capabilities as the host defaults. */
+  onUpdateHostAccessDefaults?: (
+    input: SetAccessScopeDefaultInput,
+  ) => SetAccessScopeDefaultResult | Promise<SetAccessScopeDefaultResult>;
   /** One-click pre-authorization directories offered by the host. */
   quickPresets?: QuickPresetDir[];
   /** Opens the native picker for one external file or directory. */
@@ -437,6 +450,8 @@ export function ThreadWorkspace({
   backgroundTasks = [],
   onOpenBackgroundTask,
   accessScope = null,
+  hostAccessDefaults = null,
+  onUpdateHostAccessDefaults,
   quickPresets = [],
   onPickExternalPath,
   attachments,
@@ -539,14 +554,38 @@ export function ThreadWorkspace({
   const presetsRequestedRef = useRef(false);
   const onCommandRef = useRef(onCommand);
   onCommandRef.current = onCommand;
-  // Draft-only path grants, shipped after the thread is created.
+  // Draft-only path grants, shipped after the thread is created. Untouched
+  // drafts follow the host defaults for new sessions.
   const [draftPathGrants, setDraftPathGrants] = useState<SessionPathGrant[]>(
-    [],
+    () => defaultGrantsToSessionGrants(hostAccessDefaults),
   );
   /** Draft-only host capabilities, applied after the thread is created. */
   const [draftCapabilities, setDraftCapabilities] = useState<
     SessionCapability[]
-  >([]);
+  >(() => normalizeSessionCapabilities(hostAccessDefaults?.capabilities ?? []));
+  // Whether the operator changed the draft's scope in this draft session.
+  const draftScopeTouchedRef = useRef(false);
+  const appliedDefaultsRevisionRef = useRef<number | null>(null);
+  /** Draft-only state reset helper shared by submit and Reset. */
+  const applyDraftDefaults = useCallback(() => {
+    setDraftPathGrants(defaultGrantsToSessionGrants(hostAccessDefaults));
+    setDraftCapabilities(
+      normalizeSessionCapabilities(hostAccessDefaults?.capabilities ?? []),
+    );
+  }, [hostAccessDefaults]);
+  useEffect(() => {
+    if (!hostAccessDefaults) {
+      return;
+    }
+    if (appliedDefaultsRevisionRef.current === hostAccessDefaults.revision) {
+      return;
+    }
+    appliedDefaultsRevisionRef.current = hostAccessDefaults.revision;
+    if (draftScopeTouchedRef.current) {
+      return;
+    }
+    applyDraftDefaults();
+  }, [hostAccessDefaults, applyDraftDefaults]);
   const requestQuickPresets = useCallback(() => {
     if (presetsRequestedRef.current || quickPresets.length > 0) {
       return;
@@ -887,9 +926,17 @@ export function ThreadWorkspace({
   const submitDraft = (
     draft: ComposerDraft,
   ): ReturnType<typeof onComposerSubmit> => {
+    const hasInheritedDefaults =
+      (hostAccessDefaults?.grants.length ?? 0) +
+        (hostAccessDefaults?.capabilities.length ?? 0) >
+      0;
     const enriched: ComposerDraft = {
       ...draft,
-      ...(draftPathGrants.length > 0
+      // Presence is the explicit desired scope even when empty, but only when
+      // the host seeded defaults and removals must travel as arrays. Untouched
+      // drafts on hosts without defaults keep the old wire shape so older
+      // hosts without scope commands still accept the submission.
+      ...(hasInheritedDefaults || draftPathGrants.length > 0
         ? {
             draftPathGrants: draftPathGrants.map((grant) => ({
               path: grant.canonical_path,
@@ -898,7 +945,7 @@ export function ThreadWorkspace({
             })),
           }
         : {}),
-      ...(draftCapabilities.length > 0
+      ...(hasInheritedDefaults || draftCapabilities.length > 0
         ? { draftCapabilities: [...draftCapabilities] }
         : {}),
       ...(draftCapabilities.includes("ssh_agent")
@@ -909,8 +956,8 @@ export function ThreadWorkspace({
       accepted: Awaited<ReturnType<typeof onComposerSubmit>>,
     ) => {
       if (accepted !== false) {
-        setDraftPathGrants([]);
-        setDraftCapabilities([]);
+        applyDraftDefaults();
+        draftScopeTouchedRef.current = false;
       }
       return accepted;
     };
@@ -1002,6 +1049,7 @@ export function ThreadWorkspace({
         return;
       }
       const now = Math.floor(Date.now() / 1000);
+      draftScopeTouchedRef.current = true;
       setDraftPathGrants((current) => {
         const existing = current.find(
           (grant) => grant.canonical_path === canonical,
@@ -1051,6 +1099,7 @@ export function ThreadWorkspace({
   const updatePathGrantMode = (grantId: string, accessMode: PathAccessMode) => {
     if (accessThreadId === null) {
       const now = Math.floor(Date.now() / 1000);
+      draftScopeTouchedRef.current = true;
       setDraftPathGrants((current) =>
         current.map((grant) =>
           grant.grant_id === grantId
@@ -1069,6 +1118,7 @@ export function ThreadWorkspace({
   };
   const revokePathGrant = (grantId: string) => {
     if (accessThreadId === null) {
+      draftScopeTouchedRef.current = true;
       setDraftPathGrants((current) =>
         current.filter((grant) => grant.grant_id !== grantId),
       );
@@ -1085,6 +1135,7 @@ export function ThreadWorkspace({
     enabled: boolean,
   ) => {
     if (accessThreadId === null) {
+      draftScopeTouchedRef.current = true;
       setDraftCapabilities((current) =>
         toggleSessionCapability(current, capability, enabled),
       );
@@ -1107,6 +1158,84 @@ export function ThreadWorkspace({
       thread_id: accessThreadId ?? "",
       isolation_mode: mode,
     });
+  const setAccessScopeAsDefault = async (
+    input: SetAccessScopeDefaultInput,
+  ): Promise<SetAccessScopeDefaultResult> => {
+    if (!onUpdateHostAccessDefaults) {
+      return { ok: false, error: t("Save failed") };
+    }
+    try {
+      return await onUpdateHostAccessDefaults(input);
+    } catch (error) {
+      return {
+        ok: false,
+        error:
+          error instanceof Error && error.message
+            ? error.message
+            : t("Save failed"),
+      };
+    }
+  };
+  const resetAccessScopeToDefaults = async () => {
+    if (accessThreadId === null) {
+      applyDraftDefaults();
+      draftScopeTouchedRef.current = false;
+      return;
+    }
+    if (!hostAccessDefaults) {
+      return;
+    }
+    const send = (command: Record<string, unknown>) =>
+      Promise.resolve()
+        .then(() => onCommand(command))
+        .catch(() => undefined);
+    const currentGrants = accessScope?.grants ?? [];
+    const defaultsByPath = new Map(
+      hostAccessDefaults.grants.map((grant) => [grant.canonical_path, grant]),
+    );
+    for (const grant of currentGrants) {
+      const target = defaultsByPath.get(grant.canonical_path);
+      if (!target) {
+        await send({
+          method: "thread_path_grant_revoke",
+          thread_id: accessThreadId,
+          grant_id: grant.grant_id,
+        });
+        continue;
+      }
+      if (target.access_mode !== grant.access_mode) {
+        await send({
+          method: "thread_path_grant_update_mode",
+          thread_id: accessThreadId,
+          grant_id: grant.grant_id,
+          access_mode: target.access_mode,
+        });
+      }
+    }
+    const currentPaths = new Set(
+      currentGrants.map((grant) => grant.canonical_path),
+    );
+    for (const grant of hostAccessDefaults.grants) {
+      if (currentPaths.has(grant.canonical_path)) {
+        continue;
+      }
+      await send({
+        method: "thread_path_grant_add",
+        thread_id: accessThreadId,
+        path: grant.canonical_path,
+        access_mode: grant.access_mode,
+        scope: "session",
+        source: "pre_grant_panel",
+      });
+    }
+    await send({
+      method: "thread_isolation_update",
+      thread_id: accessThreadId,
+      capabilities: normalizeSessionCapabilities(
+        hostAccessDefaults.capabilities,
+      ),
+    });
+  };
   const capabilities = descriptor?.capabilities;
   const sandboxDegraded =
     capabilities?.workspace_isolation === true &&
@@ -1316,6 +1445,9 @@ export function ThreadWorkspace({
                 onUpdatePathGrantMode={updatePathGrantMode}
                 onRevokePathGrant={revokePathGrant}
                 onSetCapability={setCapabilityAccess}
+                hostAccessDefaults={hostAccessDefaults}
+                onSetAccessScopeAsDefault={setAccessScopeAsDefault}
+                onResetAccessScopeToDefaults={resetAccessScopeToDefaults}
                 onPreflightPath={preflightPath}
                 onPickExternalPath={onPickExternalPath}
               />
@@ -1939,6 +2071,9 @@ export function ThreadWorkspace({
               onRevokePathGrant={revokePathGrant}
               onSetCapability={setCapabilityAccess}
               onSetIsolationMode={setIsolationMode}
+              hostAccessDefaults={hostAccessDefaults}
+              onSetAccessScopeAsDefault={setAccessScopeAsDefault}
+              onResetAccessScopeToDefaults={resetAccessScopeToDefaults}
               onPreflightPath={preflightPath}
               onPickExternalPath={onPickExternalPath}
             />
