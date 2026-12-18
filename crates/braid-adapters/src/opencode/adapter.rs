@@ -717,6 +717,8 @@ struct TurnRuntime {
     usage_baseline: Mutex<TurnUsage>,
     /// Latest cumulative session usage shared across turns of this adapter.
     session_usages: Arc<Mutex<HashMap<String, TurnUsage>>>,
+    /// Per-turn usage accumulated from durable `session.step.ended` frames.
+    step_usage: Mutex<Option<TurnUsage>>,
     /// Ordered fields of each structured form observed for this turn, keyed by form id.
     form_fields: Mutex<HashMap<String, Vec<protocol::FormField>>>,
     /// Child sessions and their launching tool calls.
@@ -800,6 +802,37 @@ impl TurnRuntime {
             .lock()
             .unwrap_or_else(|poison| poison.into_inner())
             .clone()
+    }
+
+    /// Adds one model step's usage to this turn's accumulated total.
+    fn accumulate_step_usage(&self, usage: TurnUsage) {
+        let mut total = self
+            .step_usage
+            .lock()
+            .unwrap_or_else(|poison| poison.into_inner());
+        match total.as_mut() {
+            Some(existing) => {
+                existing.input_tokens = existing.input_tokens.saturating_add(usage.input_tokens);
+                existing.output_tokens = existing.output_tokens.saturating_add(usage.output_tokens);
+                existing.total_tokens = existing.total_tokens.saturating_add(usage.total_tokens);
+                existing.cost_usd = match (existing.cost_usd, usage.cost_usd) {
+                    (Some(left), Some(right)) => Some(left + right),
+                    (Some(left), None) => Some(left),
+                    (None, Some(right)) => Some(right),
+                    (None, None) => None,
+                };
+            }
+            None => *total = Some(usage),
+        }
+    }
+
+    /// Usage reported for this turn: durable step totals first, then the ephemeral session delta.
+    fn turn_usage(&self) -> Option<TurnUsage> {
+        self.step_usage
+            .lock()
+            .unwrap_or_else(|poison| poison.into_inner())
+            .clone()
+            .or_else(|| self.last_usage())
     }
 
     fn record_session_usage(&self, session_id: &str, cumulative: TurnUsage) {
@@ -2254,6 +2287,7 @@ impl ProviderAdapter for OpenCodeAdapter {
             last_usage: Mutex::new(None),
             usage_baseline: Mutex::new(usage_baseline),
             session_usages: Arc::clone(&self.session_usages),
+            step_usage: Mutex::new(None),
             form_fields: Mutex::new(HashMap::new()),
             subagents: Mutex::new(SubagentTracker::default()),
             jobs: Mutex::new(HashSet::new()),
@@ -3131,6 +3165,10 @@ async fn ingest(
         apply_job_update(runtime, session_id, job, tx, false).await;
         return false;
     }
+    if let Some(step) = protocol::step_usage(&frame, session_id) {
+        runtime.accumulate_step_usage(step);
+        return false;
+    }
     if let Some(cumulative) = protocol::usage_update(&frame, session_id) {
         let delta = runtime.turn_usage_delta(&cumulative);
         runtime.record_usage(&Some(delta));
@@ -3267,7 +3305,7 @@ async fn ingest(
     }
     let completed_usage = match &event {
         NormalizedAgentEvent::TurnCompleted { usage } => {
-            usage.clone().or_else(|| runtime.last_usage())
+            usage.clone().or_else(|| runtime.turn_usage())
         }
         _ => None,
     };
@@ -3464,7 +3502,7 @@ async fn publish_turn_completed(
     publish_session_title(&runtime.client, &runtime.endpoint, session_id, tx).await;
     let _ = tx
         .send(NormalizedAgentEvent::TurnCompleted {
-            usage: runtime.last_usage(),
+            usage: runtime.turn_usage(),
         })
         .await;
     // Wakes a reader that did not publish this completion itself (the wake grace) so it stops
@@ -3653,7 +3691,7 @@ async fn reconcile(
     publish_session_title(client, endpoint, session_id, tx).await;
     let _ = tx
         .send(NormalizedAgentEvent::TurnCompleted {
-            usage: runtime.last_usage(),
+            usage: runtime.turn_usage(),
         })
         .await;
     runtime.mark_completed();
@@ -3838,6 +3876,7 @@ mod tests {
             last_usage: Mutex::new(None),
             usage_baseline: Mutex::new(TurnUsage::default()),
             session_usages: Arc::new(Mutex::new(HashMap::new())),
+            step_usage: Mutex::new(None),
             form_fields: Mutex::new(HashMap::new()),
             subagents: Mutex::new(SubagentTracker::default()),
             jobs: Mutex::new(HashSet::new()),

@@ -51,7 +51,7 @@ describe("token speed calculations", () => {
     expect(turnTps(turn)).toBeCloseTo(40, 4);
   });
 
-  it("requires an observed first output, a positive attempt window and an explicit token count", () => {
+  it("requires a positive attempt window and an explicit token count, not a first-token timestamp", () => {
     const usage = {
       input_tokens: 100,
       output_tokens: 400,
@@ -65,7 +65,7 @@ describe("token speed calculations", () => {
         finished_at: 11_000,
         usage,
       }),
-    ).toBeNull();
+    ).toBeCloseTo(40, 4);
     expect(
       turnTps({
         started_at: 1_000,

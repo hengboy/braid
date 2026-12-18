@@ -811,6 +811,30 @@ fn background_ack_session_id(text: &str) -> Option<&str> {
     (!session_id.is_empty() && session_id.starts_with("ses_")).then_some(session_id)
 }
 
+/// Parses the per-step token accounting a durable `session.step.ended` frame carries.
+///
+/// Every finished model step reports its own tokens and cost, before the execution-success frame
+/// is published. The ephemeral `session.usage.updated` broadcast is projected asynchronously and
+/// may arrive after completion, so step usage is the reliable accounting source for a turn.
+pub fn step_usage(frame: &Value, session_id: &str) -> Option<TurnUsage> {
+    if frame.get("type").and_then(Value::as_str) != Some("session.step.ended") {
+        return None;
+    }
+    let data = frame.get("data")?;
+    if data.get("sessionID").and_then(Value::as_str) != Some(session_id) {
+        return None;
+    }
+    let tokens = data.get("tokens")?;
+    let input_tokens = tokens.get("input").and_then(Value::as_u64).unwrap_or(0);
+    let output_tokens = tokens.get("output").and_then(Value::as_u64).unwrap_or(0);
+    Some(TurnUsage {
+        input_tokens,
+        output_tokens,
+        total_tokens: input_tokens + output_tokens,
+        cost_usd: data.get("cost").and_then(Value::as_f64),
+    })
+}
+
 /// Parses the running token accounting a `session.usage.updated` frame carries.
 ///
 /// The server publishes cumulative usage for the session inside `data` before the completion

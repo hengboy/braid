@@ -666,6 +666,19 @@ pub(crate) fn usage(value: Option<&Value>) -> Option<TurnUsage> {
     })
 }
 
+/// Extracts the cumulative and latest API-call usage from a `thread/tokenUsage/updated`
+/// notification's `tokenUsage` payload.
+///
+/// The notification reports the thread's running `total` and the `last` request's breakdown, so
+/// the adapter can turn the cumulative total into one turn's usage without relying on a
+/// `turn/completed` frame that never carries token counts.
+pub(crate) fn thread_token_usage(params: &Value) -> Option<(TurnUsage, TurnUsage)> {
+    let token_usage = params.get("tokenUsage")?;
+    let total = usage(token_usage.get("total"))?;
+    let last = usage(token_usage.get("last")).unwrap_or_else(|| total.clone());
+    Some((total, last))
+}
+
 /// The non-empty page cursor a `model/list` reply reports for the next page.
 ///
 /// Both the current camelCase spelling and an older snake_case spelling are accepted; an absent,

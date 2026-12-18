@@ -1715,3 +1715,35 @@ rl.on("line", (line) => {{
         .await
         .expect("the terminal turn sink must close once no live background task remains");
 }
+
+#[cfg(unix)]
+#[tokio::test]
+async fn bridge_forwards_turn_completion_usage() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let log = dir.path().join("usage.log");
+    let marker = dir.path().join("usage.marker");
+    let adapter = bridge_adapter(&log, &marker);
+    let (tx, mut rx) = mpsc::channel(32);
+    let _handle = adapter
+        .start_turn(ctx(dir.path(), "turn-xyz", Vec::new()), tx)
+        .await
+        .expect("start turn");
+    let usage = timeout(Duration::from_secs(5), async {
+        loop {
+            match rx.recv().await {
+                Some(NormalizedAgentEvent::TurnCompleted { usage }) => break usage,
+                Some(NormalizedAgentEvent::TurnFailed { message, .. }) => {
+                    panic!("turn failed: {message}")
+                }
+                Some(_) => {}
+                None => panic!("stream ended without TurnCompleted"),
+            }
+        }
+    })
+    .await
+    .expect("turn completed");
+    let usage = usage.expect("completion must carry sidecar usage");
+    assert_eq!(usage.input_tokens, 1);
+    assert_eq!(usage.output_tokens, 1);
+    assert_eq!(usage.total_tokens, 2);
+}

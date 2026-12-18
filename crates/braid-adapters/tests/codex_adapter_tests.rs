@@ -2486,3 +2486,66 @@ rl.on("line", (line) => {
         ]
     );
 }
+
+#[tokio::test]
+async fn codex_token_usage_notification_reports_per_turn_delta_without_completion_usage() {
+    let dir = temp_dir("token-usage");
+    let script = dir.join("fake-codex-usage.mjs");
+    std::fs::write(
+        &script,
+        r#"#!/usr/bin/env node
+import { createInterface } from "node:readline";
+const rl = createInterface({ input: process.stdin, crlfDelay: Infinity });
+function send(frame) { process.stdout.write(JSON.stringify(frame) + "\n"); }
+function notify(method, params) { send({ jsonrpc: "2.0", method, params }); }
+function reply(id, result) { send({ jsonrpc: "2.0", id, result }); }
+rl.on("line", (line) => {
+  const msg = JSON.parse(line);
+  if (msg.method === "initialize") return reply(msg.id, { capabilities: {} });
+  if (msg.method === "thread/start" || msg.method === "thread/resume") {
+    return reply(msg.id, { thread: { id: "t1" } });
+  }
+  if (msg.method !== "turn/start") return;
+  notify("turn/started", { threadId: "t1" });
+  notify("item/agentMessage/delta", { threadId: "t1", delta: "hello" });
+  notify("thread/tokenUsage/updated", {
+    threadId: "t1",
+    turnId: "codex-turn",
+    tokenUsage: {
+      total: { inputTokens: 1000, cachedInputTokens: 0, outputTokens: 500, reasoningOutputTokens: 0, totalTokens: 1500 },
+      last: { inputTokens: 100, cachedInputTokens: 0, outputTokens: 50, reasoningOutputTokens: 0, totalTokens: 150 },
+      modelContextWindow: null,
+    },
+  });
+  notify("thread/tokenUsage/updated", {
+    threadId: "t1",
+    turnId: "codex-turn",
+    tokenUsage: {
+      total: { inputTokens: 1050, cachedInputTokens: 0, outputTokens: 530, reasoningOutputTokens: 0, totalTokens: 1580 },
+      last: { inputTokens: 50, cachedInputTokens: 0, outputTokens: 30, reasoningOutputTokens: 0, totalTokens: 80 },
+      modelContextWindow: null,
+    },
+  });
+  notify("turn/completed", { threadId: "t1" });
+});
+"#,
+    )
+    .expect("write usage script");
+    let adapter = CodexAdapter::with_command("node", vec![script.to_string_lossy().into_owned()]);
+    let (tx, mut rx) = tokio::sync::mpsc::channel::<NormalizedAgentEvent>(64);
+    let _handle = adapter
+        .start_turn(ctx(&dir, None), tx)
+        .await
+        .expect("start_turn");
+    let events = collect_until_completed(&mut rx).await;
+    let usage = events
+        .iter()
+        .find_map(|event| match event {
+            NormalizedAgentEvent::TurnCompleted { usage } => usage.clone(),
+            _ => None,
+        })
+        .expect("turn completion must carry usage from thread/tokenUsage/updated");
+    assert_eq!(usage.input_tokens, 150);
+    assert_eq!(usage.output_tokens, 80);
+    assert_eq!(usage.total_tokens, 230);
+}

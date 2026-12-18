@@ -20,6 +20,7 @@ use braid_core::redaction::redact;
 use braid_protocol::domain::{
     ApprovalDecision, ApprovalKind, ApprovalOutcome, ApprovalRequest, InteractionMode,
     PermissionMode, SubagentCapabilities, SubagentItemKind, SubagentStatus, ToolCallStatus,
+    TurnUsage,
 };
 use braid_protocol::host::{
     ModelDescriptor, ProviderCapabilities, ProviderHealth, ProviderHealthStatus,
@@ -99,6 +100,11 @@ struct TurnRuntime {
     next_id: AtomicU64,
     /// Child threads launched by collab items on this parent turn, keyed by thread id.
     children: Mutex<HashMap<String, ChildThreadState>>,
+    /// Thread-wide token usage before the first observed request of this turn, inferred from the
+    /// first `thread/tokenUsage/updated` frame.
+    usage_baseline: Mutex<Option<TurnUsage>>,
+    /// Latest per-turn usage derived from `thread/tokenUsage/updated`.
+    last_usage: Mutex<Option<TurnUsage>>,
 }
 
 impl TurnRuntime {
@@ -173,6 +179,55 @@ impl TurnRuntime {
         }
         child.completed = true;
         true
+    }
+
+    /// Records one cumulative `thread/tokenUsage/updated` frame and derives this turn's usage.
+    ///
+    /// The first frame of a turn infers the thread baseline as `total - last`, so a resumed thread
+    /// reports only the tokens generated from this turn onward whether the server sends one frame
+    /// per request or one cumulative frame at turn end.
+    fn record_token_usage(&self, total: &TurnUsage, last: &TurnUsage) {
+        let mut baseline = self
+            .usage_baseline
+            .lock()
+            .unwrap_or_else(|poison| poison.into_inner());
+        let base = match baseline.as_ref() {
+            Some(existing) if total.total_tokens >= existing.total_tokens => existing.clone(),
+            _ => {
+                let inferred = subtract_usage(total, last);
+                *baseline = Some(inferred.clone());
+                inferred
+            }
+        };
+        let delta = subtract_usage(total, &base);
+        *self
+            .last_usage
+            .lock()
+            .unwrap_or_else(|poison| poison.into_inner()) = Some(delta);
+    }
+
+    /// Latest per-turn usage derived from token usage notifications.
+    fn last_usage(&self) -> Option<TurnUsage> {
+        self.last_usage
+            .lock()
+            .unwrap_or_else(|poison| poison.into_inner())
+            .clone()
+    }
+}
+
+/// Subtracts a baseline usage total from a cumulative one, saturating at zero per field.
+fn subtract_usage(cumulative: &TurnUsage, baseline: &TurnUsage) -> TurnUsage {
+    TurnUsage {
+        input_tokens: cumulative
+            .input_tokens
+            .saturating_sub(baseline.input_tokens),
+        output_tokens: cumulative
+            .output_tokens
+            .saturating_sub(baseline.output_tokens),
+        total_tokens: cumulative
+            .total_tokens
+            .saturating_sub(baseline.total_tokens),
+        cost_usd: None,
     }
 }
 
@@ -715,6 +770,8 @@ impl ProviderAdapter for CodexAdapter {
             monitor: monitor.clone(),
             next_id: AtomicU64::new(3),
             children: Mutex::new(HashMap::new()),
+            usage_baseline: Mutex::new(None),
+            last_usage: Mutex::new(None),
         });
 
         let turn_start_id = runtime.next_request_id();
@@ -1257,12 +1314,18 @@ async fn handle_frame(
             }
             false
         }
+        "thread/tokenUsage/updated" => {
+            if let Some((total, last)) = protocol::thread_token_usage(&params) {
+                runtime.record_token_usage(&total, &last);
+            }
+            false
+        }
         "turn/completed" => {
             runtime.monitor.finish();
             send(
                 tx,
                 NormalizedAgentEvent::TurnCompleted {
-                    usage: protocol::usage(params.get("usage")),
+                    usage: protocol::usage(params.get("usage")).or_else(|| runtime.last_usage()),
                 },
             )
             .await;

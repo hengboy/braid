@@ -23,7 +23,6 @@ export function turnTtftMs(turn: TurnSpeedFacts): number | null {
 /** Raw turn timing and output-token facts needed to derive one turn's TPS. */
 export type TurnSpeedWindow = {
   started_at?: number | null;
-  first_token_at?: number | null;
   finished_at?: number | null;
   output_tokens?: number | null;
 };
@@ -31,14 +30,11 @@ export type TurnSpeedWindow = {
 /**
  * One turn's average TPS: explicitly reported output tokens divided by the
  * whole turn duration from start to completion, including any pre-output wait.
- * A first output observation is still required for the turn to be eligible.
  */
 export function computeTps(turn: TurnSpeedWindow): number | null {
   if (
     turn.started_at == null ||
-    turn.first_token_at == null ||
     turn.finished_at == null ||
-    turn.first_token_at < turn.started_at ||
     turn.finished_at <= turn.started_at
   ) {
     return null;
@@ -58,7 +54,6 @@ export function computeTps(turn: TurnSpeedWindow): number | null {
 export function turnTps(turn: TurnSpeedFacts): number | null {
   return computeTps({
     started_at: turn.started_at,
-    first_token_at: turn.first_token_at,
     finished_at: turn.finished_at,
     output_tokens: turn.usage?.output_tokens,
   });

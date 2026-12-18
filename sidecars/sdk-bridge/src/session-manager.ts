@@ -9,6 +9,7 @@ import type {
   ToolStartedEvent,
   TurnEvent,
   TurnParams,
+  TurnUsage,
 } from "./protocol";
 
 /**
@@ -654,9 +655,14 @@ function mapSdkMessage(
   if (record.type === "result") {
     const succeeded = record.subtype === "success" && record.is_error !== true;
     if (succeeded) {
+      const usage = resultTurnUsage(record);
       return [
         ...tracker.completeOpen(turnId, "completed"),
-        { type: "turn.completed", turn_id: turnId },
+        {
+          type: "turn.completed",
+          turn_id: turnId,
+          ...(usage ? { usage } : {}),
+        },
       ];
     }
     return [
@@ -994,6 +1000,33 @@ function resultFailure(record: Record<string, unknown>): string {
   }
   if (typeof record.subtype === "string") return record.subtype;
   return "sdk query failed";
+}
+
+/** Maps the SDK result's token usage into the bridge wire shape, when both counts are present. */
+function resultTurnUsage(
+  record: Record<string, unknown>,
+): TurnUsage | undefined {
+  const usage = asRecord(record.usage);
+  if (!usage) return undefined;
+  const input = nonNegativeInteger(usage.input_tokens);
+  const output = nonNegativeInteger(usage.output_tokens);
+  if (input === undefined || output === undefined) return undefined;
+  const cost = record.total_cost_usd;
+  return {
+    input_tokens: input,
+    output_tokens: output,
+    total_tokens: input + output,
+    cost_usd:
+      typeof cost === "number" && Number.isFinite(cost) && cost >= 0
+        ? cost
+        : null,
+  };
+}
+
+function nonNegativeInteger(value: unknown): number | undefined {
+  return typeof value === "number" && Number.isFinite(value) && value >= 0
+    ? Math.trunc(value)
+    : undefined;
 }
 
 function asRecord(value: unknown): Record<string, unknown> | null {
