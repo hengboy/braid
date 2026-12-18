@@ -555,6 +555,95 @@ async fn cleaned_workspace_interrupted_turn_stays_terminal() {
     );
 }
 
+// A resumed turn must not expose an old terminal snapshot while its provider handshake runs:
+// stale outputs from the interrupted row are cleared before the re-dispatch commits.
+#[tokio::test]
+async fn resumed_turn_clears_stale_outputs_before_redispatch() {
+    let dir = tempfile::tempdir().expect("temp dir");
+    let provider = Arc::new(MockProvider::new("codex", caps(true, true, true)));
+    let (storage, handle) =
+        runtime_with_config(dir.path(), vec![provider], RuntimeConfig::default()).await;
+    let pid = project(&storage).await;
+    let tid = create_thread(
+        &handle,
+        "thread-create",
+        &pid,
+        "codex",
+        PermissionMode::Supervised,
+        InteractionMode::Normal,
+    )
+    .await;
+    let turn_id = "turn-stale-output";
+    seed_interrupted_turn(&storage, &tid, turn_id, None).await;
+    storage
+        .execute_write(&format!(
+            "UPDATE proj_turns SET assistant_message = 'stale report', \
+             reasoning_summary = 'stale reasoning', \
+             usage_json = '{{\"input_tokens\":1,\"output_tokens\":2,\"total_tokens\":3,\"cost_usd\":null}}', \
+             first_token_at = 123, error_message = 'old failure', error_code = 'old_code', \
+             finished_at = 456, checkpoint_id = 'old-checkpoint', \
+             tool_calls_json = '[]', items_json = '[]' \
+             WHERE turn_id = '{turn_id}'"
+        ))
+        .await
+        .expect("seed stale outputs");
+    handle.shutdown().await;
+
+    let provider2 = Arc::new(MockProvider::new("codex", caps(true, true, true)));
+    provider2.queue_turn(MockTurnScript {
+        hold_until_cancel: true,
+        ..Default::default()
+    });
+    let (storage2, handle2) = runtime_with_config(
+        dir.path(),
+        vec![provider2.clone()],
+        RuntimeConfig::default(),
+    )
+    .await;
+    handle2
+        .reconcile_and_resume()
+        .await
+        .expect("reconcile and resume");
+    {
+        let storage = storage2.clone();
+        let turn_id = turn_id.to_owned();
+        assert!(
+            wait_until(move || {
+                let storage = storage.clone();
+                let turn_id = turn_id.clone();
+                async move { status_is(&storage, &turn_id, TurnStatus::Running).await }
+            })
+            .await,
+            "the resumed turn must reach the provider"
+        );
+    }
+
+    let persisted = storage2
+        .get_turn(turn_id)
+        .await
+        .expect("read resumed turn")
+        .expect("resumed turn survives");
+    assert_eq!(persisted.status, TurnStatus::Running);
+    assert_eq!(
+        persisted.assistant_message, None,
+        "stale assistant output must not stay on the resumed turn"
+    );
+    assert_eq!(persisted.reasoning_summary, None);
+    assert_eq!(persisted.usage, None);
+    assert_eq!(persisted.error_code, None);
+    assert_eq!(persisted.error_message, None);
+    assert_eq!(persisted.first_token_at, None);
+    assert_eq!(persisted.finished_at, None);
+    assert_eq!(persisted.checkpoint_id, None);
+    assert!(persisted.tool_calls.is_empty());
+    assert!(persisted.items.as_deref().unwrap_or(&[]).is_empty());
+    assert_eq!(
+        persisted.user_message.text, "seeded interrupted turn",
+        "clearing outputs must keep the original persisted user message"
+    );
+    handle2.shutdown().await;
+}
+
 // Startup resume restarts at most the configured budget of turns and keeps the provider starts
 // inside the configured concurrency limit; a turn beyond the budget stays interrupted.
 #[tokio::test]

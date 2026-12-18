@@ -250,14 +250,36 @@ function asHandoffPayload(payload: unknown): HandoffPayload {
   };
 }
 
+const ACTIVE_TURN_STATUSES: ReadonlySet<Turn["status"]> = new Set([
+  "preparing",
+  "running",
+  "waiting_approval",
+  "unknown",
+]);
+
 function isTurnLive(
   turn: Turn,
   hot: TurnHotSnapshot | null | undefined,
 ): boolean {
-  return Boolean(
-    hot &&
-      hot.turn_id === turn.turn_id &&
-      (turn.status === "running" || turn.status === "unknown"),
+  if (
+    !hot ||
+    hot.turn_id !== turn.turn_id ||
+    !ACTIVE_TURN_STATUSES.has(turn.status)
+  ) {
+    return false;
+  }
+  // Preparing and waiting turns only inherit the live row once the buffer has
+  // content; a stale empty snapshot must not hide their committed state.
+  return (
+    turn.status === "running" ||
+    turn.status === "unknown" ||
+    Boolean(
+      hot.text ||
+        hot.reasoning ||
+        hot.active_tools.length > 0 ||
+        (hot.items && hot.items.length > 0) ||
+        hot.overflow_blob_sha256,
+    )
   );
 }
 

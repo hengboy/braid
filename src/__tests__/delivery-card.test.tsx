@@ -165,6 +165,36 @@ describe("unified delivery card", () => {
     ).not.toBeNull();
   });
 
+  it("renders interrupted and resumed turns without a completed delivery card", () => {
+    const interrupted = makeTurn({
+      turn_id: "turn-interrupted",
+      ordinal: 1,
+      status: "interrupted",
+      assistant_message: REPORT,
+      tool_calls: [editTool("src/main.ts")],
+    });
+    const preparing = makeTurn({
+      turn_id: "turn-preparing",
+      ordinal: 2,
+      status: "preparing",
+      user_message: { text: "Continue after restart", attachments: [] },
+      assistant_message: REPORT,
+      tool_calls: [editTool("src/other.ts")],
+    });
+    const { container } = render(
+      <VirtualTimeline
+        turns={[interrupted, preparing]}
+        workspace={WORKSPACE}
+        subagents={[makeSubagent()]}
+      />,
+    );
+
+    expect(container.querySelector("[data-completion-report]")).toBeNull();
+    expect(container.querySelector("[data-changed-files-summary]")).toBeNull();
+    expect(container.textContent).not.toContain("Changed files");
+    expect(container.textContent).toContain("Continue after restart");
+  });
+
   it("filters by subagent and opens its trace from the file row", async () => {
     const user = userEvent.setup();
     const onOpenSubagent = vi.fn();
