@@ -1395,9 +1395,9 @@ test("background task of a completed turn stays cancellable through retained tas
     2000,
     "completed background turn",
   );
-  expect(events.filter((event) => event.type === "turn.completed")).toHaveLength(
-    1,
-  );
+  expect(
+    events.filter((event) => event.type === "turn.completed"),
+  ).toHaveLength(1);
   expect(
     await withTimeout(
       manager.cancelBackgroundTask("turn-bg-done", "toolu-bg"),
@@ -1442,7 +1442,8 @@ test("post-terminal task notifications still publish without a second turn termi
   });
   const deadline = Date.now() + 2000;
   while (!events.some((event) => event.type === "turn.completed")) {
-    if (Date.now() > deadline) throw new Error("timed out waiting for turn.completed");
+    if (Date.now() > deadline)
+      throw new Error("timed out waiting for turn.completed");
     await new Promise((resolve) => setTimeout(resolve, 10));
   }
   // The still-open post-terminal stream must not block cancelling its live task.
@@ -1464,11 +1465,13 @@ test("post-terminal task notifications still publish without a second turn termi
     ["toolu-bg", "running"],
     ["toolu-bg", "cancelled"],
   ]);
-  expect(events.filter((event) => event.type === "turn.completed")).toHaveLength(
-    1,
-  );
   expect(
-    events.some((event) => event.type === "text.delta" && event.text === "late text"),
+    events.filter((event) => event.type === "turn.completed"),
+  ).toHaveLength(1);
+  expect(
+    events.some(
+      (event) => event.type === "text.delta" && event.text === "late text",
+    ),
   ).toBe(false);
   expect(await manager.cancelBackgroundTask("turn-post", "toolu-bg")).toBe(
     false,

@@ -979,8 +979,18 @@ describe("Braid workbench app flow — part 2", () => {
     // session context panel instead.
     const panel = screen.getByTestId("session-context-panel");
     expect(
-      within(panel).getByTestId("session-context-worktree"),
-    ).toHaveTextContent("From main (worktree)");
+      within(panel).getByTestId("session-context-branch"),
+    ).toHaveTextContent("braid/isolated");
+    expect(
+      within(panel)
+        .getByTestId("session-context-base-branch")
+        .textContent?.replace(/\s+/g, " ")
+        .trim(),
+    ).toBe("← main");
+    expect(
+      within(panel).getByTestId("session-context-workspace-kind"),
+    ).toHaveAttribute("aria-label", "Isolated worktree");
+    expect(within(panel).queryByTestId("session-context-worktree")).toBeNull();
   });
 
   it("draft branch control names the target project's current main branch", async () => {

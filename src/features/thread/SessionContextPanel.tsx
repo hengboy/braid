@@ -5,17 +5,25 @@ import type {
   Workspace,
 } from "@braid/protocol-ts";
 import {
+  Archive,
   CheckCircle2,
   ChevronDown,
   ChevronRight,
   Circle,
+  CircleSlash,
+  CloudUpload,
+  Eraser,
   FileDiff,
   FileText,
+  Folder,
   GitBranch,
+  GitCommitHorizontal,
   GitFork,
   Laptop,
   ListTodo,
   Loader2,
+  type LucideIcon,
+  Pencil,
   Square,
   TriangleAlert,
 } from "lucide-react";
@@ -119,24 +127,110 @@ const HOST_STATUS_LABEL: Record<HostConnectionStatus, string> = {
   offline: "Offline",
 };
 
-/** Badge copy and tone of the checkout the conversation is bound to. */
-function workspaceBadge(workspace: Workspace): {
-  label: string;
-  tone: "neutral" | "info" | "warning";
-} {
+/** Semantics of the checkout's change state icon. */
+type ChangeState = "conflict" | "uncommitted" | "pushed" | "committed";
+
+/** Icon, label source key and tone of the compact Changes row status icon. */
+const CHANGE_STATUS: Record<
+  ChangeState,
+  { label: string; icon: LucideIcon; tone: string }
+> = {
+  conflict: { label: "Conflict", icon: TriangleAlert, tone: "text-danger" },
+  uncommitted: { label: "Uncommitted", icon: Pencil, tone: "text-warning" },
+  pushed: { label: "Pushed", icon: CloudUpload, tone: "text-success" },
+  committed: {
+    label: "Committed",
+    icon: GitCommitHorizontal,
+    tone: "text-accent",
+  },
+};
+
+/** Semantics of the bound checkout's workspace kind icon. */
+type WorkspaceStatusKey =
+  | "main"
+  | "worktree"
+  | "cleaned"
+  | "archived"
+  | "nobranch";
+
+/** Icon, label source key and tone of the compact Workspace row icon. */
+const WORKSPACE_STATUS: Record<
+  WorkspaceStatusKey,
+  { label: string; icon: LucideIcon; tone: string }
+> = {
+  main: {
+    label: "Main checkout",
+    icon: Folder,
+    tone: "text-muted-foreground",
+  },
+  worktree: {
+    label: "Isolated worktree",
+    icon: GitFork,
+    tone: "text-accent",
+  },
+  cleaned: { label: "Cleaned", icon: Eraser, tone: "text-warning" },
+  archived: { label: "Archived", icon: Archive, tone: "text-warning" },
+  nobranch: {
+    label: "No branch",
+    icon: CircleSlash,
+    tone: "text-muted-foreground",
+  },
+};
+
+/** Derives the Workspace row mode, or `null` when no checkout is shown. */
+function workspaceStatusKey(
+  workspace: Workspace,
+  branch: string,
+): WorkspaceStatusKey | null {
+  if (workspace.kind === "unknown") {
+    return null;
+  }
+  if (!branch) {
+    return "nobranch";
+  }
   if (workspace.status === "cleaned") {
-    return { label: "Cleaned", tone: "warning" };
+    return "cleaned";
   }
   if (workspace.status === "archived") {
-    return { label: "Archived", tone: "warning" };
+    return "archived";
   }
   if (workspace.kind === "worktree") {
-    return { label: "Isolated", tone: "info" };
+    return "worktree";
   }
   if (workspace.kind === "main") {
-    return { label: "Main", tone: "neutral" };
+    return "main";
   }
-  return { label: "Workspace", tone: "neutral" };
+  return null;
+}
+
+/** Full hover detail of the Workspace row. */
+function workspaceBranchTitle(
+  workspace: Workspace,
+  mode: WorkspaceStatusKey,
+  branch: string,
+  base: string,
+  worktreePath: string,
+  t: Translate,
+): string {
+  if (mode === "nobranch") {
+    const underlying: WorkspaceStatusKey =
+      workspace.status === "cleaned"
+        ? "cleaned"
+        : workspace.status === "archived"
+          ? "archived"
+          : workspace.kind === "worktree"
+            ? "worktree"
+            : "main";
+    return `${t("No branch")} · ${t(WORKSPACE_STATUS[underlying].label)}`;
+  }
+  const label = t(WORKSPACE_STATUS[mode].label);
+  const shownBase = base ? ` ← ${base}` : "";
+  if (mode === "worktree") {
+    return `${branch}${shownBase} · ${label}${
+      worktreePath ? ` · ${worktreePath}` : ""
+    }`;
+  }
+  return `${branch}${shownBase} · ${label}`;
 }
 
 /** Optional trimmed progress note of a running child. */
@@ -279,22 +373,23 @@ function artifactPathParts(path: string): { name: string; directory: string } {
 /**
  * Read-only session context card pinned above the conversation. Every row is
  * one line: it names the host and its status, shows the checkout's live
- * uncommitted `Changes` label and totals for every reported Git checkout, with
- * one status badge that reads `Conflict` once a merge on that checkout was
- * rejected, `Uncommitted` while the worktree has changes, `Committed` once they
- * are in but still ahead of the origin, and `Pushed` when nothing is left to
- * push, folds the project's origin URL and the commits
+ * uncommitted `Changes` file count and totals for every reported Git checkout,
+ * with a compact status icon that reads `Conflict` once a merge on that
+ * checkout was rejected, `Uncommitted` while the worktree has changes,
+ * `Committed` once they are in but still ahead of the origin, and `Pushed`
+ * when nothing is left to push, folds the project's origin URL and the commits
  * the checkout would push behind a `Push Repository` disclosure, names the
- * bound checkout by its branch (or by the branch an isolated worktree grew
- * from), keeps the conversation's current todo list in a read-only `Tasks`
- * section (confirmed steps, a progress count and bar, hidden until the planning
- * tool first writes one, bounded in height once long), lists the markdown files
- * its write tools produced behind a collapsed `Artifacts (N)` disclosure that
- * opens one in the right-hand file tab, and surfaces the child runs: running
- * ones stay listed while every finished run folds into a collapsed
- * `History (N)` disclosure. The card never scrolls the conversation and never
- * owns `data-primary-scroll`; only its expanded history, commit list, task list
- * and artifact list are bounded.
+ * bound checkout by its branch and, for worktree, cleaned or archived
+ * checkouts, its base branch alongside a compact workspace kind icon, keeps
+ * the conversation's current todo list in a read-only `Tasks` section (confirmed
+ * steps, a progress count and bar, hidden until the planning tool first writes
+ * one, bounded in height once long), lists the markdown files its write tools
+ * produced behind a collapsed `Artifacts (N)` disclosure that opens one in the
+ * right-hand file tab, and surfaces the child runs: running ones stay listed
+ * while every finished run folds into a collapsed `History (N)` disclosure. The
+ * card never scrolls the conversation and never owns `data-primary-scroll`;
+ * only its expanded history, commit list, task list and artifact list are
+ * bounded.
  */
 export function SessionContextPanel({
   hostName,
@@ -394,41 +489,59 @@ export function SessionContextPanel({
   const statusTone = hostStatus
     ? HOST_STATUS_TONE[hostStatus]
     : "bg-muted-foreground";
-  // A cleanup or archive removed the checkout, so the row falls back to the
-  // branch it carried. An active worktree is named by the branch it grew from;
-  // its own branch and directory stay out of the card.
-  const checkoutGone =
-    workspace?.status === "cleaned" || workspace?.status === "archived";
-  const branchName = workspace?.branch_name?.trim() ?? "";
-  const worktreeBase =
-    workspace && !checkoutGone && workspace.kind === "worktree"
-      ? workspace.base_branch?.trim() || branchName
-      : "";
-  const badge = workspace ? workspaceBadge(workspace) : null;
   // A reported Git checkout keeps the row even with nothing uncommitted, so a
   // clean session and a just-merged one do not change the card's height.
   const showsChanges =
     workspace?.kind === "worktree" || workspace?.kind === "main";
   const changeTotals = changes ?? { files: 0, additions: 0, deletions: 0 };
   const mergeConflict = workspace?.merge_conflict ?? null;
-  // One badge tracks where the checkout's work sits: a rejected merge marks the
+  // One icon tracks where the checkout's work sits: a rejected merge marks the
   // workspace until it is retried or ignored, otherwise still in the worktree,
   // committed but ahead of the origin, or already pushed.
-  const changeBadge: {
-    label: string;
-    tone: "info" | "success" | "warning" | "danger";
-  } = mergeConflict
-    ? { label: "Conflict", tone: "danger" }
+  const changeState: ChangeState = mergeConflict
+    ? "conflict"
     : changeTotals.files > 0
-      ? { label: "Uncommitted", tone: "warning" }
+      ? "uncommitted"
       : // A pending or failed diff read is not proof that the checkout is clean.
         changes != null && push?.state === "ready" && push.ahead === 0
-        ? { label: "Pushed", tone: "success" }
-        : { label: "Committed", tone: "info" };
+        ? "pushed"
+        : "committed";
+  const changeStatus = CHANGE_STATUS[changeState];
+  const ChangeStatusIcon = changeStatus.icon;
   const fileCountLabel =
     changeTotals.files === 1
       ? t("1 file")
       : t("{count} files", { count: changeTotals.files });
+  const statusDetail = mergeConflict
+    ? t("Merge conflict on {branch}", { branch: mergeConflict.target_branch })
+    : `${t(changeStatus.label)} · ${fileCountLabel}`;
+  const workspaceBranch = workspace?.branch_name?.trim() ?? "";
+  const workspaceBaseName = workspace?.base_branch?.trim() ?? "";
+  const workspaceMode = workspace
+    ? workspaceStatusKey(workspace, workspaceBranch)
+    : null;
+  const workspaceStatus = workspaceMode
+    ? WORKSPACE_STATUS[workspaceMode]
+    : null;
+  const workspaceBase =
+    workspaceMode === "worktree" ||
+    workspaceMode === "cleaned" ||
+    workspaceMode === "archived"
+      ? workspaceBaseName
+      : "";
+  const worktreePath = workspace?.worktree_path?.trim() ?? "";
+  const workspaceTitle =
+    workspace && workspaceMode
+      ? workspaceBranchTitle(
+          workspace,
+          workspaceMode,
+          workspaceBranch,
+          workspaceBase,
+          worktreePath,
+          t,
+        )
+      : null;
+  const WorkspaceStatusIcon = workspaceStatus?.icon;
   const taskSteps = useMemo<ToolTodoItem[]>(
     () =>
       stepsStale
@@ -521,7 +634,7 @@ export function SessionContextPanel({
           <button
             type="button"
             data-testid="session-context-changes-open"
-            title={t("Open in Review")}
+            title={`${statusDetail} · ${t("Open in Review")}`}
             onClick={onOpenChanges}
             className="flex w-full cursor-pointer items-center gap-1 px-2.5 py-2 text-left text-xs transition-colors hover:bg-surface-muted focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-focus"
           >
@@ -529,29 +642,23 @@ export function SessionContextPanel({
               aria-hidden="true"
               className="size-3.5 shrink-0 text-muted-foreground"
             />
-            <span className="text-muted-foreground">{t("Changes")}</span>
-            <Badge
-              tone={changeBadge.tone}
-              data-testid="session-context-changes-status"
-              className="px-1 text-[0.575rem] leading-[13px]"
-            >
-              {t(changeBadge.label)}
-            </Badge>
+            <span className="shrink-0 text-muted-foreground">
+              {t("Changes")}
+            </span>
             <span
-              title={
-                mergeConflict
-                  ? t("Merge conflict on {branch}", {
-                      branch: mergeConflict.target_branch,
-                    })
-                  : fileCountLabel
-              }
-              className="min-w-0 truncate text-[11px] text-muted-foreground"
+              role="img"
+              aria-label={t(changeStatus.label)}
+              title={statusDetail}
+              data-testid="session-context-changes-status"
+              className={cn(
+                "inline-grid size-3.5 shrink-0 place-items-center",
+                changeStatus.tone,
+              )}
             >
-              {mergeConflict
-                ? t("conflict on {branch}", {
-                    branch: mergeConflict.target_branch,
-                  })
-                : fileCountLabel}
+              <ChangeStatusIcon aria-hidden="true" className="size-3.5" />
+            </span>
+            <span className="shrink-0 whitespace-nowrap text-[11px] text-muted-foreground">
+              {fileCountLabel}
             </span>
             <span className="ml-auto flex shrink-0 items-center gap-1.5 tabular-nums">
               <span
@@ -678,44 +785,60 @@ export function SessionContextPanel({
         </div>
       ) : null}
 
-      {workspace && badge && workspace.kind !== "unknown" ? (
+      {workspace &&
+      workspaceMode &&
+      workspaceStatus &&
+      WorkspaceStatusIcon &&
+      workspaceTitle ? (
         <div
           className="border-t border-border"
           data-testid="session-context-workspace"
         >
-          <div className="flex min-w-0 items-center gap-1.5 px-2.5 py-2 text-xs">
+          <div
+            title={workspaceTitle}
+            className="flex min-w-0 items-center gap-1.5 px-2.5 py-2 text-xs"
+          >
             <GitBranch
               aria-hidden="true"
               className="size-3.5 shrink-0 text-muted-foreground"
             />
-            {worktreeBase ? (
+            {workspaceMode === "nobranch" ? (
               <span
-                data-testid="session-context-worktree"
-                title={`${branchName || t("No branch")} · ${workspace.worktree_path}`}
-                className="min-w-0 truncate font-mono text-[0.7rem] text-foreground"
+                data-testid="session-context-branch"
+                className="truncate text-[0.7rem] italic text-muted-foreground"
               >
-                {t("From {branch}", { branch: worktreeBase })}
-                <span className="text-muted-foreground">
-                  {" "}
-                  {t("(worktree)")}
-                </span>
+                {t("No branch")}
               </span>
             ) : (
               <span
                 data-testid="session-context-branch"
-                title={branchName || undefined}
-                className="min-w-0 truncate font-mono text-[0.7rem] text-foreground"
+                className="min-w-0 flex-1 truncate font-mono text-[0.7rem] text-foreground"
               >
-                {branchName || t("No branch")}
+                {workspaceBranch}
               </span>
             )}
-            <Badge
-              tone={badge.tone}
+            {workspaceBase ? (
+              <span
+                role="img"
+                data-testid="session-context-base-branch"
+                aria-label={t("From {branch}", { branch: workspaceBase })}
+                className="min-w-0 max-w-[55%] shrink-0 truncate font-mono text-[0.7rem] text-muted-foreground"
+              >
+                <span aria-hidden="true">←</span> {workspaceBase}
+              </span>
+            ) : null}
+            <span
+              role="img"
+              aria-label={t(workspaceStatus.label)}
+              title={workspaceTitle}
               data-testid="session-context-workspace-kind"
-              className="ml-auto shrink-0 px-1.5 py-0 text-[0.6rem]"
+              className={cn(
+                "ml-auto inline-grid size-3.5 shrink-0 place-items-center",
+                workspaceStatus.tone,
+              )}
             >
-              {t(badge.label)}
-            </Badge>
+              <WorkspaceStatusIcon aria-hidden="true" className="size-3.5" />
+            </span>
           </div>
         </div>
       ) : null}

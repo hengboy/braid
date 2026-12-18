@@ -130,7 +130,7 @@ describe("session context panel", () => {
     expect(within(panel).queryByTestId("host-readiness-dot")).toBeNull();
   });
 
-  it("names an isolated worktree by the branch it grew from", async () => {
+  it("names an isolated worktree by its branch, base and status icon", async () => {
     const client = createFakeClient();
     client.store.setHostDescriptor(client.hostId, hostDescriptor());
     client.http.listWorkspaces.mockResolvedValue([
@@ -146,22 +146,27 @@ describe("session context panel", () => {
     await openThread("Auth refactor");
 
     const panel = contextPanel();
-    expect(
-      within(panel).getByTestId("session-context-workspace-kind"),
-    ).toHaveTextContent("Isolated");
-    const worktree = within(panel).getByTestId("session-context-worktree");
-    expect(worktree).toHaveTextContent("From main (worktree)");
-    expect(worktree).toHaveAttribute(
+    const branch = within(panel).getByTestId("session-context-branch");
+    expect(branch).toHaveTextContent("braid/isolated-3916a3");
+    expect(branch).toHaveClass("flex-1", "min-w-0");
+    const base = within(panel).getByTestId("session-context-base-branch");
+    expect(base.textContent?.replace(/\s+/g, " ").trim()).toBe("← main");
+    expect(base).toHaveAttribute("aria-label", "From main");
+    expect(base).toHaveClass("shrink-0", "max-w-[55%]");
+    const kind = within(panel).getByTestId("session-context-workspace-kind");
+    expect(kind).toHaveAttribute("aria-label", "Isolated worktree");
+    expect(kind).toHaveAttribute(
       "title",
-      "braid/isolated-3916a3 · /worktrees/braid/braid-isolated-3916a3",
+      "braid/isolated-3916a3 ← main · Isolated worktree · /worktrees/braid/braid-isolated-3916a3",
     );
-    expect(within(panel).queryByTestId("session-context-branch")).toBeNull();
-    expect(
-      within(panel).queryByTestId("session-context-base-branch"),
-    ).toBeNull();
+    expect(kind).toHaveClass("text-accent");
+    const icon = kind.querySelector(".lucide-git-fork");
+    expect(icon).not.toBeNull();
+    expect(icon).toHaveAttribute("aria-hidden", "true");
+    expect(within(panel).queryByTestId("session-context-worktree")).toBeNull();
   });
 
-  it("keeps a main checkout to its branch and badge", async () => {
+  it("names a main checkout by its branch and status icon", async () => {
     const client = createFakeClient();
     client.store.setHostDescriptor(client.hostId, hostDescriptor());
     client.http.listWorkspaces.mockResolvedValue([
@@ -178,11 +183,13 @@ describe("session context panel", () => {
 
     const panel = contextPanel();
     expect(
-      within(panel).getByTestId("session-context-workspace-kind"),
-    ).toHaveTextContent("Main");
-    expect(
       within(panel).getByTestId("session-context-branch"),
     ).toHaveTextContent("feature/current");
+    const kind = within(panel).getByTestId("session-context-workspace-kind");
+    expect(kind).toHaveAttribute("aria-label", "Main checkout");
+    expect(kind).toHaveAttribute("title", "feature/current · Main checkout");
+    expect(kind).toHaveClass("text-muted-foreground");
+    expect(kind.querySelector(".lucide-folder")).not.toBeNull();
     expect(within(panel).queryByTestId("session-context-worktree")).toBeNull();
     expect(
       within(panel).queryByTestId("session-context-base-branch"),
@@ -364,7 +371,7 @@ describe("session context panel", () => {
     expect(client.http.getPushPreview).not.toHaveBeenCalled();
   });
 
-  it("drops the worktree rows once the checkout is cleaned", async () => {
+  it("keeps a cleaned checkout's branch, base and status icon", async () => {
     const client = createFakeClient();
     client.store.setHostDescriptor(client.hostId, hostDescriptor());
     client.http.listWorkspaces.mockResolvedValue([
@@ -376,15 +383,79 @@ describe("session context panel", () => {
 
     const panel = contextPanel();
     expect(
-      within(panel).getByTestId("session-context-workspace-kind"),
-    ).toHaveTextContent("Cleaned");
-    expect(
       within(panel).getByTestId("session-context-branch"),
     ).toHaveTextContent("braid/review");
+    const base = within(panel).getByTestId("session-context-base-branch");
+    expect(base.textContent?.replace(/\s+/g, " ").trim()).toBe("← main");
+    expect(base).toHaveAttribute("aria-label", "From main");
+    const kind = within(panel).getByTestId("session-context-workspace-kind");
+    expect(kind).toHaveAttribute("aria-label", "Cleaned");
+    expect(kind).toHaveAttribute("title", "braid/review ← main · Cleaned");
+    expect(kind).toHaveClass("text-warning");
+    expect(kind.querySelector(".lucide-eraser")).not.toBeNull();
     expect(within(panel).queryByTestId("session-context-worktree")).toBeNull();
+  });
+
+  it("keeps an archived checkout's branch, base and status icon", async () => {
+    const client = createFakeClient();
+    client.store.setHostDescriptor(client.hostId, hostDescriptor());
+    client.http.listWorkspaces.mockResolvedValue([
+      workspaceFixture({
+        status: "archived",
+        kind: "worktree",
+        branch_name: "feature/archive-me",
+        base_branch: "release/1.3",
+      }),
+    ]);
+    seedOpenThread(client, { turns: [usageTurn()] });
+    renderApp(client);
+    await openThread("Auth refactor");
+
+    const panel = contextPanel();
+    expect(
+      within(panel).getByTestId("session-context-branch"),
+    ).toHaveTextContent("feature/archive-me");
+    const base = within(panel).getByTestId("session-context-base-branch");
+    expect(base.textContent?.replace(/\s+/g, " ").trim()).toBe("← release/1.3");
+    expect(base).toHaveAttribute("aria-label", "From release/1.3");
+    const kind = within(panel).getByTestId("session-context-workspace-kind");
+    expect(kind).toHaveAttribute("aria-label", "Archived");
+    expect(kind).toHaveAttribute(
+      "title",
+      "feature/archive-me ← release/1.3 · Archived",
+    );
+    expect(kind).toHaveClass("text-warning");
+    expect(kind.querySelector(".lucide-archive")).not.toBeNull();
+    expect(within(panel).queryByTestId("session-context-worktree")).toBeNull();
+  });
+
+  it("labels a branchless main checkout as No branch", async () => {
+    const client = createFakeClient();
+    client.store.setHostDescriptor(client.hostId, hostDescriptor());
+    client.http.listWorkspaces.mockResolvedValue([
+      workspaceFixture({
+        kind: "main",
+        branch_name: "",
+        worktree_path: "/work/braid",
+        base_branch: null,
+      }),
+    ]);
+    seedOpenThread(client, { turns: [usageTurn()] });
+    renderApp(client);
+    await openThread("Auth refactor");
+
+    const panel = contextPanel();
+    const branch = within(panel).getByTestId("session-context-branch");
+    expect(branch).toHaveTextContent("No branch");
+    expect(branch).toHaveClass("italic", "text-muted-foreground");
     expect(
       within(panel).queryByTestId("session-context-base-branch"),
     ).toBeNull();
+    const kind = within(panel).getByTestId("session-context-workspace-kind");
+    expect(kind).toHaveAttribute("aria-label", "No branch");
+    expect(kind).toHaveAttribute("title", "No branch · Main checkout");
+    expect(kind).toHaveClass("text-muted-foreground");
+    expect(kind.querySelector(".lucide-circle-slash")).not.toBeNull();
   });
 
   it("lays running subagents out directly and folds finished ones behind History", async () => {
@@ -1167,16 +1238,19 @@ describe("session context panel", () => {
     ).toHaveTextContent("-3");
     expect(within(panel).getByText("2 files")).toBeInTheDocument();
     expect(within(panel).getByText("Changes")).toBeInTheDocument();
-    expect(
-      within(panel).getByTestId("session-context-changes-status"),
-    ).toHaveTextContent("Uncommitted");
+    const status = within(panel).getByTestId("session-context-changes-status");
+    expect(status).toHaveAttribute("aria-label", "Uncommitted");
+    expect(status).toHaveAttribute("title", "Uncommitted · 2 files");
+    expect(status).toHaveClass("text-warning");
+    expect(status.querySelector(".lucide-pencil")).not.toBeNull();
+    expect(within(panel).queryByText("Uncommitted")).toBeNull();
     expect(client.http.getDiff).toHaveBeenCalledWith(
       "proj-1",
       expect.objectContaining({ workspace_id: "ws-1", limit: 100 }),
     );
   });
 
-  it("marks a rejected merge as a danger Conflict badge instead of a change state", async () => {
+  it("marks a rejected merge with a danger Conflict icon instead of a change state", async () => {
     const client = createFakeClient();
     client.store.setHostDescriptor(
       client.hostId,
@@ -1201,19 +1275,26 @@ describe("session context panel", () => {
     await openThread("Auth refactor");
 
     const panel = contextPanel();
-    const badge = within(panel).getByTestId("session-context-changes-status");
-    expect(badge).toHaveTextContent("Conflict");
-    expect(badge).toHaveClass("text-danger");
-    expect(within(panel).getByText("conflict on main")).toBeInTheDocument();
+    const status = within(panel).getByTestId("session-context-changes-status");
+    expect(status).toHaveAttribute("aria-label", "Conflict");
+    expect(status).toHaveAttribute("title", "Merge conflict on main");
+    expect(status).toHaveClass("text-danger");
+    expect(status.querySelector(".lucide-triangle-alert")).not.toBeNull();
+    expect(
+      within(panel).getByTestId("session-context-changes-open"),
+    ).toHaveAttribute("title", "Merge conflict on main · Open in Review");
+    expect(within(panel).queryByText("conflict on main")).toBeNull();
     // The totals stay in place beside the conflict summary.
     await waitFor(() =>
       expect(
         within(panel).getByTestId("session-context-changes-additions"),
       ).toHaveTextContent("+3"),
     );
+    expect(within(panel).getByText("1 file")).toBeInTheDocument();
     expect(
       within(panel).getByTestId("session-context-changes-deletions"),
     ).toHaveTextContent("-1");
+    expect(within(panel).queryByText("Conflict")).toBeNull();
     expect(within(panel).queryByText("Uncommitted")).toBeNull();
     expect(within(panel).queryByText("Committed")).toBeNull();
     expect(within(panel).queryByText("Pushed")).toBeNull();
@@ -1284,9 +1365,12 @@ describe("session context panel", () => {
     await waitFor(() =>
       expect(
         within(panel).getByTestId("session-context-changes-status"),
-      ).toHaveTextContent("Uncommitted"),
+      ).toHaveAttribute("aria-label", "Uncommitted"),
     );
-    expect(within(panel).getByText("2107 files")).toBeInTheDocument();
+    const fileCount = within(panel).getByText("2107 files");
+    expect(fileCount).toBeInTheDocument();
+    expect(fileCount).not.toHaveClass("truncate");
+    expect(fileCount).toHaveClass("whitespace-nowrap");
     expect(
       within(panel).getByTestId("session-context-changes-additions"),
     ).toHaveTextContent("+2115");
@@ -1371,7 +1455,7 @@ describe("session context panel", () => {
     await waitFor(() =>
       expect(
         within(panel).getByTestId("session-context-changes-status"),
-      ).toHaveTextContent("Uncommitted"),
+      ).toHaveAttribute("aria-label", "Uncommitted"),
     );
     expect(within(panel).getByText("20 files")).toBeInTheDocument();
     expect(
@@ -1446,8 +1530,14 @@ describe("session context panel", () => {
     await waitFor(() =>
       expect(
         within(panel).getByTestId("session-context-changes-status"),
-      ).toHaveTextContent("Committed"),
+      ).toHaveAttribute("aria-label", "Committed"),
     );
+    const status = within(panel).getByTestId("session-context-changes-status");
+    expect(status).toHaveAttribute("title", "Committed · 0 files");
+    expect(status).toHaveClass("text-accent");
+    expect(
+      status.querySelector(".lucide-git-commit-horizontal"),
+    ).not.toBeNull();
     // No origin means no push preview to read, so the checkpoint is committed.
     expect(client.http.getPushPreview).not.toHaveBeenCalled();
   });
@@ -1486,7 +1576,7 @@ describe("session context panel", () => {
     await waitFor(() =>
       expect(
         within(panel).getByTestId("session-context-changes-status"),
-      ).toHaveTextContent("Committed"),
+      ).toHaveAttribute("aria-label", "Committed"),
     );
 
     // The operator pushes outside Braid; the host announces the checkout
@@ -1502,8 +1592,12 @@ describe("session context panel", () => {
     await waitFor(() =>
       expect(
         within(panel).getByTestId("session-context-changes-status"),
-      ).toHaveTextContent("Pushed"),
+      ).toHaveAttribute("aria-label", "Pushed"),
     );
+    const pushed = within(panel).getByTestId("session-context-changes-status");
+    expect(pushed).toHaveAttribute("title", "Pushed · 0 files");
+    expect(pushed).toHaveClass("text-success");
+    expect(pushed.querySelector(".lucide-cloud-upload")).not.toBeNull();
     expect(
       client.http.getPushPreview.mock.calls.length,
       "the preview was read again after the file change",
@@ -1534,9 +1628,14 @@ describe("session context panel", () => {
     await openThread("Auth refactor");
 
     const panel = contextPanel();
-    const badge = within(panel).getByTestId("session-context-changes-status");
-    await waitFor(() => expect(badge).toHaveTextContent("Pushed"));
-    expect(badge).toHaveClass("text-success");
+    await waitFor(() =>
+      expect(
+        within(panel).getByTestId("session-context-changes-status"),
+      ).toHaveAttribute("aria-label", "Pushed"),
+    );
+    const status = within(panel).getByTestId("session-context-changes-status");
+    expect(status).toHaveClass("text-success");
+    expect(status.querySelector(".lucide-cloud-upload")).not.toBeNull();
   });
 
   it("does not claim pushed before the diff totals arrive", async () => {
@@ -1571,7 +1670,7 @@ describe("session context panel", () => {
     );
     expect(
       within(panel).getByTestId("session-context-changes-status"),
-    ).toHaveTextContent("Committed");
+    ).toHaveAttribute("aria-label", "Committed");
   });
 
   it("keeps the Changes row at zero when the checkout has an empty diff", async () => {
@@ -1603,6 +1702,9 @@ describe("session context panel", () => {
     expect(
       within(panel).getByTestId("session-context-changes"),
     ).toBeInTheDocument();
+    expect(
+      within(panel).getByTestId("session-context-changes-status"),
+    ).toHaveAttribute("aria-label", "Committed");
     expect(within(panel).getByText("0 files")).toBeInTheDocument();
     expect(
       within(panel).getByTestId("session-context-changes-additions"),
