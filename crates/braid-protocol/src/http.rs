@@ -830,6 +830,96 @@ pub struct ProjectIssues {
     pub unavailable: bool,
 }
 
+/// Runner preference for one host-side forge analysis job.
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Default, TS)]
+#[serde(default)]
+#[ts(export_to = "../../packages/protocol-ts/src/http.d.ts")]
+pub struct ForgeAnalysisRunner {
+    #[serde(default)]
+    #[ts(optional = nullable)]
+    pub provider_id: Option<String>,
+    #[serde(default)]
+    #[ts(optional = nullable)]
+    pub model_id: Option<String>,
+    #[serde(default)]
+    #[ts(optional = nullable)]
+    pub reasoning_effort: Option<String>,
+}
+
+/// Request body for one pull request pre-review analysis.
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Default, TS)]
+#[serde(default)]
+#[ts(export_to = "../../packages/protocol-ts/src/http.d.ts")]
+pub struct PrereviewRequest {
+    #[serde(default)]
+    #[ts(optional = nullable)]
+    pub runner: Option<ForgeAnalysisRunner>,
+}
+
+/// Structured pre-review assessment of one pull request.
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Default, TS)]
+#[serde(default)]
+#[ts(export_to = "../../packages/protocol-ts/src/http.d.ts")]
+pub struct PrereviewResult {
+    pub risk: String,
+    pub summary: String,
+    pub files: Vec<String>,
+    pub ci_note: String,
+    pub focus: Vec<String>,
+}
+
+/// Pre-review result together with the source that produced it.
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Default, TS)]
+#[serde(default)]
+#[ts(export_to = "../../packages/protocol-ts/src/http.d.ts")]
+pub struct PrereviewResponse {
+    pub result: PrereviewResult,
+    pub provider_id: String,
+    pub created_at: i64,
+}
+
+/// Request body for one issue research analysis.
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Default, TS)]
+#[serde(default)]
+#[ts(export_to = "../../packages/protocol-ts/src/http.d.ts")]
+pub struct ResearchRequest {
+    #[serde(default)]
+    #[ts(optional = nullable)]
+    pub runner: Option<ForgeAnalysisRunner>,
+}
+
+/// Structured implementation research for one issue.
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Default, TS)]
+#[serde(default)]
+#[ts(export_to = "../../packages/protocol-ts/src/http.d.ts")]
+pub struct ResearchResult {
+    pub feasible: String,
+    pub summary: String,
+    pub files: Vec<String>,
+    pub plan: Vec<String>,
+    pub risks: Vec<String>,
+    pub split: Vec<String>,
+    pub estimate: String,
+}
+
+/// Research result together with the source that produced it.
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Default, TS)]
+#[serde(default)]
+#[ts(export_to = "../../packages/protocol-ts/src/http.d.ts")]
+pub struct ResearchResponse {
+    pub result: ResearchResult,
+    pub provider_id: String,
+    pub created_at: i64,
+}
+
+/// Outcome of merging one pull request.
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Default, TS)]
+#[serde(default)]
+#[ts(export_to = "../../packages/protocol-ts/src/http.d.ts")]
+pub struct MergePullRequestResponse {
+    pub merged: bool,
+}
+
 wire_enum! {
     /// Where generated short text such as a commit message came from.
     #[ts(export_to = "../../packages/protocol-ts/src/http.d.ts")]

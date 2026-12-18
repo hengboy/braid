@@ -1,4 +1,5 @@
 import type {
+  AnalysisRunnerPreferences,
   ComposerDefaultPreferences,
   FavoriteModelPreference,
 } from "@braid/client-runtime";
@@ -11,6 +12,7 @@ import { useT } from "@/lib/i18n";
 import { cn } from "@/lib/utils";
 import {
   PERMISSION_MODE_OPTIONS,
+  resolveAnalysisRunner,
   resolveComposerDefaults,
   supportedPermissionModes,
 } from "../thread";
@@ -19,6 +21,8 @@ export type ComposerSettingsPanelProps = {
   availableProviders?: readonly ProviderSummary[];
   composerDefaults?: ComposerDefaultPreferences;
   onComposerDefaultsChange?: (defaults: ComposerDefaultPreferences) => void;
+  analysisRunner?: AnalysisRunnerPreferences;
+  onAnalysisRunnerChange?: (runner: AnalysisRunnerPreferences) => void;
   favoriteModels?: readonly FavoriteModelPreference[];
   onToggleFavoriteModel?: (providerId: string, modelId: string) => void;
 };
@@ -42,6 +46,8 @@ export function ComposerSettingsPanel({
   availableProviders,
   composerDefaults,
   onComposerDefaultsChange,
+  analysisRunner,
+  onAnalysisRunnerChange,
   favoriteModels,
   onToggleFavoriteModel,
 }: ComposerSettingsPanelProps) {
@@ -50,22 +56,263 @@ export function ComposerSettingsPanel({
   const providers = availableProviders ?? [];
   const favorites = favoriteModels ?? [];
   const resolved = resolveComposerDefaults(composerDefaults, providers);
+  const analysisMode = analysisRunner?.mode === "custom" ? "custom" : "follow";
+  const effectiveAnalysisRunner = resolveAnalysisRunner(
+    analysisRunner,
+    composerDefaults,
+    providers,
+  );
+  const analysisEditable = onAnalysisRunnerChange !== undefined;
+  const analysisProvider = providers.find(
+    (provider) => provider.provider_id === effectiveAnalysisRunner.providerId,
+  );
+  const analysisModel = analysisProvider?.models.find(
+    (model) => model.model_id === effectiveAnalysisRunner.modelId,
+  );
+  const analysisReasoningSupported =
+    analysisProvider !== undefined &&
+    analysisProvider.capabilities.supports_reasoning_effort !== false;
+  const analysisEffortOptions = analysisReasoningSupported
+    ? (analysisModel?.reasoning_efforts ?? [])
+    : [];
+
+  const commitAnalysisRunner = (next: AnalysisRunnerPreferences) => {
+    if (!onAnalysisRunnerChange) {
+      return;
+    }
+    onAnalysisRunnerChange({
+      mode: next.mode,
+      providerId: next.providerId,
+      modelId: next.modelId,
+      reasoningEffort: next.reasoningEffort,
+    });
+  };
+
+  const handleAnalysisModeChange = (mode: "follow" | "custom") => {
+    if (!analysisEditable) {
+      return;
+    }
+    commitAnalysisRunner({
+      mode,
+      providerId:
+        analysisRunner?.providerId ?? effectiveAnalysisRunner.providerId,
+      modelId: analysisRunner?.modelId ?? effectiveAnalysisRunner.modelId,
+      reasoningEffort:
+        analysisRunner?.reasoningEffort !== undefined
+          ? analysisRunner.reasoningEffort
+          : effectiveAnalysisRunner.reasoningEffort,
+    });
+  };
+
+  const handleAnalysisProviderChange = (providerId: string) => {
+    if (!analysisEditable) {
+      return;
+    }
+    const nextProvider = providers.find(
+      (provider) => provider.provider_id === providerId,
+    );
+    if (!nextProvider) {
+      return;
+    }
+    const firstModel = nextProvider.models[0];
+    commitAnalysisRunner({
+      mode: "custom",
+      providerId: nextProvider.provider_id,
+      modelId: firstModel?.model_id ?? "",
+      reasoningEffort: firstModel?.default_reasoning_effort ?? null,
+    });
+  };
+
+  const handleAnalysisModelChange = (modelId: string) => {
+    if (!analysisEditable) {
+      return;
+    }
+    const model = analysisProvider?.models.find(
+      (candidate) => candidate.model_id === modelId,
+    );
+    commitAnalysisRunner({
+      mode: "custom",
+      providerId: effectiveAnalysisRunner.providerId,
+      modelId,
+      reasoningEffort: model?.default_reasoning_effort ?? null,
+    });
+  };
+
+  const handleAnalysisEffortChange = (effort: string) => {
+    if (!analysisEditable) {
+      return;
+    }
+    commitAnalysisRunner({
+      mode: "custom",
+      providerId: effectiveAnalysisRunner.providerId,
+      modelId: effectiveAnalysisRunner.modelId,
+      reasoningEffort: effort === "" ? null : effort,
+    });
+  };
+
+  const renderAnalysisRunnerSection = () => (
+    <section className="flex flex-col gap-2">
+      <h3 className="text-xs font-semibold tracking-wide text-foreground uppercase">
+        {t("Analysis tasks (pre-review / research)")}
+      </h3>
+      <p className="text-xs text-muted-foreground">
+        {t(
+          "The runner used by pull request pre-review and issue research on this host.",
+        )}
+      </p>
+      <div className="flex flex-col gap-3 rounded-md border border-border bg-surface p-3">
+        <div className="flex flex-col gap-1.5">
+          <span className="text-xs font-medium text-muted-foreground">
+            {t("Runner mode")}
+          </span>
+          <fieldset
+            aria-label={t("Analysis runner mode")}
+            className="m-0 grid grid-cols-2 gap-2 border-0 p-0"
+          >
+            {(
+              [
+                ["follow", t("Follow new draft defaults")],
+                ["custom", t("Custom")],
+              ] as const
+            ).map(([mode, label]) => {
+              const selected = analysisMode === mode;
+              return (
+                <button
+                  key={mode}
+                  type="button"
+                  aria-pressed={selected}
+                  disabled={!analysisEditable}
+                  onClick={() => handleAnalysisModeChange(mode)}
+                  className={cn(
+                    "rounded-md border px-2.5 py-1.5 text-left text-xs font-medium transition-colors",
+                    "focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-focus",
+                    selected
+                      ? "border-accent bg-accent/10 text-foreground"
+                      : "border-border bg-surface-raised text-muted-foreground hover:border-border-strong hover:text-foreground",
+                    !analysisEditable && "cursor-not-allowed opacity-45",
+                  )}
+                >
+                  {label}
+                </button>
+              );
+            })}
+          </fieldset>
+        </div>
+        <div className="grid grid-cols-3 gap-2">
+          <div className="flex min-w-0 flex-col gap-1">
+            <label
+              htmlFor="settings-analysis-provider"
+              className="text-xs font-medium text-muted-foreground"
+            >
+              {t("Analysis provider")}
+            </label>
+            <select
+              id="settings-analysis-provider"
+              className={SELECT_CLASS}
+              value={effectiveAnalysisRunner.providerId}
+              disabled={!analysisEditable || analysisMode !== "custom"}
+              onChange={(event) =>
+                handleAnalysisProviderChange(event.target.value)
+              }
+            >
+              {providers.map((provider) => (
+                <option key={provider.provider_id} value={provider.provider_id}>
+                  {provider.display_name}
+                </option>
+              ))}
+            </select>
+          </div>
+          <div className="flex min-w-0 flex-col gap-1">
+            <label
+              htmlFor="settings-analysis-model"
+              className="text-xs font-medium text-muted-foreground"
+            >
+              {t("Analysis model")}
+            </label>
+            <select
+              id="settings-analysis-model"
+              className={SELECT_CLASS}
+              value={effectiveAnalysisRunner.modelId}
+              disabled={!analysisEditable || analysisMode !== "custom"}
+              onChange={(event) =>
+                handleAnalysisModelChange(event.target.value)
+              }
+            >
+              {(analysisProvider?.models ?? []).map((model) => (
+                <option key={model.model_id} value={model.model_id}>
+                  {model.display_name}
+                </option>
+              ))}
+            </select>
+          </div>
+          <div className="flex min-w-0 flex-col gap-1">
+            <label
+              htmlFor="settings-analysis-effort"
+              className="text-xs font-medium text-muted-foreground"
+            >
+              {t("Analysis reasoning effort")}
+            </label>
+            <select
+              id="settings-analysis-effort"
+              className={SELECT_CLASS}
+              value={effectiveAnalysisRunner.reasoningEffort ?? ""}
+              disabled={
+                !analysisEditable ||
+                analysisMode !== "custom" ||
+                !analysisReasoningSupported
+              }
+              onChange={(event) =>
+                handleAnalysisEffortChange(event.target.value)
+              }
+            >
+              <option value="">{t("Model default")}</option>
+              {analysisEffortOptions.map((effort) => (
+                <option key={effort} value={effort}>
+                  {effort}
+                </option>
+              ))}
+            </select>
+          </div>
+        </div>
+        <p className="text-xs text-muted-foreground">
+          {t("Effective")}:{" "}
+          {effectiveAnalysisRunner.available
+            ? [
+                effectiveAnalysisRunner.providerLabel,
+                effectiveAnalysisRunner.modelLabel,
+                effectiveAnalysisRunner.reasoningEffort,
+              ]
+                .filter(Boolean)
+                .join(" · ")
+            : t("No analysis runner available on this host.")}
+        </p>
+        <p className="text-[0.65rem] text-muted-foreground">
+          {t(
+            "Analysis tasks are always read-only and ignore permission modes.",
+          )}
+        </p>
+      </div>
+    </section>
+  );
 
   if (
     providers.length === 0 ||
     !providers.some((provider) => provider.models.length > 0)
   ) {
     return (
-      <section className="flex flex-col gap-2">
-        <h3 className="text-xs font-semibold tracking-wide text-foreground uppercase">
-          {t("New draft defaults")}
-        </h3>
-        <div className="rounded-md border border-border bg-surface p-3">
-          <p className="text-xs text-muted-foreground">
-            {t("No models are available on this host.")}
-          </p>
-        </div>
-      </section>
+      <div className="flex flex-col gap-4">
+        <section className="flex flex-col gap-2">
+          <h3 className="text-xs font-semibold tracking-wide text-foreground uppercase">
+            {t("New draft defaults")}
+          </h3>
+          <div className="rounded-md border border-border bg-surface p-3">
+            <p className="text-xs text-muted-foreground">
+              {t("No models are available on this host.")}
+            </p>
+          </div>
+        </section>
+        {renderAnalysisRunnerSection()}
+      </div>
     );
   }
 
@@ -333,6 +580,7 @@ export function ComposerSettingsPanel({
           </p>
         </div>
       </section>
+      {renderAnalysisRunnerSection()}
       <section className="flex flex-col gap-2">
         <div className="flex items-center justify-between gap-2">
           <h3 className="text-xs font-semibold tracking-wide text-foreground uppercase">

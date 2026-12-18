@@ -311,7 +311,19 @@ pub fn build_router(state: Arc<ServerState>) -> Router {
             "/projects/{project_id}/pull-requests",
             get(api_forge::pull_requests),
         )
+        .route(
+            "/projects/{project_id}/pull-requests/{number}/prereview",
+            post(api_forge::prereview),
+        )
+        .route(
+            "/projects/{project_id}/pull-requests/{number}/merge",
+            post(api_forge::merge_pull_request),
+        )
         .route("/projects/{project_id}/issues", get(api_forge::issues))
+        .route(
+            "/projects/{project_id}/issues/{number}/research",
+            post(api_forge::research),
+        )
         .route("/threads/search", get(api_threads::search))
         .route("/usage", get(api_usage::usage))
         .route(

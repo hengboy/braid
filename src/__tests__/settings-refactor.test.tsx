@@ -1,4 +1,5 @@
 import type {
+  AnalysisRunnerPreferences,
   ComposerDefaultPreferences,
   FavoriteModelPreference,
 } from "@braid/client-runtime";
@@ -426,6 +427,106 @@ describe("Composer defaults category", () => {
     expect(onToggleFavoriteModel).toHaveBeenCalledWith(
       "claude",
       "claude-sonnet",
+    );
+  });
+});
+
+describe("Analysis runner category", () => {
+  function AnalysisHarness({
+    onChange,
+  }: {
+    onChange: (runner: AnalysisRunnerPreferences) => void;
+  }) {
+    const [runner, setRunner] = useState<AnalysisRunnerPreferences>({
+      mode: "follow",
+    });
+    return (
+      <HostSettingsDialog
+        open
+        onClose={vi.fn()}
+        initialCategory="composer"
+        availableProviders={PROVIDERS}
+        composerDefaults={{
+          providerId: "codex",
+          modelId: "codex-max",
+          reasoningEffort: "medium",
+          permissionMode: "supervised",
+        }}
+        analysisRunner={runner}
+        onAnalysisRunnerChange={(next) => {
+          setRunner(next);
+          onChange(next);
+        }}
+      />
+    );
+  }
+
+  it("follows draft defaults or commits a custom analysis runner", async () => {
+    const onChange = vi.fn();
+    render(<AnalysisHarness onChange={onChange} />);
+    expect(
+      screen.getByRole("heading", {
+        name: "Analysis tasks (pre-review / research)",
+      }),
+    ).toBeInTheDocument();
+    const follow = screen.getByRole("button", {
+      name: "Follow new draft defaults",
+    });
+    const custom = screen.getByRole("button", { name: "Custom" });
+    expect(follow).toHaveAttribute("aria-pressed", "true");
+    expect(custom).toHaveAttribute("aria-pressed", "false");
+
+    const providerSelect = screen.getByLabelText("Analysis provider");
+    const modelSelect = screen.getByLabelText("Analysis model");
+    const effortSelect = screen.getByLabelText("Analysis reasoning effort");
+    expect(providerSelect).toBeDisabled();
+    expect(modelSelect).toBeDisabled();
+    expect(effortSelect).toBeDisabled();
+    expect(screen.getByText(/Codex · Codex Max · medium/)).toBeInTheDocument();
+    expect(
+      screen.getByText(/always read-only and ignore permission modes/),
+    ).toBeInTheDocument();
+
+    fireEvent.click(custom);
+    expect(onChange).toHaveBeenLastCalledWith({
+      mode: "custom",
+      providerId: "codex",
+      modelId: "codex-max",
+      reasoningEffort: "medium",
+    });
+    await waitFor(() => expect(providerSelect).not.toBeDisabled());
+
+    fireEvent.change(effortSelect, { target: { value: "high" } });
+    expect(onChange).toHaveBeenLastCalledWith({
+      mode: "custom",
+      providerId: "codex",
+      modelId: "codex-max",
+      reasoningEffort: "high",
+    });
+    await waitFor(() => expect(effortSelect).toHaveValue("high"));
+
+    fireEvent.change(providerSelect, { target: { value: "claude" } });
+    expect(onChange).toHaveBeenLastCalledWith({
+      mode: "custom",
+      providerId: "claude",
+      modelId: "claude-sonnet",
+      reasoningEffort: "high",
+    });
+    await waitFor(() =>
+      expect(screen.getByLabelText("Analysis provider")).toHaveValue("claude"),
+    );
+    expect(
+      screen.getByText(/Claude · Claude Sonnet · high/),
+    ).toBeInTheDocument();
+
+    fireEvent.click(
+      screen.getByRole("button", { name: "Follow new draft defaults" }),
+    );
+    expect(onChange).toHaveBeenLastCalledWith(
+      expect.objectContaining({ mode: "follow" }),
+    );
+    await waitFor(() =>
+      expect(screen.getByLabelText("Analysis provider")).toBeDisabled(),
     );
   });
 });

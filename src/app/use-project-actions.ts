@@ -103,6 +103,18 @@ export type ProjectActions = {
     projectId: string,
     draft: ComposerDraft,
   ) => Promise<boolean>;
+  /**
+   * Creates and starts a Braid thread for a Pull requests / Issues workflow
+   * session without selecting it, so the tool page can keep its session screen.
+   */
+  startSessionThread: (input: {
+    projectId: string;
+    prompt: string;
+    providerId: string;
+    modelId: string;
+    reasoningEffort: string | null;
+    workspaceMode?: "auto" | "worktree" | "main";
+  }) => Promise<{ threadId: string; worktree?: string } | null>;
 };
 
 /**
@@ -856,6 +868,74 @@ export function useProjectActions(input: {
       return false;
     }
   };
+  /** Creates and starts a workflow session thread without navigating to it. */
+  const startSessionThread = async (input: {
+    projectId: string;
+    prompt: string;
+    providerId: string;
+    modelId: string;
+    reasoningEffort: string | null;
+    workspaceMode?: "auto" | "worktree" | "main";
+  }): Promise<{ threadId: string; worktree?: string } | null> => {
+    try {
+      const result = await client.submit({
+        method: "thread_create",
+        project_id: input.projectId,
+        provider: input.providerId,
+        model: input.modelId,
+        reasoning_effort: input.reasoningEffort,
+        permission_mode: "supervised",
+        interaction_mode: "normal",
+        workspace_mode: input.workspaceMode ?? "worktree",
+        command_id: nextCommandId(),
+      });
+      const created = createdThreadFromCommand(result);
+      if (!created) {
+        const failure = failureOf(result, t);
+        if (failure || asRecord(result)?.status === "rejected") {
+          setCommandError(failure ?? t("The host rejected the new thread."));
+        }
+        return null;
+      }
+      const current =
+        client.store.getState().hosts[client.hostId]?.threads ?? [];
+      if (!current.some((thread) => thread.thread_id === created.thread_id)) {
+        client.store.setThreads(client.hostId, input.projectId, [
+          ...current,
+          created,
+        ]);
+      }
+      await client.submit({
+        method: "message_submit",
+        thread_id: created.thread_id,
+        message: { text: input.prompt, attachments: [] },
+        dispatch_mode: "start_immediately",
+        delivery_intent: "auto",
+        interaction_mode: "normal",
+        permission_mode: "supervised",
+        provider: input.providerId,
+        model: input.modelId,
+        reasoning_effort: input.reasoningEffort,
+        command_id: nextCommandId(),
+      });
+      await refreshProjectProjections(input.projectId);
+      const workspace = (
+        client.store.getState().hosts[client.hostId]?.workspacesByProject?.[
+          input.projectId
+        ] ?? []
+      ).find((item) => item.workspace_id === created.workspace_id);
+      return {
+        threadId: created.thread_id,
+        ...(workspace?.worktree_path
+          ? { worktree: workspace.worktree_path }
+          : {}),
+      };
+    } catch (error) {
+      setCommandError(describeError(error));
+      return null;
+    }
+  };
+
   const cancelProjectDelete = () => setPendingProjectDelete(null);
 
   return {
@@ -881,5 +961,6 @@ export function useProjectActions(input: {
     submitMessage,
     ensureDraftThread,
     startThreadFromDraft,
+    startSessionThread,
   };
 }

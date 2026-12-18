@@ -23,6 +23,7 @@ pub mod runtime;
 pub mod storage;
 pub mod subagent_files;
 pub mod testing;
+pub mod text;
 pub mod trust;
 
 pub use config::HostConfig;

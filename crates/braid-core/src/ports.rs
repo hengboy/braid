@@ -297,6 +297,10 @@ pub enum LightweightKind {
     HandoffSummary,
     /// A commit message derived from a working-tree diff.
     CommitMessage,
+    /// A structured pre-review assessment of one pull request.
+    Prereview,
+    /// A structured implementation research summary of one issue.
+    Research,
 }
 
 /// One request for short generated text.
@@ -991,6 +995,124 @@ pub struct ForgeReadRequest {
     pub repository_root: PathBuf,
 }
 
+/// A read-only request for the review context of one pull request.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ForgePullRequestContextRequest {
+    /// Project the repository belongs to.
+    pub project_id: String,
+    /// Repository root whose `origin` remote identifies the forge.
+    pub repository_root: PathBuf,
+    /// Forge pull request number.
+    pub number: i64,
+}
+
+/// One changed file of a pull request.
+#[derive(Clone, Debug, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct ForgePullRequestFile {
+    /// Repository-relative file path.
+    pub path: String,
+    /// Lines added in this file.
+    pub additions: i64,
+    /// Lines removed in this file.
+    pub deletions: i64,
+}
+
+/// One CI check reported for a pull request.
+#[derive(Clone, Debug, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct ForgePullRequestCheck {
+    /// Check name or context.
+    pub name: String,
+    /// Normalized check status, preferring a terminal conclusion when reported.
+    pub status: String,
+}
+
+/// Bounded review context of one pull request.
+#[derive(Clone, Debug, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct ForgePullRequestContext {
+    /// Forge pull request number.
+    pub number: i64,
+    /// Pull request title.
+    pub title: String,
+    /// Pull request body, bounded and sanitized.
+    pub body: String,
+    /// Canonical forge URL.
+    pub url: String,
+    /// Current pull request state.
+    pub state: braid_protocol::http::PullRequestState,
+    /// Author login when reported.
+    pub author: String,
+    /// Head branch name.
+    pub head_branch: String,
+    /// Base branch name.
+    pub base_branch: String,
+    /// Forge-reported last update timestamp.
+    pub updated_at: String,
+    /// Total additions across the diff.
+    pub additions: i64,
+    /// Total deletions across the diff.
+    pub deletions: i64,
+    /// Number of changed files.
+    pub changed_files: i64,
+    /// Bounded changed-file list with per-file statistics.
+    pub files: Vec<ForgePullRequestFile>,
+    /// Bounded unified diff.
+    pub diff: String,
+    /// Bounded CI check statuses, when the forge reports them.
+    pub checks: Vec<ForgePullRequestCheck>,
+}
+
+/// A read-only request for the research context of one issue.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ForgeIssueContextRequest {
+    /// Project the repository belongs to.
+    pub project_id: String,
+    /// Repository root whose `origin` remote identifies the forge.
+    pub repository_root: PathBuf,
+    /// Forge issue number.
+    pub number: i64,
+}
+
+/// One comment on an issue.
+#[derive(Clone, Debug, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct ForgeIssueComment {
+    /// Comment author login when reported.
+    pub author: String,
+    /// Bounded and sanitized comment body.
+    pub body: String,
+}
+
+/// Bounded research context of one issue.
+#[derive(Clone, Debug, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct ForgeIssueContext {
+    /// Forge issue number.
+    pub number: i64,
+    /// Issue title.
+    pub title: String,
+    /// Issue body, bounded and sanitized.
+    pub body: String,
+    /// Canonical forge URL.
+    pub url: String,
+    /// Lowercase issue state.
+    pub state: String,
+    /// Author login when reported.
+    pub author: String,
+    /// Issue labels.
+    pub labels: Vec<String>,
+    /// Bounded comments, oldest first.
+    pub comments: Vec<ForgeIssueComment>,
+}
+
+/// A request to merge one pull request through the forge.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ForgeMergeRequest {
+    /// Project the repository belongs to.
+    pub project_id: String,
+    /// Repository root whose `origin` remote identifies the forge.
+    pub repository_root: PathBuf,
+    /// Forge pull request number.
+    pub number: i64,
+}
+
 /// Read-only, bounded discovery of a project's open pull requests and issues.
 ///
 /// A host without a forge client reports an error so the server can mark the project unavailable
@@ -1014,6 +1136,36 @@ pub trait ForgeReadPort: Send + Sync {
         Err(PortError::new(
             ErrorCode::Unsupported,
             "this host does not provide forge reads",
+        ))
+    }
+
+    /// Read the bounded review context of one pull request.
+    async fn pull_request_context(
+        &self,
+        _request: ForgePullRequestContextRequest,
+    ) -> Result<ForgePullRequestContext, PortError> {
+        Err(PortError::new(
+            ErrorCode::Unsupported,
+            "this host does not provide pull request context reads",
+        ))
+    }
+
+    /// Read the bounded research context of one issue.
+    async fn issue_context(
+        &self,
+        _request: ForgeIssueContextRequest,
+    ) -> Result<ForgeIssueContext, PortError> {
+        Err(PortError::new(
+            ErrorCode::Unsupported,
+            "this host does not provide issue context reads",
+        ))
+    }
+
+    /// Merge one pull request through the forge.
+    async fn merge_pull_request(&self, _request: ForgeMergeRequest) -> Result<(), PortError> {
+        Err(PortError::new(
+            ErrorCode::Unsupported,
+            "this host does not provide pull request merges",
         ))
     }
 }

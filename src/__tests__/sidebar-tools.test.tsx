@@ -74,12 +74,49 @@ const HOST_ID = "local-host";
 
 function descriptor(
   capabilities: Partial<HostDescriptor["capabilities"]> = {},
+  availableProviders: ProviderSummary[] = [],
 ): HostDescriptor {
   return makeHostDescriptor({
     host_id: HOST_ID,
     capabilities: { supports_pty: true, ...capabilities },
+    available_providers: availableProviders,
   });
 }
+
+function analysisProvider(): ProviderSummary {
+  return {
+    provider_id: "codex",
+    display_name: "Codex",
+    version: "1.0.0",
+    health: { status: "ready", detail: null },
+    capabilities: {
+      supports_active_steering: true,
+      supports_queued_messages: true,
+      supports_interrupt_restart: true,
+      supports_active_approval: true,
+      supports_reasoning_effort: true,
+      supports_plan_mode: true,
+      supports_session_resume: true,
+      supports_agent_extensions: false,
+      supports_subagent_events: false,
+      supports_subagent_steer: false,
+      supports_subagent_cancel: false,
+      supports_child_approval: false,
+      supports_session_fork: false,
+      permission_modes: ["supervised", "auto_accept_edits", "auto"],
+    },
+    models: [
+      {
+        model_id: "codex-max",
+        display_name: "Codex Max",
+        reasoning_efforts: ["low", "medium", "high"],
+        default_reasoning_effort: "medium",
+      },
+    ],
+  };
+}
+
+const ANALYSIS_PROVIDERS = [analysisProvider()];
 
 function project(projectId: string, name: string): Project {
   return {
@@ -403,6 +440,35 @@ function createFakeClient() {
       getProjectIssues: vi.fn(async (projectId: string) =>
         issues(projectId, projectId === "proj-a" ? 60 : 0),
       ),
+      prereviewPullRequest: vi.fn(
+        async (_projectId: string, _number: number, _runner?: unknown) => ({
+          result: {
+            risk: "medium",
+            summary: "Tighten validation",
+            files: ["src/widget.ts"],
+            ci_note: "Tests pending",
+            focus: ["Cover empty input"],
+          },
+          provider_id: "codex",
+          created_at: 1,
+        }),
+      ),
+      researchIssue: vi.fn(
+        async (_projectId: string, _number: number, _runner?: unknown) => ({
+          result: {
+            feasible: "likely",
+            summary: "Small change",
+            files: ["src/launch.ts"],
+            plan: ["Guard the crash"],
+            risks: ["Startup path"],
+            split: ["Split parser first"],
+            estimate: "small",
+          },
+          provider_id: "codex",
+          created_at: 1,
+        }),
+      ),
+      mergePullRequest: vi.fn(async () => ({ merged: true })),
     },
   };
 }
@@ -812,7 +878,7 @@ describe("sidebar tool pages", () => {
     expect(beta).toHaveTextContent(/unavailable/i);
 
     const before = client.http.getProjectPullRequests.mock.calls.length;
-    await user.click(within(page).getByRole("button", { name: "Refresh" }));
+    await user.click(within(page).getByRole("button", { name: "Sync" }));
     await waitFor(() =>
       expect(client.http.getProjectPullRequests.mock.calls.length).toBe(
         before + 2,
@@ -864,7 +930,7 @@ describe("sidebar tool pages", () => {
     expect(beta).toHaveTextContent(/unavailable/i);
 
     const before = client.http.getProjectIssues.mock.calls.length;
-    await user.click(within(page).getByRole("button", { name: "Refresh" }));
+    await user.click(within(page).getByRole("button", { name: "Sync" }));
     await waitFor(() =>
       expect(client.http.getProjectIssues.mock.calls.length).toBe(before + 2),
     );
@@ -1707,7 +1773,7 @@ describe("sidebar tool pages", () => {
     const sort = within(page).getByRole("combobox", {
       name: "Sort pull requests",
     });
-    const filter = within(page).getByRole("combobox", {
+    const filter = within(page).getByRole("button", {
       name: "Filter projects",
     });
     expect(search).toBeInTheDocument();
@@ -1717,15 +1783,20 @@ describe("sidebar tool pages", () => {
     expect(
       within(sort).getByRole("option", { name: "Title" }),
     ).toBeInTheDocument();
+    await user.click(filter);
+    const filterList = within(page).getByRole("listbox", {
+      name: "Filter projects",
+    });
     expect(
-      within(filter).getByRole("option", { name: "All projects" }),
+      within(filterList).getByRole("option", { name: /All projects/ }),
+    ).toHaveAttribute("aria-selected", "true");
+    expect(
+      within(filterList).getByRole("option", { name: /Alpha/ }),
     ).toBeInTheDocument();
     expect(
-      within(filter).getByRole("option", { name: "Alpha" }),
+      within(filterList).getByRole("option", { name: /Beta/ }),
     ).toBeInTheDocument();
-    expect(
-      within(filter).getByRole("option", { name: "Beta" }),
-    ).toBeInTheDocument();
+    await user.keyboard("{Escape}");
 
     // Sort by Title (alphabetical within each project).
     await user.selectOptions(sort, "Title");
@@ -1764,7 +1835,14 @@ describe("sidebar tool pages", () => {
     // Project filter hides other project sections without new fetch.
     await user.clear(search);
     const callsBefore = client.http.getProjectPullRequests.mock.calls.length;
-    await user.selectOptions(filter, "Beta");
+    await user.click(
+      within(page).getByRole("button", { name: "Filter projects" }),
+    );
+    await user.click(
+      within(
+        within(page).getByRole("listbox", { name: "Filter projects" }),
+      ).getByRole("option", { name: /Beta/ }),
+    );
     expect(
       screen.queryByRole("region", { name: "Alpha pull requests" }),
     ).toBeNull();
@@ -1915,7 +1993,7 @@ describe("sidebar tool pages", () => {
       name: "Search issues",
     });
     const sort = within(page).getByRole("combobox", { name: "Sort issues" });
-    const filter = within(page).getByRole("combobox", {
+    const filter = within(page).getByRole("button", {
       name: "Filter projects",
     });
     expect(
@@ -1924,9 +2002,14 @@ describe("sidebar tool pages", () => {
     expect(
       within(sort).getByRole("option", { name: "Title" }),
     ).toBeInTheDocument();
+    await user.click(filter);
+    const filterList = within(page).getByRole("listbox", {
+      name: "Filter projects",
+    });
     expect(
-      within(filter).getByRole("option", { name: "All projects" }),
-    ).toBeInTheDocument();
+      within(filterList).getByRole("option", { name: /All projects/ }),
+    ).toHaveAttribute("aria-selected", "true");
+    await user.keyboard("{Escape}");
 
     await user.selectOptions(sort, "Title");
     const alpha = screen.getByRole("region", { name: "Alpha issues" });
@@ -1952,7 +2035,14 @@ describe("sidebar tool pages", () => {
 
     await user.clear(search);
     const callsBefore = client.http.getProjectIssues.mock.calls.length;
-    await user.selectOptions(filter, "Beta");
+    await user.click(
+      within(page).getByRole("button", { name: "Filter projects" }),
+    );
+    await user.click(
+      within(
+        within(page).getByRole("listbox", { name: "Filter projects" }),
+      ).getByRole("option", { name: /Beta/ }),
+    );
     expect(screen.queryByRole("region", { name: "Alpha issues" })).toBeNull();
     expect(
       screen.getByRole("region", { name: "Beta issues" }),
@@ -1984,6 +2074,544 @@ describe("sidebar tool pages", () => {
       await within(page).findByText("No projects to read."),
     ).toBeInTheDocument();
     expect(within(page).queryByText("No matching issues.")).toBeNull();
+  });
+});
+
+describe("PR and issue workflow", () => {
+  it("offers a custom project switcher with keyboard navigation and unavailable state", async () => {
+    const user = userEvent.setup();
+    const client = createFakeClient();
+    client.store.setHostDescriptor(
+      HOST_ID,
+      descriptor({ supports_pr_sync: true }, ANALYSIS_PROVIDERS),
+    );
+    client.http.listProjects.mockResolvedValue([
+      project("proj-a", "Alpha"),
+      project("proj-b", "Beta"),
+    ]);
+    client.http.getProjectPullRequests.mockImplementation(
+      async (projectId: string) =>
+        projectId === "proj-a"
+          ? pullRequests(projectId, 2)
+          : {
+              project_id: projectId,
+              pull_requests: [],
+              unavailable: true,
+            },
+    );
+    renderApp(client);
+    const rootSidebar = await sidebar();
+    await user.click(
+      within(rootSidebar).getByRole("button", { name: "Pull requests" }),
+    );
+    const page = await screen.findByRole("region", { name: "Pull requests" });
+    await screen.findByRole("region", { name: "Alpha pull requests" });
+
+    const trigger = within(page).getByRole("button", {
+      name: "Filter projects",
+    });
+    expect(trigger).toHaveAttribute("aria-haspopup", "listbox");
+    expect(trigger).toHaveTextContent("All projects");
+    expect(trigger).toHaveTextContent("2");
+
+    await user.click(trigger);
+    const list = within(page).getByRole("listbox", {
+      name: "Filter projects",
+    });
+    expect(within(list).getAllByRole("option")).toHaveLength(3);
+    expect(
+      within(list).getByRole("option", { name: /All projects/ }),
+    ).toHaveAttribute("aria-selected", "true");
+    const betaOption = within(list).getByRole("option", { name: /Beta/ });
+    expect(betaOption).toHaveTextContent("403");
+    expect(betaOption).toHaveTextContent("Unavailable");
+
+    await user.keyboard("{ArrowDown}{ArrowDown}{Enter}");
+    expect(within(page).queryByRole("listbox")).toBeNull();
+    expect(
+      screen.queryByRole("region", { name: "Alpha pull requests" }),
+    ).toBeNull();
+    expect(
+      screen.getByRole("region", { name: "Beta pull requests" }),
+    ).toHaveTextContent(/unavailable/i);
+    expect(
+      within(page).getByRole("button", { name: "Filter projects" }),
+    ).toHaveTextContent("Beta");
+
+    // Escape closes, then an outside press also closes.
+    await user.click(
+      within(page).getByRole("button", { name: "Filter projects" }),
+    );
+    expect(
+      within(page).getByRole("listbox", { name: "Filter projects" }),
+    ).toBeInTheDocument();
+    await user.keyboard("{Escape}");
+    expect(within(page).queryByRole("listbox")).toBeNull();
+    await user.click(
+      within(page).getByRole("button", { name: "Filter projects" }),
+    );
+    await user.click(document.body);
+    expect(within(page).queryByRole("listbox")).toBeNull();
+  });
+
+  it("syncs with a spinning busy state instead of a plain refresh", async () => {
+    const user = userEvent.setup();
+    const client = createFakeClient();
+    client.store.setHostDescriptor(
+      HOST_ID,
+      descriptor({ supports_pr_sync: true }, ANALYSIS_PROVIDERS),
+    );
+    client.http.listProjects.mockResolvedValue([project("proj-a", "Alpha")]);
+    client.http.getProjectPullRequests.mockResolvedValue(
+      pullRequests("proj-a", 1),
+    );
+    renderApp(client);
+    const rootSidebar = await sidebar();
+    await user.click(
+      within(rootSidebar).getByRole("button", { name: "Pull requests" }),
+    );
+    const page = await screen.findByRole("region", { name: "Pull requests" });
+    await screen.findByRole("region", { name: "Alpha pull requests" });
+
+    let release: (value: ProjectPullRequests) => void = () => {};
+    client.http.getProjectPullRequests.mockImplementationOnce(
+      () =>
+        new Promise<ProjectPullRequests>((resolve) => {
+          release = resolve;
+        }),
+    );
+    const syncButton = within(page).getByRole("button", { name: "Sync" });
+    await user.click(syncButton);
+    await waitFor(() =>
+      expect(syncButton).toHaveAttribute("aria-busy", "true"),
+    );
+    expect(syncButton.querySelector("svg")).toHaveAttribute(
+      "data-spin",
+      "true",
+    );
+    release(pullRequests("proj-a", 1));
+    await waitFor(() => expect(syncButton).not.toHaveAttribute("aria-busy"));
+  });
+
+  it("runs pre-review with the effective runner and keeps cached results viewable", async () => {
+    const user = userEvent.setup();
+    const client = createFakeClient();
+    client.store.setHostDescriptor(
+      HOST_ID,
+      descriptor({ supports_pr_sync: true }, ANALYSIS_PROVIDERS),
+    );
+    client.http.listProjects.mockResolvedValue([project("proj-a", "Alpha")]);
+    client.http.getProjectPullRequests.mockResolvedValue({
+      project_id: "proj-a",
+      unavailable: false,
+      pull_requests: [
+        {
+          number: 51,
+          title: "Fix checkout",
+          state: "open",
+          head_branch: "feature/checkout",
+          base_branch: "main",
+          url: "https://github.com/acme/proj-a/pull/51",
+        },
+      ],
+    });
+    renderApp(client);
+    const rootSidebar = await sidebar();
+    await user.click(
+      within(rootSidebar).getByRole("button", { name: "Pull requests" }),
+    );
+    const card = await within(
+      await screen.findByRole("region", { name: "Alpha pull requests" }),
+    ).findByRole("article");
+
+    await user.click(within(card).getByRole("button", { name: "Pre-review" }));
+    await waitFor(() =>
+      expect(client.http.prereviewPullRequest).toHaveBeenCalledWith(
+        "proj-a",
+        51,
+        {
+          provider_id: "codex",
+          model_id: "codex-max",
+          reasoning_effort: "medium",
+        },
+      ),
+    );
+    const viewButton = await within(card).findByRole("button", {
+      name: "View pre-review",
+    });
+    expect(within(card).getByText("Pre-reviewed")).toBeInTheDocument();
+
+    await user.click(viewButton);
+    const detail = await screen.findByTestId("pre-review-screen");
+    const result = within(detail).getByTestId("pre-review-result");
+    expect(result).toHaveTextContent("Risk: medium");
+    expect(result).toHaveTextContent("Tighten validation");
+    expect(result).toHaveTextContent("src/widget.ts");
+    expect(result).toHaveTextContent("Tests pending");
+    expect(result).toHaveTextContent("Cover empty input");
+    expect(within(detail).getByTestId("tool-timeline")).toHaveTextContent(
+      "Pre-review complete",
+    );
+    expect(
+      within(detail)
+        .getByTestId("tool-timeline")
+        .querySelector('[data-milestone="true"]'),
+    ).not.toBeNull();
+
+    await user.click(
+      within(detail).getByRole("button", { name: "Back to list" }),
+    );
+    const listPage = await screen.findByRole("region", {
+      name: "Pull requests",
+    });
+    await user.click(
+      within(listPage).getByRole("button", { name: "Pre-reviewed" }),
+    );
+    expect(screen.getByText(/Fix checkout/)).toBeInTheDocument();
+    await user.click(
+      within(listPage).getByRole("button", { name: "Needs pre-review" }),
+    );
+    expect(
+      await within(listPage).findByText("No matching pull requests."),
+    ).toBeInTheDocument();
+    await user.click(within(listPage).getByRole("button", { name: "All" }));
+
+    // Removing the host's providers disables new analysis while the cached
+    // result stays readable.
+    client.store.setHostDescriptor(
+      HOST_ID,
+      descriptor({ supports_pr_sync: true }, []),
+    );
+    const banner = await within(listPage).findByTestId(
+      "analysis-unavailable-banner",
+    );
+    expect(banner).toHaveTextContent(
+      "Pre-review and review analysis need an analysis runner.",
+    );
+    const cachedCard = within(listPage).getByRole("article");
+    expect(
+      within(cachedCard).getByRole("button", { name: "Pre-review" }),
+    ).toBeDisabled();
+    await user.click(
+      within(cachedCard).getByRole("button", { name: "View pre-review" }),
+    );
+    expect(await screen.findByTestId("pre-review-result")).toHaveTextContent(
+      "Tighten validation",
+    );
+  });
+
+  it("creates a review session, comment draft, derived issue and closes a linked issue on merge", async () => {
+    const user = userEvent.setup();
+    const client = createFakeClient();
+    client.store.setHostDescriptor(
+      HOST_ID,
+      descriptor(
+        { supports_pr_sync: true, supports_issue_sync: true },
+        ANALYSIS_PROVIDERS,
+      ),
+    );
+    client.http.listProjects.mockResolvedValue([project("proj-a", "Alpha")]);
+    client.http.getProjectPullRequests.mockResolvedValue({
+      project_id: "proj-a",
+      unavailable: false,
+      pull_requests: [
+        {
+          number: 51,
+          title: "Fix login",
+          state: "open",
+          head_branch: "fix/issue-7",
+          base_branch: "main",
+          url: "https://github.com/acme/proj-a/pull/51",
+        },
+      ],
+    });
+    client.http.getProjectIssues.mockResolvedValue({
+      project_id: "proj-a",
+      unavailable: false,
+      issues: [
+        {
+          number: 7,
+          title: "Crash on launch",
+          labels: ["bug"],
+          url: "https://github.com/acme/proj-a/issues/7",
+        },
+      ],
+    });
+    renderApp(client);
+    const rootSidebar = await sidebar();
+    await user.click(
+      within(rootSidebar).getByRole("button", { name: "Pull requests" }),
+    );
+    await screen.findByRole("region", { name: "Alpha pull requests" });
+    const card = within(
+      screen.getByRole("region", { name: "Alpha pull requests" }),
+    ).getByRole("article");
+    expect(card).toHaveTextContent("From Issue #7");
+
+    await user.click(within(card).getByRole("button", { name: "Pre-review" }));
+    await within(card).findByRole("button", { name: "View pre-review" });
+    await user.click(
+      within(card).getByRole("button", { name: "Open review session" }),
+    );
+    const session = await screen.findByTestId("review-session-screen");
+    expect(session).toHaveTextContent("review/pr-51");
+    expect(session).toHaveTextContent("Cover empty input");
+
+    await user.click(
+      within(session).getByRole("button", { name: "Generate comment draft" }),
+    );
+    const draft = within(session).getByLabelText(
+      "Comment draft",
+    ) as HTMLTextAreaElement;
+    expect(draft.value).toContain("Cover empty input");
+    expect(draft.value).toContain("Risk: medium");
+    await user.click(
+      within(session).getByRole("button", { name: "Copy comment draft" }),
+    );
+    await user.click(
+      within(session).getByRole("button", { name: "Convert to issue draft" }),
+    );
+    await waitFor(() =>
+      expect(within(session).getByTestId("tool-timeline")).toHaveTextContent(
+        "Derived issue",
+      ),
+    );
+    await user.click(
+      within(session).getByRole("button", { name: "End review" }),
+    );
+    await waitFor(() =>
+      expect(within(session).getByTestId("tool-timeline")).toHaveTextContent(
+        "Review complete",
+      ),
+    );
+    await user.click(within(session).getByRole("button", { name: "Merge PR" }));
+    await waitFor(() =>
+      expect(client.http.mergePullRequest).toHaveBeenCalledWith("proj-a", 51),
+    );
+    await waitFor(() =>
+      expect(within(session).getByTestId("tool-timeline")).toHaveTextContent(
+        "Merge complete",
+      ),
+    );
+
+    await user.click(
+      within(rootSidebar).getByRole("button", { name: "Issues" }),
+    );
+    const alpha = await screen.findByRole("region", { name: "Alpha issues" });
+    const linkedCard = within(alpha)
+      .getByText("Crash on launch")
+      .closest("article");
+    expect(linkedCard).not.toBeNull();
+    expect(linkedCard).toHaveTextContent("Issue closed");
+    expect(linkedCard).toHaveTextContent("Implemented");
+    expect(linkedCard).toHaveTextContent("Produced PR #51");
+
+    const derivedCard = within(alpha)
+      .getByText("Cover empty input")
+      .closest("article");
+    expect(derivedCard).not.toBeNull();
+    expect(derivedCard).toHaveTextContent("From PR #51");
+    expect(derivedCard).toHaveTextContent("Issue draft");
+    await user.click(
+      within(derivedCard as HTMLElement).getByRole("button", {
+        name: "Research",
+      }),
+    );
+    await waitFor(() =>
+      expect(client.http.researchIssue).toHaveBeenCalledWith("proj-a", 900001, {
+        provider_id: "codex",
+        model_id: "codex-max",
+        reasoning_effort: "medium",
+      }),
+    );
+    const viewResearch = await within(derivedCard as HTMLElement).findByRole(
+      "button",
+      { name: "View research" },
+    );
+    await user.click(viewResearch);
+    const research = await screen.findByTestId("research-result");
+    expect(research).toHaveTextContent("Feasible");
+    expect(research).toHaveTextContent("Likely");
+    expect(research).toHaveTextContent("Small change");
+    expect(research).toHaveTextContent("Split parser first");
+    expect(research).toHaveTextContent("small");
+
+    await user.click(
+      within(screen.getByTestId("research-screen")).getByRole("button", {
+        name: "From PR #51",
+      }),
+    );
+    expect(await screen.findByTestId("pre-review-screen")).toBeInTheDocument();
+  });
+
+  it("researches an issue and runs an implementation session with a linked PR", async () => {
+    const user = userEvent.setup();
+    const client = createFakeClient();
+    client.store.setHostDescriptor(
+      HOST_ID,
+      descriptor({ supports_issue_sync: true }, ANALYSIS_PROVIDERS),
+    );
+    client.http.listProjects.mockResolvedValue([project("proj-a", "Alpha")]);
+    client.http.getProjectIssues.mockResolvedValue({
+      project_id: "proj-a",
+      unavailable: false,
+      issues: [
+        {
+          number: 7,
+          title: "Crash on launch",
+          labels: ["bug", "ui"],
+          url: "https://github.com/acme/proj-a/issues/7",
+        },
+      ],
+    });
+    renderApp(client);
+    const rootSidebar = await sidebar();
+    await user.click(
+      within(rootSidebar).getByRole("button", { name: "Issues" }),
+    );
+    const alpha = await screen.findByRole("region", { name: "Alpha issues" });
+    const card = within(alpha).getByRole("article");
+
+    await user.click(within(card).getByRole("button", { name: "Research" }));
+    await waitFor(() =>
+      expect(client.http.researchIssue).toHaveBeenCalledWith("proj-a", 7, {
+        provider_id: "codex",
+        model_id: "codex-max",
+        reasoning_effort: "medium",
+      }),
+    );
+    const viewButton = await within(card).findByRole("button", {
+      name: "View research",
+    });
+    await user.click(viewButton);
+    const detail = await screen.findByTestId("research-screen");
+    const research = within(detail).getByTestId("research-result");
+    expect(research).toHaveTextContent("Feasible");
+    expect(research).toHaveTextContent("Likely");
+    expect(research).toHaveTextContent("Small change");
+    expect(research).toHaveTextContent("src/launch.ts");
+    expect(research).toHaveTextContent("Guard the crash");
+    expect(research).toHaveTextContent("Startup path");
+    expect(research).toHaveTextContent("Split parser first");
+    expect(research).toHaveTextContent("small");
+
+    await user.click(
+      within(detail).getByRole("button", { name: "Back to list" }),
+    );
+    const page = await screen.findByRole("region", { name: "Issues" });
+    const cardAgain = within(page)
+      .getByText("Crash on launch")
+      .closest("article") as HTMLElement;
+    await user.click(
+      within(cardAgain).getByRole("button", {
+        name: "Open implementation session",
+      }),
+    );
+    const session = await screen.findByTestId("implementation-session-screen");
+    expect(session).toHaveTextContent("fix/issue-7");
+    expect(session).toHaveTextContent("Running");
+    await user.type(within(session).getByLabelText("Link PR number"), "51");
+    await user.click(within(session).getByRole("button", { name: "Link PR" }));
+    expect(within(session).getByText("Produced PR #51")).toBeInTheDocument();
+    await user.click(
+      within(session).getByRole("button", { name: "Mark implementation done" }),
+    );
+    await waitFor(() => expect(session).toHaveTextContent("Done"));
+    const timeline = within(session).getByTestId("tool-timeline");
+    expect(timeline).toHaveTextContent("Implementation session");
+    expect(timeline).toHaveTextContent("Produced PR");
+    expect(dispatched(client, "thread_create").length).toBeGreaterThan(0);
+  });
+
+  it("banners and disables analysis actions without a runner or host method", async () => {
+    const user = userEvent.setup();
+    const client = createFakeClient();
+    client.store.setHostDescriptor(
+      HOST_ID,
+      descriptor({ supports_pr_sync: true, supports_issue_sync: true }, []),
+    );
+    client.http.listProjects.mockResolvedValue([project("proj-a", "Alpha")]);
+    client.http.getProjectPullRequests.mockResolvedValue(
+      pullRequests("proj-a", 1),
+    );
+    client.http.getProjectIssues.mockResolvedValue(issues("proj-a", 1));
+    renderApp(client);
+    const rootSidebar = await sidebar();
+    await user.click(
+      within(rootSidebar).getByRole("button", { name: "Pull requests" }),
+    );
+    const page = await screen.findByRole("region", { name: "Pull requests" });
+    expect(
+      await within(page).findByTestId("analysis-unavailable-banner"),
+    ).toHaveTextContent(
+      "Pre-review and review analysis need an analysis runner.",
+    );
+    expect(
+      within(
+        await screen.findByRole("region", { name: "Alpha pull requests" }),
+      ).getByRole("button", { name: "Pre-review" }),
+    ).toBeDisabled();
+
+    await user.click(
+      within(rootSidebar).getByRole("button", { name: "Issues" }),
+    );
+    const issuesPage = await screen.findByRole("region", { name: "Issues" });
+    expect(
+      await within(issuesPage).findByTestId("analysis-unavailable-banner"),
+    ).toHaveTextContent("Issue research needs an analysis runner.");
+    expect(
+      within(
+        await screen.findByRole("region", { name: "Alpha issues" }),
+      ).getByRole("button", { name: "Research" }),
+    ).toBeDisabled();
+  });
+
+  it("disables pre-review and research when the host lacks the analysis methods", async () => {
+    const user = userEvent.setup();
+    const client = createFakeClient();
+    client.store.setHostDescriptor(
+      HOST_ID,
+      descriptor(
+        { supports_pr_sync: true, supports_issue_sync: true },
+        ANALYSIS_PROVIDERS,
+      ),
+    );
+    client.http.listProjects.mockResolvedValue([project("proj-a", "Alpha")]);
+    client.http.getProjectPullRequests.mockResolvedValue(
+      pullRequests("proj-a", 1),
+    );
+    client.http.getProjectIssues.mockResolvedValue(issues("proj-a", 1));
+    delete (client.http as Partial<typeof client.http>).prereviewPullRequest;
+    delete (client.http as Partial<typeof client.http>).researchIssue;
+    renderApp(client);
+    const rootSidebar = await sidebar();
+    await user.click(
+      within(rootSidebar).getByRole("button", { name: "Pull requests" }),
+    );
+    const page = await screen.findByRole("region", { name: "Pull requests" });
+    expect(
+      await within(page).findByText("Pre-review is unavailable on this host."),
+    ).toBeInTheDocument();
+    expect(
+      within(
+        await screen.findByRole("region", { name: "Alpha pull requests" }),
+      ).getByRole("button", { name: "Pre-review" }),
+    ).toBeDisabled();
+
+    await user.click(
+      within(rootSidebar).getByRole("button", { name: "Issues" }),
+    );
+    const issuesPage = await screen.findByRole("region", { name: "Issues" });
+    expect(
+      await within(issuesPage).findByText(
+        "Research is unavailable on this host.",
+      ),
+    ).toBeInTheDocument();
+    expect(
+      within(
+        await screen.findByRole("region", { name: "Alpha issues" }),
+      ).getByRole("button", { name: "Research" }),
+    ).toBeDisabled();
   });
 });
 

@@ -12,13 +12,16 @@ import type {
   ErrorBody,
   ErrorCode,
   FileSearchResponse,
+  ForgeAnalysisRunner,
   FsListResponse,
   HealthResponse,
   InitProjectRequest,
   LogoutResponse,
+  MergePullRequestResponse,
   PaginatedDiffResponse,
   PairRequest,
   PairResponse,
+  PrereviewResponse,
   Project,
   ProjectBranchesResponse,
   ProjectDefaultsResponse,
@@ -35,6 +38,7 @@ import type {
   RemoteHostCredentialsResponse,
   RemoteHostSummary,
   RemoteHostsResponse,
+  ResearchResponse,
   Thread,
   ThreadSearchResponse,
   Turn,
@@ -507,6 +511,43 @@ export class HttpClient {
     return this.send<ProjectIssues>(
       "GET",
       `/api/projects/${encodeURIComponent(projectId)}/issues`,
+    );
+  }
+
+  /** Runs or reuses the cached pre-review analysis of one pull request. */
+  prereviewPullRequest(
+    projectId: string,
+    number: number,
+    runner?: ForgeAnalysisRunner,
+  ): Promise<PrereviewResponse> {
+    return this.send<PrereviewResponse>(
+      "POST",
+      `/api/projects/${encodeURIComponent(projectId)}/pull-requests/${number}/prereview`,
+      runner === undefined ? {} : { runner },
+    );
+  }
+
+  /** Runs or reuses the cached research analysis of one issue. */
+  researchIssue(
+    projectId: string,
+    number: number,
+    runner?: ForgeAnalysisRunner,
+  ): Promise<ResearchResponse> {
+    return this.send<ResearchResponse>(
+      "POST",
+      `/api/projects/${encodeURIComponent(projectId)}/issues/${number}/research`,
+      runner === undefined ? {} : { runner },
+    );
+  }
+
+  /** Merges one pull request through the host forge client. */
+  mergePullRequest(
+    projectId: string,
+    number: number,
+  ): Promise<MergePullRequestResponse> {
+    return this.send<MergePullRequestResponse>(
+      "POST",
+      `/api/projects/${encodeURIComponent(projectId)}/pull-requests/${number}/merge`,
     );
   }
 
