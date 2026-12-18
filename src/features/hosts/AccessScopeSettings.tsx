@@ -370,8 +370,6 @@ export function AccessScopeSettings({
     updated_at: 0,
   }));
 
-  const sshAgentAccess = draft.capabilities.includes("signing");
-
   return (
     <div data-testid="access-scope-settings" className="flex flex-col gap-4">
       <div className="flex flex-col gap-1">
@@ -728,13 +726,11 @@ export function AccessScopeSettings({
         quickPresets={quickPresets}
         projects={[]}
         currentProjectId={null}
-        sshAgentAccess={sshAgentAccess}
-        capabilities={draft.capabilities}
+        sshAgentAccess={false}
+        target="defaults"
         workspaceRoot={null}
         onAddPathGrant={addPath}
         onRevokePathGrant={revokePath}
-        onSetCapability={setCapability}
-        onSetSshAgentAccess={(enabled) => setCapability("signing", enabled)}
         onPreflightPath={onPreflightPath}
         onPickExternalPath={onPickExternalPath}
       />

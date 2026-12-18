@@ -549,8 +549,18 @@ describe("AccessScopeSettings panel", () => {
     ).toBeInTheDocument();
 
     fireEvent.click(within(panel).getByRole("button", { name: "+ Add paths" }));
+    const dialog = screen.getByRole("dialog", { name: "Authorized Paths" });
     expect(
-      screen.getByRole("dialog", { name: "Authorized Paths & Capabilities" }),
+      within(dialog).queryByText("Session Capabilities"),
+    ).not.toBeInTheDocument();
+    expect(within(dialog).queryByRole("switch")).not.toBeInTheDocument();
+    expect(
+      within(dialog).queryByRole("button", { name: "Signing & Keys" }),
+    ).not.toBeInTheDocument();
+    expect(
+      within(dialog).getByText(
+        "paths authorized · Save as default to apply to new sessions",
+      ),
     ).toBeInTheDocument();
     fireEvent.click(screen.getByRole("button", { name: /Docs/ }));
     await waitFor(() =>

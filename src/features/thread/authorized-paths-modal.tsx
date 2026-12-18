@@ -37,6 +37,8 @@ export type AuthorizedPathsModalProps = {
   sshAgentAccess: boolean;
   /** Full effective capability list; falls back to the legacy SSH flag when omitted. */
   capabilities?: readonly SessionCapability[];
+  /** Session surfaces capabilities in the dialog; defaults leaves them to Settings. */
+  target?: "session" | "defaults";
   workspaceRoot: string | null;
   onAddPathGrant?: (
     path: string,
@@ -149,6 +151,7 @@ export function AuthorizedPathsModal({
   currentProjectId = null,
   sshAgentAccess,
   capabilities,
+  target = "session",
   workspaceRoot,
   onAddPathGrant,
   onRevokePathGrant,
@@ -158,6 +161,7 @@ export function AuthorizedPathsModal({
   onPickExternalPath,
 }: AuthorizedPathsModalProps) {
   const t = useT();
+  const showCapabilities = target === "session";
   const enabledCapabilities = normalizeSessionCapabilities(
     capabilities ?? (sshAgentAccess ? ["signing"] : []),
   );
@@ -291,9 +295,15 @@ export function AuthorizedPathsModal({
     <Dialog
       open={open}
       onOpenChange={(next) => onOpenChange(next)}
-      title={t("Authorized Paths & Capabilities")}
+      title={t(
+        showCapabilities
+          ? "Authorized Paths & Capabilities"
+          : "Authorized Paths",
+      )}
       description={t(
-        "Pre-authorize paths for this session before the agent asks. Defaults to read-only and persists with this thread.",
+        showCapabilities
+          ? "Pre-authorize paths for this session before the agent asks. Defaults to read-only and persists with this thread."
+          : "Pre-authorize paths for new sessions on this host before the agent asks. Defaults to read-only.",
       )}
       className="w-[min(42rem,92vw)] max-h-[86vh] overflow-y-auto"
       bodyClassName="space-y-4"
@@ -479,69 +489,79 @@ export function AuthorizedPathsModal({
         ) : null}
       </section>
 
-      <section>
-        <h3 className="mb-2 text-[11px] font-semibold tracking-wider text-muted-foreground uppercase">
-          {t("Session Capabilities")}
-        </h3>
-        <div className="grid grid-cols-1 gap-2 sm:grid-cols-2">
-          {SESSION_CAPABILITIES.map((definition) => {
-            const enabled = enabledCapabilities.includes(definition.id);
-            const label = t(definition.label);
-            return (
-              <button
-                key={definition.id}
-                type="button"
-                aria-pressed={enabled}
-                aria-label={label}
-                onClick={() => void toggleCapability(definition.id, !enabled)}
-                className="flex w-full cursor-pointer items-start gap-2.5 rounded-lg border border-border bg-surface px-3 py-2.5 text-left transition-colors hover:border-border-strong"
-              >
-                <span
-                  aria-hidden="true"
-                  className={cn(
-                    CHECKBOX_BASE,
-                    enabled
-                      ? "border-accent bg-accent text-accent-foreground"
-                      : "border-border-strong bg-surface-raised",
-                  )}
+      {showCapabilities ? (
+        <section>
+          <h3 className="mb-2 text-[11px] font-semibold tracking-wider text-muted-foreground uppercase">
+            {t("Session Capabilities")}
+          </h3>
+          <div className="grid grid-cols-1 gap-2 sm:grid-cols-2">
+            {SESSION_CAPABILITIES.map((definition) => {
+              const enabled = enabledCapabilities.includes(definition.id);
+              const label = t(definition.label);
+              return (
+                <button
+                  key={definition.id}
+                  type="button"
+                  aria-pressed={enabled}
+                  aria-label={label}
+                  onClick={() => void toggleCapability(definition.id, !enabled)}
+                  className="flex w-full cursor-pointer items-start gap-2.5 rounded-lg border border-border bg-surface px-3 py-2.5 text-left transition-colors hover:border-border-strong"
                 >
-                  {enabled ? (
-                    <Check className="size-3" strokeWidth={3} />
-                  ) : null}
-                </span>
-                <span className="min-w-0 flex-1">
-                  <span className="flex flex-wrap items-center gap-2">
-                    <span className="text-xs font-medium text-foreground">
-                      {label}
+                  <span
+                    aria-hidden="true"
+                    className={cn(
+                      CHECKBOX_BASE,
+                      enabled
+                        ? "border-accent bg-accent text-accent-foreground"
+                        : "border-border-strong bg-surface-raised",
+                    )}
+                  >
+                    {enabled ? (
+                      <Check className="size-3" strokeWidth={3} />
+                    ) : null}
+                  </span>
+                  <span className="min-w-0 flex-1">
+                    <span className="flex flex-wrap items-center gap-2">
+                      <span className="text-xs font-medium text-foreground">
+                        {label}
+                      </span>
+                      {definition.risk === "high" ? (
+                        <Badge
+                          tone="danger"
+                          className="px-1.5 py-0 text-[10px]"
+                        >
+                          {t("High risk")}
+                        </Badge>
+                      ) : null}
+                      {definition.badge ? (
+                        <Badge
+                          tone="success"
+                          className="px-1.5 py-0 text-[10px]"
+                        >
+                          {t(definition.modalBadge ?? definition.badge)}
+                        </Badge>
+                      ) : null}
                     </span>
-                    {definition.risk === "high" ? (
-                      <Badge tone="danger" className="px-1.5 py-0 text-[10px]">
-                        {t("High risk")}
-                      </Badge>
-                    ) : null}
-                    {definition.badge ? (
-                      <Badge tone="success" className="px-1.5 py-0 text-[10px]">
-                        {t(definition.modalBadge ?? definition.badge)}
-                      </Badge>
-                    ) : null}
+                    <span className="mt-0.5 block text-[11px] leading-relaxed text-muted-foreground">
+                      {enabled
+                        ? t(definition.descriptionOn)
+                        : t(definition.descriptionOff)}
+                    </span>
                   </span>
-                  <span className="mt-0.5 block text-[11px] leading-relaxed text-muted-foreground">
-                    {enabled
-                      ? t(definition.descriptionOn)
-                      : t(definition.descriptionOff)}
-                  </span>
-                </span>
-              </button>
-            );
-          })}
-        </div>
-      </section>
+                </button>
+              );
+            })}
+          </div>
+        </section>
+      ) : null}
 
       <div className="flex items-center justify-between gap-2 border-t border-border pt-2.5 text-xs">
         <div className="text-muted-foreground">
           <strong className="text-foreground">{grants.length}</strong>{" "}
           {t(
-            "paths authorized · Persisted for this session, active on next turn",
+            showCapabilities
+              ? "paths authorized · Persisted for this session, active on next turn"
+              : "paths authorized · Save as default to apply to new sessions",
           )}
         </div>
         <Button type="button" size="sm" onClick={() => onOpenChange(false)}>

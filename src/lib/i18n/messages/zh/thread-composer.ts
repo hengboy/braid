@@ -42,6 +42,7 @@ export const zhThreadComposer: Record<string, string> = {
   "Attach file to message": "向消息添加附件",
   Aug: "8月",
   "Authentication required": "需要身份验证",
+  "Authorized Paths": "授权路径",
   "Authorized Paths & Capabilities": "授权路径与能力",
   "Authorized Paths ({count})": "已授权路径（{count}）",
   Auto: "自动",
@@ -229,6 +230,8 @@ export const zhThreadComposer: Record<string, string> = {
   Pinned: "已固定",
   "Pre-authorize paths for this session before the agent asks. Defaults to read-only and persists with this thread.":
     "在智能体请求之前为本次会话预先授权路径。默认为只读，并随此对话持久保存。",
+  "Pre-authorize paths for new sessions on this host before the agent asks. Defaults to read-only.":
+    "在智能体请求之前为此主机的新会话预先授权路径。默认为只读。",
   Preparing: "准备中",
   "Private keys blocked": "私钥已阻止",
   "Private keys stay blocked": "私钥始终被阻止",
@@ -342,6 +345,8 @@ export const zhThreadComposer: Record<string, string> = {
   "path does not exist": "路径不存在",
   "paths authorized · Persisted for this session, active on next turn":
     "个路径已授权 · 本次会话内持久保存，下一轮生效",
+  "paths authorized · Save as default to apply to new sessions":
+    "个路径已授权 · 保存为默认后应用于新会话",
   "previous thread": "上一个对话",
   "ssh credential": "SSH 凭据",
   "ssh directory": "SSH 目录",
