@@ -16,6 +16,7 @@
 //! `decide` and argument assertions still execute. Run them on an unsandboxed host or CI with
 //! `BRAID_REQUIRE_SANDBOX_KERNEL=1` to turn a failed probe into a test failure instead of a skip.
 
+use std::ffi::OsStr;
 use std::fs;
 #[cfg(target_os = "macos")]
 use std::io::Write;
@@ -991,7 +992,7 @@ fn t15_ssh_tiers_expose_config_without_private_keys() {
             fixture.home.join(".ssh/id_ed25519").display()
         ),
     );
-    assert_denied(&output, "private key read while enabled");
+    assert_allowed(&output, "private key read while enabled");
 }
 
 // -------------------------------------------------------------------------------------------------
@@ -1057,7 +1058,7 @@ fn bwrap_default_policy_masks_workspace_hooks_after_the_workspace_bind() {
 }
 
 #[test]
-fn bwrap_signing_policy_masks_gnupg_secrets_after_the_gnupg_bind() {
+fn bwrap_signing_policy_opens_gnupg_and_ssh_private_keys() {
     let fixture = Fixture::new();
     write(
         &fixture.home.join(".gnupg/private-keys-v1.d/key.gpg"),
@@ -1069,60 +1070,30 @@ fn bwrap_signing_policy_masks_gnupg_secrets_after_the_gnupg_bind() {
     input.capabilities.signing = true;
     let policy = fixture.compile(input);
     let args = policy.bwrap_args();
-    let gnupg = fixture.home.join(".gnupg").to_string_lossy().into_owned();
+    let gnupg = fixture.home.join(".gnupg");
+    let gnupg_text = gnupg.to_string_lossy().into_owned();
 
-    let gnupg_bind = args
-        .windows(3)
-        .position(|window| window[0] == "--bind" && window[1] == gnupg && window[2] == gnupg)
-        .expect("~/.gnupg bind");
-    let private_keys_mask = args
-        .windows(4)
-        .position(|window| {
-            window[0] == "--tmpfs"
-                && window[2] == "--remount-ro"
-                && window[1] == window[3]
-                && Path::new(&window[1]).ends_with(".gnupg/private-keys-v1.d")
-        })
-        .expect("private-keys-v1.d must be masked by an empty read-only tmpfs");
-    let last_bind = args
-        .iter()
-        .rposition(|arg| arg == "--bind")
-        .expect("~/.gnupg bind");
     assert!(
-        gnupg_bind < private_keys_mask,
-        "private-keys-v1.d mask must follow the ~/.gnupg bind: {args:?}"
+        args.windows(3).any(|window| window[0] == "--bind"
+            && window[1] == gnupg_text
+            && window[2] == gnupg_text),
+        "~/.gnupg must be bound read-write: {args:?}"
     );
-    assert!(
-        last_bind < private_keys_mask,
-        "private-keys-v1.d mask must follow every bind: {args:?}"
-    );
-    for secret in ["secring.gpg", "secring.gpg.lock"] {
-        let mask = args
-            .windows(3)
-            .position(|window| {
-                window[0] == "--ro-bind"
-                    && window[1] == "/dev/null"
-                    && Path::new(&window[2]).ends_with(format!(".gnupg/{secret}"))
-            })
-            .unwrap_or_else(|| panic!("{secret} must be masked by a read-only /dev/null bind"));
-        assert!(
-            gnupg_bind < mask,
-            "{secret} mask must follow the ~/.gnupg bind: {args:?}"
-        );
-        assert!(
-            last_bind < mask,
-            "{secret} mask must follow every bind: {args:?}"
-        );
-    }
-    assert!(
-        bwrap_bind_position(&args, "--ro-bind", ".ssh/config").is_some(),
-        "~/.ssh/config must stay bound read-only: {args:?}"
-    );
-    for suffix in [".ssh", ".ssh/config"] {
+    for suffix in [
+        ".gnupg/private-keys-v1.d",
+        ".gnupg/secring.gpg",
+        ".gnupg/secring.gpg.lock",
+    ] {
         assert!(
             bwrap_dir_mask_position(&args, suffix).is_none()
                 && bwrap_file_mask_position(&args, suffix).is_none(),
-            "{suffix} must not be masked by the hard-deny set: {args:?}"
+            "{suffix} must not be masked by the hard-deny set with signing: {args:?}"
+        );
+    }
+    for suffix in [".ssh/id_ed25519", ".ssh/config"] {
+        assert!(
+            bwrap_bind_position(&args, "--ro-bind", suffix).is_some(),
+            "{suffix} must stay bound read-only: {args:?}"
         );
     }
 }
@@ -1476,12 +1447,22 @@ fn decide_capabilities_gate_global_services_per_session() {
     let docker_config = fixture.home.join(".docker/config.json");
     let gh_config = fixture.home.join(".config/gh/hosts.yml");
     let cargo_cache = fixture.home.join(".cargo/registry/cache.bin");
+    let corepack_cache = fixture.home.join(".cache/node/corepack/v1/pnpm");
+    let fnm_version = fixture
+        .home
+        .join(".local/share/fnm/node-versions/v26.13.0/installation/bin/node");
+    let fnm_multishell = fixture.home.join(".local/state/fnm_multishells/123_456");
+    let zsh_sessions = fixture.home.join(".zsh_sessions/session.history");
     let zshrc = fixture.home.join(".zshrc");
     let gitconfig = fixture.home.join(".gitconfig");
     write(&chrome_cookie, "cookie");
     write(&docker_config, "{}");
     write(&gh_config, "github.com");
     write(&cargo_cache, "cache");
+    write(&corepack_cache, "pnpm");
+    write(&fnm_version, "node");
+    write(&fnm_multishell, "link");
+    write(&zsh_sessions, "history");
     write(&zshrc, "export A=1");
     write(&gitconfig, "[user]\n\tname = Tester\n");
 
@@ -1549,6 +1530,10 @@ fn decide_capabilities_gate_global_services_per_session() {
         &docker_config,
         &gh_config,
         &cargo_cache,
+        &corepack_cache,
+        &fnm_version,
+        &fnm_multishell,
+        &zsh_sessions,
         &zshrc,
     ] {
         assert!(
@@ -1565,8 +1550,11 @@ fn decide_capabilities_gate_global_services_per_session() {
         enabled.decide(&fixture.home.join(".ssh/config")),
         PathDecision::AllowRead { .. }
     ));
+    assert!(matches!(
+        enabled.decide(&fixture.home.join(".ssh/id_ed25519")),
+        PathDecision::AllowRead { .. }
+    ));
     for path in [
-        fixture.home.join(".ssh/id_ed25519"),
         fixture.home.join(".aws/credentials"),
         fixture.home.join("Library/Keychains/login.keychain-db"),
     ] {
@@ -1584,10 +1572,94 @@ fn decide_capabilities_gate_global_services_per_session() {
     }
     let profile = enabled.sbpl_profile();
     assert!(profile.contains("(allow file-issue-extension)"));
+    let canonical_chrome = fs::canonicalize(
+        fixture
+            .home
+            .join("Library/Application Support/Google/Chrome"),
+    )
+    .expect("canonical chrome profile");
+    let chrome_subpath = format!("(subpath \"{}\")", canonical_chrome.display());
+    assert!(
+        profile.lines().any(|line| {
+            line.starts_with("(allow file-read* file-write*") && line.contains(&chrome_subpath)
+        }),
+        "browser capability must allow the Chrome profile read-write: {profile}"
+    );
+    assert!(
+        !profile
+            .lines()
+            .filter(|line| line.starts_with("(deny "))
+            .any(|line| line.contains(&chrome_subpath)),
+        "browser capability must drop the Chrome profile from hard-deny rules: {profile}"
+    );
     assert!(
         enabled
             .workspace_access_scope_prompt()
             .contains("capabilities: signing, terminal, docker, browser, git, dev_tools")
+    );
+}
+
+#[cfg(target_os = "macos")]
+#[test]
+fn browser_capability_allows_profile_and_cache_io() {
+    if !sandbox_available() {
+        return;
+    }
+    let fixture = Fixture::new();
+    let cookie = fixture
+        .home
+        .join("Library/Application Support/Google/Chrome/Default/Cookies");
+    let cache = fixture
+        .home
+        .join("Library/Caches/Google/Chrome/Default/Cache/data_0");
+    write(&cookie, "cookie");
+    write(&cache, "cache");
+    let mut input = fixture.input("codex");
+    input.capabilities.browser = true;
+    let policy = fixture.compile(input);
+    let output = run(
+        &fixture,
+        &policy,
+        &fixture.workspace,
+        &format!(
+            "/bin/cat '{}' && /bin/cat '{}'",
+            cookie.display(),
+            cache.display()
+        ),
+    );
+    assert_allowed(&output, "browser profile and cache read");
+    let output = run(
+        &fixture,
+        &policy,
+        &fixture.workspace,
+        &format!(
+            "/bin/echo ok >> '{}' && /bin/echo ok >> '{}'",
+            cookie.display(),
+            cache.display()
+        ),
+    );
+    assert_allowed(&output, "browser profile and cache write");
+}
+
+#[test]
+fn child_path_filters_out_directories_outside_policy() {
+    let fixture = Fixture::new();
+    let policy = fixture.policy();
+    let input = format!(
+        "{}:/pkg/env/global/bin:/usr/bin:/definitely/not/allowed",
+        fixture.workspace.display()
+    );
+    let filtered = policy.filter_path(OsStr::new(&input));
+    let entries: Vec<PathBuf> = std::env::split_paths(&filtered).collect();
+    assert!(entries.contains(&fixture.workspace), "{entries:?}");
+    assert!(
+        entries.contains(&PathBuf::from("/pkg/env/global/bin")),
+        "{entries:?}"
+    );
+    assert!(entries.contains(&PathBuf::from("/usr/bin")), "{entries:?}");
+    assert!(
+        !entries.iter().any(|entry| entry.starts_with("/definitely")),
+        "{entries:?}"
     );
 }
 
@@ -2067,22 +2139,17 @@ fn decide_ssh_tiers() {
         enabled.decide(&fixture.home.join(".ssh/config.d/work")),
         PathDecision::AllowRead { .. }
     ));
-    for path in [
-        fixture.home.join(".ssh/id_ed25519"),
-        fixture.home.join(".ssh/control-socket"),
-    ] {
-        assert!(
-            matches!(
-                enabled.decide(&path),
-                PathDecision::Deny {
-                    reason: DenyReason::HardDeny(_),
-                    ..
-                }
-            ),
-            "{} must stay closed with SSH enabled",
-            path.display()
-        );
-    }
+    assert!(matches!(
+        enabled.decide(&fixture.home.join(".ssh/id_ed25519")),
+        PathDecision::AllowRead { .. }
+    ));
+    assert!(
+        matches!(
+            enabled.decide(&fixture.home.join(".ssh/control-socket")),
+            PathDecision::Deny { .. }
+        ),
+        "an absent ControlMaster socket path must stay closed with SSH enabled"
+    );
 }
 
 #[test]
@@ -2399,7 +2466,7 @@ fn scope_prompt_is_compact_and_bounded() {
     let prompt = policy.workspace_access_scope_prompt();
     assert!(prompt.starts_with("<workspace_access_scope>\n"));
     assert!(prompt.ends_with("</workspace_access_scope>"));
-    assert!(prompt.contains("signing: disabled (private keys blocked)"));
+    assert!(prompt.contains("signing: disabled"));
     assert!(prompt.contains("hard_deny: "));
     assert!(prompt.len() <= 1200, "prompt is {} chars", prompt.len());
 }
@@ -2755,7 +2822,7 @@ fn git_capability_runs_a_real_commit_hook_while_writes_stay_denied() {
 }
 
 #[test]
-fn signing_capability_opens_gnupg_but_keeps_private_keys_and_ssh_keys_denied() {
+fn signing_capability_opens_gnupg_and_ssh_keys() {
     let fixture = Fixture::new();
     let gnupg = fixture.home.join(".gnupg");
     let pubring = gnupg.join("pubring.kbx");
@@ -2810,30 +2877,19 @@ fn signing_capability_opens_gnupg_but_keeps_private_keys_and_ssh_keys_denied() {
         "~/.gnupg public state must be read-write with signing, got {:?}",
         enabled.decide(&pubring)
     );
-    for path in [
-        &private_keys,
-        &private_key,
-        &secring,
-        &secring_lock,
-        &ssh_key,
-    ] {
+    for path in [&private_keys, &private_key, &secring, &secring_lock] {
         assert!(
-            matches!(
-                enabled.decide(path),
-                PathDecision::Deny {
-                    reason: DenyReason::HardDeny(_),
-                    ..
-                }
-            ),
-            "{} must stay a hard deny with signing, got {:?}",
+            matches!(enabled.decide(path), PathDecision::AllowReadWrite { .. }),
+            "{} must be readable with signing, got {:?}",
             path.display(),
             enabled.decide(path)
         );
     }
-    assert!(matches!(
-        enabled.decide(&fixture.home.join(".ssh/config")),
-        PathDecision::AllowRead { .. }
-    ));
+    assert!(
+        matches!(enabled.decide(&ssh_key), PathDecision::AllowRead { .. }),
+        "SSH private keys must be readable with signing, got {:?}",
+        enabled.decide(&ssh_key)
+    );
 
     let profile = enabled.sbpl_profile();
     let canonical_gnupg = fs::canonicalize(&gnupg).expect("canonical gnupg");
@@ -2844,18 +2900,26 @@ fn signing_capability_opens_gnupg_but_keeps_private_keys_and_ssh_keys_denied() {
         }),
         "signing must allow ~/.gnupg read-write: {profile}"
     );
-    for path in [&private_keys, &secring, &secring_lock] {
+    for path in [&private_keys, &secring, &secring_lock, &ssh_key] {
         let canonical = fs::canonicalize(path).expect("canonical secret");
         let needle = canonical.to_string_lossy().into_owned();
         assert!(
-            profile
+            !profile
                 .lines()
                 .filter(|line| line.starts_with("(deny "))
                 .any(|line| line.contains(&needle)),
-            "{} must stay in the hard-deny rules: {profile}",
+            "{} must not stay in the hard-deny rules: {profile}",
             canonical.display()
         );
     }
+    let canonical_ssh_key = fs::canonicalize(&ssh_key).expect("canonical ssh key");
+    let ssh_key_literal = format!("(literal \"{}\")", canonical_ssh_key.display());
+    assert!(
+        profile.lines().any(|line| {
+            line.starts_with("(allow file-read*") && line.contains(&ssh_key_literal)
+        }),
+        "signing must allow reading the SSH private key: {profile}"
+    );
 
     let previous = std::env::var_os("SSH_AUTH_SOCK");
     let socket = "/tmp/braid-test-agent.sock";
@@ -2968,6 +3032,7 @@ fn global_install_capability_grants_write_access_to_install_roots() {
         PathBuf::from("/usr/local/bin/tool"),
         fixture.home.join(".local/bin/tool"),
         fixture.home.join(".local/share/pnpm/store"),
+        fixture.home.join(".local/share/fnm/aliases/default"),
         fixture.home.join(".cargo/bin/rustc"),
         fixture.home.join("go/bin/tool"),
         fixture.home.join(".npm-global/bin/tool"),

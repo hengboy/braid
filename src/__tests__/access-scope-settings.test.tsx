@@ -119,7 +119,7 @@ describe("AccessScopeSettings panel", () => {
     const panel = screen.getByTestId("access-scope-settings");
     expect(within(panel).getAllByRole("switch")).toHaveLength(10);
     expect(
-      within(panel).getByText("Private keys stay blocked"),
+      within(panel).getByRole("switch", { name: "Signing & Keys" }),
     ).toBeInTheDocument();
     expect(within(panel).getAllByText("High risk")).toHaveLength(3);
     for (const id of ["automation", "cloud", "global_install"]) {

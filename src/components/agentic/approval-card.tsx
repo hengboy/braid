@@ -207,7 +207,7 @@ function PathAccessApproval({
   );
 }
 
-/** SSH agent capability approval card: config + agent, never private keys. */
+/** Signing & Keys capability approval card: config, keys and agent. */
 function SshAccessApproval({
   approval,
   onRespond,
@@ -239,7 +239,7 @@ function SshAccessApproval({
           </p>
           <p className="text-success">
             {t(
-              "Local private keys and existing ControlMaster sockets stay blocked.",
+              "Local private keys become readable to this session; existing ControlMaster sockets stay blocked.",
             )}
           </p>
           <p className="text-warning">

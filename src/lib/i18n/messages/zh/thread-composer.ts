@@ -1,8 +1,6 @@
 export const zhThreadComposer: Record<string, string> = {
   " and host": "，宿主 ",
   "+ Add paths": "+ 添加路径",
-  ". Local private keys and existing ControlMaster sockets stay blocked.":
-    "。本地私钥和现有 ControlMaster socket 仍会被阻止。",
   "Absolute path, e.g. /Users/you/data/reports or try ~/.ssh/id_ed25519":
     "绝对路径，例如 /Users/you/data/reports，或尝试 ~/.ssh/id_ed25519",
   "Access Scope": "访问范围",
@@ -168,8 +166,8 @@ export const zhThreadComposer: Record<string, string> = {
   "Off: container sockets, clients and ~/.docker are unavailable.":
     "关闭：容器 socket、客户端和 ~/.docker 不可用。",
   "Signing & Keys": "签名与密钥",
-  "On: read-only ~/.ssh/config, ssh-agent and gpg-agent signing.":
-    "开启：只读访问 ~/.ssh/config，并允许 ssh-agent 和 gpg-agent 签名。",
+  "On: ~/.ssh config and keys, ssh-agent and gpg-agent signing.":
+    "开启：可使用 ~/.ssh 配置与密钥，并允许 ssh-agent 和 gpg-agent 签名。",
   "Off: SSH and GPG agent signing are unavailable.":
     "关闭：SSH 和 GPG agent 签名不可用。",
   "Containers & Docker": "容器与 Docker",
@@ -230,8 +228,6 @@ export const zhThreadComposer: Record<string, string> = {
   "Pre-authorize paths for this session before the agent asks. Defaults to read-only and persists with this thread.":
     "在智能体请求之前为本次会话预先授权路径。默认为只读，并随此对话持久保存。",
   Preparing: "准备中",
-  "Private keys blocked": "私钥已阻止",
-  "Private keys stay blocked": "私钥始终被阻止",
   Project: "项目",
   "Project Settings": "项目设置",
   "Project actions": "项目操作",

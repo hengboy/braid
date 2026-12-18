@@ -1379,7 +1379,9 @@ describe("authorized paths", () => {
       screen.getByRole("tab", { name: "Session Capabilities (0/10)" }),
     );
     expect(screen.getByText("Signing & Keys")).toBeInTheDocument();
-    expect(screen.getByText("Private keys stay blocked")).toBeInTheDocument();
+    expect(
+      screen.getByText("Off: SSH and GPG agent signing are unavailable."),
+    ).toBeInTheDocument();
     for (const label of [
       "Terminal Access",
       "Containers & Docker",
@@ -1699,7 +1701,9 @@ describe("authorized paths", () => {
     );
     expect(within(popover).getByText("Signing & Keys")).toBeInTheDocument();
     expect(
-      within(popover).getByText("Private keys stay blocked"),
+      within(popover).getByText(
+        "Off: SSH and GPG agent signing are unavailable.",
+      ),
     ).toBeInTheDocument();
     await user.click(
       within(popover).getByRole("switch", { name: "Signing & Keys" }),
@@ -2081,7 +2085,12 @@ describe("session capability normalization", () => {
     expect(
       screen.getByRole("button", { name: "Signing & Keys" }),
     ).toHaveAttribute("aria-pressed", "true");
-    expect(screen.getByText("Private keys blocked")).toBeInTheDocument();
+    expect(
+      screen.getByText(
+        "On: ~/.ssh config and keys, ssh-agent and gpg-agent signing.",
+      ),
+    ).toBeInTheDocument();
+    expect(screen.queryByText("Private keys blocked")).not.toBeInTheDocument();
     expect(screen.getAllByText("High risk")).toHaveLength(3);
     await user.click(screen.getByRole("button", { name: "Signing & Keys" }));
     expect(onSetCapability).toHaveBeenCalledWith("signing", false);

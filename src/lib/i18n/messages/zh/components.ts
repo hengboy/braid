@@ -106,8 +106,8 @@ export const zhComponents: Record<string, string> = {
   "Loading output…": "正在加载输出…",
   "Loading preview…": "正在加载预览…",
   "Loading thumbnail": "正在加载缩略图",
-  "Local private keys and existing ControlMaster sockets stay blocked.":
-    "本地私钥和现有 ControlMaster socket 仍被阻止访问。",
+  "Local private keys become readable to this session; existing ControlMaster sockets stay blocked.":
+    "本地私钥将对本会话可读；现有 ControlMaster socket 仍被阻止访问。",
   Main: "主代理",
   "Main ({count})": "主代理（{count}）",
   "Main {count}": "主代理 {count}",

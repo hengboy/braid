@@ -563,7 +563,7 @@ export default defineSuite({
             const capabilityText = (await popover.textContent()) ?? "";
             for (const expected of [
               "Signing & Keys",
-              "Private keys stay blocked",
+              "Off: SSH and GPG agent signing are unavailable.",
             ]) {
               check(
                 capabilityText.includes(expected),
@@ -679,8 +679,10 @@ export default defineSuite({
             });
             const sshText = (await sshButton.textContent()) ?? "";
             check(
-              sshText.includes("Private keys blocked"),
-              `The Signing & Keys capability row must keep private keys blocked: ${sshText}`,
+              sshText.includes(
+                "Off: SSH and GPG agent signing are unavailable.",
+              ),
+              `The Signing & Keys capability row must describe its disabled state: ${sshText}`,
             );
             await sshButton.click();
             await waitUntil(
@@ -1007,7 +1009,7 @@ export default defineSuite({
             const capabilityText = (await popover.textContent()) ?? "";
             for (const expected of [
               "Signing & Keys",
-              "Private keys stay blocked",
+              "Off: SSH and GPG agent signing are unavailable.",
             ]) {
               check(
                 capabilityText.includes(expected),
@@ -1194,9 +1196,9 @@ export default defineSuite({
             );
             check(
               ((await popover.textContent()) ?? "").includes(
-                "Private keys stay blocked",
+                "Off: SSH and GPG agent signing are unavailable.",
               ),
-              "The Signing & Keys section must keep private keys blocked.",
+              "The Signing & Keys section must describe its disabled state.",
             );
             await sshSwitch.click();
             await waitUntil(
@@ -1472,9 +1474,9 @@ export default defineSuite({
             const sshText = (await sshCard.textContent()) ?? "";
             check(
               sshText.includes(
-                "Local private keys and existing ControlMaster sockets stay blocked.",
+                "Local private keys become readable to this session; existing ControlMaster sockets stay blocked.",
               ),
-              `The SSH card must name the blocked private-key boundary: ${sshText}`,
+              `The SSH card must name the private-key boundary: ${sshText}`,
             );
             check(
               (await sshCard
