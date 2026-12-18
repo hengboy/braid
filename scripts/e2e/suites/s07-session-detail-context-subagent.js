@@ -499,6 +499,7 @@ export default defineSuite({
         const projectId = await projectIdByName(page, "e2e-repo");
         let threadId = "";
         let worktreePath = "";
+        let branchName = "";
 
         await ctx.step(
           "S07-C02-S01",
@@ -526,6 +527,7 @@ export default defineSuite({
               `The thread must run on a worktree, saw ${workspace.kind}.`,
             );
             worktreePath = workspace.worktree_path;
+            branchName = workspace.branch_name;
             // The push preview compares against the branch's upstream, then
             // `origin/<branch>`, then `origin/HEAD`. A fresh worktree branch has
             // none of those, so the fixture names the main line as its upstream
@@ -609,15 +611,15 @@ export default defineSuite({
               state: "visible",
               timeout: DEFAULT_TIMEOUT,
             });
-            // The whole-diff totals arrive after the card mounts, so the badge
-            // is observed once the live read reports the uncommitted file.
+            // The whole-diff totals arrive after the card mounts, so the status
+            // icon is observed once the live read reports the uncommitted file.
             await page.waitForFunction(
               () =>
                 document
                   .querySelector(
                     '[data-testid="session-context-changes-status"]',
                   )
-                  ?.textContent?.trim() === "Uncommitted",
+                  ?.getAttribute("aria-label") === "Uncommitted",
               undefined,
               { timeout: LONG_TIMEOUT },
             );
@@ -628,20 +630,39 @@ export default defineSuite({
             check(
               (await page
                 .getByTestId("session-context-changes-status")
-                .textContent()) === "Uncommitted",
-              "A worktree with uncommitted work must read Uncommitted.",
+                .getAttribute("aria-label")) === "Uncommitted",
+              "A worktree with uncommitted work must report Uncommitted.",
             );
             check(
               (await page
-                .getByTestId("session-context-worktree")
-                .textContent()) === "From main (worktree)",
+                .locator(
+                  '[data-testid="session-context-changes-status"] svg.lucide-pencil',
+                )
+                .count()) === 1,
+              "Uncommitted work must show the Pencil status icon.",
+            );
+            check(
+              (await page
+                .getByTestId("session-context-branch")
+                .textContent()) === branchName,
+              `An isolated checkout must name its branch, saw ${branchName}.`,
+            );
+            const baseBranch = page.getByTestId("session-context-base-branch");
+            check(
+              await baseBranch.isVisible(),
+              "An isolated checkout must show its base branch.",
+            );
+            check(
+              ((await baseBranch.textContent()) ?? "")
+                .replace(/\s+/g, " ")
+                .trim() === "← main",
               "An isolated checkout must name the branch it grew from.",
             );
             check(
               (await page
                 .getByTestId("session-context-workspace-kind")
-                .textContent()) === "Isolated",
-              "An isolated checkout must carry the Isolated badge.",
+                .getAttribute("aria-label")) === "Isolated worktree",
+              "An isolated checkout must report the Isolated worktree status.",
             );
           },
           { page },

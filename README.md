@@ -545,10 +545,11 @@ Archived section above the footer.
 - **Draft composer.** Host, Project and Branch render in the initial draft and in a 0-turn empty
   thread; the draft names the target project's current main-checkout branch, refreshed from Git by
   the host's workspace listing. A populated or busy thread detail hides the Host, Project and
-  Branch controls and names the bound checkout in its session context panel instead: only its branch
-  on a shared checkout, and `From <base branch> (worktree)` when the conversation runs in isolation,
-  alongside the checkout's live uncommitted `Changes` totals with their `Uncommitted`/`Committed`
-  state;
+  Branch controls and names the bound checkout in its session context panel instead: the bound
+  branch and base (`<branch> ← <base>`) with a trailing status icon (main checkout, isolated
+  worktree, cleaned, archived or branchless), alongside the checkout's live uncommitted `Changes`
+  totals, file count and `+/-` with a compact status icon for uncommitted, committed, pushed or
+  conflicted work rather than a badge or status word;
   switching Project from a 0-turn thread moves to a draft for the chosen project without changing
   that thread's own `project_id`. `braid.preferences` persists a validated `composerDefaults` group
   resolved by `resolveComposerDefaults`: a stored provider, model or effort survives only while the

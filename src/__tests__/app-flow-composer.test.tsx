@@ -2877,11 +2877,18 @@ describe("per-conversation composer retention", () => {
       within(panel).getByTestId("session-context-push"),
     ).toBeInTheDocument();
     expect(
-      within(panel).getByTestId("session-context-workspace-kind"),
-    ).toHaveTextContent("Isolated");
+      within(panel).getByTestId("session-context-branch"),
+    ).toHaveTextContent("braid/isolated-auth");
     expect(
-      within(panel).getByTestId("session-context-worktree"),
-    ).toHaveTextContent("From feature/auth (worktree)");
+      within(panel)
+        .getByTestId("session-context-base-branch")
+        .textContent?.replace(/\s+/g, " ")
+        .trim(),
+    ).toBe("← feature/auth");
+    expect(
+      within(panel).getByTestId("session-context-workspace-kind"),
+    ).toHaveAttribute("aria-label", "Isolated worktree");
+    expect(within(panel).queryByTestId("session-context-worktree")).toBeNull();
   });
 
   it("moves an empty conversation's typed input into the main-checkout thread", async () => {
