@@ -931,11 +931,12 @@ pub struct JobStatus {
 /// Reads a background job status change that belongs to `session_id`.
 ///
 /// OpenCode runs a tool call that outlives its execution as a background job and wakes the session
-/// with the result once it finishes, so a running job keeps the turn open exactly like a live child
-/// session. The nested `info.sessionID` names the owning session, the job kinds share one status
-/// vocabulary, and a subagent job is projected through the child-session tracker instead. The
-/// wire job carries a title and, for a shell job, its command; a result or error field is read only
-/// when a frame actually supplies one, so a missing field stays `None` instead of a guess.
+/// with the result once it finishes; the adapter tracks job status updates independently so they
+/// still reach the host after the owning turn completes. The nested `info.sessionID` names the
+/// owning session, the job kinds share one status vocabulary, and a subagent job is projected
+/// through the child-session tracker instead. The wire job carries a title and, for a shell job,
+/// its command; a result or error field is read only when a frame actually supplies one, so a
+/// missing field stays `None` instead of a guess.
 pub fn job_update(frame: &Value, session_id: &str) -> Option<JobStatus> {
     if frame.get("type").and_then(Value::as_str) != Some("experimental.job.updated") {
         return None;

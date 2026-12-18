@@ -172,6 +172,27 @@ impl ShellTasks {
         self.backgrounded.remove(&tool_use_id);
         Some(tool_use_id)
     }
+
+    /// Whether another mapped or backgrounded shell task exists besides `cli_task_id`.
+    fn has_other_task(&self, cli_task_id: &str) -> bool {
+        let target_tool = self.cli_to_tool.get(cli_task_id);
+        self.cli_to_tool.keys().any(|id| id != cli_task_id)
+            || self
+                .tool_to_cli
+                .keys()
+                .any(|tool| Some(tool) != target_tool)
+            || self
+                .backgrounded
+                .iter()
+                .any(|tool| Some(tool) != target_tool)
+    }
+
+    /// Drops every task correlation of a process that was terminated.
+    fn clear(&mut self) {
+        self.tool_to_cli.clear();
+        self.cli_to_tool.clear();
+        self.backgrounded.clear();
+    }
 }
 
 impl TurnRuntime {
@@ -323,6 +344,16 @@ impl TurnRuntime {
         self.shell_tasks().backgrounded.contains(tool_use_id)
     }
 
+    /// Whether the CLI process still owns a backgrounded shell task that can outlive the turn.
+    fn has_live_background_tasks(&self) -> bool {
+        !self.shell_tasks().backgrounded.is_empty()
+    }
+
+    /// Forgets every shell task of a CLI process that was terminated.
+    fn clear_shell_tasks(&self) {
+        self.shell_tasks().clear();
+    }
+
     /// Applies a backgrounded transition reported by the CLI.
     fn set_shell_task_backgrounded(&self, tool_use_id: &str, backgrounded: bool) {
         self.shell_tasks()
@@ -342,6 +373,11 @@ impl TurnRuntime {
     /// Removes one finished CLI shell task and returns the tool call that launched it.
     fn finish_shell_task(&self, cli_task_id: &str) -> Option<String> {
         self.shell_tasks().finish(cli_task_id)
+    }
+
+    /// Whether another mapped or backgrounded shell task would die with this CLI process.
+    fn has_sibling_shell_task(&self, cli_task_id: &str) -> bool {
+        self.shell_tasks().has_other_task(cli_task_id)
     }
 
     /// Registers an outbound control request awaiting its `control_response`.
@@ -436,7 +472,9 @@ impl TurnTable {
 
     /// Removes the turns that finished at least `idle` ago so the idle reaper can release them.
     ///
-    /// Active turns stay tracked because their monitor has not reached a terminal state.
+    /// Active turns stay tracked because their monitor has not reached a terminal state, and a
+    /// finished turn with a live backgrounded shell task stays tracked so the CLI process keeps
+    /// owning that task until its terminal frame drops the correlation.
     fn take_idle(&self, idle: Duration) -> Vec<Arc<TurnRuntime>> {
         let mut turns = self
             .turns
@@ -444,7 +482,10 @@ impl TurnTable {
             .unwrap_or_else(|poison| poison.into_inner());
         let ids: Vec<String> = turns
             .iter()
-            .filter(|(_, runtime)| runtime.monitor.idle_wait(idle) == Some(Duration::ZERO))
+            .filter(|(_, runtime)| {
+                runtime.monitor.idle_wait(idle) == Some(Duration::ZERO)
+                    && !runtime.has_live_background_tasks()
+            })
             .map(|(turn_id, _)| turn_id.clone())
             .collect();
         ids.into_iter()
@@ -452,16 +493,36 @@ impl TurnTable {
             .collect()
     }
 
-    /// Shortest remaining idle budget among the finished turns.
+    /// Shortest remaining idle budget among the finished turns that have no live background task.
     ///
-    /// `None` means no tracked turn has finished, so there is nothing to wait for.
+    /// `None` means no reaped turn has finished, so there is nothing to wait for.
     fn next_idle_wait(&self, idle: Duration) -> Option<Duration> {
         self.turns
             .lock()
             .unwrap_or_else(|poison| poison.into_inner())
             .values()
+            .filter(|runtime| !runtime.has_live_background_tasks())
             .filter_map(|runtime| runtime.monitor.idle_wait(idle))
             .min()
+    }
+
+    /// Removes `turn_id` only while it still maps to `runtime`.
+    fn remove_if_same(
+        &self,
+        turn_id: &str,
+        runtime: &Arc<TurnRuntime>,
+    ) -> Option<Arc<TurnRuntime>> {
+        let mut turns = self
+            .turns
+            .lock()
+            .unwrap_or_else(|poison| poison.into_inner());
+        if !turns
+            .get(turn_id)
+            .is_some_and(|current| Arc::ptr_eq(current, runtime))
+        {
+            return None;
+        }
+        turns.remove(turn_id)
     }
 }
 
@@ -1124,6 +1185,11 @@ impl ProviderAdapter for ClaudeCliAdapter {
     /// The Braid task id is the launching `tool_use_id`, which is mapped to the CLI's own
     /// `task_id`. The reply is awaited with a bounded timeout so a silent CLI cannot leave the
     /// caller waiting; no `initialize` handshake is sent because this adapter never sends one.
+    /// When the control request cannot be delivered, the CLI rejects it, the reply channel closes
+    /// or the CLI stays silent, the task cannot be stopped through the control channel. If the CLI
+    /// owns no sibling shell task, its process group is then terminated and its runtime forgotten;
+    /// the cancellation succeeds because the mapped task is gone with that CLI. A CLI with another
+    /// mapped shell task keeps the original control-request error instead of stranding siblings.
     async fn cancel_background_task(
         &self,
         handle: &TurnHandle,
@@ -1145,21 +1211,37 @@ impl ProviderAdapter for ClaudeCliAdapter {
             &request_id,
             json!({ "subtype": "stop_task", "task_id": cli_task_id }),
         );
-        if let Err(error) = runtime.write(&request).await {
-            runtime.forget_request(&request_id);
-            return Err(error);
-        }
-        match tokio::time::timeout(CONTROL_REQUEST_TIMEOUT, response).await {
-            Ok(Ok(Ok(_))) => Ok(()),
-            Ok(Ok(Err(error))) => Err(error),
-            Ok(Err(_)) => Err(AdapterError::Protocol(format!(
-                "claude closed before answering {request_id}"
-            ))),
-            Err(_) => {
+        let outcome = match runtime.write(&request).await {
+            Err(error) => {
                 runtime.forget_request(&request_id);
-                Err(AdapterError::Protocol(format!(
-                    "claude did not answer {request_id} in time"
-                )))
+                Err(error)
+            }
+            Ok(()) => match tokio::time::timeout(CONTROL_REQUEST_TIMEOUT, response).await {
+                Ok(Ok(Ok(_))) => Ok(()),
+                Ok(Ok(Err(error))) => Err(error),
+                Ok(Err(_)) => Err(AdapterError::Protocol(format!(
+                    "claude closed before answering {request_id}"
+                ))),
+                Err(_) => {
+                    runtime.forget_request(&request_id);
+                    Err(AdapterError::Protocol(format!(
+                        "claude did not answer {request_id} in time"
+                    )))
+                }
+            },
+        };
+        match outcome {
+            Ok(()) => Ok(()),
+            Err(error) => {
+                // Killing the CLI would also kill every sibling shell task it owns without a
+                // terminal update for their rows, so preserve the original error in that case.
+                if runtime.has_sibling_shell_task(&cli_task_id) {
+                    return Err(error);
+                }
+                runtime.process.terminate().await;
+                runtime.clear_shell_tasks();
+                self.turns.remove_if_same(&handle.turn_id, &runtime);
+                Ok(())
             }
         }
     }
@@ -1626,6 +1708,11 @@ async fn handle_frame(
                     },
                 )
                 .await;
+            }
+            // A CLI that still owns a backgrounded shell task keeps running so the task can
+            // reach its terminal frame and be cancelled after the turn failed.
+            if runtime.has_live_background_tasks() {
+                return false;
             }
             runtime.process.terminate().await;
             true

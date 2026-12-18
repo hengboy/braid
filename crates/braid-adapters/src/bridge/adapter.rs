@@ -10,7 +10,7 @@
 //! A dedicated writer task owns the child's stdin so concurrent `start_turn` calls never interleave
 //! frames, and a reader task dispatches each notification to the channel of its own turn.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
@@ -58,10 +58,19 @@ struct TurnSink {
     session_id: Option<String>,
 }
 
+/// One registered turn: its sink plus the post-terminal state that keeps the sink routable.
+struct TurnEntry {
+    sink: TurnSink,
+    /// Whether the turn already received its terminal event.
+    terminal: bool,
+    /// Live background task ids of the turn; a terminal status removes its id.
+    background_jobs: HashSet<String>,
+}
+
 /// Per-turn event senders of one shared sidecar plus when the child became turn-free.
 #[derive(Default)]
 struct TurnState {
-    turns: HashMap<String, TurnSink>,
+    turns: HashMap<String, TurnEntry>,
     idle_since: Option<Instant>,
 }
 
@@ -152,7 +161,14 @@ impl Sidecar {
 
     fn register(&self, turn_id: String, sink: TurnSink) {
         let mut state = self.lock_turns();
-        state.turns.insert(turn_id, sink);
+        state.turns.insert(
+            turn_id,
+            TurnEntry {
+                sink,
+                terminal: false,
+                background_jobs: HashSet::new(),
+            },
+        );
         state.idle_since = None;
     }
 
@@ -164,7 +180,50 @@ impl Sidecar {
     }
 
     fn sink(&self, turn_id: &str) -> Option<TurnSink> {
-        self.lock_turns().turns.get(turn_id).cloned()
+        self.lock_turns()
+            .turns
+            .get(turn_id)
+            .map(|entry| entry.sink.clone())
+    }
+
+    /// Whether the shared sidecar can be terminated for one tracked task without destroying
+    /// active work or stranding another tracked background task.
+    ///
+    /// The owning turn and every sibling turn must already be terminal, and the target task must
+    /// be the only tracked live background job across the whole sidecar so no other task row is
+    /// killed without a terminal update.
+    fn can_kill_for_task(&self, turn_id: &str, task_id: &str) -> bool {
+        let state = self.lock_turns();
+        let Some(owner) = state.turns.get(turn_id) else {
+            return false;
+        };
+        if !owner.terminal || !owner.background_jobs.contains(task_id) {
+            return false;
+        }
+        let mut live_jobs = 0;
+        for (other_id, entry) in &state.turns {
+            if other_id != turn_id && !entry.terminal {
+                return false;
+            }
+            live_jobs += entry.background_jobs.len();
+        }
+        live_jobs == 1
+    }
+
+    /// Drops one task from the live set, removing its turn sink once a terminal turn has no tasks
+    /// left so the idle timer can run.
+    fn forget_background_task(&self, turn_id: &str, task_id: &str) {
+        let mut state = self.lock_turns();
+        let remove_turn = match state.turns.get_mut(turn_id) {
+            Some(entry) => {
+                entry.background_jobs.remove(task_id);
+                entry.terminal && entry.background_jobs.is_empty()
+            }
+            None => false,
+        };
+        if remove_turn && state.turns.remove(turn_id).is_some() {
+            state.refresh_idle();
+        }
     }
 
     /// Removes the turns bound to one provider session so closing it leaves sibling sessions and
@@ -174,13 +233,13 @@ impl Sidecar {
         let ids: Vec<String> = state
             .turns
             .iter()
-            .filter(|(_, sink)| sink.session_id.as_deref() == Some(session_id))
+            .filter(|(_, entry)| entry.sink.session_id.as_deref() == Some(session_id))
             .map(|(turn_id, _)| turn_id.clone())
             .collect();
         let mut removed = Vec::with_capacity(ids.len());
         for turn_id in ids {
-            if let Some(sink) = state.turns.remove(&turn_id) {
-                removed.push((turn_id, sink));
+            if let Some(entry) = state.turns.remove(&turn_id) {
+                removed.push((turn_id, entry.sink));
             }
         }
         if !removed.is_empty() {
@@ -359,7 +418,8 @@ impl ClaudeSdkBridgeAdapter {
                 let mut state = reader_turns
                     .lock()
                     .unwrap_or_else(|poison| poison.into_inner());
-                let sinks: Vec<TurnSink> = state.turns.drain().map(|(_, sink)| sink).collect();
+                let sinks: Vec<TurnSink> =
+                    state.turns.drain().map(|(_, entry)| entry.sink).collect();
                 if !sinks.is_empty() {
                     state.refresh_idle();
                 }
@@ -637,34 +697,55 @@ async fn dispatch(turns: &TurnSenders, frame: &Value) {
         event,
         NormalizedAgentEvent::TurnCompleted { .. } | NormalizedAgentEvent::TurnFailed { .. }
     );
+    let background = match &event {
+        NormalizedAgentEvent::BackgroundJobUpdated { job_id, status, .. } => {
+            Some((job_id.clone(), *status))
+        }
+        _ => None,
+    };
 
-    let sink = turns
-        .lock()
-        .unwrap_or_else(|poison| poison.into_inner())
-        .turns
-        .get(&turn_id)
-        .cloned();
-    let Some(sink) = sink else {
-        return;
+    let (sink, remove_turn) = {
+        let mut state = turns.lock().unwrap_or_else(|poison| poison.into_inner());
+        let Some(entry) = state.turns.get_mut(&turn_id) else {
+            return;
+        };
+        let mut remove_turn = false;
+        if let Some((job_id, status)) = &background {
+            if *status == BackgroundTaskStatus::Running {
+                entry.background_jobs.insert(job_id.clone());
+            } else {
+                entry.background_jobs.remove(job_id);
+                if entry.terminal && entry.background_jobs.is_empty() {
+                    remove_turn = true;
+                }
+            }
+        }
+        if terminal {
+            entry.terminal = true;
+            if entry.background_jobs.is_empty() {
+                remove_turn = true;
+            }
+        }
+        (entry.sink.clone(), remove_turn)
     };
     match &event {
         NormalizedAgentEvent::ApprovalRequested { .. } => sink.monitor.pause(),
         _ if terminal => sink.monitor.finish(),
         _ => sink.monitor.touch(),
     }
-    if sink.tx.send(event).await.is_err() {
-        return;
-    }
-    if terminal {
-        take_turn(turns, &turn_id);
+    let sent = sink.tx.send(event).await.is_ok();
+    if terminal && sent {
         sink.wake.notify_one();
+    }
+    if remove_turn {
+        take_turn(turns, &turn_id);
     }
 }
 
 /// Removes one turn and records the start of the sidecar's idle window when it was the last turn.
 fn take_turn(turns: &TurnSenders, turn_id: &str) -> Option<TurnSink> {
     let mut state = turns.lock().unwrap_or_else(|poison| poison.into_inner());
-    let sink = state.turns.remove(turn_id);
+    let sink = state.turns.remove(turn_id).map(|entry| entry.sink);
     if sink.is_some() {
         state.refresh_idle();
     }
@@ -930,6 +1011,11 @@ impl ProviderAdapter for ClaudeSdkBridgeAdapter {
     }
 
     /// Stops one background task of a turn; the turn, its other tasks and the shared sidecar stay.
+    ///
+    /// When the graceful sidecar request fails, times out or reports `cancelled:false` for a task
+    /// the adapter tracked as a live background job, the sidecar is terminated as a last resort
+    /// only when no other non-terminal turn shares it; the cancelled task is then gone with that
+    /// process and the command succeeds.
     async fn cancel_background_task(
         &self,
         handle: &TurnHandle,
@@ -941,19 +1027,40 @@ impl ProviderAdapter for ClaudeSdkBridgeAdapter {
                 "Claude SDK bridge sidecar is not running".to_owned(),
             ));
         };
-        let result = sidecar
+        let outcome = sidecar
             .request(
                 "background_task.cancel",
                 json!({ "turn_id": handle.turn_id, "task_id": task_id }),
                 REQUEST_TIMEOUT,
             )
-            .await?;
-        if result.get("cancelled").and_then(Value::as_bool) == Some(true) {
-            Ok(())
-        } else {
-            Err(AdapterError::Protocol(format!(
+            .await;
+        let cancelled = matches!(
+            &outcome,
+            Ok(result) if result.get("cancelled").and_then(Value::as_bool) == Some(true)
+        );
+        if cancelled {
+            sidecar.forget_background_task(&handle.turn_id, task_id);
+            return Ok(());
+        }
+        if sidecar.can_kill_for_task(&handle.turn_id, task_id) {
+            {
+                let mut slot = self.sidecar.lock().await;
+                if slot
+                    .as_ref()
+                    .is_some_and(|current| Arc::ptr_eq(current, &sidecar))
+                {
+                    slot.take();
+                }
+            }
+            sidecar.forget_background_task(&handle.turn_id, task_id);
+            sidecar.process.terminate().await;
+            return Ok(());
+        }
+        match outcome {
+            Ok(_) => Err(AdapterError::Protocol(format!(
                 "claude_sdk did not cancel background task {task_id}"
-            )))
+            ))),
+            Err(error) => Err(error),
         }
     }
 

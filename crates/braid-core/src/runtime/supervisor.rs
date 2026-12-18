@@ -880,8 +880,18 @@ impl ActiveRunSupervisor {
         let forward_adapter = adapter.clone();
         let forward_handle = handle.clone();
         let forwarder = tokio::spawn(async move {
-            let mut terminated = false;
+            let mut forward_done_tx = Some(forward_done_tx);
+            let mut released = false;
             while let Some(event) = received.recv().await {
+                if released {
+                    // After the terminal event only late background job updates are still
+                    // meaningful; the owning turn has already handed its slot back so a queued
+                    // turn can start while the adapter's detached watcher stays alive.
+                    if matches!(event, NormalizedAgentEvent::BackgroundJobUpdated { .. }) {
+                        sink_forward.agent_event(forward_turn.clone(), event).await;
+                    }
+                    continue;
+                }
                 let approval_request = match &event {
                     NormalizedAgentEvent::ApprovalRequested {
                         request_id,
@@ -949,18 +959,27 @@ impl ActiveRunSupervisor {
                 );
                 sink_forward.agent_event(forward_turn.clone(), event).await;
                 if terminal {
-                    terminated = true;
-                    break;
+                    // A natural completion leaves the buffer to the actor's terminal seal; the
+                    // slot and worker are released now while the receiver keeps draining late
+                    // background job updates until the adapter drops its sender.
+                    released = true;
+                    supervisor.remove_active_if(&forward_turn, generation);
+                    if let Some(done) = forward_done_tx.take() {
+                        let _ = done.send(());
+                    }
                 }
             }
-            if !terminated
-                && let Some(current) = bus.buffer_for(&forward_thread)
-                && Arc::ptr_eq(&current, &buffer_for_task)
-            {
-                bus.remove_buffer(&forward_thread);
+            if !released {
+                if let Some(current) = bus.buffer_for(&forward_thread)
+                    && Arc::ptr_eq(&current, &buffer_for_task)
+                {
+                    bus.remove_buffer(&forward_thread);
+                }
+                supervisor.remove_active_if(&forward_turn, generation);
+                if let Some(done) = forward_done_tx.take() {
+                    let _ = done.send(());
+                }
             }
-            supervisor.remove_active_if(&forward_turn, generation);
-            let _ = forward_done_tx.send(());
         });
         let forwarder_abort = forwarder.abort_handle();
         {
@@ -1743,7 +1762,7 @@ fn subagent_control_error(error: AdapterError) -> CoreError {
 }
 
 /// Maps a failed background task cancellation onto the wire code that describes why it failed.
-fn background_task_cancel_error(error: AdapterError) -> CoreError {
+pub(crate) fn background_task_cancel_error(error: AdapterError) -> CoreError {
     match error {
         AdapterError::Unsupported(message) => CoreError::InvalidState(message),
         other => CoreError::Provider(other.to_string()),

@@ -17,7 +17,7 @@
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, Weak};
 use std::time::{Duration, Instant};
 
 use async_trait::async_trait;
@@ -40,7 +40,7 @@ use futures_util::{Stream, StreamExt};
 use serde_json::{Value, json};
 use tokio::process::ChildStdin;
 use tokio::sync::Mutex as AsyncMutex;
-use tokio::sync::{mpsc, watch};
+use tokio::sync::{Notify, mpsc, watch};
 use tokio::task::AbortHandle;
 
 use crate::executable;
@@ -112,11 +112,11 @@ const ON_DEMAND_SPAWN_CATALOG_TIMEOUT: Duration = Duration::from_secs(15);
 /// Pause between catalog reads while a freshly started server is still loading its providers.
 const CATALOG_RETRY_INTERVAL: Duration = Duration::from_millis(250);
 
-/// How long an idle parent waits for its wake run after the last live child or background job ended.
+/// How long an idle parent waits for its wake run after the last live child session ended.
 ///
 /// The provider injects the synthetic result and starts the wake run within milliseconds of the
-/// child session or background job going idle; the grace only covers a wake that follows that
-/// terminal frame after the adapter already saw the parent execution finish.
+/// child session going idle; the grace only covers a wake that follows that terminal frame after
+/// the adapter already saw the parent execution finish.
 const TURN_WAKE_GRACE: Duration = Duration::from_secs(5);
 
 /// Per-turn cap on the assistant text kept to suppress a recovered answer prefix.
@@ -144,6 +144,11 @@ impl ServerEndpoint {
     fn url(&self, path: &str) -> String {
         format!("{}{path}", self.base_url)
     }
+}
+
+/// Whether two endpoints name the same server.
+fn same_endpoint(left: &ServerEndpoint, right: &ServerEndpoint) -> bool {
+    left.base_url == right.base_url
 }
 
 /// A managed or attached server the adapter talks to.
@@ -686,8 +691,20 @@ impl SubagentTracker {
     }
 }
 
+/// Adapter-level tracking of one provider background job, retained beyond turn pruning so a later
+/// cancel still finds its endpoint and owning runtime.
+struct JobTracking {
+    endpoint: Arc<ServerEndpoint>,
+    session_id: String,
+    owner_turn_id: String,
+    runtime: Weak<TurnRuntime>,
+    /// Whether the provider last reported the job running.
+    live: bool,
+}
+
 /// Per-turn state shared by the stream reader and the public adapter calls.
 struct TurnRuntime {
+    turn_id: String,
     endpoint: Arc<ServerEndpoint>,
     session: Option<String>,
     monitor: Arc<ActivityMonitor>,
@@ -706,13 +723,21 @@ struct TurnRuntime {
     subagents: Mutex<SubagentTracker>,
     /// Background jobs of this session that will wake it with their result when they finish.
     jobs: Mutex<HashSet<String>>,
+    /// Adapter-level background job registry shared with every turn runtime.
+    job_registry: Arc<Mutex<HashMap<String, JobTracking>>>,
+    /// Wakes a detached job watcher when the live job set changes (for example after a cancel).
+    job_wake: Notify,
+    /// Whether this turn's terminal `TurnCompleted` was already published.
+    completed: AtomicBool,
+    /// Wakes the stream reader when another task publishes this turn's `TurnCompleted`.
+    completion_notify: Notify,
     /// Provider session that owns each pending approval, keyed by request id.
     approval_sessions: Mutex<HashMap<String, String>>,
     /// Handle that stops the stream reader once the turn is cancelled.
     abort: Mutex<Option<AbortHandle>>,
     /// HTTP client used by turn-end reads, including the wake grace.
     client: reqwest::Client,
-    /// The parent's execution reported success while a child session or background job was live.
+    /// The parent's execution reported success while a child session was live.
     parent_idle: AtomicBool,
     /// Bumped whenever the deferred completion is disarmed, so a stale grace task does nothing.
     wake_generation: AtomicU64,
@@ -835,6 +860,10 @@ impl TurnRuntime {
         } else {
             jobs.remove(job_id);
         }
+        if !running {
+            drop(jobs);
+            self.job_wake.notify_one();
+        }
     }
 
     /// Whether a background job that will wake this session with its result is still running.
@@ -844,6 +873,18 @@ impl TurnRuntime {
             .lock()
             .unwrap_or_else(|poison| poison.into_inner())
             .is_empty()
+    }
+
+    /// Marks that this turn's single terminal event (`TurnCompleted` or failure) was published and
+    /// wakes its reader so it stops reading turn frames and may keep a detached job watcher alive.
+    fn mark_completed(&self) {
+        self.completed.store(true, Ordering::SeqCst);
+        self.completion_notify.notify_one();
+    }
+
+    /// Whether this turn's terminal event was already published.
+    fn is_completed(&self) -> bool {
+        self.completed.load(Ordering::SeqCst)
     }
 
     /// Binds a raised approval to the provider session that owns it.
@@ -924,13 +965,9 @@ impl TurnRuntime {
     /// Arms one grace task that completes the turn if the idle parent is never woken.
     ///
     /// The task only acts while its generation is still current and the parent is still idle with
-    /// no live child or background job, so a wake run or a resumed child always wins over the grace
-    /// window.
+    /// no live child session, so a wake run or a resumed child always wins over the grace window.
     fn arm_wake_grace(self: &Arc<Self>, tx: &mpsc::Sender<NormalizedAgentEvent>) {
-        if !self.parent_is_idle()
-            || self.subagents(|tracker| tracker.any_live())
-            || self.has_live_jobs()
-        {
+        if !self.parent_is_idle() || self.subagents(|tracker| tracker.any_live()) {
             return;
         }
         let generation = self.wake_generation.fetch_add(1, Ordering::SeqCst) + 1;
@@ -943,7 +980,6 @@ impl TurnRuntime {
                     if runtime.wake_generation.load(Ordering::SeqCst) != generation
                         || !runtime.parent_is_idle()
                         || runtime.subagents(|tracker| tracker.any_live())
-                        || runtime.has_live_jobs()
                         || runtime.monitor.is_finished()
                         || runtime.monitor.is_cancelled()
                     {
@@ -962,14 +998,6 @@ impl TurnRuntime {
                         return;
                     }
                     publish_turn_completed(&runtime, &session_id, &tx).await;
-                    if let Some(abort) = runtime
-                        .abort
-                        .lock()
-                        .unwrap_or_else(|poison| poison.into_inner())
-                        .take()
-                    {
-                        abort.abort();
-                    }
                     return;
                 }
             }
@@ -1103,6 +1131,18 @@ impl TurnTable {
             .all(|entry| entry.runtime.monitor.idle_wait(idle) == Some(Duration::ZERO))
     }
 
+    /// Whether any tracked turn is still live (not finished or cancelled).
+    fn has_live_turns(&self) -> bool {
+        let mut turns = self
+            .turns
+            .lock()
+            .unwrap_or_else(|poison| poison.into_inner());
+        Self::prune_locked(&mut turns);
+        turns
+            .values()
+            .any(|entry| !entry.runtime.monitor.is_finished())
+    }
+
     /// Removes and returns the turns bound to one provider session.
     fn take_session(&self, session: &str) -> Vec<Arc<TurnRuntime>> {
         let mut turns = self
@@ -1136,6 +1176,8 @@ pub struct OpenCodeAdapter {
     managed: AsyncMutex<HashMap<String, Arc<ManagedServer>>>,
     watchdog: WatchdogTimeouts,
     turns: Arc<TurnTable>,
+    /// Provider background jobs tracked across turns, keyed by job id.
+    jobs: Arc<Mutex<HashMap<String, JobTracking>>>,
     /// Sessions whose previous turn received an interrupt whose asynchronous terminal frame may
     /// still arrive after the next turn subscribes to the shared event stream.
     pending_interrupts: Arc<Mutex<HashSet<String>>>,
@@ -1181,6 +1223,7 @@ impl OpenCodeAdapter {
             managed: AsyncMutex::new(HashMap::new()),
             watchdog: WatchdogTimeouts::default(),
             turns: Arc::new(TurnTable::default()),
+            jobs: Arc::new(Mutex::new(HashMap::new())),
             pending_interrupts: Arc::new(Mutex::new(HashSet::new())),
             session_setups: Mutex::new(HashMap::new()),
             session_usages: Arc::new(Mutex::new(HashMap::new())),
@@ -1854,6 +1897,106 @@ impl OpenCodeAdapter {
         }
         catalog
     }
+
+    /// Force-stops the managed server that owns a job whose graceful cancel failed or timed out.
+    ///
+    /// Killing the server is only safe when this adapter owns it and no live turn still shares it.
+    /// An attached operator server or a server shared with an active turn is never killed, so the
+    /// original cancel error is returned unchanged instead.
+    async fn kill_server_after_failed_cancel(
+        &self,
+        endpoint: &Arc<ServerEndpoint>,
+        task_id: &str,
+        error: AdapterError,
+    ) -> Result<(), AdapterError> {
+        if self.attached_url.is_some() || self.turns.has_live_turns() {
+            return Err(error);
+        }
+        let (target_live, sibling_live) = {
+            let jobs = self
+                .jobs
+                .lock()
+                .unwrap_or_else(|poison| poison.into_inner());
+            let target_live = jobs.iter().any(|(job_id, tracking)| {
+                job_id == task_id && tracking.live && same_endpoint(&tracking.endpoint, endpoint)
+            });
+            // Killing the server would also strand any sibling live job on the same endpoint with
+            // a running task row; only the sole live job may take down its server.
+            let sibling_live = jobs.iter().any(|(job_id, tracking)| {
+                job_id != task_id && tracking.live && same_endpoint(&tracking.endpoint, endpoint)
+            });
+            (target_live, sibling_live)
+        };
+        if !target_live || sibling_live {
+            return Err(error);
+        }
+        let mut managed = self.managed.lock().await;
+        let Some(key) = managed
+            .iter()
+            .find(|(_, server)| same_endpoint(&server.endpoint, endpoint))
+            .map(|(key, _)| key.clone())
+        else {
+            return Err(error);
+        };
+        let Some(server) = managed.remove(&key) else {
+            return Err(error);
+        };
+        drop(managed);
+        let removed: Vec<(String, JobTracking)> = {
+            let mut jobs = self
+                .jobs
+                .lock()
+                .unwrap_or_else(|poison| poison.into_inner());
+            let ids: Vec<String> = jobs
+                .iter()
+                .filter(|(_, tracking)| same_endpoint(&tracking.endpoint, &server.endpoint))
+                .map(|(job_id, _)| job_id.clone())
+                .collect();
+            ids.into_iter()
+                .filter_map(|job_id| jobs.remove(&job_id).map(|tracking| (job_id, tracking)))
+                .collect()
+        };
+        for (job_id, tracking) in removed {
+            if let Some(runtime) = tracking.runtime.upgrade() {
+                runtime.record_job(&job_id, false);
+            }
+        }
+        server.process.terminate().await;
+        Ok(())
+    }
+
+    /// Whether the adapter job registry still tracks a live provider background job.
+    fn has_live_background_jobs(&self) -> bool {
+        self.jobs
+            .lock()
+            .unwrap_or_else(|poison| poison.into_inner())
+            .values()
+            .any(|tracking| tracking.live)
+    }
+
+    /// Drops every tracked background job owned by one cancelled turn, updating any surviving
+    /// runtime's live job set, without touching other turns' or sessions' jobs.
+    fn clear_turn_jobs(&self, turn_id: &str) {
+        let removed: Vec<(String, JobTracking)> = {
+            let mut jobs = self
+                .jobs
+                .lock()
+                .unwrap_or_else(|poison| poison.into_inner());
+            let ids: Vec<String> = jobs
+                .iter()
+                .filter(|(_, tracking)| tracking.owner_turn_id == turn_id)
+                .map(|(job_id, _)| job_id.clone())
+                .collect();
+            ids.into_iter()
+                .filter_map(|job_id| jobs.remove(&job_id).map(|tracking| (job_id, tracking)))
+                .collect()
+        };
+        for (job_id, tracking) in removed {
+            if let Some(runtime) = tracking.runtime.upgrade() {
+                runtime.record_job(&job_id, false);
+            }
+        }
+    }
 }
 
 /// Posts one best-effort session interrupt with a short timeout.
@@ -2097,6 +2240,7 @@ impl ProviderAdapter for OpenCodeAdapter {
         };
 
         let runtime = Arc::new(TurnRuntime {
+            turn_id: ctx.turn_id.clone(),
             endpoint: endpoint.clone(),
             session: Some(session_id.clone()),
             monitor: Arc::new(ActivityMonitor::new()),
@@ -2107,6 +2251,10 @@ impl ProviderAdapter for OpenCodeAdapter {
             form_fields: Mutex::new(HashMap::new()),
             subagents: Mutex::new(SubagentTracker::default()),
             jobs: Mutex::new(HashSet::new()),
+            job_registry: Arc::clone(&self.jobs),
+            job_wake: Notify::new(),
+            completed: AtomicBool::new(false),
+            completion_notify: Notify::new(),
             approval_sessions: Mutex::new(HashMap::new()),
             abort: Mutex::new(None),
             client: self.client.clone(),
@@ -2166,6 +2314,28 @@ impl ProviderAdapter for OpenCodeAdapter {
             .lock()
             .unwrap_or_else(|poison| poison.into_inner()) = Instant::now();
         let Some(runtime) = self.turns.remove(&handle.turn_id) else {
+            // A completed turn can be pruned while its detached job watcher still holds the
+            // runtime; cancel that watcher too so it stops consuming frames for the turn.
+            let runtimes: Vec<Arc<TurnRuntime>> = self
+                .jobs
+                .lock()
+                .unwrap_or_else(|poison| poison.into_inner())
+                .values()
+                .filter(|tracking| tracking.owner_turn_id == handle.turn_id)
+                .filter_map(|tracking| tracking.runtime.upgrade())
+                .collect();
+            for runtime in runtimes {
+                runtime.monitor.cancel();
+                if let Some(abort) = runtime
+                    .abort
+                    .lock()
+                    .unwrap_or_else(|poison| poison.into_inner())
+                    .take()
+                {
+                    abort.abort();
+                }
+            }
+            self.clear_turn_jobs(&handle.turn_id);
             return Ok(());
         };
         let child_ids = runtime.subagents(|tracker| tracker.live_child_ids());
@@ -2178,6 +2348,7 @@ impl ProviderAdapter for OpenCodeAdapter {
         {
             abort.abort();
         }
+        self.clear_turn_jobs(&handle.turn_id);
         let Some(session) = handle
             .provider_session_id
             .clone()
@@ -2280,21 +2451,34 @@ impl ProviderAdapter for OpenCodeAdapter {
         handle: &TurnHandle,
         task_id: &str,
     ) -> Result<(), AdapterError> {
-        let runtime = self
-            .turns
-            .get(&handle.turn_id)
-            .ok_or_else(|| AdapterError::Internal(format!("unknown turn {}", handle.turn_id)))?;
+        // Prefer the adapter-level registry, which outlives TurnTable pruning; an active turn with
+        // no observed job frame still resolves through its runtime for existing callers.
+        let tracked_endpoint = self
+            .jobs
+            .lock()
+            .unwrap_or_else(|poison| poison.into_inner())
+            .get(task_id)
+            .map(|tracking| Arc::clone(&tracking.endpoint));
+        let endpoint = match tracked_endpoint {
+            Some(endpoint) => endpoint,
+            None => self
+                .turns
+                .get(&handle.turn_id)
+                .ok_or_else(|| AdapterError::Internal(format!("unknown turn {}", handle.turn_id)))?
+                .endpoint
+                .clone(),
+        };
         let path = format!(
             "/api/experimental/job/{}/cancel",
             encode_path_segment(task_id)
         );
         // The provider owns the job's final state and publishes an `experimental.job.updated`
         // frame after accepting this request, so a success only reports that the cancel was
-        // accepted and never waits for that frame.
+        // accepted and never waits for that frame. Adapter state is cleared here directly.
         let cancelled = tokio::time::timeout(
             JOB_CANCEL_TIMEOUT,
             self.call(
-                &runtime.endpoint,
+                &endpoint,
                 reqwest::Method::POST,
                 &path,
                 None,
@@ -2303,10 +2487,33 @@ impl ProviderAdapter for OpenCodeAdapter {
         )
         .await;
         match cancelled {
-            Ok(result) => result.map(|_| ()),
-            Err(_) => Err(AdapterError::Io(format!(
-                "opencode cancel background job {task_id} timed out"
-            ))),
+            Ok(Ok(_)) => {
+                let removed = self
+                    .jobs
+                    .lock()
+                    .unwrap_or_else(|poison| poison.into_inner())
+                    .remove(task_id);
+                if let Some(tracking) = removed
+                    && let Some(runtime) = tracking.runtime.upgrade()
+                {
+                    runtime.record_job(task_id, false);
+                }
+                if let Some(runtime) = self.turns.get(&handle.turn_id) {
+                    runtime.record_job(task_id, false);
+                }
+                Ok(())
+            }
+            Ok(Err(error)) => {
+                self.kill_server_after_failed_cancel(&endpoint, task_id, error)
+                    .await
+            }
+            Err(_) => {
+                let error = AdapterError::Io(format!(
+                    "opencode cancel background job {task_id} timed out"
+                ));
+                self.kill_server_after_failed_cancel(&endpoint, task_id, error)
+                    .await
+            }
         }
     }
 
@@ -2416,6 +2623,12 @@ impl ProviderAdapter for OpenCodeAdapter {
             .lock()
             .unwrap_or_else(|poison| poison.into_inner())
             .remove(session_id);
+        // Its watcher is aborted above, so drop every registry entry of the closed session rather
+        // than leaving live tombstones that block the reaper forever. Other sessions' jobs stay.
+        self.jobs
+            .lock()
+            .unwrap_or_else(|poison| poison.into_inner())
+            .retain(|_, tracking| tracking.session_id != session_id);
         for runtime in self.turns.take_session(session_id) {
             runtime.monitor.cancel();
             if let Some(abort) = runtime
@@ -2442,6 +2655,11 @@ impl ProviderAdapter for OpenCodeAdapter {
         if self.attached_url.is_some() {
             return;
         }
+        // A live background job may still receive updates on its detached watcher stream even
+        // after its owning turn finished, so its managed server must stay alive until the job ends.
+        if self.has_live_background_jobs() {
+            return;
+        }
         if !self.turns.all_idle(self.idle_reap) {
             return;
         }
@@ -2457,6 +2675,9 @@ impl ProviderAdapter for OpenCodeAdapter {
         let mut managed = self.managed.lock().await;
         // Re-check under the lock: a turn may have spawned a server and refreshed `last_used` after
         // the unlocked check above but before this acquisition.
+        if self.has_live_background_jobs() {
+            return;
+        }
         let idle_elapsed = self
             .last_used
             .lock()
@@ -2517,8 +2738,9 @@ impl TurnReader {
         B: AsRef<[u8]>,
     {
         let mut terminal = false;
-        for payload in std::mem::take(&mut self.pending) {
-            if self.runtime.monitor.is_cancelled() {
+        let mut queued: VecDeque<String> = std::mem::take(&mut self.pending).into();
+        while let Some(payload) = queued.pop_front() {
+            if self.runtime.monitor.is_cancelled() || self.runtime.is_completed() {
                 break;
             }
             terminal = ingest(
@@ -2535,15 +2757,23 @@ impl TurnReader {
             }
         }
         let mut decoder = std::mem::take(&mut self.decoder);
-        while !terminal && !self.runtime.monitor.is_cancelled() {
+        while !terminal && !self.runtime.monitor.is_cancelled() && !self.runtime.is_completed() {
             // A buffered text batch must reach its consumer even while the stream stays silent, so
-            // the next frame competes with the batch's deadline. `StreamExt::next` and the sleep are
-            // both cancel-safe, so losing the race drops neither a frame nor the batch.
+            // the next frame competes with the batch's deadline. A completion published by another
+            // task (the wake grace) also wakes this loop so it stops reading turn frames. `StreamExt::next`
+            // and the sleep are both cancel-safe, so losing the race drops neither a frame nor the batch.
             let next = match self.text.deadline() {
-                None => stream.next().await,
+                None => {
+                    tokio::select! {
+                        biased;
+                        _ = self.runtime.completion_notify.notified() => continue,
+                        next = stream.next() => next,
+                    }
+                }
                 Some(deadline) => {
                     tokio::select! {
                         biased;
+                        _ = self.runtime.completion_notify.notified() => continue,
                         () = tokio::time::sleep_until(deadline.into()) => {
                             self.flush_text().await;
                             continue;
@@ -2558,7 +2788,13 @@ impl TurnReader {
             let Ok(chunk) = next else {
                 break;
             };
-            for payload in decoder.push(&String::from_utf8_lossy(chunk.as_ref())) {
+            let payloads = decoder.push(&String::from_utf8_lossy(chunk.as_ref()));
+            let mut iter = payloads.into_iter();
+            while let Some(payload) = iter.next() {
+                if self.runtime.is_completed() {
+                    queued.extend(iter);
+                    break;
+                }
                 terminal = ingest(
                     &self.runtime,
                     &self.session_id,
@@ -2569,13 +2805,28 @@ impl TurnReader {
                 )
                 .await;
                 if terminal || self.runtime.monitor.is_cancelled() {
+                    queued.extend(iter);
                     break;
                 }
             }
         }
-        // Whatever is still buffered belongs before the recovered suffix and the terminal event.
-        self.flush_text().await;
+        let completed_externally =
+            !terminal && !self.runtime.monitor.is_cancelled() && self.runtime.is_completed();
+        if completed_externally {
+            terminal = true;
+        }
+        if !completed_externally {
+            // Whatever is still buffered belongs before the recovered suffix and the terminal event.
+            self.flush_text().await;
+        }
         if terminal || self.runtime.monitor.is_cancelled() {
+            if !self.runtime.monitor.is_cancelled()
+                && self.runtime.is_completed()
+                && self.runtime.has_live_jobs()
+            {
+                self.watch_background_jobs(stream, &mut decoder, queued)
+                    .await;
+            }
             return;
         }
         reconcile(
@@ -2586,6 +2837,59 @@ impl TurnReader {
             &self.tx,
         )
         .await;
+        // The stream is already closed, so no watcher can observe remaining jobs; converge them
+        // instead of leaving live registry entries to block the reaper forever.
+        if self.runtime.has_live_jobs() {
+            converge_live_jobs(&self.runtime, &self.tx).await;
+        }
+    }
+
+    /// Keeps the turn's SSE stream alive after `TurnCompleted` while this turn still has live
+    /// background jobs, forwarding only their status updates on the same event sender.
+    ///
+    /// The watcher exits as soon as its tracked live job set becomes empty, the stream closes, or
+    /// the turn is cancelled. Other turns' frames, including newer turns on the same OpenCode
+    /// session, are ignored so no turn inherits or duplicates another turn's job updates.
+    async fn watch_background_jobs<S, B>(
+        &mut self,
+        mut stream: S,
+        decoder: &mut protocol::SseDecoder,
+        mut queued: VecDeque<String>,
+    ) where
+        S: Stream<Item = Result<B, reqwest::Error>> + Unpin,
+        B: AsRef<[u8]>,
+    {
+        loop {
+            if self.runtime.monitor.is_cancelled() || !self.runtime.has_live_jobs() {
+                return;
+            }
+            if let Some(payload) = queued.pop_front() {
+                let Ok(frame) = serde_json::from_str::<Value>(&payload) else {
+                    continue;
+                };
+                let Some(job) = protocol::job_update(&frame, &self.session_id) else {
+                    continue;
+                };
+                apply_job_update(&self.runtime, &self.session_id, job, &self.tx, true).await;
+                continue;
+            }
+            let notified = self.runtime.job_wake.notified();
+            tokio::pin!(notified);
+            let next = tokio::select! {
+                biased;
+                _ = &mut notified => continue,
+                next = stream.next() => next,
+            };
+            let Some(next) = next else {
+                converge_live_jobs(&self.runtime, &self.tx).await;
+                return;
+            };
+            let Ok(chunk) = next else {
+                converge_live_jobs(&self.runtime, &self.tx).await;
+                return;
+            };
+            queued.extend(decoder.push(&String::from_utf8_lossy(chunk.as_ref())));
+        }
     }
 
     /// Publishes the buffered child text batch, if one is pending.
@@ -2613,6 +2917,103 @@ async fn flush_subagent_text(text: &mut TextBuffer, tx: &mpsc::Sender<Normalized
     if let Some(batch) = text.take() {
         publish_subagent_text(tx, batch).await;
     }
+}
+
+/// Emits a failed terminal update for every still-live job of a turn whose SSE stream closed before
+/// the provider reported those jobs' terminal states, and clears them from runtime and registry.
+async fn converge_live_jobs(runtime: &TurnRuntime, tx: &mpsc::Sender<NormalizedAgentEvent>) {
+    let ids: Vec<String> = runtime
+        .jobs
+        .lock()
+        .unwrap_or_else(|poison| poison.into_inner())
+        .iter()
+        .cloned()
+        .collect();
+    for job_id in ids {
+        runtime.record_job(&job_id, false);
+        {
+            let mut registry = runtime
+                .job_registry
+                .lock()
+                .unwrap_or_else(|poison| poison.into_inner());
+            if let Some(tracking) = registry.get_mut(&job_id)
+                && tracking.owner_turn_id == runtime.turn_id
+            {
+                tracking.live = false;
+            }
+        }
+        let _ = tx
+            .send(NormalizedAgentEvent::BackgroundJobUpdated {
+                job_id,
+                title: None,
+                command: None,
+                output_preview: Some(
+                    "OpenCode event stream closed before the background job reported terminal"
+                        .to_owned(),
+                ),
+                status: BackgroundTaskStatus::Failed,
+            })
+            .await;
+    }
+}
+
+/// Applies one background job frame to the adapter registry and this turn's job set.
+///
+/// Only the owning turn or its detached post-turn watcher may emit updates for a tracked job, so a
+/// new turn on the same OpenCode session never duplicates an old turn's job stream. A frame for an
+/// unknown job is still emitted by the active turn (and registered), preserving terminal-only
+/// failed/cancelled streams; a watcher emits only jobs already tracked for its turn.
+async fn apply_job_update(
+    runtime: &Arc<TurnRuntime>,
+    session_id: &str,
+    job: protocol::JobStatus,
+    tx: &mpsc::Sender<NormalizedAgentEvent>,
+    watcher: bool,
+) {
+    let running = job.status == BackgroundTaskStatus::Running;
+    let owned = {
+        let mut registry = runtime
+            .job_registry
+            .lock()
+            .unwrap_or_else(|poison| poison.into_inner());
+        match registry.get_mut(&job.job_id) {
+            Some(tracking) => {
+                if tracking.owner_turn_id != runtime.turn_id {
+                    false
+                } else {
+                    tracking.live = running;
+                    true
+                }
+            }
+            None if watcher => false,
+            None => {
+                registry.insert(
+                    job.job_id.clone(),
+                    JobTracking {
+                        endpoint: Arc::clone(&runtime.endpoint),
+                        session_id: session_id.to_owned(),
+                        owner_turn_id: runtime.turn_id.clone(),
+                        runtime: Arc::downgrade(runtime),
+                        live: running,
+                    },
+                );
+                true
+            }
+        }
+    };
+    if !owned {
+        return;
+    }
+    runtime.record_job(&job.job_id, running);
+    let _ = tx
+        .send(NormalizedAgentEvent::BackgroundJobUpdated {
+            job_id: job.job_id,
+            title: job.title,
+            command: job.command,
+            output_preview: job.output_preview,
+            status: job.status,
+        })
+        .await;
 }
 
 /// Normalises one payload and publishes it, reporting whether it ended the turn.
@@ -2665,6 +3066,7 @@ async fn ingest(
                         ),
                     })
                     .await;
+                runtime.mark_completed();
                 return true;
             }
             return false;
@@ -2688,22 +3090,8 @@ async fn ingest(
         runtime.resume_parent();
     }
     if let Some(job) = protocol::job_update(&frame, session_id) {
-        let running = job.status == BackgroundTaskStatus::Running;
-        runtime.record_job(&job.job_id, running);
-        if !running {
-            // A finished background job wakes the session with its result, so a grace window covers
-            // a wake that follows the job's terminal frame.
-            runtime.arm_wake_grace(tx);
-        }
-        let _ = tx
-            .send(NormalizedAgentEvent::BackgroundJobUpdated {
-                job_id: job.job_id,
-                title: job.title,
-                command: job.command,
-                output_preview: job.output_preview,
-                status: job.status,
-            })
-            .await;
+        apply_job_update(runtime, session_id, job, tx, false).await;
+        return false;
     }
     if let Some(cumulative) = protocol::usage_update(&frame, session_id) {
         let delta = runtime.turn_usage_delta(&cumulative);
@@ -2855,10 +3243,10 @@ async fn ingest(
             false
         }
         NormalizedAgentEvent::TurnCompleted { .. } => {
-            // The parent execution can finish while a delegated child session or a background job
-            // keeps running; the provider then wakes the parent with that result, so the turn stays
-            // open.
-            if runtime.subagents(|tracker| tracker.any_live()) || runtime.has_live_jobs() {
+            // A live delegated child session still keeps the turn open for its wake run; a
+            // background job does not, because its updates continue on a detached watcher after
+            // this turn's terminal event.
+            if runtime.subagents(|tracker| tracker.any_live()) {
                 runtime.enter_parent_idle();
                 return false;
             }
@@ -2884,6 +3272,11 @@ async fn ingest(
         _ => false,
     };
     let _ = tx.send(event).await;
+    if terminal {
+        // Both completed and failed/auth terminals share the same post-terminal transition so a
+        // live stream can keep watching live background jobs after any terminal event.
+        runtime.mark_completed();
+    }
     terminal
 }
 
@@ -3036,6 +3429,9 @@ async fn publish_turn_completed(
             usage: runtime.last_usage(),
         })
         .await;
+    // Wakes a reader that did not publish this completion itself (the wake grace) so it stops
+    // emitting turn frames and may keep only its detached background-job watcher alive.
+    runtime.mark_completed();
 }
 
 /// Completes every open child run with one terminal status.
@@ -3076,9 +3472,9 @@ fn subagent_capabilities() -> SubagentCapabilities {
 /// Whether the current silence has outlived the active stage's budget.
 ///
 /// The staged budgets guard the parent's own executions only. While the parent's execution already
-/// succeeded and a delegated child session or a background job is still live, the parent
-/// legitimately stays silent until that work wakes it, so no stage expires. A stage without a
-/// budget (a pending human decision) never expires either.
+/// succeeded and a delegated child session is still live, the parent legitimately stays silent
+/// until that child wakes it, so no stage expires. A stage without a budget (a pending human
+/// decision) never expires either.
 fn silence_failure(
     stage: ActivityStage,
     idle_for: Duration,
@@ -3117,8 +3513,8 @@ fn spawn_turn_watchdog(
                 return;
             }
             let stage = monitor.stage();
-            let awaiting_wake = runtime.parent_is_idle()
-                && (runtime.subagents(|tracker| tracker.any_live()) || runtime.has_live_jobs());
+            let awaiting_wake =
+                runtime.parent_is_idle() && runtime.subagents(|tracker| tracker.any_live());
             let Some(stage) = silence_failure(stage, monitor.idle_for(), awaiting_wake, &timeouts)
             else {
                 continue;
@@ -3141,7 +3537,11 @@ fn spawn_turn_watchdog(
                     )),
                 })
                 .await;
-            if let Some(abort) = runtime
+            if runtime.has_live_jobs() {
+                // Keep the reader alive so its detached watcher can observe the live jobs; it
+                // wakes through `completion_notify` and stops reading turn frames.
+                runtime.mark_completed();
+            } else if let Some(abort) = runtime
                 .abort
                 .lock()
                 .unwrap_or_else(|poison| poison.into_inner())
@@ -3218,6 +3618,7 @@ async fn reconcile(
             usage: runtime.last_usage(),
         })
         .await;
+    runtime.mark_completed();
 }
 
 /// Reads the provider session title and publishes it when the server reports one.
@@ -3385,6 +3786,7 @@ mod tests {
 
     fn test_runtime() -> Arc<TurnRuntime> {
         Arc::new(TurnRuntime {
+            turn_id: "turn".to_owned(),
             endpoint: Arc::new(ServerEndpoint {
                 base_url: "http://127.0.0.1".to_owned(),
                 password: None,
@@ -3398,6 +3800,10 @@ mod tests {
             form_fields: Mutex::new(HashMap::new()),
             subagents: Mutex::new(SubagentTracker::default()),
             jobs: Mutex::new(HashSet::new()),
+            job_registry: Arc::new(Mutex::new(HashMap::new())),
+            job_wake: Notify::new(),
+            completed: AtomicBool::new(false),
+            completion_notify: Notify::new(),
             approval_sessions: Mutex::new(HashMap::new()),
             abort: Mutex::new(None),
             client: reqwest::Client::new(),

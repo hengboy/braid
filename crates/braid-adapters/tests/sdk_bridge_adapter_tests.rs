@@ -1279,6 +1279,8 @@ rl.on("line", (line) => {{
         "a cancel request must carry a numeric id: {first:?}"
     );
 
+    // `toolu-exit` was never tracked as a live background job, so the sidecar exiting mid-request
+    // rejects the cancel instead of falling back to terminating an unrelated sidecar.
     let lost = timeout(
         EVENT_TIMEOUT,
         adapter.cancel_background_task(&handle, "toolu-exit"),
@@ -1295,4 +1297,421 @@ rl.on("line", (line) => {{
             .any(|entry| entry.get("event").and_then(Value::as_str) == Some("turn.cancel")),
         "cancelling one task must not fall back to a turn-level cancel"
     );
+}
+
+// A tracked running background task whose graceful sidecar cancel is refused kills the sidecar
+// once its owning turn is terminal and the task is the only live background job, and the cancel
+// command succeeds because the task is gone.
+#[cfg(unix)]
+#[tokio::test]
+async fn bridge_kills_sidecar_when_tracked_background_task_cancel_is_refused() {
+    use std::io::Write;
+    let dir = tempfile::tempdir().expect("tempdir");
+    let log = dir.path().join("kill-fallback.log");
+    let marker = dir.path().join("kill-fallback.exit");
+    let script = dir.path().join("kill-fallback.mjs");
+    let mut f = std::fs::File::create(&script).expect("script");
+    writeln!(
+        f,
+        r#"import {{ appendFileSync, writeFileSync }} from "node:fs";
+import {{ createInterface }} from "node:readline";
+const [logPath, markerPath] = process.argv.slice(2);
+function log(entry) {{ appendFileSync(logPath, JSON.stringify(entry) + "\n"); }}
+function emit(frame) {{ process.stdout.write(JSON.stringify(frame) + "\n"); }}
+process.on("SIGTERM", () => {{
+  writeFileSync(markerPath, "terminated");
+  log({{ event: "terminated" }});
+  process.exit(0);
+}});
+const rl = createInterface({{ input: process.stdin, crlfDelay: Infinity }});
+rl.on("line", (line) => {{
+  const msg = JSON.parse(line);
+  log({{ event: msg.method ?? "response", request: msg }});
+  if (msg.method === "turn.start") {{
+    const turnId = msg.params.turn_id;
+    emit({{ jsonrpc:"2.0", method:"turn.started", params:{{ turn_id: turnId }} }});
+    emit({{ jsonrpc:"2.0", method:"background.job.updated", params:{{ turn_id: turnId, job_id:"toolu-bg", status:"running" }} }});
+    emit({{ jsonrpc:"2.0", method:"turn.completed", params:{{ turn_id: turnId }} }});
+    return;
+  }}
+  if (msg.method === "background_task.cancel") {{
+    emit({{ jsonrpc:"2.0", id: msg.id, result: {{ cancelled: false }} }});
+  }}
+}});"#
+    )
+    .expect("write script");
+
+    let adapter = ClaudeSdkBridgeAdapter::with_command(
+        "node",
+        vec![
+            script.to_string_lossy().into_owned(),
+            log.to_string_lossy().into_owned(),
+            marker.to_string_lossy().into_owned(),
+        ],
+    );
+    let (tx, mut rx) = mpsc::channel(32);
+    let handle = adapter
+        .start_turn(ctx(dir.path(), "turn-kill", Vec::new()), tx)
+        .await
+        .expect("start turn");
+    assert!(matches!(
+        next_event(&mut rx, "kill").await,
+        NormalizedAgentEvent::TurnStarted { .. }
+    ));
+    match next_event(&mut rx, "kill").await {
+        NormalizedAgentEvent::BackgroundJobUpdated { job_id, status, .. } => {
+            assert_eq!(job_id, "toolu-bg");
+            assert_eq!(status, BackgroundTaskStatus::Running);
+        }
+        other => panic!("expected BackgroundJobUpdated, got {other:?}"),
+    }
+    assert!(matches!(
+        next_event(&mut rx, "kill").await,
+        NormalizedAgentEvent::TurnCompleted { .. }
+    ));
+
+    timeout(
+        EVENT_TIMEOUT,
+        adapter.cancel_background_task(&handle, "toolu-bg"),
+    )
+    .await
+    .expect("kill fallback must answer within the bound")
+    .expect("a tracked task must be cancelled by terminating the sidecar");
+    assert!(
+        marker.exists(),
+        "the sidecar must be terminated when graceful background task cancel is refused"
+    );
+    assert!(
+        log_lines(&log).iter().any(|entry| {
+            entry.get("event").and_then(Value::as_str) == Some("background_task.cancel")
+        }),
+        "the graceful request must be attempted before killing the sidecar"
+    );
+}
+
+// An active owning turn must keep its sidecar and the original error when a task cancel is
+// refused, because terminating the sidecar would strand that still-running turn.
+#[cfg(unix)]
+#[tokio::test]
+async fn bridge_refuses_kill_fallback_for_active_owning_turn() {
+    use std::io::Write;
+    let dir = tempfile::tempdir().expect("tempdir");
+    let log = dir.path().join("kill-refused-active.log");
+    let marker = dir.path().join("kill-refused-active.exit");
+    let script = dir.path().join("kill-refused-active.mjs");
+    let mut f = std::fs::File::create(&script).expect("script");
+    writeln!(
+        f,
+        r#"import {{ appendFileSync, writeFileSync }} from "node:fs";
+import {{ createInterface }} from "node:readline";
+const [logPath, markerPath] = process.argv.slice(2);
+function log(entry) {{ appendFileSync(logPath, JSON.stringify(entry) + "\n"); }}
+function emit(frame) {{ process.stdout.write(JSON.stringify(frame) + "\n"); }}
+process.on("SIGTERM", () => {{
+  writeFileSync(markerPath, "terminated");
+  log({{ event: "terminated" }});
+  process.exit(0);
+}});
+const rl = createInterface({{ input: process.stdin, crlfDelay: Infinity }});
+rl.on("line", (line) => {{
+  const msg = JSON.parse(line);
+  log({{ event: msg.method ?? "response", request: msg }});
+  if (msg.method === "turn.start") {{
+    const turnId = msg.params.turn_id;
+    emit({{ jsonrpc:"2.0", method:"turn.started", params:{{ turn_id: turnId }} }});
+    emit({{ jsonrpc:"2.0", method:"background.job.updated", params:{{ turn_id: turnId, job_id:"toolu-bg", status:"running" }} }});
+    return;
+  }}
+  if (msg.method === "background_task.cancel") {{
+    emit({{ jsonrpc:"2.0", id: msg.id, result: {{ cancelled: false }} }});
+  }}
+}});"#
+    )
+    .expect("write script");
+
+    let adapter = ClaudeSdkBridgeAdapter::with_command(
+        "node",
+        vec![
+            script.to_string_lossy().into_owned(),
+            log.to_string_lossy().into_owned(),
+            marker.to_string_lossy().into_owned(),
+        ],
+    );
+    let (tx, mut rx) = mpsc::channel(32);
+    let handle = adapter
+        .start_turn(ctx(dir.path(), "turn-active", Vec::new()), tx)
+        .await
+        .expect("start turn");
+    assert!(matches!(
+        next_event(&mut rx, "active").await,
+        NormalizedAgentEvent::TurnStarted { .. }
+    ));
+    assert!(matches!(
+        next_event(&mut rx, "active").await,
+        NormalizedAgentEvent::BackgroundJobUpdated { .. }
+    ));
+
+    let refused = timeout(
+        EVENT_TIMEOUT,
+        adapter.cancel_background_task(&handle, "toolu-bg"),
+    )
+    .await
+    .expect("a refusal must answer within the bound");
+    let error = refused.expect_err("an active owning turn must prevent the kill fallback");
+    assert!(
+        matches!(error, braid_core::ports::AdapterError::Protocol(_)),
+        "expected a protocol error, got {error:?}"
+    );
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    assert!(
+        !marker.exists(),
+        "an active turn's sidecar must not be terminated"
+    );
+
+    // The shared sidecar still serves turns after refusing the kill fallback.
+    let (tx2, mut rx2) = mpsc::channel(32);
+    let _second = adapter
+        .start_turn(ctx(dir.path(), "turn-active-2", Vec::new()), tx2)
+        .await
+        .expect("start second turn on the same sidecar");
+    assert!(matches!(
+        next_event(&mut rx2, "active second").await,
+        NormalizedAgentEvent::TurnStarted { .. }
+    ));
+    assert!(!marker.exists());
+}
+
+// A tracked task cancel refusal must not terminate a sidecar that still owns another tracked live
+// background task, because that sibling task row would be killed without a terminal update.
+#[cfg(unix)]
+#[tokio::test]
+async fn bridge_refuses_kill_fallback_when_another_tracked_live_task_exists() {
+    use std::io::Write;
+    let dir = tempfile::tempdir().expect("tempdir");
+    let log = dir.path().join("kill-refused-sibling.log");
+    let marker = dir.path().join("kill-refused-sibling.exit");
+    let script = dir.path().join("kill-refused-sibling.mjs");
+    let mut f = std::fs::File::create(&script).expect("script");
+    writeln!(
+        f,
+        r#"import {{ appendFileSync, writeFileSync }} from "node:fs";
+import {{ createInterface }} from "node:readline";
+const [logPath, markerPath] = process.argv.slice(2);
+function log(entry) {{ appendFileSync(logPath, JSON.stringify(entry) + "\n"); }}
+function emit(frame) {{ process.stdout.write(JSON.stringify(frame) + "\n"); }}
+process.on("SIGTERM", () => {{
+  writeFileSync(markerPath, "terminated");
+  log({{ event: "terminated" }});
+  process.exit(0);
+}});
+const rl = createInterface({{ input: process.stdin, crlfDelay: Infinity }});
+rl.on("line", (line) => {{
+  const msg = JSON.parse(line);
+  log({{ event: msg.method ?? "response", request: msg }});
+  if (msg.method === "turn.start") {{
+    const turnId = msg.params.turn_id;
+    emit({{ jsonrpc:"2.0", method:"turn.started", params:{{ turn_id: turnId }} }});
+    emit({{ jsonrpc:"2.0", method:"background.job.updated", params:{{ turn_id: turnId, job_id:"toolu-bg", status:"running" }} }});
+    emit({{ jsonrpc:"2.0", method:"turn.completed", params:{{ turn_id: turnId }} }});
+    return;
+  }}
+  if (msg.method === "background_task.cancel") {{
+    emit({{ jsonrpc:"2.0", id: msg.id, result: {{ cancelled: false }} }});
+  }}
+}});"#
+    )
+    .expect("write script");
+
+    let adapter = ClaudeSdkBridgeAdapter::with_command(
+        "node",
+        vec![
+            script.to_string_lossy().into_owned(),
+            log.to_string_lossy().into_owned(),
+            marker.to_string_lossy().into_owned(),
+        ],
+    );
+    let (tx_a, mut rx_a) = mpsc::channel(32);
+    let handle_a = adapter
+        .start_turn(ctx(dir.path(), "turn-a", Vec::new()), tx_a)
+        .await
+        .expect("start turn A");
+    let (tx_b, mut rx_b) = mpsc::channel(32);
+    let _handle_b = adapter
+        .start_turn(ctx(dir.path(), "turn-b", Vec::new()), tx_b)
+        .await
+        .expect("start turn B");
+    for (rx, label) in [(&mut rx_a, "A"), (&mut rx_b, "B")] {
+        assert!(matches!(
+            next_event(rx, label).await,
+            NormalizedAgentEvent::TurnStarted { .. }
+        ));
+        assert!(matches!(
+            next_event(rx, label).await,
+            NormalizedAgentEvent::BackgroundJobUpdated { .. }
+        ));
+        assert!(matches!(
+            next_event(rx, label).await,
+            NormalizedAgentEvent::TurnCompleted { .. }
+        ));
+    }
+
+    let refused = timeout(
+        EVENT_TIMEOUT,
+        adapter.cancel_background_task(&handle_a, "toolu-bg"),
+    )
+    .await
+    .expect("a refusal must answer within the bound");
+    let error = refused.expect_err("another live background task must prevent the kill fallback");
+    assert!(
+        matches!(error, braid_core::ports::AdapterError::Protocol(_)),
+        "expected a protocol error, got {error:?}"
+    );
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    assert!(
+        !marker.exists(),
+        "a sidecar owning another tracked live background task must not be terminated"
+    );
+}
+
+// Post-terminal background updates route to the retained turn sink until the last task terminal
+// status removes it; a later update for the removed sink is ignored without panicking.
+#[cfg(unix)]
+#[tokio::test]
+async fn bridge_routes_post_terminal_background_update_until_last_task_terminates() {
+    use std::io::Write;
+    let dir = tempfile::tempdir().expect("tempdir");
+    let script = dir.path().join("post-terminal-bg.mjs");
+    let mut f = std::fs::File::create(&script).expect("script");
+    writeln!(
+        f,
+        r#"import {{ createInterface }} from "node:readline";
+const rl = createInterface({{ input: process.stdin, crlfDelay: Infinity }});
+function emit(frame) {{ process.stdout.write(JSON.stringify(frame) + "\n"); }}
+rl.on("line", (line) => {{
+  const msg = JSON.parse(line);
+  if (msg.method !== "turn.start") return;
+  const turnId = msg.params.turn_id;
+  emit({{ jsonrpc:"2.0", method:"turn.started", params:{{ turn_id: turnId }} }});
+  emit({{ jsonrpc:"2.0", method:"background.job.updated", params:{{ turn_id: turnId, job_id:"toolu-bg", status:"running" }} }});
+  emit({{ jsonrpc:"2.0", method:"turn.completed", params:{{ turn_id: turnId }} }});
+  setTimeout(() => {{
+    emit({{ jsonrpc:"2.0", method:"background.job.updated", params:{{ turn_id: turnId, job_id:"toolu-bg", status:"completed" }} }});
+    emit({{ jsonrpc:"2.0", method:"background.job.updated", params:{{ turn_id: turnId, job_id:"toolu-bg", status:"completed" }} }});
+  }}, 100);
+}});"#
+    )
+    .expect("write script");
+
+    let adapter =
+        ClaudeSdkBridgeAdapter::with_command("node", vec![script.to_string_lossy().into_owned()]);
+    let (tx, mut rx) = mpsc::channel(32);
+    adapter
+        .start_turn(ctx(dir.path(), "turn-post-bg", Vec::new()), tx)
+        .await
+        .expect("start turn");
+
+    let mut events = Vec::new();
+    timeout(EVENT_TIMEOUT, async {
+        while let Some(event) = rx.recv().await {
+            let terminal = matches!(
+                event,
+                NormalizedAgentEvent::TurnCompleted { .. }
+                    | NormalizedAgentEvent::TurnFailed { .. }
+            );
+            events.push(event);
+            if terminal {
+                break;
+            }
+        }
+    })
+    .await
+    .expect("terminal event");
+    assert!(events.iter().any(|event| matches!(
+        event,
+        NormalizedAgentEvent::BackgroundJobUpdated { status, .. }
+            if *status == BackgroundTaskStatus::Running
+    )));
+
+    match next_event(&mut rx, "post-terminal").await {
+        NormalizedAgentEvent::BackgroundJobUpdated { job_id, status, .. } => {
+            assert_eq!(job_id, "toolu-bg");
+            assert_eq!(status, BackgroundTaskStatus::Completed);
+        }
+        other => panic!("expected post-terminal BackgroundJobUpdated, got {other:?}"),
+    }
+    timeout(EVENT_TIMEOUT, async { while rx.recv().await.is_some() {} })
+        .await
+        .expect("the sink must close once the last live background task terminated");
+}
+
+// A completed turn's live background task keeps its sink routable, and a graceful cancel that
+// removes the last task cleans the terminal turn sink so the idle reaper can release the sidecar.
+#[cfg(unix)]
+#[tokio::test]
+async fn bridge_terminal_turn_sink_closes_after_graceful_cancel_of_last_task() {
+    use std::io::Write;
+    let dir = tempfile::tempdir().expect("tempdir");
+    let script = dir.path().join("terminal-cancel-bg.mjs");
+    let mut f = std::fs::File::create(&script).expect("script");
+    writeln!(
+        f,
+        r#"import {{ createInterface }} from "node:readline";
+const rl = createInterface({{ input: process.stdin, crlfDelay: Infinity }});
+function emit(frame) {{ process.stdout.write(JSON.stringify(frame) + "\n"); }}
+rl.on("line", (line) => {{
+  const msg = JSON.parse(line);
+  if (msg.method === "turn.start") {{
+    const turnId = msg.params.turn_id;
+    emit({{ jsonrpc:"2.0", method:"turn.started", params:{{ turn_id: turnId }} }});
+    emit({{ jsonrpc:"2.0", method:"background.job.updated", params:{{ turn_id: turnId, job_id:"toolu-bg", status:"running" }} }});
+    emit({{ jsonrpc:"2.0", method:"turn.completed", params:{{ turn_id: turnId }} }});
+    return;
+  }}
+  if (msg.method === "background_task.cancel") {{
+    emit({{ jsonrpc:"2.0", id: msg.id, result: {{ cancelled: true }} }});
+  }}
+}});"#
+    )
+    .expect("write script");
+
+    let adapter =
+        ClaudeSdkBridgeAdapter::with_command("node", vec![script.to_string_lossy().into_owned()]);
+    let (tx, mut rx) = mpsc::channel(32);
+    let handle = adapter
+        .start_turn(ctx(dir.path(), "turn-terminal-cancel", Vec::new()), tx)
+        .await
+        .expect("start turn");
+
+    let mut events = Vec::new();
+    timeout(EVENT_TIMEOUT, async {
+        while let Some(event) = rx.recv().await {
+            let terminal = matches!(
+                event,
+                NormalizedAgentEvent::TurnCompleted { .. }
+                    | NormalizedAgentEvent::TurnFailed { .. }
+            );
+            events.push(event);
+            if terminal {
+                break;
+            }
+        }
+    })
+    .await
+    .expect("terminal event");
+    assert!(events.iter().any(|event| matches!(
+        event,
+        NormalizedAgentEvent::BackgroundJobUpdated { status, .. }
+            if *status == BackgroundTaskStatus::Running
+    )));
+
+    timeout(
+        EVENT_TIMEOUT,
+        adapter.cancel_background_task(&handle, "toolu-bg"),
+    )
+    .await
+    .expect("cancel must answer within the bound")
+    .expect("the retained live task must still cancel gracefully");
+    timeout(EVENT_TIMEOUT, async { while rx.recv().await.is_some() {} })
+        .await
+        .expect("the terminal turn sink must close once no live background task remains");
 }

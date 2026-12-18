@@ -6,22 +6,29 @@ use std::path::Path;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
+use async_trait::async_trait;
 use braid_core::blob_store::BlobStore;
-use braid_core::ports::{NormalizedAgentEvent, ProviderRegistry};
+use braid_core::ports::{
+    AdapterError, NormalizedAgentEvent, ProviderAdapter, ProviderRegistry, SteerAck, SteerInput,
+    TurnContext, TurnHandle, UserInputAnswers,
+};
 use braid_core::runtime::{Runtime, RuntimeConfig, RuntimeHandle};
 use braid_core::storage::{Storage, StorageConfig};
 use braid_core::testing::{MockProvider, MockRegistry, MockTurnScript};
 use braid_protocol::domain::{
-    BackgroundTaskKind, BackgroundTaskSource, BackgroundTaskStatus, BackgroundTaskSummary,
-    DeliveryIntent, DispatchMode, InteractionMode, PermissionMode, ServerEvent, ToolCallStatus,
-    TurnStatus, UserMessage,
+    ApprovalDecision, BackgroundTaskKind, BackgroundTaskSource, BackgroundTaskStatus,
+    BackgroundTaskSummary, DeliveryIntent, DispatchMode, InteractionMode, PermissionMode,
+    ServerEvent, ToolCallStatus, TurnStatus, UserMessage,
 };
 use braid_protocol::error::ErrorCode;
-use braid_protocol::host::ProviderCapabilities;
+use braid_protocol::host::{
+    ModelDescriptor, ProviderCapabilities, ProviderHealth, ProviderHealthStatus, ProviderSummary,
+};
 use braid_protocol::rpc::{
     Command, CommandEnvelope, CommandStatus, MessageSubmitParams, ThreadCreateParams,
 };
 use serde_json::json;
+use tokio::sync::{Notify, mpsc};
 
 const KIB: usize = 1024;
 
@@ -66,8 +73,6 @@ struct Rig {
 impl Rig {
     async fn new(script: Option<MockTurnScript>) -> Self {
         let dir = tempfile::tempdir().expect("temp dir");
-        let repository = dir.path().join("repo");
-        std::fs::create_dir_all(&repository).expect("fixture repository");
         let storage = Storage::open(config(dir.path()))
             .await
             .expect("storage opens");
@@ -77,6 +82,55 @@ impl Rig {
         }
         let registry: Arc<dyn ProviderRegistry> =
             Arc::new(MockRegistry::new(vec![provider.clone()]));
+        Self::start(dir, storage, provider, registry).await
+    }
+
+    async fn new_post_turn_update() -> (Self, Arc<Notify>) {
+        Self::new_with_post_turn_provider(
+            vec![NormalizedAgentEvent::ToolStarted {
+                tool_call_id: "call-bg".to_owned(),
+                name: "Bash".to_owned(),
+                input: json!({ "command": "pnpm dev" }),
+            }],
+            vec![NormalizedAgentEvent::BackgroundJobUpdated {
+                job_id: "call-bg".to_owned(),
+                title: Some("Provider title".to_owned()),
+                command: None,
+                output_preview: Some("post-turn output".to_owned()),
+                status: BackgroundTaskStatus::Completed,
+            }],
+        )
+        .await
+    }
+
+    async fn new_with_post_turn_provider(
+        before_completion: Vec<NormalizedAgentEvent>,
+        after_completion: Vec<NormalizedAgentEvent>,
+    ) -> (Self, Arc<Notify>) {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let storage = Storage::open(config(dir.path()))
+            .await
+            .expect("storage opens");
+        let provider = Arc::new(MockProvider::new("codex", ProviderCapabilities::default()));
+        let release = Arc::new(Notify::new());
+        let custom: Arc<dyn ProviderAdapter> = Arc::new(PostTurnProvider {
+            release: release.clone(),
+            before_completion,
+            after_completion,
+        });
+        let registry: Arc<dyn ProviderRegistry> = Arc::new(PostTurnRegistry { provider: custom });
+        let rig = Self::start(dir, storage, provider, registry).await;
+        (rig, release)
+    }
+
+    async fn start(
+        dir: tempfile::TempDir,
+        storage: Storage,
+        provider: Arc<MockProvider>,
+        registry: Arc<dyn ProviderRegistry>,
+    ) -> Self {
+        let repository = dir.path().join("repo");
+        std::fs::create_dir_all(&repository).expect("fixture repository");
         let handle = Runtime::spawn(
             storage.clone(),
             registry,
@@ -174,6 +228,137 @@ impl Rig {
 
     async fn shutdown(self) {
         self.handle.shutdown().await;
+    }
+}
+
+/// A provider that completes a turn while keeping its event sender alive, then delivers one
+/// post-terminal `BackgroundJobUpdated` once the test releases it.
+struct PostTurnProvider {
+    release: Arc<Notify>,
+    before_completion: Vec<NormalizedAgentEvent>,
+    after_completion: Vec<NormalizedAgentEvent>,
+}
+
+struct PostTurnRegistry {
+    provider: Arc<dyn ProviderAdapter>,
+}
+
+impl ProviderRegistry for PostTurnRegistry {
+    fn get(&self, provider_id: &str) -> Option<Arc<dyn ProviderAdapter>> {
+        (self.provider.provider_id() == provider_id).then(|| self.provider.clone())
+    }
+
+    fn summaries(&self) -> Vec<ProviderSummary> {
+        vec![ProviderSummary {
+            provider_id: "codex".to_owned(),
+            display_name: "codex".to_owned(),
+            version: None,
+            health: ProviderHealth {
+                status: ProviderHealthStatus::Ready,
+                detail: None,
+            },
+            capabilities: ProviderCapabilities::default(),
+            models: Vec::new(),
+            catalog_is_authoritative: true,
+        }]
+    }
+}
+
+#[async_trait]
+impl ProviderAdapter for PostTurnProvider {
+    fn provider_id(&self) -> &'static str {
+        "codex"
+    }
+
+    fn capabilities(&self) -> ProviderCapabilities {
+        ProviderCapabilities::default()
+    }
+
+    async fn probe_health(&self) -> ProviderHealth {
+        ProviderHealth {
+            status: ProviderHealthStatus::Ready,
+            detail: None,
+        }
+    }
+
+    async fn list_models(&self) -> Result<Vec<ModelDescriptor>, AdapterError> {
+        Ok(Vec::new())
+    }
+
+    async fn start_turn(
+        &self,
+        ctx: TurnContext,
+        tx: mpsc::Sender<NormalizedAgentEvent>,
+    ) -> Result<TurnHandle, AdapterError> {
+        let handle = TurnHandle {
+            thread_id: ctx.thread_id.clone(),
+            turn_id: ctx.turn_id.clone(),
+            provider_session_id: Some(format!("post-turn-session-{}", ctx.turn_id)),
+        };
+        let release = self.release.clone();
+        let before = self.before_completion.clone();
+        let after = self.after_completion.clone();
+        let scripted = handle.clone();
+        tokio::spawn(async move {
+            let _ = tx
+                .send(NormalizedAgentEvent::TurnStarted {
+                    provider_session_id: scripted.provider_session_id.clone(),
+                })
+                .await;
+            let mut streams_text = false;
+            for event in before {
+                if matches!(event, NormalizedAgentEvent::TextDelta { .. }) {
+                    streams_text = true;
+                }
+                let _ = tx.send(event).await;
+            }
+            if !streams_text {
+                let _ = tx
+                    .send(NormalizedAgentEvent::TextDelta {
+                        text: "ok".to_owned(),
+                        segment_id: None,
+                    })
+                    .await;
+            }
+            let _ = tx
+                .send(NormalizedAgentEvent::TurnCompleted { usage: None })
+                .await;
+            release.notified().await;
+            for event in after {
+                let _ = tx.send(event).await;
+            }
+        });
+        Ok(handle)
+    }
+
+    async fn steer_turn(
+        &self,
+        _handle: &TurnHandle,
+        _input: SteerInput,
+    ) -> Result<SteerAck, AdapterError> {
+        Ok(SteerAck { accepted: true })
+    }
+
+    async fn cancel(&self, _handle: &TurnHandle) -> Result<(), AdapterError> {
+        Ok(())
+    }
+
+    async fn respond_approval(
+        &self,
+        _handle: &TurnHandle,
+        _request_id: &str,
+        _decision: ApprovalDecision,
+    ) -> Result<(), AdapterError> {
+        Ok(())
+    }
+
+    async fn respond_user_input(
+        &self,
+        _handle: &TurnHandle,
+        _request_id: &str,
+        _answers: UserInputAnswers,
+    ) -> Result<(), AdapterError> {
+        Ok(())
     }
 }
 
@@ -1395,7 +1580,7 @@ async fn read_only_service_probes_do_not_create_background_tasks() {
 }
 
 #[tokio::test]
-async fn failed_turn_closes_running_background_tasks() {
+async fn failed_turn_leaves_running_background_task_running() {
     let rig = Rig::new(Some(MockTurnScript {
         events: vec![NormalizedAgentEvent::ToolStarted {
             tool_call_id: "call-running".to_owned(),
@@ -1429,8 +1614,478 @@ async fn failed_turn_closes_running_background_tasks() {
     assert_eq!(tasks.len(), 1);
     let task = &tasks[0];
     assert_eq!(task.kind, BackgroundTaskKind::LocalService);
-    assert_eq!(task.status, BackgroundTaskStatus::Failed);
-    assert!(task.finished_at.is_some(), "a failed turn closes its tasks");
+    assert_eq!(task.status, BackgroundTaskStatus::Running);
+    assert!(
+        task.finished_at.is_none(),
+        "a failed turn leaves its background task running"
+    );
+    rig.shutdown().await;
+}
+
+#[tokio::test]
+async fn completed_turn_leaves_running_background_task_running() {
+    let rig = Rig::new(Some(MockTurnScript {
+        events: vec![NormalizedAgentEvent::ToolStarted {
+            tool_call_id: "call-running".to_owned(),
+            name: "Bash".to_owned(),
+            input: json!({ "command": "pnpm dev" }),
+        }],
+        ..Default::default()
+    }))
+    .await;
+    rig.provider.set_can_cancel_background_tasks(true);
+    let turn_id = rig.send().await;
+    let storage = rig.storage.clone();
+    let turn = turn_id.clone();
+    assert!(
+        wait_until(|| {
+            let storage = storage.clone();
+            let turn = turn.clone();
+            async move {
+                storage
+                    .get_turn(&turn)
+                    .await
+                    .ok()
+                    .flatten()
+                    .is_some_and(|turn| turn.status == TurnStatus::Completed)
+            }
+        })
+        .await,
+        "the turn must complete"
+    );
+    let tasks = rig.tasks().await;
+    assert_eq!(tasks.len(), 1);
+    let task = &tasks[0];
+    assert_eq!(task.task_id, "call-running");
+    assert_eq!(task.status, BackgroundTaskStatus::Running);
+    assert!(task.finished_at.is_none());
+    assert!(task.can_cancel);
+    rig.shutdown().await;
+}
+
+#[tokio::test]
+async fn background_task_cancel_is_accepted_after_turn_completed() {
+    let rig = Rig::new(Some(MockTurnScript {
+        events: vec![NormalizedAgentEvent::ToolStarted {
+            tool_call_id: "call-can-cancel".to_owned(),
+            name: "Bash".to_owned(),
+            input: json!({ "command": "pnpm dev" }),
+        }],
+        ..Default::default()
+    }))
+    .await;
+    rig.provider.set_can_cancel_background_tasks(true);
+    let turn_id = rig.send().await;
+    let storage = rig.storage.clone();
+    let turn = turn_id.clone();
+    assert!(
+        wait_until(|| {
+            let storage = storage.clone();
+            let turn = turn.clone();
+            async move {
+                storage
+                    .get_turn(&turn)
+                    .await
+                    .ok()
+                    .flatten()
+                    .is_some_and(|turn| turn.status == TurnStatus::Completed)
+            }
+        })
+        .await,
+        "the turn must complete before the cancel"
+    );
+    let response = rig
+        .handle
+        .submit(envelope(
+            "cancel-after-turn",
+            Command::BackgroundTaskCancel {
+                thread_id: rig.thread_id.clone(),
+                task_id: "call-can-cancel".to_owned(),
+            },
+        ))
+        .await
+        .expect("background task cancel");
+    assert_eq!(response.status, CommandStatus::Accepted);
+    assert_eq!(response.data["task"]["status"], json!("cancelled"));
+    assert_eq!(
+        rig.provider.background_task_cancels(),
+        vec!["call-can-cancel"]
+    );
+    let task = rig
+        .tasks()
+        .await
+        .into_iter()
+        .find(|task| task.task_id == "call-can-cancel")
+        .expect("task");
+    assert_eq!(task.status, BackgroundTaskStatus::Cancelled);
+    assert!(!task.can_cancel);
+    assert!(task.finished_at.is_some());
+    rig.shutdown().await;
+}
+
+#[tokio::test]
+async fn background_job_update_after_turn_completion_updates_persisted_task() {
+    let (rig, release) = Rig::new_post_turn_update().await;
+    let turn_id = rig.send().await;
+    let storage = rig.storage.clone();
+    let turn = turn_id.clone();
+    assert!(
+        wait_until(|| {
+            let storage = storage.clone();
+            let turn = turn.clone();
+            async move {
+                storage
+                    .get_turn(&turn)
+                    .await
+                    .ok()
+                    .flatten()
+                    .is_some_and(|turn| turn.status == TurnStatus::Completed)
+            }
+        })
+        .await,
+        "the turn must complete while its provider sender stays alive"
+    );
+    let task = rig
+        .tasks()
+        .await
+        .into_iter()
+        .find(|task| task.task_id == "call-bg")
+        .expect("task");
+    assert_eq!(task.status, BackgroundTaskStatus::Running);
+    release.notify_one();
+    let storage = rig.storage.clone();
+    let thread_id = rig.thread_id.clone();
+    assert!(
+        wait_until(|| {
+            let storage = storage.clone();
+            let thread_id = thread_id.clone();
+            async move {
+                storage
+                    .list_background_tasks_by_thread(&thread_id)
+                    .await
+                    .is_ok_and(|tasks| {
+                        tasks.iter().any(|task| {
+                            task.task_id == "call-bg"
+                                && task.status == BackgroundTaskStatus::Completed
+                                && task.output_preview.as_deref() == Some("post-turn output")
+                        })
+                    })
+            }
+        })
+        .await,
+        "a post-terminal background job update must update the persisted task"
+    );
+    let task = rig
+        .tasks()
+        .await
+        .into_iter()
+        .find(|task| task.task_id == "call-bg")
+        .expect("task");
+    assert_eq!(task.status, BackgroundTaskStatus::Completed);
+    assert_eq!(task.output_preview.as_deref(), Some("post-turn output"));
+    assert!(task.finished_at.is_some());
+    rig.shutdown().await;
+}
+
+#[tokio::test]
+async fn pending_provider_job_promotes_after_turn_completion_when_timer_fires_later() {
+    let rig = Rig::new(Some(MockTurnScript {
+        events: vec![NormalizedAgentEvent::BackgroundJobUpdated {
+            job_id: "job-after-turn".to_owned(),
+            title: Some("Late promotion".to_owned()),
+            command: Some("sleep 600".to_owned()),
+            output_preview: Some("started".to_owned()),
+            status: BackgroundTaskStatus::Running,
+        }],
+        ..Default::default()
+    }))
+    .await;
+    let started = Instant::now();
+    let turn_id = rig.send().await;
+    let storage = rig.storage.clone();
+    let turn = turn_id.clone();
+    assert!(
+        wait_until(|| {
+            let storage = storage.clone();
+            let turn = turn.clone();
+            async move {
+                storage
+                    .get_turn(&turn)
+                    .await
+                    .ok()
+                    .flatten()
+                    .is_some_and(|turn| turn.status == TurnStatus::Completed)
+            }
+        })
+        .await,
+        "the turn must complete inside the admission window"
+    );
+    assert!(
+        started.elapsed() < Duration::from_secs(4_500),
+        "the turn must complete before the admission timer fires"
+    );
+    assert!(
+        rig.tasks().await.is_empty(),
+        "a running job is not persisted before the admission threshold"
+    );
+    let storage = rig.storage.clone();
+    let thread_id = rig.thread_id.clone();
+    assert!(
+        wait_until(|| {
+            let storage = storage.clone();
+            let thread_id = thread_id.clone();
+            async move {
+                storage
+                    .list_background_tasks_by_thread(&thread_id)
+                    .await
+                    .is_ok_and(|tasks| tasks.iter().any(|task| task.task_id == "job-after-turn"))
+            }
+        })
+        .await,
+        "the admission timer must promote the job after its turn completed"
+    );
+    assert!(
+        started.elapsed() >= Duration::from_millis(4_900),
+        "the job must not be persisted before the admission threshold"
+    );
+    let task = rig
+        .tasks()
+        .await
+        .into_iter()
+        .find(|task| task.task_id == "job-after-turn")
+        .expect("promoted task");
+    assert_eq!(task.kind, BackgroundTaskKind::ProviderJob);
+    assert_eq!(task.source, BackgroundTaskSource::ProviderJob);
+    assert_eq!(task.status, BackgroundTaskStatus::Running);
+    assert_eq!(task.title, "Late promotion");
+    assert_eq!(task.output_preview.as_deref(), Some("started"));
+    assert!(task.finished_at.is_none());
+    rig.shutdown().await;
+}
+
+#[tokio::test]
+async fn short_completed_provider_job_after_turn_completion_is_dropped() {
+    let (rig, release) = Rig::new_with_post_turn_provider(
+        vec![NormalizedAgentEvent::BackgroundJobUpdated {
+            job_id: "job-short-after-turn".to_owned(),
+            title: Some("Short job".to_owned()),
+            command: Some("sleep 600".to_owned()),
+            output_preview: Some("started".to_owned()),
+            status: BackgroundTaskStatus::Running,
+        }],
+        vec![NormalizedAgentEvent::BackgroundJobUpdated {
+            job_id: "job-short-after-turn".to_owned(),
+            title: Some("Short job".to_owned()),
+            command: None,
+            output_preview: Some("done".to_owned()),
+            status: BackgroundTaskStatus::Completed,
+        }],
+    )
+    .await;
+    let started = Instant::now();
+    let turn_id = rig.send().await;
+    let storage = rig.storage.clone();
+    let turn = turn_id.clone();
+    assert!(
+        wait_until(|| {
+            let storage = storage.clone();
+            let turn = turn.clone();
+            async move {
+                storage
+                    .get_turn(&turn)
+                    .await
+                    .ok()
+                    .flatten()
+                    .is_some_and(|turn| turn.status == TurnStatus::Completed)
+            }
+        })
+        .await,
+        "the turn must complete"
+    );
+    release.notify_one();
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    assert!(
+        rig.tasks().await.is_empty(),
+        "a short completed job after turn completion must leave no row"
+    );
+    let remaining = Duration::from_millis(5_300).saturating_sub(started.elapsed());
+    if !remaining.is_zero() {
+        tokio::time::sleep(remaining).await;
+    }
+    assert!(
+        rig.tasks().await.is_empty(),
+        "the dropped candidate must not be admitted by its old timer"
+    );
+    rig.shutdown().await;
+}
+
+#[tokio::test]
+async fn long_completed_provider_job_after_turn_completion_persists_from_original_start() {
+    let (rig, release) = Rig::new_with_post_turn_provider(
+        vec![NormalizedAgentEvent::BackgroundJobUpdated {
+            job_id: "job-long-after-turn".to_owned(),
+            title: Some("Long job".to_owned()),
+            command: Some("sleep 600".to_owned()),
+            output_preview: Some("started".to_owned()),
+            status: BackgroundTaskStatus::Running,
+        }],
+        vec![NormalizedAgentEvent::BackgroundJobUpdated {
+            job_id: "job-long-after-turn".to_owned(),
+            title: Some("Long job".to_owned()),
+            command: None,
+            output_preview: Some("late done".to_owned()),
+            status: BackgroundTaskStatus::Completed,
+        }],
+    )
+    .await;
+    let started = Instant::now();
+    let turn_id = rig.send().await;
+    let storage = rig.storage.clone();
+    let turn = turn_id.clone();
+    assert!(
+        wait_until(|| {
+            let storage = storage.clone();
+            let turn = turn.clone();
+            async move {
+                storage
+                    .get_turn(&turn)
+                    .await
+                    .ok()
+                    .flatten()
+                    .is_some_and(|turn| turn.status == TurnStatus::Completed)
+            }
+        })
+        .await,
+        "the turn must complete"
+    );
+    let turn_finished_at = storage
+        .get_turn(&turn_id)
+        .await
+        .expect("turn lookup")
+        .expect("turn exists")
+        .finished_at
+        .expect("completed turn has finished_at");
+    let remaining = Duration::from_millis(5_300).saturating_sub(started.elapsed());
+    if !remaining.is_zero() {
+        tokio::time::sleep(remaining).await;
+    }
+    release.notify_one();
+    let storage = rig.storage.clone();
+    let thread_id = rig.thread_id.clone();
+    assert!(
+        wait_until(|| {
+            let storage = storage.clone();
+            let thread_id = thread_id.clone();
+            async move {
+                storage
+                    .list_background_tasks_by_thread(&thread_id)
+                    .await
+                    .is_ok_and(|tasks| {
+                        tasks.iter().any(|task| {
+                            task.task_id == "job-long-after-turn"
+                                && task.status == BackgroundTaskStatus::Completed
+                                && task.output_preview.as_deref() == Some("late done")
+                        })
+                    })
+            }
+        })
+        .await,
+        "a long job completing after turn completion must persist a terminal row"
+    );
+    let task = rig
+        .tasks()
+        .await
+        .into_iter()
+        .find(|task| task.task_id == "job-long-after-turn")
+        .expect("task");
+    assert_eq!(task.status, BackgroundTaskStatus::Completed);
+    assert_eq!(task.output_preview.as_deref(), Some("late done"));
+    assert!(
+        task.started_at <= turn_finished_at,
+        "the admitted task must keep the candidate's original start time"
+    );
+    assert!(task.finished_at.is_some());
+    rig.shutdown().await;
+}
+
+#[tokio::test]
+async fn cancelled_turn_clears_pending_provider_job_candidate() {
+    let rig = Rig::new(Some(MockTurnScript {
+        events: vec![
+            NormalizedAgentEvent::BackgroundJobUpdated {
+                job_id: "job-cancelled-pending".to_owned(),
+                title: Some("Cancelled pending".to_owned()),
+                command: Some("sleep 600".to_owned()),
+                output_preview: Some("started".to_owned()),
+                status: BackgroundTaskStatus::Running,
+            },
+            NormalizedAgentEvent::TitleSuggested {
+                title: "Pending job turn".to_owned(),
+            },
+        ],
+        hold_until_cancel: true,
+        ..Default::default()
+    }))
+    .await;
+    let started = Instant::now();
+    let turn_id = rig.send().await;
+    let storage = rig.storage.clone();
+    let thread_id = rig.thread_id.clone();
+    assert!(
+        wait_until(|| {
+            let storage = storage.clone();
+            let thread_id = thread_id.clone();
+            async move {
+                storage
+                    .get_thread(&thread_id)
+                    .await
+                    .ok()
+                    .flatten()
+                    .is_some_and(|thread| thread.title == "Pending job turn")
+            }
+        })
+        .await,
+        "the pending candidate must be stored before the turn is cancelled"
+    );
+    let response = rig
+        .handle
+        .submit(envelope(
+            "turn-cancel",
+            Command::TurnCancel {
+                thread_id: thread_id.clone(),
+                turn_id: turn_id.clone(),
+                hold_queue: false,
+            },
+        ))
+        .await
+        .expect("turn cancel");
+    assert_eq!(response.status, CommandStatus::Accepted);
+    let turn = turn_id.clone();
+    assert!(
+        wait_until(|| {
+            let storage = storage.clone();
+            let turn = turn.clone();
+            async move {
+                storage
+                    .get_turn(&turn)
+                    .await
+                    .ok()
+                    .flatten()
+                    .is_some_and(|turn| turn.status == TurnStatus::Cancelled)
+            }
+        })
+        .await,
+        "the turn must reach cancelled"
+    );
+    assert!(rig.tasks().await.is_empty());
+    let remaining = Duration::from_millis(5_300).saturating_sub(started.elapsed());
+    if !remaining.is_zero() {
+        tokio::time::sleep(remaining).await;
+    }
+    assert!(
+        rig.tasks().await.is_empty(),
+        "a cancelled turn's pending candidate must be cleared before its timer fires"
+    );
     rig.shutdown().await;
 }
 

@@ -2280,6 +2280,7 @@ const stop = process.env.FAKE_CLAUDE_STOP ?? "success";
 const TASK = mode === "foreground"
   ? { tool: "tool-fg", cli: "cli-task-fg", backgrounded: false, command: "pnpm dev" }
   : { tool: "tool-bg", cli: "cli-task-bg", backgrounded: true, command: "npm run dev" };
+const SIBLING = { tool: "tool-bg2", cli: "cli-task-bg2", command: "npm run worker" };
 
 function log(entry) {
   if (!logPath) return;
@@ -2302,6 +2303,7 @@ function successResult() {
 
 process.on("SIGTERM", () => process.exit(0));
 process.on("SIGINT", () => process.exit(0));
+process.on("exit", () => log({ event: "process_exit" }));
 
 let firstUserSeen = false;
 
@@ -2354,6 +2356,24 @@ function runFirstTurn() {
       patch: { status: "running", is_backgrounded: true },
     });
   }
+  if (mode === "background_sibling") {
+    emit({
+      type: "system",
+      subtype: "task_started",
+      task_id: SIBLING.cli,
+      tool_use_id: SIBLING.tool,
+      task_type: "local_bash",
+      is_backgrounded: true,
+    });
+    emit({
+      type: "system",
+      subtype: "task_updated",
+      task_id: SIBLING.cli,
+      tool_use_id: SIBLING.tool,
+      task_type: "local_bash",
+      patch: { status: "running", is_backgrounded: true },
+    });
+  }
   // A local_agent task is not a shell task and must never surface as a background job update.
   emit({
     type: "system",
@@ -2386,6 +2406,10 @@ function runFirstTurn() {
     });
     emit(successResult());
   }
+  if (mode === "background_completed") {
+    // The turn completes while its backgrounded shell task is still live.
+    emit(successResult());
+  }
 }
 
 const lines = createInterface({ input: process.stdin, crlfDelay: Infinity });
@@ -2399,7 +2423,10 @@ lines.on("line", (line) => {
   if (frame?.type === "control_request") {
     log({ control_request: frame.request, request_id: frame.request_id });
     if (frame?.request?.subtype === "stop_task" && stop !== "none") {
-      if (stop === "success") {
+      const stopSucceeds =
+        stop === "success" ||
+        (stop === "sibling_success" && frame.request.task_id === SIBLING.cli);
+      if (stopSucceeds) {
         emit({
           type: "control_response",
           response: { subtype: "success", request_id: frame.request_id, response: { status: "stopped" } },
@@ -2410,7 +2437,7 @@ lines.on("line", (line) => {
           task_id: frame.request.task_id,
           status: "stopped",
         });
-        emit(successResult());
+        if (mode !== "background_completed") emit(successResult());
       } else {
         emit({
           type: "control_response",
@@ -2497,6 +2524,18 @@ fn stop_requests(log: &Path) -> Vec<Value> {
         .map(|line| serde_json::from_str(line).expect("bad log line"))
         .filter_map(|entry: Value| entry.get("control_request").cloned())
         .collect()
+}
+
+/// Whether the fake CLI logged its own process exit.
+fn process_exited(log: &Path) -> bool {
+    let Ok(content) = std::fs::read_to_string(log) else {
+        return false;
+    };
+    content
+        .lines()
+        .filter(|line| !line.trim().is_empty())
+        .filter_map(|line| serde_json::from_str::<Value>(line).ok())
+        .any(|entry| entry.get("event").and_then(Value::as_str) == Some("process_exit"))
 }
 
 fn job_updates(events: &[NormalizedAgentEvent]) -> Vec<(String, BackgroundTaskStatus)> {
@@ -2628,9 +2667,9 @@ async fn foreground_shell_task_stop_sends_cli_task_id_without_job_updates() {
     assert_eq!(requests[0]["task_id"], json!("cli-task-fg"));
 }
 
-// A CLI error control_response turns stop_task into a protocol error without panicking.
+// A CLI error control_response falls back to terminating the CLI and still cancels the task.
 #[tokio::test]
-async fn stop_task_error_control_response_returns_protocol_error() {
+async fn stop_task_error_control_response_kills_cli_and_cancels() {
     let dir = tempfile::tempdir().expect("tempdir");
     let log = dir.path().join("stop-error.log");
     let cli = task_adapter(dir.path(), &log, "foreground", "error");
@@ -2641,24 +2680,82 @@ async fn stop_task_error_control_response_returns_protocol_error() {
         .expect("start error task turn");
     let _ = drain_until_task_registered(&mut rx).await;
 
-    let error = cli
-        .cancel_background_task(&handle, "tool-fg")
+    cli.cancel_background_task(&handle, "tool-fg")
         .await
-        .expect_err("a CLI error must fail the cancellation");
-    assert!(
-        matches!(error, AdapterError::Protocol(_)),
-        "expected a protocol error, got {error:?}"
-    );
-    assert!(
-        error.to_string().contains("Task not found"),
-        "the CLI error detail should be preserved: {error}"
-    );
+        .expect("a failed stop_task must kill the CLI and cancel the task");
     assert_eq!(stop_requests(&log).len(), 1, "the request was written once");
+    assert!(
+        process_exited(&log),
+        "the CLI process must be terminated after the rejected stop_task"
+    );
 }
 
-// A silent CLI produces a bounded timeout error instead of waiting forever.
+// A CLI owning another backgrounded shell task must not be killed when one stop_task errors.
 #[tokio::test]
-async fn stop_task_timeout_returns_protocol_error() {
+async fn stop_task_error_with_sibling_background_task_preserves_error_and_cli() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let log = dir.path().join("stop-sibling.log");
+    let cli = task_adapter(dir.path(), &log, "background_sibling", "sibling_success");
+    let (tx, mut rx) = mpsc::channel(64);
+    let handle = cli
+        .start_turn(ctx(dir.path(), None), tx)
+        .await
+        .expect("start sibling task turn");
+    let registered = drain_until_task_registered(&mut rx).await;
+    assert!(
+        job_updates(&registered).contains(&("tool-bg".to_owned(), BackgroundTaskStatus::Running))
+            && job_updates(&registered)
+                .contains(&("tool-bg2".to_owned(), BackgroundTaskStatus::Running)),
+        "both backgrounded tasks must be registered: {registered:?}"
+    );
+
+    let error = cli
+        .cancel_background_task(&handle, "tool-bg")
+        .await
+        .expect_err("a sibling shell task must preserve the control-request error");
+    assert!(
+        matches!(&error, AdapterError::Protocol(message) if message.contains("Task not found")),
+        "expected the original protocol error, got {error:?}"
+    );
+    assert_eq!(stop_requests(&log).len(), 1, "the request was written once");
+    assert!(
+        !process_exited(&log),
+        "the CLI owning a sibling background task must not be killed"
+    );
+
+    // The sibling stays mapped and cancellable on the same live CLI.
+    cli.cancel_background_task(&handle, "tool-bg2")
+        .await
+        .expect("the sibling stop_task should still succeed");
+    let cancelled = drain_until(&mut rx, Duration::from_secs(5), |event| {
+        matches!(
+            event,
+            NormalizedAgentEvent::BackgroundJobUpdated { job_id, status, .. }
+                if job_id == "tool-bg2" && *status == BackgroundTaskStatus::Cancelled
+        )
+    })
+    .await;
+    assert!(
+        job_updates(&cancelled).contains(&("tool-bg2".to_owned(), BackgroundTaskStatus::Cancelled)),
+        "the sibling must reach its cancelled status: {cancelled:?}"
+    );
+    let requests = stop_requests(&log);
+    assert_eq!(
+        requests.len(),
+        2,
+        "two stop_task requests expected: {requests:?}"
+    );
+    assert_eq!(requests[0]["task_id"], json!("cli-task-bg"));
+    assert_eq!(requests[1]["task_id"], json!("cli-task-bg2"));
+    assert!(
+        !process_exited(&log),
+        "a successful sibling stop_task must not kill the CLI"
+    );
+}
+
+// A silent CLI is bounded by the control timeout, then killed so the task is cancelled.
+#[tokio::test]
+async fn stop_task_timeout_kills_cli_and_cancels() {
     let dir = tempfile::tempdir().expect("tempdir");
     let log = dir.path().join("stop-timeout.log");
     let cli = task_adapter(dir.path(), &log, "foreground", "none");
@@ -2675,12 +2772,69 @@ async fn stop_task_timeout_returns_protocol_error() {
     )
     .await
     .expect("the adapter must bound its control request wait");
-    let error = outcome.expect_err("a silent CLI must fail the cancellation");
-    assert!(
-        matches!(&error, AdapterError::Protocol(message) if message.contains("in time")),
-        "expected a timeout protocol error, got {error:?}"
-    );
+    outcome.expect("a silent CLI must be killed and the cancel must succeed");
     assert_eq!(stop_requests(&log).len(), 1, "the request was written once");
+    assert!(
+        process_exited(&log),
+        "the CLI process must be terminated after the stop_task timeout"
+    );
+}
+
+// A completed turn keeps its CLI runtime alive while a backgrounded shell task is live, and the
+// task can still be cancelled afterwards; once the terminal task frame arrives idle reaping resumes.
+#[tokio::test]
+async fn completed_turn_keeps_live_background_task_runtime_until_task_terminates() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let log = dir.path().join("completed-background.log");
+    let cli = task_adapter(dir.path(), &log, "background_completed", "success")
+        .with_idle_reap_secs(Duration::ZERO);
+    let (tx, mut rx) = mpsc::channel(64);
+    let handle = cli
+        .start_turn(ctx(dir.path(), None), tx)
+        .await
+        .expect("start completed background task turn");
+
+    let completed = drain_until(&mut rx, Duration::from_secs(5), |event| {
+        matches!(event, NormalizedAgentEvent::TurnCompleted { .. })
+    })
+    .await;
+    assert!(
+        job_updates(&completed).contains(&("tool-bg".to_owned(), BackgroundTaskStatus::Running)),
+        "the background task must still be live when the turn completes: {completed:?}"
+    );
+
+    cli.reap_idle_once().await;
+    assert!(
+        !process_exited(&log),
+        "a runtime with a live backgrounded shell task must not be reaped"
+    );
+
+    let cancel_handle = braid_core::ports::TurnHandle {
+        thread_id: handle.thread_id.clone(),
+        turn_id: handle.turn_id.clone(),
+        provider_session_id: None,
+    };
+    cli.cancel_background_task(&cancel_handle, "tool-bg")
+        .await
+        .expect("a completed turn's live background task must still be cancellable");
+    let cancelled = drain_until(&mut rx, Duration::from_secs(5), |event| {
+        matches!(
+            event,
+            NormalizedAgentEvent::BackgroundJobUpdated { job_id, status, .. }
+                if job_id == "tool-bg" && *status == BackgroundTaskStatus::Cancelled
+        )
+    })
+    .await;
+    assert!(
+        job_updates(&cancelled).contains(&("tool-bg".to_owned(), BackgroundTaskStatus::Cancelled)),
+        "the task_notification must close the task as cancelled: {cancelled:?}"
+    );
+
+    cli.reap_idle_once().await;
+    assert!(
+        process_exited(&log),
+        "idle reaping must resume once the terminal task frame dropped the correlation"
+    );
 }
 
 // Only running tasks are cancellable, and an unmapped task id is rejected without writing.

@@ -209,8 +209,9 @@ impl Actor {
         }
     }
 
-    /// Load a background task that a cancel command may act on: it must belong to the thread, be
-    /// running with `can_cancel`, and have a live owning turn this host supervises.
+    /// Load a background task that a cancel command may act on: it must belong to the thread and
+    /// be running with `can_cancel`. The task outlives its owning turn, so the turn does not need
+    /// to be supervised.
     pub(super) async fn live_background_task(
         &self,
         thread_id: &str,
@@ -225,11 +226,6 @@ impl Actor {
         if task.status != BackgroundTaskStatus::Running || !task.can_cancel {
             return Err(CoreError::InvalidState(format!(
                 "background task `{task_id}` cannot be cancelled"
-            )));
-        }
-        if !self.supervisor.is_active(&task.turn_id) {
-            return Err(CoreError::InvalidState(format!(
-                "background task `{task_id}` is no longer actionable"
             )));
         }
         Ok(task)
@@ -254,11 +250,42 @@ impl Actor {
         }
         match self.live_background_task(&thread_id, &task_id).await {
             Ok(task) => {
-                let supervisor = self.supervisor.clone();
+                let resolution = match self.storage.get_turn(&task.turn_id).await {
+                    Ok(Some(turn)) => self.providers.get(&turn.provider).ok_or_else(|| {
+                        CoreError::InvalidState(format!(
+                            "provider `{}` is not available to cancel background task `{task_id}`",
+                            turn.provider
+                        ))
+                    }),
+                    Ok(None) => Err(CoreError::NotFound),
+                    Err(error) => Err(error),
+                };
+                let adapter = match resolution {
+                    Ok(adapter) => adapter,
+                    Err(error) => {
+                        let response = self
+                            .finish_background_task_cancel(
+                                command_id,
+                                thread_id,
+                                task_id,
+                                Err(error),
+                            )
+                            .await;
+                        let _ = reply.send(response);
+                        return;
+                    }
+                };
+                let handle = crate::ports::TurnHandle {
+                    thread_id: task.thread_id.clone(),
+                    turn_id: task.turn_id.clone(),
+                    provider_session_id: None,
+                };
                 let requests = self.requests.clone();
-                let turn_id = task.turn_id;
                 tokio::spawn(async move {
-                    let result = supervisor.cancel_background_task(&turn_id, &task_id).await;
+                    let result = adapter
+                        .cancel_background_task(&handle, &task_id)
+                        .await
+                        .map_err(crate::runtime::supervisor::background_task_cancel_error);
                     let _ = requests
                         .send(RuntimeRequest::BackgroundTaskCancelReady {
                             command_id,
