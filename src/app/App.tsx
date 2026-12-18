@@ -1964,6 +1964,7 @@ function AppContent({
     cancelProjectDelete,
     revealProjectInFileManager,
     submitMessage,
+    ensureDraftThread,
   } = useProjectActions({
     client,
     queryClient,
@@ -2487,7 +2488,16 @@ function AppContent({
 
   const uploadAttachment = client.http.uploadAttachment
     ? async (file: File) => {
-        const threadId = selectedThread?.thread_id ?? "";
+        let threadId = selectedThread?.thread_id;
+        if (!threadId) {
+          const target = newThreadProjectTarget;
+          const draftThread =
+            target !== null ? await ensureDraftThread(target) : null;
+          threadId = draftThread?.thread_id;
+          if (!threadId) {
+            throw new Error(t("attachment upload is unavailable"));
+          }
+        }
         const uploaded = await client.http.uploadAttachment?.(threadId, file);
         if (!uploaded) {
           throw new Error(t("attachment upload is unavailable"));

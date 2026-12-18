@@ -12,7 +12,7 @@ import type {
   Turn,
 } from "@braid/protocol-ts";
 import type { QueryClient, QueryKey } from "@tanstack/react-query";
-import { useState } from "react";
+import { useRef, useState } from "react";
 import type { ComposerDraft } from "../features/thread/Composer";
 import type { resolveComposerDefaults } from "../features/thread/composerDefaults";
 import {
@@ -98,6 +98,7 @@ export type ProjectActions = {
   cancelProjectDelete: () => void;
   revealProjectInFileManager: (project: Project) => Promise<void>;
   submitMessage: (draft: ComposerDraft) => Promise<boolean>;
+  ensureDraftThread: (projectId: string) => Promise<Thread | null>;
   startThreadFromDraft: (
     projectId: string,
     draft: ComposerDraft,
@@ -152,6 +153,90 @@ export function useProjectActions(input: {
   const t = useT();
   const [pendingProjectDelete, setPendingProjectDelete] =
     useState<PendingProjectDelete | null>(null);
+  /**
+   * Unstarted threads created to hold attachments uploaded from a threadless
+   * draft. The draft keeps its local input; the row only exists so the host
+   * has a thread to bind the upload to and is reused when the draft is sent.
+   */
+  const draftThreadsRef = useRef(new Map<string, Thread>());
+
+  /**
+   * Returns the live unstarted thread already prepared for a draft's project,
+   * or drops the cached id when that row was archived, started or removed.
+   */
+  const liveDraftThread = (projectId: string): Thread | null => {
+    const cached = draftThreadsRef.current.get(projectId);
+    if (!cached) {
+      return null;
+    }
+    const live = (
+      client.store.getState().hosts[client.hostId]?.threads ?? []
+    ).find((thread) => thread.thread_id === cached.thread_id);
+    const usable =
+      live !== undefined &&
+      (live.archived_at === null || live.archived_at === undefined) &&
+      (live.status === "idle" || live.status === "unknown") &&
+      (turnsByThread?.[live.thread_id]?.length ?? 0) === 0;
+    if (!usable) {
+      draftThreadsRef.current.delete(projectId);
+      return null;
+    }
+    return live;
+  };
+
+  /**
+   * Ensures a threadless draft can upload an attachment by creating (or
+   * reusing) an unstarted thread row for its project without selecting it, so
+   * the composer stays mounted and keeps its draft text and local chips.
+   */
+  const ensureDraftThread = async (
+    projectId: string,
+  ): Promise<Thread | null> => {
+    const existing = liveDraftThread(projectId);
+    if (existing) {
+      return existing;
+    }
+    try {
+      if (projectId === NO_PROJECT_ID && !(await ensureNoProjectSpace())) {
+        return null;
+      }
+      const result = await runCommand({
+        method: "thread_create",
+        project_id: projectId,
+        provider: resolvedComposerDefaults.providerId,
+        model: resolvedComposerDefaults.modelId,
+        reasoning_effort: resolvedComposerDefaults.reasoningEffort,
+        permission_mode: resolvedComposerDefaults.permissionMode,
+        interaction_mode: "normal",
+        workspace_mode: "auto",
+      });
+      if (asRecord(result)?.ok === false) {
+        return null;
+      }
+      const created = createdThreadFromCommand(result);
+      if (!created) {
+        const failure = failureOf(result, t);
+        if (failure || asRecord(result)?.status === "rejected") {
+          setCommandError(failure ?? t("The host rejected the new thread."));
+        }
+        return null;
+      }
+      const current =
+        client.store.getState().hosts[client.hostId]?.threads ?? [];
+      if (!current.some((thread) => thread.thread_id === created.thread_id)) {
+        client.store.setThreads(client.hostId, projectId, [
+          ...current,
+          created,
+        ]);
+      }
+      draftThreadsRef.current.set(projectId, created);
+      void refreshProjectProjections(projectId);
+      return created;
+    } catch (error) {
+      setCommandError(describeError(error));
+      return null;
+    }
+  };
 
   /**
    * Refreshes one project's thread and workspace projections together. A
@@ -559,47 +644,51 @@ export function useProjectActions(input: {
     draft: ComposerDraft,
   ): Promise<boolean> => {
     try {
-      if (projectId === NO_PROJECT_ID && !(await ensureNoProjectSpace())) {
-        return false;
-      }
-      const result = await runCommand({
-        method: "thread_create",
-        project_id: projectId,
-        provider: draft.provider,
-        model: draft.model,
-        reasoning_effort: draft.reasoningEffort,
-        permission_mode: draft.permissionMode,
-        interaction_mode: draft.interactionMode,
-        workspace_mode: draft.worktree ? "worktree" : "auto",
-        // The base travels only with an isolated worktree request; the default
-        // draft path stays byte-for-byte the old `workspace_mode: "auto"`.
-        ...(draft.worktree && draft.worktreeBaseBranch
-          ? { worktree_base_branch: draft.worktreeBaseBranch }
-          : {}),
-      });
-      if (asRecord(result)?.ok === false) {
-        return false;
-      }
-      const created = createdThreadFromCommand(result);
+      let created = liveDraftThread(projectId);
       if (!created) {
-        const failure = failureOf(result, t);
-        if (failure || asRecord(result)?.status === "rejected") {
-          setCommandError(failure ?? t("The host rejected the new thread."));
+        if (projectId === NO_PROJECT_ID && !(await ensureNoProjectSpace())) {
+          return false;
         }
-        return false;
+        const result = await runCommand({
+          method: "thread_create",
+          project_id: projectId,
+          provider: draft.provider,
+          model: draft.model,
+          reasoning_effort: draft.reasoningEffort,
+          permission_mode: draft.permissionMode,
+          interaction_mode: draft.interactionMode,
+          workspace_mode: draft.worktree ? "worktree" : "auto",
+          // The base travels only with an isolated worktree request; the default
+          // draft path stays byte-for-byte the old `workspace_mode: "auto"`.
+          ...(draft.worktree && draft.worktreeBaseBranch
+            ? { worktree_base_branch: draft.worktreeBaseBranch }
+            : {}),
+        });
+        if (asRecord(result)?.ok === false) {
+          return false;
+        }
+        const fresh = createdThreadFromCommand(result);
+        if (!fresh) {
+          const failure = failureOf(result, t);
+          if (failure || asRecord(result)?.status === "rejected") {
+            setCommandError(failure ?? t("The host rejected the new thread."));
+          }
+          return false;
+        }
+        const current =
+          client.store.getState().hosts[client.hostId]?.threads ?? [];
+        if (!current.some((thread) => thread.thread_id === fresh.thread_id)) {
+          client.store.setThreads(client.hostId, projectId, [
+            ...current,
+            fresh,
+          ]);
+        }
+        created = fresh;
+        // The host persists the thread's workspace row with the thread, so the
+        // project's projection refetches now instead of waiting for the first
+        // message to be accepted.
+        void refreshProjectProjections(projectId);
       }
-      const current =
-        client.store.getState().hosts[client.hostId]?.threads ?? [];
-      if (!current.some((thread) => thread.thread_id === created.thread_id)) {
-        client.store.setThreads(client.hostId, projectId, [
-          ...current,
-          created,
-        ]);
-      }
-      // The host persists the thread's workspace row with the thread, so the
-      // project's projection refetches now instead of waiting for the first
-      // message to be accepted.
-      void refreshProjectProjections(projectId);
       const rejectedCommand = (result: unknown): boolean => {
         const record = asRecord(result);
         return (
@@ -750,6 +839,7 @@ export function useProjectActions(input: {
         );
         return false;
       }
+      draftThreadsRef.current.delete(projectId);
       // Navigation follows the accepted submit: the created row stays in the
       // store, but a rejected first message must leave the draft mounted so its
       // text and attachments survive for a retry.
@@ -789,6 +879,7 @@ export function useProjectActions(input: {
     cancelProjectDelete,
     revealProjectInFileManager,
     submitMessage,
+    ensureDraftThread,
     startThreadFromDraft,
   };
 }

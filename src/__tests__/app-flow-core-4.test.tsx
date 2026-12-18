@@ -442,6 +442,52 @@ describe("Braid workbench app flow — part 4", () => {
     expect(client.http.listThreads).toHaveBeenCalledTimes(before);
   });
 
+  it("pasted attachments upload from a threadless draft into the thread it creates", async () => {
+    const user = userEvent.setup();
+    const client = createFakeClient();
+    const capabilities = hostDescriptor();
+    capabilities.capabilities.supports_attachments = true;
+    capabilities.capabilities.max_attachment_bytes = 1_000_000;
+    client.store.setHostDescriptor(client.hostId, capabilities);
+    client.http.listProjects.mockResolvedValue([project()]);
+
+    renderApp(client);
+    const field = await screen.findByRole("textbox", { name: "Message" });
+    const file = new File(["image"], "shot.png", { type: "image/png" });
+    fireEvent.paste(field, {
+      clipboardData: {
+        items: [{ kind: "file", getAsFile: () => file }],
+        getData: () => "",
+      },
+    });
+
+    await waitFor(() =>
+      expect(client.http.uploadAttachment).toHaveBeenCalledWith(
+        "thread-1",
+        file,
+      ),
+    );
+    expect(dispatched(client, "thread_create")).toHaveLength(1);
+    expect(await screen.findByTitle("shot.png")).toBeInTheDocument();
+    expect(screen.queryByRole("alert")).not.toBeInTheDocument();
+
+    await user.type(field, "see attachment");
+    fireEvent.keyDown(field, { key: "Enter" });
+    await waitFor(() =>
+      expect(dispatched(client, "message_submit")).toHaveLength(1),
+    );
+    expect(dispatched(client, "thread_create")).toHaveLength(1);
+    expect(dispatched(client, "message_submit")[0]).toEqual(
+      expect.objectContaining({
+        thread_id: "thread-1",
+        message: expect.objectContaining({
+          text: "see attachment",
+          attachments: ["att-1"],
+        }),
+      }),
+    );
+  });
+
   it("checkpoint_created updates state without adding a timeline restore action", async () => {
     const client = createFakeClient();
     client.store.setHostDescriptor(client.hostId, hostDescriptor());
