@@ -148,6 +148,44 @@ describe("project picker from New Thread", () => {
     expect(screen.getByPlaceholderText(ASK_PLACEHOLDER)).toBeInTheDocument();
   });
 
+  it("reopening highlights the associated project without a checkmark and arrows move the highlight", async () => {
+    const user = userEvent.setup();
+    const client = createFakeClient();
+    client.store.setHostDescriptor(client.hostId, hostDescriptor());
+    client.http.listProjects.mockResolvedValue([
+      project(),
+      { ...project(), project_id: "proj-2", name: "other" },
+    ]);
+    client.http.listThreads.mockResolvedValue([]);
+    renderApp(client);
+    await screen.findByRole("region", { name: /thread workspace/i });
+
+    let picker = await openPicker();
+    await user.click(within(picker).getByRole("option", { name: /other/i }));
+    await waitFor(() =>
+      expect(
+        screen.queryByRole("dialog", { name: "Choose project" }),
+      ).toBeNull(),
+    );
+
+    picker = await openPicker();
+    const other = within(picker).getByRole("option", { name: /other/i });
+    expect(other).toHaveAttribute("aria-selected", "true");
+    expect(other).toHaveClass("bg-surface-muted");
+    expect(picker.querySelector(".lucide-check")).toBeNull();
+
+    await user.keyboard("{ArrowDown}");
+    expect(
+      within(picker).getByRole("option", { name: "New project" }),
+    ).toHaveAttribute("aria-selected", "true");
+    expect(other).toHaveAttribute("aria-selected", "false");
+    expect(other).not.toHaveClass("bg-surface-muted");
+
+    await user.keyboard("{ArrowUp}");
+    expect(other).toHaveAttribute("aria-selected", "true");
+    expect(other).toHaveClass("bg-surface-muted");
+  });
+
   it("dismissing the picker leaves the open thread in place", async () => {
     const user = userEvent.setup();
     const client = createFakeClient();

@@ -1,5 +1,5 @@
 import type { Project } from "@braid/protocol-ts";
-import { Check, Plus } from "lucide-react";
+import { Plus } from "lucide-react";
 import { type KeyboardEvent, type ReactNode, useEffect, useState } from "react";
 import { Dialog } from "@/components/ui/dialog";
 import { Input } from "@/components/ui/input";
@@ -66,16 +66,16 @@ export function ProjectPickerDialog({
 }: ProjectPickerDialogProps): ReactNode {
   const t = useT();
   const [query, setQuery] = useState("");
-  const [highlighted, setHighlighted] = useState(0);
+  const [highlighted, setHighlighted] = useState<number | null>(null);
 
-  // Closing drops the transient search and highlight so reopening starts with
-  // the full list on its first row.
+  // Closing drops the transient search and highlight so reopening starts from
+  // the associated project (or the first row when none is associated).
   useEffect(() => {
     if (open) {
       return;
     }
     setQuery("");
-    setHighlighted(0);
+    setHighlighted(null);
   }, [open]);
 
   const normalizedQuery = query.trim().toLowerCase();
@@ -96,7 +96,17 @@ export function ProjectPickerDialog({
     { kind: "create" },
   ];
   const rowCount = rows.length;
-  const activeIndex = Math.min(highlighted, rowCount - 1);
+  const associatedIndex = selectedProjectId
+    ? rows.findIndex(
+        (row) =>
+          row.kind === "project" &&
+          row.project.project_id === selectedProjectId,
+      )
+    : -1;
+  const activeIndex = Math.min(
+    highlighted ?? Math.max(associatedIndex, 0),
+    rowCount - 1,
+  );
   const activeRow = rows[activeIndex];
   const projectOffset = showNoProject ? 1 : 0;
   const createIndex = rowCount - 1;
@@ -135,10 +145,7 @@ export function ProjectPickerDialog({
   };
 
   const moveHighlight = (delta: number) => {
-    setHighlighted(
-      (current) =>
-        (Math.min(current, rowCount - 1) + delta + rowCount) % rowCount,
-    );
+    setHighlighted((activeIndex + delta + rowCount) % rowCount);
   };
 
   const onSearchKeyDown = (event: KeyboardEvent<HTMLInputElement>) => {
@@ -229,7 +236,6 @@ export function ProjectPickerDialog({
           ) : null}
           {visibleProjects.map((project, offset) => {
             const index = projectOffset + offset;
-            const selected = project.project_id === selectedProjectId;
             return (
               <button
                 key={project.project_id}
@@ -255,12 +261,6 @@ export function ProjectPickerDialog({
                     {project.root_path}
                   </span>
                 </span>
-                {selected ? (
-                  <Check
-                    aria-hidden="true"
-                    className="size-4 shrink-0 text-accent"
-                  />
-                ) : null}
               </button>
             );
           })}
