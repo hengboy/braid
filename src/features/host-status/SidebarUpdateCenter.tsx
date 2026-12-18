@@ -6,8 +6,15 @@ import {
   RefreshCw,
   X,
 } from "lucide-react";
-import { useEffect, useLayoutEffect, useRef, useState } from "react";
+import {
+  type ReactNode,
+  useEffect,
+  useLayoutEffect,
+  useRef,
+  useState,
+} from "react";
 import { createPortal } from "react-dom";
+import { AgentLogo } from "@/components/agentic/agent-logo";
 import { Badge, type BadgeTone } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import { useEscapeDismiss } from "@/components/ui/escape-layer";
@@ -18,6 +25,7 @@ import {
   downloadLabel,
   downloadPercent,
 } from "../hosts";
+import { BrandMark } from "./BrandMark";
 import type { ProviderUpdateRow, UpdateCenter } from "./useUpdateCenter";
 
 /** Fixed popup width in pixels, used to clamp it to the viewport. */
@@ -35,6 +43,10 @@ export type SidebarUpdateCenterProps = {
   appUpdate: DesktopUpdateController;
 };
 
+function formatVersion(version: string): string {
+  return /^\d/.test(version) ? `v${version}` : version;
+}
+
 function DownloadProgress({ progress }: { progress: AppUpdateProgress }) {
   const percent = downloadPercent(progress);
   return (
@@ -44,7 +56,7 @@ function DownloadProgress({ progress }: { progress: AppUpdateProgress }) {
       aria-valuemin={0}
       aria-valuemax={100}
       aria-valuenow={percent ?? undefined}
-      className="h-1.5 w-full overflow-hidden rounded-full bg-surface-muted"
+      className="ml-7 h-1.5 overflow-hidden rounded-full bg-surface-muted"
     >
       <div
         className="h-full rounded-full bg-accent transition-all"
@@ -97,9 +109,9 @@ function appPhasePresentation(phase: DesktopUpdateController["phase"]): {
 
 /**
  * Sidebar update center: a fixed footer trigger with a portal popover that
- * combines Braid desktop app updates and Agent CLI provider updates. Provider
- * updates run one at a time through the digest-confirmed flow while a Braid
- * app download starts in parallel.
+ * combines Braid desktop app updates and Agent CLI provider updates in compact
+ * cards. Provider updates run one at a time through the digest-confirmed flow
+ * while a Braid app download starts in parallel.
  */
 export function SidebarUpdateCenter({
   updateCenter,
@@ -236,6 +248,13 @@ export function SidebarUpdateCenter({
   const iconButtonClass =
     "inline-flex size-6 shrink-0 items-center justify-center rounded-sm text-muted-foreground transition-colors hover:bg-surface-muted hover:text-foreground focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-focus disabled:opacity-45";
 
+  const actionButtonClass = "h-6 shrink-0 px-2";
+  const badgeClass = "shrink-0 px-1.5 py-0 text-[10px] leading-4";
+  const sectionTitleClass =
+    "text-[10px] font-semibold tracking-widest text-muted-foreground uppercase";
+  const cardClass =
+    "flex flex-col gap-1 rounded-md border border-border bg-surface px-2 py-1.5";
+
   const setUpdated = (row: ProviderUpdateRow, advisory?: string | null) => {
     setResults((current) => ({
       ...current,
@@ -341,6 +360,89 @@ export function SidebarUpdateCenter({
 
   const appPresentation = appPhasePresentation(appPhase);
 
+  let appAction: ReactNode = null;
+  if (appPhase.kind === "idle") {
+    appAction = (
+      <Button
+        size="sm"
+        variant="secondary"
+        className={actionButtonClass}
+        disabled={appUpdate.busy}
+        onClick={() => void appUpdate.checkForUpdates()}
+      >
+        Check for updates
+      </Button>
+    );
+  } else if (appPhase.kind === "checking") {
+    appAction = (
+      <Button
+        size="sm"
+        variant="secondary"
+        className={actionButtonClass}
+        disabled
+      >
+        Checking…
+      </Button>
+    );
+  } else if (appPhase.kind === "up_to_date") {
+    appAction = (
+      <Button
+        size="sm"
+        variant="secondary"
+        className={actionButtonClass}
+        disabled={appUpdate.busy}
+        onClick={() => void appUpdate.checkForUpdates()}
+      >
+        Check again
+      </Button>
+    );
+  } else if (appPhase.kind === "available") {
+    appAction = (
+      <Button
+        size="sm"
+        className={actionButtonClass}
+        disabled={appUpdate.busy}
+        onClick={() => void appUpdate.installUpdate(appPhase.info)}
+      >
+        Install update
+      </Button>
+    );
+  } else if (appPhase.kind === "downloading") {
+    appAction = (
+      <Button
+        size="sm"
+        variant="secondary"
+        className={actionButtonClass}
+        disabled
+      >
+        Downloading {downloadLabel(appPhase.progress)}…
+      </Button>
+    );
+  } else if (appPhase.kind === "restart") {
+    appAction = (
+      <Button
+        size="sm"
+        className={actionButtonClass}
+        disabled={appUpdate.busy}
+        onClick={() => void appUpdate.restartApp()}
+      >
+        Restart Braid
+      </Button>
+    );
+  } else if (appPhase.kind === "error") {
+    appAction = (
+      <Button
+        size="sm"
+        variant="secondary"
+        className={actionButtonClass}
+        disabled={appUpdate.busy}
+        onClick={() => void appUpdate.retry()}
+      >
+        Try again
+      </Button>
+    );
+  }
+
   return (
     <>
       <button
@@ -395,10 +497,10 @@ export function SidebarUpdateCenter({
                 bottom: position.bottom,
                 width: POPOVER_WIDTH,
               }}
-              className="fixed z-40 flex max-h-[480px] flex-col gap-2 overflow-y-auto rounded-card border border-border-strong bg-surface-raised p-2 shadow-2xl"
+              className="fixed z-40 flex max-h-[480px] flex-col gap-1.5 overflow-y-auto rounded-card border border-border-strong bg-surface-raised p-1.5 shadow-2xl"
             >
-              <header className="flex items-center justify-between gap-2 px-0.5">
-                <h2 className="text-xs font-semibold tracking-wide text-foreground uppercase">
+              <header className="flex items-center justify-between gap-2 px-1">
+                <h2 className="text-[11px] font-semibold tracking-wider text-foreground uppercase">
                   Updates
                 </h2>
                 <div className="flex items-center gap-0.5">
@@ -427,161 +529,74 @@ export function SidebarUpdateCenter({
               {appUpdate.supported ? (
                 <section
                   aria-label="Braid app"
-                  className="flex flex-col gap-1.5 border-b border-border/60 pb-2"
+                  className="flex flex-col gap-1 border-b border-border/60 pb-1.5"
                 >
-                  <h3 className="px-0.5 text-[10px] font-semibold tracking-widest text-muted-foreground uppercase">
-                    Braid app
-                  </h3>
-                  <div
-                    data-testid="update-center-app"
-                    className="flex flex-col gap-1.5 rounded-md border border-border bg-surface p-2"
-                  >
-                    <div className="flex items-start justify-between gap-2">
-                      <div className="flex min-w-0 items-start gap-2">
-                        <span
-                          aria-hidden="true"
-                          className="flex size-6 shrink-0 items-center justify-center rounded-md border border-border-strong bg-surface-raised text-[11px] font-semibold text-foreground"
-                        >
-                          B
-                        </span>
-                        <div className="flex min-w-0 flex-col">
-                          <span className="truncate text-sm font-medium text-foreground">
+                  <h3 className={cn("px-1", sectionTitleClass)}>Braid app</h3>
+                  <div data-testid="update-center-app" className={cardClass}>
+                    <div className="flex items-center gap-2">
+                      <BrandMark className="size-5 shrink-0 text-foreground" />
+                      <div className="flex min-w-0 flex-1 flex-col gap-px">
+                        <div className="flex items-center justify-between gap-1.5">
+                          <span className="truncate text-[13px] leading-4 font-medium text-foreground">
                             Braid
                           </span>
-                          <span className="truncate text-xs text-muted-foreground">
-                            {appPresentation.version}
-                          </span>
+                          <Badge
+                            tone={appPresentation.tone}
+                            className={badgeClass}
+                          >
+                            {appPresentation.badge}
+                          </Badge>
                         </div>
+                        <span className="truncate font-mono text-[11px] leading-4 tabular-nums text-muted-foreground">
+                          {appPresentation.version}
+                        </span>
                       </div>
-                      <Badge tone={appPresentation.tone}>
-                        {appPresentation.badge}
-                      </Badge>
+                      {appAction}
                     </div>
                     {appPhase.kind === "downloading" ? (
-                      <>
-                        <DownloadProgress progress={appPhase.progress} />
-                        <p className="text-xs text-muted-foreground">
-                          Downloading and installing update…
-                        </p>
-                      </>
+                      <DownloadProgress progress={appPhase.progress} />
                     ) : null}
                     {appPhase.kind === "restart" ? (
-                      <p className="text-xs text-muted-foreground">
+                      <p className="pl-7 text-[11px] leading-4 text-muted-foreground">
                         Restart Braid to finish installing.
                       </p>
                     ) : null}
                     {appPhase.kind === "error" ? (
                       <p
                         role="alert"
-                        className="rounded-md border border-danger/60 bg-danger-surface px-2 py-1 text-xs text-danger"
+                        className="rounded-md border border-danger/60 bg-danger-surface px-2 py-1 text-[11px] leading-4 text-danger"
                       >
                         {appPhase.message}
                       </p>
                     ) : null}
-                    <div className="flex justify-end">
-                      {appPhase.kind === "idle" ? (
-                        <Button
-                          size="sm"
-                          variant="secondary"
-                          disabled={appUpdate.busy}
-                          onClick={() => void appUpdate.checkForUpdates()}
-                        >
-                          Check for updates
-                        </Button>
-                      ) : null}
-                      {appPhase.kind === "checking" ? (
-                        <Button size="sm" variant="secondary" disabled>
-                          Checking…
-                        </Button>
-                      ) : null}
-                      {appPhase.kind === "up_to_date" ? (
-                        <Button
-                          size="sm"
-                          variant="secondary"
-                          disabled={appUpdate.busy}
-                          onClick={() => void appUpdate.checkForUpdates()}
-                        >
-                          Check again
-                        </Button>
-                      ) : null}
-                      {appPhase.kind === "available" ? (
-                        <Button
-                          size="sm"
-                          disabled={appUpdate.busy}
-                          onClick={() =>
-                            void appUpdate.installUpdate(appPhase.info)
-                          }
-                        >
-                          Install update
-                        </Button>
-                      ) : null}
-                      {appPhase.kind === "downloading" ? (
-                        <Button size="sm" variant="secondary" disabled>
-                          Downloading {downloadLabel(appPhase.progress)}…
-                        </Button>
-                      ) : null}
-                      {appPhase.kind === "restart" ? (
-                        <Button
-                          size="sm"
-                          disabled={appUpdate.busy}
-                          onClick={() => void appUpdate.restartApp()}
-                        >
-                          Restart Braid
-                        </Button>
-                      ) : null}
-                      {appPhase.kind === "error" ? (
-                        <Button
-                          size="sm"
-                          variant="secondary"
-                          disabled={appUpdate.busy}
-                          onClick={() => void appUpdate.retry()}
-                        >
-                          Try again
-                        </Button>
-                      ) : null}
-                    </div>
                   </div>
                 </section>
               ) : null}
 
-              <section
-                aria-label="Agent tools"
-                className="flex flex-col gap-1.5"
-              >
-                <div className="flex items-center justify-between gap-2 px-0.5">
-                  <h3 className="text-[10px] font-semibold tracking-widest text-muted-foreground uppercase">
-                    Agent tools
-                  </h3>
-                  <span className="text-[0.65rem] text-muted-foreground">
+              <section aria-label="Agent tools" className="flex flex-col gap-1">
+                <div className="flex items-center justify-between gap-2 px-1">
+                  <h3 className={sectionTitleClass}>Agent tools</h3>
+                  <span className="text-[10px] text-muted-foreground">
                     {agentSummary}
                   </span>
                 </div>
                 {updateCenter.checkError ? (
                   <p
                     role="alert"
-                    className="rounded-md border border-danger/60 bg-danger-surface px-2 py-1 text-xs text-danger"
+                    className="rounded-md border border-danger/60 bg-danger-surface px-2 py-1 text-[11px] leading-4 text-danger"
                   >
                     {updateCenter.checkError}
                   </p>
                 ) : null}
                 {rows.length === 0 ? (
-                  <p className="px-0.5 text-xs text-muted-foreground">
+                  <p className="px-1 text-[11px] leading-4 text-muted-foreground">
                     No agent tools are available on this host.
                   </p>
                 ) : (
-                  <ul className="flex flex-col gap-1.5">
+                  <ul className="flex flex-col gap-1">
                     {rows.map((row) => {
                       const result = results[row.provider_id];
                       const actionReady = actionReadyFor(row);
-                      const versionLine =
-                        result?.status === "updated"
-                          ? `${row.latest_version ?? ""} (Up to date)`
-                          : row.availability === "available"
-                            ? `${row.installed_version ?? "Not detected"} → ${row.latest_version ?? "Update"}`
-                            : row.availability === "up_to_date"
-                              ? `${row.installed_version ?? "Not detected"} (Up to date)`
-                              : (row.installed_version ??
-                                "Version unavailable");
                       const badge: { label: string; tone: BadgeTone } =
                         result?.status === "updating"
                           ? { label: "Updating", tone: "info" }
@@ -594,75 +609,110 @@ export function SidebarUpdateCenter({
                                 : row.availability === "up_to_date"
                                   ? { label: "Up to date", tone: "success" }
                                   : { label: "Unknown", tone: "neutral" };
+                      let versionLine: ReactNode;
+                      if (result?.status === "updated") {
+                        versionLine = row.latest_version
+                          ? `${formatVersion(row.latest_version)} (Up to date)`
+                          : "Updated";
+                      } else if (row.availability === "available") {
+                        versionLine = (
+                          <>
+                            <span>
+                              {formatVersion(
+                                row.installed_version ?? "Not detected",
+                              )}
+                            </span>
+                            {" → "}
+                            <span className="font-medium text-foreground">
+                              {formatVersion(row.latest_version ?? "Update")}
+                            </span>
+                          </>
+                        );
+                      } else if (row.availability === "up_to_date") {
+                        versionLine = `${formatVersion(row.installed_version ?? "Not detected")} (Up to date)`;
+                      } else {
+                        versionLine = row.installed_version
+                          ? formatVersion(row.installed_version)
+                          : "Version unavailable";
+                      }
+                      let rowAction: ReactNode = null;
+                      if (result?.status === "updating") {
+                        rowAction = (
+                          <Button
+                            size="sm"
+                            variant="secondary"
+                            className={actionButtonClass}
+                            disabled
+                          >
+                            Updating…
+                          </Button>
+                        );
+                      } else if (result?.status === "failed") {
+                        rowAction = (
+                          <Button
+                            size="sm"
+                            variant="secondary"
+                            className={actionButtonClass}
+                            aria-label={`Retry ${row.display_name}`}
+                            disabled={providerBusy}
+                            onClick={() => void startProviderUpdate(row)}
+                          >
+                            Retry
+                          </Button>
+                        );
+                      } else if (!result && actionReady) {
+                        rowAction = (
+                          <Button
+                            size="sm"
+                            variant="secondary"
+                            className={actionButtonClass}
+                            aria-label={`Update ${row.display_name}`}
+                            disabled={providerBusy}
+                            onClick={() => void startProviderUpdate(row)}
+                          >
+                            Update
+                          </Button>
+                        );
+                      }
                       return (
                         <li
                           key={row.provider_id}
                           data-provider-id={row.provider_id}
-                          className="flex flex-col gap-1 rounded-md border border-border bg-surface p-2"
+                          className={cardClass}
                         >
-                          <div className="flex items-start justify-between gap-2">
-                            <div className="flex min-w-0 flex-col">
-                              <span className="truncate text-sm font-medium text-foreground">
-                                {row.display_name}
-                              </span>
-                              <span className="truncate text-xs text-muted-foreground">
+                          <div className="flex items-center gap-2">
+                            <AgentLogo
+                              providerId={row.provider_id}
+                              className="size-5 shrink-0"
+                            />
+                            <div className="flex min-w-0 flex-1 flex-col gap-px">
+                              <div className="flex items-center justify-between gap-1.5">
+                                <span className="truncate text-[13px] leading-4 font-medium text-foreground">
+                                  {row.display_name}
+                                </span>
+                                <Badge tone={badge.tone} className={badgeClass}>
+                                  {badge.label}
+                                </Badge>
+                              </div>
+                              <span className="truncate font-mono text-[11px] leading-4 tabular-nums text-muted-foreground">
                                 {versionLine}
                               </span>
                             </div>
-                            <Badge tone={badge.tone}>{badge.label}</Badge>
+                            {rowAction}
                           </div>
-                          {result?.status === "updating" ? (
-                            <div className="flex items-end justify-between gap-2">
-                              <span className="text-[0.65rem] text-muted-foreground">
-                                Running official install command…
-                              </span>
-                              <Button size="sm" variant="secondary" disabled>
-                                Updating…
-                              </Button>
-                            </div>
-                          ) : null}
                           {result?.status === "updated" ? (
-                            <p className="text-[0.65rem] text-muted-foreground">
+                            <p className="pl-7 text-[11px] leading-4 text-muted-foreground">
                               {result.advisory ||
                                 "Updated · restart new session to take effect"}
                             </p>
                           ) : null}
                           {result?.status === "failed" ? (
-                            <>
-                              <p
-                                role="alert"
-                                className="rounded-md border border-danger/60 bg-danger-surface px-2 py-1 text-[0.65rem] text-danger"
-                              >
-                                {result.message || "Update failed."}
-                              </p>
-                              <div className="flex justify-end">
-                                <Button
-                                  size="sm"
-                                  variant="secondary"
-                                  aria-label={`Retry ${row.display_name}`}
-                                  disabled={providerBusy}
-                                  onClick={() => void startProviderUpdate(row)}
-                                >
-                                  Retry
-                                </Button>
-                              </div>
-                            </>
-                          ) : null}
-                          {!result && actionReady ? (
-                            <div className="flex items-end justify-between gap-2">
-                              <span className="text-[0.65rem] text-muted-foreground">
-                                Official CLI install command
-                              </span>
-                              <Button
-                                size="sm"
-                                variant="secondary"
-                                aria-label={`Update ${row.display_name}`}
-                                disabled={providerBusy}
-                                onClick={() => void startProviderUpdate(row)}
-                              >
-                                Update
-                              </Button>
-                            </div>
+                            <p
+                              role="alert"
+                              className="rounded-md border border-danger/60 bg-danger-surface px-2 py-1 text-[11px] leading-4 text-danger"
+                            >
+                              {result.message || "Update failed."}
+                            </p>
                           ) : null}
                         </li>
                       );
@@ -671,7 +721,7 @@ export function SidebarUpdateCenter({
                 )}
               </section>
 
-              <div className="flex justify-end border-t border-border/60 pt-2">
+              <div className="flex justify-end border-t border-border/60 pt-1.5">
                 <Button
                   size="sm"
                   className="w-full"

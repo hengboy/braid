@@ -5,7 +5,8 @@
 //! these compiled descriptors can execute; ACP agents and the Claude SDK bridge report an
 //! unsupported state and never reach a process. A single host-wide slot serializes updates, output
 //! is bounded to a trailing window, and success is reported only after a bounded installed-version
-//! probe shows the fetched latest version.
+//! probe shows the fetched latest version. OpenCode's latest version is the v2 GitHub Releases
+//! channel (`anomalyco/opencode`), not the legacy npm package.
 
 use std::collections::{HashMap, VecDeque};
 use std::future::Future;
@@ -42,8 +43,10 @@ const JOB_HISTORY: usize = 64;
 /// Advisory shown after OpenCode's CLI changes under a running server.
 const OPENCODE_RESTART_ADVISORY: &str =
     "Restart OpenCode so the running server uses the updated CLI.";
-/// Largest version-metadata response accepted from a provider's distribution endpoint.
-const LOOKUP_RESPONSE_CAP: usize = 64 * 1024;
+/// Largest version-metadata response accepted from a provider's distribution endpoint. GitHub's
+/// per-release documents carry assets and notes (Codex and OpenCode exceed 64 KiB today), so the
+/// cap is large enough to accept them while still bounding memory.
+const LOOKUP_RESPONSE_CAP: usize = 512 * 1024;
 
 /// Why a latest version could not be read.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -202,6 +205,33 @@ fn is_newer(candidate: &[u64], baseline: &[u64]) -> bool {
         }
     }
     false
+}
+
+/// Parses an OpenCode release tag from the v2 GitHub Releases channel.
+///
+/// Only plain `v<major>.<minor>...` version tags are accepted, and only from the v2 line, so
+/// component or preview release tags (`process-daemon-v0.6.1`, `cli-rs-v0.1.0-preview.6`) and
+/// legacy v1 tags never surface as the latest version.
+fn parse_opencode_release_tag(tag: &str) -> Option<String> {
+    let version = tag.strip_prefix('v')?;
+    if !version
+        .bytes()
+        .all(|byte| byte.is_ascii_digit() || byte == b'.')
+    {
+        return None;
+    }
+    let parsed = parse_version(version)?;
+    (parsed.first().copied() == Some(2)).then(|| version.to_owned())
+}
+
+/// Extracts the latest OpenCode v2 version from a GitHub release document.
+fn parse_opencode_latest(body: &str) -> Result<String, LookupError> {
+    let body: serde_json::Value = serde_json::from_str(body).map_err(|_| LookupError::Invalid)?;
+    let tag = body
+        .get("tag_name")
+        .and_then(serde_json::Value::as_str)
+        .ok_or(LookupError::Invalid)?;
+    parse_opencode_release_tag(tag).ok_or(LookupError::Invalid)
 }
 
 /// Read the provider adapter's reported version after an update.
@@ -704,18 +734,10 @@ impl HttpLatestVersionLookup {
             .ok_or(LookupError::Invalid)
     }
 
-    /// OpenCode's CLI is published as the `opencode-ai` npm package.
+    /// OpenCode's current line is v2, published as GitHub Releases on `anomalyco/opencode`.
     async fn opencode(&self) -> Result<String, LookupError> {
-        const URL: &str = "https://registry.npmjs.org/opencode-ai/latest";
-        let body: serde_json::Value =
-            serde_json::from_str(&self.text(URL).await?).map_err(|_| LookupError::Invalid)?;
-        let version = body
-            .get("version")
-            .and_then(serde_json::Value::as_str)
-            .ok_or(LookupError::Invalid)?;
-        parse_version(version)
-            .map(|_| version.to_owned())
-            .ok_or(LookupError::Invalid)
+        const URL: &str = "https://api.github.com/repos/anomalyco/opencode/releases/latest";
+        parse_opencode_latest(&self.text(URL).await?)
     }
 }
 
@@ -912,6 +934,59 @@ mod tests {
             lookup.text(&format!("{base}/version")).await,
             Ok("1.2.3".to_owned())
         );
+    }
+
+    #[test]
+    fn opencode_release_tags_accept_only_plain_v2_versions() {
+        assert_eq!(
+            parse_opencode_release_tag("v2.6.3"),
+            Some("2.6.3".to_owned())
+        );
+        for rejected in [
+            "process-daemon-v0.6.1",
+            "cli-rs-v0.1.0-preview.6",
+            "v1.19.6",
+            "2.6.3",
+            "v2.6.3-preview.1",
+            "v2",
+        ] {
+            assert_eq!(
+                parse_opencode_release_tag(rejected),
+                None,
+                "{rejected} must not be accepted as the latest v2 release"
+            );
+        }
+    }
+
+    #[test]
+    fn opencode_release_document_extracts_only_v2_versions() {
+        assert_eq!(
+            parse_opencode_latest(r#"{"tag_name":"v2.6.3","assets":[{}]}"#),
+            Ok("2.6.3".to_owned())
+        );
+        assert_eq!(
+            parse_opencode_latest(r#"{"tag_name":"process-daemon-v0.6.1"}"#),
+            Err(LookupError::Invalid)
+        );
+        assert_eq!(parse_opencode_latest("{}"), Err(LookupError::Invalid));
+        assert_eq!(parse_opencode_latest("not json"), Err(LookupError::Invalid));
+    }
+
+    #[test]
+    fn version_ordering_covers_v2_and_v1_installs_against_v2_latest() {
+        let latest = parse_version("2.6.3").expect("latest version");
+        assert!(is_newer(
+            &latest,
+            &parse_version("2.5.1").expect("v2 installed")
+        ));
+        assert!(is_newer(
+            &latest,
+            &parse_version("1.19.6").expect("v1 installed")
+        ));
+        assert!(!is_newer(
+            &latest,
+            &parse_version("2.6.3").expect("up to date")
+        ));
     }
 
     #[cfg(unix)]

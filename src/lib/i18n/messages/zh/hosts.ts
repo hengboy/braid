@@ -32,6 +32,7 @@ export const zhHosts: Record<string, string> = {
   "Auto worktree": "自动 worktree",
   "Auto worktree for {name}": "{name} 的自动 worktree",
   "Auto-Accept Edits": "自动接受编辑",
+  "Automatic update checks": "自动检查更新",
   "Automatically create an isolated Git worktree for new threads.":
     "为新会话自动创建隔离的 Git worktree。",
   Back: "返回",
@@ -47,7 +48,10 @@ export const zhHosts: Record<string, string> = {
     "更改会保存在本机主机上，并重新连接对端。",
   "Check again": "再次检查",
   "Check for provider updates": "检查服务商更新",
+  "Check for provider updates in the background on a schedule.":
+    "按计划在后台检查服务商更新。",
   "Check for updates": "检查更新",
+  "Check frequency": "检查频率",
   "Check the signed release feed for a newer desktop build.":
     "从已签名的发布源检查是否有更新的桌面版本。",
   Checking: "检查中",
@@ -110,6 +114,10 @@ export const zhHosts: Record<string, string> = {
     "输入主机打印的一次性代码。会话 Cookie 保持 HttpOnly。",
   "Enter the pairing code printed by the host.": "输入主机打印的配对码。",
   Environment: "环境",
+  "Every 12 hours": "每 12 小时",
+  "Every 6 hours": "每 6 小时",
+  "Every day": "每天",
+  "Every hour": "每小时",
   "Every new draft will start in this mode; change it before sending if you do not mean it.":
     "每个新草稿都会以此模式启动；如果不是本意，请在发送前更改。",
   "Export diagnostics": "导出诊断信息",

@@ -136,6 +136,45 @@ export type AppearancePreferences = {
   seasonalEffects?: boolean;
 };
 
+/** Device-local automatic provider update check cadence presets, in hours. */
+export type UpdateCheckIntervalHours = 1 | 6 | 12 | 24;
+
+/**
+ * Device-local automatic update check schedule. `undefined` fields take their
+ * defaults: checks are enabled unless explicitly `false`, every 6 hours.
+ */
+export type UpdateChecksPreferences = {
+  enabled?: boolean;
+  intervalHours?: UpdateCheckIntervalHours;
+};
+
+const DEFAULT_UPDATE_CHECK_INTERVAL_HOURS: UpdateCheckIntervalHours = 6;
+
+function isUpdateCheckIntervalHours(
+  value: unknown,
+): value is UpdateCheckIntervalHours {
+  return value === 1 || value === 6 || value === 12 || value === 24;
+}
+
+/**
+ * Resolves stored or supplied update check preferences into concrete
+ * scheduling values shared by the settings UI and the update center hook.
+ * Only `enabled: false` disables checks; any unrecognized interval falls back
+ * to the 6 hour default.
+ */
+export function resolveUpdateChecksPreferences(value: unknown): {
+  enabled: boolean;
+  intervalHours: UpdateCheckIntervalHours;
+} {
+  const group = isRecord(value) ? value : {};
+  return {
+    enabled: group.enabled !== false,
+    intervalHours: isUpdateCheckIntervalHours(group.intervalHours)
+      ? group.intervalHours
+      : DEFAULT_UPDATE_CHECK_INTERVAL_HOURS,
+  };
+}
+
 /** Device-local interface language; English is the default fallback. */
 export type LanguagePreference = "en" | "zh";
 
@@ -160,6 +199,7 @@ export type UiPreferences = {
   composerDefaults?: ComposerDefaultPreferences;
   appearance?: AppearancePreferences;
   language?: LanguagePreference;
+  updateChecks?: UpdateChecksPreferences;
 };
 
 const DEFAULT_SIDEBAR_COLLAPSED = false;
@@ -555,6 +595,25 @@ function readAppearance(value: unknown): AppearancePreferences | undefined {
   return Object.keys(appearance).length > 0 ? appearance : undefined;
 }
 
+/**
+ * Reads the stored update check schedule, keeping only a boolean switch and a
+ * whitelisted interval preset. Unknown fields and invalid values are dropped,
+ * and an empty group yields no value.
+ */
+function readUpdateChecks(value: unknown): UpdateChecksPreferences | undefined {
+  if (!isRecord(value)) {
+    return undefined;
+  }
+  const updateChecks: UpdateChecksPreferences = {};
+  if (typeof value.enabled === "boolean") {
+    updateChecks.enabled = value.enabled;
+  }
+  if (isUpdateCheckIntervalHours(value.intervalHours)) {
+    updateChecks.intervalHours = value.intervalHours;
+  }
+  return Object.keys(updateChecks).length > 0 ? updateChecks : undefined;
+}
+
 /** Upper bound on persisted favorite models, keeping the first seen. */
 const FAVORITE_MODELS_LIMIT = 100;
 
@@ -717,6 +776,10 @@ function readPreferences(): StoredPreferences {
   if (parsed.language === "en" || parsed.language === "zh") {
     preferences.language = parsed.language;
   }
+  const updateChecks = readUpdateChecks(parsed.updateChecks);
+  if (updateChecks) {
+    preferences.updateChecks = updateChecks;
+  }
   return preferences;
 }
 
@@ -773,6 +836,11 @@ function writePreferences(preferences: StoredPreferences): void {
   if (preferences.language !== undefined) {
     serialized.language = normalizeLanguagePreference(preferences.language);
   }
+  // Revalidate so an invalid interval or unknown schedule field never reaches storage.
+  const updateChecks = readUpdateChecks(preferences.updateChecks);
+  if (updateChecks) {
+    serialized.updateChecks = updateChecks;
+  }
   try {
     storage.setItem(PREFERENCES_KEY, JSON.stringify(serialized));
   } catch {
@@ -815,6 +883,9 @@ function mergePreferences(
       patch.language !== undefined
         ? normalizeLanguagePreference(patch.language)
         : current.language,
+    updateChecks: patch.updateChecks
+      ? readUpdateChecks({ ...current.updateChecks, ...patch.updateChecks })
+      : current.updateChecks,
   };
 }
 

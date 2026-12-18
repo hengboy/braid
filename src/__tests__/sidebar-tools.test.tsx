@@ -2181,6 +2181,97 @@ describe("provider update chrome", () => {
     ).toBeInTheDocument();
   });
 
+  it("renders compact update cards with agent brand marks", async () => {
+    const user = userEvent.setup();
+    const client = createFakeClient();
+    client.store.setHostDescriptor(HOST_ID, {
+      ...descriptor(),
+      available_providers: [
+        offer("codex", "Codex"),
+        offer("opencode", "OpenCode"),
+        offer("claude", "Claude Code"),
+      ],
+    });
+    programUpdates(client, {
+      check: () => ({
+        providers: [behind("codex"), current("opencode"), current("claude")],
+      }),
+    });
+    renderApp(client);
+    const rootSidebar = await sidebar();
+    await waitFor(() =>
+      expect(dispatched(client, "provider_update_check")).toHaveLength(1),
+    );
+    await user.click(
+      within(rootSidebar).getByRole("button", { name: "Updates" }),
+    );
+    const dialog = await screen.findByRole("dialog", { name: "Updates" });
+
+    expect(dialog.className).toContain("p-1.5");
+    expect(dialog.className).toContain("gap-1.5");
+    expect(
+      within(dialog).queryByText("Official CLI install command"),
+    ).toBeNull();
+
+    const codexRow = providerRow(dialog, "codex");
+    expect(codexRow.className).toContain("px-2");
+    expect(codexRow.className).toContain("py-1.5");
+    expect(codexRow).toHaveTextContent("v1.0.0 → v2.0.0");
+    expect(codexRow.firstElementChild?.className).toContain("items-center");
+    const codexLogo = codexRow.querySelector("[data-agent-logo]");
+    expect(codexLogo).not.toBeNull();
+    expect(codexLogo).toHaveAttribute("data-agent-logo", "codex");
+    expect(codexLogo).toHaveAttribute("aria-hidden", "true");
+    expect(codexLogo).toHaveClass("size-5");
+
+    const opencodeLogo = providerRow(dialog, "opencode").querySelector(
+      "[data-agent-logo]",
+    );
+    expect(opencodeLogo).toHaveAttribute("data-agent-logo", "opencode");
+    const claudeLogo = providerRow(dialog, "claude").querySelector(
+      "[data-agent-logo]",
+    );
+    expect(claudeLogo).toHaveAttribute("data-agent-logo", "claude");
+  });
+
+  it("shows a compact failed agent update card with Retry", async () => {
+    const user = userEvent.setup();
+    const client = createFakeClient();
+    client.store.setHostDescriptor(HOST_ID, descriptor());
+    programUpdates(client, {
+      check: () => ({ providers: [behind("codex")] }),
+      start: () => ({ status: "accepted", job_id: "job-1" }),
+      status: () => job("failed", "error: npm ERR! code EACCES"),
+    });
+    renderApp(client);
+    const rootSidebar = await sidebar();
+    await waitFor(() =>
+      expect(dispatched(client, "provider_update_check")).toHaveLength(1),
+    );
+    await user.click(
+      within(rootSidebar).getByRole("button", { name: "Updates" }),
+    );
+    const dialog = await screen.findByRole("dialog", { name: "Updates" });
+    await user.click(
+      within(providerRow(dialog, "codex")).getByRole("button", {
+        name: "Update Codex",
+      }),
+    );
+    await waitFor(() =>
+      expect(providerRow(dialog, "codex")).toHaveTextContent("Failed"),
+    );
+    const row = providerRow(dialog, "codex");
+    expect(within(row).getByRole("alert")).toHaveTextContent(
+      "error: npm ERR! code EACCES",
+    );
+    const retry = within(row).getByRole("button", { name: "Retry Codex" });
+    expect(retry).toBeEnabled();
+    await user.click(retry);
+    await waitFor(() =>
+      expect(dispatched(client, "provider_update_start")).toHaveLength(2),
+    );
+  });
+
   it("re-checks provider updates on demand from Settings providers", async () => {
     const user = userEvent.setup();
     const client = createFakeClient();
@@ -2587,6 +2678,10 @@ describe("provider update chrome", () => {
     await user.click(trigger);
     const dialog = await screen.findByRole("dialog", { name: "Updates" });
     const appRow = within(dialog).getByTestId("update-center-app");
+    expect(appRow.className).toContain("py-1.5");
+    const appMark = appRow.querySelector("[data-brand-mark]");
+    expect(appMark).not.toBeNull();
+    expect(appMark).toHaveClass("size-5");
     expect(appRow).toHaveTextContent("v0.8.4 → v0.9.0");
     expect(
       within(appRow).getByRole("button", { name: "Install update" }),

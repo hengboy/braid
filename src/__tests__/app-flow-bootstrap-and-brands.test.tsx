@@ -364,6 +364,69 @@ describe("brand marks and provider health indicators", () => {
     expect(fill.toUpperCase()).toContain("#D97757");
   });
 
+  it("recognized ACP agent brands render distinct inline marks", () => {
+    const cases = [
+      ["gemini-cli", "gemini", "Gemini"],
+      ["cursor-agent", "cursor", "Cursor"],
+      ["qwen-code", "qwen", "Qwen"],
+      ["kimi-cli", "kimi", "Kimi"],
+      ["github-copilot", "copilot", "GitHub Copilot"],
+      ["amp", "amp", "Amp"],
+      ["cline", "cline", "Cline"],
+      ["windsurf", "windsurf", "Windsurf"],
+      ["zed", "zed", "Zed"],
+      ["trae", "trae", "Trae"],
+    ] as const;
+    const shapes = new Set<string>();
+    for (const [providerId, brand, name] of cases) {
+      const view = render(<AgentLogo providerId={providerId} labeled />);
+      const mark = view.container.querySelector(`[data-agent-logo="${brand}"]`);
+      expect(
+        mark,
+        `${providerId} must render the ${brand} mark`,
+      ).not.toBeNull();
+      if (!(mark instanceof Element)) {
+        throw new Error(`${providerId} mark missing`);
+      }
+      expect(mark).toHaveAttribute("role", "img");
+      expect(mark).toHaveAttribute("aria-label", name);
+      const path = mark.querySelector("path");
+      const shape = path?.getAttribute("d") ?? "";
+      expect(shape.length).toBeGreaterThan(20);
+      expect(path?.getAttribute("fill")).toBe("currentColor");
+      shapes.add(shape);
+      view.unmount();
+    }
+    expect(shapes.size).toBe(cases.length);
+
+    const fallback = render(<AgentLogo providerId="acp-unknown" labeled />);
+    const generic = fallback.container.querySelector(
+      '[data-agent-logo="generic"]',
+    );
+    expect(generic).toHaveAttribute("aria-label", "Agent");
+  });
+
+  it("monochrome keeps coloured marks on currentColor", () => {
+    const view = render(
+      <>
+        <AgentLogo providerId="codex" labeled monochrome />
+        <AgentLogo providerId="claude" labeled monochrome />
+      </>,
+    );
+    const codex = view.container.querySelector('[data-agent-logo="codex"]');
+    if (!(codex instanceof Element)) {
+      throw new Error("Codex mark missing");
+    }
+    expect(codex.querySelector("linearGradient")).toBeNull();
+    expect(codex.querySelector("path")?.getAttribute("fill")).toBe(
+      "currentColor",
+    );
+    const claude = view.container.querySelector('[data-agent-logo="claude"]');
+    expect(claude?.querySelector("path")?.getAttribute("fill")).toBe(
+      "currentColor",
+    );
+  });
+
   it("unauthenticated and error agents show a health error indicator", async () => {
     const user = userEvent.setup();
     const client = createFakeClient();

@@ -1,4 +1,8 @@
-import { asRecord } from "@braid/client-runtime";
+import {
+  asRecord,
+  resolveUpdateChecksPreferences,
+  type UpdateChecksPreferences,
+} from "@braid/client-runtime";
 import type {
   HostDescriptor,
   ProviderUpdateCheck,
@@ -301,7 +305,10 @@ function delay(ms: number): Promise<void> {
 export function useUpdateCenter(
   client: UpdateCenterClient,
   descriptor: HostDescriptor | undefined,
+  updateChecks?: UpdateChecksPreferences,
 ): UpdateCenter {
+  const { enabled: updateChecksEnabled, intervalHours } =
+    resolveUpdateChecksPreferences(updateChecks);
   const t = useT();
   const [checks, setChecks] = useState<ProviderUpdateCheck[] | null>(null);
   const [checking, setChecking] = useState(false);
@@ -322,7 +329,7 @@ export function useUpdateCenter(
   const checkingRef = useRef(false);
 
   const checkProviders = useCallback(async () => {
-    if (runningProviderRef.current !== null) {
+    if (checkingRef.current || runningProviderRef.current !== null) {
       return;
     }
     sequence.current += 1;
@@ -373,6 +380,24 @@ export function useUpdateCenter(
       sequence.current += 1;
     };
   }, [client, checkProviders]);
+
+  // While mounted, an enabled schedule re-checks on the chosen cadence. The
+  // mount check above counts as the launch check; the timer only re-runs it.
+  // A tick while a check is still in flight is skipped inside checkProviders.
+  useEffect(() => {
+    if (!updateChecksEnabled) {
+      return;
+    }
+    const timer = setInterval(
+      () => {
+        void checkProviders();
+      },
+      intervalHours * 60 * 60 * 1000,
+    );
+    return () => {
+      clearInterval(timer);
+    };
+  }, [checkProviders, intervalHours, updateChecksEnabled]);
 
   const pollJob = useCallback(
     async (jobId: string, seq: number): Promise<UpdateJob | null> => {
