@@ -41,6 +41,13 @@ const GUI_SERVICES: &[&str] = &[
     "com.apple.launchservices.secure",
 ];
 
+/// Chromium's per-browser-process rendezvous service name.
+///
+/// Every renderer, GPU and utility child looks up `<bundle-id>.MachPortRendezvousServer.<pid>`
+/// before it can share memory and transfer ports with the browser process. Without this lookup
+/// `newPage()` hangs while child processes terminate with `Permission denied`.
+const CHROMIUM_RENDEZVOUS_SERVICE: &str = r#"^(org\.chromium\.Chromium[A-Za-z0-9.]*|com\.google\.(Chrome|chrome)[A-Za-z0-9.]*|com\.microsoft\.edgemac[A-Za-z0-9.]*|com\.brave\.Browser[A-Za-z0-9.]*)\.MachPortRendezvousServer\.[0-9]+$"#;
+
 pub(crate) struct ProfileInputs<'a> {
     pub(crate) read_only: &'a [RootSet],
     pub(crate) read_write: &'a [RootSet],
@@ -93,6 +100,9 @@ pub(crate) fn compile(inputs: &ProfileInputs<'_>) -> String {
     if inputs.browser_access {
         body.push_str("(allow file-issue-extension)\n");
         body.push_str("(allow mach-register)\n");
+        body.push_str(&format!(
+            "(allow mach-lookup (global-name-regex #\"{CHROMIUM_RENDEZVOUS_SERVICE}\"))\n"
+        ));
     }
     if inputs.browser_access || inputs.desktop_access {
         for service in GUI_SERVICES {

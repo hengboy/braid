@@ -1592,6 +1592,45 @@ fn decide_capabilities_gate_global_services_per_session() {
 }
 
 #[test]
+fn browser_capability_allows_chromium_child_process_rendezvous() {
+    let fixture = Fixture::new();
+    assert!(
+        !fixture
+            .policy()
+            .sbpl_profile()
+            .contains("MachPortRendezvousServer"),
+        "the default profile must not allow browser rendezvous lookups"
+    );
+
+    let mut input = fixture.input("codex");
+    input.capabilities.browser = true;
+    let profile = fixture.compile(input).sbpl_profile();
+    let rule = profile
+        .lines()
+        .find(|line| line.contains("MachPortRendezvousServer"))
+        .expect("browser profile must allow Chromium's rendezvous service");
+    assert!(
+        rule.starts_with("(allow mach-lookup (global-name-regex "),
+        "rendezvous must be a global-name-regex lookup: {rule}"
+    );
+    for bundle in [
+        "org\\.chromium\\.Chromium",
+        "com\\.google\\.(Chrome|chrome)",
+        "com\\.microsoft\\.edgemac",
+        "com\\.brave\\.Browser",
+    ] {
+        assert!(
+            rule.contains(bundle),
+            "rendezvous rule must cover {bundle}: {rule}"
+        );
+    }
+    assert!(
+        rule.ends_with(r#"\.MachPortRendezvousServer\.[0-9]+$"))"#),
+        "rendezvous names must be limited to the per-process service: {rule}"
+    );
+}
+
+#[test]
 fn decide_hard_denies_coarse_roots_and_credentials() {
     let fixture = Fixture::new();
     let policy = fixture.policy();
