@@ -95,10 +95,7 @@ fn collect_tool_text(text: &str, into: &mut Vec<ParsedChange>) {
     }
     let input = serde_json::from_str::<Value>(detail).ok();
     if let Some(value) = input.as_ref() {
-        let creates_file = matches!(
-            normalized.as_str(),
-            "write" | "writefile" | "createfile" | "writetofile"
-        );
+        let creates_file = normalized == "createfile";
         let parsed = changes_from_json(value, creates_file);
         if !parsed.is_empty() {
             into.extend(parsed);
@@ -155,7 +152,7 @@ fn changes_from_json(value: &Value, creates_file: bool) -> Vec<ParsedChange> {
     if let Some(rows) = value.get("files").and_then(Value::as_array) {
         for row in rows {
             if let Some(path) = file_path(row) {
-                changes.push(change_from_row(row, &path, true));
+                changes.push(change_from_row(row, &path, creates_file));
             }
         }
         if !changes.is_empty() {
@@ -192,13 +189,14 @@ fn change_from_row(row: &Value, path: &str, creates_file: bool) -> ParsedChange 
         };
     }
     if let Some(content) = content {
-        let (diff, additions) = new_file_diff(path, content, deletes);
+        let is_new = !deletes && creates;
+        let (diff, additions) = new_file_diff(path, content, deletes, is_new);
         return ParsedChange {
             path: path.to_owned(),
             additions,
             deletions: 0,
             diff,
-            is_new: !deletes,
+            is_new,
         };
     }
     if let Some(diff) = explicit_diff {
@@ -210,7 +208,7 @@ fn change_from_row(row: &Value, path: &str, creates_file: bool) -> ParsedChange 
             additions,
             deletions,
             diff: bounded_diff(path, diff),
-            is_new: !deletes && (creates || (creates_file && deletions == 0)),
+            is_new: !deletes && creates,
         };
     }
     ParsedChange {
@@ -420,8 +418,8 @@ fn line_diff(path: &str, old: &str, new: &str) -> (String, u32, u32) {
     )
 }
 
-/// Builds a new-file diff, or a deletion diff when the row removed the file.
-fn new_file_diff(path: &str, content: &str, deletes: bool) -> (String, u32) {
+/// Builds a content diff, or a deletion diff when the row removed the file.
+fn new_file_diff(path: &str, content: &str, deletes: bool, is_new: bool) -> (String, u32) {
     let lines = split_lines(content);
     let count = u32::try_from(lines.len()).unwrap_or(u32::MAX);
     if deletes {
@@ -430,12 +428,19 @@ fn new_file_diff(path: &str, content: &str, deletes: bool) -> (String, u32) {
             .chain(lines.iter().map(|line| format!("-{line}")));
         return (cap_lines(rendered.collect()), 0);
     }
-    let rendered = std::iter::once("--- /dev/null".to_owned())
+    let old_header = if is_new {
+        "--- /dev/null".to_owned()
+    } else {
+        format!("--- a/{path}")
+    };
+    let hunk = if is_new {
+        format!("@@ -0,0 +1,{count} @@")
+    } else {
+        format!("@@ -1,0 +1,{count} @@")
+    };
+    let rendered = std::iter::once(old_header)
         .chain(std::iter::once(format!("+++ b/{path}")))
-        .chain(
-            std::iter::once(format!("@@ -0,0 +1,{count} @@"))
-                .chain(lines.iter().map(|line| format!("+{line}"))),
-        );
+        .chain(std::iter::once(hunk).chain(lines.iter().map(|line| format!("+{line}"))));
     (cap_lines(rendered.collect()), count)
 }
 
@@ -555,8 +560,9 @@ mod tests {
     }
 
     #[test]
-    fn parses_write_content_as_new_file() {
-        let files = texts(&[r#"write {"file_path":"src/new.rs","content":"one\ntwo\nthree"}"#]);
+    fn parses_create_file_content_as_new_file() {
+        let files =
+            texts(&[r#"create_file {"file_path":"src/new.rs","content":"one\ntwo\nthree"}"#]);
         assert_eq!(files.len(), 1);
         assert_eq!(files[0].additions, Some(3));
         assert_eq!(files[0].deletions, Some(0));
@@ -568,6 +574,23 @@ mod tests {
                 .unwrap_or_default()
                 .contains("+three")
         );
+    }
+
+    #[test]
+    fn write_content_is_not_assumed_to_create_a_file() {
+        let files = texts(&[r#"write {"file_path":"src/existing.rs","content":"one\ntwo"}"#]);
+        assert_eq!(files.len(), 1);
+        assert_eq!(files[0].is_new, Some(false));
+        let diff = files[0].diff.as_deref().unwrap_or_default();
+        assert!(diff.starts_with("--- a/src/existing.rs\n"), "{diff}");
+        assert!(!diff.contains("/dev/null"), "{diff}");
+    }
+
+    #[test]
+    fn files_array_edits_are_not_assumed_to_create_files() {
+        let files = texts(&[r#"write {"files":[{"path":"src/existing.rs","content":"changed"}]}"#]);
+        assert_eq!(files.len(), 1);
+        assert_eq!(files[0].is_new, Some(false));
     }
 
     #[test]

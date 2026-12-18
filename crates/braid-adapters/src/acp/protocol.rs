@@ -504,7 +504,7 @@ fn tool_file_change_from_diff(diff: &Diff) -> ToolFileChange {
         additions: u32::try_from(new_lines.len()).ok(),
         deletions: u32::try_from(old_lines.len()).ok(),
         diff: Some(rendered),
-        is_new: old_lines.is_empty().then_some(true),
+        is_new: diff.old_text.is_none().then_some(true),
         edit_count: None,
     }
 }
