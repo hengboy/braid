@@ -1,32 +1,27 @@
 import type { AgentExtensionEntry } from "@braid/protocol-ts";
 
 /**
- * The `/query` token currently being typed at the caret.
+ * The `@query` token currently being typed at the caret.
  *
- * `start` is the index of the slash so a selection can replace exactly the
- * typed trigger. A slash only starts a token at the beginning of the message or
- * after whitespace, which keeps URLs and paths from opening the menu.
+ * `start` is the index of the `@` so a selection can replace exactly the typed
+ * trigger. An `@` only starts a token at the beginning of the message or after
+ * whitespace, which keeps emails from opening the menu.
  */
-export type SlashTrigger = { start: number; query: string };
+export type ExtensionTrigger = { start: number; query: string };
 
-/** Matches a slash token that ends at the caret. */
-const SLASH_TRIGGER = /(^|\s)\/(\S*)$/;
+/** Matches an `@` token that ends at the caret. */
+const EXTENSION_TRIGGER = /(^|\s)@(\S*)$/;
 
-export function matchSlashTrigger(
+export function matchExtensionTrigger(
   text: string,
   caret: number,
-): SlashTrigger | null {
+): ExtensionTrigger | null {
   const before = text.slice(0, Math.max(0, Math.min(caret, text.length)));
-  const match = SLASH_TRIGGER.exec(before);
+  const match = EXTENSION_TRIGGER.exec(before);
   if (!match) {
     return null;
   }
   const query = match[2] ?? "";
-  // A path such as `/Users/me/file` or `/private/tmp/x` contains a second
-  // slash; it is a path, never a slash command, so the menu stays closed.
-  if (query.includes("/")) {
-    return null;
-  }
   return { start: before.length - query.length - 1, query };
 }
 
@@ -47,7 +42,7 @@ export function filterAgentExtensions(
 /** Replaces the typed trigger with the entry's visible token, in place. */
 export function insertExtensionToken(
   text: string,
-  trigger: SlashTrigger,
+  trigger: ExtensionTrigger,
   entry: AgentExtensionEntry,
 ): { text: string; caret: number } {
   const end = trigger.start + 1 + trigger.query.length;
@@ -63,9 +58,9 @@ export function insertExtensionToken(
   };
 }
 
-/** Display token shown in the menu, e.g. `/skill:bro` or `/command:review`. */
+/** Display token shown in the menu, e.g. `@skill:bro` or `@command:review`. */
 export function extensionToken(entry: AgentExtensionEntry): string {
-  return `/${entry.kind}:${entry.name}`;
+  return `@${entry.kind}:${entry.name}`;
 }
 
 /** Characters that can appear inside an extension token. */

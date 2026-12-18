@@ -86,8 +86,8 @@ const MATCHING_CLOSING_BRACKET: Record<string, string> = {
   "[": "]",
   "{": "}",
 };
-// Composer extension tokens (`/skill`, `/skill:name`, `/command`, `/command:name`) are invocations, not paths.
-const EXTENSION_TOKEN = /^\/(?:skill|command)(?::|$)/;
+// Composer extension tokens (`@skill`, `@skill:name`, `@command`, `@command:name`) are invocations, not paths.
+const EXTENSION_TOKEN = /^@(?:skill|command)(?::|$)/;
 const HOME_PREFIX = /^(\/Users|\/home)\/[^/]+/;
 const MAX_DETECTED_PATHS = 6;
 

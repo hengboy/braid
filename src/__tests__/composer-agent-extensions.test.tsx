@@ -10,7 +10,7 @@ import { describe, expect, it, vi } from "vitest";
 import {
   composeExtensionMessage,
   filterAgentExtensions,
-  matchSlashTrigger,
+  matchExtensionTrigger,
   removeExtensionTokens,
   splitExtensionSegments,
 } from "@/features/thread/agentExtensions";
@@ -156,29 +156,37 @@ function renderComposer(
   return { onSubmit, onLoadAgentExtensions };
 }
 
-describe("matchSlashTrigger", () => {
-  it("triggers on slash commands but never on paths with a second slash", () => {
-    expect(matchSlashTrigger("/", 1)).toEqual({ start: 0, query: "" });
-    expect(matchSlashTrigger("/review", 7)).toEqual({
+describe("matchExtensionTrigger", () => {
+  it("triggers on @ tokens but never on slashes, paths or emails", () => {
+    expect(matchExtensionTrigger("@", 1)).toEqual({ start: 0, query: "" });
+    expect(matchExtensionTrigger("@review", 7)).toEqual({
       start: 0,
       query: "review",
     });
-    expect(matchSlashTrigger("/skill:foo", 10)).toEqual({
+    expect(matchExtensionTrigger("@skill:foo", 10)).toEqual({
       start: 0,
       query: "skill:foo",
     });
-    expect(matchSlashTrigger("run /rev", 8)).toEqual({
+    expect(matchExtensionTrigger("run @rev", 8)).toEqual({
       start: 4,
       query: "rev",
     });
-    expect(matchSlashTrigger("line\n/review", 12)).toEqual({
+    expect(matchExtensionTrigger("line\n@review", 12)).toEqual({
       start: 5,
       query: "review",
     });
-    expect(matchSlashTrigger("/private/tmp/x", 14)).toBeNull();
-    expect(matchSlashTrigger("/Users/me/notes.md", 17)).toBeNull();
-    expect(matchSlashTrigger("see /Users/me/notes.md", 21)).toBeNull();
-    expect(matchSlashTrigger("word/notcommand", 15)).toBeNull();
+    expect(matchExtensionTrigger("@command:foo/bar", 16)).toEqual({
+      start: 0,
+      query: "command:foo/bar",
+    });
+    expect(matchExtensionTrigger("/", 1)).toBeNull();
+    expect(matchExtensionTrigger("/review", 7)).toBeNull();
+    expect(matchExtensionTrigger("/private/tmp/x", 14)).toBeNull();
+    expect(matchExtensionTrigger("/Users/me/notes.md", 17)).toBeNull();
+    expect(matchExtensionTrigger("see /Users/me/notes.md", 21)).toBeNull();
+    expect(matchExtensionTrigger("word/notcommand", 15)).toBeNull();
+    expect(matchExtensionTrigger("user@example.com", 16)).toBeNull();
+    expect(matchExtensionTrigger("word@notcommand", 15)).toBeNull();
   });
 });
 
@@ -203,20 +211,20 @@ describe("composeExtensionMessage", () => {
   const review = extensionList.extensions[1];
 
   it("expands standalone tokens but not the prefix of a longer name", () => {
-    expect(composeExtensionMessage("/command:review", [review])).toBe(
+    expect(composeExtensionMessage("@command:review", [review])).toBe(
       "/prompts:review",
     );
-    expect(composeExtensionMessage("/command:reviewer", [review])).toBe(
-      "/command:reviewer",
+    expect(composeExtensionMessage("@command:reviewer", [review])).toBe(
+      "@command:reviewer",
     );
-    expect(composeExtensionMessage("/command:reviews", [review])).toBe(
-      "/command:reviews",
+    expect(composeExtensionMessage("@command:reviews", [review])).toBe(
+      "@command:reviews",
     );
   });
 
   it("expands every occurrence in place", () => {
     expect(
-      composeExtensionMessage("one /command:review two /command:review", [
+      composeExtensionMessage("one @command:review two @command:review", [
         review,
       ]),
     ).toBe("one /prompts:review two /prompts:review");
@@ -240,17 +248,17 @@ describe("splitExtensionSegments", () => {
   });
 
   it("splits a token at the start, middle and end", () => {
-    expect(shape("/command:review now")).toEqual(["review", "text: now"]);
-    expect(shape("run /command:review now")).toEqual([
+    expect(shape("@command:review now")).toEqual(["review", "text: now"]);
+    expect(shape("run @command:review now")).toEqual([
       "text:run ",
       "review",
       "text: now",
     ]);
-    expect(shape("run /skill:bro")).toEqual(["text:run ", "bro"]);
+    expect(shape("run @skill:bro")).toEqual(["text:run ", "bro"]);
   });
 
   it("splits every standalone occurrence", () => {
-    expect(shape("/skill:bro then /skill:bro")).toEqual([
+    expect(shape("@skill:bro then @skill:bro")).toEqual([
       "bro",
       "text: then ",
       "bro",
@@ -258,15 +266,15 @@ describe("splitExtensionSegments", () => {
   });
 
   it("leaves a token inside a longer name as text", () => {
-    expect(shape("/command:reviewer")).toEqual(["text:/command:reviewer"]);
-    expect(shape("x/command:review")).toEqual(["text:x/command:review"]);
+    expect(shape("@command:reviewer")).toEqual(["text:@command:reviewer"]);
+    expect(shape("x@command:review")).toEqual(["text:x@command:review"]);
   });
 
   it("keeps the longest token when two share a start", () => {
     const longer = { ...review, name: "review:deep" };
     const entries = [review, longer];
     expect(
-      splitExtensionSegments("/command:review:deep now", entries).map(
+      splitExtensionSegments("@command:review:deep now", entries).map(
         (segment) =>
           segment.kind === "text" ? `text:${segment.text}` : segment.entry.name,
       ),
@@ -279,10 +287,10 @@ describe("removeExtensionTokens", () => {
   const review = extensionList.extensions[1];
 
   it("removes the token and one separator space, keeping other text", () => {
-    expect(removeExtensionTokens("/command:review ", [review])).toBe("");
-    expect(removeExtensionTokens("/command:review", [review])).toBe("");
-    expect(removeExtensionTokens("run /command:review ", [review])).toBe("run");
-    expect(removeExtensionTokens("run /command:review args", [review])).toBe(
+    expect(removeExtensionTokens("@command:review ", [review])).toBe("");
+    expect(removeExtensionTokens("@command:review", [review])).toBe("");
+    expect(removeExtensionTokens("run @command:review ", [review])).toBe("run");
+    expect(removeExtensionTokens("run @command:review args", [review])).toBe(
       "run args",
     );
     expect(removeExtensionTokens("keep me", [review])).toBe("keep me");
@@ -295,16 +303,16 @@ describe("composer agent extensions", () => {
     const { onLoadAgentExtensions } = renderComposer();
     const composer = screen.getByLabelText("Message");
 
-    await user.type(composer, "/");
+    await user.type(composer, "@");
 
     const list = await screen.findByRole("listbox", {
       name: "Skills and commands",
     });
     const rows = within(list).getAllByRole("option");
     expect(rows).toHaveLength(2);
-    expect(rows[0]).toHaveTextContent("/skill:bro");
+    expect(rows[0]).toHaveTextContent("@skill:bro");
     // The type prefix stays muted while the name carries the emphasis.
-    expect(within(rows[0]).getByText("/skill:").className).toContain(
+    expect(within(rows[0]).getByText("@skill:").className).toContain(
       "text-muted-foreground",
     );
     expect(within(rows[0]).getByText("bro").className).toContain(
@@ -313,7 +321,7 @@ describe("composer agent extensions", () => {
     expect(rows[0]).toHaveTextContent(
       "Restate the last message in plain human language.",
     );
-    expect(rows[1]).toHaveTextContent("/command:review");
+    expect(rows[1]).toHaveTextContent("@command:review");
     expect(rows[1]).toHaveTextContent(
       "Review code for correctness and missing tests.",
     );
@@ -340,7 +348,7 @@ describe("composer agent extensions", () => {
     renderComposer();
     const composer = screen.getByLabelText("Message");
 
-    await user.type(composer, "/rev");
+    await user.type(composer, "@rev");
 
     const list = await screen.findByRole("listbox", {
       name: "Skills and commands",
@@ -353,7 +361,7 @@ describe("composer agent extensions", () => {
     ).toBeNull();
     // The token now renders in place as one atomic pill (icon + name) whose
     // serialized draft value is still the agent token.
-    const pill = composer.querySelector('[data-token="/command:review"]');
+    const pill = composer.querySelector('[data-token="@command:review"]');
     expect(pill).not.toBeNull();
     expect(pill).toHaveAttribute("data-extension-kind", "command");
     expect(composer.textContent).toBe("review ");
@@ -371,7 +379,7 @@ describe("composer agent extensions", () => {
     await user.keyboard("Please review  now");
     // Land between the two spaces, so the typed trigger is followed by text.
     await user.keyboard("{ArrowLeft}{ArrowLeft}{ArrowLeft}{ArrowLeft}");
-    await user.keyboard(" /rev");
+    await user.keyboard(" @rev");
     await screen.findByRole("listbox", { name: "Skills and commands" });
     await user.keyboard("{Enter}");
     await user.keyboard("src{Enter}");
@@ -388,12 +396,12 @@ describe("composer agent extensions", () => {
     const { onSubmit } = renderComposer();
     const composer = screen.getByLabelText("Message");
 
-    await user.type(composer, "Please review /rev");
+    await user.type(composer, "Please review @rev");
     await screen.findByRole("listbox", { name: "Skills and commands" });
     await user.keyboard("{Enter}");
 
     expect(
-      composer.querySelector('[data-token="/command:review"]'),
+      composer.querySelector('[data-token="@command:review"]'),
     ).not.toBeNull();
     expect(composer.textContent).toBe("Please review review ");
     await user.type(composer, "src/app.ts{Enter}");
@@ -410,7 +418,7 @@ describe("composer agent extensions", () => {
     const { onSubmit } = renderComposer();
     const composer = screen.getByLabelText("Message");
 
-    await user.type(composer, "/rev");
+    await user.type(composer, "@rev");
     await screen.findByRole("listbox", { name: "Skills and commands" });
     await user.keyboard("{Enter}");
     await user.type(composer, "src/app.ts{Enter}");
@@ -425,12 +433,12 @@ describe("composer agent extensions", () => {
     renderComposer();
     const composer = screen.getByLabelText("Message");
 
-    await user.type(composer, "/");
+    await user.type(composer, "@");
     await screen.findByRole("listbox", { name: "Skills and commands" });
     await user.keyboard("{ArrowDown}{Enter}");
 
     expect(
-      composer.querySelector('[data-token="/command:review"]'),
+      composer.querySelector('[data-token="@command:review"]'),
     ).not.toBeNull();
   });
 
@@ -442,12 +450,12 @@ describe("composer agent extensions", () => {
     renderComposer({ onLoadAgentExtensions });
     const composer = screen.getByLabelText("Message");
 
-    await user.type(composer, "/rev");
+    await user.type(composer, "@rev");
     await screen.findByRole("listbox", { name: "Skills and commands" });
     expect(onLoadAgentExtensions).toHaveBeenCalledWith("codex");
     await user.keyboard("{Enter}");
     expect(
-      composer.querySelector('[data-token="/command:review"]'),
+      composer.querySelector('[data-token="@command:review"]'),
     ).not.toBeNull();
 
     await user.click(screen.getByRole("button", { name: "Models" }));
@@ -463,24 +471,27 @@ describe("composer agent extensions", () => {
     expect(composer.querySelector("[data-token]")).toBeNull();
     expect(composer.textContent).toBe("");
 
-    await user.type(composer, "/");
+    await user.type(composer, "@");
     await screen.findByRole("listbox", { name: "Skills and commands" });
     expect(onLoadAgentExtensions).toHaveBeenLastCalledWith("claude");
   });
 
-  it("keeps the slash menu closed for an absolute path", async () => {
+  it("keeps the @ menu closed for a slash or an absolute path", async () => {
     const user = userEvent.setup();
     renderComposer();
     const composer = screen.getByLabelText("Message");
 
-    await user.type(composer, "/private/tmp/x");
-
+    await user.type(composer, "/");
+    expect(
+      screen.queryByRole("listbox", { name: "Skills and commands" }),
+    ).toBeNull();
+    await user.type(composer, "private/tmp/x");
     expect(
       screen.queryByRole("listbox", { name: "Skills and commands" }),
     ).toBeNull();
   });
 
-  it("keeps the slash menu closed when the provider cannot list extensions", async () => {
+  it("keeps the @ menu closed when the provider cannot list extensions", async () => {
     const user = userEvent.setup();
     const onLoadAgentExtensions = vi.fn(async () => extensionList);
     render(
@@ -505,7 +516,7 @@ describe("composer agent extensions", () => {
       />,
     );
 
-    await user.type(screen.getByLabelText("Message"), "/");
+    await user.type(screen.getByLabelText("Message"), "@");
 
     expect(
       screen.queryByRole("listbox", { name: "Skills and commands" }),

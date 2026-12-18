@@ -92,7 +92,7 @@ describe("Braid workbench app flow — part 3", () => {
     // Only the current question is shown; the second step arrives later.
     expect(panel.textContent).not.toContain("Explain the rollout rationale");
     const composer = screen.getByPlaceholderText(
-      "Ask anything, @ to mention, / for actions",
+      "Ask anything, @ for skills and commands",
     );
     expect(
       panel.compareDocumentPosition(composer) &
@@ -677,7 +677,7 @@ describe("Braid workbench app flow — part 3", () => {
 
     await choosePermissions(user, "Full Access");
     await user.type(
-      screen.getByPlaceholderText("Ask anything, @ to mention, / for actions"),
+      screen.getByPlaceholderText("Ask anything, @ for skills and commands"),
       "first message",
     );
     await user.click(screen.getByRole("button", { name: "Send" }));
@@ -702,7 +702,7 @@ describe("Braid workbench app flow — part 3", () => {
       screen.getByRole("button", { name: "Local Permissions" }),
     ).toHaveTextContent("Supervised");
     await user.type(
-      screen.getByPlaceholderText("Ask anything, @ to mention, / for actions"),
+      screen.getByPlaceholderText("Ask anything, @ for skills and commands"),
       "second message",
     );
     await user.click(screen.getByRole("button", { name: "Send" }));
@@ -764,7 +764,7 @@ describe("Braid workbench app flow — part 3", () => {
     await openPermissions(user);
     expectSelectedMode("Auto-Accept Edits");
     await user.type(
-      screen.getByPlaceholderText("Ask anything, @ to mention, / for actions"),
+      screen.getByPlaceholderText("Ask anything, @ for skills and commands"),
       "mode one",
     );
     await user.click(screen.getByRole("button", { name: "Send" }));
@@ -784,7 +784,7 @@ describe("Braid workbench app flow — part 3", () => {
     await choosePermissions(user, "Auto");
     expect(trigger).toHaveTextContent("Auto");
     await user.type(
-      screen.getByPlaceholderText("Ask anything, @ to mention, / for actions"),
+      screen.getByPlaceholderText("Ask anything, @ for skills and commands"),
       "mode two",
     );
     await user.click(screen.getByRole("button", { name: "Send" }));
@@ -838,7 +838,7 @@ describe("Braid workbench app flow — part 3", () => {
     expect(trigger).toHaveTextContent("Supervised");
 
     await user.type(
-      screen.getByPlaceholderText("Ask anything, @ to mention, / for actions"),
+      screen.getByPlaceholderText("Ask anything, @ for skills and commands"),
       "opencode submit",
     );
     await user.click(screen.getByRole("button", { name: "Send" }));
@@ -901,7 +901,7 @@ describe("Braid workbench app flow — part 3", () => {
     expect(segments[3]).not.toHaveAttribute("aria-disabled", "true");
 
     await user.type(
-      screen.getByPlaceholderText("Ask anything, @ to mention, / for actions"),
+      screen.getByPlaceholderText("Ask anything, @ for skills and commands"),
       "fallback submit",
     );
     await user.click(screen.getByRole("button", { name: "Send" }));
@@ -951,7 +951,7 @@ describe("Braid workbench app flow — part 3", () => {
     expect(screen.queryByText(/Plan mode|· Plan/)).not.toBeInTheDocument();
 
     await user.type(
-      screen.getByPlaceholderText("Ask anything, @ to mention, / for actions"),
+      screen.getByPlaceholderText("Ask anything, @ for skills and commands"),
       "empty declaration submit",
     );
     await user.click(screen.getByRole("button", { name: "Send" }));
@@ -1006,7 +1006,7 @@ describe("Braid workbench app flow — part 3", () => {
       "true",
     );
     await user.type(
-      screen.getByPlaceholderText("Ask anything, @ to mention, / for actions"),
+      screen.getByPlaceholderText("Ask anything, @ for skills and commands"),
       "unknown mode submit",
     );
     await user.click(screen.getByRole("button", { name: "Send" }));
@@ -1043,7 +1043,7 @@ describe("Braid workbench app flow — part 3", () => {
     expect(document.body.textContent).not.toMatch(/Plan mode|· Plan/);
 
     await user.type(
-      screen.getByPlaceholderText("Ask anything, @ to mention, / for actions"),
+      screen.getByPlaceholderText("Ask anything, @ for skills and commands"),
       "plan with auto edits",
     );
     await user.click(screen.getByRole("button", { name: "Send" }));

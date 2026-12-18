@@ -125,7 +125,7 @@ describe("authorized paths", () => {
     );
     expect(
       detectAbsolutePaths(
-        "use /skill:worker and /command:review on /Users/me/notes/spec.md",
+        "use @skill:worker and @command:review on /Users/me/notes/spec.md",
       ),
     ).toEqual(["/Users/me/notes/spec.md"]);
     expect(
@@ -740,18 +740,18 @@ describe("authorized paths", () => {
   it("skips complete and incomplete extension tokens", () => {
     expect(
       detectAbsolutePaths(
-        "/skill /skill: /command /command: /skill:worker /command:review /command:prompts/review",
+        "@skill @skill: @command @command: @skill:worker @command:review @command:prompts/review",
       ),
     ).toEqual([]);
     expect(
-      detectAbsolutePaths("/skill /skill: then /Users/me/a.md and /command:"),
+      detectAbsolutePaths("@skill @skill: then /Users/me/a.md and @command:"),
     ).toEqual(["/Users/me/a.md"]);
   });
 
   it("ends path tokens before CJK enumeration and colon punctuation", () => {
-    expect(detectAbsolutePaths("可用 /command、/skill 查看")).toEqual([]);
-    expect(detectAbsolutePaths("输入 /command：说明 然后继续")).toEqual([]);
-    expect(detectAbsolutePaths("用 /skill、 调用")).toEqual([]);
+    expect(detectAbsolutePaths("可用 @command、@skill 查看")).toEqual([]);
+    expect(detectAbsolutePaths("输入 @command：说明 然后继续")).toEqual([]);
+    expect(detectAbsolutePaths("用 @skill、 调用")).toEqual([]);
     expect(detectAbsolutePaths("查看 /Users/me/a.md、/Users/me/b.md")).toEqual([
       "/Users/me/a.md",
       "/Users/me/b.md",
@@ -1938,7 +1938,7 @@ describe("authorized paths", () => {
     );
     await user.type(
       screen.getByRole("textbox", { name: "Message" }),
-      "use /skill:worker and /command:review",
+      "use @skill:worker and @command:review",
     );
     await new Promise((resolve) => setTimeout(resolve, 300));
     expect(preflight).not.toHaveBeenCalled();

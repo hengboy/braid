@@ -2615,7 +2615,7 @@ function AppContent({
         Promise.reject(new Error(t("workspace file read is unavailable")))
     : undefined;
 
-  // The slash menu asks for the selected agent's catalog whenever it opens;
+  // The @ menu asks for the selected agent's catalog whenever it opens;
   // the project id follows the thread being composed, or the draft project.
   const loadAgentExtensions = useMemo(() => {
     const http = client.http;

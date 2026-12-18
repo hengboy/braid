@@ -1196,7 +1196,7 @@ describe("remote filesystem browsing and capability degradation", () => {
     expect(document.body.textContent).not.toMatch(/Plan mode|· Plan/);
 
     await user.type(
-      screen.getByPlaceholderText("Ask anything, @ to mention, / for actions"),
+      screen.getByPlaceholderText("Ask anything, @ for skills and commands"),
       "remote submit",
     );
     await user.click(screen.getByRole("button", { name: /^send$/i }));
@@ -2365,7 +2365,7 @@ const QUESTION_A = {
 const QUESTION_B = { prompt: "Explain rationale" };
 
 /** Placeholder of the thread composer input, used to locate its position. */
-const COMPOSER_PLACEHOLDER = "Ask anything, @ to mention, / for actions";
+const COMPOSER_PLACEHOLDER = "Ask anything, @ for skills and commands";
 
 /**
  * The pending-question surface above the composer. It is located from the

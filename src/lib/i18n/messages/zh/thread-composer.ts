@@ -33,8 +33,7 @@ export const zhThreadComposer: Record<string, string> = {
   Archive: "归档",
   "Archive thread": "归档对话",
   Archived: "已归档",
-  "Ask anything, @ to mention, / for actions":
-    "输入任何内容，@ 提及，/ 执行操作",
+  "Ask anything, @ for skills and commands": "输入任何内容，@ 调用技能和命令",
   "Ask before every tool action.": "每次工具操作前询问。",
   Attach: "附件",
   "Attach file to message": "向消息添加附件",
