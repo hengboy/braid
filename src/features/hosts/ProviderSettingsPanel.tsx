@@ -1,3 +1,8 @@
+import {
+  resolveUpdateChecksPreferences,
+  type UpdateCheckIntervalHours,
+  type UpdateChecksPreferences,
+} from "@braid/client-runtime";
 import type {
   ProviderSummary,
   ProviderUpdateCheck,
@@ -9,6 +14,7 @@ import { Button } from "@/components/ui/button";
 import { Dialog } from "@/components/ui/dialog";
 import { useT } from "@/lib/i18n";
 import { providerFallbackName } from "@/lib/providers";
+import { cn } from "@/lib/utils";
 
 /** A rejected provider update start and its display message. */
 export type ProviderStartError = {
@@ -30,7 +36,24 @@ export type ProviderSettingsPanelProps = {
   onStart?: (check: ProviderUpdateCheck) => Promise<unknown> | unknown;
   /** Re-runs the host-wide provider update check on demand. */
   onCheck?: () => Promise<unknown> | unknown;
+  /** Device-local automatic update check schedule. */
+  updateChecks?: UpdateChecksPreferences;
+  /** Persists a new automatic update check schedule. */
+  onUpdateChecksChange?: (next: UpdateChecksPreferences) => void;
 };
+
+const UPDATE_CHECK_INTERVALS: readonly {
+  hours: UpdateCheckIntervalHours;
+  label: string;
+}[] = [
+  { hours: 1, label: "Every hour" },
+  { hours: 6, label: "Every 6 hours" },
+  { hours: 12, label: "Every 12 hours" },
+  { hours: 24, label: "Every day" },
+];
+
+const SELECT_CLASS =
+  "h-8 rounded-md border border-border bg-surface-raised px-2 text-xs text-foreground transition-colors focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-focus disabled:cursor-not-allowed disabled:opacity-45";
 
 function availabilityLabel(
   availability: ProviderUpdateCheck["availability"],
@@ -83,9 +106,12 @@ export function ProviderSettingsPanel({
   runningProviderId = null,
   onStart,
   onCheck,
+  updateChecks,
+  onUpdateChecksChange,
 }: ProviderSettingsPanelProps) {
   const t = useT();
   const [confirming, setConfirming] = useState<Row | null>(null);
+  const resolvedUpdateChecks = resolveUpdateChecksPreferences(updateChecks);
 
   const names = new Map(
     availableProviders.map((provider) => [
@@ -144,6 +170,85 @@ export function ProviderSettingsPanel({
           {t("Check for provider updates")}
         </Button>
       </div>
+      {onUpdateChecksChange ? (
+        <section
+          aria-label={t("Automatic update checks")}
+          className="flex flex-col gap-2 rounded-md border border-border bg-surface p-3"
+        >
+          <div className="flex items-center justify-between gap-3">
+            <div className="flex min-w-0 flex-col gap-0.5">
+              <span className="text-sm font-medium text-foreground">
+                {t("Automatic update checks")}
+              </span>
+              <span className="text-xs text-muted-foreground">
+                {t(
+                  "Check for provider updates in the background on a schedule.",
+                )}
+              </span>
+            </div>
+            <button
+              type="button"
+              role="switch"
+              aria-checked={resolvedUpdateChecks.enabled}
+              aria-label={t("Automatic update checks")}
+              onClick={() =>
+                onUpdateChecksChange({
+                  enabled: !resolvedUpdateChecks.enabled,
+                  intervalHours: resolvedUpdateChecks.intervalHours,
+                })
+              }
+              className={cn(
+                "relative inline-flex h-5 w-9 shrink-0 items-center rounded-full border transition-colors focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-focus",
+                resolvedUpdateChecks.enabled
+                  ? "border-accent bg-accent"
+                  : "border-border bg-surface-muted",
+              )}
+            >
+              <span
+                aria-hidden="true"
+                className={cn(
+                  "inline-block size-4 rounded-full shadow-sm transition-transform",
+                  resolvedUpdateChecks.enabled
+                    ? "translate-x-4 bg-accent-foreground"
+                    : "translate-x-0.5 bg-muted-foreground",
+                )}
+              />
+            </button>
+          </div>
+          <div className="flex items-center justify-between gap-3">
+            <label
+              htmlFor="provider-update-check-interval"
+              className="text-xs text-muted-foreground"
+            >
+              {t("Check frequency")}
+            </label>
+            <select
+              id="provider-update-check-interval"
+              className={SELECT_CLASS}
+              value={String(resolvedUpdateChecks.intervalHours)}
+              disabled={!resolvedUpdateChecks.enabled}
+              onChange={(event) => {
+                const next = UPDATE_CHECK_INTERVALS.find(
+                  (option) => String(option.hours) === event.target.value,
+                );
+                if (!next) {
+                  return;
+                }
+                onUpdateChecksChange({
+                  enabled: resolvedUpdateChecks.enabled,
+                  intervalHours: next.hours,
+                });
+              }}
+            >
+              {UPDATE_CHECK_INTERVALS.map((option) => (
+                <option key={option.hours} value={String(option.hours)}>
+                  {t(option.label)}
+                </option>
+              ))}
+            </select>
+          </div>
+        </section>
+      ) : null}
       {checking ? (
         <p className="text-xs text-muted-foreground">
           {t("Checking providers…")}

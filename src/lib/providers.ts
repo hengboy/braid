@@ -17,6 +17,33 @@ export function providerFallbackName(providerId: string): string {
       return "OpenCode";
     case "antigravity":
       return "Antigravity";
+    case "gemini":
+    case "gemini-cli":
+      return "Gemini CLI";
+    case "cursor":
+    case "cursor-agent":
+      return "Cursor";
+    case "qwen":
+    case "qwen-code":
+      return "Qwen Code";
+    case "kimi":
+    case "kimi-cli":
+    case "moonshot":
+      return "Kimi CLI";
+    case "github-copilot":
+      return "GitHub Copilot";
+    case "amp":
+      return "Amp";
+    case "sourcegraph":
+      return "Sourcegraph";
+    case "cline":
+      return "Cline";
+    case "windsurf":
+      return "Windsurf";
+    case "zed":
+      return "Zed";
+    case "trae":
+      return "Trae";
     default:
       return providerId;
   }

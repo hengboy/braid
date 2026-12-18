@@ -11,6 +11,7 @@ import {
   type PendingHostApproval,
   projectBranchesKeys,
   projectKeys,
+  resolveUpdateChecksPreferences,
   workspaceKeys,
 } from "@braid/client-runtime";
 import type {
@@ -2285,7 +2286,8 @@ function AppContent({
     />
   ) : undefined;
 
-  const updateCenter = useUpdateCenter(client, descriptor);
+  const updateChecks = resolveUpdateChecksPreferences(preferences.updateChecks);
+  const updateCenter = useUpdateCenter(client, descriptor, updateChecks);
   const desktopUpdate = useDesktopUpdate({ autoCheck: true });
 
   const projectsHeading = (
@@ -3099,6 +3101,10 @@ function AppContent({
             providerRunningId={updateCenter.runningProviderId}
             onStartProviderUpdate={updateCenter.startProviderUpdate}
             onCheckProviders={updateCenter.checkProviders}
+            updateChecks={updateChecks}
+            onUpdateChecksChange={(next) =>
+              client.store.setPreferences({ updateChecks: next })
+            }
             desktopUpdate={desktopUpdate}
             loadTokens={deviceSettings.loadTokens}
             onRevoke={deviceSettings.revokeToken}

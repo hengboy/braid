@@ -2,6 +2,7 @@ import type {
   ComposerDefaultPreferences,
   FavoriteModelPreference,
   LanguagePreference,
+  UpdateChecksPreferences,
 } from "@braid/client-runtime";
 import type {
   AuthTokenInfo,
@@ -81,6 +82,10 @@ export type HostSettingsDialogProps = {
   ) => Promise<unknown> | unknown;
   /** Re-runs the provider update check for the active host on demand. */
   onCheckProviders?: () => Promise<unknown> | unknown;
+  /** Device-local automatic update check schedule. */
+  updateChecks?: UpdateChecksPreferences;
+  /** Persists a new automatic update check schedule. */
+  onUpdateChecksChange?: (next: UpdateChecksPreferences) => void;
   /** Loads the active host's paired devices, also refreshing after a revoke. */
   loadTokens?: () => Promise<AuthTokenInfo[]>;
   /** Revokes one paired device; a rejection renders inside the dialog. */
@@ -288,6 +293,8 @@ export function HostSettingsDialog({
   providerRunningId,
   onStartProviderUpdate,
   onCheckProviders,
+  updateChecks,
+  onUpdateChecksChange,
   loadTokens,
   onRevoke,
   downloadDiagnostics,
@@ -872,6 +879,8 @@ export function HostSettingsDialog({
             runningProviderId={providerRunningId}
             onStart={onStartProviderUpdate}
             onCheck={onCheckProviders}
+            updateChecks={updateChecks}
+            onUpdateChecksChange={onUpdateChecksChange}
           />
         ) : (
           <p className="text-xs text-muted-foreground">

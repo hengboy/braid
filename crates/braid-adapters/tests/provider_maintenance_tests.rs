@@ -761,6 +761,34 @@ async fn check_marks_only_a_newer_latest_version_as_available() {
 }
 
 #[tokio::test]
+async fn opencode_v2_latest_is_available_to_v2_and_v1_installs() {
+    // The old npm `latest` pointer was 1.19.6 while the current line is v2 on GitHub Releases; a
+    // v2.5.1 install must see 2.6.3 as available, and so must a v1.19.6 install.
+    for installed in ["2.5.1", "1.19.6"] {
+        let provider = FakeProvider::new("opencode", "/usr/local/bin/opencode", true);
+        let lookup = FakeLookup::new();
+        lookup.push("opencode", Ok("2.6.3".to_owned()));
+        let runner = FakeRunner::new(success("ok")).answering_version(installed);
+        let (maintenance, _) = service(vec![provider], lookup, runner, FakeClock::new());
+
+        let checks = maintenance.check().await;
+        let c = check_for(&checks, "opencode");
+        assert_eq!(c.installed_version.as_deref(), Some(installed));
+        assert_eq!(c.latest_version.as_deref(), Some("2.6.3"));
+        assert_eq!(
+            c.availability,
+            UpdateAvailability::Available,
+            "{installed} -> 2.6.3 must be available"
+        );
+        assert_eq!(c.command.as_deref(), Some("opencode upgrade"));
+        assert_eq!(
+            c.command_digest.as_deref(),
+            Some(digest("opencode upgrade").as_str())
+        );
+    }
+}
+
+#[tokio::test]
 async fn check_reports_unknown_for_unparseable_installed_or_failed_lookup() {
     for (installed, lookup_result) in [
         ("not-a-version", Ok("2.0.0".to_owned())),
