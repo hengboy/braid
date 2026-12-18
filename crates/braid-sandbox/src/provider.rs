@@ -7,6 +7,8 @@
 
 use std::path::{Path, PathBuf};
 
+use crate::paths::resolve_canonical;
+
 /// The configuration and state paths one provider needs at runtime.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct ProviderRuntimeProfile {
@@ -29,9 +31,14 @@ pub(crate) const KNOWN_PROVIDERS: &[&str] = &[
 pub(crate) const SHARED_SKILL_DIRS: &[&str] = &[".agents/skills"];
 
 pub(crate) fn is_shared_skill_dir(path: &Path, home: &Path) -> bool {
-    SHARED_SKILL_DIRS
-        .iter()
-        .any(|relative| path == home.join(relative))
+    SHARED_SKILL_DIRS.iter().any(|relative| {
+        let shared = home.join(relative);
+        path == shared
+            || matches!(
+                (resolve_canonical(path), resolve_canonical(&shared)),
+                (Some(path), Some(shared)) if path == shared
+            )
+    })
 }
 
 impl ProviderRuntimeProfile {
