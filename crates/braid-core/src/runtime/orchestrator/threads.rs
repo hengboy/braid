@@ -1730,6 +1730,7 @@ impl Actor {
         &self,
         transaction: &mut Transaction<'_, Sqlite>,
         thread_id: &Option<String>,
+        requested_provider: Option<&str>,
         path: &str,
     ) -> Result<Outcome, CoreError> {
         let session_runtime_root = self
@@ -1750,12 +1751,15 @@ impl Actor {
             return Ok(thread_not_found(thread_id));
         };
         let scope = crate::isolation::load_access_scope(transaction, thread_id).await?;
-        let result = crate::isolation::preflight(
+        let effective_provider =
+            crate::isolation::effective_preflight_provider(&thread.provider, requested_provider);
+        let result = crate::isolation::preflight_for_provider(
             path,
             Path::new(&workspace.worktree_path),
             &scope,
             &self.isolation,
             &session_runtime_root,
+            effective_provider,
         );
         let mut outcome = Outcome::accepted(thread_id);
         outcome.data = serde_json::to_value(&result)?;

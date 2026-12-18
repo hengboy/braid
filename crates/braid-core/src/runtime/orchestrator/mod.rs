@@ -1915,9 +1915,18 @@ impl Actor {
                 )
                 .await?
             }
-            Command::PathPreflightCheck { thread_id, path } => {
-                self.plan_path_preflight_check(&mut transaction, &thread_id, &path)
-                    .await?
+            Command::PathPreflightCheck {
+                thread_id,
+                provider,
+                path,
+            } => {
+                self.plan_path_preflight_check(
+                    &mut transaction,
+                    &thread_id,
+                    provider.as_deref(),
+                    &path,
+                )
+                .await?
             }
             Command::QuickGrantPresetsList { .. } => self.plan_quick_grant_presets_list().await?,
             Command::HostAccessScopeDefaultsGet => {

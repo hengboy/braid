@@ -17,6 +17,7 @@ import { useT } from "@/lib/i18n";
 import { cn } from "@/lib/utils";
 import {
   type DetectedPath,
+  isTranslatablePathReason,
   localPathVerdict,
   shortenHome,
   verdictFromPreflight,
@@ -195,7 +196,12 @@ export function AuthorizedPathsModal({
       void onPreflightPath(path)
         .then((result) => {
           if (!cancelled) {
-            setCustomVerdict(verdictFromPreflight(result, path));
+            const verdict = verdictFromPreflight(result, path);
+            setCustomVerdict(
+              isTranslatablePathReason(verdict.reason)
+                ? { ...verdict, localReason: true }
+                : verdict,
+            );
             setCustomPreflightPending(false);
           }
         })
@@ -269,11 +275,7 @@ export function AuthorizedPathsModal({
   };
 
   const addCustom = () => {
-    if (
-      customPreflightPending ||
-      !customVerdict ||
-      customVerdict.verdict !== "grantable"
-    ) {
+    if (customPreflightPending || customVerdict?.verdict !== "grantable") {
       return;
     }
     void onAddPathGrant?.(

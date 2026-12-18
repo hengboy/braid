@@ -14,6 +14,8 @@ import { type ReactNode, useState } from "react";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { AuthorizedPathsModal } from "../features/thread/authorized-paths-modal";
 import { Composer } from "../features/thread/Composer";
+import { writeThreadDraft } from "../features/thread/composer-drafts";
+import { ThreadWorkspace } from "../features/thread/ThreadWorkspace";
 import { I18nProvider, type Language, useI18n } from "../lib/i18n";
 
 afterEach(() => {
@@ -216,6 +218,95 @@ describe("live language switching for composer path hints", () => {
     expect(preflight).toHaveBeenCalledTimes(1);
   });
 
+  it("re-translates a ThreadWorkspace blocked path reason live without re-running preflight", async () => {
+    const thread = { ...threadFixture, thread_id: "thread-i18n-blocked" };
+    const scope = { ...scopeFixture(), thread_id: thread.thread_id };
+    writeThreadDraft(thread.thread_id, "open ~/.ssh/id_ed25519");
+    const onCommand = vi.fn(async (command: Record<string, unknown>) => {
+      if (command.method === "path_preflight_check") {
+        throw new Error("offline");
+      }
+      return undefined;
+    });
+    const preflightCalls = () =>
+      onCommand.mock.calls.filter(
+        ([command]) =>
+          (command as Record<string, unknown>).method ===
+          "path_preflight_check",
+      );
+    render(
+      <LanguageHarness initial="zh">
+        <ThreadWorkspace
+          thread={thread}
+          turns={[]}
+          queuedTurns={[]}
+          approvals={[]}
+          onComposerSubmit={vi.fn(async () => true)}
+          onCommand={onCommand}
+          onGetBlob={async () => new Blob()}
+          reviewOpen={false}
+          onToggleReview={() => undefined}
+          accessScope={scope}
+        />
+      </LanguageHarness>,
+    );
+
+    expect(
+      await screen.findByText(/凭据存储和私钥已被永久阻止/),
+    ).toBeInTheDocument();
+    await waitFor(() => expect(preflightCalls()).toHaveLength(1));
+
+    fireEvent.click(screen.getByRole("button", { name: "switch language" }));
+
+    expect(
+      await screen.findByText(
+        /Credential stores and private keys are permanently blocked/,
+      ),
+    ).toBeInTheDocument();
+    expect(
+      screen.queryByText(/凭据存储和私钥已被永久阻止/),
+    ).not.toBeInTheDocument();
+    await pause(300);
+    expect(preflightCalls()).toHaveLength(1);
+  });
+
+  it("re-translates a ThreadWorkspace preflight failure reason live", async () => {
+    const thread = { ...threadFixture, thread_id: "thread-i18n-failed" };
+    const scope = { ...scopeFixture(), thread_id: thread.thread_id };
+    writeThreadDraft(thread.thread_id, "open /Users/me/notes/spec.md");
+    const onCommand = vi.fn(async (command: Record<string, unknown>) => {
+      if (command.method === "path_preflight_check") {
+        throw new Error("offline");
+      }
+      return undefined;
+    });
+    render(
+      <LanguageHarness initial="en">
+        <ThreadWorkspace
+          thread={thread}
+          turns={[]}
+          queuedTurns={[]}
+          approvals={[]}
+          onComposerSubmit={vi.fn(async () => true)}
+          onCommand={onCommand}
+          onGetBlob={async () => new Blob()}
+          reviewOpen={false}
+          onToggleReview={() => undefined}
+          accessScope={scope}
+        />
+      </LanguageHarness>,
+    );
+
+    expect(
+      await screen.findByText(/Host preflight failed/),
+    ).toBeInTheDocument();
+
+    fireEvent.click(screen.getByRole("button", { name: "switch language" }));
+
+    expect(await screen.findByText(/主机预检失败/)).toBeInTheDocument();
+    expect(screen.queryByText(/Host preflight failed/)).not.toBeInTheDocument();
+  });
+
   it("re-translates modal local blocked and already reasons live", async () => {
     const modal = (
       <AuthorizedPathsModal
@@ -263,6 +354,45 @@ describe("live language switching for composer path hints", () => {
     expect(await screen.findByText("已在当前会话范围内。")).toBeInTheDocument();
   });
 
+  it("re-translates translatable host preflight reasons in the modal but keeps opaque reasons verbatim", async () => {
+    const preflight = vi.fn(
+      async (path: string): Promise<PathPreflightResult> => ({
+        requested_path: path,
+        canonical_path: null,
+        allowed: false,
+        is_directory: false,
+        rule: "blocked",
+        reason: "path does not exist",
+      }),
+    );
+    const modal = (
+      <AuthorizedPathsModal
+        open
+        onOpenChange={vi.fn()}
+        grants={[]}
+        sshAgentAccess={false}
+        workspaceRoot={null}
+        onPreflightPath={preflight}
+      />
+    );
+    const view = render(<FixedLanguage language="zh">{modal}</FixedLanguage>);
+    fireEvent.change(screen.getByRole("textbox", { name: "自定义路径" }), {
+      target: { value: "/Users/me/missing" },
+    });
+    expect(
+      await screen.findByText("被主机策略阻止：路径不存在", undefined, {
+        timeout: 2000,
+      }),
+    ).toBeInTheDocument();
+    view.rerender(<FixedLanguage language="en">{modal}</FixedLanguage>);
+    expect(
+      await screen.findByText("Blocked by host policy: path does not exist"),
+    ).toBeInTheDocument();
+    expect(
+      screen.queryByText("被主机策略阻止：路径不存在"),
+    ).not.toBeInTheDocument();
+  });
+
   it("keeps a host preflight success reason verbatim across language switches", async () => {
     const preflight = vi.fn(
       async (path: string): Promise<PathPreflightResult> => ({
@@ -303,6 +433,97 @@ describe("live language switching for composer path hints", () => {
     expect(
       await screen.findByText("被主机策略阻止：Blocked by host policy"),
     ).toBeInTheDocument();
+    await pause(300);
+    expect(preflight).toHaveBeenCalledTimes(1);
+  });
+
+  it("re-translates a modal preflight result carrying a local catalog reason live", async () => {
+    const preflight = vi.fn(
+      async (path: string): Promise<PathPreflightResult> => ({
+        requested_path: path,
+        canonical_path: path,
+        allowed: false,
+        is_directory: false,
+        rule: "blocked",
+        reason: "Host preflight failed",
+      }),
+    );
+    const modal = (
+      <AuthorizedPathsModal
+        open
+        onOpenChange={vi.fn()}
+        grants={[]}
+        sshAgentAccess={false}
+        workspaceRoot={null}
+        onPreflightPath={preflight}
+      />
+    );
+    const view = render(<FixedLanguage language="zh">{modal}</FixedLanguage>);
+    fireEvent.change(screen.getByRole("textbox", { name: "自定义路径" }), {
+      target: { value: "/Users/me/notes/spec.md" },
+    });
+
+    expect(
+      await screen.findByText("被主机策略阻止：主机预检失败", undefined, {
+        timeout: 2000,
+      }),
+    ).toBeInTheDocument();
+    expect(preflight).toHaveBeenCalledTimes(1);
+
+    view.rerender(<FixedLanguage language="en">{modal}</FixedLanguage>);
+    expect(
+      await screen.findByText("Blocked by host policy: Host preflight failed"),
+    ).toBeInTheDocument();
+    expect(
+      screen.queryByText("被主机策略阻止：主机预检失败"),
+    ).not.toBeInTheDocument();
+    await pause(300);
+    expect(preflight).toHaveBeenCalledTimes(1);
+  });
+
+  it("re-translates a modal preflight result carrying a local blocked reason live", async () => {
+    const preflight = vi.fn(
+      async (path: string): Promise<PathPreflightResult> => ({
+        requested_path: path,
+        canonical_path: path,
+        allowed: false,
+        is_directory: false,
+        rule: "blocked",
+        reason: "Credential stores and private keys are permanently blocked.",
+      }),
+    );
+    const modal = (
+      <AuthorizedPathsModal
+        open
+        onOpenChange={vi.fn()}
+        grants={[]}
+        sshAgentAccess={false}
+        workspaceRoot={null}
+        onPreflightPath={preflight}
+      />
+    );
+    const view = render(<FixedLanguage language="zh">{modal}</FixedLanguage>);
+    fireEvent.change(screen.getByRole("textbox", { name: "自定义路径" }), {
+      target: { value: "/Users/me/.ssh/id_ed25519" },
+    });
+
+    expect(
+      await screen.findByText(
+        "被主机策略阻止：凭据存储和私钥已被永久阻止。",
+        undefined,
+        { timeout: 2000 },
+      ),
+    ).toBeInTheDocument();
+
+    view.rerender(<FixedLanguage language="en">{modal}</FixedLanguage>);
+    expect(
+      await screen.findByText(
+        "Blocked by host policy: Credential stores and private keys are permanently blocked.",
+      ),
+    ).toBeInTheDocument();
+    expect(
+      screen.queryByText("被主机策略阻止：凭据存储和私钥已被永久阻止。"),
+    ).not.toBeInTheDocument();
     await pause(300);
     expect(preflight).toHaveBeenCalledTimes(1);
   });

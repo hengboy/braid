@@ -46,6 +46,7 @@ import {
 } from "lucide-react";
 import {
   type ReactNode,
+  useCallback,
   useEffect,
   useLayoutEffect,
   useRef,
@@ -298,8 +299,11 @@ export type ComposerProps = {
   ) => SetAccessScopeDefaultResult | Promise<SetAccessScopeDefaultResult>;
   /** Restores this session to the current host defaults. */
   onResetAccessScopeToDefaults?: () => void | Promise<unknown>;
-  /** Host-authoritative check of one pasted or typed path. */
-  onPreflightPath?: (path: string) => Promise<PathPreflightResult>;
+  /** Host-authoritative check of one pasted or typed path against the selected provider. */
+  onPreflightPath?: (
+    path: string,
+    provider?: string,
+  ) => Promise<PathPreflightResult>;
   /** Opens the host's native picker for a custom pre-authorized path. */
   onPickExternalPath?: (kind: "file" | "directory") => Promise<string | null>;
 };
@@ -740,9 +744,10 @@ export function Composer({
     setGrantsOpen(true);
   };
   const [detected, setDetected] = useState<DetectedPath[]>([]);
-  const [hostVerdicts, setHostVerdicts] = useState<
-    Record<string, Omit<DetectedPath, "raw">>
-  >({});
+  const [hostVerdicts, setHostVerdicts] = useState<{
+    provider: string;
+    verdicts: Record<string, Omit<DetectedPath, "raw">>;
+  } | null>(null);
   const [dismissedPaths, setDismissedPaths] = useState<ReadonlySet<string>>(
     () => new Set(),
   );
@@ -851,18 +856,56 @@ export function Composer({
     }
   }, [hideContextBar, hostsOpen, onCloseHosts]);
 
+  const capabilities = providerCapabilities(descriptor, providerId);
+  // The slash menu needs both a host that lists extensions and the provider
+  // capability bit, so an older peer never issues the request.
+  const extensionsSupported =
+    Boolean(onLoadAgentExtensions) &&
+    capabilities?.supports_agent_extensions === true;
+
+  const modalPreflightPath = useCallback(
+    (path: string): Promise<PathPreflightResult> =>
+      onPreflightPath
+        ? onPreflightPath.length === 1
+          ? onPreflightPath(path)
+          : onPreflightPath(path, providerId)
+        : Promise.reject(new Error("path preflight unavailable")),
+    [onPreflightPath, providerId],
+  );
+
   // Lexical path detection follows the draft text and the session grants, so a
   // newly granted directory immediately renders as "already in scope".
   useEffect(() => {
     const scopeGrants = accessScope?.grants ?? [];
     const workspaceRoot = accessScope?.workspace_root ?? null;
+    const knownPaths = [
+      ...scopeGrants.map((grant) => grant.canonical_path),
+      ...(workspaceRoot !== null ? [workspaceRoot] : []),
+    ];
+    let scanText = text;
+    if (extensionOpen && extensionsSupported) {
+      const trigger = matchSlashTrigger(text, caret);
+      if (trigger) {
+        // Mask the whole whitespace-delimited token: a caret inside `/tmp/foo`
+        // matches only `/tmp`, and leaving `/foo` behind would preflight a
+        // bogus root path. Later whitespace-separated paths stay untouched.
+        let end = trigger.start + 1 + trigger.query.length;
+        while (end < text.length && !/\s/u.test(text[end] ?? "")) {
+          end += 1;
+        }
+        scanText =
+          text.slice(0, trigger.start) +
+          " ".repeat(end - trigger.start) +
+          text.slice(end);
+      }
+    }
     setDetected(
-      detectAbsolutePaths(text).map((raw) => ({
+      detectAbsolutePaths(scanText, knownPaths).map((raw) => ({
         raw,
         ...localPathVerdict(raw, scopeGrants, workspaceRoot),
       })),
     );
-  }, [text, accessScope]);
+  }, [text, accessScope, caret, extensionOpen, extensionsSupported]);
 
   const removeConfirmedPath = (raw: string) => {
     setConfirmedPaths((current) => {
@@ -879,18 +922,38 @@ export function Composer({
   // flight the path stays pending and cannot be confirmed or submitted.
   useEffect(() => {
     if (!onPreflightPath) {
-      setHostVerdicts({});
+      setHostVerdicts(null);
       return;
     }
     if (detected.length === 0) {
-      setHostVerdicts({});
+      setHostVerdicts(null);
       return;
     }
     let cancelled = false;
+    // Callbacks declared with only the path parameter keep their original call
+    // shape; callbacks that accept the provider parameter receive the currently
+    // selected provider so a switched posture re-runs with the new profile.
+    const preflight = (raw: string) =>
+      onPreflightPath.length === 1
+        ? onPreflightPath(raw)
+        : onPreflightPath(raw, providerId);
+    // A verdict is stored with the provider that produced it, and a provider
+    // change starts a fresh map so the previous provider's answers can never
+    // surface for this one, even before the new answer arrives.
+    const writeVerdicts = (
+      update: (
+        current: Record<string, Omit<DetectedPath, "raw">>,
+      ) => Record<string, Omit<DetectedPath, "raw">>,
+    ) => {
+      setHostVerdicts((state) => ({
+        provider: providerId,
+        verdicts: update(state?.provider === providerId ? state.verdicts : {}),
+      }));
+    };
     const timer = window.setTimeout(() => {
       for (const item of detected) {
         const raw = item.raw;
-        void onPreflightPath(raw)
+        void preflight(raw)
           .then((result) => {
             if (cancelled) {
               return;
@@ -906,7 +969,7 @@ export function Composer({
                 return next;
               });
             }
-            setHostVerdicts((current) =>
+            writeVerdicts((current) =>
               current[raw]?.verdict === verdict.verdict &&
               current[raw]?.canonical === verdict.canonical &&
               current[raw]?.reason === verdict.reason
@@ -926,7 +989,18 @@ export function Composer({
               next.delete(raw);
               return next;
             });
-            setHostVerdicts((current) => ({
+            if (item.verdict === "already") {
+              writeVerdicts((current) => {
+                if (!(raw in current)) {
+                  return current;
+                }
+                const next = { ...current };
+                delete next[raw];
+                return next;
+              });
+              return;
+            }
+            writeVerdicts((current) => ({
               ...current,
               [raw]: {
                 canonical: item.canonical,
@@ -941,7 +1015,7 @@ export function Composer({
       cancelled = true;
       window.clearTimeout(timer);
     };
-  }, [detected, onPreflightPath]);
+  }, [detected, onPreflightPath, providerId]);
 
   // A confirmation or dismissal belongs to one raw token; when the detected
   // tokens change, keep only the ones still present in the draft.
@@ -974,6 +1048,11 @@ export function Composer({
   }, [detected]);
 
   const sessionGrants = accessScope?.grants ?? [];
+  const sessionWorkspaceRoot = accessScope?.workspace_root ?? null;
+  // Host verdicts belong to the provider that classified them; a switch ignores
+  // the previous provider's answers immediately until its own answer arrives.
+  const activeHostVerdicts =
+    hostVerdicts?.provider === providerId ? hostVerdicts.verdicts : {};
   const effectiveAccessScope: SessionAccessScope = accessScope ?? {
     thread_id: thread.thread_id,
     workspace_root: null,
@@ -983,10 +1062,35 @@ export function Composer({
     policy_epoch: 0,
     grants: [],
   };
-  const effectiveDetected = detected.map((item) => ({
-    ...item,
-    ...(hostVerdicts[item.raw] ?? {}),
-  }));
+  const effectiveDetected = detected.map((item) => {
+    const host = activeHostVerdicts[item.raw];
+    if (!host) {
+      return item;
+    }
+    if (host.verdict === "grantable" && item.verdict === "already") {
+      const canonical = host.canonical || item.canonical;
+      if (
+        localPathVerdict(canonical, sessionGrants, sessionWorkspaceRoot)
+          .verdict === "already"
+      ) {
+        return { ...item, canonical, verdict: "already", reason: item.reason };
+      }
+    }
+    if (
+      host.verdict === "blocked" &&
+      host.reason === "path does not exist" &&
+      item.verdict === "already"
+    ) {
+      const canonical = host.canonical || item.canonical;
+      if (
+        localPathVerdict(canonical, sessionGrants, sessionWorkspaceRoot)
+          .verdict === "already"
+      ) {
+        return { ...item, canonical, verdict: "already", reason: item.reason };
+      }
+    }
+    return { ...item, ...host };
+  });
   const visibleDetected = effectiveDetected.filter(
     (item) => !dismissedPaths.has(item.raw),
   );
@@ -1051,7 +1155,6 @@ export function Composer({
   const activeModel = agents
     .find((agent) => agent.id === providerId)
     ?.models.find((model) => model.id === modelId);
-  const capabilities = providerCapabilities(descriptor, providerId);
   const reasoningSupported = capabilities?.supports_reasoning_effort !== false;
   // A remembered effort stays visible even while the catalog cannot resolve the active
   // model, so a degraded provider list never hides the posture the draft will submit.
@@ -1086,11 +1189,6 @@ export function Composer({
     descriptor?.capabilities.supports_attachments !== false;
   const maxAttachmentBytes = descriptor?.capabilities.max_attachment_bytes;
   const canAttach = Boolean(onUploadAttachment) && attachmentsSupported;
-  // The slash menu needs both a host that lists extensions and the provider
-  // capability bit, so an older peer never issues the request.
-  const extensionsSupported =
-    Boolean(onLoadAgentExtensions) &&
-    capabilities?.supports_agent_extensions === true;
   const visibleExtensions = extensionEntries
     ? filterAgentExtensions(extensionEntries, extensionQuery)
     : [];
@@ -1532,7 +1630,7 @@ export function Composer({
     // the host, so typing a path alone can never grant access.
     const confirmedPathGrants = effectiveDetected
       .filter((item) => {
-        const host = hostVerdicts[item.raw];
+        const host = activeHostVerdicts[item.raw];
         return (
           confirmedPaths.has(item.raw) &&
           host !== undefined &&
@@ -1890,7 +1988,7 @@ export function Composer({
       {visibleDetected.length > 0 ? (
         <div className="mb-1.5 flex flex-wrap items-center gap-1.5">
           {visibleDetected.map((item) => {
-            const host = hostVerdicts[item.raw];
+            const host = activeHostVerdicts[item.raw];
             if (item.verdict === "blocked") {
               return (
                 <Badge
@@ -1968,6 +2066,7 @@ export function Composer({
                 tone="neutral"
                 className="gap-1.5 px-2.5 py-1"
               >
+                <span>{t("Unauthorized path")}</span>
                 <code className="font-mono">{shortenHome(item.canonical)}</code>
                 <button
                   type="button"
@@ -3221,7 +3320,7 @@ export function Composer({
         onRevokePathGrant={onRevokePathGrant}
         onSetCapability={onSetCapability}
         onSetSshAgentAccess={onSetSshAgentAccess}
-        onPreflightPath={onPreflightPath}
+        onPreflightPath={onPreflightPath ? modalPreflightPath : undefined}
         onPickExternalPath={onPickExternalPath}
       />
     </div>

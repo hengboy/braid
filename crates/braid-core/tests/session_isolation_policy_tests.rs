@@ -6,8 +6,9 @@ use std::time::Duration;
 use braid_core::config::{IsolationConfig, IsolationQuickPreset};
 use braid_core::error::CoreError;
 use braid_core::isolation::{
-    self, NewPathGrant, build_session_policy_with_home, normalize_capabilities,
-    preflight_host_with_home, preflight_with_home, project_attachments, quick_presets,
+    self, NewPathGrant, build_session_policy_with_home, effective_preflight_provider,
+    normalize_capabilities, preflight_for_provider_with_home, preflight_host_with_home,
+    preflight_with_home, project_attachments, quick_presets,
 };
 use braid_core::ports::ResolvedAttachment;
 use braid_core::storage::{Storage, StorageConfig};
@@ -201,6 +202,118 @@ fn preflight_classifies_already_covered_grantable_and_blocked() {
 }
 
 #[test]
+fn preflight_distinguishes_dangling_symlink_from_nonexistent_path() {
+    let temp = tempfile::tempdir().expect("tempdir");
+    let home = temp.path().join("home");
+    let workspace = temp.path().join("worktree");
+    let runtime = temp.path().join("runtime");
+    std::fs::create_dir_all(&workspace).unwrap();
+    std::fs::create_dir_all(home.join(".ssh")).unwrap();
+    std::fs::write(home.join(".ssh").join("id_ed25519"), "secret").unwrap();
+
+    let config = IsolationConfig::default();
+    let scope = empty_scope(&workspace);
+
+    #[cfg(unix)]
+    {
+        let dangling = workspace.join("dangling");
+        std::os::unix::fs::symlink(home.join(".ssh/new_key"), &dangling).unwrap();
+        let result = preflight_with_home(
+            &dangling.to_string_lossy(),
+            &workspace,
+            &scope,
+            &config,
+            &runtime,
+            Some(&home),
+        );
+        assert_eq!(result.rule, "blocked");
+        assert!(!result.allowed);
+        assert_eq!(result.canonical_path, None);
+        assert_eq!(result.reason.as_deref(), Some("path cannot be resolved"));
+    }
+
+    let missing = temp.path().join("missing/new.txt");
+    assert!(!missing.exists());
+    let expected_canonical = std::fs::canonicalize(temp.path())
+        .unwrap()
+        .join("missing/new.txt");
+    let result = preflight_with_home(
+        &missing.to_string_lossy(),
+        &workspace,
+        &scope,
+        &config,
+        &runtime,
+        Some(&home),
+    );
+    assert_eq!(result.rule, "blocked");
+    assert!(!result.allowed);
+    assert_eq!(
+        result.canonical_path.as_deref(),
+        Some(expected_canonical.to_string_lossy().as_ref())
+    );
+    assert_eq!(result.reason.as_deref(), Some("path does not exist"));
+
+    let host_missing =
+        preflight_host_with_home(&missing.to_string_lossy(), &config, &runtime, &home);
+    assert_eq!(host_missing.rule, "blocked");
+    assert!(!host_missing.allowed);
+    assert_eq!(
+        host_missing.canonical_path.as_deref(),
+        Some(expected_canonical.to_string_lossy().as_ref())
+    );
+    assert_eq!(host_missing.reason.as_deref(), Some("path does not exist"));
+}
+
+#[cfg(unix)]
+#[test]
+fn preflight_preserves_escaping_canonical_for_missing_leaf_under_symlinked_directory() {
+    let temp = tempfile::tempdir().expect("tempdir");
+    let home = temp.path().join("home");
+    let workspace = temp.path().join("worktree");
+    let external = temp.path().join("external");
+    let runtime = temp.path().join("runtime");
+    std::fs::create_dir_all(&home).unwrap();
+    std::fs::create_dir_all(&workspace).unwrap();
+    std::fs::create_dir_all(&external).unwrap();
+
+    let config = IsolationConfig::default();
+    let scope = empty_scope(&workspace);
+
+    std::os::unix::fs::symlink(&external, workspace.join("link")).unwrap();
+    let escaped = workspace.join("link/new.txt");
+    assert!(!escaped.exists());
+    let result = preflight_with_home(
+        &escaped.to_string_lossy(),
+        &workspace,
+        &scope,
+        &config,
+        &runtime,
+        Some(&home),
+    );
+    let expected = std::fs::canonicalize(&external).unwrap().join("new.txt");
+    assert_eq!(result.rule, "blocked");
+    assert!(!result.allowed);
+    assert_eq!(result.reason.as_deref(), Some("path does not exist"));
+    assert_eq!(
+        result.canonical_path.as_deref(),
+        Some(expected.to_string_lossy().as_ref())
+    );
+    assert!(!expected.starts_with(std::fs::canonicalize(&workspace).unwrap()));
+
+    let inside = workspace.join("src/new.txt");
+    let covered = preflight_with_home(
+        &inside.to_string_lossy(),
+        &workspace,
+        &scope,
+        &config,
+        &runtime,
+        Some(&home),
+    );
+    assert_eq!(covered.rule, "already_covered");
+    assert!(covered.allowed);
+}
+
+#[test]
 fn host_preflight_without_thread_classifies_grantable_and_blocked() {
     let temp = tempfile::tempdir().expect("tempdir");
     let home = temp.path().join("home");
@@ -272,6 +385,162 @@ fn host_preflight_without_thread_classifies_grantable_and_blocked() {
             .reason
             .as_deref()
             .is_some_and(|reason| reason.contains("absolute"))
+    );
+}
+
+#[test]
+fn preflight_for_provider_uses_own_runtime_profile_and_denies_other_providers() {
+    let temp = tempfile::tempdir().expect("tempdir");
+    let home = temp.path().join("home");
+    let workspace = temp.path().join("worktree");
+    let runtime = temp.path().join("runtime");
+    std::fs::create_dir_all(home.join(".codex")).unwrap();
+    std::fs::create_dir_all(&workspace).unwrap();
+    let codex_file = home.join(".codex").join("config.toml");
+    std::fs::write(&codex_file, "model = \"x\"").unwrap();
+
+    let config = IsolationConfig::default();
+    let scope = empty_scope(&workspace);
+    let path = codex_file.to_string_lossy();
+
+    let own = preflight_for_provider_with_home(
+        &path,
+        &workspace,
+        &scope,
+        &config,
+        &runtime,
+        "codex",
+        Some(&home),
+    );
+    assert_eq!(own.rule, "already_covered");
+    assert!(own.allowed);
+    assert_eq!(own.reason, None);
+
+    let other = preflight_for_provider_with_home(
+        &path,
+        &workspace,
+        &scope,
+        &config,
+        &runtime,
+        "claude",
+        Some(&home),
+    );
+    assert_eq!(other.rule, "blocked");
+    assert!(!other.allowed);
+    assert!(
+        other
+            .reason
+            .as_deref()
+            .is_some_and(|reason| reason.contains("another provider's configuration"))
+    );
+
+    let unknown = preflight_with_home(&path, &workspace, &scope, &config, &runtime, Some(&home));
+    assert_eq!(unknown.rule, "blocked");
+    assert!(!unknown.allowed);
+    assert!(
+        unknown
+            .reason
+            .as_deref()
+            .is_some_and(|reason| reason.contains("another provider's configuration"))
+    );
+}
+
+#[test]
+fn effective_preflight_provider_prefers_requested_and_falls_back() {
+    assert_eq!(
+        effective_preflight_provider("codex", Some("claude")),
+        "claude"
+    );
+    assert_eq!(
+        effective_preflight_provider("codex", Some("  claude  ")),
+        "claude"
+    );
+    assert_eq!(effective_preflight_provider("codex", None), "codex");
+    assert_eq!(effective_preflight_provider("codex", Some("")), "codex");
+    assert_eq!(effective_preflight_provider("codex", Some("   ")), "codex");
+}
+
+#[test]
+fn effective_preflight_provider_classifies_switched_provider_home_config() {
+    let temp = tempfile::tempdir().expect("tempdir");
+    let home = temp.path().join("home");
+    let workspace = temp.path().join("worktree");
+    let runtime = temp.path().join("runtime");
+    std::fs::create_dir_all(home.join(".codex")).unwrap();
+    std::fs::create_dir_all(home.join(".claude")).unwrap();
+    std::fs::create_dir_all(&workspace).unwrap();
+    let codex_config = home.join(".codex").join("config.toml");
+    let claude_settings = home.join(".claude").join("settings.json");
+    std::fs::write(&codex_config, "model = \"x\"").unwrap();
+    std::fs::write(&claude_settings, "{}").unwrap();
+
+    let config = IsolationConfig::default();
+    let scope = empty_scope(&workspace);
+    let codex_config = codex_config.to_string_lossy();
+    let claude_settings = claude_settings.to_string_lossy();
+
+    // Persisted provider is codex, but the composer switched to claude.
+    let switched = effective_preflight_provider("codex", Some("claude"));
+    assert_eq!(switched, "claude");
+    let own = preflight_for_provider_with_home(
+        &claude_settings,
+        &workspace,
+        &scope,
+        &config,
+        &runtime,
+        switched,
+        Some(&home),
+    );
+    assert_eq!(own.rule, "already_covered");
+    assert!(own.allowed);
+    let other = preflight_for_provider_with_home(
+        &codex_config,
+        &workspace,
+        &scope,
+        &config,
+        &runtime,
+        switched,
+        Some(&home),
+    );
+    assert_eq!(other.rule, "blocked");
+    assert!(!other.allowed);
+    assert!(
+        other
+            .reason
+            .as_deref()
+            .is_some_and(|reason| reason.contains("another provider's configuration"))
+    );
+
+    // Without a requested provider the persisted codex profile still applies.
+    let fallback = effective_preflight_provider("codex", None);
+    assert_eq!(fallback, "codex");
+    let own_codex = preflight_for_provider_with_home(
+        &codex_config,
+        &workspace,
+        &scope,
+        &config,
+        &runtime,
+        fallback,
+        Some(&home),
+    );
+    assert_eq!(own_codex.rule, "already_covered");
+    assert!(own_codex.allowed);
+    let other_claude = preflight_for_provider_with_home(
+        &claude_settings,
+        &workspace,
+        &scope,
+        &config,
+        &runtime,
+        fallback,
+        Some(&home),
+    );
+    assert_eq!(other_claude.rule, "blocked");
+    assert!(!other_claude.allowed);
+    assert!(
+        other_claude
+            .reason
+            .as_deref()
+            .is_some_and(|reason| reason.contains("another provider's configuration"))
     );
 }
 
