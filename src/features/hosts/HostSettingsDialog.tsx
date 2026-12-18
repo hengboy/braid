@@ -6,10 +6,13 @@ import type {
 } from "@braid/client-runtime";
 import type {
   AuthTokenInfo,
+  HostAccessScopeDefaults,
   HostDescriptor,
+  PathPreflightResult,
   Project,
   ProviderSummary,
   ProviderUpdateCheck,
+  QuickPresetDir,
   UpdateJob,
 } from "@braid/protocol-ts";
 import {
@@ -24,6 +27,7 @@ import {
   Package,
   Palette,
   Server,
+  Shield,
   SlidersHorizontal,
   Snowflake,
   Sun,
@@ -44,6 +48,11 @@ import { useT } from "@/lib/i18n";
 import type { ThemePreference } from "@/lib/theme";
 import { cn } from "@/lib/utils";
 import { AboutSettingsPanel } from "./AboutSettings";
+import {
+  AccessScopeSettings,
+  type HostAccessDefaultsUpdateInput,
+  type HostAccessDefaultsUpdateResult,
+} from "./AccessScopeSettings";
 import { ComposerSettingsPanel } from "./ComposerSettings";
 import type { HostSwitcherHost } from "./HostSwitcher";
 import { HostsSettingsPanel } from "./HostsSettings";
@@ -55,6 +64,7 @@ import type { DesktopUpdateController } from "./useDesktopUpdate";
 export type SettingsCategory =
   | "appearance"
   | "composer"
+  | "access"
   | "shortcuts"
   | "notifications"
   | "projects"
@@ -130,6 +140,14 @@ export type HostSettingsDialogProps = {
   onComposerDefaultsChange?: (defaults: ComposerDefaultPreferences) => void;
   favoriteModels?: FavoriteModelPreference[];
   onToggleFavoriteModel?: (providerId: string, modelId: string) => void;
+  /** Host defaults new sessions inherit; absent renders empty defaults. */
+  hostAccessDefaults?: HostAccessScopeDefaults;
+  onUpdateHostAccessDefaults?: (
+    input: HostAccessDefaultsUpdateInput,
+  ) => Promise<HostAccessDefaultsUpdateResult>;
+  onPreflightPath?: (path: string) => Promise<PathPreflightResult>;
+  quickPresets?: QuickPresetDir[];
+  onPickExternalPath?: (kind: "file" | "directory") => Promise<string | null>;
   hosts?: HostSwitcherHost[];
   activeHostId?: string;
   onAddHost?: () => void;
@@ -158,6 +176,12 @@ const SETTINGS_CATEGORIES: readonly SettingsCategoryDefinition[] = [
     label: "Composer",
     description: "Defaults for new drafts and favorite models.",
     icon: SlidersHorizontal,
+  },
+  {
+    id: "access",
+    label: "Access Scope",
+    description: "Defaults for new sessions on this host.",
+    icon: Shield,
   },
   {
     id: "shortcuts",
@@ -318,6 +342,11 @@ export function HostSettingsDialog({
   onComposerDefaultsChange,
   favoriteModels,
   onToggleFavoriteModel,
+  hostAccessDefaults,
+  onUpdateHostAccessDefaults,
+  onPreflightPath,
+  quickPresets,
+  onPickExternalPath,
   hosts,
   activeHostId,
   onAddHost,
@@ -738,6 +767,16 @@ export function HostSettingsDialog({
             onComposerDefaultsChange={onComposerDefaultsChange}
             favoriteModels={favoriteModels}
             onToggleFavoriteModel={onToggleFavoriteModel}
+          />
+        );
+      case "access":
+        return (
+          <AccessScopeSettings
+            defaults={hostAccessDefaults}
+            onUpdate={onUpdateHostAccessDefaults}
+            onPreflightPath={onPreflightPath}
+            quickPresets={quickPresets}
+            onPickExternalPath={onPickExternalPath}
           />
         );
       case "shortcuts":

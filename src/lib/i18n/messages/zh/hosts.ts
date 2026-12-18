@@ -17,6 +17,7 @@ export const zhHosts: Record<string, string> = {
     "添加远程主机，从此桌面应用访问另一个 Braid 工作区。",
   "Agent providers installed on this host.": "此主机上安装的代理服务商。",
   "Alert sound": "提示音",
+  "All changes saved": "所有更改已保存",
   "All available models are already in your favorites.":
     "所有可用模型都已在收藏中。",
   "Allow file edits without asking.": "允许直接编辑文件，无需询问。",
@@ -80,9 +81,16 @@ export const zhHosts: Record<string, string> = {
   Dark: "深色",
   "Default permission mode": "默认权限模式",
   "Default {shortcut}.": "默认 {shortcut}。",
+  "Defaults always use strict workspace isolation. The escape hatch lives only in the new-session popover's ⋯ menu and is never saved in defaults.":
+    "默认值始终使用严格的工作区隔离。该逃生通道仅存在于新会话弹窗的 ⋯ 菜单中，绝不会保存到默认值。",
   "Defaults applied when a thread starts in each project.":
     "每个项目中会话启动时的默认值。",
+  "Defaults are managed by host policy and read-only":
+    "默认值由主机策略管理，处于只读状态",
   "Defaults for new drafts and favorite models.": "新草稿默认值和收藏模型。",
+  "Defaults for new sessions on this host.": "此主机上新会话的默认访问范围。",
+  "Defaults were updated in another session (revision {revision})":
+    "默认值已在另一个会话中更新（修订 {revision}）",
   "Desktop app only. Native banners and sounds observe the local embedded host. Remote hosts rely on host-level hooks.":
     "仅桌面应用可用。原生横幅和声音仅针对本地内嵌主机。远程主机依赖主机级钩子。",
   "Desktop banners and sounds for the local host.":
@@ -101,6 +109,8 @@ export const zhHosts: Record<string, string> = {
   "Disabled. Enable this host to use it again.":
     "已禁用。启用此主机后才能再次使用。",
   "Dismiss provider update": "关闭服务商更新提示",
+  Dismiss: "忽略",
+  Discard: "放弃更改",
   "Display name": "显示名称",
   Done: "完成",
   Downloaded: "已下载",
@@ -151,6 +161,7 @@ export const zhHosts: Record<string, string> = {
   "Loading devices…": "正在加载设备…",
   Local: "本地",
   "Local workbench bridge": "本地工作台桥接",
+  "Managed by host policy · Read-only": "由主机策略管理 · 只读",
   "Menu-bar approval popover; no banner on the desktop.":
     "菜单栏审批弹窗；桌面不显示横幅。",
   Model: "模型",
@@ -159,6 +170,10 @@ export const zhHosts: Record<string, string> = {
   "New draft defaults": "新草稿默认值",
   "New drafts start in this mode. You can change it per thread before sending.":
     "新草稿会以此模式启动。发送前可在每个会话中更改。",
+  "New session defaults": "新会话默认值",
+  "New session workspace": "新会话工作区",
+  "New sessions on this host inherit these paths and capabilities automatically. Existing sessions keep the scope they were created with.":
+    "此主机上的新会话会自动继承这些路径和能力。现有会话保持创建时的访问范围。",
   "New thread": "新会话",
   "No favorite models yet. Pick one below to pin it in the composer model picker.":
     "还没有收藏模型。从下方选择一个，固定到编辑器的模型选择器中。",
@@ -180,6 +195,7 @@ export const zhHosts: Record<string, string> = {
   "Open project {name}": "打开项目 {name}",
   "Open settings": "打开设置",
   "Open thread {name}": "打开会话 {name}",
+  "Overwrite and save": "覆盖并保存",
   "Opens a conversation in the selected project, or in No Project when the host lists none.":
     "在选中的项目中打开会话；主机未列出项目时则在“无项目”中打开。",
   Pair: "配对",
@@ -227,6 +243,7 @@ export const zhHosts: Record<string, string> = {
   "Remove remote host": "移除远程主机",
   "Remove {name} from favorites": "从收藏中移除 {name}",
   "Remove {name}?": "移除 {name}？",
+  "Refresh latest (discard draft)": "刷新最新值（放弃草稿）",
   Reconnecting: "重新连接中",
   "Reset new thread shortcut": "重置新会话快捷键",
   "Reset to default": "重置为默认",
@@ -240,10 +257,18 @@ export const zhHosts: Record<string, string> = {
   Revoked: "已撤销",
   "Revoked devices": "已撤销设备",
   "Revoked {date}": "已于 {date} 撤销",
+  Retry: "重试",
+  "Retry save": "重试保存",
   Running: "运行中",
   Save: "保存",
+  "Save as default": "保存为默认值",
+  "Save failed": "保存失败",
+  "Save failed, changes not applied": "保存失败，更改未应用",
+  Saved: "已保存",
   "Saved to Downloads. No credentials are included.":
     "已保存到下载文件夹。不包含任何凭据。",
+  Saving: "保存中",
+  "Saving…": "保存中…",
   "Search commands": "搜索命令",
   "Search threads": "搜索会话",
   "Seasonal Effects": "季节性效果",
@@ -258,6 +283,9 @@ export const zhHosts: Record<string, string> = {
   "Show desktop notifications": "显示桌面通知",
   "Show gentle snowfall, a snow cap and corner frost in the composer.":
     "在编辑器中显示轻柔雪花、积雪边缘和角落霜花。",
+  "Single-session edits are still available from the composer's Access Scope popover.":
+    "仍可在编辑器的访问范围弹窗中按会话单独修改。",
+  "Single-session only": "仅限单次会话",
   "Shown first in the composer model picker on this host.":
     "在此主机的编辑器模型选择器中优先显示。",
   "Shows the error code as the banner detail.": "在横幅详情中显示错误码。",
@@ -307,6 +335,7 @@ export const zhHosts: Record<string, string> = {
   Unavailable: "不可用",
   Unknown: "未知",
   Unsupported: "不支持",
+  "Unsaved changes": "有未保存的更改",
   "Up to date": "已是最新",
   "Update available": "有可用更新",
   "Update output": "更新输出",
@@ -318,6 +347,8 @@ export const zhHosts: Record<string, string> = {
   "Version, desktop updates and a redacted support bundle.":
     "版本、桌面更新与已脱敏的支持包。",
   "When Braid notifies you": "Braid 通知时机",
+  "Workspace isolation escape hatch (single session)":
+    "工作区隔离开关（仅单次会话）",
   "http://127.0.0.1:9101": "http://127.0.0.1:9101",
   local: "本地",
   "local embedded": "本地内嵌",

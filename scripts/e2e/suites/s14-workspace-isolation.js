@@ -476,6 +476,18 @@ export default defineSuite({
           name: "Access Scope",
           exact: true,
         });
+        const popover = page.locator(
+          '[data-testid="composer-access-scope-popover"]',
+        );
+        const showDraftPopover = async () => {
+          if ((await grantButton.getAttribute("aria-expanded")) !== "true") {
+            await grantButton.click();
+          }
+          await popover.waitFor({
+            state: "visible",
+            timeout: DEFAULT_TIMEOUT,
+          });
+        };
 
         await ctx.step(
           "S14-C02-S01",
@@ -521,14 +533,7 @@ export default defineSuite({
               ((await grantButton.textContent()) ?? "").trim() === "",
               `A draft with no grants must not render a numeric count, saw ${JSON.stringify((await grantButton.textContent()) ?? "")}.`,
             );
-            await grantButton.hover();
-            const popover = page.locator(
-              '[data-testid="composer-access-scope-popover"]',
-            );
-            await popover.waitFor({
-              state: "visible",
-              timeout: DEFAULT_TIMEOUT,
-            });
+            await showDraftPopover();
             const popoverText = (await popover.textContent()) ?? "";
             for (const expected of [
               "Access Scope",
@@ -536,8 +541,6 @@ export default defineSuite({
               "RW · inherent",
               "Authorized Paths (0)",
               "Restricted to this session workspace only.",
-              "SSH Agent Access",
-              "Private keys stay blocked",
             ]) {
               check(
                 popoverText.includes(expected),
@@ -545,9 +548,28 @@ export default defineSuite({
               );
             }
             check(
+              (await popover
+                .getByRole("button", { name: "More actions", exact: true })
+                .count()) === 0,
+              "A draft without a thread id must not show the overflow menu.",
+            );
+            check(
               !popoverText.includes("Disable isolation"),
               "A draft without a thread id must not show the escape hatch.",
             );
+            await popover
+              .getByRole("tab", { name: /Session Capabilities/ })
+              .click();
+            const capabilityText = (await popover.textContent()) ?? "";
+            for (const expected of [
+              "SSH Agent Access",
+              "Private keys stay blocked",
+            ]) {
+              check(
+                capabilityText.includes(expected),
+                `The draft Session Capabilities tab must show ${JSON.stringify(expected)}.`,
+              );
+            }
             await popover
               .getByRole("button", { name: "Manage", exact: true })
               .click();
@@ -693,14 +715,7 @@ export default defineSuite({
               ((await grantButton.textContent()) ?? "").trim() === "3",
               `The composer button must show the grant count 3, saw ${JSON.stringify((await grantButton.textContent()) ?? "")}.`,
             );
-            await grantButton.hover();
-            const popover = page.locator(
-              '[data-testid="composer-access-scope-popover"]',
-            );
-            await popover.waitFor({
-              state: "visible",
-              timeout: DEFAULT_TIMEOUT,
-            });
+            await showDraftPopover();
             const revokeButtons = popover.locator(
               'button[aria-label^="Revoke "]',
             );
@@ -716,7 +731,7 @@ export default defineSuite({
             while ((await revokeButtons.count()) > 0 && guard < 10) {
               guard += 1;
               const before = await revokeButtons.count();
-              await grantButton.hover();
+              await showDraftPopover();
               const target = revokeButtons.first();
               await target.waitFor({
                 state: "visible",
@@ -750,11 +765,7 @@ export default defineSuite({
               ((await grantButton.textContent()) ?? "").trim() === "",
               "The revoke-to-zero draft must not show a numeric count.",
             );
-            await grantButton.hover();
-            await popover.waitFor({
-              state: "visible",
-              timeout: DEFAULT_TIMEOUT,
-            });
+            await showDraftPopover();
             await waitUntil(
               async () =>
                 ((await popover.textContent()) ?? "").includes(
@@ -771,14 +782,7 @@ export default defineSuite({
           "S14-C02-S04",
           "Re-adding the preset with SSH persists both on the created thread",
           async ({ check }) => {
-            await grantButton.hover();
-            const popover = page.locator(
-              '[data-testid="composer-access-scope-popover"]',
-            );
-            await popover.waitFor({
-              state: "visible",
-              timeout: DEFAULT_TIMEOUT,
-            });
+            await showDraftPopover();
             await popover
               .getByRole("button", { name: "Manage", exact: true })
               .click();
@@ -898,7 +902,9 @@ export default defineSuite({
           '[data-testid="composer-access-scope-popover"]',
         );
         const showPopover = async () => {
-          await trigger.hover();
+          if ((await trigger.getAttribute("aria-expanded")) !== "true") {
+            await trigger.click();
+          }
           await popover.waitFor({
             state: "visible",
             timeout: DEFAULT_TIMEOUT,
@@ -967,7 +973,7 @@ export default defineSuite({
             await showPopover();
             check(
               await popover.isVisible(),
-              "Hovering the Access Scope trigger must reveal the popover.",
+              "Clicking the Access Scope trigger must reveal the popover.",
             );
             const popoverText = (await popover.textContent()) ?? "";
             for (const expected of [
@@ -977,8 +983,6 @@ export default defineSuite({
               "Other sessions, $HOME and ~/.braid core state are blocked.",
               "Authorized Paths (0)",
               "Restricted to this session workspace only.",
-              "SSH Agent Access",
-              "Private keys stay blocked",
             ]) {
               check(
                 popoverText.includes(expected),
@@ -997,14 +1001,37 @@ export default defineSuite({
                 .isVisible(),
               "The Access Scope popover must offer + Add paths.",
             );
+            await popover
+              .getByRole("tab", { name: /Session Capabilities/ })
+              .click();
+            const capabilityText = (await popover.textContent()) ?? "";
+            for (const expected of [
+              "SSH Agent Access",
+              "Private keys stay blocked",
+            ]) {
+              check(
+                capabilityText.includes(expected),
+                `The session Session Capabilities tab must show ${JSON.stringify(expected)}.`,
+              );
+            }
+            const moreActions = popover.getByRole("button", {
+              name: "More actions",
+              exact: true,
+            });
+            check(
+              await moreActions.isVisible(),
+              "A persistent session must offer the overflow menu.",
+            );
+            await moreActions.click();
             check(
               await popover
                 .getByRole("button", {
                   name: /Disable isolation \(escape hatch\)/,
                 })
                 .isVisible(),
-              "A persistent session must show the escape hatch in the popover.",
+              "A persistent session must show the escape hatch in the overflow menu.",
             );
+            await moreActions.click();
             check(
               ((await accessScopeButton.textContent()) ?? "").trim() === "",
               "The persistent-thread trigger must not show a numeric grant count at zero grants.",
@@ -1150,6 +1177,9 @@ export default defineSuite({
           "The popover SSH switch toggles agent access and the two-step escape hatch shows the disabled banner and restores strict isolation",
           async ({ check }) => {
             await showPopover();
+            await popover
+              .getByRole("tab", { name: /Session Capabilities/ })
+              .click();
             const sshSwitch = popover.getByRole("switch", {
               name: "SSH Agent Access",
               exact: true,
@@ -1196,6 +1226,11 @@ export default defineSuite({
             );
 
             await showPopover();
+            const moreActions = popover.getByRole("button", {
+              name: "More actions",
+              exact: true,
+            });
+            await moreActions.click();
             const escapeButton = popover.getByRole("button", {
               name: /Disable isolation \(escape hatch\)/,
             });
@@ -1291,6 +1326,7 @@ export default defineSuite({
               "the Access Scope popover Unrestricted badge",
               DEFAULT_TIMEOUT,
             );
+            await moreActions.click();
             await popover
               .getByRole("button", { name: /Restore workspace isolation/ })
               .click();
@@ -1311,6 +1347,7 @@ export default defineSuite({
               DEFAULT_TIMEOUT,
             );
             await showPopover();
+            await moreActions.click();
             await popover
               .getByRole("button", {
                 name: /Disable isolation \(escape hatch\)/,

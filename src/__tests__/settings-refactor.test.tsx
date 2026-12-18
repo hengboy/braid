@@ -76,6 +76,7 @@ vi.mock("@/platform", () => ({
 const CATEGORY_LABELS = [
   "Appearance",
   "Composer",
+  "Access Scope",
   "Shortcuts",
   "Notifications",
   "Projects",

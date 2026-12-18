@@ -184,7 +184,7 @@ describe("authorized paths", () => {
     ).toBe("blocked");
   });
 
-  it("renders the access scope card with grant toggles, capability switches and escape hatch", async () => {
+  it("renders the compact access scope tabs, path rows, capability rows and escape hatch menu", async () => {
     const user = userEvent.setup();
     const onOpenAuthorizedPaths = vi.fn();
     const onUpdatePathGrantMode = vi.fn();
@@ -204,6 +204,9 @@ describe("authorized paths", () => {
       />,
     );
     expect(screen.getByText("Access Scope")).toBeInTheDocument();
+    expect(screen.getByTestId("access-scope-source-status")).toHaveTextContent(
+      "This session only",
+    );
     expect(screen.getByText("Current session workspace")).toBeInTheDocument();
     expect(screen.getByText("RW · inherent")).toBeInTheDocument();
     expect(
@@ -212,20 +215,34 @@ describe("authorized paths", () => {
       ),
     ).toBeInTheDocument();
     expect(screen.getByText("Authorized Paths (2)")).toBeInTheDocument();
-    expect(screen.getByText("SSH Agent Access")).toBeInTheDocument();
-    expect(screen.getByText("Private keys stay blocked")).toBeInTheDocument();
-    for (const label of [
-      "Terminal Access",
-      "Docker Access",
-      "Browser Access",
-      "Git & GitHub CLI",
-      "Development Caches",
-    ]) {
-      expect(screen.getByText(label)).toBeInTheDocument();
-    }
+    expect(screen.getByText("Session Capabilities (0/6)")).toBeInTheDocument();
+    expect(
+      screen.getByRole("tab", { name: "Authorized Paths (2)" }),
+    ).toHaveAttribute("aria-selected", "true");
+    expect(
+      screen.getByRole("tab", { name: "Session Capabilities (0/6)" }),
+    ).toHaveAttribute("aria-selected", "false");
+    expect(screen.getByTestId("access-scope-tab-body").className).toContain(
+      "h-40",
+    );
+    expect(screen.getByTestId("access-scope-tab-body").className).toContain(
+      "overflow-y-auto",
+    );
+    expect(screen.queryByText("SSH Agent Access")).not.toBeInTheDocument();
 
-    await user.click(screen.getByRole("button", { name: "Manage" }));
-    expect(onOpenAuthorizedPaths).toHaveBeenCalled();
+    const rows = screen.getAllByTestId("access-scope-path-row");
+    expect(rows).toHaveLength(2);
+    const pathText = within(rows[0]).getByTitle("/Users/me/projects/backend");
+    expect(pathText).toHaveAttribute("dir", "rtl");
+    expect(pathText.style.direction).toBe("rtl");
+    expect(pathText.style.textAlign).toBe("left");
+    expect(pathText).toHaveTextContent("~/projects/backend");
+    expect(
+      within(rows[0]).getByText("Directory · pre grant panel"),
+    ).toBeInTheDocument();
+    expect(
+      within(rows[1]).getByText("Directory · user template"),
+    ).toBeInTheDocument();
 
     await user.click(
       screen.getByRole("button", {
@@ -241,12 +258,53 @@ describe("authorized paths", () => {
     );
     expect(onRevokePathGrant).toHaveBeenCalledWith("grant-2");
 
+    await user.click(screen.getByRole("button", { name: "Manage" }));
+    expect(onOpenAuthorizedPaths).toHaveBeenCalled();
+
+    await user.click(
+      screen.getByRole("tab", { name: "Session Capabilities (0/6)" }),
+    );
+    expect(screen.getByText("SSH Agent Access")).toBeInTheDocument();
+    expect(screen.getByText("Private keys stay blocked")).toBeInTheDocument();
+    for (const label of [
+      "Terminal Access",
+      "Docker Access",
+      "Browser Access",
+      "Git & GitHub CLI",
+      "Development Caches",
+    ]) {
+      expect(screen.getByText(label)).toBeInTheDocument();
+    }
+    expect(screen.getAllByTestId(/^access-scope-capability-/)).toHaveLength(6);
+    const sshDescription = within(
+      screen.getByTestId("access-scope-capability-ssh_agent"),
+    ).getByTitle("Off: ~/.ssh/config and ssh-agent are unavailable.");
+    expect(sshDescription).toBeInTheDocument();
+    for (const id of [
+      "ssh_agent",
+      "terminal",
+      "docker",
+      "browser",
+      "git",
+      "dev_caches",
+    ]) {
+      expect(
+        within(screen.getByTestId(`access-scope-capability-${id}`)).getByRole(
+          "switch",
+        ),
+      ).toBeInTheDocument();
+    }
+
     await user.click(screen.getByRole("switch", { name: "SSH Agent Access" }));
     expect(onSetSshAgentAccess).toHaveBeenCalledWith(true);
 
     await user.click(screen.getByRole("switch", { name: "Docker Access" }));
     expect(onSetCapability).toHaveBeenCalledWith("docker", true);
 
+    expect(
+      screen.queryByRole("button", { name: /Disable isolation/i }),
+    ).not.toBeInTheDocument();
+    await user.click(screen.getByRole("button", { name: "More actions" }));
     const escapeButton = screen.getByRole("button", {
       name: /Disable isolation/i,
     });
@@ -288,13 +346,14 @@ describe("authorized paths", () => {
         "Full host filesystem access, including $HOME and other sessions.",
       ),
     ).toBeInTheDocument();
+    await user.click(screen.getByRole("button", { name: "More actions" }));
     await user.click(
       screen.getByRole("button", { name: /Restore workspace isolation/i }),
     );
     expect(onSetIsolationMode).toHaveBeenCalledWith("strict");
   });
 
-  it("renders the empty authorized paths state and hides the escape hatch without a handler", async () => {
+  it("renders the empty authorized paths state and hides the escape hatch menu without a handler", async () => {
     const user = userEvent.setup();
     const onOpenAuthorizedPaths = vi.fn();
     render(
@@ -309,6 +368,9 @@ describe("authorized paths", () => {
     ).toBeInTheDocument();
     await user.click(screen.getByRole("button", { name: "+ Add paths" }));
     expect(onOpenAuthorizedPaths).toHaveBeenCalled();
+    expect(
+      screen.queryByRole("button", { name: "More actions" }),
+    ).not.toBeInTheDocument();
     expect(
       screen.queryByRole("button", { name: /Disable isolation/i }),
     ).not.toBeInTheDocument();
@@ -404,7 +466,7 @@ describe("authorized paths", () => {
     expect(onRespond).toHaveBeenCalledWith("approved");
   });
 
-  it("composer shows grant state, opens the modal and sends only confirmed grants", async () => {
+  it("composer opens the click-toggled popover, switches tabs and sends only confirmed grants", async () => {
     const user = userEvent.setup();
     const onSubmit = vi.fn();
     const onAddPathGrant = vi.fn();
@@ -460,9 +522,19 @@ describe("authorized paths", () => {
     );
     const grantButton = screen.getByRole("button", { name: "Access Scope" });
     expect(grantButton).toHaveTextContent("2");
+    expect(grantButton).toHaveAttribute("aria-haspopup", "dialog");
+    expect(grantButton).toHaveAttribute("aria-expanded", "false");
     expect(grantButton.querySelector('[data-icon="shield"]')).not.toBeNull();
+    expect(
+      screen.queryByTestId("composer-access-scope-popover"),
+    ).not.toBeInTheDocument();
 
+    await user.click(grantButton);
+    expect(grantButton).toHaveAttribute("aria-expanded", "true");
     const popover = screen.getByTestId("composer-access-scope-popover");
+    expect(popover).toHaveAttribute("role", "dialog");
+    expect(popover.className).toContain("w-[360px]");
+    expect(popover.className).not.toContain("max-h-[70vh]");
     expect(within(popover).getByText("Access Scope")).toBeInTheDocument();
     expect(
       within(popover).getByText("Current session workspace"),
@@ -471,13 +543,12 @@ describe("authorized paths", () => {
     expect(
       within(popover).getByText("Authorized Paths (2)"),
     ).toBeInTheDocument();
-    expect(within(popover).getByText("SSH Agent Access")).toBeInTheDocument();
     expect(
-      within(popover).getByText("Private keys stay blocked"),
+      within(popover).getByText("Session Capabilities (0/6)"),
     ).toBeInTheDocument();
     expect(
-      within(popover).getByRole("button", { name: /Disable isolation/i }),
-    ).toBeInTheDocument();
+      within(popover).queryByText("SSH Agent Access"),
+    ).not.toBeInTheDocument();
 
     await user.click(
       within(popover).getByRole("button", {
@@ -494,9 +565,26 @@ describe("authorized paths", () => {
     expect(onRevokePathGrant).toHaveBeenCalledWith("grant-2");
 
     await user.click(
+      within(popover).getByRole("tab", { name: "Session Capabilities (0/6)" }),
+    );
+    expect(within(popover).getByText("SSH Agent Access")).toBeInTheDocument();
+    expect(
+      within(popover).getByText("Private keys stay blocked"),
+    ).toBeInTheDocument();
+    await user.click(
       within(popover).getByRole("switch", { name: "SSH Agent Access" }),
     );
     expect(onSetSshAgentAccess).toHaveBeenCalledWith(true);
+
+    expect(
+      within(popover).queryByRole("button", { name: /Disable isolation/i }),
+    ).not.toBeInTheDocument();
+    await user.click(
+      within(popover).getByRole("button", { name: "More actions" }),
+    );
+    expect(
+      within(popover).getByRole("button", { name: /Disable isolation/i }),
+    ).toBeInTheDocument();
 
     await user.click(within(popover).getByRole("button", { name: "Manage" }));
     const dialog = await screen.findByRole("dialog", {
@@ -537,7 +625,7 @@ describe("authorized paths", () => {
     );
   });
 
-  it("composer shows the unrestricted access scope state and restores isolation", async () => {
+  it("composer shows the unrestricted access scope state and restores isolation from the menu", async () => {
     const user = userEvent.setup();
     const onSetIsolationMode = vi.fn();
     render(
@@ -564,8 +652,12 @@ describe("authorized paths", () => {
     expect(trigger.querySelector('[data-icon="shield"]')).toBeNull();
     expect(trigger.textContent?.trim()).toBe("");
 
+    await user.click(trigger);
     const popover = screen.getByTestId("composer-access-scope-popover");
     expect(within(popover).getByText("Unrestricted")).toBeInTheDocument();
+    await user.click(
+      within(popover).getByRole("button", { name: "More actions" }),
+    );
     await user.click(
       within(popover).getByRole("button", {
         name: /Restore workspace isolation/i,
@@ -574,7 +666,8 @@ describe("authorized paths", () => {
     expect(onSetIsolationMode).toHaveBeenCalledWith("strict");
   });
 
-  it("composer hides the escape hatch when no isolation handler is supplied", () => {
+  it("composer hides the escape hatch menu when no isolation handler is supplied", async () => {
+    const user = userEvent.setup();
     render(
       <Composer
         thread={threadFixture}
@@ -590,7 +683,11 @@ describe("authorized paths", () => {
         accessScope={scopeFixture()}
       />,
     );
+    await user.click(screen.getByRole("button", { name: "Access Scope" }));
     const popover = screen.getByTestId("composer-access-scope-popover");
+    expect(
+      within(popover).queryByRole("button", { name: "More actions" }),
+    ).not.toBeInTheDocument();
     expect(
       within(popover).queryByRole("button", { name: /Disable isolation/i }),
     ).not.toBeInTheDocument();

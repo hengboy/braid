@@ -5,11 +5,11 @@ use serde_json::Value;
 use ts_rs::TS;
 
 use crate::domain::{
-    ActionApproval, ActionApprovalOutcome, Activity, Approval, ApprovalDecision,
-    BackgroundTaskSummary, ConfirmedPathGrantInput, DeliveryIntent, DispatchMode, InteractionMode,
-    PathAccessMode, PathGrantScope, PathGrantSource, PermissionMode, RestoreMode, ServerEvent,
-    SessionCapability, SessionIsolationMode, SubagentItem, SubagentRun, SubagentSummary, Thread,
-    ToolCallProgress, Turn, TurnItem, UserMessage, WorkspaceMode,
+    AccessScopeDefaultGrant, ActionApproval, ActionApprovalOutcome, Activity, Approval,
+    ApprovalDecision, BackgroundTaskSummary, ConfirmedPathGrantInput, DeliveryIntent, DispatchMode,
+    InteractionMode, PathAccessMode, PathGrantScope, PathGrantSource, PermissionMode, RestoreMode,
+    ServerEvent, SessionCapability, SessionIsolationMode, SubagentItem, SubagentRun,
+    SubagentSummary, Thread, ToolCallProgress, Turn, TurnItem, UserMessage, WorkspaceMode,
 };
 use crate::host::{HostDescriptor, ProviderSummary};
 use crate::http::{AttachmentInfo, ErrorBody};
@@ -361,6 +361,14 @@ pub enum Command {
         #[ts(optional = nullable)]
         thread_id: Option<String>,
     },
+    /// Read the host-level default access scope applied to newly created sessions.
+    HostAccessScopeDefaultsGet,
+    /// Replace the host-level default access scope applied to newly created sessions.
+    HostAccessScopeDefaultsUpdate {
+        grants: Vec<AccessScopeDefaultGrant>,
+        capabilities: Vec<SessionCapability>,
+        expected_revision: u64,
+    },
     /// Forward-compatibility fallback for methods introduced by a newer client.
     #[default]
     Unknown,
@@ -409,6 +417,8 @@ const KNOWN_COMMAND_METHODS: &[&str] = &[
     "thread_isolation_update",
     "path_preflight_check",
     "quick_grant_presets_list",
+    "host_access_scope_defaults_get",
+    "host_access_scope_defaults_update",
 ];
 
 /// Decodable mirror of the known [`Command`] variants.
@@ -582,6 +592,12 @@ enum KnownCommand {
     QuickGrantPresetsList {
         #[serde(default)]
         thread_id: Option<String>,
+    },
+    HostAccessScopeDefaultsGet,
+    HostAccessScopeDefaultsUpdate {
+        grants: Vec<AccessScopeDefaultGrant>,
+        capabilities: Vec<SessionCapability>,
+        expected_revision: u64,
     },
 }
 
@@ -798,6 +814,16 @@ impl From<KnownCommand> for Command {
             KnownCommand::QuickGrantPresetsList { thread_id } => {
                 Self::QuickGrantPresetsList { thread_id }
             }
+            KnownCommand::HostAccessScopeDefaultsGet => Self::HostAccessScopeDefaultsGet,
+            KnownCommand::HostAccessScopeDefaultsUpdate {
+                grants,
+                capabilities,
+                expected_revision,
+            } => Self::HostAccessScopeDefaultsUpdate {
+                grants,
+                capabilities,
+                expected_revision,
+            },
         }
     }
 }

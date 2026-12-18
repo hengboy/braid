@@ -8,6 +8,23 @@ export const zhThreadComposer: Record<string, string> = {
   "Access Scope": "访问范围",
   Add: "添加",
   Agents: "智能体",
+  "Host defaults unavailable": "主机默认值不可用",
+  "Defaults are locked by host policy": "默认值已被主机策略锁定",
+  "Defaults changed in another session — refreshed latest defaults; review and try again.":
+    "默认值已在另一会话中更改——已刷新最新默认值；请检查后重试。",
+  "Defaults locked": "默认值已锁定",
+  "Defaults locked by policy": "默认值已被策略锁定",
+  "Inherited from defaults": "继承自默认值",
+  Customized: "已自定义",
+  "This session only": "仅本次会话",
+  "Set as default": "设为默认",
+  "Saved as default": "已设为默认",
+  Reset: "重置",
+  "More actions": "更多操作",
+  "Session Capabilities ({count}/6)": "会话能力（{count}/6）",
+  "Session already matches host defaults": "本次会话已与主机默认值一致",
+  "Save this session's paths and capabilities as the host defaults for new sessions.":
+    "将本次会话的路径和能力保存为主机新会话的默认值。",
   "Allow RO": "允许只读",
   "Allow file edits without asking.": "允许直接编辑文件，无需询问。",
   "Allow tool actions without asking, with workspace safeguards.":

@@ -3,6 +3,12 @@ export {
   type AboutSettingsPanelProps,
 } from "./AboutSettings";
 export {
+  AccessScopeSettings,
+  type AccessScopeSettingsProps,
+  type HostAccessDefaultsUpdateInput,
+  type HostAccessDefaultsUpdateResult,
+} from "./AccessScopeSettings";
+export {
   downloadLabel,
   downloadPercent,
   formatByteCount,

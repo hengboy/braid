@@ -8,9 +8,9 @@
 use std::path::{Path, PathBuf};
 
 use braid_protocol::domain::{
-    ConfirmedPathGrantInput, PathAccessMode, PathGrantScope, PathGrantSource, PathPreflightResult,
-    QuickPresetDir, SandboxViolationRecord, SessionAccessScope, SessionCapability,
-    SessionIsolationMode, SessionPathGrant,
+    AccessScopeDefaultGrant, ConfirmedPathGrantInput, HostAccessScopeDefaults, PathAccessMode,
+    PathGrantScope, PathGrantSource, PathPreflightResult, QuickPresetDir, SandboxViolationRecord,
+    SessionAccessScope, SessionCapability, SessionIsolationMode, SessionPathGrant,
 };
 use braid_sandbox::{
     AccessMode, DenyReason, IsolationPolicyInput, PathDecision, PathGrantSpec, SandboxCapabilities,
@@ -226,7 +226,12 @@ async fn bump_policy_epoch(
 
 /// Canonicalize an existing path after expanding `~`; a missing target is `None`.
 fn canonical_existing(raw: &str) -> Option<(PathBuf, bool)> {
-    let expanded = expand_home(raw, home_directory().as_deref());
+    canonical_existing_with_home(raw, home_directory().as_deref())
+}
+
+/// Same as [`canonical_existing`] with an explicit home, for deterministic validation.
+fn canonical_existing_with_home(raw: &str, home: Option<&Path>) -> Option<(PathBuf, bool)> {
+    let expanded = expand_home(raw, home);
     let canonical = std::fs::canonicalize(&expanded).ok()?;
     let is_directory = canonical.is_dir();
     Some((canonical, is_directory))
@@ -578,9 +583,25 @@ pub fn build_session_policy_with_home(
 }
 
 fn grant_specs(scope: &SessionAccessScope) -> Vec<PathGrantSpec> {
-    scope
-        .grants
-        .iter()
+    // The sandbox policy returns its first matching grant, so the most specific grant must come
+    // first regardless of persisted order: deeper paths win, with string length then the path
+    // string itself as deterministic tie-breaks.
+    let mut grants: Vec<&SessionPathGrant> = scope.grants.iter().collect();
+    grants.sort_by(|a, b| {
+        let depth =
+            |grant: &SessionPathGrant| Path::new(&grant.canonical_path).components().count();
+        depth(b)
+            .cmp(&depth(a))
+            .then_with(|| {
+                b.canonical_path
+                    .as_str()
+                    .len()
+                    .cmp(&a.canonical_path.as_str().len())
+            })
+            .then_with(|| b.canonical_path.cmp(&a.canonical_path))
+    });
+    grants
+        .into_iter()
         .map(|grant| PathGrantSpec {
             path: PathBuf::from(&grant.canonical_path),
             mode: match grant.access_mode {
@@ -941,4 +962,321 @@ pub fn grant_covers_path(grant: &SessionPathGrant, canonical: &Path) -> bool {
     } else {
         canonical == grant_path
     }
+}
+
+/// Why a host-level default access scope update was refused.
+#[derive(Debug, thiserror::Error)]
+pub enum HostAccessScopeDefaultsError {
+    /// The host configuration locks the defaults against changes.
+    #[error("host access scope defaults are locked")]
+    Locked,
+    /// The caller's expected revision no longer matches the persisted revision.
+    #[error("host access scope defaults conflict: current revision {current}")]
+    Conflict { current: u64 },
+    /// One submitted path or capability could not be accepted.
+    #[error("{0}")]
+    Invalid(String),
+    /// An unexpected storage or serialization failure.
+    #[error(transparent)]
+    Core(#[from] CoreError),
+}
+
+impl From<sqlx::Error> for HostAccessScopeDefaultsError {
+    fn from(error: sqlx::Error) -> Self {
+        Self::Core(error.into())
+    }
+}
+
+impl From<serde_json::Error> for HostAccessScopeDefaultsError {
+    fn from(error: serde_json::Error) -> Self {
+        Self::Core(error.into())
+    }
+}
+
+/// Load the persisted host-level default access scope for new sessions.
+///
+/// An absent row yields empty defaults at revision 0. Malformed stored JSON is tolerated: an
+/// entry that cannot decode or carries an unknown access mode is skipped, and unknown capabilities
+/// are dropped while the remaining capabilities keep canonical order. The `locked` flag is a host
+/// configuration concern and is always returned `false` here.
+pub async fn load_host_access_scope_defaults(
+    tx: &mut Transaction<'_, Sqlite>,
+) -> Result<HostAccessScopeDefaults, CoreError> {
+    let row = sqlx::query(
+        "SELECT grants_json, capabilities_json, revision \
+         FROM host_access_scope_defaults WHERE id = 1",
+    )
+    .fetch_optional(&mut **tx)
+    .await?;
+    let Some(row) = row else {
+        return Ok(HostAccessScopeDefaults::default());
+    };
+    let grants_raw: String = row.try_get("grants_json")?;
+    let capabilities_raw: String = row.try_get("capabilities_json")?;
+    let revision: i64 = row.try_get("revision")?;
+    Ok(HostAccessScopeDefaults {
+        grants: decode_host_default_grants(&grants_raw),
+        capabilities: decode_capabilities(Some(&capabilities_raw), false),
+        revision: revision.max(0) as u64,
+        locked: false,
+    })
+}
+
+fn decode_host_default_grants(raw: &str) -> Vec<AccessScopeDefaultGrant> {
+    let Ok(values) = serde_json::from_str::<Vec<serde_json::Value>>(raw) else {
+        return Vec::new();
+    };
+    let mut seen = std::collections::HashSet::new();
+    let mut grants = Vec::new();
+    for value in values {
+        let Ok(grant) = serde_json::from_value::<AccessScopeDefaultGrant>(value) else {
+            continue;
+        };
+        if grant.canonical_path.is_empty()
+            || !Path::new(&grant.canonical_path).is_absolute()
+            || !matches!(
+                grant.access_mode,
+                PathAccessMode::ReadOnly | PathAccessMode::ReadWrite
+            )
+            || !seen.insert(grant.canonical_path.clone())
+        {
+            continue;
+        }
+        grants.push(grant);
+    }
+    grants
+}
+
+/// Validate and persist a replacement host-level default access scope.
+#[allow(clippy::too_many_arguments)]
+pub async fn replace_host_access_scope_defaults(
+    tx: &mut Transaction<'_, Sqlite>,
+    config: &IsolationConfig,
+    session_runtime_root: &Path,
+    grants: Vec<AccessScopeDefaultGrant>,
+    capabilities: Vec<SessionCapability>,
+    expected_revision: u64,
+    now: i64,
+) -> Result<HostAccessScopeDefaults, HostAccessScopeDefaultsError> {
+    replace_host_access_scope_defaults_with_home(
+        tx,
+        config,
+        session_runtime_root,
+        home_directory().as_deref(),
+        grants,
+        capabilities,
+        expected_revision,
+        now,
+    )
+    .await
+}
+
+/// Same as [`replace_host_access_scope_defaults`] with an explicit home for deterministic tests.
+#[allow(clippy::too_many_arguments)]
+pub async fn replace_host_access_scope_defaults_with_home(
+    tx: &mut Transaction<'_, Sqlite>,
+    config: &IsolationConfig,
+    session_runtime_root: &Path,
+    home: Option<&Path>,
+    grants: Vec<AccessScopeDefaultGrant>,
+    capabilities: Vec<SessionCapability>,
+    expected_revision: u64,
+    now: i64,
+) -> Result<HostAccessScopeDefaults, HostAccessScopeDefaultsError> {
+    if config.access_scope_defaults_locked {
+        return Err(HostAccessScopeDefaultsError::Locked);
+    }
+    let current = load_host_access_scope_defaults(tx).await?;
+    if expected_revision != current.revision {
+        return Err(HostAccessScopeDefaultsError::Conflict {
+            current: current.revision,
+        });
+    }
+    if capabilities.contains(&SessionCapability::Unknown) {
+        return Err(HostAccessScopeDefaultsError::Invalid(
+            "unknown session capability".to_owned(),
+        ));
+    }
+    let normalized_capabilities = normalize_capabilities(capabilities);
+    let mut normalized_grants = Vec::with_capacity(grants.len());
+    let mut seen = std::collections::HashSet::new();
+    for grant in grants {
+        let access_mode = match grant.access_mode {
+            PathAccessMode::ReadOnly | PathAccessMode::ReadWrite => grant.access_mode,
+            _ => {
+                return Err(HostAccessScopeDefaultsError::Invalid(
+                    "unknown path access mode".to_owned(),
+                ));
+            }
+        };
+        let raw = grant.canonical_path.trim();
+        if raw.is_empty() {
+            return Err(HostAccessScopeDefaultsError::Invalid(
+                "default path must not be empty".to_owned(),
+            ));
+        }
+        let expanded = expand_home(raw, home);
+        if !expanded.is_absolute() {
+            return Err(HostAccessScopeDefaultsError::Invalid(format!(
+                "default path must be absolute: {raw}"
+            )));
+        }
+        let Some((canonical, is_directory)) = canonical_existing_with_home(raw, home) else {
+            return Err(HostAccessScopeDefaultsError::Invalid(format!(
+                "default path does not exist: {raw}"
+            )));
+        };
+        let preflight = preflight_host_inner(raw, config, session_runtime_root, home);
+        if !preflight.allowed {
+            let reason = preflight
+                .reason
+                .unwrap_or_else(|| "path is not grantable".to_owned());
+            return Err(HostAccessScopeDefaultsError::Invalid(format!(
+                "default path is blocked: {reason}"
+            )));
+        }
+        if preflight.rule != "grantable" {
+            return Err(HostAccessScopeDefaultsError::Invalid(format!(
+                "default path is already covered by the host baseline: {raw}"
+            )));
+        }
+        let canonical_text = canonical.to_string_lossy().into_owned();
+        if !seen.insert(canonical_text.clone()) {
+            return Err(HostAccessScopeDefaultsError::Invalid(format!(
+                "duplicate default path: {canonical_text}"
+            )));
+        }
+        normalized_grants.push(AccessScopeDefaultGrant {
+            canonical_path: canonical_text,
+            is_directory,
+            access_mode,
+        });
+    }
+    let revision = current.revision + 1;
+    let grants_text = serde_json::to_string(&normalized_grants)?;
+    let capabilities_text = capabilities_json(&normalized_capabilities);
+    sqlx::query(
+        "INSERT INTO host_access_scope_defaults \
+         (id, grants_json, capabilities_json, revision, updated_at) \
+         VALUES (1, ?, ?, ?, ?) \
+         ON CONFLICT(id) DO UPDATE SET \
+         grants_json = excluded.grants_json, capabilities_json = excluded.capabilities_json, \
+         revision = excluded.revision, updated_at = excluded.updated_at",
+    )
+    .bind(&grants_text)
+    .bind(&capabilities_text)
+    .bind(revision as i64)
+    .bind(now)
+    .execute(&mut **tx)
+    .await?;
+    Ok(HostAccessScopeDefaults {
+        grants: normalized_grants,
+        capabilities: normalized_capabilities,
+        revision,
+        locked: false,
+    })
+}
+
+/// Seed a newly created session with the persisted host-level default access scope.
+///
+/// Empty defaults leave no isolation row so pre-feature behavior is unchanged. When defaults
+/// exist, the session receives strict isolation, the normalized capabilities and one active
+/// session grant per default path that still passes existence, hard-deny and workspace coverage
+/// checks; invalid paths are skipped without failing session creation.
+#[allow(clippy::too_many_arguments)]
+pub async fn seed_session_defaults(
+    tx: &mut Transaction<'_, Sqlite>,
+    thread_id: &str,
+    workspace_id: &str,
+    workspace_root: &Path,
+    session_runtime_root: &Path,
+    config: &IsolationConfig,
+    now: i64,
+) -> Result<(), CoreError> {
+    let defaults = load_host_access_scope_defaults(tx).await?;
+    if defaults.grants.is_empty() && defaults.capabilities.is_empty() {
+        return Ok(());
+    }
+    let capabilities = defaults.capabilities;
+    let ssh_agent_access = capabilities.contains(&SessionCapability::SshAgent);
+    sqlx::query(
+        "INSERT INTO proj_session_isolation_state \
+         (thread_id, isolation_mode, ssh_agent_access, capabilities_json, policy_epoch, updated_at) \
+         VALUES (?, 'strict', ?, ?, 1, ?)",
+    )
+    .bind(thread_id)
+    .bind(i64::from(ssh_agent_access))
+    .bind(capabilities_json(&capabilities))
+    .bind(now)
+    .execute(&mut **tx)
+    .await?;
+
+    let mut seeded_paths: std::collections::HashSet<String> = std::collections::HashSet::new();
+    for default in defaults.grants {
+        let access_mode = match default.access_mode {
+            PathAccessMode::ReadOnly | PathAccessMode::ReadWrite => default.access_mode,
+            _ => continue,
+        };
+        if !Path::new(&default.canonical_path).is_absolute() {
+            continue;
+        }
+        let Some((canonical, is_directory)) = canonical_existing(&default.canonical_path) else {
+            continue;
+        };
+        let canonical_text = canonical.to_string_lossy().into_owned();
+        if !seeded_paths.insert(canonical_text.clone()) {
+            continue;
+        }
+        // Validate each default against the session's inherent workspace and hard-deny baseline
+        // only, so overlapping defaults (e.g. a parent directory and a child path) are never
+        // treated as already covered by another default seeded earlier in this loop.
+        let scope = SessionAccessScope {
+            thread_id: thread_id.to_owned(),
+            workspace_root: Some(workspace_root.to_string_lossy().into_owned()),
+            isolation_mode: SessionIsolationMode::Strict,
+            ssh_agent_access,
+            capabilities: capabilities.clone(),
+            policy_epoch: 1,
+            grants: Vec::new(),
+        };
+        let policy = build_session_policy(
+            config,
+            thread_id,
+            workspace_root,
+            session_runtime_root,
+            "unknown",
+            &scope,
+        );
+        if let Some(rule) = policy.grant_deny_reason(&canonical) {
+            tracing::debug!(path = %canonical.display(), rule, "skipping protected default grant");
+            continue;
+        }
+        match policy.decide(&canonical) {
+            PathDecision::Deny {
+                reason: DenyReason::OutsideScope,
+                ..
+            } => {}
+            _ => continue,
+        }
+        let grant_id = uuid::Uuid::now_v7().to_string();
+        sqlx::query(
+            "INSERT INTO proj_session_path_grants \
+             (grant_id, thread_id, workspace_id, canonical_path, is_directory, access_mode, \
+              scope, source, source_turn_id, policy_epoch, created_at, updated_at) \
+             VALUES (?, ?, ?, ?, ?, ?, ?, ?, NULL, 1, ?, ?)",
+        )
+        .bind(&grant_id)
+        .bind(thread_id)
+        .bind(workspace_id)
+        .bind(&canonical_text)
+        .bind(i64::from(is_directory))
+        .bind(access_mode.as_str())
+        .bind(PathGrantScope::Session.as_str())
+        .bind(PathGrantSource::HostDefault.as_str())
+        .bind(now)
+        .bind(now)
+        .execute(&mut **tx)
+        .await?;
+    }
+    Ok(())
 }

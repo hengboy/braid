@@ -1,9 +1,29 @@
 import { asRecord } from "@braid/client-runtime";
 import type {
+  HostAccessScopeDefaults,
+  PathAccessMode,
+  PathGrantSource,
   QuickPresetDir,
   SessionAccessScope,
+  SessionPathGrant,
   Thread,
 } from "@braid/protocol-ts";
+
+export type DraftPathGrantSpec = {
+  path: string;
+  access_mode: PathAccessMode;
+  source: PathGrantSource;
+};
+
+export type DraftGrantChanges = {
+  revoke: { grant_id: string; canonical_path: string }[];
+  updateMode: {
+    grant_id: string;
+    canonical_path: string;
+    access_mode: PathAccessMode;
+  }[];
+  add: DraftPathGrantSpec[];
+};
 
 let commandCounter = 0;
 
@@ -49,6 +69,103 @@ export function extractAccessScopeResult(
     }
   }
   return null;
+}
+
+/**
+ * Reads the host-level session defaults a defaults command returned, whether
+ * the host sent it bare or under `data`.
+ */
+export function extractHostAccessScopeDefaultsResult(
+  result: unknown,
+): HostAccessScopeDefaults | null {
+  const direct = asRecord(result);
+  const data = asRecord(direct?.data);
+  for (const candidate of [direct, data]) {
+    if (
+      candidate &&
+      Array.isArray(candidate.grants) &&
+      Array.isArray(candidate.capabilities) &&
+      typeof candidate.revision === "number" &&
+      typeof candidate.locked === "boolean"
+    ) {
+      return candidate as unknown as HostAccessScopeDefaults;
+    }
+  }
+  return null;
+}
+
+/**
+ * Classifies a host access defaults save failure by structured code or an
+ * anchored message prefix, so validation paths naming "locked" or "conflict"
+ * are never mistaken for lock or conflict state.
+ */
+export function classifyHostAccessDefaultsError(
+  error: unknown,
+  message: string,
+): { conflict: boolean; forbidden: boolean } {
+  const record = asRecord(error);
+  const data = asRecord(record?.data);
+  const code = (
+    typeof data?.code === "string"
+      ? data.code
+      : typeof record?.code === "string"
+        ? record.code
+        : ""
+  )
+    .trim()
+    .toLowerCase();
+  const trimmedLowerMessage = message.trim().toLowerCase();
+  const forbidden =
+    code === "forbidden" || trimmedLowerMessage.startsWith("forbidden:");
+  const conflict =
+    !forbidden &&
+    (code === "conflict" || trimmedLowerMessage.startsWith("conflict:"));
+  return { conflict, forbidden };
+}
+
+/**
+ * Diffs a newly created thread's actual path grants against the draft's
+ * desired scope: grants to revoke, mode changes for shared paths, and missing
+ * desired grants to add.
+ */
+export function planDraftGrantChanges(
+  currentGrants: readonly SessionPathGrant[],
+  desiredGrants: readonly DraftPathGrantSpec[],
+): DraftGrantChanges {
+  const desiredByPath = new Map(
+    desiredGrants.map((grant) => [grant.path, grant] as const),
+  );
+  const currentPaths = new Set(
+    currentGrants.map((grant) => grant.canonical_path),
+  );
+  const changes: DraftGrantChanges = {
+    revoke: [],
+    updateMode: [],
+    add: [],
+  };
+  for (const grant of currentGrants) {
+    const target = desiredByPath.get(grant.canonical_path);
+    if (!target) {
+      changes.revoke.push({
+        grant_id: grant.grant_id,
+        canonical_path: grant.canonical_path,
+      });
+      continue;
+    }
+    if (target.access_mode !== grant.access_mode) {
+      changes.updateMode.push({
+        grant_id: grant.grant_id,
+        canonical_path: grant.canonical_path,
+        access_mode: target.access_mode,
+      });
+    }
+  }
+  for (const grant of desiredGrants) {
+    if (!currentPaths.has(grant.path)) {
+      changes.add.push(grant);
+    }
+  }
+  return changes;
 }
 
 /** Reads the quick-grant presets a presets command returned, bare or under `data`. */

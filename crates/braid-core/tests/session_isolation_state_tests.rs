@@ -396,6 +396,7 @@ fn isolation_section_parses_every_documented_key() {
         "[isolation]\n\
          enabled = false\n\
          fail_closed = true\n\
+         access_scope_defaults_locked = true\n\
          explicit_path_behavior = \"always_modal\"\n\
          extra_hard_deny_paths = [\"/tmp/x\"]\n\
          extra_readonly_toolchains = [\"/opt/toolchain\"]\n\
@@ -404,6 +405,7 @@ fn isolation_section_parses_every_documented_key() {
     .expect("isolation section should load");
     assert!(!config.isolation.enabled);
     assert!(config.isolation.fail_closed);
+    assert!(config.isolation.access_scope_defaults_locked);
     assert_eq!(
         config.isolation.explicit_path_behavior,
         ExplicitPathBehavior::AlwaysModal
@@ -441,6 +443,7 @@ fn absent_isolation_section_keeps_the_defaults() {
             extra_hard_deny_paths: Vec::new(),
             explicit_path_behavior: ExplicitPathBehavior::ComposerPill,
             quick_presets: Vec::new(),
+            access_scope_defaults_locked: false,
         }
     );
 }
@@ -450,6 +453,7 @@ fn isolation_section_rejects_wrong_types_and_unknown_values() {
     for contents in [
         "isolation = 3\n",
         "[isolation]\nenabled = \"yes\"\n",
+        "[isolation]\naccess_scope_defaults_locked = \"yes\"\n",
         "[isolation]\nexplicit_path_behavior = \"sometimes\"\n",
         "[isolation]\nextra_hard_deny_paths = [\"relative/path\"]\n",
         "[isolation]\nquick_presets = [\"Logs\"]\n",

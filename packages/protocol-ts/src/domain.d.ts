@@ -4,6 +4,11 @@ import type { PullRequestRecord, RemoteHostSummary } from "./http";
 import type { TurnHotSnapshot } from "./rpc";
 
 /**
+ * One path a new session inherits from the host's default access scope.
+ */
+export type AccessScopeDefaultGrant = { canonical_path: string, is_directory: boolean, access_mode: PathAccessMode, };
+
+/**
  * A persisted Quick Action approval request and its immutable command snapshot.
  */
 export type ActionApproval = { approval_id: string, workspace_id: string, thread_id?: string | null, action_id: string, command_sha256: string, canonical_commands: Array<string>, status: ActionApprovalStatus, };
@@ -151,6 +156,11 @@ export type DeliveryIntent = "auto" | "explicit" | "unknown";
 export type DispatchMode = "start_immediately" | "steer_active" | "queue_after_active" | "restart_active" | "unknown";
 
 /**
+ * Host-level default access scope applied to newly created sessions.
+ */
+export type HostAccessScopeDefaults = { grants: Array<AccessScopeDefaultGrant>, capabilities: Array<SessionCapability>, revision: number, locked: boolean, };
+
+/**
  * Whether the agent runs in normal or plan-only interaction mode.
  */
 export type InteractionMode = "normal" | "plan" | "unknown";
@@ -181,7 +191,7 @@ export type PathGrantScope = "once" | "session" | "unknown";
 /**
  * Surface that produced a session path grant.
  */
-export type PathGrantSource = "pre_grant_panel" | "project_ref" | "user_template" | "composer_ref" | "approval_card" | "unknown";
+export type PathGrantSource = "pre_grant_panel" | "project_ref" | "user_template" | "composer_ref" | "approval_card" | "host_default" | "unknown";
 
 /**
  * The host's answer to a path probe from the composer or a pre-grant panel.
@@ -278,7 +288,7 @@ rule_hit: string, created_at: number, };
  * An unrecognized `type` degrades to the `Unknown` fallback, while a known type with a malformed
  * payload is still rejected.
  */
-export type ServerEvent = { "type": "thread_created", thread: Thread, } | { "type": "thread_updated", thread: Thread, } | { "type": "turn_queued", turn: Turn, } | { "type": "turn_started", turn: Turn, } | { "type": "turn_updated", turn: Turn, } | { "type": "turn_completed", turn: Turn, } | { "type": "turn_interrupted", thread_id: string, turn_id: string, } | { "type": "text_delta", thread_id: string, turn_id: string, delta_seq: number, text: string, segment_id?: string | null, } | { "type": "reasoning_delta", thread_id: string, turn_id: string, delta_seq: number, text: string, segment_id?: string | null, } | { "type": "turn_hot_snapshot", thread_id: string, snapshot: TurnHotSnapshot, } | { "type": "tool_progress", thread_id: string, turn_id: string, progress: ToolCallProgress, } | { "type": "subagent_started", run: SubagentRun, } | { "type": "subagent_delta", thread_id: string, subagent_id: string, item: SubagentItem, } | { "type": "subagent_completed", thread_id: string, run: SubagentRun, } | { "type": "activity", activity: Activity, } | { "type": "approval_requested", approval: Approval, } | { "type": "approval_resolved", approval: Approval, } | { "type": "queue_changed", thread_id: string, queue_held: boolean, queued_turn_ids: Array<string>, } | { "type": "auth_required", thread_id: string, provider: string, message: string, } | { "type": "thread_resync_required", thread_id: string, } | { "type": "checkpoint", thread_id: string, turn_id: string, checkpoint_id: string, progress_summary?: string | null, } | { "type": "workspace_updated", workspace: Workspace, } | { "type": "workspace_files_changed", workspace_id: string, } | { "type": "checkpoint_created", checkpoint: CheckpointRecord, } | { "type": "checkpoint_restored", thread_id: string, restore_mode: RestoreMode, rolled_back_turn_ids: Array<string>, restored_turn_ids: Array<string>, } | { "type": "action_approval_requested", approval: ActionApproval, workspace_id: string, pty_session_id?: string | null, } | { "type": "action_approval_resolved", approval: ActionApproval, workspace_id: string, pty_session_id?: string | null, } | { "type": "quick_actions_updated", workspace_id: string, } | { "type": "thread_renamed", thread: Thread, } | { "type": "thread_deleted", thread_id: string, } | { "type": "project_deleted", project_id: string, } | { "type": "pull_requests_updated", thread_id: string, pull_requests: Array<PullRequestRecord>, } | { "type": "remote_hosts_updated", hosts: Array<RemoteHostSummary>, } | { "type": "background_task_updated", task: BackgroundTaskSummary, } | { "type": "providers_updated", providers: Array<ProviderSummary>, } | { "type": "thread_access_scope_updated", scope: SessionAccessScope, } | { "type": "sandbox_violation_observed", thread_id: string, turn_id: string, violation: SandboxViolationRecord, } | { "type": "unknown" };
+export type ServerEvent = { "type": "thread_created", thread: Thread, } | { "type": "thread_updated", thread: Thread, } | { "type": "turn_queued", turn: Turn, } | { "type": "turn_started", turn: Turn, } | { "type": "turn_updated", turn: Turn, } | { "type": "turn_completed", turn: Turn, } | { "type": "turn_interrupted", thread_id: string, turn_id: string, } | { "type": "text_delta", thread_id: string, turn_id: string, delta_seq: number, text: string, segment_id?: string | null, } | { "type": "reasoning_delta", thread_id: string, turn_id: string, delta_seq: number, text: string, segment_id?: string | null, } | { "type": "turn_hot_snapshot", thread_id: string, snapshot: TurnHotSnapshot, } | { "type": "tool_progress", thread_id: string, turn_id: string, progress: ToolCallProgress, } | { "type": "subagent_started", run: SubagentRun, } | { "type": "subagent_delta", thread_id: string, subagent_id: string, item: SubagentItem, } | { "type": "subagent_completed", thread_id: string, run: SubagentRun, } | { "type": "activity", activity: Activity, } | { "type": "approval_requested", approval: Approval, } | { "type": "approval_resolved", approval: Approval, } | { "type": "queue_changed", thread_id: string, queue_held: boolean, queued_turn_ids: Array<string>, } | { "type": "auth_required", thread_id: string, provider: string, message: string, } | { "type": "thread_resync_required", thread_id: string, } | { "type": "checkpoint", thread_id: string, turn_id: string, checkpoint_id: string, progress_summary?: string | null, } | { "type": "workspace_updated", workspace: Workspace, } | { "type": "workspace_files_changed", workspace_id: string, } | { "type": "checkpoint_created", checkpoint: CheckpointRecord, } | { "type": "checkpoint_restored", thread_id: string, restore_mode: RestoreMode, rolled_back_turn_ids: Array<string>, restored_turn_ids: Array<string>, } | { "type": "action_approval_requested", approval: ActionApproval, workspace_id: string, pty_session_id?: string | null, } | { "type": "action_approval_resolved", approval: ActionApproval, workspace_id: string, pty_session_id?: string | null, } | { "type": "quick_actions_updated", workspace_id: string, } | { "type": "thread_renamed", thread: Thread, } | { "type": "thread_deleted", thread_id: string, } | { "type": "project_deleted", project_id: string, } | { "type": "pull_requests_updated", thread_id: string, pull_requests: Array<PullRequestRecord>, } | { "type": "remote_hosts_updated", hosts: Array<RemoteHostSummary>, } | { "type": "background_task_updated", task: BackgroundTaskSummary, } | { "type": "providers_updated", providers: Array<ProviderSummary>, } | { "type": "thread_access_scope_updated", scope: SessionAccessScope, } | { "type": "host_access_scope_defaults_updated", defaults: HostAccessScopeDefaults, } | { "type": "sandbox_violation_observed", thread_id: string, turn_id: string, violation: SandboxViolationRecord, } | { "type": "unknown" };
 
 /**
  * The effective filesystem access of one session, as the host enforces it.

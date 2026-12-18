@@ -271,6 +271,8 @@ const RESULT_DTO_METHODS: &[&str] = &[
     "thread_isolation_update",
     "path_preflight_check",
     "quick_grant_presets_list",
+    "host_access_scope_defaults_get",
+    "host_access_scope_defaults_update",
 ];
 
 /// One JSON-RPC frame pushing a server event to a subscribed client.

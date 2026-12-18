@@ -89,6 +89,8 @@ pub struct IsolationConfig {
     pub explicit_path_behavior: ExplicitPathBehavior,
     /// Operator-defined quick presets shown beside the built-in directories.
     pub quick_presets: Vec<IsolationQuickPreset>,
+    /// Reject updates to the host-level default access scope for new sessions.
+    pub access_scope_defaults_locked: bool,
 }
 
 impl Default for IsolationConfig {
@@ -100,6 +102,7 @@ impl Default for IsolationConfig {
             extra_hard_deny_paths: Vec::new(),
             explicit_path_behavior: ExplicitPathBehavior::default(),
             quick_presets: Vec::new(),
+            access_scope_defaults_locked: false,
         }
     }
 }
@@ -776,6 +779,9 @@ fn parse_isolation(path: &Path, table: &Table) -> Result<IsolationConfig, CoreEr
         };
     }
     config.quick_presets = parse_quick_presets(path, isolation)?;
+    config.access_scope_defaults_locked =
+        isolation_bool(path, isolation, "access_scope_defaults_locked")?
+            .unwrap_or(defaults.access_scope_defaults_locked);
     Ok(config)
 }
 

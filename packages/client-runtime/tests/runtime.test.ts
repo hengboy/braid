@@ -6,6 +6,7 @@ import type {
   BackgroundTaskSummary,
   EventEnvelope,
   FileSearchResponse,
+  HostAccessScopeDefaults,
   HostDescriptor,
   InitProjectRequest,
   PathPreflightResult,
@@ -6854,6 +6855,24 @@ describe("session workspace isolation client surface", () => {
   it("rpc_client_sends_each_isolation_command_with_its_exact_payload", async () => {
     const scope = accessScope("t1");
     const granted = accessScope("t1", { policy_epoch: 2 });
+    const defaults: HostAccessScopeDefaults = {
+      grants: [
+        {
+          canonical_path: "/repo/shared",
+          is_directory: true,
+          access_mode: "read_write",
+        },
+      ],
+      capabilities: ["ssh_agent", "docker"],
+      revision: 3,
+      locked: false,
+    };
+    const updatedDefaults: HostAccessScopeDefaults = {
+      grants: defaults.grants,
+      capabilities: ["ssh_agent", "docker", "browser"],
+      revision: 4,
+      locked: false,
+    };
     const preflight: PathPreflightResult = {
       requested_path: "/Users/dev/.ssh",
       canonical_path: "/Users/dev/.ssh",
@@ -6873,6 +6892,8 @@ describe("session workspace isolation client surface", () => {
       thread_isolation_update: scope,
       path_preflight_check: preflight,
       quick_grant_presets_list: presets,
+      host_access_scope_defaults_get: defaults,
+      host_access_scope_defaults_update: updatedDefaults,
     });
     await expect(client.connect()).resolves.toMatchObject({ host_id: "hostA" });
     const ws = socket();
@@ -6989,6 +7010,30 @@ describe("session workspace isolation client surface", () => {
       client.listQuickGrantPresets("t1"),
     );
     expect(scoped.frame.params).toEqual({ thread_id: "t1" });
+
+    const defaultsRead = await sendCommand(ws, () =>
+      client.getHostAccessScopeDefaults(),
+    );
+    expect(defaultsRead.frame.method).toBe("host_access_scope_defaults_get");
+    expect(defaultsRead.frame.params).toEqual({});
+    expect(defaultsRead.value).toEqual(defaults);
+
+    const defaultsWritten = await sendCommand(ws, () =>
+      client.updateHostAccessScopeDefaults({
+        grants: updatedDefaults.grants,
+        capabilities: updatedDefaults.capabilities,
+        expectedRevision: defaults.revision,
+      }),
+    );
+    expect(defaultsWritten.frame.method).toBe(
+      "host_access_scope_defaults_update",
+    );
+    expect(defaultsWritten.frame.params).toEqual({
+      grants: updatedDefaults.grants,
+      capabilities: updatedDefaults.capabilities,
+      expected_revision: defaults.revision,
+    });
+    expect(defaultsWritten.value).toEqual(updatedDefaults);
   });
 
   it("store_projects_committed_access_scope_and_bounded_violations", () => {
@@ -7075,5 +7120,109 @@ describe("session workspace isolation client surface", () => {
     // A host that never connected still reads the empty slice.
     expect(hostState(store, "hostC")?.accessScopeByThread).toEqual({});
     expect(hostState(store, "hostC")?.quickPresets).toEqual([]);
+  });
+
+  it("store_projects_host_access_defaults_events_and_keeps_hosts_isolated", () => {
+    const store = createBraidStore();
+    const emptyDefaults: HostAccessScopeDefaults = {
+      grants: [],
+      capabilities: [],
+      revision: 0,
+      locked: false,
+    };
+    const defaults: HostAccessScopeDefaults = {
+      grants: [
+        {
+          canonical_path: "/repo/shared",
+          is_directory: true,
+          access_mode: "read_write",
+        },
+      ],
+      capabilities: ["ssh_agent", "git"],
+      revision: 2,
+      locked: false,
+    };
+    const otherDefaults: HostAccessScopeDefaults = {
+      grants: [],
+      capabilities: ["terminal"],
+      revision: 1,
+      locked: true,
+    };
+    expect(hostState(store, "hostA")?.hostAccessScopeDefaults).toEqual(
+      emptyDefaults,
+    );
+    expect(hostState(store, "hostC")?.hostAccessScopeDefaults).toEqual(
+      emptyDefaults,
+    );
+
+    store.applyEvent(
+      "hostA",
+      envelope(0, "host:hostA", {
+        type: "host_access_scope_defaults_updated",
+        defaults,
+      }),
+    );
+    expect(hostState(store, "hostA")?.hostAccessScopeDefaults).toEqual(
+      defaults,
+    );
+    // Host defaults never leak into another host or an unknown host's slice.
+    expect(hostState(store, "hostB")?.hostAccessScopeDefaults).toEqual(
+      emptyDefaults,
+    );
+    expect(hostState(store, "hostC")?.hostAccessScopeDefaults).toEqual(
+      emptyDefaults,
+    );
+
+    // Unrelated thread events, including deletion and thread-scoped scope
+    // updates, neither overwrite nor remove the host-level defaults.
+    store.applyEvent(
+      "hostA",
+      envelope(1, "thread:t1", {
+        type: "thread_created",
+        thread: thread("t1"),
+      }),
+    );
+    store.applyEvent(
+      "hostA",
+      envelope(2, "thread:t1", {
+        type: "thread_access_scope_updated",
+        scope: accessScope("t1"),
+      }),
+    );
+    store.applyEvent(
+      "hostA",
+      envelope(3, "thread:t1", {
+        type: "thread_deleted",
+        thread_id: "t1",
+      }),
+    );
+    expect(hostState(store, "hostA")?.hostAccessScopeDefaults).toEqual(
+      defaults,
+    );
+
+    store.applyEvent(
+      "hostB",
+      envelope(0, "host:hostB", {
+        type: "host_access_scope_defaults_updated",
+        defaults: otherDefaults,
+      }),
+    );
+    expect(hostState(store, "hostA")?.hostAccessScopeDefaults).toEqual(
+      defaults,
+    );
+    expect(hostState(store, "hostB")?.hostAccessScopeDefaults).toEqual(
+      otherDefaults,
+    );
+
+    store.setHostAccessDefaults("hostA", defaults);
+    expect(hostState(store, "hostA")?.hostAccessScopeDefaults).toEqual(
+      defaults,
+    );
+    expect(hostState(store, "hostB")?.hostAccessScopeDefaults).toEqual(
+      otherDefaults,
+    );
+    expect(hostState(store, "hostC")?.hostAccessScopeDefaults).toEqual(
+      emptyDefaults,
+    );
   });
 });

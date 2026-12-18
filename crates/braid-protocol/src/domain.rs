@@ -208,6 +208,7 @@ wire_enum! {
         UserTemplate => "user_template",
         ComposerRef => "composer_ref",
         ApprovalCard => "approval_card",
+        HostDefault => "host_default",
     }
 }
 
@@ -283,6 +284,27 @@ pub struct SessionAccessScope {
     pub capabilities: Vec<SessionCapability>,
     pub policy_epoch: u64,
     pub grants: Vec<SessionPathGrant>,
+}
+
+/// One path a new session inherits from the host's default access scope.
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Default, TS)]
+#[serde(default)]
+#[ts(export_to = "../../packages/protocol-ts/src/domain.d.ts")]
+pub struct AccessScopeDefaultGrant {
+    pub canonical_path: String,
+    pub is_directory: bool,
+    pub access_mode: PathAccessMode,
+}
+
+/// Host-level default access scope applied to newly created sessions.
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Default, TS)]
+#[serde(default)]
+#[ts(export_to = "../../packages/protocol-ts/src/domain.d.ts")]
+pub struct HostAccessScopeDefaults {
+    pub grants: Vec<AccessScopeDefaultGrant>,
+    pub capabilities: Vec<SessionCapability>,
+    pub revision: u64,
+    pub locked: bool,
 }
 
 /// The structured grant a path-access approval authorizes.
@@ -1608,6 +1630,10 @@ pub enum ServerEvent {
     ThreadAccessScopeUpdated {
         scope: SessionAccessScope,
     },
+    /// The host-level default access scope for new sessions changed.
+    HostAccessScopeDefaultsUpdated {
+        defaults: HostAccessScopeDefaults,
+    },
     /// The sandbox denied an operation during a turn.
     SandboxViolationObserved {
         thread_id: String,
@@ -1657,6 +1683,7 @@ const KNOWN_SERVER_EVENT_TAGS: &[&str] = &[
     "background_task_updated",
     "providers_updated",
     "thread_access_scope_updated",
+    "host_access_scope_defaults_updated",
     "sandbox_violation_observed",
 ];
 
@@ -1808,6 +1835,9 @@ enum KnownServerEvent {
     },
     ThreadAccessScopeUpdated {
         scope: SessionAccessScope,
+    },
+    HostAccessScopeDefaultsUpdated {
+        defaults: HostAccessScopeDefaults,
     },
     SandboxViolationObserved {
         thread_id: String,
@@ -1980,6 +2010,9 @@ impl From<KnownServerEvent> for ServerEvent {
             }
             KnownServerEvent::ThreadAccessScopeUpdated { scope } => {
                 Self::ThreadAccessScopeUpdated { scope }
+            }
+            KnownServerEvent::HostAccessScopeDefaultsUpdated { defaults } => {
+                Self::HostAccessScopeDefaultsUpdated { defaults }
             }
             KnownServerEvent::SandboxViolationObserved {
                 thread_id,
