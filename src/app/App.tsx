@@ -1888,10 +1888,17 @@ function AppContent({
         ...command,
         command_id: nextCommandId(),
       });
-      if (reject(result) || command.method === "message_submit") {
+      const rejected = reject(result);
+      if (rejected || command.method === "message_submit") {
         // A send's placeholder lives only for the round trip; the committed
         // turn event owns the real row once the host has accepted it.
         rollback?.();
+      }
+      if (rejected && command.method !== "approval_respond") {
+        const message = failureOf(result);
+        if (message) {
+          setCommandError(message);
+        }
       }
       const scope = extractAccessScopeResult(result);
       if (scope) {
@@ -3160,7 +3167,9 @@ function AppContent({
           role="alert"
           className="flex items-center justify-between gap-2 border-b border-danger/60 bg-danger-surface px-4 py-1 text-xs text-danger"
         >
-          <span className="min-w-0 truncate">{commandError}</span>
+          <span className="min-w-0 truncate" title={commandError}>
+            {commandError}
+          </span>
           <Button
             size="sm"
             variant="ghost"

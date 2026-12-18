@@ -1792,6 +1792,12 @@ impl Actor {
             }
             _ => Vec::new(),
         };
+        let prepared_archive = match &envelope.command {
+            Command::ThreadArchive { thread_id } => {
+                Some(self.prepare_thread_archive(thread_id).await?)
+            }
+            _ => None,
+        };
         let mut transaction = self.storage.begin_write().await?;
         let mut responded_approval: Option<String> = None;
         let mut outcome = match envelope.command {
@@ -1959,8 +1965,13 @@ impl Actor {
                     .await?
             }
             Command::ThreadArchive { thread_id } => {
-                self.plan_thread_archive(&mut transaction, &thread_id, now)
-                    .await?
+                self.plan_thread_archive(
+                    &mut transaction,
+                    &thread_id,
+                    prepared_archive.unwrap_or_default(),
+                    now,
+                )
+                .await?
             }
             Command::ThreadUnarchive { thread_id } => {
                 self.plan_thread_unarchive(&mut transaction, &thread_id, now)
@@ -2220,6 +2231,7 @@ impl Actor {
     fn apply_committed_turn_state(&self, events: &[(&'static str, ServerEvent)]) {
         let mut ended_turns = Vec::new();
         let mut deleted_threads = Vec::new();
+        let mut archived_threads = Vec::new();
         let mut clear_all = false;
         {
             let mut active = self
@@ -2269,6 +2281,9 @@ impl Actor {
                         active.retain(|_, meta| &meta.thread_id != thread_id);
                         deleted_threads.push(thread_id.clone());
                     }
+                    ServerEvent::ThreadUpdated { thread } if thread.archived_at.is_some() => {
+                        archived_threads.push(thread.thread_id.clone());
+                    }
                     ServerEvent::ProjectDeleted { .. } => {
                         active.clear();
                         clear_all = true;
@@ -2288,6 +2303,9 @@ impl Actor {
             }
         }
         for thread_id in deleted_threads {
+            self.clear_pending_background_jobs_for_thread(&thread_id);
+        }
+        for thread_id in archived_threads {
             self.clear_pending_background_jobs_for_thread(&thread_id);
         }
         if clear_all {

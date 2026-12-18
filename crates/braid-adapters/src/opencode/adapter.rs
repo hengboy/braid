@@ -1361,7 +1361,7 @@ impl OpenCodeAdapter {
                 .unwrap_or_else(|poison| poison.into_inner()) = Instant::now();
             return Ok(server.endpoint.clone());
         }
-        let server = self.spawn_managed(cwd, env, sandbox).await?;
+        let server = self.spawn_managed(key, cwd, env, sandbox).await?;
         let endpoint = server.endpoint.clone();
         managed.insert(key.to_owned(), server);
         self.notify_managed_ready();
@@ -1469,6 +1469,7 @@ impl OpenCodeAdapter {
     /// Starts `opencode serve` in `cwd` and waits until it announces its URL and password.
     async fn spawn_managed(
         &self,
+        key: &str,
         cwd: &std::path::Path,
         env: &[(String, String)],
         sandbox: Option<&braid_sandbox::SessionIsolationPolicy>,
@@ -1479,7 +1480,12 @@ impl OpenCodeAdapter {
             .ok_or_else(|| AdapterError::Spawn("`opencode` was not found on PATH".to_owned()))?;
         let program = program.to_string_lossy().into_owned();
         let args: Vec<String> = MANAGED_ARGS.iter().map(|arg| (*arg).to_owned()).collect();
-        let env = self.managed_env(env);
+        let mut env = self.managed_env(env);
+        if key == "shared" {
+            // One shared server can serve several threads, so it must not inherit a single
+            // thread's process tag; stopping one thread would otherwise attribute every sibling.
+            env.retain(|(name, _)| name != braid_core::runtime::SESSION_PROCESS_TAG_ENV);
+        }
         let (process, io) = ManagedProcess::spawn_with(&program, &args, cwd, &env, sandbox)?;
         // A freshly spawned server counts as just used before it announces, so a reaper that acquires
         // the managed lock while this spawn is still waiting cannot terminate it.
@@ -2646,6 +2652,38 @@ impl ProviderAdapter for OpenCodeAdapter {
         Ok(())
     }
 
+    /// Forgets the managed servers and session tracking that belonged to one archived thread.
+    ///
+    /// A sandboxed thread owns its own `opencode serve` under an `iso:<thread_id>:` key; its
+    /// process tree was already terminated by the runtime, so this drops the dead endpoint instead
+    /// of leaving a later turn on that thread pointed at it.
+    async fn release_thread_processes(
+        &self,
+        thread_id: &str,
+        session_id: Option<&str>,
+    ) -> Result<(), AdapterError> {
+        if let Some(session_id) = session_id {
+            self.close_session(session_id).await?;
+        }
+        let sandbox_prefix = format!("iso:{thread_id}:");
+        let thread_key = format!("thread:{thread_id}");
+        let servers: Vec<Arc<ManagedServer>> = {
+            let mut managed = self.managed.lock().await;
+            let keys: Vec<String> = managed
+                .keys()
+                .filter(|key| key.starts_with(&sandbox_prefix) || **key == thread_key)
+                .cloned()
+                .collect();
+            keys.into_iter()
+                .filter_map(|key| managed.remove(&key))
+                .collect()
+        };
+        for server in servers {
+            server.process.terminate().await;
+        }
+        Ok(())
+    }
+
     /// Terminates the shared managed server once no turn is active and the idle budget elapsed.
     ///
     /// An attached server belongs to the operator, so it is never reaped here. The shared server is
@@ -3736,14 +3774,16 @@ fn normalize_url(url: &str) -> String {
 ///
 /// Sandboxed turns get one server per thread and per compiled policy body, so a grant change or a
 /// revocation that yields a new Seatbelt/bwrap body starts a fresh server instead of reusing one
-/// whose OS sandbox was built under the old rules. Unisolated turns keep the shared server.
+/// whose OS sandbox was built under the old rules. An unrestricted turn compiled from a session
+/// policy still gets its own server per thread so its process tree stays attributable to that
+/// thread; only callers without a policy (for example catalog discovery) share one server.
 fn isolation_key(
     policy: Option<&braid_sandbox::SessionIsolationPolicy>,
     program: Option<&Path>,
 ) -> String {
     use std::hash::{Hash, Hasher};
-    match policy.filter(|policy| !policy.is_unrestricted()) {
-        Some(policy) => {
+    match policy {
+        Some(policy) if !policy.is_unrestricted() => {
             let mut hasher = std::collections::hash_map::DefaultHasher::new();
             let program = program
                 .map(|program| program.to_string_lossy().into_owned())
@@ -3759,6 +3799,7 @@ fn isolation_key(
             }
             format!("iso:{}:{:016x}", policy.thread_id(), hasher.finish())
         }
+        Some(policy) => format!("thread:{}", policy.thread_id()),
         None => "shared".to_owned(),
     }
 }

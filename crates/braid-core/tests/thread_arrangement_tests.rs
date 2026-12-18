@@ -1,10 +1,11 @@
 use std::future::Future;
 use std::path::Path;
+use std::process::{Command as ProcessCommand, Stdio};
 use std::sync::Arc;
 use std::time::Duration;
 
 use braid_core::blob_store::BlobStore;
-use braid_core::runtime::{Runtime, RuntimeConfig, RuntimeHandle};
+use braid_core::runtime::{Runtime, RuntimeConfig, RuntimeHandle, SESSION_PROCESS_TAG_ENV};
 use braid_core::storage::{Storage, StorageConfig};
 use braid_core::testing::{MockProvider, MockRegistry, MockTurnScript};
 use braid_protocol::domain::{
@@ -176,7 +177,13 @@ impl Rig {
         }
         let (storage, handle) =
             runtime_with_config(dir.path(), vec![provider.clone()], fast_runtime_config()).await;
-        let pid = project(&storage).await;
+        let root = dir.path().join("project");
+        std::fs::create_dir_all(&root).expect("project root");
+        let pid = storage
+            .create_project("Demo", root.to_str().expect("project root utf-8"), "main")
+            .await
+            .expect("project should be created")
+            .project_id;
         let tid = create_thread(&handle, "thread-create", &pid).await;
         Self {
             _dir: dir,
@@ -409,7 +416,7 @@ async fn archiving_and_unarchiving_preserve_arrangement_fields() {
 }
 
 #[tokio::test]
-async fn archiving_rejects_threads_with_queued_or_running_turns_without_storing_changes() {
+async fn archiving_cancels_queued_and_running_turns() {
     // Queued turn case: hold the active turn so a second message becomes queued.
     let gated = MockTurnScript {
         gate_start: true,
@@ -419,6 +426,24 @@ async fn archiving_rejects_threads_with_queued_or_running_turns_without_storing_
     let queued_rig = Rig::new(Some(gated)).await;
     let first = queued_rig.send("m-1", "hold").await;
     let turn_id = first.data["turn_id"].as_str().expect("turn id").to_owned();
+    let provider = queued_rig.provider.clone();
+    let process_tag = queued_rig.tid.clone();
+    assert!(
+        wait_until(move || {
+            let provider = provider.clone();
+            let process_tag = process_tag.clone();
+            async move {
+                provider.contexts().iter().any(|context| {
+                    context
+                        .env
+                        .iter()
+                        .any(|(key, value)| key == SESSION_PROCESS_TAG_ENV && value == &process_tag)
+                })
+            }
+        })
+        .await,
+        "every provider turn must carry the thread's process tag"
+    );
     queued_rig.provider.release_start();
     let storage = queued_rig.storage.clone();
     let tid = queued_rig.tid.clone();
@@ -442,7 +467,7 @@ async fn archiving_rejects_threads_with_queued_or_running_turns_without_storing_
     assert_eq!(queued.status, CommandStatus::Accepted);
     let queued_turn = queued.data["queued_turn_id"]
         .as_str()
-        .expect("queued turn id")
+        .unwrap_or_else(|| panic!("queued response: {queued:?}"))
         .to_owned();
     let storage = queued_rig.storage.clone();
     let queued_for_status = queued_turn.clone();
@@ -464,7 +489,11 @@ async fn archiving_rejects_threads_with_queued_or_running_turns_without_storing_
             },
         )
         .await;
-    assert_rejected_invalid_state(&archive_queued);
+    assert_eq!(
+        archive_queued.status,
+        CommandStatus::Accepted,
+        "archiving a live thread must succeed: {archive_queued:?}"
+    );
     let stored = queued_rig
         .storage
         .get_thread(&tid)
@@ -472,8 +501,22 @@ async fn archiving_rejects_threads_with_queued_or_running_turns_without_storing_
         .expect("get thread")
         .expect("thread exists");
     assert!(
-        stored.archived_at.is_none(),
-        "rejected archive must not persist"
+        stored.archived_at.is_some(),
+        "archive must stamp the thread"
+    );
+    assert!(
+        !stored.queue_held,
+        "cancelling the queue during archive must not leave the thread queue-held"
+    );
+    assert_eq!(
+        turn_status(&queued_rig.storage, &turn_id).await,
+        Some(TurnStatus::Cancelled),
+        "the running turn must be cancelled"
+    );
+    assert_eq!(
+        turn_status(&queued_rig.storage, &queued_turn).await,
+        Some(TurnStatus::Cancelled),
+        "the queued turn must be cancelled"
     );
     queued_rig.handle.shutdown().await;
 
@@ -510,7 +553,11 @@ async fn archiving_rejects_threads_with_queued_or_running_turns_without_storing_
             },
         )
         .await;
-    assert_rejected_invalid_state(&archive_running);
+    assert_eq!(
+        archive_running.status,
+        CommandStatus::Accepted,
+        "archiving a running turn must succeed: {archive_running:?}"
+    );
     let stored = running_rig
         .storage
         .get_thread(&running_rig.tid)
@@ -518,8 +565,13 @@ async fn archiving_rejects_threads_with_queued_or_running_turns_without_storing_
         .expect("get thread")
         .expect("thread exists");
     assert!(
-        stored.archived_at.is_none(),
-        "running-turn archive rejection must not persist"
+        stored.archived_at.is_some(),
+        "running-turn archive must persist the archive"
+    );
+    assert_eq!(
+        turn_status(&running_rig.storage, &running_turn).await,
+        Some(TurnStatus::Cancelled),
+        "the running turn must be cancelled"
     );
     running_rig.handle.shutdown().await;
 }
@@ -631,4 +683,102 @@ fn thread_json_without_arrangement_fields_deserializes_with_null_defaults() {
     });
     let thread: Thread = serde_json::from_value(value).expect("legacy thread deserializes");
     assert_eq!(thread.pinned_at, None);
+}
+
+#[test]
+fn archive_process_helper() {
+    let Ok(mode) = std::env::var("BRAID_ARCHIVE_TEST_MODE") else {
+        return;
+    };
+    if mode != "tree" {
+        return;
+    }
+    // SAFETY: setsid only affects this dedicated helper process.
+    unsafe {
+        libc::setsid();
+    }
+    let pid_file = std::env::var("BRAID_ARCHIVE_TEST_PID_FILE").expect("pid file env");
+    std::fs::write(&pid_file, std::process::id().to_string()).expect("write helper pid");
+    let child_file = format!("{pid_file}.child");
+    let script = format!("/bin/sleep 30 >/dev/null 2>&1 & echo $! > {}", child_file);
+    let status = ProcessCommand::new("/bin/sh")
+        .args(["-c", &script])
+        .status()
+        .expect("spawn background child");
+    assert!(status.success());
+    std::thread::sleep(Duration::from_secs(30));
+}
+
+fn read_pid_file(path: &Path) -> u32 {
+    let deadline = std::time::Instant::now() + Duration::from_secs(5);
+    loop {
+        if let Ok(text) = std::fs::read_to_string(path)
+            && let Ok(pid) = text.trim().parse::<u32>()
+        {
+            return pid;
+        }
+        assert!(
+            std::time::Instant::now() < deadline,
+            "pid file {path:?} was not written"
+        );
+        std::thread::sleep(Duration::from_millis(10));
+    }
+}
+
+fn process_running(pid: u32) -> bool {
+    // SAFETY: `kill(pid, 0)` only probes existence of the target process.
+    unsafe { libc::kill(pid as libc::pid_t, 0) == 0 }
+}
+
+#[tokio::test]
+async fn archiving_stops_every_process_the_thread_started() {
+    let rig = Rig::new(None).await;
+    let dir = tempfile::tempdir().expect("temp dir");
+    let pid_file = dir.path().join("helper.pid");
+    let mut helper = ProcessCommand::new(std::env::current_exe().expect("test executable"))
+        .args(["--exact", "archive_process_helper", "--nocapture"])
+        .env("BRAID_ARCHIVE_TEST_MODE", "tree")
+        .env("BRAID_ARCHIVE_TEST_PID_FILE", &pid_file)
+        .env(SESSION_PROCESS_TAG_ENV, &rig.tid)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .expect("spawn tagged helper");
+    let helper_pid = read_pid_file(&pid_file);
+    let child_pid = read_pid_file(Path::new(&format!("{}.child", pid_file.display())));
+    assert!(process_running(helper_pid));
+    assert!(process_running(child_pid));
+
+    let archived = rig
+        .submit(
+            "archive-processes",
+            Command::ThreadArchive {
+                thread_id: rig.tid.clone(),
+            },
+        )
+        .await;
+    assert_eq!(
+        archived.status,
+        CommandStatus::Accepted,
+        "archive should succeed after stopping the tree: {archived:?}"
+    );
+    let stopped_helper = helper.wait().expect("reap helper");
+    assert!(stopped_helper.success() || stopped_helper.code().is_none());
+    let deadline = std::time::Instant::now() + Duration::from_secs(3);
+    while process_running(child_pid) && std::time::Instant::now() < deadline {
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    assert!(
+        !process_running(child_pid),
+        "reparented child sleep should be stopped"
+    );
+    let stored = rig
+        .storage
+        .get_thread(&rig.tid)
+        .await
+        .expect("get thread")
+        .expect("thread exists");
+    assert!(stored.archived_at.is_some());
+    rig.handle.shutdown().await;
 }

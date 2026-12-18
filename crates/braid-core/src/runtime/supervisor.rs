@@ -701,10 +701,16 @@ impl ActiveRunSupervisor {
             permission_mode: thread.permission_mode,
             interaction_mode: thread.interaction_mode,
             cwd,
-            env: vec![(
-                "TMPDIR".to_owned(),
-                session_tmp.to_string_lossy().into_owned(),
-            )],
+            env: vec![
+                (
+                    "TMPDIR".to_owned(),
+                    session_tmp.to_string_lossy().into_owned(),
+                ),
+                (
+                    crate::runtime::session_processes::SESSION_PROCESS_TAG_ENV.to_owned(),
+                    thread_id.clone(),
+                ),
+            ],
             resolved_attachments,
             session_instructions,
             isolation: Some(Arc::new(policy)),

@@ -14,9 +14,14 @@ type ArrangementClient = {
   store: BraidStoreApi;
 };
 
-/** `runCommand` returns this marker when the host rejected the command. */
+/** `runCommand` returns this marker (or a rejected receipt) when the host rejected the command. */
 function commandRejected(result: unknown): boolean {
-  return asRecord(result)?.ok === false;
+  const record = asRecord(result);
+  return (
+    record?.ok === false ||
+    record?.status === "rejected" ||
+    record?.status === "failed"
+  );
 }
 
 export type ThreadArrangements = {

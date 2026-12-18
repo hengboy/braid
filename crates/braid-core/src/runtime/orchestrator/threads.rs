@@ -1,5 +1,75 @@
 use super::*;
 
+/// Off-transaction work and outcome of archiving one thread.
+pub(super) struct PreparedThreadArchive {
+    prepared_outputs: HashMap<String, PreparedTerminalOutputs>,
+    process_outcome: ArchiveProcessOutcome,
+}
+
+impl Default for PreparedThreadArchive {
+    fn default() -> Self {
+        Self {
+            prepared_outputs: HashMap::new(),
+            process_outcome: ArchiveProcessOutcome::Stopped,
+        }
+    }
+}
+
+/// Whether every session process was confirmed gone before the archive commits.
+pub(super) enum ArchiveProcessOutcome {
+    Stopped,
+    Failed { message: String, detail: Value },
+}
+
+impl ArchiveProcessOutcome {
+    fn from_error(error: crate::runtime::session_processes::SessionProcessCleanupError) -> Self {
+        use crate::runtime::session_processes::SessionProcessCleanupError;
+        match error {
+            SessionProcessCleanupError::Inspect(reason) => Self::Failed {
+                message: format!("could not inspect session processes before archiving: {reason}"),
+                detail: json!({ "reason": "inspect_failed", "message": reason }),
+            },
+            SessionProcessCleanupError::Surviving(processes) => {
+                let listed = processes
+                    .iter()
+                    .take(8)
+                    .map(|process| format!("pid {} ({})", process.pid, process.command))
+                    .collect::<Vec<_>>()
+                    .join(", ");
+                let extra = if processes.len() > 8 {
+                    format!(", and {} more", processes.len() - 8)
+                } else {
+                    String::new()
+                };
+                Self::Failed {
+                    message: format!(
+                        "could not stop all session processes before archiving: {listed}{extra}"
+                    ),
+                    detail: json!({
+                        "reason": "surviving_processes",
+                        "processes": processes,
+                    }),
+                }
+            }
+        }
+    }
+}
+
+/// Fold a cancellation plan into the archive outcome while keeping its events in order.
+fn merge_cancel_outcome(target: &mut Outcome, source: Outcome) {
+    target.events.extend(source.events);
+    target.actions.extend(source.actions);
+    target.data = source.data;
+    if let Some(cleanup) = source.terminal_cleanup {
+        match target.terminal_cleanup.as_mut() {
+            Some(existing) => existing
+                .cancelled_approvals
+                .extend(cleanup.cancelled_approvals),
+            None => target.terminal_cleanup = Some(cleanup),
+        }
+    }
+}
+
 impl Actor {
     /// Apply an explicit operator rename and lock the title against automatic renames.
     pub(super) async fn plan_thread_rename(
@@ -39,22 +109,194 @@ impl Actor {
         outcome.data = json!({ "thread_id": thread_id, "title": title });
         Ok(outcome)
     }
-    /// Stamp a thread archived and commit its refreshed projection.
+    /// Prepare the off-transaction work of archiving one thread.
     ///
-    /// A thread with a queued, preparing, running or approval-waiting turn is rejected without any
-    /// mutation: archiving a live conversation would hide it from the listings that drive it.
+    /// A live turn is sealed and asked to cancel first, then every process tagged for the thread
+    /// (including detached descendants) is terminated synchronously. Cancellation and cleanup run
+    /// before the archive transaction opens, so a cleanup failure leaves `archived_at` untouched.
+    pub(super) async fn prepare_thread_archive(
+        &self,
+        thread_id: &str,
+    ) -> Result<PreparedThreadArchive, CoreError> {
+        let Some(thread) = self.storage.get_thread(thread_id).await? else {
+            return Ok(PreparedThreadArchive::default());
+        };
+        let rows = sqlx::query(
+            "SELECT turn_id, status FROM proj_turns WHERE thread_id = ? \
+             ORDER BY ordinal, created_at",
+        )
+        .bind(thread_id)
+        .fetch_all(self.storage.read_pool())
+        .await?;
+        let mut active_turns = Vec::new();
+        for row in &rows {
+            let status: String = row.try_get("status")?;
+            if matches!(
+                status.as_str(),
+                "preparing" | "running" | "waiting_approval"
+            ) {
+                active_turns.push(row.try_get::<String, _>("turn_id")?);
+            }
+        }
+        let mut prepared_outputs = HashMap::new();
+        for turn_id in &active_turns {
+            let prepared = self
+                .prepare_terminal_outputs(thread_id, turn_id, TerminalSealMode::Prefix)
+                .await;
+            prepared_outputs.insert(turn_id.clone(), prepared);
+        }
+        // Stop the tagged process tree before telling the supervisor to cancel: a provider child
+        // that dies first would take the process-group and parent links of its hidden-environment
+        // platform descendants with it before this scan could attribute them.
+        let process_outcome =
+            match crate::runtime::session_processes::stop_thread_processes(thread_id).await {
+                Ok(processes) => {
+                    tracing::info!(
+                        %thread_id,
+                        stopped = processes.len(),
+                        "stopped session processes for archived thread"
+                    );
+                    ArchiveProcessOutcome::Stopped
+                }
+                Err(error) => ArchiveProcessOutcome::from_error(error),
+            };
+        for turn_id in &active_turns {
+            self.supervisor.request_cancel(turn_id);
+        }
+
+        // A cancelled worker finishes its provider cancel handshake and removes its slot before
+        // any late process could be spawned; the cleanup above already killed its process tree.
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(6);
+        while active_turns
+            .iter()
+            .any(|turn_id| self.supervisor.is_active(turn_id))
+            && tokio::time::Instant::now() < deadline
+        {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+
+        if matches!(process_outcome, ArchiveProcessOutcome::Stopped)
+            && let Some(adapter) = self.providers.get(&thread.provider)
+            && let Err(error) = adapter
+                .release_thread_processes(thread_id, thread.provider_session_id.as_deref())
+                .await
+        {
+            tracing::warn!(
+                %thread_id,
+                provider = %thread.provider,
+                %error,
+                "releasing an archived thread's provider state failed"
+            );
+        }
+
+        Ok(PreparedThreadArchive {
+            prepared_outputs,
+            process_outcome,
+        })
+    }
+
+    /// Archive a thread after stopping everything it started.
+    ///
+    /// Active turns are cancelled with their queued messages and running background tasks, and the
+    /// thread is stamped archived only when the process cleanup prepared before the transaction
+    /// confirmed every session process gone. A failed cleanup still commits the turn cancellations
+    /// so the aborted session keeps a truthful state, but rejects the archive without stamping
+    /// `archived_at`.
     pub(super) async fn plan_thread_archive(
         &self,
         transaction: &mut Transaction<'_, Sqlite>,
         thread_id: &str,
+        mut prepared: PreparedThreadArchive,
         now: i64,
     ) -> Result<Outcome, CoreError> {
+        if load_thread(transaction, thread_id).await?.is_none() {
+            return Ok(thread_not_found(thread_id));
+        };
+        let turns = list_turns(transaction, thread_id).await?;
+        let had_live_turns = turns
+            .iter()
+            .any(|turn| is_active(turn.status) || turn.status == TurnStatus::Queued);
+        let mut outcome = Outcome::accepted(thread_id);
+        for turn in turns.iter().filter(|turn| is_active(turn.status)) {
+            let cancel = self
+                .plan_turn_cancel(
+                    transaction,
+                    thread_id,
+                    &turn.turn_id,
+                    true,
+                    prepared.prepared_outputs.remove(&turn.turn_id),
+                    now,
+                )
+                .await?;
+            merge_cancel_outcome(&mut outcome, cancel);
+        }
+        for turn in turns
+            .iter()
+            .filter(|turn| turn.status == TurnStatus::Queued)
+        {
+            let cancel = self
+                .plan_queued_turn_cancel(transaction, thread_id, &turn.turn_id, now)
+                .await?;
+            merge_cancel_outcome(&mut outcome, cancel);
+        }
+        for task in Storage::close_running_background_tasks_for_thread_in_tx(
+            transaction,
+            thread_id,
+            BackgroundTaskStatus::Cancelled,
+            now,
+        )
+        .await?
+        {
+            outcome.events.push((
+                "background_task_updated",
+                ServerEvent::BackgroundTaskUpdated { task },
+            ));
+        }
+        if had_live_turns {
+            // Cancellation holds the queue while active; every queued turn is cancelled here too,
+            // so an archived or retryable thread must not stay stuck queue-held.
+            let reset = sqlx::query(
+                "UPDATE proj_threads SET queue_held = 0, updated_at = ? \
+                 WHERE thread_id = ? AND queue_held = 1",
+            )
+            .bind(now)
+            .bind(thread_id)
+            .execute(&mut **transaction)
+            .await?;
+            if reset.rows_affected() > 0
+                && let Some(thread_after) = load_thread(transaction, thread_id).await?
+            {
+                outcome.events.push((
+                    "thread_updated",
+                    ServerEvent::ThreadUpdated {
+                        thread: thread_after,
+                    },
+                ));
+                outcome.events.push((
+                    "queue_changed",
+                    ServerEvent::QueueChanged {
+                        thread_id: thread_id.to_owned(),
+                        queue_held: false,
+                        queued_turn_ids: Vec::new(),
+                    },
+                ));
+            }
+        }
+
+        if let ArchiveProcessOutcome::Failed { message, detail } = prepared.process_outcome {
+            outcome.status = CommandStatus::Rejected;
+            outcome.error = Some(ErrorBody {
+                code: ErrorCode::InvalidState,
+                message,
+                detail: Some(detail.to_string()),
+            });
+            outcome.data = json!({});
+            return Ok(outcome);
+        }
+
         let Some(mut thread) = load_thread(transaction, thread_id).await? else {
             return Ok(thread_not_found(thread_id));
         };
-        if thread_has_active_turns(transaction, thread_id).await? {
-            return Ok(thread_lifecycle_busy(thread_id, "archived"));
-        }
         sqlx::query("UPDATE proj_threads SET archived_at = ?, updated_at = ? WHERE thread_id = ?")
             .bind(now)
             .bind(now)
@@ -63,7 +305,6 @@ impl Actor {
             .await?;
         thread.archived_at = Some(now);
         thread.updated_at = now;
-        let mut outcome = Outcome::accepted(thread_id);
         if let Some(action) = workspace_unwatch_if_unused(transaction, &thread.workspace_id).await?
         {
             outcome.actions.push(action);

@@ -371,7 +371,7 @@ impl CodexAdapter {
             mut stdout,
             stderr,
         } = self
-            .open_app_server(&std::env::temp_dir(), None)
+            .open_app_server(&std::env::temp_dir(), None, &[])
             .await
             .ok()?;
         process::spawn_stderr_drain(stderr, "codex", None);
@@ -408,11 +408,14 @@ impl CodexAdapter {
         &self,
         cwd: &Path,
         sandbox: Option<&braid_sandbox::SessionIsolationPolicy>,
+        extra_env: &[(String, String)],
     ) -> Result<AppServer, AdapterError> {
         let program = self.program()?;
         let mut args = self.extra_args.clone();
         args.push("app-server".to_owned());
-        let (process, io) = ManagedProcess::spawn_with(&program, &args, cwd, &self.env, sandbox)?;
+        let mut env = self.env.clone();
+        env.extend(extra_env.iter().cloned());
+        let (process, io) = ManagedProcess::spawn_with(&program, &args, cwd, &env, sandbox)?;
 
         let mut stdin = io.stdin;
         let mut stdout = io.stdout;
@@ -648,7 +651,7 @@ impl ProviderAdapter for CodexAdapter {
             mut stdout,
             stderr,
         } = self
-            .open_app_server(&ctx.cwd, ctx.isolation.as_deref())
+            .open_app_server(&ctx.cwd, ctx.isolation.as_deref(), &ctx.env)
             .await?;
         process::spawn_stderr_drain_with_violations(
             stderr,
@@ -829,7 +832,7 @@ impl ProviderAdapter for CodexAdapter {
             mut stdin,
             mut stdout,
             stderr,
-        } = self.open_app_server(&cwd, None).await?;
+        } = self.open_app_server(&cwd, None, &[]).await?;
         process::spawn_stderr_drain(stderr, "codex", None);
         let outcome = exchange_request(
             &mut stdin,
@@ -861,7 +864,7 @@ impl ProviderAdapter for CodexAdapter {
             mut stdin,
             mut stdout,
             stderr,
-        } = self.open_app_server(&cwd, None).await?;
+        } = self.open_app_server(&cwd, None, &[]).await?;
         process::spawn_stderr_drain(stderr, "codex", None);
         let outcome = exchange_request(
             &mut stdin,

@@ -520,6 +520,22 @@ pub trait ProviderAdapter: Send + Sync {
         Ok(())
     }
 
+    /// Releases every process and piece of provider state that still belongs to one thread.
+    ///
+    /// The runtime calls this after it has terminated a thread's tagged process tree when the
+    /// thread is archived, so adapters can drop dead children and forget a per-thread managed
+    /// server endpoint. The default releases the provider session when one is recorded.
+    async fn release_thread_processes(
+        &self,
+        _thread_id: &str,
+        session_id: Option<&str>,
+    ) -> Result<(), AdapterError> {
+        if let Some(session_id) = session_id {
+            self.close_session(session_id).await?;
+        }
+        Ok(())
+    }
+
     /// Produce short text such as a thread title with the provider's fastest model.
     ///
     /// Callers bound this call with their own timeout and fall back to deterministic local text,

@@ -1678,27 +1678,65 @@ async fn thread_delete_commits_deleted_event_and_closes_provider_session() {
 }
 
 #[tokio::test]
-async fn thread_lifecycle_commands_reject_active_turns_without_mutation() {
-    let rig = Rig::new(
-        caps(true, true, true),
-        Some(MockTurnScript {
-            gate_start: true,
-            hold_until_cancel: true,
-            ..Default::default()
-        }),
-    )
-    .await;
+async fn thread_archive_cancels_active_turns_while_unarchive_and_delete_still_reject_them() {
+    let held_script = || MockTurnScript {
+        gate_start: true,
+        hold_until_cancel: true,
+        ..Default::default()
+    };
+    let rig = Rig::new(caps(true, true, true), Some(held_script())).await;
     let first = rig.send("m-active", "hold").await;
     let turn_id = first.data["turn_id"].as_str().expect("turn id").to_owned();
     assert!(rig.active(&turn_id).await);
 
-    for (id, command) in [
-        (
+    let archive_active = rig
+        .submit(
             "archive-active",
             Command::ThreadArchive {
                 thread_id: rig.tid.clone(),
             },
-        ),
+        )
+        .await;
+    assert_eq!(
+        archive_active.status,
+        CommandStatus::Accepted,
+        "archiving an active thread must cancel it: {archive_active:?}"
+    );
+    assert_eq!(
+        turn_status(&rig.storage, &turn_id).await,
+        Some(TurnStatus::Cancelled),
+        "archiving must cancel the active turn"
+    );
+    let stored = rig
+        .storage
+        .get_thread(&rig.tid)
+        .await
+        .expect("get_thread")
+        .expect("thread exists");
+    assert!(
+        stored.archived_at.is_some(),
+        "accepted archive must stamp archived_at"
+    );
+
+    let unarchive = rig
+        .submit(
+            "unarchive-archived",
+            Command::ThreadUnarchive {
+                thread_id: rig.tid.clone(),
+            },
+        )
+        .await;
+    assert_eq!(unarchive.status, CommandStatus::Accepted, "{unarchive:?}");
+
+    rig.provider.queue_turn(held_script());
+    let second = rig.send("m-active-2", "hold again").await;
+    let second_turn = second.data["turn_id"]
+        .as_str()
+        .expect("second turn id")
+        .to_owned();
+    assert!(rig.active(&second_turn).await);
+
+    for (id, command) in [
         (
             "unarchive-active",
             Command::ThreadUnarchive {

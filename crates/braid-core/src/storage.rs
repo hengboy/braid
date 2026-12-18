@@ -2629,6 +2629,35 @@ impl Storage {
         Ok(closed)
     }
 
+    /// Close every running background task of one thread, including tasks left by completed turns.
+    pub(crate) async fn close_running_background_tasks_for_thread_in_tx(
+        transaction: &mut Transaction<'_, Sqlite>,
+        thread_id: &str,
+        status: BackgroundTaskStatus,
+        now: i64,
+    ) -> Result<Vec<BackgroundTaskSummary>, CoreError> {
+        let sql = format!(
+            "SELECT {BACKGROUND_TASK_COLUMNS} FROM proj_background_tasks \
+             WHERE thread_id = ? AND status = ?"
+        );
+        let rows = sqlx::query(AssertSqlSafe(sql))
+            .bind(thread_id)
+            .bind(BackgroundTaskStatus::Running.as_str())
+            .fetch_all(&mut **transaction)
+            .await?;
+        let mut closed = Vec::with_capacity(rows.len());
+        for row in rows.iter() {
+            let mut task = background_task_from_row(row)?;
+            task.status = status;
+            task.can_cancel = false;
+            task.finished_at = Some(task.finished_at.unwrap_or(now));
+            task.updated_at = now;
+            Self::upsert_background_task_in_tx(transaction, &task).await?;
+            closed.push(task);
+        }
+        Ok(closed)
+    }
+
     /// Remove every background task row of one thread.
     pub async fn delete_background_tasks_for_thread(
         &self,
