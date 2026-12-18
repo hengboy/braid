@@ -123,22 +123,30 @@ function buildUnifiedDiff(
   };
 }
 
-function buildNewFileDiff(
+function buildContentDiff(
   path: string,
   content: string,
+  isNew: boolean,
 ): { diff: string; additions: number } {
   const contentLines = content.replace(/\r\n/g, "\n").split("\n");
   const capped = contentLines.slice(0, 60);
   const lines = [
-    "--- /dev/null",
+    isNew ? "--- /dev/null" : `--- a/${path}`,
     `+++ b/${path}`,
-    `@@ -0,0 +1,${contentLines.length} @@`,
+    isNew
+      ? `@@ -0,0 +1,${contentLines.length} @@`
+      : `@@ -1,0 +1,${contentLines.length} @@`,
     ...capped.map((line) => `+${line}`),
   ];
   if (contentLines.length > capped.length) {
     lines.push(` ... (+${contentLines.length - capped.length} more lines)`);
   }
   return { diff: lines.join("\n"), additions: contentLines.length };
+}
+
+/** True only for a tool whose name states it creates a file, never for a generic write. */
+function isExplicitCreateTool(name: string): boolean {
+  return name.toLowerCase().replace(/[^a-z0-9]/g, "") === "createfile";
 }
 
 export function stripWorkspacePrefix(
@@ -220,7 +228,6 @@ export function extractToolFileDiffs(
     (looksLikeFilePath(titleCandidate) ? titleCandidate : "");
   const inputPath = stripWorkspacePrefix(inputPathRaw, workspaceRoot);
 
-  const isWrite = tool.name.toLowerCase() === "write";
   const oldStr =
     typeof inputObj?.oldString === "string"
       ? inputObj.oldString
@@ -245,6 +252,7 @@ export function extractToolFileDiffs(
       let additions = file.additions ?? 0;
       let deletions = file.deletions ?? 0;
       let diff = file.diff?.trim() ?? "";
+      const isNew = file.is_new ?? isExplicitCreateTool(tool.name);
 
       if (!diff && oldStr !== null && newStr !== null) {
         const built = buildUnifiedDiff(path, oldStr, newStr);
@@ -254,7 +262,7 @@ export function extractToolFileDiffs(
           deletions = built.deletions;
         }
       } else if (!diff && contentStr !== null) {
-        const built = buildNewFileDiff(path, contentStr);
+        const built = buildContentDiff(path, contentStr, isNew);
         diff = built.diff;
         if (additions === 0) {
           additions = built.additions;
@@ -266,7 +274,7 @@ export function extractToolFileDiffs(
         additions,
         deletions,
         diff,
-        isNew: file.is_new ?? (isWrite && deletions === 0),
+        isNew,
         editCount: Math.max(1, file.edit_count ?? 1),
       };
     });
@@ -291,14 +299,15 @@ export function extractToolFileDiffs(
     ];
   }
   if (contentStr !== null) {
-    const built = buildNewFileDiff(path, contentStr);
+    const isNew = isExplicitCreateTool(tool.name);
+    const built = buildContentDiff(path, contentStr, isNew);
     return [
       {
         path,
         additions: built.additions,
         deletions: 0,
         diff: built.diff,
-        isNew: true,
+        isNew,
         editCount: 1,
       },
     ];
@@ -310,7 +319,7 @@ export function extractToolFileDiffs(
       additions: 0,
       deletions: 0,
       diff: tool.output_preview ?? "",
-      isNew: isWrite,
+      isNew: isExplicitCreateTool(tool.name),
       editCount: 1,
     },
   ];

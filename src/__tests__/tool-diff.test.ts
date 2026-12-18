@@ -3,6 +3,7 @@ import { describe, expect, it } from "vitest";
 import {
   aggregateAttributedChangedFiles,
   aggregateChangedFiles,
+  extractToolFileDiffs,
 } from "@/components/agentic/tool-diff";
 
 function fileChangeTool(path: string): ToolCallProgress {
@@ -97,6 +98,88 @@ describe("aggregateAttributedChangedFiles", () => {
     expect(files[0]?.contributors[0]?.editCount).toBe(2);
     expect(files[0]?.contributors[0]?.turnOrdinal).toBe(2);
     expect(files[0]?.editCount).toBe(2);
+  });
+});
+
+describe("new-file detection", () => {
+  it("does not mark a write that replaces existing content as NEW", () => {
+    const tool: ToolCallProgress = {
+      tool_call_id: "tc-write-existing",
+      name: "Write",
+      category: "file_change",
+      status: "completed",
+      title: "Edit src/existing.ts",
+      input: JSON.stringify({
+        file_path: "/repo/src/existing.ts",
+        content: "changed content",
+      }),
+      output_preview: null,
+      blob_sha256: null,
+      metadata: {
+        files: [
+          {
+            path: "/repo/src/existing.ts",
+            additions: 1,
+            deletions: 0,
+            diff: null,
+          },
+        ],
+        todos: [],
+      },
+    };
+
+    const [entry] = extractToolFileDiffs(tool, "/repo");
+    expect(entry?.isNew).toBe(false);
+    expect(entry?.diff).not.toContain("/dev/null");
+  });
+
+  it("does not mark content-only write input as NEW", () => {
+    const tool: ToolCallProgress = {
+      tool_call_id: "tc-write-input-only",
+      name: "write",
+      category: "file_change",
+      status: "completed",
+      title: "Edit src/existing.ts",
+      input: JSON.stringify({
+        file_path: "/repo/src/existing.ts",
+        content: "changed content",
+      }),
+      output_preview: null,
+      blob_sha256: null,
+      metadata: { files: [], todos: [] },
+    };
+
+    const [entry] = extractToolFileDiffs(tool, "/repo");
+    expect(entry?.isNew).toBe(false);
+  });
+
+  it("keeps NEW for an explicit provider marker or create_file tool", () => {
+    const marked: ToolCallProgress = {
+      tool_call_id: "tc-marked",
+      name: "write",
+      category: "file_change",
+      status: "completed",
+      title: "Edit src/new.ts",
+      input: JSON.stringify({ file_path: "src/new.ts", content: "one" }),
+      output_preview: null,
+      blob_sha256: null,
+      metadata: {
+        files: [{ path: "src/new.ts", is_new: true }],
+        todos: [],
+      },
+    };
+    const created: ToolCallProgress = {
+      ...marked,
+      tool_call_id: "tc-created",
+      name: "create_file",
+      input: JSON.stringify({ file_path: "src/other.ts", content: "two" }),
+      metadata: { files: [], todos: [] },
+    };
+
+    expect(extractToolFileDiffs(marked, ["/repo"])[0]?.isNew).toBe(true);
+    const [createdEntry] = extractToolFileDiffs(created, ["/repo"]);
+    expect(createdEntry?.isNew).toBe(true);
+    expect(createdEntry?.diff).toContain("--- /dev/null");
   });
 });
 

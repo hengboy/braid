@@ -375,7 +375,7 @@ async fn snapshot_projects_each_runs_own_changed_files() {
         0,
         1,
         "tool",
-        r#"write {"file_path":"src/generated.rs","content":"one\ntwo"}"#,
+        r#"create_file {"file_path":"src/generated.rs","content":"one\ntwo"}"#,
         false,
         None,
     )
@@ -423,7 +423,7 @@ async fn snapshot_projects_each_runs_own_changed_files() {
         files
             .iter()
             .any(|file| file["path"] == json!("src/generated.rs") && file["is_new"] == json!(true)),
-        "a write projects a new file"
+        "a create_file projects a new file"
     );
     assert!(
         files.iter().any(|file| file["path"] == json!("src/lib.rs")
