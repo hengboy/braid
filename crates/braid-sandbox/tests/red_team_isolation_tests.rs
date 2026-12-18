@@ -1901,6 +1901,49 @@ fn global_shared_skills_stay_readable_without_opening_another_providers_credenti
 }
 
 #[test]
+fn shared_agents_skills_are_grantable_for_other_providers() {
+    let fixture = Fixture::new();
+    let shared_skill = fixture.home.join(".agents/skills/bro/SKILL.md");
+    write(&shared_skill, "---\nname: bro\n---\n");
+
+    let mut input = fixture.input("claude");
+    input.grants.push(PathGrantSpec {
+        path: fixture.home.join(".agents/skills"),
+        mode: AccessMode::ReadWrite,
+        is_directory: true,
+    });
+    let claude = fixture.compile(input);
+    assert!(
+        matches!(
+            claude.decide(&shared_skill),
+            PathDecision::AllowReadWrite { .. }
+        ),
+        "shared ~/.agents/skills must be grantable for a Claude session"
+    );
+    assert!(
+        matches!(
+            claude.decide(&fixture.home.join(".codex/auth.json")),
+            PathDecision::Deny {
+                reason: DenyReason::HardDeny(_),
+                ..
+            }
+        ),
+        "granting shared skills must not open another provider's credentials"
+    );
+    let profile = claude.sbpl_profile();
+    let shared_root = format!(
+        "(subpath \"{}\")",
+        fixture.home.join(".agents/skills").display()
+    );
+    assert!(
+        !profile
+            .lines()
+            .any(|line| line.starts_with("(deny ") && line.contains(&shared_root)),
+        "no deny may cover the shared skills directory: {profile}"
+    );
+}
+
+#[test]
 fn decide_isolates_provider_profiles() {
     let fixture = Fixture::new();
     let codex = fixture.policy();

@@ -24,6 +24,16 @@ pub(crate) const KNOWN_PROVIDERS: &[&str] = &[
     "gemini",
 ];
 
+/// Shared user-scoped skill directories: not any provider's private configuration, so another
+/// provider's session may be granted them instead of being hard-denied.
+pub(crate) const SHARED_SKILL_DIRS: &[&str] = &[".agents/skills"];
+
+pub(crate) fn is_shared_skill_dir(path: &Path, home: &Path) -> bool {
+    SHARED_SKILL_DIRS
+        .iter()
+        .any(|relative| path == home.join(relative))
+}
+
 impl ProviderRuntimeProfile {
     pub fn for_provider(provider: &str, home: &Path) -> Self {
         let mut profile = Self::default();
