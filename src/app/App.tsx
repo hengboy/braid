@@ -556,24 +556,52 @@ function sameCompletionHosts(
 }
 
 /**
- * Subscribes the live hot snapshot for the selected thread here instead of in
- * `App`, so a streaming delta re-renders only the workspace and timeline while
- * the root layout, sidebar and dialogs stay untouched.
+ * Subscribes to the live hot turn's identity and active tools for the selected
+ * thread, not its streaming text. A text delta leaves this summary unchanged,
+ * so it reaches only the timeline's own hot subscription instead of
+ * re-rendering the workspace, composer and context panel.
  */
 function HotThreadWorkspace({
   store,
   hostId,
   hotThreadId,
   ...props
-}: Omit<ThreadWorkspaceProps, "hot"> & {
+}: Omit<
+  ThreadWorkspaceProps,
+  "store" | "hostId" | "hotThreadId" | "hotTurnId" | "hotActiveTools"
+> & {
   store: BraidStoreApi;
   hostId: string;
   hotThreadId?: string;
 }) {
-  const hot = useBraidSlice(store, (state) =>
-    hotThreadId ? state.hosts[hostId]?.hotByThread[hotThreadId] : undefined,
+  const summary = useBraidSlice(
+    store,
+    (state) => {
+      const hot = hotThreadId
+        ? state.hosts[hostId]?.hotByThread[hotThreadId]
+        : undefined;
+      return hot
+        ? { turnId: hot.turn_id, activeTools: hot.active_tools }
+        : null;
+    },
+    (left, right) => {
+      if (left === right) return true;
+      if (!left || !right) return false;
+      return (
+        left.turnId === right.turnId && left.activeTools === right.activeTools
+      );
+    },
   );
-  return <ThreadWorkspace {...props} hot={hot} />;
+  return (
+    <ThreadWorkspace
+      {...props}
+      store={store}
+      hostId={hostId}
+      hotThreadId={hotThreadId}
+      hotTurnId={summary?.turnId ?? null}
+      hotActiveTools={summary?.activeTools}
+    />
+  );
 }
 
 /**

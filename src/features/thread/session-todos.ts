@@ -35,7 +35,7 @@ function lastWrittenTodos(
  */
 export function latestSessionTodos(
   turns: readonly Turn[],
-  hot?: TurnHotSnapshot | null,
+  hot?: Pick<TurnHotSnapshot, "active_tools"> | null,
 ): ToolTodoItem[] | null {
   const live = hot ? lastWrittenTodos(hot.active_tools) : null;
   if (live) {

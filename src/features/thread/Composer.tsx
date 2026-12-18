@@ -1997,7 +1997,7 @@ export function Composer({
         </div>
       ) : null}
       <form
-        className="relative flex w-full flex-col gap-2 rounded-xl border border-border bg-surface-raised/95 px-3 py-2.5 shadow-2xl backdrop-blur"
+        className="relative flex w-full flex-col gap-2 rounded-xl border border-border bg-surface-raised/95 px-3 py-2.5 shadow-2xl"
         onSubmit={(event) => {
           event.preventDefault();
           send();

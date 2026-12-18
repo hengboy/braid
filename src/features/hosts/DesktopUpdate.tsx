@@ -1,7 +1,8 @@
-import { CheckCircle2, Download, Loader2, TriangleAlert } from "lucide-react";
+import { CheckCircle2, Download, TriangleAlert } from "lucide-react";
 import type { ReactElement, ReactNode } from "react";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
+import { Spinner } from "@/components/ui/spinner";
 import { useT } from "@/lib/i18n";
 import type { AppUpdateProgress } from "@/platform";
 import { downloadLabel, downloadPercent } from "./appUpdateProgress";
@@ -108,7 +109,7 @@ function DesktopUpdateView({
       body = (
         <div className="flex items-center justify-between gap-2 rounded-md border border-border bg-surface p-3">
           <div className="flex items-center gap-2 text-xs text-muted-foreground">
-            <Loader2 aria-hidden="true" className="size-4 animate-spin" />
+            <Spinner className="size-4" />
             <span>{t("Checking for updates…")}</span>
           </div>
           <Badge tone="neutral">{t("Checking")}</Badge>
@@ -184,10 +185,7 @@ function DesktopUpdateView({
         <div className="flex flex-col gap-2 rounded-md border border-border bg-surface p-3">
           <div className="flex items-start justify-between gap-2">
             <div className="flex min-w-0 items-center gap-2">
-              <Loader2
-                aria-hidden="true"
-                className="size-4 shrink-0 animate-spin text-muted-foreground"
-              />
+              <Spinner className="size-4 text-muted-foreground" />
               <span className="truncate text-sm font-medium text-foreground">
                 {t("Downloading Braid {version}…", {
                   version: phase.info.version,

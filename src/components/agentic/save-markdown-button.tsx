@@ -1,5 +1,6 @@
-import { Check, Download, Loader2 } from "lucide-react";
+import { Check, Download } from "lucide-react";
 import { useEffect, useRef, useState } from "react";
+import { Spinner } from "@/components/ui/spinner";
 import { useT } from "@/lib/i18n";
 import { suggestMarkdownFilename } from "@/lib/save-markdown";
 import { cn } from "@/lib/utils";
@@ -113,7 +114,7 @@ export function SaveMarkdownButton({
         className={cn(BUTTON_CLASS, saving && "opacity-60")}
       >
         {saving ? (
-          <Loader2 className="size-3 animate-spin" aria-hidden="true" />
+          <Spinner className="size-3" />
         ) : saved ? (
           <Check className="size-3 text-success" aria-hidden="true" />
         ) : (

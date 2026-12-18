@@ -1,4 +1,5 @@
 import {
+  type BraidStoreApi,
   type ComposerDefaultPreferences,
   type FavoriteModelPreference,
   NO_PROJECT_ID,
@@ -28,7 +29,6 @@ import type {
   ThreadStatus,
   ToolCallProgress,
   Turn,
-  TurnHotSnapshot,
   Workspace,
 } from "@braid/protocol-ts";
 import { FolderOpen, FolderTree, Info, PanelRight } from "lucide-react";
@@ -40,6 +40,7 @@ import {
   useRef,
   useState,
 } from "react";
+import { useBraidSlice } from "@/app/use-braid-slice";
 import { approvalFailureMessage } from "@/components/agentic/approval-card";
 import type { OpenFileHandler } from "@/components/agentic/open-file";
 import { PendingQuestionPanel } from "@/components/agentic/pending-question-panel";
@@ -84,7 +85,7 @@ import {
   type SessionChangesSource,
   useSessionChanges,
 } from "./useSessionChanges";
-import { VirtualTimeline } from "./VirtualTimeline";
+import { VirtualTimeline, type VirtualTimelineProps } from "./VirtualTimeline";
 
 /** Whether the composer holds something the operator would notice losing. */
 function hasComposerContent(input: ComposerInputState): boolean {
@@ -134,7 +135,14 @@ export type ThreadWorkspaceProps = {
   onLoadOlderTurns?: () => void;
   queuedTurns: Turn[];
   approvals: Approval[];
-  hot?: TurnHotSnapshot;
+  /** Store and host used to subscribe the live timeline to hot deltas. */
+  store?: BraidStoreApi;
+  hostId?: string;
+  hotThreadId?: string;
+  /** Live turn identity, or `null` when the thread has no running hot turn. */
+  hotTurnId?: string | null;
+  /** Live turn's active tools; unchanged by streaming text deltas. */
+  hotActiveTools?: ToolCallProgress[];
   activeTurn?: Turn;
   onComposerSubmit: (
     draft: ComposerDraft,
@@ -348,6 +356,28 @@ const THREAD_STATUS: Record<
   unknown: { label: "Unknown", tone: "neutral" },
 };
 
+/**
+ * Subscribes one timeline to the selected thread's full hot snapshot. Only
+ * this wrapper and `VirtualTimeline` re-render on streaming text deltas;
+ * `ThreadWorkspace`, the composer and the context panel don't subscribe to the
+ * hot buffer at all.
+ */
+function LiveThreadTimeline({
+  store,
+  hostId,
+  hotThreadId,
+  ...props
+}: Omit<VirtualTimelineProps, "hot"> & {
+  store: BraidStoreApi;
+  hostId: string;
+  hotThreadId?: string;
+}) {
+  const hot = useBraidSlice(store, (state) =>
+    hotThreadId ? state.hosts[hostId]?.hotByThread[hotThreadId] : undefined,
+  );
+  return <VirtualTimeline {...props} hot={hot} />;
+}
+
 /** Thread status label used by status-driven surfaces such as previews. */
 export function ThreadStatusBadge({ status }: { status: ThreadStatus }) {
   const t = useT();
@@ -428,7 +458,11 @@ export function ThreadWorkspace({
   onLoadOlderTurns,
   queuedTurns,
   approvals,
-  hot,
+  store,
+  hostId,
+  hotThreadId,
+  hotTurnId,
+  hotActiveTools,
   activeTurn,
   onComposerSubmit,
   onCommand,
@@ -505,6 +539,11 @@ export function ThreadWorkspace({
   onDisableSeasonalEffects,
 }: ThreadWorkspaceProps) {
   const t = useT();
+  const hasHot = (hotTurnId ?? null) !== null;
+  const hotToolsSnapshot = useMemo(
+    () => (hotActiveTools ? { active_tools: hotActiveTools } : undefined),
+    [hotActiveTools],
+  );
   /**
    * The primary stop this workspace requested, bound to the thread that made
    * the request so a thread switch can never attribute it to another
@@ -805,8 +844,8 @@ export function ThreadWorkspace({
 
   /** The conversation's current todo list, written by its planning tool. */
   const sessionTodos = useMemo(
-    () => latestSessionTodos(turns, hot),
-    [turns, hot],
+    () => latestSessionTodos(turns, hotToolsSnapshot),
+    [turns, hotToolsSnapshot],
   );
 
   /** The conversation's markdown deliverables, newest first. */
@@ -825,8 +864,14 @@ export function ThreadWorkspace({
     return roots;
   }, [workspace?.worktree_path, projectRootPath]);
   const sessionArtifacts = useMemo(
-    () => latestSessionArtifacts(turns, hot, workspaceRoots, subagents),
-    [turns, hot, workspaceRoots, subagents],
+    () =>
+      latestSessionArtifacts(
+        turns,
+        hotToolsSnapshot,
+        workspaceRoots,
+        subagents,
+      ),
+    [turns, hotToolsSnapshot, workspaceRoots, subagents],
   );
 
   /** Pending questions answer from the panel above the composer only. */
@@ -1468,7 +1513,7 @@ export function ThreadWorkspace({
   // activity means the conversation is underway and the bar steps aside.
   const isFreshThread =
     turns.length === 0 &&
-    !hot &&
+    !hasHot &&
     queuedTurns.length === 0 &&
     !running &&
     approvals.length === 0 &&
@@ -1617,6 +1662,54 @@ export function ThreadWorkspace({
     }
     onToggleReview();
   };
+
+  const timelineProps: Omit<VirtualTimelineProps, "hot"> = {
+    threadId: thread.thread_id,
+    threadTitle: thread.title,
+    scrollToBottomRequest: timelineBottomRequest,
+    turns,
+    hasOlderTurns,
+    onLoadOlderTurns,
+    approvals: parentApprovals,
+    liveWorkFoldExpanded: liveWorkFoldExpanded[thread.thread_id],
+    onLiveWorkFoldExpandedChange: (expanded) =>
+      setLiveWorkFoldExpanded((current) => ({
+        ...current,
+        [thread.thread_id]: expanded,
+      })),
+    onCommand,
+    onGetBlob,
+    onGetWorkspaceFile,
+    attachments,
+    onGetAttachment,
+    workspace,
+    activities,
+    subagents,
+    subagentItemsByRun,
+    projectRootPath,
+    onOpenSubagent: openSubagentFromPanel,
+    onFocusPendingQuestion: focusPendingQuestionPanel,
+    onOpenDiff,
+    onOpenFile,
+    onOpenToolCall,
+    onOpenBlob,
+    onOpenAttachment,
+    onCloseTerminal,
+    onWatchTail: onWatchSetupTail,
+    onOpenFork,
+    onRetryTurn: retryTurn,
+  };
+  const timelineContent =
+    store && hostId ? (
+      <LiveThreadTimeline
+        {...timelineProps}
+        store={store}
+        hostId={hostId}
+        hotThreadId={hotThreadId}
+      />
+    ) : (
+      <VirtualTimeline {...timelineProps} />
+    );
 
   return (
     <div className="flex h-full min-h-0 min-w-0 flex-1 flex-col">
@@ -1841,7 +1934,7 @@ export function ThreadWorkspace({
                   onOpenBlob={onOpenBlob}
                 />
               ) : turns.length === 0 &&
-                !hot &&
+                !hasHot &&
                 approvals.length === 0 &&
                 (activities ?? []).length === 0 ? (
                 <div className="flex min-h-0 flex-1 flex-col items-center justify-center gap-4 px-6 text-center">
@@ -1868,44 +1961,7 @@ export function ThreadWorkspace({
                   </p>
                 </div>
               ) : (
-                <VirtualTimeline
-                  threadId={thread.thread_id}
-                  threadTitle={thread.title}
-                  scrollToBottomRequest={timelineBottomRequest}
-                  turns={turns}
-                  hasOlderTurns={hasOlderTurns}
-                  onLoadOlderTurns={onLoadOlderTurns}
-                  approvals={parentApprovals}
-                  hot={hot}
-                  liveWorkFoldExpanded={liveWorkFoldExpanded[thread.thread_id]}
-                  onLiveWorkFoldExpandedChange={(expanded) =>
-                    setLiveWorkFoldExpanded((current) => ({
-                      ...current,
-                      [thread.thread_id]: expanded,
-                    }))
-                  }
-                  onCommand={onCommand}
-                  onGetBlob={onGetBlob}
-                  onGetWorkspaceFile={onGetWorkspaceFile}
-                  attachments={attachments}
-                  onGetAttachment={onGetAttachment}
-                  workspace={workspace}
-                  activities={activities}
-                  subagents={subagents}
-                  subagentItemsByRun={subagentItemsByRun}
-                  projectRootPath={projectRootPath}
-                  onOpenSubagent={openSubagentFromPanel}
-                  onFocusPendingQuestion={focusPendingQuestionPanel}
-                  onOpenDiff={onOpenDiff}
-                  onOpenFile={onOpenFile}
-                  onOpenToolCall={onOpenToolCall}
-                  onOpenBlob={onOpenBlob}
-                  onOpenAttachment={onOpenAttachment}
-                  onCloseTerminal={onCloseTerminal}
-                  onWatchTail={onWatchSetupTail}
-                  onOpenFork={onOpenFork}
-                  onRetryTurn={retryTurn}
-                />
+                timelineContent
               )}
             </div>
 

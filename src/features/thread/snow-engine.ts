@@ -92,11 +92,20 @@ const SNOW_CAP_HEIGHT = 18;
 /** Fixed particle pool; the default density is well below its ceiling. */
 const MAX_POOL = 80;
 
-/** Gentle default density, matching the reviewed preview. */
-const TARGET_COUNT = 40;
+/** Gentle default density, trimmed to keep main-thread paint cost low. */
+const TARGET_COUNT = 28;
+
+/**
+ * Drawing is capped at 30fps, keeping spinners smooth while snow is on. The
+ * ~2ms tolerance keeps ~60Hz rAF timestamps whose two-frame gap lands slightly
+ * under 33.33ms (e.g. 33.2ms) from being skipped to every third frame, while
+ * 16.7ms frames still skip.
+ */
+const SNOW_MAX_FPS = 30;
+const MIN_FRAME_INTERVAL_MS = 1000 / SNOW_MAX_FPS - 2;
 
 /** Longest step accepted per frame, so a stalled tab never teleports flakes. */
-const MAX_DELTA_SECONDS = 0.05;
+const MAX_DELTA_SECONDS = 0.06;
 
 /** Debounce applied before the static layers re-measure after a resize. */
 const RESIZE_DEBOUNCE_MS = 100;
@@ -661,7 +670,7 @@ export class SnowEngine {
     if (this.destroyed || typeof window === "undefined") {
       return;
     }
-    this.dpr = Math.min(window.devicePixelRatio || 1, 2);
+    this.dpr = Math.min(window.devicePixelRatio || 1, 1.5);
 
     const stageRect = this.stage.getBoundingClientRect();
     this.width = Math.max(100, stageRect.width);
@@ -720,6 +729,11 @@ export class SnowEngine {
   private tick = (timestamp: number): void => {
     this.rafId = null;
     if (!this.shouldRun()) {
+      return;
+    }
+
+    if (timestamp - this.lastTimestamp < MIN_FRAME_INTERVAL_MS) {
+      this.rafId = requestFrame(this.tick);
       return;
     }
 

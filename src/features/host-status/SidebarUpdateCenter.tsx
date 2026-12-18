@@ -2,7 +2,6 @@ import {
   ArrowUpCircle,
   CircleAlert,
   CircleCheck,
-  Loader2,
   RefreshCw,
   X,
 } from "lucide-react";
@@ -18,6 +17,7 @@ import { AgentLogo } from "@/components/agentic/agent-logo";
 import { Badge, type BadgeTone } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import { useEscapeDismiss } from "@/components/ui/escape-layer";
+import { Spinner } from "@/components/ui/spinner";
 import { cn } from "@/lib/utils";
 import type { AppUpdateProgress } from "@/platform";
 import {
@@ -468,7 +468,7 @@ export function SidebarUpdateCenter({
         )}
       >
         {busy ? (
-          <Loader2 aria-hidden="true" className="size-4 animate-spin" />
+          <Spinner className="size-4" />
         ) : hasError ? (
           <CircleAlert aria-hidden="true" className="size-4" />
         ) : availableCount > 0 || appRestartPending ? (
