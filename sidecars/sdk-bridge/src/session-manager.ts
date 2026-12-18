@@ -344,7 +344,10 @@ export class SessionManager {
         return;
       }
       emit(event);
-      if (event.type === "background.job.updated" && event.status !== "running") {
+      if (
+        event.type === "background.job.updated" &&
+        event.status !== "running"
+      ) {
         this.dropRetainedTask(params.turn_id, event.job_id);
       }
       if (event.type === "turn.completed" || event.type === "turn.failed") {
@@ -419,7 +422,8 @@ export class SessionManager {
    */
   async cancelBackgroundTask(turnId: string, taskId: string): Promise<boolean> {
     const runtime = this.runtimes.get(turnId);
-    let target: { taskId: string; stopTask: StopTaskFn; live: boolean } | null = null;
+    let target: { taskId: string; stopTask: StopTaskFn; live: boolean } | null =
+      null;
     if (runtime?.stopTask) {
       const cliTaskId = runtime.tasks.stoppableTaskId(taskId);
       if (cliTaskId) {
@@ -429,7 +433,11 @@ export class SessionManager {
     if (!target) {
       const retained = this.retainedTasks.get(turnId)?.get(taskId);
       if (!retained) return false;
-      target = { taskId: retained.taskId, stopTask: retained.stopTask, live: false };
+      target = {
+        taskId: retained.taskId,
+        stopTask: retained.stopTask,
+        live: false,
+      };
     }
     try {
       await target.stopTask(target.taskId);
