@@ -1471,16 +1471,7 @@ impl Actor {
             now,
         )
         .await?;
-        // No background task stays stoppable after its turn completed: without a supervised run
-        // the provider can no longer be asked to cancel it, so a running row is closed with the
-        // turn that owned it.
-        let closed_tasks = Storage::close_running_background_tasks_for_turn_in_tx(
-            &mut transaction,
-            &turn_id,
-            BackgroundTaskStatus::Cancelled,
-            now,
-        )
-        .await?;
+        // A running background task outlives its owning turn: completion does not close it.
         let mut events = vec![(
             "turn_completed",
             ServerEvent::TurnCompleted { turn: completed },
@@ -1500,12 +1491,6 @@ impl Actor {
                     thread_id: run.thread_id.clone(),
                     run,
                 },
-            ));
-        }
-        for task in closed_tasks {
-            events.push((
-                "background_task_updated",
-                ServerEvent::BackgroundTaskUpdated { task },
             ));
         }
         let mut actions = Vec::new();
@@ -1634,7 +1619,9 @@ impl Actor {
         self.finalize(transaction, &thread_id, &events, None, now)
             .await?;
         self.clear_thread_tool_progress_updates(&thread_id);
-        self.clear_background_state_for_turn(&turn_id);
+        // A completed turn keeps its pending provider-job candidates so an in-flight job can still
+        // be admitted after the turn ends; only the per-turn provider-managed ownership is released.
+        self.clear_provider_managed_tasks_for_turn(&turn_id);
         self.bus.remove_buffer(&thread_id);
         self.execute(actions).await;
         Ok(())
@@ -1752,20 +1739,7 @@ impl Actor {
                 },
             ));
         }
-        // A tool or provider job that was still live on a failed turn must not remain `running`.
-        for task in Storage::close_running_background_tasks_for_turn_in_tx(
-            &mut transaction,
-            &turn_id,
-            BackgroundTaskStatus::Failed,
-            now,
-        )
-        .await?
-        {
-            events.push((
-                "background_task_updated",
-                ServerEvent::BackgroundTaskUpdated { task },
-            ));
-        }
+        // A running background task outlives its owning failed turn: failure does not close it.
         let mut removed = None;
         if checkout_removed {
             // A checkout that disappeared outside Braid is terminal for its workspace: the failed
@@ -1885,7 +1859,9 @@ impl Actor {
         }
         self.finalize(transaction, &thread_id, &events, None, now)
             .await?;
-        self.clear_background_state_for_turn(&turn_id);
+        // A failed turn keeps its pending provider-job candidates so an in-flight job can still
+        // be admitted after the turn ends; only the per-turn provider-managed ownership is released.
+        self.clear_provider_managed_tasks_for_turn(&turn_id);
         if let Some(cleanup) = removed {
             self.publish_notices(cleanup.notices).await;
             self.execute(cleanup.actions).await;
@@ -2325,16 +2301,18 @@ impl Actor {
         let Some(mut candidate) = self.pending_background_job(&job_id) else {
             return Ok(());
         };
-        let turn_active = {
-            let active = self
-                .active_turns
-                .lock()
-                .unwrap_or_else(|error| error.into_inner());
-            active.get(&candidate.turn_id).is_some_and(|meta| {
-                meta.thread_id == candidate.thread_id && !is_terminal(meta.status)
-            })
+        // A job may outlive the turn that started it: admit it while the turn is active or after
+        // it finished cleanly (completed/failed), but drop it if the turn is gone, cancelled,
+        // interrupted or belongs to another thread.
+        let turn_admits_job = match self.storage.get_turn(&candidate.turn_id).await? {
+            Some(turn) => {
+                turn.thread_id == candidate.thread_id
+                    && (is_active(turn.status)
+                        || matches!(turn.status, TurnStatus::Completed | TurnStatus::Failed))
+            }
+            None => false,
         };
-        if !turn_active {
+        if !turn_admits_job {
             self.take_pending_background_job(&job_id);
             return Ok(());
         }
@@ -2466,26 +2444,51 @@ impl Actor {
         }
     }
 
-    /// Release all in-memory background task supervision owned by a turn that ended.
-    pub(super) fn clear_background_state_for_turn(&self, turn_id: &str) {
-        {
-            let mut pending = self
-                .pending_background_jobs
-                .lock()
-                .unwrap_or_else(|error| error.into_inner());
-            pending.retain(|_, candidate| {
-                if candidate.turn_id == turn_id {
-                    candidate.timer.abort();
-                    false
-                } else {
-                    true
-                }
-            });
-        }
+    /// Abort and drop pending provider-job candidates owned by a turn that was cancelled or
+    /// aborted. Completed and failed turns keep their candidates until admission or termination.
+    pub(super) fn clear_pending_background_jobs_for_turn(&self, turn_id: &str) {
+        let mut pending = self
+            .pending_background_jobs
+            .lock()
+            .unwrap_or_else(|error| error.into_inner());
+        pending.retain(|_, candidate| {
+            if candidate.turn_id == turn_id {
+                candidate.timer.abort();
+                false
+            } else {
+                true
+            }
+        });
+    }
+
+    /// Abort and drop pending provider-job candidates owned by a deleted thread.
+    pub(super) fn clear_pending_background_jobs_for_thread(&self, thread_id: &str) {
+        let mut pending = self
+            .pending_background_jobs
+            .lock()
+            .unwrap_or_else(|error| error.into_inner());
+        pending.retain(|_, candidate| {
+            if candidate.thread_id == thread_id {
+                candidate.timer.abort();
+                false
+            } else {
+                true
+            }
+        });
+    }
+
+    /// Release provider-managed task ownership recorded for a turn that ended.
+    pub(super) fn clear_provider_managed_tasks_for_turn(&self, turn_id: &str) {
         self.provider_managed_tasks
             .lock()
             .unwrap_or_else(|error| error.into_inner())
             .retain(|_, owner| owner != turn_id);
+    }
+
+    /// Release all in-memory background task supervision owned by a turn that ended abruptly.
+    pub(super) fn clear_background_state_for_turn(&self, turn_id: &str) {
+        self.clear_pending_background_jobs_for_turn(turn_id);
+        self.clear_provider_managed_tasks_for_turn(turn_id);
     }
 
     fn arm_background_job_timer(&self, job_id: &str, delay: Duration) -> tokio::task::AbortHandle {

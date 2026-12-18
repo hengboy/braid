@@ -2,5 +2,5 @@
 # side as of the last confirmed-consistent state. Both languages carry equal authority;
 # after editing either side, bring the other along and re-record with:
 # ai-workflow notes pairing --project <project-root> --write .ai-workflow/notes/implemented/feature/2026-12-16-background-task-stop-and-admission.md
-2026-12-16-background-task-stop-and-admission.md: ea765f5edf68b013e0b151fc12ef59ea761fb6e2
-2026-12-16-background-task-stop-and-admission.zh.md: c44ee4c8e2d2b1b9e9cdd92f864f8db4c4c8601b
+2026-12-16-background-task-stop-and-admission.md: 4fe3fd17cce554aac62f0d746cee7a2830a763b2
+2026-12-16-background-task-stop-and-admission.zh.md: c5a718a367c650d75306b549c9a67c782a9ead4d

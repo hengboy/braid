@@ -156,6 +156,8 @@ interface TrackedTask {
   published: boolean;
   /** Set once a terminal status was published; later frames are ignored. */
   terminal: boolean;
+  /** Set once the host stop was handed to the SDK; it is no longer stoppable. */
+  stopped: boolean;
 }
 
 /**
@@ -201,8 +203,26 @@ class BackgroundTaskTracker {
   /** SDK task id of a still-running task, keyed by the Braid job id the host used. */
   stoppableTaskId(jobId: string): string | undefined {
     const task = this.tasks.get(jobId);
-    if (!task || task.terminal) return undefined;
+    if (!task || task.terminal || task.stopped) return undefined;
     return task.taskId;
+  }
+
+  /** Still-running, not-yet-stopped tasks deduplicated by their Braid job id. */
+  runningTasks(): Array<{ jobId: string; taskId: string }> {
+    const seen = new Set<string>();
+    const running: Array<{ jobId: string; taskId: string }> = [];
+    for (const task of this.tasks.values()) {
+      if (task.terminal || task.stopped || seen.has(task.jobId)) continue;
+      seen.add(task.jobId);
+      running.push({ jobId: task.jobId, taskId: task.taskId });
+    }
+    return running;
+  }
+
+  /** Marks one task as handed to `stopTask` so repeated stops report it gone. */
+  markStopped(jobId: string): void {
+    const task = this.tasks.get(jobId);
+    if (task) task.stopped = true;
   }
 
   private register(record: Record<string, unknown>): TrackedTask | null {
@@ -223,6 +243,7 @@ class BackgroundTaskTracker {
       status: "running",
       published: false,
       terminal: false,
+      stopped: false,
     };
     this.tasks.set(jobId, task);
     // Status frames carry only `task_id`, so the task stays reachable under both names.
@@ -254,6 +275,12 @@ interface TurnRuntime {
   stopTask: StopTaskFn | null;
 }
 
+/** One task kept stoppable after its turn's runtime was removed. */
+interface RetainedTask {
+  taskId: string;
+  stopTask: StopTaskFn;
+}
+
 export interface SessionManagerOptions {
   /** Host Claude Code executable, used unless a turn opts into the bundled CLI. */
   claudePath?: string;
@@ -282,6 +309,8 @@ export class SessionManager {
   private readonly options: SessionManagerOptions;
   private readonly activeTurns = new Map<string, AbortController>();
   private readonly runtimes = new Map<string, TurnRuntime>();
+  /** Still-running background tasks of turns that already ended, keyed by turn then job id. */
+  private readonly retainedTasks = new Map<string, Map<string, RetainedTask>>();
   private readonly pendingPermissions = new Map<string, PendingPermission>();
   private permissionCounter = 0;
 
@@ -302,6 +331,27 @@ export class SessionManager {
       stopTask: null,
     };
     this.runtimes.set(params.turn_id, runtime);
+    let terminalEmitted = false;
+    const handleEvent = (event: TurnEvent) => {
+      if (terminalEmitted) {
+        // A stream that outlives its terminal turn event may only publish the remaining
+        // background task lifecycle; a second terminal or any other late event is ignored.
+        if (event.type !== "background.job.updated") return;
+        emit(event);
+        if (event.status !== "running") {
+          this.dropRetainedTask(params.turn_id, event.job_id);
+        }
+        return;
+      }
+      emit(event);
+      if (event.type === "background.job.updated" && event.status !== "running") {
+        this.dropRetainedTask(params.turn_id, event.job_id);
+      }
+      if (event.type === "turn.completed" || event.type === "turn.failed") {
+        terminalEmitted = true;
+        this.retainRunningTasks(params.turn_id, runtime);
+      }
+    };
     try {
       const stream = this.options.queryFn({
         prompt: params.prompt,
@@ -317,23 +367,26 @@ export class SessionManager {
           runtime.tasks,
         )) {
           if (controller.signal.aborted) break;
-          emit(event);
-          if (event.type === "turn.completed" || event.type === "turn.failed")
-            return;
+          handleEvent(event);
         }
       }
     } catch (error) {
-      emit(
-        controller.signal.aborted
-          ? { type: "turn.cancelled", turn_id: params.turn_id }
-          : {
-              type: "turn.failed",
-              turn_id: params.turn_id,
-              message: errorMessage(error),
-            },
-      );
+      if (!terminalEmitted) {
+        terminalEmitted = true;
+        this.retainRunningTasks(params.turn_id, runtime);
+        emit(
+          controller.signal.aborted
+            ? { type: "turn.cancelled", turn_id: params.turn_id }
+            : {
+                type: "turn.failed",
+                turn_id: params.turn_id,
+                message: errorMessage(error),
+              },
+        );
+      }
       return;
     } finally {
+      this.retainRunningTasks(params.turn_id, runtime);
       this.denyPendingPermissions(params.turn_id);
       if (this.runtimes.get(params.turn_id) === runtime) {
         this.runtimes.delete(params.turn_id);
@@ -342,7 +395,7 @@ export class SessionManager {
         this.activeTurns.delete(params.turn_id);
       }
     }
-    if (controller.signal.aborted) {
+    if (!terminalEmitted && controller.signal.aborted) {
       emit({ type: "turn.cancelled", turn_id: params.turn_id });
     }
   }
@@ -356,23 +409,62 @@ export class SessionManager {
   }
 
   /**
-   * Stops one background task of a running turn.
+   * Stops one background task of a running or completed turn.
    *
    * `taskId` is the Braid task id (the launching `tool_use` id); its SDK task id is what the query
-   * stops. An unknown turn, an unknown task or an already finished task reports `false` without
-   * raising, so the host can treat the task as no longer stoppable.
+   * stops. A completed turn keeps its still-running tasks stoppable through the retained map, so
+   * the host can cancel a task that outlived the turn. An unknown turn, an unknown task or an
+   * already finished task reports `false` without raising, so the host can treat the task as no
+   * longer stoppable.
    */
   async cancelBackgroundTask(turnId: string, taskId: string): Promise<boolean> {
     const runtime = this.runtimes.get(turnId);
-    if (!runtime?.stopTask) return false;
-    const cliTaskId = runtime.tasks.stoppableTaskId(taskId);
-    if (!cliTaskId) return false;
+    let target: { taskId: string; stopTask: StopTaskFn; live: boolean } | null = null;
+    if (runtime?.stopTask) {
+      const cliTaskId = runtime.tasks.stoppableTaskId(taskId);
+      if (cliTaskId) {
+        target = { taskId: cliTaskId, stopTask: runtime.stopTask, live: true };
+      }
+    }
+    if (!target) {
+      const retained = this.retainedTasks.get(turnId)?.get(taskId);
+      if (!retained) return false;
+      target = { taskId: retained.taskId, stopTask: retained.stopTask, live: false };
+    }
     try {
-      await runtime.stopTask(cliTaskId);
+      await target.stopTask(target.taskId);
     } catch {
       return false;
     }
+    if (target.live) runtime?.tasks.markStopped(taskId);
+    this.dropRetainedTask(turnId, taskId);
     return true;
+  }
+
+  /** Keeps the still-running tasks of a turn stoppable after its turn runtime ends. */
+  private retainRunningTasks(turnId: string, runtime: TurnRuntime): void {
+    const stopTask = runtime.stopTask;
+    if (!stopTask) return;
+    const running = runtime.tasks.runningTasks();
+    if (running.length === 0) return;
+    let retained = this.retainedTasks.get(turnId);
+    if (!retained) {
+      retained = new Map<string, RetainedTask>();
+      this.retainedTasks.set(turnId, retained);
+    }
+    for (const task of running) {
+      if (!retained.has(task.jobId)) {
+        retained.set(task.jobId, { taskId: task.taskId, stopTask });
+      }
+    }
+  }
+
+  /** Drops one retained task entry, and its turn bucket once empty. */
+  private dropRetainedTask(turnId: string, jobId: string): void {
+    const retained = this.retainedTasks.get(turnId);
+    if (!retained) return;
+    retained.delete(jobId);
+    if (retained.size === 0) this.retainedTasks.delete(turnId);
   }
 
   /**

@@ -4841,10 +4841,11 @@ async fn wake_run_text_joins_the_same_turn() {
     );
 }
 
-// A background job can outlive the execution that started it. The provider then wakes the session
-// with the job result, so the turn must stay open and stream that wake run into the same turn.
+// A background job can outlive the execution that started it, but it no longer holds the turn open:
+// the parent's success completes the turn immediately, late job updates still arrive on the same
+// sender, and a later wake run cannot reopen the completed turn.
 #[tokio::test]
-async fn background_job_wake_run_joins_the_same_turn() {
+async fn background_job_does_not_hold_the_turn_open_and_late_updates_arrive() {
     let dir = tempfile::tempdir().expect("tempdir");
     let server = start_mock(
         "secret",
@@ -4861,25 +4862,49 @@ async fn background_job_wake_run_joins_the_same_turn() {
         .await
         .expect("start background-job turn");
 
-    // The parent execution already succeeded, so only the live background job keeps the turn open.
-    let _ = tokio::time::timeout(Duration::from_millis(300), async {
+    let started = Instant::now();
+    let events = collect_to_completion(&mut rx).await;
+    assert!(
+        started.elapsed() < Duration::from_secs(2),
+        "a live background job must not delay TurnCompleted: {:?}",
+        started.elapsed()
+    );
+    assert_eq!(
+        events
+            .iter()
+            .filter(|event| matches!(event, NormalizedAgentEvent::TurnCompleted { .. }))
+            .count(),
+        1,
+        "the turn completes once with a live job: {events:?}"
+    );
+    let updates = background_job_updates(&events);
+    assert_eq!(
+        updates.last().map(|update| update.status),
+        Some(BackgroundTaskStatus::Running),
+        "the running job update precedes TurnCompleted: {events:?}"
+    );
+
+    // The job terminal frame arrives after TurnCompleted and is still forwarded on the same sender.
+    server.send(parent_job("job-1", "completed"));
+    let late = tokio::time::timeout(Duration::from_secs(2), async {
         loop {
-            let Some(event) = rx.recv().await else {
-                panic!("the event stream closed while a background job was live");
-            };
-            assert!(
-                !matches!(
-                    event,
-                    NormalizedAgentEvent::TurnCompleted { .. }
-                        | NormalizedAgentEvent::TurnFailed { .. }
-                        | NormalizedAgentEvent::AuthRequired { .. }
-                ),
-                "the turn ended while its background job was still running: {event:?}"
-            );
+            match rx.recv().await {
+                Some(event) => {
+                    if let Some(update) = background_job_updates(std::slice::from_ref(&event)).pop()
+                    {
+                        break update;
+                    }
+                }
+                None => panic!("the sender closed before the late job update arrived"),
+            }
         }
     })
-    .await;
+    .await
+    .expect("the late job terminal update should arrive after TurnCompleted");
+    assert_eq!(late.job_id, "job-1");
+    assert_eq!(late.status, BackgroundTaskStatus::Completed);
 
+    // The provider's later wake run must not reopen the completed turn or emit its text.
     server.send(parent_execution_started());
     server.send(parent_job("job-1", "completed"));
     server.send(child_frame(
@@ -4887,47 +4912,34 @@ async fn background_job_wake_run_joins_the_same_turn() {
         json!({ "sessionID": "session-1", "delta": "wake output" }),
     ));
     server.send(parent_execution_succeeded());
-    let events = collect_to_completion(&mut rx).await;
-
-    assert_eq!(
-        events
-            .iter()
-            .filter(|event| matches!(event, NormalizedAgentEvent::TurnCompleted { .. }))
-            .count(),
-        1,
-        "the turn must complete exactly once: {events:?}"
-    );
-    let wake_index = events
-        .iter()
-        .position(|event| {
-            matches!(
-                event,
-                NormalizedAgentEvent::TextDelta { text, .. } if text == "wake output"
-            )
-        })
-        .unwrap_or_else(|| panic!("the background-job wake text was lost: {events:?}"));
-    let completion_index = events
-        .iter()
-        .position(|event| matches!(event, NormalizedAgentEvent::TurnCompleted { .. }))
-        .expect("the turn completed");
-    assert!(
-        wake_index < completion_index,
-        "the wake run text must belong to the same turn: {events:?}"
-    );
+    let _ = tokio::time::timeout(Duration::from_millis(300), async {
+        loop {
+            match rx.recv().await {
+                Some(event) => assert!(
+                    !matches!(
+                        event,
+                        NormalizedAgentEvent::TextDelta { .. }
+                            | NormalizedAgentEvent::TurnCompleted { .. }
+                            | NormalizedAgentEvent::TurnFailed { .. }
+                            | NormalizedAgentEvent::AuthRequired { .. }
+                    ),
+                    "a late wake run reopened the completed turn: {event:?}"
+                ),
+                None => break,
+            }
+        }
+    })
+    .await;
 }
 
-// A background job that never wakes the session must not hang the turn: the wake grace completes it
-// once after the job reports its terminal status.
+// A background job that never wakes the session no longer requires a wake grace: the turn completes
+// as soon as the parent execution succeeds and the job's late terminal update is still delivered.
 #[tokio::test]
-async fn idle_parent_completes_after_the_wake_grace_when_a_background_job_never_wakes() {
+async fn parent_completes_without_wake_grace_when_a_background_job_never_wakes() {
     let dir = tempfile::tempdir().expect("tempdir");
     let server = start_mock(
         "secret",
-        vec![
-            parent_job("job-1", "running"),
-            parent_execution_succeeded(),
-            parent_job("job-1", "completed"),
-        ],
+        vec![parent_job("job-1", "running"), parent_execution_succeeded()],
         "recovered final",
     )
     .await;
@@ -4942,10 +4954,10 @@ async fn idle_parent_completes_after_the_wake_grace_when_a_background_job_never_
 
     let started = Instant::now();
     let mut events = Vec::new();
-    tokio::time::timeout(Duration::from_secs(8), async {
+    tokio::time::timeout(Duration::from_secs(2), async {
         loop {
             let Some(event) = rx.recv().await else {
-                panic!("the event stream closed before the wake grace completed the turn");
+                panic!("the event stream closed before the turn completed");
             };
             let terminal = matches!(
                 event,
@@ -4960,11 +4972,11 @@ async fn idle_parent_completes_after_the_wake_grace_when_a_background_job_never_
         }
     })
     .await
-    .expect("the wake grace should complete the turn");
+    .expect("the turn should complete immediately without a wake grace");
 
     assert!(
-        started.elapsed() >= Duration::from_secs(5),
-        "the turn completed before the 5s wake grace: {:?}",
+        started.elapsed() < Duration::from_secs(2),
+        "the turn waited for the old 5s wake grace: {:?}",
         started.elapsed()
     );
     assert_eq!(
@@ -4973,24 +4985,44 @@ async fn idle_parent_completes_after_the_wake_grace_when_a_background_job_never_
             .filter(|event| matches!(event, NormalizedAgentEvent::TurnCompleted { .. }))
             .count(),
         1,
-        "the grace must publish one completion: {events:?}"
+        "the turn must publish one completion: {events:?}"
     );
+    let updates = background_job_updates(&events);
+    assert_eq!(
+        updates.len(),
+        1,
+        "the running update precedes completion: {events:?}"
+    );
+    assert_eq!(updates[0].status, BackgroundTaskStatus::Running);
+
+    // The job ends later without waking the session; its terminal update still reaches the sender.
+    server.send(parent_job("job-1", "completed"));
+    let late = tokio::time::timeout(Duration::from_secs(2), async {
+        loop {
+            match rx.recv().await {
+                Some(event) => {
+                    if let Some(update) = background_job_updates(std::slice::from_ref(&event)).pop()
+                    {
+                        break update;
+                    }
+                }
+                None => panic!("the event stream closed before the job completion arrived"),
+            }
+        }
+    })
+    .await
+    .expect("the job completion update should still arrive after TurnCompleted");
+    assert_eq!(late.status, BackgroundTaskStatus::Completed);
 }
 
-// A turn waiting on a live background job must not hit the parent's silence budget.
+// A live background job must not produce a silence failure, either before or after the turn's
+// immediate completion: the watchdog stops at TurnCompleted and never fails the turn for the job.
 #[tokio::test]
-async fn live_background_job_silence_outlives_the_streaming_budget() {
+async fn live_background_job_produces_no_failure_after_parent_success() {
     let dir = tempfile::tempdir().expect("tempdir");
     let server = start_mock(
         "secret",
-        vec![
-            parent_job("job-1", "running"),
-            parent_execution_succeeded(),
-            child_frame(
-                "session.text.delta",
-                json!({ "sessionID": "session-1", "delta": "parent idle marker" }),
-            ),
-        ],
+        vec![parent_job("job-1", "running"), parent_execution_succeeded()],
         "recovered final",
     )
     .await;
@@ -5007,24 +5039,21 @@ async fn live_background_job_silence_outlives_the_streaming_budget() {
         .start_turn(ctx(dir.path(), None), tx)
         .await
         .expect("start background-job watchdog turn");
-    tokio::time::timeout(Duration::from_secs(5), async {
-        loop {
-            match rx.recv().await {
-                Some(NormalizedAgentEvent::TextDelta { text, .. })
-                    if text == "parent idle marker" =>
-                {
-                    break;
-                }
-                Some(_) => {}
-                None => panic!("event stream closed before the parent idle marker"),
-            }
-        }
-    })
-    .await
-    .expect("the parent idle marker should arrive");
+    let events = collect_to_completion(&mut rx).await;
+    assert!(
+        events
+            .iter()
+            .any(|event| matches!(event, NormalizedAgentEvent::TurnCompleted { .. })),
+        "parent success should complete with a live job: {events:?}"
+    );
+    assert!(
+        !events
+            .iter()
+            .any(|event| matches!(event, NormalizedAgentEvent::TurnFailed { .. })),
+        "the turn must not fail while the job runs: {events:?}"
+    );
 
-    // The parent execution already finished, so its own budget is exhausted; only the live-job
-    // exemption can keep the turn open. Drain longer than the 60ms budget.
+    // Drain longer than the 60ms streaming budget; no failure or second terminal may appear.
     let _ = tokio::time::timeout(Duration::from_millis(250), async {
         loop {
             match rx.recv().await {
@@ -5035,31 +5064,31 @@ async fn live_background_job_silence_outlives_the_streaming_budget() {
                             | NormalizedAgentEvent::TurnFailed { .. }
                             | NormalizedAgentEvent::AuthRequired { .. }
                     ),
-                    "the watchdog ended a turn waiting on a live background job: {event:?}"
+                    "the watchdog or a late frame ended the turn again: {event:?}"
                 ),
-                None => panic!("event stream closed while waiting on a background job"),
+                None => break,
             }
         }
     })
     .await;
 
     server.send(parent_job("job-1", "completed"));
-    server.send(parent_execution_succeeded());
-    let events = collect_to_completion(&mut rx).await;
-    assert_eq!(
-        events
-            .iter()
-            .filter(|event| matches!(event, NormalizedAgentEvent::TurnCompleted { .. }))
-            .count(),
-        1,
-        "the turn must complete exactly once: {events:?}"
-    );
-    assert!(
-        !events
-            .iter()
-            .any(|event| matches!(event, NormalizedAgentEvent::TurnFailed { .. })),
-        "the turn must not fail after the job ends: {events:?}"
-    );
+    let late = tokio::time::timeout(Duration::from_secs(2), async {
+        loop {
+            match rx.recv().await {
+                Some(event) => {
+                    if let Some(update) = background_job_updates(std::slice::from_ref(&event)).pop()
+                    {
+                        break update;
+                    }
+                }
+                None => panic!("the sender closed before the job completion arrived"),
+            }
+        }
+    })
+    .await
+    .expect("the job completion update should still arrive");
+    assert_eq!(late.status, BackgroundTaskStatus::Completed);
 }
 
 // A provider background job reports one normalized task update per status change, carrying only the
@@ -5191,6 +5220,801 @@ async fn cancelled_background_job_emits_a_cancelled_task_update() {
         updates[1].status,
         BackgroundTaskStatus::Cancelled,
         "the provider's cancelled state stays cancelled"
+    );
+}
+
+// After a turn completes while a background job is still live, a graceful cancel uses the adapter
+// job registry, clears the job from adapter/runtime state, and exits the detached watcher without
+// waiting for a provider terminal frame.
+#[tokio::test]
+async fn cancel_background_task_after_turn_completion_clears_detached_watcher() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let server = start_mock(
+        "secret",
+        vec![parent_job("job-1", "running"), parent_execution_succeeded()],
+        "recovered final",
+    )
+    .await;
+    let adapter = OpenCodeAdapter::new()
+        .with_server_url(server.url.clone())
+        .with_password("secret".to_owned());
+    let (tx, mut rx) = mpsc::channel(64);
+    let handle = adapter
+        .start_turn(ctx(dir.path(), None), tx)
+        .await
+        .expect("start completed background-job turn");
+    let events = collect_to_completion(&mut rx).await;
+    assert!(
+        events
+            .iter()
+            .any(|event| matches!(event, NormalizedAgentEvent::TurnCompleted { .. })),
+        "turn should complete with the job live: {events:?}"
+    );
+
+    adapter
+        .cancel_background_task(&handle, "job-1")
+        .await
+        .expect("graceful cancel after turn completion");
+    let requests = server.state.requests.lock().await;
+    assert!(
+        requests
+            .iter()
+            .any(|entry| entry.path == "/api/experimental/job/job-1/cancel"),
+        "cancel must post the job endpoint: {requests:?}"
+    );
+    drop(requests);
+
+    // No provider terminal frame is needed to clear adapter state: a late frame must not produce a
+    // second update or reopen the completed turn.
+    server.send(parent_job("job-1", "completed"));
+    let _ = tokio::time::timeout(Duration::from_millis(300), async {
+        loop {
+            match rx.recv().await {
+                Some(event) => assert!(
+                    background_job_updates(std::slice::from_ref(&event)).is_empty()
+                        && !matches!(
+                            event,
+                            NormalizedAgentEvent::TurnCompleted { .. }
+                                | NormalizedAgentEvent::TurnFailed { .. }
+                                | NormalizedAgentEvent::AuthRequired { .. }
+                        ),
+                    "cancel must clear adapter state without a terminal frame: {event:?}"
+                ),
+                None => break,
+            }
+        }
+    })
+    .await;
+}
+
+// A graceful cancel after the owning turn runtime was pruned from the turn table still resolves its
+// endpoint through the adapter-level job registry.
+#[tokio::test]
+async fn cancel_background_task_uses_registry_after_turn_runtime_removed() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let server = start_mock(
+        "secret",
+        vec![parent_job("job-1", "running"), parent_execution_succeeded()],
+        "recovered final",
+    )
+    .await;
+    let adapter = OpenCodeAdapter::new()
+        .with_server_url(server.url.clone())
+        .with_password("secret".to_owned());
+    let (tx, mut rx) = mpsc::channel(64);
+    let handle = adapter
+        .start_turn(ctx(dir.path(), None), tx)
+        .await
+        .expect("start turn to prune");
+    let _events = collect_to_completion(&mut rx).await;
+    // Fill the turn table past its 64-turn capacity so the owning runtime is evicted before the
+    // job is cancelled; the adapter job registry must still resolve the job endpoint.
+    *server.state.script.lock().await = vec![parent_execution_succeeded()];
+    for index in 0..64 {
+        let mut filler = ctx(dir.path(), None);
+        filler.turn_id = format!("prune-filler-{index}");
+        let (filler_tx, mut filler_rx) = mpsc::channel(64);
+        adapter
+            .start_turn(filler, filler_tx)
+            .await
+            .expect("start filler turn");
+        let _ = collect_to_completion(&mut filler_rx).await;
+    }
+
+    adapter
+        .cancel_background_task(&handle, "job-1")
+        .await
+        .expect("cancel must resolve the job through the adapter registry");
+    let requests = server.state.requests.lock().await;
+    assert!(
+        requests
+            .iter()
+            .any(|entry| entry.path == "/api/experimental/job/job-1/cancel"),
+        "the registry endpoint must be posted: {requests:?}"
+    );
+}
+
+// A new turn on the same OpenCode session must not duplicate a tracked job update from the previous
+// turn's detached watcher.
+#[tokio::test]
+async fn new_turn_on_same_session_does_not_inherit_old_job_updates() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let server = start_mock("secret", Vec::new(), "recovered final").await;
+    let adapter = OpenCodeAdapter::new()
+        .with_server_url(server.url.clone())
+        .with_password("secret".to_owned());
+    let (tx1, mut rx1) = mpsc::channel(64);
+    let handle1 = adapter
+        .start_turn(ctx(dir.path(), None), tx1)
+        .await
+        .expect("start first turn");
+    let _session = wait_started(&mut rx1).await;
+    server.send(parent_job("job-1", "running"));
+    server.send(parent_execution_succeeded());
+    let first = collect_to_completion(&mut rx1).await;
+    assert_eq!(background_job_updates(&first).len(), 1, "{first:?}");
+
+    let (tx2, mut rx2) = mpsc::channel(64);
+    let mut second_ctx = ctx(dir.path(), Some("session-1"));
+    second_ctx.turn_id = "turn-second".to_owned();
+    let handle2 = adapter
+        .start_turn(second_ctx, tx2)
+        .await
+        .expect("start second turn on same session");
+    wait_started(&mut rx2).await;
+
+    server.send(parent_job("job-1", "completed"));
+    let late = tokio::time::timeout(Duration::from_secs(2), async {
+        loop {
+            let event = rx1
+                .recv()
+                .await
+                .expect("first sender stays open for job update");
+            if let Some(update) = background_job_updates(std::slice::from_ref(&event)).pop() {
+                break update;
+            }
+        }
+    })
+    .await
+    .expect("the owning turn's watcher should emit the job completion");
+    assert_eq!(late.status, BackgroundTaskStatus::Completed);
+    if let Ok(event) = tokio::time::timeout(Duration::from_millis(200), rx2.recv()).await {
+        panic!("the second turn inherited an old-turn job event: {event:?}");
+    }
+    adapter.cancel(&handle2).await.expect("cancel second turn");
+    adapter.cancel(&handle1).await.expect("cancel first turn");
+}
+
+// A failed graceful cancel on a managed server with no live turn force-kills the managed process
+// and reports success so the task is marked cancelled.
+#[cfg(unix)]
+#[tokio::test]
+async fn failed_cancel_kills_managed_server_without_live_turns() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let server = start_mock(
+        "managed-pass",
+        vec![parent_job("job-1", "running"), parent_execution_succeeded()],
+        "recovered final",
+    )
+    .await;
+    server
+        .fail_job_cancel(StatusCode::INTERNAL_SERVER_ERROR)
+        .await;
+    let marker = dir.path().join("cancel-killed.marker");
+    let executable = write_fake_managed_script(
+        dir.path(),
+        "fake-opencode-cancel.sh",
+        "managed-pass",
+        &server.url,
+        &marker,
+        None,
+    );
+    let adapter = OpenCodeAdapter::new().with_executable(executable);
+    let (tx, mut rx) = mpsc::channel(64);
+    let handle = adapter
+        .start_turn(ctx(dir.path(), None), tx)
+        .await
+        .expect("start managed job turn");
+    let events = collect_to_completion(&mut rx).await;
+    assert!(
+        events
+            .iter()
+            .any(|event| matches!(event, NormalizedAgentEvent::TurnCompleted { .. })),
+        "managed turn should complete: {events:?}"
+    );
+
+    adapter
+        .cancel_background_task(&handle, "job-1")
+        .await
+        .expect("managed kill fallback should mark the cancel successful");
+    wait_for_marker(&marker).await;
+    let requests = server.state.requests.lock().await;
+    assert!(
+        requests
+            .iter()
+            .any(|entry| entry.path == "/api/experimental/job/job-1/cancel"),
+        "the graceful cancel must have been attempted: {requests:?}"
+    );
+}
+
+// The idle reaper must leave a managed server alive while its adapter job registry still tracks a
+// live background job, then reap it once the job ends.
+#[cfg(unix)]
+#[tokio::test]
+async fn reaper_keeps_managed_server_alive_for_live_background_job() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let server = start_mock(
+        "reap-pass",
+        vec![parent_job("job-1", "running"), parent_execution_succeeded()],
+        "recovered final",
+    )
+    .await;
+    let marker = dir.path().join("job-reap.marker");
+    let executable = write_fake_managed_script(
+        dir.path(),
+        "fake-opencode-job-reap.sh",
+        "reap-pass",
+        &server.url,
+        &marker,
+        None,
+    );
+    let adapter = OpenCodeAdapter::new()
+        .with_executable(executable)
+        .with_idle_reap_secs(Duration::from_millis(50));
+    let (tx, mut rx) = mpsc::channel(64);
+    adapter
+        .start_turn(ctx(dir.path(), None), tx)
+        .await
+        .expect("start managed job-reap turn");
+    let events = collect_to_completion(&mut rx).await;
+    assert!(
+        events
+            .iter()
+            .any(|event| matches!(event, NormalizedAgentEvent::TurnCompleted { .. })),
+        "managed turn should complete: {events:?}"
+    );
+
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    adapter.reap_idle_processes().await;
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    assert!(
+        !marker.exists(),
+        "the reaper killed a managed server with a live background job: {} appeared",
+        marker.display()
+    );
+
+    server.send(parent_job("job-1", "completed"));
+    tokio::time::timeout(Duration::from_secs(2), async {
+        loop {
+            match rx.recv().await {
+                Some(event)
+                    if background_job_updates(std::slice::from_ref(&event))
+                        .last()
+                        .is_some_and(|update| update.status == BackgroundTaskStatus::Completed) =>
+                {
+                    break;
+                }
+                Some(_) => {}
+                None => panic!("sender closed before job completion update"),
+            }
+        }
+    })
+    .await
+    .expect("the job completion update should be observed");
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    adapter.reap_idle_processes().await;
+    wait_for_marker(&marker).await;
+}
+
+// A failed OpenCode turn must keep its detached job watcher alive for live background jobs and
+// clear the reaper block once the job reports terminal.
+#[cfg(unix)]
+#[tokio::test]
+async fn failed_turn_keeps_detached_job_watcher_and_unblocks_reaper() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let server = start_mock(
+        "managed-pass",
+        vec![
+            parent_job("job-1", "running"),
+            json!({"type":"session.execution.failed","data":{"sessionID":"session-1","error":{"type":"provider_error","message":"boom"}}}).to_string(),
+        ],
+        "recovered final",
+    )
+    .await;
+    let marker = dir.path().join("failed-job-reap.marker");
+    let executable = write_fake_managed_script(
+        dir.path(),
+        "fake-opencode-failed-job.sh",
+        "managed-pass",
+        &server.url,
+        &marker,
+        None,
+    );
+    let adapter = OpenCodeAdapter::new()
+        .with_executable(executable)
+        .with_idle_reap_secs(Duration::from_millis(50));
+    let (tx, mut rx) = mpsc::channel(64);
+    adapter
+        .start_turn(ctx(dir.path(), None), tx)
+        .await
+        .expect("start failed-job turn");
+    let events = collect_to_completion(&mut rx).await;
+    assert!(
+        events
+            .iter()
+            .any(|event| matches!(event, NormalizedAgentEvent::TurnFailed { .. })),
+        "turn should fail: {events:?}"
+    );
+    assert_eq!(
+        background_job_updates(&events).last().map(|u| u.status),
+        Some(BackgroundTaskStatus::Running),
+        "running job update must precede the failure: {events:?}"
+    );
+
+    server.send(parent_job("job-1", "completed"));
+    let late = tokio::time::timeout(Duration::from_secs(2), async {
+        loop {
+            match rx.recv().await {
+                Some(event) => {
+                    if let Some(update) = background_job_updates(std::slice::from_ref(&event)).pop()
+                    {
+                        break update;
+                    }
+                }
+                None => panic!("sender closed before the failed turn's late job update"),
+            }
+        }
+    })
+    .await
+    .expect("the failed turn's detached watcher should deliver the job terminal update");
+    assert_eq!(late.status, BackgroundTaskStatus::Completed);
+
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    adapter.reap_idle_processes().await;
+    wait_for_marker(&marker).await;
+}
+
+// A watchdog-failed turn with a live job must keep watching that job and release the reaper once
+// the job ends.
+#[cfg(unix)]
+#[tokio::test]
+async fn watchdog_failure_keeps_live_job_tracked_and_later_converges() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let server = start_mock(
+        "managed-pass",
+        vec![parent_job("job-1", "running")],
+        "recovered final",
+    )
+    .await;
+    let marker = dir.path().join("watchdog-job-reap.marker");
+    let executable = write_fake_managed_script(
+        dir.path(),
+        "fake-opencode-watchdog-job.sh",
+        "managed-pass",
+        &server.url,
+        &marker,
+        None,
+    );
+    let adapter = OpenCodeAdapter::new()
+        .with_executable(executable)
+        .with_idle_reap_secs(Duration::from_millis(50))
+        .with_watchdog_timeouts(
+            Duration::from_millis(60),
+            Duration::from_millis(60),
+            Duration::from_millis(60),
+        );
+    let (tx, mut rx) = mpsc::channel(64);
+    adapter
+        .start_turn(ctx(dir.path(), None), tx)
+        .await
+        .expect("start watchdog-job turn");
+    let events = collect_to_completion(&mut rx).await;
+    assert!(
+        events
+            .iter()
+            .any(|event| matches!(event, NormalizedAgentEvent::TurnFailed { .. })),
+        "watchdog should fail the turn: {events:?}"
+    );
+    assert_eq!(
+        background_job_updates(&events).last().map(|u| u.status),
+        Some(BackgroundTaskStatus::Running),
+        "the job is still live at failure: {events:?}"
+    );
+
+    server.send(parent_job("job-1", "completed"));
+    let late = tokio::time::timeout(Duration::from_secs(2), async {
+        loop {
+            match rx.recv().await {
+                Some(event) => {
+                    if let Some(update) = background_job_updates(std::slice::from_ref(&event)).pop()
+                    {
+                        break update;
+                    }
+                }
+                None => panic!("sender closed before the watchdog-failed turn's job update"),
+            }
+        }
+    })
+    .await
+    .expect("the watchdog-failed turn should still watch its live job");
+    assert_eq!(late.status, BackgroundTaskStatus::Completed);
+
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    adapter.reap_idle_processes().await;
+    wait_for_marker(&marker).await;
+}
+
+// When the SSE stream closes during detached post-turn job watching, every still-live job converges
+// to a Failed task update and stops blocking the reaper.
+#[cfg(unix)]
+#[tokio::test]
+async fn stream_close_during_post_turn_watch_converges_live_jobs_to_failed() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let server = start_mock(
+        "managed-pass",
+        vec![parent_job("job-1", "running"), parent_execution_succeeded()],
+        "recovered final",
+    )
+    .await;
+    let marker = dir.path().join("stream-close-reap.marker");
+    let executable = write_fake_managed_script(
+        dir.path(),
+        "fake-opencode-stream-close.sh",
+        "managed-pass",
+        &server.url,
+        &marker,
+        None,
+    );
+    let adapter = OpenCodeAdapter::new()
+        .with_executable(executable)
+        .with_idle_reap_secs(Duration::from_millis(50));
+    let (tx, mut rx) = mpsc::channel(64);
+    adapter
+        .start_turn(ctx(dir.path(), None), tx)
+        .await
+        .expect("start stream-close turn");
+    let events = collect_to_completion(&mut rx).await;
+    assert!(
+        events
+            .iter()
+            .any(|event| matches!(event, NormalizedAgentEvent::TurnCompleted { .. })),
+        "turn should complete before stream close: {events:?}"
+    );
+    server.send("__close__".to_owned());
+
+    let failed = tokio::time::timeout(Duration::from_secs(2), async {
+        loop {
+            match rx.recv().await {
+                Some(event) => {
+                    if let Some(update) = background_job_updates(std::slice::from_ref(&event)).pop()
+                    {
+                        break update;
+                    }
+                }
+                None => panic!("sender closed before the stream-close job convergence arrived"),
+            }
+        }
+    })
+    .await
+    .expect("stream close should converge the live job");
+    assert_eq!(failed.job_id, "job-1");
+    assert_eq!(failed.status, BackgroundTaskStatus::Failed);
+    assert!(
+        failed
+            .output_preview
+            .as_deref()
+            .is_some_and(|preview| preview.contains("stream closed")),
+        "stream-close convergence must explain the lost event stream: {failed:?}"
+    );
+
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    adapter.reap_idle_processes().await;
+    wait_for_marker(&marker).await;
+}
+
+// The forced server kill must refuse when another live job shares the managed server, keeping the
+// sibling tracked and cancellable.
+#[cfg(unix)]
+#[tokio::test]
+async fn failed_cancel_refuses_to_kill_server_with_sibling_live_job() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let server = start_mock(
+        "managed-pass",
+        vec![
+            parent_job("job-1", "running"),
+            parent_job("job-2", "running"),
+            parent_execution_succeeded(),
+        ],
+        "recovered final",
+    )
+    .await;
+    server
+        .fail_job_cancel(StatusCode::INTERNAL_SERVER_ERROR)
+        .await;
+    let marker = dir.path().join("sibling-kill.marker");
+    let executable = write_fake_managed_script(
+        dir.path(),
+        "fake-opencode-sibling.sh",
+        "managed-pass",
+        &server.url,
+        &marker,
+        None,
+    );
+    let adapter = OpenCodeAdapter::new().with_executable(executable);
+    let (tx, mut rx) = mpsc::channel(64);
+    let handle = adapter
+        .start_turn(ctx(dir.path(), None), tx)
+        .await
+        .expect("start sibling-job turn");
+    let events = collect_to_completion(&mut rx).await;
+    assert_eq!(
+        background_job_updates(&events).len(),
+        2,
+        "both jobs should be tracked running: {events:?}"
+    );
+
+    adapter
+        .cancel_background_task(&handle, "job-1")
+        .await
+        .expect_err("kill fallback must refuse while a sibling live job shares the server");
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    assert!(
+        !marker.exists(),
+        "the shared managed server was killed despite a sibling live job: {} appeared",
+        marker.display()
+    );
+
+    // The sibling stays cancellable through the graceful path.
+    *server.state.job_cancel_failure.lock().await = None;
+    adapter
+        .cancel_background_task(&handle, "job-2")
+        .await
+        .expect("the sibling job must remain cancellable");
+    let requests = server.state.requests.lock().await;
+    assert!(
+        requests
+            .iter()
+            .any(|entry| entry.path == "/api/experimental/job/job-2/cancel"),
+        "sibling cancel was not posted: {requests:?}"
+    );
+    drop(requests);
+
+    // Once the target is the sole live job, the forced kill fallback is allowed again.
+    server
+        .fail_job_cancel(StatusCode::INTERNAL_SERVER_ERROR)
+        .await;
+    adapter
+        .cancel_background_task(&handle, "job-1")
+        .await
+        .expect("sole live job should force-kill the managed server");
+    wait_for_marker(&marker).await;
+}
+
+// Closing a session clears all its job registry entries, including live ones, so the idle reaper is
+// no longer blocked by an unobserved watcher.
+#[cfg(unix)]
+#[tokio::test]
+async fn close_session_clears_live_jobs_and_unblocks_reaper() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let server = start_mock(
+        "managed-pass",
+        vec![parent_job("job-1", "running"), parent_execution_succeeded()],
+        "recovered final",
+    )
+    .await;
+    let marker = dir.path().join("close-session-reap.marker");
+    let executable = write_fake_managed_script(
+        dir.path(),
+        "fake-opencode-close-job.sh",
+        "managed-pass",
+        &server.url,
+        &marker,
+        None,
+    );
+    let adapter = OpenCodeAdapter::new()
+        .with_executable(executable)
+        .with_idle_reap_secs(Duration::from_millis(50));
+    let (tx, mut rx) = mpsc::channel(64);
+    let handle = adapter
+        .start_turn(ctx(dir.path(), None), tx)
+        .await
+        .expect("start close-session job turn");
+    let events = collect_to_completion(&mut rx).await;
+    assert!(
+        events
+            .iter()
+            .any(|event| matches!(event, NormalizedAgentEvent::TurnCompleted { .. })),
+        "turn should complete with live job: {events:?}"
+    );
+    let session_id = handle
+        .provider_session_id
+        .clone()
+        .expect("turn started with a session id");
+
+    adapter
+        .close_session(&session_id)
+        .await
+        .expect("close session with live job");
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    adapter.reap_idle_processes().await;
+    wait_for_marker(&marker).await;
+}
+
+// Cancelling a turn with a tracked live job clears that turn's registry entries so the reaper is
+// no longer blocked.
+#[cfg(unix)]
+#[tokio::test]
+async fn cancel_turn_clears_live_job_registry_and_unblocks_reaper() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let server = start_mock("managed-pass", Vec::new(), "recovered final").await;
+    let marker = dir.path().join("cancel-turn-reap.marker");
+    let executable = write_fake_managed_script(
+        dir.path(),
+        "fake-opencode-cancel-turn.sh",
+        "managed-pass",
+        &server.url,
+        &marker,
+        None,
+    );
+    let adapter = OpenCodeAdapter::new()
+        .with_executable(executable)
+        .with_idle_reap_secs(Duration::from_millis(50));
+    let (tx, mut rx) = mpsc::channel(64);
+    let handle = adapter
+        .start_turn(ctx(dir.path(), None), tx)
+        .await
+        .expect("start active job turn");
+    server.send(parent_job("job-1", "running"));
+    tokio::time::timeout(Duration::from_secs(2), async {
+        loop {
+            match rx.recv().await {
+                Some(event)
+                    if background_job_updates(std::slice::from_ref(&event))
+                        .last()
+                        .is_some_and(|update| update.status == BackgroundTaskStatus::Running) =>
+                {
+                    break;
+                }
+                Some(_) => {}
+                None => panic!("sender closed before the running job update"),
+            }
+        }
+    })
+    .await
+    .expect("active turn should track the running job");
+
+    adapter
+        .cancel(&handle)
+        .await
+        .expect("cancel active turn with live job");
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    adapter.reap_idle_processes().await;
+    wait_for_marker(&marker).await;
+}
+
+// A cancelled turn's cleared job entry must not act as a stale sibling blocking a later managed
+// kill fallback for a new live job.
+#[cfg(unix)]
+#[tokio::test]
+async fn cancel_turn_clears_stale_job_before_later_kill_fallback() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let server = start_mock("managed-pass", Vec::new(), "recovered final").await;
+    let marker = dir.path().join("cancel-stale-kill.marker");
+    let executable = write_fake_managed_script(
+        dir.path(),
+        "fake-opencode-stale-job.sh",
+        "managed-pass",
+        &server.url,
+        &marker,
+        None,
+    );
+    let adapter = OpenCodeAdapter::new().with_executable(executable);
+    let (tx1, mut rx1) = mpsc::channel(64);
+    let handle1 = adapter
+        .start_turn(ctx(dir.path(), None), tx1)
+        .await
+        .expect("start first active job turn");
+    server.send(parent_job("job-1", "running"));
+    tokio::time::timeout(Duration::from_secs(2), async {
+        loop {
+            match rx1.recv().await {
+                Some(event)
+                    if background_job_updates(std::slice::from_ref(&event))
+                        .last()
+                        .is_some_and(|update| update.status == BackgroundTaskStatus::Running) =>
+                {
+                    break;
+                }
+                Some(_) => {}
+                None => panic!("sender closed before the first running job update"),
+            }
+        }
+    })
+    .await
+    .expect("first turn should track its running job");
+    adapter.cancel(&handle1).await.expect("cancel first turn");
+
+    *server.state.script.lock().await =
+        vec![parent_job("job-2", "running"), parent_execution_succeeded()];
+    let mut second_ctx = ctx(dir.path(), None);
+    second_ctx.turn_id = "turn-second".to_owned();
+    let (tx2, mut rx2) = mpsc::channel(64);
+    let handle2 = adapter
+        .start_turn(second_ctx, tx2)
+        .await
+        .expect("start second job turn");
+    let events = collect_to_completion(&mut rx2).await;
+    assert!(
+        events
+            .iter()
+            .any(|event| matches!(event, NormalizedAgentEvent::TurnCompleted { .. })),
+        "second turn should complete: {events:?}"
+    );
+
+    server
+        .fail_job_cancel(StatusCode::INTERNAL_SERVER_ERROR)
+        .await;
+    adapter
+        .cancel_background_task(&handle2, "job-2")
+        .await
+        .expect("stale cancelled-turn job must not block kill fallback");
+    wait_for_marker(&marker).await;
+}
+
+// A failed graceful cancel must not kill the managed server when the target job is already terminal
+// or absent from the live registry.
+#[cfg(unix)]
+#[tokio::test]
+async fn failed_cancel_does_not_kill_server_for_terminal_or_absent_target() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let server = start_mock(
+        "managed-pass",
+        vec![
+            parent_job("job-1", "running"),
+            parent_job("job-1", "completed"),
+            parent_execution_succeeded(),
+        ],
+        "recovered final",
+    )
+    .await;
+    let marker = dir.path().join("terminal-target-kill.marker");
+    let executable = write_fake_managed_script(
+        dir.path(),
+        "fake-opencode-terminal-target.sh",
+        "managed-pass",
+        &server.url,
+        &marker,
+        None,
+    );
+    let adapter = OpenCodeAdapter::new().with_executable(executable);
+    let (tx, mut rx) = mpsc::channel(64);
+    let handle = adapter
+        .start_turn(ctx(dir.path(), None), tx)
+        .await
+        .expect("start terminal-target turn");
+    let events = collect_to_completion(&mut rx).await;
+    assert_eq!(
+        background_job_updates(&events).last().map(|u| u.status),
+        Some(BackgroundTaskStatus::Completed),
+        "job should be terminal before cancel: {events:?}"
+    );
+
+    server
+        .fail_job_cancel(StatusCode::INTERNAL_SERVER_ERROR)
+        .await;
+    adapter
+        .cancel_background_task(&handle, "job-1")
+        .await
+        .expect_err("a terminal target must not force-kill the managed server");
+    adapter
+        .cancel_background_task(&handle, "job-absent")
+        .await
+        .expect_err("an absent target must not force-kill the managed server");
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    assert!(
+        !marker.exists(),
+        "the managed server was killed for a non-live target: {} appeared",
+        marker.display()
     );
 }
 

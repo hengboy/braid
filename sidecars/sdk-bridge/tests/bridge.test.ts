@@ -1374,3 +1374,104 @@ test("NDJSON background_task.cancel answers per mapped task", async () => {
   });
   expect(stops).toEqual(["task-cli-1"]);
 });
+
+test("background task of a completed turn stays cancellable through retained tasks", async () => {
+  const stops: string[] = [];
+  const manager = new SessionManager({
+    createMcpServer: () => ({}),
+    queryFn: () =>
+      queryWithStopTask(
+        () =>
+          (async function* () {
+            yield taskStartedMessage();
+            yield successResult();
+          })(),
+        stops,
+      ),
+  });
+
+  const events = await withTimeout(
+    runTurn(manager, paramsFor("turn-bg-done", "/repo")),
+    2000,
+    "completed background turn",
+  );
+  expect(events.filter((event) => event.type === "turn.completed")).toHaveLength(
+    1,
+  );
+  expect(
+    await withTimeout(
+      manager.cancelBackgroundTask("turn-bg-done", "toolu-bg"),
+      2000,
+      "cancel retained task",
+    ),
+  ).toBe(true);
+  expect(stops).toEqual(["task-cli-1"]);
+  // The successful cancel cleaned the retained entry, so a repeated stop reports false.
+  expect(await manager.cancelBackgroundTask("turn-bg-done", "toolu-bg")).toBe(
+    false,
+  );
+  expect(
+    await manager.cancelBackgroundTask("turn-bg-done", "toolu-unknown"),
+  ).toBe(false);
+  expect(stops).toEqual(["task-cli-1"]);
+});
+
+test("post-terminal task notifications still publish without a second turn terminal", async () => {
+  const stops: string[] = [];
+  const release = deferred<void>();
+  const events: TurnEvent[] = [];
+  const manager = new SessionManager({
+    createMcpServer: () => ({}),
+    queryFn: () =>
+      queryWithStopTask(
+        () =>
+          (async function* () {
+            yield taskStartedMessage();
+            yield successResult();
+            await withTimeout(release.promise, 2000, "post-terminal release");
+            yield taskNotificationMessage({ status: "stopped" });
+            yield textDelta("late text");
+            yield successResult();
+          })(),
+        stops,
+      ),
+  });
+
+  const turn = manager.startTurn(paramsFor("turn-post", "/repo"), (event) => {
+    events.push(event);
+  });
+  const deadline = Date.now() + 2000;
+  while (!events.some((event) => event.type === "turn.completed")) {
+    if (Date.now() > deadline) throw new Error("timed out waiting for turn.completed");
+    await new Promise((resolve) => setTimeout(resolve, 10));
+  }
+  // The still-open post-terminal stream must not block cancelling its live task.
+  expect(
+    await withTimeout(
+      manager.cancelBackgroundTask("turn-post", "toolu-bg"),
+      2000,
+      "cancel during post-terminal stream",
+    ),
+  ).toBe(true);
+  expect(stops).toEqual(["task-cli-1"]);
+
+  release.resolve();
+  await withTimeout(turn, 2000, "post-terminal turn");
+  const jobs = events.filter(
+    (event) => event.type === "background.job.updated",
+  ) as Array<{ job_id: string; status: string }>;
+  expect(jobs.map((event) => [event.job_id, event.status])).toEqual([
+    ["toolu-bg", "running"],
+    ["toolu-bg", "cancelled"],
+  ]);
+  expect(events.filter((event) => event.type === "turn.completed")).toHaveLength(
+    1,
+  );
+  expect(
+    events.some((event) => event.type === "text.delta" && event.text === "late text"),
+  ).toBe(false);
+  expect(await manager.cancelBackgroundTask("turn-post", "toolu-bg")).toBe(
+    false,
+  );
+  expect(stops).toEqual(["task-cli-1"]);
+});

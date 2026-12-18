@@ -2219,6 +2219,7 @@ impl Actor {
     /// Update the in-memory active-turn table only after the transaction committed.
     fn apply_committed_turn_state(&self, events: &[(&'static str, ServerEvent)]) {
         let mut ended_turns = Vec::new();
+        let mut deleted_threads = Vec::new();
         let mut clear_all = false;
         {
             let mut active = self
@@ -2243,7 +2244,7 @@ impl Actor {
                     }
                     ServerEvent::TurnCompleted { turn } => {
                         active.remove(&turn.turn_id);
-                        ended_turns.push(turn.turn_id.clone());
+                        ended_turns.push((turn.turn_id.clone(), turn.status));
                     }
                     ServerEvent::TurnUpdated { turn } => {
                         if support::is_active(turn.status) {
@@ -2261,11 +2262,12 @@ impl Actor {
                             );
                         } else {
                             active.remove(&turn.turn_id);
-                            ended_turns.push(turn.turn_id.clone());
+                            ended_turns.push((turn.turn_id.clone(), turn.status));
                         }
                     }
                     ServerEvent::ThreadDeleted { thread_id } => {
                         active.retain(|_, meta| &meta.thread_id != thread_id);
+                        deleted_threads.push(thread_id.clone());
                     }
                     ServerEvent::ProjectDeleted { .. } => {
                         active.clear();
@@ -2275,8 +2277,18 @@ impl Actor {
                 }
             }
         }
-        for turn_id in ended_turns {
-            self.clear_background_state_for_turn(&turn_id);
+        for (turn_id, status) in ended_turns {
+            if matches!(status, TurnStatus::Completed | TurnStatus::Failed) {
+                // A completed or failed turn releases only its provider-managed ownership: pending
+                // provider-job candidates outlive the turn so an in-flight job can still be admitted.
+                self.clear_provider_managed_tasks_for_turn(&turn_id);
+            } else {
+                // Cancelled or interrupted turns leave no background task supervision behind.
+                self.clear_background_state_for_turn(&turn_id);
+            }
+        }
+        for thread_id in deleted_threads {
+            self.clear_pending_background_jobs_for_thread(&thread_id);
         }
         if clear_all {
             self.clear_all_pending_background_jobs();
