@@ -6,13 +6,13 @@ import {
   Copy,
   ExternalLink,
   FileDiff,
-  Loader2,
 } from "lucide-react";
 import { type ReactNode, useState } from "react";
 import { useT } from "@/lib/i18n";
 import { isHttpUrl } from "@/lib/url";
 import { Badge } from "../ui/badge";
 import { Button } from "../ui/button";
+import { Spinner } from "../ui/spinner";
 import { BlobOutput } from "./blob-output";
 import { UnifiedDiffView } from "./changed-files-summary";
 import { HighlightedCode } from "./code-block";
@@ -484,10 +484,7 @@ function TodoEvidence({ tool }: { tool: ToolCallProgress }) {
                     aria-hidden="true"
                   />
                 ) : todo.status === "in_progress" ? (
-                  <Loader2
-                    className="size-3.5 shrink-0 text-accent"
-                    aria-hidden="true"
-                  />
+                  <Spinner className="size-3.5 shrink-0 text-accent" />
                 ) : (
                   <Circle
                     className="size-3.5 shrink-0 text-muted-foreground/70"

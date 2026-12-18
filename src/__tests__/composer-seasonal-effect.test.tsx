@@ -203,17 +203,29 @@ describe("composer seasonal effect", () => {
     expect(dismiss).not.toHaveAttribute("data-revealed", "true");
   });
 
-  it("unmounts every layer after the fade-out and cancels the frame loop", () => {
+  it("renders compositor-driven snowflakes without a JavaScript frame loop", () => {
+    const requestFrame = vi.spyOn(window, "requestAnimationFrame");
+    render(<ComposerHarness />);
+
+    const stage = document.querySelector("[data-composer-seasonal-stage]");
+    expect(stage).not.toBeNull();
+    expect(stage?.querySelector("canvas")).toBeNull();
+    const flakes = stage?.querySelectorAll("[data-snowflake]") ?? [];
+    expect(flakes).toHaveLength(28);
+    for (const flake of flakes) {
+      expect(flake).toHaveClass("braid-snow-flake");
+      expect(flake.querySelector(".braid-snow-sway")).not.toBeNull();
+    }
+    expect(flakes[0]?.getAttribute("style")).toContain("--snow-fall-duration");
+    expect(requestFrame).not.toHaveBeenCalled();
+  });
+
+  it("unmounts every layer after the fade-out without a frame loop", () => {
     vi.useFakeTimers();
-    const requestFrame = vi
-      .spyOn(window, "requestAnimationFrame")
-      .mockReturnValue(11);
-    const cancelFrame = vi
-      .spyOn(window, "cancelAnimationFrame")
-      .mockImplementation(() => {});
+    const requestFrame = vi.spyOn(window, "requestAnimationFrame");
     const { rerender } = render(<ComposerHarness enabled />);
 
-    expect(requestFrame).toHaveBeenCalled();
+    expect(requestFrame).not.toHaveBeenCalled();
 
     rerender(<ComposerHarness enabled={false} />);
     // The fade-out keeps the decoration mounted for its duration.
@@ -228,17 +240,17 @@ describe("composer seasonal effect", () => {
     expect(document.querySelector("[data-composer-seasonal-stage]")).toBeNull();
     expect(document.querySelector("[data-composer-seasonal-cap]")).toBeNull();
     expect(document.querySelector("[data-composer-frost]")).toBeNull();
-    expect(cancelFrame).toHaveBeenCalled();
   });
 
-  it("stops the frame loop under prefers-reduced-motion while keeping frost", () => {
+  it("stops the snowfall under prefers-reduced-motion while keeping the static layers", () => {
     stubReducedMotion(true);
-    const requestFrame = vi
-      .spyOn(window, "requestAnimationFrame")
-      .mockReturnValue(12);
+    const requestFrame = vi.spyOn(window, "requestAnimationFrame");
     render(<ComposerHarness />);
 
     expect(requestFrame).not.toHaveBeenCalled();
+    expect(
+      document.querySelector("[data-composer-seasonal-stage]"),
+    ).toHaveAttribute("data-reduced-motion", "true");
     expect(
       document.querySelector("[data-composer-seasonal-cap]"),
     ).not.toBeNull();
@@ -246,14 +258,9 @@ describe("composer seasonal effect", () => {
   });
 
   it("pauses on a hidden document and resumes when it returns", () => {
-    const requestFrame = vi
-      .spyOn(window, "requestAnimationFrame")
-      .mockReturnValue(13);
-    const cancelFrame = vi
-      .spyOn(window, "cancelAnimationFrame")
-      .mockImplementation(() => {});
     render(<ComposerHarness />);
-    expect(requestFrame).toHaveBeenCalledTimes(1);
+    const stage = document.querySelector("[data-composer-seasonal-stage]");
+    expect(stage).not.toHaveAttribute("data-paused");
 
     const visibility = { hidden: true };
     Object.defineProperty(document, "hidden", {
@@ -264,13 +271,13 @@ describe("composer seasonal effect", () => {
       act(() => {
         document.dispatchEvent(new Event("visibilitychange"));
       });
-      expect(cancelFrame).toHaveBeenCalled();
+      expect(stage).toHaveAttribute("data-paused", "true");
 
       visibility.hidden = false;
       act(() => {
         document.dispatchEvent(new Event("visibilitychange"));
       });
-      expect(requestFrame).toHaveBeenCalledTimes(2);
+      expect(stage).not.toHaveAttribute("data-paused");
     } finally {
       Reflect.deleteProperty(document, "hidden");
     }

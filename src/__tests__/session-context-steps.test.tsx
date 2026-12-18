@@ -357,10 +357,12 @@ describe("session context steps", () => {
     });
     const status = screen.getByRole("status");
     expect(status).toHaveTextContent("Reading steps…");
-    const spinner = status.querySelector("svg");
+    const spinner = status.querySelector(".animate-spin");
     expect(spinner).not.toBeNull();
+    expect(spinner?.tagName).toBe("SPAN");
     expect(spinner).toHaveClass("animate-spin", "text-accent");
     expect(spinner).toHaveAttribute("aria-hidden", "true");
+    expect(spinner?.querySelector("svg")).toHaveClass("lucide-loader-2");
 
     const retry = vi.fn();
     rerender(

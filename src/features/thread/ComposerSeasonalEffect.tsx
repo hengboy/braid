@@ -1,11 +1,15 @@
 import { X } from "lucide-react";
+import type { CSSProperties, RefObject } from "react";
 import { useEffect, useRef, useState } from "react";
 import { useT } from "@/lib/i18n";
 import { useResolvedTheme } from "@/lib/theme";
 import {
+  buildSnowflakes,
   prefersReducedMotion,
   renderFrostTexture,
-  SnowEngine,
+  renderSnowCap,
+  SNOW_PALETTES,
+  type SnowTheme,
 } from "./snow-engine";
 
 /** Label of the hover dismissal control, shared with its tooltip and tests. */
@@ -14,7 +18,7 @@ export const SEASONAL_EFFECTS_DISMISS_LABEL = "Hide Seasonal Effects";
 /** Duration of the fade-out that precedes a full unmount. */
 const FADE_OUT_MS = 320;
 
-/** Debounce before the static frost layer re-measures after a resize. */
+/** Debounce before the static layers re-measure after a resize. */
 const RESIZE_DEBOUNCE_MS = 100;
 
 /** Top-right corner hit zone of the composer card, in CSS pixels. */
@@ -22,6 +26,11 @@ const CORNER_HOVER_WIDTH = 72;
 const CORNER_HOVER_HEIGHT = 48;
 /** Extra reach upward so the floating dismissal button stays hoverable. */
 const CORNER_HOVER_RISE = 56;
+
+/** The scene is deterministic, so it is built once for every mount. */
+const SNOWFLAKES = buildSnowflakes();
+
+type SnowVarStyle = CSSProperties & Record<`--${string}`, string | number>;
 
 /**
  * Tracks `(prefers-reduced-motion: reduce)` live, following the same
@@ -49,7 +58,8 @@ export function usePrefersReducedMotion(): boolean {
 
 /**
  * Keeps the effect mounted for one fade-out after it is switched off, then
- * unmounts it so no canvas, frame loop or observer survives the disabled state.
+ * unmounts it so no canvas, observer or media-query listener survives the
+ * disabled state.
  */
 function useFadeOutMount(enabled: boolean): {
   mounted: boolean;
@@ -72,6 +82,66 @@ function useFadeOutMount(enabled: boolean): {
   return { mounted, exiting };
 }
 
+/**
+ * Paints one static canvas layer now and again after a debounced resize. The
+ * canvas is measured once per change instead of every frame, so the seasonal
+ * decoration adds no idle work to the main thread.
+ */
+function useStaticCanvasLayer(
+  hostRef: RefObject<HTMLElement | null>,
+  canvasRef: RefObject<HTMLCanvasElement | null>,
+  theme: SnowTheme,
+  maxDpr: number,
+  paint: (
+    canvas: HTMLCanvasElement,
+    width: number,
+    height: number,
+    dpr: number,
+    theme: SnowTheme,
+  ) => void,
+): void {
+  useEffect(() => {
+    const host = hostRef.current;
+    const canvas = canvasRef.current;
+    if (!host || !canvas || typeof window === "undefined") {
+      return;
+    }
+    const draw = () => {
+      const rect = host.getBoundingClientRect();
+      const dpr = Math.min(window.devicePixelRatio || 1, maxDpr);
+      paint(
+        canvas,
+        Math.max(1, rect.width),
+        Math.max(1, rect.height),
+        dpr,
+        theme,
+      );
+    };
+    draw();
+
+    if (typeof ResizeObserver !== "function") {
+      return;
+    }
+    let timer: ReturnType<typeof setTimeout> | null = null;
+    const observer = new ResizeObserver(() => {
+      if (timer !== null) {
+        clearTimeout(timer);
+      }
+      timer = setTimeout(() => {
+        timer = null;
+        draw();
+      }, RESIZE_DEBOUNCE_MS);
+    });
+    observer.observe(host);
+    return () => {
+      if (timer !== null) {
+        clearTimeout(timer);
+      }
+      observer.disconnect();
+    };
+  }, [canvasRef, hostRef, maxDpr, paint, theme]);
+}
+
 export type ComposerSeasonalEffectProps = {
   /** Whether the seasonal decoration is on; omitted means on. */
   enabled?: boolean;
@@ -80,17 +150,18 @@ export type ComposerSeasonalEffectProps = {
 };
 
 /**
- * The composer's seasonal decoration: one local snowfall canvas above the card,
- * one static snow cap that hugs its top edge, and the corner dismissal control.
- * The frost inside the card is a separate clipped layer, because the composer's
- * form must never clip the menus that open upward from it.
+ * The composer's seasonal decoration: one compositor-driven snowfall layer
+ * above the card, one static snow cap that hugs its top edge, and the corner
+ * dismissal control. The frost inside the card is a separate clipped layer,
+ * because the composer's form must never clip the menus that open upward from
+ * it.
  *
  * Every layer paints at a negative z inside the composer column's isolated
  * stacking context, so the queue bar, the pending-question panels, the form and
  * its upward menus all stay above the decoration instead of beneath it.
  *
  * Once the fade-out ends the layers are replaced by `null`, so the disabled
- * state keeps no canvas, frame loop, observer or media-query listener alive.
+ * state keeps no canvas, observer or media-query listener alive.
  */
 export function ComposerSeasonalEffect({
   enabled = true,
@@ -114,14 +185,11 @@ function SeasonalLayers({
   const theme = useResolvedTheme();
   const reducedMotion = usePrefersReducedMotion();
   const stageRef = useRef<HTMLDivElement | null>(null);
-  const snowRef = useRef<HTMLCanvasElement | null>(null);
+  const capHostRef = useRef<HTMLDivElement | null>(null);
   const capRef = useRef<HTMLCanvasElement | null>(null);
-  const engineRef = useRef<SnowEngine | null>(null);
-  // The engine outlives a theme or motion change, so its setters read the
-  // latest value from refs instead of rebuilding the particle pool.
-  const themeRef = useRef(theme);
-  const reducedMotionRef = useRef(reducedMotion);
   const [cornerHovered, setCornerHovered] = useState(false);
+
+  useStaticCanvasLayer(capHostRef, capRef, theme, 1.5, renderSnowCap);
 
   useEffect(() => {
     if (!onDisable) {
@@ -156,39 +224,53 @@ function SeasonalLayers({
 
   useEffect(() => {
     const stage = stageRef.current;
-    const snowCanvas = snowRef.current;
-    const capCanvas = capRef.current;
-    if (!stage || !snowCanvas || !capCanvas) {
+    const form = stage?.parentElement?.querySelector("form");
+    if (!stage || !form) {
       return;
     }
-    const form = stage.parentElement?.querySelector("form");
-    if (!form) {
-      return;
+    let pageVisible = typeof document === "undefined" ? true : !document.hidden;
+    let inView = true;
+    const sync = () => {
+      if (!pageVisible || !inView) {
+        stage.dataset.paused = "true";
+      } else {
+        delete stage.dataset.paused;
+      }
+    };
+    const onVisibility = () => {
+      pageVisible = !document.hidden;
+      sync();
+    };
+    if (typeof document !== "undefined") {
+      document.addEventListener("visibilitychange", onVisibility);
     }
-    const engine = new SnowEngine({
-      stage,
-      snowCanvas,
-      capCanvas,
-      form,
-      theme: themeRef.current,
-      reducedMotion: reducedMotionRef.current,
-    });
-    engineRef.current = engine;
+    let observer: IntersectionObserver | null = null;
+    if (typeof IntersectionObserver === "function") {
+      observer = new IntersectionObserver(
+        (entries) => {
+          inView = entries[0]?.isIntersecting ?? true;
+          sync();
+        },
+        { threshold: 0.01 },
+      );
+      observer.observe(form);
+    }
+    sync();
     return () => {
-      engine.destroy();
-      engineRef.current = null;
+      if (typeof document !== "undefined") {
+        document.removeEventListener("visibilitychange", onVisibility);
+      }
+      observer?.disconnect();
     };
   }, []);
 
-  useEffect(() => {
-    themeRef.current = theme;
-    engineRef.current?.setTheme(theme);
-  }, [theme]);
-
-  useEffect(() => {
-    reducedMotionRef.current = reducedMotion;
-    engineRef.current?.setReducedMotion(reducedMotion);
-  }, [reducedMotion]);
+  const palette = SNOW_PALETTES[theme];
+  const stageStyle: SnowVarStyle = {
+    bottom: "calc(100% - 14px)",
+    "--braid-snow-core": palette.flakeCore,
+    "--braid-snow-mid": palette.flakeMid,
+    "--braid-snow-edge": palette.flakeEdge,
+  };
 
   return (
     <>
@@ -196,13 +278,41 @@ function SeasonalLayers({
         ref={stageRef}
         aria-hidden="true"
         data-composer-seasonal-stage={theme}
+        data-reduced-motion={reducedMotion ? "true" : undefined}
         data-hidden={exiting ? "true" : undefined}
         className="composer-seasonal-stage pointer-events-none absolute -inset-x-6 z-[-10] h-[152px]"
-        style={{ bottom: "calc(100% - 14px)" }}
+        style={stageStyle}
       >
-        <canvas ref={snowRef} className="block size-full" />
+        {SNOWFLAKES.map((flake) => {
+          const alpha = flake.baseAlpha * palette.flakeAlphaMul;
+          const style: SnowVarStyle = {
+            left: `${flake.leftPercent.toFixed(2)}%`,
+            width: `${flake.size.toFixed(2)}px`,
+            height: `${flake.size.toFixed(2)}px`,
+            marginLeft: `${(-flake.size / 2).toFixed(2)}px`,
+            "--snow-alpha": alpha.toFixed(3),
+            "--snow-fall-duration": `${flake.fallDuration.toFixed(2)}s`,
+            "--snow-fall-delay": `${flake.fallDelay.toFixed(2)}s`,
+            "--snow-drift": `${flake.driftX.toFixed(1)}px`,
+            "--snow-sway-amp": `${flake.swayAmp.toFixed(1)}px`,
+            "--snow-sway-duration": `${flake.swayDuration.toFixed(2)}s`,
+            "--snow-sway-delay": `${flake.swayDelay.toFixed(2)}s`,
+          };
+          return (
+            <span
+              key={flake.id}
+              aria-hidden="true"
+              data-snowflake
+              className="braid-snow-flake absolute top-0"
+              style={style}
+            >
+              <span className="braid-snow-sway block size-full rounded-full" />
+            </span>
+          );
+        })}
       </div>
       <div
+        ref={capHostRef}
         aria-hidden="true"
         data-composer-seasonal-cap={theme}
         data-hidden={exiting ? "true" : undefined}
@@ -261,46 +371,7 @@ function FrostTexture({ exiting }: { exiting: boolean }) {
   const hostRef = useRef<HTMLDivElement | null>(null);
   const canvasRef = useRef<HTMLCanvasElement | null>(null);
 
-  useEffect(() => {
-    const host = hostRef.current;
-    const canvas = canvasRef.current;
-    if (!host || !canvas || typeof window === "undefined") {
-      return;
-    }
-    const dpr = Math.min(window.devicePixelRatio || 1, 2);
-    const draw = () => {
-      const rect = host.getBoundingClientRect();
-      renderFrostTexture(
-        canvas,
-        Math.max(1, rect.width),
-        Math.max(1, rect.height),
-        dpr,
-        theme,
-      );
-    };
-    draw();
-
-    if (typeof ResizeObserver !== "function") {
-      return;
-    }
-    let timer: ReturnType<typeof setTimeout> | null = null;
-    const observer = new ResizeObserver(() => {
-      if (timer !== null) {
-        clearTimeout(timer);
-      }
-      timer = setTimeout(() => {
-        timer = null;
-        draw();
-      }, RESIZE_DEBOUNCE_MS);
-    });
-    observer.observe(host);
-    return () => {
-      if (timer !== null) {
-        clearTimeout(timer);
-      }
-      observer.disconnect();
-    };
-  }, [theme]);
+  useStaticCanvasLayer(hostRef, canvasRef, theme, 2, renderFrostTexture);
 
   return (
     <div

@@ -21,7 +21,6 @@ import {
   GitFork,
   Laptop,
   ListTodo,
-  Loader2,
   type LucideIcon,
   Pencil,
   Square,
@@ -36,6 +35,7 @@ import {
 } from "@/components/agentic/subagent-row";
 import { TerminalRunningIcon } from "@/components/agentic/terminal-running-icon";
 import { Badge } from "@/components/ui/badge";
+import { Spinner } from "@/components/ui/spinner";
 import { backgroundTaskCategoryLabel } from "@/lib/background-tasks";
 import { type Translate, useT } from "@/lib/i18n";
 import { cn } from "@/lib/utils";
@@ -900,10 +900,7 @@ export function SessionContextPanel({
                 role="status"
                 className="flex items-center gap-1.5 px-2.5 pb-2 text-[0.7rem] text-muted-foreground"
               >
-                <Loader2
-                  aria-hidden="true"
-                  className="size-3.5 shrink-0 animate-spin text-accent"
-                />
+                <Spinner className="size-3.5 shrink-0 text-accent" />
                 {t("Reading steps…")}
               </p>
             </>
@@ -960,10 +957,9 @@ export function SessionContextPanel({
                             className="mt-px size-3.5 shrink-0 text-success"
                           />
                         ) : step.status === "in_progress" ? (
-                          <Loader2
-                            role="img"
-                            aria-label={t(statusLabel)}
-                            className="mt-px size-3.5 shrink-0 animate-spin text-accent"
+                          <Spinner
+                            label={t(statusLabel)}
+                            className="mt-px size-3.5 shrink-0 text-accent"
                           />
                         ) : step.status === "unknown" ? (
                           <TriangleAlert

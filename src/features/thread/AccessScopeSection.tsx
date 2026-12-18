@@ -17,7 +17,6 @@ import {
   GitBranch,
   Globe,
   KeyRound,
-  Loader2,
   Lock,
   type LucideIcon,
   Monitor,
@@ -27,6 +26,7 @@ import {
 } from "lucide-react";
 import { useEffect, useRef, useState } from "react";
 import { Badge } from "@/components/ui/badge";
+import { Spinner } from "@/components/ui/spinner";
 import { useT } from "@/lib/i18n";
 import { cn } from "@/lib/utils";
 import { shortenHome } from "./authorized-paths";
@@ -707,12 +707,7 @@ export function AccessScopeSection({
               onClick={() => void handleSetAsDefault()}
               className="inline-flex h-6 cursor-pointer items-center gap-1 rounded-md bg-foreground px-2 text-[11px] font-medium text-background transition-colors hover:bg-foreground/90 disabled:cursor-not-allowed disabled:opacity-45"
             >
-              {saving ? (
-                <Loader2
-                  aria-hidden="true"
-                  className="size-3 shrink-0 animate-spin"
-                />
-              ) : null}
+              {saving ? <Spinner className="size-3 shrink-0" /> : null}
               {saving ? t("Saving…") : t("Set as default")}
             </button>
           ) : null}

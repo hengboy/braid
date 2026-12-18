@@ -31,6 +31,17 @@ describe("Spinner", () => {
     expect(wrapper).toHaveClass("animate-spin", "will-change-transform");
     expect(wrapper.querySelector("svg")).toHaveClass("lucide-loader-circle");
   });
+
+  it("turns a label into role img on the rotating wrapper", () => {
+    const { container } = render(<Spinner label="in progress" />);
+    const wrapper = container.firstElementChild as HTMLElement;
+    expect(wrapper.tagName).toBe("SPAN");
+    expect(wrapper).toHaveAttribute("role", "img");
+    expect(wrapper).toHaveAttribute("aria-label", "in progress");
+    expect(wrapper).not.toHaveAttribute("aria-hidden");
+    expect(wrapper).toHaveClass("animate-spin", "will-change-transform");
+    expect(wrapper.querySelector("svg")).toHaveAttribute("aria-hidden", "true");
+  });
 });
 
 describe("useUpdateCenter polling", () => {

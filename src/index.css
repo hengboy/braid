@@ -407,6 +407,12 @@
   .braid-thinking-shimmer {
     color: var(--color-foreground);
     animation: braid-thinking-breathe 1.8s ease-in-out infinite;
+    will-change: opacity;
+  }
+
+  /* Loading skeleton blocks stay on the compositor instead of repainting. */
+  .animate-pulse {
+    will-change: opacity;
   }
 
   @media (prefers-reduced-motion: reduce) {
@@ -422,10 +428,12 @@
    */
   .braid-term-frame-pulse {
     animation: braid-term-frame-pulse 2.1s ease-in-out infinite;
+    will-change: opacity;
   }
 
   .braid-term-cursor-blink {
     animation: braid-term-cursor-blink 1.05s steps(1, end) infinite;
+    will-change: opacity;
   }
 
   @keyframes braid-term-frame-pulse {
@@ -476,9 +484,66 @@
     will-change: opacity;
   }
 
-  .composer-seasonal-stage canvas {
-    display: block;
-    transform: translateZ(0);
+  .composer-seasonal-stage .braid-snow-flake {
+    animation: braid-snow-fall var(--snow-fall-duration, 6s) linear
+      var(--snow-fall-delay, 0s) infinite;
+    will-change: transform, opacity;
+  }
+
+  .composer-seasonal-stage .braid-snow-sway {
+    background: radial-gradient(
+      circle,
+      var(--braid-snow-core) 0%,
+      var(--braid-snow-mid) 42%,
+      var(--braid-snow-edge) 100%
+    );
+    animation: braid-snow-sway var(--snow-sway-duration, 8s) ease-in-out
+      var(--snow-sway-delay, 0s) infinite alternate;
+    will-change: transform;
+  }
+
+  @keyframes braid-snow-fall {
+    0% {
+      transform: translate3d(0, -16px, 0);
+      opacity: 0;
+    }
+
+    8% {
+      opacity: var(--snow-alpha, 0.7);
+    }
+
+    92% {
+      opacity: var(--snow-alpha, 0.7);
+    }
+
+    100% {
+      transform: translate3d(var(--snow-drift, 0px), 140px, 0);
+      opacity: 0;
+    }
+  }
+
+  @keyframes braid-snow-sway {
+    0% {
+      transform: translate3d(calc(var(--snow-sway-amp, 8px) * -1), 0, 0);
+    }
+
+    100% {
+      transform: translate3d(var(--snow-sway-amp, 8px), 0, 0);
+    }
+  }
+
+  .composer-seasonal-stage[data-paused="true"] .braid-snow-flake,
+  .composer-seasonal-stage[data-paused="true"] .braid-snow-sway {
+    animation-play-state: paused;
+  }
+
+  .composer-seasonal-stage[data-reduced-motion="true"] .braid-snow-flake,
+  .composer-seasonal-stage[data-reduced-motion="true"] .braid-snow-sway {
+    animation: none;
+  }
+
+  .composer-seasonal-stage[data-reduced-motion="true"] .braid-snow-flake {
+    opacity: 0;
   }
 
   .composer-seasonal-stage[data-hidden="true"] {
@@ -609,10 +674,20 @@
     .composer-seasonal-tooltip {
       transition-duration: 0.01ms;
     }
+
+    .composer-seasonal-stage .braid-snow-flake,
+    .composer-seasonal-stage .braid-snow-sway {
+      animation: none;
+    }
+
+    .composer-seasonal-stage .braid-snow-flake {
+      opacity: 0;
+    }
   }
 
   .braid-thought-live-icon {
     animation: braid-thought-breathe 2.2s ease-in-out infinite;
+    will-change: opacity;
   }
 
   @keyframes braid-thought-breathe {
