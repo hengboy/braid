@@ -8,6 +8,8 @@ import type {
   SessionPathGrant,
 } from "@braid/protocol-ts";
 import {
+  Bot,
+  Cloud,
   Container,
   Database,
   File,
@@ -17,6 +19,8 @@ import {
   KeyRound,
   Lock,
   type LucideIcon,
+  Monitor,
+  Package,
   Shield,
   Terminal,
 } from "lucide-react";
@@ -77,12 +81,16 @@ const EMPTY_DEFAULTS: HostAccessScopeDefaults = {
 };
 
 const CAPABILITY_ICONS: Record<string, LucideIcon> = {
-  ssh_agent: KeyRound,
+  signing: KeyRound,
   terminal: Terminal,
   docker: Container,
   browser: Globe,
   git: GitBranch,
-  dev_caches: Database,
+  dev_tools: Database,
+  desktop: Monitor,
+  automation: Bot,
+  cloud: Cloud,
+  global_install: Package,
 };
 
 function draftFrom(defaults: HostAccessScopeDefaults): Draft {
@@ -106,17 +114,17 @@ function sameDraft(
   if (left.grants.length !== right.grants.length) {
     return false;
   }
-  if (left.capabilities.length !== right.capabilities.length) {
+  const leftCapabilities = normalizeSessionCapabilities(left.capabilities);
+  const rightCapabilities = normalizeSessionCapabilities(right.capabilities);
+  if (leftCapabilities.length !== rightCapabilities.length) {
     return false;
   }
   const grantSet = new Set(left.grants.map(grantKey));
   if (!right.grants.every((grant) => grantSet.has(grantKey(grant)))) {
     return false;
   }
-  const capabilitySet = new Set(left.capabilities);
-  return right.capabilities.every((capability) =>
-    capabilitySet.has(capability),
-  );
+  const capabilitySet = new Set(leftCapabilities);
+  return rightCapabilities.every((capability) => capabilitySet.has(capability));
 }
 
 /**
@@ -362,7 +370,7 @@ export function AccessScopeSettings({
     updated_at: 0,
   }));
 
-  const sshAgentAccess = draft.capabilities.includes("ssh_agent");
+  const sshAgentAccess = draft.capabilities.includes("signing");
 
   return (
     <div data-testid="access-scope-settings" className="flex flex-col gap-4">
@@ -584,9 +592,21 @@ export function AccessScopeSettings({
                     ? t(definition.descriptionOn)
                     : t(definition.descriptionOff)}
                 </p>
-                {definition.badge ? (
-                  <span className="w-fit rounded border border-success/30 bg-success-surface px-1.5 py-0 text-[10px] font-medium text-success">
-                    {t(definition.badge)}
+                {definition.risk === "high" || definition.badge ? (
+                  <span className="flex flex-wrap gap-1">
+                    {definition.risk === "high" ? (
+                      <span
+                        data-testid={`access-scope-risk-${definition.id}`}
+                        className="w-fit rounded border border-danger/30 bg-danger-surface px-1.5 py-0 text-[10px] font-medium text-danger"
+                      >
+                        {t("High risk")}
+                      </span>
+                    ) : null}
+                    {definition.badge ? (
+                      <span className="w-fit rounded border border-success/30 bg-success-surface px-1.5 py-0 text-[10px] font-medium text-success">
+                        {t(definition.badge)}
+                      </span>
+                    ) : null}
                   </span>
                 ) : null}
               </div>
@@ -714,7 +734,7 @@ export function AccessScopeSettings({
         onAddPathGrant={addPath}
         onRevokePathGrant={revokePath}
         onSetCapability={setCapability}
-        onSetSshAgentAccess={(enabled) => setCapability("ssh_agent", enabled)}
+        onSetSshAgentAccess={(enabled) => setCapability("signing", enabled)}
         onPreflightPath={onPreflightPath}
         onPickExternalPath={onPickExternalPath}
       />

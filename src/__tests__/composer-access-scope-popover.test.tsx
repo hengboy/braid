@@ -123,7 +123,7 @@ function matchingScope(
     thread_id: "thread-1",
     workspace_root: "/Users/me/worktree",
     isolation_mode: "strict",
-    ssh_agent_access: defaults.capabilities.includes("ssh_agent"),
+    ssh_agent_access: defaults.capabilities.includes("signing"),
     capabilities: [...defaults.capabilities],
     policy_epoch: 1,
     grants: defaults.grants.map((grant) => ({
@@ -218,6 +218,16 @@ describe("access scope defaults helpers", () => {
     expect(
       defaultsEqualScope({ ...scope, capabilities: ["git"] }, defaults),
     ).toBe(false);
+    // Legacy capability ids in defaults compare equal to their new ids.
+    expect(
+      defaultsEqualScope(
+        { ...scope, capabilities: ["signing", "dev_tools"] },
+        defaultsFixture({
+          grants: defaults.grants,
+          capabilities: ["dev_caches", "ssh_agent"],
+        }),
+      ),
+    ).toBe(true);
     // The unrestricted override does not change path/capability equality.
     expect(
       defaultsEqualScope(
@@ -309,7 +319,7 @@ describe("AccessScopeSection defaults controls", () => {
       (_input: SetAccessScopeDefaultInput) => savePromise,
     );
     const scope = scopeFixture({
-      capabilities: ["docker", "ssh_agent"],
+      capabilities: ["docker", "ssh_agent", "dev_caches"],
       ssh_agent_access: false,
     });
     render(
@@ -334,7 +344,7 @@ describe("AccessScopeSection defaults controls", () => {
           access_mode: "read_write",
         },
       ],
-      capabilities: ["ssh_agent", "docker"],
+      capabilities: ["signing", "docker", "dev_tools"],
       expectedRevision: 7,
     });
     const payload = onSetAsDefault.mock.calls[0]?.[0];
@@ -541,7 +551,7 @@ describe("ThreadWorkspace draft access scope inheritance", () => {
       within(popover).getByTestId("access-scope-source-status"),
     ).toHaveTextContent("Inherited from defaults");
     await user.click(
-      within(popover).getByRole("tab", { name: "Session Capabilities (1/6)" }),
+      within(popover).getByRole("tab", { name: "Session Capabilities (1/10)" }),
     );
     const gitSwitch = within(popover).getByRole("switch", {
       name: "Git & GitHub CLI",
@@ -607,7 +617,7 @@ describe("ThreadWorkspace draft access scope inheritance", () => {
     ).toBeInTheDocument();
     expect(
       within(popover).getByRole("tab", {
-        name: "Session Capabilities (1/6)",
+        name: "Session Capabilities (1/10)",
       }),
     ).toBeInTheDocument();
     await user.click(screen.getByRole("button", { name: "Access Scope" }));
@@ -677,7 +687,7 @@ describe("ThreadWorkspace draft access scope inheritance", () => {
       }),
     );
     await user.click(
-      within(popover).getByRole("tab", { name: "Session Capabilities (1/6)" }),
+      within(popover).getByRole("tab", { name: "Session Capabilities (1/10)" }),
     );
     await user.click(
       within(popover).getByRole("switch", { name: "Git & GitHub CLI" }),

@@ -8,15 +8,17 @@ export type SessionCapabilityDefinition = {
   descriptionOff: string;
   badge?: string;
   modalBadge?: string;
+  risk?: "high";
 };
 
 /** Canonical display order; mirrors `braid_core::isolation::ALL_SESSION_CAPABILITIES`. */
 export const SESSION_CAPABILITIES: readonly SessionCapabilityDefinition[] = [
   {
-    id: "ssh_agent",
-    label: "SSH Agent Access",
-    descriptionOn: "On: read-only ~/.ssh/config and ssh-agent signing.",
-    descriptionOff: "Off: ~/.ssh/config and ssh-agent are unavailable.",
+    id: "signing",
+    label: "Signing & Keys",
+    descriptionOn:
+      "On: read-only ~/.ssh/config, ssh-agent and gpg-agent signing.",
+    descriptionOff: "Off: SSH and GPG agent signing are unavailable.",
     badge: "Private keys stay blocked",
     modalBadge: "Private keys blocked",
   },
@@ -30,7 +32,7 @@ export const SESSION_CAPABILITIES: readonly SessionCapabilityDefinition[] = [
   },
   {
     id: "docker",
-    label: "Docker Access",
+    label: "Containers & Docker",
     descriptionOn:
       "On: Docker, OrbStack, Colima and Podman sockets, clients and ~/.docker.",
     descriptionOff:
@@ -48,19 +50,58 @@ export const SESSION_CAPABILITIES: readonly SessionCapabilityDefinition[] = [
     id: "git",
     label: "Git & GitHub CLI",
     descriptionOn:
-      "On: ~/.gitconfig, git credentials and ~/.config/gh are available.",
+      "On: ~/.gitconfig, git credentials, ~/.config/gh and trusted repository hooks.",
     descriptionOff:
-      "Off: git credential configs and GitHub CLI config are unavailable.",
+      "Off: git credential configs, GitHub CLI config and repository hooks are unavailable.",
   },
   {
-    id: "dev_caches",
-    label: "Development Caches",
+    id: "dev_tools",
+    label: "Development Tools",
     descriptionOn:
-      "On: writable Cargo, Go, npm, pnpm, uv, Gradle and Maven caches.",
+      "On: writable Cargo, Go, npm, pnpm, uv, Gradle, Maven and Xcode/Simulator caches and state.",
     descriptionOff:
-      "Off: development tool caches stay read-only or unavailable.",
+      "Off: development caches and Xcode/Simulator state stay read-only or unavailable.",
+  },
+  {
+    id: "desktop",
+    label: "Desktop Interaction",
+    descriptionOn:
+      "On: open files and URLs, clipboard, GUI session and screen capture.",
+    descriptionOff:
+      "Off: host app launching, clipboard, GUI session and screen capture are unavailable.",
+  },
+  {
+    id: "automation",
+    label: "App Automation",
+    descriptionOn:
+      "On: Apple Events and osascript control of other applications.",
+    descriptionOff:
+      "Off: Apple Events and osascript app control are unavailable.",
+    risk: "high",
+  },
+  {
+    id: "cloud",
+    label: "Cloud CLI Credentials",
+    descriptionOn:
+      "On: AWS, GCP, Azure, Kubernetes and OCI configs and credentials.",
+    descriptionOff: "Off: cloud CLI configs and credentials are unavailable.",
+    risk: "high",
+  },
+  {
+    id: "global_install",
+    label: "Global Installs",
+    descriptionOn:
+      "On: writable Homebrew, /usr/local and user global install directories.",
+    descriptionOff:
+      "Off: global toolchain and package install directories stay read-only.",
+    risk: "high",
   },
 ];
+
+const LEGACY_CAPABILITIES: Record<string, SessionCapability> = {
+  ssh_agent: "signing",
+  dev_caches: "dev_tools",
+};
 
 const KNOWN_CAPABILITIES = new Set<string>(
   SESSION_CAPABILITIES.map((capability) => capability.id),
@@ -71,9 +112,11 @@ export function normalizeSessionCapabilities(
   values: readonly string[] | null | undefined,
 ): SessionCapability[] {
   const present = new Set(
-    (values ?? []).filter((value): value is SessionCapability =>
-      KNOWN_CAPABILITIES.has(value),
-    ),
+    (values ?? [])
+      .map((value) => LEGACY_CAPABILITIES[value] ?? value)
+      .filter((value): value is SessionCapability =>
+        KNOWN_CAPABILITIES.has(value),
+      ),
   );
   return SESSION_CAPABILITIES.map((capability) => capability.id).filter(
     (capability) => present.has(capability),
@@ -92,7 +135,7 @@ export function scopeSessionCapabilities(
 ): SessionCapability[] {
   const values = [...(scope?.capabilities ?? [])];
   if (scope?.ssh_agent_access) {
-    values.push("ssh_agent");
+    values.push("signing");
   }
   return normalizeSessionCapabilities(values);
 }

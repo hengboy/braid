@@ -21,7 +21,7 @@ export const zhThreadComposer: Record<string, string> = {
   "Saved as default": "已设为默认",
   Reset: "重置",
   "More actions": "更多操作",
-  "Session Capabilities ({count}/6)": "会话能力（{count}/6）",
+  "Session Capabilities ({count}/{total})": "会话能力（{count}/{total}）",
   "Session already matches host defaults": "本次会话已与主机默认值一致",
   "Save this session's paths and capabilities as the host defaults for new sessions.":
     "将本次会话的路径和能力保存为主机新会话的默认值。",
@@ -167,6 +167,42 @@ export const zhThreadComposer: Record<string, string> = {
     "开启：可使用 Docker、OrbStack、Colima、Podman 的 socket、客户端和 ~/.docker。",
   "Off: container sockets, clients and ~/.docker are unavailable.":
     "关闭：容器 socket、客户端和 ~/.docker 不可用。",
+  "Signing & Keys": "签名与密钥",
+  "On: read-only ~/.ssh/config, ssh-agent and gpg-agent signing.":
+    "开启：只读访问 ~/.ssh/config，并允许 ssh-agent 和 gpg-agent 签名。",
+  "Off: SSH and GPG agent signing are unavailable.":
+    "关闭：SSH 和 GPG agent 签名不可用。",
+  "Containers & Docker": "容器与 Docker",
+  "On: ~/.gitconfig, git credentials, ~/.config/gh and trusted repository hooks.":
+    "开启：可使用 ~/.gitconfig、git 凭据、~/.config/gh 和受信任的仓库钩子。",
+  "Off: git credential configs, GitHub CLI config and repository hooks are unavailable.":
+    "关闭：git 凭据配置、GitHub CLI 配置和仓库钩子不可用。",
+  "Development Tools": "开发工具",
+  "On: writable Cargo, Go, npm, pnpm, uv, Gradle, Maven and Xcode/Simulator caches and state.":
+    "开启：Cargo、Go、npm、pnpm、uv、Gradle、Maven 缓存以及 Xcode/模拟器状态可写。",
+  "Off: development caches and Xcode/Simulator state stay read-only or unavailable.":
+    "关闭：开发缓存和 Xcode/模拟器状态保持只读或不可用。",
+  "Desktop Interaction": "桌面交互",
+  "On: open files and URLs, clipboard, GUI session and screen capture.":
+    "开启：可打开文件和 URL、使用剪贴板、GUI 会话和屏幕截取。",
+  "Off: host app launching, clipboard, GUI session and screen capture are unavailable.":
+    "关闭：宿主应用启动、剪贴板、GUI 会话和屏幕截取不可用。",
+  "App Automation": "应用自动化",
+  "On: Apple Events and osascript control of other applications.":
+    "开启：可通过 Apple Events 和 osascript 控制其他应用。",
+  "Off: Apple Events and osascript app control are unavailable.":
+    "关闭：Apple Events 和 osascript 应用控制不可用。",
+  "Cloud CLI Credentials": "云 CLI 凭据",
+  "On: AWS, GCP, Azure, Kubernetes and OCI configs and credentials.":
+    "开启：可使用 AWS、GCP、Azure、Kubernetes 和 OCI 配置与凭据。",
+  "Off: cloud CLI configs and credentials are unavailable.":
+    "关闭：云 CLI 配置和凭据不可用。",
+  "Global Installs": "全局安装",
+  "On: writable Homebrew, /usr/local and user global install directories.":
+    "开启：Homebrew、/usr/local 和用户全局安装目录可写。",
+  "Off: global toolchain and package install directories stay read-only.":
+    "关闭：全局工具链和包安装目录保持只读。",
+  "High risk": "高风险",
   "Terminal Access": "终端访问",
   "On: shell profiles, startup files and history are available.":
     "开启：可使用 shell 配置、启动文件和历史记录。",

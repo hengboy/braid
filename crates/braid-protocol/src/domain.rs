@@ -225,12 +225,20 @@ wire_enum! {
     /// Host service or shared toolchain the operator may authorize for one session.
     #[ts(export_to = "../../packages/protocol-ts/src/domain.d.ts")]
     SessionCapability {
+        // Legacy wire value: canonical core normalizes it to `signing`.
         SshAgent => "ssh_agent",
+        Signing => "signing",
         Terminal => "terminal",
         Docker => "docker",
         Browser => "browser",
         Git => "git",
+        // Legacy wire value: canonical core normalizes it to `dev_tools`.
         DevCaches => "dev_caches",
+        DevTools => "dev_tools",
+        Desktop => "desktop",
+        Automation => "automation",
+        Cloud => "cloud",
+        GlobalInstall => "global_install",
     }
 }
 
@@ -278,8 +286,9 @@ pub struct SessionAccessScope {
     #[ts(optional = nullable)]
     pub workspace_root: Option<String>,
     pub isolation_mode: SessionIsolationMode,
+    /// Legacy mirror of the `signing` capability; kept for old clients and persisted data.
     pub ssh_agent_access: bool,
-    /// Authorized host capabilities; `ssh_agent_access` mirrors `ssh_agent` in this list.
+    /// Authorized host capabilities; `ssh_agent_access` mirrors `signing` in this list.
     #[serde(default)]
     pub capabilities: Vec<SessionCapability>,
     pub policy_epoch: u64,

@@ -158,10 +158,10 @@ export function AuthorizedPathsModal({
 }: AuthorizedPathsModalProps) {
   const t = useT();
   const enabledCapabilities = normalizeSessionCapabilities(
-    capabilities ?? (sshAgentAccess ? ["ssh_agent"] : []),
+    capabilities ?? (sshAgentAccess ? ["signing"] : []),
   );
   const toggleCapability = (capability: SessionCapability, enabled: boolean) =>
-    capability === "ssh_agent" && onSetSshAgentAccess
+    capability === "signing" && onSetSshAgentAccess
       ? onSetSshAgentAccess(enabled)
       : onSetCapability?.(capability, enabled);
   const [query, setQuery] = useState("");
@@ -512,6 +512,11 @@ export function AuthorizedPathsModal({
                     <span className="text-xs font-medium text-foreground">
                       {label}
                     </span>
+                    {definition.risk === "high" ? (
+                      <Badge tone="danger" className="px-1.5 py-0 text-[10px]">
+                        {t("High risk")}
+                      </Badge>
+                    ) : null}
                     {definition.badge ? (
                       <Badge tone="success" className="px-1.5 py-0 text-[10px]">
                         {t(definition.modalBadge ?? definition.badge)}

@@ -26,24 +26,33 @@ use crate::ports::ResolvedAttachment;
 pub const SESSION_RUNTIME_DIR: &str = "session-runtime";
 
 /// Canonical display and storage order of every session capability.
-pub const ALL_SESSION_CAPABILITIES: [SessionCapability; 6] = [
-    SessionCapability::SshAgent,
+pub const ALL_SESSION_CAPABILITIES: [SessionCapability; 10] = [
+    SessionCapability::Signing,
     SessionCapability::Terminal,
     SessionCapability::Docker,
     SessionCapability::Browser,
     SessionCapability::Git,
-    SessionCapability::DevCaches,
+    SessionCapability::DevTools,
+    SessionCapability::Desktop,
+    SessionCapability::Automation,
+    SessionCapability::Cloud,
+    SessionCapability::GlobalInstall,
 ];
 
-/// Filter unknown values, deduplicate and order a capability list canonically.
+/// Filter unknown values, migrate legacy aliases, deduplicate and order canonically.
 pub fn normalize_capabilities<I>(values: I) -> Vec<SessionCapability>
 where
     I: IntoIterator<Item = SessionCapability>,
 {
     let mut present = std::collections::HashSet::new();
     for value in values {
-        if value != SessionCapability::Unknown {
-            present.insert(value);
+        let canonical = match value {
+            SessionCapability::SshAgent => SessionCapability::Signing,
+            SessionCapability::DevCaches => SessionCapability::DevTools,
+            other => other,
+        };
+        if canonical != SessionCapability::Unknown {
+            present.insert(canonical);
         }
     }
     ALL_SESSION_CAPABILITIES
@@ -58,19 +67,27 @@ pub fn decode_capabilities(raw: Option<&str>, legacy_ssh: bool) -> Vec<SessionCa
         .and_then(|text| serde_json::from_str::<Vec<SessionCapability>>(text).ok())
         .unwrap_or_default();
     if legacy_ssh {
-        values.push(SessionCapability::SshAgent);
+        values.push(SessionCapability::Signing);
     }
     normalize_capabilities(values)
 }
 
 fn sandbox_capabilities(capabilities: &[SessionCapability]) -> SandboxCapabilities {
+    let signing = capabilities.contains(&SessionCapability::Signing)
+        || capabilities.contains(&SessionCapability::SshAgent);
+    let dev_tools = capabilities.contains(&SessionCapability::DevTools)
+        || capabilities.contains(&SessionCapability::DevCaches);
     SandboxCapabilities {
-        ssh_agent: capabilities.contains(&SessionCapability::SshAgent),
+        signing,
         terminal: capabilities.contains(&SessionCapability::Terminal),
         docker: capabilities.contains(&SessionCapability::Docker),
         browser: capabilities.contains(&SessionCapability::Browser),
         git: capabilities.contains(&SessionCapability::Git),
-        dev_caches: capabilities.contains(&SessionCapability::DevCaches),
+        dev_tools,
+        desktop: capabilities.contains(&SessionCapability::Desktop),
+        automation: capabilities.contains(&SessionCapability::Automation),
+        cloud: capabilities.contains(&SessionCapability::Cloud),
+        global_install: capabilities.contains(&SessionCapability::GlobalInstall),
     }
 }
 
@@ -151,7 +168,7 @@ pub async fn load_access_scope(
         }
         None => (SessionIsolationMode::Strict, Vec::new(), 0),
     };
-    let ssh_agent_access = capabilities.contains(&SessionCapability::SshAgent);
+    let ssh_agent_access = capabilities.contains(&SessionCapability::Signing);
 
     let rows = sqlx::query(
         "SELECT grant_id, canonical_path, is_directory, access_mode, scope, source, \
@@ -418,15 +435,21 @@ pub async fn set_isolation_state(
         None => current.capabilities.clone(),
     };
     if let Some(enabled) = ssh_agent_access {
-        let has_ssh = next_capabilities.contains(&SessionCapability::SshAgent);
-        if enabled && !has_ssh {
-            next_capabilities.push(SessionCapability::SshAgent);
-        } else if !enabled && has_ssh {
-            next_capabilities.retain(|capability| *capability != SessionCapability::SshAgent);
+        if enabled {
+            if !next_capabilities.contains(&SessionCapability::Signing) {
+                next_capabilities.push(SessionCapability::Signing);
+            }
+        } else {
+            next_capabilities.retain(|capability| {
+                !matches!(
+                    capability,
+                    SessionCapability::Signing | SessionCapability::SshAgent
+                )
+            });
         }
         next_capabilities = normalize_capabilities(next_capabilities);
     }
-    let next_ssh = next_capabilities.contains(&SessionCapability::SshAgent);
+    let next_ssh = next_capabilities.contains(&SessionCapability::Signing);
     if next_mode == current.isolation_mode && next_capabilities == current.capabilities {
         return Ok(current);
     }
@@ -1198,7 +1221,7 @@ pub async fn seed_session_defaults(
         return Ok(());
     }
     let capabilities = defaults.capabilities;
-    let ssh_agent_access = capabilities.contains(&SessionCapability::SshAgent);
+    let ssh_agent_access = capabilities.contains(&SessionCapability::Signing);
     sqlx::query(
         "INSERT INTO proj_session_isolation_state \
          (thread_id, isolation_mode, ssh_agent_access, capabilities_json, policy_epoch, updated_at) \
