@@ -446,6 +446,42 @@ fn preflight_for_provider_uses_own_runtime_profile_and_denies_other_providers() 
 }
 
 #[test]
+fn shared_agents_skills_directory_is_not_another_providers_configuration() {
+    let temp = tempfile::tempdir().expect("tempdir");
+    let home = temp.path().join("home");
+    let workspace = temp.path().join("worktree");
+    let runtime = temp.path().join("runtime");
+    std::fs::create_dir_all(home.join(".agents/skills/bro")).unwrap();
+    std::fs::create_dir_all(&workspace).unwrap();
+    let config = IsolationConfig::default();
+    let scope = empty_scope(&workspace);
+    let skills = home.join(".agents/skills");
+    let path = skills.to_string_lossy();
+
+    for provider in ["claude", "gemini", "codex", "opencode"] {
+        let result = preflight_for_provider_with_home(
+            &path,
+            &workspace,
+            &scope,
+            &config,
+            &runtime,
+            provider,
+            Some(&home),
+        );
+        if matches!(provider, "codex" | "opencode") {
+            assert_eq!(result.rule, "already_covered", "{provider}");
+        } else {
+            assert_eq!(result.rule, "grantable", "{provider}: {:?}", result.reason);
+            assert!(result.allowed, "{provider}");
+        }
+    }
+
+    let host = preflight_host_with_home(&path, &config, &runtime, &home);
+    assert_eq!(host.rule, "grantable", "{:?}", host.reason);
+    assert!(host.allowed);
+}
+
+#[test]
 fn effective_preflight_provider_prefers_requested_and_falls_back() {
     assert_eq!(
         effective_preflight_provider("codex", Some("claude")),

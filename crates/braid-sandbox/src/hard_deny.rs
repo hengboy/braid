@@ -8,7 +8,7 @@
 use std::path::{Path, PathBuf};
 
 use crate::paths::{RootSet, children, push_dir, push_unique};
-use crate::provider::{KNOWN_PROVIDERS, ProviderRuntimeProfile};
+use crate::provider::{KNOWN_PROVIDERS, ProviderRuntimeProfile, is_shared_skill_dir};
 
 /// Dot-files in `$HOME` that only ever hold credentials.
 const CREDENTIAL_FILES: &[&str] = &[".netrc", ".npmrc"];
@@ -172,6 +172,9 @@ impl HardDeny {
             let other = ProviderRuntimeProfile::for_provider(provider, home);
             for path in other.read_write.iter().chain(other.read_only.iter()) {
                 if own.read_write.contains(path) || own.read_only.contains(path) {
+                    continue;
+                }
+                if is_shared_skill_dir(path, home) {
                     continue;
                 }
                 if let Some(set) = RootSet::any(path) {
