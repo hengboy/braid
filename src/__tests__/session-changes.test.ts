@@ -413,6 +413,48 @@ describe("turnHasImplementationChanges", () => {
     expect(turnHasImplementationChanges(outsideRoot, index)).toBe(true);
   });
 
+  it("is false for active, queued and interrupted turns even when files were recorded", () => {
+    const files = [
+      {
+        path: "src/main.ts",
+        additions: 1,
+        deletions: 1,
+        diff: "",
+        isNew: false,
+        editCount: 1,
+        contributors: [],
+      },
+    ];
+    const statuses = [
+      "preparing",
+      "running",
+      "waiting_approval",
+      "interrupted",
+      "queued",
+      "unknown",
+    ] as const;
+    for (const [index, status] of statuses.entries()) {
+      const active = turn({
+        turn_id: `turn-${status}`,
+        ordinal: index + 1,
+        status,
+      });
+      const indexWithFiles = {
+        session: files,
+        byTurn: { [`turn-${status}`]: files },
+      } as unknown as Parameters<typeof turnHasImplementationChanges>[1];
+
+      expect(
+        turnHasImplementationChanges(active, indexWithFiles, [
+          subagent({ parent_turn_id: `turn-${status}` }),
+        ]),
+      ).toBe(false);
+      expect(
+        latestImplementationTurn([active], indexWithFiles),
+      ).toBeUndefined();
+    }
+  });
+
   it("does not treat a failed file_change tool as implementation", () => {
     const failed = turn({
       turn_id: "turn-failed",

@@ -544,7 +544,10 @@ pub(super) async fn plan_resume_interrupted_turn(
         return Ok(None);
     }
     let claimed = sqlx::query(
-        "UPDATE proj_turns SET status = 'preparing', finished_at = NULL, error_code = NULL \
+        "UPDATE proj_turns SET status = 'preparing', finished_at = NULL, error_code = NULL, \
+         error_message = NULL, assistant_message = NULL, reasoning_summary = NULL, \
+         assistant_blob_sha256 = NULL, checkpoint_id = NULL, tool_calls_json = '[]', \
+         items_json = '[]', usage_json = NULL, first_token_at = NULL \
          WHERE turn_id = ? AND status = 'interrupted'",
     )
     .bind(turn_id)
@@ -567,6 +570,15 @@ pub(super) async fn plan_resume_interrupted_turn(
     resumed.status = TurnStatus::Preparing;
     resumed.finished_at = None;
     resumed.error_code = None;
+    resumed.error_message = None;
+    resumed.assistant_message = None;
+    resumed.reasoning_summary = None;
+    resumed.assistant_blob_sha256 = None;
+    resumed.checkpoint_id = None;
+    resumed.tool_calls.clear();
+    resumed.items = Some(Vec::new());
+    resumed.usage = None;
+    resumed.first_token_at = None;
 
     // A provider session that already received this request continues from one prompt without
     // re-uploading files; a turn the provider never started is replayed verbatim.

@@ -1,6 +1,6 @@
 import type { Thread } from "@braid/protocol-ts";
 import { useCallback, useEffect, useReducer, useRef, useState } from "react";
-import { isRunInFlight } from "./thread-sections";
+import { isRestartInterrupted, isRunInFlight } from "./thread-sections";
 
 /** Thread ids with a completed-but-unopened run, keyed to completion time. */
 export type CompletionMarks = Record<string, number>;
@@ -92,9 +92,9 @@ function writeCompletionMarks(marks: CompletionMarksByHost): void {
 /**
  * Watches every host's thread rows and keeps one mark per thread that finished a
  * run since its last open. A mark is recorded only on the in-flight to `idle`
- * transition, removed when the thread starts another run, and cleared by the
- * caller through `markSeen` when the conversation is opened. Persisting the map
- * keeps a reload from resurrecting work the reader already saw.
+ * transition, removed when the thread starts another run or is restart-interrupted,
+ * and cleared by the caller through `markSeen` when the conversation is opened.
+ * Persisting the map keeps a reload from resurrecting work the reader already saw.
  */
 export function useThreadCompletion(hosts: CompletionHosts): {
   marksByHost: CompletionMarksByHost;
@@ -120,7 +120,10 @@ export function useThreadCompletion(hosts: CompletionHosts): {
       for (const thread of host.threads) {
         current[thread.thread_id] = thread.status;
         const was = before[thread.thread_id];
-        if (isRunInFlight(thread.status)) {
+        if (
+          isRunInFlight(thread.status) ||
+          isRestartInterrupted(thread.status)
+        ) {
           if (hostMarks && thread.thread_id in hostMarks) {
             hostMarks = { ...hostMarks };
             delete hostMarks[thread.thread_id];

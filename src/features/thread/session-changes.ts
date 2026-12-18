@@ -154,19 +154,30 @@ export function turnChangedFiles(
   return index.byTurn[turnId] ?? [];
 }
 
+/** Turn statuses that may show implementation delivery chrome. */
+const IMPLEMENTATION_TURN_STATUSES: ReadonlySet<Turn["status"]> = new Set([
+  "completed",
+  "failed",
+  "cancelled",
+]);
+
 /**
  * Whether a turn represents implementation work that should surface the
  * "Changed files" / delivery summary: it wrote files itself, a child run it
  * launched wrote files, or it has completed file-change tools that the index
- * did not capture (e.g. unnormalized paths). Rolled-back and running turns
- * never qualify.
+ * did not capture (e.g. unnormalized paths). Rolled-back, queued, active and
+ * restart-interrupted turns never qualify, so a resumed run or an unfinished
+ * turn cannot render as a completed delivery.
  */
 export function turnHasImplementationChanges(
   turn: Turn,
   index: SessionChangedFilesIndex,
   subagents: readonly SubagentSummary[] = [],
 ): boolean {
-  if (turn.rolled_back_at != null || turn.status === "running") {
+  if (
+    turn.rolled_back_at != null ||
+    !IMPLEMENTATION_TURN_STATUSES.has(turn.status)
+  ) {
     return false;
   }
   if ((index.byTurn[turn.turn_id]?.length ?? 0) > 0) {
