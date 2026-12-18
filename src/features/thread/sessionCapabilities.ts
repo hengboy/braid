@@ -17,10 +17,8 @@ export const SESSION_CAPABILITIES: readonly SessionCapabilityDefinition[] = [
     id: "signing",
     label: "Signing & Keys",
     descriptionOn:
-      "On: read-only ~/.ssh/config, ssh-agent and gpg-agent signing.",
+      "On: ~/.ssh config and keys, ssh-agent and gpg-agent signing.",
     descriptionOff: "Off: SSH and GPG agent signing are unavailable.",
-    badge: "Private keys stay blocked",
-    modalBadge: "Private keys blocked",
   },
   {
     id: "terminal",

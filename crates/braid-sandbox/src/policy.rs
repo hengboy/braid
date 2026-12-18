@@ -146,6 +146,9 @@ const SYSTEM_ROOTS: &[&str] = &[
     // `xcode-select` resolves the Apple git shim through this directory; without it `/usr/bin/git`
     // refuses to start inside the sandbox even though the developer dir itself is readable.
     "/private/var/select",
+    // Environment-injected global tool directories sit on the inherited PATH. They are readable
+    // and executable like the other system toolchains, never writable.
+    "/pkg/env/global/bin",
     "/opt/homebrew",
     "/opt/local",
 ];
@@ -580,7 +583,7 @@ impl SessionIsolationPolicy {
             lines.push(line);
         }
         lines.push(format!(
-            "signing: {} (private keys blocked)",
+            "signing: {}",
             if self.capabilities.signing {
                 "enabled"
             } else {
@@ -676,6 +679,25 @@ impl SessionIsolationPolicy {
     pub fn ssh_control_path_dir(&self) -> Option<PathBuf> {
         Some(self.session_runtime.join("ssh"))
     }
+
+    /// The inherited `PATH` filtered to directories this policy can read.
+    ///
+    /// A denied directory on `PATH` makes Node's `spawnSync` fail the lookup with `EPERM` before it
+    /// reaches a later allowed directory, so children never receive an entry the sandbox blocks.
+    pub fn filter_path(&self, path: &std::ffi::OsStr) -> std::ffi::OsString {
+        if self.unrestricted {
+            return path.to_os_string();
+        }
+        let kept: Vec<PathBuf> = std::env::split_paths(path)
+            .filter(|dir| {
+                matches!(
+                    self.decide(dir),
+                    PathDecision::AllowRead { .. } | PathDecision::AllowReadWrite { .. }
+                )
+            })
+            .collect();
+        std::env::join_paths(kept).unwrap_or_else(|_| path.to_os_string())
+    }
 }
 
 fn list_line(label: &str, items: &[String], keep: usize) -> Option<String> {
@@ -732,7 +754,13 @@ fn apply_capabilities(
         ] {
             push_exact(read_write, &home.join(relative));
         }
-        for relative in [".config/fish", ".local/share/fish", ".config/zsh"] {
+        for relative in [
+            ".config/fish",
+            ".local/share/fish",
+            ".config/zsh",
+            ".local/state/fnm_multishells",
+            ".zsh_sessions",
+        ] {
             push_dir(read_write, &home.join(relative));
         }
         push_dir(read_only, &home.join(".oh-my-zsh"));
@@ -802,6 +830,9 @@ fn apply_capabilities(
             ".pnpm-store",
             ".local/share/pnpm",
             ".cache/pnpm",
+            ".cache/node",
+            ".local/share/fnm",
+            ".local/state/fnm_multishells",
             ".cache/uv",
             ".local/share/uv",
             ".cache/pip",
@@ -841,6 +872,7 @@ fn apply_capabilities(
         for relative in [
             ".local/bin",
             ".local/share/pnpm",
+            ".local/share/fnm",
             ".cargo/bin",
             "go/bin",
             ".npm-global",

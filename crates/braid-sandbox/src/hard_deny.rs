@@ -16,11 +16,8 @@ const CREDENTIAL_FILES: &[&str] = &[".netrc", ".npmrc"];
 /// Cloud credential directories in `$HOME`: hard-denied unless the cloud capability is authorized.
 const CLOUD_CREDENTIAL_DIRS: &[&str] = &[".aws", ".config/gcloud", ".azure", ".kube", ".oci"];
 
-/// Credential directories in `$HOME` that no session may read.
+/// Credential directories in `$HOME` that no session may read without a capability.
 const CREDENTIAL_DIRS: &[&str] = &[".gnupg"];
-
-/// `~/.gnupg` members that always hold signing secrets, even when the signing capability is on.
-const GNUPG_SECRET_FILES: &[&str] = &["secring.gpg", "secring.gpg.lock"];
 
 /// macOS browser profiles under `~/Library/Application Support`.
 pub(crate) const BROWSER_PROFILES: &[&str] = &[
@@ -119,23 +116,6 @@ impl HardDeny {
                 continue;
             }
             record(&mut rules, &home.join(dir), false, "credential store");
-        }
-        if input.signing_access {
-            // The signing capability opens `~/.gnupg` for key material, never the private key store.
-            record(
-                &mut rules,
-                &home.join(".gnupg/private-keys-v1.d"),
-                false,
-                "credential store",
-            );
-            for name in GNUPG_SECRET_FILES {
-                record(
-                    &mut rules,
-                    &home.join(".gnupg").join(name),
-                    true,
-                    "credential store",
-                );
-            }
         }
         for file in CREDENTIAL_FILES {
             record(&mut rules, &home.join(file), true, "credential store");
@@ -422,6 +402,7 @@ fn overlaps(first: &Path, second: &Path) -> bool {
 struct SshDeny {
     root: Option<RootSet>,
     dir: PathBuf,
+    signing_access: bool,
     allowed_names: Vec<String>,
     allowed_paths: Vec<RootSet>,
 }
@@ -441,6 +422,7 @@ impl SshDeny {
         Self {
             root: RootSet::dir(&dir),
             dir,
+            signing_access,
             allowed_names,
             allowed_paths,
         }
@@ -456,6 +438,11 @@ impl SshDeny {
         }
         if is_socket(path) {
             return Some("ssh socket");
+        }
+        // With signing authorized, private key files are readable alongside the public config; the
+        // directory listing and existing ControlMaster sockets stay closed.
+        if self.signing_access {
+            return None;
         }
         if let Some(name) = path.file_name().and_then(|name| name.to_str()) {
             if self.allowed_names.iter().any(|allowed| allowed == name) {

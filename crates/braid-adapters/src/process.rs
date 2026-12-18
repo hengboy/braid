@@ -284,6 +284,15 @@ impl ManagedProcess {
             .stderr(Stdio::piped())
             .kill_on_drop(true);
         if let Some(policy) = sandbox.filter(|policy| !policy.is_unrestricted()) {
+            let effective_path = env
+                .iter()
+                .rev()
+                .find(|(key, _)| key == "PATH")
+                .map(|(_, value)| std::ffi::OsString::from(value))
+                .or_else(|| std::env::var_os("PATH"));
+            if let Some(path) = effective_path {
+                command.env("PATH", policy.filter_path(&path));
+            }
             match policy.ssh_agent_socket() {
                 Some(socket) => {
                     command.env("SSH_AUTH_SOCK", socket);
