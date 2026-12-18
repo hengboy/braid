@@ -314,7 +314,7 @@ async fn defaults_persist_across_reopen_and_tolerate_malformed_rows() {
         assert_eq!(updated.revision, 1);
         assert_eq!(
             updated.capabilities,
-            vec![SessionCapability::SshAgent, SessionCapability::Terminal],
+            vec![SessionCapability::Signing, SessionCapability::Terminal],
             "capabilities are deduplicated in canonical order"
         );
         assert_eq!(
@@ -381,7 +381,7 @@ async fn defaults_persist_across_reopen_and_tolerate_malformed_rows() {
     );
     assert_eq!(
         loaded.capabilities,
-        vec![SessionCapability::SshAgent, SessionCapability::Terminal]
+        vec![SessionCapability::Signing, SessionCapability::Terminal]
     );
     tx.commit().await.unwrap();
 
@@ -409,7 +409,7 @@ async fn defaults_persist_across_reopen_and_tolerate_malformed_rows() {
     assert_eq!(
         partial.capabilities,
         vec![
-            SessionCapability::SshAgent,
+            SessionCapability::Signing,
             SessionCapability::Terminal,
             SessionCapability::Browser
         ]
@@ -434,6 +434,93 @@ async fn defaults_persist_across_reopen_and_tolerate_malformed_rows() {
     assert!(malformed.grants.is_empty());
     assert!(malformed.capabilities.is_empty());
     tx.commit().await.unwrap();
+}
+
+#[tokio::test]
+async fn defaults_persist_new_capabilities_and_normalize_legacy_aliases() {
+    let temp = test_tempdir();
+    let home = temp.path().join("home");
+    std::fs::create_dir_all(&home).unwrap();
+    let data_dir = temp.path().join("data");
+    let runtime_root = temp.path().join("runtime");
+    let storage = open_storage(&data_dir).await;
+    let config = IsolationConfig::default();
+
+    let mut tx = storage.begin_write().await.unwrap();
+    let updated = isolation::replace_host_access_scope_defaults_with_home(
+        &mut tx,
+        &config,
+        &runtime_root,
+        Some(&home),
+        vec![],
+        vec![
+            SessionCapability::GlobalInstall,
+            SessionCapability::Cloud,
+            SessionCapability::Automation,
+            SessionCapability::Desktop,
+            SessionCapability::DevCaches,
+            SessionCapability::Git,
+            SessionCapability::Browser,
+            SessionCapability::Docker,
+            SessionCapability::Terminal,
+            SessionCapability::SshAgent,
+            SessionCapability::Signing,
+            SessionCapability::DevTools,
+        ],
+        0,
+        100,
+    )
+    .await
+    .expect("new and legacy capabilities should persist");
+    assert_eq!(
+        updated.capabilities,
+        vec![
+            SessionCapability::Signing,
+            SessionCapability::Terminal,
+            SessionCapability::Docker,
+            SessionCapability::Browser,
+            SessionCapability::Git,
+            SessionCapability::DevTools,
+            SessionCapability::Desktop,
+            SessionCapability::Automation,
+            SessionCapability::Cloud,
+            SessionCapability::GlobalInstall,
+        ]
+    );
+    tx.commit().await.unwrap();
+
+    for (raw, expected) in [
+        (
+            r#"["browser","future_capability","terminal","ssh_agent"]"#,
+            vec![
+                SessionCapability::Signing,
+                SessionCapability::Terminal,
+                SessionCapability::Browser,
+            ],
+        ),
+        (
+            r#"["dev_caches","desktop","global_install"]"#,
+            vec![
+                SessionCapability::DevTools,
+                SessionCapability::Desktop,
+                SessionCapability::GlobalInstall,
+            ],
+        ),
+    ] {
+        storage
+            .execute_write(&format!(
+                "UPDATE host_access_scope_defaults SET capabilities_json = {} WHERE id = 1",
+                sql_string(raw)
+            ))
+            .await
+            .expect("write legacy capabilities json");
+        let mut tx = storage.begin_write().await.unwrap();
+        let loaded = isolation::load_host_access_scope_defaults(&mut tx)
+            .await
+            .expect("legacy defaults should load");
+        assert_eq!(loaded.capabilities, expected, "raw {raw}");
+        tx.commit().await.unwrap();
+    }
 }
 
 #[tokio::test]
@@ -712,7 +799,7 @@ async fn actor_updates_defaults_seeds_new_threads_and_forks_without_mutating_exi
     assert_eq!(updated.grants[0].access_mode, PathAccessMode::ReadWrite);
     assert_eq!(
         updated.capabilities,
-        vec![SessionCapability::SshAgent, SessionCapability::Terminal]
+        vec![SessionCapability::Signing, SessionCapability::Terminal]
     );
 
     let envelope = tokio::time::timeout(Duration::from_secs(2), global.rx.recv())
@@ -735,11 +822,11 @@ async fn actor_updates_defaults_seeds_new_threads_and_forks_without_mutating_exi
     assert_eq!(scope_one.policy_epoch, 1);
     assert!(
         scope_one.ssh_agent_access,
-        "ssh_agent_access mirrors ssh_agent"
+        "ssh_agent_access mirrors signing"
     );
     assert_eq!(
         scope_one.capabilities,
-        vec![SessionCapability::SshAgent, SessionCapability::Terminal]
+        vec![SessionCapability::Signing, SessionCapability::Terminal]
     );
     assert_eq!(scope_one.grants.len(), 1);
     let seeded = &scope_one.grants[0];
@@ -1038,7 +1125,7 @@ async fn new_thread_seeding_skips_missing_and_hard_denied_default_paths_and_mirr
     assert!(scope.ssh_agent_access);
     assert_eq!(
         scope.capabilities,
-        vec![SessionCapability::SshAgent, SessionCapability::Browser]
+        vec![SessionCapability::Signing, SessionCapability::Browser]
     );
     assert_eq!(
         scope.grants.len(),

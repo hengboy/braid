@@ -34,12 +34,16 @@ pub struct PathGrantSpec {
 /// operator authorizes them for one session.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct SandboxCapabilities {
-    pub ssh_agent: bool,
+    pub signing: bool,
     pub terminal: bool,
     pub docker: bool,
     pub browser: bool,
     pub git: bool,
-    pub dev_caches: bool,
+    pub dev_tools: bool,
+    pub desktop: bool,
+    pub automation: bool,
+    pub cloud: bool,
+    pub global_install: bool,
 }
 
 /// Everything the host knows when it compiles one turn's isolation policy.
@@ -277,9 +281,16 @@ impl SessionIsolationPolicy {
             });
         }
         apply_capabilities(&home, input.capabilities, &mut read_only, &mut read_write);
-        // Readable but never writable inside the workspace. `hooks` is not listed: it is a hard
-        // deny for reads as well, because a hook is executable code.
+        // Readable but never writable inside the workspace. `hooks` is hard-denied by default
+        // (a hook is executable code); the git capability opens the hooks directories read-only.
         let mut write_protected = git.write_protected.clone();
+        if input.capabilities.git {
+            let workspace_hooks = RootSet::dir(&workspace_root.join(".git/hooks"));
+            for set in git.hooks.iter().chain(workspace_hooks.as_ref()) {
+                push_unique(&mut read_only, set.clone());
+                push_unique(&mut write_protected, set.clone());
+            }
+        }
         for path in [
             workspace_root.join(".git/config"),
             workspace_root.join(".braid/config.toml"),
@@ -299,11 +310,13 @@ impl SessionIsolationPolicy {
             own_session_runtime: session_runtime_set.as_ref(),
             provider: &input.provider,
             extra: &input.extra_hard_deny,
-            git_hooks: &git.hard_deny,
+            git_hooks: &git.hooks,
             git_siblings: &git.sibling_worktrees,
             workspace_parent: workspace_parent.as_ref(),
-            ssh_agent_access: input.capabilities.ssh_agent,
+            signing_access: input.capabilities.signing,
+            cloud_access: input.capabilities.cloud,
             browser_access: input.capabilities.browser,
+            allow_git_hooks: input.capabilities.git,
         });
         for set in hard_deny.ssh_readable() {
             push_unique(&mut read_only, set);
@@ -433,55 +446,38 @@ impl SessionIsolationPolicy {
         None
     }
 
-    /// The macOS Seatbelt body for this policy.
-    pub fn sbpl_profile(&self) -> String {
-        seatbelt::compile(&ProfileInputs {
-            read_only: &self.read_only,
+    fn profile_inputs<'a>(&'a self, read_only: &'a [RootSet]) -> ProfileInputs<'a> {
+        ProfileInputs {
+            read_only,
             read_write: &self.read_write,
             deny_all: self.hard_deny.snapshot(),
             deny_write: &self.write_protected,
             browser_access: self.capabilities.browser,
-        })
+            desktop_access: self.capabilities.desktop,
+            automation_access: self.capabilities.automation,
+            dev_tools_access: self.capabilities.dev_tools,
+        }
+    }
+
+    /// The macOS Seatbelt body for this policy.
+    pub fn sbpl_profile(&self) -> String {
+        seatbelt::compile(&self.profile_inputs(&self.read_only))
     }
 
     /// The macOS Seatbelt body for this policy plus the runtime roots of `program`.
     pub fn sbpl_profile_for_program(&self, program: &str) -> String {
         let read_only = self.read_only_for_program(program);
-        seatbelt::compile(&ProfileInputs {
-            read_only: &read_only,
-            read_write: &self.read_write,
-            deny_all: self.hard_deny.snapshot(),
-            deny_write: &self.write_protected,
-            browser_access: self.capabilities.browser,
-        })
+        seatbelt::compile(&self.profile_inputs(&read_only))
     }
 
     /// The Linux Bubblewrap argument vector for this policy.
     pub fn bwrap_args(&self) -> Vec<String> {
-        bwrap::args(
-            &ProfileInputs {
-                read_only: &self.read_only,
-                read_write: &self.read_write,
-                deny_all: self.hard_deny.snapshot(),
-                deny_write: &self.write_protected,
-                browser_access: self.capabilities.browser,
-            },
-            &self.home,
-        )
+        bwrap::args(&self.profile_inputs(&self.read_only), &self.home)
     }
 
     fn bwrap_args_for_program(&self, program: &str) -> Vec<String> {
         let read_only = self.read_only_for_program(program);
-        bwrap::args(
-            &ProfileInputs {
-                read_only: &read_only,
-                read_write: &self.read_write,
-                deny_all: self.hard_deny.snapshot(),
-                deny_write: &self.write_protected,
-                browser_access: self.capabilities.browser,
-            },
-            &self.home,
-        )
+        bwrap::args(&self.profile_inputs(&read_only), &self.home)
     }
 
     fn read_only_for_program(&self, program: &str) -> Vec<RootSet> {
@@ -584,14 +580,17 @@ impl SessionIsolationPolicy {
             lines.push(line);
         }
         lines.push(format!(
-            "ssh_agent: {} (private keys blocked)",
-            if self.capabilities.ssh_agent {
+            "signing: {} (private keys blocked)",
+            if self.capabilities.signing {
                 "enabled"
             } else {
                 "disabled"
             }
         ));
         let mut services: Vec<&str> = Vec::new();
+        if self.capabilities.signing {
+            services.push("signing");
+        }
         if self.capabilities.terminal {
             services.push("terminal");
         }
@@ -604,8 +603,20 @@ impl SessionIsolationPolicy {
         if self.capabilities.git {
             services.push("git");
         }
-        if self.capabilities.dev_caches {
-            services.push("dev_caches");
+        if self.capabilities.dev_tools {
+            services.push("dev_tools");
+        }
+        if self.capabilities.desktop {
+            services.push("desktop");
+        }
+        if self.capabilities.automation {
+            services.push("automation");
+        }
+        if self.capabilities.cloud {
+            services.push("cloud");
+        }
+        if self.capabilities.global_install {
+            services.push("global_install");
         }
         if !services.is_empty() {
             lines.push(format!("capabilities: {}", services.join(", ")));
@@ -648,9 +659,9 @@ impl SessionIsolationPolicy {
         self.capabilities
     }
 
-    /// The host `SSH_AUTH_SOCK`, exposed only when this session holds the SSH capability.
+    /// The host `SSH_AUTH_SOCK`, exposed only when this session holds the signing capability.
     pub fn ssh_agent_socket(&self) -> Option<PathBuf> {
-        if !self.capabilities.ssh_agent {
+        if !self.capabilities.signing {
             return None;
         }
         // `SSH_AUTH_SOCK` is the only way macOS and Linux name the agent socket.
@@ -783,7 +794,7 @@ fn apply_capabilities(
             push_any(read_only, &home.join(relative));
         }
     }
-    if capabilities.dev_caches {
+    if capabilities.dev_tools {
         for relative in [
             ".cargo",
             ".rustup",
@@ -800,6 +811,42 @@ fn apply_capabilities(
             ".m2",
             ".pyenv",
             "go",
+            "Library/Developer/Xcode/DerivedData",
+            "Library/Developer/Xcode/UserData",
+            "Library/Developer/Xcode/Archives",
+            "Library/Developer/CoreSimulator",
+            "Library/Caches/com.apple.dt.Xcode",
+            "Library/Caches/org.swift.swiftpm",
+            "Library/org.swift.swiftpm",
+            ".swiftpm",
+        ] {
+            push_dir(read_write, &home.join(relative));
+        }
+    }
+    if capabilities.signing {
+        push_dir(read_write, &home.join(".gnupg"));
+    }
+    if capabilities.desktop {
+        push_dir(read_write, Path::new("/var/folders"));
+    }
+    if capabilities.cloud {
+        for relative in [".aws", ".config/gcloud", ".azure", ".kube", ".oci"] {
+            push_dir(read_write, &home.join(relative));
+        }
+    }
+    if capabilities.global_install {
+        for root in ["/opt/homebrew", "/opt/local", "/usr/local"] {
+            push_dir(read_write, Path::new(root));
+        }
+        for relative in [
+            ".local/bin",
+            ".local/share/pnpm",
+            ".cargo/bin",
+            "go/bin",
+            ".npm-global",
+            ".bun/bin",
+            ".deno/bin",
+            "Library/Caches/Homebrew",
         ] {
             push_dir(read_write, &home.join(relative));
         }

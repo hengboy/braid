@@ -22,6 +22,10 @@ import {
 } from "../features/thread/authorized-paths";
 import { AuthorizedPathsModal } from "../features/thread/authorized-paths-modal";
 import { Composer } from "../features/thread/Composer";
+import {
+  normalizeSessionCapabilities,
+  scopeSessionCapabilities,
+} from "../features/thread/sessionCapabilities";
 import { makeHostDescriptor } from "./host-fixtures";
 
 afterEach(() => {
@@ -215,12 +219,12 @@ describe("authorized paths", () => {
       ),
     ).toBeInTheDocument();
     expect(screen.getByText("Authorized Paths (2)")).toBeInTheDocument();
-    expect(screen.getByText("Session Capabilities (0/6)")).toBeInTheDocument();
+    expect(screen.getByText("Session Capabilities (0/10)")).toBeInTheDocument();
     expect(
       screen.getByRole("tab", { name: "Authorized Paths (2)" }),
     ).toHaveAttribute("aria-selected", "true");
     expect(
-      screen.getByRole("tab", { name: "Session Capabilities (0/6)" }),
+      screen.getByRole("tab", { name: "Session Capabilities (0/10)" }),
     ).toHaveAttribute("aria-selected", "false");
     expect(screen.getByTestId("access-scope-tab-body").className).toContain(
       "h-40",
@@ -228,7 +232,7 @@ describe("authorized paths", () => {
     expect(screen.getByTestId("access-scope-tab-body").className).toContain(
       "overflow-y-auto",
     );
-    expect(screen.queryByText("SSH Agent Access")).not.toBeInTheDocument();
+    expect(screen.queryByText("Signing & Keys")).not.toBeInTheDocument();
 
     const rows = screen.getAllByTestId("access-scope-path-row");
     expect(rows).toHaveLength(2);
@@ -262,31 +266,40 @@ describe("authorized paths", () => {
     expect(onOpenAuthorizedPaths).toHaveBeenCalled();
 
     await user.click(
-      screen.getByRole("tab", { name: "Session Capabilities (0/6)" }),
+      screen.getByRole("tab", { name: "Session Capabilities (0/10)" }),
     );
-    expect(screen.getByText("SSH Agent Access")).toBeInTheDocument();
+    expect(screen.getByText("Signing & Keys")).toBeInTheDocument();
     expect(screen.getByText("Private keys stay blocked")).toBeInTheDocument();
     for (const label of [
       "Terminal Access",
-      "Docker Access",
+      "Containers & Docker",
       "Browser Access",
       "Git & GitHub CLI",
-      "Development Caches",
+      "Development Tools",
+      "Desktop Interaction",
+      "App Automation",
+      "Cloud CLI Credentials",
+      "Global Installs",
     ]) {
       expect(screen.getByText(label)).toBeInTheDocument();
     }
-    expect(screen.getAllByTestId(/^access-scope-capability-/)).toHaveLength(6);
+    expect(screen.getAllByText("High risk")).toHaveLength(3);
+    expect(screen.getAllByTestId(/^access-scope-capability-/)).toHaveLength(10);
     const sshDescription = within(
-      screen.getByTestId("access-scope-capability-ssh_agent"),
-    ).getByTitle("Off: ~/.ssh/config and ssh-agent are unavailable.");
+      screen.getByTestId("access-scope-capability-signing"),
+    ).getByTitle("Off: SSH and GPG agent signing are unavailable.");
     expect(sshDescription).toBeInTheDocument();
     for (const id of [
-      "ssh_agent",
+      "signing",
       "terminal",
       "docker",
       "browser",
       "git",
-      "dev_caches",
+      "dev_tools",
+      "desktop",
+      "automation",
+      "cloud",
+      "global_install",
     ]) {
       expect(
         within(screen.getByTestId(`access-scope-capability-${id}`)).getByRole(
@@ -294,11 +307,18 @@ describe("authorized paths", () => {
         ),
       ).toBeInTheDocument();
     }
+    for (const id of ["automation", "cloud", "global_install"]) {
+      expect(screen.getByTestId(`access-scope-risk-${id}`)).toHaveTextContent(
+        "High risk",
+      );
+    }
 
-    await user.click(screen.getByRole("switch", { name: "SSH Agent Access" }));
+    await user.click(screen.getByRole("switch", { name: "Signing & Keys" }));
     expect(onSetSshAgentAccess).toHaveBeenCalledWith(true);
 
-    await user.click(screen.getByRole("switch", { name: "Docker Access" }));
+    await user.click(
+      screen.getByRole("switch", { name: "Containers & Docker" }),
+    );
     expect(onSetCapability).toHaveBeenCalledWith("docker", true);
 
     expect(
@@ -544,10 +564,10 @@ describe("authorized paths", () => {
       within(popover).getByText("Authorized Paths (2)"),
     ).toBeInTheDocument();
     expect(
-      within(popover).getByText("Session Capabilities (0/6)"),
+      within(popover).getByText("Session Capabilities (0/10)"),
     ).toBeInTheDocument();
     expect(
-      within(popover).queryByText("SSH Agent Access"),
+      within(popover).queryByText("Signing & Keys"),
     ).not.toBeInTheDocument();
 
     await user.click(
@@ -565,14 +585,14 @@ describe("authorized paths", () => {
     expect(onRevokePathGrant).toHaveBeenCalledWith("grant-2");
 
     await user.click(
-      within(popover).getByRole("tab", { name: "Session Capabilities (0/6)" }),
+      within(popover).getByRole("tab", { name: "Session Capabilities (0/10)" }),
     );
-    expect(within(popover).getByText("SSH Agent Access")).toBeInTheDocument();
+    expect(within(popover).getByText("Signing & Keys")).toBeInTheDocument();
     expect(
       within(popover).getByText("Private keys stay blocked"),
     ).toBeInTheDocument();
     await user.click(
-      within(popover).getByRole("switch", { name: "SSH Agent Access" }),
+      within(popover).getByRole("switch", { name: "Signing & Keys" }),
     );
     expect(onSetSshAgentAccess).toHaveBeenCalledWith(true);
 
@@ -591,7 +611,9 @@ describe("authorized paths", () => {
       name: "Authorized Paths & Capabilities",
     });
     expect(dialog).toBeInTheDocument();
-    await user.click(screen.getByRole("button", { name: /Desktop/ }));
+    await user.click(
+      screen.getByRole("button", { name: /^DesktopUnavailable/ }),
+    );
     expect(onAddPathGrant).not.toHaveBeenCalled();
     await user.click(screen.getByRole("button", { name: /^Documents/ }));
     expect(onAddPathGrant).toHaveBeenCalled();
@@ -862,5 +884,64 @@ describe("authorized paths", () => {
     await user.type(input, "/Users/me/blocked");
     await screen.findByText("Blocked by host policy: blocked path");
     expect(screen.getByRole("button", { name: "Add" })).toBeDisabled();
+  });
+});
+
+describe("session capability normalization", () => {
+  it("maps legacy capability ids onto the new ids in canonical order", () => {
+    expect(
+      normalizeSessionCapabilities([
+        "dev_caches",
+        "unknown",
+        "ssh_agent",
+        "terminal",
+      ]),
+    ).toEqual(["signing", "terminal", "dev_tools"]);
+    expect(
+      scopeSessionCapabilities({
+        capabilities: ["dev_caches"],
+        ssh_agent_access: true,
+      }),
+    ).toEqual(["signing", "dev_tools"]);
+  });
+
+  it("renders legacy capability scopes against the new capability rows", async () => {
+    const user = userEvent.setup();
+    render(
+      <AccessScopeSection
+        scope={scopeFixture({ capabilities: ["ssh_agent", "dev_caches"] })}
+      />,
+    );
+    await user.click(
+      screen.getByRole("tab", { name: "Session Capabilities (2/10)" }),
+    );
+    expect(
+      screen.getByRole("switch", { name: "Signing & Keys" }),
+    ).toHaveAttribute("aria-checked", "true");
+    expect(
+      screen.getByRole("switch", { name: "Development Tools" }),
+    ).toHaveAttribute("aria-checked", "true");
+  });
+
+  it("modal derives signing from the legacy flag and shows risk badges", async () => {
+    const user = userEvent.setup();
+    const onSetCapability = vi.fn();
+    render(
+      <AuthorizedPathsModal
+        open
+        onOpenChange={vi.fn()}
+        grants={[]}
+        sshAgentAccess
+        workspaceRoot={null}
+        onSetCapability={onSetCapability}
+      />,
+    );
+    expect(
+      screen.getByRole("button", { name: "Signing & Keys" }),
+    ).toHaveAttribute("aria-pressed", "true");
+    expect(screen.getByText("Private keys blocked")).toBeInTheDocument();
+    expect(screen.getAllByText("High risk")).toHaveLength(3);
+    await user.click(screen.getByRole("button", { name: "Signing & Keys" }));
+    expect(onSetCapability).toHaveBeenCalledWith("signing", false);
   });
 });

@@ -8,7 +8,7 @@ use braid_core::config::{ExplicitPathBehavior, HostConfig, IsolationConfig, Isol
 use braid_core::error::CoreError;
 use braid_core::storage::{Storage, StorageConfig};
 use braid_protocol::domain::{
-    PathAccessMode, PathGrantScope, PathGrantSource, SessionIsolationMode,
+    PathAccessMode, PathGrantScope, PathGrantSource, SessionCapability, SessionIsolationMode,
 };
 use sqlx::Row;
 
@@ -251,6 +251,7 @@ async fn session_access_scope_reports_defaults_grants_and_not_found() {
         SessionIsolationMode::UnrestrictedOverride
     );
     assert!(scope.ssh_agent_access);
+    assert_eq!(scope.capabilities, vec![SessionCapability::Signing]);
     assert_eq!(scope.policy_epoch, 7);
     let ids: Vec<&str> = scope
         .grants
@@ -290,6 +291,51 @@ async fn session_access_scope_reports_defaults_grants_and_not_found() {
             .expect("missing thread has no root"),
         None
     );
+}
+
+#[tokio::test]
+async fn session_access_scope_normalizes_legacy_capabilities() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let storage = open_storage(dir.path()).await;
+    seed_thread(&storage, "/repos/iso").await;
+    sqlx::query(
+        "INSERT INTO proj_session_isolation_state \
+         (thread_id, isolation_mode, ssh_agent_access, capabilities_json, policy_epoch, updated_at) \
+         VALUES ('thread-iso', 'strict', 0, ?, 2, 5)",
+    )
+    .bind(r#"["browser","future_capability","terminal","ssh_agent","dev_caches"]"#)
+    .execute(storage.write_pool())
+    .await
+    .expect("insert legacy capabilities row");
+
+    let scope = storage
+        .session_access_scope("thread-iso")
+        .await
+        .expect("scope with legacy capabilities");
+    assert_eq!(
+        scope.capabilities,
+        vec![
+            SessionCapability::Signing,
+            SessionCapability::Terminal,
+            SessionCapability::Browser,
+            SessionCapability::DevTools
+        ]
+    );
+    assert!(scope.ssh_agent_access, "legacy ssh_agent implies signing");
+
+    sqlx::query(
+        "UPDATE proj_session_isolation_state \
+         SET ssh_agent_access = 1, capabilities_json = '[]' WHERE thread_id = 'thread-iso'",
+    )
+    .execute(storage.write_pool())
+    .await
+    .expect("insert legacy ssh flag");
+    let scope = storage
+        .session_access_scope("thread-iso")
+        .await
+        .expect("scope with legacy ssh flag");
+    assert_eq!(scope.capabilities, vec![SessionCapability::Signing]);
+    assert!(scope.ssh_agent_access);
 }
 
 #[tokio::test]

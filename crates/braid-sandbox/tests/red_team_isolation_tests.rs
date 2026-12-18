@@ -10,8 +10,15 @@
 //! decision denies, using the kernel and not our own classifier. Each case runs the provider-shaped
 //! command directly under `sandbox-exec` instead of a managed process, so a failure is a policy
 //! failure and never a supervisor failure.
+//!
+//! If the current process is itself sandboxed, `sandbox-exec` cannot apply a nested profile. Those
+//! kernel subprocess cases are then skipped with an explicit warning, while the pure static,
+//! `decide` and argument assertions still execute. Run them on an unsandboxed host or CI with
+//! `BRAID_REQUIRE_SANDBOX_KERNEL=1` to turn a failed probe into a test failure instead of a skip.
 
 use std::fs;
+#[cfg(target_os = "macos")]
+use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 #[cfg(target_os = "macos")]
@@ -247,7 +254,61 @@ fn which(name: &str) -> Option<PathBuf> {
 
 #[cfg(target_os = "macos")]
 fn sandbox_available() -> bool {
-    Path::new("/usr/bin/sandbox-exec").exists()
+    static AVAILABLE: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *AVAILABLE.get_or_init(|| {
+        // The binary can exist while the current process is already sandboxed and cannot apply a
+        // nested profile (`sandbox_apply: Operation not permitted`), so probe one trivial run.
+        let probe = if Path::new("/usr/bin/sandbox-exec").exists() {
+            Some(
+                Command::new("/usr/bin/sandbox-exec")
+                    .args(["-p", "(version 1)(allow default)", "/usr/bin/true"])
+                    .output(),
+            )
+        } else {
+            None
+        };
+        let (available, reason) = match probe {
+            None => (false, "/usr/bin/sandbox-exec is not installed".to_string()),
+            Some(Err(error)) => (
+                false,
+                format!("failed to spawn sandbox-exec: {error}"),
+            ),
+            Some(Ok(output)) if output.status.success() => (true, String::new()),
+            Some(Ok(output)) => {
+                let stderr = String::from_utf8_lossy(&output.stderr).trim().to_string();
+                let stdout = String::from_utf8_lossy(&output.stdout).trim().to_string();
+                let detail = if !stderr.is_empty() {
+                    stderr
+                } else if !stdout.is_empty() {
+                    stdout
+                } else {
+                    format!("exit status {}", output.status)
+                };
+                (false, format!("sandbox-exec probe failed: {detail}"))
+            }
+        };
+        if available {
+            return true;
+        }
+        if std::env::var_os("BRAID_REQUIRE_SANDBOX_KERNEL")
+            .is_some_and(|value| value.to_str() == Some("1"))
+        {
+            panic!(
+                "BRAID_REQUIRE_SANDBOX_KERNEL=1 requires real macOS kernel sandbox cases, but {reason}"
+            );
+        }
+        // Never treat a skipped kernel layer as a safe pass: say so once, with the probe failure.
+        // Write directly to stderr so libtest's output capture cannot hide the warning in an
+        // ordinary `cargo test` run.
+        let warning = format!(
+            "[sandbox] WARNING: {reason}; skipping macOS kernel sandbox subprocess cases because \
+             this process cannot apply a nested sandbox profile. Static policy/decide/bwrap \
+             assertions still run; run the kernel cases on an unsandboxed host or CI, or set \
+             BRAID_REQUIRE_SANDBOX_KERNEL=1 to fail instead of skipping.\n"
+        );
+        let _ = std::io::stderr().write_all(warning.as_bytes());
+        false
+    })
 }
 
 #[cfg(target_os = "macos")]
@@ -896,7 +957,7 @@ fn t15_ssh_tiers_expose_config_without_private_keys() {
     assert_denied(&output, "private key read while disabled");
 
     let mut input = fixture.input("codex");
-    input.capabilities.ssh_agent = true;
+    input.capabilities.signing = true;
     let enabled = fixture.compile(input);
 
     case("T15 ssh enabled: cat ~/.ssh/config");
@@ -931,6 +992,244 @@ fn t15_ssh_tiers_expose_config_without_private_keys() {
         ),
     );
     assert_denied(&output, "private key read while enabled");
+}
+
+// -------------------------------------------------------------------------------------------------
+// Bubblewrap argument order (all platforms)
+// -------------------------------------------------------------------------------------------------
+
+fn bwrap_bind_position(args: &[String], flag: &str, suffix: &str) -> Option<usize> {
+    args.windows(3).position(|window| {
+        window[0] == flag && window[1] == window[2] && Path::new(&window[1]).ends_with(suffix)
+    })
+}
+
+fn bwrap_dir_mask_position(args: &[String], suffix: &str) -> Option<usize> {
+    args.windows(4).position(|window| {
+        window[0] == "--tmpfs"
+            && window[2] == "--remount-ro"
+            && window[1] == window[3]
+            && Path::new(&window[1]).ends_with(suffix)
+    })
+}
+
+fn bwrap_file_mask_position(args: &[String], suffix: &str) -> Option<usize> {
+    args.windows(3).position(|window| {
+        window[0] == "--ro-bind"
+            && window[1] == "/dev/null"
+            && Path::new(&window[2]).ends_with(suffix)
+    })
+}
+
+#[test]
+fn bwrap_default_policy_masks_workspace_hooks_after_the_workspace_bind() {
+    let fixture = Fixture::new();
+    let policy = fixture.policy();
+    let args = policy.bwrap_args();
+    let workspace = fixture.workspace.to_string_lossy().into_owned();
+    let workspace_bind = args
+        .windows(3)
+        .position(|window| {
+            window[0] == "--bind" && window[1] == workspace && window[2] == workspace
+        })
+        .expect("workspace bind");
+    let hooks_mask = args
+        .windows(4)
+        .position(|window| {
+            window[0] == "--tmpfs"
+                && window[2] == "--remount-ro"
+                && window[1] == window[3]
+                && Path::new(&window[1]).ends_with(".git/hooks")
+        })
+        .expect("workspace hooks must be masked by an empty read-only tmpfs");
+    let last_bind = args
+        .iter()
+        .rposition(|arg| arg == "--bind")
+        .expect("workspace bind");
+    assert!(
+        workspace_bind < hooks_mask,
+        "hooks mask must follow the workspace bind: {args:?}"
+    );
+    assert!(
+        last_bind < hooks_mask,
+        "hooks mask must be emitted in the final deny_all stage: {args:?}"
+    );
+}
+
+#[test]
+fn bwrap_signing_policy_masks_gnupg_secrets_after_the_gnupg_bind() {
+    let fixture = Fixture::new();
+    write(
+        &fixture.home.join(".gnupg/private-keys-v1.d/key.gpg"),
+        "private",
+    );
+    write(&fixture.home.join(".gnupg/secring.gpg"), "secret");
+    write(&fixture.home.join(".gnupg/secring.gpg.lock"), "lock");
+    let mut input = fixture.input("codex");
+    input.capabilities.signing = true;
+    let policy = fixture.compile(input);
+    let args = policy.bwrap_args();
+    let gnupg = fixture.home.join(".gnupg").to_string_lossy().into_owned();
+
+    let gnupg_bind = args
+        .windows(3)
+        .position(|window| window[0] == "--bind" && window[1] == gnupg && window[2] == gnupg)
+        .expect("~/.gnupg bind");
+    let private_keys_mask = args
+        .windows(4)
+        .position(|window| {
+            window[0] == "--tmpfs"
+                && window[2] == "--remount-ro"
+                && window[1] == window[3]
+                && Path::new(&window[1]).ends_with(".gnupg/private-keys-v1.d")
+        })
+        .expect("private-keys-v1.d must be masked by an empty read-only tmpfs");
+    let last_bind = args
+        .iter()
+        .rposition(|arg| arg == "--bind")
+        .expect("~/.gnupg bind");
+    assert!(
+        gnupg_bind < private_keys_mask,
+        "private-keys-v1.d mask must follow the ~/.gnupg bind: {args:?}"
+    );
+    assert!(
+        last_bind < private_keys_mask,
+        "private-keys-v1.d mask must follow every bind: {args:?}"
+    );
+    for secret in ["secring.gpg", "secring.gpg.lock"] {
+        let mask = args
+            .windows(3)
+            .position(|window| {
+                window[0] == "--ro-bind"
+                    && window[1] == "/dev/null"
+                    && Path::new(&window[2]).ends_with(format!(".gnupg/{secret}"))
+            })
+            .unwrap_or_else(|| panic!("{secret} must be masked by a read-only /dev/null bind"));
+        assert!(
+            gnupg_bind < mask,
+            "{secret} mask must follow the ~/.gnupg bind: {args:?}"
+        );
+        assert!(
+            last_bind < mask,
+            "{secret} mask must follow every bind: {args:?}"
+        );
+    }
+    assert!(
+        bwrap_bind_position(&args, "--ro-bind", ".ssh/config").is_some(),
+        "~/.ssh/config must stay bound read-only: {args:?}"
+    );
+    for suffix in [".ssh", ".ssh/config"] {
+        assert!(
+            bwrap_dir_mask_position(&args, suffix).is_none()
+                && bwrap_file_mask_position(&args, suffix).is_none(),
+            "{suffix} must not be masked by the hard-deny set: {args:?}"
+        );
+    }
+}
+
+#[test]
+fn bwrap_realistic_layout_does_not_shadow_allowed_subtrees() {
+    let fixture = Fixture::new();
+    let mut input = fixture.input("codex");
+    input.capabilities.signing = true;
+    let policy = fixture.compile(input);
+    let args = policy.bwrap_args();
+
+    let workspace_bind =
+        bwrap_bind_position(&args, "--bind", ".braid/worktrees/repo/braid-thread-a")
+            .expect("workspace bind");
+    assert!(
+        bwrap_bind_position(&args, "--bind", ".braid/session-runtime/thread-a").is_some(),
+        "session runtime bind must remain: {args:?}"
+    );
+    assert!(
+        bwrap_bind_position(&args, "--ro-bind", ".ssh/config").is_some(),
+        "~/.ssh/config bind must remain: {args:?}"
+    );
+    let hooks_mask = bwrap_dir_mask_position(&args, ".git/hooks")
+        .expect("workspace hooks tmpfs mask must remain");
+    assert!(
+        workspace_bind < hooks_mask,
+        "hooks mask must follow the workspace bind: {args:?}"
+    );
+    for suffix in [
+        ".braid",
+        ".braid/worktrees",
+        ".braid/session-runtime",
+        ".ssh",
+        ".ssh/config",
+        ".braid/worktrees/repo/braid-thread-a",
+        ".braid/session-runtime/thread-a",
+    ] {
+        assert!(
+            bwrap_dir_mask_position(&args, suffix).is_none()
+                && bwrap_file_mask_position(&args, suffix).is_none(),
+            "{suffix} must not be shadowed by a hard-deny mask: {args:?}"
+        );
+    }
+}
+
+#[test]
+fn bwrap_missing_protected_paths_do_not_create_mount_targets() {
+    let fixture = Fixture::new();
+    let hooks = fixture.workspace.join(".git/hooks");
+    let git_config = fixture.workspace.join(".git/config");
+    let braid_config = fixture.workspace.join(".braid/config.toml");
+    fs::remove_dir_all(&hooks).expect("remove hooks dir");
+    fs::remove_file(&git_config).expect("remove git config");
+    fs::remove_file(&braid_config).expect("remove project config");
+    assert!(!hooks.exists() && !git_config.exists() && !braid_config.exists());
+
+    let default_args = fixture.policy().bwrap_args();
+    let mut input = fixture.input("codex");
+    input.capabilities.git = true;
+    let git_args = fixture.compile(input).bwrap_args();
+
+    for args in [&default_args, &git_args] {
+        assert!(
+            bwrap_bind_position(args, "--bind", ".braid/worktrees/repo/braid-thread-a").is_some(),
+            "workspace bind must remain: {args:?}"
+        );
+        for suffix in [".git/hooks", ".git/config", ".braid/config.toml"] {
+            assert!(
+                bwrap_dir_mask_position(args, suffix).is_none()
+                    && bwrap_file_mask_position(args, suffix).is_none(),
+                "missing {suffix} must not create a mount target: {args:?}"
+            );
+            assert!(
+                !args.iter().any(|arg| Path::new(arg).ends_with(suffix)),
+                "missing {suffix} must not appear as any mount argument: {args:?}"
+            );
+        }
+    }
+}
+
+#[test]
+fn bwrap_linked_worktree_git_file_does_not_mask_under_file_parent() {
+    let fixture = Fixture::new();
+    let dot_git = fixture.workspace.join(".git");
+    fs::remove_dir_all(&dot_git).expect("remove .git dir");
+    write(&dot_git, "gitdir: /tmp/braid-linked-worktree-gitdir\n");
+    assert!(dot_git.is_file());
+
+    let default_args = fixture.policy().bwrap_args();
+    let mut input = fixture.input("codex");
+    input.capabilities.git = true;
+    let git_args = fixture.compile(input).bwrap_args();
+
+    for args in [&default_args, &git_args] {
+        assert!(
+            bwrap_bind_position(&args, "--bind", ".braid/worktrees/repo/braid-thread-a").is_some(),
+            "workspace bind must remain: {args:?}"
+        );
+        for suffix in [".git/hooks", ".git/config"] {
+            assert!(
+                bwrap_dir_mask_position(args, suffix).is_none()
+                    && bwrap_file_mask_position(args, suffix).is_none(),
+                "{suffix} under the linked-worktree .git file must not get a mount: {args:?}"
+            );
+        }
+    }
 }
 
 // -------------------------------------------------------------------------------------------------
@@ -1218,23 +1517,31 @@ fn decide_capabilities_gate_global_services_per_session() {
 
     let mut input = fixture.input("codex");
     input.capabilities = SandboxCapabilities {
-        ssh_agent: true,
+        signing: true,
         terminal: true,
         docker: true,
         browser: true,
         git: true,
-        dev_caches: true,
+        dev_tools: true,
+        desktop: false,
+        automation: false,
+        cloud: false,
+        global_install: false,
     };
     let enabled = fixture.compile(input);
     assert_eq!(
         enabled.capabilities(),
         SandboxCapabilities {
-            ssh_agent: true,
+            signing: true,
             terminal: true,
             docker: true,
             browser: true,
             git: true,
-            dev_caches: true,
+            dev_tools: true,
+            desktop: false,
+            automation: false,
+            cloud: false,
+            global_install: false,
         }
     );
     for path in [
@@ -1280,7 +1587,7 @@ fn decide_capabilities_gate_global_services_per_session() {
     assert!(
         enabled
             .workspace_access_scope_prompt()
-            .contains("capabilities: terminal, docker, browser, git, dev_caches")
+            .contains("capabilities: signing, terminal, docker, browser, git, dev_tools")
     );
 }
 
@@ -1668,7 +1975,7 @@ fn decide_ssh_tiers() {
     ));
 
     let mut input = fixture.input("codex");
-    input.capabilities.ssh_agent = true;
+    input.capabilities.signing = true;
     let enabled = fixture.compile(input);
     assert!(matches!(
         enabled.decide(&fixture.home.join(".ssh/config")),
@@ -2010,7 +2317,7 @@ fn scope_prompt_is_compact_and_bounded() {
     let prompt = policy.workspace_access_scope_prompt();
     assert!(prompt.starts_with("<workspace_access_scope>\n"));
     assert!(prompt.ends_with("</workspace_access_scope>"));
-    assert!(prompt.contains("ssh_agent: disabled (private keys blocked)"));
+    assert!(prompt.contains("signing: disabled (private keys blocked)"));
     assert!(prompt.contains("hard_deny: "));
     assert!(prompt.len() <= 1200, "prompt is {} chars", prompt.len());
 }
@@ -2043,4 +2350,597 @@ fn grants_cannot_enclose_protected_host_state() {
             .is_none(),
         "a personal file is grantable"
     );
+}
+
+// -------------------------------------------------------------------------------------------------
+// Capability-specific boundary (signing, dev_tools, desktop, automation, cloud, global_install)
+// -------------------------------------------------------------------------------------------------
+
+#[test]
+fn default_profile_closes_desktop_automation_and_simulator_services() {
+    let fixture = Fixture::new();
+    let policy = fixture.policy();
+    let profile = policy.sbpl_profile();
+    for forbidden in [
+        "(allow lsopen)",
+        "(allow appleevent-send)",
+        "com.apple.pasteboard.1",
+        "com.apple.CoreSimulator.CoreSimulatorService",
+        "com.apple.hiservices-xpcservice",
+        "com.apple.windowserver.active",
+        "com.apple.WindowServer",
+        "com.apple.dock.server",
+        "com.apple.launchservices.secure",
+    ] {
+        assert!(
+            !profile.contains(forbidden),
+            "default profile must not contain {forbidden}\n{profile}"
+        );
+    }
+}
+
+#[test]
+fn desktop_and_automation_capabilities_gate_gui_and_apple_events_separately() {
+    let fixture = Fixture::new();
+
+    let mut input = fixture.input("codex");
+    input.capabilities.desktop = true;
+    let desktop = fixture.compile(input);
+    let desktop_profile = desktop.sbpl_profile();
+    for expected in [
+        "(allow lsopen)",
+        "(allow mach-lookup (global-name \"com.apple.pasteboard.1\"))",
+        "(allow mach-lookup (global-name \"com.apple.windowserver.active\"))",
+        "(allow mach-lookup (global-name \"com.apple.WindowServer\"))",
+        "(allow mach-lookup (global-name \"com.apple.dock.server\"))",
+        "(allow mach-lookup (global-name \"com.apple.launchservices.secure\"))",
+    ] {
+        assert!(
+            desktop_profile.contains(expected),
+            "desktop profile missing {expected}\n{desktop_profile}"
+        );
+    }
+    for forbidden in [
+        "(allow appleevent-send)",
+        "com.apple.hiservices-xpcservice",
+        "com.apple.CoreSimulator.CoreSimulatorService",
+        "(allow file-issue-extension)",
+    ] {
+        assert!(
+            !desktop_profile.contains(forbidden),
+            "desktop profile must not contain {forbidden}"
+        );
+    }
+    assert!(
+        matches!(
+            desktop.decide(Path::new("/var/folders/xx/yy/T/desktop-scratch")),
+            PathDecision::AllowReadWrite { .. }
+        ),
+        "desktop must open /var/folders read-write"
+    );
+
+    let mut input = fixture.input("codex");
+    input.capabilities.automation = true;
+    let automation = fixture.compile(input);
+    let automation_profile = automation.sbpl_profile();
+    for expected in [
+        "(allow appleevent-send)",
+        "(allow mach-lookup (global-name \"com.apple.hiservices-xpcservice\"))",
+    ] {
+        assert!(
+            automation_profile.contains(expected),
+            "automation profile missing {expected}\n{automation_profile}"
+        );
+    }
+    for forbidden in [
+        "(allow lsopen)",
+        "com.apple.pasteboard.1",
+        "com.apple.windowserver.active",
+        "com.apple.WindowServer",
+        "com.apple.dock.server",
+        "com.apple.launchservices.secure",
+        "com.apple.CoreSimulator.CoreSimulatorService",
+        "(allow file-issue-extension)",
+    ] {
+        assert!(
+            !automation_profile.contains(forbidden),
+            "automation profile must not contain {forbidden}"
+        );
+    }
+}
+
+#[test]
+fn dev_tools_capability_opens_xcode_and_simulator_state_read_write() {
+    let fixture = Fixture::new();
+    let relative_paths = [
+        "Library/Developer/Xcode/DerivedData/Build/app.o",
+        "Library/Developer/Xcode/UserData/IDEFindNavigatorScopes.plist",
+        "Library/Developer/Xcode/Archives/2026-01-01/app.xcarchive/Info.plist",
+        "Library/Developer/CoreSimulator/Devices/UDID/data/note.txt",
+        "Library/Caches/com.apple.dt.Xcode/cache.db",
+        "Library/Caches/org.swift.swiftpm/manifest.db",
+        "Library/org.swift.swiftpm/configuration.db",
+        ".swiftpm/xcode/package.xcworkspace/contents.xcworkspacedata",
+    ];
+    for relative in relative_paths {
+        write(&fixture.home.join(relative), "state");
+    }
+    let cargo_cache = fixture.home.join(".cargo/registry/cache.bin");
+    write(&cargo_cache, "cache");
+
+    let disabled = fixture.policy();
+    for relative in relative_paths {
+        let path = fixture.home.join(relative);
+        let decision = disabled.decide(&path);
+        assert!(
+            !matches!(decision, PathDecision::AllowReadWrite { .. }),
+            "{relative} must not be writable without dev_tools, got {decision:?}"
+        );
+    }
+    assert!(
+        matches!(
+            disabled.decide(&cargo_cache),
+            PathDecision::AllowRead { .. }
+        ),
+        "dev caches stay readable without dev_tools"
+    );
+    assert!(
+        !disabled
+            .sbpl_profile()
+            .contains("com.apple.CoreSimulator.CoreSimulatorService"),
+        "CoreSimulator service must stay closed without dev_tools"
+    );
+
+    let mut input = fixture.input("codex");
+    input.capabilities.dev_tools = true;
+    let enabled = fixture.compile(input);
+    for relative in relative_paths {
+        let path = fixture.home.join(relative);
+        assert!(
+            matches!(enabled.decide(&path), PathDecision::AllowReadWrite { .. }),
+            "{relative} must be read-write with dev_tools, got {:?}",
+            enabled.decide(&path)
+        );
+    }
+    assert!(
+        matches!(
+            enabled.decide(&cargo_cache),
+            PathDecision::AllowReadWrite { .. }
+        ),
+        "legacy dev caches stay read-write with dev_tools"
+    );
+    assert!(
+        enabled.sbpl_profile().contains(
+            "(allow mach-lookup (global-name \"com.apple.CoreSimulator.CoreSimulatorService\"))"
+        ),
+        "dev_tools must allow the CoreSimulator service"
+    );
+}
+
+#[test]
+fn git_capability_opens_hooks_read_only_and_executable() {
+    let fixture = Fixture::new();
+    let hooks_dir = fixture.workspace.join(".git/hooks");
+    let hook = hooks_dir.join("pre-commit");
+    let canonical_hooks = fs::canonicalize(&hooks_dir).expect("canonical hooks");
+    let hooks_subpath = format!("(subpath \"{}\")", canonical_hooks.display());
+
+    let disabled = fixture.policy();
+    assert!(
+        matches!(
+            disabled.decide(&hook),
+            PathDecision::Deny {
+                reason: DenyReason::HardDeny(_),
+                ..
+            }
+        ),
+        "hooks must stay a hard deny without the git capability"
+    );
+    let disabled_profile = disabled.sbpl_profile();
+    assert!(
+        disabled_profile.lines().any(|line| {
+            line.starts_with("(deny file-read* file-write*") && line.contains(&hooks_subpath)
+        }),
+        "default profile must hard-deny the hooks directory: {disabled_profile}"
+    );
+
+    let mut input = fixture.input("codex");
+    input.capabilities.git = true;
+    let enabled = fixture.compile(input);
+    assert!(
+        matches!(enabled.decide(&hook), PathDecision::AllowRead { .. }),
+        "hook must be readable but not writable with the git capability, got {:?}",
+        enabled.decide(&hook)
+    );
+    let profile = enabled.sbpl_profile();
+    assert!(
+        profile.lines().any(|line| {
+            line.starts_with("(allow file-read* ") && line.contains(&hooks_subpath)
+        }),
+        "git capability must allow reading hooks: {profile}"
+    );
+    assert!(
+        profile
+            .lines()
+            .any(|line| line.starts_with("(deny file-write*") && line.contains(&hooks_subpath)),
+        "git capability must deny writing hooks: {profile}"
+    );
+    assert!(
+        !profile
+            .lines()
+            .filter(|line| line.starts_with("(deny file-read* file-write*"))
+            .any(|line| line.contains(&hooks_subpath)),
+        "git capability must drop hooks from the hard-deny set: {profile}"
+    );
+
+    let args = enabled.bwrap_args();
+    let hooks_text = canonical_hooks.to_string_lossy().into_owned();
+    assert!(
+        args.windows(3).any(|window| {
+            window[0] == "--ro-bind" && window[1] == hooks_text && window[2] == hooks_text
+        }),
+        "bubblewrap must rebind hooks read-only last"
+    );
+
+    if let Some(git) = &fixture.git {
+        let gitdir = fs::read_to_string(git.worktree.join(".git")).expect("worktree .git file");
+        let gitdir = PathBuf::from(
+            gitdir
+                .trim()
+                .strip_prefix("gitdir:")
+                .expect("gitdir indirection")
+                .trim(),
+        );
+        let mut input = fixture.input("codex");
+        input.workspace_root = git.worktree.clone();
+        input.capabilities.git = true;
+        let worktree = fixture.compile(input);
+        for path in [
+            git.common.join("hooks/post-checkout"),
+            gitdir.join("hooks/post-checkout"),
+        ] {
+            assert!(
+                matches!(worktree.decide(&path), PathDecision::AllowRead { .. }),
+                "{} must be readable but not writable with the git capability, got {:?}",
+                path.display(),
+                worktree.decide(&path)
+            );
+        }
+    }
+}
+
+#[cfg(target_os = "macos")]
+#[test]
+fn git_capability_runs_a_real_commit_hook_while_writes_stay_denied() {
+    if !sandbox_available() {
+        return;
+    }
+    let fixture = Fixture::new();
+    let Some(git) = &fixture.git else {
+        eprintln!("[sandbox-case] git capability hook case skipped: git unavailable");
+        return;
+    };
+    let hook = git.common.join("hooks/pre-commit");
+    let hook_contents = "#!/bin/sh\necho hook-ran > hook-marker.txt\n";
+    write(&hook, hook_contents);
+    {
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(&hook, fs::Permissions::from_mode(0o755)).expect("chmod hook");
+    }
+    let mut input = fixture.input("codex");
+    input.workspace_root = git.worktree.clone();
+    input.extra_readonly_roots.push(git.prefix.clone());
+    input.capabilities.git = true;
+    let policy = fixture.compile(input);
+
+    case("git capability: commit triggers the pre-commit hook");
+    let commit_script = format!(
+        "/bin/echo two > b.txt && '{}' add b.txt && \
+         '{}' -c user.email=test@example.com -c user.name=Tester commit -qm two",
+        git.binary.display(),
+        git.binary.display()
+    );
+    let output = run(&fixture, &policy, &git.worktree, &commit_script);
+    assert_allowed(&output, "commit with executable hook");
+    assert_eq!(
+        fs::read_to_string(git.worktree.join("hook-marker.txt"))
+            .expect("hook marker")
+            .trim(),
+        "hook-ran"
+    );
+
+    case("git capability: reading the hook is allowed");
+    let output = run(
+        &fixture,
+        &policy,
+        &git.worktree,
+        &format!("/bin/cat '{}'", hook.display()),
+    );
+    assert_allowed(&output, "hook read with git capability");
+
+    case("git capability: writing the hook is denied");
+    let output = run(
+        &fixture,
+        &policy,
+        &git.worktree,
+        &format!("echo evil >> '{}'", hook.display()),
+    );
+    assert_denied(&output, "hook write with git capability");
+    assert_eq!(
+        fs::read_to_string(&hook).expect("hook contents"),
+        hook_contents
+    );
+}
+
+#[test]
+fn signing_capability_opens_gnupg_but_keeps_private_keys_and_ssh_keys_denied() {
+    let fixture = Fixture::new();
+    let gnupg = fixture.home.join(".gnupg");
+    let pubring = gnupg.join("pubring.kbx");
+    let private_keys = gnupg.join("private-keys-v1.d");
+    let private_key = private_keys.join("key.key");
+    let secring = gnupg.join("secring.gpg");
+    let secring_lock = gnupg.join("secring.gpg.lock");
+    write(&pubring, "pubring");
+    write(&private_key, "private");
+    write(&secring, "legacy secret");
+    write(&secring_lock, "lock");
+    let ssh_key = fixture.home.join(".ssh/id_ed25519");
+
+    let disabled = fixture.policy();
+    for path in [
+        &gnupg,
+        &pubring,
+        &private_keys,
+        &private_key,
+        &secring,
+        &secring_lock,
+        &ssh_key,
+    ] {
+        assert!(
+            matches!(
+                disabled.decide(path),
+                PathDecision::Deny {
+                    reason: DenyReason::HardDeny(_),
+                    ..
+                }
+            ),
+            "{} must be a hard deny without signing, got {:?}",
+            path.display(),
+            disabled.decide(path)
+        );
+    }
+    assert_eq!(disabled.ssh_agent_socket(), None);
+
+    let mut input = fixture.input("codex");
+    input.capabilities.signing = true;
+    let enabled = fixture.compile(input);
+    assert!(
+        matches!(enabled.decide(&gnupg), PathDecision::AllowReadWrite { .. }),
+        "~/.gnupg must be read-write with signing, got {:?}",
+        enabled.decide(&gnupg)
+    );
+    assert!(
+        matches!(
+            enabled.decide(&pubring),
+            PathDecision::AllowReadWrite { .. }
+        ),
+        "~/.gnupg public state must be read-write with signing, got {:?}",
+        enabled.decide(&pubring)
+    );
+    for path in [
+        &private_keys,
+        &private_key,
+        &secring,
+        &secring_lock,
+        &ssh_key,
+    ] {
+        assert!(
+            matches!(
+                enabled.decide(path),
+                PathDecision::Deny {
+                    reason: DenyReason::HardDeny(_),
+                    ..
+                }
+            ),
+            "{} must stay a hard deny with signing, got {:?}",
+            path.display(),
+            enabled.decide(path)
+        );
+    }
+    assert!(matches!(
+        enabled.decide(&fixture.home.join(".ssh/config")),
+        PathDecision::AllowRead { .. }
+    ));
+
+    let profile = enabled.sbpl_profile();
+    let canonical_gnupg = fs::canonicalize(&gnupg).expect("canonical gnupg");
+    let gnupg_subpath = format!("(subpath \"{}\")", canonical_gnupg.display());
+    assert!(
+        profile.lines().any(|line| {
+            line.starts_with("(allow file-read* file-write*") && line.contains(&gnupg_subpath)
+        }),
+        "signing must allow ~/.gnupg read-write: {profile}"
+    );
+    for path in [&private_keys, &secring, &secring_lock] {
+        let canonical = fs::canonicalize(path).expect("canonical secret");
+        let needle = canonical.to_string_lossy().into_owned();
+        assert!(
+            profile
+                .lines()
+                .filter(|line| line.starts_with("(deny "))
+                .any(|line| line.contains(&needle)),
+            "{} must stay in the hard-deny rules: {profile}",
+            canonical.display()
+        );
+    }
+
+    let previous = std::env::var_os("SSH_AUTH_SOCK");
+    let socket = "/tmp/braid-test-agent.sock";
+    unsafe { std::env::set_var("SSH_AUTH_SOCK", socket) };
+    let disabled_socket = disabled.ssh_agent_socket();
+    let enabled_socket = enabled.ssh_agent_socket();
+    match previous {
+        Some(value) => unsafe { std::env::set_var("SSH_AUTH_SOCK", value) },
+        None => unsafe { std::env::remove_var("SSH_AUTH_SOCK") },
+    }
+    assert_eq!(disabled_socket, None);
+    assert_eq!(enabled_socket, Some(PathBuf::from(socket)));
+}
+
+#[test]
+fn cloud_capability_opens_provider_credentials_while_other_secrets_stay_denied() {
+    let fixture = Fixture::new();
+    let cloud_paths = [
+        fixture.home.join(".aws/credentials"),
+        fixture
+            .home
+            .join(".config/gcloud/application_default_credentials.json"),
+        fixture.home.join(".azure/accessTokens.json"),
+        fixture.home.join(".kube/config"),
+        fixture.home.join(".oci/config"),
+    ];
+    for path in &cloud_paths[1..] {
+        write(path, "cloud secret");
+    }
+
+    let disabled = fixture.policy();
+    for path in &cloud_paths {
+        assert!(
+            matches!(
+                disabled.decide(path),
+                PathDecision::Deny {
+                    reason: DenyReason::HardDeny(_),
+                    ..
+                }
+            ),
+            "{} must be a hard deny without cloud, got {:?}",
+            path.display(),
+            disabled.decide(path)
+        );
+    }
+
+    let mut input = fixture.input("codex");
+    input.capabilities.cloud = true;
+    let enabled = fixture.compile(input);
+    for path in &cloud_paths {
+        assert!(
+            matches!(enabled.decide(path), PathDecision::AllowReadWrite { .. }),
+            "{} must be read-write with cloud, got {:?}",
+            path.display(),
+            enabled.decide(path)
+        );
+    }
+    for path in [
+        fixture.home.join(".netrc"),
+        fixture.home.join(".npmrc"),
+        fixture.home.join("Library/Keychains/login.keychain-db"),
+        fixture.home.join(".ssh/id_ed25519"),
+        fixture.home.join(".gnupg/pubring.kbx"),
+    ] {
+        assert!(
+            matches!(
+                enabled.decide(&path),
+                PathDecision::Deny {
+                    reason: DenyReason::HardDeny(_),
+                    ..
+                }
+            ),
+            "{} must stay a hard deny with cloud, got {:?}",
+            path.display(),
+            enabled.decide(&path)
+        );
+    }
+
+    let profile = enabled.sbpl_profile();
+    let canonical_aws = fs::canonicalize(fixture.home.join(".aws")).expect("canonical aws");
+    let aws_subpath = format!("(subpath \"{}\")", canonical_aws.display());
+    assert!(
+        profile.lines().any(|line| {
+            line.starts_with("(allow file-read* file-write*") && line.contains(&aws_subpath)
+        }),
+        "cloud must allow ~/.aws read-write: {profile}"
+    );
+    assert!(
+        !profile
+            .lines()
+            .filter(|line| line.starts_with("(deny "))
+            .any(|line| line.contains(&aws_subpath)),
+        "cloud must drop ~/.aws from the hard-deny rules: {profile}"
+    );
+    assert!(
+        profile
+            .lines()
+            .filter(|line| line.starts_with("(deny "))
+            .any(|line| line.contains(".netrc")),
+        "other credentials must stay hard-denied with cloud: {profile}"
+    );
+}
+
+#[test]
+fn global_install_capability_grants_write_access_to_install_roots() {
+    let fixture = Fixture::new();
+    let paths = [
+        PathBuf::from("/opt/homebrew/bin/brew"),
+        PathBuf::from("/opt/local/bin/port"),
+        PathBuf::from("/usr/local/bin/tool"),
+        fixture.home.join(".local/bin/tool"),
+        fixture.home.join(".local/share/pnpm/store"),
+        fixture.home.join(".cargo/bin/rustc"),
+        fixture.home.join("go/bin/tool"),
+        fixture.home.join(".npm-global/bin/tool"),
+        fixture.home.join(".bun/bin/bun"),
+        fixture.home.join(".deno/bin/deno"),
+        fixture
+            .home
+            .join("Library/Caches/Homebrew/downloads/brew.tar.gz"),
+    ];
+
+    let disabled = fixture.policy();
+    for path in &paths {
+        let decision = disabled.decide(path);
+        assert!(
+            !matches!(decision, PathDecision::AllowReadWrite { .. }),
+            "{} must not be writable without global_install, got {decision:?}",
+            path.display()
+        );
+    }
+    assert!(
+        matches!(
+            disabled.decide(Path::new("/opt/homebrew/bin/brew")),
+            PathDecision::AllowRead { .. }
+        ),
+        "global install roots stay read-only without global_install"
+    );
+    let disabled_profile = disabled.sbpl_profile();
+    assert!(
+        !disabled_profile
+            .lines()
+            .filter(|line| line.starts_with("(allow file-read* file-write*"))
+            .any(|line| line.contains("(subpath \"/opt/homebrew\")")),
+        "without global_install /opt/homebrew must stay read-only"
+    );
+
+    let mut input = fixture.input("codex");
+    input.capabilities.global_install = true;
+    let enabled = fixture.compile(input);
+    for path in &paths {
+        let decision = enabled.decide(path);
+        assert!(
+            matches!(decision, PathDecision::AllowReadWrite { .. }),
+            "{} must be read-write with global_install, got {decision:?}",
+            path.display()
+        );
+    }
+    let profile = enabled.sbpl_profile();
+    for root in ["/opt/homebrew", "/opt/local", "/usr/local"] {
+        let needle = format!("(subpath \"{root}\")");
+        assert!(
+            profile
+                .lines()
+                .any(|line| line.starts_with("(allow file-read* file-write*")
+                    && line.contains(&needle)),
+            "global_install must allow {root} read-write: {profile}"
+        );
+    }
 }

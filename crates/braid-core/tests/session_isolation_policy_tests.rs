@@ -6,8 +6,8 @@ use std::time::Duration;
 use braid_core::config::{IsolationConfig, IsolationQuickPreset};
 use braid_core::error::CoreError;
 use braid_core::isolation::{
-    self, NewPathGrant, build_session_policy_with_home, preflight_host_with_home,
-    preflight_with_home, project_attachments, quick_presets,
+    self, NewPathGrant, build_session_policy_with_home, normalize_capabilities,
+    preflight_host_with_home, preflight_with_home, project_attachments, quick_presets,
 };
 use braid_core::ports::ResolvedAttachment;
 use braid_core::storage::{Storage, StorageConfig};
@@ -437,13 +437,136 @@ async fn isolation_state_persists_ordered_capabilities_and_legacy_ssh() {
     assert_eq!(
         scope.capabilities,
         vec![
-            SessionCapability::SshAgent,
+            SessionCapability::Signing,
             SessionCapability::Docker,
             SessionCapability::Browser
         ]
     );
     assert!(scope.ssh_agent_access);
     assert_eq!(scope.policy_epoch, 2);
+}
+
+#[test]
+fn normalize_capabilities_migrates_legacy_aliases_and_keeps_canonical_order() {
+    assert_eq!(
+        normalize_capabilities(vec![
+            SessionCapability::DevCaches,
+            SessionCapability::Terminal,
+            SessionCapability::SshAgent,
+            SessionCapability::Unknown,
+            SessionCapability::SshAgent,
+            SessionCapability::Desktop,
+            SessionCapability::DevTools,
+        ]),
+        vec![
+            SessionCapability::Signing,
+            SessionCapability::Terminal,
+            SessionCapability::DevTools,
+            SessionCapability::Desktop,
+        ]
+    );
+}
+
+#[tokio::test]
+async fn isolation_state_normalizes_legacy_capabilities_and_persists_new_ones() {
+    let temp = tempfile::tempdir().expect("tempdir");
+    let data_dir = temp.path().join("data");
+    let workspace = temp.path().join("workspace");
+    std::fs::create_dir_all(&workspace).unwrap();
+    let storage = seeded_storage(&data_dir, &workspace).await;
+
+    sqlx::query(
+        "INSERT INTO proj_session_isolation_state \
+         (thread_id, isolation_mode, ssh_agent_access, capabilities_json, policy_epoch, updated_at) \
+         VALUES ('thread-p', 'strict', 0, ?, 3, 5)",
+    )
+    .bind(r#"["browser","future_capability","terminal","ssh_agent","dev_caches"]"#)
+    .execute(storage.write_pool())
+    .await
+    .expect("insert legacy isolation state row");
+
+    let mut tx = storage.begin_write().await.unwrap();
+    let scope = isolation::load_access_scope(&mut tx, "thread-p")
+        .await
+        .expect("load legacy scope");
+    assert_eq!(
+        scope.capabilities,
+        vec![
+            SessionCapability::Signing,
+            SessionCapability::Terminal,
+            SessionCapability::Browser,
+            SessionCapability::DevTools
+        ]
+    );
+    assert!(scope.ssh_agent_access);
+
+    // A normalized equivalent of a legacy row is not a change: no epoch bump.
+    let same = isolation::set_isolation_state(
+        &mut tx,
+        "thread-p",
+        None,
+        None,
+        Some(vec![
+            SessionCapability::Browser,
+            SessionCapability::Signing,
+            SessionCapability::Terminal,
+            SessionCapability::DevTools,
+        ]),
+        10,
+    )
+    .await
+    .expect("set normalized equivalent");
+    assert_eq!(same.policy_epoch, 3);
+
+    let scope = isolation::set_isolation_state(
+        &mut tx,
+        "thread-p",
+        None,
+        None,
+        Some(vec![
+            SessionCapability::GlobalInstall,
+            SessionCapability::Cloud,
+            SessionCapability::Automation,
+            SessionCapability::Desktop,
+            SessionCapability::DevTools,
+            SessionCapability::Git,
+            SessionCapability::Browser,
+            SessionCapability::Docker,
+            SessionCapability::Terminal,
+            SessionCapability::Signing,
+            SessionCapability::SshAgent,
+            SessionCapability::DevCaches,
+            SessionCapability::Unknown,
+        ]),
+        20,
+    )
+    .await
+    .expect("persist new capabilities");
+    assert_eq!(
+        scope.capabilities,
+        isolation::ALL_SESSION_CAPABILITIES.to_vec()
+    );
+    assert!(scope.ssh_agent_access);
+    assert_eq!(scope.policy_epoch, 4);
+
+    let stored_json: String = sqlx::query_scalar(
+        "SELECT capabilities_json FROM proj_session_isolation_state WHERE thread_id = 'thread-p'",
+    )
+    .fetch_one(&mut *tx)
+    .await
+    .expect("stored capabilities json");
+    assert_eq!(
+        stored_json,
+        r#"["signing","terminal","docker","browser","git","dev_tools","desktop","automation","cloud","global_install"]"#
+    );
+
+    let scope = isolation::set_isolation_state(&mut tx, "thread-p", None, Some(false), None, 30)
+        .await
+        .expect("disable legacy SSH access");
+    assert!(!scope.ssh_agent_access);
+    assert!(!scope.capabilities.contains(&SessionCapability::Signing));
+    assert_eq!(scope.capabilities.len(), 9);
+    tx.commit().await.unwrap();
 }
 
 #[test]

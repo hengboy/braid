@@ -8,6 +8,8 @@ import type {
   SessionPathGrant,
 } from "@braid/protocol-ts";
 import {
+  Bot,
+  Cloud,
   Container,
   Database,
   FileText,
@@ -18,6 +20,8 @@ import {
   Loader2,
   Lock,
   type LucideIcon,
+  Monitor,
+  Package,
   Shield,
   Terminal,
 } from "lucide-react";
@@ -27,6 +31,7 @@ import { useT } from "@/lib/i18n";
 import { cn } from "@/lib/utils";
 import { shortenHome } from "./authorized-paths";
 import {
+  normalizeSessionCapabilities,
   SESSION_CAPABILITIES,
   scopeSessionCapabilities,
 } from "./sessionCapabilities";
@@ -79,12 +84,16 @@ type DefaultMessage = {
 };
 
 const CAPABILITY_ICONS: Record<string, LucideIcon> = {
-  ssh_agent: KeyRound,
+  signing: KeyRound,
   terminal: Terminal,
   docker: Container,
   browser: Globe,
   git: GitBranch,
-  dev_caches: Database,
+  dev_tools: Database,
+  desktop: Monitor,
+  automation: Bot,
+  cloud: Cloud,
+  global_install: Package,
 };
 
 /** Converts host default grants into session-shaped draft path grants. */
@@ -130,7 +139,9 @@ export function defaultsEqualScope(
     return false;
   }
   const capabilities = new Set(scopeSessionCapabilities(scope));
-  const defaultCapabilities = new Set(defaults.capabilities);
+  const defaultCapabilities = new Set(
+    normalizeSessionCapabilities(defaults.capabilities),
+  );
   if (capabilities.size !== defaultCapabilities.size) {
     return false;
   }
@@ -205,7 +216,7 @@ export function AccessScopeSection({
       : t("This session only");
 
   const toggleCapability = (capability: SessionCapability, enabled: boolean) =>
-    capability === "ssh_agent" && onSetSshAgentAccess
+    capability === "signing" && onSetSshAgentAccess
       ? onSetSshAgentAccess(enabled)
       : onSetCapability?.(capability, enabled);
 
@@ -454,8 +465,9 @@ export function AccessScopeSection({
               : "text-muted-foreground hover:text-foreground",
           )}
         >
-          {t("Session Capabilities ({count}/6)", {
+          {t("Session Capabilities ({count}/{total})", {
             count: capabilities.length,
+            total: SESSION_CAPABILITIES.length,
           })}
         </button>
       </div>
@@ -597,6 +609,14 @@ export function AccessScopeSection({
                       <span className="truncate text-[11px] font-medium text-foreground">
                         {label}
                       </span>
+                      {definition.risk === "high" ? (
+                        <span
+                          data-testid={`access-scope-risk-${definition.id}`}
+                          className="shrink-0 rounded border border-danger/30 bg-danger-surface px-1.5 py-0 text-[10px] font-medium text-danger"
+                        >
+                          {t("High risk")}
+                        </span>
+                      ) : null}
                       {definition.badge ? (
                         <span className="shrink-0 rounded border border-success/30 bg-success-surface px-1.5 py-0 text-[10px] font-medium text-success">
                           {t(definition.badge)}

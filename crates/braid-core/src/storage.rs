@@ -1723,7 +1723,7 @@ impl Storage {
             ),
             None => (SessionIsolationMode::Strict, Vec::new(), 0),
         };
-        let ssh_agent_access = capabilities.contains(&SessionCapability::SshAgent);
+        let ssh_agent_access = capabilities.contains(&SessionCapability::Signing);
         let grant_rows = self
             .fetch_all_read(
                 sqlx::query(

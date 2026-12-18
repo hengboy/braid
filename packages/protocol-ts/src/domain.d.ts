@@ -297,16 +297,20 @@ export type SessionAccessScope = { thread_id: string,
 /**
  * Root the session's sandbox treats as its own workspace, when the thread has one.
  */
-workspace_root?: string | null, isolation_mode: SessionIsolationMode, ssh_agent_access: boolean, 
+workspace_root?: string | null, isolation_mode: SessionIsolationMode, 
 /**
- * Authorized host capabilities; `ssh_agent_access` mirrors `ssh_agent` in this list.
+ * Legacy mirror of the `signing` capability; kept for old clients and persisted data.
+ */
+ssh_agent_access: boolean, 
+/**
+ * Authorized host capabilities; `ssh_agent_access` mirrors `signing` in this list.
  */
 capabilities: Array<SessionCapability>, policy_epoch: number, grants: Array<SessionPathGrant>, };
 
 /**
  * Host service or shared toolchain the operator may authorize for one session.
  */
-export type SessionCapability = "ssh_agent" | "terminal" | "docker" | "browser" | "git" | "dev_caches" | "unknown";
+export type SessionCapability = "ssh_agent" | "signing" | "terminal" | "docker" | "browser" | "git" | "dev_caches" | "dev_tools" | "desktop" | "automation" | "cloud" | "global_install" | "unknown";
 
 /**
  * Whether a session runs inside the workspace sandbox or under an explicit override.

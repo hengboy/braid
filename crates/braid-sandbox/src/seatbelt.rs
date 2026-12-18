@@ -33,6 +33,14 @@ const MACH_LOOKUP_SERVICES: &[&str] = &[
     "com.apple.PowerManagement.control",
 ];
 
+/// Window-server services shared by the browser and desktop capabilities.
+const GUI_SERVICES: &[&str] = &[
+    "com.apple.windowserver.active",
+    "com.apple.WindowServer",
+    "com.apple.dock.server",
+    "com.apple.launchservices.secure",
+];
+
 pub(crate) struct ProfileInputs<'a> {
     pub(crate) read_only: &'a [RootSet],
     pub(crate) read_write: &'a [RootSet],
@@ -42,6 +50,12 @@ pub(crate) struct ProfileInputs<'a> {
     pub(crate) deny_write: &'a [RootSet],
     /// Authorized browser capability: allow Chrome's own sandbox-extension handoff.
     pub(crate) browser_access: bool,
+    /// Authorized desktop capability: window services, pasteboard and `lsopen`.
+    pub(crate) desktop_access: bool,
+    /// Authorized automation capability: Apple Events and the hiservices XPC service.
+    pub(crate) automation_access: bool,
+    /// Authorized dev-tools capability: CoreSimulator service for Xcode/Simulator state.
+    pub(crate) dev_tools_access: bool,
 }
 
 pub(crate) fn compile(inputs: &ProfileInputs<'_>) -> String {
@@ -79,16 +93,26 @@ pub(crate) fn compile(inputs: &ProfileInputs<'_>) -> String {
     if inputs.browser_access {
         body.push_str("(allow file-issue-extension)\n");
         body.push_str("(allow mach-register)\n");
-        for service in [
-            "com.apple.windowserver.active",
-            "com.apple.WindowServer",
-            "com.apple.dock.server",
-            "com.apple.launchservices.secure",
-        ] {
+    }
+    if inputs.browser_access || inputs.desktop_access {
+        for service in GUI_SERVICES {
             body.push_str(&format!(
                 "(allow mach-lookup (global-name \"{service}\"))\n"
             ));
         }
+    }
+    if inputs.desktop_access {
+        body.push_str("(allow lsopen)\n");
+        body.push_str("(allow mach-lookup (global-name \"com.apple.pasteboard.1\"))\n");
+    }
+    if inputs.automation_access {
+        body.push_str("(allow appleevent-send)\n");
+        body.push_str("(allow mach-lookup (global-name \"com.apple.hiservices-xpcservice\"))\n");
+    }
+    if inputs.dev_tools_access {
+        body.push_str(
+            "(allow mach-lookup (global-name \"com.apple.CoreSimulator.CoreSimulatorService\"))\n",
+        );
     }
     // The root inode itself must be readable: dyld aborts the child during startup otherwise, before
     // any policy rule can be evaluated. Reading `/` lists no directory the caller may not list, and
@@ -215,6 +239,9 @@ mod tests {
             deny_all: &deny,
             deny_write: &deny,
             browser_access: false,
+            desktop_access: false,
+            automation_access: false,
+            dev_tools_access: false,
         });
         assert!(
             body.starts_with("(version 1)\n(deny default (with message \"braid-sandbox-deny\"))\n")

@@ -106,7 +106,7 @@ describe("Settings Access Scope category", () => {
     expect(
       within(panel).getByText("Restricted to this session workspace only."),
     ).toBeInTheDocument();
-    expect(within(panel).getAllByRole("switch")).toHaveLength(6);
+    expect(within(panel).getAllByRole("switch")).toHaveLength(10);
     expect(
       within(panel).getByRole("button", { name: "Save as default" }),
     ).toBeDisabled();
@@ -114,13 +114,19 @@ describe("Settings Access Scope category", () => {
 });
 
 describe("AccessScopeSettings panel", () => {
-  it("renders all six capability switches and the escape-hatch note", () => {
+  it("renders all ten capability switches and the escape-hatch note", () => {
     render(<AccessScopeSettings defaults={defaultsFixture()} />);
     const panel = screen.getByTestId("access-scope-settings");
-    expect(within(panel).getAllByRole("switch")).toHaveLength(6);
+    expect(within(panel).getAllByRole("switch")).toHaveLength(10);
     expect(
       within(panel).getByText("Private keys stay blocked"),
     ).toBeInTheDocument();
+    expect(within(panel).getAllByText("High risk")).toHaveLength(3);
+    for (const id of ["automation", "cloud", "global_install"]) {
+      expect(
+        within(panel).getByTestId(`access-scope-risk-${id}`),
+      ).toHaveTextContent("High risk");
+    }
     expect(
       within(panel).getByText(
         "Workspace isolation escape hatch (single session)",
@@ -136,6 +142,109 @@ describe("AccessScopeSettings panel", () => {
     expect(
       within(panel).getByTitle("/Users/me/projects/data"),
     ).toHaveTextContent("~/projects/data");
+  });
+
+  it("normalizes legacy capability ids in defaults and edits the new ids", async () => {
+    const onUpdate = vi.fn(async () => ({
+      ok: true as const,
+      defaults: defaultsFixture({
+        grants: [
+          {
+            canonical_path: "/Users/me/projects/data",
+            is_directory: true,
+            access_mode: "read_only" as const,
+          },
+        ],
+        capabilities: ["signing", "dev_tools"],
+        revision: 4,
+      }),
+    }));
+    render(
+      <AccessScopeSettings
+        defaults={defaultsFixture({
+          capabilities: ["ssh_agent", "dev_caches"],
+        })}
+        onUpdate={onUpdate}
+      />,
+    );
+    const panel = screen.getByTestId("access-scope-settings");
+    expect(
+      within(panel).getByRole("switch", { name: "Signing & Keys" }),
+    ).toHaveAttribute("aria-checked", "true");
+    expect(
+      within(panel).getByRole("switch", { name: "Development Tools" }),
+    ).toHaveAttribute("aria-checked", "true");
+
+    fireEvent.click(
+      within(panel).getByRole("switch", { name: "Terminal Access" }),
+    );
+    fireEvent.click(
+      within(panel).getByRole("button", { name: "Save as default" }),
+    );
+    await waitFor(() =>
+      expect(onUpdate).toHaveBeenCalledWith({
+        grants: [
+          {
+            canonical_path: "/Users/me/projects/data",
+            is_directory: true,
+            access_mode: "read_only",
+          },
+        ],
+        capabilities: ["signing", "terminal", "dev_tools"],
+        expectedRevision: 3,
+      }),
+    );
+  });
+
+  it("treats legacy capability ids as clean without showing unsaved changes", () => {
+    const onUpdate = vi.fn(async () => ({
+      ok: true as const,
+      defaults: defaultsFixture({
+        capabilities: ["signing", "dev_tools"],
+        revision: 4,
+      }),
+    }));
+    const { rerender } = render(
+      <AccessScopeSettings
+        defaults={defaultsFixture({
+          capabilities: ["ssh_agent", "dev_caches"],
+        })}
+        onUpdate={onUpdate}
+      />,
+    );
+    const panel = screen.getByTestId("access-scope-settings");
+    expect(within(panel).getByText("All changes saved")).toBeInTheDocument();
+    expect(
+      within(panel).queryByText("Unsaved changes"),
+    ).not.toBeInTheDocument();
+    expect(
+      within(panel).getByRole("button", { name: "Save as default" }),
+    ).toBeDisabled();
+    expect(
+      within(panel).getByRole("button", { name: "Discard" }),
+    ).toBeDisabled();
+    expect(
+      within(panel).getByRole("switch", { name: "Signing & Keys" }),
+    ).toHaveAttribute("aria-checked", "true");
+    expect(
+      within(panel).getByRole("switch", { name: "Development Tools" }),
+    ).toHaveAttribute("aria-checked", "true");
+
+    const normalizedNext = defaultsFixture({
+      capabilities: ["signing", "dev_tools"],
+      revision: 4,
+    });
+    rerender(
+      <AccessScopeSettings defaults={normalizedNext} onUpdate={onUpdate} />,
+    );
+    expect(
+      within(panel).queryByTestId("access-scope-conflict"),
+    ).not.toBeInTheDocument();
+    expect(within(panel).getByText("All changes saved")).toBeInTheDocument();
+    expect(
+      within(panel).getByRole("button", { name: "Save as default" }),
+    ).toBeDisabled();
+    expect(onUpdate).not.toHaveBeenCalled();
   });
 
   it("toggles path mode and capability, saves with expectedRevision, and reports saved", async () => {

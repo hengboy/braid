@@ -13,8 +13,14 @@ use crate::provider::{KNOWN_PROVIDERS, ProviderRuntimeProfile};
 /// Dot-files in `$HOME` that only ever hold credentials.
 const CREDENTIAL_FILES: &[&str] = &[".netrc", ".npmrc"];
 
+/// Cloud credential directories in `$HOME`: hard-denied unless the cloud capability is authorized.
+const CLOUD_CREDENTIAL_DIRS: &[&str] = &[".aws", ".config/gcloud", ".azure", ".kube", ".oci"];
+
 /// Credential directories in `$HOME` that no session may read.
-const CREDENTIAL_DIRS: &[&str] = &[".aws", ".gnupg", ".config/gcloud", ".azure", ".kube"];
+const CREDENTIAL_DIRS: &[&str] = &[".gnupg"];
+
+/// `~/.gnupg` members that always hold signing secrets, even when the signing capability is on.
+const GNUPG_SECRET_FILES: &[&str] = &["secring.gpg", "secring.gpg.lock"];
 
 /// macOS browser profiles under `~/Library/Application Support`.
 pub(crate) const BROWSER_PROFILES: &[&str] = &[
@@ -41,8 +47,11 @@ pub(crate) struct HardDenyInputs<'a> {
     pub(crate) git_siblings: &'a [RootSet],
     /// Exact parent directory of a managed worktree, writable so the checkout can remove itself.
     pub(crate) workspace_parent: Option<&'a RootSet>,
-    pub(crate) ssh_agent_access: bool,
+    pub(crate) signing_access: bool,
+    pub(crate) cloud_access: bool,
     pub(crate) browser_access: bool,
+    /// The git capability opens the hook directories read-only, so they leave the hard-deny set.
+    pub(crate) allow_git_hooks: bool,
 }
 
 #[derive(Debug)]
@@ -100,7 +109,33 @@ impl HardDeny {
 
         // Credentials.
         for dir in CREDENTIAL_DIRS {
+            if *dir == ".gnupg" && input.signing_access {
+                continue;
+            }
             record(&mut rules, &home.join(dir), false, "credential store");
+        }
+        for dir in CLOUD_CREDENTIAL_DIRS {
+            if input.cloud_access {
+                continue;
+            }
+            record(&mut rules, &home.join(dir), false, "credential store");
+        }
+        if input.signing_access {
+            // The signing capability opens `~/.gnupg` for key material, never the private key store.
+            record(
+                &mut rules,
+                &home.join(".gnupg/private-keys-v1.d"),
+                false,
+                "credential store",
+            );
+            for name in GNUPG_SECRET_FILES {
+                record(
+                    &mut rules,
+                    &home.join(".gnupg").join(name),
+                    true,
+                    "credential store",
+                );
+            }
         }
         for file in CREDENTIAL_FILES {
             record(&mut rules, &home.join(file), true, "credential store");
@@ -150,7 +185,7 @@ impl HardDeny {
             }
         }
 
-        let ssh = SshDeny::build(home, input.ssh_agent_access);
+        let ssh = SshDeny::build(home, input.signing_access);
         let worktrees_root = RootSet::dir(&braid.join("worktrees"));
         let loose_root = RootSet::dir(&braid.join("loose"));
         let session_runtime_root = RootSet::dir(&braid.join("session-runtime"));
@@ -213,16 +248,18 @@ impl HardDeny {
         for set in ssh.snapshot() {
             push_unique(&mut snapshot, set);
         }
-        // Hooks directories are never readable: a write there would become code execution at the
-        // next git command. The workspace keeps its own protect rule, and the worktree layout
-        // contributes the shared `<common>/hooks`.
-        for set in input
-            .git_hooks
-            .iter()
-            .chain(RootSet::dir(&input.workspace_root.join(".git/hooks")).as_ref())
-        {
-            rules.push((set.clone(), "git hooks"));
-            push_unique(&mut snapshot, set.clone());
+        // Hooks directories are hard-denied by default: a write there would become code execution
+        // at the next git command. With the git capability the policy opens them read-only and
+        // write-protected instead, so they stay out of the hard-deny rules and snapshot.
+        if !input.allow_git_hooks {
+            for set in input
+                .git_hooks
+                .iter()
+                .chain(RootSet::dir(&input.workspace_root.join(".git/hooks")).as_ref())
+            {
+                rules.push((set.clone(), "git hooks"));
+                push_unique(&mut snapshot, set.clone());
+            }
         }
         for set in input.git_siblings {
             rules.push((set.clone(), "another session's workspace"));
@@ -387,14 +424,14 @@ struct SshDeny {
 }
 
 impl SshDeny {
-    fn build(home: &Path, ssh_agent_access: bool) -> Self {
+    fn build(home: &Path, signing_access: bool) -> Self {
         let dir = home.join(".ssh");
         let mut allowed_paths = Vec::new();
         let mut allowed_names: Vec<String> = SSH_ALWAYS_READABLE
             .iter()
             .map(|name| (*name).to_string())
             .collect();
-        if ssh_agent_access {
+        if signing_access {
             allowed_names.push("config".to_string());
             push_dir(&mut allowed_paths, &dir.join("config.d"));
         }

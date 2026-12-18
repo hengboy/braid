@@ -5,9 +5,10 @@
 //! the worktree's own gitdir, the shared object store, refs and logs and the main checkout are
 //! read-write so a session can merge its branch back into the main checkout, while the shared
 //! `HEAD`, info, shallow metadata, `packed-refs` and config stay read-only. Everything that could
-//! turn a read into code execution or a delayed escape stays closed: `hooks/` is never readable,
-//! `config` and `config.worktree` are never writable and sibling worktree metadata stays outside
-//! the scope.
+//! turn a read into code execution or a delayed escape stays closed: `hooks/` is hard-denied by
+//! default (never readable or writable), and with the git capability it becomes readable and
+//! executable but never writable, `config` and `config.worktree` are never writable and sibling
+//! worktree metadata stays outside the scope.
 //!
 //! When `.git` cannot be parsed the whole layout is unavailable and the main repository is never
 //! opened; the workspace itself keeps working.
@@ -28,8 +29,9 @@ pub(crate) struct GitFacts {
     pub(crate) read_only: Vec<RootSet>,
     /// Paths that are readable but never writable (`config`, `HEAD`, `packed-refs`, info).
     pub(crate) write_protected: Vec<RootSet>,
-    /// `hooks/`: never readable, never writable.
-    pub(crate) hard_deny: Vec<RootSet>,
+    /// `hooks/`: hard-denied by default; under the git capability readable and executable, never
+    /// writable.
+    pub(crate) hooks: Vec<RootSet>,
     /// Sibling worktree gitdirs under `<common>/worktrees/`: never readable or writable.
     pub(crate) sibling_worktrees: Vec<RootSet>,
 }
@@ -95,11 +97,12 @@ pub(crate) fn parse(workspace_root: &Path) -> GitFacts {
             facts.write_protected.push(set);
         }
     }
-    // Hooks are code. The shared `hooks/` is a hard deny, and the worktree gitdir keeps the same
-    // protection so a later `git init`-style hook directory cannot appear inside the writable area.
+    // Hooks are code. The shared `hooks/` is a hard deny by default (the git capability opens it
+    // read-only, never writable), and the worktree gitdir keeps the same protection so a later
+    // `git init`-style hook directory cannot appear inside the writable area.
     for hooks in [common.join("hooks"), gitdir.join("hooks")] {
         if let Some(set) = RootSet::dir(&hooks) {
-            facts.hard_deny.push(set);
+            facts.hooks.push(set);
         }
     }
     // The main checkout is writable now, which also opens `<common>/worktrees`; keep every other

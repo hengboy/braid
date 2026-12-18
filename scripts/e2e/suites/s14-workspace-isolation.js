@@ -3,7 +3,7 @@
 // Exercises the session workspace-isolation UI end to end: draft composer path
 // capsules and host preflight, the draft Authorized Paths & Capabilities modal
 // reached through the composer Access Scope popover, the created-session bottom
-// Access Scope popover with its RO/RW toggle, SSH switch and isolation escape
+// Access Scope popover with its RO/RW toggle, Signing & Keys switch and isolation escape
 // hatch, and the graded path_access / ssh_access approval cards. The approval
 // cards need pending rows the fake providers cannot raise, so the last case
 // seeds them through the host's own SQLite schema, mirroring the S06 seed.
@@ -283,7 +283,7 @@ export default defineSuite({
   id: "S14",
   title: "Workspace isolation",
   description:
-    "Draft path capsules and preflight, the Authorized Paths modal reached from the composer bottom Access Scope popover and its grant tooltip, the created-session bottom Access Scope popover with RO/RW, revoke, SSH switch and the escape hatch, and graded path/SSH approval cards.",
+    "Draft path capsules and preflight, the Authorized Paths modal reached from the composer bottom Access Scope popover and its grant tooltip, the created-session bottom Access Scope popover with RO/RW, revoke, Signing & Keys switch and the escape hatch, and graded path/SSH approval cards.",
   feature: "src/features/thread",
   profile: "pure-browser",
   cases: [
@@ -461,7 +461,7 @@ export default defineSuite({
     defineCase({
       id: "S14-C02",
       title:
-        "Draft Authorized Paths dialog, Access Scope popover states, revoke and SSH capability",
+        "Draft Authorized Paths dialog, Access Scope popover states, revoke and Signing & Keys capability",
       tags: ["core", "isolation"],
       async run(ctx) {
         const page = await ensureBaseline(ctx);
@@ -562,7 +562,7 @@ export default defineSuite({
               .click();
             const capabilityText = (await popover.textContent()) ?? "";
             for (const expected of [
-              "SSH Agent Access",
+              "Signing & Keys",
               "Private keys stay blocked",
             ]) {
               check(
@@ -607,7 +607,7 @@ export default defineSuite({
 
         await ctx.step(
           "S14-C02-S02",
-          "Preset and project cards, custom path preflight and the SSH capability toggle work in the draft",
+          "Preset and project cards, custom path preflight and the Signing & Keys capability toggle work in the draft",
           async ({ check }) => {
             const dialog = page.getByRole("dialog", {
               name: "Authorized Paths & Capabilities",
@@ -675,18 +675,18 @@ export default defineSuite({
             );
 
             const sshButton = dialog.getByRole("button", {
-              name: /SSH Agent Access/,
+              name: /Signing & Keys/,
             });
             const sshText = (await sshButton.textContent()) ?? "";
             check(
               sshText.includes("Private keys blocked"),
-              `The SSH capability row must keep private keys blocked: ${sshText}`,
+              `The Signing & Keys capability row must keep private keys blocked: ${sshText}`,
             );
             await sshButton.click();
             await waitUntil(
               async () =>
                 (await sshButton.getAttribute("aria-pressed")) === "true",
-              "SSH Agent Access to switch on",
+              "Signing & Keys to switch on",
               DEFAULT_TIMEOUT,
             );
             await dialog
@@ -801,11 +801,11 @@ export default defineSuite({
               timeout: LONG_TIMEOUT,
             });
             const sshButton = dialog.getByRole("button", {
-              name: /SSH Agent Access/,
+              name: /Signing & Keys/,
             });
             check(
               (await sshButton.getAttribute("aria-pressed")) === "true",
-              "The draft SSH capability must stay enabled after closing the dialog.",
+              "The draft Signing & Keys capability must stay enabled after closing the dialog.",
             );
             await presetCard.click();
             await waitUntil(
@@ -857,7 +857,7 @@ export default defineSuite({
               (candidate) =>
                 candidate.grants.length === 1 &&
                 candidate.ssh_agent_access === true,
-              "the draft preset grant and SSH capability on the created thread",
+              "the draft preset grant and Signing & Keys capability on the created thread",
             );
             const grant = scope.grants[0];
             check(
@@ -878,7 +878,7 @@ export default defineSuite({
             );
             check(
               scope.ssh_agent_access === true,
-              "The draft SSH Agent Access must persist after thread_create.",
+              "The draft Signing & Keys capability must persist after thread_create.",
             );
           },
           { page },
@@ -888,7 +888,7 @@ export default defineSuite({
     defineCase({
       id: "S14-C03",
       title:
-        "Created-session bottom Access Scope popover, RO/RW toggle, revoke, SSH switch and escape hatch",
+        "Created-session bottom Access Scope popover, RO/RW toggle, revoke, Signing & Keys switch and escape hatch",
       tags: ["core", "isolation"],
       async run(ctx) {
         const page = await ensureBaseline(ctx);
@@ -1006,7 +1006,7 @@ export default defineSuite({
               .click();
             const capabilityText = (await popover.textContent()) ?? "";
             for (const expected of [
-              "SSH Agent Access",
+              "Signing & Keys",
               "Private keys stay blocked",
             ]) {
               check(
@@ -1174,14 +1174,14 @@ export default defineSuite({
 
         await ctx.step(
           "S14-C03-S03",
-          "The popover SSH switch toggles agent access and the two-step escape hatch shows the disabled banner and restores strict isolation",
+          "The popover Signing & Keys switch toggles signing access and the two-step escape hatch shows the disabled banner and restores strict isolation",
           async ({ check }) => {
             await showPopover();
             await popover
               .getByRole("tab", { name: /Session Capabilities/ })
               .click();
             const sshSwitch = popover.getByRole("switch", {
-              name: "SSH Agent Access",
+              name: "Signing & Keys",
               exact: true,
             });
             await sshSwitch.waitFor({
@@ -1190,19 +1190,19 @@ export default defineSuite({
             });
             check(
               (await sshSwitch.getAttribute("aria-checked")) === "false",
-              "SSH Agent Access must start off for a strict session.",
+              "Signing & Keys must start off for a strict session.",
             );
             check(
               ((await popover.textContent()) ?? "").includes(
                 "Private keys stay blocked",
               ),
-              "The SSH section must keep private keys blocked.",
+              "The Signing & Keys section must keep private keys blocked.",
             );
             await sshSwitch.click();
             await waitUntil(
               async () =>
                 (await sshSwitch.getAttribute("aria-checked")) === "true",
-              "the SSH switch to turn on",
+              "the Signing & Keys switch to turn on",
               DEFAULT_TIMEOUT,
             );
             await waitForScope(
@@ -1215,7 +1215,7 @@ export default defineSuite({
             await waitUntil(
               async () =>
                 (await sshSwitch.getAttribute("aria-checked")) === "false",
-              "the SSH switch to turn off",
+              "the Signing & Keys switch to turn off",
               DEFAULT_TIMEOUT,
             );
             await waitForScope(

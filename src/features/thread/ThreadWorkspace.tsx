@@ -960,7 +960,7 @@ export function ThreadWorkspace({
       thread_id: "",
       workspace_root: draftWorkspaceRoot,
       isolation_mode: "strict",
-      ssh_agent_access: draftCapabilities.includes("ssh_agent"),
+      ssh_agent_access: draftCapabilities.includes("signing"),
       capabilities: draftCapabilities,
       policy_epoch: draftPathGrants.length,
       grants: draftPathGrants,
@@ -993,7 +993,7 @@ export function ThreadWorkspace({
       ...(hasInheritedDefaults || draftCapabilities.length > 0
         ? { draftCapabilities: [...draftCapabilities] }
         : {}),
-      ...(draftCapabilities.includes("ssh_agent")
+      ...(draftCapabilities.includes("signing")
         ? { draftSshAgentAccess: true }
         : {}),
     };
