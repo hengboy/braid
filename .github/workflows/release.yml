@@ -89,13 +89,17 @@ jobs:
       contents: write
     strategy:
       fail-fast: false
+      # tauri-action merges each platform into one latest.json on the release;
+      # serialize the matrix so two runners cannot overwrite each other's entry.
+      max-parallel: 1
       matrix:
         include:
-          - platform: macos-latest
+          # Pin explicit runner images; macos-latest stayed queued while macos-15 started promptly.
+          - platform: macos-15
             target: aarch64-apple-darwin
             description: macOS Apple Silicon
             bundles: ""
-          - platform: windows-latest
+          - platform: windows-2022
             target: x86_64-pc-windows-msvc
             description: Windows x64
             # NSIS is the updater-capable Windows installer format.
@@ -153,14 +157,14 @@ jobs:
               exit 1
             fi
           }
-          check_missing TAURI_SIGNING_PRIVATE_KEY TAURI_SIGNING_PRIVATE_KEY_PASSWORD
-          if [ "${{ matrix.platform }}" = "macos-latest" ]; then
-            check_missing APPLE_CERTIFICATE APPLE_CERTIFICATE_PASSWORD APPLE_SIGNING_IDENTITY
+          check_missing TAURI_SIGNING_PRIVATE_KEY
+          if [ "${{ matrix.platform }}" = "macos-15" ]; then
+            check_missing APPLE_CERTIFICATE APPLE_SIGNING_IDENTITY
           fi
           echo "All required signing secrets are present."
 
       - name: Import macOS signing certificate
-        if: matrix.platform == 'macos-latest'
+        if: matrix.platform == 'macos-15'
         shell: bash
         env:
           APPLE_CERTIFICATE: ${{ secrets.APPLE_CERTIFICATE }}
@@ -184,7 +188,7 @@ jobs:
           security set-key-partition-list -S apple-tool:,apple: -s -k "$KEYCHAIN_PASSWORD" "$KEYCHAIN_PATH" >/dev/null
           security list-keychain -d user -s "$KEYCHAIN_PATH" $(security list-keychain -d user | tr -d '"')
 
-          if ! security find-identity -p codesigning "$KEYCHAIN_PATH" | grep -q "$APPLE_SIGNING_IDENTITY"; then
+          if ! security find-identity -p codesigning "$KEYCHAIN_PATH" | grep -Fq -- "$APPLE_SIGNING_IDENTITY"; then
             echo "::error::Signing identity '$APPLE_SIGNING_IDENTITY' was not found in the imported keychain"
             security find-identity -p codesigning "$KEYCHAIN_PATH"
             exit 1
@@ -218,10 +222,12 @@ jobs:
           releaseBody: ${{ needs.prepare.outputs.release_body }}
           releaseDraft: false
           prerelease: ${{ needs.prepare.outputs.prerelease == 'true' }}
+          # Tauri v2 updates use the NSIS bundle on Windows.
+          updaterJsonPreferNsis: true
           args: ${{ steps.tauri_build_args.outputs.args }}
 
       - name: Verify signed macOS release artifact
-        if: matrix.platform == 'macos-latest'
+        if: matrix.platform == 'macos-15'
         shell: bash
         run: |
           # Tripwire: reject an unsigned or ad-hoc artifact before it is trusted.

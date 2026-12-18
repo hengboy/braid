@@ -730,8 +730,10 @@ bash scripts/verify-protocol-ts.sh             # 检查漂移并做类型检查
   Agent SDK 桥接没有更新描述符，保持不支持。
 - 已签名的桌面更新路径在桌面端的设置 → About & Diagnostics 与侧边栏 Updates 弹层中呈现，
   由它们检查、安装并重启签名构建；浏览器构建隐藏 Braid 应用行，但仍显示 Agent CLI 的 provider 更新。
-  发布端点与签名密钥仍是构建期输入，形态见文档化的
-  `src-tauri/tauri.updater.example.json`，CI 也仍不覆盖真实的签名下载。
+  提交的桌面配置将更新器指向 `https://github.com/hengboy/braid/releases/latest/download/latest.json`，
+  带有公开 minisign 公钥并启用签名更新产物；打标签的发布由 `.github/workflows/release.yml`
+  使用仓库签名密钥发布，每晚构建则保持为预发布、不出现在 `releases/latest` 中。
+  `src-tauri/tauri.updater.example.json` 记录了其他发布主机所需的配置形态。
 - 侧边栏搜索是对标题与已持久化轮次文本的有界 `LIKE` 读取（至多 50 行），不是全文搜索。用量最多覆盖
   最近 365 天。拉取请求与议题页需要已登录的 `gh` 与 GitHub 远端，否则显示明确的不可用状态。
 - 崩溃恢复保留未完成轮次已持久化的消息、附件与 provider 会话：轮次先在监听器绑定前变为

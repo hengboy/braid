@@ -2590,27 +2590,27 @@ fn desktop_capabilities_grant_updater_default_and_process_restart() {
 }
 
 #[test]
-fn updater_example_config_is_release_ready_and_committed_config_stays_clean() {
+fn updater_config_is_release_ready_and_example_stays_documented() {
     let manifest = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
     let raw = fs::read_to_string(manifest.join("tauri.updater.example.json"))
         .unwrap_or_else(|error| panic!("src-tauri/tauri.updater.example.json must exist: {error}"));
     let example: serde_json::Value =
         serde_json::from_str(&raw).expect("tauri.updater.example.json must be valid JSON");
 
-    let endpoints = example["plugins"]["updater"]["endpoints"]
+    let example_endpoints = example["plugins"]["updater"]["endpoints"]
         .as_array()
         .expect("plugins.updater.endpoints must be an array");
     assert!(
-        endpoints
+        example_endpoints
             .iter()
             .any(|url| url.as_str().is_some_and(|url| !url.trim().is_empty())),
         "the example must declare at least one non-empty release endpoint"
     );
-    let pubkey = example["plugins"]["updater"]["pubkey"]
+    let example_pubkey = example["plugins"]["updater"]["pubkey"]
         .as_str()
         .expect("plugins.updater.pubkey must be a string");
     assert!(
-        !pubkey.trim().is_empty(),
+        !example_pubkey.trim().is_empty(),
         "the example pubkey must not be empty"
     );
     assert_eq!(
@@ -2625,19 +2625,31 @@ fn updater_example_config_is_release_ready_and_committed_config_stays_clean() {
         serde_json::from_str(&committed_raw).expect("valid tauri.conf.json JSON");
     let updater = &committed["plugins"]["updater"];
     assert!(
-        updater
-            .get("pubkey")
-            .and_then(serde_json::Value::as_str)
-            .is_none_or(str::is_empty),
-        "the committed config must not carry a production updater pubkey"
+        updater.get("active").is_none(),
+        "plugins.updater must not carry the legacy v1 `active` flag"
     );
+    let endpoints = updater
+        .get("endpoints")
+        .and_then(serde_json::Value::as_array)
+        .expect("committed plugins.updater.endpoints must be an array");
     assert!(
-        updater
-            .get("endpoints")
-            .and_then(serde_json::Value::as_array)
-            .is_none_or(|urls| urls
-                .iter()
-                .all(|url| url.as_str().is_none_or(str::is_empty))),
-        "the committed config must not carry a production updater endpoint"
+        !endpoints.is_empty()
+            && endpoints.iter().all(|url| url
+                .as_str()
+                .is_some_and(|url| !url.trim().is_empty() && url.starts_with("https://"))),
+        "the committed config must declare HTTPS updater endpoints"
+    );
+    let pubkey = updater
+        .get("pubkey")
+        .and_then(serde_json::Value::as_str)
+        .expect("committed plugins.updater.pubkey must be a string");
+    assert!(
+        pubkey.len() >= 32 && !pubkey.contains("REPLACE_WITH"),
+        "the committed config must carry the release updater public key"
+    );
+    assert_eq!(
+        committed["bundle"]["createUpdaterArtifacts"],
+        serde_json::json!(true),
+        "the committed config must enable signed updater artifacts"
     );
 }
