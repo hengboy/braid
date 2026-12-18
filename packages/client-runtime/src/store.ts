@@ -115,6 +115,18 @@ export type ComposerDefaultPreferences = {
   permissionMode?: PermissionMode;
 };
 
+/**
+ * Runner for the independent analysis tasks (pull-request pre-review and
+ * issue research). `follow` reuses the new-draft composer defaults; `custom`
+ * pins a provider/model/effort pair. Non-sensitive like composer defaults.
+ */
+export type AnalysisRunnerPreferences = {
+  mode: "follow" | "custom";
+  providerId?: string;
+  modelId?: string;
+  reasoningEffort?: string | null;
+};
+
 /** Persisted sidebar project-group collapse state. */
 export type SidebarPreferences = {
   collapsedProjects?: string[];
@@ -198,6 +210,7 @@ export type UiPreferences = {
   shortcuts?: ShortcutPreferences;
   favoriteModels?: FavoriteModelPreference[];
   composerDefaults?: ComposerDefaultPreferences;
+  analysisRunner?: AnalysisRunnerPreferences;
   appearance?: AppearancePreferences;
   language?: LanguagePreference;
   updateChecks?: UpdateChecksPreferences;
@@ -679,6 +692,38 @@ function readComposerDefaults(
 }
 
 /**
+ * Reads the stored analysis runner, keeping only a recognized mode and
+ * non-empty identifiers, a reasoning effort that is `null` or a non-empty
+ * string. Any other shape yields no value.
+ */
+function readAnalysisRunner(
+  value: unknown,
+): AnalysisRunnerPreferences | undefined {
+  if (!isRecord(value)) {
+    return undefined;
+  }
+  if (value.mode !== "follow" && value.mode !== "custom") {
+    return undefined;
+  }
+  const analysisRunner: AnalysisRunnerPreferences = { mode: value.mode };
+  if (isModelId(value.providerId)) {
+    analysisRunner.providerId = value.providerId;
+  }
+  if (isModelId(value.modelId)) {
+    analysisRunner.modelId = value.modelId;
+  }
+  if (value.reasoningEffort === null) {
+    analysisRunner.reasoningEffort = null;
+  } else if (
+    typeof value.reasoningEffort === "string" &&
+    value.reasoningEffort.length > 0
+  ) {
+    analysisRunner.reasoningEffort = value.reasoningEffort;
+  }
+  return analysisRunner;
+}
+
+/**
  * Reads a stored favorites list, keeping only entries with non-empty string
  * identifiers, deduplicating by the composite provider/model pair in
  * first-seen order and keeping at most {@link FAVORITE_MODELS_LIMIT}. A
@@ -773,6 +818,10 @@ function readPreferences(): StoredPreferences {
   if (composerDefaults) {
     preferences.composerDefaults = composerDefaults;
   }
+  const analysisRunner = readAnalysisRunner(parsed.analysisRunner);
+  if (analysisRunner) {
+    preferences.analysisRunner = analysisRunner;
+  }
   const shortcuts = readShortcuts(parsed.shortcuts);
   if (shortcuts) {
     preferences.shortcuts = shortcuts;
@@ -831,6 +880,11 @@ function writePreferences(preferences: StoredPreferences): void {
   if (composerDefaults) {
     serialized.composerDefaults = composerDefaults;
   }
+  // Revalidate so an unknown mode, empty id or blank effort never reaches storage.
+  const analysisRunner = readAnalysisRunner(preferences.analysisRunner);
+  if (analysisRunner) {
+    serialized.analysisRunner = analysisRunner;
+  }
   // Revalidate so a chord the matcher cannot rebuild never reaches storage.
   const shortcuts = readShortcuts(preferences.shortcuts);
   if (shortcuts) {
@@ -881,6 +935,12 @@ function mergePreferences(
     composerDefaults: patch.composerDefaults
       ? { ...current.composerDefaults, ...patch.composerDefaults }
       : current.composerDefaults,
+    analysisRunner: patch.analysisRunner
+      ? readAnalysisRunner({
+          ...current.analysisRunner,
+          ...patch.analysisRunner,
+        })
+      : current.analysisRunner,
     shortcuts: patch.shortcuts
       ? readShortcuts({ ...current.shortcuts, ...patch.shortcuts })
       : current.shortcuts,

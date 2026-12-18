@@ -95,6 +95,11 @@ pub(crate) const ACTION_APPROVAL_COLUMNS: &str = "approval_id, project_id, works
      thread_id, action_id, canonical_commands_json, command_sha256, status, outcome, created_at, \
      resolved_at";
 
+/// Selected columns of a cached forge analysis, in the order [`forge_analysis_from_row`] reads
+/// them.
+pub(crate) const FORGE_ANALYSIS_COLUMNS: &str = "project_id, kind, number, fingerprint, \
+     result_json, provider_id, created_at, updated_at";
+
 /// How many SQLite virtual-machine instructions may run between timeout checks.
 const PROGRESS_INSTRUCTIONS: i32 = 1_000;
 /// File name of the database inside the data directory.
@@ -280,6 +285,27 @@ pub struct ActionApprovalRecord {
     pub created_at: i64,
     /// Resolution time in epoch milliseconds.
     pub resolved_at: Option<i64>,
+}
+
+/// A cached host-side forge analysis result for one forge item.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ForgeAnalysisRecord {
+    /// Project the analysis belongs to.
+    pub project_id: String,
+    /// Analysis kind, such as `prereview` or `research`.
+    pub kind: String,
+    /// Forge pull request or issue number.
+    pub number: i64,
+    /// Fingerprint of the forge context the result was computed from.
+    pub fingerprint: String,
+    /// Serialized structured result.
+    pub result_json: String,
+    /// Identifier of the source that produced the result.
+    pub provider_id: String,
+    /// Row creation time in epoch milliseconds.
+    pub created_at: i64,
+    /// Time the stored result was produced in epoch milliseconds.
+    pub updated_at: i64,
 }
 
 /// A consistent read-only snapshot backing one `thread.subscribe` reply.
@@ -1086,6 +1112,60 @@ impl Storage {
             .fetch_all_read(sqlx::query(AssertSqlSafe(sql)).bind(project_id))
             .await?;
         rows.first().map(project_from_row).transpose()
+    }
+
+    /// Look up one cached forge analysis by project, kind and forge number.
+    pub async fn get_forge_analysis(
+        &self,
+        project_id: &str,
+        kind: &str,
+        number: i64,
+    ) -> Result<Option<ForgeAnalysisRecord>, CoreError> {
+        let sql = format!(
+            "SELECT {FORGE_ANALYSIS_COLUMNS} FROM forge_analyses \
+             WHERE project_id = ? AND kind = ? AND number = ?"
+        );
+        let rows = self
+            .fetch_all_read(
+                sqlx::query(AssertSqlSafe(sql))
+                    .bind(project_id)
+                    .bind(kind)
+                    .bind(number),
+            )
+            .await?;
+        rows.first().map(forge_analysis_from_row).transpose()
+    }
+
+    /// Insert or replace one cached forge analysis result.
+    ///
+    /// The row keeps its original `created_at`; a refreshed result replaces the fingerprint,
+    /// serialized result, provider and `updated_at`.
+    pub async fn upsert_forge_analysis(
+        &self,
+        record: &ForgeAnalysisRecord,
+    ) -> Result<(), CoreError> {
+        crate::metrics::global().record_persist_tx();
+        sqlx::query(
+            "INSERT INTO forge_analyses \
+             (project_id, kind, number, fingerprint, result_json, provider_id, created_at, \
+              updated_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?) \
+             ON CONFLICT(project_id, kind, number) DO UPDATE SET \
+             fingerprint = excluded.fingerprint, \
+             result_json = excluded.result_json, \
+             provider_id = excluded.provider_id, \
+             updated_at = excluded.updated_at",
+        )
+        .bind(&record.project_id)
+        .bind(&record.kind)
+        .bind(record.number)
+        .bind(&record.fingerprint)
+        .bind(&record.result_json)
+        .bind(&record.provider_id)
+        .bind(record.created_at)
+        .bind(record.updated_at)
+        .execute(&self.write_pool)
+        .await?;
+        Ok(())
     }
 
     /// List the threads of a project, most recently updated first.
@@ -3749,6 +3829,20 @@ fn blob_modified_within(path: &Path, window_ms: i64) -> bool {
         // A timestamp ahead of the clock still counts as freshly written.
         Err(_) => true,
     }
+}
+
+/// Decode a cached forge analysis row selected with [`FORGE_ANALYSIS_COLUMNS`].
+pub(crate) fn forge_analysis_from_row(row: &SqliteRow) -> Result<ForgeAnalysisRecord, CoreError> {
+    Ok(ForgeAnalysisRecord {
+        project_id: row.try_get("project_id")?,
+        kind: row.try_get("kind")?,
+        number: row.try_get("number")?,
+        fingerprint: row.try_get("fingerprint")?,
+        result_json: row.try_get("result_json")?,
+        provider_id: row.try_get("provider_id")?,
+        created_at: row.try_get("created_at")?,
+        updated_at: row.try_get("updated_at")?,
+    })
 }
 
 /// Decode an attachment row selected with [`ATTACHMENT_COLUMNS`].

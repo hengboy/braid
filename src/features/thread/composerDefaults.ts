@@ -1,4 +1,7 @@
-import type { ComposerDefaultPreferences } from "@braid/client-runtime";
+import type {
+  AnalysisRunnerPreferences,
+  ComposerDefaultPreferences,
+} from "@braid/client-runtime";
 import type { ProviderSummary } from "@braid/protocol-ts";
 import {
   normalizePermissionMode,
@@ -12,6 +15,36 @@ export type ResolvedComposerDefaults = {
   modelId: string;
   reasoningEffort: string | null;
   permissionMode: SupportedPermissionMode;
+};
+
+/** Wire runner carried by a pre-review or research request. */
+export type AnalysisRunnerWire = {
+  provider_id: string;
+  model_id: string;
+  reasoning_effort: string | null;
+};
+
+/** Effective analysis runner plus whether this host offers one at all. */
+export type AnalysisRunnerResolution = {
+  available: boolean;
+  runner?: AnalysisRunnerWire;
+  providerId: string;
+  modelId: string;
+  reasoningEffort: string | null;
+  providerLabel: string;
+  modelLabel: string;
+  source: "follow" | "custom";
+};
+
+/** Fallback used when no host provider catalog is available yet. */
+export const UNAVAILABLE_ANALYSIS_RUNNER: AnalysisRunnerResolution = {
+  available: false,
+  providerId: "",
+  modelId: "",
+  reasoningEffort: null,
+  providerLabel: "—",
+  modelLabel: "—",
+  source: "follow",
 };
 
 /**
@@ -91,5 +124,64 @@ export function resolveComposerDefaults(
       stored?.permissionMode,
       supportedPermissionModes(provider?.capabilities.permission_modes),
     ),
+  };
+}
+
+/**
+ * Resolves the effective analysis runner from the stored preference and the
+ * host's provider catalog. Follow mode reuses the resolved composer defaults;
+ * custom mode resolves its pinned posture through the same clamping helper so
+ * a retired model or provider never yields an unusable request.
+ */
+export function resolveAnalysisRunner(
+  preference: AnalysisRunnerPreferences | undefined,
+  composerDefaults: ComposerDefaultPreferences | undefined,
+  providers: readonly ProviderSummary[],
+): AnalysisRunnerResolution {
+  const defaults = resolveComposerDefaults(composerDefaults, providers);
+  const source: "follow" | "custom" =
+    preference?.mode === "custom" ? "custom" : "follow";
+  const resolved =
+    source === "custom"
+      ? resolveComposerDefaults(
+          {
+            providerId: preference?.providerId ?? defaults.providerId,
+            modelId: preference?.modelId ?? defaults.modelId,
+            reasoningEffort:
+              preference?.reasoningEffort !== undefined
+                ? preference.reasoningEffort
+                : defaults.reasoningEffort,
+            permissionMode: defaults.permissionMode,
+          },
+          providers,
+        )
+      : defaults;
+  const provider = providers.find(
+    (candidate) => candidate.provider_id === resolved.providerId,
+  );
+  const model = provider?.models.find(
+    (candidate) => candidate.model_id === resolved.modelId,
+  );
+  const available =
+    providers.length > 0 && provider !== undefined && resolved.modelId !== "";
+  return {
+    available,
+    runner: available
+      ? {
+          provider_id: resolved.providerId,
+          model_id: resolved.modelId,
+          reasoning_effort: resolved.reasoningEffort,
+        }
+      : undefined,
+    providerId: resolved.providerId,
+    modelId: resolved.modelId,
+    reasoningEffort: resolved.reasoningEffort,
+    providerLabel:
+      provider?.display_name.trim() ||
+      provider?.provider_id ||
+      resolved.providerId ||
+      "—",
+    modelLabel: model?.display_name.trim() || resolved.modelId || "—",
+    source,
   };
 }

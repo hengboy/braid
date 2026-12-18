@@ -1,4 +1,8 @@
-import type { DiffQueryParams, TurnsQuery } from "@braid/client-runtime";
+import type {
+  AnalysisRunnerPreferences,
+  DiffQueryParams,
+  TurnsQuery,
+} from "@braid/client-runtime";
 import {
   asRecord,
   type BraidState,
@@ -29,14 +33,17 @@ import type {
   CreateRemoteHostRequest,
   EventEnvelope,
   FileSearchResponse,
+  ForgeAnalysisRunner,
   FsListResponse,
   HealthResponse,
   HostAccessScopeDefaults,
   InitProjectRequest,
+  MergePullRequestResponse,
   PaginatedDiffResponse,
   PairRequest,
   PairResponse,
   PathPreflightResult,
+  PrereviewResponse,
   Project,
   ProjectBranchesResponse,
   ProjectDefaultsResponse,
@@ -46,6 +53,7 @@ import type {
   ProviderSummary,
   PushPreviewResponse,
   QuickPresetDir,
+  ResearchResponse,
   SessionAccessScope,
   SubagentHistoryResult,
   SubagentItem,
@@ -107,7 +115,10 @@ import {
 } from "../features/projects/SidebarFooter";
 import { SidebarProjectFilter } from "../features/projects/SidebarProjectFilter";
 import { useThreadDraftIds } from "../features/thread/composer-drafts";
-import { resolveComposerDefaults } from "../features/thread/composerDefaults";
+import {
+  resolveAnalysisRunner,
+  resolveComposerDefaults,
+} from "../features/thread/composerDefaults";
 import type { ThreadErrorHint } from "../features/thread/ThreadErrorPeek";
 import { ThreadErrorHintsProvider } from "../features/thread/ThreadListColumn";
 import { ThreadSearchDialog } from "../features/thread/ThreadSearchDialog";
@@ -118,7 +129,16 @@ import {
 import { useThreadCompletion } from "../features/thread/thread-completion";
 import { groupThreadsByProject } from "../features/thread/thread-sections";
 import { turnErrorReason } from "../features/thread/turn-error";
-import { IssuesPanel, PullRequestsPanel, UsagePanel } from "../features/tools";
+import {
+  IssuesPanel,
+  PullRequestsPanel,
+  type StartWorkflowSessionInput,
+  type StartWorkflowSessionResult,
+  type ToolNavigateTarget,
+  type ToolNavTarget,
+  UsagePanel,
+  useToolWorkflowState,
+} from "../features/tools";
 import { describeError, failureOf } from "../lib/errors";
 import {
   I18nProvider,
@@ -198,6 +218,23 @@ export type AppHttp = {
   getProjectPullRequests?: (projectId: string) => Promise<ProjectPullRequests>;
   /** Live open issues of one project, or its unavailable state. */
   getProjectIssues?: (projectId: string) => Promise<ProjectIssues>;
+  /** Independent pre-review analysis for one pull request. */
+  prereviewPullRequest?: (
+    projectId: string,
+    number: number,
+    runner?: ForgeAnalysisRunner,
+  ) => Promise<PrereviewResponse>;
+  /** Independent research analysis for one issue. */
+  researchIssue?: (
+    projectId: string,
+    number: number,
+    runner?: ForgeAnalysisRunner,
+  ) => Promise<ResearchResponse>;
+  /** Merges one pull request through the host's forge write path. */
+  mergePullRequest?: (
+    projectId: string,
+    number: number,
+  ) => Promise<MergePullRequestResponse>;
   listTurns: (threadId: string, query?: TurnsQuery) => Promise<Turn[]>;
   getBlob: (sha256: string) => Promise<Blob>;
   /** Reads one workspace file as raw bytes for the preview surfaces. */
@@ -836,6 +873,15 @@ function AppContent({
       ),
     [preferences.composerDefaults, descriptor],
   );
+  const resolvedAnalysisRunner = useMemo(
+    () =>
+      resolveAnalysisRunner(
+        preferences.analysisRunner,
+        preferences.composerDefaults,
+        descriptor?.available_providers ?? [],
+      ),
+    [preferences.analysisRunner, preferences.composerDefaults, descriptor],
+  );
   // The seasonal composer effect defaults on, so a first launch decorates the
   // composer without writing a preference first.
   const seasonalEffects = preferences.appearance?.seasonalEffects ?? true;
@@ -918,6 +964,10 @@ function AppContent({
   }, [preferences.sidebar?.collapsedProjects]);
   /** Tool page currently replacing the thread workspace, if any. */
   const [toolPage, setToolPage] = useState<SidebarTool | null>(null);
+  const [toolNavTarget, setToolNavTarget] = useState<ToolNavTarget | null>(
+    null,
+  );
+  const toolWorkflow = useToolWorkflowState(client.hostId);
   // The header capsule and the panel beneath it; a pointer press outside one
   // of them dismisses the popover.
   const hostSwitcherRef = useRef<HTMLDivElement | null>(null);
@@ -932,6 +982,7 @@ function AppContent({
     }
     previousHostId.current = client.hostId;
     setToolPage(null);
+    setToolNavTarget(null);
     if (
       (client.store.getState().preferences.sidebar?.collapsedProjects?.length ??
         0) > 0
@@ -1958,6 +2009,7 @@ function AppContent({
     newThreadForProject,
     newThread,
     newThreadInProject,
+    startSessionThread,
     pendingProjectDelete,
     requestProjectDelete,
     confirmProjectDelete,
@@ -2252,6 +2304,49 @@ function AppContent({
   // posture every later fresh draft starts from.
   const updateComposerDefaults = (defaults: ComposerDefaultPreferences) => {
     client.store.setPreferences({ composerDefaults: defaults });
+  };
+
+  const updateAnalysisRunner = (runner: AnalysisRunnerPreferences) => {
+    client.store.setPreferences({ analysisRunner: runner });
+  };
+
+  const navigateTool = useCallback((target: ToolNavigateTarget) => {
+    setToolNavTarget((previous) => ({
+      kind: target.kind,
+      projectId: target.projectId,
+      number: target.number,
+      nonce: (previous?.nonce ?? 0) + 1,
+    }));
+    setToolPage(target.kind === "pull-request" ? "pull-requests" : "issues");
+  }, []);
+
+  const openToolFromSidebar = useCallback((tool: SidebarTool) => {
+    setToolNavTarget(null);
+    setToolPage(tool);
+  }, []);
+
+  const startWorkflowSession = async (
+    input: StartWorkflowSessionInput,
+  ): Promise<StartWorkflowSessionResult> => {
+    const result = await startSessionThread({
+      projectId: input.projectId,
+      prompt: input.prompt,
+      providerId:
+        input.runner?.provider_id ?? resolvedComposerDefaults.providerId,
+      modelId: input.runner?.model_id ?? resolvedComposerDefaults.modelId,
+      reasoningEffort:
+        input.runner !== undefined
+          ? input.runner.reasoning_effort
+          : resolvedComposerDefaults.reasoningEffort,
+      workspaceMode: "worktree",
+    });
+    if (!result) {
+      return null;
+    }
+    return {
+      threadId: result.threadId,
+      ...(result.worktree ? { worktree: result.worktree } : {}),
+    };
   };
 
   // Escape dismisses the transient host popover, the narrow review overlay and
@@ -2711,7 +2806,7 @@ function AppContent({
       <SidebarFooter
         capabilities={descriptor?.capabilities}
         activeTool={toolPage}
-        onOpenTool={setToolPage}
+        onOpenTool={openToolFromSidebar}
         undoNotice={undoNotice ? { summary: undoNotice.summary } : null}
         onUndo={undoArrangement}
         updateControl={
@@ -2726,7 +2821,10 @@ function AppContent({
     </aside>
   );
 
-  const toolBack = () => setToolPage(null);
+  const toolBack = () => {
+    setToolNavTarget(null);
+    setToolPage(null);
+  };
 
   const toolBody =
     toolPage === "usage" ? (
@@ -2744,6 +2842,15 @@ function AppContent({
         projects={knownProjects}
         http={client.http}
         onBack={toolBack}
+        analysisRunner={resolvedAnalysisRunner}
+        workflow={toolWorkflow}
+        navTarget={toolNavTarget}
+        onNavigate={navigateTool}
+        onOpenComposerSettings={() => openSettingsCategory("composer")}
+        onStartSession={startWorkflowSession}
+        onOpenThread={(threadId, projectId) =>
+          selectThread(threadId, projectId)
+        }
       />
     ) : toolPage === "issues" ? (
       <IssuesPanel
@@ -2752,6 +2859,15 @@ function AppContent({
         projects={knownProjects}
         http={client.http}
         onBack={toolBack}
+        analysisRunner={resolvedAnalysisRunner}
+        workflow={toolWorkflow}
+        navTarget={toolNavTarget}
+        onNavigate={navigateTool}
+        onOpenComposerSettings={() => openSettingsCategory("composer")}
+        onStartSession={startWorkflowSession}
+        onOpenThread={(threadId, projectId) =>
+          selectThread(threadId, projectId)
+        }
       />
     ) : null;
 
@@ -3119,9 +3235,9 @@ function AppContent({
       new_thread: () => void newThread("auto"),
       add_project: () => void openNewProject(),
       open_settings: openSettings,
-      usage: () => setToolPage("usage"),
-      pull_requests: () => setToolPage("pull-requests"),
-      issues: () => setToolPage("issues"),
+      usage: () => openToolFromSidebar("usage"),
+      pull_requests: () => openToolFromSidebar("pull-requests"),
+      issues: () => openToolFromSidebar("issues"),
       open_files: openFiles,
       open_diff: () => openDiff(),
       open_project: (projectId) => {
@@ -3366,6 +3482,8 @@ function AppContent({
             descriptor={descriptor ?? null}
             composerDefaults={preferences.composerDefaults}
             onComposerDefaultsChange={updateComposerDefaults}
+            analysisRunner={preferences.analysisRunner}
+            onAnalysisRunnerChange={updateAnalysisRunner}
             favoriteModels={preferences.favoriteModels}
             onToggleFavoriteModel={toggleFavoriteModel}
             hostAccessDefaults={hostAccessDefaults}

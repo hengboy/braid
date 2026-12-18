@@ -198,6 +198,11 @@ name: string, };
 export type FileSearchResponse = { entries: Array<FileSearchEntry>, truncated: boolean, };
 
 /**
+ * Runner preference for one host-side forge analysis job.
+ */
+export type ForgeAnalysisRunner = { provider_id?: string | null, model_id?: string | null, reasoning_effort?: string | null, };
+
+/**
  * Liveness and compatibility summary returned by `GET /api/health`.
  */
 export type HealthResponse = { status: string, version: string, protocol_version: number, host_id: string, };
@@ -221,6 +226,11 @@ export type IssueSummary = { number: number, title: string, labels: Array<string
 export type LogoutResponse = { ok: boolean, };
 
 /**
+ * Outcome of merging one pull request.
+ */
+export type MergePullRequestResponse = { merged: boolean, };
+
+/**
  * One page of a workspace diff.
  *
  * A non-empty `next_cursor` names the offset of the following page. The `total_*` fields describe
@@ -237,6 +247,21 @@ export type PairRequest = { pairing_code: string, device_name: string, };
  * Device token minted by a successful pairing.
  */
 export type PairResponse = { token: string, token_id: string, device_name: string, };
+
+/**
+ * Request body for one pull request pre-review analysis.
+ */
+export type PrereviewRequest = { runner?: ForgeAnalysisRunner | null, };
+
+/**
+ * Structured pre-review assessment of one pull request.
+ */
+export type PrereviewResult = { risk: string, summary: string, files: Array<string>, ci_note: string, focus: Array<string>, };
+
+/**
+ * Pre-review result together with the source that produced it.
+ */
+export type PrereviewResponse = { result: PrereviewResult, provider_id: string, created_at: number, };
 
 /**
  * One local branch of a project's Git repository together with its last usage hint.
@@ -391,6 +416,21 @@ export type RemoteHostSummary = { host_id: string, display_name: string, base_ur
  * Remote host listing returned by `GET /api/remote-hosts`.
  */
 export type RemoteHostsResponse = { hosts: Array<RemoteHostSummary>, };
+
+/**
+ * Request body for one issue research analysis.
+ */
+export type ResearchRequest = { runner?: ForgeAnalysisRunner | null, };
+
+/**
+ * Structured implementation research for one issue.
+ */
+export type ResearchResult = { feasible: string, summary: string, files: Array<string>, plan: Array<string>, risks: Array<string>, split: Array<string>, estimate: string, };
+
+/**
+ * Research result together with the source that produced it.
+ */
+export type ResearchResponse = { result: ResearchResult, provider_id: string, created_at: number, };
 
 /**
  * Where generated short text such as a commit message came from.

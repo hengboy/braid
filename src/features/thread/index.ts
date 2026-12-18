@@ -7,8 +7,12 @@ export {
   type AuthorizedPathsModalProps,
 } from "./authorized-paths-modal";
 export {
+  type AnalysisRunnerResolution,
+  type AnalysisRunnerWire,
   type ResolvedComposerDefaults,
+  resolveAnalysisRunner,
   resolveComposerDefaults,
+  UNAVAILABLE_ANALYSIS_RUNNER,
 } from "./composerDefaults";
 export {
   ProjectActionsMenu,

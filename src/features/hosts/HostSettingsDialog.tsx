@@ -1,4 +1,5 @@
 import type {
+  AnalysisRunnerPreferences,
   ComposerDefaultPreferences,
   FavoriteModelPreference,
   LanguagePreference,
@@ -138,6 +139,9 @@ export type HostSettingsDialogProps = {
   descriptor?: HostDescriptor | null;
   composerDefaults?: ComposerDefaultPreferences;
   onComposerDefaultsChange?: (defaults: ComposerDefaultPreferences) => void;
+  /** Analysis runner used by pre-review and research tasks. */
+  analysisRunner?: AnalysisRunnerPreferences;
+  onAnalysisRunnerChange?: (runner: AnalysisRunnerPreferences) => void;
   favoriteModels?: FavoriteModelPreference[];
   onToggleFavoriteModel?: (providerId: string, modelId: string) => void;
   /** Host defaults new sessions inherit; absent renders empty defaults. */
@@ -340,6 +344,8 @@ export function HostSettingsDialog({
   descriptor,
   composerDefaults,
   onComposerDefaultsChange,
+  analysisRunner,
+  onAnalysisRunnerChange,
   favoriteModels,
   onToggleFavoriteModel,
   hostAccessDefaults,
@@ -765,6 +771,8 @@ export function HostSettingsDialog({
             availableProviders={availableProviders}
             composerDefaults={composerDefaults}
             onComposerDefaultsChange={onComposerDefaultsChange}
+            analysisRunner={analysisRunner}
+            onAnalysisRunnerChange={onAnalysisRunnerChange}
             favoriteModels={favoriteModels}
             onToggleFavoriteModel={onToggleFavoriteModel}
           />
