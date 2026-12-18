@@ -10,7 +10,7 @@ import { CopyButton } from "./copy-button";
 import { MarkdownText } from "./markdown-text";
 import type { OpenFileHandler } from "./open-file";
 import { SaveMarkdownButton } from "./save-markdown-button";
-import { WorkLog } from "./work-log";
+import { EMPTY_TOOLS, WorkLog } from "./work-log";
 
 export type MessageAuthor = "user" | "assistant";
 
@@ -115,6 +115,39 @@ export function formatMessageTime(
 }
 
 /**
+ * TTFT label isolated from MessageBubble so the 10Hz wait clock only
+ * re-renders this span while a turn waits for its first output token.
+ */
+function TtftValue({
+  startedAt,
+  firstTokenAt,
+  waitingForFirstToken,
+}: {
+  startedAt: number | null | undefined;
+  firstTokenAt: number | null | undefined;
+  waitingForFirstToken: boolean;
+}) {
+  const [waitTick, setWaitTick] = useState(() => Date.now());
+  useEffect(() => {
+    if (!waitingForFirstToken) {
+      return;
+    }
+    setWaitTick(Date.now());
+    const timer = window.setInterval(() => setWaitTick(Date.now()), 100);
+    return () => window.clearInterval(timer);
+  }, [waitingForFirstToken]);
+  const ttftMs =
+    startedAt != null && firstTokenAt != null && firstTokenAt >= startedAt
+      ? firstTokenAt - startedAt
+      : waitingForFirstToken && startedAt != null
+        ? Math.max(0, waitTick - startedAt)
+        : null;
+  return (
+    <span className="font-semibold text-foreground">{formatTtft(ttftMs)}</span>
+  );
+}
+
+/**
  * One timeline message rendered from Braid's own turn model. Assistant
  * messages fold their reasoning summary and tool trace into a single
  * "Worked for xx" disclosure above the stream-styled Markdown answer; user
@@ -155,21 +188,6 @@ export const MessageBubble = memo(function MessageBubble({
   const timeLabel = formatMessageTime(timestamp);
   const waitingForFirstToken =
     isAssistant && streaming && startedAt != null && firstTokenAt == null;
-  const [waitTick, setWaitTick] = useState(() => Date.now());
-  useEffect(() => {
-    if (!waitingForFirstToken) {
-      return;
-    }
-    setWaitTick(Date.now());
-    const timer = window.setInterval(() => setWaitTick(Date.now()), 100);
-    return () => window.clearInterval(timer);
-  }, [waitingForFirstToken]);
-  const ttftMs =
-    startedAt != null && firstTokenAt != null && firstTokenAt >= startedAt
-      ? firstTokenAt - startedAt
-      : waitingForFirstToken && startedAt != null
-        ? Math.max(0, waitTick - startedAt)
-        : null;
   const tps =
     firstTokenAt != null &&
     finishedAt != null &&
@@ -208,7 +226,7 @@ export const MessageBubble = memo(function MessageBubble({
       <span className="sr-only">{isAssistant ? t("Agent") : t("You")}</span>
       {hasWork ? (
         <WorkLog
-          tools={tools ?? []}
+          tools={tools ?? EMPTY_TOOLS}
           reasoning={reasoning}
           getBlob={getBlob}
           startedAt={startedAt}
@@ -317,9 +335,11 @@ export const MessageBubble = memo(function MessageBubble({
                 data-testid="turn-ttft"
               >
                 <span className="font-medium tracking-wide">TTFT</span>
-                <span className="font-semibold text-foreground">
-                  {formatTtft(ttftMs)}
-                </span>
+                <TtftValue
+                  startedAt={startedAt}
+                  firstTokenAt={firstTokenAt}
+                  waitingForFirstToken={waitingForFirstToken}
+                />
               </span>
               <span
                 className="inline-flex items-center gap-1 rounded-md border border-border/60 bg-surface-muted/60 px-1.5 py-0.5 text-2xs whitespace-nowrap text-muted-foreground tabular-nums"

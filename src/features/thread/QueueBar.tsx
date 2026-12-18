@@ -5,7 +5,6 @@ import {
   Check,
   CornerRightUp,
   GripVertical,
-  LoaderCircle,
   Paperclip,
   Pencil,
   Play,
@@ -18,6 +17,7 @@ import { CopyButton } from "@/components/agentic/copy-button";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import { Dialog } from "@/components/ui/dialog";
+import { Spinner } from "@/components/ui/spinner";
 import { describeError, failureOf } from "@/lib/errors";
 import { useT } from "@/lib/i18n";
 import { cn } from "@/lib/utils";
@@ -415,10 +415,7 @@ export function QueueBar({
             >
               {syncing ? (
                 <>
-                  <LoaderCircle
-                    aria-hidden="true"
-                    className="size-3.5 animate-spin"
-                  />
+                  <Spinner circle className="size-3.5" />
                   {t("Saving order…")}
                 </>
               ) : (

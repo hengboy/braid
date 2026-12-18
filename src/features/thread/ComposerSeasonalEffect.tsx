@@ -132,7 +132,7 @@ function SeasonalLayers({
     if (!stage || !form) {
       return;
     }
-    const update = (event: MouseEvent | PointerEvent) => {
+    const update = (event: PointerEvent) => {
       const rect = form.getBoundingClientRect();
       const inCorner =
         event.clientX >= rect.right - CORNER_HOVER_WIDTH &&
@@ -144,15 +144,11 @@ function SeasonalLayers({
       );
     };
     const hide = () => setCornerHovered(false);
-    document.addEventListener("mousemove", update);
     document.addEventListener("pointermove", update);
-    document.documentElement.addEventListener("mouseleave", hide);
     document.documentElement.addEventListener("pointerleave", hide);
     window.addEventListener("blur", hide);
     return () => {
-      document.removeEventListener("mousemove", update);
       document.removeEventListener("pointermove", update);
-      document.documentElement.removeEventListener("mouseleave", hide);
       document.documentElement.removeEventListener("pointerleave", hide);
       window.removeEventListener("blur", hide);
     };

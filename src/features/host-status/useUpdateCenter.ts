@@ -212,6 +212,18 @@ function parseJob(value: unknown): UpdateJob {
   };
 }
 
+/** True when two parsed jobs carry identical polled fields. */
+function sameUpdateJob(prev: UpdateJob | null, next: UpdateJob): boolean {
+  return (
+    prev !== null &&
+    prev.job_id === next.job_id &&
+    prev.provider_id === next.provider_id &&
+    prev.status === next.status &&
+    prev.output_tail === next.output_tail &&
+    prev.restart_advisory === next.restart_advisory
+  );
+}
+
 function startMessage(reason: string): SourceError {
   switch (reason) {
     case "busy":
@@ -414,12 +426,13 @@ export function useUpdateCenter(
         if (seq !== sequence.current) {
           return latest;
         }
-        latest = parseJob(result);
-        setProviderJob(latest);
+        const parsed = parseJob(result);
+        latest = parsed;
+        setProviderJob((prev) => (sameUpdateJob(prev, parsed) ? prev : parsed));
         if (latest.status !== "running") {
           return latest;
         }
-        await delay(250);
+        await delay(500);
       }
     },
     [client],

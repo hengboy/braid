@@ -103,7 +103,7 @@ function collectArtifacts(
  */
 export function latestSessionArtifacts(
   turns: readonly Turn[],
-  hot?: TurnHotSnapshot | null,
+  hot?: Pick<TurnHotSnapshot, "active_tools"> | null,
   workspaceRoot?: WorkspaceRoots,
   subagents?: readonly SubagentSummary[],
 ): SessionArtifact[] {

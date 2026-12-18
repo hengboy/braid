@@ -188,13 +188,18 @@ describe("composer seasonal effect", () => {
     const dismiss = document.querySelector("[data-composer-seasonal-dismiss]");
 
     expect(dismiss).not.toHaveAttribute("data-revealed", "true");
-    fireEvent.mouseMove(document, { clientX: 200, clientY: 150 });
+    fireEvent.pointerMove(document, { clientX: 200, clientY: 150 });
     expect(dismiss).not.toHaveAttribute("data-revealed", "true");
 
-    fireEvent.mouseMove(document, { clientX: 700, clientY: 110 });
+    fireEvent.pointerMove(document, { clientX: 700, clientY: 110 });
     expect(dismiss).toHaveAttribute("data-revealed", "true");
 
-    fireEvent.mouseMove(document, { clientX: 700, clientY: 200 });
+    fireEvent.pointerMove(document, { clientX: 700, clientY: 200 });
+    expect(dismiss).not.toHaveAttribute("data-revealed", "true");
+
+    fireEvent.pointerMove(document, { clientX: 700, clientY: 110 });
+    expect(dismiss).toHaveAttribute("data-revealed", "true");
+    fireEvent.pointerLeave(document.documentElement);
     expect(dismiss).not.toHaveAttribute("data-revealed", "true");
   });
 
@@ -319,6 +324,7 @@ describe("composer seasonal effect integration", () => {
       return;
     }
     expect(form.className).not.toMatch(/overflow-(hidden|clip)/);
+    expect(form.className).not.toContain("backdrop-blur");
     const frost = form.querySelector("[data-composer-frost]");
     expect(frost).not.toBeNull();
     expect(frost?.className).toContain("overflow-hidden");

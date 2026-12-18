@@ -34,7 +34,11 @@ import {
   UserInputAnsweredRow,
   UserInputPendingRow,
 } from "@/components/agentic/user-input-row";
-import { ToolGroupRow, WorkLog } from "@/components/agentic/work-log";
+import {
+  EMPTY_TOOLS,
+  ToolGroupRow,
+  WorkLog,
+} from "@/components/agentic/work-log";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import { type Translate, useI18n, useT } from "@/lib/i18n";
@@ -1546,7 +1550,7 @@ export function VirtualTimeline({
           {lastToolGroupIndex < 0 ? (
             <WorkLog
               key={hot.turn_id}
-              tools={[]}
+              tools={EMPTY_TOOLS}
               getBlob={onGetBlob}
               onOpenDiff={openDiffPath}
               onOpenFile={onOpenFile}

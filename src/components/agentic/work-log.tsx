@@ -7,7 +7,6 @@ import {
   FilePenLine,
   Globe,
   ListTodo,
-  Loader2,
   PanelRightOpen,
   Search,
   Sparkles,
@@ -19,6 +18,7 @@ import { memo, useMemo, useState, useSyncExternalStore } from "react";
 import { type Translate, translate, useI18n, useT } from "../../lib/i18n";
 import { cn } from "../../lib/utils";
 import { Button } from "../ui/button";
+import { Spinner } from "../ui/spinner";
 import { BlobOutput } from "./blob-output";
 import { ExpandableFileDiffRow } from "./changed-files-summary";
 import { normalizeWorkspacePath, useWorkspaceRoot } from "./file-preview";
@@ -105,6 +105,9 @@ function useSharedClock(active: boolean): number {
 const PAGE_SIZE = 20;
 /** Hard ceiling of entry rows mounted at once, whatever the history length. */
 const MAX_WINDOW = 30;
+
+/** Shared stable empty tool list so memoized rows skip re-renders. */
+export const EMPTY_TOOLS: ToolCallProgress[] = [];
 
 type CountKey =
   | "command"
@@ -741,12 +744,7 @@ export function ToolCategoryIcon({
   status: ToolCallProgress["status"];
 }) {
   if (status === "running") {
-    return (
-      <Loader2
-        aria-hidden="true"
-        className="size-3.5 shrink-0 animate-spin text-accent"
-      />
-    );
+    return <Spinner className="size-3.5 text-accent" />;
   }
   const iconClass = cn(
     "size-3.5 shrink-0",
@@ -1230,10 +1228,7 @@ export const ToolGroupRow = memo(function ToolGroupRow({
       >
         <span className="flex w-6 shrink-0 items-center justify-center">
           {hasRunning ? (
-            <Loader2
-              aria-hidden="true"
-              className="size-4 animate-spin text-accent"
-            />
+            <Spinner className="size-4 text-accent" />
           ) : isEditGroup ? (
             <FilePenLine
               aria-hidden="true"
