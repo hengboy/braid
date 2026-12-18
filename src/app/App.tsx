@@ -340,6 +340,12 @@ type HostDialogState = {
   hostId?: string;
 };
 
+/** Subscription phase of the selected thread's first snapshot. */
+type SelectedThreadSync = {
+  threadId: string;
+  phase: "loading" | "ready" | "error";
+};
+
 const ACTIVE_STATUSES = new Set<Turn["status"]>([
   "preparing",
   "running",
@@ -1073,6 +1079,9 @@ function AppContent({
   }, []);
 
   const [commandError, setCommandError] = useState<string | null>(null);
+  const [selectedThreadSync, setSelectedThreadSync] =
+    useState<SelectedThreadSync | null>(null);
+  const [threadSyncNonce, setThreadSyncNonce] = useState(0);
 
   const sidebarWidth = preferences.layout?.sidebarWidth;
   const sidebarPercent = preferences.layout?.sidebarPercent;
@@ -1319,6 +1328,51 @@ function AppContent({
     managedHosts.find((row) => row.hostId === client.hostId)?.status ??
     (descriptor ? "connected" : undefined);
 
+  const selectedThreadHasSnapshot = selectedThreadId
+    ? Object.hasOwn(turnsByThread, selectedThreadId)
+    : false;
+  const selectedThreadTurns = selectedThreadId
+    ? turnsByThread[selectedThreadId]
+    : undefined;
+  const selectedThreadSyncPhase =
+    selectedThreadSync?.threadId === selectedThreadId
+      ? selectedThreadSync.phase
+      : null;
+  const selectedStepsLoading = Boolean(
+    selectedThread &&
+      selectedThreadId &&
+      typeof client.subscribeThread === "function" &&
+      selectedThreadSyncPhase !== "error" &&
+      selectedThreadSyncPhase !== "ready" &&
+      !selectedThreadHasSnapshot,
+  );
+  const selectedStepsStale = Boolean(
+    selectedThread &&
+      selectedThreadId &&
+      (selectedThreadSyncPhase === "error" ||
+        (activeHostStatus !== undefined && activeHostStatus !== "connected")),
+  );
+  const retrySelectedThread = useCallback(() => {
+    if (!selectedThreadId) {
+      return;
+    }
+    setThreadSyncNonce((nonce) => nonce + 1);
+  }, [selectedThreadId]);
+  // A fresh authoritative snapshot (reconnect or resync replacing the turns
+  // slice) is proof the subscription is healthy again, so the stale warning
+  // clears without a Retry click; an uncached first-load failure has no slice
+  // and keeps its error phase until Retry settles.
+  useEffect(() => {
+    if (!selectedThreadId || selectedThreadTurns === undefined) {
+      return;
+    }
+    setSelectedThreadSync((current) =>
+      current?.threadId === selectedThreadId && current.phase === "error"
+        ? { threadId: selectedThreadId, phase: "ready" }
+        : current,
+    );
+  }, [selectedThreadId, selectedThreadTurns]);
+
   // The Branch menu offers an isolated checkout only where the host can create
   // one. The probe reads the working tree, so a repository initialized after the
   // project was registered becomes selectable without a reload; an older host
@@ -1531,18 +1585,56 @@ function AppContent({
     client.store.touchThread(client.hostId, selectedThreadId);
     const subscribe = client.subscribeThread?.bind(client);
     if (!subscribe) {
+      setSelectedThreadSync(null);
       return;
     }
+    const turnsByThread =
+      client.store.getState().hosts[client.hostId]?.turnsByThread;
+    const hasSnapshot = Boolean(
+      turnsByThread && Object.hasOwn(turnsByThread, selectedThreadId),
+    );
+    setSelectedThreadSync((current) => {
+      // A retry (or an in-flight load) for this same thread already set
+      // "loading" or "error"; keep it so cached data stays out of the way and
+      // the stale strip stays visible until the request settles.
+      if (
+        current?.threadId === selectedThreadId &&
+        (current.phase === "error" || current.phase === "loading")
+      ) {
+        return current;
+      }
+      const phase = hasSnapshot ? "ready" : "loading";
+      if (current?.threadId === selectedThreadId && current.phase === phase) {
+        return current;
+      }
+      return { threadId: selectedThreadId, phase };
+    });
     let active = true;
     void Promise.resolve(subscribe(selectedThreadId))
       .then((result) => {
+        if (!active) {
+          return;
+        }
         // A client may apply the authoritative subscription snapshot itself or
         // return it; applying it here keeps both shapes consistent.
-        if (active && isThreadSubscribeResult(result)) {
+        if (isThreadSubscribeResult(result)) {
           client.store.applySnapshot(client.hostId, selectedThreadId, result);
         }
+        // Even a host or fake that resolves without a snapshot settles the
+        // load, so the skeleton never hangs.
+        setSelectedThreadSync((current) =>
+          current?.threadId === selectedThreadId && current.phase === "ready"
+            ? current
+            : { threadId: selectedThreadId, phase: "ready" },
+        );
       })
       .catch(() => {
+        if (active) {
+          setSelectedThreadSync({
+            threadId: selectedThreadId,
+            phase: "error",
+          });
+        }
         // Reconnect and resync handling belongs to the RPC client.
       });
     return () => {
@@ -1550,7 +1642,7 @@ function AppContent({
     };
     // An explicit selection re-subscribes even when it names the thread the
     // pane already shows, so re-picking a thread refreshes its snapshot.
-  }, [client, explicitThreadId, selectedThreadId]);
+  }, [client, explicitThreadId, selectedThreadId, threadSyncNonce]);
 
   useEffect(() => {
     if (!client.onEvent) {
@@ -2763,6 +2855,13 @@ function AppContent({
         onSelectHost={desktopHosts?.selectHost}
         hostName={activeHostName}
         hostStatus={activeHostStatus}
+        stepsLoading={selectedStepsLoading}
+        stepsStale={selectedStepsStale}
+        onRetrySteps={
+          selectedThread && typeof client.subscribeThread === "function"
+            ? retrySelectedThread
+            : undefined
+        }
         macTitlebar={macTitlebar}
         macTitlebarInset={macTitlebar && !sidebarVisible}
         hostSwitcher={hostSwitcherNode}

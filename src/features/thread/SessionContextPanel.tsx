@@ -17,8 +17,9 @@ import {
   ListTodo,
   Loader2,
   Square,
+  TriangleAlert,
 } from "lucide-react";
-import { useEffect, useState } from "react";
+import { useEffect, useMemo, useRef, useState } from "react";
 import { BackgroundTaskStatusIcon } from "@/components/agentic/background-task-status-icon";
 import { CopyButton } from "@/components/agentic/copy-button";
 import {
@@ -64,6 +65,18 @@ export type SessionContextPanelProps = {
    * session even after every step completed.
    */
   todos?: ToolTodoItem[] | null;
+  /**
+   * Whether the conversation's step list is still being read from the host;
+   * renders a bounded skeleton and placeholder count in place of the rows.
+   */
+  stepsLoading?: boolean;
+  /**
+   * Whether the step list may lag the host's latest state; in-progress rows
+   * render as unknown and a warning strip offers a retry.
+   */
+  stepsStale?: boolean;
+  /** Re-reads the step list from the host; offered only on the stale strip. */
+  onRetrySteps?: () => void;
   /**
    * Markdown files the conversation's write tools produced, newest first;
    * absent or empty hides the Artifacts section.
@@ -131,17 +144,6 @@ function runningProgress(run: SubagentSummary): string | null {
   const progress = run.progress?.trim();
   return progress ? progress : null;
 }
-
-/** Badge copy and tone of one todo step. */
-const TODO_STATUS_BADGE: Record<
-  ToolTodoItem["status"],
-  { label: string; tone: "neutral" | "info" | "success" }
-> = {
-  pending: { label: "pending", tone: "neutral" },
-  in_progress: { label: "in progress", tone: "info" },
-  completed: { label: "completed", tone: "success" },
-  unknown: { label: "unknown", tone: "neutral" },
-};
 
 function historyTime(run: SubagentSummary): number {
   return run.finished_at ?? run.started_at;
@@ -303,6 +305,9 @@ export function SessionContextPanel({
   remoteUrl,
   push,
   todos,
+  stepsLoading = false,
+  stepsStale = false,
+  onRetrySteps,
   artifacts,
   onOpenArtifact,
   subagents,
@@ -424,14 +429,61 @@ export function SessionContextPanel({
     changeTotals.files === 1
       ? t("1 file")
       : t("{count} files", { count: changeTotals.files });
-  const taskSteps = todos ?? [];
+  const taskSteps = useMemo<ToolTodoItem[]>(
+    () =>
+      stepsStale
+        ? (todos ?? []).map((step) =>
+            step.status === "in_progress"
+              ? { ...step, status: "unknown" }
+              : step,
+          )
+        : (todos ?? []),
+    [todos, stepsStale],
+  );
   const completedSteps = taskSteps.filter(
     (step) => step.status === "completed",
   ).length;
   const tasksDone = taskSteps.length > 0 && completedSteps === taskSteps.length;
+  const stepsPlaceholder = stepsLoading || taskSteps.length === 0;
   const taskPercent = taskSteps.length
     ? Math.round((completedSteps / taskSteps.length) * 100)
     : 0;
+  const showsSteps = taskSteps.length > 0 || stepsLoading || stepsStale;
+  const stepsListRef = useRef<HTMLUListElement | null>(null);
+  useEffect(() => {
+    if (stepsLoading) {
+      return;
+    }
+    const list = stepsListRef.current;
+    if (!list || taskSteps.length === 0) {
+      return;
+    }
+    const behavior = window.matchMedia("(prefers-reduced-motion: reduce)")
+      .matches
+      ? "auto"
+      : "smooth";
+    const maxScroll = Math.max(0, list.scrollHeight - list.clientHeight);
+    if (maxScroll === 0) {
+      return;
+    }
+    if (taskSteps.every((step) => step.status === "completed")) {
+      list.scrollTo?.({ top: maxScroll, behavior });
+      return;
+    }
+    const active = list.querySelector<HTMLElement>(
+      '[data-session-context-step-status="in_progress"]',
+    );
+    if (!active) {
+      return;
+    }
+    const previous = active.previousElementSibling as HTMLElement | null;
+    const maxPeek = Math.max(0, list.clientHeight - active.offsetHeight - 4);
+    const peek = previous ? Math.min(previous.offsetHeight + 2, maxPeek) : 0;
+    const top = Math.max(0, Math.min(maxScroll, active.offsetTop - peek));
+    if (Math.abs(list.scrollTop - top) >= 0.5) {
+      list.scrollTo?.({ top, behavior });
+    }
+  }, [stepsLoading, taskSteps]);
   // The conversation's markdown deliverables, newest first; the section stays
   // absent until a write tool produced one.
   const artifactRows = artifacts ?? [];
@@ -668,7 +720,7 @@ export function SessionContextPanel({
         </div>
       ) : null}
 
-      {taskSteps.length > 0 ? (
+      {showsSteps ? (
         <div
           className="border-t border-border"
           data-testid="session-context-tasks"
@@ -685,7 +737,9 @@ export function SessionContextPanel({
               data-testid="session-context-tasks-count"
               className="ml-auto shrink-0 text-[0.7rem] text-muted-foreground tabular-nums"
             >
-              {`${completedSteps}/${taskSteps.length}`}
+              {stepsPlaceholder
+                ? "—/—"
+                : `${completedSteps}/${taskSteps.length}`}
             </span>
           </div>
           <div className="mx-2.5 mb-1.5 h-[3px] overflow-hidden rounded-full bg-surface-muted">
@@ -693,59 +747,135 @@ export function SessionContextPanel({
               data-testid="session-context-tasks-progress"
               className={cn(
                 "h-full rounded-full transition-[width] duration-200",
-                tasksDone ? "bg-success" : "bg-accent",
+                !stepsPlaceholder && tasksDone ? "bg-success" : "bg-accent",
               )}
-              style={{ width: `${taskPercent}%` }}
+              style={{ width: `${stepsPlaceholder ? 0 : taskPercent}%` }}
             />
           </div>
-          <ul
-            aria-label={t("Steps")}
-            data-testid="session-context-tasks-list"
-            className="max-h-[176px] overflow-y-auto overscroll-y-none px-1.5 pb-2"
-          >
-            {taskSteps.map((step, index) => {
-              const stepBadge = TODO_STATUS_BADGE[step.status];
-              return (
-                <li
-                  key={`${index}-${step.text}`}
-                  className="flex min-w-0 items-start gap-1.5 rounded-sm px-1 py-1"
+          {stepsLoading ? (
+            <>
+              <ul
+                aria-label={t("Steps")}
+                aria-busy="true"
+                data-testid="session-context-tasks-loading"
+                className="flex max-h-[176px] flex-col gap-1.5 overflow-hidden px-2.5 pb-1.5"
+              >
+                {[84, 66, 73].map((width) => (
+                  <li
+                    key={width}
+                    className="flex animate-pulse items-center gap-1.5"
+                  >
+                    <span className="size-3.5 shrink-0 rounded-full bg-surface-muted" />
+                    <span
+                      className="h-3 rounded bg-surface-muted"
+                      style={{ width: `${width}%` }}
+                    />
+                  </li>
+                ))}
+              </ul>
+              <p
+                role="status"
+                className="flex items-center gap-1.5 px-2.5 pb-2 text-[0.7rem] text-muted-foreground"
+              >
+                <Loader2
+                  aria-hidden="true"
+                  className="size-3.5 shrink-0 animate-spin text-accent"
+                />
+                {t("Reading steps…")}
+              </p>
+            </>
+          ) : (
+            <>
+              {stepsStale ? (
+                <div
+                  role="alert"
+                  data-testid="session-context-tasks-stale"
+                  className="mx-2.5 mb-1.5 flex items-center gap-1.5 rounded-md border border-warning/30 bg-warning-surface px-2 py-1 text-[0.65rem] leading-snug text-warning"
                 >
-                  {step.status === "completed" ? (
-                    <CheckCircle2
-                      aria-hidden="true"
-                      className="mt-px size-3.5 shrink-0 text-success"
-                    />
-                  ) : step.status === "in_progress" ? (
-                    <Loader2
-                      aria-hidden="true"
-                      className="mt-px size-3.5 shrink-0 text-accent"
-                    />
-                  ) : (
-                    <Circle
-                      aria-hidden="true"
-                      className="mt-px size-3.5 shrink-0 text-muted-foreground/70"
-                    />
-                  )}
-                  <span
-                    className={cn(
-                      "min-w-0 flex-1 text-xs break-words",
-                      step.status === "completed"
-                        ? "text-muted-foreground line-through"
-                        : "text-foreground",
-                    )}
-                  >
-                    {step.text}
+                  <TriangleAlert
+                    aria-hidden="true"
+                    className="size-3.5 shrink-0"
+                  />
+                  <span className="min-w-0 flex-1">
+                    {t("Steps may be out of date.")}
                   </span>
-                  <Badge
-                    tone={stepBadge.tone}
-                    className="shrink-0 px-1 text-[0.575rem] leading-[13px]"
-                  >
-                    {t(stepBadge.label)}
-                  </Badge>
-                </li>
-              );
-            })}
-          </ul>
+                  {onRetrySteps ? (
+                    <button
+                      type="button"
+                      data-testid="session-context-tasks-retry"
+                      onClick={onRetrySteps}
+                      className="shrink-0 cursor-pointer underline underline-offset-2 hover:text-foreground focus-visible:outline-2 focus-visible:outline-offset-1 focus-visible:outline-focus"
+                    >
+                      {t("Retry")}
+                    </button>
+                  ) : null}
+                </div>
+              ) : null}
+              {taskSteps.length > 0 ? (
+                <ul
+                  ref={stepsListRef}
+                  aria-label={t("Steps")}
+                  data-testid="session-context-tasks-list"
+                  className="relative max-h-[176px] overflow-y-auto overscroll-y-none px-1.5 pb-2"
+                >
+                  {taskSteps.map((step, index) => {
+                    const statusLabel =
+                      step.status === "in_progress"
+                        ? "in progress"
+                        : step.status;
+                    return (
+                      <li
+                        key={`${index}-${step.text}`}
+                        data-session-context-step={index}
+                        data-session-context-step-status={step.status}
+                        className="flex min-w-0 items-start gap-1.5 rounded-sm px-1 py-1"
+                      >
+                        {step.status === "completed" ? (
+                          <CheckCircle2
+                            role="img"
+                            aria-label={t(statusLabel)}
+                            className="mt-px size-3.5 shrink-0 text-success"
+                          />
+                        ) : step.status === "in_progress" ? (
+                          <Loader2
+                            role="img"
+                            aria-label={t(statusLabel)}
+                            className="mt-px size-3.5 shrink-0 animate-spin text-accent"
+                          />
+                        ) : step.status === "unknown" ? (
+                          <TriangleAlert
+                            role="img"
+                            aria-label={t(statusLabel)}
+                            className="mt-px size-3.5 shrink-0 text-warning"
+                          />
+                        ) : (
+                          <Circle
+                            role="img"
+                            aria-label={t(statusLabel)}
+                            className="mt-px size-3.5 shrink-0 text-muted-foreground/70"
+                          />
+                        )}
+                        <span
+                          className={cn(
+                            "min-w-0 flex-1 text-xs font-medium break-words",
+                            step.status === "completed"
+                              ? "text-muted-foreground line-through"
+                              : step.status === "in_progress"
+                                ? "text-foreground"
+                                : step.status === "unknown"
+                                  ? "text-warning"
+                                  : "text-foreground/85",
+                          )}
+                        >
+                          {step.text}
+                        </span>
+                      </li>
+                    );
+                  })}
+                </ul>
+              ) : null}
+            </>
+          )}
         </div>
       ) : null}
 

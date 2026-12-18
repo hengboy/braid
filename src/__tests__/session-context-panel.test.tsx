@@ -18,10 +18,12 @@ import {
   project,
   renderApp,
   seedThread,
+  snapshotFor,
   subagentHistoryResult,
   subagentItem,
   subagentRun,
   subagentSummary,
+  thread,
   workspaceFixture,
 } from "./support/app-flow-harness";
 
@@ -511,11 +513,18 @@ describe("session context panel", () => {
     ).toHaveStyle({ width: "33%" });
     const list = within(panel).getByTestId("session-context-tasks-list");
     expect(list).toHaveClass("max-h-[176px]");
+    const completedText = within(section).getByText("Read the projection");
+    expect(completedText).toHaveClass("text-xs", "font-medium");
+    expect(completedText).toHaveClass("line-through");
+    const activeText = within(section).getByText("Add the Tasks section");
+    expect(activeText).toHaveClass("text-xs", "font-medium");
+    expect(activeText).not.toHaveClass("line-through");
     expect(
-      within(section).getByText("Read the projection"),
-    ).toBeInTheDocument();
-    expect(within(section).getByText("in progress")).toBeInTheDocument();
-    expect(within(section).getByText("pending")).toBeInTheDocument();
+      within(section).getByRole("img", { name: "in progress" }),
+    ).toHaveClass("animate-spin");
+    // The per-row status badges are gone; the icon and label carry the status.
+    expect(within(section).queryByText("in progress")).toBeNull();
+    expect(within(section).queryByText("pending")).toBeNull();
   });
 
   it("keeps a completed list in the card with a finished progress bar", async () => {
@@ -551,6 +560,298 @@ describe("session context panel", () => {
     expect(
       within(contextPanel()).queryByTestId("session-context-tasks"),
     ).toBeNull();
+  });
+
+  it("shows a loading skeleton until the first selected-thread snapshot settles", async () => {
+    const client = createFakeClient();
+    client.store.setHostDescriptor(client.hostId, hostDescriptor());
+    client.http.listProjects.mockResolvedValue([project()]);
+    const previewThread = thread({ title: "Auth refactor" });
+    client.http.listThreads.mockResolvedValue([previewThread]);
+    let resolveSubscribe: ((value: unknown) => void) | undefined;
+    client.subscribeThread.mockImplementation(
+      () =>
+        new Promise((resolve) => {
+          resolveSubscribe = resolve;
+        }),
+    );
+    renderApp(client);
+    await openThread("Auth refactor");
+
+    const panel = contextPanel();
+    const loading = within(panel).getByTestId("session-context-tasks-loading");
+    expect(loading).toHaveAttribute("aria-busy", "true");
+    expect(loading.children).toHaveLength(3);
+    expect(
+      within(panel).getByTestId("session-context-tasks-count"),
+    ).toHaveTextContent("—/—");
+    expect(within(panel).getByText("Reading steps…")).toBeInTheDocument();
+    expect(
+      within(panel).queryByTestId("session-context-tasks-list"),
+    ).toBeNull();
+
+    await act(async () => {
+      resolveSubscribe?.(
+        snapshotFor(previewThread, {
+          turns: [
+            todoTurn([
+              { text: "Read the projection", status: "completed" },
+              { text: "Add the Tasks section", status: "in_progress" },
+              { text: "Cover the selector", status: "pending" },
+            ]),
+          ],
+        }),
+      );
+    });
+
+    await waitFor(() =>
+      expect(
+        within(contextPanel()).queryByTestId("session-context-tasks-loading"),
+      ).toBeNull(),
+    );
+    const list = within(contextPanel()).getByTestId(
+      "session-context-tasks-list",
+    );
+    expect(within(list).getByText("Add the Tasks section")).toBeInTheDocument();
+    expect(
+      within(contextPanel()).getByTestId("session-context-tasks-count"),
+    ).toHaveTextContent("1/3");
+  });
+
+  it("offers a working retry when an uncached thread's first subscription rejects", async () => {
+    const user = userEvent.setup();
+    const client = createFakeClient();
+    client.store.setHostDescriptor(client.hostId, hostDescriptor());
+    client.http.listProjects.mockResolvedValue([project()]);
+    const previewThread = thread({ title: "Auth refactor" });
+    client.http.listThreads.mockResolvedValue([previewThread]);
+    client.subscribeThread
+      .mockRejectedValueOnce(new Error("sync failed"))
+      .mockResolvedValueOnce(
+        snapshotFor(previewThread, {
+          turns: [
+            todoTurn([
+              { text: "Read the projection", status: "completed" },
+              { text: "Add the Steps section", status: "in_progress" },
+              { text: "Cover the selector", status: "pending" },
+            ]),
+          ],
+        }),
+      );
+    renderApp(client);
+    await openThread("Auth refactor");
+
+    const panel = contextPanel();
+    const stale = await within(panel).findByTestId(
+      "session-context-tasks-stale",
+    );
+    expect(stale).toHaveAttribute("role", "alert");
+    expect(
+      within(panel).getByTestId("session-context-tasks-count"),
+    ).toHaveTextContent("—/—");
+    expect(
+      within(panel).queryByTestId("session-context-tasks-list"),
+    ).toBeNull();
+    const retry = within(panel).getByTestId("session-context-tasks-retry");
+    expect(retry).toHaveTextContent("Retry");
+
+    await user.click(retry);
+    await waitFor(() =>
+      expect(
+        within(contextPanel()).queryByTestId("session-context-tasks-stale"),
+      ).toBeNull(),
+    );
+    const list = within(contextPanel()).getByTestId(
+      "session-context-tasks-list",
+    );
+    expect(within(list).getByText("Add the Steps section")).toBeInTheDocument();
+    expect(
+      within(contextPanel()).getByTestId("session-context-tasks-count"),
+    ).toHaveTextContent("1/3");
+    expect(client.subscribeThread).toHaveBeenCalledTimes(2);
+  });
+
+  it("marks the steps stale after a failed sync and retries through the subscription", async () => {
+    const user = userEvent.setup();
+    const client = createFakeClient();
+    client.store.setHostDescriptor(client.hostId, hostDescriptor());
+    seedOpenThread(client, {
+      turns: [
+        todoTurn([
+          { text: "Step 1", status: "completed" },
+          { text: "Step 2", status: "completed" },
+          { text: "Step 3", status: "completed" },
+          { text: "Step 4", status: "completed" },
+          { text: "Step 5", status: "in_progress" },
+          { text: "Step 6", status: "pending" },
+        ]),
+      ],
+    });
+    let resolveRetry: ((value: unknown) => void) | undefined;
+    client.subscribeThread
+      .mockRejectedValueOnce(new Error("sync failed"))
+      .mockImplementationOnce(
+        () =>
+          new Promise((resolve) => {
+            resolveRetry = resolve;
+          }),
+      );
+    const href = window.location.href;
+    renderApp(client);
+    await openThread("Auth refactor");
+
+    const panel = contextPanel();
+    const stale = await within(panel).findByTestId(
+      "session-context-tasks-stale",
+    );
+    expect(stale).toHaveAttribute("role", "alert");
+    expect(stale).toHaveTextContent("Steps may be out of date.");
+    expect(
+      within(panel).getByTestId("session-context-tasks-count"),
+    ).toHaveTextContent("4/6");
+
+    const list = within(panel).getByTestId("session-context-tasks-list");
+    const staleActiveRow = list.querySelector(
+      '[data-session-context-step="4"]',
+    ) as HTMLElement;
+    expect(staleActiveRow).toHaveAttribute(
+      "data-session-context-step-status",
+      "unknown",
+    );
+    expect(
+      within(staleActiveRow).getByRole("img", { name: "unknown" }),
+    ).toHaveClass("text-warning");
+    expect(
+      within(panel).queryByRole("img", { name: "in progress" }),
+    ).toBeNull();
+
+    await user.click(within(panel).getByTestId("session-context-tasks-retry"));
+    await waitFor(() =>
+      expect(client.subscribeThread).toHaveBeenCalledTimes(2),
+    );
+    // The retry is still in flight: the stale strip and Retry stay visible
+    // and the active row stays unknown until the request settles.
+    expect(
+      within(contextPanel()).getByTestId("session-context-tasks-stale"),
+    ).toBeInTheDocument();
+    expect(
+      within(contextPanel()).getByTestId("session-context-tasks-retry"),
+    ).toBeInTheDocument();
+    const pendingList = within(contextPanel()).getByTestId(
+      "session-context-tasks-list",
+    );
+    const pendingActiveRow = pendingList.querySelector(
+      '[data-session-context-step="4"]',
+    ) as HTMLElement;
+    expect(pendingActiveRow).toHaveAttribute(
+      "data-session-context-step-status",
+      "unknown",
+    );
+
+    await act(async () => {
+      resolveRetry?.(undefined);
+    });
+    await waitFor(() =>
+      expect(
+        within(contextPanel()).queryByTestId("session-context-tasks-stale"),
+      ).toBeNull(),
+    );
+
+    const retriedList = within(contextPanel()).getByTestId(
+      "session-context-tasks-list",
+    );
+    const activeRow = retriedList.querySelector(
+      '[data-session-context-step="4"]',
+    ) as HTMLElement;
+    expect(activeRow).toHaveAttribute(
+      "data-session-context-step-status",
+      "in_progress",
+    );
+    expect(
+      within(activeRow).getByRole("img", { name: "in progress" }),
+    ).toHaveClass("animate-spin");
+    // The last good list stays visible and the retry never navigates away.
+    expect(
+      within(contextPanel()).getByTestId("session-context-tasks-count"),
+    ).toHaveTextContent("4/6");
+    expect(window.location.href).toBe(href);
+  });
+
+  it("clears a stale phase when a fresh snapshot replaces the turns slice", async () => {
+    const client = createFakeClient();
+    client.store.setHostDescriptor(client.hostId, hostDescriptor());
+    const seededThread = seedOpenThread(client, {
+      turns: [
+        todoTurn([
+          { text: "Step 1", status: "completed" },
+          { text: "Step 2", status: "completed" },
+          { text: "Step 3", status: "completed" },
+          { text: "Step 4", status: "completed" },
+          { text: "Step 5", status: "in_progress" },
+          { text: "Step 6", status: "pending" },
+        ]),
+      ],
+    });
+    client.subscribeThread.mockRejectedValueOnce(new Error("sync failed"));
+    renderApp(client);
+    await openThread("Auth refactor");
+
+    const panel = contextPanel();
+    await within(panel).findByTestId("session-context-tasks-stale");
+    const staleList = within(panel).getByTestId("session-context-tasks-list");
+    const staleActiveRow = staleList.querySelector(
+      '[data-session-context-step="4"]',
+    ) as HTMLElement;
+    expect(staleActiveRow).toHaveAttribute(
+      "data-session-context-step-status",
+      "unknown",
+    );
+
+    act(() => {
+      client.store.applySnapshot(
+        client.hostId,
+        seededThread.thread_id,
+        snapshotFor(seededThread, {
+          turns: [
+            todoTurn([
+              { text: "Step 1", status: "completed" },
+              { text: "Step 2", status: "completed" },
+              { text: "Step 3", status: "completed" },
+              { text: "Step 4", status: "completed" },
+              { text: "Step 5", status: "completed" },
+              { text: "Step 6 running", status: "in_progress" },
+            ]),
+          ],
+        }),
+      );
+    });
+
+    await waitFor(() =>
+      expect(
+        within(contextPanel()).queryByTestId("session-context-tasks-stale"),
+      ).toBeNull(),
+    );
+    expect(
+      within(contextPanel()).getByTestId("session-context-tasks-count"),
+    ).toHaveTextContent("5/6");
+    const refreshedList = within(contextPanel()).getByTestId(
+      "session-context-tasks-list",
+    );
+    const activeRow = refreshedList.querySelector(
+      '[data-session-context-step="5"]',
+    ) as HTMLElement;
+    expect(activeRow).toHaveAttribute(
+      "data-session-context-step-status",
+      "in_progress",
+    );
+    expect(
+      within(activeRow).getByRole("img", { name: "in progress" }),
+    ).toHaveClass("animate-spin");
+    expect(within(activeRow).getByText("Step 6 running")).toBeInTheDocument();
+    expect(
+      within(contextPanel()).queryByTestId("session-context-tasks-retry"),
+    ).toBeNull();
+    expect(client.subscribeThread).toHaveBeenCalledTimes(1);
   });
 
   it("opens a running subagent in the right-hand workbench tab on click", async () => {
