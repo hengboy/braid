@@ -2,12 +2,7 @@ import { act, render, screen, within } from "@testing-library/react";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { MessageBubble } from "@/components/agentic/message-bubble";
 import { VirtualTimeline } from "@/features/thread/VirtualTimeline";
-import {
-  formatTps,
-  formatTtft,
-  turnTps,
-  turnTtftMs,
-} from "@/lib/token-speed";
+import { formatTps, formatTtft, turnTps, turnTtftMs } from "@/lib/token-speed";
 
 vi.mock("@/platform", () => ({
   platformMode: "web",
@@ -31,12 +26,78 @@ describe("token speed calculations", () => {
       },
     };
     expect(turnTtftMs(turn)).toBe(820);
-    expect(turnTps(turn)).toBeCloseTo(480 / 11.4, 4);
+    expect(turnTps(turn)).toBeCloseTo(480 / 12.22, 4);
     expect(formatTtft(820)).toBe("820ms");
     expect(formatTtft(1_460)).toBe("1.46s");
-    expect(formatTps(480 / 11.4)).toBe("42.1 tok/s");
+    expect(formatTps(480 / 12.22)).toBe("39.3 tok/s");
     expect(formatTtft(null)).toBe("—");
     expect(formatTps(null)).toBe("—");
+  });
+
+  it("divides output tokens by the whole attempt window including the first-token wait", () => {
+    const turn = {
+      status: "completed" as const,
+      started_at: 1_000,
+      first_token_at: 7_000,
+      finished_at: 11_000,
+      usage: {
+        input_tokens: 100,
+        output_tokens: 400,
+        total_tokens: 500,
+        cost_usd: null,
+      },
+    };
+    // 400 tokens / 10s whole attempt, not 400 / 4s from first token.
+    expect(turnTps(turn)).toBeCloseTo(40, 4);
+  });
+
+  it("requires an observed first output, a positive attempt window and an explicit token count", () => {
+    const usage = {
+      input_tokens: 100,
+      output_tokens: 400,
+      total_tokens: 500,
+      cost_usd: null,
+    };
+    expect(
+      turnTps({
+        started_at: 1_000,
+        first_token_at: null,
+        finished_at: 11_000,
+        usage,
+      }),
+    ).toBeNull();
+    expect(
+      turnTps({
+        started_at: 1_000,
+        first_token_at: 2_000,
+        finished_at: 1_000,
+        usage,
+      }),
+    ).toBeNull();
+    expect(
+      turnTps({
+        started_at: null,
+        first_token_at: 2_000,
+        finished_at: 11_000,
+        usage,
+      }),
+    ).toBeNull();
+    expect(
+      turnTps({
+        started_at: 1_000,
+        first_token_at: 2_000,
+        finished_at: 11_000,
+        usage: null,
+      }),
+    ).toBeNull();
+    expect(
+      turnTps({
+        started_at: 1_000,
+        first_token_at: 2_000,
+        finished_at: 11_000,
+        usage: { ...usage, output_tokens: 0 },
+      }),
+    ).toBe(0);
   });
 });
 
@@ -68,7 +129,7 @@ describe("MessageBubble token speed action bar", () => {
     const tps = screen.getByTestId("turn-tps");
     expect(time).not.toBeNull();
     expect(ttft).toHaveTextContent("TTFT820ms");
-    expect(tps).toHaveTextContent("TPS42.1 tok/s");
+    expect(tps).toHaveTextContent("TPS39.3 tok/s");
     const row = ttft.parentElement as HTMLElement;
     expect(row.className).not.toContain("opacity-0");
 
@@ -121,7 +182,7 @@ describe("MessageBubble token speed action bar", () => {
       />,
     );
     expect(screen.getByTestId("turn-ttft")).toHaveTextContent("TTFT820ms");
-    expect(screen.getByTestId("turn-tps")).toHaveTextContent("TPS42.1 tok/s");
+    expect(screen.getByTestId("turn-tps")).toHaveTextContent("TPS39.3 tok/s");
   });
 
   it("shows an em dash when the turn has no speed data", () => {

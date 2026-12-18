@@ -1,7 +1,7 @@
 import type { AttachmentInfo, ToolCallProgress } from "@braid/protocol-ts";
 import { memo, type ReactNode, useCallback, useEffect, useState } from "react";
 import { useT } from "../../lib/i18n";
-import { formatTps, formatTtft } from "../../lib/token-speed";
+import { computeTps, formatTps, formatTtft } from "../../lib/token-speed";
 import { cn } from "../../lib/utils";
 import { AttachmentChip } from "./attachment-chip";
 import { BlobOutput } from "./blob-output";
@@ -188,14 +188,12 @@ export const MessageBubble = memo(function MessageBubble({
   const timeLabel = formatMessageTime(timestamp);
   const waitingForFirstToken =
     isAssistant && streaming && startedAt != null && firstTokenAt == null;
-  const tps =
-    firstTokenAt != null &&
-    finishedAt != null &&
-    finishedAt > firstTokenAt &&
-    outputTokens != null &&
-    outputTokens > 0
-      ? outputTokens / ((finishedAt - firstTokenAt) / 1000)
-      : null;
+  const tps = computeTps({
+    started_at: startedAt,
+    first_token_at: firstTokenAt,
+    finished_at: finishedAt,
+    output_tokens: outputTokens,
+  });
   const collapsible = !isAssistant && text.length > LONG_MESSAGE_THRESHOLD;
   const showsAttachments =
     !isAssistant && attachments && attachments.length > 0 && getAttachment;
@@ -343,7 +341,7 @@ export const MessageBubble = memo(function MessageBubble({
               </span>
               <span
                 className="inline-flex items-center gap-1 rounded-md border border-border/60 bg-surface-muted/60 px-1.5 py-0.5 text-2xs whitespace-nowrap text-muted-foreground tabular-nums"
-                title="Output tokens per second from first token to completion"
+                title="Average output tokens per second over the whole turn (start to completion, including wait for the first token)"
                 data-testid="turn-tps"
               >
                 <span className="font-medium tracking-wide">TPS</span>
