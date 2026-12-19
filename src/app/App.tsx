@@ -2808,7 +2808,12 @@ function AppContent({
   ) : undefined;
 
   const updateChecks = resolveUpdateChecksPreferences(preferences.updateChecks);
-  const updateCenter = useUpdateCenter(client, descriptor, updateChecks);
+  const updateCenter = useUpdateCenter(
+    client,
+    descriptor,
+    updateChecks,
+    activeHostStatus === "connected",
+  );
   const desktopUpdate = useDesktopUpdate({ autoCheck: true });
 
   const projectsHeading = (
