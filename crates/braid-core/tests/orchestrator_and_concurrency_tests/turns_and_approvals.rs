@@ -2096,6 +2096,42 @@ async fn a_completed_turn_returns_to_main_workspace_after_worktree_removal() {
 }
 
 #[tokio::test]
+async fn a_checkout_removed_shutdown_interruption_completes_and_returns_to_main() {
+    let rig = RemovedCheckoutRig::new(Some(MockTurnScript {
+        hold_until_cancel: true,
+        ..Default::default()
+    }))
+    .await;
+    let turn_id = rig.send("removed-shutdown", "ship the change").await;
+    rig.wait_turn(&turn_id, TurnStatus::Running).await;
+    rig.remove_checkout();
+    rig.provider
+        .emit(NormalizedAgentEvent::TurnFailed {
+            error_code: "execution_shutdown".to_owned(),
+            message: "opencode execution interrupted: shutdown".to_owned(),
+        })
+        .await;
+    rig.wait_turn(&turn_id, TurnStatus::Completed).await;
+    rig.wait_unwatch().await;
+
+    let thread = rig.thread().await;
+    assert_eq!(thread.status, ThreadStatus::Idle);
+    assert_ne!(
+        thread.workspace_id, rig.workspace_id,
+        "the completed turn must return to the main workspace"
+    );
+    let main = rig
+        .storage
+        .get_workspace(&thread.workspace_id)
+        .await
+        .expect("main workspace lookup")
+        .expect("main workspace row");
+    assert_eq!(main.kind, WorkspaceKind::Main);
+    assert_eq!(rig.workspace().await.status, WorkspaceStatus::Cleaned);
+    rig.handle.shutdown().await;
+}
+
+#[tokio::test]
 async fn a_checkout_removed_before_dispatch_cleans_the_workspace_and_releases_the_queue() {
     let rig = RemovedCheckoutRig::new(None).await;
     rig.remove_checkout();

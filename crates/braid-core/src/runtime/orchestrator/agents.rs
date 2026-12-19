@@ -7,6 +7,8 @@ const TOOL_PROGRESS_PERSIST_INTERVAL_MS: i64 = 250;
 const EMPTY_ANSWER_ERROR_CODE: &str = "empty_response";
 /// Reader-facing reason for a terminal turn that streamed no answer.
 const EMPTY_ANSWER_MESSAGE: &str = "The provider finished the turn without returning an answer.";
+/// Normalized error code for a provider execution torn down because its workspace disappeared.
+const PROVIDER_SHUTDOWN_ERROR_CODE: &str = "execution_shutdown";
 
 /// One provider-reported background-job update to project onto a provider-job task.
 pub(super) struct ProviderJobUpdate {
@@ -1405,7 +1407,11 @@ impl Actor {
         // A completion frame that streamed no answer is a provider failure, not a finished turn:
         // reasoning and tool evidence alone would otherwise mark the run Done with nothing to read.
         // Deciding before the terminal seal lets the failure path own the single terminal transition.
-        if self.turn_streamed_no_answer(&thread_id, &turn_id).await == Some(true) {
+        // A worktree removed during the turn is the exception: the provider is torn down with the
+        // checkout, so its tool evidence is the completed delivery and the thread returns to main.
+        if self.turn_streamed_no_answer(&thread_id, &turn_id).await == Some(true)
+            && !self.thread_checkout_removed(&thread_id).await?
+        {
             return self
                 .agent_turn_failed(
                     turn,
@@ -1684,6 +1690,17 @@ impl Actor {
             _ => None,
         };
         let checkout_removed = workspace.as_ref().is_some_and(checkout_is_removed);
+        // OpenCode shuts down a session when the agent removes the worktree it was running in.
+        // That teardown is the last step of an intentional delivery, so finish the turn instead of
+        // reporting the provider shutdown as a failure.
+        if checkout_removed && error_code == PROVIDER_SHUTDOWN_ERROR_CODE {
+            tracing::info!(
+                thread_id = %thread_id,
+                turn_id = %turn_id,
+                "provider shut down after its worktree was removed; completing the turn"
+            );
+            return Box::pin(self.agent_turn_completed(turn, None, now)).await;
+        }
         let error_code =
             Self::effective_error_code(workspace.as_ref(), turn.started_at.is_some(), error_code);
         tracing::warn!(
@@ -2744,6 +2761,17 @@ impl Actor {
             first_token_at: guard.first_token_at(),
         }
     }
+    /// Whether the thread's active worktree checkout is missing.
+    async fn thread_checkout_removed(&self, thread_id: &str) -> Result<bool, CoreError> {
+        let Some(thread) = self.storage.get_thread(thread_id).await? else {
+            return Ok(false);
+        };
+        let Some(workspace) = self.storage.get_workspace(&thread.workspace_id).await? else {
+            return Ok(false);
+        };
+        Ok(checkout_is_removed(&workspace))
+    }
+
     /// Whether this turn's live buffer proves the provider streamed no answer text.
     ///
     /// `None` means the buffer cannot answer for this turn (already released, or owned by a later
