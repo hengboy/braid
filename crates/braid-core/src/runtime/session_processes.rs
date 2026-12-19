@@ -17,6 +17,15 @@ const TERM_GRACE: Duration = Duration::from_secs(2);
 /// How long `SIGKILL` survivors are polled before the cleanup reports failure.
 const KILL_WAIT: Duration = Duration::from_secs(2);
 
+#[cfg(unix)]
+const SIGTERM: i32 = libc::SIGTERM;
+#[cfg(unix)]
+const SIGKILL: i32 = libc::SIGKILL;
+#[cfg(not(unix))]
+const SIGTERM: i32 = 15;
+#[cfg(not(unix))]
+const SIGKILL: i32 = 9;
+
 /// Maximum characters of a process command line carried in diagnostics.
 const COMMAND_LIMIT: usize = 240;
 
@@ -67,7 +76,7 @@ fn stop_blocking(marker: &str) -> Result<Vec<SessionProcess>, SessionProcessClea
             observed
                 .entry(process.pid)
                 .or_insert_with(|| process.command.clone());
-            signal_pid(process.pid, libc::SIGTERM);
+            signal_pid(process.pid, SIGTERM);
         }
         if Instant::now() >= term_deadline {
             break;
@@ -89,7 +98,7 @@ fn stop_blocking(marker: &str) -> Result<Vec<SessionProcess>, SessionProcessClea
             observed
                 .entry(process.pid)
                 .or_insert_with(|| process.command.clone());
-            signal_pid(process.pid, libc::SIGKILL);
+            signal_pid(process.pid, SIGKILL);
         }
         if Instant::now() >= kill_deadline {
             return Err(SessionProcessCleanupError::Surviving(processes));

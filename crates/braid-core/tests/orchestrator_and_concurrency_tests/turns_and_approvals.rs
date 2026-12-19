@@ -217,14 +217,26 @@ async fn fresh_turn_context_has_empty_session_environment() {
     let context = contexts.last().expect("turn context");
     assert_eq!(
         context.env.len(),
-        1,
+        2,
         "a fresh turn exposes only its session-private environment"
     );
+    let tmpdir = context
+        .env
+        .iter()
+        .find(|(name, _)| name == "TMPDIR")
+        .expect("the session environment injects the private TMPDIR");
     assert!(
-        context.env[0].0 == "TMPDIR"
-            && context.env[0].1.contains("session-runtime")
-            && context.env[0].1.ends_with("/tmp"),
+        tmpdir.1.contains("session-runtime") && tmpdir.1.ends_with("/tmp"),
         "the session environment injects the private TMPDIR"
+    );
+    let process_tag = context
+        .env
+        .iter()
+        .find(|(name, _)| name == braid_core::runtime::SESSION_PROCESS_TAG_ENV)
+        .expect("the session environment tags provider children for cleanup");
+    assert_eq!(
+        process_tag.1, context.thread_id,
+        "the process tag identifies the owning thread"
     );
     assert!(
         context.isolation.is_some(),

@@ -146,6 +146,7 @@ impl Runtime {
         supervisor.set_max_provider_processes(
             usize::try_from(config.max_provider_processes).unwrap_or(usize::MAX),
         );
+        #[cfg(unix)]
         let ssh_agent = config.secret_store.clone().map(|store| {
             Arc::new(crate::ssh_agent::SshAgentHub::new(
                 storage.clone(),
@@ -155,6 +156,8 @@ impl Runtime {
                 config.host_id.clone(),
             ))
         });
+        #[cfg(not(unix))]
+        let ssh_agent: Option<Arc<crate::ssh_agent::SshAgentHub>> = None;
         if let Some(hub) = &ssh_agent {
             if let Err(error) = hub.cancel_stale_requests().await {
                 tracing::warn!(%error, "could not cancel stale ssh signing requests");

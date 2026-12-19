@@ -111,9 +111,9 @@
     {
       "path": "crates/braid-core/src/isolation.rs",
       "kind": "rust-allow",
-      "max_count": 2,
+      "max_count": 6,
       "owner": "backend",
-      "reason": "Grant insertion and composer-confirmed grant application bind the transaction, thread, workspace, config, runtime root, inputs and clock explicitly; grouping them would hide the transaction ordering.",
+      "reason": "Grant insertion and composer-confirmed grant application, host-level default replacement/seeding and session policy compilation bind transaction, thread, workspace, config, runtime root, home, inputs and clock explicitly; grouping them into structs would hide the transaction ordering.",
       "expires_on": "2027-06-30"
     },
     {
@@ -138,6 +138,14 @@
       "max_count": 1,
       "owner": "backend",
       "reason": "The grant-row seed helper binds every persisted column explicitly for readability in the migration coverage test.",
+      "expires_on": "2027-06-30"
+    },
+    {
+      "path": "crates/braid-adapters/tests/live_provider_update.rs",
+      "kind": "rust-ignore",
+      "max_count": 2,
+      "owner": "backend",
+      "reason": "Live provider update check and install tests require authenticated local agent CLIs opted in via BRAID_LIVE_CLI_SMOKE=1.",
       "expires_on": "2027-06-30"
     }
   ]

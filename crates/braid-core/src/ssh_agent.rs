@@ -21,6 +21,7 @@ use signature::Signer;
 use sqlx::{Row, Sqlite, Transaction};
 use ssh_key::private::{Ed25519Keypair, KeypairData};
 use ssh_key::{Algorithm, HashAlg, PrivateKey, PublicKey};
+#[cfg(unix)]
 use tokio::net::{UnixListener, UnixStream};
 use tokio::sync::oneshot;
 use zeroize::Zeroizing;
@@ -847,6 +848,7 @@ pub struct SshAgentHub {
     data_dir: PathBuf,
     host_id: String,
     waiters: Mutex<HashMap<String, oneshot::Sender<SshSignDecision>>>,
+    #[cfg(unix)]
     listeners: tokio::sync::Mutex<HashMap<String, PathBuf>>,
     approval_timeout: Duration,
 }
@@ -877,6 +879,7 @@ impl SshAgentHub {
             data_dir,
             host_id: host_id.unwrap_or_else(|| "local".to_owned()),
             waiters: Mutex::new(HashMap::new()),
+            #[cfg(unix)]
             listeners: tokio::sync::Mutex::new(HashMap::new()),
             approval_timeout: SIGN_APPROVAL_TIMEOUT,
         }
@@ -918,6 +921,7 @@ impl SshAgentHub {
     }
 
     /// Bind the session's Unix socket once and start accepting agent connections.
+    #[cfg(unix)]
     pub async fn ensure_session_socket(
         self: &Arc<Self>,
         thread_id: &str,
@@ -967,6 +971,17 @@ impl SshAgentHub {
         Ok(path)
     }
 
+    /// Bind the session's Unix socket once and start accepting agent connections.
+    #[cfg(not(unix))]
+    pub async fn ensure_session_socket(
+        self: &Arc<Self>,
+        _thread_id: &str,
+    ) -> Result<PathBuf, CoreError> {
+        Err(CoreError::InvalidState(
+            "the built-in SSH agent requires Unix domain sockets".to_owned(),
+        ))
+    }
+
     /// Wake the socket handler waiting on one resolved sign request.
     pub fn wake_waiter(&self, request_id: &str, decision: SshSignDecision) {
         let sender = self
@@ -979,6 +994,7 @@ impl SshAgentHub {
         }
     }
 
+    #[cfg(unix)]
     async fn handle_connection(self: Arc<Self>, thread_id: &str, mut stream: UnixStream) {
         let mut binding: Option<HostKeyBinding> = None;
         loop {
@@ -1401,6 +1417,7 @@ fn failure_frame() -> Vec<u8> {
     vec![SSH_AGENT_FAILURE]
 }
 
+#[cfg(unix)]
 async fn read_frame(stream: &mut UnixStream) -> std::io::Result<Option<Vec<u8>>> {
     use tokio::io::AsyncReadExt;
     let mut length = [0u8; 4];
@@ -1421,6 +1438,7 @@ async fn read_frame(stream: &mut UnixStream) -> std::io::Result<Option<Vec<u8>>>
     Ok(Some(payload))
 }
 
+#[cfg(unix)]
 async fn write_frame(stream: &mut UnixStream, payload: &[u8]) -> std::io::Result<()> {
     use tokio::io::AsyncWriteExt;
     let mut frame = Vec::with_capacity(4 + payload.len());

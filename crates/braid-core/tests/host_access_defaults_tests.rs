@@ -980,7 +980,7 @@ async fn actor_rejects_locked_and_invalid_defaults_updates() {
     let refused = update_defaults(&locked_handle, "locked-update", vec![], vec![], 0).await;
     assert_eq!(refused.status, CommandStatus::Rejected, "{refused:?}");
     assert_eq!(
-        refused.error.as_ref().map(|error| error.code.clone()),
+        refused.error.as_ref().map(|error| error.code),
         Some(ErrorCode::Forbidden)
     );
     let still_empty = get_defaults(&locked_handle, "locked-get-after").await;

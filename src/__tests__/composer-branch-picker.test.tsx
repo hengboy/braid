@@ -193,7 +193,7 @@ describe("draft branch picker", () => {
       }),
     );
     const composer = screen.getByPlaceholderText(
-      "Ask anything, @ to mention, / for actions",
+      "Ask anything, @ for skills and commands",
     );
     await user.type(composer, "use the develop branch");
     await user.click(
@@ -304,7 +304,7 @@ describe("draft branch picker", () => {
       }),
     );
     const composer = screen.getByPlaceholderText(
-      "Ask anything, @ to mention, / for actions",
+      "Ask anything, @ for skills and commands",
     );
     await user.type(composer, "switch project branch");
     await user.click(
