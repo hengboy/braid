@@ -306,9 +306,9 @@ fn title_script(title: &str) -> MockTurnScript {
     }
 }
 
-async fn wait_for_title(rig: &HandoffRig, expected: &str) -> bool {
+async fn wait_for_title(rig: &HandoffRig, tid: &str, expected: &str) -> bool {
     let storage = rig.storage.clone();
-    let tid = rig.tid.clone();
+    let tid = tid.to_owned();
     let expected = expected.to_owned();
     wait_until(move || {
         let storage = storage.clone();
@@ -356,7 +356,7 @@ async fn provider_title_replaces_the_new_thread_placeholder() {
         .await;
     assert_eq!(first.status, CommandStatus::Accepted);
     assert!(
-        wait_for_title(&rig, "Native session title").await,
+        wait_for_title(&rig, &rig.tid, "Native session title").await,
         "the provider-suggested title must replace the placeholder"
     );
     rig.handle.shutdown().await;
@@ -534,7 +534,7 @@ async fn first_message_derives_the_title_immediately_and_provider_title_still_wi
 
     rig.codex.release_start();
     assert!(
-        wait_for_title(&rig, "Provider refined title").await,
+        wait_for_title(&rig, &tid, "Provider refined title").await,
         "a later provider title must still replace the local title"
     );
     rig.handle.shutdown().await;
@@ -638,7 +638,7 @@ async fn native_title_already_present_skips_derivation() {
     let first = rig.send("title-first", "first native turn", None).await;
     assert_eq!(first.status, CommandStatus::Accepted);
     assert!(
-        wait_for_title(&rig, "Native title").await,
+        wait_for_title(&rig, &rig.tid, "Native title").await,
         "the native title must apply before derivation runs"
     );
     let turn_id = first.data["turn_id"].as_str().expect("turn id").to_owned();
@@ -728,7 +728,7 @@ async fn later_provider_title_replaces_earlier_provider_title() {
     let first = rig.send("title-first", "first native turn", None).await;
     assert_eq!(first.status, CommandStatus::Accepted);
     assert!(
-        wait_for_title(&rig, "First native title").await,
+        wait_for_title(&rig, &rig.tid, "First native title").await,
         "the first provider title must apply"
     );
 
@@ -737,7 +737,7 @@ async fn later_provider_title_replaces_earlier_provider_title() {
     let second = rig.send("title-second", "second native turn", None).await;
     assert_eq!(second.status, CommandStatus::Accepted);
     assert!(
-        wait_for_title(&rig, "Second native").await,
+        wait_for_title(&rig, &rig.tid, "Second native").await,
         "an unlocked thread must keep only the newest provider title"
     );
     rig.handle.shutdown().await;
@@ -750,7 +750,7 @@ async fn empty_provider_title_keeps_the_current_title() {
     let first = rig.send("title-first", "first native turn", None).await;
     assert_eq!(first.status, CommandStatus::Accepted);
     assert!(
-        wait_for_title(&rig, "Kept title").await,
+        wait_for_title(&rig, &rig.tid, "Kept title").await,
         "the first provider title must apply"
     );
 

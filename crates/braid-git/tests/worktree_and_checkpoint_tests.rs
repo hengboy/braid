@@ -1952,11 +1952,10 @@ async fn create_skips_uninitialized_submodule_without_failing() {
         !untouched.join(".git").exists(),
         "uninitialized submodule directory stays an empty placeholder"
     );
-    assert_eq!(
+    assert!(
         std::fs::read_dir(&untouched)
             .map(|mut entries| entries.next().is_none())
             .unwrap_or(true),
-        true,
         "uninitialized placeholder stays empty"
     );
 }

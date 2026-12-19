@@ -125,8 +125,10 @@ async fn open_rig() -> Rig {
         .await
         .expect("project created");
     let gh = executable_gh(dir.path(), &fake_gh_script(dir.path()));
-    let mut ports = RuntimePorts::default();
-    ports.forge = Arc::new(GitForgeReadService::with_gh_executable(gh));
+    let ports = RuntimePorts {
+        forge: Arc::new(GitForgeReadService::with_gh_executable(gh)),
+        ..RuntimePorts::default()
+    };
     let collaborators = ServerCollaborators {
         ports,
         data_dir: dir.path().to_path_buf(),

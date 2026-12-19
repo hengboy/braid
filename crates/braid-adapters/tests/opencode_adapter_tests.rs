@@ -4951,20 +4951,17 @@ async fn background_job_does_not_hold_the_turn_open_and_late_updates_arrive() {
     ));
     server.send(parent_execution_succeeded());
     let _ = tokio::time::timeout(Duration::from_millis(300), async {
-        loop {
-            match rx.recv().await {
-                Some(event) => assert!(
-                    !matches!(
-                        event,
-                        NormalizedAgentEvent::TextDelta { .. }
-                            | NormalizedAgentEvent::TurnCompleted { .. }
-                            | NormalizedAgentEvent::TurnFailed { .. }
-                            | NormalizedAgentEvent::AuthRequired { .. }
-                    ),
-                    "a late wake run reopened the completed turn: {event:?}"
+        while let Some(event) = rx.recv().await {
+            assert!(
+                !matches!(
+                    event,
+                    NormalizedAgentEvent::TextDelta { .. }
+                        | NormalizedAgentEvent::TurnCompleted { .. }
+                        | NormalizedAgentEvent::TurnFailed { .. }
+                        | NormalizedAgentEvent::AuthRequired { .. }
                 ),
-                None => break,
-            }
+                "a late wake run reopened the completed turn: {event:?}"
+            );
         }
     })
     .await;
@@ -5093,19 +5090,16 @@ async fn live_background_job_produces_no_failure_after_parent_success() {
 
     // Drain longer than the 60ms streaming budget; no failure or second terminal may appear.
     let _ = tokio::time::timeout(Duration::from_millis(250), async {
-        loop {
-            match rx.recv().await {
-                Some(event) => assert!(
-                    !matches!(
-                        event,
-                        NormalizedAgentEvent::TurnCompleted { .. }
-                            | NormalizedAgentEvent::TurnFailed { .. }
-                            | NormalizedAgentEvent::AuthRequired { .. }
-                    ),
-                    "the watchdog or a late frame ended the turn again: {event:?}"
+        while let Some(event) = rx.recv().await {
+            assert!(
+                !matches!(
+                    event,
+                    NormalizedAgentEvent::TurnCompleted { .. }
+                        | NormalizedAgentEvent::TurnFailed { .. }
+                        | NormalizedAgentEvent::AuthRequired { .. }
                 ),
-                None => break,
-            }
+                "the watchdog or a late frame ended the turn again: {event:?}"
+            );
         }
     })
     .await;
@@ -5306,20 +5300,17 @@ async fn cancel_background_task_after_turn_completion_clears_detached_watcher() 
     // second update or reopen the completed turn.
     server.send(parent_job("job-1", "completed"));
     let _ = tokio::time::timeout(Duration::from_millis(300), async {
-        loop {
-            match rx.recv().await {
-                Some(event) => assert!(
-                    background_job_updates(std::slice::from_ref(&event)).is_empty()
-                        && !matches!(
-                            event,
-                            NormalizedAgentEvent::TurnCompleted { .. }
-                                | NormalizedAgentEvent::TurnFailed { .. }
-                                | NormalizedAgentEvent::AuthRequired { .. }
-                        ),
-                    "cancel must clear adapter state without a terminal frame: {event:?}"
-                ),
-                None => break,
-            }
+        while let Some(event) = rx.recv().await {
+            assert!(
+                background_job_updates(std::slice::from_ref(&event)).is_empty()
+                    && !matches!(
+                        event,
+                        NormalizedAgentEvent::TurnCompleted { .. }
+                            | NormalizedAgentEvent::TurnFailed { .. }
+                            | NormalizedAgentEvent::AuthRequired { .. }
+                    ),
+                "cancel must clear adapter state without a terminal frame: {event:?}"
+            );
         }
     })
     .await;
