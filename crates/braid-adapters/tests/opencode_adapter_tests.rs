@@ -2420,6 +2420,36 @@ async fn interrupted_terminal_fails_turn_with_interruption_code() {
 }
 
 #[tokio::test]
+async fn shutdown_interruption_reports_its_own_error_code() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let server = start_mock(
+        "secret",
+        vec![
+            json!({"type":"session.execution.interrupted","data":{"sessionID":"session-1","reason":"shutdown"}}).to_string(),
+        ],
+        "recovered final",
+    )
+    .await;
+    let adapter = OpenCodeAdapter::new()
+        .with_server_url(server.url.clone())
+        .with_password("secret".to_owned());
+    let (tx, mut rx) = mpsc::channel(64);
+    adapter
+        .start_turn(ctx(dir.path(), None), tx)
+        .await
+        .expect("start shutdown-interrupted turn");
+    let events = collect_to_completion(&mut rx).await;
+    assert!(
+        events.iter().any(|event| matches!(
+            event,
+            NormalizedAgentEvent::TurnFailed { error_code, message }
+                if error_code == "execution_shutdown" && message.contains("shutdown")
+        )),
+        "a shutdown interruption must fail the turn with its own code and reason: {events:?}"
+    );
+}
+
+#[tokio::test]
 async fn foreign_execution_succeeded_does_not_end_the_turn() {
     let dir = tempfile::tempdir().expect("tempdir");
     let server = start_mock(

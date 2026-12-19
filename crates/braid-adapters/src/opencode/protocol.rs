@@ -409,8 +409,15 @@ pub fn translate(frame: &Value, session_id: &str) -> Option<NormalizedAgentEvent
         }
         "session.execution.interrupted" => {
             let reason = data.get("reason").and_then(Value::as_str);
+            // OpenCode tears a turn down with `shutdown` when its session location disappears
+            // (for example an agent removing its own worktree). Keep that reason explicit so the
+            // host can finish the turn as delivered instead of reporting an interruption failure.
+            let error_code = match reason {
+                Some("shutdown") => "execution_shutdown",
+                _ => "execution_interrupted",
+            };
             NormalizedAgentEvent::TurnFailed {
-                error_code: "execution_interrupted".to_owned(),
+                error_code: error_code.to_owned(),
                 message: sanitize_provider_message(&match reason {
                     Some(reason) => format!("opencode execution interrupted: {reason}"),
                     None => "opencode execution interrupted".to_owned(),
