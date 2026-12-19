@@ -2024,6 +2024,66 @@ async fn a_checkout_removed_mid_turn_cleans_the_workspace_and_releases_the_queue
 }
 
 #[tokio::test]
+async fn a_completed_turn_returns_to_main_workspace_after_worktree_removal() {
+    let rig = RemovedCheckoutRig::new(Some(MockTurnScript {
+        gate_start: true,
+        ..Default::default()
+    }))
+    .await;
+    let turn_id = rig.send("removed-on-completion", "ship the change").await;
+    let provider = rig.provider.clone();
+    assert!(
+        wait_until(move || {
+            let provider = provider.clone();
+            async move { provider.start_calls() >= 1 }
+        })
+        .await,
+        "the turn must be dispatched before removing its checkout"
+    );
+    rig.remove_checkout();
+    rig.provider.release_start();
+    rig.wait_turn(&turn_id, TurnStatus::Completed).await;
+    rig.wait_unwatch().await;
+
+    let thread = rig.thread().await;
+    assert_eq!(thread.status, ThreadStatus::Idle);
+    assert_ne!(
+        thread.workspace_id, rig.workspace_id,
+        "a completed turn whose worktree was removed must return to the main workspace"
+    );
+    let main = rig
+        .storage
+        .get_workspace(&thread.workspace_id)
+        .await
+        .expect("main workspace lookup")
+        .expect("main workspace row");
+    assert_eq!(main.kind, WorkspaceKind::Main);
+    assert_eq!(main.status, WorkspaceStatus::Active);
+    assert!(std::path::Path::new(&main.worktree_path).is_dir());
+    assert_eq!(rig.workspace().await.status, WorkspaceStatus::Cleaned);
+
+    let updated = committed_payloads(&rig.storage, &rig.tid, "workspace_updated").await;
+    assert!(
+        updated.iter().any(|payload| {
+            payload["workspace"]["workspace_id"].as_str() == Some(rig.workspace_id.as_str())
+                && payload["workspace"]["status"] == json!("cleaned")
+        }),
+        "the removed worktree must be published as cleaned: {updated:?}"
+    );
+    let activities = committed_payloads(&rig.storage, &rig.tid, "activity").await;
+    assert!(
+        activities.iter().any(|payload| {
+            payload["activity"]["kind"] == json!("system")
+                && payload["activity"]["summary"]
+                    .as_str()
+                    .is_some_and(|summary| summary.contains("returned to main workspace"))
+        }),
+        "the return to the main workspace must be recorded as an activity: {activities:?}"
+    );
+    rig.handle.shutdown().await;
+}
+
+#[tokio::test]
 async fn a_checkout_removed_before_dispatch_cleans_the_workspace_and_releases_the_queue() {
     let rig = RemovedCheckoutRig::new(None).await;
     rig.remove_checkout();

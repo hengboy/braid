@@ -985,6 +985,14 @@ impl DrivingProvider {
         self.inner.queue_turn(script);
     }
 
+    fn release_start(&self) {
+        self.inner.release_start();
+    }
+
+    fn start_calls(&self) -> usize {
+        self.inner.start_calls()
+    }
+
     fn approval_decisions(&self) -> Vec<ApprovalDecision> {
         self.inner.approval_decisions()
     }

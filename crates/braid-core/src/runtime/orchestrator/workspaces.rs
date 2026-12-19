@@ -2368,6 +2368,97 @@ impl Actor {
             actions: outcome.actions,
         })
     }
+
+    /// Return a thread to its project's main workspace when a successfully completed turn removed
+    /// its isolated worktree before the turn ended.
+    ///
+    /// The thread continues on the source branch instead of staying bound to a checkout that no
+    /// longer exists. The old worktree record is cleaned and its watcher and terminals are released
+    /// through the returned actions; the caller appends the returned events inside its transaction.
+    pub(super) async fn return_removed_worktree_thread_to_main(
+        &self,
+        transaction: &mut Transaction<'_, Sqlite>,
+        thread_id: &str,
+        now: i64,
+    ) -> Result<Option<(Vec<(&'static str, ServerEvent)>, Vec<Action>)>, CoreError> {
+        let Some(thread) = load_thread(transaction, thread_id).await? else {
+            return Ok(None);
+        };
+        let Some(workspace) = load_workspace(transaction, &thread.workspace_id).await? else {
+            return Ok(None);
+        };
+        if workspace.kind != WorkspaceKind::Worktree
+            || workspace.status != WorkspaceStatus::Active
+            || !checkout_is_removed(&workspace)
+            || startup_checkout_parent_missing(&workspace)
+        {
+            return Ok(None);
+        }
+        let Some(main_id) = main_workspace_id(transaction, &thread.project_id).await? else {
+            return Ok(None);
+        };
+        let Some(main) = load_workspace(transaction, &main_id).await? else {
+            return Ok(None);
+        };
+        if !Path::new(&main.worktree_path).is_dir() {
+            return Ok(None);
+        }
+        let thread_ids: Vec<String> =
+            sqlx::query_scalar("SELECT thread_id FROM proj_threads WHERE workspace_id = ?")
+                .bind(&workspace.workspace_id)
+                .fetch_all(&mut **transaction)
+                .await?;
+        for id in &thread_ids {
+            sqlx::query(
+                "UPDATE proj_threads SET workspace_id = ?, updated_at = ? WHERE thread_id = ?",
+            )
+            .bind(&main_id)
+            .bind(now)
+            .bind(id)
+            .execute(&mut **transaction)
+            .await?;
+        }
+        sqlx::query("UPDATE proj_session_path_grants SET workspace_id = ? WHERE workspace_id = ?")
+            .bind(&main_id)
+            .bind(&workspace.workspace_id)
+            .execute(&mut **transaction)
+            .await?;
+        let branch = main.branch_name.clone();
+        let (outcome, cleaned, _) = self
+            .clean_workspace_record(transaction, &workspace, now)
+            .await?;
+        let mut events: Vec<(&'static str, ServerEvent)> = Vec::new();
+        for notice in outcome.notices {
+            match notice.event {
+                event @ ServerEvent::WorkspaceUpdated { .. } => {
+                    events.push(("workspace_updated", event));
+                }
+                event @ ServerEvent::ActionApprovalResolved { .. } => {
+                    events.push(("action_approval_resolved", event));
+                }
+                _ => {}
+            }
+        }
+        events.push((
+            "activity",
+            ServerEvent::Activity {
+                activity: Activity {
+                    activity_id: uuid::Uuid::now_v7().to_string(),
+                    thread_id: thread_id.to_owned(),
+                    turn_id: None,
+                    kind: ActivityKind::System,
+                    summary: format!("Worktree removed; returned to main workspace {branch}"),
+                    payload: json!({
+                        "workspace_id": cleaned.workspace_id,
+                        "main_workspace_id": main_id,
+                        "branch": branch,
+                    }),
+                    created_at: now,
+                },
+            },
+        ));
+        Ok(Some((events, outcome.actions)))
+    }
     /// Reconcile every active worktree whose checkout was removed outside Braid.
     ///
     /// The actor runs this after startup interruption reconciliation and before interrupted turns

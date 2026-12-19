@@ -1459,6 +1459,15 @@ impl Actor {
         )
         .await?;
 
+        let mut actions = Vec::new();
+        let mut recovery_events = Vec::new();
+        if let Some((events, recovery_actions)) = self
+            .return_removed_worktree_thread_to_main(&mut transaction, &thread_id, now)
+            .await?
+        {
+            recovery_events = events;
+            actions.extend(recovery_actions);
+        }
         let current_thread = load_thread(&mut transaction, &thread_id)
             .await?
             .ok_or(CoreError::NotFound)?;
@@ -1476,6 +1485,7 @@ impl Actor {
             "turn_completed",
             ServerEvent::TurnCompleted { turn: completed },
         )];
+        events.extend(recovery_events);
         if !seal_failures.is_empty() {
             events.push((
                 "activity",
@@ -1493,7 +1503,6 @@ impl Actor {
                 },
             ));
         }
-        let mut actions = Vec::new();
         let mut staged_turns = staged.into_iter();
 
         if let Some(mut promoted) = staged_turns.next() {
