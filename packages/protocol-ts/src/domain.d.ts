@@ -288,7 +288,7 @@ rule_hit: string, created_at: number, };
  * An unrecognized `type` degrades to the `Unknown` fallback, while a known type with a malformed
  * payload is still rejected.
  */
-export type ServerEvent = { "type": "thread_created", thread: Thread, } | { "type": "thread_updated", thread: Thread, } | { "type": "turn_queued", turn: Turn, } | { "type": "turn_started", turn: Turn, } | { "type": "turn_updated", turn: Turn, } | { "type": "turn_completed", turn: Turn, } | { "type": "turn_interrupted", thread_id: string, turn_id: string, } | { "type": "text_delta", thread_id: string, turn_id: string, delta_seq: number, text: string, segment_id?: string | null, } | { "type": "reasoning_delta", thread_id: string, turn_id: string, delta_seq: number, text: string, segment_id?: string | null, } | { "type": "turn_hot_snapshot", thread_id: string, snapshot: TurnHotSnapshot, } | { "type": "tool_progress", thread_id: string, turn_id: string, progress: ToolCallProgress, } | { "type": "subagent_started", run: SubagentRun, } | { "type": "subagent_delta", thread_id: string, subagent_id: string, item: SubagentItem, } | { "type": "subagent_completed", thread_id: string, run: SubagentRun, } | { "type": "activity", activity: Activity, } | { "type": "approval_requested", approval: Approval, } | { "type": "approval_resolved", approval: Approval, } | { "type": "queue_changed", thread_id: string, queue_held: boolean, queued_turn_ids: Array<string>, } | { "type": "auth_required", thread_id: string, provider: string, message: string, } | { "type": "thread_resync_required", thread_id: string, } | { "type": "checkpoint", thread_id: string, turn_id: string, checkpoint_id: string, progress_summary?: string | null, } | { "type": "workspace_updated", workspace: Workspace, } | { "type": "workspace_files_changed", workspace_id: string, } | { "type": "checkpoint_created", checkpoint: CheckpointRecord, } | { "type": "checkpoint_restored", thread_id: string, restore_mode: RestoreMode, rolled_back_turn_ids: Array<string>, restored_turn_ids: Array<string>, } | { "type": "action_approval_requested", approval: ActionApproval, workspace_id: string, pty_session_id?: string | null, } | { "type": "action_approval_resolved", approval: ActionApproval, workspace_id: string, pty_session_id?: string | null, } | { "type": "quick_actions_updated", workspace_id: string, } | { "type": "thread_renamed", thread: Thread, } | { "type": "thread_deleted", thread_id: string, } | { "type": "project_deleted", project_id: string, } | { "type": "pull_requests_updated", thread_id: string, pull_requests: Array<PullRequestRecord>, } | { "type": "remote_hosts_updated", hosts: Array<RemoteHostSummary>, } | { "type": "background_task_updated", task: BackgroundTaskSummary, } | { "type": "providers_updated", providers: Array<ProviderSummary>, } | { "type": "thread_access_scope_updated", scope: SessionAccessScope, } | { "type": "host_access_scope_defaults_updated", defaults: HostAccessScopeDefaults, } | { "type": "sandbox_violation_observed", thread_id: string, turn_id: string, violation: SandboxViolationRecord, } | { "type": "unknown" };
+export type ServerEvent = { "type": "thread_created", thread: Thread, } | { "type": "thread_updated", thread: Thread, } | { "type": "turn_queued", turn: Turn, } | { "type": "turn_started", turn: Turn, } | { "type": "turn_updated", turn: Turn, } | { "type": "turn_completed", turn: Turn, } | { "type": "turn_interrupted", thread_id: string, turn_id: string, } | { "type": "text_delta", thread_id: string, turn_id: string, delta_seq: number, text: string, segment_id?: string | null, } | { "type": "reasoning_delta", thread_id: string, turn_id: string, delta_seq: number, text: string, segment_id?: string | null, } | { "type": "turn_hot_snapshot", thread_id: string, snapshot: TurnHotSnapshot, } | { "type": "tool_progress", thread_id: string, turn_id: string, progress: ToolCallProgress, } | { "type": "subagent_started", run: SubagentRun, } | { "type": "subagent_delta", thread_id: string, subagent_id: string, item: SubagentItem, } | { "type": "subagent_completed", thread_id: string, run: SubagentRun, } | { "type": "activity", activity: Activity, } | { "type": "approval_requested", approval: Approval, } | { "type": "approval_resolved", approval: Approval, } | { "type": "queue_changed", thread_id: string, queue_held: boolean, queued_turn_ids: Array<string>, } | { "type": "auth_required", thread_id: string, provider: string, message: string, } | { "type": "thread_resync_required", thread_id: string, } | { "type": "checkpoint", thread_id: string, turn_id: string, checkpoint_id: string, progress_summary?: string | null, } | { "type": "workspace_updated", workspace: Workspace, } | { "type": "workspace_files_changed", workspace_id: string, } | { "type": "checkpoint_created", checkpoint: CheckpointRecord, } | { "type": "checkpoint_restored", thread_id: string, restore_mode: RestoreMode, rolled_back_turn_ids: Array<string>, restored_turn_ids: Array<string>, } | { "type": "action_approval_requested", approval: ActionApproval, workspace_id: string, pty_session_id?: string | null, } | { "type": "action_approval_resolved", approval: ActionApproval, workspace_id: string, pty_session_id?: string | null, } | { "type": "quick_actions_updated", workspace_id: string, } | { "type": "thread_renamed", thread: Thread, } | { "type": "thread_deleted", thread_id: string, } | { "type": "project_deleted", project_id: string, } | { "type": "pull_requests_updated", thread_id: string, pull_requests: Array<PullRequestRecord>, } | { "type": "remote_hosts_updated", hosts: Array<RemoteHostSummary>, } | { "type": "background_task_updated", task: BackgroundTaskSummary, } | { "type": "providers_updated", providers: Array<ProviderSummary>, } | { "type": "thread_access_scope_updated", scope: SessionAccessScope, } | { "type": "host_access_scope_defaults_updated", defaults: HostAccessScopeDefaults, } | { "type": "sandbox_violation_observed", thread_id: string, turn_id: string, violation: SandboxViolationRecord, } | { "type": "ssh_sign_requested", request: SshSignRequest, } | { "type": "ssh_sign_resolved", request_id: string, decision: SshSignDecision, } | { "type": "unknown" };
 
 /**
  * The effective filesystem access of one session, as the host enforces it.
@@ -329,6 +329,95 @@ source_turn_id?: string | null,
  * Policy generation the grant belongs to; any grant change bumps it.
  */
 policy_epoch: number, created_at: number, updated_at: number, };
+
+/**
+ * Host-level switch for the built-in SSH agent.
+ */
+export type SshAgentSettings = { enabled: boolean, revision: number, };
+
+/**
+ * Authorization constraints attached to one managed SSH key.
+ */
+export type SshKeyPolicy = { 
+/**
+ * Sign without prompting when every other constraint matches.
+ */
+auto_approve: boolean, 
+/**
+ * Sessions allowed to use the key; empty means any session.
+ */
+allowed_thread_ids: Array<string>, 
+/**
+ * Repository roots allowed to use the key; empty means any repository.
+ */
+allowed_repos: Array<string>, 
+/**
+ * Known-host labels allowed to use the key; empty means any destination.
+ */
+allowed_hosts: Array<string>, 
+/**
+ * Epoch milliseconds after which the key refuses to sign.
+ */
+expires_at?: number | null, 
+/**
+ * Maximum number of signatures the key may produce.
+ */
+max_uses?: number | null, };
+
+/**
+ * Public summary of one managed SSH key; private material never leaves the host.
+ */
+export type SshKeySummary = { key_id: string, label: string, algorithm: string, public_key: string, fingerprint: string, comment: string, policy: SshKeyPolicy, use_count: number, created_at: number, updated_at: number, };
+
+/**
+ * Request to generate a new managed Ed25519 key.
+ */
+export type SshKeyGenerateRequest = { label: string, comment: string, };
+
+/**
+ * Request to import an OpenSSH private key.
+ */
+export type SshKeyImportRequest = { label: string, private_key: string, passphrase?: string | null, };
+
+/**
+ * Partial update to one managed key.
+ */
+export type SshKeyUpdateRequest = { label?: string | null, policy?: SshKeyPolicy | null, };
+
+/**
+ * One trusted SSH host-key fingerprint.
+ */
+export type SshKnownHostSummary = { fingerprint: string, host?: string | null, algorithm: string, public_key: string, created_at: number, updated_at: number, };
+
+/**
+ * Request to trust one host public key under an optional host label.
+ */
+export type SshKnownHostUpsertRequest = { host: string, public_key: string, };
+
+/**
+ * One SSH agent signing request awaiting an operator decision.
+ */
+export type SshSignRequest = { request_id: string, thread_id: string, key_id: string, key_label: string, fingerprint: string, algorithm: string, reason: SshSignReason, host_fingerprint?: string | null, host_label?: string | null, repo_path?: string | null, data_sha256: string, created_at: number, };
+
+/**
+ * Operator decision for one pending signing request.
+ */
+export type SshSignRespondRequest = { decision: SshSignDecision, };
+
+/**
+ * Operator decision on a pending SSH agent signing request.
+ */
+export type SshSignDecision = "approve_once" | "approve_always" | "deny" | "unknown";
+
+/**
+ * Why an SSH agent signing request needs an explicit decision.
+ */
+export type SshSignReason = "policy_requires_approval" | "unknown_host_key" | "unknown";
+
+/**
+ * Full SSH agent settings snapshot returned to the settings panel.
+ */
+export type SshAgentState = { settings: SshAgentSettings, keys: Array<SshKeySummary>, known_hosts: Array<SshKnownHostSummary>, pending_sign_requests: Array<SshSignRequest>, };
 
 /**
  * Interaction capabilities one adapter reports for a native subagent run.

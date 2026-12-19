@@ -296,6 +296,8 @@ pub struct ActiveRunSupervisor {
     process_slots: Mutex<Option<Arc<Semaphore>>>,
     /// Per-host isolation posture compiled into every dispatched turn's policy.
     isolation: IsolationConfig,
+    /// Built-in SSH agent hub shared with the serial actor and server surfaces.
+    ssh_agent: std::sync::Mutex<Option<Arc<crate::ssh_agent::SshAgentHub>>>,
 }
 
 impl ActiveRunSupervisor {
@@ -327,7 +329,13 @@ impl ActiveRunSupervisor {
             next_generation: AtomicU64::new(1),
             shutting_down: AtomicBool::new(false),
             process_slots: Mutex::new(None),
+            ssh_agent: Mutex::new(None),
         })
+    }
+
+    /// Attach the built-in SSH agent hub so dispatched sessions receive internal sockets.
+    pub fn set_ssh_agent(&self, hub: Arc<crate::ssh_agent::SshAgentHub>) {
+        *lock(&self.ssh_agent) = Some(hub);
     }
 
     /// Bound how many exclusive provider subprocesses may run at once; `0` means unlimited.
@@ -339,6 +347,11 @@ impl ActiveRunSupervisor {
     /// Storage this supervisor persists through.
     pub fn storage(&self) -> &Storage {
         &self.storage
+    }
+
+    /// Built-in SSH agent hub, when this host configured a secret store.
+    pub fn ssh_agent(&self) -> Option<Arc<crate::ssh_agent::SshAgentHub>> {
+        lock(&self.ssh_agent).clone()
     }
 
     /// Allocate a unique generation identifying one dispatch attempt of a turn.
@@ -640,14 +653,42 @@ impl ActiveRunSupervisor {
                 return;
             }
         };
-        let policy = crate::isolation::build_session_policy(
+        let ssh_agent_enabled = match self.ssh_agent() {
+            Some(_hub) => crate::ssh_agent::is_enabled(&self.storage)
+                .await
+                .unwrap_or(false),
+            None => false,
+        };
+        let ssh_agent_socket = match (ssh_agent_enabled, self.ssh_agent()) {
+            (true, Some(hub))
+                if (scope.ssh_agent_access
+                    || scope.capabilities.iter().any(|capability| {
+                        matches!(
+                            capability,
+                            braid_protocol::domain::SessionCapability::Signing
+                                | braid_protocol::domain::SessionCapability::SshAgent
+                        )
+                    })) =>
+            {
+                Some(hub.socket_path(&thread_id))
+            }
+            _ => None,
+        };
+        let policy = crate::isolation::build_session_policy_with_ssh_socket(
             &self.isolation,
             &thread_id,
             &cwd,
             &runtime_root,
             &turn.provider,
             &scope,
+            ssh_agent_socket,
         );
+        if policy.ssh_agent_socket().is_some()
+            && let Some(hub) = self.ssh_agent()
+            && let Err(error) = hub.ensure_session_socket(&thread_id).await
+        {
+            tracing::warn!(%error, thread_id = %thread_id, "could not bind the session ssh agent socket");
+        }
         if self.isolation.enabled && self.isolation.fail_closed && !policy.is_unrestricted() {
             let capability = braid_sandbox::probe_sandbox();
             if !matches!(

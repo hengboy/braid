@@ -316,6 +316,176 @@ pub struct HostAccessScopeDefaults {
     pub locked: bool,
 }
 
+wire_enum! {
+    /// Operator decision on a pending SSH agent signing request.
+    #[ts(export_to = "../../packages/protocol-ts/src/domain.d.ts")]
+    SshSignDecision {
+        ApproveOnce => "approve_once",
+        ApproveAlways => "approve_always",
+        Deny => "deny",
+    }
+}
+
+wire_enum! {
+    /// Why an SSH agent signing request needs an explicit decision.
+    #[ts(export_to = "../../packages/protocol-ts/src/domain.d.ts")]
+    SshSignReason {
+        PolicyRequiresApproval => "policy_requires_approval",
+        UnknownHostKey => "unknown_host_key",
+    }
+}
+
+/// Host-level switch for the built-in SSH agent.
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Default, TS)]
+#[serde(default)]
+#[ts(export_to = "../../packages/protocol-ts/src/domain.d.ts")]
+pub struct SshAgentSettings {
+    pub enabled: bool,
+    pub revision: u64,
+}
+
+/// Authorization constraints attached to one managed SSH key.
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Default, TS)]
+#[serde(default)]
+#[ts(export_to = "../../packages/protocol-ts/src/domain.d.ts")]
+pub struct SshKeyPolicy {
+    /// Sign without prompting when every other constraint matches.
+    pub auto_approve: bool,
+    /// Sessions allowed to use the key; empty means any session.
+    pub allowed_thread_ids: Vec<String>,
+    /// Repository roots allowed to use the key; empty means any repository.
+    pub allowed_repos: Vec<String>,
+    /// Known-host labels allowed to use the key; empty means any destination.
+    pub allowed_hosts: Vec<String>,
+    /// Epoch milliseconds after which the key refuses to sign.
+    #[serde(default)]
+    #[ts(optional = nullable)]
+    pub expires_at: Option<i64>,
+    /// Maximum number of signatures the key may produce.
+    #[serde(default)]
+    #[ts(optional = nullable)]
+    pub max_uses: Option<u32>,
+}
+
+/// Public summary of one managed SSH key; private material never leaves the host.
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Default, TS)]
+#[serde(default)]
+#[ts(export_to = "../../packages/protocol-ts/src/domain.d.ts")]
+pub struct SshKeySummary {
+    pub key_id: String,
+    pub label: String,
+    pub algorithm: String,
+    pub public_key: String,
+    pub fingerprint: String,
+    pub comment: String,
+    pub policy: SshKeyPolicy,
+    pub use_count: u64,
+    pub created_at: i64,
+    pub updated_at: i64,
+}
+
+/// Request to generate a new managed Ed25519 key.
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Default, TS)]
+#[serde(default)]
+#[ts(export_to = "../../packages/protocol-ts/src/domain.d.ts")]
+pub struct SshKeyGenerateRequest {
+    pub label: String,
+    pub comment: String,
+}
+
+/// Request to import an OpenSSH private key.
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Default, TS)]
+#[serde(default)]
+#[ts(export_to = "../../packages/protocol-ts/src/domain.d.ts")]
+pub struct SshKeyImportRequest {
+    pub label: String,
+    pub private_key: String,
+    #[serde(default)]
+    #[ts(optional = nullable)]
+    pub passphrase: Option<String>,
+}
+
+/// Partial update to one managed key.
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Default, TS)]
+#[serde(default)]
+#[ts(export_to = "../../packages/protocol-ts/src/domain.d.ts")]
+pub struct SshKeyUpdateRequest {
+    #[serde(default)]
+    #[ts(optional = nullable)]
+    pub label: Option<String>,
+    #[serde(default)]
+    #[ts(optional = nullable)]
+    pub policy: Option<SshKeyPolicy>,
+}
+
+/// One trusted SSH host-key fingerprint.
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Default, TS)]
+#[serde(default)]
+#[ts(export_to = "../../packages/protocol-ts/src/domain.d.ts")]
+pub struct SshKnownHostSummary {
+    pub fingerprint: String,
+    #[serde(default)]
+    #[ts(optional = nullable)]
+    pub host: Option<String>,
+    pub algorithm: String,
+    pub public_key: String,
+    pub created_at: i64,
+    pub updated_at: i64,
+}
+
+/// Request to trust one host public key under an optional host label.
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Default, TS)]
+#[serde(default)]
+#[ts(export_to = "../../packages/protocol-ts/src/domain.d.ts")]
+pub struct SshKnownHostUpsertRequest {
+    pub host: String,
+    pub public_key: String,
+}
+
+/// One SSH agent signing request awaiting an operator decision.
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Default, TS)]
+#[serde(default)]
+#[ts(export_to = "../../packages/protocol-ts/src/domain.d.ts")]
+pub struct SshSignRequest {
+    pub request_id: String,
+    pub thread_id: String,
+    pub key_id: String,
+    pub key_label: String,
+    pub fingerprint: String,
+    pub algorithm: String,
+    pub reason: SshSignReason,
+    #[serde(default)]
+    #[ts(optional = nullable)]
+    pub host_fingerprint: Option<String>,
+    #[serde(default)]
+    #[ts(optional = nullable)]
+    pub host_label: Option<String>,
+    #[serde(default)]
+    #[ts(optional = nullable)]
+    pub repo_path: Option<String>,
+    pub data_sha256: String,
+    pub created_at: i64,
+}
+
+/// Operator decision for one pending signing request.
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Default, TS)]
+#[serde(default)]
+#[ts(export_to = "../../packages/protocol-ts/src/domain.d.ts")]
+pub struct SshSignRespondRequest {
+    pub decision: SshSignDecision,
+}
+
+/// Full SSH agent settings snapshot returned to the settings panel.
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Default, TS)]
+#[serde(default)]
+#[ts(export_to = "../../packages/protocol-ts/src/domain.d.ts")]
+pub struct SshAgentState {
+    pub settings: SshAgentSettings,
+    pub keys: Vec<SshKeySummary>,
+    pub known_hosts: Vec<SshKnownHostSummary>,
+    pub pending_sign_requests: Vec<SshSignRequest>,
+}
+
 /// The structured grant a path-access approval authorizes.
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Default, TS)]
 #[serde(default)]
@@ -1649,6 +1819,15 @@ pub enum ServerEvent {
         turn_id: String,
         violation: SandboxViolationRecord,
     },
+    /// The built-in SSH agent needs an operator decision to sign for one key.
+    SshSignRequested {
+        request: SshSignRequest,
+    },
+    /// A pending SSH signing request reached a decision or expired.
+    SshSignResolved {
+        request_id: String,
+        decision: SshSignDecision,
+    },
     /// Forward-compatibility fallback for event types introduced by a newer peer.
     #[default]
     Unknown,
@@ -1694,6 +1873,8 @@ const KNOWN_SERVER_EVENT_TAGS: &[&str] = &[
     "thread_access_scope_updated",
     "host_access_scope_defaults_updated",
     "sandbox_violation_observed",
+    "ssh_sign_requested",
+    "ssh_sign_resolved",
 ];
 
 /// Decodable mirror of the known [`ServerEvent`] variants.
@@ -1852,6 +2033,13 @@ enum KnownServerEvent {
         thread_id: String,
         turn_id: String,
         violation: SandboxViolationRecord,
+    },
+    SshSignRequested {
+        request: SshSignRequest,
+    },
+    SshSignResolved {
+        request_id: String,
+        decision: SshSignDecision,
     },
 }
 
@@ -2031,6 +2219,14 @@ impl From<KnownServerEvent> for ServerEvent {
                 thread_id,
                 turn_id,
                 violation,
+            },
+            KnownServerEvent::SshSignRequested { request } => Self::SshSignRequested { request },
+            KnownServerEvent::SshSignResolved {
+                request_id,
+                decision,
+            } => Self::SshSignResolved {
+                request_id,
+                decision,
             },
         }
     }

@@ -644,6 +644,8 @@ fn is_summary_event(event: &ServerEvent) -> bool {
             | ServerEvent::RemoteHostsUpdated { .. }
             | ServerEvent::ProvidersUpdated { .. }
             | ServerEvent::HostAccessScopeDefaultsUpdated { .. }
+            | ServerEvent::SshSignRequested { .. }
+            | ServerEvent::SshSignResolved { .. }
     )
 }
 

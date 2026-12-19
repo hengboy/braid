@@ -273,6 +273,15 @@ const RESULT_DTO_METHODS: &[&str] = &[
     "quick_grant_presets_list",
     "host_access_scope_defaults_get",
     "host_access_scope_defaults_update",
+    "ssh_agent_state_get",
+    "ssh_agent_settings_update",
+    "ssh_key_generate",
+    "ssh_key_import",
+    "ssh_key_update",
+    "ssh_key_delete",
+    "ssh_known_host_upsert",
+    "ssh_known_host_delete",
+    "ssh_sign_respond",
 ];
 
 /// One JSON-RPC frame pushing a server event to a subscribed client.

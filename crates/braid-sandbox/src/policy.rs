@@ -58,6 +58,8 @@ pub struct IsolationPolicyInput {
     pub grants: Vec<PathGrantSpec>,
     pub capabilities: SandboxCapabilities,
     pub unrestricted: bool,
+    /// Host-agent socket injected by the built-in SSH agent; `None` strips host passthrough.
+    pub ssh_agent_socket: Option<PathBuf>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -118,6 +120,7 @@ pub struct SessionIsolationPolicy {
     write_protected: Vec<RootSet>,
     hard_deny: HardDeny,
     capabilities: SandboxCapabilities,
+    ssh_agent_socket: Option<PathBuf>,
     unrestricted: bool,
     backend: BackendKind,
 }
@@ -338,6 +341,9 @@ impl SessionIsolationPolicy {
             write_protected,
             hard_deny,
             capabilities: input.capabilities,
+            ssh_agent_socket: input
+                .ssh_agent_socket
+                .filter(|_| input.capabilities.signing),
             unrestricted: input.unrestricted,
             backend: probe_sandbox().backend,
         }
@@ -662,14 +668,13 @@ impl SessionIsolationPolicy {
         self.capabilities
     }
 
-    /// The host `SSH_AUTH_SOCK`, exposed only when this session holds the signing capability.
+    /// The built-in Braid SSH agent socket of this session, exposed only when this session holds
+    /// the signing capability. The host's own `SSH_AUTH_SOCK` is never passed through.
     pub fn ssh_agent_socket(&self) -> Option<PathBuf> {
         if !self.capabilities.signing {
             return None;
         }
-        // `SSH_AUTH_SOCK` is the only way macOS and Linux name the agent socket.
-        let socket = std::env::var_os("SSH_AUTH_SOCK")?;
-        absolute(Path::new(&socket))
+        self.ssh_agent_socket.clone()
     }
 
     /// The session-private directory the SSH client should use for `ControlPath`.

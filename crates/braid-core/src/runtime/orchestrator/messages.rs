@@ -653,6 +653,7 @@ impl Actor {
                     detail: None,
                 }),
                 terminal_cleanup: None,
+                sign_resolutions: Vec::new(),
             });
         }
         if !attachments_belong_to_thread(

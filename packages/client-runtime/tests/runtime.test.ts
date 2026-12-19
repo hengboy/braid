@@ -7237,3 +7237,61 @@ describe("session workspace isolation client surface", () => {
     );
   });
 });
+
+describe("ssh agent store state", () => {
+  it("tracks pending signing requests from host events and clears them on resolution", () => {
+    const store = createBraidStore();
+    const request = {
+      request_id: "sshsign_1",
+      thread_id: "t1",
+      key_id: "k1",
+      key_label: "Work key",
+      fingerprint: "SHA256:key",
+      algorithm: "ssh-ed25519",
+      reason: "policy_requires_approval" as const,
+      host_fingerprint: "SHA256:host",
+      host_label: null,
+      repo_path: "/repo",
+      data_sha256: "abc",
+      created_at: 1,
+    };
+    const state = {
+      settings: { enabled: true, revision: 2 },
+      keys: [],
+      known_hosts: [],
+      pending_sign_requests: [],
+    };
+    expect(hostState(store, "hostA")?.sshAgentState.settings.enabled).toBe(
+      false,
+    );
+    store.setSshAgentState("hostA", state);
+    expect(hostState(store, "hostA")?.sshAgentState.settings.revision).toBe(2);
+    expect(hostState(store, "hostB")?.sshAgentState.settings.revision).toBe(0);
+
+    store.applyEvent(
+      "hostA",
+      envelope(0, "host:hostA", {
+        type: "ssh_sign_requested",
+        request,
+      }),
+    );
+    expect(
+      hostState(store, "hostA")?.sshAgentState.pending_sign_requests,
+    ).toEqual([request]);
+    expect(
+      hostState(store, "hostB")?.sshAgentState.pending_sign_requests,
+    ).toEqual([]);
+
+    store.applyEvent(
+      "hostA",
+      envelope(0, "host:hostA", {
+        type: "ssh_sign_resolved",
+        request_id: "sshsign_1",
+        decision: "approve_once",
+      }),
+    );
+    expect(
+      hostState(store, "hostA")?.sshAgentState.pending_sign_requests,
+    ).toEqual([]);
+  });
+});

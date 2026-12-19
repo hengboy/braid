@@ -10,6 +10,7 @@ import {
   type ComposerDefaultPreferences,
   checkpointKeys,
   DEFAULT_NEW_THREAD_SHORTCUT,
+  EMPTY_SSH_AGENT_STATE,
   HttpError,
   NO_PROJECT_ID,
   type PendingHostApproval,
@@ -55,6 +56,9 @@ import type {
   QuickPresetDir,
   ResearchResponse,
   SessionAccessScope,
+  SshAgentState,
+  SshKeyPolicy,
+  SshSignDecision,
   SubagentHistoryResult,
   SubagentItem,
   SubagentSummary,
@@ -101,6 +105,7 @@ import {
   type HostSwitcherHost,
   type RemoteHostDialogMode,
   type SettingsCategory,
+  SshSignApprovalDialog,
   useDesktopUpdate,
 } from "../features/hosts";
 import { HostSwitcher } from "../features/hosts/HostSwitcher";
@@ -154,6 +159,7 @@ import {
   extractAccessScopeResult,
   extractHostAccessScopeDefaultsResult,
   extractQuickPresetsResult,
+  extractSshAgentStateResult,
   nextCommandId,
 } from "./command-results";
 import {
@@ -753,6 +759,10 @@ function AppContent({
       state.hosts[hostId]?.hostAccessScopeDefaults ??
       EMPTY_HOST_ACCESS_DEFAULTS,
   );
+  const sshAgentState = useBraidSlice(
+    store,
+    (state) => state.hosts[hostId]?.sshAgentState ?? EMPTY_SSH_AGENT_STATE,
+  );
   const activitiesByThread = useBraidSlice(
     store,
     (state) =>
@@ -1299,6 +1309,27 @@ function AppContent({
     // The descriptor appears once the host connection is ready and changes on
     // reconnect; retry the read then instead of keeping a cold-start failure.
   }, [client, hostId, descriptor]);
+  useEffect(() => {
+    let cancelled = false;
+    const loadSshAgent = async () => {
+      try {
+        const result = await client.submit({
+          method: "ssh_agent_state_get",
+          command_id: nextCommandId(),
+        });
+        const state = extractSshAgentStateResult(result);
+        if (!cancelled && state) {
+          client.store.setSshAgentState(hostId, state);
+        }
+      } catch {
+        // A host without the built-in SSH agent keeps the disabled default.
+      }
+    };
+    void loadSshAgent();
+    return () => {
+      cancelled = true;
+    };
+  }, [client, hostId, descriptor]);
   const turns = selectedThreadId
     ? (turnsByThread[selectedThreadId] ?? EMPTY_TURNS)
     : EMPTY_TURNS;
@@ -1816,6 +1847,119 @@ function AppContent({
       };
     }
   };
+
+  const refreshSshAgentState = async (): Promise<SshAgentState | undefined> => {
+    try {
+      const result = await client.submit({
+        method: "ssh_agent_state_get",
+        command_id: nextCommandId(),
+      });
+      const latest = extractSshAgentStateResult(result);
+      if (latest) {
+        store.setSshAgentState(hostId, latest);
+        return latest;
+      }
+    } catch {
+      // Keep the last SSH agent state already in the store.
+    }
+    return undefined;
+  };
+
+  const runSshAgentCommand = async (
+    command: Record<string, unknown>,
+  ): Promise<SshAgentState> => {
+    const result = await client.submit({
+      ...command,
+      command_id: nextCommandId(),
+    });
+    const failure = failureOf(result, t);
+    const updated = extractSshAgentStateResult(result);
+    if (failure || !updated) {
+      const errorRecord = asRecord(result);
+      throw new Error(
+        failure ??
+          describeError(
+            errorRecord?.error ?? result,
+            t("SSH agent operation failed"),
+          ),
+      );
+    }
+    store.setSshAgentState(hostId, updated);
+    return updated;
+  };
+
+  const updateSshAgentSettings = async (
+    enabled: boolean,
+    expectedRevision: number,
+  ): Promise<SshAgentState> => {
+    try {
+      return await runSshAgentCommand({
+        method: "ssh_agent_settings_update",
+        enabled,
+        expected_revision: expectedRevision,
+      });
+    } catch (error) {
+      await refreshSshAgentState();
+      throw error;
+    }
+  };
+
+  const generateSshKey = (input: { label: string; comment: string }) =>
+    runSshAgentCommand({
+      method: "ssh_key_generate",
+      label: input.label,
+      comment: input.comment,
+    });
+
+  const importSshKey = (input: {
+    label: string;
+    private_key: string;
+    passphrase: string | null;
+  }) =>
+    runSshAgentCommand({
+      method: "ssh_key_import",
+      label: input.label,
+      private_key: input.private_key,
+      passphrase: input.passphrase,
+    });
+
+  const updateSshKey = (input: {
+    key_id: string;
+    label: string | null;
+    policy: SshKeyPolicy;
+  }) =>
+    runSshAgentCommand({
+      method: "ssh_key_update",
+      key_id: input.key_id,
+      label: input.label,
+      policy: input.policy,
+    });
+
+  const deleteSshKey = (keyId: string) =>
+    runSshAgentCommand({ method: "ssh_key_delete", key_id: keyId });
+
+  const upsertSshKnownHost = (input: { host: string; public_key: string }) =>
+    runSshAgentCommand({
+      method: "ssh_known_host_upsert",
+      host: input.host,
+      public_key: input.public_key,
+    });
+
+  const deleteSshKnownHost = (fingerprint: string) =>
+    runSshAgentCommand({
+      method: "ssh_known_host_delete",
+      fingerprint,
+    });
+
+  const respondSshSignRequest = (
+    requestId: string,
+    decision: SshSignDecision,
+  ) =>
+    runSshAgentCommand({
+      method: "ssh_sign_respond",
+      request_id: requestId,
+      decision,
+    });
 
   const preflightSettingsPath = async (
     path: string,
@@ -3491,6 +3635,15 @@ function AppContent({
             onPreflightPath={preflightSettingsPath}
             quickPresets={quickPresets}
             onPickExternalPath={pickExternalPath}
+            sshAgentState={sshAgentState}
+            onUpdateSshAgentSettings={updateSshAgentSettings}
+            onGenerateSshKey={generateSshKey}
+            onImportSshKey={importSshKey}
+            onUpdateSshKey={updateSshKey}
+            onDeleteSshKey={deleteSshKey}
+            onUpsertSshKnownHost={upsertSshKnownHost}
+            onDeleteSshKnownHost={deleteSshKnownHost}
+            onRespondSshSignRequest={respondSshSignRequest}
             hosts={desktopHosts ? managedHosts : undefined}
             activeHostId={desktopHosts?.activeHostId?.() ?? client.hostId}
             onAddHost={
@@ -3562,6 +3715,10 @@ function AppContent({
           onRemove={manager?.removeHost}
         />
       ) : null}
+      <SshSignApprovalDialog
+        requests={sshAgentState.pending_sign_requests}
+        onRespond={respondSshSignRequest}
+      />
       <NewProjectDialog
         open={newProjectOpen}
         onOpenChange={setNewProjectOpen}

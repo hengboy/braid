@@ -117,6 +117,7 @@ impl Fixture {
             grants: Vec::new(),
             capabilities: SandboxCapabilities::default(),
             unrestricted: false,
+            ssh_agent_socket: None,
         }
     }
 
@@ -1190,7 +1191,7 @@ fn bwrap_linked_worktree_git_file_does_not_mask_under_file_parent() {
 
     for args in [&default_args, &git_args] {
         assert!(
-            bwrap_bind_position(&args, "--bind", ".braid/worktrees/repo/braid-thread-a").is_some(),
+            bwrap_bind_position(args, "--bind", ".braid/worktrees/repo/braid-thread-a").is_some(),
             "workspace bind must remain: {args:?}"
         );
         for suffix in [".git/hooks", ".git/config"] {
@@ -2309,6 +2310,7 @@ fn symlinked_provider_profile_allows_both_forms_and_other_providers_stay_denied(
         grants: Vec::new(),
         capabilities: SandboxCapabilities::default(),
         unrestricted: false,
+        ssh_agent_socket: None,
     };
 
     let claude = SessionIsolationPolicy::compile_with_home(input("claude"), &home);
@@ -2922,16 +2924,30 @@ fn signing_capability_opens_gnupg_and_ssh_keys() {
     );
 
     let previous = std::env::var_os("SSH_AUTH_SOCK");
-    let socket = "/tmp/braid-test-agent.sock";
-    unsafe { std::env::set_var("SSH_AUTH_SOCK", socket) };
+    let host_socket = "/tmp/braid-test-host-agent.sock";
+    unsafe { std::env::set_var("SSH_AUTH_SOCK", host_socket) };
+    let mut enabled_input = fixture.input("codex");
+    enabled_input.capabilities.signing = true;
+    let builtin_socket = "/tmp/braid-test-builtin-agent.sock";
+    enabled_input.ssh_agent_socket = Some(PathBuf::from(builtin_socket));
+    let enabled_with_builtin = fixture.compile(enabled_input);
     let disabled_socket = disabled.ssh_agent_socket();
-    let enabled_socket = enabled.ssh_agent_socket();
+    let enabled_socket = enabled_with_builtin.ssh_agent_socket();
+    let passthrough_socket = enabled.ssh_agent_socket();
     match previous {
         Some(value) => unsafe { std::env::set_var("SSH_AUTH_SOCK", value) },
         None => unsafe { std::env::remove_var("SSH_AUTH_SOCK") },
     }
     assert_eq!(disabled_socket, None);
-    assert_eq!(enabled_socket, Some(PathBuf::from(socket)));
+    assert_eq!(
+        enabled_socket,
+        Some(PathBuf::from(builtin_socket)),
+        "the built-in agent socket must win over the host environment"
+    );
+    assert_eq!(
+        passthrough_socket, None,
+        "the host SSH_AUTH_SOCK must never be passed through"
+    );
 }
 
 #[test]
