@@ -1061,10 +1061,9 @@ impl ProviderAdapter for ClaudeCliAdapter {
         // only, so two sessions can hold distinct provider state without touching the host env.
         let mut env = self.env.clone();
         env.extend(ctx.env.iter().cloned());
-        let (process, io) =
-            ManagedProcess::spawn_with(&program, &args, &ctx.cwd, &env, ctx.isolation.as_deref())?;
+        let (process, io) = ManagedProcess::spawn(&program, &args, &ctx.cwd, &env)?;
         let monitor = Arc::new(ActivityMonitor::new());
-        process::spawn_stderr_drain_with_violations(
+        process::spawn_stderr_drain(
             io.stderr,
             "claude",
             Some(StderrAuthProbe {
@@ -1072,7 +1071,6 @@ impl ProviderAdapter for ClaudeCliAdapter {
                 process: process.clone(),
                 monitor: monitor.clone(),
             }),
-            Some(tx.clone()),
         );
 
         let mut stdin = io.stdin;

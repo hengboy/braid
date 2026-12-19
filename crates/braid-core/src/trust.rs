@@ -1,4 +1,4 @@
-//! Untrusted workspace Quick Action configuration, its `cwd` sandbox and the on-disk trust store.
+//! Untrusted workspace Quick Action configuration, its `cwd` containment and the on-disk trust store.
 //!
 //! `.braid/config.toml` lives inside a repository the host does not own, so everything here treats
 //! it as hostile input: the declared permission is clamped to `supervised`, a document that fails

@@ -20,12 +20,12 @@ use braid_protocol::domain::{
     BackgroundTaskSummary, CheckpointKind, CheckpointRecord, CheckpointRestoreResult,
     CheckpointUndoResult, ContextCompactionPayload, MergeConflict, PromoteDispatchOutcome,
     PromoteToSteerResult, QueueReorderResult, QuickActionCommand, QuickActionRunResult,
-    QuickActionTrustStatus, RestoreMode, ServerEvent, SessionCapability, SshSignDecision,
-    SubagentCapabilities, SubagentItem, SubagentItemKind, SubagentRun, SubagentStatus, Thread,
-    ThreadStatus, ToolCallMetadata, ToolCallProgress, ToolCallStatus, TrustWarning, Turn,
-    TurnStatus, UserMessage, Workspace, WorkspaceCleanResult, WorkspaceFinishResult, WorkspaceKind,
-    WorkspaceMergeResult, WorkspaceMode, WorkspaceReopenResult, WorkspaceStatus,
-    WorktreeSetupAction, WorktreeSetupPayload, WorktreeSetupStatus,
+    QuickActionTrustStatus, RestoreMode, ServerEvent, SubagentCapabilities, SubagentItem,
+    SubagentItemKind, SubagentRun, SubagentStatus, Thread, ThreadStatus, ToolCallMetadata,
+    ToolCallProgress, ToolCallStatus, TrustWarning, Turn, TurnStatus, UserMessage, Workspace,
+    WorkspaceCleanResult, WorkspaceFinishResult, WorkspaceKind, WorkspaceMergeResult,
+    WorkspaceMode, WorkspaceReopenResult, WorkspaceStatus, WorktreeSetupAction,
+    WorktreeSetupPayload, WorktreeSetupStatus,
 };
 use braid_protocol::error::ErrorCode;
 use braid_protocol::http::{ErrorBody, PullRequestRecord, TextGenerationSource};
@@ -38,7 +38,6 @@ use sqlx::{AssertSqlSafe, Row, Sqlite, Transaction};
 use tokio::sync::{broadcast, mpsc, oneshot};
 
 use crate::blob_store::BlobStore;
-use crate::config::IsolationConfig;
 use crate::error::CoreError;
 use crate::ports::{
     AdapterError, CheckpointDeletion, CheckpointRequest, CheckpointRestoreRequest,
@@ -81,7 +80,6 @@ mod fork;
 mod messages;
 mod projects;
 mod quick_actions;
-mod ssh_agent;
 mod subscriptions;
 mod threads;
 mod workspaces;
@@ -141,29 +139,10 @@ impl Runtime {
             router.clone(),
             sink,
             config.hot_buffer_limits,
-            config.isolation.clone(),
         );
         supervisor.set_max_provider_processes(
             usize::try_from(config.max_provider_processes).unwrap_or(usize::MAX),
         );
-        #[cfg(unix)]
-        let ssh_agent = config.secret_store.clone().map(|store| {
-            Arc::new(crate::ssh_agent::SshAgentHub::new(
-                storage.clone(),
-                store.0,
-                bus.clone(),
-                config.data_dir.clone(),
-                config.host_id.clone(),
-            ))
-        });
-        #[cfg(not(unix))]
-        let ssh_agent: Option<Arc<crate::ssh_agent::SshAgentHub>> = None;
-        if let Some(hub) = &ssh_agent {
-            if let Err(error) = hub.cancel_stale_requests().await {
-                tracing::warn!(%error, "could not cancel stale ssh signing requests");
-            }
-            supervisor.set_ssh_agent(Arc::clone(hub));
-        }
 
         let outbox = OutboxWorker::new(storage.clone(), OUTBOX_LEASE);
         outbox.register(
@@ -248,8 +227,6 @@ impl Runtime {
             checkpoint_max_file_bytes: config.checkpoint_max_file_bytes,
             checkpoint_max_untracked: config.checkpoint_max_untracked,
             lightweight_generation_timeout: config.lightweight_generation_timeout,
-            isolation: config.isolation.clone(),
-            ssh_agent,
             host_id: config.host_id.clone(),
             resume_semaphore: Arc::new(tokio::sync::Semaphore::new(
                 config.resume_max_concurrency.max(1),
@@ -613,11 +590,6 @@ impl RuntimeHandle {
     /// Shared event bus of this runtime.
     pub fn bus(&self) -> Arc<EventBus> {
         self.bus.clone()
-    }
-
-    /// Built-in SSH agent hub, when the host started with a secret backend.
-    pub fn ssh_agent(&self) -> Option<Arc<crate::ssh_agent::SshAgentHub>> {
-        self.supervisor.ssh_agent()
     }
 
     /// Shared approval router that holds the waiters of live turns.
@@ -987,8 +959,6 @@ pub(super) struct Outcome {
     error: Option<ErrorBody>,
     /// In-memory state to release only after the command transaction commits.
     terminal_cleanup: Option<TerminalCleanup>,
-    /// Pending SSH sign waiters to wake only after the command transaction commits.
-    sign_resolutions: Vec<(String, SshSignDecision)>,
 }
 
 /// Live state a committed terminal turn no longer owns.
@@ -1013,7 +983,6 @@ impl Outcome {
             status: CommandStatus::Accepted,
             error: None,
             terminal_cleanup: None,
-            sign_resolutions: Vec::new(),
         }
     }
 
@@ -1033,7 +1002,6 @@ impl Outcome {
                 detail: None,
             }),
             terminal_cleanup: None,
-            sign_resolutions: Vec::new(),
         }
     }
 
@@ -1127,10 +1095,6 @@ struct Actor {
     checkpoint_max_file_bytes: u64,
     checkpoint_max_untracked: u64,
     lightweight_generation_timeout: Duration,
-    /// Per-host isolation posture used by preflight and grant validation.
-    isolation: IsolationConfig,
-    /// Built-in SSH agent hub; absent when the host has no secret backend.
-    ssh_agent: Option<Arc<crate::ssh_agent::SshAgentHub>>,
     /// Stable host identity addressed by host-scoped events.
     host_id: Option<String>,
     /// Bounds how many startup-resumed dispatches reach their provider at once.
@@ -1696,7 +1660,6 @@ impl Actor {
         self.publish_notices(notices).await;
         let host_events = std::mem::take(&mut outcome.host_events);
         self.publish_host_events(host_events);
-        self.complete_sign_resolutions(&mut outcome);
         let actions = std::mem::take(&mut outcome.actions);
         self.execute(actions).await;
         Ok(CommandResponse {
@@ -1888,155 +1851,6 @@ impl Actor {
                 }
                 resolved
             }
-            Command::ThreadAccessScopeGet { thread_id } => {
-                self.plan_access_scope_get(&mut transaction, &thread_id)
-                    .await?
-            }
-            Command::ThreadPathGrantAdd {
-                thread_id,
-                path,
-                access_mode,
-                scope,
-                source,
-            } => {
-                self.plan_path_grant_add(
-                    &mut transaction,
-                    &thread_id,
-                    path,
-                    access_mode,
-                    scope,
-                    source,
-                    now,
-                )
-                .await?
-            }
-            Command::ThreadPathGrantUpdateMode {
-                thread_id,
-                grant_id,
-                access_mode,
-            } => {
-                self.plan_path_grant_update_mode(
-                    &mut transaction,
-                    &thread_id,
-                    &grant_id,
-                    access_mode,
-                    now,
-                )
-                .await?
-            }
-            Command::ThreadPathGrantRevoke {
-                thread_id,
-                grant_id,
-            } => {
-                self.plan_path_grant_revoke(&mut transaction, &thread_id, &grant_id, now)
-                    .await?
-            }
-            Command::ThreadIsolationUpdate {
-                thread_id,
-                isolation_mode,
-                ssh_agent_access,
-                capabilities,
-            } => {
-                self.plan_isolation_update(
-                    &mut transaction,
-                    &thread_id,
-                    isolation_mode,
-                    ssh_agent_access,
-                    capabilities,
-                    now,
-                )
-                .await?
-            }
-            Command::PathPreflightCheck {
-                thread_id,
-                provider,
-                path,
-            } => {
-                self.plan_path_preflight_check(
-                    &mut transaction,
-                    &thread_id,
-                    provider.as_deref(),
-                    &path,
-                )
-                .await?
-            }
-            Command::QuickGrantPresetsList { .. } => self.plan_quick_grant_presets_list().await?,
-            Command::HostAccessScopeDefaultsGet => {
-                self.plan_host_access_scope_defaults_get(&mut transaction)
-                    .await?
-            }
-            Command::HostAccessScopeDefaultsUpdate {
-                grants,
-                capabilities,
-                expected_revision,
-            } => {
-                self.plan_host_access_scope_defaults_update(
-                    &mut transaction,
-                    grants,
-                    capabilities,
-                    expected_revision,
-                    now,
-                )
-                .await?
-            }
-            Command::SshAgentStateGet => self.plan_ssh_agent_state_get(&mut transaction).await?,
-            Command::SshAgentSettingsUpdate {
-                enabled,
-                expected_revision,
-            } => {
-                self.plan_ssh_agent_settings_update(
-                    &mut transaction,
-                    enabled,
-                    expected_revision,
-                    now,
-                )
-                .await?
-            }
-            Command::SshKeyGenerate { label, comment } => {
-                self.plan_ssh_key_generate(&mut transaction, &label, &comment, now)
-                    .await?
-            }
-            Command::SshKeyImport {
-                label,
-                private_key,
-                passphrase,
-            } => {
-                self.plan_ssh_key_import(
-                    &mut transaction,
-                    &label,
-                    &private_key,
-                    passphrase.as_deref(),
-                    now,
-                )
-                .await?
-            }
-            Command::SshKeyUpdate {
-                key_id,
-                label,
-                policy,
-            } => {
-                self.plan_ssh_key_update(&mut transaction, &key_id, label.as_deref(), policy, now)
-                    .await?
-            }
-            Command::SshKeyDelete { key_id } => {
-                self.plan_ssh_key_delete(&mut transaction, &key_id, now)
-                    .await?
-            }
-            Command::SshKnownHostUpsert { host, public_key } => {
-                self.plan_ssh_known_host_upsert(&mut transaction, &host, &public_key, now)
-                    .await?
-            }
-            Command::SshKnownHostDelete { fingerprint } => {
-                self.plan_ssh_known_host_delete(&mut transaction, &fingerprint, now)
-                    .await?
-            }
-            Command::SshSignRespond {
-                request_id,
-                decision,
-            } => {
-                self.plan_ssh_sign_respond(&mut transaction, &request_id, decision, now)
-                    .await?
-            }
             // These commands are answered by an earlier branch or by the transport that owns the
             // connection.
             Command::SessionHello(_)
@@ -2151,7 +1965,6 @@ impl Actor {
         self.publish_notices(notices).await;
         let host_events = std::mem::take(&mut outcome.host_events);
         self.publish_host_events(host_events);
-        self.complete_sign_resolutions(&mut outcome);
         let mut actions = std::mem::take(&mut outcome.actions);
         if outcome.status == CommandStatus::Accepted {
             if let Some((provider, session_id)) = prepared_thread_close {
@@ -2546,15 +2359,6 @@ impl Actor {
                 stream_id: stream_id.clone(),
                 event,
             });
-        }
-    }
-
-    /// Wake socket handlers whose SSH signing request this command just resolved.
-    fn complete_sign_resolutions(&self, outcome: &mut Outcome) {
-        for (request_id, decision) in std::mem::take(&mut outcome.sign_resolutions) {
-            if let Some(hub) = &self.ssh_agent {
-                hub.wake_waiter(&request_id, decision);
-            }
         }
     }
 

@@ -79,7 +79,7 @@ export async function rawRpc(page, method, params) {
               method: "session.hello",
               params: {
                 client_name: "e2e",
-                protocol_version: 1,
+                protocol_version: 3,
                 min_compatible_protocol: 1,
               },
             }),
@@ -711,7 +711,7 @@ export async function watcherEventPromise(page, threadId, timeout = 30_000) {
               method: "session.hello",
               params: {
                 client_name: "e2e-watcher",
-                protocol_version: 1,
+                protocol_version: 3,
                 min_compatible_protocol: 1,
               },
             }),

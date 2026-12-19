@@ -4,11 +4,6 @@ import type { PullRequestRecord, RemoteHostSummary } from "./http";
 import type { TurnHotSnapshot } from "./rpc";
 
 /**
- * One path a new session inherits from the host's default access scope.
- */
-export type AccessScopeDefaultGrant = { canonical_path: string, is_directory: boolean, access_mode: PathAccessMode, };
-
-/**
  * A persisted Quick Action approval request and its immutable command snapshot.
  */
 export type ActionApproval = { approval_id: string, workspace_id: string, thread_id?: string | null, action_id: string, command_sha256: string, canonical_commands: Array<string>, status: ActionApprovalStatus, };
@@ -91,16 +86,12 @@ answers?: Array<string> | null,
  * answer keeps the legacy flat `answers` (and `answer`) shape. A host that does not know this
  * field still reads the single-value projection in `answers`.
  */
-answers_grouped?: Array<Array<string>> | null, 
-/**
- * Structured grant a path-access approval authorizes, when the client supplied one.
- */
-path_grant_decision?: PathGrantDecision | null, };
+answers_grouped?: Array<Array<string>> | null, };
 
 /**
  * Kind of human interaction an approval row represents.
  */
-export type ApprovalKind = "tool_approval" | "user_input_question" | "path_access" | "ssh_access" | "unknown";
+export type ApprovalKind = "tool_approval" | "user_input_question" | "unknown";
 
 /**
  * Decision recorded for an approval request.
@@ -141,11 +132,6 @@ export type CheckpointRestoreResult = { confirmation_required: boolean, affected
 export type CheckpointUndoResult = { thread_id: string, restored_pre_rollback_checkpoint_id: string, restored_turn_ids: Array<string>, };
 
 /**
- * One path grant a client already confirmed in the same submission.
- */
-export type ConfirmedPathGrantInput = { path: string, access_mode: PathAccessMode, scope: PathGrantScope, };
-
-/**
  * Whether the orchestrator may reinterpret a dispatch mode or must honor it strictly.
  */
 export type DeliveryIntent = "auto" | "explicit" | "unknown";
@@ -154,11 +140,6 @@ export type DeliveryIntent = "auto" | "explicit" | "unknown";
  * Canonical dispatch decision for a submitted message.
  */
 export type DispatchMode = "start_immediately" | "steer_active" | "queue_after_active" | "restart_active" | "unknown";
-
-/**
- * Host-level default access scope applied to newly created sessions.
- */
-export type HostAccessScopeDefaults = { grants: Array<AccessScopeDefaultGrant>, capabilities: Array<SessionCapability>, revision: number, locked: boolean, };
 
 /**
  * Whether the agent runs in normal or plan-only interaction mode.
@@ -172,39 +153,6 @@ export type InteractionMode = "normal" | "plan" | "unknown";
  * keeps the target branch and the time the attempt failed so clients can show a `Conflict` mark.
  */
 export type MergeConflict = { target_branch: string, at: number, };
-
-/**
- * Whether a granted path may only be read or may be written as well.
- */
-export type PathAccessMode = "read_only" | "read_write" | "unknown";
-
-/**
- * The structured grant a path-access approval authorizes.
- */
-export type PathGrantDecision = { canonical_path: string, is_directory: boolean, access_mode: PathAccessMode, scope: PathGrantScope, };
-
-/**
- * How long a session path grant survives.
- */
-export type PathGrantScope = "once" | "session" | "unknown";
-
-/**
- * Surface that produced a session path grant.
- */
-export type PathGrantSource = "pre_grant_panel" | "project_ref" | "user_template" | "composer_ref" | "approval_card" | "host_default" | "unknown";
-
-/**
- * The host's answer to a path probe from the composer or a pre-grant panel.
- */
-export type PathPreflightResult = { requested_path: string, 
-/**
- * Canonical form the host resolved: for a missing path, the nearest existing ancestor with the remaining components reattached; absent only when the path cannot be resolved (for example a dangling symlink).
- */
-canonical_path?: string | null, allowed: boolean, is_directory: boolean, 
-/**
- * "already_covered" | "grantable" | "blocked"
- */
-rule: string, reason?: string | null, };
 
 /**
  * Whether tool execution always pauses for human approval.
@@ -250,11 +198,6 @@ export type QuickActionSummary = { action_id: string, title: string, description
 export type QuickActionTrustStatus = "trusted" | "untrusted" | "hash_changed" | "unknown";
 
 /**
- * One directory a client offers as a one-click path grant.
- */
-export type QuickPresetDir = { preset_id: string, label: string, path: string, exists: boolean, };
-
-/**
  * The reordered ordinary queue of a thread, in dense position order.
  */
 export type QueueReorderResult = { thread_id: string, queued_turns: Array<Turn>, };
@@ -265,159 +208,12 @@ export type QueueReorderResult = { thread_id: string, queued_turns: Array<Turn>,
 export type RestoreMode = "files_and_conversation" | "conversation_only" | "unknown";
 
 /**
- * Operating-system sandbox backend enforcing a session's isolation.
- */
-export type SandboxBackendKind = "seatbelt" | "bubblewrap" | "landlock" | "degraded" | "disabled" | "unknown";
-
-/**
- * A denied filesystem operation the sandbox observed during a turn.
- */
-export type SandboxViolationRecord = { violation_id: string, thread_id: string, turn_id: string, canonical_path: string, 
-/**
- * "read" | "write" | "list" | "exec" | "ssh_agent"
- */
-operation: string, 
-/**
- * "outside_workspace" | "hard_deny_other_session" | "hard_deny_host_state" | "hard_deny_credential" | "ssh_disabled"
- */
-rule_hit: string, created_at: number, };
-
-/**
  * Everything a host pushes to subscribed clients over `/ws/rpc`.
  *
  * An unrecognized `type` degrades to the `Unknown` fallback, while a known type with a malformed
  * payload is still rejected.
  */
-export type ServerEvent = { "type": "thread_created", thread: Thread, } | { "type": "thread_updated", thread: Thread, } | { "type": "turn_queued", turn: Turn, } | { "type": "turn_started", turn: Turn, } | { "type": "turn_updated", turn: Turn, } | { "type": "turn_completed", turn: Turn, } | { "type": "turn_interrupted", thread_id: string, turn_id: string, } | { "type": "text_delta", thread_id: string, turn_id: string, delta_seq: number, text: string, segment_id?: string | null, } | { "type": "reasoning_delta", thread_id: string, turn_id: string, delta_seq: number, text: string, segment_id?: string | null, } | { "type": "turn_hot_snapshot", thread_id: string, snapshot: TurnHotSnapshot, } | { "type": "tool_progress", thread_id: string, turn_id: string, progress: ToolCallProgress, } | { "type": "subagent_started", run: SubagentRun, } | { "type": "subagent_delta", thread_id: string, subagent_id: string, item: SubagentItem, } | { "type": "subagent_completed", thread_id: string, run: SubagentRun, } | { "type": "activity", activity: Activity, } | { "type": "approval_requested", approval: Approval, } | { "type": "approval_resolved", approval: Approval, } | { "type": "queue_changed", thread_id: string, queue_held: boolean, queued_turn_ids: Array<string>, } | { "type": "auth_required", thread_id: string, provider: string, message: string, } | { "type": "thread_resync_required", thread_id: string, } | { "type": "checkpoint", thread_id: string, turn_id: string, checkpoint_id: string, progress_summary?: string | null, } | { "type": "workspace_updated", workspace: Workspace, } | { "type": "workspace_files_changed", workspace_id: string, } | { "type": "checkpoint_created", checkpoint: CheckpointRecord, } | { "type": "checkpoint_restored", thread_id: string, restore_mode: RestoreMode, rolled_back_turn_ids: Array<string>, restored_turn_ids: Array<string>, } | { "type": "action_approval_requested", approval: ActionApproval, workspace_id: string, pty_session_id?: string | null, } | { "type": "action_approval_resolved", approval: ActionApproval, workspace_id: string, pty_session_id?: string | null, } | { "type": "quick_actions_updated", workspace_id: string, } | { "type": "thread_renamed", thread: Thread, } | { "type": "thread_deleted", thread_id: string, } | { "type": "project_deleted", project_id: string, } | { "type": "pull_requests_updated", thread_id: string, pull_requests: Array<PullRequestRecord>, } | { "type": "remote_hosts_updated", hosts: Array<RemoteHostSummary>, } | { "type": "background_task_updated", task: BackgroundTaskSummary, } | { "type": "providers_updated", providers: Array<ProviderSummary>, } | { "type": "thread_access_scope_updated", scope: SessionAccessScope, } | { "type": "host_access_scope_defaults_updated", defaults: HostAccessScopeDefaults, } | { "type": "sandbox_violation_observed", thread_id: string, turn_id: string, violation: SandboxViolationRecord, } | { "type": "ssh_sign_requested", request: SshSignRequest, } | { "type": "ssh_sign_resolved", request_id: string, decision: SshSignDecision, } | { "type": "unknown" };
-
-/**
- * The effective filesystem access of one session, as the host enforces it.
- */
-export type SessionAccessScope = { thread_id: string, 
-/**
- * Root the session's sandbox treats as its own workspace, when the thread has one.
- */
-workspace_root?: string | null, isolation_mode: SessionIsolationMode, 
-/**
- * Legacy mirror of the `signing` capability; kept for old clients and persisted data.
- */
-ssh_agent_access: boolean, 
-/**
- * Authorized host capabilities; `ssh_agent_access` mirrors `signing` in this list.
- */
-capabilities: Array<SessionCapability>, policy_epoch: number, grants: Array<SessionPathGrant>, };
-
-/**
- * Host service or shared toolchain the operator may authorize for one session.
- */
-export type SessionCapability = "ssh_agent" | "signing" | "terminal" | "docker" | "browser" | "git" | "dev_caches" | "dev_tools" | "desktop" | "automation" | "cloud" | "global_install" | "unknown";
-
-/**
- * Whether a session runs inside the workspace sandbox or under an explicit override.
- */
-export type SessionIsolationMode = "strict" | "unrestricted_override" | "unknown";
-
-/**
- * One path a session may reach outside its workspace, with the access it was given.
- */
-export type SessionPathGrant = { grant_id: string, canonical_path: string, is_directory: boolean, access_mode: PathAccessMode, scope: PathGrantScope, source: PathGrantSource, 
-/**
- * Turn whose approval or composer reference produced the grant, when one did.
- */
-source_turn_id?: string | null, 
-/**
- * Policy generation the grant belongs to; any grant change bumps it.
- */
-policy_epoch: number, created_at: number, updated_at: number, };
-
-/**
- * Host-level switch for the built-in SSH agent.
- */
-export type SshAgentSettings = { enabled: boolean, revision: number, };
-
-/**
- * Authorization constraints attached to one managed SSH key.
- */
-export type SshKeyPolicy = { 
-/**
- * Sign without prompting when every other constraint matches.
- */
-auto_approve: boolean, 
-/**
- * Sessions allowed to use the key; empty means any session.
- */
-allowed_thread_ids: Array<string>, 
-/**
- * Repository roots allowed to use the key; empty means any repository.
- */
-allowed_repos: Array<string>, 
-/**
- * Known-host labels allowed to use the key; empty means any destination.
- */
-allowed_hosts: Array<string>, 
-/**
- * Epoch milliseconds after which the key refuses to sign.
- */
-expires_at?: number | null, 
-/**
- * Maximum number of signatures the key may produce.
- */
-max_uses?: number | null, };
-
-/**
- * Public summary of one managed SSH key; private material never leaves the host.
- */
-export type SshKeySummary = { key_id: string, label: string, algorithm: string, public_key: string, fingerprint: string, comment: string, policy: SshKeyPolicy, use_count: number, created_at: number, updated_at: number, };
-
-/**
- * Request to generate a new managed Ed25519 key.
- */
-export type SshKeyGenerateRequest = { label: string, comment: string, };
-
-/**
- * Request to import an OpenSSH private key.
- */
-export type SshKeyImportRequest = { label: string, private_key: string, passphrase?: string | null, };
-
-/**
- * Partial update to one managed key.
- */
-export type SshKeyUpdateRequest = { label?: string | null, policy?: SshKeyPolicy | null, };
-
-/**
- * One trusted SSH host-key fingerprint.
- */
-export type SshKnownHostSummary = { fingerprint: string, host?: string | null, algorithm: string, public_key: string, created_at: number, updated_at: number, };
-
-/**
- * Request to trust one host public key under an optional host label.
- */
-export type SshKnownHostUpsertRequest = { host: string, public_key: string, };
-
-/**
- * One SSH agent signing request awaiting an operator decision.
- */
-export type SshSignRequest = { request_id: string, thread_id: string, key_id: string, key_label: string, fingerprint: string, algorithm: string, reason: SshSignReason, host_fingerprint?: string | null, host_label?: string | null, repo_path?: string | null, data_sha256: string, created_at: number, };
-
-/**
- * Operator decision for one pending signing request.
- */
-export type SshSignRespondRequest = { decision: SshSignDecision, };
-
-/**
- * Operator decision on a pending SSH agent signing request.
- */
-export type SshSignDecision = "approve_once" | "approve_always" | "deny" | "unknown";
-
-/**
- * Why an SSH agent signing request needs an explicit decision.
- */
-export type SshSignReason = "policy_requires_approval" | "unknown_host_key" | "unknown";
-
-/**
- * Full SSH agent settings snapshot returned to the settings panel.
- */
-export type SshAgentState = { settings: SshAgentSettings, keys: Array<SshKeySummary>, known_hosts: Array<SshKnownHostSummary>, pending_sign_requests: Array<SshSignRequest>, };
+export type ServerEvent = { "type": "thread_created", thread: Thread, } | { "type": "thread_updated", thread: Thread, } | { "type": "turn_queued", turn: Turn, } | { "type": "turn_started", turn: Turn, } | { "type": "turn_updated", turn: Turn, } | { "type": "turn_completed", turn: Turn, } | { "type": "turn_interrupted", thread_id: string, turn_id: string, } | { "type": "text_delta", thread_id: string, turn_id: string, delta_seq: number, text: string, segment_id?: string | null, } | { "type": "reasoning_delta", thread_id: string, turn_id: string, delta_seq: number, text: string, segment_id?: string | null, } | { "type": "turn_hot_snapshot", thread_id: string, snapshot: TurnHotSnapshot, } | { "type": "tool_progress", thread_id: string, turn_id: string, progress: ToolCallProgress, } | { "type": "subagent_started", run: SubagentRun, } | { "type": "subagent_delta", thread_id: string, subagent_id: string, item: SubagentItem, } | { "type": "subagent_completed", thread_id: string, run: SubagentRun, } | { "type": "activity", activity: Activity, } | { "type": "approval_requested", approval: Approval, } | { "type": "approval_resolved", approval: Approval, } | { "type": "queue_changed", thread_id: string, queue_held: boolean, queued_turn_ids: Array<string>, } | { "type": "auth_required", thread_id: string, provider: string, message: string, } | { "type": "thread_resync_required", thread_id: string, } | { "type": "checkpoint", thread_id: string, turn_id: string, checkpoint_id: string, progress_summary?: string | null, } | { "type": "workspace_updated", workspace: Workspace, } | { "type": "workspace_files_changed", workspace_id: string, } | { "type": "checkpoint_created", checkpoint: CheckpointRecord, } | { "type": "checkpoint_restored", thread_id: string, restore_mode: RestoreMode, rolled_back_turn_ids: Array<string>, restored_turn_ids: Array<string>, } | { "type": "action_approval_requested", approval: ActionApproval, workspace_id: string, pty_session_id?: string | null, } | { "type": "action_approval_resolved", approval: ActionApproval, workspace_id: string, pty_session_id?: string | null, } | { "type": "quick_actions_updated", workspace_id: string, } | { "type": "thread_renamed", thread: Thread, } | { "type": "thread_deleted", thread_id: string, } | { "type": "project_deleted", project_id: string, } | { "type": "pull_requests_updated", thread_id: string, pull_requests: Array<PullRequestRecord>, } | { "type": "remote_hosts_updated", hosts: Array<RemoteHostSummary>, } | { "type": "background_task_updated", task: BackgroundTaskSummary, } | { "type": "providers_updated", providers: Array<ProviderSummary>, } | { "type": "unknown" };
 
 /**
  * Interaction capabilities one adapter reports for a native subagent run.

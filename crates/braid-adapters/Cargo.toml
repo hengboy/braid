@@ -9,7 +9,6 @@ description = "Native provider adapters that drive locally installed agent CLIs 
 [dependencies]
 braid-core.workspace = true
 braid-protocol.workspace = true
-braid-sandbox.workspace = true
 agent-client-protocol.workspace = true
 async-trait.workspace = true
 flate2.workspace = true

@@ -976,8 +976,8 @@ async fn config_toml_applies_display_name_and_allowed_origins() {
         "session.hello",
         json!({
             "client_name": "config-test",
-            "protocol_version": 1,
-            "min_compatible_protocol": 1,
+            "protocol_version": 3,
+            "min_compatible_protocol": 3,
         }),
     )
     .await;
@@ -1012,8 +1012,8 @@ async fn absent_config_toml_uses_documented_defaults() {
         "session.hello",
         json!({
             "client_name": "defaults-test",
-            "protocol_version": 1,
-            "min_compatible_protocol": 1,
+            "protocol_version": 3,
+            "min_compatible_protocol": 3,
         }),
     )
     .await;
@@ -1394,8 +1394,8 @@ async fn headless_host_advertises_l4_capabilities_and_workspace_listing() {
         "session.hello",
         json!({
             "client_name": "wiring-test",
-            "protocol_version": 1,
-            "min_compatible_protocol": 1,
+            "protocol_version": 3,
+            "min_compatible_protocol": 3,
         }),
     )
     .await;

@@ -111,7 +111,6 @@ fn ctx(dir: &Path, session: Option<&str>) -> TurnContext {
         env: vec![],
         resolved_attachments: vec![],
         session_instructions: None,
-        isolation: None,
     }
 }
 

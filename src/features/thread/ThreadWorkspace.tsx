@@ -11,18 +11,9 @@ import type {
   ApprovalDecision,
   AttachmentInfo,
   BackgroundTaskSummary,
-  HostAccessScopeDefaults,
   HostDescriptor,
-  PathAccessMode,
-  PathGrantSource,
-  PathPreflightResult,
   Project,
   ProjectBranchesResponse,
-  QuickPresetDir,
-  SessionAccessScope,
-  SessionCapability,
-  SessionIsolationMode,
-  SessionPathGrant,
   SubagentItem,
   SubagentSummary,
   Thread,
@@ -52,16 +43,6 @@ import { useT } from "@/lib/i18n";
 import { cn } from "@/lib/utils";
 import type { HostConnectionStatus } from "../hosts";
 import {
-  defaultGrantsToSessionGrants,
-  type SetAccessScopeDefaultInput,
-  type SetAccessScopeDefaultResult,
-} from "./AccessScopeSection";
-import {
-  localPathVerdict,
-  reconcilePreflightWithScope,
-  verdictFromPreflight,
-} from "./authorized-paths";
-import {
   Composer,
   type ComposerDraft,
   type ComposerInputState,
@@ -77,11 +58,6 @@ import { SessionContextPanel } from "./SessionContextPanel";
 import { SubagentPanel } from "./SubagentPanel";
 import { latestSessionArtifacts } from "./session-artifacts";
 import { latestSessionTodos } from "./session-todos";
-import {
-  normalizeSessionCapabilities,
-  scopeSessionCapabilities,
-  toggleSessionCapability,
-} from "./sessionCapabilities";
 import { ProjectBadge, ScratchProjectIcon } from "./thread-card-meta";
 import { isUnstartedThread, threadDisplayTitle } from "./thread-sections";
 import { type PushPreviewSource, usePushPreview } from "./usePushPreview";
@@ -291,18 +267,6 @@ export type ThreadWorkspaceProps = {
   onOpenFile?: OpenFileHandler;
   /** Opens a child subagent run in a right-pane tab without replacing the timeline. */
   onOpenSubagent?: (subagentId: string, title?: string) => void;
-  /** Effective isolation scope of the selected thread, from the host store. */
-  accessScope?: SessionAccessScope | null;
-  /** Persisted host defaults inherited by new sessions and the draft. */
-  hostAccessDefaults?: HostAccessScopeDefaults | null;
-  /** Saves session paths and capabilities as the host defaults. */
-  onUpdateHostAccessDefaults?: (
-    input: SetAccessScopeDefaultInput,
-  ) => SetAccessScopeDefaultResult | Promise<SetAccessScopeDefaultResult>;
-  /** One-click pre-authorization directories offered by the host. */
-  quickPresets?: QuickPresetDir[];
-  /** Opens the native picker for one external file or directory. */
-  onPickExternalPath?: (kind: "file" | "directory") => Promise<string | null>;
   /** Background tasks the selected thread projected. */
   backgroundTasks?: BackgroundTaskSummary[];
   /** Opens a background task in a right-pane tab without replacing the timeline. */
@@ -493,11 +457,6 @@ export function ThreadWorkspace({
   onLoadSubagentHistory,
   backgroundTasks = [],
   onOpenBackgroundTask,
-  accessScope = null,
-  hostAccessDefaults = null,
-  onUpdateHostAccessDefaults,
-  quickPresets = [],
-  onPickExternalPath,
   attachments,
   onUploadAttachment,
   onGetAttachment,
@@ -597,62 +556,6 @@ export function ThreadWorkspace({
   const pendingQuestionContainerRef = useRef<HTMLDivElement>(null);
   /** Set by Escape so the input's blur does not commit the abandoned draft. */
   const cancellingTitleEdit = useRef(false);
-  /**
-   * The workbench loads quick-grant presets when the selected thread changes.
-   * A fresh draft never changes that selection, so a load that raced the
-   * still-opening socket would leave the panel empty forever; backfill the
-   * presets the first time the authorized-paths panel opens.
-   */
-  const presetsRequestedRef = useRef(false);
-  const onCommandRef = useRef(onCommand);
-  onCommandRef.current = onCommand;
-  // Draft-only path grants, shipped after the thread is created. Untouched
-  // drafts follow the host defaults for new sessions.
-  const [draftPathGrants, setDraftPathGrants] = useState<SessionPathGrant[]>(
-    () => defaultGrantsToSessionGrants(hostAccessDefaults),
-  );
-  /** Draft-only host capabilities, applied after the thread is created. */
-  const [draftCapabilities, setDraftCapabilities] = useState<
-    SessionCapability[]
-  >(() => normalizeSessionCapabilities(hostAccessDefaults?.capabilities ?? []));
-  // Whether the operator changed the draft's scope in this draft session.
-  const draftScopeTouchedRef = useRef(false);
-  const appliedDefaultsRevisionRef = useRef<number | null>(null);
-  /** Draft-only state reset helper shared by submit and Reset. */
-  const applyDraftDefaults = useCallback(() => {
-    setDraftPathGrants(defaultGrantsToSessionGrants(hostAccessDefaults));
-    setDraftCapabilities(
-      normalizeSessionCapabilities(hostAccessDefaults?.capabilities ?? []),
-    );
-  }, [hostAccessDefaults]);
-  useEffect(() => {
-    if (!hostAccessDefaults) {
-      return;
-    }
-    if (appliedDefaultsRevisionRef.current === hostAccessDefaults.revision) {
-      return;
-    }
-    appliedDefaultsRevisionRef.current = hostAccessDefaults.revision;
-    if (draftScopeTouchedRef.current) {
-      return;
-    }
-    applyDraftDefaults();
-  }, [hostAccessDefaults, applyDraftDefaults]);
-  const requestQuickPresets = useCallback(() => {
-    if (presetsRequestedRef.current || quickPresets.length > 0) {
-      return;
-    }
-    presetsRequestedRef.current = true;
-    void Promise.resolve(
-      onCommandRef.current({
-        method: "quick_grant_presets_list",
-        thread_id: null,
-      }),
-    ).catch(() => {
-      presetsRequestedRef.current = false;
-    });
-  }, [quickPresets.length]);
-
   const focusPendingQuestionPanel = useCallback(() => {
     const container = pendingQuestionContainerRef.current;
     if (!container) {
@@ -960,71 +863,6 @@ export function ThreadWorkspace({
     updated_at: 0,
   };
 
-  const draftWorkspaceRoot = useMemo(
-    () =>
-      selectedProjectId && selectedProjectId !== NO_PROJECT_ID
-        ? (projects?.find((project) => project.project_id === selectedProjectId)
-            ?.root_path ?? null)
-        : null,
-    [projects, selectedProjectId],
-  );
-  const draftAccessScope = useMemo<SessionAccessScope>(
-    () => ({
-      thread_id: "",
-      workspace_root: draftWorkspaceRoot,
-      isolation_mode: "strict",
-      ssh_agent_access: draftCapabilities.includes("signing"),
-      capabilities: draftCapabilities,
-      policy_epoch: draftPathGrants.length,
-      grants: draftPathGrants,
-    }),
-    [draftCapabilities, draftPathGrants, draftWorkspaceRoot],
-  );
-  /** Attaches the draft's local pre-authorizations to the created thread. */
-  const submitDraft = (
-    draft: ComposerDraft,
-  ): ReturnType<typeof onComposerSubmit> => {
-    const hasInheritedDefaults =
-      (hostAccessDefaults?.grants.length ?? 0) +
-        (hostAccessDefaults?.capabilities.length ?? 0) >
-      0;
-    const enriched: ComposerDraft = {
-      ...draft,
-      // Presence is the explicit desired scope even when empty, but only when
-      // the host seeded defaults and removals must travel as arrays. Untouched
-      // drafts on hosts without defaults keep the old wire shape so older
-      // hosts without scope commands still accept the submission.
-      ...(hasInheritedDefaults || draftPathGrants.length > 0
-        ? {
-            draftPathGrants: draftPathGrants.map((grant) => ({
-              path: grant.canonical_path,
-              access_mode: grant.access_mode,
-              source: grant.source,
-            })),
-          }
-        : {}),
-      ...(hasInheritedDefaults || draftCapabilities.length > 0
-        ? { draftCapabilities: [...draftCapabilities] }
-        : {}),
-      ...(draftCapabilities.includes("signing")
-        ? { draftSshAgentAccess: true }
-        : {}),
-    };
-    const clearLocalDraft = (
-      accepted: Awaited<ReturnType<typeof onComposerSubmit>>,
-    ) => {
-      if (accepted !== false) {
-        applyDraftDefaults();
-        draftScopeTouchedRef.current = false;
-      }
-      return accepted;
-    };
-    const outcome = onComposerSubmit(enriched);
-    return outcome instanceof Promise
-      ? outcome.then(clearLocalDraft)
-      : clearLocalDraft(outcome);
-  };
-
   // A turn is in flight while the thread reports one or carries a live turn.
   // Computed before the draft branch so the stop-notice effects below share it.
   const running = Boolean(
@@ -1041,315 +879,6 @@ export function ThreadWorkspace({
   const runningSubagents = subagents.filter(
     (run) => run.status === "running",
   ).length;
-  const accessThreadId = thread?.thread_id ?? null;
-  const accessScopeRef = useRef(accessScope);
-  accessScopeRef.current = accessScope;
-  const runAccessCommand = (command: Record<string, unknown>) =>
-    Promise.resolve(onCommand(command));
-  const preflightPath = useCallback(
-    async (path: string, provider?: string): Promise<PathPreflightResult> => {
-      const currentScope = accessScopeRef.current;
-      const localFailureResult = (): PathPreflightResult => {
-        const grants =
-          accessThreadId === null
-            ? draftPathGrants
-            : (currentScope?.grants ?? []);
-        const workspaceRoot =
-          accessThreadId === null
-            ? draftWorkspaceRoot
-            : (currentScope?.workspace_root ?? null);
-        const local = localPathVerdict(path, grants, workspaceRoot);
-        if (local.verdict === "already") {
-          return {
-            requested_path: path,
-            canonical_path: local.canonical,
-            allowed: true,
-            is_directory: false,
-            rule: "already_covered",
-            reason: null,
-          };
-        }
-        if (local.verdict === "blocked") {
-          return {
-            requested_path: path,
-            canonical_path: local.canonical,
-            allowed: false,
-            is_directory: false,
-            rule: "blocked",
-            reason: local.reason,
-          };
-        }
-        return {
-          requested_path: path,
-          canonical_path: null,
-          allowed: false,
-          is_directory: false,
-          rule: "blocked",
-          reason: "Host preflight failed",
-        };
-      };
-      let result: unknown;
-      try {
-        const selectedProvider = provider?.trim();
-        result = await Promise.resolve(
-          onCommandRef.current({
-            method: "path_preflight_check",
-            thread_id: accessThreadId,
-            ...(accessThreadId !== null && selectedProvider
-              ? { provider: selectedProvider }
-              : {}),
-            path,
-          }),
-        );
-      } catch {
-        return localFailureResult();
-      }
-      const record =
-        typeof result === "object" && result !== null
-          ? (result as Record<string, unknown>)
-          : null;
-      const payload =
-        record &&
-        "data" in record &&
-        record.data !== null &&
-        record.data !== undefined
-          ? record.data
-          : record;
-      if (
-        record?.ok !== false &&
-        payload &&
-        typeof payload === "object" &&
-        "allowed" in (payload as Record<string, unknown>) &&
-        "requested_path" in (payload as Record<string, unknown>)
-      ) {
-        const preflight = payload as PathPreflightResult;
-        return accessThreadId === null
-          ? reconcilePreflightWithScope(
-              preflight,
-              path,
-              draftPathGrants,
-              draftWorkspaceRoot,
-            )
-          : preflight;
-      }
-      return localFailureResult();
-    },
-    [accessThreadId, draftPathGrants, draftWorkspaceRoot],
-  );
-  const addPathGrant = async (
-    path: string,
-    accessMode: PathAccessMode,
-    source: PathGrantSource,
-  ) => {
-    if (accessThreadId === null) {
-      const result = await preflightPath(path);
-      const verdict = verdictFromPreflight(result, path);
-      if (verdict.verdict === "blocked") {
-        return;
-      }
-      const canonical = result.canonical_path ?? null;
-      if (canonical === null) {
-        return;
-      }
-      const hasExact = draftPathGrants.some(
-        (grant) => grant.canonical_path === canonical,
-      );
-      if (verdict.verdict === "already" && !hasExact && !result.is_directory) {
-        return;
-      }
-      const now = Math.floor(Date.now() / 1000);
-      draftScopeTouchedRef.current = true;
-      setDraftPathGrants((current) => {
-        const existing = current.find(
-          (grant) => grant.canonical_path === canonical,
-        );
-        if (existing) {
-          return current.map((grant) =>
-            grant.grant_id === existing.grant_id
-              ? {
-                  ...grant,
-                  access_mode: accessMode,
-                  source,
-                  updated_at: now,
-                }
-              : grant,
-          );
-        }
-        return [
-          ...current,
-          {
-            grant_id: `draft:${canonical}`,
-            canonical_path: canonical,
-            is_directory: result.is_directory,
-            access_mode: accessMode,
-            scope: "session",
-            source,
-            source_turn_id: null,
-            policy_epoch: 0,
-            created_at: now,
-            updated_at: now,
-          },
-        ];
-      });
-      return;
-    }
-    return runAccessCommand({
-      method: "thread_path_grant_add",
-      thread_id: accessThreadId,
-      path,
-      access_mode: accessMode,
-      scope: "session",
-      source,
-    });
-  };
-  const updatePathGrantMode = (grantId: string, accessMode: PathAccessMode) => {
-    if (accessThreadId === null) {
-      const now = Math.floor(Date.now() / 1000);
-      draftScopeTouchedRef.current = true;
-      setDraftPathGrants((current) =>
-        current.map((grant) =>
-          grant.grant_id === grantId
-            ? { ...grant, access_mode: accessMode, updated_at: now }
-            : grant,
-        ),
-      );
-      return Promise.resolve();
-    }
-    return runAccessCommand({
-      method: "thread_path_grant_update_mode",
-      thread_id: accessThreadId,
-      grant_id: grantId,
-      access_mode: accessMode,
-    });
-  };
-  const revokePathGrant = (grantId: string) => {
-    if (accessThreadId === null) {
-      draftScopeTouchedRef.current = true;
-      setDraftPathGrants((current) =>
-        current.filter((grant) => grant.grant_id !== grantId),
-      );
-      return Promise.resolve();
-    }
-    return runAccessCommand({
-      method: "thread_path_grant_revoke",
-      thread_id: accessThreadId,
-      grant_id: grantId,
-    });
-  };
-  const setCapabilityAccess = (
-    capability: SessionCapability,
-    enabled: boolean,
-  ) => {
-    if (accessThreadId === null) {
-      draftScopeTouchedRef.current = true;
-      setDraftCapabilities((current) =>
-        toggleSessionCapability(current, capability, enabled),
-      );
-      return Promise.resolve();
-    }
-    const next = toggleSessionCapability(
-      scopeSessionCapabilities(accessScope),
-      capability,
-      enabled,
-    );
-    return runAccessCommand({
-      method: "thread_isolation_update",
-      thread_id: accessThreadId,
-      capabilities: next,
-    });
-  };
-  const setIsolationMode = (mode: SessionIsolationMode) =>
-    runAccessCommand({
-      method: "thread_isolation_update",
-      thread_id: accessThreadId ?? "",
-      isolation_mode: mode,
-    });
-  const setAccessScopeAsDefault = async (
-    input: SetAccessScopeDefaultInput,
-  ): Promise<SetAccessScopeDefaultResult> => {
-    if (!onUpdateHostAccessDefaults) {
-      return { ok: false, error: t("Save failed") };
-    }
-    try {
-      return await onUpdateHostAccessDefaults(input);
-    } catch (error) {
-      return {
-        ok: false,
-        error:
-          error instanceof Error && error.message
-            ? error.message
-            : t("Save failed"),
-      };
-    }
-  };
-  const resetAccessScopeToDefaults = async () => {
-    if (accessThreadId === null) {
-      applyDraftDefaults();
-      draftScopeTouchedRef.current = false;
-      return;
-    }
-    if (!hostAccessDefaults) {
-      return;
-    }
-    const send = (command: Record<string, unknown>) =>
-      Promise.resolve()
-        .then(() => onCommand(command))
-        .catch(() => undefined);
-    const currentGrants = accessScope?.grants ?? [];
-    const defaultsByPath = new Map(
-      hostAccessDefaults.grants.map((grant) => [grant.canonical_path, grant]),
-    );
-    for (const grant of currentGrants) {
-      const target = defaultsByPath.get(grant.canonical_path);
-      if (!target) {
-        await send({
-          method: "thread_path_grant_revoke",
-          thread_id: accessThreadId,
-          grant_id: grant.grant_id,
-        });
-        continue;
-      }
-      if (target.access_mode !== grant.access_mode) {
-        await send({
-          method: "thread_path_grant_update_mode",
-          thread_id: accessThreadId,
-          grant_id: grant.grant_id,
-          access_mode: target.access_mode,
-        });
-      }
-    }
-    const currentPaths = new Set(
-      currentGrants.map((grant) => grant.canonical_path),
-    );
-    for (const grant of hostAccessDefaults.grants) {
-      if (currentPaths.has(grant.canonical_path)) {
-        continue;
-      }
-      await send({
-        method: "thread_path_grant_add",
-        thread_id: accessThreadId,
-        path: grant.canonical_path,
-        access_mode: grant.access_mode,
-        scope: "session",
-        source: "pre_grant_panel",
-      });
-    }
-    await send({
-      method: "thread_isolation_update",
-      thread_id: accessThreadId,
-      capabilities: normalizeSessionCapabilities(
-        hostAccessDefaults.capabilities,
-      ),
-    });
-  };
-  const capabilities = descriptor?.capabilities;
-  const sandboxDegraded =
-    capabilities?.workspace_isolation === true &&
-    (capabilities.sandbox_backend === "degraded" ||
-      capabilities.sandbox_backend === "disabled");
-  const isolationDisabled =
-    accessScope?.isolation_mode === "unrestricted_override";
-
   // The primary stop is the reader's own outcome: once the cancelled turn is
   // gone and nothing runs any more, one line above the composer says so until
   // the next accepted send. A hold-queue cancel never records a stop request.
@@ -1515,7 +1044,7 @@ export function ThreadWorkspace({
                 projectBranchesFetching={projectBranchesFetching}
                 projectBranchesError={projectBranchesError}
                 onRefreshProjectBranches={onRefreshProjectBranches}
-                onSubmit={submitDraft}
+                onSubmit={onComposerSubmit}
                 onUploadAttachment={onUploadAttachment}
                 onGetAttachment={onGetAttachment}
                 hosts={hosts}
@@ -1544,18 +1073,6 @@ export function ThreadWorkspace({
                 onInputChange={rememberComposerInput}
                 seasonalEffects={seasonalEffects}
                 onDisableSeasonalEffects={onDisableSeasonalEffects}
-                accessScope={draftAccessScope}
-                quickPresets={quickPresets}
-                onQuickPresetsNeeded={requestQuickPresets}
-                onAddPathGrant={addPathGrant}
-                onUpdatePathGrantMode={updatePathGrantMode}
-                onRevokePathGrant={revokePathGrant}
-                onSetCapability={setCapabilityAccess}
-                hostAccessDefaults={hostAccessDefaults}
-                onSetAccessScopeAsDefault={setAccessScopeAsDefault}
-                onResetAccessScopeToDefaults={resetAccessScopeToDefaults}
-                onPreflightPath={preflightPath}
-                onPickExternalPath={onPickExternalPath}
               />
             </div>
           ) : null}
@@ -1881,44 +1398,6 @@ export function ThreadWorkspace({
         <div className="relative flex min-h-0 min-w-0 flex-1 flex-col">
           <div className="flex min-h-0 min-w-0 flex-1 flex-col @min-[720px]:flex-row">
             <div className="flex min-h-0 min-w-0 flex-1 flex-col">
-              {isolationDisabled ? (
-                <Card
-                  className="mx-4 mt-2 border-danger/60 bg-danger-surface"
-                  data-testid="isolation-disabled-banner"
-                >
-                  <CardHeader>
-                    <CardTitle>{t("Workspace isolation disabled")}</CardTitle>
-                  </CardHeader>
-                  <CardContent className="flex flex-wrap items-center justify-between gap-3">
-                    <span className="min-w-0 flex-1">
-                      {t(
-                        "This session's agent has full host filesystem access, including $HOME and other sessions.",
-                      )}
-                    </span>
-                    <Button
-                      size="sm"
-                      className="shrink-0 whitespace-nowrap"
-                      onClick={() => void setIsolationMode("strict")}
-                    >
-                      {t("Restore workspace isolation")}
-                    </Button>
-                  </CardContent>
-                </Card>
-              ) : sandboxDegraded ? (
-                <Card
-                  className="mx-4 mt-2 border-warning/60 bg-warning-surface"
-                  data-testid="sandbox-degraded-banner"
-                >
-                  <CardHeader>
-                    <CardTitle>{t("Sandbox degraded mode")}</CardTitle>
-                  </CardHeader>
-                  <CardContent>
-                    {t(
-                      "No OS sandbox engine is active on this host; only application-level path guards protect the workspace. Set fail_closed = true in config.toml to refuse unsandboxed turns.",
-                    )}
-                  </CardContent>
-                </Card>
-              ) : null}
               {thread.status === "interrupted" ? (
                 <Card className="mx-4 mt-2 border-warning/60 bg-warning-surface">
                   <CardHeader>
@@ -2183,19 +1662,6 @@ export function ThreadWorkspace({
                   ? undefined
                   : onDisableSeasonalEffects
               }
-              accessScope={accessScope}
-              quickPresets={quickPresets}
-              onQuickPresetsNeeded={requestQuickPresets}
-              onAddPathGrant={addPathGrant}
-              onUpdatePathGrantMode={updatePathGrantMode}
-              onRevokePathGrant={revokePathGrant}
-              onSetCapability={setCapabilityAccess}
-              onSetIsolationMode={setIsolationMode}
-              hostAccessDefaults={hostAccessDefaults}
-              onSetAccessScopeAsDefault={setAccessScopeAsDefault}
-              onResetAccessScopeToDefaults={resetAccessScopeToDefaults}
-              onPreflightPath={preflightPath}
-              onPickExternalPath={onPickExternalPath}
             />
           </div>
         )}

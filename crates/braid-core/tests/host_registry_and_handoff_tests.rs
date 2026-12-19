@@ -1,13 +1,10 @@
-//! Behavior tests for host configuration validation, the registered optional host integrations and
-//! the filesystem sandbox used by the remote directory browser.
+//! Behavior tests for host configuration validation and the registered optional host integrations.
 //!
 //! These tests exercise only public interfaces with real temporary files and directories.
 
 use std::path::{Path, PathBuf};
 
 use braid_core::config::{AcpAgentConfig, HostConfig};
-use braid_core::fs_sandbox::{FsSandbox, FsSandboxError, validate_project_branch};
-use braid_protocol::http::{FsListEntryKind, FsListResponse};
 
 /// Quote a path for TOML, escaping backslashes so Windows paths stay literal.
 fn quoted_path(path: &Path) -> String {
@@ -20,36 +17,11 @@ fn write_config(dir: &Path, body: &str) -> PathBuf {
     path
 }
 
-fn path_str(path: &Path) -> &str {
-    path.to_str().expect("UTF-8 test path")
-}
-
-fn root_with_entries(name: &str) -> (tempfile::TempDir, PathBuf) {
-    let dir = tempfile::tempdir().expect("temporary root");
-    let root = std::fs::canonicalize(dir.path().join(name).tap(|p| {
-        std::fs::create_dir(p).expect("create configured root");
-    }))
-    .expect("canonicalize configured root");
-    (dir, root)
-}
-
-// Small local extension so the fixture helper keeps a single expression.
-trait Tap: Sized {
-    fn tap(self, f: impl FnOnce(&Self)) -> Self {
-        f(&self);
-        self
-    }
-}
-impl<T> Tap for T {}
-
-// REQ-003 / AC-007: built-in defaults expose the canonicalized home as the only root.
+// Built-in defaults keep unrelated host configuration neutral.
 #[cfg(unix)]
 #[test]
-fn default_config_exposes_canonical_home_as_the_only_allowed_root() {
-    let home = std::env::var_os("HOME").expect("HOME is set");
-    let expected = std::fs::canonicalize(PathBuf::from(home)).expect("canonical home exists");
+fn default_config_keeps_optional_integrations_off() {
     let config = HostConfig::load_default();
-    assert_eq!(config.allowed_project_roots, vec![expected.clone()]);
     assert_eq!(config.acp_registry_url, None);
     assert_eq!(config.opencode_server_url, None);
     assert!(config.acp_agents.is_empty());
@@ -61,92 +33,21 @@ fn default_config_exposes_canonical_home_as_the_only_allowed_root() {
 
 #[cfg(unix)]
 #[test]
-fn missing_config_file_returns_defaults_including_the_home_root() {
+fn missing_config_file_returns_defaults() {
     let dir = tempfile::tempdir().expect("temporary data dir");
     let config =
         HostConfig::load_from(&dir.path().join("config.toml")).expect("missing file is ok");
     assert_eq!(config, HostConfig::load_default());
-    let home = std::env::var_os("HOME").expect("HOME is set");
-    assert_eq!(
-        config.allowed_project_roots,
-        vec![std::fs::canonicalize(PathBuf::from(home)).expect("canonical home exists")]
-    );
-}
-
-#[test]
-fn one_configured_root_is_loaded_and_canonicalized() {
-    let dir = tempfile::tempdir().expect("temporary data dir");
-    let root = dir.path().join("projects");
-    std::fs::create_dir(&root).expect("create root");
-    let expected = std::fs::canonicalize(&root).expect("canonicalize root");
-    let path = write_config(
-        dir.path(),
-        &format!("allowed_project_roots = [{}]\n", quoted_path(&root)),
-    );
-    let config = HostConfig::load_from(&path).expect("valid config");
-    assert_eq!(config.allowed_project_roots, vec![expected]);
-}
-
-#[test]
-fn two_configured_roots_keep_their_configured_order() {
-    let dir = tempfile::tempdir().expect("temporary data dir");
-    let first = dir.path().join("second");
-    let second = dir.path().join("first");
-    std::fs::create_dir(&first).expect("create first configured root");
-    std::fs::create_dir(&second).expect("create second configured root");
-    let path = write_config(
-        dir.path(),
-        &format!(
-            "allowed_project_roots = [{}, {}]\n",
-            quoted_path(&first),
-            quoted_path(&second)
-        ),
-    );
-    let config = HostConfig::load_from(&path).expect("valid config");
-    assert_eq!(
-        config.allowed_project_roots,
-        vec![
-            std::fs::canonicalize(&first).expect("canonicalize first"),
-            std::fs::canonicalize(&second).expect("canonicalize second"),
-        ]
-    );
-}
-
-#[test]
-fn malformed_project_root_lists_fail_closed() {
-    let dir = tempfile::tempdir().expect("temporary data dir");
-    let missing = dir.path().join("missing");
-    let file = dir.path().join("not_a_directory");
-    std::fs::write(&file, "data").expect("create regular file");
-    let mut cases = vec![
-        "allowed_project_roots = []".to_string(),
-        "allowed_project_roots = [\"relative/roots\"]".to_string(),
-        "allowed_project_roots = \"not an array\"".to_string(),
-        format!("allowed_project_roots = [{}]", quoted_path(&missing)),
-        format!("allowed_project_roots = [{}]", quoted_path(&file)),
-    ];
-    #[cfg(unix)]
-    cases.push("allowed_project_roots = [\"/\"]".to_string());
-    for (index, body) in cases.iter().enumerate() {
-        let path = write_config(dir.path(), &format!("{body}\n"));
-        assert!(
-            HostConfig::load_from(&path).is_err(),
-            "invalid root case {index} must fail closed"
-        );
-    }
 }
 
 #[test]
 fn optional_integrations_and_acp_agents_are_parsed_and_unknown_keys_ignored() {
     let dir = tempfile::tempdir().expect("temporary data dir");
-    let root = dir.path().join("projects");
-    std::fs::create_dir(&root).expect("create root");
     let bridge = dir.path().join("bridge.bin");
     let path = write_config(
         dir.path(),
         &format!(
             r#"
-allowed_project_roots = [{}]
 acp_registry_url = "https://acp.example/registry"
 opencode_server_url = "http://127.0.0.1:4096"
 sdk_bridge_enabled = true
@@ -165,7 +66,6 @@ id = "opencode"
 command = "opencode"
 args = []
 "#,
-            quoted_path(&root),
             quoted_path(&bridge)
         ),
     );
@@ -198,145 +98,6 @@ fn zero_lightweight_generation_timeout_is_rejected() {
     let dir = tempfile::tempdir().expect("temporary data dir");
     let path = write_config(dir.path(), "lightweight_generation_timeout_secs = 0\n");
     assert!(HostConfig::load_from(&path).is_err());
-}
-
-fn one_root_sandbox() -> (tempfile::TempDir, PathBuf, FsSandbox) {
-    let (dir, root) = root_with_entries("root");
-    std::fs::write(root.join("alpha.txt"), "alpha").expect("write alpha.txt");
-    std::fs::create_dir(root.join("nested")).expect("create nested directory");
-    let sandbox = FsSandbox::new(vec![root.clone()]);
-    (dir, root, sandbox)
-}
-
-fn assert_entry(response: &FsListResponse, name: &str, kind: FsListEntryKind) {
-    let entry = response
-        .entries
-        .iter()
-        .find(|entry| entry.name == name)
-        .unwrap_or_else(|| panic!("missing entry {name}"));
-    assert_eq!(entry.kind, kind, "wrong kind for {name}");
-}
-
-// REQ-003 / AC-007: a single root is listed directly, including directory kinds and ordering.
-#[test]
-fn sandbox_lists_one_canonical_root_with_sorted_entries() {
-    let (_dir, root, sandbox) = one_root_sandbox();
-    let response = sandbox.list(None).expect("single-root listing");
-    assert_eq!(response.current_path, path_str(&root));
-    assert_eq!(response.parent_path, None);
-    assert_eq!(response.roots, vec![path_str(&root)]);
-    let names: Vec<&str> = response
-        .entries
-        .iter()
-        .map(|entry| entry.name.as_str())
-        .collect();
-    assert_eq!(names, vec!["alpha.txt", "nested"]);
-    assert_entry(&response, "alpha.txt", FsListEntryKind::File);
-    assert_entry(&response, "nested", FsListEntryKind::Directory);
-}
-
-#[test]
-fn sandbox_lists_a_child_directory_inside_the_root() {
-    let (_dir, root, sandbox) = one_root_sandbox();
-    std::fs::write(root.join("nested").join("deep.txt"), "deep").expect("write deep.txt");
-    let nested = std::fs::canonicalize(root.join("nested")).expect("canonicalize nested");
-    let response = sandbox
-        .list(Some(path_str(&nested)))
-        .expect("child listing");
-    assert_eq!(response.current_path, path_str(&nested));
-    assert_entry(&response, "deep.txt", FsListEntryKind::File);
-}
-
-#[test]
-fn sandbox_lists_multiple_roots_as_a_virtual_root() {
-    let dir = tempfile::tempdir().expect("temporary roots");
-    let first = std::fs::canonicalize(dir.path().join("first").tap(|p| {
-        std::fs::create_dir(p).expect("create first root");
-    }))
-    .expect("canonicalize first root");
-    let second = std::fs::canonicalize(dir.path().join("second").tap(|p| {
-        std::fs::create_dir(p).expect("create second root");
-    }))
-    .expect("canonicalize second root");
-    let sandbox = FsSandbox::new(vec![first.clone(), second.clone()]);
-    let response = sandbox.list(None).expect("virtual-root listing");
-    assert_eq!(response.current_path, "");
-    assert_eq!(response.parent_path, None);
-    assert_eq!(response.roots, vec![path_str(&first), path_str(&second)]);
-    assert_eq!(response.entries.len(), 2);
-    for (entry, root) in response.entries.iter().zip([&first, &second]) {
-        assert_eq!(entry.path, path_str(root));
-        assert_eq!(entry.kind, FsListEntryKind::Directory);
-    }
-}
-
-#[test]
-fn sandbox_blocks_parent_traversal_and_absolute_paths_outside_roots() {
-    let dir = tempfile::tempdir().expect("temporary roots");
-    let (_guard, root, sandbox) = one_root_sandbox();
-    let outside = dir.path().join("outside");
-    std::fs::create_dir(&outside).expect("create outside directory");
-    let traversal = format!("{}/nested/../alpha.txt", path_str(&root));
-    assert!(
-        matches!(
-            sandbox.list(Some(&traversal)),
-            Err(FsSandboxError::Forbidden)
-        ),
-        "a .. component must be forbidden even when it stays inside the root"
-    );
-    assert!(matches!(
-        sandbox.list(Some(path_str(&outside))),
-        Err(FsSandboxError::Forbidden)
-    ));
-}
-
-#[cfg(unix)]
-#[test]
-fn sandbox_blocks_symlinks_that_escape_the_root() {
-    let dir = tempfile::tempdir().expect("temporary roots");
-    let root = std::fs::canonicalize(dir.path().join("root").tap(|p| {
-        std::fs::create_dir(p).expect("create root");
-    }))
-    .expect("canonicalize root");
-    let outside = dir.path().join("outside");
-    std::fs::create_dir(&outside).expect("create outside directory");
-    std::os::unix::fs::symlink(&outside, root.join("escape")).expect("create escaping symlink");
-    let sandbox = FsSandbox::new(vec![root.clone()]);
-    assert!(matches!(
-        sandbox.list(Some(path_str(&root.join("escape")))),
-        Err(FsSandboxError::Forbidden)
-    ));
-}
-
-#[test]
-fn sandbox_reports_not_found_for_missing_children_and_vanished_roots() {
-    let (_dir, root, sandbox) = one_root_sandbox();
-    let missing_child_path = root.join("gone");
-    let missing_child = path_str(&missing_child_path);
-    assert!(matches!(
-        sandbox.list(Some(missing_child)),
-        Err(FsSandboxError::NotFound)
-    ));
-    std::fs::remove_dir_all(&root).expect("delete configured root at runtime");
-    assert!(matches!(sandbox.list(None), Err(FsSandboxError::NotFound)));
-}
-
-// `git check-ref-format --branch` refuses a bare `@` and component-level defects such as an empty
-// component, a component starting with `.` or one ending with `.lock`; legal nested branches pass.
-#[test]
-fn project_branch_validator_refuses_invalid_components_and_keeps_nested_branches() {
-    for branch in ["@", "a//b", "a/.b", "a.lock/b"] {
-        assert!(
-            validate_project_branch(branch).is_err(),
-            "{branch} must be refused as a default branch"
-        );
-    }
-    for branch in ["main", "feature/x", "a.b/c", "release-1.2"] {
-        assert!(
-            validate_project_branch(branch).is_ok(),
-            "{branch} is a usable Git branch and must be accepted"
-        );
-    }
 }
 
 // Remote host registry and additive schema migration behavior appended below. Existing tests stay intact.

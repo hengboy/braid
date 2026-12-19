@@ -647,7 +647,7 @@ wire_enum! {
     }
 }
 
-/// One entry of a sandboxed directory listing.
+/// One entry of a directory listing.
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Default, TS)]
 #[serde(default)]
 #[ts(export_to = "../../packages/protocol-ts/src/http.d.ts")]

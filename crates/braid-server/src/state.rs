@@ -58,8 +58,6 @@ pub struct ServerCollaborators {
     pub pairing_allowed_hosts: Vec<String>,
     /// Budget one peer pairing redemption may spend before it fails generically.
     pub pairing_redemption_timeout: Duration,
-    /// Roots the sandboxed directory listing may read.
-    pub allowed_project_roots: Vec<PathBuf>,
     /// Directory newly initialized local projects are created under, when one is resolvable.
     pub default_projects_dir: Option<PathBuf>,
     /// Directory holding the database, blobs, logs and optional configuration.
@@ -90,7 +88,6 @@ impl Default for ServerCollaborators {
             host_registry: None,
             pairing_allowed_hosts: Vec::new(),
             pairing_redemption_timeout: crate::api_hosts::REDEMPTION_TIMEOUT,
-            allowed_project_roots: Vec::new(),
             default_projects_dir: None,
             data_dir: default_data_dir(),
             supports_sdk_bridge: false,
@@ -136,8 +133,6 @@ pub struct ServerState {
     pub pairing_allowed_hosts: Vec<String>,
     /// Budget one peer pairing redemption may spend before it fails generically.
     pub pairing_redemption_timeout: Duration,
-    /// Roots the sandboxed directory listing may read.
-    pub allowed_project_roots: Vec<PathBuf>,
     /// Directory newly initialized local projects are created under, when one is resolvable.
     pub default_projects_dir: Option<PathBuf>,
     /// Directory holding the database, blobs, logs and optional configuration.
@@ -220,7 +215,6 @@ impl ServerState {
             host_registry: collaborators.host_registry,
             pairing_allowed_hosts: collaborators.pairing_allowed_hosts,
             pairing_redemption_timeout: collaborators.pairing_redemption_timeout,
-            allowed_project_roots: collaborators.allowed_project_roots,
             default_projects_dir: collaborators.default_projects_dir,
             data_dir: collaborators.data_dir,
             supports_sdk_bridge: collaborators.supports_sdk_bridge,

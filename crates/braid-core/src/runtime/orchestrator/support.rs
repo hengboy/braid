@@ -74,7 +74,6 @@ pub(super) async fn cancel_pending_approvals(
         answer: None,
         answers: None,
         answers_grouped: None,
-        path_grant_decision: None,
     };
     let decision_json = serde_json::to_string(&decision)?;
     let mut cancelled = Vec::with_capacity(rows.len());
@@ -734,7 +733,6 @@ pub(super) fn not_handled_by_runtime() -> Outcome {
             detail: None,
         }),
         terminal_cleanup: None,
-        sign_resolutions: Vec::new(),
     }
 }
 

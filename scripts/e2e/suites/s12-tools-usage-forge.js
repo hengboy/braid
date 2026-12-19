@@ -44,6 +44,12 @@ async function waitForRows(page, regionLabel, count, timeout = LONG_TIMEOUT) {
   );
 }
 
+/** Opens the project filter switcher and chooses one option by visible label. */
+async function chooseProjectFilter(page, label) {
+  await page.getByLabel("Filter projects").click();
+  await page.getByRole("option", { name: label }).click();
+}
+
 export default defineSuite({
   id: "S12",
   title: "Tools usage forge",
@@ -403,26 +409,22 @@ export default defineSuite({
           "S12-C02-S02",
           "Filter by project and refresh the pull requests",
           async ({ check }) => {
-            await page
-              .getByLabel("Filter projects")
-              .selectOption({ label: REPO });
+            await chooseProjectFilter(page, REPO);
             await waitForRows(page, `${REPO} pull requests`, 2);
             check(
               (await rowsOf(page, `${REPO} pull requests`).count()) === 2,
               "The project filter dropped the e2e-repo rows.",
             );
-            await page
-              .getByLabel("Filter projects")
-              .selectOption({ label: "All projects" });
+            await chooseProjectFilter(page, "All projects");
             const before = ghCallCount(ctx, "pr list");
             await page
               .getByRole("region", { name: "Pull requests", exact: true })
-              .getByRole("button", { name: "Refresh", exact: true })
+              .getByRole("button", { name: "Sync", exact: true })
               .click();
             const after = await waitForGhCalls(ctx, "pr list", before + 1);
             check(
               after > before,
-              `Refresh did not re-run gh pr list (${before} -> ${after}).`,
+              `Sync did not re-run gh pr list (${before} -> ${after}).`,
             );
             const region = page.getByRole("region", {
               name: "Pull requests",
@@ -538,12 +540,12 @@ export default defineSuite({
 
             const before = ghCallCount(ctx, "issue list");
             await region
-              .getByRole("button", { name: "Refresh", exact: true })
+              .getByRole("button", { name: "Sync", exact: true })
               .click();
             const after = await waitForGhCalls(ctx, "issue list", before + 1);
             check(
               after > before,
-              `Refresh did not re-run gh issue list (${before} -> ${after}).`,
+              `Sync did not re-run gh issue list (${before} -> ${after}).`,
             );
             await region
               .getByRole("button", { name: "Back", exact: true })
@@ -677,7 +679,7 @@ export default defineSuite({
               timeout: DEFAULT_TIMEOUT,
             });
             await region
-              .getByRole("button", { name: "Refresh", exact: true })
+              .getByRole("button", { name: "Sync", exact: true })
               .click();
             await waitForRows(page, `${REPO} pull requests`, 2);
             check(

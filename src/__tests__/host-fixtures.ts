@@ -18,9 +18,6 @@ export const defaultHostCapabilities = {
   supports_issue_sync: false,
   supports_workspace_reopen: false,
   supports_background_tasks: true,
-  workspace_isolation: false,
-  session_path_grants: false,
-  sandbox_backend: "unknown",
 } satisfies HostCapabilities;
 
 export type HostDescriptorOverrides = Omit<
@@ -45,8 +42,8 @@ export function makeHostDescriptor(
     os: "darwin",
     arch: "arm64",
     server_version: "0.1.0",
-    protocol_version: 1,
-    min_compatible_protocol: 1,
+    protocol_version: 3,
+    min_compatible_protocol: 3,
     available_providers: [],
     ...rest,
     capabilities: { ...defaultHostCapabilities, ...capabilities },

@@ -21,7 +21,6 @@ use axum::response::{IntoResponse, Response};
 use axum::routing::{any, delete, get, patch, post};
 use braid_core::auth::AuthContext;
 use braid_core::error::CoreError;
-use braid_core::fs_sandbox::FsSandboxError;
 use braid_protocol::error::ErrorCode;
 use braid_protocol::host::HostKind;
 use braid_protocol::http::ErrorBody;
@@ -129,24 +128,6 @@ impl From<CoreError> for ApiError {
     }
 }
 
-impl From<FsSandboxError> for ApiError {
-    fn from(error: FsSandboxError) -> Self {
-        match error {
-            FsSandboxError::Forbidden => Self::new(
-                StatusCode::FORBIDDEN,
-                ErrorCode::Forbidden,
-                error.to_string(),
-            ),
-            FsSandboxError::NotFound => Self::not_found(error.to_string()),
-            FsSandboxError::Io(_) => Self::new(
-                StatusCode::INTERNAL_SERVER_ERROR,
-                ErrorCode::Internal,
-                error.to_string(),
-            ),
-        }
-    }
-}
-
 impl IntoResponse for ApiError {
     fn into_response(self) -> Response {
         (self.status, axum::Json(self.body)).into_response()
@@ -156,7 +137,7 @@ impl IntoResponse for ApiError {
 /// Expensive read endpoint a token's rate-limit budget applies to.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub(crate) enum RateLimitClass {
-    /// Sandboxed directory browsing.
+    /// Read-only directory browsing.
     FsList,
     /// Workspace or project file search.
     FileSearch,

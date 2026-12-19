@@ -5,12 +5,10 @@ use serde_json::Value;
 use ts_rs::TS;
 
 use crate::domain::{
-    AccessScopeDefaultGrant, ActionApproval, ActionApprovalOutcome, Activity, Approval,
-    ApprovalDecision, BackgroundTaskSummary, ConfirmedPathGrantInput, DeliveryIntent, DispatchMode,
-    InteractionMode, PathAccessMode, PathGrantScope, PathGrantSource, PermissionMode, RestoreMode,
-    ServerEvent, SessionCapability, SessionIsolationMode, SshKeyPolicy, SshSignDecision,
-    SubagentItem, SubagentRun, SubagentSummary, Thread, ToolCallProgress, Turn, TurnItem,
-    UserMessage, WorkspaceMode,
+    ActionApproval, ActionApprovalOutcome, Activity, Approval, ApprovalDecision,
+    BackgroundTaskSummary, DeliveryIntent, DispatchMode, InteractionMode, PermissionMode,
+    RestoreMode, ServerEvent, SubagentItem, SubagentRun, SubagentSummary, Thread, ToolCallProgress,
+    Turn, TurnItem, UserMessage, WorkspaceMode,
 };
 use crate::host::{HostDescriptor, ProviderSummary};
 use crate::http::{AttachmentInfo, ErrorBody};
@@ -158,9 +156,6 @@ pub struct MessageSubmitParams {
     #[serde(default)]
     #[ts(optional = nullable)]
     pub interaction_mode: Option<InteractionMode>,
-    /// Path grants the client already confirmed for this submission.
-    #[serde(default)]
-    pub confirmed_path_grants: Vec<ConfirmedPathGrantInput>,
 }
 
 /// All client-to-host commands accepted over `/ws/rpc`.
@@ -312,113 +307,6 @@ pub enum Command {
         thread_id: String,
         task_id: String,
     },
-    /// Read the effective filesystem access scope and grants of a thread.
-    ThreadAccessScopeGet {
-        thread_id: String,
-    },
-    /// Add one session path grant.
-    ThreadPathGrantAdd {
-        thread_id: String,
-        path: String,
-        access_mode: PathAccessMode,
-        scope: PathGrantScope,
-        source: PathGrantSource,
-    },
-    /// Change the access mode of an existing session path grant.
-    ThreadPathGrantUpdateMode {
-        thread_id: String,
-        grant_id: String,
-        access_mode: PathAccessMode,
-    },
-    /// Revoke one session path grant.
-    ThreadPathGrantRevoke {
-        thread_id: String,
-        grant_id: String,
-    },
-    /// Change the isolation mode, capability set or legacy SSH agent access of a thread.
-    ThreadIsolationUpdate {
-        thread_id: String,
-        #[serde(default)]
-        #[ts(optional = nullable)]
-        isolation_mode: Option<SessionIsolationMode>,
-        #[serde(default)]
-        #[ts(optional = nullable)]
-        ssh_agent_access: Option<bool>,
-        #[serde(default)]
-        #[ts(optional = nullable)]
-        capabilities: Option<Vec<SessionCapability>>,
-    },
-    /// Probe whether a path is reachable under the thread's current policy, or grantable when no
-    /// thread is supplied.
-    PathPreflightCheck {
-        #[serde(default)]
-        #[ts(optional = nullable)]
-        thread_id: Option<String>,
-        #[serde(default)]
-        #[ts(optional = nullable)]
-        provider: Option<String>,
-        path: String,
-    },
-    /// List the directories offered as one-click path grants.
-    QuickGrantPresetsList {
-        #[serde(default)]
-        #[ts(optional = nullable)]
-        thread_id: Option<String>,
-    },
-    /// Read the host-level default access scope applied to newly created sessions.
-    HostAccessScopeDefaultsGet,
-    /// Replace the host-level default access scope applied to newly created sessions.
-    HostAccessScopeDefaultsUpdate {
-        grants: Vec<AccessScopeDefaultGrant>,
-        capabilities: Vec<SessionCapability>,
-        expected_revision: u64,
-    },
-    /// Read the SSH agent switch, managed keys, known hosts and pending sign requests.
-    SshAgentStateGet,
-    /// Toggle the built-in SSH agent.
-    SshAgentSettingsUpdate {
-        enabled: bool,
-        expected_revision: u64,
-    },
-    /// Generate and store a new managed Ed25519 key.
-    SshKeyGenerate {
-        label: String,
-        #[serde(default)]
-        comment: String,
-    },
-    /// Import an OpenSSH private key into the host's wrapped key store.
-    SshKeyImport {
-        label: String,
-        private_key: String,
-        #[serde(default)]
-        passphrase: Option<String>,
-    },
-    /// Change one key's label or authorization policy.
-    SshKeyUpdate {
-        key_id: String,
-        #[serde(default)]
-        label: Option<String>,
-        #[serde(default)]
-        policy: Option<SshKeyPolicy>,
-    },
-    /// Remove one managed key.
-    SshKeyDelete {
-        key_id: String,
-    },
-    /// Trust or update one SSH host public key.
-    SshKnownHostUpsert {
-        host: String,
-        public_key: String,
-    },
-    /// Forget one trusted host-key fingerprint.
-    SshKnownHostDelete {
-        fingerprint: String,
-    },
-    /// Answer one pending SSH signing request.
-    SshSignRespond {
-        request_id: String,
-        decision: SshSignDecision,
-    },
     /// Forward-compatibility fallback for methods introduced by a newer client.
     #[default]
     Unknown,
@@ -460,24 +348,6 @@ const KNOWN_COMMAND_METHODS: &[&str] = &[
     "subagent_steer",
     "subagent_cancel",
     "background_task_cancel",
-    "thread_access_scope_get",
-    "thread_path_grant_add",
-    "thread_path_grant_update_mode",
-    "thread_path_grant_revoke",
-    "thread_isolation_update",
-    "path_preflight_check",
-    "quick_grant_presets_list",
-    "host_access_scope_defaults_get",
-    "host_access_scope_defaults_update",
-    "ssh_agent_state_get",
-    "ssh_agent_settings_update",
-    "ssh_key_generate",
-    "ssh_key_import",
-    "ssh_key_update",
-    "ssh_key_delete",
-    "ssh_known_host_upsert",
-    "ssh_known_host_delete",
-    "ssh_sign_respond",
 ];
 
 /// Decodable mirror of the known [`Command`] variants.
@@ -614,88 +484,6 @@ enum KnownCommand {
     BackgroundTaskCancel {
         thread_id: String,
         task_id: String,
-    },
-    ThreadAccessScopeGet {
-        thread_id: String,
-    },
-    ThreadPathGrantAdd {
-        thread_id: String,
-        path: String,
-        access_mode: PathAccessMode,
-        scope: PathGrantScope,
-        source: PathGrantSource,
-    },
-    ThreadPathGrantUpdateMode {
-        thread_id: String,
-        grant_id: String,
-        access_mode: PathAccessMode,
-    },
-    ThreadPathGrantRevoke {
-        thread_id: String,
-        grant_id: String,
-    },
-    ThreadIsolationUpdate {
-        thread_id: String,
-        #[serde(default)]
-        isolation_mode: Option<SessionIsolationMode>,
-        #[serde(default)]
-        ssh_agent_access: Option<bool>,
-        #[serde(default)]
-        capabilities: Option<Vec<SessionCapability>>,
-    },
-    PathPreflightCheck {
-        #[serde(default)]
-        thread_id: Option<String>,
-        #[serde(default)]
-        provider: Option<String>,
-        path: String,
-    },
-    QuickGrantPresetsList {
-        #[serde(default)]
-        thread_id: Option<String>,
-    },
-    HostAccessScopeDefaultsGet,
-    HostAccessScopeDefaultsUpdate {
-        grants: Vec<AccessScopeDefaultGrant>,
-        capabilities: Vec<SessionCapability>,
-        expected_revision: u64,
-    },
-    SshAgentStateGet,
-    SshAgentSettingsUpdate {
-        enabled: bool,
-        expected_revision: u64,
-    },
-    SshKeyGenerate {
-        label: String,
-        #[serde(default)]
-        comment: String,
-    },
-    SshKeyImport {
-        label: String,
-        private_key: String,
-        #[serde(default)]
-        passphrase: Option<String>,
-    },
-    SshKeyUpdate {
-        key_id: String,
-        #[serde(default)]
-        label: Option<String>,
-        #[serde(default)]
-        policy: Option<SshKeyPolicy>,
-    },
-    SshKeyDelete {
-        key_id: String,
-    },
-    SshKnownHostUpsert {
-        host: String,
-        public_key: String,
-    },
-    SshKnownHostDelete {
-        fingerprint: String,
-    },
-    SshSignRespond {
-        request_id: String,
-        decision: SshSignDecision,
     },
 }
 
@@ -863,114 +651,6 @@ impl From<KnownCommand> for Command {
             KnownCommand::BackgroundTaskCancel { thread_id, task_id } => {
                 Self::BackgroundTaskCancel { thread_id, task_id }
             }
-            KnownCommand::ThreadAccessScopeGet { thread_id } => {
-                Self::ThreadAccessScopeGet { thread_id }
-            }
-            KnownCommand::ThreadPathGrantAdd {
-                thread_id,
-                path,
-                access_mode,
-                scope,
-                source,
-            } => Self::ThreadPathGrantAdd {
-                thread_id,
-                path,
-                access_mode,
-                scope,
-                source,
-            },
-            KnownCommand::ThreadPathGrantUpdateMode {
-                thread_id,
-                grant_id,
-                access_mode,
-            } => Self::ThreadPathGrantUpdateMode {
-                thread_id,
-                grant_id,
-                access_mode,
-            },
-            KnownCommand::ThreadPathGrantRevoke {
-                thread_id,
-                grant_id,
-            } => Self::ThreadPathGrantRevoke {
-                thread_id,
-                grant_id,
-            },
-            KnownCommand::ThreadIsolationUpdate {
-                thread_id,
-                isolation_mode,
-                ssh_agent_access,
-                capabilities,
-            } => Self::ThreadIsolationUpdate {
-                thread_id,
-                isolation_mode,
-                ssh_agent_access,
-                capabilities,
-            },
-            KnownCommand::PathPreflightCheck {
-                thread_id,
-                provider,
-                path,
-            } => Self::PathPreflightCheck {
-                thread_id,
-                provider,
-                path,
-            },
-            KnownCommand::QuickGrantPresetsList { thread_id } => {
-                Self::QuickGrantPresetsList { thread_id }
-            }
-            KnownCommand::HostAccessScopeDefaultsGet => Self::HostAccessScopeDefaultsGet,
-            KnownCommand::HostAccessScopeDefaultsUpdate {
-                grants,
-                capabilities,
-                expected_revision,
-            } => Self::HostAccessScopeDefaultsUpdate {
-                grants,
-                capabilities,
-                expected_revision,
-            },
-            KnownCommand::SshAgentStateGet => Self::SshAgentStateGet,
-            KnownCommand::SshAgentSettingsUpdate {
-                enabled,
-                expected_revision,
-            } => Self::SshAgentSettingsUpdate {
-                enabled,
-                expected_revision,
-            },
-            KnownCommand::SshKeyGenerate { label, comment } => {
-                Self::SshKeyGenerate { label, comment }
-            }
-            KnownCommand::SshKeyImport {
-                label,
-                private_key,
-                passphrase,
-            } => Self::SshKeyImport {
-                label,
-                private_key,
-                passphrase,
-            },
-            KnownCommand::SshKeyUpdate {
-                key_id,
-                label,
-                policy,
-            } => Self::SshKeyUpdate {
-                key_id,
-                label,
-                policy,
-            },
-            KnownCommand::SshKeyDelete { key_id } => Self::SshKeyDelete { key_id },
-            KnownCommand::SshKnownHostUpsert { host, public_key } => {
-                Self::SshKnownHostUpsert { host, public_key }
-            }
-            KnownCommand::SshKnownHostDelete { fingerprint } => {
-                Self::SshKnownHostDelete { fingerprint }
-            }
-            KnownCommand::SshSignRespond {
-                request_id,
-                decision,
-            } => Self::SshSignRespond {
-                request_id,
-                decision,
-            },
         }
     }
 }

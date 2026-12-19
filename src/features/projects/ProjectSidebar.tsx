@@ -160,7 +160,7 @@ export function ProjectSidebar({
     }
   }, [hasProjects, name, rootPath]);
 
-  // A remote headless host can only browse through its sandboxed listing
+  // A remote headless host can only browse through its directory listing
   // endpoint; without that capability the manual path stays the only input.
   const remoteBrowsing =
     hostKind === "remote_headless" &&

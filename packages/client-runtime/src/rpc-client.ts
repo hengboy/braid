@@ -1,5 +1,4 @@
 import type {
-  AccessScopeDefaultGrant,
   ActionApprovalOutcome,
   ActionApprovalRespondResult,
   ApprovalDecision,
@@ -8,24 +7,15 @@ import type {
   GlobalSubscribeResult,
   HelloParams,
   HelloResult,
-  HostAccessScopeDefaults,
   HostDescriptor,
-  PathAccessMode,
-  PathGrantScope,
-  PathGrantSource,
-  PathPreflightResult,
   PongResult,
   PromoteToSteerResult,
   QueueReorderResult,
   QuickActionRunResult,
-  QuickPresetDir,
   RestoreMode,
   RpcErrorObject,
   RpcId,
   ServerEvent,
-  SessionAccessScope,
-  SessionCapability,
-  SessionIsolationMode,
   SubagentHistoryResult,
   Thread,
   ThreadSubscribeParams,
@@ -50,9 +40,9 @@ export type RpcConnectionStatus =
   | "closed";
 
 /** Protocol version this client speaks. */
-const PROTOCOL_VERSION = 2;
+const PROTOCOL_VERSION = 3;
 /** Oldest host protocol this client can still interoperate with. */
-const MIN_COMPATIBLE_PROTOCOL = 1;
+const MIN_COMPATIBLE_PROTOCOL = 3;
 const CLIENT_NAME = "braid-client-runtime";
 const SUBPROTOCOL = "braid.v1";
 const SOCKET_OPEN = 1;
@@ -546,125 +536,6 @@ export class RpcClient {
       approval_id: approvalId,
       outcome,
     });
-  }
-
-  /** Reads the effective filesystem access of one session. */
-  getThreadAccessScope(threadId: string): Promise<SessionAccessScope> {
-    return this.request<SessionAccessScope>("thread_access_scope_get", {
-      thread_id: threadId,
-    });
-  }
-
-  /**
-   * Grants one session access to a path outside its workspace. A grant without
-   * an explicit source is attributed to the pre-grant panel.
-   */
-  addThreadPathGrant(params: {
-    threadId: string;
-    path: string;
-    accessMode: PathAccessMode;
-    scope: PathGrantScope;
-    source?: PathGrantSource;
-  }): Promise<SessionAccessScope> {
-    return this.request<SessionAccessScope>("thread_path_grant_add", {
-      thread_id: params.threadId,
-      path: params.path,
-      access_mode: params.accessMode,
-      scope: params.scope,
-      source: params.source ?? "pre_grant_panel",
-    });
-  }
-
-  /** Changes whether an existing path grant may write. */
-  updateThreadPathGrantMode(
-    threadId: string,
-    grantId: string,
-    accessMode: PathAccessMode,
-  ): Promise<SessionAccessScope> {
-    return this.request<SessionAccessScope>("thread_path_grant_update_mode", {
-      thread_id: threadId,
-      grant_id: grantId,
-      access_mode: accessMode,
-    });
-  }
-
-  /** Revokes one path grant; a later turn runs without it. */
-  revokeThreadPathGrant(
-    threadId: string,
-    grantId: string,
-  ): Promise<SessionAccessScope> {
-    return this.request<SessionAccessScope>("thread_path_grant_revoke", {
-      thread_id: threadId,
-      grant_id: grantId,
-    });
-  }
-
-  /**
-   * Updates the isolation posture of a session. Only the supplied fields are
-   * sent, so a `null` clears a field and an omitted field stays untouched.
-   */
-  updateThreadIsolation(params: {
-    threadId: string;
-    isolationMode?: SessionIsolationMode | null;
-    sshAgentAccess?: boolean | null;
-    capabilities?: SessionCapability[] | null;
-  }): Promise<SessionAccessScope> {
-    const payload: Record<string, unknown> = { thread_id: params.threadId };
-    if (params.isolationMode !== undefined) {
-      payload.isolation_mode = params.isolationMode;
-    }
-    if (params.sshAgentAccess !== undefined) {
-      payload.ssh_agent_access = params.sshAgentAccess;
-    }
-    if (params.capabilities !== undefined) {
-      payload.capabilities = params.capabilities;
-    }
-    return this.request<SessionAccessScope>("thread_isolation_update", payload);
-  }
-
-  /** Probes one path against the session's effective policy before granting it. */
-  preflightPath(
-    threadId: string | null,
-    path: string,
-    provider?: string | null,
-  ): Promise<PathPreflightResult> {
-    const selectedProvider = provider?.trim();
-    return this.request<PathPreflightResult>("path_preflight_check", {
-      thread_id: threadId,
-      ...(selectedProvider ? { provider: selectedProvider } : {}),
-      path,
-    });
-  }
-
-  /** Lists the one-click directories a client may offer as path grants. */
-  listQuickGrantPresets(threadId?: string): Promise<QuickPresetDir[]> {
-    return this.request<QuickPresetDir[]>("quick_grant_presets_list", {
-      thread_id: threadId ?? null,
-    });
-  }
-
-  /** Reads the host-wide default access scope new sessions inherit. */
-  getHostAccessScopeDefaults(): Promise<HostAccessScopeDefaults> {
-    return this.request<HostAccessScopeDefaults>(
-      "host_access_scope_defaults_get",
-      {},
-    );
-  }
-
-  /** Replaces the host-wide defaults, guarded by the revision last read. */
-  updateHostAccessScopeDefaults(params: {
-    grants: AccessScopeDefaultGrant[];
-    capabilities: SessionCapability[];
-    expectedRevision: number;
-  }): Promise<HostAccessScopeDefaults> {
-    return this.request<HostAccessScopeDefaults>(
-      "host_access_scope_defaults_update",
-      {
-        grants: params.grants,
-        capabilities: params.capabilities,
-        expected_revision: params.expectedRevision,
-      },
-    );
   }
 
   private protocols(): string[] {

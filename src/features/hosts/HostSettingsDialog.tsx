@@ -7,16 +7,10 @@ import type {
 } from "@braid/client-runtime";
 import type {
   AuthTokenInfo,
-  HostAccessScopeDefaults,
   HostDescriptor,
-  PathPreflightResult,
   Project,
   ProviderSummary,
   ProviderUpdateCheck,
-  QuickPresetDir,
-  SshAgentState,
-  SshKeyPolicy,
-  SshSignDecision,
   UpdateJob,
 } from "@braid/protocol-ts";
 import {
@@ -25,14 +19,12 @@ import {
   Folder,
   Info,
   Keyboard,
-  KeyRound,
   type LucideIcon,
   Monitor,
   Moon,
   Package,
   Palette,
   Server,
-  Shield,
   SlidersHorizontal,
   Snowflake,
   Sun,
@@ -53,30 +45,22 @@ import { useT } from "@/lib/i18n";
 import type { ThemePreference } from "@/lib/theme";
 import { cn } from "@/lib/utils";
 import { AboutSettingsPanel } from "./AboutSettings";
-import {
-  AccessScopeSettings,
-  type HostAccessDefaultsUpdateInput,
-  type HostAccessDefaultsUpdateResult,
-} from "./AccessScopeSettings";
 import { ComposerSettingsPanel } from "./ComposerSettings";
 import type { HostSwitcherHost } from "./HostSwitcher";
 import { HostsSettingsPanel } from "./HostsSettings";
 import { NotificationsSettingsPanel } from "./NotificationsSettings";
 import { ProviderSettingsPanel } from "./ProviderSettingsPanel";
 import { ShortcutSettings } from "./ShortcutSettings";
-import { SshAgentSettings } from "./SshAgentSettings";
 import type { DesktopUpdateController } from "./useDesktopUpdate";
 
 export type SettingsCategory =
   | "appearance"
   | "composer"
-  | "access"
   | "shortcuts"
   | "notifications"
   | "projects"
   | "providers"
   | "hosts"
-  | "ssh-agent"
   | "devices"
   | "about";
 
@@ -150,44 +134,6 @@ export type HostSettingsDialogProps = {
   onAnalysisRunnerChange?: (runner: AnalysisRunnerPreferences) => void;
   favoriteModels?: FavoriteModelPreference[];
   onToggleFavoriteModel?: (providerId: string, modelId: string) => void;
-  /** Host defaults new sessions inherit; absent renders empty defaults. */
-  hostAccessDefaults?: HostAccessScopeDefaults;
-  onUpdateHostAccessDefaults?: (
-    input: HostAccessDefaultsUpdateInput,
-  ) => Promise<HostAccessDefaultsUpdateResult>;
-  onPreflightPath?: (path: string) => Promise<PathPreflightResult>;
-  quickPresets?: QuickPresetDir[];
-  onPickExternalPath?: (kind: "file" | "directory") => Promise<string | null>;
-  /** Built-in SSH agent switch, keys, trusted hosts and pending sign requests. */
-  sshAgentState?: SshAgentState;
-  onUpdateSshAgentSettings?: (
-    enabled: boolean,
-    expectedRevision: number,
-  ) => Promise<SshAgentState>;
-  onGenerateSshKey?: (input: {
-    label: string;
-    comment: string;
-  }) => Promise<SshAgentState>;
-  onImportSshKey?: (input: {
-    label: string;
-    private_key: string;
-    passphrase: string | null;
-  }) => Promise<SshAgentState>;
-  onUpdateSshKey?: (input: {
-    key_id: string;
-    label: string | null;
-    policy: SshKeyPolicy;
-  }) => Promise<SshAgentState>;
-  onDeleteSshKey?: (keyId: string) => Promise<SshAgentState>;
-  onUpsertSshKnownHost?: (input: {
-    host: string;
-    public_key: string;
-  }) => Promise<SshAgentState>;
-  onDeleteSshKnownHost?: (fingerprint: string) => Promise<SshAgentState>;
-  onRespondSshSignRequest?: (
-    requestId: string,
-    decision: SshSignDecision,
-  ) => Promise<SshAgentState>;
   hosts?: HostSwitcherHost[];
   activeHostId?: string;
   onAddHost?: () => void;
@@ -218,12 +164,6 @@ const SETTINGS_CATEGORIES: readonly SettingsCategoryDefinition[] = [
     icon: SlidersHorizontal,
   },
   {
-    id: "access",
-    label: "Access Scope",
-    description: "Defaults for new sessions on this host.",
-    icon: Shield,
-  },
-  {
     id: "shortcuts",
     label: "Shortcuts",
     description: "Keyboard chords for the workbench.",
@@ -252,13 +192,6 @@ const SETTINGS_CATEGORIES: readonly SettingsCategoryDefinition[] = [
     label: "Hosts",
     description: "This host and the remote hosts registered on this device.",
     icon: Server,
-  },
-  {
-    id: "ssh-agent",
-    label: "SSH Agent",
-    description:
-      "Wrapped signing keys, policies and trusted host fingerprints.",
-    icon: KeyRound,
   },
   {
     id: "devices",
@@ -391,20 +324,6 @@ export function HostSettingsDialog({
   onAnalysisRunnerChange,
   favoriteModels,
   onToggleFavoriteModel,
-  hostAccessDefaults,
-  onUpdateHostAccessDefaults,
-  onPreflightPath,
-  quickPresets,
-  onPickExternalPath,
-  sshAgentState,
-  onUpdateSshAgentSettings,
-  onGenerateSshKey,
-  onImportSshKey,
-  onUpdateSshKey,
-  onDeleteSshKey,
-  onUpsertSshKnownHost,
-  onDeleteSshKnownHost,
-  onRespondSshSignRequest,
   hosts,
   activeHostId,
   onAddHost,
@@ -827,30 +746,6 @@ export function HostSettingsDialog({
             onAnalysisRunnerChange={onAnalysisRunnerChange}
             favoriteModels={favoriteModels}
             onToggleFavoriteModel={onToggleFavoriteModel}
-          />
-        );
-      case "access":
-        return (
-          <AccessScopeSettings
-            defaults={hostAccessDefaults}
-            onUpdate={onUpdateHostAccessDefaults}
-            onPreflightPath={onPreflightPath}
-            quickPresets={quickPresets}
-            onPickExternalPath={onPickExternalPath}
-          />
-        );
-      case "ssh-agent":
-        return (
-          <SshAgentSettings
-            state={sshAgentState}
-            onUpdateSettings={onUpdateSshAgentSettings}
-            onGenerateKey={onGenerateSshKey}
-            onImportKey={onImportSshKey}
-            onUpdateKey={onUpdateSshKey}
-            onDeleteKey={onDeleteSshKey}
-            onUpsertKnownHost={onUpsertSshKnownHost}
-            onDeleteKnownHost={onDeleteSshKnownHost}
-            onRespondSignRequest={onRespondSshSignRequest}
           />
         );
       case "shortcuts":

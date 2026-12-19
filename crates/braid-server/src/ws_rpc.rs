@@ -264,24 +264,6 @@ const RESULT_DTO_METHODS: &[&str] = &[
     "subagent_history",
     "subagent_steer",
     "subagent_cancel",
-    "thread_access_scope_get",
-    "thread_path_grant_add",
-    "thread_path_grant_update_mode",
-    "thread_path_grant_revoke",
-    "thread_isolation_update",
-    "path_preflight_check",
-    "quick_grant_presets_list",
-    "host_access_scope_defaults_get",
-    "host_access_scope_defaults_update",
-    "ssh_agent_state_get",
-    "ssh_agent_settings_update",
-    "ssh_key_generate",
-    "ssh_key_import",
-    "ssh_key_update",
-    "ssh_key_delete",
-    "ssh_known_host_upsert",
-    "ssh_known_host_delete",
-    "ssh_sign_respond",
 ];
 
 /// One JSON-RPC frame pushing a server event to a subscribed client.
@@ -1076,17 +1058,13 @@ pub(crate) fn host_descriptor(state: &ServerState) -> HostDescriptor {
             supports_attachments: true,
             max_attachment_bytes: state.max_attachment_bytes,
             supports_sdk_bridge: state.supports_sdk_bridge,
-            // Remote browsing is offered only when the host actually has roots to sandbox against.
-            supports_remote_fs: !state.allowed_project_roots.is_empty(),
+            supports_remote_fs: true,
             supports_diagnostics: true,
             supports_pr_sync: true,
             supports_issue_sync: true,
             supports_handoff: true,
             supports_workspace_reopen: true,
             supports_background_tasks: true,
-            workspace_isolation: true,
-            session_path_grants: true,
-            sandbox_backend: sandbox_backend_kind(),
         },
     }
 }
@@ -1162,18 +1140,6 @@ fn rejected_frame(id: RpcId, error: Option<braid_protocol::http::ErrorBody>) -> 
 
 async fn send(out: &mpsc::Sender<String>, frame: String) {
     let _ = out.send(frame).await;
-}
-
-/// Sandbox backend currently available on this host, mapped to the wire enum.
-fn sandbox_backend_kind() -> braid_protocol::domain::SandboxBackendKind {
-    use braid_protocol::domain::SandboxBackendKind;
-    match braid_sandbox::probe_sandbox().backend {
-        braid_sandbox::BackendKind::Seatbelt => SandboxBackendKind::Seatbelt,
-        braid_sandbox::BackendKind::Bubblewrap => SandboxBackendKind::Bubblewrap,
-        braid_sandbox::BackendKind::Landlock => SandboxBackendKind::Landlock,
-        braid_sandbox::BackendKind::Degraded => SandboxBackendKind::Degraded,
-        braid_sandbox::BackendKind::Disabled => SandboxBackendKind::Disabled,
-    }
 }
 
 #[cfg(test)]

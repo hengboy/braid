@@ -10,7 +10,6 @@ import {
   type ComposerDefaultPreferences,
   checkpointKeys,
   DEFAULT_NEW_THREAD_SHORTCUT,
-  EMPTY_SSH_AGENT_STATE,
   HttpError,
   NO_PROJECT_ID,
   type PendingHostApproval,
@@ -37,13 +36,11 @@ import type {
   ForgeAnalysisRunner,
   FsListResponse,
   HealthResponse,
-  HostAccessScopeDefaults,
   InitProjectRequest,
   MergePullRequestResponse,
   PaginatedDiffResponse,
   PairRequest,
   PairResponse,
-  PathPreflightResult,
   PrereviewResponse,
   Project,
   ProjectBranchesResponse,
@@ -53,12 +50,7 @@ import type {
   ProjectRepositoryResponse,
   ProviderSummary,
   PushPreviewResponse,
-  QuickPresetDir,
   ResearchResponse,
-  SessionAccessScope,
-  SshAgentState,
-  SshKeyPolicy,
-  SshSignDecision,
   SubagentHistoryResult,
   SubagentItem,
   SubagentSummary,
@@ -99,13 +91,10 @@ import { HostHeader } from "../features/host-status/HostHeader";
 import { SidebarUpdateCenter } from "../features/host-status/SidebarUpdateCenter";
 import { useUpdateCenter } from "../features/host-status/useUpdateCenter";
 import {
-  type HostAccessDefaultsUpdateInput,
-  type HostAccessDefaultsUpdateResult,
   type HostConnectionStatus,
   type HostSwitcherHost,
   type RemoteHostDialogMode,
   type SettingsCategory,
-  SshSignApprovalDialog,
   useDesktopUpdate,
 } from "../features/hosts";
 import { HostSwitcher } from "../features/hosts/HostSwitcher";
@@ -154,14 +143,7 @@ import {
 import { useTheme } from "../lib/theme";
 import type { ApprovalOpenTarget, TrayAction } from "../platform";
 import { getPlatform, platformMode } from "../platform";
-import {
-  classifyHostAccessDefaultsError,
-  extractAccessScopeResult,
-  extractHostAccessScopeDefaultsResult,
-  extractQuickPresetsResult,
-  extractSshAgentStateResult,
-  nextCommandId,
-} from "./command-results";
+import { nextCommandId } from "./command-results";
 import {
   eventMatchesShortcut,
   resolvedNewThreadShortcut,
@@ -276,7 +258,7 @@ export type AppHttp = {
   revokeToken?: (tokenId: string) => Promise<void>;
   /** Redacted diagnostics export served as a downloadable artifact. */
   downloadDiagnostics?: () => Promise<{ blob: Blob; filename: string }>;
-  /** Sandboxed directory listing under the host's allowed project roots. */
+  /** Directory listing under the host's project roots. */
   listFs?: (path?: string) => Promise<FsListResponse>;
   /** Bounded recursive file search inside one workspace root. */
   searchWorkspaceFiles?: (
@@ -565,14 +547,6 @@ const EMPTY_HAS_OLDER_TURNS: Record<string, boolean> = {};
 const EMPTY_QUEUED_TURNS: Record<string, Turn[]> = {};
 const EMPTY_APPROVALS_BY_THREAD: Record<string, Approval[]> = {};
 const EMPTY_ATTACHMENTS_BY_THREAD: Record<string, AttachmentInfo[]> = {};
-const EMPTY_ACCESS_SCOPE_BY_THREAD: Record<string, SessionAccessScope> = {};
-const EMPTY_HOST_ACCESS_DEFAULTS: HostAccessScopeDefaults = {
-  grants: [],
-  capabilities: [],
-  revision: 0,
-  locked: false,
-};
-const EMPTY_QUICK_PRESETS: QuickPresetDir[] = [];
 const EMPTY_ACTIVITIES_BY_THREAD: Record<string, Activity[]> = {};
 const EMPTY_SUBAGENTS_BY_THREAD: Record<string, SubagentSummary[]> = {};
 const EMPTY_BACKGROUND_BY_THREAD: Record<string, BackgroundTaskSummary[]> = {};
@@ -743,25 +717,6 @@ function AppContent({
     store,
     (state) =>
       state.hosts[hostId]?.attachmentsByThread ?? EMPTY_ATTACHMENTS_BY_THREAD,
-  );
-  const accessScopeByThread = useBraidSlice(
-    store,
-    (state) =>
-      state.hosts[hostId]?.accessScopeByThread ?? EMPTY_ACCESS_SCOPE_BY_THREAD,
-  );
-  const quickPresets = useBraidSlice(
-    store,
-    (state) => state.hosts[hostId]?.quickPresets ?? EMPTY_QUICK_PRESETS,
-  );
-  const hostAccessDefaults = useBraidSlice(
-    store,
-    (state) =>
-      state.hosts[hostId]?.hostAccessScopeDefaults ??
-      EMPTY_HOST_ACCESS_DEFAULTS,
-  );
-  const sshAgentState = useBraidSlice(
-    store,
-    (state) => state.hosts[hostId]?.sshAgentState ?? EMPTY_SSH_AGENT_STATE,
   );
   const activitiesByThread = useBraidSlice(
     store,
@@ -1249,87 +1204,6 @@ function AppContent({
     leaveToolPage: () => setToolPage(null),
     manager,
   });
-  useEffect(() => {
-    let cancelled = false;
-    const loadAccess = async () => {
-      if (selectedThreadId) {
-        try {
-          const result = await client.submit({
-            method: "thread_access_scope_get",
-            thread_id: selectedThreadId,
-            command_id: nextCommandId(),
-          });
-          const scope = extractAccessScopeResult(result);
-          if (!cancelled && scope) {
-            client.store.setAccessScope(hostId, scope);
-          }
-        } catch {
-          // A host without isolation support keeps the section hidden.
-        }
-      }
-      try {
-        const result = await client.submit({
-          method: "quick_grant_presets_list",
-          thread_id: selectedThreadId ?? null,
-          command_id: nextCommandId(),
-        });
-        const presets = extractQuickPresetsResult(result);
-        if (!cancelled && presets) {
-          client.store.setQuickPresets(hostId, presets);
-        }
-      } catch {
-        // Presets stay empty when the host cannot list them.
-      }
-    };
-    void loadAccess();
-    return () => {
-      cancelled = true;
-    };
-  }, [client, hostId, selectedThreadId]);
-  useEffect(() => {
-    let cancelled = false;
-    const loadDefaults = async () => {
-      try {
-        const result = await client.submit({
-          method: "host_access_scope_defaults_get",
-          command_id: nextCommandId(),
-        });
-        const defaults = extractHostAccessScopeDefaultsResult(result);
-        if (!cancelled && defaults) {
-          client.store.setHostAccessDefaults(hostId, defaults);
-        }
-      } catch {
-        // A host without defaults support keeps the empty defaults.
-      }
-    };
-    void loadDefaults();
-    return () => {
-      cancelled = true;
-    };
-    // The descriptor appears once the host connection is ready and changes on
-    // reconnect; retry the read then instead of keeping a cold-start failure.
-  }, [client, hostId, descriptor]);
-  useEffect(() => {
-    let cancelled = false;
-    const loadSshAgent = async () => {
-      try {
-        const result = await client.submit({
-          method: "ssh_agent_state_get",
-          command_id: nextCommandId(),
-        });
-        const state = extractSshAgentStateResult(result);
-        if (!cancelled && state) {
-          client.store.setSshAgentState(hostId, state);
-        }
-      } catch {
-        // A host without the built-in SSH agent keeps the disabled default.
-      }
-    };
-    void loadSshAgent();
-    return () => {
-      cancelled = true;
-    };
-  }, [client, hostId, descriptor]);
   const turns = selectedThreadId
     ? (turnsByThread[selectedThreadId] ?? EMPTY_TURNS)
     : EMPTY_TURNS;
@@ -1770,232 +1644,6 @@ function AppContent({
     }
   };
 
-  const pickExternalPath = async (kind: "file" | "directory") => {
-    try {
-      const platform = await getPlatform();
-      return await platform.pickExternalPath(kind);
-    } catch {
-      return null;
-    }
-  };
-
-  const refreshHostAccessDefaults = async (): Promise<
-    HostAccessScopeDefaults | undefined
-  > => {
-    try {
-      const latestResult = await client.submit({
-        method: "host_access_scope_defaults_get",
-        command_id: nextCommandId(),
-      });
-      const latest = extractHostAccessScopeDefaultsResult(latestResult);
-      if (latest) {
-        store.setHostAccessDefaults(hostId, latest);
-        return latest;
-      }
-    } catch {
-      // Keep the last defaults already in the store.
-    }
-    return undefined;
-  };
-
-  const updateHostAccessDefaults = async (
-    input: HostAccessDefaultsUpdateInput,
-  ): Promise<HostAccessDefaultsUpdateResult> => {
-    try {
-      const result = await client.submit({
-        method: "host_access_scope_defaults_update",
-        grants: input.grants,
-        capabilities: input.capabilities,
-        expected_revision: input.expectedRevision,
-        command_id: nextCommandId(),
-      });
-      const failure = failureOf(result, t);
-      const updated = extractHostAccessScopeDefaultsResult(result);
-      if (!failure && updated) {
-        store.setHostAccessDefaults(hostId, updated);
-        return { ok: true, defaults: updated };
-      }
-      const errorRecord = asRecord(result);
-      const message =
-        failure ??
-        describeError(errorRecord?.error ?? result, t("Save failed"));
-      const { conflict, forbidden } = classifyHostAccessDefaultsError(
-        errorRecord?.error ?? result,
-        message,
-      );
-      const latest = await refreshHostAccessDefaults();
-      return {
-        ok: false,
-        error: message,
-        conflict,
-        forbidden,
-        latest,
-      };
-    } catch (error) {
-      const message = describeError(error, t("Save failed"));
-      const { conflict, forbidden } = classifyHostAccessDefaultsError(
-        error,
-        message,
-      );
-      const latest = await refreshHostAccessDefaults();
-      return {
-        ok: false,
-        error: message,
-        conflict,
-        forbidden,
-        latest,
-      };
-    }
-  };
-
-  const refreshSshAgentState = async (): Promise<SshAgentState | undefined> => {
-    try {
-      const result = await client.submit({
-        method: "ssh_agent_state_get",
-        command_id: nextCommandId(),
-      });
-      const latest = extractSshAgentStateResult(result);
-      if (latest) {
-        store.setSshAgentState(hostId, latest);
-        return latest;
-      }
-    } catch {
-      // Keep the last SSH agent state already in the store.
-    }
-    return undefined;
-  };
-
-  const runSshAgentCommand = async (
-    command: Record<string, unknown>,
-  ): Promise<SshAgentState> => {
-    const result = await client.submit({
-      ...command,
-      command_id: nextCommandId(),
-    });
-    const failure = failureOf(result, t);
-    const updated = extractSshAgentStateResult(result);
-    if (failure || !updated) {
-      const errorRecord = asRecord(result);
-      throw new Error(
-        failure ??
-          describeError(
-            errorRecord?.error ?? result,
-            t("SSH agent operation failed"),
-          ),
-      );
-    }
-    store.setSshAgentState(hostId, updated);
-    return updated;
-  };
-
-  const updateSshAgentSettings = async (
-    enabled: boolean,
-    expectedRevision: number,
-  ): Promise<SshAgentState> => {
-    try {
-      return await runSshAgentCommand({
-        method: "ssh_agent_settings_update",
-        enabled,
-        expected_revision: expectedRevision,
-      });
-    } catch (error) {
-      await refreshSshAgentState();
-      throw error;
-    }
-  };
-
-  const generateSshKey = (input: { label: string; comment: string }) =>
-    runSshAgentCommand({
-      method: "ssh_key_generate",
-      label: input.label,
-      comment: input.comment,
-    });
-
-  const importSshKey = (input: {
-    label: string;
-    private_key: string;
-    passphrase: string | null;
-  }) =>
-    runSshAgentCommand({
-      method: "ssh_key_import",
-      label: input.label,
-      private_key: input.private_key,
-      passphrase: input.passphrase,
-    });
-
-  const updateSshKey = (input: {
-    key_id: string;
-    label: string | null;
-    policy: SshKeyPolicy;
-  }) =>
-    runSshAgentCommand({
-      method: "ssh_key_update",
-      key_id: input.key_id,
-      label: input.label,
-      policy: input.policy,
-    });
-
-  const deleteSshKey = (keyId: string) =>
-    runSshAgentCommand({ method: "ssh_key_delete", key_id: keyId });
-
-  const upsertSshKnownHost = (input: { host: string; public_key: string }) =>
-    runSshAgentCommand({
-      method: "ssh_known_host_upsert",
-      host: input.host,
-      public_key: input.public_key,
-    });
-
-  const deleteSshKnownHost = (fingerprint: string) =>
-    runSshAgentCommand({
-      method: "ssh_known_host_delete",
-      fingerprint,
-    });
-
-  const respondSshSignRequest = (
-    requestId: string,
-    decision: SshSignDecision,
-  ) =>
-    runSshAgentCommand({
-      method: "ssh_sign_respond",
-      request_id: requestId,
-      decision,
-    });
-
-  const preflightSettingsPath = async (
-    path: string,
-  ): Promise<PathPreflightResult> => {
-    const blocked = (reason: string): PathPreflightResult => ({
-      requested_path: path,
-      canonical_path: null,
-      allowed: false,
-      is_directory: false,
-      rule: "blocked",
-      reason,
-    });
-    try {
-      const result = await client.submit({
-        method: "path_preflight_check",
-        thread_id: null,
-        path,
-        command_id: nextCommandId(),
-      });
-      const record = asRecord(result);
-      const payload = asRecord(record?.data) ?? record;
-      if (
-        record?.ok !== false &&
-        record?.status !== "rejected" &&
-        payload &&
-        "allowed" in payload &&
-        "requested_path" in payload
-      ) {
-        return payload as unknown as PathPreflightResult;
-      }
-    } catch {
-      return blocked(t("Host preflight failed"));
-    }
-    return blocked(t("Host preflight failed"));
-  };
-
   const refreshWorkspaceProjection = (command: Record<string, unknown>) => {
     if (
       command.method !== "workspace_clean" &&
@@ -2094,14 +1742,6 @@ function AppContent({
         if (message) {
           setCommandError(message);
         }
-      }
-      const scope = extractAccessScopeResult(result);
-      if (scope) {
-        client.store.setAccessScope(client.hostId, scope);
-      }
-      const presets = extractQuickPresetsResult(result);
-      if (presets) {
-        client.store.setQuickPresets(client.hostId, presets);
       }
       refreshWorkspaceProjection(command);
       return result;
@@ -3115,15 +2755,6 @@ function AppContent({
         remoteUrl={repositoryQuery.data?.remote_url ?? null}
         pushSource={pushSource}
         workspace={workspace}
-        accessScope={
-          selectedThread
-            ? (accessScopeByThread[selectedThread.thread_id] ?? null)
-            : null
-        }
-        hostAccessDefaults={hostAccessDefaults}
-        onUpdateHostAccessDefaults={updateHostAccessDefaults}
-        quickPresets={quickPresets}
-        onPickExternalPath={pickExternalPath}
         draftBranch={draftBranch}
         repositoryAvailable={repositoryAvailable}
         projectBranches={projectBranchesQuery.data ?? null}
@@ -3635,20 +3266,6 @@ function AppContent({
             onAnalysisRunnerChange={updateAnalysisRunner}
             favoriteModels={preferences.favoriteModels}
             onToggleFavoriteModel={toggleFavoriteModel}
-            hostAccessDefaults={hostAccessDefaults}
-            onUpdateHostAccessDefaults={updateHostAccessDefaults}
-            onPreflightPath={preflightSettingsPath}
-            quickPresets={quickPresets}
-            onPickExternalPath={pickExternalPath}
-            sshAgentState={sshAgentState}
-            onUpdateSshAgentSettings={updateSshAgentSettings}
-            onGenerateSshKey={generateSshKey}
-            onImportSshKey={importSshKey}
-            onUpdateSshKey={updateSshKey}
-            onDeleteSshKey={deleteSshKey}
-            onUpsertSshKnownHost={upsertSshKnownHost}
-            onDeleteSshKnownHost={deleteSshKnownHost}
-            onRespondSshSignRequest={respondSshSignRequest}
             hosts={desktopHosts ? managedHosts : undefined}
             activeHostId={desktopHosts?.activeHostId?.() ?? client.hostId}
             onAddHost={
@@ -3720,10 +3337,6 @@ function AppContent({
           onRemove={manager?.removeHost}
         />
       ) : null}
-      <SshSignApprovalDialog
-        requests={sshAgentState.pending_sign_requests}
-        onRespond={respondSshSignRequest}
-      />
       <NewProjectDialog
         open={newProjectOpen}
         onOpenChange={setNewProjectOpen}

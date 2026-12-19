@@ -120,7 +120,6 @@ test("createSandbox builds an isolated, disposable environment", async (t) => {
       "binary",
       "controlDir",
       "binDir",
-      "presetShare",
       "logDir",
     ]) {
       assert.ok(
@@ -128,14 +127,6 @@ test("createSandbox builds an isolated, disposable environment", async (t) => {
         `sandbox.${key} does not exist: ${sandbox[key]}`,
       );
     }
-    assert.ok(
-      sandbox.presetShare.startsWith(sandbox.root),
-      "presetShare must live under the canonical sandbox root",
-    );
-    assert.ok(
-      existsSync(path.join(sandbox.presetShare, "README.txt")),
-      "presetShare must contain a sample file",
-    );
 
     const config = readFileSync(
       path.join(sandbox.home, ".braid", "config.toml"),
@@ -143,32 +134,11 @@ test("createSandbox builds an isolated, disposable environment", async (t) => {
     );
     assert.ok(
       config.includes(
-        `allowed_project_roots = [${JSON.stringify(sandbox.home)}, ${JSON.stringify(sandbox.projectsRoot)}]`,
+        `projects_directory = ${JSON.stringify(sandbox.projectsRoot)}`,
       ),
-      `config.toml must allow exactly the sandbox roots:\n${config}`,
+      `config.toml must keep the sandbox projects directory:\n${config}`,
     );
     assert.match(config, /^checkpoint_max_file_bytes = 1024$/m);
-    assert.equal(
-      config
-        .split("\n")
-        .find((line) => line.startsWith("allowed_project_roots"))
-        .split('"').length,
-      5,
-      "allowed_project_roots must hold exactly two roots",
-    );
-    assert.match(config, /^\[isolation\]$/m);
-    assert.match(config, /^enabled = true$/m);
-    assert.ok(
-      config.includes(
-        `quick_presets = [{ id = "e2e-preset", label = "E2E Preset", path = ${JSON.stringify(sandbox.presetShare)} }]`,
-      ),
-      `config.toml must register the e2e-preset preset:\n${config}`,
-    );
-    assert.ok(
-      config.indexOf("[isolation]") >
-        config.indexOf("checkpoint_max_file_bytes"),
-      "the [isolation] table must follow every top-level key",
-    );
 
     const peerHome = sandbox.createHome("peer");
     const peerConfig = readFileSync(
@@ -177,23 +147,11 @@ test("createSandbox builds an isolated, disposable environment", async (t) => {
     );
     assert.ok(
       peerConfig.includes(
-        `allowed_project_roots = [${JSON.stringify(peerHome)}, ${JSON.stringify(sandbox.projectsRoot)}]`,
-      ),
-      `peer config.toml must allow the peer home and sandbox projects root:\n${peerConfig}`,
-    );
-    assert.ok(
-      peerConfig.includes(
         `projects_directory = ${JSON.stringify(path.join(peerHome, "projects"))}`,
       ),
       `peer config.toml must keep its own projects directory:\n${peerConfig}`,
     );
-    assert.match(peerConfig, /^\[isolation\]$/m);
-    assert.match(peerConfig, /^enabled = true$/m);
-    assert.ok(
-      peerConfig.indexOf("[isolation]") >
-        peerConfig.indexOf("checkpoint_max_file_bytes"),
-      "the peer [isolation] table must follow every top-level key",
-    );
+    assert.match(peerConfig, /^checkpoint_max_file_bytes = 1024$/m);
 
     assert.equal(
       git(["rev-parse", "--abbrev-ref", "HEAD"], sandbox.repoRoot),

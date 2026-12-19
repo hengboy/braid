@@ -241,7 +241,6 @@ async fn submit_message(runtime: &RuntimeHandle, thread_id: &str, text: &str) {
                 reasoning_effort: None,
                 permission_mode: None,
                 interaction_mode: None,
-                confirmed_path_grants: Vec::new(),
             }),
         ))
         .await
@@ -593,7 +592,6 @@ fn decision(outcome: ApprovalOutcome) -> Value {
         answer: None,
         answers: None,
         answers_grouped: None,
-        path_grant_decision: None,
     })
     .expect("decision")
 }
@@ -892,14 +890,14 @@ async fn ws_hello_returns_persisted_host_descriptor() {
         "session.hello",
         json!({
             "client_name": "test",
-            "protocol_version": 1,
-            "min_compatible_protocol": 1,
+            "protocol_version": 3,
+            "min_compatible_protocol": 3,
         }),
     )
     .await;
     assert_eq!(result["host"]["host_id"], json!(identity.host_id));
-    assert_eq!(result["host"]["protocol_version"], json!(2));
-    assert_eq!(result["host"]["min_compatible_protocol"], json!(1));
+    assert_eq!(result["host"]["protocol_version"], json!(3));
+    assert_eq!(result["host"]["min_compatible_protocol"], json!(3));
     let providers = result["host"]["available_providers"]
         .as_array()
         .expect("provider summaries");
@@ -1522,7 +1520,7 @@ async fn ws_session_hello_rejects_incompatible_protocol_versions() {
         ),
         (
             31,
-            json!({ "client_name": "future", "protocol_version": 99, "min_compatible_protocol": 3 }),
+            json!({ "client_name": "future", "protocol_version": 99, "min_compatible_protocol": 4 }),
         ),
     ] {
         let reply = rpc_frame(&mut ws, id, "session.hello", params).await;
@@ -1564,8 +1562,8 @@ async fn ws_session_hello_reports_configured_host_kind() {
             "session.hello",
             json!({
                 "client_name": "test",
-                "protocol_version": 1,
-                "min_compatible_protocol": 1,
+                "protocol_version": 3,
+                "min_compatible_protocol": 3,
             }),
         )
         .await;
@@ -1988,8 +1986,8 @@ async fn ws_background_task_subscribe_carries_snapshot_and_live_update() {
         "session.hello",
         json!({
             "client_name": "background-task-test",
-            "protocol_version": 1,
-            "min_compatible_protocol": 1,
+            "protocol_version": 3,
+            "min_compatible_protocol": 3,
         }),
     )
     .await;
@@ -2042,8 +2040,8 @@ async fn ws_hello_advertises_pty_diff_and_attachment_capabilities() {
         "session.hello",
         json!({
             "client_name": "capability-test",
-            "protocol_version": 1,
-            "min_compatible_protocol": 1,
+            "protocol_version": 3,
+            "min_compatible_protocol": 3,
         }),
     )
     .await;
@@ -2207,8 +2205,8 @@ async fn global_subscribe_returns_snapshot_and_survives_thread_switches() {
         "session.hello",
         json!({
             "client_name": "global-test",
-            "protocol_version": 1,
-            "min_compatible_protocol": 1,
+            "protocol_version": 3,
+            "min_compatible_protocol": 3,
         }),
     )
     .await;
@@ -2345,8 +2343,8 @@ async fn session_ping_returns_server_time() {
         "session.hello",
         json!({
             "client_name": "ping-test",
-            "protocol_version": 1,
-            "min_compatible_protocol": 1,
+            "protocol_version": 3,
+            "min_compatible_protocol": 3,
         }),
     )
     .await;
@@ -2377,8 +2375,8 @@ async fn thread_rename_sets_title_and_emits_global_event() {
         "session.hello",
         json!({
             "client_name": "rename-test",
-            "protocol_version": 1,
-            "min_compatible_protocol": 1,
+            "protocol_version": 3,
+            "min_compatible_protocol": 3,
         }),
     )
     .await;
@@ -2439,18 +2437,12 @@ async fn thread_rename_sets_title_and_emits_global_event() {
 // Hello advertises installed/gated and configured host features, not just the legacy bits.
 #[tokio::test]
 async fn hello_capabilities_advertise_new_host_features() {
-    for (sdk, remote_fs) in [(true, true), (false, false)] {
+    for sdk in [true, false] {
         let r = rig().await;
-        let roots = if remote_fs {
-            vec![r.dir.path().to_path_buf()]
-        } else {
-            Vec::new()
-        };
         let state = state_with(
             &r,
             r.state.config.clone(),
             braid_server::ServerCollaborators {
-                allowed_project_roots: roots,
                 supports_sdk_bridge: sdk,
                 ..Default::default()
             },
@@ -2470,8 +2462,8 @@ async fn hello_capabilities_advertise_new_host_features() {
             "session.hello",
             json!({
                 "client_name": "capabilities-test",
-                "protocol_version": 1,
-                "min_compatible_protocol": 1,
+                "protocol_version": 3,
+                "min_compatible_protocol": 3,
             }),
         )
         .await;
@@ -2483,7 +2475,7 @@ async fn hello_capabilities_advertise_new_host_features() {
         );
         assert_eq!(
             capabilities["supports_remote_fs"],
-            json!(remote_fs),
+            json!(true),
             "{capabilities}"
         );
         for flag in [
@@ -2558,9 +2550,8 @@ async fn static_web_dist_serves_spa_and_keeps_api_404() {
     );
 }
 
-// Project registration shares the sandbox that confines directory browsing: a trimmed name,
-// an allowed canonical directory that is neither missing nor the host data directory, and one
-// row per canonical root.
+// Project registration keeps path hygiene: a trimmed name, an existing canonical directory that
+// is neither missing nor the host data directory, and one row per canonical root.
 
 fn create_project_request(name: &str, root_path: &str) -> Request<Body> {
     Request::builder()
@@ -2595,30 +2586,25 @@ async fn project_row_count(storage: &Storage) -> usize {
         .len()
 }
 
-/// Reuse a rig's storage and runtime but configure the collaborators' sandbox root and data dir.
-fn sandbox_state(
-    rig: &Rig,
-    root: &std::path::Path,
-    data_dir: &std::path::Path,
-) -> Arc<ServerState> {
+/// Reuse a rig's storage and runtime but configure the collaborators' data dir.
+fn state_with_data_dir(rig: &Rig, data_dir: &std::path::Path) -> Arc<ServerState> {
     state_with(
         rig,
         rig.state.config.clone(),
         braid_server::ServerCollaborators {
-            allowed_project_roots: vec![root.to_path_buf()],
             data_dir: data_dir.to_path_buf(),
             ..Default::default()
         },
     )
 }
 
-// AC-004: blank names, paths outside the roots and missing/non-directory paths keep their
-// distinct 400/403/404 statuses and never insert a row.
+// AC-004: blank names and relative, traversal and data-dir paths keep their distinct
+// 400/403/404 statuses and never insert a row; an ordinary directory registers normally.
 #[tokio::test]
-async fn project_registration_validates_name_and_sandbox_roots() {
+async fn project_registration_validates_name_and_filesystem_rules() {
     let r = rig().await;
     let root = r.dir.path().join("allowed");
-    std::fs::create_dir_all(&root).expect("create allowed root");
+    std::fs::create_dir_all(&root).expect("create project root");
     let data_dir = root.join("state");
     std::fs::create_dir_all(&data_dir).expect("create nested data dir");
     let data_child = data_dir.join("cache");
@@ -2627,7 +2613,7 @@ async fn project_registration_validates_name_and_sandbox_roots() {
     let data_dir = std::fs::canonicalize(&data_dir).expect("canonical data dir");
     let data_child = std::fs::canonicalize(&data_child).expect("canonical data child");
 
-    let router = build_router(sandbox_state(&r, &root, &data_dir));
+    let router = build_router(state_with_data_dir(&r, &data_dir));
     let baseline = project_row_count(&r.storage).await;
 
     for name in ["", "   \t "] {
@@ -2651,21 +2637,12 @@ async fn project_registration_validates_name_and_sandbox_roots() {
     }
 
     let outside = TempDir::new().expect("outside dir");
-    #[cfg(unix)]
-    let escape_link = {
-        let link = root.join("escape");
-        std::os::unix::fs::symlink(outside.path(), &link).expect("escaping symlink");
-        link
-    };
-    let mut forbidden = vec![
+    let forbidden = vec![
         "relative/path".to_owned(),
         format!("{}/../outside", root.display()),
-        outside.path().to_string_lossy().into_owned(),
         data_dir.to_string_lossy().into_owned(),
         data_child.to_string_lossy().into_owned(),
     ];
-    #[cfg(unix)]
-    forbidden.push(escape_link.to_string_lossy().into_owned());
     for path in forbidden {
         let before = project_row_count(&r.storage).await;
         let response = http(
@@ -2709,6 +2686,25 @@ async fn project_registration_validates_name_and_sandbox_roots() {
         baseline,
         "no rejected registration inserted a row"
     );
+
+    let accepted = http(
+        router,
+        with_bearer(
+            create_project_request("Outside", outside.path().to_str().expect("utf8")),
+            MEMORY_TOKEN,
+        ),
+    )
+    .await;
+    assert_eq!(
+        accepted.status(),
+        StatusCode::OK,
+        "any existing directory outside the host data directory may be registered"
+    );
+    assert_eq!(
+        project_row_count(&r.storage).await,
+        baseline + 1,
+        "an accepted registration inserts one row"
+    );
 }
 
 // AC-004: the same canonical directory registered directly and through an in-root symlink
@@ -2718,7 +2714,7 @@ async fn project_registration_validates_name_and_sandbox_roots() {
 async fn project_registration_rejects_duplicate_canonical_root() {
     let r = rig().await;
     let root = r.dir.path().join("allowed");
-    std::fs::create_dir_all(&root).expect("create allowed root");
+    std::fs::create_dir_all(&root).expect("create project root");
     let data_dir = root.join("state");
     std::fs::create_dir_all(&data_dir).expect("create nested data dir");
     let root = std::fs::canonicalize(&root).expect("canonical root");
@@ -2729,7 +2725,7 @@ async fn project_registration_rejects_duplicate_canonical_root() {
     let alias = root.join("alias");
     std::os::unix::fs::symlink(&valid, &alias).expect("in-root symlink");
 
-    let router = build_router(sandbox_state(&r, &root, &data_dir));
+    let router = build_router(state_with_data_dir(&r, &data_dir));
     let baseline = project_row_count(&r.storage).await;
 
     let first = http(
@@ -3530,8 +3526,8 @@ async fn provider_refresh_returns_registry_summaries_off_the_command_path() {
         "session.hello",
         json!({
             "client_name": "provider-refresh-test",
-            "protocol_version": 1,
-            "min_compatible_protocol": 1,
+            "protocol_version": 3,
+            "min_compatible_protocol": 3,
         }),
     )
     .await;
@@ -4020,7 +4016,6 @@ async fn project_flow_rig() -> ProjectFlowRig {
     .expect("runtime spawns");
     let collaborators = ServerCollaborators {
         trust_store_path: data_dir.join("trusted_actions.json"),
-        allowed_project_roots: vec![home.clone()],
         data_dir: data_dir.clone(),
         ..ServerCollaborators::default()
     };
@@ -4506,7 +4501,7 @@ async fn project_init_without_a_parent_returns_400_when_the_host_has_no_default(
 
 #[cfg(unix)]
 #[tokio::test]
-async fn project_init_refuses_outside_and_data_dir_targets_without_mutation() {
+async fn project_init_refuses_data_dir_hidden_and_traversal_targets_without_mutation() {
     let rig = project_flow_rig().await;
     let outside = rig._dir.path().join("outside");
     std::fs::create_dir_all(&outside).expect("create outside directory");
@@ -4516,9 +4511,10 @@ async fn project_init_refuses_outside_and_data_dir_targets_without_mutation() {
     let data_before = entries(&rig.data_dir);
 
     let cases = [
-        json!({ "name": "blocked", "parent_dir": outside.to_str().expect("utf8") }),
+        json!({ "name": "inside", "parent_dir": rig.data_dir.to_str().expect("utf8") }),
         json!({ "name": "..outside", "parent_dir": rig.home.to_str().expect("utf8") }),
         json!({ "name": ".braid", "parent_dir": rig.home.to_str().expect("utf8") }),
+        json!({ "name": "traversal", "parent_dir": format!("{}/..", rig.home.display()) }),
     ];
     for body in cases {
         let (status, response) = api_post(&rig, "/api/projects/init", body.clone()).await;
@@ -4536,11 +4532,28 @@ async fn project_init_refuses_outside_and_data_dir_targets_without_mutation() {
         std::fs::read_to_string(outside.join("keep.txt")).expect("outside sentinel"),
         "untouched"
     );
+
+    let (status, response) = api_post(
+        &rig,
+        "/api/projects/init",
+        json!({ "name": "allowed", "parent_dir": outside.to_str().expect("utf8") }),
+    )
+    .await;
+    assert_eq!(
+        status,
+        StatusCode::CREATED,
+        "a parent outside the host data directory may be initialized: {response}"
+    );
+    assert!(outside.join("allowed").is_dir());
+    assert_eq!(
+        std::fs::read_to_string(outside.join("keep.txt")).expect("outside sentinel"),
+        "untouched"
+    );
 }
 
 #[cfg(unix)]
 #[tokio::test]
-async fn project_init_refuses_a_symlink_escape_without_mutation() {
+async fn project_init_refuses_an_existing_symlink_target_without_mutation() {
     let rig = project_flow_rig().await;
     let outside = rig._dir.path().join("symlink-target");
     std::fs::create_dir_all(&outside).expect("create symlink target");
@@ -4555,8 +4568,12 @@ async fn project_init_refuses_a_symlink_escape_without_mutation() {
         json!({ "name": "escape", "parent_dir": rig.home.to_str().expect("utf8") }),
     )
     .await;
-    assert_eq!(status, StatusCode::FORBIDDEN, "symlink escape: {body}");
-    assert_eq!(body["code"], json!("forbidden"));
+    assert_eq!(
+        status,
+        StatusCode::CONFLICT,
+        "existing symlink target: {body}"
+    );
+    assert_eq!(body["code"], json!("invalid_state"));
     assert_eq!(entries(&rig.home), before);
     assert_eq!(
         std::fs::read_link(&link).expect("symlink survives"),

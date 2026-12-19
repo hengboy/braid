@@ -194,7 +194,7 @@ function harnessRpc(wsUrl, token, method, params, timeout = 20_000) {
           method: "session.hello",
           params: {
             client_name: "e2e-harness",
-            protocol_version: 1,
+            protocol_version: 3,
             min_compatible_protocol: 1,
           },
         }),
@@ -591,7 +591,7 @@ async function measuredApprovalRoundTrip(page, timeout = 20_000) {
               method: "session.hello",
               params: {
                 client_name: "e2e-mobile-timing",
-                protocol_version: 1,
+                protocol_version: 3,
                 min_compatible_protocol: 1,
               },
             }),
@@ -662,7 +662,7 @@ async function rawPendingApprovalCount(page, timeout = 20_000) {
               method: "session.hello",
               params: {
                 client_name: "e2e-snapshot",
-                protocol_version: 1,
+                protocol_version: 3,
                 min_compatible_protocol: 1,
               },
             }),

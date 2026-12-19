@@ -1256,8 +1256,8 @@ async fn legacy_turn_outputs_decode_as_empty_and_migration_survives_reopen() {
         .await
         .expect("applied migration count");
     assert_eq!(
-        applied, 22,
-        "all twenty-two migrations must be recorded once"
+        applied, 23,
+        "all twenty-three migrations must be recorded once"
     );
     let versions = second
         .read_string_column("SELECT version FROM _sqlx_migrations ORDER BY version")
@@ -1287,9 +1287,10 @@ async fn legacy_turn_outputs_decode_as_empty_and_migration_survives_reopen() {
             "19".to_string(),
             "20".to_string(),
             "21".to_string(),
-            "22".to_string()
+            "22".to_string(),
+            "23".to_string()
         ],
-        "all twenty-two migrations must be recorded once"
+        "all twenty-three migrations must be recorded once"
     );
 
     let decoded = second
@@ -1731,8 +1732,8 @@ async fn migration_0003_adds_all_phase2_schema_objects() {
             .read_scalar_i64("SELECT COUNT(*) FROM _sqlx_migrations WHERE success = 1")
             .await
             .expect("migration count"),
-        22,
-        "all twenty-two migrations must be recorded"
+        23,
+        "all twenty-three migrations must be recorded"
     );
 }
 
@@ -3957,68 +3958,22 @@ fn quoted_toml_path(path: &Path) -> String {
     format!("\"{}\"", path.to_string_lossy().replace('\\', "\\\\"))
 }
 
-fn projects_config(home: &Path, allowed_root: &Path, extra: &str) -> PathBuf {
-    let body = format!(
-        "allowed_project_roots = [{}]\n{extra}",
-        quoted_toml_path(allowed_root)
-    );
-    write_config(home, &body);
+fn projects_config(home: &Path, extra: &str) -> PathBuf {
+    write_config(home, extra);
     isolated_config_path(home)
 }
 
 #[test]
-fn omitted_projects_directory_uses_a_derivable_allowed_root_outside_data_dir() {
+fn configured_projects_directory_outside_data_dir_is_kept() {
     let home = tempfile::tempdir().expect("isolated home");
     let data_dir = home.path().join(".braid");
     std::fs::create_dir_all(&data_dir).expect("create data dir");
-    let root = home.path().join("allowed");
-    std::fs::create_dir_all(&root).expect("create allowed root");
-    let canonical_root = std::fs::canonicalize(&root).expect("canonical root");
-
-    let path = projects_config(home.path(), &root, "");
-    let config = HostConfig::load_from(&path).expect("a derivable default must load");
-    let chosen = config
-        .projects_directory
-        .as_ref()
-        .expect("an omitted key must resolve a derivable default");
-    assert_eq!(
-        chosen.file_name().and_then(|name| name.to_str()),
-        Some("BraidProjects")
-    );
-    assert!(chosen.starts_with(&canonical_root));
-    assert!(!chosen.starts_with(&data_dir));
-}
-
-#[test]
-fn omitted_projects_directory_stays_none_when_no_candidate_is_outside_data_dir() {
-    let home = tempfile::tempdir().expect("isolated home");
-    let data_dir = home.path().join(".braid");
-    let fallback_root = data_dir.join("BraidProjects");
-    std::fs::create_dir_all(&fallback_root).expect("create fallback root");
-
-    let path = projects_config(home.path(), &fallback_root, "");
-    let config =
-        HostConfig::load_from(&path).expect("a non-derivable default must not fail startup");
-    assert!(
-        config.projects_directory.is_none(),
-        "a candidate inside data_dir must resolve to None"
-    );
-}
-
-#[test]
-fn configured_projects_directory_inside_an_allowed_root_is_kept() {
-    let home = tempfile::tempdir().expect("isolated home");
-    let data_dir = home.path().join(".braid");
-    std::fs::create_dir_all(&data_dir).expect("create data dir");
-    let root = home.path().join("allowed");
-    std::fs::create_dir_all(&root).expect("create allowed root");
-    let chosen = root.join("custom-projects");
+    let chosen = home.path().join("custom-projects");
     std::fs::create_dir_all(&chosen).expect("create configured projects directory");
     let canonical_chosen = std::fs::canonicalize(&chosen).expect("canonical configured directory");
 
     let path = projects_config(
         home.path(),
-        &root,
         &format!("projects_directory = {}\n", quoted_toml_path(&chosen)),
     );
     let config = HostConfig::load_from(&path).expect("a valid configured directory must load");
@@ -4027,16 +3982,12 @@ fn configured_projects_directory_inside_an_allowed_root_is_kept() {
 
 #[test]
 fn unsafe_projects_directories_fail_closed() {
-    for case in ["relative", "root", "data_dir", "data_dir_child", "outside"] {
+    for case in ["relative", "root", "data_dir", "data_dir_child"] {
         let home = tempfile::tempdir().expect("isolated home");
         let data_dir = home.path().join(".braid");
         std::fs::create_dir_all(&data_dir).expect("create data dir");
-        let root = home.path().join("allowed");
-        std::fs::create_dir_all(&root).expect("create allowed root");
         let inside_data = data_dir.join("nested");
         std::fs::create_dir_all(&inside_data).expect("create data-dir child");
-        let outside = home.path().join("outside");
-        std::fs::create_dir_all(&outside).expect("create outside directory");
         let extra = match case {
             "relative" => "projects_directory = \"relative/projects\"\n".to_owned(),
             "root" => "projects_directory = \"/\"\n".to_owned(),
@@ -4044,12 +3995,36 @@ fn unsafe_projects_directories_fail_closed() {
             "data_dir_child" => {
                 format!("projects_directory = {}\n", quoted_toml_path(&inside_data))
             }
-            "outside" => format!("projects_directory = {}\n", quoted_toml_path(&outside)),
             other => panic!("unknown case {other}"),
         };
-        let path = projects_config(home.path(), &root, &extra);
+        let path = projects_config(home.path(), &extra);
         HostConfig::load_from(&path)
             .err()
             .unwrap_or_else(|| panic!("{case} must fail closed"));
+    }
+}
+
+#[tokio::test]
+async fn migration_0023_drops_retired_sandbox_tables() {
+    let dir = tempfile::tempdir().expect("temp dir");
+    let storage = open_storage(dir.path()).await;
+    let tables = storage
+        .read_string_column("SELECT name FROM sqlite_master WHERE type='table'")
+        .await
+        .expect("table list");
+    for removed in [
+        "proj_session_path_grants",
+        "proj_session_isolation_state",
+        "proj_sandbox_violations",
+        "host_access_scope_defaults",
+        "ssh_sign_requests",
+        "ssh_known_hosts",
+        "ssh_keys",
+        "ssh_agent_settings",
+    ] {
+        assert!(
+            !tables.iter().any(|name| name == removed),
+            "{removed} must be dropped by the removal migration"
+        );
     }
 }

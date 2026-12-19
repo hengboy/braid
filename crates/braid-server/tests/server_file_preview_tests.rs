@@ -194,7 +194,6 @@ async fn new_rig() -> Rig {
     config.allowed_origins = vec![ORIGIN.to_owned()];
     let collaborators = ServerCollaborators {
         trust_store_path,
-        allowed_project_roots: vec![project_root.clone()],
         data_dir: data_dir.path().to_path_buf(),
         ..ServerCollaborators::default()
     };
@@ -851,7 +850,6 @@ async fn new_worktree_rig() -> WorktreeRig {
     config.allowed_origins = vec![ORIGIN.to_owned()];
     let collaborators = ServerCollaborators {
         trust_store_path,
-        allowed_project_roots: vec![repo_root.clone()],
         data_dir: data_dir.path().to_path_buf(),
         ..ServerCollaborators::default()
     };

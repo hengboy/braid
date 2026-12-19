@@ -195,11 +195,8 @@ async fn run_serve(args: ServeArgs, data_dir: PathBuf) -> Result<()> {
     let watcher = assembly::workspace_watcher(&config);
     let ports = assembly::runtime_ports(&config, Arc::clone(&pty), Arc::clone(&watcher));
 
-    let mut runtime_config =
+    let runtime_config =
         assembly::runtime_config(&config, limits, &data_dir, identity.host_id.clone(), hooks);
-    runtime_config.secret_store = Some(braid_core::runtime::SecretStoreRef(Arc::new(
-        FileSecretStore::new(data_dir.join("secret")),
-    )));
     let runtime = Runtime::spawn_with_ports(
         storage.clone(),
         Arc::clone(&providers.providers),
@@ -249,7 +246,6 @@ async fn run_serve(args: ServeArgs, data_dir: PathBuf) -> Result<()> {
             max_attachment_bytes: config.max_attachment_bytes,
             host_registry,
             pairing_allowed_hosts: config.pairing_allowed_hosts.clone(),
-            allowed_project_roots: config.allowed_project_roots.clone(),
             default_projects_dir: config.projects_directory.clone(),
             data_dir: data_dir.clone(),
             supports_sdk_bridge: providers.supports_sdk_bridge,

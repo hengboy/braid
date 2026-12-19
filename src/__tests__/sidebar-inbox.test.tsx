@@ -2914,9 +2914,11 @@ describe("project groups, sections and row interactions", () => {
       within(card(beta.thread_id)).getByRole("button", { name: "Beta thread" }),
     );
     const workspace = threadWorkspace();
-    expect(
-      await within(workspace).findByText("Persisted archived answer"),
-    ).toBeInTheDocument();
+    await waitFor(() =>
+      expect(
+        within(workspace).getByText("Persisted archived answer"),
+      ).toBeInTheDocument(),
+    );
     expect(
       within(workspace).getByRole("heading", { name: "Beta thread" }),
     ).toBeInTheDocument();

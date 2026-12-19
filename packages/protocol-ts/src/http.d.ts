@@ -160,7 +160,7 @@ export type DiffFileSummary = { path: string, additions: number, deletions: numb
 export type ErrorBody = { code: ErrorCode, message: string, detail: string | null, };
 
 /**
- * One entry of a sandboxed directory listing.
+ * One entry of a directory listing.
  */
 export type FsListEntry = { name: string, path: string, kind: FsListEntryKind, };
 

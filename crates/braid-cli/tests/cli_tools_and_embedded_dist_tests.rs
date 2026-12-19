@@ -668,7 +668,6 @@ mod cli_tools {
 
 /// Loopback-only local-embedded host wiring through the compiled CLI binary.
 mod local_embedded_host {
-    use std::path::Path;
     use std::process::Stdio;
     use std::time::Duration;
 
@@ -688,16 +687,6 @@ mod local_embedded_host {
     async fn stop(mut child: Child) {
         child.kill().await.ok();
         child.wait().await.ok();
-    }
-
-    fn write_allowed_root(home: &Path, project_root: &Path) {
-        let dir = home.join(".braid");
-        std::fs::create_dir_all(&dir).expect("create isolated data dir");
-        std::fs::write(
-            dir.join("config.toml"),
-            format!("allowed_project_roots = [\"{}\"]\n", project_root.display()),
-        )
-        .expect("write allowed_project_roots");
     }
 
     async fn redeem(client: &reqwest::Client, address: &str, code: &str) -> reqwest::Response {
@@ -839,8 +828,8 @@ mod local_embedded_host {
             "session.hello",
             json!({
                 "client_name": "local-embedded-wiring-test",
-                "protocol_version": 1,
-                "min_compatible_protocol": 1,
+                "protocol_version": 3,
+                "min_compatible_protocol": 3,
             }),
         )
         .await;
@@ -887,8 +876,6 @@ mod local_embedded_host {
     #[tokio::test]
     async fn local_embedded_loopback_wires_registry_fs_and_diagnostics() {
         let home = tempfile::tempdir().expect("temp HOME");
-        let project = tempfile::tempdir().expect("temp project root");
-        write_allowed_root(home.path(), project.path());
         let (child, address, code) = spawn_serve(
             home.path(),
             &["--local-embedded", "--bind", "127.0.0.1:0", "--pair"],
@@ -1003,14 +990,14 @@ mod local_embedded_host {
         .expect("fs list");
         assert_eq!(fs.status(), StatusCode::OK);
         let fs: Value = fs.json().await.expect("fs list body");
-        let canonical_root = project
+        let canonical_home = home
             .path()
             .canonicalize()
-            .expect("canonical project root");
+            .expect("canonical home directory");
         assert_eq!(
             fs["roots"],
-            json!([canonical_root.to_string_lossy()]),
-            "the configured root must be listed: {fs}"
+            json!([canonical_home.to_string_lossy()]),
+            "the home directory must be reported as the listing root: {fs}"
         );
 
         let diagnostics = timeout(
@@ -1098,8 +1085,6 @@ mod local_embedded_host {
     #[tokio::test]
     async fn local_embedded_pair_bootstrap_is_one_time() {
         let home = tempfile::tempdir().expect("temp HOME");
-        let project = tempfile::tempdir().expect("temp project root");
-        write_allowed_root(home.path(), project.path());
         let (child, address, code) = spawn_serve(
             home.path(),
             &["--local-embedded", "--bind", "127.0.0.1:0", "--pair"],

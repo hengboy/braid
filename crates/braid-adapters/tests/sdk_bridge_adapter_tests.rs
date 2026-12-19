@@ -56,7 +56,6 @@ fn ctx(cwd: &Path, turn_id: &str, env: Vec<(String, String)>) -> TurnContext {
         env,
         resolved_attachments: vec![],
         session_instructions: None,
-        isolation: None,
     }
 }
 

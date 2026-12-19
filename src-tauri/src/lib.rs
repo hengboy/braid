@@ -169,9 +169,6 @@ struct StartedHost {
     storage: Storage,
     pty: Arc<PtyManager>,
     runtime: RuntimeHandle,
-    allowed_project_roots: Vec<PathBuf>,
-    data_dir: PathBuf,
-    worktrees_directory: PathBuf,
 }
 
 /// Handle to the embedded local host started for this process.
@@ -184,9 +181,6 @@ pub struct LocalHostHandle {
     pty: Arc<PtyManager>,
     runtime: RuntimeHandle,
     secret_store: Arc<dyn SecretStore>,
-    allowed_project_roots: Vec<PathBuf>,
-    data_dir: PathBuf,
-    worktrees_directory: PathBuf,
     runtime_shutdown: AtomicBool,
     service: Mutex<Option<HostService>>,
 }
@@ -227,20 +221,6 @@ impl LocalHostHandle {
     /// Host storage the shell reads for notification context labels.
     pub fn storage(&self) -> Storage {
         self.storage.clone()
-    }
-
-    /// Project roots, data directory and worktrees directory that bound native editor launches.
-    ///
-    /// The native editor command resolves a requested path against this sandbox, so the webview
-    /// can only hand the host paths it would also be allowed to browse and register. The worktrees
-    /// directory is passed separately because it lives under the data directory yet holds this
-    /// host's own checkouts, which the workbench is allowed to browse.
-    pub fn editor_sandbox(&self) -> (Vec<PathBuf>, PathBuf, PathBuf) {
-        (
-            self.allowed_project_roots.clone(),
-            self.data_dir.clone(),
-            self.worktrees_directory.clone(),
-        )
     }
 
     /// Whether the turn runtime has been shut down.
@@ -378,9 +358,6 @@ pub fn start_local_host_with_secret_store(
             pty: started.pty,
             runtime: started.runtime,
             secret_store,
-            allowed_project_roots: started.allowed_project_roots,
-            data_dir: started.data_dir,
-            worktrees_directory: started.worktrees_directory,
             runtime_shutdown: AtomicBool::new(false),
             service: Mutex::new(Some(HostService {
                 shutdown: Some(shutdown_tx),
@@ -422,8 +399,6 @@ async fn start_host(
     } = assembly::open_host_state(&data_dir).await?;
     let limits = HostLimits::from_config(&config);
     let max_attachment_bytes = config.max_attachment_bytes;
-    let allowed_project_roots = config.allowed_project_roots.clone();
-    let worktrees_directory = config.worktrees_directory.clone();
     let default_projects_dir = config.projects_directory.clone();
     let pairing_allowed_hosts = config.pairing_allowed_hosts.clone();
     let lightweight_generation_timeout =
@@ -445,11 +420,8 @@ async fn start_host(
     let watcher = assembly::workspace_watcher(&config);
     let ports = assembly::runtime_ports(&config, Arc::clone(&pty), Arc::clone(&watcher));
 
-    let mut runtime_config =
+    let runtime_config =
         assembly::runtime_config(&config, limits, &data_dir, identity.host_id.clone(), hooks);
-    runtime_config.secret_store = Some(braid_core::runtime::SecretStoreRef(Arc::clone(
-        &secret_store,
-    )));
     let runtime_handle = Runtime::spawn_with_ports(
         storage.clone(),
         Arc::clone(&providers.providers),
@@ -478,7 +450,6 @@ async fn start_host(
         providers.providers.as_ref(),
         max_attachment_bytes,
         providers.supports_sdk_bridge,
-        !allowed_project_roots.is_empty(),
     );
     let config = ServerConfig {
         bind: SocketAddr::from(([127, 0, 0, 1], 0)),
@@ -521,7 +492,6 @@ async fn start_host(
             max_attachment_bytes,
             host_registry: Some(host_registry),
             pairing_allowed_hosts,
-            allowed_project_roots: allowed_project_roots.clone(),
             default_projects_dir: default_projects_dir.clone(),
             data_dir: data_dir.clone(),
             supports_sdk_bridge: providers.supports_sdk_bridge,
@@ -548,9 +518,6 @@ async fn start_host(
         storage,
         pty: pty.clone(),
         runtime: runtime_handle.clone(),
-        allowed_project_roots,
-        data_dir,
-        worktrees_directory,
     };
     Ok((
         started,
@@ -564,28 +531,11 @@ async fn start_host(
 }
 
 /// Describe the embedded host the same way the WebSocket handshake does.
-/// Sandbox backend the desktop shell advertises; the embedded host runs `sandbox-exec` on macOS.
-fn desktop_sandbox_backend() -> braid_protocol::domain::SandboxBackendKind {
-    use braid_protocol::domain::SandboxBackendKind;
-    #[cfg(target_os = "macos")]
-    {
-        if std::path::Path::new("/usr/bin/sandbox-exec").exists() {
-            return SandboxBackendKind::Seatbelt;
-        }
-        SandboxBackendKind::Degraded
-    }
-    #[cfg(not(target_os = "macos"))]
-    {
-        SandboxBackendKind::Unknown
-    }
-}
-
 fn host_descriptor(
     identity: &HostIdentity,
     providers: &dyn ProviderRegistry,
     max_attachment_bytes: u64,
     supports_sdk_bridge: bool,
-    supports_remote_fs: bool,
 ) -> HostDescriptor {
     HostDescriptor {
         host_id: identity.host_id.clone(),
@@ -605,16 +555,13 @@ fn host_descriptor(
             supports_attachments: true,
             max_attachment_bytes,
             supports_sdk_bridge,
-            supports_remote_fs,
+            supports_remote_fs: true,
             supports_diagnostics: true,
             supports_pr_sync: true,
             supports_issue_sync: true,
             supports_handoff: true,
             supports_workspace_reopen: true,
             supports_background_tasks: true,
-            workspace_isolation: true,
-            session_path_grants: true,
-            sandbox_backend: desktop_sandbox_backend(),
         },
     }
 }

@@ -146,23 +146,17 @@ fn command_helpers_are_invocable_without_a_webview() {
 
 struct EditorFixture {
     _root: tempfile::TempDir,
-    allowed_root: PathBuf,
-    data_dir: PathBuf,
     directory: PathBuf,
     file: PathBuf,
 }
 
 fn editor_fixture() -> EditorFixture {
-    let root = tempfile::tempdir().expect("isolated allowed project root");
-    let data_dir = root.path().join("data");
+    let root = tempfile::tempdir().expect("isolated project root");
     let directory = root.path().join("project");
-    std::fs::create_dir_all(&data_dir).expect("isolated data dir");
     std::fs::create_dir_all(&directory).expect("project directory");
     let file = directory.join("notes.txt");
     std::fs::write(&file, "notes\n").expect("project file");
     EditorFixture {
-        allowed_root: std::fs::canonicalize(root.path()).expect("canonical allowed root"),
-        data_dir: std::fs::canonicalize(&data_dir).expect("canonical data dir"),
         directory: std::fs::canonicalize(&directory).expect("canonical project directory"),
         file: std::fs::canonicalize(&file).expect("canonical project file"),
         _root: root,
@@ -172,40 +166,26 @@ fn editor_fixture() -> EditorFixture {
 #[test]
 fn editor_launch_spec_rejects_unapproved_editors_and_unsafe_paths() {
     let fixture = editor_fixture();
-    let roots = [fixture.allowed_root.clone()];
-    // No worktrees checkout exists here, so the data-directory guard grants no exception.
-    let worktrees = fixture.data_dir.join("worktrees");
     let valid = fixture.directory.to_string_lossy().into_owned();
 
     // The helper only builds a spec: rejecting a request cannot have spawned a process.
     for editor in ["/bin/sh", "powershell", "code --eval"] {
         assert!(
-            commands::editor_launch_spec(
-                &valid,
-                Some(editor),
-                &roots,
-                &fixture.data_dir,
-                &worktrees
-            )
-            .is_err(),
+            commands::editor_launch_spec(&valid, Some(editor)).is_err(),
             "unapproved editor {editor:?} must be rejected before any process launch"
         );
     }
 
-    let outside = tempfile::tempdir().expect("path outside the allowed root");
     let missing = fixture.directory.join("missing.txt");
     let unsafe_paths = [
         "-flag".to_owned(),
         "file:///etc/passwd".to_owned(),
         "&calc.exe".to_owned(),
-        outside.path().to_string_lossy().into_owned(),
-        fixture.data_dir.to_string_lossy().into_owned(),
         missing.to_string_lossy().into_owned(),
     ];
     for path in &unsafe_paths {
         assert!(
-            commands::editor_launch_spec(path, None, &roots, &fixture.data_dir, &worktrees)
-                .is_err(),
+            commands::editor_launch_spec(path, None).is_err(),
             "unsafe path {path:?} must be rejected before any process launch"
         );
     }
@@ -214,21 +194,13 @@ fn editor_launch_spec_rejects_unapproved_editors_and_unsafe_paths() {
 #[test]
 fn editor_launch_spec_builds_shell_free_platform_command() {
     let fixture = editor_fixture();
-    let roots = [fixture.allowed_root.clone()];
-    let worktrees = fixture.data_dir.join("worktrees");
 
     for target in [&fixture.directory, &fixture.file] {
         let canonical = target.to_string_lossy().into_owned();
         for editor in [None, Some("vscode"), Some("cursor"), Some("zed")] {
             let label = format!("{} with {editor:?}", target.display());
-            let spec = commands::editor_launch_spec(
-                &canonical,
-                editor,
-                &roots,
-                &fixture.data_dir,
-                &worktrees,
-            )
-            .unwrap_or_else(|error| panic!("{label} must be accepted: {error}"));
+            let spec = commands::editor_launch_spec(&canonical, editor)
+                .unwrap_or_else(|error| panic!("{label} must be accepted: {error}"));
             assert!(spec.non_blocking, "{label} must use non-blocking spawn()");
             assert_ne!(spec.program, "cmd", "{label} must never use cmd /C");
             let args: Vec<&str> = spec.args.iter().map(String::as_str).collect();
@@ -285,15 +257,14 @@ fn editor_launch_spec_builds_shell_free_platform_command() {
 
 struct RevealFixture {
     _root: tempfile::TempDir,
-    allowed_root: PathBuf,
-    data_dir: PathBuf,
     project_file: PathBuf,
     worktrees_directory: PathBuf,
     worktree_file: PathBuf,
+    data_file: PathBuf,
 }
 
 fn reveal_fixture() -> RevealFixture {
-    let root = tempfile::tempdir().expect("isolated allowed project root");
+    let root = tempfile::tempdir().expect("isolated project root");
     let data_dir = root.path().join("data");
     let project = root.path().join("project");
     fs::create_dir_all(&data_dir).expect("isolated data dir");
@@ -306,44 +277,27 @@ fn reveal_fixture() -> RevealFixture {
     fs::create_dir_all(&worktree_checkout).expect("worktree checkout");
     let worktree_file = worktree_checkout.join("notes.txt");
     fs::write(&worktree_file, "worktree\n").expect("worktree file");
+    let data_file = data_dir.join("secret.txt");
+    fs::write(&data_file, "secret\n").expect("data-dir file");
     RevealFixture {
-        allowed_root: fs::canonicalize(root.path()).expect("canonical allowed root"),
-        data_dir: fs::canonicalize(&data_dir).expect("canonical data dir"),
         project_file: fs::canonicalize(&project_file).expect("canonical project file"),
         worktrees_directory: fs::canonicalize(&worktrees_directory)
             .expect("canonical worktrees directory"),
         worktree_file: fs::canonicalize(&worktree_file).expect("canonical worktree file"),
+        data_file: fs::canonicalize(&data_file).expect("canonical data-dir file"),
         _root: root,
     }
 }
 
 #[test]
-fn reveal_in_file_manager_spec_rejects_unsafe_or_out_of_scope_paths() {
+fn reveal_in_file_manager_spec_rejects_unsafe_paths() {
     let fixture = reveal_fixture();
-    let roots = [fixture.allowed_root.clone()];
-    let outside = tempfile::tempdir().expect("path outside the allowed root");
-    let outside_file = outside.path().join("outside.txt");
-    fs::write(&outside_file, "outside\n").expect("outside file");
-    let outside_file = fs::canonicalize(outside_file).expect("canonical outside file");
-    let inside_data = fixture.data_dir.join("secret.txt");
-    fs::write(&inside_data, "secret\n").expect("data-dir file");
-    let inside_data = fs::canonicalize(&inside_data).expect("canonical data-dir file");
-    let missing = fixture.allowed_root.join("missing.txt");
+    let missing = fixture._root.path().join("missing.txt");
     let relative = PathBuf::from("relative/note.txt");
 
-    for path in [
-        missing.as_path(),
-        relative.as_path(),
-        outside_file.as_path(),
-        inside_data.as_path(),
-    ] {
-        let err = commands::reveal_in_file_manager_spec(
-            &path.to_string_lossy(),
-            &roots,
-            &fixture.data_dir,
-            &fixture.worktrees_directory,
-        )
-        .expect_err(&format!("path {} must be rejected", path.to_string_lossy()));
+    for path in [missing.as_path(), relative.as_path()] {
+        let err = commands::reveal_in_file_manager_spec(&path.to_string_lossy())
+            .expect_err(&format!("path {} must be rejected", path.to_string_lossy()));
         assert!(
             !err.to_lowercase().contains("spawn"),
             "rejection must happen before launch: {err}"
@@ -356,13 +310,8 @@ fn reveal_in_file_manager_spec_rejects_unsafe_or_out_of_scope_paths() {
         "file:///tmp/note.txt",
         "https://example.com",
     ] {
-        let err = commands::reveal_in_file_manager_spec(
-            path,
-            &roots,
-            &fixture.data_dir,
-            &fixture.worktrees_directory,
-        )
-        .expect_err(&format!("unsafe path {path:?} must be rejected"));
+        let err = commands::reveal_in_file_manager_spec(path)
+            .expect_err(&format!("unsafe path {path:?} must be rejected"));
         assert!(
             !err.to_lowercase().contains("spawn"),
             "rejection must happen before launch: {err}"
@@ -371,92 +320,36 @@ fn reveal_in_file_manager_spec_rejects_unsafe_or_out_of_scope_paths() {
 }
 
 #[test]
-fn reveal_and_editor_specs_accept_files_inside_the_worktrees_directory() {
+fn reveal_and_editor_specs_accept_existing_absolute_paths() {
     let fixture = reveal_fixture();
-    let roots = [fixture.allowed_root.clone()];
 
-    // The worktree checkout sits under the data directory, so the data-dir guard must let it
-    // through: both the root itself and a file below it stay openable and revealable.
-    for target in [&fixture.worktrees_directory, &fixture.worktree_file] {
+    for target in [
+        &fixture.project_file,
+        &fixture.worktrees_directory,
+        &fixture.worktree_file,
+        &fixture.data_file,
+    ] {
         let canonical = target.to_string_lossy().into_owned();
-        let (_program, args) = commands::reveal_in_file_manager_spec(
-            &canonical,
-            &roots,
-            &fixture.data_dir,
-            &fixture.worktrees_directory,
-        )
-        .unwrap_or_else(|error| panic!("{} must be revealable: {error}", target.display()));
+        let (_program, args) = commands::reveal_in_file_manager_spec(&canonical)
+            .unwrap_or_else(|error| panic!("{} must be revealable: {error}", target.display()));
         assert_eq!(args, vec![canonical.clone()], "reveal passes one path arg");
 
-        let spec = commands::editor_launch_spec(
-            &canonical,
-            None,
-            &roots,
-            &fixture.data_dir,
-            &fixture.worktrees_directory,
-        )
-        .unwrap_or_else(|error| panic!("{} must be openable: {error}", target.display()));
+        let spec = commands::editor_launch_spec(&canonical, None)
+            .unwrap_or_else(|error| panic!("{} must be openable: {error}", target.display()));
         assert_eq!(
             spec.args.last().map(String::as_str),
             Some(canonical.as_str()),
             "editor launch passes the canonical path"
         );
     }
-
-    // A data-dir entry outside the worktrees directory keeps its refusal, so the exception cannot
-    // be widened to the database, blobs, logs or credentials next to it.
-    let data_sibling = fixture.data_dir.join("braid.sqlite3");
-    fs::write(&data_sibling, "db\n").expect("data-dir sibling");
-    let data_sibling = fs::canonicalize(&data_sibling).expect("canonical data-dir sibling");
-    let err = commands::reveal_in_file_manager_spec(
-        &data_sibling.to_string_lossy(),
-        &roots,
-        &fixture.data_dir,
-        &fixture.worktrees_directory,
-    )
-    .expect_err("a data-dir file outside the worktrees directory must stay rejected");
-    assert!(
-        err.contains("host data directory"),
-        "rejection must name the data-directory guard: {err}"
-    );
-}
-
-#[test]
-fn a_worktrees_directory_that_encloses_the_data_directory_grants_no_exception() {
-    let fixture = reveal_fixture();
-    let roots = [fixture.allowed_root.clone()];
-    // A misconfigured worktrees root above the data directory must not widen the guard into a
-    // blanket pass for the database and credentials beside the checkouts.
-    let enclosing = fixture.allowed_root.clone();
-    let secret = fixture.data_dir.join("secret.txt");
-    fs::write(&secret, "secret\n").expect("data-dir file");
-    let secret = fs::canonicalize(secret).expect("canonical data-dir file");
-
-    let err = commands::reveal_in_file_manager_spec(
-        &secret.to_string_lossy(),
-        &roots,
-        &fixture.data_dir,
-        &enclosing,
-    )
-    .expect_err("an enclosing worktrees root must not admit a data-dir file");
-    assert!(
-        err.contains("host data directory"),
-        "rejection must name the data-directory guard: {err}"
-    );
 }
 
 #[test]
 fn reveal_in_file_manager_spec_builds_shell_free_platform_command() {
     let fixture = reveal_fixture();
-    let roots = [fixture.allowed_root.clone()];
     let canonical = fixture.project_file.to_string_lossy().into_owned();
-    let (program, args) = commands::reveal_in_file_manager_spec(
-        &canonical,
-        &roots,
-        &fixture.data_dir,
-        &fixture.worktrees_directory,
-    )
-    .expect("canonical in-scope file must be revealable");
+    let (program, args) = commands::reveal_in_file_manager_spec(&canonical)
+        .expect("canonical absolute file must be revealable");
     assert_ne!(program, "cmd", "reveal must never use cmd /C");
     assert_eq!(
         args.len(),
@@ -1253,10 +1146,10 @@ async fn desktop_http_raw(
     String::from_utf8_lossy(&response).into_owned()
 }
 
-/// AC-012/AC-018: the embedded host wires the federation registry, sandbox and diagnostics export
-/// into its authenticated surfaces and advertises the matching capabilities over `session.hello`.
+/// AC-012/AC-018: the embedded host wires the federation registry and diagnostics export into
+/// its authenticated surfaces and advertises the matching capabilities over `session.hello`.
 #[tokio::test]
-async fn embedded_host_wires_federation_sandbox_diagnostics_and_capabilities() {
+async fn embedded_host_wires_federation_diagnostics_and_capabilities() {
     fn record(gaps: &mut Vec<String>, ok: bool, label: String) {
         if !ok {
             gaps.push(label);
@@ -1264,16 +1157,9 @@ async fn embedded_host_wires_federation_sandbox_diagnostics_and_capabilities() {
     }
 
     let home = isolated_braid_home();
-    let home_root = std::fs::canonicalize(home.path())
-        .expect("canonical home")
-        .to_string_lossy()
-        .into_owned();
     std::fs::write(
         HostConfig::path_in(home.path()),
-        format!(
-            "allowed_project_roots = [\"{home_root}\"]\n\
-             # server password SENSITIVE_CONFIG_PASSWORD\n"
-        ),
+        "# server password SENSITIVE_CONFIG_PASSWORD\n",
     )
     .expect("write isolated home config");
     let log_dir = home.path().join("logs");
@@ -1363,13 +1249,17 @@ async fn embedded_host_wires_federation_sandbox_diagnostics_and_capabilities() {
         format!("GET /api/fs/list status: {status} {body}"),
     );
     if let Ok(value) = serde_json::from_str::<serde_json::Value>(body.trim()) {
+        let canonical_home = braid_core::storage::default_home_directory()
+            .and_then(|dir| std::fs::canonicalize(dir).ok())
+            .map(|dir| dir.to_string_lossy().into_owned());
         let has_root = value
             .get("roots")
             .and_then(serde_json::Value::as_array)
-            .is_some_and(|roots| {
+            .zip(canonical_home.as_ref())
+            .is_some_and(|(roots, home)| {
                 roots
                     .iter()
-                    .any(|root| root.as_str() == Some(home_root.as_str()))
+                    .any(|root| root.as_str() == Some(home.as_str()))
             });
         record(
             &mut gaps,
@@ -1434,8 +1324,8 @@ async fn embedded_host_wires_federation_sandbox_diagnostics_and_capabilities() {
         "session.hello",
         serde_json::json!({
             "client_name": "desktop-federated-wiring",
-            "protocol_version": 1,
-            "min_compatible_protocol": 1,
+            "protocol_version": 3,
+            "min_compatible_protocol": 3,
         }),
     )
     .await;
@@ -1478,15 +1368,6 @@ async fn embedded_host_wires_federation_sandbox_diagnostics_and_capabilities() {
 async fn desktop_l4_wiring_and_pty_aware_exit_guard() {
     let home = isolated_braid_home();
     let project_root = isolated_braid_home();
-    let allowed_root = std::fs::canonicalize(project_root.path()).expect("canonical project root");
-    std::fs::write(
-        HostConfig::path_in(home.path()),
-        format!(
-            "allowed_project_roots = [\"{}\"]\n",
-            allowed_root.to_string_lossy()
-        ),
-    )
-    .expect("write isolated home config");
     let handle = start_local_host(home.path().to_path_buf()).expect("embedded host starts");
     let capabilities = handle.descriptor().capabilities;
     assert!(capabilities.supports_pty, "desktop host must enable PTY");
@@ -1705,8 +1586,8 @@ async fn embedded_host_broadcasts_providers_updated_when_the_catalog_changes() {
         "session.hello",
         serde_json::json!({
             "client_name": "desktop-catalog-push",
-            "protocol_version": 1,
-            "min_compatible_protocol": 1,
+            "protocol_version": 3,
+            "min_compatible_protocol": 3,
         }),
     )
     .await;
@@ -1856,15 +1737,6 @@ async fn embedded_host_bridges_watcher_to_thread_stream_and_stops_on_shutdown() 
     );
 
     let home = isolated_braid_home();
-    let allowed_root = std::fs::canonicalize(repo.path()).expect("canonical project root");
-    std::fs::write(
-        HostConfig::path_in(home.path()),
-        format!(
-            "allowed_project_roots = [\"{}\"]\n",
-            allowed_root.to_string_lossy()
-        ),
-    )
-    .expect("write isolated home config");
     let store: Arc<dyn SecretStore> = Arc::new(secret::mock_store().expect("mock store"));
     let handle = start_local_host_with_secret_store(home.path().to_path_buf(), store)
         .expect("embedded host starts");

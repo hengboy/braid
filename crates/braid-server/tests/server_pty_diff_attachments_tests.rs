@@ -138,11 +138,6 @@ async fn create_thread(
 }
 
 async fn new_rig(root: &Path, script: MockTurnScript) -> Rig {
-    new_rig_with_roots(root, script, Vec::new()).await
-}
-
-/// Same fixture as `new_rig` with an explicit set of allowed project roots.
-async fn new_rig_with_roots(root: &Path, script: MockTurnScript, roots: Vec<PathBuf>) -> Rig {
     let dir = TempDir::new().expect("temp data dir");
     let storage = Storage::open(StorageConfig {
         data_dir: dir.path().to_path_buf(),
@@ -205,7 +200,6 @@ async fn new_rig_with_roots(root: &Path, script: MockTurnScript, roots: Vec<Path
         diff: GitDiffService::new(),
         ports: ports.clone(),
         trust_store_path,
-        allowed_project_roots: roots,
         ..ServerCollaborators::default()
     };
     let state = ServerState::with_collaborators(
@@ -1396,7 +1390,6 @@ async fn pty_flood_does_not_block_rpc_control_channel() {
         answer: None,
         answers: None,
         answers_grouped: None,
-        path_grant_decision: None,
     })
     .expect("decision");
     let start = Instant::now();
@@ -2130,15 +2123,15 @@ cwd = "."
 }
 
 // AC-005: a missing workspace directory is refused with invalid_state and stays absent, while an
-// existing directory inside the allowed roots still opens a running PTY.
+// existing workspace directory still opens a running PTY.
 #[cfg(unix)]
 #[tokio::test]
 async fn pty_creation_refuses_missing_workspace_directory_without_creating_it() {
-    let parent = TempDir::new().expect("sandbox parent");
+    let parent = TempDir::new().expect("pty parent");
     let root = parent.path().join("root");
-    std::fs::create_dir_all(&root).expect("create allowed root");
+    std::fs::create_dir_all(&root).expect("create project root");
     let root = std::fs::canonicalize(&root).expect("canonical root");
-    let rig = new_rig_with_roots(&root, MockTurnScript::default(), vec![root.clone()]).await;
+    let rig = new_rig(&root, MockTurnScript::default()).await;
 
     // Positive side of the contract: an existing directory opens a running session.
     let (status, body) = create_pty(

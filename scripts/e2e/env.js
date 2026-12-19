@@ -184,28 +184,13 @@ export async function freeLoopbackPort() {
   });
 }
 
-/** TOML lines of the isolation section every sandbox host config carries. */
-function isolationConfigLines(presetShare) {
-  return [
-    "[isolation]",
-    "enabled = true",
-    `quick_presets = [{ id = "e2e-preset", label = "E2E Preset", path = ${JSON.stringify(presetShare)} }]`,
-  ];
-}
-
-/** Writes the host configuration that confines this sandbox. */
-function writeHostConfig(
-  home,
-  { allowedRoots, projectsDirectory, presetShare },
-) {
+/** Writes the host configuration shared by every host in this sandbox. */
+function writeHostConfig(home, { projectsDirectory }) {
   const dataDir = path.join(home, ".braid");
   mkdirSync(dataDir, { recursive: true });
   const config = [
-    `allowed_project_roots = [${allowedRoots.map((root) => JSON.stringify(root)).join(", ")}]`,
     `projects_directory = ${JSON.stringify(projectsDirectory)}`,
     "checkpoint_max_file_bytes = 1024",
-    "",
-    ...isolationConfigLines(presetShare),
     "",
   ].join("\n");
   writeFileSync(path.join(dataDir, "config.toml"), config);
@@ -319,7 +304,6 @@ export async function createSandbox({
   const controlDir = path.join(root, "control");
   const hostLogDir = logDir ?? path.join(root, "logs");
   const binDir = path.join(root, "bin");
-  const presetShare = path.join(root, "preset-share");
 
   for (const dir of [
     home,
@@ -328,18 +312,11 @@ export async function createSandbox({
     controlDir,
     hostLogDir,
     binDir,
-    presetShare,
   ]) {
     mkdirSync(dir, { recursive: true });
   }
-  writeFileSync(
-    path.join(presetShare, "README.txt"),
-    "Preset directory shared by the E2E quick-create sweep.\n",
-  );
   writeHostConfig(home, {
-    allowedRoots: [home, projectsRoot],
     projectsDirectory: projectsRoot,
-    presetShare,
   });
   createE2eRepo(repoRootPath, originRoot);
   createPlainDir(plainRoot);
@@ -506,7 +483,6 @@ export async function createSandbox({
     binary: stagedBinary,
     controlDir,
     binDir,
-    presetShare,
     logDir: hostLogDir,
     providers,
     artifacts,
@@ -521,9 +497,7 @@ export async function createSandbox({
     createHome(name = "peer") {
       const peerHome = path.join(root, `home-${name}`);
       writeHostConfig(peerHome, {
-        allowedRoots: [peerHome, projectsRoot],
         projectsDirectory: path.join(peerHome, "projects"),
-        presetShare,
       });
       return peerHome;
     },

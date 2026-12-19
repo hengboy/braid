@@ -130,8 +130,7 @@ pub(crate) async fn preview(
 ) -> Result<Response, ApiError> {
     limiter.check(RateLimitClass::FilePreview, &context)?;
     let (requested, boundary, root) = workspace_root(&state, &workspace_id, &query).await?;
-    let grants = state.storage.workspace_active_grants(&workspace_id).await?;
-    preview_in_root(&state, &root, boundary, &requested, &grants).await
+    preview_in_root(&state, &root, boundary, &requested).await
 }
 
 /// Serve one project file with the same confinement and typing as a workspace preview.
@@ -144,7 +143,7 @@ pub(crate) async fn preview_project(
 ) -> Result<Response, ApiError> {
     limiter.check(RateLimitClass::FilePreview, &context)?;
     let (requested, boundary, root) = project_root(&state, &project_id, &query).await?;
-    preview_in_root(&state, &root, boundary, &requested, &[]).await
+    preview_in_root(&state, &root, boundary, &requested).await
 }
 
 /// Search one workspace checkout for regular files matching `q`.
@@ -247,7 +246,6 @@ async fn preview_in_root(
     root: &Path,
     boundary: PreviewBoundary,
     requested: &str,
-    grants: &[braid_protocol::domain::SessionPathGrant],
 ) -> Result<Response, ApiError> {
     let root_is_directory = tokio::fs::metadata(root)
         .await
@@ -266,11 +264,7 @@ async fn preview_in_root(
         return Err(boundary.root_is_not_a_file());
     }
     let in_root = canonical.starts_with(root);
-    let granted = !in_root
-        && grants
-            .iter()
-            .any(|grant| braid_core::isolation::grant_covers_path(grant, &canonical));
-    if !in_root && !granted {
+    if !in_root {
         return Err(boundary.escaped());
     }
     let data_dir = tokio::fs::canonicalize(&state.data_dir)
@@ -282,12 +276,11 @@ async fn preview_in_root(
                 "host data directory is unavailable",
             )
         })?;
-    // A managed isolated worktree checkout may itself live under the host data directory. When the
+    // A managed worktree checkout may itself live under the host data directory. When the
     // recorded root is inside `data_dir`, the containment check above is the boundary and the file
     // is a legitimate workspace file. Any path that is not inside the registered root was already
-    // refused above, so a non-root file under `data_dir` still never leaves this route. A granted
-    // path may never reach host state even when the workspace root sits inside `data_dir`.
-    if (!root.starts_with(&data_dir) || granted) && canonical.starts_with(&data_dir) {
+    // refused above, so a non-root file under `data_dir` still never leaves this route.
+    if !root.starts_with(&data_dir) && canonical.starts_with(&data_dir) {
         return Err(forbidden(
             "the requested path is inside the host data directory",
         ));
@@ -383,7 +376,7 @@ async fn search_in_root(
                 "host data directory is unavailable",
             )
         })?;
-    // The recorded root is the boundary, so a managed isolated worktree under `data_dir` stays
+    // The recorded root is the boundary, so a managed worktree under `data_dir` stays
     // searchable, and a root outside `data_dir` keeps that exclusion. That exclusion is defensive
     // depth only: the walk never follows a symlink and only enumerates entries below the already
     // canonical root, so it cannot currently match, while a future path source stays confined.

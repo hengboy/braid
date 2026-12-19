@@ -674,6 +674,17 @@ export default defineSuite({
           async ({ check }) => {
             const tasks = page.locator('[data-testid="session-context-tasks"]');
             await tasks.waitFor({ state: "visible", timeout: DEFAULT_TIMEOUT });
+            await page.waitForFunction(
+              () =>
+                document.querySelector(
+                  '[data-testid="session-context-tasks-count"]',
+                )?.textContent === "1/2" &&
+                document.querySelector(
+                  '[data-testid="session-context-artifacts-count"]',
+                )?.textContent === "(1)",
+              undefined,
+              { timeout: DEFAULT_TIMEOUT },
+            );
             check(
               (await page
                 .getByTestId("session-context-tasks-count")

@@ -223,7 +223,6 @@ async fn new_rig(script: MockTurnScript) -> Rig {
     config.allowed_origins = vec![ORIGIN.to_owned()];
     let collaborators = ServerCollaborators {
         trust_store_path,
-        allowed_project_roots: vec![project_root.clone()],
         data_dir: data_dir.path().to_path_buf(),
         ..ServerCollaborators::default()
     };
@@ -269,7 +268,6 @@ async fn submit_message(rig: &Rig, text: &str) {
                 reasoning_effort: None,
                 permission_mode: None,
                 interaction_mode: None,
-                confirmed_path_grants: Vec::new(),
             }),
         })
         .await

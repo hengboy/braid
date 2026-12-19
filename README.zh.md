@@ -50,7 +50,7 @@ Braid 已跑通完整的本地闭环：注册项目、创建线程、提交消�
 | 层 | 路径 | 职责 |
 | --- | --- | --- |
 | L1 线协议 | `crates/braid-protocol` | `braid.v1` 的领域、RPC、HTTP、宿主与错误类型；TypeScript 导出的唯一来源 |
-| L2 宿主核心 | `crates/braid-core` | SQLite schema 与连接池、宿主身份、凭据、对等宿主注册表、blob 存储、目录沙箱、诊断、工具分类、子代理投影、轮次运行时 |
+| L2 宿主核心 | `crates/braid-core` | SQLite schema 与连接池、宿主身份、凭据、对等宿主注册表、blob 存储、只读目录浏览、诊断、工具分类、子代理投影、轮次运行时 |
 | L3 适配器 | `crates/braid-adapters` | Codex、Claude Code、OpenCode v2 与 ACP v1 驱动、可选 `claude_sdk` 桥接、provider 注册表、原生子代理事件与能力位、工具安装器 |
 | L3b Git workspace | `crates/braid-git` | 隔离 worktree、检查点、diff、pull request 栈读取、文件监视 |
 | L3c 终端 | `crates/braid-pty` | 有界的交互式与 Quick Action 终端会话 |
@@ -160,9 +160,10 @@ WAL 模式、来自 `braid_core::now_ms` 的毫秒时间戳与 UUIDv7 标识，�
 保存公开连接元数据；令牌存放在系统钥匙串或 `0600` 密钥文件中，每次读取都重新检查启用标志，并以仅存
 于内存的运行时令牌交给工作台。
 
-目录浏览是只读的，且被限制在 `allowed_project_roots` 内；该列表默认是规范化后的家目录，并在每次请求
-时重新规范化，因此 `..`、逃逸的符号链接与消失的根目录都会被拒绝而不是被跟随。诊断导出脱敏后的配置、
-有上限的最新日志尾部与不含行内容的计数，全部经过与日志文件相同的脱敏策略。
+目录浏览是只读的，可列出任意存在的绝对目录：省略路径时打开规范化后的家目录，相对路径或包含
+`..` 的路径会被拒绝，条目按名称排序且不跟随符号链接，缺失或非目录路径返回 `404`。Braid 不提供
+宿主级文件系统沙箱或项目根目录白名单，隔离由每个 provider 智能体自身的原生权限与沙箱机制负责。
+诊断导出脱敏后的配置、有上限的最新日志尾部与不含行内容的计数，全部经过与日志文件相同的脱敏策略。
 
 智能体覆盖范围留在适配器接口之后。OpenCode 通过其 v2 HTTP 与 server-sent-event 接口驱动，既可挂接
 到已运行的服务端，也可自行持有回环子进程；通用 Agent Client Protocol v1 适配器服务任何讲该 stdio
@@ -346,8 +347,8 @@ provider 会话时上报 `supports_session_fork`。OpenCode 上报全部五项�
 
 ### 版本协商与失败行为
 
-双方都声明 `protocol_version` 与 `min_compatible_protocol`，当前 `protocol_version` 为 `2`，而
-`min_compatible_protocol` 保持为 `1`，`WS_SUBPROTOCOL` 为
+双方都声明 `protocol_version` 与 `min_compatible_protocol`，当前 `protocol_version` 为 `3`，
+`min_compatible_protocol` 也为 `3`，`WS_SUBPROTOCOL` 为
 `braid.v1`。如果宿主要求的最低版本高于客户端所说版本，客户端拒绝该宿主并停止重试；增量字段与未知
 枚举字符串则降级为 `Unknown`，而不是让整帧解码失败。
 
@@ -711,7 +712,7 @@ bash scripts/verify-protocol-ts.sh             # 检查漂移并做类型检查
 
 ## 已知边界
 
-- 能力位按宿主上报：`supports_remote_fs` 取决于已配置的项目根目录，`supports_sdk_bridge` 同时要求
+- 能力位按宿主上报：每个宿主都会上报 `supports_remote_fs`，`supports_sdk_bridge` 同时要求
   设置项与已安装的可执行文件，而 `supports_pty`、`supports_paginated_diff`、`supports_attachments`、
   `supports_diagnostics`、`supports_pr_sync` 与 `supports_handoff` 决定工作台中对应界面的可用性。
   provider 级的 `supports_subagent_events`、`supports_subagent_steer`、`supports_subagent_cancel`、

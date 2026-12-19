@@ -80,6 +80,9 @@ fn sanitize_provider_message(message: &str) -> String {
 /// Argument vector that starts a loopback server on an arbitrary port.
 const MANAGED_ARGS: [&str; 5] = ["serve", "--hostname", "127.0.0.1", "--port", "0"];
 
+/// Key of the single shared managed server in the adapter's server pool.
+const MANAGED_SERVER_KEY: &str = "shared";
+
 /// Model offered while the server catalog cannot be read.
 const PLACEHOLDER_MODEL_ID: &str = "opencode/default";
 
@@ -1353,26 +1356,12 @@ impl OpenCodeAdapter {
     /// Resolves the server this turn talks to, starting the managed child at most once.
     async fn endpoint(&self, ctx: &TurnContext) -> Result<Arc<ServerEndpoint>, AdapterError> {
         if let Some(url) = &self.attached_url {
-            // An operator-attached server runs outside this process, so no per-session sandbox can
-            // wrap it; an isolated turn refuses instead of silently escaping the boundary.
-            if ctx
-                .isolation
-                .as_deref()
-                .is_some_and(|policy| !policy.is_unrestricted())
-            {
-                return Err(AdapterError::Spawn(
-                    "an isolated OpenCode turn needs a managed server; unset OPENCODE_SERVER_URL or disable isolation"
-                        .to_owned(),
-                ));
-            }
             return Ok(Arc::new(ServerEndpoint {
                 base_url: url.clone(),
                 password: self.password.clone(),
             }));
         }
-        let key = isolation_key(ctx.isolation.as_deref(), self.executable_program.as_deref());
-        self.managed_endpoint(&key, &ctx.cwd, &ctx.env, ctx.isolation.as_deref())
-            .await
+        self.managed_endpoint(&ctx.cwd, &ctx.env).await
     }
 
     /// Resolves the shared managed server, starting it in `cwd` when none runs yet.
@@ -1381,22 +1370,20 @@ impl OpenCodeAdapter {
     /// that finds a live server reuses it and only marks it as just used.
     async fn managed_endpoint(
         &self,
-        key: &str,
         cwd: &std::path::Path,
         env: &[(String, String)],
-        sandbox: Option<&braid_sandbox::SessionIsolationPolicy>,
     ) -> Result<Arc<ServerEndpoint>, AdapterError> {
         let mut managed = self.managed.lock().await;
-        if let Some(server) = managed.get(key) {
+        if let Some(server) = managed.get(MANAGED_SERVER_KEY) {
             *self
                 .last_used
                 .lock()
                 .unwrap_or_else(|poison| poison.into_inner()) = Instant::now();
             return Ok(server.endpoint.clone());
         }
-        let server = self.spawn_managed(key, cwd, env, sandbox).await?;
+        let server = self.spawn_managed(cwd, env).await?;
         let endpoint = server.endpoint.clone();
-        managed.insert(key.to_owned(), server);
+        managed.insert(MANAGED_SERVER_KEY.to_owned(), server);
         self.notify_managed_ready();
         Ok(endpoint)
     }
@@ -1416,7 +1403,7 @@ impl OpenCodeAdapter {
             }));
         }
         let managed = self.managed.lock().await;
-        let server = managed.get("shared").or_else(|| managed.values().next())?;
+        let server = managed.get(MANAGED_SERVER_KEY)?;
         *self
             .last_used
             .lock()
@@ -1502,10 +1489,8 @@ impl OpenCodeAdapter {
     /// Starts `opencode serve` in `cwd` and waits until it announces its URL and password.
     async fn spawn_managed(
         &self,
-        key: &str,
         cwd: &std::path::Path,
         env: &[(String, String)],
-        sandbox: Option<&braid_sandbox::SessionIsolationPolicy>,
     ) -> Result<Arc<ManagedServer>, AdapterError> {
         let program = self
             .executable_program
@@ -1514,12 +1499,10 @@ impl OpenCodeAdapter {
         let program = program.to_string_lossy().into_owned();
         let args: Vec<String> = MANAGED_ARGS.iter().map(|arg| (*arg).to_owned()).collect();
         let mut env = self.managed_env(env);
-        if key == "shared" {
-            // One shared server can serve several threads, so it must not inherit a single
-            // thread's process tag; stopping one thread would otherwise attribute every sibling.
-            env.retain(|(name, _)| name != braid_core::runtime::SESSION_PROCESS_TAG_ENV);
-        }
-        let (process, io) = ManagedProcess::spawn_with(&program, &args, cwd, &env, sandbox)?;
+        // One shared server can serve several threads, so it must not inherit a single
+        // thread's process tag; stopping one thread would otherwise attribute every sibling.
+        env.retain(|(name, _)| name != braid_core::runtime::SESSION_PROCESS_TAG_ENV);
+        let (process, io) = ManagedProcess::spawn(&program, &args, cwd, &env)?;
         // A freshly spawned server counts as just used before it announces, so a reaper that acquires
         // the managed lock while this spawn is still waiting cannot terminate it.
         *self
@@ -2165,10 +2148,7 @@ impl ProviderAdapter for OpenCodeAdapter {
                 if self.executable_program.is_none() {
                     return Ok(vec![fallback_model()]);
                 }
-                match self
-                    .managed_endpoint("shared", &std::env::temp_dir(), &[], None)
-                    .await
-                {
+                match self.managed_endpoint(&std::env::temp_dir(), &[]).await {
                     Ok(endpoint) => (endpoint, true),
                     Err(error) => {
                         tracing::warn!(
@@ -2636,10 +2616,7 @@ impl ProviderAdapter for OpenCodeAdapter {
                 base_url: url.clone(),
                 password: self.password.clone(),
             }),
-            None => {
-                self.managed_endpoint("shared", &std::env::temp_dir(), &[], None)
-                    .await?
-            }
+            None => self.managed_endpoint(&std::env::temp_dir(), &[]).await?,
         };
         let path = format!("/api/session/{session_id}/fork");
         let response = self
@@ -2688,32 +2665,16 @@ impl ProviderAdapter for OpenCodeAdapter {
 
     /// Forgets the managed servers and session tracking that belonged to one archived thread.
     ///
-    /// A sandboxed thread owns its own `opencode serve` under an `iso:<thread_id>:` key; its
-    /// process tree was already terminated by the runtime, so this drops the dead endpoint instead
-    /// of leaving a later turn on that thread pointed at it.
+    /// The managed child is shared across threads, so closing the thread's session only releases
+    /// its tracking state; `reap_idle_processes` stops the server once it is unused and `Drop`
+    /// terminates it immediately.
     async fn release_thread_processes(
         &self,
-        thread_id: &str,
+        _thread_id: &str,
         session_id: Option<&str>,
     ) -> Result<(), AdapterError> {
         if let Some(session_id) = session_id {
             self.close_session(session_id).await?;
-        }
-        let sandbox_prefix = format!("iso:{thread_id}:");
-        let thread_key = format!("thread:{thread_id}");
-        let servers: Vec<Arc<ManagedServer>> = {
-            let mut managed = self.managed.lock().await;
-            let keys: Vec<String> = managed
-                .keys()
-                .filter(|key| key.starts_with(&sandbox_prefix) || **key == thread_key)
-                .cloned()
-                .collect();
-            keys.into_iter()
-                .filter_map(|key| managed.remove(&key))
-                .collect()
-        };
-        for server in servers {
-            server.process.terminate().await;
         }
         Ok(())
     }
@@ -3806,40 +3767,6 @@ fn session_for(runtime: &TurnRuntime, handle: &TurnHandle) -> Option<String> {
 
 fn normalize_url(url: &str) -> String {
     url.trim().trim_end_matches('/').to_owned()
-}
-
-/// Pool key of one managed `opencode serve` instance.
-///
-/// Sandboxed turns get one server per thread and per compiled policy body, so a grant change or a
-/// revocation that yields a new Seatbelt/bwrap body starts a fresh server instead of reusing one
-/// whose OS sandbox was built under the old rules. An unrestricted turn compiled from a session
-/// policy still gets its own server per thread so its process tree stays attributable to that
-/// thread; only callers without a policy (for example catalog discovery) share one server.
-fn isolation_key(
-    policy: Option<&braid_sandbox::SessionIsolationPolicy>,
-    program: Option<&Path>,
-) -> String {
-    use std::hash::{Hash, Hasher};
-    match policy {
-        Some(policy) if !policy.is_unrestricted() => {
-            let mut hasher = std::collections::hash_map::DefaultHasher::new();
-            let program = program
-                .map(|program| program.to_string_lossy().into_owned())
-                .unwrap_or_default();
-            match policy.command_wrapper_for(&program) {
-                Some(wrapper) => {
-                    wrapper.program.hash(&mut hasher);
-                    for arg in &wrapper.args {
-                        arg.hash(&mut hasher);
-                    }
-                }
-                None => policy.bwrap_args().hash(&mut hasher),
-            }
-            format!("iso:{}:{:016x}", policy.thread_id(), hasher.finish())
-        }
-        Some(policy) => format!("thread:{}", policy.thread_id()),
-        None => "shared".to_owned(),
-    }
 }
 
 #[cfg(test)]

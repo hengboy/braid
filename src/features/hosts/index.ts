@@ -3,12 +3,6 @@ export {
   type AboutSettingsPanelProps,
 } from "./AboutSettings";
 export {
-  AccessScopeSettings,
-  type AccessScopeSettingsProps,
-  type HostAccessDefaultsUpdateInput,
-  type HostAccessDefaultsUpdateResult,
-} from "./AccessScopeSettings";
-export {
   downloadLabel,
   downloadPercent,
   formatByteCount,
@@ -43,12 +37,6 @@ export {
   ShortcutSettings,
   type ShortcutSettingsProps,
 } from "./ShortcutSettings";
-export {
-  SshAgentSettings,
-  type SshAgentSettingsProps,
-  SshSignApprovalDialog,
-  type SshSignApprovalDialogProps,
-} from "./SshAgentSettings";
 export {
   type DesktopUpdateController,
   type DesktopUpdatePhase,

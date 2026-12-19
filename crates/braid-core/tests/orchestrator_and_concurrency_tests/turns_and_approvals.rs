@@ -217,17 +217,8 @@ async fn fresh_turn_context_has_empty_session_environment() {
     let context = contexts.last().expect("turn context");
     assert_eq!(
         context.env.len(),
-        2,
-        "a fresh turn exposes only its session-private environment"
-    );
-    let tmpdir = context
-        .env
-        .iter()
-        .find(|(name, _)| name == "TMPDIR")
-        .expect("the session environment injects the private TMPDIR");
-    assert!(
-        tmpdir.1.contains("session-runtime") && tmpdir.1.ends_with("/tmp"),
-        "the session environment injects the private TMPDIR"
+        1,
+        "a fresh turn exposes only the process tag for cleanup attribution"
     );
     let process_tag = context
         .env
@@ -237,10 +228,6 @@ async fn fresh_turn_context_has_empty_session_environment() {
     assert_eq!(
         process_tag.1, context.thread_id,
         "the process tag identifies the owning thread"
-    );
-    assert!(
-        context.isolation.is_some(),
-        "a fresh turn carries its compiled isolation policy"
     );
     rig.handle.shutdown().await;
 }
@@ -603,7 +590,6 @@ async fn answered_question_persists_answer_and_calls_respond_user_input() {
                     answer: Some("option-b".to_owned()),
                     answers: None,
                     answers_grouped: None,
-                    path_grant_decision: None,
                 },
                 client_id: Some("web-ui".to_owned()),
             },
@@ -812,7 +798,6 @@ async fn duplicate_resolution_sends_no_second_provider_response() {
                     answer: Some("option-b".to_owned()),
                     answers: None,
                     answers_grouped: None,
-                    path_grant_decision: None,
                 },
                 client_id: Some("web-ui".to_owned()),
             },
@@ -839,7 +824,6 @@ async fn duplicate_resolution_sends_no_second_provider_response() {
                     answer: Some("option-b".to_owned()),
                     answers: None,
                     answers_grouped: None,
-                    path_grant_decision: None,
                 },
                 client_id: Some("other-ui".to_owned()),
             },
@@ -1209,7 +1193,6 @@ async fn legacy_single_answer_resolves_and_is_recorded() {
                     answer: Some("option-b".to_owned()),
                     answers: None,
                     answers_grouped: None,
-                    path_grant_decision: None,
                 },
                 client_id: Some("web-ui".to_owned()),
             },

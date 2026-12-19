@@ -499,27 +499,36 @@ export default defineSuite({
               undefined,
               { timeout: LONG_TIMEOUT },
             );
+            await page.waitForFunction(
+              () => {
+                const text = document.body?.textContent ?? "";
+                return (
+                  document.querySelector('select[aria-label="Checkpoint"]') !==
+                    null ||
+                  text.includes("No checkpoints are available") ||
+                  text.includes("No changes in this workspace.")
+                );
+              },
+              undefined,
+              { timeout: DEFAULT_TIMEOUT },
+            );
             const select = page.getByLabel("Checkpoint");
             if (await select.isVisible().catch(() => false)) {
               await select.selectOption({ index: 0 });
-              await page.waitForFunction(
-                () =>
-                  document.querySelector('section[aria-label^="Diff for "]') !==
-                    null ||
-                  (document.body?.textContent ?? "").includes(
-                    "No checkpoints are available",
-                  ) ||
-                  (document.body?.textContent ?? "").includes(
-                    "No changes in this workspace.",
-                  ),
-                undefined,
-                { timeout: DEFAULT_TIMEOUT },
-              );
-            } else {
-              await page
-                .getByText(/No checkpoints are available/i)
-                .waitFor({ state: "visible", timeout: DEFAULT_TIMEOUT });
             }
+            await page.waitForFunction(
+              () =>
+                document.querySelector('section[aria-label^="Diff for "]') !==
+                  null ||
+                (document.body?.textContent ?? "").includes(
+                  "No checkpoints are available",
+                ) ||
+                (document.body?.textContent ?? "").includes(
+                  "No changes in this workspace.",
+                ),
+              undefined,
+              { timeout: DEFAULT_TIMEOUT },
+            );
             check(
               invalidState.length === 0,
               `The cleaned checkpoint history produced 409s: ${invalidState.join(", ")}`,

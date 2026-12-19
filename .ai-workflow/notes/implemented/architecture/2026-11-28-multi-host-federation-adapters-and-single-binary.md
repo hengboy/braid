@@ -60,10 +60,9 @@ on the host-scoped stream. A thread switch replaces only the thread subscription
 keeps working while the operator moves between conversations, and `session.ping` measures round-trip
 time on the same connection.
 
-Directory browsing, diagnostics and pull-request reads stay host-local. `allowed_project_roots`
-defaults to the canonical home directory and is re-canonicalized per request, so a root that vanished
-while the host ran produces a not-found answer, a path containing `..` or escaping through a symlink is
-forbidden, and one root lists directly while several roots produce a virtual root. A diagnostics bundle
+Directory browsing, diagnostics and pull-request reads stay host-local. Directory browsing accepts an
+absolute directory without `..` and re-canonicalizes it per request, so a directory that vanished
+while the host ran produces a not-found answer and the home directory is the default listing. A diagnostics bundle
 carries the redacted configuration, a tail of at most 256 KiB from the newest log output and
 row-free runtime counters, and it is served as a download.
 

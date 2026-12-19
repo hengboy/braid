@@ -4,16 +4,15 @@
 //! and never part of the statement text.
 
 use std::collections::HashMap;
-use std::path::PathBuf;
+use std::fmt;
+use std::io;
+use std::path::{Component, Path as FsPath, PathBuf};
 use std::sync::Arc;
 
 use axum::Json;
 use axum::extract::rejection::JsonRejection;
 use axum::extract::{Path, Query, State};
 use axum::http::StatusCode;
-use braid_core::fs_sandbox::{
-    CreatableTargetError, FsSandbox, validate_project_branch, validate_project_name,
-};
 use braid_git::GitError;
 use braid_protocol::domain::Project;
 use braid_protocol::error::ErrorCode;
@@ -24,6 +23,9 @@ use braid_protocol::http::{
 
 use crate::router::ApiError;
 use crate::state::ServerState;
+
+/// Longest project name a single directory segment may carry.
+const MAX_PROJECT_NAME_CHARS: usize = 128;
 
 /// Branch a new project starts on when the request names none.
 const DEFAULT_PROJECT_BRANCH: &str = "main";
@@ -73,10 +75,9 @@ pub(crate) async fn create_no_project(
 
 /// Register a project, defaulting its branch to `main` when none was supplied.
 ///
-/// The root must be a directory the directory browser could reach: absolute, free of `..`, and
-/// canonically inside an allowed project root but not inside the host data directory. The stored
-/// path is canonical, so a directory registered through a symlink still conflicts with a direct
-/// registration of the same directory.
+/// The root must be an existing absolute directory free of `..` and outside the host data
+/// directory. The stored path is canonical, so a directory registered through a symlink still
+/// conflicts with a direct registration of the same directory.
 pub(crate) async fn create_project(
     State(state): State<Arc<ServerState>>,
     Json(body): Json<CreateProjectRequest>,
@@ -130,7 +131,7 @@ pub(crate) async fn project_defaults(
 ///
 /// The name must be one directory segment and the branch one Git branch name, a missing parent
 /// falls back to the advertised default projects directory, and both the parent and the final
-/// target must stay inside the allowed project roots and outside the host data directory. A request
+/// target must be absolute, free of `..` and outside the host data directory. A request
 /// that fails validation, confinement or existing-target rules touches no filesystem entry; a
 /// failure after `<parent>/<name>` was created removes exactly that subtree and persists no row.
 pub(crate) async fn init_project(
@@ -159,9 +160,7 @@ pub(crate) async fn init_project(
         })?,
     };
 
-    let sandbox = FsSandbox::new(state.allowed_project_roots.clone());
-    let target = sandbox
-        .resolve_creatable_target(&parent, &body.name, &state.data_dir)
+    let target = resolve_creatable_target(&parent, &body.name, &state.data_dir)
         .map_err(creatable_target_error)?;
 
     let created = tokio::task::spawn_blocking({
@@ -263,10 +262,234 @@ fn creatable_target_error(error: CreatableTargetError) -> ApiError {
     }
 }
 
-/// Validate a project root against the directory-listing sandbox and the host data directory.
+/// Why a proposed project directory could not be validated or resolved for creation.
+#[derive(Debug)]
+enum CreatableTargetError {
+    /// The requested project name is not a single usable directory segment.
+    InvalidName(String),
+    /// The requested default branch is not an acceptable single-branch Git ref.
+    InvalidBranch(String),
+    /// The requested project name would create a hidden directory, which project creation refuses.
+    HiddenName,
+    /// The parent or target is relative, carries `..`, or lies inside the host data directory.
+    Forbidden,
+    /// The target directory already exists.
+    Exists,
+    /// The filesystem call failed for another reason.
+    Io(io::Error),
+}
+
+impl fmt::Display for CreatableTargetError {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            CreatableTargetError::InvalidName(message)
+            | CreatableTargetError::InvalidBranch(message) => formatter.write_str(message),
+            CreatableTargetError::HiddenName => {
+                formatter.write_str("the project name must not start with `.`")
+            }
+            CreatableTargetError::Forbidden => formatter.write_str(
+                "the project directory must be an absolute path without `..` and outside the \
+                 host data directory",
+            ),
+            CreatableTargetError::Exists => {
+                formatter.write_str("the project directory already exists")
+            }
+            CreatableTargetError::Io(error) => write!(formatter, "filesystem error: {error}"),
+        }
+    }
+}
+
+impl std::error::Error for CreatableTargetError {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        match self {
+            CreatableTargetError::Io(error) => Some(error),
+            _ => None,
+        }
+    }
+}
+
+/// Validate a project name as exactly one directory segment.
+///
+/// A name must be non-empty, at most 128 characters, not `.` or `..`, and free of `/`, `\`, NUL and
+/// control characters, so joining it to a parent directory can never move the target elsewhere.
+fn validate_project_name(name: &str) -> Result<(), CreatableTargetError> {
+    if name.is_empty() || name.trim().is_empty() {
+        return Err(CreatableTargetError::InvalidName(
+            "name is required".to_owned(),
+        ));
+    }
+    if name.chars().count() > MAX_PROJECT_NAME_CHARS {
+        return Err(CreatableTargetError::InvalidName(format!(
+            "name must be at most {MAX_PROJECT_NAME_CHARS} characters"
+        )));
+    }
+    if name == "." || name == ".." {
+        return Err(CreatableTargetError::InvalidName(
+            "name must not be `.` or `..`".to_owned(),
+        ));
+    }
+    if name
+        .chars()
+        .any(|character| matches!(character, '/' | '\\' | '\0'))
+    {
+        return Err(CreatableTargetError::InvalidName(
+            "name must not contain a path separator or NUL".to_owned(),
+        ));
+    }
+    if name.chars().any(char::is_control) {
+        return Err(CreatableTargetError::InvalidName(
+            "name must not contain control characters".to_owned(),
+        ));
+    }
+    Ok(())
+}
+
+/// Validate a default branch as a single-branch Git ref.
+fn validate_project_branch(branch: &str) -> Result<(), CreatableTargetError> {
+    let invalid = |message: &str| Err(CreatableTargetError::InvalidBranch(message.to_owned()));
+    if branch.trim().is_empty() {
+        return invalid("default_branch must not be blank");
+    }
+    if branch.starts_with('-') {
+        return invalid("default_branch must not start with `-`");
+    }
+    if branch.starts_with('.') {
+        return invalid("default_branch must not start with `.`");
+    }
+    if branch.ends_with('.') {
+        return invalid("default_branch must not end with `.`");
+    }
+    if branch.ends_with(".lock") {
+        return invalid("default_branch must not end with `.lock`");
+    }
+    if branch == "@" {
+        return invalid("default_branch must not be `@`");
+    }
+    if branch.starts_with('/') {
+        return invalid("default_branch must not start with `/`");
+    }
+    if branch.ends_with('/') {
+        return invalid("default_branch must not end with `/`");
+    }
+    if branch.contains("..") || branch.contains("@{") {
+        return invalid("default_branch must not contain `..` or `@{`");
+    }
+    if branch.chars().any(|character| {
+        character.is_whitespace()
+            || character.is_control()
+            || matches!(character, '~' | '^' | ':' | '?' | '*' | '[' | '\\')
+    }) {
+        return invalid("default_branch must be a single Git branch name");
+    }
+    for component in branch.split('/') {
+        if component.is_empty() {
+            return invalid("default_branch must not contain an empty path component");
+        }
+        if component.starts_with('.') {
+            return invalid("default_branch components must not start with `.`");
+        }
+        if component.ends_with(".lock") {
+            return invalid("default_branch components must not end with `.lock`");
+        }
+    }
+    Ok(())
+}
+
+/// Resolve the directory `<parent>/<name>` that a request may create.
+///
+/// The parent must be absolute and free of `..`, and its nearest existing ancestor is
+/// canonicalized so a symlink cannot carry the target elsewhere. Both the canonical parent and
+/// an already existing target must stay outside `data_dir`, and a name starting with `.` is
+/// refused so a hidden directory is never created. The returned path is the canonical parent
+/// joined with `name`; an existing target answers [`CreatableTargetError::Exists`].
+fn resolve_creatable_target(
+    parent: &FsPath,
+    name: &str,
+    data_dir: &FsPath,
+) -> Result<PathBuf, CreatableTargetError> {
+    validate_project_name(name)?;
+    if !parent.is_absolute()
+        || parent
+            .components()
+            .any(|component| component == Component::ParentDir)
+    {
+        return Err(CreatableTargetError::Forbidden);
+    }
+    if name.starts_with('.') {
+        return Err(CreatableTargetError::HiddenName);
+    }
+    let data_dir = std::fs::canonicalize(data_dir).map_err(CreatableTargetError::Io)?;
+    let canonical_parent = canonicalize_existing_ancestor(parent)?;
+    if canonical_parent.starts_with(&data_dir) {
+        return Err(CreatableTargetError::Forbidden);
+    }
+    let target = canonical_parent.join(name);
+    match std::fs::canonicalize(&target) {
+        Ok(canonical) => {
+            if canonical.starts_with(&data_dir) {
+                return Err(CreatableTargetError::Forbidden);
+            }
+            Err(CreatableTargetError::Exists)
+        }
+        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(target),
+        Err(error) => Err(CreatableTargetError::Io(error)),
+    }
+}
+
+/// Canonicalize `path`, completing the parts that do not exist yet below its nearest ancestor.
+///
+/// A missing tail is appended to the canonical nearest existing ancestor, so a path that a request
+/// may still create is validated against the real location of its parent. A chain that reaches the
+/// filesystem root without finding an existing ancestor is refused.
+fn canonicalize_existing_ancestor(path: &FsPath) -> Result<PathBuf, CreatableTargetError> {
+    let mut missing = Vec::new();
+    let mut current = path;
+    loop {
+        match std::fs::canonicalize(current) {
+            Ok(canonical) => {
+                let mut resolved = canonical;
+                for part in missing.iter().rev() {
+                    resolved.push(part);
+                }
+                return Ok(resolved);
+            }
+            Err(error) if error.kind() == io::ErrorKind::NotFound => {
+                let (Some(parent), Some(name)) = (current.parent(), current.file_name()) else {
+                    return Err(CreatableTargetError::Forbidden);
+                };
+                missing.push(name.to_owned());
+                current = parent;
+            }
+            Err(error) => return Err(CreatableTargetError::Io(error)),
+        }
+    }
+}
+
+/// Validate a project root against the path hygiene rules and the host data directory.
 fn resolve_project_root(state: &ServerState, requested: &str) -> Result<PathBuf, ApiError> {
-    let sandbox = FsSandbox::new(state.allowed_project_roots.clone());
-    let canonical = sandbox.resolve_directory(requested)?;
+    let requested_path = FsPath::new(requested);
+    if !requested_path.is_absolute()
+        || requested_path
+            .components()
+            .any(|component| component == Component::ParentDir)
+    {
+        return Err(ApiError::new(
+            StatusCode::FORBIDDEN,
+            ErrorCode::Forbidden,
+            "path must be an absolute path without `..`",
+        ));
+    }
+    let canonical = std::fs::canonicalize(requested_path).map_err(|error| match error.kind() {
+        io::ErrorKind::NotFound => ApiError::not_found("path does not exist"),
+        _ => ApiError::new(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            ErrorCode::Internal,
+            format!("filesystem error: {error}"),
+        ),
+    })?;
+    if !canonical.is_dir() {
+        return Err(ApiError::not_found("path is not a directory"));
+    }
     if let Ok(data_dir) = std::fs::canonicalize(&state.data_dir)
         && canonical.starts_with(&data_dir)
     {

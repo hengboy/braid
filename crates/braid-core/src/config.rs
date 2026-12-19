@@ -5,9 +5,7 @@
 //! unsafe worktree root fails closed: a zero quota would disarm a bound and a relative or
 //! filesystem-root worktree directory would place managed checkouts outside the host's own
 //! state, so startup must refuse either rather than run it. Unknown keys are ignored so a newer
-//! config file stays readable. The allowed project roots must name existing directories: a root
-//! that is empty, relative, a filesystem root or missing would expose unrelated parts of the
-//! filesystem, so it is refused too.
+//! config file stays readable.
 
 use std::path::{Path, PathBuf};
 
@@ -47,64 +45,6 @@ pub struct AcpAgentConfig {
     pub command: String,
     /// Arguments passed to `command`.
     pub args: Vec<String>,
-}
-
-/// How a path typed into the composer is confirmed before it becomes a session grant.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, serde::Deserialize, serde::Serialize)]
-#[serde(rename_all = "snake_case")]
-pub enum ExplicitPathBehavior {
-    /// Offer a removable pill in the composer that the operator submits with the message.
-    #[default]
-    ComposerPill,
-    /// Always open the confirmation modal.
-    AlwaysModal,
-}
-
-/// One operator-defined directory offered as a one-click path grant.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct IsolationQuickPreset {
-    /// Identifier reported on the wire, derived from `label` when the file omits `id`.
-    pub preset_id: String,
-    /// Operator-facing name shown beside the built-in directories.
-    pub label: String,
-    /// Absolute directory the preset grants.
-    pub path: PathBuf,
-}
-
-/// Per-host workspace isolation posture from the `[isolation]` section.
-///
-/// Every key is optional; an absent section keeps the defaults below so an existing config file
-/// runs under the strict sandbox with the composer-pill path confirmation.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct IsolationConfig {
-    /// Enforce the OS sandbox for provider subprocesses.
-    pub enabled: bool,
-    /// Refuse to start a sandboxed turn when no OS backend is available.
-    pub fail_closed: bool,
-    /// Extra read-only toolchain roots.
-    pub extra_readonly_toolchains: Vec<PathBuf>,
-    /// Extra absolute paths denied to every session.
-    pub extra_hard_deny_paths: Vec<PathBuf>,
-    /// How a path typed in the composer is confirmed.
-    pub explicit_path_behavior: ExplicitPathBehavior,
-    /// Operator-defined quick presets shown beside the built-in directories.
-    pub quick_presets: Vec<IsolationQuickPreset>,
-    /// Reject updates to the host-level default access scope for new sessions.
-    pub access_scope_defaults_locked: bool,
-}
-
-impl Default for IsolationConfig {
-    fn default() -> Self {
-        Self {
-            enabled: true,
-            fail_closed: false,
-            extra_readonly_toolchains: Vec::new(),
-            extra_hard_deny_paths: Vec::new(),
-            explicit_path_behavior: ExplicitPathBehavior::default(),
-            quick_presets: Vec::new(),
-            access_scope_defaults_locked: false,
-        }
-    }
 }
 
 /// Tunables an operator may override for one host.
@@ -153,8 +93,6 @@ pub struct HostConfig {
     pub max_provider_processes: u64,
     /// Largest attachment this host accepts and forwards to a provider.
     pub max_attachment_bytes: u64,
-    /// Canonical directories a remote directory browser may read; the home directory by default.
-    pub allowed_project_roots: Vec<PathBuf>,
     /// Directory that holds newly initialized local projects, when one can be resolved.
     pub projects_directory: Option<PathBuf>,
     /// ACP registry the host may resolve agents from.
@@ -165,8 +103,6 @@ pub struct HostConfig {
     pub opencode_mcp: OpenCodeMcpPolicy,
     /// ACP agents configured for this host.
     pub acp_agents: Vec<AcpAgentConfig>,
-    /// Workspace isolation posture of this host.
-    pub isolation: IsolationConfig,
     /// Whether the Claude SDK bridge integration is enabled.
     pub sdk_bridge_enabled: bool,
     /// Override for the Claude SDK bridge executable.
@@ -179,11 +115,8 @@ pub struct HostConfig {
 
 impl Default for HostConfig {
     fn default() -> Self {
-        let allowed_project_roots = default_allowed_project_roots();
-        let projects_directory = derived_projects_directory(
-            &allowed_project_roots,
-            &canonicalize_lenient(&crate::storage::default_data_dir()),
-        );
+        let projects_directory =
+            derived_projects_directory(&canonicalize_lenient(&crate::storage::default_data_dir()));
         Self {
             display_name: None,
             allowed_origins: Vec::new(),
@@ -205,13 +138,11 @@ impl Default for HostConfig {
             max_pty_sessions: 16,
             max_provider_processes: 0,
             max_attachment_bytes: 10 * 1024 * 1024,
-            allowed_project_roots,
             projects_directory,
             acp_registry_url: None,
             opencode_server_url: None,
             opencode_mcp: OpenCodeMcpPolicy::default(),
             acp_agents: Vec::new(),
-            isolation: IsolationConfig::default(),
             sdk_bridge_enabled: false,
             sdk_bridge_path: None,
             sdk_bridge_use_bundled_cli: false,
@@ -220,20 +151,8 @@ impl Default for HostConfig {
     }
 }
 
-/// The canonical home directory, or nothing when it cannot be resolved.
-///
-/// An empty default list is deliberate: consumers reject a configuration with no allowed root, so
-/// an unresolvable home fails startup closed instead of exposing the whole filesystem.
-fn default_allowed_project_roots() -> Vec<PathBuf> {
-    dirs::home_dir()
-        .and_then(|home| std::fs::canonicalize(home).ok())
-        .filter(|home| home.is_dir())
-        .map(|home| vec![home])
-        .unwrap_or_default()
-}
-
 impl HostConfig {
-    /// Built-in defaults, including the canonical home directory as the only allowed root.
+    /// Built-in defaults.
     pub fn load_default() -> HostConfig {
         HostConfig::default()
     }
@@ -251,14 +170,10 @@ impl HostConfig {
         let contents = match std::fs::read_to_string(path) {
             Ok(contents) => contents,
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
-                let mut config = HostConfig::default();
-                config.allowed_project_roots = resolve_project_roots(
-                    path,
-                    "allowed_project_roots",
-                    config.allowed_project_roots,
-                )?;
-                config.projects_directory =
-                    resolve_projects_directory(path, &config.allowed_project_roots, None)?;
+                let config = HostConfig {
+                    projects_directory: resolve_projects_directory(path, None)?,
+                    ..HostConfig::default()
+                };
                 return Ok(config);
             }
             Err(error) => return Err(error.into()),
@@ -410,42 +325,14 @@ impl HostConfig {
             defaults.max_attachment_bytes,
         )?;
 
-        if let Some(value) = table.get("allowed_project_roots") {
-            let roots = value.as_array().ok_or_else(|| {
-                invalid(
-                    path,
-                    "key `allowed_project_roots` must be an array of strings",
-                )
-            })?;
-            let mut parsed = Vec::with_capacity(roots.len());
-            for root in roots {
-                parsed.push(
-                    root.as_str()
-                        .ok_or_else(|| {
-                            invalid(
-                                path,
-                                "key `allowed_project_roots` must contain only strings",
-                            )
-                        })
-                        .map(PathBuf::from)?,
-                );
-            }
-            config.allowed_project_roots = parsed;
-        }
-        config.allowed_project_roots =
-            resolve_project_roots(path, "allowed_project_roots", config.allowed_project_roots)?;
-        config.projects_directory = resolve_projects_directory(
-            path,
-            &config.allowed_project_roots,
-            optional_path(path, table, "projects_directory")?,
-        )?;
+        config.projects_directory =
+            resolve_projects_directory(path, optional_path(path, table, "projects_directory")?)?;
 
         config.acp_registry_url = optional_string(path, table, "acp_registry_url")?;
         config.opencode_server_url = optional_string(path, table, "opencode_server_url")?;
         config.opencode_mcp =
             optional_mcp_policy(path, table, "opencode_mcp")?.unwrap_or(defaults.opencode_mcp);
         config.acp_agents = parse_acp_agents(path, table)?;
-        config.isolation = parse_isolation(path, table)?;
         config.sdk_bridge_enabled = optional_bool(path, table, "sdk_bridge_enabled")?
             .unwrap_or(defaults.sdk_bridge_enabled);
         config.sdk_bridge_path = match table.get("sdk_bridge_path") {
@@ -478,15 +365,13 @@ fn optional_path(path: &Path, table: &Table, key: &str) -> Result<Option<PathBuf
 
 /// Resolve the directory newly initialized local projects are created under.
 ///
-/// An explicitly configured value must be absolute, must not be a filesystem root, and must resolve
-/// inside one of `allowed_project_roots` while neither equalling nor living inside the host data
-/// directory, the parent of the configuration file; any violation fails startup closed. When the
-/// key is absent, `<home>/BraidProjects` and then `<first allowed root>/BraidProjects` are tried and
-/// the first candidate that satisfies the same containment rules is kept, so a host with no usable
-/// candidate answers `None` instead of refusing to start.
+/// An explicitly configured value must be absolute, must not be a filesystem root, and must not
+/// resolve inside the host data directory, the parent of the configuration file; any violation
+/// fails startup closed. When the key is absent, `<home>/BraidProjects` is tried and kept when it
+/// stays outside the host data directory, so a host with no usable candidate answers `None`
+/// instead of refusing to start.
 fn resolve_projects_directory(
     path: &Path,
-    allowed_roots: &[PathBuf],
     configured: Option<PathBuf>,
 ) -> Result<Option<PathBuf>, CoreError> {
     let data_dir = path
@@ -515,30 +400,18 @@ fn resolve_projects_directory(
                     "key `projects_directory` must not live inside the host data directory",
                 ));
             }
-            if !allowed_roots.iter().any(|root| canonical.starts_with(root)) {
-                return Err(invalid(
-                    path,
-                    "key `projects_directory` must live inside an allowed project root",
-                ));
-            }
             Ok(Some(canonical))
         }
-        None => Ok(derived_projects_directory(allowed_roots, &data_dir)),
+        None => Ok(derived_projects_directory(&data_dir)),
     }
 }
 
-/// The first default projects candidate that stays inside an allowed root and outside `data_dir`.
-fn derived_projects_directory(allowed_roots: &[PathBuf], data_dir: &Path) -> Option<PathBuf> {
+/// The default projects candidate when it stays outside `data_dir`.
+fn derived_projects_directory(data_dir: &Path) -> Option<PathBuf> {
     let home = dirs::home_dir().map(|home| canonicalize_lenient(&home));
     let name = "BraidProjects";
-    let mut candidates: Vec<PathBuf> = home.map(|home| home.join(name)).into_iter().collect();
-    if let Some(first) = allowed_roots.first() {
-        candidates.push(first.join(name));
-    }
-    candidates.into_iter().find(|candidate| {
-        !candidate.starts_with(data_dir)
-            && allowed_roots.iter().any(|root| candidate.starts_with(root))
-    })
+    home.map(|home| home.join(name))
+        .filter(|candidate| !candidate.starts_with(data_dir))
 }
 
 /// Canonicalize `path`, resolving the longest existing ancestor when the tail does not exist yet.
@@ -567,52 +440,6 @@ fn canonicalize_lenient(path: &Path) -> PathBuf {
             _ => return path.to_path_buf(),
         }
     }
-}
-
-/// Validate and canonicalize the directories a remote browser may read.
-///
-/// Every root must be an absolute existing directory that is not a filesystem root, and at least
-/// one root must remain; the canonical paths keep the configured order.
-fn resolve_project_roots(
-    path: &Path,
-    key: &str,
-    roots: Vec<PathBuf>,
-) -> Result<Vec<PathBuf>, CoreError> {
-    if roots.is_empty() {
-        return Err(invalid(
-            path,
-            &format!("key `{key}` must contain at least one directory"),
-        ));
-    }
-    let mut resolved = Vec::with_capacity(roots.len());
-    for root in roots {
-        if !root.is_absolute() {
-            return Err(invalid(
-                path,
-                &format!("key `{key}` must contain only absolute paths"),
-            ));
-        }
-        if root.parent().is_none() {
-            return Err(invalid(
-                path,
-                &format!("key `{key}` must not contain a filesystem root"),
-            ));
-        }
-        let canonical = std::fs::canonicalize(&root).map_err(|error| {
-            invalid(
-                path,
-                &format!("key `{key}` entry {} must exist: {error}", root.display()),
-            )
-        })?;
-        if !canonical.is_dir() {
-            return Err(invalid(
-                path,
-                &format!("key `{key}` entry {} must be a directory", root.display()),
-            ));
-        }
-        resolved.push(canonical);
-    }
-    Ok(resolved)
 }
 
 /// Read the `pairing_allowed_hosts` allowlist, rejecting non-strings and blank entries.
@@ -735,153 +562,6 @@ fn parse_acp_agents(path: &Path, table: &Table) -> Result<Vec<AcpAgentConfig>, C
         });
     }
     Ok(parsed)
-}
-
-/// Read the `[isolation]` section, rejecting a wrong-typed value and an unknown document string.
-///
-/// An absent section keeps every default; unknown keys inside the section are ignored so a newer
-/// config file stays readable.
-fn parse_isolation(path: &Path, table: &Table) -> Result<IsolationConfig, CoreError> {
-    let Some(value) = table.get("isolation") else {
-        return Ok(IsolationConfig::default());
-    };
-    let isolation = value
-        .as_table()
-        .ok_or_else(|| invalid(path, "key `isolation` must be a table"))?;
-    let defaults = IsolationConfig::default();
-    let mut config = defaults.clone();
-    config.enabled = isolation_bool(path, isolation, "enabled")?.unwrap_or(defaults.enabled);
-    config.fail_closed =
-        isolation_bool(path, isolation, "fail_closed")?.unwrap_or(defaults.fail_closed);
-    if let Some(paths) = isolation_path_list(path, isolation, "extra_readonly_toolchains")? {
-        config.extra_readonly_toolchains = paths;
-    }
-    if let Some(paths) = isolation_path_list(path, isolation, "extra_hard_deny_paths")? {
-        config.extra_hard_deny_paths = paths;
-    }
-    if let Some(value) = isolation.get("explicit_path_behavior") {
-        let raw = value.as_str().ok_or_else(|| {
-            invalid(
-                path,
-                "key `isolation.explicit_path_behavior` must be a string",
-            )
-        })?;
-        config.explicit_path_behavior = match raw {
-            "composer_pill" => ExplicitPathBehavior::ComposerPill,
-            "always_modal" => ExplicitPathBehavior::AlwaysModal,
-            _ => {
-                return Err(invalid(
-                    path,
-                    "key `isolation.explicit_path_behavior` must be `composer_pill` or \
-                     `always_modal`",
-                ));
-            }
-        };
-    }
-    config.quick_presets = parse_quick_presets(path, isolation)?;
-    config.access_scope_defaults_locked =
-        isolation_bool(path, isolation, "access_scope_defaults_locked")?
-            .unwrap_or(defaults.access_scope_defaults_locked);
-    Ok(config)
-}
-
-/// Read one optional boolean key of the `[isolation]` section.
-fn isolation_bool(path: &Path, table: &Table, key: &str) -> Result<Option<bool>, CoreError> {
-    match table.get(key) {
-        None => Ok(None),
-        Some(value) => value
-            .as_bool()
-            .map(Some)
-            .ok_or_else(|| invalid(path, &format!("key `isolation.{key}` must be a boolean"))),
-    }
-}
-
-/// Read one `[isolation]` array of absolute paths, keeping the configured order.
-fn isolation_path_list(
-    path: &Path,
-    table: &Table,
-    key: &str,
-) -> Result<Option<Vec<PathBuf>>, CoreError> {
-    let Some(value) = table.get(key) else {
-        return Ok(None);
-    };
-    let name = format!("isolation.{key}");
-    let items = value
-        .as_array()
-        .ok_or_else(|| invalid(path, &format!("key `{name}` must be an array of strings")))?;
-    let mut parsed = Vec::with_capacity(items.len());
-    for item in items {
-        parsed.push(absolute_directory(path, &name, item)?);
-    }
-    Ok(Some(parsed))
-}
-
-/// Read the `[isolation] quick_presets` array, rejecting an entry without `label` or `path`.
-///
-/// Unknown entry keys are ignored; a missing `id` is derived from the label.
-fn parse_quick_presets(path: &Path, table: &Table) -> Result<Vec<IsolationQuickPreset>, CoreError> {
-    let Some(value) = table.get("quick_presets") else {
-        return Ok(Vec::new());
-    };
-    let presets = value.as_array().ok_or_else(|| {
-        invalid(
-            path,
-            "key `isolation.quick_presets` must be an array of tables",
-        )
-    })?;
-    let mut parsed = Vec::with_capacity(presets.len());
-    for preset in presets {
-        let preset = preset.as_table().ok_or_else(|| {
-            invalid(
-                path,
-                "key `isolation.quick_presets` must contain only tables",
-            )
-        })?;
-        let label = required_string(path, preset, "isolation.quick_presets", "label")?;
-        let preset_id = match preset.get("id") {
-            Some(value) => value
-                .as_str()
-                .ok_or_else(|| {
-                    invalid(
-                        path,
-                        "each `isolation.quick_presets` entry needs a string `id`",
-                    )
-                })?
-                .to_string(),
-            None => preset_id_from_label(&label),
-        };
-        let preset_path = preset
-            .get("path")
-            .ok_or_else(|| {
-                invalid(
-                    path,
-                    "each `isolation.quick_presets` entry needs a string `path`",
-                )
-            })
-            .and_then(|value| absolute_directory(path, "isolation.quick_presets.path", value))?;
-        parsed.push(IsolationQuickPreset {
-            preset_id,
-            label,
-            path: preset_path,
-        });
-    }
-    Ok(parsed)
-}
-
-/// Derive a stable preset identifier from its label: lowercase alphanumerics, other runs a dash.
-fn preset_id_from_label(label: &str) -> String {
-    let mut id = String::with_capacity(label.len());
-    for character in label.chars() {
-        if character.is_alphanumeric() {
-            id.extend(character.to_lowercase());
-        } else if !id.is_empty() && !id.ends_with('-') {
-            id.push('-');
-        }
-    }
-    while id.ends_with('-') {
-        id.pop();
-    }
-    id
 }
 
 /// Read a required non-empty string field of one list entry.

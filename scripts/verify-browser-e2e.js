@@ -1,9 +1,9 @@
 #!/usr/bin/env node
 // Compatibility entry point for the historical browser E2E command.
 //
-// The fixed suite runner owns argument parsing, the isolated sandbox, provider
-// shims and the `braid-e2e-report.v1` report; this file only forwards argv so
-// existing `pnpm test:e2e -- ...` invocations keep working.
+// The fixed suite runner owns argument parsing, the isolated temp workspace,
+// provider shims and the `braid-e2e-report.v1` report; this file only forwards
+// argv so existing `pnpm test:e2e -- ...` invocations keep working.
 
 import { spawnSync } from "node:child_process";
 import path from "node:path";

@@ -29,7 +29,6 @@ pub use session_processes::SESSION_PROCESS_TAG_ENV;
 pub use supervisor::{ActiveRunSupervisor, ReconcileReport};
 pub use worker::{EffectHandler, Heartbeat, OutboxWorker};
 
-use std::fmt;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
@@ -42,9 +41,9 @@ use braid_protocol::http::TextGenerationSource;
 use crate::ports::{
     CheckpointDeletion, CheckpointRequest, CheckpointRestoreOutcome, CheckpointRestoreRequest,
     ForgeReadPort, GitWorkspacePort, NormalizedAgentEvent, PortError, PullRequestPort,
-    QuickActionRunnerPort, QuickActionSpawnRequest, SecretStore, WorkspaceWatcherPort,
-    WorktreeCheckout, WorktreeFinishOutcome, WorktreeFinishRequest, WorktreeMergeOutcome,
-    WorktreeMergeRequest, WorktreeReopenOutcome, WorktreeReopenRequest, WorktreeRequest,
+    QuickActionRunnerPort, QuickActionSpawnRequest, WorkspaceWatcherPort, WorktreeCheckout,
+    WorktreeFinishOutcome, WorktreeFinishRequest, WorktreeMergeOutcome, WorktreeMergeRequest,
+    WorktreeReopenOutcome, WorktreeReopenRequest, WorktreeRequest,
 };
 
 /// Externally owned capabilities the runtime invokes on behalf of a command.
@@ -281,16 +280,6 @@ pub(crate) fn parse_turn_status(raw: &str) -> TurnStatus {
     }
 }
 
-/// Cloneable secret-backend reference carried into runtime configuration.
-#[derive(Clone)]
-pub struct SecretStoreRef(pub Arc<dyn SecretStore>);
-
-impl fmt::Debug for SecretStoreRef {
-    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-        formatter.write_str("SecretStoreRef(<secret store>)")
-    }
-}
-
 /// Tunables shared by every runtime component.
 #[derive(Clone, Debug)]
 pub struct RuntimeConfig {
@@ -333,10 +322,6 @@ pub struct RuntimeConfig {
     pub hooks: Vec<hooks::HookSpec>,
     /// Upper bound on one fast-model short-text generation call.
     pub lightweight_generation_timeout: Duration,
-    /// Per-host workspace isolation posture from the `[isolation]` config section.
-    pub isolation: crate::config::IsolationConfig,
-    /// Secret backend used to wrap managed SSH agent keys; `None` disables the built-in agent.
-    pub secret_store: Option<SecretStoreRef>,
 }
 
 impl Default for RuntimeConfig {
@@ -369,8 +354,6 @@ impl Default for RuntimeConfig {
             // Short generated text must never hold a command or effect open indefinitely, so the
             // default budget falls back to local text after fifteen seconds.
             lightweight_generation_timeout: Duration::from_secs(15),
-            isolation: crate::config::IsolationConfig::default(),
-            secret_store: None,
         }
     }
 }

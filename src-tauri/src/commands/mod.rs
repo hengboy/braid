@@ -7,8 +7,6 @@
 use std::path::{Component, Path, PathBuf};
 use std::process::Command;
 
-use braid_core::HostConfig;
-use braid_core::storage::default_data_dir;
 use serde::Serialize;
 use tauri::{AppHandle, Emitter, Manager, State, WebviewWindow};
 
@@ -205,42 +203,20 @@ pub async fn save_text_file(
 
 /// Open `path` in an external editor, or in the platform default handler when none is named.
 ///
-/// The launch is confined to the project roots and data directory this host was started with, with
-/// the configured worktrees directory let through because it holds this host's own checkouts, and
-/// the chosen editor must be one of the supported ones, so the webview can never turn this command
-/// into arbitrary process execution.
+/// The chosen editor must be one of the supported ones and the path must pass the injection
+/// guards, so the webview can never turn this command into arbitrary process execution.
 #[tauri::command]
-pub fn open_in_external_editor(
-    handle: State<'_, LocalHostHandle>,
-    path: String,
-    editor: Option<String>,
-) -> Result<(), String> {
-    let (allowed_project_roots, data_dir, worktrees_directory) = handle.editor_sandbox();
-    launch_editor(
-        &path,
-        editor.as_deref(),
-        &allowed_project_roots,
-        &data_dir,
-        &worktrees_directory,
-    )
+pub fn open_in_external_editor(path: String, editor: Option<String>) -> Result<(), String> {
+    launch_editor(&path, editor.as_deref())
 }
 
 /// Reveal `path` in the platform file manager.
 ///
-/// The same sandbox and validation as an editor launch apply, and the handler is spawned directly
-/// without a shell, so the webview can never turn this command into arbitrary process execution.
+/// The same validation as an editor launch applies, and the handler is spawned directly without a
+/// shell, so the webview can never turn this command into arbitrary process execution.
 #[tauri::command]
-pub fn reveal_in_file_manager(
-    handle: State<'_, LocalHostHandle>,
-    path: String,
-) -> Result<(), String> {
-    let (allowed_project_roots, data_dir, worktrees_directory) = handle.editor_sandbox();
-    launch_reveal(
-        &path,
-        &allowed_project_roots,
-        &data_dir,
-        &worktrees_directory,
-    )
+pub fn reveal_in_file_manager(path: String) -> Result<(), String> {
+    launch_reveal(&path)
 }
 
 /// Apply a window control action from the custom title bar or recovery shortcuts.
@@ -445,19 +421,12 @@ fn resolve_editor(editor: Option<&str>) -> Result<Option<ApprovedEditor>, String
         .ok_or_else(|| format!("unsupported editor `{name}`"))
 }
 
-/// Canonicalize `path` after proving it is a plain, existing target inside the sandbox.
+/// Canonicalize `path` after proving it is a plain, existing filesystem target.
 ///
 /// The path must be a real filesystem path rather than a URL or a flag, must not carry control
-/// characters, and must resolve inside one of `allowed_project_roots` while staying out of
-/// `data_dir`, which holds the host's own database, logs and credentials. The configured
-/// `worktrees_directory` is the one data-dir exception: it holds this host's own checkouts, which
-/// the workbench already browses, so opening or revealing a repository file there must work.
-fn canonical_editor_target(
-    path: &str,
-    allowed_project_roots: &[PathBuf],
-    data_dir: &Path,
-    worktrees_directory: &Path,
-) -> Result<PathBuf, String> {
+/// characters, and must be absolute without `..`; canonicalization resolves symlinks and proves
+/// the target exists.
+fn canonical_editor_target(path: &str) -> Result<PathBuf, String> {
     if path.is_empty() {
         return Err("path must not be empty".to_owned());
     }
@@ -482,36 +451,8 @@ fn canonical_editor_target(
     {
         return Err("path must be an absolute path without `..`".to_owned());
     }
-    let canonical = std::fs::canonicalize(requested)
-        .map_err(|error| format!("path `{path}` does not resolve: {error}"))?;
-
-    // The data directory wins over every allowed root: it can legitimately sit inside one. A
-    // checkout under the configured worktrees directory is the single exception, because those
-    // files are ordinary repository files the workbench already reads; the canonical worktrees
-    // directory is compared with `starts_with` so the worktree root is included too. A worktrees
-    // directory that does not resolve, or that encloses the data directory itself, grants no
-    // exception, and every sibling entry under the data directory stays refused.
-    if let Ok(data_dir) = std::fs::canonicalize(data_dir)
-        && canonical.starts_with(&data_dir)
-    {
-        // A worktrees root that encloses the data directory would turn the exception into a
-        // blanket pass for the database, logs and credentials, so it grants nothing.
-        let inside_worktrees = std::fs::canonicalize(worktrees_directory).is_ok_and(|worktrees| {
-            !data_dir.starts_with(&worktrees) && canonical.starts_with(&worktrees)
-        });
-        if !inside_worktrees {
-            return Err("path must not point inside the host data directory".to_owned());
-        }
-    }
-    let inside_root = allowed_project_roots
-        .iter()
-        .filter_map(|root| std::fs::canonicalize(root).ok())
-        .filter(|root| root.is_dir())
-        .any(|root| canonical.starts_with(&root));
-    if !inside_root {
-        return Err("path is outside the allowed project roots".to_owned());
-    }
-    Ok(canonical)
+    std::fs::canonicalize(requested)
+        .map_err(|error| format!("path `{path}` does not resolve: {error}"))
 }
 
 /// Whether `path` starts with a URL scheme such as `file:` or `https:`.
@@ -537,18 +478,10 @@ fn has_url_scheme(path: &str) -> bool {
 /// Every branch passes the canonical path as its own argument: Windows uses `explorer.exe` or an
 /// allowlisted editor binary, macOS uses `open` with an optional `-a <MappedApp>`, and Linux uses
 /// `xdg-open` or the allowlisted editor binary. `--` terminates option parsing so a path can never
-/// be read as a flag. The path is validated like any other editor target, including the worktrees
-/// exception that keeps this host's own checkouts openable.
-pub fn editor_launch_spec(
-    path: &str,
-    editor: Option<&str>,
-    allowed_project_roots: &[PathBuf],
-    data_dir: &Path,
-    worktrees_directory: &Path,
-) -> Result<EditorLaunchSpec, String> {
+/// be read as a flag.
+pub fn editor_launch_spec(path: &str, editor: Option<&str>) -> Result<EditorLaunchSpec, String> {
     let editor = resolve_editor(editor)?;
-    let canonical =
-        canonical_editor_target(path, allowed_project_roots, data_dir, worktrees_directory)?;
+    let canonical = canonical_editor_target(path)?;
     let target = canonical.to_string_lossy().into_owned();
 
     #[cfg(target_os = "macos")]
@@ -589,20 +522,8 @@ pub fn editor_launch_spec(
 ///
 /// The spawned child is reaped on a detached thread so a long-lived shell never accumulates
 /// zombies while the editor keeps running.
-pub fn launch_editor(
-    path: &str,
-    editor: Option<&str>,
-    allowed_project_roots: &[PathBuf],
-    data_dir: &Path,
-    worktrees_directory: &Path,
-) -> Result<(), String> {
-    let spec = editor_launch_spec(
-        path,
-        editor,
-        allowed_project_roots,
-        data_dir,
-        worktrees_directory,
-    )?;
+pub fn launch_editor(path: &str, editor: Option<&str>) -> Result<(), String> {
+    let spec = editor_launch_spec(path, editor)?;
     let mut child = Command::new(&spec.program)
         .args(&spec.args)
         .spawn()
@@ -616,17 +537,10 @@ pub fn launch_editor(
 /// Build the shell-free command that reveals `path` in the platform file manager.
 ///
 /// The path is validated exactly like an editor target: a canonical, existing absolute path with no
-/// control characters, no leading `-`, no URL scheme, inside one of `allowed_project_roots` and
-/// outside `data_dir`, except inside the configured `worktrees_directory`. The single argument is
-/// the validated path, so the handler never runs through a shell and never receives an option.
-pub fn reveal_in_file_manager_spec(
-    path: &str,
-    allowed_project_roots: &[PathBuf],
-    data_dir: &Path,
-    worktrees_directory: &Path,
-) -> Result<(String, Vec<String>), String> {
-    let canonical =
-        canonical_editor_target(path, allowed_project_roots, data_dir, worktrees_directory)?;
+/// control characters, no leading `-`, no URL scheme and no `..`. The single argument is the
+/// validated path, so the handler never runs through a shell and never receives an option.
+pub fn reveal_in_file_manager_spec(path: &str) -> Result<(String, Vec<String>), String> {
+    let canonical = canonical_editor_target(path)?;
     let target = canonical.to_string_lossy().into_owned();
 
     #[cfg(target_os = "macos")]
@@ -642,14 +556,8 @@ pub fn reveal_in_file_manager_spec(
 }
 
 /// Build the reveal command for `path` and spawn it without waiting for the handler to exit.
-pub fn launch_reveal(
-    path: &str,
-    allowed_project_roots: &[PathBuf],
-    data_dir: &Path,
-    worktrees_directory: &Path,
-) -> Result<(), String> {
-    let (program, args) =
-        reveal_in_file_manager_spec(path, allowed_project_roots, data_dir, worktrees_directory)?;
+pub fn launch_reveal(path: &str) -> Result<(), String> {
+    let (program, args) = reveal_in_file_manager_spec(path)?;
     let mut child = Command::new(&program)
         .args(&args)
         .spawn()
@@ -660,21 +568,9 @@ pub fn launch_reveal(
     Ok(())
 }
 
-/// Validate and launch an external editor under this shell's configured sandbox.
-///
-/// The shell is configured by the `config.toml` in its data directory, so this is the same
-/// allowlist the Tauri command applies to a request.
+/// Validate and launch an external editor with the same guards the Tauri command applies.
 pub fn open_in_editor(path: &str, editor: Option<&str>) -> Result<(), String> {
-    let data_dir = default_data_dir();
-    let config = HostConfig::load_from(&HostConfig::path_in(&data_dir))
-        .map_err(|error| format!("load the host configuration: {error}"))?;
-    launch_editor(
-        path,
-        editor,
-        &config.allowed_project_roots,
-        &data_dir,
-        &config.worktrees_directory,
-    )
+    launch_editor(path, editor)
 }
 
 #[cfg(test)]

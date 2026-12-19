@@ -229,7 +229,7 @@ export class HttpClient {
     );
   }
 
-  /** Lists one sandboxed directory; an absent path lists the virtual roots. */
+  /** Lists one directory; an absent path lists the host roots. */
   listFs(path?: string): Promise<FsListResponse> {
     return this.send<FsListResponse>(
       "GET",

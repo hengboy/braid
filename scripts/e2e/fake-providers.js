@@ -101,9 +101,8 @@ export function createFakeProviders({
   logDir,
   live = false,
 }) {
-  // Everything a sandboxed provider child reads (state and fixtures) lives
-  // under the shim directory, which the host grants read-only as the
-  // program's directory.
+  // Everything a provider shim reads (state and fixtures) lives under the shim
+  // directory so the shim references stay self-contained.
   const providersDir = path.join(binDir, "fake-providers");
   mkdirSync(providersDir, { recursive: true });
   const stateFile = path.join(providersDir, "provider-state.json");
@@ -183,8 +182,8 @@ export function createFakeProviders({
 
   // Extensionless shims are CommonJS, so they require builtins instead of
   // using ESM imports. The shebang names the concrete Node executable so the
-  // sandbox policy grants that runtime directly, without a PATH lookup through
-  // a symlinked version-manager directory inside the deny-default profile.
+  // shim runs that runtime directly without a PATH lookup through a symlinked
+  // version-manager directory.
   const nodeShebang = `#!${process.execPath}`;
   writeExecutable(
     path.join(binDir, "codex"),

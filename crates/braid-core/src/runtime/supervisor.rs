@@ -23,7 +23,6 @@ use tokio::sync::{Mutex as AsyncMutex, Semaphore, mpsc, oneshot, watch};
 use tokio::task::{JoinHandle, JoinSet};
 
 use crate::blob_store::BlobStore;
-use crate::config::IsolationConfig;
 use crate::error::CoreError;
 use crate::ports::{
     AdapterError, NormalizedAgentEvent, ProviderAdapter, ProviderRegistry, SteerAck, SteerInput,
@@ -294,10 +293,6 @@ pub struct ActiveRunSupervisor {
     shutting_down: AtomicBool,
     /// Optional capacity limit for exclusive provider subprocesses; shared-server adapters skip it.
     process_slots: Mutex<Option<Arc<Semaphore>>>,
-    /// Per-host isolation posture compiled into every dispatched turn's policy.
-    isolation: IsolationConfig,
-    /// Built-in SSH agent hub shared with the serial actor and server surfaces.
-    ssh_agent: std::sync::Mutex<Option<Arc<crate::ssh_agent::SshAgentHub>>>,
 }
 
 impl ActiveRunSupervisor {
@@ -311,7 +306,6 @@ impl ActiveRunSupervisor {
         router: Arc<ApprovalRouter>,
         sink: Arc<dyn RuntimeSink>,
         limits: HotBufferLimits,
-        isolation: IsolationConfig,
     ) -> Arc<Self> {
         Arc::new(Self {
             storage,
@@ -321,7 +315,6 @@ impl ActiveRunSupervisor {
             router,
             sink,
             limits,
-            isolation,
             state: Arc::new(Mutex::new(SupervisorState {
                 slots: HashMap::new(),
                 shutdown: false,
@@ -329,13 +322,7 @@ impl ActiveRunSupervisor {
             next_generation: AtomicU64::new(1),
             shutting_down: AtomicBool::new(false),
             process_slots: Mutex::new(None),
-            ssh_agent: Mutex::new(None),
         })
-    }
-
-    /// Attach the built-in SSH agent hub so dispatched sessions receive internal sockets.
-    pub fn set_ssh_agent(&self, hub: Arc<crate::ssh_agent::SshAgentHub>) {
-        *lock(&self.ssh_agent) = Some(hub);
     }
 
     /// Bound how many exclusive provider subprocesses may run at once; `0` means unlimited.
@@ -347,11 +334,6 @@ impl ActiveRunSupervisor {
     /// Storage this supervisor persists through.
     pub fn storage(&self) -> &Storage {
         &self.storage
-    }
-
-    /// Built-in SSH agent hub, when this host configured a secret store.
-    pub fn ssh_agent(&self) -> Option<Arc<crate::ssh_agent::SshAgentHub>> {
-        lock(&self.ssh_agent).clone()
     }
 
     /// Allocate a unique generation identifying one dispatch attempt of a turn.
@@ -624,7 +606,7 @@ impl ActiveRunSupervisor {
             });
         }
 
-        let mut resolved_attachments = match self
+        let resolved_attachments = match self
             .storage
             .resolve_attachments(&thread.thread_id, &dispatch_turn.user_message.attachments)
             .await
@@ -637,92 +619,6 @@ impl ActiveRunSupervisor {
                 return;
             }
         };
-
-        // Compile this turn's isolation policy from the persisted session scope. The policy is
-        // the single authority for both the OS sandbox body and the decision helpers.
-        let runtime_root = self
-            .storage
-            .data_dir()
-            .join(crate::isolation::SESSION_RUNTIME_DIR);
-        let scope = match self.storage.session_access_scope(&thread_id).await {
-            Ok(scope) => scope,
-            Err(error) => {
-                self.report_failure(&turn_id, "isolation_state_unavailable", error.to_string())
-                    .await;
-                self.remove_starting_if(&turn_id, generation);
-                return;
-            }
-        };
-        let ssh_agent_enabled = match self.ssh_agent() {
-            Some(_hub) => crate::ssh_agent::is_enabled(&self.storage)
-                .await
-                .unwrap_or(false),
-            None => false,
-        };
-        let ssh_agent_socket = match (ssh_agent_enabled, self.ssh_agent()) {
-            (true, Some(hub))
-                if (scope.ssh_agent_access
-                    || scope.capabilities.iter().any(|capability| {
-                        matches!(
-                            capability,
-                            braid_protocol::domain::SessionCapability::Signing
-                                | braid_protocol::domain::SessionCapability::SshAgent
-                        )
-                    })) =>
-            {
-                Some(hub.socket_path(&thread_id))
-            }
-            _ => None,
-        };
-        let policy = crate::isolation::build_session_policy_with_ssh_socket(
-            &self.isolation,
-            &thread_id,
-            &cwd,
-            &runtime_root,
-            &turn.provider,
-            &scope,
-            ssh_agent_socket,
-        );
-        if policy.ssh_agent_socket().is_some()
-            && let Some(hub) = self.ssh_agent()
-            && let Err(error) = hub.ensure_session_socket(&thread_id).await
-        {
-            tracing::warn!(%error, thread_id = %thread_id, "could not bind the session ssh agent socket");
-        }
-        if self.isolation.enabled && self.isolation.fail_closed && !policy.is_unrestricted() {
-            let capability = braid_sandbox::probe_sandbox();
-            if !matches!(
-                capability.status,
-                braid_sandbox::SandboxCapabilityStatus::Active(_)
-            ) {
-                let detail = match capability.status {
-                    braid_sandbox::SandboxCapabilityStatus::Degraded(reason) => reason,
-                    braid_sandbox::SandboxCapabilityStatus::Disabled => {
-                        "the OS sandbox is disabled".to_owned()
-                    }
-                    braid_sandbox::SandboxCapabilityStatus::Active(_) => String::new(),
-                };
-                self.report_failure(
-                    &turn_id,
-                    "sandbox_unavailable",
-                    format!("fail_closed requires an active OS sandbox: {detail}"),
-                )
-                .await;
-                self.remove_starting_if(&turn_id, generation);
-                return;
-            }
-        }
-        let session_runtime = policy.session_runtime_dir().to_path_buf();
-        let session_tmp = session_runtime.join("tmp");
-        let _ = std::fs::create_dir_all(&session_tmp);
-        if let Err(error) =
-            crate::isolation::project_attachments(&mut resolved_attachments, &session_runtime)
-        {
-            self.report_failure(&turn_id, "attachment_unavailable", error.to_string())
-                .await;
-            self.remove_starting_if(&turn_id, generation);
-            return;
-        }
 
         // Every turn carries the instruction; each adapter decides whether its native channel needs
         // it on a fresh session (persisted channels) or on every turn (per-process system prompts).
@@ -742,19 +638,12 @@ impl ActiveRunSupervisor {
             permission_mode: thread.permission_mode,
             interaction_mode: thread.interaction_mode,
             cwd,
-            env: vec![
-                (
-                    "TMPDIR".to_owned(),
-                    session_tmp.to_string_lossy().into_owned(),
-                ),
-                (
-                    crate::runtime::session_processes::SESSION_PROCESS_TAG_ENV.to_owned(),
-                    thread_id.clone(),
-                ),
-            ],
+            env: vec![(
+                crate::runtime::session_processes::SESSION_PROCESS_TAG_ENV.to_owned(),
+                thread_id.clone(),
+            )],
             resolved_attachments,
             session_instructions,
-            isolation: Some(Arc::new(policy)),
         };
         let (events, mut received) = mpsc::channel(EVENT_CHANNEL_DEPTH);
         // Poll the provider start first when both it and a preexisting cancel are ready, so a fast
@@ -1534,7 +1423,6 @@ impl ActiveRunSupervisor {
                 answer: None,
                 answers: None,
                 answers_grouped: None,
-                path_grant_decision: None,
             };
             sqlx::query(
                 "UPDATE proj_approvals SET status = 'cancelled', decision_json = ?, resolved_at = ? \

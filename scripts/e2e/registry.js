@@ -14,7 +14,6 @@ import s10 from "./suites/s10-thread-lifecycle-search-archive.js";
 import s11 from "./suites/s11-palette-shortcuts-settings.js";
 import s12 from "./suites/s12-tools-usage-forge.js";
 import s13 from "./suites/s13-mobile-and-multi-host.js";
-import s14 from "./suites/s14-workspace-isolation.js";
 
 export const suites = [
   s01,
@@ -30,7 +29,6 @@ export const suites = [
   s11,
   s12,
   s13,
-  s14,
 ];
 
 /** Returns the suites named by `ids`, preserving registry order. */

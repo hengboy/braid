@@ -905,7 +905,6 @@ async fn b1_project_delete_rejects_hidden_active_running_pty_and_unknown_without
                 reasoning_effort: None,
                 permission_mode: None,
                 interaction_mode: None,
-                confirmed_path_grants: Vec::new(),
             }),
         )
         .await;
@@ -983,7 +982,6 @@ async fn b1_provider_receives_resolved_attachments_on_start_and_promoted_steer()
                 reasoning_effort: None,
                 permission_mode: None,
                 interaction_mode: None,
-                confirmed_path_grants: Vec::new(),
             }),
         )
         .await;
@@ -1736,7 +1734,6 @@ async fn b1_non_active_workspace_guardrails_keep_read_and_conversation_paths() {
                 reasoning_effort: None,
                 permission_mode: None,
                 interaction_mode: None,
-                confirmed_path_grants: Vec::new(),
             }),
         )
         .await,

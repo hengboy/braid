@@ -152,12 +152,6 @@ pub enum NormalizedAgentEvent {
     TurnCompleted { usage: Option<TurnUsage> },
     /// The turn stopped because of a provider or protocol error.
     TurnFailed { error_code: String, message: String },
-    /// The OS sandbox refused a provider file operation at the kernel boundary.
-    SandboxViolation {
-        path: String,
-        operation: String,
-        detail: String,
-    },
     /// Forward-compatibility fallback for event types introduced by a newer adapter.
     #[serde(other)]
     Unknown,
@@ -205,29 +199,12 @@ pub struct TurnContext {
     /// Each adapter decides delivery through its native channel: per-process system prompts apply it
     /// every turn, while conversation-persisted channels apply it only on a fresh provider session.
     pub session_instructions: Option<String>,
-    /// Compiled OS sandbox policy for this turn; `None` only for callers without a session scope.
-    pub isolation: Option<std::sync::Arc<braid_sandbox::SessionIsolationPolicy>>,
 }
 
 impl TurnContext {
-    /// Prompt text handed to the provider: the sandbox-awareness block, when isolation is active,
-    /// followed by the user's message. The persisted message itself stays untouched.
+    /// Prompt text handed to the provider.
     pub fn provider_user_text(&self) -> String {
-        match self
-            .isolation
-            .as_ref()
-            .filter(|policy| !policy.is_unrestricted())
-        {
-            Some(policy) => {
-                let scope = policy.workspace_access_scope_prompt();
-                if scope.is_empty() {
-                    self.user_message.text.clone()
-                } else {
-                    format!("{scope}\n\n{}", self.user_message.text)
-                }
-            }
-            None => self.user_message.text.clone(),
-        }
+        self.user_message.text.clone()
     }
 }
 

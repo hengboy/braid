@@ -1,5 +1,5 @@
-//! Behavior coverage for the server's federation registry, sandboxed directory browsing and
-//! redacted diagnostics export. Traceability: REQ-001/AC-001, REQ-003/AC-007, REQ-009/AC-018.
+//! Behavior coverage for the server's federation registry, directory browsing and redacted
+//! diagnostics export. Traceability: REQ-001/AC-001, REQ-003/AC-007, REQ-009/AC-018.
 
 use std::collections::HashMap;
 use std::future::Future;
@@ -136,12 +136,7 @@ struct Rig {
     thread_id: String,
 }
 
-fn assemble_state(
-    rig: &Rig,
-    host_kind: HostKind,
-    roots: Vec<PathBuf>,
-    data_dir: PathBuf,
-) -> Arc<ServerState> {
+fn assemble_state(rig: &Rig, host_kind: HostKind, data_dir: PathBuf) -> Arc<ServerState> {
     ServerState::with_collaborators(
         rig.storage.clone(),
         rig.tokens.clone(),
@@ -156,7 +151,6 @@ fn assemble_state(
         },
         ServerCollaborators {
             host_registry: Some(rig.registry.clone()),
-            allowed_project_roots: roots,
             data_dir,
             supports_sdk_bridge: true,
             ..Default::default()
@@ -189,7 +183,7 @@ async fn create_thread(runtime: &RuntimeHandle, project_id: &str) -> String {
         .to_owned()
 }
 
-async fn new_rig(host_kind: HostKind, roots: Vec<PathBuf>, data_dir: Option<PathBuf>) -> Rig {
+async fn new_rig(host_kind: HostKind, data_dir: Option<PathBuf>) -> Rig {
     let dir = TempDir::new().expect("temp dir");
     let data_dir = data_dir.unwrap_or_else(|| dir.path().to_path_buf());
     let storage = Storage::open(StorageConfig {
@@ -236,7 +230,6 @@ async fn new_rig(host_kind: HostKind, roots: Vec<PathBuf>, data_dir: Option<Path
         ServerCollaborators {
             host_registry: Some(registry.clone()),
             pairing_redemption_timeout: Duration::from_millis(100),
-            allowed_project_roots: roots,
             data_dir: data_dir.clone(),
             supports_sdk_bridge: true,
             ..Default::default()
@@ -306,7 +299,6 @@ async fn new_no_project_rig() -> Rig {
         },
         ServerCollaborators {
             host_registry: Some(registry.clone()),
-            allowed_project_roots: vec![data_dir.clone()],
             data_dir: data_dir.clone(),
             supports_sdk_bridge: true,
             ..Default::default()
@@ -408,7 +400,6 @@ async fn submit_message(runtime: &RuntimeHandle, thread_id: &str, text: &str) {
                 reasoning_effort: None,
                 permission_mode: None,
                 interaction_mode: None,
-                confirmed_path_grants: Vec::new(),
             }),
         })
         .await
@@ -445,7 +436,7 @@ async fn host_events(
 // echoes them, and publishes exactly one fresh host-list envelope per mutation.
 #[tokio::test]
 async fn host_registry_crud_keeps_secrets_private_and_broadcasts_host_list() {
-    let r = new_rig(HostKind::LocalEmbedded, Vec::new(), None).await;
+    let r = new_rig(HostKind::LocalEmbedded, None).await;
     let router = build_router(r.state.clone());
     let mut rx = r.state.runtime.bus().subscribe_raw();
     let token = "a".repeat(64);
@@ -567,7 +558,7 @@ async fn host_registry_crud_keeps_secrets_private_and_broadcasts_host_list() {
 // the same storage and secret store.
 #[tokio::test]
 async fn host_credentials_respect_state_and_survive_restart() {
-    let r = new_rig(HostKind::LocalEmbedded, Vec::new(), None).await;
+    let r = new_rig(HostKind::LocalEmbedded, None).await;
     let router = build_router(r.state.clone());
     let first_token = "b".repeat(64);
     let second_token = "c".repeat(64);
@@ -679,7 +670,7 @@ async fn host_credentials_respect_state_and_survive_restart() {
         serde_json::from_value(body_json(second).await).expect("second host");
     let second_path = format!("/api/hosts/{}/credentials", second.host_id);
 
-    let restarted = assemble_state(&r, HostKind::LocalEmbedded, Vec::new(), r.data_dir.clone());
+    let restarted = assemble_state(&r, HostKind::LocalEmbedded, r.data_dir.clone());
     let restarted_router = build_router(restarted);
     let after_restart = http(
         restarted_router,
@@ -696,8 +687,8 @@ async fn host_credentials_respect_state_and_survive_restart() {
 // registration without either credential is rejected without creating a row.
 #[tokio::test]
 async fn pairing_code_registration_redeems_a_remote_device_token() {
-    let local = new_rig(HostKind::LocalEmbedded, Vec::new(), None).await;
-    let remote = new_rig(HostKind::RemoteHeadless, Vec::new(), None).await;
+    let local = new_rig(HostKind::LocalEmbedded, None).await;
+    let remote = new_rig(HostKind::RemoteHeadless, None).await;
     let handle: ServerHandle = serve(remote.state.clone()).await.expect("serve remote");
     let base_url = format!("http://{}", handle.addr());
     let code = remote.pairing.mint(now_ms()).expect("pairing code");
@@ -782,7 +773,7 @@ async fn pairing_code_registration_redeems_a_remote_device_token() {
 // AC-001: a remote-headless host refuses every registry route with `forbidden` and no mutation.
 #[tokio::test]
 async fn remote_headless_registry_routes_are_forbidden_without_mutation() {
-    let r = new_rig(HostKind::RemoteHeadless, Vec::new(), None).await;
+    let r = new_rig(HostKind::RemoteHeadless, None).await;
     r.registry
         .create(NewRemoteHost {
             display_name: "Seeded".to_owned(),
@@ -842,22 +833,17 @@ async fn remote_headless_registry_routes_are_forbidden_without_mutation() {
     assert_eq!(r.secrets.snapshot(), secrets_before);
 }
 
-// AC-007: sandboxed listing enforces auth, canonical containment and vanished-root handling.
+// AC-007: directory listing enforces auth and path hygiene, lists any absolute directory, reports
+// the home directory as its root and answers not_found for a vanished path.
 #[tokio::test]
-async fn fs_list_enforces_auth_containment_and_vanished_roots() {
+async fn fs_list_enforces_auth_path_hygiene_and_vanished_paths() {
     let root = TempDir::new().expect("project root");
-    let outside = TempDir::new().expect("outside dir");
     std::fs::write(root.path().join("alpha.txt"), "alpha").expect("write file");
     std::fs::create_dir(root.path().join("sub")).expect("create subdir");
     std::fs::write(root.path().join("sub/nested.txt"), "nested").expect("write nested file");
     let root_path = std::fs::canonicalize(root.path()).expect("canonical root");
     let sub_path = std::fs::canonicalize(root.path().join("sub")).expect("canonical sub");
-    let r = new_rig(
-        HostKind::RemoteHeadless,
-        vec![root.path().to_path_buf()],
-        None,
-    )
-    .await;
+    let r = new_rig(HostKind::RemoteHeadless, None).await;
     let router = build_router(r.state.clone());
 
     assert_eq!(
@@ -867,6 +853,9 @@ async fn fs_list_enforces_auth_containment_and_vanished_roots() {
         StatusCode::UNAUTHORIZED
     );
 
+    let home = braid_core::storage::default_home_directory()
+        .and_then(|home| std::fs::canonicalize(home).ok())
+        .expect("a resolvable home directory");
     let listed = http(
         router.clone(),
         with_bearer(request("GET", "/api/fs/list"), MEMORY_TOKEN),
@@ -874,9 +863,30 @@ async fn fs_list_enforces_auth_containment_and_vanished_roots() {
     .await;
     assert_eq!(listed.status(), StatusCode::OK);
     let listed: FsListResponse = serde_json::from_value(body_json(listed).await).expect("fs list");
+    assert_eq!(listed.current_path, home.to_string_lossy());
+    assert_eq!(
+        listed.parent_path,
+        home.parent()
+            .map(|parent| parent.to_string_lossy().into_owned())
+    );
+    assert_eq!(listed.roots, vec![home.to_string_lossy().into_owned()]);
+
+    let root_query = format!("/api/fs/list?path={}", encode_path(&root_path));
+    let listed = http(
+        router.clone(),
+        with_bearer(request("GET", &root_query), MEMORY_TOKEN),
+    )
+    .await;
+    assert_eq!(listed.status(), StatusCode::OK);
+    let listed: FsListResponse = serde_json::from_value(body_json(listed).await).expect("fs list");
     assert_eq!(listed.current_path, root_path.to_string_lossy());
-    assert_eq!(listed.parent_path, None);
-    assert_eq!(listed.roots, vec![root_path.to_string_lossy()]);
+    assert_eq!(
+        listed.parent_path,
+        root_path
+            .parent()
+            .map(|parent| parent.to_string_lossy().into_owned())
+    );
+    assert_eq!(listed.roots, vec![home.to_string_lossy().into_owned()]);
     assert!(
         listed
             .entries
@@ -899,6 +909,10 @@ async fn fs_list_enforces_auth_containment_and_vanished_roots() {
     assert_eq!(sub.status(), StatusCode::OK);
     let sub: FsListResponse = serde_json::from_value(body_json(sub).await).expect("sub list");
     assert_eq!(sub.current_path, sub_path.to_string_lossy());
+    assert_eq!(
+        sub.parent_path,
+        Some(root_path.to_string_lossy().into_owned())
+    );
     assert!(sub.entries.iter().any(|entry| entry.name == "nested.txt"));
 
     let traversal = format!(
@@ -916,62 +930,65 @@ async fn fs_list_enforces_auth_containment_and_vanished_roots() {
     assert_eq!(refused.status(), StatusCode::FORBIDDEN);
     assert_eq!(body_json(refused).await["code"], json!("forbidden"));
 
-    #[cfg(unix)]
-    {
-        let link = root.path().join("escape");
-        std::os::unix::fs::symlink(outside.path(), &link).expect("escaping symlink");
-        let escape_query = format!("/api/fs/list?path={}", encode_path(&link));
-        let refused = http(
-            router.clone(),
-            with_bearer(request("GET", &escape_query), MEMORY_TOKEN),
-        )
-        .await;
-        assert_eq!(refused.status(), StatusCode::FORBIDDEN);
-        assert_eq!(body_json(refused).await["code"], json!("forbidden"));
-    }
+    let relative = "/api/fs/list?path=relative%2Fpath";
+    let refused = http(
+        router.clone(),
+        with_bearer(request("GET", relative), MEMORY_TOKEN),
+    )
+    .await;
+    assert_eq!(refused.status(), StatusCode::FORBIDDEN);
+    assert_eq!(body_json(refused).await["code"], json!("forbidden"));
 
-    std::fs::remove_dir_all(root.path()).expect("remove configured root");
+    std::fs::remove_dir_all(root.path()).expect("remove listed root");
     let gone = http(
         router,
-        with_bearer(request("GET", "/api/fs/list"), MEMORY_TOKEN),
+        with_bearer(request("GET", &root_query), MEMORY_TOKEN),
     )
     .await;
     assert_eq!(gone.status(), StatusCode::NOT_FOUND);
     assert_eq!(body_json(gone).await["code"], json!("not_found"));
 }
 
-// AC-007: with several roots the omitted-path view is a virtual root with one entry per root.
+// AC-007: parent navigation walks from a listed directory up to the filesystem root.
 #[tokio::test]
-async fn fs_list_omitted_path_with_multiple_roots_is_a_virtual_root() {
-    let first = TempDir::new().expect("first root");
-    let second = TempDir::new().expect("second root");
-    let first_path = std::fs::canonicalize(first.path()).expect("canonical first");
-    let second_path = std::fs::canonicalize(second.path()).expect("canonical second");
-    let r = new_rig(
-        HostKind::LocalEmbedded,
-        vec![first.path().to_path_buf(), second.path().to_path_buf()],
-        None,
-    )
-    .await;
+async fn fs_list_allows_parent_navigation_to_the_filesystem_root() {
+    let root = TempDir::new().expect("project root");
+    let child = root.path().join("child");
+    std::fs::create_dir_all(&child).expect("create child directory");
+    let root_path = std::fs::canonicalize(root.path()).expect("canonical root");
+    let child_path = std::fs::canonicalize(&child).expect("canonical child");
+    let r = new_rig(HostKind::LocalEmbedded, None).await;
     let router = build_router(r.state.clone());
+
+    let child_query = format!("/api/fs/list?path={}", encode_path(&child_path));
     let listed = http(
-        router,
-        with_bearer(request("GET", "/api/fs/list"), MEMORY_TOKEN),
+        router.clone(),
+        with_bearer(request("GET", &child_query), MEMORY_TOKEN),
     )
     .await;
     assert_eq!(listed.status(), StatusCode::OK);
-    let listed: FsListResponse = serde_json::from_value(body_json(listed).await).expect("fs list");
-    assert_eq!(listed.current_path, "");
-    assert_eq!(listed.parent_path, None);
+    let listed: FsListResponse = serde_json::from_value(body_json(listed).await).expect("child");
+    assert_eq!(listed.current_path, child_path.to_string_lossy());
     assert_eq!(
-        listed.roots,
-        vec![first_path.to_string_lossy(), second_path.to_string_lossy()]
+        listed.parent_path,
+        Some(root_path.to_string_lossy().into_owned())
     );
-    assert_eq!(listed.entries.len(), 2);
-    for (entry, root) in listed.entries.iter().zip([&first_path, &second_path]) {
-        assert_eq!(entry.path, root.to_string_lossy());
-        assert_eq!(entry.kind, FsListEntryKind::Directory);
-    }
+
+    let filesystem_root = PathBuf::from(std::path::MAIN_SEPARATOR.to_string());
+    let root_query = format!("/api/fs/list?path={}", encode_path(&filesystem_root));
+    let listed = http(
+        router,
+        with_bearer(request("GET", &root_query), MEMORY_TOKEN),
+    )
+    .await;
+    assert_eq!(listed.status(), StatusCode::OK);
+    let listed: FsListResponse =
+        serde_json::from_value(body_json(listed).await).expect("filesystem root");
+    assert_eq!(listed.current_path, filesystem_root.to_string_lossy());
+    assert_eq!(
+        listed.parent_path, None,
+        "the filesystem root has no parent"
+    );
 }
 
 /// Percent-encode a path for use as a query value; slashes stay encoded so the path is one value.
@@ -1015,7 +1032,7 @@ async fn diagnostics_export_is_redacted_bounded_and_counter_accurate() {
     )
     .expect("write log");
 
-    let r = new_rig(HostKind::LocalEmbedded, Vec::new(), Some(data_dir)).await;
+    let r = new_rig(HostKind::LocalEmbedded, Some(data_dir)).await;
     r.tokens
         .issue_device_token("laptop")
         .await
@@ -1724,7 +1741,7 @@ async fn spawn_pairing_fixture(
 // any outbound request; neither the registry nor the secret store is mutated.
 #[tokio::test]
 async fn pairing_redemption_rejects_unsafe_base_urls_before_any_outbound_request() {
-    let local = new_rig(HostKind::LocalEmbedded, Vec::new(), None).await;
+    let local = new_rig(HostKind::LocalEmbedded, None).await;
     let router = build_router(local.state.clone());
 
     // A reachable fixture behind userinfo makes "no outbound request" directly observable.
@@ -1784,7 +1801,7 @@ async fn pairing_redemption_rejects_unsafe_base_urls_before_any_outbound_request
 // registration is refused, and the failure does not echo the target's status or address.
 #[tokio::test]
 async fn pairing_redemption_never_follows_redirect_and_hides_target_detail() {
-    let local = new_rig(HostKind::LocalEmbedded, Vec::new(), None).await;
+    let local = new_rig(HostKind::LocalEmbedded, None).await;
     let router = build_router(local.state.clone());
 
     // The target hands out a valid token, so following the redirect would register a host.
@@ -1850,7 +1867,7 @@ async fn pairing_redemption_never_follows_redirect_and_hides_target_detail() {
 // An ordinary loopback pairing server still redeems the code into a token persisted for the host.
 #[tokio::test]
 async fn pairing_redemption_against_loopback_server_stores_returned_token() {
-    let local = new_rig(HostKind::LocalEmbedded, Vec::new(), None).await;
+    let local = new_rig(HostKind::LocalEmbedded, None).await;
     let router = build_router(local.state.clone());
     let token = "c".repeat(64);
     let (base_url, hits, fixture_task) = spawn_pairing_fixture(FixtureReply::Token(
@@ -1979,7 +1996,7 @@ async fn assert_api_error(response: Response<Body>, status: StatusCode, code: &s
 
 #[tokio::test]
 async fn patch_cross_origin_without_credentials_is_rejected_without_mutation_or_broadcast() {
-    let r = new_rig(HostKind::LocalEmbedded, Vec::new(), None).await;
+    let r = new_rig(HostKind::LocalEmbedded, None).await;
     let router = build_router(r.state.clone());
     let mut rx = r.state.runtime.bus().subscribe_raw();
     let original_token = "a".repeat(64);
@@ -2023,7 +2040,7 @@ async fn patch_cross_origin_without_credentials_is_rejected_without_mutation_or_
 
 #[tokio::test]
 async fn patch_same_origin_edits_preserve_or_rotate_credentials_without_outbound_probes() {
-    let r = new_rig(HostKind::LocalEmbedded, Vec::new(), None).await;
+    let r = new_rig(HostKind::LocalEmbedded, None).await;
     let router = build_router(r.state.clone());
     let mut rx = r.state.runtime.bus().subscribe_raw();
     let old_token = "b".repeat(64);
@@ -2142,7 +2159,7 @@ async fn patch_same_origin_edits_preserve_or_rotate_credentials_without_outbound
 
 #[tokio::test]
 async fn patch_cross_origin_rotation_rolls_back_failures_and_updates_secret_on_success() {
-    let r = new_rig(HostKind::LocalEmbedded, Vec::new(), None).await;
+    let r = new_rig(HostKind::LocalEmbedded, None).await;
     let router = build_router(r.state.clone());
     let mut rx = r.state.runtime.bus().subscribe_raw();
     let original_token = "c".repeat(64);
@@ -2272,7 +2289,7 @@ async fn patch_cross_origin_rotation_rolls_back_failures_and_updates_secret_on_s
 
 #[tokio::test]
 async fn unsafe_base_urls_are_rejected_by_post_and_patch_before_outbound_requests() {
-    let r = new_rig(HostKind::LocalEmbedded, Vec::new(), None).await;
+    let r = new_rig(HostKind::LocalEmbedded, None).await;
     let router = build_router(r.state.clone());
     let mut rx = r.state.runtime.bus().subscribe_raw();
     let (fixture_url, hits, fixture_task) = spawn_pairing_fixture(FixtureReply::Token(
@@ -2347,7 +2364,7 @@ async fn unsafe_base_urls_are_rejected_by_post_and_patch_before_outbound_request
 
 #[tokio::test]
 async fn dual_and_blank_credentials_are_rejected_without_outbound_requests_or_mutation() {
-    let r = new_rig(HostKind::LocalEmbedded, Vec::new(), None).await;
+    let r = new_rig(HostKind::LocalEmbedded, None).await;
     let router = build_router(r.state.clone());
     let mut rx = r.state.runtime.bus().subscribe_raw();
     let (fixture_url, hits, fixture_task) = spawn_pairing_fixture(FixtureReply::Token(
@@ -2416,7 +2433,7 @@ async fn dual_and_blank_credentials_are_rejected_without_outbound_requests_or_mu
 
 #[tokio::test]
 async fn patch_unknown_host_with_pairing_code_returns_not_found_before_any_outbound_request() {
-    let r = new_rig(HostKind::LocalEmbedded, Vec::new(), None).await;
+    let r = new_rig(HostKind::LocalEmbedded, None).await;
     let router = build_router(r.state.clone());
     let (fixture_url, hits, fixture_task) = spawn_pairing_fixture(FixtureReply::Token(
         fixture_pair_response(&"i".repeat(64), "unknown-device"),
@@ -2443,7 +2460,7 @@ async fn patch_unknown_host_with_pairing_code_returns_not_found_before_any_outbo
 
 #[tokio::test]
 async fn patch_pairing_redirect_and_timeout_fail_generically_without_leaking_or_mutating() {
-    let r = new_rig(HostKind::LocalEmbedded, Vec::new(), None).await;
+    let r = new_rig(HostKind::LocalEmbedded, None).await;
     let router = build_router(r.state.clone());
     let mut rx = r.state.runtime.bus().subscribe_raw();
     let original_token = "j".repeat(64);
@@ -2538,7 +2555,7 @@ fn with_cookie(mut req: Request<Body>, token: &str) -> Request<Body> {
 // Cookie POST must never disclose the stored token.
 #[tokio::test]
 async fn host_credentials_are_post_only_bearer_only_and_never_cached() {
-    let r = new_rig(HostKind::LocalEmbedded, Vec::new(), None).await;
+    let r = new_rig(HostKind::LocalEmbedded, None).await;
     let token = "b".repeat(64);
     let peer = seed_peer(&r, "http://127.0.0.1:9201", &token, "tid-credentials").await;
     let router = build_router(r.state.clone());
@@ -2713,7 +2730,7 @@ async fn no_project_post_is_idempotent_and_its_threads_route_is_not_404() {
 
 #[tokio::test]
 async fn archived_threads_route_lists_archives_and_excludes_them_from_normal_lists() {
-    let rig = new_rig(HostKind::LocalEmbedded, vec![], None).await;
+    let rig = new_rig(HostKind::LocalEmbedded, None).await;
     let router = build_router(rig.state.clone());
     let project_id = rig
         .storage
@@ -2797,18 +2814,11 @@ async fn fs_list_caps_large_directory_entries() {
         std::fs::write(root.path().join(format!("file-{index:04}.txt")), b"x")
             .expect("write fixture file");
     }
-    let r = new_rig(
-        HostKind::RemoteHeadless,
-        vec![root.path().to_path_buf()],
-        None,
-    )
-    .await;
+    let root_path = std::fs::canonicalize(root.path()).expect("canonical root");
+    let r = new_rig(HostKind::RemoteHeadless, None).await;
     let router = build_router(r.state.clone());
-    let listed = http(
-        router,
-        with_bearer(request("GET", "/api/fs/list"), MEMORY_TOKEN),
-    )
-    .await;
+    let query = format!("/api/fs/list?path={}", encode_path(&root_path));
+    let listed = http(router, with_bearer(request("GET", &query), MEMORY_TOKEN)).await;
     assert_eq!(listed.status(), StatusCode::OK);
     let listed: FsListResponse = serde_json::from_value(body_json(listed).await).expect("fs list");
     assert_eq!(
@@ -2823,18 +2833,15 @@ async fn fs_list_caps_large_directory_entries() {
 #[tokio::test]
 async fn fs_list_rate_limits_a_hammering_token() {
     let root = TempDir::new().expect("project root");
-    let r = new_rig(
-        HostKind::RemoteHeadless,
-        vec![root.path().to_path_buf()],
-        None,
-    )
-    .await;
+    let root_path = std::fs::canonicalize(root.path()).expect("canonical root");
+    let r = new_rig(HostKind::RemoteHeadless, None).await;
     let router = build_router(r.state.clone());
+    let query = format!("/api/fs/list?path={}", encode_path(&root_path));
     let mut limited_body = None;
     for _ in 0..64 {
         let response = http(
             router.clone(),
-            with_bearer(request("GET", "/api/fs/list"), MEMORY_TOKEN),
+            with_bearer(request("GET", &query), MEMORY_TOKEN),
         )
         .await;
         if response.status() == StatusCode::TOO_MANY_REQUESTS {
@@ -2900,7 +2907,7 @@ fn assert_strict_csp(headers: &Response<Body>, label: &str) {
 // WP-7: hosted SPA HTML (web_dist and embedded) carries a strict CSP built from enabled peers.
 #[tokio::test]
 async fn static_html_responses_carry_strict_csp_with_registered_peer_origins() {
-    let r = new_rig(HostKind::RemoteHeadless, Vec::new(), None).await;
+    let r = new_rig(HostKind::RemoteHeadless, None).await;
     r.registry
         .create(NewRemoteHost {
             display_name: "Enabled peer".to_owned(),
@@ -3004,7 +3011,7 @@ async fn static_html_responses_carry_strict_csp_with_registered_peer_origins() {
 // WP-7: commit-message drafting is token-bucket limited per token even before project lookup.
 #[tokio::test]
 async fn commit_message_rate_limits_a_hammering_token() {
-    let r = new_rig(HostKind::RemoteHeadless, Vec::new(), None).await;
+    let r = new_rig(HostKind::RemoteHeadless, None).await;
     let router = build_router(r.state.clone());
     let path = "/api/projects/missing/commit-message";
     let mut limited_body = None;

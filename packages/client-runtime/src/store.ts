@@ -7,19 +7,13 @@ import type {
   BackgroundTaskSummary,
   CheckpointRecord,
   EventEnvelope,
-  HostAccessScopeDefaults,
   HostDescriptor,
   PermissionMode,
   Project,
   PullRequestRecord,
   QueueReorderResult,
   QuickActionsResponse,
-  QuickPresetDir,
   RestoreMode,
-  SandboxViolationRecord,
-  SessionAccessScope,
-  SshAgentState,
-  SshSignRequest,
   SubagentHistoryResult,
   SubagentItem,
   SubagentRun,
@@ -262,16 +256,6 @@ export type HostState = {
   actionApprovalsByWorkspace: Record<string, ActionApproval[]>;
   /** Bumped whenever the host reports file changes for a workspace. */
   fileChangesVersionByWorkspace: Record<string, number>;
-  /** Effective filesystem access the host enforces per session, keyed by thread id. */
-  accessScopeByThread: Record<string, SessionAccessScope>;
-  /** Host-wide defaults new sessions inherit until the operator changes them. */
-  hostAccessScopeDefaults: HostAccessScopeDefaults;
-  /** Built-in SSH agent switch, managed keys, trusted hosts and pending sign requests. */
-  sshAgentState: SshAgentState;
-  /** One-click directory presets the host offers for path grants. */
-  quickPresets: QuickPresetDir[];
-  /** Denied filesystem operations the sandbox reported, newest last per thread. */
-  sandboxViolationsByThread: Record<string, SandboxViolationRecord[]>;
   /** Turns whose cancel command was sent but not yet confirmed by the host. */
   optimisticCancels?: Record<string, Record<string, true>>;
 };
@@ -379,16 +363,6 @@ export type BraidStoreApi = StoreApi<BraidState> & {
     workspaceId: string,
     value: QuickActionsResponse,
   ): void;
-  /** Replaces one thread's effective filesystem access from a command answer. */
-  setAccessScope(hostId: HostId, scope: SessionAccessScope): void;
-  /** Replaces the host-wide default access scope from a command or event. */
-  setHostAccessDefaults(
-    hostId: HostId,
-    defaults: HostAccessScopeDefaults,
-  ): void;
-  setSshAgentState(hostId: HostId, state: SshAgentState): void;
-  /** Replaces the host's one-click path grant presets. */
-  setQuickPresets(hostId: HostId, presets: QuickPresetDir[]): void;
   /** Merges non-sensitive layout, drawer and diff preferences. */
   setPreferences(patch: UiPreferences): void;
   setFollowUpBehavior(behavior: FollowUpBehavior): void;
@@ -962,14 +936,6 @@ function mergePreferences(
   };
 }
 
-/** Empty SSH agent snapshot used before the host answers. */
-export const EMPTY_SSH_AGENT_STATE: SshAgentState = {
-  settings: { enabled: false, revision: 0 },
-  keys: [],
-  known_hosts: [],
-  pending_sign_requests: [],
-};
-
 function emptyHostState(): HostState {
   return {
     projects: [],
@@ -996,16 +962,6 @@ function emptyHostState(): HostState {
     quickActionsVersionByWorkspace: {},
     actionApprovalsByWorkspace: {},
     fileChangesVersionByWorkspace: {},
-    accessScopeByThread: {},
-    hostAccessScopeDefaults: {
-      grants: [],
-      capabilities: [],
-      revision: 0,
-      locked: false,
-    },
-    sshAgentState: EMPTY_SSH_AGENT_STATE,
-    quickPresets: [],
-    sandboxViolationsByThread: {},
   };
 }
 
@@ -1146,8 +1102,6 @@ function withoutThread(host: HostState, threadId: string): HostState {
     attachmentsByThread: omit(host.attachmentsByThread),
     pullRequestsByThread: omit(host.pullRequestsByThread),
     lastSeqByThread: omit(host.lastSeqByThread),
-    accessScopeByThread: omit(host.accessScopeByThread),
-    sandboxViolationsByThread: omit(host.sandboxViolationsByThread),
   };
 }
 
@@ -1839,49 +1793,6 @@ function bumpVersion(
   return { ...versions, [key]: (versions[key] ?? 0) + 1 };
 }
 
-/** Newest violations kept per thread; older denials fall out of the slice. */
-export const MAX_SANDBOX_VIOLATIONS_PER_THREAD = 50;
-
-/** Stores the scope the host just committed for one thread. */
-function withAccessScope(
-  host: HostState,
-  scope: SessionAccessScope,
-): HostState {
-  return {
-    ...host,
-    accessScopeByThread: {
-      ...host.accessScopeByThread,
-      [scope.thread_id]: scope,
-    },
-  };
-}
-
-/**
- * Appends one observed violation, newest last, deduping by id and keeping only
- * the newest {@link MAX_SANDBOX_VIOLATIONS_PER_THREAD} entries per thread.
- */
-function withSandboxViolation(
-  host: HostState,
-  threadId: string,
-  violation: SandboxViolationRecord,
-): HostState {
-  const existing = host.sandboxViolationsByThread[threadId] ?? [];
-  if (existing.some((item) => item.violation_id === violation.violation_id)) {
-    return host;
-  }
-  const appended = [...existing, violation];
-  return {
-    ...host,
-    sandboxViolationsByThread: {
-      ...host.sandboxViolationsByThread,
-      [threadId]:
-        appended.length > MAX_SANDBOX_VIOLATIONS_PER_THREAD
-          ? appended.slice(-MAX_SANDBOX_VIOLATIONS_PER_THREAD)
-          : appended,
-    },
-  };
-}
-
 function groupActionApprovals(
   current: Record<string, ActionApproval[]>,
   approvals: ActionApproval[],
@@ -2434,44 +2345,6 @@ function reduceEvent(
     };
   }
 
-  // Host-scoped defaults arrive on the host stream with no thread scope, so
-  // they replace only the host-wide slice and never touch a thread watermark.
-  if (event.type === "host_access_scope_defaults_updated") {
-    return {
-      ...host,
-      hostAccessScopeDefaults: event.defaults,
-    };
-  }
-
-  // A pending SSH signing request lives on the host stream so the approval dialog appears
-  // regardless of which thread the operator has open.
-  if (event.type === "ssh_sign_requested") {
-    const current = host.sshAgentState ?? EMPTY_SSH_AGENT_STATE;
-    return {
-      ...host,
-      sshAgentState: {
-        ...current,
-        pending_sign_requests: upsertById<SshSignRequest>(
-          current.pending_sign_requests,
-          event.request,
-          (request) => request.request_id,
-        ),
-      },
-    };
-  }
-  if (event.type === "ssh_sign_resolved") {
-    const current = host.sshAgentState ?? EMPTY_SSH_AGENT_STATE;
-    return {
-      ...host,
-      sshAgentState: {
-        ...current,
-        pending_sign_requests: current.pending_sign_requests.filter(
-          (request) => request.request_id !== event.request_id,
-        ),
-      },
-    };
-  }
-
   if (event.type === "text_delta") {
     return applyHotDelta(
       host,
@@ -2716,10 +2589,6 @@ function reduceEvent(
           event.workspace_id,
         ),
       };
-    case "thread_access_scope_updated":
-      return withAccessScope(applied, event.scope);
-    case "sandbox_violation_observed":
-      return withSandboxViolation(applied, event.thread_id, event.violation);
     default:
       return applied;
   }
@@ -3453,21 +3322,6 @@ export function createBraidStore(): BraidStoreApi {
           [workspaceId]: value.pending_approvals,
         },
       }));
-    },
-    setAccessScope(hostId, scope) {
-      updateHost(hostId, (host) => withAccessScope(host, scope));
-    },
-    setHostAccessDefaults(hostId, defaults) {
-      updateHost(hostId, (host) => ({
-        ...host,
-        hostAccessScopeDefaults: defaults,
-      }));
-    },
-    setSshAgentState(hostId, state) {
-      updateHost(hostId, (host) => ({ ...host, sshAgentState: state }));
-    },
-    setQuickPresets(hostId, presets) {
-      updateHost(hostId, (host) => ({ ...host, quickPresets: presets }));
     },
     setPreferences(patch) {
       const current = store.getState().preferences;

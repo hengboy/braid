@@ -47,7 +47,7 @@ export const zhProjectsTools: Record<string, string> = {
   "Could not list the remote directories.": "无法列出远程目录。",
   "Remote directories": "远程目录",
   Close: "关闭",
-  "Allowed roots": "允许的根目录",
+  Directories: "目录",
   "Loading…": "加载中…",
   Up: "上一级",
   "No directories here.": "此处没有目录。",

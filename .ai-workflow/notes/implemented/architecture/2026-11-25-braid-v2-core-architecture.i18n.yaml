@@ -2,5 +2,5 @@
 # side as of the last confirmed-consistent state. Both languages carry equal authority;
 # after editing either side, bring the other along and re-record with:
 # ai-workflow notes pairing --project <project-root> --write .ai-workflow/notes/implemented/architecture/2026-11-25-braid-v2-core-architecture.md
-2026-11-25-braid-v2-core-architecture.md: 1708943830dafcb6d700b1a64ecbaaf750564b93
-2026-11-25-braid-v2-core-architecture.zh.md: f06b80d5010830b7bc7a14ef33c55b33565fd8c6
+2026-11-25-braid-v2-core-architecture.md: a99473c3af75ad2c8bd91f916632813d80fd65ed
+2026-11-25-braid-v2-core-architecture.zh.md: 7fc9df7018b1af0d88885b301a3b61d7ad523cc3

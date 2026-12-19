@@ -2418,11 +2418,6 @@ impl Actor {
             .execute(&mut **transaction)
             .await?;
         }
-        sqlx::query("UPDATE proj_session_path_grants SET workspace_id = ? WHERE workspace_id = ?")
-            .bind(&main_id)
-            .bind(&workspace.workspace_id)
-            .execute(&mut **transaction)
-            .await?;
         let branch = main.branch_name.clone();
         let (outcome, cleaned, _) = self
             .clean_workspace_record(transaction, &workspace, now)

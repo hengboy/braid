@@ -329,7 +329,7 @@ export const hostKeys = {
     ),
 };
 
-/** Sandboxed directory listings of one host, scoped by path. */
+/** Directory listings of one host, scoped by path. */
 export const fsKeys = {
   all: (hostId: HostId, path?: string): BraidQueryKey =>
     listPrefix(hostId, "fs", path),

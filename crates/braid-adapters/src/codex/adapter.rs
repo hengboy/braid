@@ -426,7 +426,7 @@ impl CodexAdapter {
             mut stdout,
             stderr,
         } = self
-            .open_app_server(&std::env::temp_dir(), None, &[])
+            .open_app_server(&std::env::temp_dir(), &[])
             .await
             .ok()?;
         process::spawn_stderr_drain(stderr, "codex", None);
@@ -462,7 +462,6 @@ impl CodexAdapter {
     async fn open_app_server(
         &self,
         cwd: &Path,
-        sandbox: Option<&braid_sandbox::SessionIsolationPolicy>,
         extra_env: &[(String, String)],
     ) -> Result<AppServer, AdapterError> {
         let program = self.program()?;
@@ -470,7 +469,7 @@ impl CodexAdapter {
         args.push("app-server".to_owned());
         let mut env = self.env.clone();
         env.extend(extra_env.iter().cloned());
-        let (process, io) = ManagedProcess::spawn_with(&program, &args, cwd, &env, sandbox)?;
+        let (process, io) = ManagedProcess::spawn(&program, &args, cwd, &env)?;
 
         let mut stdin = io.stdin;
         let mut stdout = io.stdout;
@@ -574,7 +573,7 @@ fn neutral_models() -> Vec<ModelDescriptor> {
 
 fn thread_params(ctx: &TurnContext, session: Option<&str>) -> Value {
     // `untrusted` was retired upstream; every interactive mode asks `on-request`, while Full
-    // Access stays inside the host's own OS sandbox so the boundary never depends on the CLI.
+    // Access requests `never` approval.
     let approval_policy = match ctx.permission_mode {
         PermissionMode::FullAccess => "never",
         _ => "on-request",
@@ -705,10 +704,8 @@ impl ProviderAdapter for CodexAdapter {
             mut stdin,
             mut stdout,
             stderr,
-        } = self
-            .open_app_server(&ctx.cwd, ctx.isolation.as_deref(), &ctx.env)
-            .await?;
-        process::spawn_stderr_drain_with_violations(
+        } = self.open_app_server(&ctx.cwd, &ctx.env).await?;
+        process::spawn_stderr_drain(
             stderr,
             "codex",
             Some(StderrAuthProbe {
@@ -716,7 +713,6 @@ impl ProviderAdapter for CodexAdapter {
                 process: process.clone(),
                 monitor: monitor.clone(),
             }),
-            Some(tx.clone()),
         );
 
         let session = ctx.provider_session_id.clone();
@@ -889,7 +885,7 @@ impl ProviderAdapter for CodexAdapter {
             mut stdin,
             mut stdout,
             stderr,
-        } = self.open_app_server(&cwd, None, &[]).await?;
+        } = self.open_app_server(&cwd, &[]).await?;
         process::spawn_stderr_drain(stderr, "codex", None);
         let outcome = exchange_request(
             &mut stdin,
@@ -921,7 +917,7 @@ impl ProviderAdapter for CodexAdapter {
             mut stdin,
             mut stdout,
             stderr,
-        } = self.open_app_server(&cwd, None, &[]).await?;
+        } = self.open_app_server(&cwd, &[]).await?;
         process::spawn_stderr_drain(stderr, "codex", None);
         let outcome = exchange_request(
             &mut stdin,

@@ -62,7 +62,7 @@ frontend stacks the same way.
 | Layer | Path | Owns |
 | --- | --- | --- |
 | L1 wire schema | `crates/braid-protocol` | `braid.v1` domain, RPC, HTTP, host and error types; the TypeScript export source |
-| L2 host core | `crates/braid-core` | SQLite schema and pools, host identity, credentials, peer registry, blob store, directory sandbox, diagnostics, tool classification, subagent projection, turn runtime |
+| L2 host core | `crates/braid-core` | SQLite schema and pools, host identity, credentials, peer registry, blob store, read-only directory browsing, diagnostics, tool classification, subagent projection, turn runtime |
 | L3 adapters | `crates/braid-adapters` | Codex, Claude Code, OpenCode v2 and ACP v1 drivers, optional `claude_sdk` bridge, provider registry, native subagent events and capability bits, tool installer |
 | L3b git workspace | `crates/braid-git` | isolated worktrees, checkpoints, diff, pull-request stack reads, file watching |
 | L3c terminal | `crates/braid-pty` | bounded interactive and Quick Action terminal sessions |
@@ -181,9 +181,11 @@ token. Only public connection metadata is stored in SQLite; the token lives in t
 the `0600` secret file, is re-checked against the enabled flag on every read, and is handed to the
 workbench as an in-memory runtime token.
 
-Directory browsing is read-only and confined to `allowed_project_roots`, which default to the
-canonical home directory and are re-canonicalized on every request, so `..`, an escaping symlink and
-a vanished root are refused rather than followed. Diagnostics export the redacted configuration, a
+Directory browsing is read-only and lists any existing absolute directory: an omitted path opens
+the canonical home directory, a relative path or a `..` component is refused, entries are sorted by
+name without following symlinks, and a missing or non-directory path is `404`. Braid runs no
+host-side filesystem sandbox or project-root allowlist; each provider agent's own native
+permissions and sandbox mechanisms own isolation. Diagnostics export the redacted configuration, a
 bounded tail of the newest logs and row-free counters, all through the same redaction policy as the
 log files.
 
@@ -407,7 +409,7 @@ outcome. A live subagent reuses the same command path through `subagent_steer` a
 ### Versioning and failure behaviour
 
 Both sides declare `protocol_version` and `min_compatible_protocol`; currently
-`protocol_version` is `2` while `min_compatible_protocol` stays `1`, and `WS_SUBPROTOCOL` is
+`protocol_version` is `3` and `min_compatible_protocol` is `3`, and `WS_SUBPROTOCOL` is
 `braid.v1`. A client refuses a host whose minimum is higher than the version it
 speaks and stops retrying that host, while additive fields and unknown enum strings degrade to
 `Unknown` instead of failing a decode.
@@ -833,8 +835,8 @@ site; the client-runtime regression test enumerates every prototype method of al
 
 ## Known boundaries
 
-- Capability flags are advertised per host: `supports_remote_fs` follows the configured project
-  roots, `supports_sdk_bridge` requires both the setting and an installed executable, and
+- Capability flags are advertised per host: `supports_remote_fs` is set by every host,
+  `supports_sdk_bridge` requires both the setting and an installed executable, and
   `supports_pty`, `supports_paginated_diff`, `supports_attachments`, `supports_diagnostics`,
   `supports_pr_sync` and `supports_handoff` gate their surfaces in the workbench. Provider-level
   `supports_subagent_events`, `supports_subagent_steer`, `supports_subagent_cancel`,

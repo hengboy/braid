@@ -106,7 +106,7 @@ function sourceOptionId(option: SourceOption): string {
  * `sources` palette, the `create` view that initializes a new local Git
  * project, and the `local-folder` view that registers an existing directory.
  * On a local desktop host the native picker short-circuits the folder view;
- * otherwise a typed path and the host's sandboxed browser stay available.
+ * otherwise a typed path and the host's directory browser stay available.
  */
 export function NewProjectDialog({
   open,

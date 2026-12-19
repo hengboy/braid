@@ -4,7 +4,7 @@ import { Button } from "@/components/ui/button";
 import { useT } from "@/lib/i18n";
 import { cn } from "@/lib/utils";
 
-/** Sandboxed listing surface backed by `GET /api/fs/list`. */
+/** Directory listing surface backed by `GET /api/fs/list`. */
 export type RemoteFsListing = {
   listFs(path?: string): Promise<FsListResponse>;
 };
@@ -17,8 +17,8 @@ export type RemoteDirectoryBrowserProps = {
 };
 
 /**
- * Browses the remote host's allowed project roots. The empty virtual root lists
- * every allowed root as a directory entry; deeper listings render real entries.
+ * Browses the remote host's project directories. The empty virtual root lists
+ * every root directory as an entry; deeper listings render real entries.
  * Only directories navigate, and selecting reports the directory currently
  * shown, so the reader confirms a folder rather than a file.
  */
@@ -90,7 +90,7 @@ export function RemoteDirectoryBrowser({
         </Button>
       </div>
       <p className="truncate text-xs text-muted-foreground" role="status">
-        {currentPath === "" ? t("Allowed roots") : currentPath}
+        {currentPath === "" ? t("Directories") : currentPath}
       </p>
       {error ? (
         <p role="alert" className="text-xs text-danger">

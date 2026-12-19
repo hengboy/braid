@@ -65,73 +65,6 @@ impl Actor {
         }
 
         let kind = approval.kind;
-        // Host-raised path and SSH approvals do not wait on a provider request: approving one
-        // persists the grant or capability and bumps the policy epoch for the next dispatch.
-        let mut grant_event: Option<ServerEvent> = None;
-        if kind == ApprovalKind::PathAccess {
-            if decision.outcome == ApprovalOutcome::Approved {
-                let Some(grant) = decision.path_grant_decision.clone() else {
-                    return Ok(Outcome::rejected_with(
-                        thread_id,
-                        ErrorCode::ValidationFailed,
-                        "a path_access approval needs a path_grant_decision",
-                    ));
-                };
-                let Some(thread) = load_thread(transaction, thread_id).await? else {
-                    return Ok(thread_not_found(thread_id));
-                };
-                let Some(workspace) = load_workspace(transaction, &thread.workspace_id).await?
-                else {
-                    return Ok(thread_not_found(thread_id));
-                };
-                let session_runtime_root = self
-                    .storage
-                    .data_dir()
-                    .join(crate::isolation::SESSION_RUNTIME_DIR);
-                match crate::isolation::insert_path_grant(
-                    transaction,
-                    thread_id,
-                    &thread.workspace_id,
-                    std::path::Path::new(&workspace.worktree_path),
-                    &self.isolation,
-                    &session_runtime_root,
-                    crate::isolation::NewPathGrant {
-                        path: grant.canonical_path.clone(),
-                        is_directory: grant.is_directory,
-                        access_mode: grant.access_mode,
-                        scope: grant.scope,
-                        source: braid_protocol::domain::PathGrantSource::ApprovalCard,
-                        source_turn_id: Some(approval.turn_id.clone()),
-                    },
-                    now,
-                )
-                .await
-                {
-                    Ok(scope) => {
-                        grant_event = Some(ServerEvent::ThreadAccessScopeUpdated { scope });
-                    }
-                    Err(CoreError::InvalidInput(message)) => {
-                        return Ok(Outcome::rejected_with(
-                            thread_id,
-                            ErrorCode::ValidationFailed,
-                            message,
-                        ));
-                    }
-                    Err(other) => return Err(other),
-                }
-            }
-        } else if kind == ApprovalKind::SshAccess && decision.outcome == ApprovalOutcome::Approved {
-            let scope = crate::isolation::set_isolation_state(
-                transaction,
-                thread_id,
-                None,
-                Some(true),
-                None,
-                now,
-            )
-            .await?;
-            grant_event = Some(ServerEvent::ThreadAccessScopeUpdated { scope });
-        }
         let submission = if kind == ApprovalKind::UserInputQuestion {
             match question_submission(&approval.request.payload, &decision) {
                 Some(submission) => Some(submission),
@@ -220,9 +153,6 @@ impl Actor {
                 thread: thread_after,
             },
         ));
-        if let Some(event) = grant_event {
-            outcome.events.push(("thread_access_scope_updated", event));
-        }
         if matches!(
             kind,
             ApprovalKind::ToolApproval | ApprovalKind::UserInputQuestion
@@ -436,7 +366,7 @@ impl Actor {
         }))
     }
 
-    /// Commit an approval response after any terminal, sandbox and trust work completed.
+    /// Commit an approval response after any terminal and trust work completed.
     pub(super) async fn finish_action_approval_respond(
         &self,
         command_id: String,

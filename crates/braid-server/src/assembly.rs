@@ -425,7 +425,6 @@ pub fn runtime_config(
         checkpoint_max_count: config.checkpoint_max_count,
         checkpoint_max_age_days: config.checkpoint_max_age_days,
         trust_store_path: data_dir.join("trusted_actions.json"),
-        isolation: config.isolation.clone(),
         host_id: Some(host_id),
         data_dir: data_dir.to_path_buf(),
         hooks,

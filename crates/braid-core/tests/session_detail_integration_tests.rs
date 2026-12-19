@@ -168,7 +168,6 @@ impl Rig {
                     reasoning_effort: None,
                     permission_mode: None,
                     interaction_mode: None,
-                    confirmed_path_grants: Vec::new(),
                 }),
             ))
             .await
@@ -430,7 +429,6 @@ async fn scripted_turn_persists_evidence_and_recovers_a_live_child() {
                     answer: None,
                     answers: None,
                     answers_grouped: None,
-                    path_grant_decision: None,
                 },
                 client_id: Some("test-client".to_owned()),
             },

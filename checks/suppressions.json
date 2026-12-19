@@ -109,35 +109,11 @@
       "expires_on": "2027-06-10"
     },
     {
-      "path": "crates/braid-core/src/isolation.rs",
-      "kind": "rust-allow",
-      "max_count": 6,
-      "owner": "backend",
-      "reason": "Grant insertion and composer-confirmed grant application, host-level default replacement/seeding and session policy compilation bind transaction, thread, workspace, config, runtime root, home, inputs and clock explicitly; grouping them into structs would hide the transaction ordering.",
-      "expires_on": "2027-06-30"
-    },
-    {
-      "path": "crates/braid-core/src/runtime/orchestrator/threads.rs",
-      "kind": "rust-allow",
-      "max_count": 1,
-      "owner": "backend",
-      "reason": "The path-grant planner binds the transaction, thread, path, access mode, scope, source and clock explicitly so the actor's single command path stays legible.",
-      "expires_on": "2027-06-30"
-    },
-    {
       "path": "crates/braid-core/src/runtime/supervisor.rs",
       "kind": "rust-allow",
       "max_count": 1,
       "owner": "backend",
-      "reason": "The supervisor constructor takes every collaborator explicitly; one more isolation posture keeps startup wiring visible.",
-      "expires_on": "2027-06-30"
-    },
-    {
-      "path": "crates/braid-core/tests/session_isolation_state_tests.rs",
-      "kind": "rust-allow",
-      "max_count": 1,
-      "owner": "backend",
-      "reason": "The grant-row seed helper binds every persisted column explicitly for readability in the migration coverage test.",
+      "reason": "The supervisor constructor takes every collaborator explicitly so startup wiring stays visible.",
       "expires_on": "2027-06-30"
     },
     {

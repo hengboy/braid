@@ -76,31 +76,23 @@ export default defineSuite({
 
         await ctx.step(
           "S02-C01-S01",
-          "Browse lists the configured allowed roots",
+          "Browse opens on the host home directory",
           async ({ page: target, check }) => {
             const opened = await registerThroughRemoteBrowser(target);
             dialog = opened.dialog;
             const browser = opened.browser;
             const status = browser.getByRole("status");
+            const expectedHome = realpathSync(ctx.sandbox.home);
+            await status
+              .filter({ hasText: expectedHome })
+              .waitFor({ state: "visible", timeout: LONG_TIMEOUT });
             check(
-              ((await status.textContent()) ?? "").trim() === "Allowed roots",
-              "The directory browser must open on the configured allowed roots.",
+              ((await status.textContent()) ?? "").trim() === expectedHome,
+              `The directory browser must open on the host home ${expectedHome}.`,
             );
             await browser
-              .locator("li button")
-              .first()
+              .getByRole("button", { name: "Up", exact: true })
               .waitFor({ state: "visible", timeout: LONG_TIMEOUT });
-            const labels = (
-              await browser.locator("li button").allTextContents()
-            ).map((label) => label.trim());
-            check(
-              labels.includes(path.basename(projectsRoot)),
-              `The allowed roots must list ${path.basename(projectsRoot)}: ${labels.join(", ")}`,
-            );
-            check(
-              labels.includes(path.basename(ctx.sandbox.home)),
-              `The allowed roots must list the host home: ${labels.join(", ")}`,
-            );
           },
           { page },
         );
@@ -113,10 +105,9 @@ export default defineSuite({
               'section[aria-label="Remote directories"]',
             );
             await browser
-              .locator("li button")
-              .filter({ hasText: path.basename(projectsRoot) })
-              .first()
+              .getByRole("button", { name: "Up", exact: true })
               .click();
+            await navigateRemoteDirectory(target, path.basename(projectsRoot));
             await navigateRemoteDirectory(target, path.basename(repoRoot));
             await target
               .getByRole("button", { name: "Select this folder" })

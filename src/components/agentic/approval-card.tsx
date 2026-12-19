@@ -1,9 +1,4 @@
-import type {
-  Approval,
-  ApprovalOutcome,
-  PathGrantDecision,
-} from "@braid/protocol-ts";
-import { useState } from "react";
+import type { Approval, ApprovalOutcome } from "@braid/protocol-ts";
 import { type Translate, translate, useT } from "../../lib/i18n";
 import { Badge } from "../ui/badge";
 import { Button } from "../ui/button";
@@ -11,14 +6,8 @@ import { Card, CardContent, CardHeader, CardTitle } from "../ui/card";
 
 export type ApprovalCardProps = {
   approval: Approval;
-  /**
-   * Answers the request. Path and SSH approvals may carry the structured grant
-   * the operator picked, which the host persists on approval.
-   */
-  onRespond: (
-    outcome: ApprovalOutcome,
-    pathGrantDecision?: PathGrantDecision,
-  ) => void | Promise<void>;
+  /** Answers the request. */
+  onRespond: (outcome: ApprovalOutcome) => void | Promise<void>;
   /** Failure the host returned for the last decision, when it rejected it. */
   error?: string | null;
 };
@@ -64,28 +53,6 @@ function payloadText(payload: unknown): string | null {
   }
 }
 
-function payloadString(payload: unknown, key: string): string | null {
-  if (
-    typeof payload !== "object" ||
-    payload === null ||
-    Array.isArray(payload)
-  ) {
-    return null;
-  }
-  const value = (payload as Record<string, unknown>)[key];
-  return typeof value === "string" && value.length > 0 ? value : null;
-}
-
-/** Parent directory of a normalized absolute path, or the path itself at root. */
-function parentDirectory(path: string): string {
-  const trimmed = path.replace(/\/+$/u, "");
-  const index = trimmed.lastIndexOf("/");
-  if (index <= 0) {
-    return "/";
-  }
-  return trimmed.slice(0, index);
-}
-
 /**
  * Reads the failure of one rejected decision command, which the workbench
  * command runner returns as `{ ok: false, error }`. A successful result or a
@@ -108,173 +75,6 @@ export function approvalFailureMessage(
     : t("The host rejected the decision.");
 }
 
-/** Graded path-access approval card raised by the host's sandbox monitor. */
-function PathAccessApproval({
-  approval,
-  onRespond,
-  resolved,
-}: {
-  approval: Approval;
-  onRespond: ApprovalCardProps["onRespond"];
-  resolved: boolean;
-}) {
-  const t = useT();
-  const path = payloadString(approval.request.payload, "path") ?? "";
-  const [confirmWrite, setConfirmWrite] = useState(false);
-  const operation =
-    payloadString(approval.request.payload, "operation") ?? "read";
-  const reason = payloadReason(approval.request.payload);
-  const directory = parentDirectory(path);
-  const grant = (canonicalPath: string, isDirectory: boolean) => ({
-    canonical_path: canonicalPath,
-    is_directory: isDirectory,
-    access_mode: "read_only" as const,
-    scope: "session" as const,
-  });
-  return (
-    <Card className="border-warning/60 bg-warning-surface">
-      <CardHeader>
-        <CardTitle>{t("Outside workspace path access")}</CardTitle>
-        <span className="flex flex-wrap items-center gap-1 text-xs text-muted-foreground">
-          <span>{t("OS sandbox blocked")}</span>
-          <Badge tone="warning">{t("Path approval")}</Badge>
-          <span aria-live="polite">{t(STATUS_LABEL[approval.status])}</span>
-        </span>
-      </CardHeader>
-      <CardContent className="flex flex-col gap-2">
-        <p className="text-xs text-muted-foreground">
-          {t(
-            "The agent tried to {operation} a path outside this session's workspace and authorized directories. The path is already normalized on the host.",
-            { operation },
-          )}
-        </p>
-        <pre className="overflow-auto rounded-md border border-border bg-surface px-2 py-1 font-mono text-xs break-all text-foreground whitespace-pre-wrap">
-          {path}
-        </pre>
-        {reason ? (
-          <p className="text-xs text-foreground">
-            <span className="text-muted-foreground">{t("Trigger:")} </span>
-            {reason}
-          </p>
-        ) : null}
-        <div className="flex flex-wrap gap-2">
-          <Button
-            size="sm"
-            disabled={resolved}
-            onClick={() => onRespond("approved", grant(directory, true))}
-          >
-            {t("Allow directory (read-only)")}
-          </Button>
-          <Button
-            size="sm"
-            variant="outline"
-            disabled={resolved}
-            onClick={() => onRespond("approved", grant(path, false))}
-          >
-            {t("Allow this file (read-only)")}
-          </Button>
-          <Button
-            size="sm"
-            variant="outline"
-            disabled={resolved}
-            onClick={() => {
-              if (!confirmWrite) {
-                setConfirmWrite(true);
-                return;
-              }
-              setConfirmWrite(false);
-              onRespond("approved", {
-                canonical_path: directory,
-                is_directory: true,
-                access_mode: "read_write",
-                scope: "session",
-              });
-            }}
-          >
-            {confirmWrite ? t("Confirm read/write") : t("Allow read/write")}
-          </Button>
-          <Button
-            size="sm"
-            variant="outline"
-            disabled={resolved}
-            onClick={() => onRespond("denied")}
-          >
-            {t("Deny")}
-          </Button>
-        </div>
-      </CardContent>
-    </Card>
-  );
-}
-
-/** Signing & Keys capability approval card: config, keys and agent. */
-function SshAccessApproval({
-  approval,
-  onRespond,
-  resolved,
-}: {
-  approval: Approval;
-  onRespond: ApprovalCardProps["onRespond"];
-  resolved: boolean;
-}) {
-  const t = useT();
-  return (
-    <Card className="border-warning/60 bg-warning-surface">
-      <CardHeader>
-        <CardTitle>{t("SSH agent access")}</CardTitle>
-        <span className="flex flex-wrap items-center gap-1 text-xs text-muted-foreground">
-          <span>{t("Capability upgrade")}</span>
-          <Badge tone="warning">{t("SSH approval")}</Badge>
-          <span aria-live="polite">{t(STATUS_LABEL[approval.status])}</span>
-        </span>
-      </CardHeader>
-      <CardContent className="flex flex-col gap-2">
-        <div className="flex flex-col gap-1 rounded-md border border-border bg-surface px-2 py-1.5 text-xs">
-          <p className="text-foreground">
-            {t("Grants this session read-only access to")}{" "}
-            <code className="font-mono">~/.ssh/config</code>
-            {t(", ")}
-            <code className="font-mono">known_hosts</code> {t("and the host")}{" "}
-            <code className="font-mono">SSH_AUTH_SOCK</code> {t("agent.")}
-          </p>
-          <p className="text-success">
-            {t(
-              "Local private keys become readable to this session; existing ControlMaster sockets stay blocked.",
-            )}
-          </p>
-          <p className="text-warning">
-            {t(
-              "Remote commands executed on a server are outside this machine's workspace sandbox.",
-            )}
-          </p>
-        </div>
-        {approval.request.command ? (
-          <pre className="overflow-auto rounded-md border border-border bg-surface px-2 py-1 font-mono text-xs text-foreground whitespace-pre-wrap">
-            {approval.request.command}
-          </pre>
-        ) : null}
-        <div className="flex flex-wrap gap-2">
-          <Button
-            size="sm"
-            disabled={resolved}
-            onClick={() => onRespond("approved")}
-          >
-            {t("Allow SSH agent for this session")}
-          </Button>
-          <Button
-            size="sm"
-            variant="outline"
-            disabled={resolved}
-            onClick={() => onRespond("denied")}
-          >
-            {t("Deny")}
-          </Button>
-        </div>
-      </CardContent>
-    </Card>
-  );
-}
-
 /**
  * Human-in-the-loop tool request. The reader sees the tool, the full command,
  * the request payload and any supplied reason before deciding, inside bounded
@@ -289,24 +89,6 @@ export function ApprovalCard({
 }: ApprovalCardProps) {
   const t = useT();
   const resolved = approval.status !== "pending";
-  if (approval.kind === "path_access") {
-    return (
-      <PathAccessApproval
-        approval={approval}
-        onRespond={onRespond}
-        resolved={resolved}
-      />
-    );
-  }
-  if (approval.kind === "ssh_access") {
-    return (
-      <SshAccessApproval
-        approval={approval}
-        onRespond={onRespond}
-        resolved={resolved}
-      />
-    );
-  }
   const { tool_name: toolName, command, payload } = approval.request;
   const reason = payloadReason(payload);
   const serialized = payloadText(payload);

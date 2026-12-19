@@ -2,10 +2,10 @@ use serde_json::{Value, json};
 
 use braid_protocol::domain::{
     Activity, Approval, ApprovalDecision, ApprovalStatus, InteractionMode, PermissionMode,
-    ServerEvent, SessionCapability, SubagentRun, Thread, ThreadStatus, ToolCallCategory,
-    ToolCallMetadata, ToolCallProgress, ToolCallStatus, ToolCompactionMetadata, ToolFileChange,
-    ToolSearchMetadata, ToolSkillMetadata, ToolTodoItem, ToolTodoStatus, ToolWebMetadata,
-    ToolWebResult, Turn, TurnStatus,
+    ServerEvent, SubagentRun, Thread, ThreadStatus, ToolCallCategory, ToolCallMetadata,
+    ToolCallProgress, ToolCallStatus, ToolCompactionMetadata, ToolFileChange, ToolSearchMetadata,
+    ToolSkillMetadata, ToolTodoItem, ToolTodoStatus, ToolWebMetadata, ToolWebResult, Turn,
+    TurnStatus,
 };
 use braid_protocol::error::ErrorCode;
 use braid_protocol::host::{
@@ -372,9 +372,9 @@ fn error_body_round_trips_code_and_message() {
 }
 
 #[test]
-fn protocol_constants_match_v2_contract() {
-    assert_eq!(PROTOCOL_VERSION, 2);
-    assert_eq!(MIN_COMPATIBLE_PROTOCOL, 1);
+fn protocol_constants_match_v3_contract() {
+    assert_eq!(PROTOCOL_VERSION, 3);
+    assert_eq!(MIN_COMPATIBLE_PROTOCOL, 3);
     assert_eq!(WS_SUBPROTOCOL, "braid.v1");
 }
 
@@ -3465,46 +3465,4 @@ fn project_flow_dtos_round_trip_and_tolerate_missing_or_unknown_fields() {
     assert_eq!(value["entries"][0]["name"], json!("README.md"));
     assert_eq!(value["truncated"], json!(true));
     assert!(value.get("future_field").is_none());
-}
-
-// ---- Session capabilities: legacy aliases and additive canonical values -----
-
-#[test]
-fn session_capability_legacy_wire_values_keep_their_variants() {
-    let ssh: SessionCapability = serde_json::from_value(json!("ssh_agent")).unwrap();
-    assert!(matches!(ssh, SessionCapability::SshAgent));
-    assert_eq!(serde_json::to_value(ssh).unwrap(), json!("ssh_agent"));
-
-    let caches: SessionCapability = serde_json::from_value(json!("dev_caches")).unwrap();
-    assert!(matches!(caches, SessionCapability::DevCaches));
-    assert_eq!(serde_json::to_value(caches).unwrap(), json!("dev_caches"));
-}
-
-#[test]
-fn session_capability_additive_values_round_trip() {
-    let cases = [
-        ("signing", SessionCapability::Signing),
-        ("dev_tools", SessionCapability::DevTools),
-        ("desktop", SessionCapability::Desktop),
-        ("automation", SessionCapability::Automation),
-        ("cloud", SessionCapability::Cloud),
-        ("global_install", SessionCapability::GlobalInstall),
-    ];
-    for (wire, expected) in cases {
-        let decoded: SessionCapability =
-            serde_json::from_value(json!(wire)).expect("known capability must decode");
-        assert_eq!(decoded, expected, "wire value {wire} must decode");
-        assert_eq!(
-            serde_json::to_value(decoded).unwrap(),
-            json!(wire),
-            "wire value {wire} must round-trip"
-        );
-    }
-}
-
-#[test]
-fn unknown_session_capability_maps_to_unknown() {
-    let future: SessionCapability = serde_json::from_value(json!("teleportation")).unwrap();
-    assert!(matches!(future, SessionCapability::Unknown));
-    assert_eq!(serde_json::to_value(future).unwrap(), json!("unknown"));
 }

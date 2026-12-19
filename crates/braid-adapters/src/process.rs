@@ -236,42 +236,16 @@ mod job {
 
 impl ManagedProcess {
     /// Spawns `program` with `args` in `cwd`, applying `env` only to the child.
+    ///
+    /// Every provider child loses `BRAID_AUTH_TOKEN`.
     pub fn spawn(
         program: &str,
         args: &[String],
         cwd: &Path,
         env: &[(String, String)],
     ) -> Result<(Arc<Self>, ProcessIo), AdapterError> {
-        Self::spawn_with(program, args, cwd, env, None)
-    }
-
-    /// Spawns `program` inside the compiled session sandbox when one is supplied.
-    ///
-    /// Every provider child loses `BRAID_AUTH_TOKEN`; under a sandbox it runs through the
-    /// Seatbelt or Bubblewrap wrapper, receives `SSH_AUTH_SOCK` only when the session enabled SSH
-    /// agent access, and gets a session-private `ControlPath` for git's ssh transport.
-    pub fn spawn_with(
-        program: &str,
-        args: &[String],
-        cwd: &Path,
-        env: &[(String, String)],
-        sandbox: Option<&braid_sandbox::SessionIsolationPolicy>,
-    ) -> Result<(Arc<Self>, ProcessIo), AdapterError> {
-        let wrapper = sandbox
-            .filter(|policy| !policy.is_unrestricted())
-            .and_then(|policy| policy.command_wrapper_for(program));
-        let mut command = match &wrapper {
-            Some(wrapper) => {
-                let mut command = tokio::process::Command::new(&wrapper.program);
-                command.args(&wrapper.args).arg(program).args(args);
-                command
-            }
-            None => {
-                let mut command = tokio::process::Command::new(program);
-                command.args(args);
-                command
-            }
-        };
+        let mut command = tokio::process::Command::new(program);
+        command.args(args);
         command
             .current_dir(cwd)
             .env_remove("BRAID_AUTH_TOKEN")
@@ -283,44 +257,6 @@ impl ManagedProcess {
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
             .kill_on_drop(true);
-        if let Some(policy) = sandbox.filter(|policy| !policy.is_unrestricted()) {
-            let effective_path = env
-                .iter()
-                .rev()
-                .find(|(key, _)| key == "PATH")
-                .map(|(_, value)| std::ffi::OsString::from(value))
-                .or_else(|| std::env::var_os("PATH"));
-            if let Some(path) = effective_path {
-                command.env("PATH", policy.filter_path(&path));
-            }
-            match policy.ssh_agent_socket() {
-                Some(socket) => {
-                    command.env("SSH_AUTH_SOCK", socket);
-                }
-                None => {
-                    command.env_remove("SSH_AUTH_SOCK");
-                }
-            }
-            if let Some(dir) = policy.ssh_control_path_dir()
-                && !env.iter().any(|(key, _)| key == "GIT_SSH_COMMAND")
-            {
-                let _ = std::fs::create_dir_all(&dir);
-                command.env(
-                    "GIT_SSH_COMMAND",
-                    format!("ssh -o ControlPath={}", dir.join("%C").display()),
-                );
-            }
-            if policy.capabilities().docker {
-                for key in ["DOCKER_HOST", "DOCKER_CONTEXT"] {
-                    if let Some(value) = std::env::var_os(key) {
-                        command.env(key, value);
-                    }
-                }
-            } else {
-                command.env_remove("DOCKER_HOST");
-                command.env_remove("DOCKER_CONTEXT");
-            }
-        }
 
         #[cfg(unix)]
         {
@@ -1103,30 +1039,9 @@ pub fn spawn_stderr_drain(
     provider: &'static str,
     probe: Option<StderrAuthProbe>,
 ) {
-    spawn_stderr_drain_with_violations(stderr, provider, probe, None);
-}
-
-/// Drains `stderr`, forwarding OS-sandbox denial lines to the runtime as structured violations.
-pub fn spawn_stderr_drain_with_violations(
-    stderr: ChildStderr,
-    provider: &'static str,
-    probe: Option<StderrAuthProbe>,
-    violations: Option<mpsc::Sender<NormalizedAgentEvent>>,
-) {
     tokio::spawn(async move {
         let mut lines = BufReader::new(stderr).lines();
         while let Ok(Some(line)) = lines.next_line().await {
-            if let Some(tx) = violations.as_ref()
-                && let Some(denial) = braid_sandbox::parse_seatbelt_denial(&line)
-            {
-                let _ = tx
-                    .send(NormalizedAgentEvent::SandboxViolation {
-                        path: denial.path,
-                        operation: denial.operation,
-                        detail: denial.detail,
-                    })
-                    .await;
-            }
             // Auth detection runs on the raw line so redaction/truncation cannot hide the marker;
             // every emitted form is redacted and bounded before it reaches logs or events.
             let auth_failure = executable::mentions_auth_failure(&line);
