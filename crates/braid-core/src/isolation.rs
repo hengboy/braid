@@ -553,8 +553,29 @@ pub fn build_session_policy(
     provider: &str,
     scope: &SessionAccessScope,
 ) -> SessionIsolationPolicy {
+    build_session_policy_with_ssh_socket(
+        config,
+        thread_id,
+        workspace_root,
+        session_runtime_root,
+        provider,
+        scope,
+        None,
+    )
+}
+
+/// Build the isolation policy of one session with the built-in SSH agent socket when enabled.
+pub fn build_session_policy_with_ssh_socket(
+    config: &IsolationConfig,
+    thread_id: &str,
+    workspace_root: &Path,
+    session_runtime_root: &Path,
+    provider: &str,
+    scope: &SessionAccessScope,
+    ssh_agent_socket: Option<PathBuf>,
+) -> SessionIsolationPolicy {
     match home_directory() {
-        Some(home) => build_session_policy_with_home(
+        Some(home) => build_session_policy_with_home_and_socket(
             config,
             thread_id,
             workspace_root,
@@ -562,6 +583,7 @@ pub fn build_session_policy(
             provider,
             scope,
             &home,
+            ssh_agent_socket,
         ),
         None => SessionIsolationPolicy::compile(IsolationPolicyInput {
             thread_id: thread_id.to_owned(),
@@ -574,6 +596,7 @@ pub fn build_session_policy(
             capabilities: sandbox_capabilities(&scope.capabilities),
             unrestricted: !config.enabled
                 || scope.isolation_mode == SessionIsolationMode::UnrestrictedOverride,
+            ssh_agent_socket,
         }),
     }
 }
@@ -588,6 +611,30 @@ pub fn build_session_policy_with_home(
     scope: &SessionAccessScope,
     home: &Path,
 ) -> SessionIsolationPolicy {
+    build_session_policy_with_home_and_socket(
+        config,
+        thread_id,
+        workspace_root,
+        session_runtime_root,
+        provider,
+        scope,
+        home,
+        None,
+    )
+}
+
+/// Same as [`build_session_policy_with_ssh_socket`] with an explicit home.
+#[allow(clippy::too_many_arguments)]
+pub fn build_session_policy_with_home_and_socket(
+    config: &IsolationConfig,
+    thread_id: &str,
+    workspace_root: &Path,
+    session_runtime_root: &Path,
+    provider: &str,
+    scope: &SessionAccessScope,
+    home: &Path,
+    ssh_agent_socket: Option<PathBuf>,
+) -> SessionIsolationPolicy {
     SessionIsolationPolicy::compile_with_home(
         IsolationPolicyInput {
             thread_id: thread_id.to_owned(),
@@ -600,6 +647,7 @@ pub fn build_session_policy_with_home(
             capabilities: sandbox_capabilities(&scope.capabilities),
             unrestricted: !config.enabled
                 || scope.isolation_mode == SessionIsolationMode::UnrestrictedOverride,
+            ssh_agent_socket,
         },
         home,
     )

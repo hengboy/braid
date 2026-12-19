@@ -44,6 +44,12 @@ export {
   type ShortcutSettingsProps,
 } from "./ShortcutSettings";
 export {
+  SshAgentSettings,
+  type SshAgentSettingsProps,
+  SshSignApprovalDialog,
+  type SshSignApprovalDialogProps,
+} from "./SshAgentSettings";
+export {
   type DesktopUpdateController,
   type DesktopUpdatePhase,
   useDesktopUpdate,

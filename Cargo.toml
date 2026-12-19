@@ -96,10 +96,14 @@ windows-sys = { version = "0.61", features = [
 ] }
 zip = { version = "9", default-features = false, features = ["deflate"] }
 
+chacha20poly1305 = "0.10"
 keyring-core = "1.0.1"
 apple-native-keyring-store = "1"
 windows-native-keyring-store = "1"
 linux-keyutils-keyring-store = "1"
+signature = "3"
+ssh-key = { version = "0.7", features = ["ed25519", "encryption"] }
+zeroize = "1"
 
 # Proc macros and build scripts run on the host and are never shipped, so stripping their
 # debug info buys nothing while breaking macOS 27: the stripped `sqlx-macros` dylib gets a

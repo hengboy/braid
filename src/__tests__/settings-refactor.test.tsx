@@ -83,6 +83,7 @@ const CATEGORY_LABELS = [
   "Projects",
   "Providers",
   "Hosts",
+  "SSH Agent",
   "Devices",
   "About & Diagnostics",
 ] as const;

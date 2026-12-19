@@ -734,6 +734,7 @@ pub(super) fn not_handled_by_runtime() -> Outcome {
             detail: None,
         }),
         terminal_cleanup: None,
+        sign_resolutions: Vec::new(),
     }
 }
 

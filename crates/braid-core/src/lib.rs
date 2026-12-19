@@ -20,6 +20,7 @@ pub mod metrics;
 pub mod ports;
 pub mod redaction;
 pub mod runtime;
+pub mod ssh_agent;
 pub mod storage;
 pub mod subagent_files;
 pub mod testing;

@@ -14,6 +14,9 @@ import type {
   ProviderSummary,
   ProviderUpdateCheck,
   QuickPresetDir,
+  SshAgentState,
+  SshKeyPolicy,
+  SshSignDecision,
   UpdateJob,
 } from "@braid/protocol-ts";
 import {
@@ -22,6 +25,7 @@ import {
   Folder,
   Info,
   Keyboard,
+  KeyRound,
   type LucideIcon,
   Monitor,
   Moon,
@@ -60,6 +64,7 @@ import { HostsSettingsPanel } from "./HostsSettings";
 import { NotificationsSettingsPanel } from "./NotificationsSettings";
 import { ProviderSettingsPanel } from "./ProviderSettingsPanel";
 import { ShortcutSettings } from "./ShortcutSettings";
+import { SshAgentSettings } from "./SshAgentSettings";
 import type { DesktopUpdateController } from "./useDesktopUpdate";
 
 export type SettingsCategory =
@@ -71,6 +76,7 @@ export type SettingsCategory =
   | "projects"
   | "providers"
   | "hosts"
+  | "ssh-agent"
   | "devices"
   | "about";
 
@@ -152,6 +158,36 @@ export type HostSettingsDialogProps = {
   onPreflightPath?: (path: string) => Promise<PathPreflightResult>;
   quickPresets?: QuickPresetDir[];
   onPickExternalPath?: (kind: "file" | "directory") => Promise<string | null>;
+  /** Built-in SSH agent switch, keys, trusted hosts and pending sign requests. */
+  sshAgentState?: SshAgentState;
+  onUpdateSshAgentSettings?: (
+    enabled: boolean,
+    expectedRevision: number,
+  ) => Promise<SshAgentState>;
+  onGenerateSshKey?: (input: {
+    label: string;
+    comment: string;
+  }) => Promise<SshAgentState>;
+  onImportSshKey?: (input: {
+    label: string;
+    private_key: string;
+    passphrase: string | null;
+  }) => Promise<SshAgentState>;
+  onUpdateSshKey?: (input: {
+    key_id: string;
+    label: string | null;
+    policy: SshKeyPolicy;
+  }) => Promise<SshAgentState>;
+  onDeleteSshKey?: (keyId: string) => Promise<SshAgentState>;
+  onUpsertSshKnownHost?: (input: {
+    host: string;
+    public_key: string;
+  }) => Promise<SshAgentState>;
+  onDeleteSshKnownHost?: (fingerprint: string) => Promise<SshAgentState>;
+  onRespondSshSignRequest?: (
+    requestId: string,
+    decision: SshSignDecision,
+  ) => Promise<SshAgentState>;
   hosts?: HostSwitcherHost[];
   activeHostId?: string;
   onAddHost?: () => void;
@@ -216,6 +252,13 @@ const SETTINGS_CATEGORIES: readonly SettingsCategoryDefinition[] = [
     label: "Hosts",
     description: "This host and the remote hosts registered on this device.",
     icon: Server,
+  },
+  {
+    id: "ssh-agent",
+    label: "SSH Agent",
+    description:
+      "Wrapped signing keys, policies and trusted host fingerprints.",
+    icon: KeyRound,
   },
   {
     id: "devices",
@@ -353,6 +396,15 @@ export function HostSettingsDialog({
   onPreflightPath,
   quickPresets,
   onPickExternalPath,
+  sshAgentState,
+  onUpdateSshAgentSettings,
+  onGenerateSshKey,
+  onImportSshKey,
+  onUpdateSshKey,
+  onDeleteSshKey,
+  onUpsertSshKnownHost,
+  onDeleteSshKnownHost,
+  onRespondSshSignRequest,
   hosts,
   activeHostId,
   onAddHost,
@@ -785,6 +837,20 @@ export function HostSettingsDialog({
             onPreflightPath={onPreflightPath}
             quickPresets={quickPresets}
             onPickExternalPath={onPickExternalPath}
+          />
+        );
+      case "ssh-agent":
+        return (
+          <SshAgentSettings
+            state={sshAgentState}
+            onUpdateSettings={onUpdateSshAgentSettings}
+            onGenerateKey={onGenerateSshKey}
+            onImportKey={onImportSshKey}
+            onUpdateKey={onUpdateSshKey}
+            onDeleteKey={onDeleteSshKey}
+            onUpsertKnownHost={onUpsertSshKnownHost}
+            onDeleteKnownHost={onDeleteSshKnownHost}
+            onRespondSignRequest={onRespondSshSignRequest}
           />
         );
       case "shortcuts":

@@ -195,11 +195,16 @@ async fn run_serve(args: ServeArgs, data_dir: PathBuf) -> Result<()> {
     let watcher = assembly::workspace_watcher(&config);
     let ports = assembly::runtime_ports(&config, Arc::clone(&pty), Arc::clone(&watcher));
 
+    let mut runtime_config =
+        assembly::runtime_config(&config, limits, &data_dir, identity.host_id.clone(), hooks);
+    runtime_config.secret_store = Some(braid_core::runtime::SecretStoreRef(Arc::new(
+        FileSecretStore::new(data_dir.join("secret")),
+    )));
     let runtime = Runtime::spawn_with_ports(
         storage.clone(),
         Arc::clone(&providers.providers),
         blobs.clone(),
-        assembly::runtime_config(&config, limits, &data_dir, identity.host_id.clone(), hooks),
+        runtime_config,
         ports.clone(),
     )
     .await

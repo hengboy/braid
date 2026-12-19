@@ -18,6 +18,8 @@ import type {
   RestoreMode,
   SandboxViolationRecord,
   SessionAccessScope,
+  SshAgentState,
+  SshSignRequest,
   SubagentHistoryResult,
   SubagentItem,
   SubagentRun,
@@ -264,6 +266,8 @@ export type HostState = {
   accessScopeByThread: Record<string, SessionAccessScope>;
   /** Host-wide defaults new sessions inherit until the operator changes them. */
   hostAccessScopeDefaults: HostAccessScopeDefaults;
+  /** Built-in SSH agent switch, managed keys, trusted hosts and pending sign requests. */
+  sshAgentState: SshAgentState;
   /** One-click directory presets the host offers for path grants. */
   quickPresets: QuickPresetDir[];
   /** Denied filesystem operations the sandbox reported, newest last per thread. */
@@ -382,6 +386,7 @@ export type BraidStoreApi = StoreApi<BraidState> & {
     hostId: HostId,
     defaults: HostAccessScopeDefaults,
   ): void;
+  setSshAgentState(hostId: HostId, state: SshAgentState): void;
   /** Replaces the host's one-click path grant presets. */
   setQuickPresets(hostId: HostId, presets: QuickPresetDir[]): void;
   /** Merges non-sensitive layout, drawer and diff preferences. */
@@ -957,6 +962,14 @@ function mergePreferences(
   };
 }
 
+/** Empty SSH agent snapshot used before the host answers. */
+export const EMPTY_SSH_AGENT_STATE: SshAgentState = {
+  settings: { enabled: false, revision: 0 },
+  keys: [],
+  known_hosts: [],
+  pending_sign_requests: [],
+};
+
 function emptyHostState(): HostState {
   return {
     projects: [],
@@ -990,6 +1003,7 @@ function emptyHostState(): HostState {
       revision: 0,
       locked: false,
     },
+    sshAgentState: EMPTY_SSH_AGENT_STATE,
     quickPresets: [],
     sandboxViolationsByThread: {},
   };
@@ -2429,6 +2443,35 @@ function reduceEvent(
     };
   }
 
+  // A pending SSH signing request lives on the host stream so the approval dialog appears
+  // regardless of which thread the operator has open.
+  if (event.type === "ssh_sign_requested") {
+    const current = host.sshAgentState ?? EMPTY_SSH_AGENT_STATE;
+    return {
+      ...host,
+      sshAgentState: {
+        ...current,
+        pending_sign_requests: upsertById<SshSignRequest>(
+          current.pending_sign_requests,
+          event.request,
+          (request) => request.request_id,
+        ),
+      },
+    };
+  }
+  if (event.type === "ssh_sign_resolved") {
+    const current = host.sshAgentState ?? EMPTY_SSH_AGENT_STATE;
+    return {
+      ...host,
+      sshAgentState: {
+        ...current,
+        pending_sign_requests: current.pending_sign_requests.filter(
+          (request) => request.request_id !== event.request_id,
+        ),
+      },
+    };
+  }
+
   if (event.type === "text_delta") {
     return applyHotDelta(
       host,
@@ -3419,6 +3462,9 @@ export function createBraidStore(): BraidStoreApi {
         ...host,
         hostAccessScopeDefaults: defaults,
       }));
+    },
+    setSshAgentState(hostId, state) {
+      updateHost(hostId, (host) => ({ ...host, sshAgentState: state }));
     },
     setQuickPresets(hostId, presets) {
       updateHost(hostId, (host) => ({ ...host, quickPresets: presets }));

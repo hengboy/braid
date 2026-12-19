@@ -8,8 +8,9 @@ use crate::domain::{
     AccessScopeDefaultGrant, ActionApproval, ActionApprovalOutcome, Activity, Approval,
     ApprovalDecision, BackgroundTaskSummary, ConfirmedPathGrantInput, DeliveryIntent, DispatchMode,
     InteractionMode, PathAccessMode, PathGrantScope, PathGrantSource, PermissionMode, RestoreMode,
-    ServerEvent, SessionCapability, SessionIsolationMode, SubagentItem, SubagentRun,
-    SubagentSummary, Thread, ToolCallProgress, Turn, TurnItem, UserMessage, WorkspaceMode,
+    ServerEvent, SessionCapability, SessionIsolationMode, SshKeyPolicy, SshSignDecision,
+    SubagentItem, SubagentRun, SubagentSummary, Thread, ToolCallProgress, Turn, TurnItem,
+    UserMessage, WorkspaceMode,
 };
 use crate::host::{HostDescriptor, ProviderSummary};
 use crate::http::{AttachmentInfo, ErrorBody};
@@ -372,6 +373,52 @@ pub enum Command {
         capabilities: Vec<SessionCapability>,
         expected_revision: u64,
     },
+    /// Read the SSH agent switch, managed keys, known hosts and pending sign requests.
+    SshAgentStateGet,
+    /// Toggle the built-in SSH agent.
+    SshAgentSettingsUpdate {
+        enabled: bool,
+        expected_revision: u64,
+    },
+    /// Generate and store a new managed Ed25519 key.
+    SshKeyGenerate {
+        label: String,
+        #[serde(default)]
+        comment: String,
+    },
+    /// Import an OpenSSH private key into the host's wrapped key store.
+    SshKeyImport {
+        label: String,
+        private_key: String,
+        #[serde(default)]
+        passphrase: Option<String>,
+    },
+    /// Change one key's label or authorization policy.
+    SshKeyUpdate {
+        key_id: String,
+        #[serde(default)]
+        label: Option<String>,
+        #[serde(default)]
+        policy: Option<SshKeyPolicy>,
+    },
+    /// Remove one managed key.
+    SshKeyDelete {
+        key_id: String,
+    },
+    /// Trust or update one SSH host public key.
+    SshKnownHostUpsert {
+        host: String,
+        public_key: String,
+    },
+    /// Forget one trusted host-key fingerprint.
+    SshKnownHostDelete {
+        fingerprint: String,
+    },
+    /// Answer one pending SSH signing request.
+    SshSignRespond {
+        request_id: String,
+        decision: SshSignDecision,
+    },
     /// Forward-compatibility fallback for methods introduced by a newer client.
     #[default]
     Unknown,
@@ -422,6 +469,15 @@ const KNOWN_COMMAND_METHODS: &[&str] = &[
     "quick_grant_presets_list",
     "host_access_scope_defaults_get",
     "host_access_scope_defaults_update",
+    "ssh_agent_state_get",
+    "ssh_agent_settings_update",
+    "ssh_key_generate",
+    "ssh_key_import",
+    "ssh_key_update",
+    "ssh_key_delete",
+    "ssh_known_host_upsert",
+    "ssh_known_host_delete",
+    "ssh_sign_respond",
 ];
 
 /// Decodable mirror of the known [`Command`] variants.
@@ -603,6 +659,43 @@ enum KnownCommand {
         grants: Vec<AccessScopeDefaultGrant>,
         capabilities: Vec<SessionCapability>,
         expected_revision: u64,
+    },
+    SshAgentStateGet,
+    SshAgentSettingsUpdate {
+        enabled: bool,
+        expected_revision: u64,
+    },
+    SshKeyGenerate {
+        label: String,
+        #[serde(default)]
+        comment: String,
+    },
+    SshKeyImport {
+        label: String,
+        private_key: String,
+        #[serde(default)]
+        passphrase: Option<String>,
+    },
+    SshKeyUpdate {
+        key_id: String,
+        #[serde(default)]
+        label: Option<String>,
+        #[serde(default)]
+        policy: Option<SshKeyPolicy>,
+    },
+    SshKeyDelete {
+        key_id: String,
+    },
+    SshKnownHostUpsert {
+        host: String,
+        public_key: String,
+    },
+    SshKnownHostDelete {
+        fingerprint: String,
+    },
+    SshSignRespond {
+        request_id: String,
+        decision: SshSignDecision,
     },
 }
 
@@ -834,6 +927,49 @@ impl From<KnownCommand> for Command {
                 grants,
                 capabilities,
                 expected_revision,
+            },
+            KnownCommand::SshAgentStateGet => Self::SshAgentStateGet,
+            KnownCommand::SshAgentSettingsUpdate {
+                enabled,
+                expected_revision,
+            } => Self::SshAgentSettingsUpdate {
+                enabled,
+                expected_revision,
+            },
+            KnownCommand::SshKeyGenerate { label, comment } => {
+                Self::SshKeyGenerate { label, comment }
+            }
+            KnownCommand::SshKeyImport {
+                label,
+                private_key,
+                passphrase,
+            } => Self::SshKeyImport {
+                label,
+                private_key,
+                passphrase,
+            },
+            KnownCommand::SshKeyUpdate {
+                key_id,
+                label,
+                policy,
+            } => Self::SshKeyUpdate {
+                key_id,
+                label,
+                policy,
+            },
+            KnownCommand::SshKeyDelete { key_id } => Self::SshKeyDelete { key_id },
+            KnownCommand::SshKnownHostUpsert { host, public_key } => {
+                Self::SshKnownHostUpsert { host, public_key }
+            }
+            KnownCommand::SshKnownHostDelete { fingerprint } => {
+                Self::SshKnownHostDelete { fingerprint }
+            }
+            KnownCommand::SshSignRespond {
+                request_id,
+                decision,
+            } => Self::SshSignRespond {
+                request_id,
+                decision,
             },
         }
     }

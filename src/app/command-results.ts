@@ -6,6 +6,7 @@ import type {
   QuickPresetDir,
   SessionAccessScope,
   SessionPathGrant,
+  SshAgentState,
   Thread,
 } from "@braid/protocol-ts";
 
@@ -89,6 +90,29 @@ export function extractHostAccessScopeDefaultsResult(
       typeof candidate.locked === "boolean"
     ) {
       return candidate as unknown as HostAccessScopeDefaults;
+    }
+  }
+  return null;
+}
+
+/** Reads the SSH agent state snapshot a command returned, bare or under `data`. */
+export function extractSshAgentStateResult(
+  result: unknown,
+): SshAgentState | null {
+  const direct = asRecord(result);
+  const data = asRecord(direct?.data);
+  for (const candidate of [direct, data]) {
+    const settings = asRecord(candidate?.settings);
+    if (
+      candidate &&
+      settings &&
+      typeof settings.enabled === "boolean" &&
+      typeof settings.revision === "number" &&
+      Array.isArray(candidate.keys) &&
+      Array.isArray(candidate.known_hosts) &&
+      Array.isArray(candidate.pending_sign_requests)
+    ) {
+      return candidate as unknown as SshAgentState;
     }
   }
   return null;
