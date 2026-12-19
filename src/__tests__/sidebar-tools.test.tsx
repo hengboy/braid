@@ -12,10 +12,10 @@ import type {
   UpdateJob,
   UsageSummary,
 } from "@braid/protocol-ts";
-import { render, screen, waitFor, within } from "@testing-library/react";
+import { act, render, screen, waitFor, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import { App } from "../app/App";
+import { App, type AppHostManager } from "../app/App";
 import { AppProviders } from "../app/providers";
 import { translate } from "../lib/i18n";
 import { formatTokenCount, formatTokenNumber } from "../lib/usage";
@@ -2807,6 +2807,63 @@ describe("provider update chrome", () => {
     expect(
       within(dialog).getByRole("button", { name: "Update all (1)" }),
     ).toBeInTheDocument();
+  });
+
+  it("waits for the active host connection before checking providers", async () => {
+    const user = userEvent.setup();
+    const client = createFakeClient();
+    client.store.setHostDescriptor(HOST_ID, {
+      ...descriptor(),
+      available_providers: [offer("codex", "Codex")],
+    });
+    let hostStatus: "connecting" | "connected" = "connecting";
+    const listeners = new Set<() => void>();
+    const manager = {
+      hosts: () => [
+        {
+          hostId: HOST_ID,
+          displayName: "Local",
+          kind: "local_embedded",
+          status: hostStatus,
+          enabled: true,
+        },
+      ],
+      totalPendingApprovals: () => 0,
+      pendingApprovals: () => [],
+      onUpdate: (listener: () => void) => {
+        listeners.add(listener);
+        return () => listeners.delete(listener);
+      },
+    } as unknown as AppHostManager;
+    programUpdates(client, {
+      check: () => {
+        if (hostStatus !== "connected") {
+          throw new Error("rpc client is not connected");
+        }
+        return { providers: [current("codex")] };
+      },
+    });
+    render(
+      <AppProviders>
+        <App client={client as unknown as AppClient} manager={manager} />
+      </AppProviders>,
+    );
+    const rootSidebar = await sidebar();
+    expect(dispatched(client, "provider_update_check")).toHaveLength(0);
+
+    hostStatus = "connected";
+    act(() => {
+      for (const listener of listeners) listener();
+    });
+    await waitFor(() =>
+      expect(dispatched(client, "provider_update_check")).toHaveLength(1),
+    );
+    await user.click(
+      within(rootSidebar).getByRole("button", { name: "Updates" }),
+    );
+    const dialog = await screen.findByRole("dialog", { name: "Updates" });
+    expect(within(dialog).queryByRole("alert")).toBeNull();
+    expect(providerRow(dialog, "codex")).toHaveTextContent("Up to date");
   });
 
   it("renders compact update cards with agent brand marks", async () => {

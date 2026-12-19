@@ -80,6 +80,34 @@ describe("useUpdateCenter automatic check schedule", () => {
     unmount();
   });
 
+  it("waits for the host connection before checking and retries on reconnect", async () => {
+    const { client, checkCalls } = createClient();
+    const { result, rerender, unmount } = renderHook(
+      ({ connected }: { connected: boolean }) =>
+        useUpdateCenter(
+          client,
+          makeHostDescriptor(),
+          { enabled: true, intervalHours: 1 },
+          connected,
+        ),
+      { initialProps: { connected: false } },
+    );
+    await flush();
+    expect(checkCalls()).toBe(0);
+    expect(result.current.checkError).toBeNull();
+
+    rerender({ connected: true });
+    await flush();
+    expect(checkCalls()).toBe(1);
+
+    rerender({ connected: false });
+    await flush();
+    rerender({ connected: true });
+    await flush();
+    expect(checkCalls()).toBe(2);
+    unmount();
+  });
+
   it("re-checks on the configured interval", async () => {
     const { client, checkCalls } = createClient();
     const { unmount } = renderHook(() =>

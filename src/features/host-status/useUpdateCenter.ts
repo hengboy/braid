@@ -318,7 +318,9 @@ export function useUpdateCenter(
   client: UpdateCenterClient,
   descriptor: HostDescriptor | undefined,
   updateChecks?: UpdateChecksPreferences,
+  hostConnected?: boolean,
 ): UpdateCenter {
+  const connected = hostConnected ?? descriptor !== undefined;
   const { enabled: updateChecksEnabled, intervalHours } =
     resolveUpdateChecksPreferences(updateChecks);
   const t = useT();
@@ -375,7 +377,7 @@ export function useUpdateCenter(
   }, [client]);
 
   // Every host owns its own update answers. A host change resets the surfaces
-  // and immediately checks the newly selected host.
+  // without checking; the check below waits for the connection.
   useEffect(() => {
     sequence.current += 1;
     setChecks(null);
@@ -387,17 +389,26 @@ export function useUpdateCenter(
     setStartError(null);
     runningProviderRef.current = null;
     setRunningProviderId(null);
-    void checkProviders();
     return () => {
       sequence.current += 1;
     };
-  }, [client, checkProviders]);
+  }, [client]);
+
+  // The mount check waits for the host connection and reruns after a
+  // reconnect; calling the RPC client before its socket is open would reject
+  // with "rpc client is not connected" and leave every version unknown.
+  useEffect(() => {
+    if (!connected) {
+      return;
+    }
+    void checkProviders();
+  }, [client, connected, checkProviders]);
 
   // While mounted, an enabled schedule re-checks on the chosen cadence. The
   // mount check above counts as the launch check; the timer only re-runs it.
   // A tick while a check is still in flight is skipped inside checkProviders.
   useEffect(() => {
-    if (!updateChecksEnabled) {
+    if (!updateChecksEnabled || !connected) {
       return;
     }
     const timer = setInterval(
@@ -409,7 +420,7 @@ export function useUpdateCenter(
     return () => {
       clearInterval(timer);
     };
-  }, [checkProviders, intervalHours, updateChecksEnabled]);
+  }, [checkProviders, connected, intervalHours, updateChecksEnabled]);
 
   const pollJob = useCallback(
     async (jobId: string, seq: number): Promise<UpdateJob | null> => {
