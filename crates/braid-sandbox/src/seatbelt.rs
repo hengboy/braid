@@ -41,6 +41,20 @@ const GUI_SERVICES: &[&str] = &[
     "com.apple.launchservices.secure",
 ];
 
+/// LaunchServices services a desktop-capable session needs to resolve and open files and URLs.
+///
+/// `lsopen` alone is insufficient on current macOS: the `open` command reads the LaunchServices
+/// secure preferences and looks up the `lsd` application database, and opening a URL also goes
+/// through `lsd` and the quarantine resolver. Without these lookups LaunchServices reports
+/// "No application knows how to open URL" or "The executable is missing" inside the sandbox.
+const LAUNCH_SERVICES: &[&str] = &[
+    "com.apple.lsd.mapdb",
+    "com.apple.lsd.open",
+    "com.apple.lsd.openurl",
+    "com.apple.lsd.xpc",
+    "com.apple.coreservices.quarantine-resolver",
+];
+
 /// Chromium's per-browser-process rendezvous service name.
 ///
 /// Every renderer, GPU and utility child looks up `<bundle-id>.MachPortRendezvousServer.<pid>`
@@ -114,6 +128,11 @@ pub(crate) fn compile(inputs: &ProfileInputs<'_>) -> String {
     if inputs.desktop_access {
         body.push_str("(allow lsopen)\n");
         body.push_str("(allow mach-lookup (global-name \"com.apple.pasteboard.1\"))\n");
+        for service in LAUNCH_SERVICES {
+            body.push_str(&format!(
+                "(allow mach-lookup (global-name \"{service}\"))\n"
+            ));
+        }
     }
     if inputs.automation_access {
         body.push_str("(allow appleevent-send)\n");
