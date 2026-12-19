@@ -1048,6 +1048,116 @@ async fn output_above_the_tail_cap_keeps_only_the_bounded_tail() {
     );
 }
 
+#[cfg(unix)]
+struct EnvPathGuard(Option<std::ffi::OsString>);
+
+#[cfg(unix)]
+impl Drop for EnvPathGuard {
+    fn drop(&mut self) {
+        if let Some(value) = &self.0 {
+            // SAFETY: the test holds the only PATH mutation in this binary and restores it here.
+            unsafe {
+                std::env::set_var("PATH", value);
+            }
+        }
+    }
+}
+
+/// Runner that swaps the `claude` symlink to a newer versioned binary, as the native updater does.
+#[cfg(unix)]
+struct SymlinkSwapRunner {
+    link: std::path::PathBuf,
+    target: std::path::PathBuf,
+}
+
+#[cfg(unix)]
+#[async_trait]
+impl UpdateCommandRunner for SymlinkSwapRunner {
+    async fn run(&self, program: &str, args: &[String]) -> Result<CommandOutcome, String> {
+        assert_eq!(program, "claude");
+        assert_eq!(args, ["update".to_owned()]);
+        std::fs::remove_file(&self.link).map_err(|error| error.to_string())?;
+        std::os::unix::fs::symlink(&self.target, &self.link).map_err(|error| error.to_string())?;
+        Ok(success(
+            "Current version: 1.0.0\nChecking for updates to latest version…\nUpdating to 2.0.0…\nSuccessfully updated from 1.0.0 to version 2.0.0\n",
+        ))
+    }
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn claude_update_verified_when_update_swaps_symlinked_version() {
+    use std::os::unix::fs::PermissionsExt;
+
+    use braid_adapters::claude_cli::ClaudeCliAdapter;
+    use braid_adapters::registry::AdapterRegistry;
+
+    let dir = tempfile::tempdir().expect("tempdir");
+    let bin = dir.path().join("bin");
+    let v1 = dir.path().join("v1");
+    let v2 = dir.path().join("v2");
+    for path in [&bin, &v1, &v2] {
+        std::fs::create_dir_all(path).expect("create version dir");
+    }
+    for (folder, version) in [(&v1, "1.0.0"), (&v2, "2.0.0")] {
+        let script = folder.join("claude");
+        std::fs::write(
+            &script,
+            format!(
+                "#!/bin/sh\ncase \"$1\" in\n--version) echo \"{version} (Claude Code)\" ;;\nauth) echo '{{\"loggedIn\":true}}' ;;\n*) exit 1 ;;\nesac\n"
+            ),
+        )
+        .expect("write claude fixture");
+        let mut permissions = std::fs::metadata(&script)
+            .expect("claude fixture metadata")
+            .permissions();
+        permissions.set_mode(0o755);
+        std::fs::set_permissions(&script, permissions).expect("make claude fixture executable");
+    }
+    let link = bin.join("claude");
+    std::os::unix::fs::symlink(v1.join("claude"), &link).expect("create first symlink");
+
+    let previous = std::env::var_os("PATH");
+    let _guard = EnvPathGuard(previous);
+    // SAFETY: this test is the only PATH consumer and mutation in this binary.
+    unsafe {
+        std::env::set_var("PATH", &bin);
+    }
+
+    let registry: Arc<dyn ProviderRegistry> =
+        Arc::new(AdapterRegistry::with_providers(vec![Arc::new(
+            ClaudeCliAdapter::new(),
+        )]));
+    let lookup = FakeLookup::new();
+    lookup.push("claude", Ok("2.0.0".to_owned()));
+    let runner = Arc::new(SymlinkSwapRunner {
+        link: link.clone(),
+        target: v2.join("claude"),
+    });
+    let maintenance = ProviderMaintenanceService::new(registry, lookup, runner, FakeClock::new());
+
+    let checks = maintenance.check().await;
+    let check = check_for(&checks, "claude");
+    assert_eq!(
+        check.installed_version.as_deref(),
+        Some("1.0.0 (Claude Code)")
+    );
+    assert_eq!(check.availability, UpdateAvailability::Available);
+    let digest = check.command_digest.clone().expect("available digest");
+
+    let job_id = maintenance
+        .start("claude", &digest)
+        .await
+        .expect("start accepted");
+    let job = wait_status(&maintenance, &job_id, UpdateJobStatus::Succeeded).await;
+    assert_eq!(
+        job.status,
+        UpdateJobStatus::Succeeded,
+        "verified update must succeed even when the updater replaces the symlink target: {}",
+        job.output_tail
+    );
+}
+
 #[tokio::test]
 async fn opencode_success_carries_the_restart_advisory() {
     let provider = FakeProvider::new("opencode", "0.5.0", true);

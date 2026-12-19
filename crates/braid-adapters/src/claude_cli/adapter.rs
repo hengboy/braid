@@ -526,9 +526,18 @@ impl TurnTable {
     }
 }
 
+/// How the adapter locates its CLI executable.
+enum ProgramSource {
+    /// Explicit program supplied to the adapter; resolved by the OS on every spawn.
+    Explicit(PathBuf),
+    /// Program name discovered on `PATH` for each use, so a symlink-based upgrade is observed
+    /// without restarting the host.
+    Discovered(&'static str),
+}
+
 /// Drives a locally installed `claude` CLI through its bidirectional `stream-json` protocol.
 pub struct ClaudeCliAdapter {
-    program: Option<PathBuf>,
+    program: ProgramSource,
     extra_args: Vec<String>,
     env: Vec<(String, String)>,
     watchdog: WatchdogTimeouts,
@@ -546,10 +555,10 @@ impl Default for ClaudeCliAdapter {
 }
 
 impl ClaudeCliAdapter {
-    /// Resolves `claude` on `PATH`.
+    /// Resolves `claude` on `PATH` for each use.
     pub fn new() -> Self {
         Self {
-            program: executable::find_executable("claude"),
+            program: ProgramSource::Discovered("claude"),
             extra_args: Vec::new(),
             env: Vec::new(),
             watchdog: WatchdogTimeouts::default(),
@@ -562,7 +571,7 @@ impl ClaudeCliAdapter {
     /// Uses an explicit program and argument prefix instead of the `PATH` lookup.
     pub fn with_command(program: impl Into<String>, extra_args: Vec<String>) -> Self {
         Self {
-            program: Some(PathBuf::from(program.into())),
+            program: ProgramSource::Explicit(PathBuf::from(program.into())),
             extra_args,
             env: Vec::new(),
             watchdog: WatchdogTimeouts::default(),
@@ -653,9 +662,15 @@ impl ClaudeCliAdapter {
         }
     }
 
+    fn resolved_program(&self) -> Option<PathBuf> {
+        match &self.program {
+            ProgramSource::Explicit(program) => Some(program.clone()),
+            ProgramSource::Discovered(name) => executable::find_executable(name),
+        }
+    }
+
     fn program(&self) -> Result<String, AdapterError> {
-        self.program
-            .as_ref()
+        self.resolved_program()
             .map(|program| program.to_string_lossy().into_owned())
             .ok_or_else(|| AdapterError::Spawn("`claude` was not found on PATH".to_owned()))
     }
@@ -991,7 +1006,7 @@ impl ProviderAdapter for ClaudeCliAdapter {
     }
 
     async fn probe_health(&self) -> ProviderHealth {
-        let Some(program) = self.program.as_ref() else {
+        let Some(program) = self.resolved_program() else {
             return ProviderHealth {
                 status: ProviderHealthStatus::NotInstalled,
                 detail: Some("`claude` was not found on PATH".to_owned()),

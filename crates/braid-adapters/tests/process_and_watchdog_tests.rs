@@ -708,3 +708,61 @@ async fn find_executable_observes_a_replaced_symlink_target() {
         "second lookup must observe the replaced symlink target, not a cached path"
     );
 }
+
+#[cfg(unix)]
+#[tokio::test]
+async fn claude_adapter_observes_a_replaced_symlink_target() {
+    use std::os::unix::fs::PermissionsExt;
+
+    use braid_protocol::host::ProviderHealthStatus;
+
+    let dir = temp_dir("claude-realpath");
+    let bin = dir.join("bin");
+    let v1 = dir.join("v1");
+    let v2 = dir.join("v2");
+    for path in [&bin, &v1, &v2] {
+        std::fs::create_dir_all(path).expect("create discovery dir");
+    }
+    for (folder, version) in [(&v1, "1.0.0"), (&v2, "2.0.0")] {
+        let script = folder.join("claude");
+        std::fs::write(
+            &script,
+            format!(
+                "#!/bin/sh\ncase \"$1\" in\n--version) echo \"{version} (Claude Code)\" ;;\nauth) echo '{{\"loggedIn\":true}}' ;;\n*) exit 1 ;;\nesac\n"
+            ),
+        )
+        .expect("write claude fixture");
+        let mut permissions = std::fs::metadata(&script)
+            .expect("claude fixture metadata")
+            .permissions();
+        permissions.set_mode(0o755);
+        std::fs::set_permissions(&script, permissions).expect("make claude fixture executable");
+    }
+    let link = bin.join("claude");
+    std::os::unix::fs::symlink(v1.join("claude"), &link).expect("create first symlink");
+
+    let previous = std::env::var_os("PATH");
+    let _path_lock = PATH_LOCK.lock().await;
+    let _guard = PathGuard(previous);
+    // SAFETY: PATH_LOCK serializes this mutation with every other PATH consumer in the binary,
+    // and PathGuard restores the original value before releasing the lock.
+    unsafe {
+        std::env::set_var("PATH", &bin);
+    }
+
+    let adapter = ClaudeCliAdapter::new();
+    let first = adapter.probe_health().await;
+    assert_eq!(first.status, ProviderHealthStatus::Ready);
+    assert_eq!(first.detail.as_deref(), Some("1.0.0 (Claude Code)"));
+
+    std::fs::remove_file(&link).expect("remove first symlink");
+    std::os::unix::fs::symlink(v2.join("claude"), &link).expect("create replacement symlink");
+
+    let second = adapter.probe_health().await;
+    assert_eq!(second.status, ProviderHealthStatus::Ready);
+    assert_eq!(
+        second.detail.as_deref(),
+        Some("2.0.0 (Claude Code)"),
+        "the adapter must re-resolve PATH after a symlink upgrade instead of reusing a cached target"
+    );
+}
