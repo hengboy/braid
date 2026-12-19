@@ -15,6 +15,7 @@ use std::collections::HashMap;
 use std::path::{Component, Path, PathBuf};
 use std::sync::Mutex;
 
+use crate::branches::repository_default_branch;
 use crate::checkpoint;
 use crate::error::GitError;
 use crate::lock::{RepoLock, with_lock_retry};
@@ -243,7 +244,15 @@ impl GitWorkspace {
         let canonical = self.managed_guard(worktree_path)?;
         let common = common_dir(&canonical)?;
         let main_root = main_checkout_root(&common)?;
-        self.lock_checkout(&main_root, &canonical, reason)
+        self.lock_checkout(&main_root, &canonical, reason)?;
+        for submodule in initialized_submodules(&canonical, &main_root)? {
+            let sub_worktree = canonical.join(&submodule.path);
+            if is_linked_worktree_of(&sub_worktree, &submodule.common) {
+                self.lock_checkout(&submodule.main, &sub_worktree, reason)
+                    .map_err(|error| with_submodule_context(&submodule.path, error))?;
+            }
+        }
+        Ok(())
     }
 
     async fn create_worktree_inner(
@@ -272,10 +281,32 @@ impl GitWorkspace {
                 repository_root.display()
             )));
         }
+        let base_branch = match request.base_branch.as_deref() {
+            Some(base) => {
+                let verify = args(&[
+                    "rev-parse",
+                    "--verify",
+                    "--quiet",
+                    "--end-of-options",
+                    &format!("{base}^{{commit}}"),
+                ]);
+                if !git_succeeds(&repository_root, &verify) {
+                    return Err(GitError::validation(format!(
+                        "base branch `{base}` does not exist"
+                    )));
+                }
+                base.to_owned()
+            }
+            None => repository_default_branch(&repository_root)?.ok_or_else(|| {
+                GitError::validation("repository has no local branch to use as a worktree base")
+            })?,
+        };
         // Both names embed the full thread id verbatim: the branch under the one `braid/`
         // namespace, the directory as that branch with `/` replaced by `-`.
         let branch_name = format!("braid/thread-{}", thread_ref_component(&request.thread_id)?);
         let directory_base = branch_name.replace('/', "-");
+        let common = common_dir(&repository_root)?;
+        let main_root = main_checkout_root(&common)?;
         let parent = self.config.worktrees_root.join(&repo_name);
         std::fs::create_dir_all(&parent)?;
 
@@ -306,26 +337,60 @@ impl GitWorkspace {
             }
         };
 
+        let previous_top_branch = branch_head(&repository_root, &branch_name);
         let mut add = args(&["worktree", "add", "-B", &branch_name]);
         add.push(worktree_path.to_string_lossy().into_owned());
-        add.push(request.base_branch.clone());
+        add.push(base_branch.clone());
         let output = git_capture(&repository_root, &add)?;
         if !output.status.success() {
-            return Err(GitError::git_unavailable(git_failure_message(
-                &add, &output,
-            )));
+            let message = git_failure_message(&add, &output);
+            if worktree_registration(&repository_root, &worktree_path)
+                .ok()
+                .flatten()
+                .is_some()
+            {
+                remove_linked_worktree_force(&repository_root, &worktree_path);
+            }
+            restore_branch(
+                &repository_root,
+                &branch_name,
+                previous_top_branch.as_deref(),
+            );
+            return Err(if looks_like_worktree_conflict(&message) {
+                GitError::worktree_conflict(message)
+            } else {
+                GitError::git_unavailable(message)
+            });
         }
+        let lock_reason = braid_core::ports::worktree_lock_reason(&request.workspace_id);
         // Lock the checkout before it is announced, so the workspace is never observable to an
         // external cleanup as an unlocked tree. A lock that cannot be set fails the creation and
         // removes the fresh checkout instead of leaving an unprotected managed directory behind.
-        if let Err(error) = self.lock_checkout(
-            &repository_root,
-            &worktree_path,
-            &braid_core::ports::worktree_lock_reason(&request.workspace_id),
-        ) {
-            let mut discard = args(&["worktree", "remove", "--force"]);
-            discard.push(worktree_path.to_string_lossy().into_owned());
-            let _ = git_capture(&repository_root, &discard);
+        if let Err(error) = self.lock_checkout(&repository_root, &worktree_path, &lock_reason) {
+            remove_linked_worktree_force(&repository_root, &worktree_path);
+            restore_branch(
+                &repository_root,
+                &branch_name,
+                previous_top_branch.as_deref(),
+            );
+            return Err(error);
+        }
+        if let Err(error) = self
+            .create_submodule_worktrees(
+                &worktree_path,
+                &main_root,
+                &branch_name,
+                &base_branch,
+                &lock_reason,
+            )
+            .await
+        {
+            remove_linked_worktree_force(&repository_root, &worktree_path);
+            restore_branch(
+                &repository_root,
+                &branch_name,
+                previous_top_branch.as_deref(),
+            );
             return Err(error);
         }
         self.remember_repository(&request.project_id, &repository_root);
@@ -333,7 +398,186 @@ impl GitWorkspace {
         Ok(WorktreeCheckout {
             branch_name,
             worktree_path,
+            base_branch,
         })
+    }
+
+    /// Create one linked worktree per initialized submodule on `branch_name`.
+    ///
+    /// Any failure rolls back every submodule worktree already created by this call, including a
+    /// branch the call created or moved, so retrying never sees a half-built cross-repository
+    /// workspace.
+    async fn create_submodule_worktrees(
+        &self,
+        worktree_path: &Path,
+        main_root: &Path,
+        branch_name: &str,
+        top_base_branch: &str,
+        lock_reason: &str,
+    ) -> Result<(), GitError> {
+        let submodules = initialized_submodules(worktree_path, main_root)?;
+        let mut created: Vec<CreatedSubmoduleWorktree> = Vec::new();
+        let result = (|| -> Result<(), GitError> {
+            for submodule in submodules {
+                let sub_worktree = worktree_path.join(&submodule.path);
+                let base = resolve_submodule_base(&submodule.main, Some(top_base_branch))
+                    .map_err(|error| with_submodule_context(&submodule.path, error))?;
+                let previous_branch = branch_head(&submodule.main, branch_name);
+                let _ = git_capture(&submodule.main, &args(&["worktree", "prune"]));
+                let mut add = args(&["worktree", "add", "-B", branch_name]);
+                add.push(sub_worktree.to_string_lossy().into_owned());
+                add.push(base);
+                let output = git_capture(&submodule.main, &add)?;
+                if !output.status.success() {
+                    restore_branch(&submodule.main, branch_name, previous_branch.as_deref());
+                    let message = format!(
+                        "submodule `{}`: {}",
+                        submodule.path,
+                        git_failure_message(&add, &output)
+                    );
+                    return Err(if looks_like_worktree_conflict(&message) {
+                        GitError::worktree_conflict(message)
+                    } else {
+                        GitError::git_unavailable(message)
+                    });
+                }
+                created.push(CreatedSubmoduleWorktree {
+                    runner: submodule.main.clone(),
+                    worktree_path: sub_worktree.clone(),
+                    branch: branch_name.to_owned(),
+                    previous_branch,
+                });
+                if let Err(error) = self.lock_checkout(&submodule.main, &sub_worktree, lock_reason)
+                {
+                    return Err(with_submodule_context(&submodule.path, error));
+                }
+            }
+            Ok(())
+        })();
+        if let Err(error) = result {
+            rollback_created_submodule_worktrees(&created);
+            return Err(error);
+        }
+        Ok(())
+    }
+
+    /// Restore the parent checkout's submodule worktrees after adoption or creation.
+    ///
+    /// An existing linked worktree on the thread branch is adopted and locked, a missing or empty
+    /// placeholder is created on the existing branch without resetting it, and any other content
+    /// is reported as a conflict and left untouched.
+    async fn reconcile_submodule_worktrees(
+        &self,
+        worktree_path: &Path,
+        main_root: &Path,
+        branch_name: &str,
+        base_branch: Option<&str>,
+        lock_reason: &str,
+    ) -> Result<(), GitError> {
+        let submodules = initialized_submodules(worktree_path, main_root)?;
+        let mut created: Vec<CreatedSubmoduleWorktree> = Vec::new();
+        let result = (|| -> Result<(), GitError> {
+            for submodule in submodules {
+                let sub_worktree = worktree_path.join(&submodule.path);
+                match std::fs::symlink_metadata(&sub_worktree) {
+                    Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+                    Err(error) => return Err(error.into()),
+                    Ok(metadata) => {
+                        if metadata.file_type().is_symlink() {
+                            return Err(GitError::forbidden(format!(
+                                "submodule `{}` worktree path is a symbolic link: {}",
+                                submodule.path,
+                                sub_worktree.display()
+                            )));
+                        }
+                        if !metadata.is_dir() {
+                            return Err(GitError::worktree_conflict(format!(
+                                "submodule `{}` worktree path is not a directory: {}",
+                                submodule.path,
+                                sub_worktree.display()
+                            )));
+                        }
+                        if is_linked_worktree_of(&sub_worktree, &submodule.common) {
+                            if checkout_branch(&sub_worktree).as_deref() != Some(branch_name) {
+                                return Err(GitError::worktree_conflict(format!(
+                                    "submodule `{}` worktree is on a different branch: {}",
+                                    submodule.path,
+                                    sub_worktree.display()
+                                )));
+                            }
+                            self.lock_checkout(&submodule.main, &sub_worktree, lock_reason)
+                                .map_err(|error| with_submodule_context(&submodule.path, error))?;
+                            continue;
+                        }
+                        if sub_worktree.join(".git").exists() {
+                            return Err(GitError::worktree_conflict(format!(
+                                "submodule `{}` path is already a Git checkout: {}",
+                                submodule.path,
+                                sub_worktree.display()
+                            )));
+                        }
+                        let mut entries = std::fs::read_dir(&sub_worktree)?;
+                        if entries.next().is_some() {
+                            return Err(GitError::worktree_conflict(format!(
+                                "submodule `{}` worktree path is not empty: {}",
+                                submodule.path,
+                                sub_worktree.display()
+                            )));
+                        }
+                        std::fs::remove_dir(&sub_worktree)?;
+                    }
+                }
+                // A stale registration may be locked, in which case a plain prune cannot remove
+                // it; unlock, attempt removal and prune before adding. Foreign non-empty content
+                // returned as a conflict above and is never cleared here.
+                remove_linked_worktree_force(&submodule.main, &sub_worktree);
+                let previous_branch = branch_head(&submodule.main, branch_name);
+                let branch_exists = previous_branch.is_some();
+                let _ = git_capture(&submodule.main, &args(&["worktree", "prune"]));
+                let mut add = args(&["worktree", "add"]);
+                if branch_exists {
+                    add.push(sub_worktree.to_string_lossy().into_owned());
+                    add.push(branch_name.to_owned());
+                } else {
+                    let base = resolve_submodule_base(&submodule.main, base_branch)
+                        .map_err(|error| with_submodule_context(&submodule.path, error))?;
+                    add.push("-b".to_owned());
+                    add.push(branch_name.to_owned());
+                    add.push(sub_worktree.to_string_lossy().into_owned());
+                    add.push(base);
+                }
+                let output = git_capture(&submodule.main, &add)?;
+                if !output.status.success() {
+                    restore_branch(&submodule.main, branch_name, previous_branch.as_deref());
+                    let message = format!(
+                        "submodule `{}`: {}",
+                        submodule.path,
+                        git_failure_message(&add, &output)
+                    );
+                    return Err(if looks_like_worktree_conflict(&message) {
+                        GitError::worktree_conflict(message)
+                    } else {
+                        GitError::git_unavailable(message)
+                    });
+                }
+                created.push(CreatedSubmoduleWorktree {
+                    runner: submodule.main.clone(),
+                    worktree_path: sub_worktree.clone(),
+                    branch: branch_name.to_owned(),
+                    previous_branch,
+                });
+                if let Err(error) = self.lock_checkout(&submodule.main, &sub_worktree, lock_reason)
+                {
+                    return Err(with_submodule_context(&submodule.path, error));
+                }
+            }
+            Ok(())
+        })();
+        if let Err(error) = result {
+            rollback_created_submodule_worktrees(&created);
+            return Err(error);
+        }
+        Ok(())
     }
 
     /// Restore the recorded checkout without resetting its branch.
@@ -365,6 +609,7 @@ impl GitWorkspace {
             )));
         }
         let common = common_dir(&repository_root)?;
+        let main_root = main_checkout_root(&common)?;
         // The leaf normally does not exist after a clean, so validate the managed location instead
         // of canonicalizing the target itself.
         let worktree_path = self.managed_target_guard(&request.worktree_path)?;
@@ -390,6 +635,8 @@ impl GitWorkspace {
                 )
             });
 
+        let lock_reason = braid_core::ports::worktree_lock_reason(&request.workspace_id);
+        let mut adopted = false;
         if let Ok(metadata) = std::fs::symlink_metadata(&worktree_path) {
             if metadata.file_type().is_symlink() {
                 return Err(GitError::forbidden(format!(
@@ -410,75 +657,90 @@ impl GitWorkspace {
             if existing_common.as_deref() == Some(common.as_path())
                 && existing_branch.as_deref() == Some(request.branch_name.as_str())
             {
-                self.lock_checkout(
-                    &repository_root,
-                    &worktree_path,
-                    &braid_core::ports::worktree_lock_reason(&request.workspace_id),
-                )?;
-                self.remember_repository(&request.project_id, &repository_root);
-                return Ok(WorktreeReopenOutcome {
-                    branch_name: request.branch_name,
-                    worktree_path,
-                    branch_recreated: false,
-                    branch_integrated,
-                    created: false,
-                });
+                self.lock_checkout(&repository_root, &worktree_path, &lock_reason)?;
+                adopted = true;
+            } else {
+                if existing_branch.is_some() {
+                    return Err(GitError::worktree_conflict(format!(
+                        "worktree path is already a Git checkout: {}",
+                        worktree_path.display()
+                    )));
+                }
+                let mut entries = std::fs::read_dir(&worktree_path)?;
+                if entries.next().is_some() {
+                    return Err(GitError::worktree_conflict(format!(
+                        "worktree path is not empty: {}",
+                        worktree_path.display()
+                    )));
+                }
+                std::fs::remove_dir(&worktree_path)?;
+                // A crashed add can leave a registration pointing at this now-removed empty leaf.
+                let _ = git_capture(&repository_root, &args(&["worktree", "prune"]));
             }
-            if existing_branch.is_some() {
-                return Err(GitError::worktree_conflict(format!(
-                    "worktree path is already a Git checkout: {}",
-                    worktree_path.display()
-                )));
-            }
-            let mut entries = std::fs::read_dir(&worktree_path)?;
-            if entries.next().is_some() {
-                return Err(GitError::worktree_conflict(format!(
-                    "worktree path is not empty: {}",
-                    worktree_path.display()
-                )));
-            }
-            std::fs::remove_dir(&worktree_path)?;
-            // A crashed add can leave a registration pointing at this now-removed empty leaf.
-            let _ = git_capture(&repository_root, &args(&["worktree", "prune"]));
         }
 
-        let mut add = args(&["worktree", "add"]);
-        if branch_exists {
-            add.push(worktree_path.to_string_lossy().into_owned());
-            add.push(request.branch_name.clone());
-        } else {
-            let Some(base) = request.base_branch.as_deref() else {
-                return Err(GitError::validation(format!(
-                    "branch `{}` is missing and the workspace has no base branch",
-                    request.branch_name
-                )));
-            };
-            add.push("-b".to_owned());
-            add.push(request.branch_name.clone());
-            add.push(worktree_path.to_string_lossy().into_owned());
-            add.push(base.to_owned());
-        }
-        let output = git_capture(&repository_root, &add)?;
-        if !output.status.success() {
-            let message = git_failure_message(&add, &output);
-            if message.contains("already checked out")
-                || message.contains("is already used by worktree")
-                || message.contains("already registered")
-                || message.contains("is a missing but already registered")
-            {
-                return Err(GitError::worktree_conflict(message));
+        let previous_top_branch = branch_head(&repository_root, &request.branch_name);
+        if !adopted {
+            let mut add = args(&["worktree", "add"]);
+            if branch_exists {
+                add.push(worktree_path.to_string_lossy().into_owned());
+                add.push(request.branch_name.clone());
+            } else {
+                let Some(base) = request.base_branch.as_deref() else {
+                    return Err(GitError::validation(format!(
+                        "branch `{}` is missing and the workspace has no base branch",
+                        request.branch_name
+                    )));
+                };
+                add.push("-b".to_owned());
+                add.push(request.branch_name.clone());
+                add.push(worktree_path.to_string_lossy().into_owned());
+                add.push(base.to_owned());
             }
-            return Err(GitError::git_unavailable(message));
+            let output = git_capture(&repository_root, &add)?;
+            if !output.status.success() {
+                let message = git_failure_message(&add, &output);
+                restore_branch(
+                    &repository_root,
+                    &request.branch_name,
+                    previous_top_branch.as_deref(),
+                );
+                if looks_like_worktree_conflict(&message) {
+                    return Err(GitError::worktree_conflict(message));
+                }
+                return Err(GitError::git_unavailable(message));
+            }
+            // Lock before announcing the checkout, exactly like creation.
+            if let Err(error) = self.lock_checkout(&repository_root, &worktree_path, &lock_reason) {
+                remove_linked_worktree_force(&repository_root, &worktree_path);
+                restore_branch(
+                    &repository_root,
+                    &request.branch_name,
+                    previous_top_branch.as_deref(),
+                );
+                return Err(error);
+            }
         }
-        // Lock before announcing the checkout, exactly like creation.
-        if let Err(error) = self.lock_checkout(
-            &repository_root,
-            &worktree_path,
-            &braid_core::ports::worktree_lock_reason(&request.workspace_id),
-        ) {
-            let mut discard = args(&["worktree", "remove", "--force"]);
-            discard.push(worktree_path.to_string_lossy().into_owned());
-            let _ = git_capture(&repository_root, &discard);
+        if let Err(error) = self
+            .reconcile_submodule_worktrees(
+                &worktree_path,
+                &main_root,
+                &request.branch_name,
+                request.base_branch.as_deref(),
+                &lock_reason,
+            )
+            .await
+        {
+            // A parent adopted in this call stays intact; a parent created in this call is removed
+            // together with a branch this call recreated, leaving no partial relay behind.
+            if !adopted {
+                remove_linked_worktree_force(&repository_root, &worktree_path);
+                restore_branch(
+                    &repository_root,
+                    &request.branch_name,
+                    previous_top_branch.as_deref(),
+                );
+            }
             return Err(error);
         }
         self.remember_repository(&request.project_id, &repository_root);
@@ -488,7 +750,7 @@ impl GitWorkspace {
             worktree_path,
             branch_recreated: !branch_exists,
             branch_integrated,
-            created: true,
+            created: !adopted,
         })
     }
 
@@ -501,10 +763,25 @@ impl GitWorkspace {
         let _guard = self.locks.acquire(project_id).await;
         self.validate_roots()?;
         if std::fs::symlink_metadata(worktree_path).is_err() {
+            if let Some(repository_root) = self.repository_for(project_id)
+                && crate::is_repository(&repository_root)
+            {
+                let common = common_dir(&repository_root)?;
+                let main_root = main_checkout_root(&common)?;
+                remove_linked_worktree_force(&main_root, worktree_path);
+                for submodule in initialized_submodules(&main_root, &main_root)? {
+                    let sub_worktree = worktree_path.join(&submodule.path);
+                    if worktree_registration(&submodule.main, &sub_worktree)?.is_some()
+                        || is_linked_worktree_of(&sub_worktree, &submodule.common)
+                    {
+                        remove_submodule_worktree_entry(&submodule, &sub_worktree, force)?;
+                    }
+                }
+            }
             return Ok(());
         }
         let canonical = self.managed_guard(worktree_path)?;
-        if worktree_is_dirty(&canonical)? && !force {
+        if managed_worktree_is_dirty(&canonical)? && !force {
             return Err(GitError::dirty_worktree(format!(
                 "worktree has uncommitted changes: {}",
                 canonical.display()
@@ -512,6 +789,10 @@ impl GitWorkspace {
         }
         let common = common_dir(&canonical)?;
         let main_root = main_checkout_root(&common)?;
+        // Submodule linked worktrees live inside the parent checkout, so they are removed first:
+        // removing the parent would otherwise take their registrations' directories with it.
+        self.remove_submodule_worktrees(&canonical, &main_root, force)
+            .await?;
         // Braid locks every managed checkout, and Git refuses to remove a locked tree, so removal
         // releases the lock first. A tree that is not locked reports an error that is harmless.
         let _ = git_capture(&main_root, &unlock_args(&canonical));
@@ -524,15 +805,46 @@ impl GitWorkspace {
         remove.push(canonical.to_string_lossy().into_owned());
         let output = git_capture(&main_root, &remove)?;
         if !output.status.success() {
-            if !force {
-                return Err(GitError::git_unavailable(git_failure_message(
-                    &remove, &output,
-                )));
+            if force {
+                if canonical.exists() {
+                    std::fs::remove_dir_all(&canonical)?;
+                }
+                let _ = git_capture(&main_root, &args(&["worktree", "prune"]));
+            } else {
+                // Removing the submodule worktrees leaves their empty gitlink directories behind,
+                // which Git's own cleanliness probe treats as modified. The managed clean check
+                // above already passed, so force this removal instead of refusing a clean tree.
+                let mut forced = args(&["worktree", "remove", "--force"]);
+                forced.push(canonical.to_string_lossy().into_owned());
+                let forced_output = git_capture(&main_root, &forced)?;
+                if !forced_output.status.success() {
+                    return Err(GitError::git_unavailable(git_failure_message(
+                        &remove, &output,
+                    )));
+                }
+                let _ = git_capture(&main_root, &args(&["worktree", "prune"]));
             }
-            std::fs::remove_dir_all(&canonical)?;
         }
         if self.repository_for(project_id).is_none() {
             self.remember_repository(project_id, &main_root);
+        }
+        Ok(())
+    }
+
+    async fn remove_submodule_worktrees(
+        &self,
+        worktree_path: &Path,
+        main_root: &Path,
+        force: bool,
+    ) -> Result<(), GitError> {
+        for submodule in initialized_submodules(worktree_path, main_root)? {
+            let sub_worktree = worktree_path.join(&submodule.path);
+            if worktree_registration(&submodule.main, &sub_worktree)?.is_none()
+                && !is_linked_worktree_of(&sub_worktree, &submodule.common)
+            {
+                continue;
+            }
+            remove_submodule_worktree_entry(&submodule, &sub_worktree, force)?;
         }
         Ok(())
     }
@@ -551,8 +863,9 @@ impl GitWorkspace {
     /// Merge a worktree branch into a target branch while the caller holds the project lock.
     ///
     /// The source tree must be clean and the main checkout must already sit on the target branch
-    /// with no operation in progress. A conflict is aborted before the error escapes, so the main
-    /// checkout keeps its pre-merge state and the source branch keeps its commits.
+    /// with no operation in progress. A conflict is aborted before the error escapes and every
+    /// submodule target branch this call moved is restored, so the main checkout keeps its
+    /// pre-merge state and the source branch keeps only its own pre-call commits.
     async fn merge_worktree_locked(
         &self,
         worktree_path: &Path,
@@ -567,38 +880,13 @@ impl GitWorkspace {
         let common = common_dir(&worktree_path)?;
         let main_root = main_checkout_root(&common)?;
 
-        if worktree_is_dirty(&worktree_path)? {
+        if managed_worktree_is_dirty(&worktree_path)? {
             return Err(GitError::dirty_worktree(
                 "source worktree has uncommitted changes",
             ));
         }
 
-        let target_ref = format!("refs/heads/{merge_target_branch}");
-        let verify = args(&[
-            "rev-parse",
-            "--verify",
-            "--end-of-options",
-            &format!("{target_ref}^{{commit}}"),
-        ]);
-        if !git_succeeds(&main_root, &verify) {
-            return Err(GitError::not_found(format!(
-                "target branch does not exist: {merge_target_branch}"
-            )));
-        }
-
-        let head_ref = git_capture(&main_root, &args(&["symbolic-ref", "-q", "HEAD"]))?;
-        let head_text = String::from_utf8_lossy(&head_ref.stdout).trim().to_owned();
-        if !head_ref.status.success() || head_text != target_ref {
-            return Err(GitError::invalid_state(format!(
-                "main checkout is not on {merge_target_branch}"
-            )));
-        }
-
-        if worktree_is_dirty(&main_root)? || merge_in_progress(&main_root)? {
-            return Err(GitError::dirty_worktree(
-                "main checkout is dirty or has an operation in progress",
-            ));
-        }
+        validate_merge_target(&main_root, merge_target_branch)?;
 
         let source_ref = git_capture(&worktree_path, &args(&["symbolic-ref", "-q", "HEAD"]))?;
         let source_ref = String::from_utf8_lossy(&source_ref.stdout)
@@ -610,43 +898,43 @@ impl GitWorkspace {
             ));
         };
         let source_branch = source_branch.to_owned();
+        let saved_source_head = branch_head(&worktree_path, &source_branch);
 
-        let mut merge = identity_overrides(&main_root);
-        merge.extend(args(&["merge", "--no-ff", "--no-edit", &source_branch]));
-        let merge_result = with_lock_retry(|| {
-            let output = git_capture(&main_root, &merge)?;
-            if output.status.success() {
-                return Ok(());
-            }
-            // Git reports a conflicted merge on stdout and leaves stderr empty, so both the
-            // classification and the surfaced detail read both streams.
-            let mut message = git_failure_message(&merge, &output);
-            let stdout = String::from_utf8_lossy(&output.stdout);
-            let stdout = stdout.trim();
-            if looks_like_conflict(&message) || looks_like_conflict(stdout) {
-                if !stdout.is_empty() {
-                    message = format!("{message}: {stdout}");
-                }
-                Err(GitError::worktree_conflict(message))
-            } else {
-                Err(GitError::git_unavailable(message))
-            }
-        })
-        .await;
-
-        if let Err(error) = merge_result {
-            let _ = git_capture(&main_root, &args(&["merge", "--abort"]));
-            return Err(error);
+        // Snapshot and validate every submodule target before anything moves. Integration,
+        // pointer commit and the parent merge are one unit: a failure restores the submodule
+        // target branches and the parent source branch to their pre-call commits.
+        let snapshots = prepare_submodule_targets(
+            &worktree_path,
+            &main_root,
+            &source_branch,
+            merge_target_branch,
+        )?;
+        let result: Result<String, GitError> = async {
+            let gitlink_updates = integrate_submodule_branches(&snapshots, &source_branch).await?;
+            commit_submodule_gitlink_updates(&worktree_path, &gitlink_updates).await?;
+            merge_branch_into_target(&main_root, &source_branch).await
         }
-
-        let merged_commit_sha = git_text(&main_root, &args(&["rev-parse", "HEAD"]))?;
-        Ok(WorktreeMergeOutcome { merged_commit_sha })
+        .await;
+        match result {
+            Ok(merged_commit_sha) => Ok(WorktreeMergeOutcome { merged_commit_sha }),
+            Err(error) => {
+                let _ = git_capture(&main_root, &args(&["merge", "--abort"]));
+                rollback_submodule_targets(&snapshots, true);
+                if let Some(saved) = saved_source_head.as_deref() {
+                    let _ = reset_worktree_hard(&worktree_path, saved);
+                }
+                Err(error)
+            }
+        }
     }
 
     /// Stage every working-tree change, commit it when the tree is dirty, then merge the branch.
     ///
     /// Both halves run under one project lock so another operation cannot slip between the commit
     /// and the merge. A failed merge leaves the commit in place; nothing removes either side.
+    /// Submodule worktrees are committed first, their branches are integrated into their own
+    /// target branches, and the resulting gitlinks are committed on the parent branch before the
+    /// parent branch is merged.
     async fn finish_worktree_inner(
         &self,
         request: WorktreeFinishRequest,
@@ -660,9 +948,77 @@ impl GitWorkspace {
                 request.worktree_path.display()
             ))
         })?;
+        let common = common_dir(&worktree_path)?;
+        let main_root = main_checkout_root(&common)?;
 
-        let commit_sha = if worktree_is_dirty(&worktree_path)? {
-            let add = args(&["add", "-A"]);
+        let head_ref = git_capture(&worktree_path, &args(&["symbolic-ref", "-q", "HEAD"]))?;
+        let head_text = String::from_utf8_lossy(&head_ref.stdout).trim().to_owned();
+        let Some(parent_branch) = head_text.strip_prefix("refs/heads/").map(str::to_owned) else {
+            return Err(GitError::invalid_state(
+                "source worktree is not on a named branch",
+            ));
+        };
+        let submodules = initialized_submodules(&worktree_path, &main_root)?;
+        for submodule in &submodules {
+            let sub_worktree = worktree_path.join(&submodule.path);
+            if !is_linked_worktree_of(&sub_worktree, &submodule.common) {
+                continue;
+            }
+            if checkout_branch(&sub_worktree).as_deref() != Some(parent_branch.as_str()) {
+                return Err(GitError::invalid_state(format!(
+                    "submodule `{}` worktree is not on {parent_branch}",
+                    submodule.path
+                )));
+            }
+            if worktree_is_dirty(&sub_worktree)? {
+                let add = args(&["add", "-A"]);
+                with_lock_retry(|| {
+                    let output = git_capture(&sub_worktree, &add)?;
+                    if output.status.success() {
+                        Ok(())
+                    } else {
+                        Err(GitError::git_unavailable(format!(
+                            "submodule `{}`: {}",
+                            submodule.path,
+                            git_failure_message(&add, &output)
+                        )))
+                    }
+                })
+                .await?;
+                let mut commit = identity_overrides(&sub_worktree);
+                commit.extend(args(&["commit", "-m", &request.message]));
+                with_lock_retry(|| {
+                    let output = git_capture(&sub_worktree, &commit)?;
+                    if output.status.success() {
+                        Ok(())
+                    } else {
+                        Err(GitError::git_unavailable(format!(
+                            "submodule `{}`: {}",
+                            submodule.path,
+                            git_failure_message(&commit, &output)
+                        )))
+                    }
+                })
+                .await?;
+            }
+        }
+
+        validate_merge_target(&main_root, &request.merge_target_branch)?;
+        let snapshots = prepare_submodule_targets(
+            &worktree_path,
+            &main_root,
+            &parent_branch,
+            &request.merge_target_branch,
+        )?;
+        let commit_result: Result<Option<String>, GitError> = async {
+            let gitlink_updates = integrate_submodule_branches(&snapshots, &parent_branch).await?;
+
+            // Stage parent files only: untouched submodule pointers must never be staged by the
+            // bulk add. Synchronized submodules are then applied explicitly as `160000` gitlinks.
+            let mut add = args(&["add", "-A", "--", "."]);
+            for submodule in &submodules {
+                add.push(format!(":(exclude,literal){}", submodule.path));
+            }
             with_lock_retry(|| {
                 let output = git_capture(&worktree_path, &add)?;
                 if output.status.success() {
@@ -674,31 +1030,377 @@ impl GitWorkspace {
                 }
             })
             .await?;
-            let mut commit = identity_overrides(&worktree_path);
-            commit.extend(args(&["commit", "-m", &request.message]));
-            with_lock_retry(|| {
-                let output = git_capture(&worktree_path, &commit)?;
-                if output.status.success() {
-                    Ok(())
+            for (path, sha) in &gitlink_updates {
+                let update = args(&[
+                    "update-index",
+                    "--add",
+                    "--cacheinfo",
+                    "160000",
+                    sha.as_str(),
+                    path.as_str(),
+                ]);
+                with_lock_retry(|| {
+                    let output = git_capture(&worktree_path, &update)?;
+                    if output.status.success() {
+                        Ok(())
+                    } else {
+                        Err(GitError::git_unavailable(git_failure_message(
+                            &update, &output,
+                        )))
+                    }
+                })
+                .await?;
+            }
+
+            let commit_sha =
+                if index_has_changes(&worktree_path)? || worktree_is_dirty(&worktree_path)? {
+                    let mut commit = identity_overrides(&worktree_path);
+                    commit.extend(args(&["commit", "-m", &request.message]));
+                    with_lock_retry(|| {
+                        let output = git_capture(&worktree_path, &commit)?;
+                        if output.status.success() {
+                            Ok(())
+                        } else {
+                            Err(GitError::git_unavailable(git_failure_message(
+                                &commit, &output,
+                            )))
+                        }
+                    })
+                    .await?;
+                    Some(git_text(&worktree_path, &args(&["rev-parse", "HEAD"]))?)
                 } else {
-                    Err(GitError::git_unavailable(git_failure_message(
-                        &commit, &output,
+                    None
+                };
+            Ok(commit_sha)
+        }
+        .await;
+        let commit_sha = match commit_result {
+            Ok(commit_sha) => commit_sha,
+            Err(error) => {
+                rollback_submodule_targets(&snapshots, true);
+                return Err(error);
+            }
+        };
+
+        match merge_branch_into_target(&main_root, &parent_branch).await {
+            Ok(merged_commit_sha) => Ok(WorktreeFinishOutcome {
+                commit_sha,
+                merged_commit_sha,
+            }),
+            Err(error) => {
+                // Finish keeps the parent commit it already created, but the submodule target
+                // branches return to their pre-call commits so the main checkout stays clean.
+                rollback_submodule_targets(&snapshots, false);
+                Err(error)
+            }
+        }
+    }
+}
+
+/// Merge a parent branch into the main checkout's target branch, aborting on conflict.
+async fn merge_branch_into_target(
+    main_root: &Path,
+    source_branch: &str,
+) -> Result<String, GitError> {
+    let mut merge = identity_overrides(main_root);
+    merge.extend(args(&["merge", "--no-ff", "--no-edit", source_branch]));
+    let merge_result = with_lock_retry(|| {
+        let output = git_capture(main_root, &merge)?;
+        if output.status.success() {
+            return Ok(());
+        }
+        // Git reports a conflicted merge on stdout and leaves stderr empty, so both the
+        // classification and the surfaced detail read both streams.
+        let mut message = git_failure_message(&merge, &output);
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        let stdout = stdout.trim();
+        if looks_like_conflict(&message) || looks_like_conflict(stdout) {
+            if !stdout.is_empty() {
+                message = format!("{message}: {stdout}");
+            }
+            Err(GitError::worktree_conflict(message))
+        } else {
+            Err(GitError::git_unavailable(message))
+        }
+    })
+    .await;
+    if let Err(error) = merge_result {
+        let _ = git_capture(main_root, &args(&["merge", "--abort"]));
+        return Err(error);
+    }
+    git_text(main_root, &args(&["rev-parse", "HEAD"]))
+}
+
+/// Validate that the main checkout is ready to receive a merge into `merge_target_branch`.
+fn validate_merge_target(main_root: &Path, merge_target_branch: &str) -> Result<(), GitError> {
+    let target_ref = format!("refs/heads/{merge_target_branch}");
+    let verify = args(&[
+        "rev-parse",
+        "--verify",
+        "--end-of-options",
+        &format!("{target_ref}^{{commit}}"),
+    ]);
+    if !git_succeeds(main_root, &verify) {
+        return Err(GitError::not_found(format!(
+            "target branch does not exist: {merge_target_branch}"
+        )));
+    }
+
+    let head_ref = git_capture(main_root, &args(&["symbolic-ref", "-q", "HEAD"]))?;
+    let head_text = String::from_utf8_lossy(&head_ref.stdout).trim().to_owned();
+    if !head_ref.status.success() || head_text != target_ref {
+        return Err(GitError::invalid_state(format!(
+            "main checkout is not on {merge_target_branch}"
+        )));
+    }
+
+    if worktree_is_dirty(main_root)? || merge_in_progress(main_root)? {
+        return Err(GitError::dirty_worktree(
+            "main checkout is dirty or has an operation in progress",
+        ));
+    }
+    Ok(())
+}
+
+/// Pre-integration state of one submodule target branch and its linked worktree branch.
+struct SubmoduleTargetSnapshot {
+    path: String,
+    main: PathBuf,
+    worktree_path: PathBuf,
+    target_branch: String,
+    previous_target_head: String,
+    previous_worktree_head: String,
+}
+
+/// Validate each candidate submodule main checkout and snapshot its branches before integration.
+///
+/// The submodule main checkout must be on its target branch with no operation in progress and a
+/// clean tracked/index tree; untracked files are allowed because real submodule checkouts keep
+/// tool output there.
+fn prepare_submodule_targets(
+    worktree_path: &Path,
+    main_root: &Path,
+    source_branch: &str,
+    merge_target_branch: &str,
+) -> Result<Vec<SubmoduleTargetSnapshot>, GitError> {
+    let mut snapshots = Vec::new();
+    for submodule in initialized_submodules(worktree_path, main_root)? {
+        let sub_worktree = worktree_path.join(&submodule.path);
+        if !is_linked_worktree_of(&sub_worktree, &submodule.common) {
+            continue;
+        }
+        if checkout_branch(&sub_worktree).as_deref() != Some(source_branch) {
+            continue;
+        }
+        let sub_target = if branch_head(&submodule.main, merge_target_branch).is_some() {
+            merge_target_branch.to_owned()
+        } else {
+            repository_default_branch(&submodule.main)
+                .map_err(|error| with_submodule_context(&submodule.path, error))?
+                .ok_or_else(|| {
+                    GitError::validation(format!(
+                        "submodule `{}` has no local branch to use as a merge target",
+                        submodule.path
+                    ))
+                })?
+        };
+        let target_ref = format!("refs/heads/{sub_target}");
+        let head_ref = git_capture(&submodule.main, &args(&["symbolic-ref", "-q", "HEAD"]))
+            .map_err(|error| with_submodule_context(&submodule.path, error))?;
+        let head_text = String::from_utf8_lossy(&head_ref.stdout).trim().to_owned();
+        if !head_ref.status.success() || head_text != target_ref {
+            return Err(GitError::invalid_state(format!(
+                "submodule `{}` main checkout is not on {sub_target}",
+                submodule.path
+            )));
+        }
+        if merge_in_progress(&submodule.main)
+            .map_err(|error| with_submodule_context(&submodule.path, error))?
+        {
+            return Err(GitError::dirty_worktree(format!(
+                "submodule `{}` main checkout has an operation in progress",
+                submodule.path
+            )));
+        }
+        if worktree_tracked_is_dirty(&submodule.main)
+            .map_err(|error| with_submodule_context(&submodule.path, error))?
+        {
+            return Err(GitError::dirty_worktree(format!(
+                "submodule `{}` main checkout has uncommitted changes",
+                submodule.path
+            )));
+        }
+        let previous_target_head = branch_head(&submodule.main, &sub_target).ok_or_else(|| {
+            GitError::validation(format!(
+                "submodule `{}` target branch `{sub_target}` does not exist",
+                submodule.path
+            ))
+        })?;
+        let previous_worktree_head =
+            branch_head(&submodule.main, source_branch).ok_or_else(|| {
+                GitError::invalid_state(format!(
+                    "submodule `{}` branch `{source_branch}` does not exist",
+                    submodule.path
+                ))
+            })?;
+        snapshots.push(SubmoduleTargetSnapshot {
+            path: submodule.path,
+            main: submodule.main,
+            worktree_path: sub_worktree,
+            target_branch: sub_target,
+            previous_target_head,
+            previous_worktree_head,
+        });
+    }
+    Ok(snapshots)
+}
+
+/// Restore the snapshotted submodule target branches (and optionally their worktree branches).
+fn rollback_submodule_targets(
+    snapshots: &[SubmoduleTargetSnapshot],
+    restore_worktree_branches: bool,
+) {
+    for snapshot in snapshots.iter().rev() {
+        let _ = git_capture(
+            &snapshot.main,
+            &args(&["reset", "--hard", &snapshot.previous_target_head]),
+        );
+        if restore_worktree_branches {
+            let _ = reset_worktree_hard(&snapshot.worktree_path, &snapshot.previous_worktree_head);
+        }
+    }
+}
+
+/// Merge every prepared submodule branch into its target and synchronize its worktree with the
+/// final target commit.
+///
+/// A branch already contained in the target is fast-forwarded to the target; a branch with new
+/// commits is merged into the target and then fast-forwarded to the merge commit. Every candidate
+/// emits its final pointer so the parent index is updated for all initialized submodule
+/// worktrees, even when the target had already advanced.
+async fn integrate_submodule_branches(
+    snapshots: &[SubmoduleTargetSnapshot],
+    source_branch: &str,
+) -> Result<Vec<(String, String)>, GitError> {
+    let mut updates = Vec::new();
+    for snapshot in snapshots {
+        let sub_main = &snapshot.main;
+        let sub_target = &snapshot.target_branch;
+        let final_head;
+        if git_succeeds(
+            sub_main,
+            &args(&["merge-base", "--is-ancestor", source_branch, sub_target]),
+        ) {
+            if snapshot.previous_worktree_head != snapshot.previous_target_head {
+                reset_worktree_hard(&snapshot.worktree_path, &snapshot.previous_target_head)
+                    .map_err(|error| with_submodule_context(&snapshot.path, error))?;
+            }
+            final_head = snapshot.previous_target_head.clone();
+        } else {
+            let mut merge = identity_overrides(sub_main);
+            merge.extend(args(&["merge", "--no-ff", "--no-edit", source_branch]));
+            let merge_result = with_lock_retry(|| {
+                let output = git_capture(sub_main, &merge)?;
+                if output.status.success() {
+                    return Ok(());
+                }
+                let mut message = git_failure_message(&merge, &output);
+                let stdout = String::from_utf8_lossy(&output.stdout);
+                let stdout = stdout.trim();
+                if looks_like_conflict(&message) || looks_like_conflict(stdout) {
+                    if !stdout.is_empty() {
+                        message = format!("{message}: {stdout}");
+                    }
+                    Err(GitError::worktree_conflict(format!(
+                        "submodule `{}`: {message}",
+                        snapshot.path
+                    )))
+                } else {
+                    Err(GitError::git_unavailable(format!(
+                        "submodule `{}`: {message}",
+                        snapshot.path
                     )))
                 }
             })
-            .await?;
-            Some(git_text(&worktree_path, &args(&["rev-parse", "HEAD"]))?)
-        } else {
-            None
-        };
+            .await;
+            if let Err(error) = merge_result {
+                let _ = git_capture(sub_main, &args(&["merge", "--abort"]));
+                return Err(error);
+            }
+            let merged = git_text(sub_main, &args(&["rev-parse", "HEAD"]))?;
+            reset_worktree_hard(&snapshot.worktree_path, &merged)
+                .map_err(|error| with_submodule_context(&snapshot.path, error))?;
+            final_head = merged;
+        }
+        updates.push((snapshot.path.clone(), final_head));
+    }
+    Ok(updates)
+}
 
-        let merged = self
-            .merge_worktree_locked(&worktree_path, &request.merge_target_branch)
-            .await?;
-        Ok(WorktreeFinishOutcome {
-            commit_sha,
-            merged_commit_sha: merged.merged_commit_sha,
+/// Apply merged submodule gitlinks to the parent index and commit them on its source branch.
+///
+/// The commit is only created when the staged index differs from the parent `HEAD`, so a merge
+/// whose submodules contributed nothing adds no synthetic parent commit.
+async fn commit_submodule_gitlink_updates(
+    worktree_path: &Path,
+    updates: &[(String, String)],
+) -> Result<Option<String>, GitError> {
+    if updates.is_empty() {
+        return Ok(None);
+    }
+    for (path, sha) in updates {
+        let update = args(&[
+            "update-index",
+            "--add",
+            "--cacheinfo",
+            "160000",
+            sha.as_str(),
+            path.as_str(),
+        ]);
+        with_lock_retry(|| {
+            let output = git_capture(worktree_path, &update)?;
+            if output.status.success() {
+                Ok(())
+            } else {
+                Err(GitError::git_unavailable(git_failure_message(
+                    &update, &output,
+                )))
+            }
         })
+        .await?;
+    }
+    if !index_has_changes(worktree_path)? {
+        return Ok(None);
+    }
+    let mut commit = identity_overrides(worktree_path);
+    commit.extend(args(&["commit", "-m", "braid: update submodule pointers"]));
+    with_lock_retry(|| {
+        let output = git_capture(worktree_path, &commit)?;
+        if output.status.success() {
+            Ok(())
+        } else {
+            Err(GitError::git_unavailable(git_failure_message(
+                &commit, &output,
+            )))
+        }
+    })
+    .await?;
+    Ok(Some(git_text(
+        worktree_path,
+        &args(&["rev-parse", "HEAD"]),
+    )?))
+}
+
+/// Whether the checkout's index differs from its `HEAD` commit.
+fn index_has_changes(dir: &Path) -> Result<bool, GitError> {
+    let diff = args(&["diff", "--cached", "--quiet"]);
+    let output = git_capture(dir, &diff)?;
+    match output.status.code() {
+        Some(0) => Ok(false),
+        Some(1) => Ok(true),
+        _ => Err(GitError::git_unavailable(git_failure_message(
+            &diff, &output,
+        ))),
     }
 }
 
@@ -790,43 +1492,387 @@ fn checkout_branch(path: &Path) -> Option<String> {
     (!branch.is_empty()).then_some(branch)
 }
 
-fn checkout_is_locked(runner: &Path, worktree_path: &Path) -> Result<bool, GitError> {
+/// A worktree registration found by explicit path in `worktree list --porcelain`.
+struct WorktreeRegistration {
+    locked: bool,
+}
+
+/// Canonicalize a path whose leaf or ancestors may no longer exist.
+fn canonicalize_allow_missing(path: &Path) -> PathBuf {
+    if let Ok(canonical) = std::fs::canonicalize(path) {
+        return canonical;
+    }
+    let mut missing = Vec::new();
+    let mut current = path;
+    while let Some(parent) = current.parent() {
+        if let Some(name) = current.file_name() {
+            missing.push(name.to_os_string());
+        }
+        if let Ok(canonical) = std::fs::canonicalize(parent) {
+            let mut result = canonical;
+            for name in missing.iter().rev() {
+                result.push(name);
+            }
+            return result;
+        }
+        current = parent;
+    }
+    path.to_path_buf()
+}
+
+/// Find the registration for one worktree path, including missing directories.
+fn worktree_registration(
+    runner: &Path,
+    worktree_path: &Path,
+) -> Result<Option<WorktreeRegistration>, GitError> {
     let listing = git_text(runner, &args(&["worktree", "list", "--porcelain"]))?;
-    let target =
-        std::fs::canonicalize(worktree_path).unwrap_or_else(|_| worktree_path.to_path_buf());
+    let target = canonicalize_allow_missing(worktree_path);
     for block in listing.split("\n\n") {
         let mut listed_path: Option<PathBuf> = None;
         let mut locked = false;
         for line in block.lines() {
             if let Some(path) = line.strip_prefix("worktree ") {
-                let listed = Path::new(path);
-                listed_path =
-                    Some(std::fs::canonicalize(listed).unwrap_or_else(|_| listed.to_path_buf()));
+                listed_path = Some(canonicalize_allow_missing(Path::new(path)));
             } else if line.starts_with("locked") {
                 locked = true;
             }
         }
         if listed_path.as_deref() == Some(target.as_path()) {
-            return Ok(locked);
+            return Ok(Some(WorktreeRegistration { locked }));
         }
     }
-    Ok(false)
+    Ok(None)
+}
+
+fn checkout_is_locked(runner: &Path, worktree_path: &Path) -> Result<bool, GitError> {
+    Ok(worktree_registration(runner, worktree_path)?.is_some_and(|entry| entry.locked))
 }
 
 /// Release the lock a managed checkout holds, so the host's own removal can proceed.
 fn unlock_args(worktree_path: &Path) -> Vec<String> {
     let mut unlock = args(&["worktree", "unlock"]);
-    unlock.push(worktree_path.to_string_lossy().into_owned());
+    unlock.push(
+        canonicalize_allow_missing(worktree_path)
+            .to_string_lossy()
+            .into_owned(),
+    );
     unlock
 }
 
-/// Whether a checked-out directory has tracked or untracked changes.
-pub(crate) fn worktree_is_dirty(dir: &Path) -> Result<bool, GitError> {
-    let output = git_capture(dir, &args(&["status", "--porcelain"]))?;
+/// One initialized submodule linked from a parent checkout's gitlinks.
+struct InitializedSubmodule {
+    /// Relative path recorded in the parent's index as mode `160000`.
+    path: String,
+    /// Main checkout of the submodule repository, used as the Git runner for its worktrees.
+    main: PathBuf,
+    /// Canonical common Git directory of the submodule repository.
+    common: PathBuf,
+}
+
+/// One submodule worktree created by the current operation, for failure rollback.
+struct CreatedSubmoduleWorktree {
+    runner: PathBuf,
+    worktree_path: PathBuf,
+    branch: String,
+    previous_branch: Option<String>,
+}
+
+/// Read the initialized submodules of a parent checkout from its `160000` index entries.
+///
+/// The superproject's main checkout is the only place a submodule repository can live, so each
+/// gitlink path is resolved against `super_main_root`. Uninitialized submodules are skipped: their
+/// directory has no `.git`, and its Git probe would otherwise resolve the parent repository.
+fn initialized_submodules(
+    parent_worktree: &Path,
+    super_main_root: &Path,
+) -> Result<Vec<InitializedSubmodule>, GitError> {
+    let listing = args(&["ls-files", "--stage", "-z"]);
+    let output = git_capture(parent_worktree, &listing)?;
     if !output.status.success() {
         return Err(GitError::git_unavailable(git_failure_message(
-            &args(&["status", "--porcelain"]),
-            &output,
+            &listing, &output,
+        )));
+    }
+    let mut submodules = Vec::new();
+    for entry in output.stdout.split(|byte| *byte == 0) {
+        if entry.is_empty() {
+            continue;
+        }
+        let text = String::from_utf8_lossy(entry);
+        let Some((metadata, raw_path)) = text.split_once('\t') else {
+            continue;
+        };
+        let Some(mode) = metadata.split_whitespace().next() else {
+            continue;
+        };
+        if mode != "160000" {
+            continue;
+        }
+        validate_submodule_path(raw_path)?;
+        let main = super_main_root.join(raw_path);
+        if !is_initialized_submodule_checkout(&main) {
+            continue;
+        }
+        let common = common_dir(&main).map_err(|error| with_submodule_context(raw_path, error))?;
+        submodules.push(InitializedSubmodule {
+            path: raw_path.to_owned(),
+            main,
+            common,
+        });
+    }
+    Ok(submodules)
+}
+
+/// Reject an absolute or traversal submodule path before it is joined to a checkout path.
+fn validate_submodule_path(raw: &str) -> Result<(), GitError> {
+    let path = Path::new(raw);
+    let safe = !raw.is_empty()
+        && !path.is_absolute()
+        && path
+            .components()
+            .all(|component| matches!(component, Component::Normal(_)));
+    if !safe {
+        return Err(GitError::validation(format!(
+            "unsafe submodule path in parent index: {raw:?}"
+        )));
+    }
+    Ok(())
+}
+
+/// Whether the submodule main checkout really is an initialized independent repository.
+///
+/// Requiring its own `.git` entry prevents an empty placeholder directory inside the superproject
+/// from being mistaken for a repository through Git's upward discovery.
+fn is_initialized_submodule_checkout(main: &Path) -> bool {
+    main.is_dir() && main.join(".git").exists() && crate::is_repository(main)
+}
+
+/// Pick the base branch a submodule worktree starts from.
+///
+/// The parent's base branch wins when it exists locally in the submodule; otherwise the
+/// submodule repository's own resolved default branch is used.
+fn resolve_submodule_base(sub_main: &Path, preferred: Option<&str>) -> Result<String, GitError> {
+    if let Some(base) = preferred {
+        let verify = args(&[
+            "show-ref",
+            "--verify",
+            "--quiet",
+            &format!("refs/heads/{base}"),
+        ]);
+        if git_succeeds(sub_main, &verify) {
+            return Ok(base.to_owned());
+        }
+    }
+    repository_default_branch(sub_main)?.ok_or_else(|| {
+        GitError::validation(format!(
+            "submodule repository has no local branch to use as a worktree base: {}",
+            sub_main.display()
+        ))
+    })
+}
+
+/// Resolve a local branch head to its commit sha, or `None` when the branch does not exist.
+fn branch_head(dir: &Path, branch: &str) -> Option<String> {
+    let verify = args(&[
+        "rev-parse",
+        "--verify",
+        "--quiet",
+        "--end-of-options",
+        &format!("refs/heads/{branch}^{{commit}}"),
+    ]);
+    let output = git_capture(dir, &verify).ok()?;
+    if !output.status.success() {
+        return None;
+    }
+    let sha = String::from_utf8_lossy(&output.stdout).trim().to_owned();
+    (!sha.is_empty()).then_some(sha)
+}
+
+/// Restore a branch ref after a failed creation: delete a new branch or reset a moved one.
+fn restore_branch(dir: &Path, branch: &str, previous: Option<&str>) {
+    let reference = format!("refs/heads/{branch}");
+    match previous {
+        Some(sha) => {
+            let _ = git_capture(dir, &args(&["update-ref", &reference, sha]));
+        }
+        None => {
+            let _ = git_capture(dir, &args(&["update-ref", "-d", &reference]));
+        }
+    }
+}
+
+/// Prepend the submodule path to an error without changing its wire classification.
+fn with_submodule_context(sub_path: &str, error: GitError) -> GitError {
+    GitError::new(
+        error.code(),
+        format!("submodule `{sub_path}`: {}", error.message()),
+    )
+}
+
+/// Whether a checkout path is a linked worktree sharing the given repository common directory.
+fn is_linked_worktree_of(worktree_path: &Path, main_common: &Path) -> bool {
+    if !worktree_path.join(".git").exists() {
+        return false;
+    }
+    matches!(common_dir(worktree_path), Ok(common) if common == main_common)
+}
+
+/// Remove one submodule worktree entry: a valid linked checkout honors `force`, while a stale
+/// registration without a valid linked checkout is unlocked, removed if present and pruned.
+fn remove_submodule_worktree_entry(
+    submodule: &InitializedSubmodule,
+    sub_worktree: &Path,
+    force: bool,
+) -> Result<(), GitError> {
+    if !is_linked_worktree_of(sub_worktree, &submodule.common) {
+        remove_linked_worktree_force(&submodule.main, sub_worktree);
+        return Ok(());
+    }
+    remove_registered_submodule_worktree(submodule, sub_worktree, force)
+}
+
+/// Remove one registered submodule worktree, tolerating a missing directory whose registration
+/// remains listed (including a previously locked one).
+fn remove_registered_submodule_worktree(
+    submodule: &InitializedSubmodule,
+    sub_worktree: &Path,
+    force: bool,
+) -> Result<(), GitError> {
+    let _ = git_capture(&submodule.main, &unlock_args(sub_worktree));
+    let mut remove = args(&["worktree", "remove"]);
+    if force {
+        remove.push("--force".to_owned());
+    }
+    remove.push(sub_worktree.to_string_lossy().into_owned());
+    let output = git_capture(&submodule.main, &remove)?;
+    let mut failure = None;
+    if !output.status.success() {
+        if force {
+            if sub_worktree.exists() {
+                let _ = std::fs::remove_dir_all(sub_worktree);
+            }
+        } else if sub_worktree.exists() {
+            failure = Some(GitError::git_unavailable(format!(
+                "submodule `{}`: {}",
+                submodule.path,
+                git_failure_message(&remove, &output)
+            )));
+        }
+    }
+    let _ = git_capture(&submodule.main, &args(&["worktree", "prune"]));
+    if let Some(error) = failure {
+        return Err(error);
+    }
+    Ok(())
+}
+
+/// Move a clean linked checkout onto `commit`, updating its branch ref, index and files.
+fn reset_worktree_hard(dir: &Path, commit: &str) -> Result<(), GitError> {
+    let reset = args(&["reset", "--hard", commit]);
+    let output = git_capture(dir, &reset)?;
+    if !output.status.success() {
+        return Err(GitError::git_unavailable(git_failure_message(
+            &reset, &output,
+        )));
+    }
+    Ok(())
+}
+
+/// Unlock and remove a linked worktree, falling back to directory removal and prune.
+fn remove_linked_worktree_force(runner: &Path, worktree_path: &Path) {
+    let _ = git_capture(runner, &unlock_args(worktree_path));
+    let mut remove = args(&["worktree", "remove", "--force"]);
+    remove.push(worktree_path.to_string_lossy().into_owned());
+    let removed = git_capture(runner, &remove).is_ok_and(|output| output.status.success());
+    if !removed && worktree_path.exists() {
+        let _ = std::fs::remove_dir_all(worktree_path);
+    }
+    let _ = git_capture(runner, &args(&["worktree", "prune"]));
+}
+
+/// Undo submodule worktrees created by one failed call, newest first.
+fn rollback_created_submodule_worktrees(created: &[CreatedSubmoduleWorktree]) {
+    for item in created.iter().rev() {
+        remove_linked_worktree_force(&item.runner, &item.worktree_path);
+        restore_branch(&item.runner, &item.branch, item.previous_branch.as_deref());
+    }
+}
+
+/// Whether a Git failure reports a worktree checkout conflict.
+fn looks_like_worktree_conflict(message: &str) -> bool {
+    let message = message.to_ascii_lowercase();
+    message.contains("already checked out")
+        || message.contains("is already used by worktree")
+        || message.contains("already registered")
+        || message.contains("missing but already registered")
+        || message.contains("missing but locked worktree")
+}
+
+/// Whether a managed worktree or any of its initialized submodule worktrees has changes.
+///
+/// The parent check ignores submodule pointers so only real parent edits count; each submodule
+/// worktree is then checked against its own repository. A foreign Git checkout or untracked
+/// content at a submodule path counts as dirty so an unforced removal never deletes it.
+fn managed_worktree_is_dirty(worktree_path: &Path) -> Result<bool, GitError> {
+    if worktree_is_dirty(worktree_path)? {
+        return Ok(true);
+    }
+    let common = common_dir(worktree_path)?;
+    let main_root = main_checkout_root(&common)?;
+    for submodule in initialized_submodules(worktree_path, &main_root)? {
+        let sub_worktree = worktree_path.join(&submodule.path);
+        if is_linked_worktree_of(&sub_worktree, &submodule.common) {
+            if worktree_is_dirty(&sub_worktree)? {
+                return Ok(true);
+            }
+        } else if submodule_path_has_foreign_content(&sub_worktree)? {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
+/// Whether a submodule path holds a foreign checkout or untracked content instead of a valid
+/// linked worktree of its own repository.
+fn submodule_path_has_foreign_content(path: &Path) -> Result<bool, GitError> {
+    let metadata = match std::fs::symlink_metadata(path) {
+        Ok(metadata) => metadata,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(false),
+        Err(error) => return Err(error.into()),
+    };
+    if metadata.file_type().is_symlink() || !metadata.is_dir() {
+        return Ok(true);
+    }
+    if path.join(".git").exists() {
+        return Ok(true);
+    }
+    Ok(std::fs::read_dir(path)?.next().is_some())
+}
+
+/// Whether a checked-out directory has tracked/index changes, allowing untracked files.
+fn worktree_tracked_is_dirty(dir: &Path) -> Result<bool, GitError> {
+    let status = args(&[
+        "status",
+        "--porcelain",
+        "--untracked-files=no",
+        "--ignore-submodules=all",
+    ]);
+    let output = git_capture(dir, &status)?;
+    if !output.status.success() {
+        return Err(GitError::git_unavailable(git_failure_message(
+            &status, &output,
+        )));
+    }
+    Ok(!output.stdout.is_empty())
+}
+
+/// Whether a checked-out directory has tracked or untracked changes, ignoring submodules.
+pub(crate) fn worktree_is_dirty(dir: &Path) -> Result<bool, GitError> {
+    let status = args(&["status", "--porcelain", "--ignore-submodules=all"]);
+    let output = git_capture(dir, &status)?;
+    if !output.status.success() {
+        return Err(GitError::git_unavailable(git_failure_message(
+            &status, &output,
         )));
     }
     Ok(!output.stdout.is_empty())

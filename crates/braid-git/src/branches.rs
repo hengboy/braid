@@ -42,6 +42,16 @@ fn origin_default_branch(root: &Path) -> Option<String> {
     (!name.is_empty()).then(|| name.to_owned())
 }
 
+/// The branch `HEAD` symbolically points at under `refs/heads/`.
+///
+/// A detached `HEAD` (`git symbolic-ref` fails) or a symbolic ref outside `refs/heads/` reports
+/// `None`, so a detached checkout is never mistaken for a branch.
+fn current_head_branch(root: &Path) -> Option<String> {
+    let reference = git_text(root, &args(&["symbolic-ref", "-q", "HEAD"])).ok()?;
+    let name = reference.strip_prefix("refs/heads/")?;
+    (!name.is_empty()).then(|| name.to_owned())
+}
+
 /// The most recent `checkout: moving from ... to <branch>` time of each branch, in unix seconds.
 ///
 /// A missing reflog or an unreadable entry is treated as no history instead of failing the read,
@@ -133,6 +143,9 @@ pub fn list_local_branches(root: &Path) -> Result<Vec<LocalBranch>, GitError> {
                 .into_iter()
                 .find(|candidate| entries.iter().any(|(entry, _)| entry == candidate))
                 .map(str::to_owned)
+        })
+        .or_else(|| {
+            current_head_branch(root).filter(|name| entries.iter().any(|(entry, _)| entry == name))
         });
     let reflog_times = reflog_checkout_times(root);
 
@@ -153,4 +166,18 @@ pub fn list_local_branches(root: &Path) -> Result<Vec<LocalBranch>, GitError> {
         })
         .collect();
     Ok(branches)
+}
+
+/// Resolve the repository's default branch under the same priority as [`list_local_branches`].
+///
+/// `refs/remotes/origin/HEAD` wins when that branch exists locally, then local `main`, then local
+/// `master`, then the current `HEAD` branch when it is a symbolic ref to a local branch. A
+/// repository with no matching local branch reports `Ok(None)`; a non-repository still reports a
+/// [`GitError`].
+pub fn repository_default_branch(root: &Path) -> Result<Option<String>, GitError> {
+    let branches = list_local_branches(root)?;
+    Ok(branches
+        .into_iter()
+        .find(|branch| branch.is_default)
+        .map(|branch| branch.name))
 }

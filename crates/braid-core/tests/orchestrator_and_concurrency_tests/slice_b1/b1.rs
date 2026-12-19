@@ -58,6 +58,10 @@ async fn b1_worktree_thread_create_passes_thread_id_and_persists_branch() {
         created[0].thread_id, tid,
         "the Git port receives the persisted thread id"
     );
+    assert!(
+        created[0].base_branch.is_none(),
+        "no explicit base branch lets the repository default decide"
+    );
     let thread = storage
         .get_thread(&tid)
         .await
@@ -126,7 +130,7 @@ async fn b1_thread_create_worktree_uses_selected_base_branch() {
     assert_eq!(response.status, CommandStatus::Accepted, "{response:?}");
     let created = ports.calls().worktrees;
     assert_eq!(created.len(), 1);
-    assert_eq!(created[0].base_branch, "release");
+    assert_eq!(created[0].base_branch.as_deref(), Some("release"));
     let tid = response.data["thread_id"]
         .as_str()
         .expect("thread id")
@@ -184,7 +188,7 @@ async fn b1_thread_create_worktree_publishes_workspace_updated() {
     let created = rig.ports.calls().worktrees;
     assert_eq!(created.len(), 1);
     assert_eq!(created[0].workspace_id, thread.workspace_id);
-    assert_eq!(created[0].base_branch, "release");
+    assert_eq!(created[0].base_branch.as_deref(), Some("release"));
 
     let envelope = recv_event(&mut events, |event| {
         matches!(
@@ -535,6 +539,10 @@ async fn b1_thread_isolate_binds_an_unstarted_thread_to_a_new_worktree() {
     let requested = ports.calls().worktrees;
     assert_eq!(requested.len(), 1, "exactly one worktree must be requested");
     assert_eq!(requested[0].thread_id, tid);
+    assert!(
+        requested[0].base_branch.is_none(),
+        "isolation lets the repository default decide"
+    );
     let after = storage
         .get_thread(&tid)
         .await

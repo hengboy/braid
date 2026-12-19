@@ -140,6 +140,13 @@ pub(crate) async fn project_branches(
     {
         branch.is_default = true;
     }
+    // A stale registered default that does not exist locally must not be advertised when real
+    // branches exist; the first local branch becomes the default instead.
+    if !branches.iter().any(|branch| branch.is_default)
+        && let Some(branch) = branches.first_mut()
+    {
+        branch.is_default = true;
+    }
     let default_branch = branches
         .iter()
         .find(|branch| branch.is_default)

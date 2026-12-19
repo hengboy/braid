@@ -95,14 +95,21 @@ pub(crate) async fn create_project(
         ));
     }
     let root_path = resolve_project_root(&state, body.root_path.trim())?;
-    let branch = if body.default_branch.trim().is_empty() {
-        "main"
+    let branch = if !body.default_branch.trim().is_empty() {
+        body.default_branch.trim().to_owned()
     } else {
-        body.default_branch.trim()
+        let root = root_path.clone();
+        let detected =
+            tokio::task::spawn_blocking(move || braid_git::repository_default_branch(&root))
+                .await
+                .ok()
+                .and_then(Result::ok)
+                .flatten();
+        detected.unwrap_or_else(|| DEFAULT_PROJECT_BRANCH.to_owned())
     };
     let project = state
         .storage
-        .create_project(name, &root_path.to_string_lossy(), branch)
+        .create_project(name, &root_path.to_string_lossy(), &branch)
         .await?;
     Ok(Json(project))
 }

@@ -1382,12 +1382,17 @@ export function Composer({
   // message is the create entry. A bound thread keeps the existing menu.
   const draftBranchPicker =
     !workspace && Boolean(onStartThread) && !hiddenSpace;
-  const projectDefaultBranch =
-    projectBranches?.default_branch?.trim() ||
-    projectRows
-      .find((row) => row.project_id === selectedProjectId)
-      ?.default_branch?.trim() ||
-    "";
+  const fetchedBranches = projectBranches?.branches ?? [];
+  const projectDefaultBranch = projectBranches
+    ? (fetchedBranches.find((branch) => branch.is_default)?.name ??
+      fetchedBranches.find(
+        (branch) => branch.name === projectBranches.default_branch?.trim(),
+      )?.name ??
+      fetchedBranches[0]?.name ??
+      "")
+    : (projectRows
+        .find((row) => row.project_id === selectedProjectId)
+        ?.default_branch?.trim() ?? "");
   // The hint only matters when the pick names neither the main checkout's
   // current branch nor the project's default branch.
   const mainCheckoutBranch = branchName?.trim() || "";
@@ -1437,14 +1442,39 @@ export function Composer({
     selectedBase !== mainCheckoutBranch &&
     selectedBase !== projectDefaultBranch;
 
-  // The base starts on the project's default branch once the list (or the
-  // project row) names one, and a later refresh never overwrites a pick.
+  // The base starts on a real branch from the fetched list (or the project row
+  // while that list is still loading), a later refresh never overwrites a valid
+  // pick, and a selection absent from the list is replaced. Switching target
+  // projects resets the draft base so one project's branch cannot leak into another.
+  const previousProjectRef = useRef(selectedProjectId);
   useEffect(() => {
-    if (!draftBranchPicker || projectDefaultBranch === "") {
+    if (!draftBranchPicker) {
       return;
     }
-    setSelectedBase((current) => current || projectDefaultBranch);
-  }, [draftBranchPicker, projectDefaultBranch]);
+    const projectChanged = previousProjectRef.current !== selectedProjectId;
+    previousProjectRef.current = selectedProjectId;
+    const branchNames = (projectBranches?.branches ?? []).map(
+      (branch) => branch.name,
+    );
+    setSelectedBase((current) => {
+      if (projectChanged) {
+        return projectDefaultBranch;
+      }
+      if (
+        branchNames.length > 0 &&
+        current !== "" &&
+        !branchNames.includes(current)
+      ) {
+        return projectDefaultBranch || branchNames[0] || "";
+      }
+      return current || projectDefaultBranch;
+    });
+  }, [
+    draftBranchPicker,
+    projectBranches,
+    projectDefaultBranch,
+    selectedProjectId,
+  ]);
 
   // Opening the draft selector re-reads the local branches so a branch created
   // after mount is selectable.

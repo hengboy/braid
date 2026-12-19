@@ -4142,6 +4142,89 @@ fn git_in(root: &std::path::Path, home: &std::path::Path, args: &[&str]) {
 }
 
 #[tokio::test]
+async fn project_registration_detects_the_repository_default_branch() {
+    let rig = project_flow_rig().await;
+    let git_root = rig.home.join("develop-repo");
+    std::fs::create_dir_all(&git_root).expect("create git project root");
+    git_in(&git_root, &rig.home, &["init", "-b", "develop"]);
+    std::fs::write(git_root.join("README.md"), "hello\n").expect("write file");
+    git_in(&git_root, &rig.home, &["add", "README.md"]);
+    git_in(&git_root, &rig.home, &["commit", "-m", "initial"]);
+    git_in(&git_root, &rig.home, &["branch", "ai-workflow/example"]);
+
+    let (status, body) = api_post(
+        &rig,
+        "/api/projects",
+        json!({
+            "name": "Develop",
+            "root_path": git_root.to_str().expect("utf8"),
+        }),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "project registration: {body}");
+    assert_eq!(body["default_branch"], json!("develop"));
+    let project_id = body["project_id"].as_str().expect("project id").to_owned();
+    let (status, listed) = api_get(&rig, "/api/projects", Some(MEMORY_TOKEN)).await;
+    assert_eq!(status, StatusCode::OK);
+    let stored = listed["projects"]
+        .as_array()
+        .expect("projects array")
+        .iter()
+        .find(|project| project["project_id"] == json!(project_id))
+        .expect("registered project row");
+    assert_eq!(stored["default_branch"], json!("develop"));
+
+    let plain_root = rig.home.join("plain-repo");
+    std::fs::create_dir_all(&plain_root).expect("create plain project root");
+    let (status, body) = api_post(
+        &rig,
+        "/api/projects",
+        json!({
+            "name": "Plain",
+            "root_path": plain_root.to_str().expect("utf8"),
+            "default_branch": "   ",
+        }),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "plain registration: {body}");
+    assert_eq!(body["default_branch"], json!("main"));
+}
+
+#[tokio::test]
+async fn project_branches_replaces_a_stale_registered_default_with_a_real_branch() {
+    let rig = project_flow_rig().await;
+    let root = rig.home.join("develop-only-project");
+    std::fs::create_dir_all(&root).expect("create project root");
+    git_in(&root, &rig.home, &["init", "-b", "develop"]);
+    std::fs::write(root.join("README.md"), "hello\n").expect("write file");
+    git_in(&root, &rig.home, &["add", "README.md"]);
+    git_in(&root, &rig.home, &["commit", "-m", "initial"]);
+    git_in(&root, &rig.home, &["branch", "ai-workflow/example"]);
+    let project = rig
+        .storage
+        .create_project("Develop", root.to_str().expect("utf8 root"), "main")
+        .await
+        .expect("project created");
+    let path = format!("/api/projects/{}/branches", project.project_id);
+
+    let (status, body) = api_get(&rig, &path, Some(MEMORY_TOKEN)).await;
+    assert_eq!(status, StatusCode::OK, "develop project branches: {body}");
+    assert_eq!(body["is_repository"], json!(true));
+    assert_eq!(body["default_branch"], json!("develop"));
+    let branches = body["branches"].as_array().expect("branch array");
+    let develop = branches
+        .iter()
+        .find(|branch| branch["name"] == json!("develop"))
+        .expect("develop branch");
+    assert_eq!(develop["is_default"], json!(true));
+    let workflow = branches
+        .iter()
+        .find(|branch| branch["name"] == json!("ai-workflow/example"))
+        .expect("workflow branch");
+    assert_eq!(workflow["is_default"], json!(false));
+}
+
+#[tokio::test]
 async fn project_branches_route_requires_auth_and_lists_local_branches() {
     let rig = project_flow_rig().await;
     let root = rig.home.join("branch-project");

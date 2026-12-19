@@ -6,7 +6,7 @@
 use std::path::PathBuf;
 use std::process::{Command, Output};
 
-use braid_git::{LocalBranch, list_local_branches};
+use braid_git::{LocalBranch, list_local_branches, repository_default_branch};
 use braid_protocol::error::ErrorCode;
 
 struct Repo {
@@ -182,11 +182,51 @@ fn reflog_checkout_time_wins_over_committerdate_and_unused_branches_fall_back() 
 }
 
 #[test]
+fn repository_with_only_develop_marks_it_default() {
+    let repo = Repo::init("develop");
+    repo.commit_at("base", 1_700_000_000);
+    repo.git(&["branch", "ai-workflow/feature"]);
+
+    let branches = list_local_branches(&repo.root).expect("list branches");
+    assert!(
+        branch(&branches, "develop").is_default,
+        "the current branch is the default when no conventional default exists"
+    );
+    assert!(!branch(&branches, "ai-workflow/feature").is_default);
+    assert_eq!(
+        repository_default_branch(&repo.root).expect("resolve default"),
+        Some("develop".to_owned())
+    );
+}
+
+#[test]
+fn detached_head_with_only_develop_has_no_default() {
+    let repo = Repo::init("develop");
+    repo.commit_at("base", 1_700_000_000);
+    repo.git(&["branch", "-m", "develop"]);
+    let head = repo.git(&["rev-parse", "HEAD"]);
+    repo.git(&["checkout", "-q", "--detach", &head]);
+
+    let branches = list_local_branches(&repo.root).expect("list branches");
+    assert!(
+        !branch(&branches, "develop").is_default,
+        "a detached HEAD is not a symbolic branch and assigns no default"
+    );
+    assert_eq!(
+        repository_default_branch(&repo.root).expect("resolve default"),
+        None
+    );
+}
+
+#[test]
 fn missing_repository_reports_git_error_while_empty_repository_lists_nothing() {
     let dir = tempfile::tempdir().expect("temporary directory");
     let not_repo = dir.path().join("plain");
     std::fs::create_dir_all(&not_repo).expect("create plain directory");
     let error = list_local_branches(&not_repo).expect_err("a plain directory is not a repository");
+    assert_eq!(error.code(), ErrorCode::GitUnavailable);
+    let error =
+        repository_default_branch(&not_repo).expect_err("a plain directory is not a repository");
     assert_eq!(error.code(), ErrorCode::GitUnavailable);
 
     let empty = Repo::init("main");

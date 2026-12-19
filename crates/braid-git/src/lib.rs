@@ -21,7 +21,7 @@ mod push;
 mod watcher;
 mod worktree;
 
-pub use branches::{LocalBranch, list_local_branches};
+pub use branches::{LocalBranch, list_local_branches, repository_default_branch};
 pub use diff::{DiffRequest, GitDiffService};
 pub use error::GitError;
 pub use forge_read::GitForgeReadService;
