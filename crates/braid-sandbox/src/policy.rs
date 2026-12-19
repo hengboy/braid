@@ -864,6 +864,12 @@ fn apply_capabilities(
     }
     if capabilities.desktop {
         push_dir(read_write, Path::new("/var/folders"));
+        // LaunchServices reads the user's URL-scheme and default-app bindings (including the
+        // default browser) directly from this file when resolving `open` targets.
+        push_exact(
+            read_only,
+            &home.join("Library/Preferences/com.apple.LaunchServices/com.apple.launchservices.secure.plist"),
+        );
     }
     if capabilities.cloud {
         for relative in [".aws", ".config/gcloud", ".azure", ".kube", ".oci"] {

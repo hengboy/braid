@@ -2522,6 +2522,11 @@ fn default_profile_closes_desktop_automation_and_simulator_services() {
         "com.apple.WindowServer",
         "com.apple.dock.server",
         "com.apple.launchservices.secure",
+        "com.apple.lsd.mapdb",
+        "com.apple.lsd.open",
+        "com.apple.lsd.openurl",
+        "com.apple.lsd.xpc",
+        "com.apple.coreservices.quarantine-resolver",
     ] {
         assert!(
             !profile.contains(forbidden),
@@ -2545,12 +2550,34 @@ fn desktop_and_automation_capabilities_gate_gui_and_apple_events_separately() {
         "(allow mach-lookup (global-name \"com.apple.WindowServer\"))",
         "(allow mach-lookup (global-name \"com.apple.dock.server\"))",
         "(allow mach-lookup (global-name \"com.apple.launchservices.secure\"))",
+        "(allow mach-lookup (global-name \"com.apple.lsd.mapdb\"))",
+        "(allow mach-lookup (global-name \"com.apple.lsd.open\"))",
+        "(allow mach-lookup (global-name \"com.apple.lsd.openurl\"))",
+        "(allow mach-lookup (global-name \"com.apple.lsd.xpc\"))",
+        "(allow mach-lookup (global-name \"com.apple.coreservices.quarantine-resolver\"))",
     ] {
         assert!(
             desktop_profile.contains(expected),
             "desktop profile missing {expected}\n{desktop_profile}"
         );
     }
+    let secure_prefs = fixture
+        .home
+        .join("Library/Preferences/com.apple.LaunchServices/com.apple.launchservices.secure.plist");
+    let secure_literal = format!("(literal \"{}\")", secure_prefs.display());
+    assert!(
+        desktop_profile.lines().any(|line| {
+            line.starts_with("(allow file-read* ") && line.contains(&secure_literal)
+        }),
+        "desktop profile must allow reading the LaunchServices secure preferences\n{desktop_profile}"
+    );
+    assert!(
+        matches!(
+            desktop.decide(&secure_prefs),
+            PathDecision::AllowRead { .. }
+        ),
+        "desktop must read LaunchServices secure preferences"
+    );
     for forbidden in [
         "(allow appleevent-send)",
         "com.apple.hiservices-xpcservice",
@@ -2590,6 +2617,11 @@ fn desktop_and_automation_capabilities_gate_gui_and_apple_events_separately() {
         "com.apple.WindowServer",
         "com.apple.dock.server",
         "com.apple.launchservices.secure",
+        "com.apple.lsd.mapdb",
+        "com.apple.lsd.open",
+        "com.apple.lsd.openurl",
+        "com.apple.lsd.xpc",
+        "com.apple.coreservices.quarantine-resolver",
         "com.apple.CoreSimulator.CoreSimulatorService",
         "(allow file-issue-extension)",
     ] {
