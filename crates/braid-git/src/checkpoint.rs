@@ -15,7 +15,7 @@ use braid_protocol::error::ErrorCode;
 
 use crate::error::GitError;
 use crate::lock::with_lock_retry;
-use crate::worktree::{GitWorkspace, common_dir, main_checkout_root};
+use crate::worktree::{GitWorkspace, common_dir, initialized_submodules, main_checkout_root};
 use crate::{args, git_capture, git_capture_env, git_capture_input, git_text, zlist};
 
 /// Remove the temporary index at the end of the operation, whatever the outcome.
@@ -27,23 +27,38 @@ impl Drop for TemporaryIndex {
     }
 }
 
-pub(crate) async fn create_checkpoint(
-    workspace: &GitWorkspace,
-    request: CheckpointRequest,
-) -> Result<CheckpointSnapshot, GitError> {
-    let _guard = workspace.locks.acquire(&request.project_id).await;
-    validate_ref_component(&request.thread_id)?;
-    validate_ref_component(&request.checkpoint_id)?;
+const SUBMODULE_CHECKPOINT_MARKER: &str = "braid-checkpoint-submodules:";
 
-    let worktree = request
-        .worktree_path
-        .canonicalize()
-        .map_err(|error| GitError::not_found(format!("worktree does not exist: {error}")))?;
-    let common = common_dir(&worktree)?;
-    workspace.remember_repository(&request.project_id, &main_checkout_root(&common)?);
+async fn update_checkpoint_ref(
+    repository: &Path,
+    git_ref: &str,
+    commit_sha: &str,
+) -> Result<(), GitError> {
+    with_lock_retry(|| {
+        let output = git_capture(repository, &args(&["update-ref", git_ref, commit_sha]))?;
+        if output.status.success() {
+            Ok(())
+        } else {
+            Err(GitError::git_unavailable(format!(
+                "git update-ref failed: {}",
+                String::from_utf8_lossy(&output.stderr).trim()
+            )))
+        }
+    })
+    .await
+}
 
+/// Capture one checkout's tracked and untracked work in a synthetic commit object.
+///
+/// The checkout's real index is never modified: a throw-away index copy holds the captured work.
+fn snapshot_repository(
+    worktree: &Path,
+    max_file_bytes: u64,
+    max_untracked: u64,
+    message: &str,
+) -> Result<(String, Vec<String>), GitError> {
     let index_path = git_text(
-        &worktree,
+        worktree,
         &args(&["rev-parse", "--path-format=absolute", "--git-path", "index"]),
     )?;
     let index_path = PathBuf::from(index_path);
@@ -61,7 +76,7 @@ pub(crate) async fn create_checkpoint(
     )];
 
     let tracked = zlist(&git_capture(
-        &worktree,
+        worktree,
         &args(&[
             "ls-files",
             "--cached",
@@ -71,17 +86,17 @@ pub(crate) async fn create_checkpoint(
         ]),
     )?)?;
     let untracked = zlist(&git_capture(
-        &worktree,
+        worktree,
         &args(&["ls-files", "--others", "--exclude-standard", "-z"]),
     )?)?;
 
     let mut skipped = BTreeSet::new();
-    for path in nested_git_paths(&worktree) {
+    for path in nested_git_paths(worktree) {
         skipped.insert(path);
     }
     let mut included = Vec::new();
     for path in &tracked {
-        if excluded_path(path, &worktree, request.max_file_bytes) {
+        if excluded_path(path, worktree, max_file_bytes) {
             skipped.insert(path.clone());
         } else {
             included.push(path.clone());
@@ -89,9 +104,9 @@ pub(crate) async fn create_checkpoint(
     }
     // An excess of untracked files makes the snapshot fail safe: none are captured, and every path
     // is reported so the caller can warn about the omitted work.
-    let untracked_fits = untracked.len() as u64 <= request.max_untracked;
+    let untracked_fits = untracked.len() as u64 <= max_untracked;
     for path in &untracked {
-        if !untracked_fits || excluded_path(path, &worktree, request.max_file_bytes) {
+        if !untracked_fits || excluded_path(path, worktree, max_file_bytes) {
             skipped.insert(path.clone());
         } else {
             included.push(path.clone());
@@ -103,7 +118,7 @@ pub(crate) async fn create_checkpoint(
 
     for path in &skipped {
         let _ = git_capture_env(
-            &worktree,
+            worktree,
             &args(&["rm", "--cached", "--ignore-unmatch", "--quiet", "--", path]),
             &environment,
         );
@@ -116,7 +131,7 @@ pub(crate) async fn create_checkpoint(
             input.push(0);
         }
         let output = git_capture_input(
-            &worktree,
+            worktree,
             &args(&["add", "-A", "--pathspec-from-file=-", "--pathspec-file-nul"]),
             &environment,
             &input,
@@ -129,7 +144,7 @@ pub(crate) async fn create_checkpoint(
         }
     }
 
-    let tree_output = git_capture_env(&worktree, &args(&["write-tree"]), &environment)?;
+    let tree_output = git_capture_env(worktree, &args(&["write-tree"]), &environment)?;
     if !tree_output.status.success() {
         return Err(GitError::git_unavailable(format!(
             "git write-tree failed: {}",
@@ -140,39 +155,202 @@ pub(crate) async fn create_checkpoint(
         .trim()
         .to_owned();
 
-    let mut commit = crate::identity_overrides(&worktree);
+    let mut commit = crate::identity_overrides(worktree);
     commit.extend(args(&["commit-tree", &tree]));
-    if let Ok(head) = git_text(&worktree, &args(&["rev-parse", "HEAD"]))
+    if let Ok(head) = git_text(worktree, &args(&["rev-parse", "HEAD"]))
         && !head.is_empty()
     {
         commit.extend(args(&["-p", &head]));
     }
-    commit.extend(args(&["-m", "braid checkpoint snapshot"]));
-    let commit_sha = git_text(&worktree, &commit)?;
+    commit.extend(args(&["-m", message]));
+    let commit_sha = git_text(worktree, &commit)?;
+    Ok((commit_sha, skipped.into_iter().collect()))
+}
+
+pub(crate) async fn create_checkpoint(
+    workspace: &GitWorkspace,
+    request: CheckpointRequest,
+) -> Result<CheckpointSnapshot, GitError> {
+    let _guard = workspace.locks.acquire(&request.project_id).await;
+    validate_ref_component(&request.thread_id)?;
+    validate_ref_component(&request.checkpoint_id)?;
+
+    let worktree = request
+        .worktree_path
+        .canonicalize()
+        .map_err(|error| GitError::not_found(format!("worktree does not exist: {error}")))?;
+    let common = common_dir(&worktree)?;
+    let main_root = main_checkout_root(&common)?;
+    workspace.remember_repository(&request.project_id, &main_root);
 
     let git_ref = format!(
         "refs/braid/checkpoints/{}/{}",
         request.thread_id, request.checkpoint_id
     );
-    let output = with_lock_retry(|| {
-        let output = git_capture(&worktree, &args(&["update-ref", &git_ref, &commit_sha]))?;
-        if output.status.success() {
-            Ok(())
-        } else {
-            Err(GitError::git_unavailable(format!(
-                "git update-ref failed: {}",
-                String::from_utf8_lossy(&output.stderr).trim()
-            )))
+
+    let mut skipped = BTreeSet::new();
+    let mut submodule_entries: Vec<(String, String)> = Vec::new();
+    for submodule in initialized_submodules(&worktree, &main_root)? {
+        let sub_worktree = worktree.join(&submodule.path);
+        if !sub_worktree.is_dir() || !sub_worktree.join(".git").exists() {
+            continue;
         }
-    })
-    .await;
-    output?;
+        let (sub_commit, sub_skipped) = snapshot_repository(
+            &sub_worktree,
+            request.max_file_bytes,
+            request.max_untracked,
+            "braid checkpoint snapshot",
+        )
+        .map_err(|error| {
+            GitError::new(
+                error.code(),
+                format!("submodule `{}`: {}", submodule.path, error.message()),
+            )
+        })?;
+        update_checkpoint_ref(&sub_worktree, &git_ref, &sub_commit).await?;
+        for path in sub_skipped {
+            skipped.insert(format!("{}/{}", submodule.path, path));
+        }
+        submodule_entries.push((submodule.path, sub_commit));
+    }
+
+    let mut message = "braid checkpoint snapshot".to_owned();
+    if !submodule_entries.is_empty() {
+        message.push_str("\n\n");
+        message.push_str(SUBMODULE_CHECKPOINT_MARKER);
+        message.push('\n');
+        for (path, commit) in &submodule_entries {
+            message.push_str(&format!("{commit} {path}\n"));
+        }
+    }
+    let (commit_sha, parent_skipped) = snapshot_repository(
+        &worktree,
+        request.max_file_bytes,
+        request.max_untracked,
+        &message,
+    )?;
+    skipped.extend(parent_skipped);
+    update_checkpoint_ref(&worktree, &git_ref, &commit_sha).await?;
 
     Ok(CheckpointSnapshot {
         git_ref,
         commit_sha,
         skipped_files: skipped.into_iter().collect(),
     })
+}
+
+/// One repository checkout whose files belong to a checkpoint.
+struct CheckpointRestoreTarget {
+    dir: PathBuf,
+    commit: String,
+    /// Prefix prepended to local paths when reporting skipped files (empty for the root checkout).
+    prefix: String,
+    /// Skipped paths that belong to this checkout, relative to `dir`.
+    skipped: Vec<String>,
+}
+
+fn parse_submodule_checkpoint_map(
+    worktree: &Path,
+    commit: &str,
+) -> Result<Vec<(String, String)>, GitError> {
+    let message = git_text(worktree, &args(&["show", "-s", "--format=%B", commit]))?;
+    let mut entries = Vec::new();
+    let mut in_section = false;
+    for line in message.lines() {
+        if line.trim() == SUBMODULE_CHECKPOINT_MARKER {
+            in_section = true;
+            continue;
+        }
+        if !in_section {
+            continue;
+        }
+        let Some((commit_sha, path)) = line.split_once(' ') else {
+            continue;
+        };
+        let commit_sha = commit_sha.trim();
+        let path = path.trim();
+        let path_ref = Path::new(path);
+        let safe = !path.is_empty()
+            && !path_ref.is_absolute()
+            && path_ref
+                .components()
+                .all(|component| matches!(component, std::path::Component::Normal(_)));
+        if !safe || commit_sha.is_empty() {
+            continue;
+        }
+        entries.push((path.to_owned(), commit_sha.to_owned()));
+    }
+    Ok(entries)
+}
+
+fn submodule_path_contains(submodule_path: &str, path: &str) -> bool {
+    path == submodule_path
+        || path
+            .strip_prefix(submodule_path)
+            .is_some_and(|rest| rest.starts_with('/'))
+}
+
+fn affected_paths_in_target(
+    target: &CheckpointRestoreTarget,
+    max_file_bytes: u64,
+) -> Result<Vec<String>, GitError> {
+    let snapshot_sizes = tree_sizes(&target.dir, &target.commit)?;
+    let protected = ProtectedPaths::scan(&target.dir)?;
+    let current = current_files(&target.dir)?;
+
+    // A path is affected only when the restore could reach it: a path the snapshot omitted for its
+    // own circuit breakers, or a file that now exceeds the capture limit. A snapshot cannot restore
+    // content it never captured, so an affected path absent from the target tree stays on disk.
+    let mut affected = BTreeSet::new();
+    for path in &target.skipped {
+        if !protected.contains(path) {
+            affected.insert(path.clone());
+        }
+    }
+    for path in current.iter().chain(snapshot_sizes.keys()) {
+        if protected.contains(path) {
+            continue;
+        }
+        let oversized_on_disk = std::fs::metadata(target.dir.join(path))
+            .is_ok_and(|metadata| metadata.is_file() && metadata.len() > max_file_bytes);
+        let oversized_in_snapshot = snapshot_sizes
+            .get(path)
+            .is_some_and(|size| *size > max_file_bytes);
+        if oversized_on_disk || oversized_in_snapshot {
+            affected.insert(path.clone());
+        }
+    }
+    Ok(affected.into_iter().collect())
+}
+
+fn restore_target_files(
+    target: &CheckpointRestoreTarget,
+    affected: &[String],
+) -> Result<(), GitError> {
+    let snapshot_sizes = tree_sizes(&target.dir, &target.commit)?;
+    let protected = ProtectedPaths::scan(&target.dir)?;
+    let current = current_files(&target.dir)?;
+    write_snapshot_tree(&target.dir, &target.commit)?;
+    // Everything the target tree does not contain and that is neither protected nor an affected
+    // skipped path was added after the snapshot, so it is removed; a skipped path is never deleted.
+    let mut removed = Vec::new();
+    for path in &current {
+        if snapshot_sizes.contains_key(path) || protected.contains(path) || affected.contains(path)
+        {
+            continue;
+        }
+        let destination = target.dir.join(path);
+        let Ok(metadata) = std::fs::symlink_metadata(&destination) else {
+            continue;
+        };
+        if metadata.is_dir() {
+            continue;
+        }
+        std::fs::remove_file(&destination)?;
+        removed.push(path.clone());
+    }
+    prune_emptied_directories(&target.dir, &removed)?;
+    Ok(())
 }
 
 pub(crate) async fn restore_checkpoint(
@@ -195,64 +373,87 @@ pub(crate) async fn restore_checkpoint(
     )
     .map_err(|_| GitError::not_found("checkpoint commit does not exist"))?;
 
-    let snapshot_sizes = tree_sizes(&worktree, &commit)?;
-    let protected = ProtectedPaths::scan(&worktree)?;
-    let current = current_files(&worktree)?;
-
-    // A path is affected only when the restore could reach it: a path the snapshot omitted for its
-    // own circuit breakers, or a file that now exceeds the capture limit. A snapshot cannot restore
-    // content it never captured, so an affected path absent from the target tree stays on disk.
-    let mut affected = BTreeSet::new();
-    for path in &request.skipped_files {
-        if !protected.contains(path) {
-            affected.insert(path.clone());
+    let submodule_entries = parse_submodule_checkpoint_map(&worktree, &commit)?;
+    let submodule_paths: Vec<&str> = submodule_entries
+        .iter()
+        .map(|(path, _)| path.as_str())
+        .collect();
+    let mut targets = Vec::new();
+    let parent_skipped: Vec<String> = request
+        .skipped_files
+        .iter()
+        .filter(|path| {
+            !submodule_paths
+                .iter()
+                .any(|sub_path| submodule_path_contains(sub_path, path))
+        })
+        .cloned()
+        .collect();
+    targets.push(CheckpointRestoreTarget {
+        dir: worktree.clone(),
+        commit: commit.clone(),
+        prefix: String::new(),
+        skipped: parent_skipped,
+    });
+    for (path, sub_commit) in submodule_entries {
+        let sub_dir = worktree.join(&path);
+        if !sub_dir.is_dir() {
+            return Err(GitError::not_found(format!(
+                "checkpoint submodule checkout does not exist: {}",
+                sub_dir.display()
+            )));
         }
+        let verified = git_text(
+            &sub_dir,
+            &args(&[
+                "rev-parse",
+                "--verify",
+                "--end-of-options",
+                &format!("{sub_commit}^{{commit}}"),
+            ]),
+        )
+        .map_err(|_| GitError::not_found("checkpoint submodule commit does not exist"))?;
+        let prefix = format!("{path}/");
+        let skipped = request
+            .skipped_files
+            .iter()
+            .filter_map(|skipped| skipped.strip_prefix(&prefix).map(str::to_owned))
+            .collect();
+        targets.push(CheckpointRestoreTarget {
+            dir: sub_dir,
+            commit: verified,
+            prefix: path,
+            skipped,
+        });
     }
-    for path in current.iter().chain(snapshot_sizes.keys()) {
-        if protected.contains(path) {
-            continue;
-        }
-        let oversized_on_disk = std::fs::metadata(worktree.join(path))
-            .is_ok_and(|metadata| metadata.is_file() && metadata.len() > request.max_file_bytes);
-        let oversized_in_snapshot = snapshot_sizes
-            .get(path)
-            .is_some_and(|size| *size > request.max_file_bytes);
-        if oversized_on_disk || oversized_in_snapshot {
-            affected.insert(path.clone());
-        }
-    }
-    let affected: Vec<String> = affected.into_iter().collect();
 
-    if !affected.is_empty() && !request.confirm_skipped_files {
+    let mut affected_full = Vec::new();
+    let mut affected_by_target = Vec::with_capacity(targets.len());
+    for target in &targets {
+        let affected = affected_paths_in_target(target, request.max_file_bytes)?;
+        for path in &affected {
+            if target.prefix.is_empty() {
+                affected_full.push(path.clone());
+            } else {
+                affected_full.push(format!("{}/{path}", target.prefix));
+            }
+        }
+        affected_by_target.push(affected);
+    }
+
+    if !affected_full.is_empty() && !request.confirm_skipped_files {
         return Ok(CheckpointRestoreOutcome {
-            affected_skipped_files: affected,
+            affected_skipped_files: affected_full,
             requires_confirmation: true,
         });
     }
 
-    write_snapshot_tree(&worktree, &commit)?;
-    // Everything the target tree does not contain and that is neither protected nor an affected
-    // skipped path was added after the snapshot, so it is removed; a skipped path is never deleted.
-    let mut removed = Vec::new();
-    for path in &current {
-        if snapshot_sizes.contains_key(path) || protected.contains(path) || affected.contains(path)
-        {
-            continue;
-        }
-        let target = worktree.join(path);
-        let Ok(metadata) = std::fs::symlink_metadata(&target) else {
-            continue;
-        };
-        if metadata.is_dir() {
-            continue;
-        }
-        std::fs::remove_file(&target)?;
-        removed.push(path.clone());
+    for (target, affected) in targets.iter().zip(affected_by_target.iter()) {
+        restore_target_files(target, affected)?;
     }
-    prune_emptied_directories(&worktree, &removed)?;
 
     Ok(CheckpointRestoreOutcome {
-        affected_skipped_files: affected,
+        affected_skipped_files: affected_full,
         requires_confirmation: false,
     })
 }
@@ -288,7 +489,17 @@ pub(crate) async fn delete_checkpoint(
             )))
         }
     })
-    .await
+    .await?;
+    // Submodule repositories hold the same checkpoint ref for their captured worktrees.
+    if let Ok(submodules) = initialized_submodules(&repository, &repository) {
+        for submodule in submodules {
+            let _ = git_capture(
+                &submodule.main,
+                &args(&["update-ref", "-d", &request.git_ref]),
+            );
+        }
+    }
+    Ok(())
 }
 
 /// Paths a restore must never write or delete, whatever the snapshot or the caller recorded.

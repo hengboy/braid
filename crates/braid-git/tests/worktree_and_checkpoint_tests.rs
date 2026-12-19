@@ -1760,6 +1760,55 @@ fn super_with_nested_submodules(tag: &str) -> Repo {
     superproject
 }
 
+const RECURSIVE_TOP: &str = "backend/isp-top";
+const RECURSIVE_NESTED: &str = "backend/isp-top/deep/nested";
+
+/// Superproject whose submodule itself contains a nested submodule, initialized recursively.
+fn super_with_recursive_submodule(tag: &str) -> Repo {
+    let nested_origin = Repo::init(&format!("{tag}-nested-origin"));
+    nested_origin.write("n.txt", "nested\n");
+    nested_origin.commit("nested base");
+    let top_origin = Repo::init(&format!("{tag}-top-origin"));
+    top_origin.write("t.txt", "top\n");
+    top_origin.commit("top base");
+    top_origin.git(&[
+        "-c",
+        "protocol.file.allow=always",
+        "submodule",
+        "add",
+        "-q",
+        nested_origin.root.to_str().expect("utf8 origin path"),
+        "deep/nested",
+    ]);
+    let nested_main = top_origin.root.join("deep/nested");
+    top_origin.git_at(&nested_main, &["config", "commit.gpgsign", "false"]);
+    top_origin.commit("add nested");
+    let superproject = Repo::init(tag);
+    superproject.write("top.txt", "base\n");
+    superproject.commit("base");
+    superproject.git(&[
+        "-c",
+        "protocol.file.allow=always",
+        "submodule",
+        "add",
+        "-q",
+        top_origin.root.to_str().expect("utf8 origin path"),
+        RECURSIVE_TOP,
+    ]);
+    let top_main = superproject.root.join(RECURSIVE_TOP);
+    superproject.git_at(&top_main, &["config", "commit.gpgsign", "false"]);
+    superproject.commit("add top");
+    superproject.git(&[
+        "-c",
+        "protocol.file.allow=always",
+        "submodule",
+        "update",
+        "--init",
+        "--recursive",
+    ]);
+    superproject
+}
+
 fn canonical_path(path: &Path) -> PathBuf {
     path.canonicalize().unwrap_or_else(|_| path.to_path_buf())
 }
@@ -2026,8 +2075,16 @@ async fn create_rejects_missing_base_and_rolls_back_partial_submodule_failure() 
         .join(repo.root.file_name().expect("repo basename"))
         .join(branch.replace('/', "-"));
     let broken_main = repo.root.join(SUB_FRONTEND);
-    repo.git_at(&broken_main, &["checkout", "-q", "--detach", "HEAD"]);
+    repo.git_at(
+        &broken_main,
+        &["checkout", "-q", "--orphan", "detached-only"],
+    );
+    repo.write_at(&broken_main, "b.txt", "detached only\n");
+    repo.commit_at(&broken_main, "detached only");
     repo.git_at(&broken_main, &["branch", "-D", "develop"]);
+    repo.git_at(&broken_main, &["remote", "remove", "origin"]);
+    repo.git_at(&broken_main, &["reflog", "expire", "--expire=now", "--all"]);
+    repo.git_at(&broken_main, &["gc", "--prune=now", "-q"]);
 
     assert_port_error(
         ws.create_worktree(request_on(&repo, id, Some("develop")))
@@ -2655,6 +2712,375 @@ async fn merge_allows_untracked_submodule_main_files_and_rejects_wrong_target_br
     );
 }
 
+#[tokio::test]
+async fn finish_works_with_detached_submodule_main_checkouts() {
+    let repo = super_with_absorbed_submodules("sub-detached-main");
+    let backend_main = repo.root.join(SUB_BACKEND);
+    let frontend_main = repo.root.join(SUB_FRONTEND);
+    for sub_main in [&backend_main, &frontend_main] {
+        repo.git_at(sub_main, &["checkout", "-q", "--detach", "HEAD"]);
+        assert!(
+            !repo
+                .git_result_at(sub_main, &["symbolic-ref", "-q", "HEAD"])
+                .status
+                .success(),
+            "fixture submodule main checkout is detached"
+        );
+    }
+    let root = root_for("sub-detached-main");
+    let ws = git_workspace(&root);
+    let parent_id = "ws-parent-detached";
+
+    // Parent-only task with detached submodule main checkouts.
+    let parent_only = ws
+        .create_worktree(request_on(&repo, parent_id, Some("develop")))
+        .await
+        .expect("create parent-only worktree");
+    repo.write_at(&parent_only.worktree_path, "top.txt", "parent only\n");
+    ws.finish_worktree(WorktreeFinishRequest {
+        project_id: format!("project-{parent_id}"),
+        worktree_path: parent_only.worktree_path.clone(),
+        merge_target_branch: "develop".to_owned(),
+        message: "parent only".to_owned(),
+    })
+    .await
+    .expect("parent-only finish succeeds with detached submodule main checkout");
+    assert!(
+        repo.is_clean(),
+        "parent-only finish leaves the main checkout clean"
+    );
+
+    // Task editing a submodule while its main checkout stays detached.
+    let id_edit = "ws-sub-detached-edit";
+    let wt = ws
+        .create_worktree(request_on(&repo, id_edit, Some("develop")))
+        .await
+        .expect("create worktree with submodule edit");
+    let backend_wt = wt.worktree_path.join(SUB_BACKEND);
+    repo.write_at(&backend_wt, "a.txt", "sub edit\n");
+    repo.write_at(&wt.worktree_path, "top.txt", "parent edit\n");
+    ws.finish_worktree(WorktreeFinishRequest {
+        project_id: format!("project-{id_edit}"),
+        worktree_path: wt.worktree_path.clone(),
+        merge_target_branch: "develop".to_owned(),
+        message: "sub edit".to_owned(),
+    })
+    .await
+    .expect("submodule edit finish succeeds with detached submodule main checkout");
+    assert!(!backend_main.join(".git").is_dir());
+    assert_eq!(
+        std::fs::read_to_string(backend_main.join("a.txt")).expect("submodule target content"),
+        "sub edit\n"
+    );
+    assert!(
+        !repo
+            .git_result_at(&backend_main, &["symbolic-ref", "-q", "HEAD"])
+            .status
+            .success(),
+        "submodule main checkout stays detached"
+    );
+    assert_eq!(
+        repo.stdout_at(&backend_main, &["status", "--porcelain"]),
+        "",
+        "submodule main checkout is clean after the detached sync"
+    );
+    assert!(repo.is_clean(), "main superproject checkout stays clean");
+}
+
+#[tokio::test]
+async fn create_starts_submodule_at_pinned_gitlink_when_branch_is_ahead() {
+    let repo = super_with_absorbed_submodules("sub-ahead-pin");
+    let backend_main = repo.root.join(SUB_BACKEND);
+    let pinned = repo.stdout_at(&backend_main, &["rev-parse", "develop"]);
+    repo.write_at(&backend_main, "a.txt", "ahead\n");
+    let advanced = repo.commit_at(&backend_main, "advance submodule");
+    assert_ne!(advanced, pinned);
+    let root = root_for("sub-ahead-pin");
+    let ws = git_workspace(&root);
+    let id = "ws-sub-ahead-pin";
+
+    let wt = ws
+        .create_worktree(request_on(&repo, id, Some("develop")))
+        .await
+        .expect("create worktree");
+    let backend_wt = wt.worktree_path.join(SUB_BACKEND);
+    assert_eq!(
+        repo.stdout_at(&backend_wt, &["rev-parse", "HEAD"]),
+        pinned,
+        "submodule worktree starts at the recorded gitlink, not the ahead branch head"
+    );
+    assert_eq!(
+        repo.stdout_at(&wt.worktree_path, &["status", "--porcelain"]),
+        "",
+        "fresh worktree is clean even when the submodule branch advanced"
+    );
+
+    let outcome = ws
+        .finish_worktree(WorktreeFinishRequest {
+            project_id: format!("project-{id}"),
+            worktree_path: wt.worktree_path.clone(),
+            merge_target_branch: "develop".to_owned(),
+            message: "untouched".to_owned(),
+        })
+        .await
+        .expect("finish succeeds");
+    assert_eq!(
+        outcome.commit_sha, None,
+        "untouched workspace makes no commit"
+    );
+    assert_eq!(
+        repo.stdout_at(&backend_main, &["rev-parse", "develop"]),
+        advanced,
+        "external submodule branch advancement survives"
+    );
+    assert_eq!(
+        repo.stdout_at(&backend_wt, &["rev-parse", "HEAD"]),
+        pinned,
+        "untouched submodule worktree stays at the recorded gitlink"
+    );
+    assert_eq!(
+        repo.stdout(&["rev-parse", &format!("develop:{SUB_BACKEND}")]),
+        pinned,
+        "parent gitlink is not silently advanced"
+    );
+}
+
+#[tokio::test]
+async fn checkpoint_captures_and_restores_submodule_worktree_edits() {
+    let repo = super_with_absorbed_submodules("sub-checkpoint");
+    let root = root_for("sub-checkpoint");
+    let ws = git_workspace(&root);
+    let id = "ws-sub-checkpoint";
+    let wt = ws
+        .create_worktree(request_on(&repo, id, Some("develop")))
+        .await
+        .expect("create worktree");
+    let backend_main = repo.root.join(SUB_BACKEND);
+    let backend_wt = wt.worktree_path.join(SUB_BACKEND);
+    repo.write_at(&backend_wt, "a.txt", "checkpointed\n");
+    let snapshot = ws
+        .create_checkpoint(CheckpointRequest {
+            project_id: format!("project-{id}"),
+            thread_id: thread_id_for(id),
+            checkpoint_id: "cp-sub".to_owned(),
+            worktree_path: wt.worktree_path.clone(),
+            kind: CheckpointKind::Turn,
+            max_file_bytes: 1024 * 1024,
+            max_untracked: 1000,
+        })
+        .await
+        .expect("submodule checkpoint succeeds");
+
+    repo.write_at(&backend_wt, "a.txt", "later\n");
+    repo.write_at(&backend_wt, "new.txt", "new file\n");
+    let outcome = ws
+        .restore_checkpoint(CheckpointRestoreRequest {
+            project_id: format!("project-{id}"),
+            worktree_path: wt.worktree_path.clone(),
+            commit_sha: snapshot.commit_sha.clone(),
+            confirm_skipped_files: false,
+            skipped_files: snapshot.skipped_files.clone(),
+            max_file_bytes: 1024 * 1024,
+        })
+        .await
+        .expect("submodule checkpoint restore succeeds");
+    assert!(!outcome.requires_confirmation);
+    assert_eq!(
+        std::fs::read_to_string(backend_wt.join("a.txt")).expect("restored submodule file"),
+        "checkpointed\n",
+        "checkpoint restores submodule worktree content"
+    );
+    assert!(
+        !backend_wt.join("new.txt").exists(),
+        "checkpoint removes files created inside the submodule after capture"
+    );
+    assert!(
+        repo.git_result_at(&backend_main, &["show-ref", "--verify", &snapshot.git_ref])
+            .status
+            .success(),
+        "submodule repository holds the checkpoint ref"
+    );
+
+    ws.delete_checkpoint(CheckpointDeletion {
+        project_id: format!("project-{id}"),
+        git_ref: snapshot.git_ref.clone(),
+        repository_root: repo.root.clone(),
+    })
+    .await
+    .expect("delete checkpoint");
+    assert!(
+        !repo
+            .git_result_at(&backend_main, &["show-ref", "--verify", &snapshot.git_ref])
+            .status
+            .success(),
+        "deleting a checkpoint removes its submodule ref too"
+    );
+}
+
+#[tokio::test]
+async fn nested_submodule_worktrees_create_reopen_finish_and_remove() {
+    let repo = super_with_recursive_submodule("sub-recursive-lifecycle");
+    let top_main = repo.root.join(RECURSIVE_TOP);
+    let nested_main = repo.root.join(RECURSIVE_NESTED);
+    let root = root_for("sub-recursive-lifecycle");
+    let ws = git_workspace(&root);
+    let id = "ws-sub-recursive-lifecycle";
+    let wt = ws
+        .create_worktree(request_on(&repo, id, Some("main")))
+        .await
+        .expect("create recursive submodule worktree");
+    let top_wt = wt.worktree_path.join(RECURSIVE_TOP);
+    let nested_wt = wt.worktree_path.join(RECURSIVE_NESTED);
+    assert_eq!(
+        std::fs::read_to_string(nested_wt.join("n.txt")).expect("nested worktree file"),
+        "nested\n"
+    );
+    assert_eq!(
+        repo.stdout_at(&nested_wt, &["symbolic-ref", "--short", "HEAD"]),
+        wt.branch_name,
+        "nested submodule worktree is on the thread branch"
+    );
+    assert_eq!(
+        repo.stdout_at(&top_wt, &["symbolic-ref", "--short", "HEAD"]),
+        wt.branch_name
+    );
+    assert_eq!(
+        repo.stdout_at(&wt.worktree_path, &["status", "--porcelain"]),
+        "",
+        "fresh recursive worktree is clean"
+    );
+
+    // A clean remove and reopen restores nested worktrees and their branches.
+    repo.write_at(&nested_wt, "n.txt", "nested work\n");
+    repo.commit_at(&nested_wt, "nested work");
+    ws.remove_worktree(&format!("project-{id}"), &wt.worktree_path, false)
+        .await
+        .expect("clean nested worktree removal succeeds");
+    assert!(!wt.worktree_path.exists());
+    assert!(!worktree_listed(&repo, &nested_main, &nested_wt));
+    ws.reopen_worktree(reopen_request_with_base(&repo, &wt, id, Some("main")))
+        .await
+        .expect("reopen restores nested worktrees");
+    assert_eq!(
+        std::fs::read_to_string(nested_wt.join("n.txt")).expect("restored nested worktree file"),
+        "nested work\n"
+    );
+    assert_eq!(
+        repo.stdout_at(&nested_wt, &["symbolic-ref", "--short", "HEAD"]),
+        wt.branch_name
+    );
+
+    // Finish propagates nested -> top -> superproject.
+    repo.write_at(&top_wt, "t.txt", "top edit\n");
+    repo.write_at(&nested_wt, "n.txt", "nested finish\n");
+    let outcome = ws
+        .finish_worktree(WorktreeFinishRequest {
+            project_id: format!("project-{id}"),
+            worktree_path: wt.worktree_path.clone(),
+            merge_target_branch: "main".to_owned(),
+            message: "nested finish".to_owned(),
+        })
+        .await
+        .expect("nested finish succeeds");
+    assert!(outcome.commit_sha.is_some());
+    assert_eq!(
+        std::fs::read_to_string(nested_main.join("n.txt")).expect("nested target file"),
+        "nested finish\n"
+    );
+    assert_eq!(
+        std::fs::read_to_string(top_main.join("t.txt")).expect("top target file"),
+        "top edit\n"
+    );
+    assert_eq!(
+        std::fs::read_to_string(repo.root.join(RECURSIVE_NESTED).join("n.txt"))
+            .expect("nested path"),
+        "nested finish\n"
+    );
+    assert_eq!(repo.stdout_at(&top_main, &["status", "--porcelain"]), "");
+    assert!(repo.is_clean(), "superproject is clean after nested finish");
+    ws.remove_worktree(&format!("project-{id}"), &wt.worktree_path, false)
+        .await
+        .expect("clean removal after nested finish succeeds");
+}
+
+#[tokio::test]
+async fn merge_integrates_nested_submodule_work() {
+    let repo = super_with_recursive_submodule("sub-recursive-merge");
+    let top_main = repo.root.join(RECURSIVE_TOP);
+    let nested_main = repo.root.join(RECURSIVE_NESTED);
+    let root = root_for("sub-recursive-merge");
+    let ws = git_workspace(&root);
+    let id = "ws-sub-recursive-merge";
+    let wt = ws
+        .create_worktree(request_on(&repo, id, Some("main")))
+        .await
+        .expect("create recursive submodule worktree");
+    let nested_wt = wt.worktree_path.join(RECURSIVE_NESTED);
+    repo.write_at(&nested_wt, "n.txt", "nested merge work\n");
+    repo.commit_at(&nested_wt, "nested merge work");
+    ws.merge_worktree(WorktreeMergeRequest {
+        project_id: format!("project-{id}"),
+        worktree_path: wt.worktree_path.clone(),
+        merge_target_branch: "main".to_owned(),
+    })
+    .await
+    .expect("nested merge succeeds");
+    assert_eq!(
+        std::fs::read_to_string(nested_main.join("n.txt")).expect("nested target file"),
+        "nested merge work\n"
+    );
+    assert_eq!(
+        std::fs::read_to_string(top_main.join("deep/nested/n.txt")).expect("top nested path"),
+        "nested merge work\n"
+    );
+    assert_eq!(repo.stdout_at(&top_main, &["status", "--porcelain"]), "");
+    assert!(repo.is_clean(), "superproject is clean after nested merge");
+    ws.remove_worktree(&format!("project-{id}"), &wt.worktree_path, false)
+        .await
+        .expect("clean removal after nested merge succeeds");
+}
+
+#[tokio::test]
+async fn checkpoint_captures_and_restores_nested_submodule_worktree_edits() {
+    let repo = super_with_recursive_submodule("sub-recursive-checkpoint");
+    let root = root_for("sub-recursive-checkpoint");
+    let ws = git_workspace(&root);
+    let id = "ws-sub-recursive-checkpoint";
+    let wt = ws
+        .create_worktree(request_on(&repo, id, Some("main")))
+        .await
+        .expect("create recursive worktree");
+    let nested_wt = wt.worktree_path.join(RECURSIVE_NESTED);
+    repo.write_at(&nested_wt, "n.txt", "nested checkpointed\n");
+    let snapshot = ws
+        .create_checkpoint(CheckpointRequest {
+            project_id: format!("project-{id}"),
+            thread_id: thread_id_for(id),
+            checkpoint_id: "cp-nested".to_owned(),
+            worktree_path: wt.worktree_path.clone(),
+            kind: CheckpointKind::Turn,
+            max_file_bytes: 1024 * 1024,
+            max_untracked: 1000,
+        })
+        .await
+        .expect("nested checkpoint succeeds");
+    repo.write_at(&nested_wt, "n.txt", "nested later\n");
+    ws.restore_checkpoint(CheckpointRestoreRequest {
+        project_id: format!("project-{id}"),
+        worktree_path: wt.worktree_path.clone(),
+        commit_sha: snapshot.commit_sha.clone(),
+        confirm_skipped_files: false,
+        skipped_files: snapshot.skipped_files.clone(),
+        max_file_bytes: 1024 * 1024,
+    })
+    .await
+    .expect("nested checkpoint restore succeeds");
+    assert_eq!(
+        std::fs::read_to_string(nested_wt.join("n.txt")).expect("nested restored file"),
+        "nested checkpointed\n"
+    );
+}
+
 fn expected_worktree_path(root: &Path, repo: &Repo, workspace_id: &str) -> (String, PathBuf) {
     let branch = format!("braid/thread-{}", thread_id_for(workspace_id));
     let path = root
@@ -2944,7 +3370,7 @@ async fn finish_top_conflict_keeps_parent_commit_and_rolls_back_submodule_target
 }
 
 #[tokio::test]
-async fn merge_fast_forwards_target_only_submodule_and_leaves_plain_clean_status() {
+async fn merge_leaves_target_only_submodule_and_parent_pointer_unchanged() {
     let repo = super_with_absorbed_submodules("sub-merge-target-only");
     let root = root_for("sub-merge-target-only");
     let ws = git_workspace(&root);
@@ -2955,52 +3381,61 @@ async fn merge_fast_forwards_target_only_submodule_and_leaves_plain_clean_status
         .expect("create worktree");
     let backend_main = repo.root.join(SUB_BACKEND);
     let backend_wt = wt.worktree_path.join(SUB_BACKEND);
+    let backend_before = repo.stdout_at(&backend_main, &["rev-parse", "develop"]);
+    let super_before = repo.stdout(&["rev-parse", "develop"]);
     repo.write_at(&backend_main, "target-only.txt", "target only\n");
     let backend_target_new = repo.commit_at(&backend_main, "target only submodule file");
 
-    ws.merge_worktree(WorktreeMergeRequest {
-        project_id: format!("project-{id}"),
-        worktree_path: wt.worktree_path.clone(),
-        merge_target_branch: "develop".to_owned(),
-    })
-    .await
-    .expect("merge fast-forwards the target-only submodule");
+    let outcome = ws
+        .merge_worktree(WorktreeMergeRequest {
+            project_id: format!("project-{id}"),
+            worktree_path: wt.worktree_path.clone(),
+            merge_target_branch: "develop".to_owned(),
+        })
+        .await
+        .expect("merge leaves untouched target-only submodule alone");
     assert_eq!(
         repo.stdout_at(&backend_main, &["rev-parse", "develop"]),
-        backend_target_new
+        backend_target_new,
+        "external target branch advancement survives"
     );
     assert_eq!(
         repo.stdout_at(&backend_wt, &["rev-parse", "HEAD"]),
-        backend_target_new,
-        "submodule worktree branch is fast-forwarded to the target"
+        backend_before,
+        "untouched submodule worktree branch is not fast-forwarded"
     );
-    assert_eq!(
-        std::fs::read_to_string(backend_wt.join("target-only.txt"))
-            .expect("target-only submodule file present after merge"),
-        "target only\n"
+    assert!(
+        !backend_wt.join("target-only.txt").exists(),
+        "untouched submodule worktree does not receive unrelated target files"
     );
     assert_eq!(
         repo.stdout_at(&wt.worktree_path, &["status", "--porcelain"]),
         "",
-        "parent worktree is plain clean"
+        "parent worktree remains clean"
     );
-    assert_eq!(repo.stdout_at(&backend_wt, &["status", "--porcelain"]), "");
     assert_eq!(
         repo.stdout_at(
             &wt.worktree_path,
             &["rev-parse", &format!("HEAD:{SUB_BACKEND}")]
         ),
-        backend_target_new
+        backend_before,
+        "parent source branch gitlink stays at its recorded commit"
     );
     assert_eq!(
         repo.stdout(&["rev-parse", &format!("develop:{SUB_BACKEND}")]),
-        backend_target_new
+        backend_before,
+        "parent target branch gitlink stays unchanged"
     );
-    assert!(repo.is_clean(), "main superproject checkout is plain clean");
+    assert_eq!(
+        repo.stdout(&["rev-parse", "develop"]),
+        super_before,
+        "no synthetic parent pointer commit is created"
+    );
+    assert_eq!(outcome.merged_commit_sha, super_before);
 }
 
 #[tokio::test]
-async fn finish_target_only_submodule_commits_pointer_and_leaves_plain_clean_status() {
+async fn finish_leaves_target_only_submodule_and_parent_pointer_unchanged() {
     let repo = super_with_absorbed_submodules("sub-finish-target-only");
     let root = root_for("sub-finish-target-only");
     let ws = git_workspace(&root);
@@ -3011,6 +3446,8 @@ async fn finish_target_only_submodule_commits_pointer_and_leaves_plain_clean_sta
         .expect("create worktree");
     let backend_main = repo.root.join(SUB_BACKEND);
     let backend_wt = wt.worktree_path.join(SUB_BACKEND);
+    let backend_before = repo.stdout_at(&backend_main, &["rev-parse", "develop"]);
+    let super_before = repo.stdout(&["rev-parse", "develop"]);
     repo.write_at(&backend_main, "target-only.txt", "target only\n");
     let backend_target_new = repo.commit_at(&backend_main, "target only submodule file");
 
@@ -3022,35 +3459,42 @@ async fn finish_target_only_submodule_commits_pointer_and_leaves_plain_clean_sta
             message: "braid: finish pointer only".to_owned(),
         })
         .await
-        .expect("finish succeeds with only a gitlink update");
-    assert!(
-        outcome.commit_sha.is_some(),
-        "parent pointer change gets a commit even with no parent file edits"
-    );
+        .expect("finish leaves untouched target-only submodule alone");
     assert_eq!(
-        repo.stdout_at(&wt.worktree_path, &["log", "-1", "--pretty=%s"]),
-        "braid: finish pointer only"
+        outcome.commit_sha, None,
+        "untouched workspace creates no parent pointer commit"
+    );
+    assert_eq!(outcome.merged_commit_sha, super_before);
+    assert_eq!(
+        repo.stdout_at(&backend_main, &["rev-parse", "develop"]),
+        backend_target_new,
+        "external target branch advancement survives"
     );
     assert_eq!(
         repo.stdout_at(&backend_wt, &["rev-parse", "HEAD"]),
-        backend_target_new
+        backend_before,
+        "untouched submodule worktree branch stays at its recorded commit"
     );
-    assert_eq!(
-        std::fs::read_to_string(backend_wt.join("target-only.txt"))
-            .expect("target-only submodule file present after finish"),
-        "target only\n"
+    assert!(
+        !backend_wt.join("target-only.txt").exists(),
+        "untouched submodule worktree does not receive unrelated target files"
     );
     assert_eq!(
         repo.stdout_at(&wt.worktree_path, &["status", "--porcelain"]),
         "",
-        "parent worktree is plain clean"
+        "parent worktree remains clean"
     );
-    assert_eq!(repo.stdout_at(&backend_wt, &["status", "--porcelain"]), "");
+    assert_eq!(
+        repo.stdout_at(
+            &wt.worktree_path,
+            &["rev-parse", &format!("HEAD:{SUB_BACKEND}")]
+        ),
+        backend_before
+    );
     assert_eq!(
         repo.stdout(&["rev-parse", &format!("develop:{SUB_BACKEND}")]),
-        backend_target_new
+        backend_before
     );
-    assert!(repo.is_clean(), "main superproject checkout is plain clean");
 }
 
 #[tokio::test]
@@ -3372,7 +3816,7 @@ async fn remove_refuses_foreign_content_at_submodule_paths_without_force() {
 }
 
 #[tokio::test]
-async fn create_prefers_submodule_local_base_branch_over_tag() {
+async fn create_starts_submodule_at_recorded_gitlink_even_with_tag_named_base() {
     let repo = super_with_nested_submodules("sub-base-tag");
     let backend_main = repo.root.join(SUB_BACKEND);
     let old_develop = repo.stdout_at(&backend_main, &["rev-parse", "develop"]);
@@ -3392,16 +3836,22 @@ async fn create_prefers_submodule_local_base_branch_over_tag() {
     let backend_wt = wt.worktree_path.join(SUB_BACKEND);
     assert_eq!(
         repo.stdout_at(&backend_wt, &["rev-parse", "HEAD"]),
-        main_head,
-        "submodule base falls back to its default local branch instead of a tag"
+        old_develop,
+        "submodule worktree starts at the parent-recorded gitlink commit"
     );
     assert_ne!(
         repo.stdout_at(&backend_wt, &["rev-parse", "HEAD"]),
-        old_develop
+        main_head,
+        "submodule worktree is not moved to the local branch head"
     );
     assert_eq!(
         repo.stdout_at(&backend_wt, &["symbolic-ref", "--short", "HEAD"]),
         wt.branch_name
+    );
+    assert_eq!(
+        repo.stdout_at(&wt.worktree_path, &["status", "--porcelain"]),
+        "",
+        "new worktree is clean against the recorded gitlink"
     );
 }
 
@@ -3421,9 +3871,20 @@ async fn reopen_submodule_reconcile_failure_cleans_new_parent_branch_and_worktre
     repo.git(&["branch", "-D", &wt.branch_name]);
     let backend_main = repo.root.join(SUB_BACKEND);
     let frontend_main = repo.root.join(SUB_FRONTEND);
-    repo.git_at(&frontend_main, &["checkout", "-q", "--detach", "HEAD"]);
+    repo.git_at(
+        &frontend_main,
+        &["checkout", "-q", "--orphan", "detached-only"],
+    );
+    repo.write_at(&frontend_main, "b.txt", "detached only\n");
+    repo.commit_at(&frontend_main, "detached only");
     repo.git_at(&frontend_main, &["branch", "-D", "develop"]);
     repo.git_at(&frontend_main, &["branch", "-D", &wt.branch_name]);
+    repo.git_at(&frontend_main, &["remote", "remove", "origin"]);
+    repo.git_at(
+        &frontend_main,
+        &["reflog", "expire", "--expire=now", "--all"],
+    );
+    repo.git_at(&frontend_main, &["gc", "--prune=now", "-q"]);
     let backend_branch_head = repo.stdout_at(
         &backend_main,
         &["rev-parse", &format!("refs/heads/{}", wt.branch_name)],
