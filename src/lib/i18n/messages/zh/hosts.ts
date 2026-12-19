@@ -365,4 +365,282 @@ export const zhHosts: Record<string, string> = {
   "{name} already uses that key combination.": "{name} 已使用该组合键。",
   "{name} {version}": "{name} {version}",
   "{providers} available": "{providers} 可用",
+  "-----BEGIN OPENSSH PRIVATE KEY-----": "-----BEGIN OPENSSH PRIVATE KEY-----",
+  "/Users/you/project": "/Users/you/project",
+  "1 pending signing request referencing it will be denied and closed.":
+    "引用它的 1 个待审批请求也会被拒绝并关闭。",
+  "1 signing request awaiting approval": "1 个签名请求等待审批",
+  "Add a host public key you trust and signing requests from it skip first-time confirmation when the key policy allows.":
+    "添加你信任的主机公钥后，来自该主机的签名请求在满足密钥策略时不再需要首次人工确认。",
+  "Add host {host} to the key's allowed hosts":
+    "把主机 {host} 加入该密钥的允许主机列表",
+  "Add session {thread} to the key's allowed sessions":
+    "把会话 {thread} 加入该密钥的允许会话列表",
+  "Add trusted host": "添加可信主机",
+  "Add trusted host key": "添加可信主机密钥",
+  "Added {date}": "添加于 {date}",
+  "Adding…": "添加中…",
+  "After disabling, new sessions cannot list keys or start new signing requests. Existing keys, policies and trusted hosts are kept and restored when re-enabled.":
+    "停用后，新会话无法列出密钥或发起新的签名请求；现有密钥、策略与可信主机仍会保留，重新启用即可恢复。",
+  "After disabling, new sessions cannot list keys or start new signing requests. {count} pending signing requests are kept and can still be resolved or will time out; disabling does not deny them.":
+    "停用后，新会话无法列出密钥或发起新的签名请求；当前 {count} 个待审批请求会保留，仍可继续处理或等待超时，停用不会自动拒绝它们。",
+  "After forgetting {name}, signing requests from this host key will require manual confirmation again until you trust it again.":
+    "忘记主机 {name} 后，来自此主机密钥的签名请求会重新触发人工确认，直到你再次信任它。",
+  "Allowed hosts": "允许的主机",
+  "Allowed repositories": "允许的仓库",
+  "Allowed sessions": "允许的会话",
+  "Always allow": "始终允许",
+  "Always allow this signing request?": "始终允许此签名请求？",
+  "Always allowed the request for “{key}”: auto-approve is on and the new host key was added to trusted hosts.":
+    "已始终允许「{key}」的请求：已开启自动批准，并把新的主机密钥加入可信主机列表。",
+  "Always allowed the request for “{key}”: auto-approve is on.":
+    "已始终允许「{key}」的请求：已开启自动批准。",
+  "An isolated session is asking Braid to sign with a managed key.":
+    "隔离会话正在请求 Braid 使用托管密钥签名。",
+  "Answer the signing request from session {thread} for key {key} and make these changes:":
+    "将处理会话 {thread} 对密钥「{key}」的签名请求，并产生以下变更：",
+  "Any trusted host": "任意可信主机",
+  "Approval mode": "审批方式",
+  "Approve once": "仅本次允许",
+  "Approved this signing request once. The key policy is unchanged.":
+    "已批准本次签名请求（仅本次生效，密钥策略未改动）。",
+  "Ask every time": "逐次询问",
+  "Auto-approve": "自动批准",
+  "Auto-approve when conditions match": "符合条件时自动批准",
+  "Auto-signed when conditions match and the host is trusted":
+    "符合条件且主机已信任时自动签名",
+  "Built-in SSH Agent disabled; existing keys and trusted hosts are kept, and {count} pending requests can still be resolved or time out.":
+    "内置 SSH Agent 已停用；现有密钥与可信主机已保留，仍有 {count} 个待审批请求可继续处理或等待超时。",
+  "Built-in SSH Agent disabled; existing keys, policies and trusted hosts are kept.":
+    "内置 SSH Agent 已停用；现有密钥、策略与可信主机已保留。",
+  "Built-in SSH Agent enabled. Sessions with the Signing capability can now request signatures.":
+    "内置 SSH Agent 已启用，持有「签名」能力的会话现在可以请求签名。",
+  "Built-in SSH agent": "内置 SSH Agent",
+  "Cannot delete this key while pending requests reference it: responding to signing requests is unavailable.":
+    "仍有待审批请求引用此密钥，且当前无法响应签名请求，因此不能删除该密钥。",
+  "Clipboard is unavailable; copy the value manually.":
+    "无法访问剪贴板，请手动复制该内容。",
+  Collapse: "收起",
+  "Comment (optional)": "注释（可选）",
+  "Confirm always allow": "确认始终允许",
+  "Copy fingerprint": "复制指纹",
+  "Copy full public key": "复制完整公钥",
+  "Copy host fingerprint": "复制主机指纹",
+  "Copy key fingerprint": "复制密钥指纹",
+  "Copy public key": "复制公钥",
+  "Could not add the trusted host.": "无法添加可信主机。",
+  "Could not answer the SSH signing request.": "无法响应此 SSH 签名请求。",
+  "Could not copy to the clipboard.": "无法复制到剪贴板。",
+  "Could not delete the key.": "无法删除密钥。",
+  "Could not forget the host.": "无法忘记主机。",
+  "Could not generate the key.": "无法生成密钥。",
+  "Could not import the key.": "无法导入密钥。",
+  "Could not save the key policy.": "无法保存密钥策略。",
+  "Could not update the SSH Agent settings.": "无法更新 SSH Agent 设置。",
+  "Data digest (SHA-256)": "待签名数据摘要（SHA-256）",
+  "Delete key": "删除密钥",
+  "Delete key?": "删除密钥？",
+  "Deleted key “{label}” and closed 1 pending request that referenced it. Sessions using it can no longer sign.":
+    "已删除密钥「{label}」，并关闭了引用它的 1 个待审批请求。使用该密钥的会话将无法再签名。",
+  "Deleted key “{label}” and closed {count} pending requests that referenced it. Sessions using it can no longer sign.":
+    "已删除密钥「{label}」，并关闭了引用它的 {count} 个待审批请求。使用该密钥的会话将无法再签名。",
+  "Deleted key “{label}”. Sessions using it can no longer sign.":
+    "已删除密钥「{label}」。使用该密钥的会话将无法再签名。",
+  "Deleting permanently removes key “{label}” and its private key. Sessions using it lose signing immediately (signed {times} times); this cannot be undone.":
+    "将永久删除密钥「{label}」及其私钥。使用它的会话会立即失去签名能力（已签名 {times} 次），此操作无法撤销。",
+  "Deleting…": "删除中…",
+  "Denied the signing request. The session receives a signing failure.":
+    "已拒绝该签名请求，会话将收到签名失败响应。",
+  "Denies automatically in {time}": "{time} 后自动拒绝",
+  Deny: "拒绝",
+  "Disable agent": "停用 Agent",
+  "Disable built-in SSH Agent?": "停用内置 SSH Agent？",
+  "Disabled: sessions cannot request signatures right now; existing keys and trusted hosts are kept.":
+    "已停用：会话暂时无法请求签名，现有密钥与可信主机仍保留。",
+  "Disabling…": "停用中…",
+  "Dismiss notice": "关闭提示",
+  "Display names can be at most 80 characters.": "显示名称最多 80 个字符。",
+  "Earliest request is denied automatically in {time}.":
+    "最早请求将在 {time} 后自动拒绝。",
+  "Edit policy": "编辑策略",
+  "Enable built-in SSH Agent": "启用内置 SSH Agent",
+  "Enter a display name.": "请填写显示名称。",
+  "Every signing request needs your manual approval":
+    "每次签名都需要你手动批准",
+  "Every signing request waits for your manual approval.":
+    "每次签名请求都等待你手动批准。",
+  Expired: "已过期",
+  "Expired {date}": "已于 {date} 过期",
+  "Expired · all signing requests have been denied since {date}":
+    "已过期 · {date} 起拒绝所有签名请求",
+  "Expires at": "到期时间",
+  "Expires {date}": "{date} 到期",
+  "Expiry time is invalid.": "到期时间格式无效。",
+  "Expiry, use limit and host/repository/session allowlists deny immediately when unmet; an untrusted host key always asks first; otherwise the key's auto-approve or ask-every-time setting applies.":
+    "到期时间、最大次数、主机 / 仓库 / 会话允许列表任一不满足会直接拒绝；主机密钥未信任时总是先询问；其余情况按密钥的「自动批准 / 逐次询问」处理。",
+  Fingerprint: "指纹",
+  Forget: "忘记",
+  "Forget host": "忘记主机",
+  "Forget this host key?": "忘记此主机密钥？",
+  "Forgetting…": "处理中…",
+  "Forgot host “{name}”. Future signing requests from it will require manual confirmation again.":
+    "已忘记主机「{name}」；之后的签名请求会重新要求人工确认。",
+  "Generate an Ed25519 key managed by this host, or import an existing OpenSSH private key. Sessions need the Signing capability to use them.":
+    "生成一把由主机保管的 Ed25519 密钥，或导入现有的 OpenSSH 私钥。会话需要「签名」能力才能使用它们。",
+  "Generate key": "生成密钥",
+  "Generate managed key": "生成托管密钥",
+  "Generated and imported private keys are wrapped with the host master key in the system keychain before storage; plaintext never touches disk and is never sent to sessions or remote devices.":
+    "生成的私钥或导入的私钥都用系统钥匙串中的主机主密钥加密包装后存储；明文不落盘，也不会发送给会话或远程设备。",
+  "Generated key “{label}”. It asks for approval on every signing request until you change its policy.":
+    "已生成密钥「{label}」，默认每次签名都需要你批准，直到你修改策略。",
+  "Generating…": "生成中…",
+  "Got it": "知道了",
+  "Host fingerprint": "主机指纹",
+  "Host key: {fingerprint}": "主机密钥：{fingerprint}",
+  "Host label": "主机标签",
+  "Host labels are optional; unlabeled hosts appear as Untitled host.":
+    "主机标签可以留空，之后会显示为「未命名主机」。",
+  "Host public key": "主机公钥",
+  "How the built-in SSH Agent protects managed keys and signing requests":
+    "内置 SSH Agent 如何保护托管密钥与签名请求",
+  "Import OpenSSH private key": "导入 OpenSSH 私钥",
+  "Import key": "导入密钥",
+  "Imported key “{label}”. It asks for approval on every signing request until you change its policy.":
+    "已导入密钥「{label}」，默认每次签名都需要你批准，直到你修改策略。",
+  "Imported keys use Ask every time until you change the policy. Only unencrypted or passphrase-protected OpenSSH private keys are accepted.":
+    "导入后默认「逐次询问」，直到你修改策略；只接受未加密或带口令的 OpenSSH 格式私钥。",
+  "Importing…": "导入中…",
+  "Leave blank for any repository": "留空 = 任意仓库",
+  "Leave blank for any session": "留空 = 任意会话",
+  "Leave blank for any trusted host": "留空 = 任意可信主机",
+  "Leave blank for no expiration": "留空 = 不过期",
+  "Leave blank for unlimited": "留空为不限",
+  "Managed by host policy · Read-only.": "由主机策略托管 · 只读。",
+  "Managed keys": "托管密钥",
+  "Max uses": "最大签名次数",
+  "Max uses must be a positive integer.": "最大签名次数必须是大于 0 的整数。",
+  "No auto-approval policy matched this request.":
+    "没有匹配此请求的自动批准策略。",
+  "No expiration": "无到期时间",
+  "No host binding": "无主机绑定",
+  "No label": "无标签",
+  "No managed keys yet": "还没有托管密钥",
+  "No pending signing requests": "没有待审批的签名请求",
+  "No repository linked": "未关联仓库",
+  "No trusted hosts yet": "还没有可信主机密钥",
+  "On-host encryption": "主机内加密",
+  "Once trusted, signing requests from this host key skip first-time confirmation when the key policy allows; verify the fingerprint through a trusted channel first.":
+    "信任后，来自此主机密钥的签名请求在满足密钥策略时不再需要首次人工确认；请先通过可信渠道核对指纹。",
+  "Only hosts {hosts}": "仅主机 {hosts}",
+  "Only isolated sessions with the Signing capability receive the Braid-owned SSH_AUTH_SOCK; SSH agent forwarding is rejected.":
+    "只有持有「签名」能力的隔离会话会拿到 Braid 专属的 SSH_AUTH_SOCK；SSH Agent 转发签名会被拒绝。",
+  Optional: "可选",
+  "OpenSSH private key": "OpenSSH 私钥",
+  "Passphrase (optional)": "私钥口令（可选）",
+  "Paste a host public key.": "请粘贴主机公钥。",
+  "Paste an OpenSSH private key.": "请粘贴 OpenSSH 私钥。",
+  Pending: "待审批",
+  "Pending requests are denied automatically after 120 seconds (fail closed) and the requesting session receives a signing failure.":
+    "待审批请求 120 秒内未处理会自动拒绝（fail closed），对应会话会收到签名失败。",
+  "Policy requires approval": "策略要求逐次批准",
+  "Policy, then trust": "先策略、再信任",
+  "Public key": "公钥",
+  "Quick add trusted host:": "快捷加入可信主机：",
+  "Read-only": "只读托管",
+  "Read-only mode": "只读模式",
+  "Read-only mode: contact the host administrator to handle these requests.":
+    "只读模式下无法处理，请联系主机管理员。",
+  "Repository {name}": "仓库 {name}",
+  "Requests that need your decision appear here and in the app-wide approval dialog. Unanswered requests are denied automatically after 120 seconds.":
+    "需要你决定的请求会出现在这里，并在全应用弹出审批窗口；120 秒内未处理会自动拒绝。",
+  "Review & approve": "查看并审批",
+  "SSH Agent sections": "SSH Agent 子页签",
+  "SSH agent signing request": "SSH Agent 签名请求",
+  "Save policy": "保存策略",
+  "Saved the policy for “{label}”. It applies to the next signing request.":
+    "已保存「{label}」的策略，将在下一次签名请求时生效。",
+  "Security model": "安全模型",
+  "Security model and how it works": "安全模型与工作方式",
+  "Session & repository": "会话与仓库",
+  "Session isolation": "会话隔离",
+  "Session {id}": "会话 {id}",
+  "Session {thread}": "会话 {thread}",
+  "Session {thread} is requesting a signature with this key.":
+    "会话 {thread} 请求使用此密钥签名。",
+  "Session: {thread}": "会话：{thread}",
+  "Sessions request signatures through a Braid-owned socket; private keys are encrypted by the host master key in the system keychain and never leave this host.":
+    "会话通过 Braid 专属 socket 请求签名；私钥由系统钥匙串中的主机主密钥加密，不会离开此主机。",
+  "Sign with {key}": "使用 {key} 签名",
+  "Signed {count} / {max} times": "已签名 {count} / {max} 次",
+  "Signed {count} times": "已签名 {count} 次",
+  "Signing key": "签名密钥",
+  "Signs without asking when scope, use limit, expiry and trusted host all match; a new host still needs confirmation first.":
+    "范围、次数与到期时间都满足，且主机密钥已信任时直接签名；新主机首次仍需确认。",
+  "Target host": "目标主机",
+  "That host public key is already trusted ({name}).":
+    "该主机公钥已在可信列表中（{name}）。",
+  "That host public key is not valid; it must start with ssh-ed25519, ssh-rsa, ecdsa-sha2-nistp256/384/521 or sk-ssh-ed25519@openssh.com followed by a base64 key.":
+    "无法解析主机公钥：应以 ssh-ed25519 / ssh-rsa / ecdsa-sha2-nistp256/384/521 / sk-ssh-ed25519@openssh.com 开头，后接 base64 公钥。",
+  "That is not a complete OpenSSH private key; paste the full BEGIN/END OPENSSH PRIVATE KEY block.":
+    "无法解析私钥：请粘贴完整的 OpenSSH 私钥（包含 BEGIN/END OPENSSH PRIVATE KEY 头尾）。",
+  "The agent is disabled; pending requests can still be handled or will time out.":
+    "Agent 已停用，待审批请求仍可继续处理或等待超时。",
+  "The algorithm is fixed to Ed25519. New keys use Ask every time until you change their policy.":
+    "算法固定为 Ed25519；生成后默认「逐次询问」，可随时修改策略。",
+  "The passphrase is only used to decrypt the key for this import.":
+    "口令只用于本次导入解密。",
+  "The private key is re-encrypted with the host master key before it is stored.":
+    "私钥会用主机主密钥重新加密包装后保存。",
+  "The private key stays on this host, encrypted by the master key in the system keychain.":
+    "私钥只保存在此主机，由系统钥匙串中的主密钥加密。",
+  "This host does not allow SSH Agent settings to be changed here; you can still view keys, trusted hosts and pending requests.":
+    "当前主机不允许在此设备上修改 SSH Agent 设置；你仍可以查看密钥、可信主机与待审批请求。",
+  "This private key is encrypted; enter its passphrase.":
+    "该私钥已加密，请输入私钥口令。",
+  "This signature is allowed immediately; the policy and trusted-host changes are saved and can be changed or forgotten later.":
+    "本次签名会立即放行；这些变更会写入密钥策略与可信主机列表，之后可以分别在对应页签改回或忘记。",
+  "Timeout denies": "超时即拒绝",
+  "Trust host key {fingerprint} and add it to Trusted hosts (no label)":
+    "信任主机密钥 {fingerprint}，加入「可信主机」列表（无标签）",
+  "Trusted hosts": "可信主机",
+  "Trusted host “{name}”. Requests from it no longer need first-time confirmation when the key policy allows.":
+    "已添加可信主机「{name}」；来自此主机的请求在满足密钥策略时不再需要首次确认。",
+  "Turn on “Auto-approve” for key “{key}”": "为密钥「{key}」开启「自动批准」",
+  "Unknown fingerprint": "未知指纹",
+  "Unknown host key": "未知主机密钥",
+  "Unknown host key (not yet trusted)": "未知主机密钥（尚未信任）",
+  "Unknown host key — confirm the fingerprint before trusting it.":
+    "未知主机密钥 — 信任前请确认指纹。",
+  Unlimited: "不限",
+  "Untitled host": "未命名主机",
+  "Updated {date}": "更新于 {date}",
+  "Use limit reached": "次数用尽",
+  "Use limit reached · signed {count} / {max} times; further requests are denied":
+    "次数已用尽 · 已签名 {count} / {max} 次，后续请求会被直接拒绝",
+  "Used only to decrypt this import": "口令只用于本次导入解密",
+  "Verify the fingerprint matches the destination host before approving or trusting it.":
+    "核对指纹与目标主机一致后，再决定是否批准或信任。",
+  "View requests": "查看请求",
+  "Working…": "处理中…",
+  "Wrapped signing keys, policies and trusted host fingerprints.":
+    "托管签名密钥、审批策略与可信主机指纹。",
+  "e.g. GitHub · Work": "例如：GitHub · Work",
+  "e.g. Imported · Work": "例如：Imported · Work",
+  "e.g. github.com": "例如：github.com",
+  "e.g. yuqiyu@MacBook-Pro": "例如：yuqiyu@MacBook-Pro",
+  "github.com, gitlab.com": "github.com, gitlab.com",
+  "ssh-ed25519 AAAA...": "ssh-ed25519 AAAA...",
+  "th_7Kq2x, th_ab12c": "th_7Kq2x, th_ab12c",
+  "{count} pending signing requests referencing it will be denied and closed.":
+    "引用它的 {count} 个待审批请求也会被拒绝并关闭。",
+  "{count} repositories": "{count} 个仓库",
+  "{count} selected sessions": "仅指定会话（{count} 个）",
+  "{count} signing requests awaiting approval": "{count} 个签名请求等待审批",
+  "{what} copied to the clipboard.": "{what}已复制到剪贴板。",
+  "“Always allow” trusts this host key and turns on auto-approve for the key; you will review the exact changes before confirming.":
+    "「始终允许」会信任此主机密钥，并为该密钥开启自动批准；确认前会展示具体变更。",
+  "“Always allow” turns on auto-approve for the key and adds the current host to its allowed hosts; you will review the exact changes before confirming.":
+    "「始终允许」会为该密钥开启自动批准，并把当前主机加入允许列表；确认前会展示具体变更。",
+  "“Always allow” turns on auto-approve for the key; you will review the exact changes before confirming.":
+    "「始终允许」会为该密钥开启自动批准；确认前会展示具体变更。",
 };
