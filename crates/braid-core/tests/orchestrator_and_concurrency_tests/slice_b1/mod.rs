@@ -135,6 +135,10 @@ impl GitWorkspacePort for FakePorts {
         Ok(WorktreeCheckout {
             branch_name: format!("braid/thread-{}", request.thread_id),
             worktree_path: request.repository_root.join("worktree"),
+            base_branch: request
+                .base_branch
+                .clone()
+                .unwrap_or_else(|| "main".to_owned()),
         })
     }
 

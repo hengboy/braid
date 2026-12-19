@@ -202,7 +202,7 @@ export function ProjectSidebar({
       await onCreateProject({
         name: name.trim(),
         root_path: rootPath.trim(),
-        default_branch: "main",
+        default_branch: "",
       });
       setName("");
       setRootPath("");

@@ -711,8 +711,8 @@ pub struct WorktreeRequest {
     pub project_id: String,
     /// Repository root that owns the shared object database.
     pub repository_root: PathBuf,
-    /// Branch the worktree starts from.
-    pub base_branch: String,
+    /// Branch the worktree starts from, or `None` to let the repository default decide.
+    pub base_branch: Option<String>,
     /// Thread the worktree is created for; implementations derive every name from it.
     pub thread_id: String,
     /// Workspace identifier the host already recorded.
@@ -763,6 +763,8 @@ pub struct WorktreeCheckout {
     pub branch_name: String,
     /// Directory holding the working tree.
     pub worktree_path: PathBuf,
+    /// Branch the new worktree was actually based on.
+    pub base_branch: String,
 }
 
 /// One checkpoint snapshot request from the runtime.

@@ -157,6 +157,171 @@ describe("draft branch picker", () => {
     );
   });
 
+  it("selects and submits the real default branch when the declared default names no local branch", async () => {
+    const user = userEvent.setup();
+    const client = await renderDraft(user, {
+      branches: {
+        is_repository: true,
+        default_branch: "main",
+        branches: [
+          {
+            name: "develop",
+            is_default: true,
+            last_used_at: 200,
+            last_used_source: "reflog",
+          },
+          {
+            name: "ai-workflow/example",
+            is_default: false,
+            last_used_at: 100,
+            last_used_source: "reflog",
+          },
+        ],
+      },
+    });
+
+    const picker = await openPicker(user);
+    await waitFor(() =>
+      expect(
+        within(picker).getByRole("option", { name: /develop/i }),
+      ).toHaveAttribute("aria-selected", "true"),
+    );
+    expect(within(picker).queryByRole("option", { name: /main/i })).toBeNull();
+    await user.click(
+      within(picker).getByRole("menuitemcheckbox", {
+        name: /start in a new isolated worktree/i,
+      }),
+    );
+    const composer = screen.getByPlaceholderText(
+      "Ask anything, @ to mention, / for actions",
+    );
+    await user.type(composer, "use the develop branch");
+    await user.click(
+      screen.getByRole("button", { name: "Start in New Worktree" }),
+    );
+
+    await waitFor(() =>
+      expect(dispatched(client, "thread_create")).toHaveLength(1),
+    );
+    expect(dispatched(client, "thread_create")[0]).toEqual(
+      expect.objectContaining({
+        workspace_mode: "worktree",
+        worktree_base_branch: "develop",
+      }),
+    );
+  });
+
+  it("falls back to a real branch when the declared default is absent and none is marked", async () => {
+    const user = userEvent.setup();
+    await renderDraft(user, {
+      branches: {
+        is_repository: true,
+        default_branch: "main",
+        branches: [
+          {
+            name: "develop",
+            is_default: false,
+            last_used_at: 100,
+            last_used_source: "reflog",
+          },
+        ],
+      },
+    });
+
+    const picker = await openPicker(user);
+    await waitFor(() =>
+      expect(
+        within(picker).getByRole("option", { name: /develop/i }),
+      ).toHaveAttribute("aria-selected", "true"),
+    );
+  });
+
+  it("resets the draft base to the new project's real branch when switching projects", async () => {
+    const user = userEvent.setup();
+    const client = createFakeClient();
+    client.store.setHostDescriptor(client.hostId, hostDescriptor());
+    client.http.listProjects.mockResolvedValue([
+      project(),
+      {
+        ...project(),
+        project_id: "proj-develop",
+        name: "develop-only",
+        root_path: "/work/develop-only",
+        default_branch: "main",
+      },
+    ]);
+    client.http.listThreads.mockResolvedValue([]);
+    client.http.listWorkspaces.mockResolvedValue([
+      workspaceFixture({ kind: "main", branch_name: "main" }),
+    ]);
+    client.http.getProjectBranches.mockImplementation(
+      async (projectId: string) =>
+        projectId === "proj-develop"
+          ? {
+              is_repository: true,
+              default_branch: "main",
+              branches: [
+                {
+                  name: "develop",
+                  is_default: true,
+                  last_used_at: 200,
+                  last_used_source: "reflog",
+                },
+                {
+                  name: "ai-workflow/example",
+                  is_default: false,
+                  last_used_at: 100,
+                  last_used_source: "reflog",
+                },
+              ],
+            }
+          : branchesFixture,
+    );
+    renderApp(client);
+    await screen.findByText("Hey, what should we build today?");
+    await chooseLabelledOption(user, /^project$/i, /braid/i);
+    await screen.findByText("What should we build in braid?");
+
+    const primaryPicker = await openPicker(user);
+    await waitFor(() =>
+      expect(
+        within(primaryPicker).getByRole("option", { name: /main/i }),
+      ).toHaveAttribute("aria-selected", "true"),
+    );
+    await user.click(screen.getByLabelText("Branch"));
+
+    await chooseLabelledOption(user, /^project$/i, /develop-only/i);
+    await screen.findByText("What should we build in develop-only?");
+    const picker = await openPicker(user);
+    await waitFor(() =>
+      expect(
+        within(picker).getByRole("option", { name: /develop/i }),
+      ).toHaveAttribute("aria-selected", "true"),
+    );
+    await user.click(
+      within(picker).getByRole("menuitemcheckbox", {
+        name: /start in a new isolated worktree/i,
+      }),
+    );
+    const composer = screen.getByPlaceholderText(
+      "Ask anything, @ to mention, / for actions",
+    );
+    await user.type(composer, "switch project branch");
+    await user.click(
+      screen.getByRole("button", { name: "Start in New Worktree" }),
+    );
+
+    await waitFor(() =>
+      expect(dispatched(client, "thread_create")).toHaveLength(1),
+    );
+    expect(dispatched(client, "thread_create")[0]).toEqual(
+      expect.objectContaining({
+        workspace_mode: "worktree",
+        worktree_base_branch: "develop",
+      }),
+    );
+  });
+
   it("keeps the plain auto path when the worktree box stays unchecked", async () => {
     const user = userEvent.setup();
     const client = await renderDraft(user, { branches: branchesFixture });

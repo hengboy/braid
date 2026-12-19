@@ -975,12 +975,11 @@ impl Actor {
                 "only a thread without turns can move into an isolated worktree",
             )));
         }
-        let project = sqlx::query(
-            "SELECT root_path, default_branch, hidden FROM proj_projects WHERE project_id = ?",
-        )
-        .bind(&thread.project_id)
-        .fetch_optional(&mut **transaction)
-        .await?;
+        let project =
+            sqlx::query("SELECT root_path, hidden FROM proj_projects WHERE project_id = ?")
+                .bind(&thread.project_id)
+                .fetch_optional(&mut **transaction)
+                .await?;
         let Some(project) = project else {
             return Err(CoreError::InvalidInput(format!(
                 "project `{}` does not exist",
@@ -988,7 +987,6 @@ impl Actor {
             )));
         };
         let project_root: String = project.try_get("root_path")?;
-        let default_branch: String = project.try_get("default_branch")?;
         let hidden: i64 = project.try_get("hidden")?;
         if hidden != 0 {
             return Ok(Preflight::complete(Outcome::rejected_with(
@@ -1022,7 +1020,6 @@ impl Actor {
             thread_id: thread_id.to_owned(),
             project_id: thread.project_id.clone(),
             project_root,
-            default_branch,
             workspace_id: uuid::Uuid::now_v7().to_string(),
             thread,
             now,
@@ -1151,7 +1148,6 @@ pub(super) struct ThreadIsolatePlan {
     pub(super) thread_id: String,
     pub(super) project_id: String,
     pub(super) project_root: String,
-    pub(super) default_branch: String,
     pub(super) workspace_id: String,
     pub(super) thread: Thread,
     pub(super) now: i64,
@@ -1245,16 +1241,12 @@ async fn run_thread_create_external(
         };
     }
     let workspace_id = uuid::Uuid::now_v7().to_string();
-    let base_branch = plan
-        .selected_base_branch
-        .clone()
-        .unwrap_or_else(|| plan.default_branch.clone());
     let checkout = match ports
         .git
         .create_worktree(WorktreeRequest {
             project_id: plan.params.project_id.clone(),
             repository_root: PathBuf::from(&plan.project_root),
-            base_branch: base_branch.clone(),
+            base_branch: plan.selected_base_branch.clone(),
             thread_id: plan.thread_id.clone(),
             workspace_id: workspace_id.clone(),
         })
@@ -1277,7 +1269,7 @@ async fn run_thread_create_external(
         worktree_path: checkout.worktree_path.to_string_lossy().to_string(),
         created_at: plan.now,
         updated_at: plan.now,
-        base_branch: Some(base_branch.clone()),
+        base_branch: Some(checkout.base_branch.clone()),
         merge_conflict: None,
     };
     let thread = created_thread(&plan, &workspace.workspace_id, plan.now);
@@ -1308,7 +1300,7 @@ async fn run_thread_isolate_external(
         .create_worktree(WorktreeRequest {
             project_id: plan.project_id.clone(),
             repository_root: PathBuf::from(&plan.project_root),
-            base_branch: plan.default_branch.clone(),
+            base_branch: None,
             thread_id: plan.thread_id.clone(),
             workspace_id: plan.workspace_id.clone(),
         })
@@ -1331,7 +1323,7 @@ async fn run_thread_isolate_external(
         worktree_path: checkout.worktree_path.to_string_lossy().to_string(),
         created_at: plan.now,
         updated_at: plan.now,
-        base_branch: Some(plan.default_branch.clone()),
+        base_branch: Some(checkout.base_branch.clone()),
         merge_conflict: None,
     };
     let mut thread = plan.thread.clone();
