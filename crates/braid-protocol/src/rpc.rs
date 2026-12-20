@@ -7,8 +7,8 @@ use ts_rs::TS;
 use crate::domain::{
     ActionApproval, ActionApprovalOutcome, Activity, Approval, ApprovalDecision,
     BackgroundTaskSummary, DeliveryIntent, DispatchMode, InteractionMode, PermissionMode,
-    RestoreMode, ServerEvent, SubagentItem, SubagentRun, SubagentSummary, Thread, ToolCallProgress,
-    Turn, TurnItem, UserMessage, WorkspaceMode,
+    RestoreMode, ReviewNoteSide, ReviewNoteStatus, ServerEvent, SubagentItem, SubagentRun,
+    SubagentSummary, Thread, ToolCallProgress, Turn, TurnItem, UserMessage, WorkspaceMode,
 };
 use crate::host::{HostDescriptor, ProviderSummary};
 use crate::http::{AttachmentInfo, ErrorBody};
@@ -307,6 +307,49 @@ pub enum Command {
         thread_id: String,
         task_id: String,
     },
+    /// Create one host-persisted, line-anchored diff review note.
+    ReviewNoteCreate {
+        workspace_id: String,
+        path: String,
+        side: ReviewNoteSide,
+        start_line: i64,
+        end_line: i64,
+        snippet: String,
+        body: String,
+    },
+    /// Update one review note's body, status or anchor.
+    ReviewNoteUpdate {
+        note_id: String,
+        #[serde(default)]
+        #[ts(optional = nullable)]
+        body: Option<String>,
+        #[serde(default)]
+        #[ts(optional = nullable)]
+        status: Option<ReviewNoteStatus>,
+        #[serde(default)]
+        #[ts(optional = nullable)]
+        start_line: Option<i64>,
+        #[serde(default)]
+        #[ts(optional = nullable)]
+        end_line: Option<i64>,
+        #[serde(default)]
+        #[ts(optional = nullable)]
+        snippet: Option<String>,
+    },
+    /// Delete one review note.
+    ReviewNoteDelete {
+        note_id: String,
+    },
+    /// Skip the persisted worktree setup gate and release queued first turns.
+    WorkspaceSetupSkip {
+        project_id: String,
+        workspace_id: String,
+    },
+    /// Retry the worktree setup actions of a workspace whose setup gate is holding.
+    WorkspaceSetupRetry {
+        project_id: String,
+        workspace_id: String,
+    },
     /// Forward-compatibility fallback for methods introduced by a newer client.
     #[default]
     Unknown,
@@ -329,6 +372,11 @@ const KNOWN_COMMAND_METHODS: &[&str] = &[
     "workspace_clean",
     "workspace_finish",
     "workspace_reopen",
+    "workspace_setup_skip",
+    "workspace_setup_retry",
+    "review_note_create",
+    "review_note_update",
+    "review_note_delete",
     "checkpoint_restore",
     "checkpoint_undo_restore",
     "quick_action_run",
@@ -406,6 +454,39 @@ enum KnownCommand {
         workspace_id: String,
     },
     WorkspaceReopen {
+        project_id: String,
+        workspace_id: String,
+    },
+    ReviewNoteCreate {
+        workspace_id: String,
+        path: String,
+        side: ReviewNoteSide,
+        start_line: i64,
+        end_line: i64,
+        snippet: String,
+        body: String,
+    },
+    ReviewNoteUpdate {
+        note_id: String,
+        #[serde(default)]
+        body: Option<String>,
+        #[serde(default)]
+        status: Option<ReviewNoteStatus>,
+        #[serde(default)]
+        start_line: Option<i64>,
+        #[serde(default)]
+        end_line: Option<i64>,
+        #[serde(default)]
+        snippet: Option<String>,
+    },
+    ReviewNoteDelete {
+        note_id: String,
+    },
+    WorkspaceSetupSkip {
+        project_id: String,
+        workspace_id: String,
+    },
+    WorkspaceSetupRetry {
         project_id: String,
         workspace_id: String,
     },
@@ -566,6 +647,53 @@ impl From<KnownCommand> for Command {
                 project_id,
                 workspace_id,
             } => Self::WorkspaceReopen {
+                project_id,
+                workspace_id,
+            },
+            KnownCommand::ReviewNoteCreate {
+                workspace_id,
+                path,
+                side,
+                start_line,
+                end_line,
+                snippet,
+                body,
+            } => Self::ReviewNoteCreate {
+                workspace_id,
+                path,
+                side,
+                start_line,
+                end_line,
+                snippet,
+                body,
+            },
+            KnownCommand::ReviewNoteUpdate {
+                note_id,
+                body,
+                status,
+                start_line,
+                end_line,
+                snippet,
+            } => Self::ReviewNoteUpdate {
+                note_id,
+                body,
+                status,
+                start_line,
+                end_line,
+                snippet,
+            },
+            KnownCommand::ReviewNoteDelete { note_id } => Self::ReviewNoteDelete { note_id },
+            KnownCommand::WorkspaceSetupSkip {
+                project_id,
+                workspace_id,
+            } => Self::WorkspaceSetupSkip {
+                project_id,
+                workspace_id,
+            },
+            KnownCommand::WorkspaceSetupRetry {
+                project_id,
+                workspace_id,
+            } => Self::WorkspaceSetupRetry {
                 project_id,
                 workspace_id,
             },

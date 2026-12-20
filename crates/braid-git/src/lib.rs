@@ -10,6 +10,7 @@ use std::process::{Command, Output, Stdio};
 
 use braid_protocol::http::PullRequestState;
 
+mod bootstrap;
 mod branches;
 mod checkpoint;
 mod diff;
@@ -18,6 +19,7 @@ mod forge_read;
 mod lock;
 mod pr_sync;
 mod push;
+mod resources;
 mod watcher;
 mod worktree;
 
@@ -27,6 +29,7 @@ pub use error::GitError;
 pub use forge_read::GitForgeReadService;
 pub use pr_sync::GitPullRequestService;
 pub use push::{CheckoutProgress, checkout_progress, push_preview};
+pub use resources::{WorktreeResourceUsage, worktree_resource_usage};
 pub use watcher::{WorkspaceFileChange, WorkspaceWatcher, WorkspaceWatcherConfig};
 pub use worktree::{GitWorkspace, GitWorkspaceConfig};
 

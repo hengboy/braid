@@ -783,6 +783,7 @@ impl Actor {
                 updated_at: now,
                 base_branch: None,
                 merge_conflict: None,
+                setup_gate: braid_protocol::domain::WorkspaceSetupGate::None,
             };
             insert_workspace(transaction, &workspace).await?;
             (workspace.workspace_id.clone(), None, None)
@@ -1173,9 +1174,30 @@ pub(super) enum PreparedSetupAction {
 /// Setup actions whose config, trust and terminal work already completed outside the actor.
 #[derive(Clone)]
 pub(super) struct PreparedSetupActions {
-    warnings: Vec<TrustWarning>,
-    parse_failed: bool,
-    items: Vec<PreparedSetupAction>,
+    pub(super) warnings: Vec<TrustWarning>,
+    pub(super) parse_failed: bool,
+    pub(super) items: Vec<PreparedSetupAction>,
+    pub(super) bootstrap: WorktreeBootstrapOutcome,
+    pub(super) setup_startup: WorktreeSetupStartup,
+    /// Whether the workspace must hold its first turn until setup settles or the operator decides.
+    pub(super) gate_wait: bool,
+    /// Whether a detached completion poll should release the gate once no setup PTY runs.
+    pub(super) needs_settle_poll: bool,
+}
+
+impl PreparedSetupActions {
+    /// A prepared setup with no actions and no bootstrap entries.
+    pub(super) fn empty(warnings: Vec<TrustWarning>, parse_failed: bool) -> Self {
+        Self {
+            warnings,
+            parse_failed,
+            items: Vec::new(),
+            bootstrap: WorktreeBootstrapOutcome::default(),
+            setup_startup: WorktreeSetupStartup::Wait,
+            gate_wait: false,
+            needs_settle_poll: false,
+        }
+    }
 }
 
 fn created_thread(plan: &ThreadCreatePlan, workspace_id: &str, now: i64) -> Thread {
@@ -1244,7 +1266,7 @@ async fn run_thread_create_external(
             });
         }
     };
-    let workspace = Workspace {
+    let mut workspace = Workspace {
         workspace_id,
         project_id: plan.params.project_id.clone(),
         kind: WorkspaceKind::Worktree,
@@ -1255,6 +1277,7 @@ async fn run_thread_create_external(
         updated_at: plan.now,
         base_branch: Some(checkout.base_branch.clone()),
         merge_conflict: None,
+        setup_gate: WorkspaceSetupGate::None,
     };
     let thread = created_thread(&plan, &workspace.workspace_id, plan.now);
     let setup = prepare_setup_actions(
@@ -1266,6 +1289,9 @@ async fn run_thread_create_external(
         plan.now,
     )
     .await?;
+    if setup.gate_wait {
+        workspace.setup_gate = WorkspaceSetupGate::Waiting;
+    }
     Ok(ThreadCreateExecution::Ready(Box::new(
         ThreadCreateReadyData {
             workspace: Some(workspace),
@@ -1298,7 +1324,7 @@ async fn run_thread_isolate_external(
             });
         }
     };
-    let workspace = Workspace {
+    let mut workspace = Workspace {
         workspace_id: plan.workspace_id.clone(),
         project_id: plan.project_id.clone(),
         kind: WorkspaceKind::Worktree,
@@ -1309,6 +1335,7 @@ async fn run_thread_isolate_external(
         updated_at: plan.now,
         base_branch: Some(checkout.base_branch.clone()),
         merge_conflict: None,
+        setup_gate: WorkspaceSetupGate::None,
     };
     let mut thread = plan.thread.clone();
     thread.workspace_id = workspace.workspace_id.clone();
@@ -1322,6 +1349,9 @@ async fn run_thread_isolate_external(
         plan.now,
     )
     .await?;
+    if setup.gate_wait {
+        workspace.setup_gate = WorkspaceSetupGate::Waiting;
+    }
     Ok(ThreadIsolateExecution::Ready(Box::new(
         ThreadIsolateReadyData {
             workspace,
@@ -1340,19 +1370,70 @@ pub(super) async fn prepare_setup_actions(
     project_root: String,
     now: i64,
 ) -> Result<PreparedSetupActions, CoreError> {
-    let config_path = workspace_config_path(Path::new(&workspace.worktree_path));
-    let config = tokio::task::spawn_blocking(move || parse_workspace_config(&config_path))
-        .await
-        .map_err(|error| {
-            CoreError::InvalidState(format!("reading the workspace config failed: {error}"))
-        })?;
-    let mut prepared = PreparedSetupActions {
-        warnings: config.warnings.clone(),
-        parse_failed: config.parse_failed,
-        items: Vec::new(),
-    };
+    let primary_config_path = workspace_config_path(Path::new(&project_root));
+    let worktree_config_path = workspace_config_path(Path::new(&workspace.worktree_path));
+    let config = tokio::task::spawn_blocking(move || {
+        // Project settings edit the primary checkout's `.braid/config.toml`; a new worktree may
+        // not contain an uncommitted settings change yet. Prefer declarations from the worktree
+        // when it carries any, otherwise fall back to the primary checkout's settings.
+        let worktree = parse_workspace_config(&worktree_config_path);
+        let declares = |config: &crate::trust::WorkspaceConfig| {
+            !config.actions.is_empty()
+                || !config.worktree.copy.is_empty()
+                || !config.worktree.shared_directories.is_empty()
+                || config.parse_failed
+                || !config.warnings.is_empty()
+                || config.worktree.setup_startup
+                    != braid_protocol::domain::WorktreeSetupStartup::Wait
+        };
+        if declares(&worktree) {
+            return worktree;
+        }
+        let primary = parse_workspace_config(&primary_config_path);
+        if declares(&primary) {
+            primary
+        } else {
+            worktree
+        }
+    })
+    .await
+    .map_err(|error| {
+        CoreError::InvalidState(format!("reading the workspace config failed: {error}"))
+    })?;
+    let mut prepared = PreparedSetupActions::empty(config.warnings.clone(), config.parse_failed);
+    prepared.setup_startup = config.worktree.setup_startup;
     if config.parse_failed {
         return Ok(prepared);
+    }
+    if !config.worktree.copy.is_empty() || !config.worktree.shared_directories.is_empty() {
+        match ports
+            .git
+            .materialize_worktree_bootstrap(WorktreeBootstrapRequest {
+                project_id: workspace.project_id.clone(),
+                repository_root: PathBuf::from(&project_root),
+                worktree_path: PathBuf::from(&workspace.worktree_path),
+                copy: config.worktree.copy.clone(),
+                shared_directories: config.worktree.shared_directories.clone(),
+            })
+            .await
+        {
+            Ok(outcome) => {
+                for skip in &outcome.skipped {
+                    prepared.warnings.push(TrustWarning {
+                        action_id: String::new(),
+                        message: format!(
+                            "worktree bootstrap skipped `{}`: {}",
+                            skip.path, skip.reason
+                        ),
+                    });
+                }
+                prepared.bootstrap = outcome;
+            }
+            Err(error) => prepared.warnings.push(TrustWarning {
+                action_id: String::new(),
+                message: format!("worktree bootstrap failed: {}", error.message),
+            }),
+        }
     }
     for action_id in &config.setup_action_ids {
         let commands: Vec<QuickActionCommand> = config
@@ -1415,6 +1496,24 @@ pub(super) async fn prepare_setup_actions(
             .items
             .push(PreparedSetupAction::Pending { record, commands });
     }
+    let setup_declared = !config.setup_action_ids.is_empty();
+    let any_unsucceeded = prepared
+        .items
+        .iter()
+        .any(|item| !matches!(item, PreparedSetupAction::Started { running: false, .. }));
+    prepared.gate_wait = config.worktree.setup_startup == WorktreeSetupStartup::Wait
+        && setup_declared
+        && !prepared.items.is_empty()
+        && any_unsucceeded;
+    prepared.needs_settle_poll = prepared.gate_wait
+        && prepared.items.iter().all(|item| match item {
+            PreparedSetupAction::Started { running, .. } => *running,
+            PreparedSetupAction::Failed { .. } | PreparedSetupAction::Pending { .. } => false,
+        })
+        && prepared
+            .items
+            .iter()
+            .any(|item| matches!(item, PreparedSetupAction::Started { running: true, .. }));
     Ok(prepared)
 }
 
@@ -1427,7 +1526,16 @@ pub(super) async fn apply_prepared_setup_actions(
     outcome: &mut Outcome,
     now: i64,
 ) -> Result<(), CoreError> {
-    for warning in &prepared.warnings {
+    let PreparedSetupActions {
+        warnings,
+        parse_failed,
+        items,
+        bootstrap,
+        setup_startup,
+        needs_settle_poll,
+        ..
+    } = prepared;
+    for warning in &warnings {
         outcome.events.push((
             "activity",
             ServerEvent::Activity {
@@ -1435,12 +1543,20 @@ pub(super) async fn apply_prepared_setup_actions(
             },
         ));
     }
-    if prepared.parse_failed {
-        push_worktree_setup_card(thread, workspace, Vec::new(), now, outcome)?;
+    if parse_failed {
+        push_worktree_setup_card(
+            thread,
+            workspace,
+            Vec::new(),
+            bootstrap,
+            setup_startup,
+            now,
+            outcome,
+        )?;
         return Ok(());
     }
     let mut setup_actions = Vec::new();
-    for item in prepared.items {
+    for item in items {
         match item {
             PreparedSetupAction::Started {
                 action_id,
@@ -1516,6 +1632,19 @@ pub(super) async fn apply_prepared_setup_actions(
             }
         }
     }
-    push_worktree_setup_card(thread, workspace, setup_actions, now, outcome)?;
+    push_worktree_setup_card(
+        thread,
+        workspace,
+        setup_actions,
+        bootstrap,
+        setup_startup,
+        now,
+        outcome,
+    )?;
+    if needs_settle_poll {
+        outcome.actions.push(Action::PollSetupCompletion {
+            workspace_id: workspace.workspace_id.clone(),
+        });
+    }
     Ok(())
 }

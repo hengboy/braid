@@ -293,6 +293,8 @@ pub struct ActiveRunSupervisor {
     shutting_down: AtomicBool,
     /// Optional capacity limit for exclusive provider subprocesses; shared-server adapters skip it.
     process_slots: Mutex<Option<Arc<Semaphore>>>,
+    /// Shared host CLI endpoint/credential populated once the listener is bound.
+    cli_env: std::sync::RwLock<Option<Arc<std::sync::RwLock<Option<crate::runtime::HostCliEnv>>>>>,
 }
 
 impl ActiveRunSupervisor {
@@ -322,6 +324,7 @@ impl ActiveRunSupervisor {
             next_generation: AtomicU64::new(1),
             shutting_down: AtomicBool::new(false),
             process_slots: Mutex::new(None),
+            cli_env: std::sync::RwLock::new(None),
         })
     }
 
@@ -329,6 +332,13 @@ impl ActiveRunSupervisor {
     pub fn set_max_provider_processes(&self, max: usize) {
         let slots = (max > 0).then(|| Arc::new(Semaphore::new(max)));
         *lock(&self.process_slots) = slots;
+    }
+
+    /// Share the host CLI endpoint/credential handle used for each provider turn.
+    pub fn set_cli_env(&self, handle: Arc<std::sync::RwLock<Option<crate::runtime::HostCliEnv>>>) {
+        if let Ok(mut slot) = self.cli_env.write() {
+            *slot = Some(handle);
+        }
     }
 
     /// Storage this supervisor persists through.
@@ -628,6 +638,12 @@ impl ActiveRunSupervisor {
             turn_id: turn_id.clone(),
             provider_session_id: thread.provider_session_id.clone(),
         };
+        let cli_env = self
+            .cli_env
+            .read()
+            .ok()
+            .and_then(|guard| guard.clone())
+            .and_then(|handle| handle.read().ok().and_then(|slot| slot.clone()));
         let context = TurnContext {
             thread_id: thread.thread_id.clone(),
             turn_id: turn_id.clone(),
@@ -638,10 +654,12 @@ impl ActiveRunSupervisor {
             permission_mode: thread.permission_mode,
             interaction_mode: thread.interaction_mode,
             cwd,
-            env: vec![(
-                crate::runtime::session_processes::SESSION_PROCESS_TAG_ENV.to_owned(),
-                thread_id.clone(),
-            )],
+            env: build_turn_env(
+                &thread.thread_id,
+                &thread.workspace_id,
+                &thread.project_id,
+                cli_env.as_ref(),
+            ),
             resolved_attachments,
             session_instructions,
         };
@@ -1706,4 +1724,56 @@ pub(crate) fn background_task_cancel_error(error: AdapterError) -> CoreError {
 
 fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
     mutex.lock().unwrap_or_else(|error| error.into_inner())
+}
+
+/// Builds the extra environment for one provider turn, including Braid CLI coordinates.
+fn build_turn_env(
+    thread_id: &str,
+    workspace_id: &str,
+    project_id: &str,
+    cli_env: Option<&crate::runtime::HostCliEnv>,
+) -> Vec<(String, String)> {
+    let mut env = vec![
+        (
+            crate::runtime::session_processes::SESSION_PROCESS_TAG_ENV.to_owned(),
+            thread_id.to_owned(),
+        ),
+        ("BRAID_THREAD_ID".to_owned(), thread_id.to_owned()),
+        ("BRAID_WORKSPACE_ID".to_owned(), workspace_id.to_owned()),
+        ("BRAID_PROJECT_ID".to_owned(), project_id.to_owned()),
+    ];
+    if let Some(cli) = cli_env {
+        env.push(("BRAID_HOST_URL".to_owned(), cli.host_url.clone()));
+        env.push(("BRAID_TOKEN".to_owned(), cli.token.clone()));
+    }
+    env
+}
+
+#[cfg(test)]
+mod cli_env_tests {
+    use super::build_turn_env;
+    use crate::runtime::HostCliEnv;
+
+    #[test]
+    fn provider_turn_env_carries_cli_coordinates_and_optional_host_credential() {
+        let without = build_turn_env("t1", "w1", "p1", None);
+        assert!(without.contains(&("BRAID_THREAD_ID".to_owned(), "t1".to_owned())));
+        assert!(without.contains(&("BRAID_WORKSPACE_ID".to_owned(), "w1".to_owned())));
+        assert!(without.contains(&("BRAID_PROJECT_ID".to_owned(), "p1".to_owned())));
+        assert!(!without.iter().any(|(key, _)| key == "BRAID_TOKEN"));
+        let with = build_turn_env(
+            "t1",
+            "w1",
+            "p1",
+            Some(&HostCliEnv {
+                host_url: "http://127.0.0.1:7420".to_owned(),
+                token: "secret".to_owned(),
+            }),
+        );
+        assert!(with.contains(&(
+            "BRAID_HOST_URL".to_owned(),
+            "http://127.0.0.1:7420".to_owned()
+        )));
+        assert!(with.contains(&("BRAID_TOKEN".to_owned(), "secret".to_owned())));
+    }
 }

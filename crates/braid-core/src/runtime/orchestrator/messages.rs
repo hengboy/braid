@@ -73,10 +73,14 @@ pub(super) async fn plan_drain_idle_queue(
     let Some(thread) = load_thread(transaction, thread_id).await? else {
         return Ok(None);
     };
-    if thread.archived_at.is_some()
-        || thread.queue_held
-        || thread.status != ThreadStatus::Idle
-        || !workspace_is_active(transaction, &thread.workspace_id).await?
+    if thread.archived_at.is_some() || thread.queue_held || thread.status != ThreadStatus::Idle {
+        return Ok(None);
+    }
+    let Some(workspace) = load_workspace(transaction, &thread.workspace_id).await? else {
+        return Ok(None);
+    };
+    if workspace.status != WorkspaceStatus::Active
+        || workspace.setup_gate == WorkspaceSetupGate::Waiting
     {
         return Ok(None);
     }
@@ -786,8 +790,14 @@ impl Actor {
             provider: params.provider.clone(),
             text: params.message.text.clone(),
         };
-        let decision =
-            dispatch_policy::decide(active_turn.as_ref(), &caps, &request, &thread.provider);
+        let setup_blocked = workspace.setup_gate == WorkspaceSetupGate::Waiting;
+        let decision = if setup_blocked && active_turn.is_none() {
+            // The workspace setup gate holds the first turn without dispatching until setup
+            // settles or the operator explicitly skips it.
+            dispatch_policy::DispatchDecision::QueueAfterActive
+        } else {
+            dispatch_policy::decide(active_turn.as_ref(), &caps, &request, &thread.provider)
+        };
 
         let ordinal = turns.iter().map(|turn| turn.ordinal).max().unwrap_or(0) + 1;
         // A thread still carrying the placeholder gets its local title as soon as the first
@@ -983,8 +993,9 @@ impl Actor {
                 );
                 insert_turn(transaction, &turn).await?;
                 sqlx::query(
-                    "UPDATE proj_threads SET queue_held = 0, updated_at = ? WHERE thread_id = ?",
+                    "UPDATE proj_threads SET queue_held = ?, updated_at = ? WHERE thread_id = ?",
                 )
+                .bind(i64::from(setup_blocked))
                 .bind(now)
                 .bind(&thread.thread_id)
                 .execute(&mut **transaction)
@@ -1022,12 +1033,12 @@ impl Actor {
                     "queue_changed",
                     ServerEvent::QueueChanged {
                         thread_id: thread.thread_id.clone(),
-                        queue_held: false,
+                        queue_held: setup_blocked,
                         queued_turn_ids,
                     },
                 ));
                 outcome.data = json!({
-                    "dispatch": "queue_after_active",
+                    "dispatch": if setup_blocked { "held_by_setup" } else { "queue_after_active" },
                     "turn_id": Value::Null,
                     "queued_turn_id": turn.turn_id,
                 });
@@ -1437,6 +1448,16 @@ impl Actor {
                 thread_id,
                 ErrorCode::InvalidState,
                 "a queue cannot be resumed on a workspace that is no longer active",
+            ));
+        }
+        if load_workspace(transaction, &thread.workspace_id)
+            .await?
+            .is_some_and(|workspace| workspace.setup_gate == WorkspaceSetupGate::Waiting)
+        {
+            return Ok(Outcome::rejected_with(
+                thread_id,
+                ErrorCode::InvalidState,
+                "the workspace setup is still running; skip or retry setup before resuming the queue",
             ));
         }
         sqlx::query("UPDATE proj_threads SET queue_held = 0, updated_at = ? WHERE thread_id = ?")

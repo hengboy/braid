@@ -7,11 +7,14 @@ import type {
 } from "@braid/client-runtime";
 import type {
   AuthTokenInfo,
+  CliControlStatus,
   HostDescriptor,
   Project,
   ProviderSummary,
   ProviderUpdateCheck,
   UpdateJob,
+  UpdateWorktreeConfigRequest,
+  WorktreeConfigResponse,
 } from "@braid/protocol-ts";
 import {
   Bell,
@@ -28,6 +31,7 @@ import {
   SlidersHorizontal,
   Snowflake,
   Sun,
+  Terminal,
   X,
 } from "lucide-react";
 import {
@@ -45,10 +49,12 @@ import { useT } from "@/lib/i18n";
 import type { ThemePreference } from "@/lib/theme";
 import { cn } from "@/lib/utils";
 import { AboutSettingsPanel } from "./AboutSettings";
+import { CliControlSettingsPanel } from "./CliControlSettingsPanel";
 import { ComposerSettingsPanel } from "./ComposerSettings";
 import type { HostSwitcherHost } from "./HostSwitcher";
 import { HostsSettingsPanel } from "./HostsSettings";
 import { NotificationsSettingsPanel } from "./NotificationsSettings";
+import { ProjectWorktreeConfigPanel } from "./ProjectWorktreeConfigPanel";
 import { ProviderSettingsPanel } from "./ProviderSettingsPanel";
 import { ShortcutSettings } from "./ShortcutSettings";
 import type { DesktopUpdateController } from "./useDesktopUpdate";
@@ -61,6 +67,7 @@ export type SettingsCategory =
   | "projects"
   | "providers"
   | "hosts"
+  | "cli"
   | "devices"
   | "about";
 
@@ -107,6 +114,16 @@ export type HostSettingsDialogProps = {
   ) => Promise<void> | void;
   /** Moves focus to this project's card when the dialog opens. */
   focusedProjectId?: string | null;
+  /** Reads one project's normalized worktree cold-start config. */
+  onLoadWorktreeConfig?: (projectId: string) => Promise<WorktreeConfigResponse>;
+  /** Patches one project's `.braid/config.toml` worktree settings. */
+  onSaveWorktreeConfig?: (
+    projectId: string,
+    body: UpdateWorktreeConfigRequest,
+  ) => Promise<WorktreeConfigResponse>;
+  onLoadCliControl?: () => Promise<CliControlStatus>;
+  onSetCliControl?: (enabled: boolean) => Promise<CliControlStatus>;
+  onInstallBraidSkill?: () => Promise<CliControlStatus>;
   /** Persisted appearance preference; defaults to following the system. */
   themePreference?: ThemePreference;
   /** Applies a new appearance preference. */
@@ -192,6 +209,12 @@ const SETTINGS_CATEGORIES: readonly SettingsCategoryDefinition[] = [
     label: "Hosts",
     description: "This host and the remote hosts registered on this device.",
     icon: Server,
+  },
+  {
+    id: "cli",
+    label: "CLI & Skills",
+    description: "Local CLI control channel and the Braid agent skill.",
+    icon: Terminal,
   },
   {
     id: "devices",
@@ -308,6 +331,11 @@ export function HostSettingsDialog({
   projects = [],
   onToggleAutoWorktree,
   focusedProjectId,
+  onLoadWorktreeConfig,
+  onSaveWorktreeConfig,
+  onLoadCliControl,
+  onSetCliControl,
+  onInstallBraidSkill,
   themePreference = "system",
   onThemePreferenceChange,
   languagePreference = "en",
@@ -354,6 +382,9 @@ export function HostSettingsDialog({
   const [updatingProjects, setUpdatingProjects] = useState<
     Record<string, true>
   >({});
+  const [expandedWorktreeProject, setExpandedWorktreeProject] = useState<
+    string | null
+  >(null);
   const [projectErrors, setProjectErrors] = useState<Record<string, string>>(
     {},
   );
@@ -862,6 +893,48 @@ export function HostSettingsDialog({
                           </span>
                         </label>
                       </div>
+                      {onLoadWorktreeConfig && onSaveWorktreeConfig ? (
+                        <div className="flex items-center justify-between gap-3 border-t border-border pt-3">
+                          <div className="flex min-w-0 flex-col">
+                            <span className="text-xs font-medium text-foreground">
+                              {t("Worktree cold start")}
+                            </span>
+                            <span className="text-[0.65rem] text-muted-foreground">
+                              {t(
+                                "Copy ignored files, share directories and run setup actions for new worktrees.",
+                              )}
+                            </span>
+                          </div>
+                          <Button
+                            size="sm"
+                            variant="outline"
+                            data-testid={`worktree-config-toggle-${projectId}`}
+                            onClick={() =>
+                              setExpandedWorktreeProject((current) =>
+                                current === projectId ? null : projectId,
+                              )
+                            }
+                          >
+                            {expandedWorktreeProject === projectId
+                              ? t("Hide")
+                              : t("Configure")}
+                          </Button>
+                        </div>
+                      ) : null}
+                      {expandedWorktreeProject === projectId &&
+                      onLoadWorktreeConfig &&
+                      onSaveWorktreeConfig ? (
+                        <ProjectWorktreeConfigPanel
+                          project={project}
+                          loadConfig={onLoadWorktreeConfig}
+                          saveConfig={onSaveWorktreeConfig}
+                          editableByHost={
+                            descriptor?.capabilities
+                              .supports_worktree_bootstrap === true
+                          }
+                          onClose={() => setExpandedWorktreeProject(null)}
+                        />
+                      ) : null}
                       {projectErrors[projectId] ? (
                         <p role="alert" className="text-xs text-danger">
                           {projectErrors[projectId]}
@@ -905,6 +978,14 @@ export function HostSettingsDialog({
             onEditHost={onEditHost}
             onToggleHost={onToggleHost}
             onRemoveHost={onRemoveHost}
+          />
+        );
+      case "cli":
+        return (
+          <CliControlSettingsPanel
+            loadStatus={onLoadCliControl}
+            setEnabled={onSetCliControl}
+            installSkill={onInstallBraidSkill}
           />
         );
       case "devices":

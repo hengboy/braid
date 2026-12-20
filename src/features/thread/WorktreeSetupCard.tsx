@@ -12,6 +12,10 @@ import { useT } from "@/lib/i18n";
 
 export type WorktreeSetupCardProps = {
   activity: Activity;
+  /** Project and workspace identifiers used by setup gate skip/retry commands. */
+  projectId?: string | null;
+  workspaceId?: string | null;
+  onCommand?: (command: Record<string, unknown>) => unknown;
   /** Asks the host to terminate the running setup action's PTY. */
   onCloseTerminal?: (sessionId: string) => void;
   /**
@@ -76,11 +80,34 @@ function asWorktreeSetupPayload(payload: unknown): WorktreeSetupPayload | null {
           typeof entry === "object" && entry !== null,
       )
     : [];
+  const strings = (value: unknown): string[] =>
+    Array.isArray(value)
+      ? value.filter((entry): entry is string => typeof entry === "string")
+      : [];
+  const skipped = Array.isArray(record.bootstrap_skipped)
+    ? record.bootstrap_skipped
+        .map((entry) => {
+          if (typeof entry !== "object" || entry === null) {
+            return null;
+          }
+          const row = entry as Record<string, unknown>;
+          const path = text(row.path);
+          const reason = text(row.reason);
+          return path ? { path, reason } : null;
+        })
+        .filter(
+          (entry): entry is { path: string; reason: string } => entry !== null,
+        )
+    : [];
   return {
     branch: record.branch,
     base_branch: text(record.base_branch),
     path: record.path,
     setup_actions: actions,
+    bootstrap_copied: strings(record.bootstrap_copied),
+    bootstrap_linked: strings(record.bootstrap_linked),
+    bootstrap_skipped: skipped,
+    setup_startup: record.setup_startup === "immediate" ? "immediate" : "wait",
   };
 }
 
@@ -159,6 +186,9 @@ function SetupTail({
  */
 export function WorktreeSetupCard({
   activity,
+  projectId,
+  workspaceId,
+  onCommand,
   onCloseTerminal,
   onWatchTail,
 }: WorktreeSetupCardProps) {
@@ -181,9 +211,20 @@ export function WorktreeSetupCard({
   );
   const canClose = Boolean(running && onCloseTerminal);
 
-  if (setup.setup_actions.length === 0) {
+  const hasBootstrap =
+    (setup.bootstrap_copied?.length ?? 0) > 0 ||
+    (setup.bootstrap_linked?.length ?? 0) > 0 ||
+    (setup.bootstrap_skipped?.length ?? 0) > 0;
+  if (setup.setup_actions.length === 0 && !hasBootstrap) {
     return null;
   }
+  const canGate = Boolean(projectId && workspaceId && onCommand);
+  const needsGateAction =
+    setup.setup_startup === "wait" &&
+    setup.setup_actions.some(
+      (action) =>
+        action.status === "pending_approval" || action.status === "failed",
+    );
 
   return (
     <div className="rounded-md border border-border bg-surface-muted px-2 py-1.5 text-xs">
@@ -196,6 +237,32 @@ export function WorktreeSetupCard({
           {t("Worktree setup")}
         </span>
       </div>
+      {hasBootstrap ? (
+        <div className="mt-2 flex flex-col gap-0.5 text-[0.7rem] text-muted-foreground">
+          {setup.bootstrap_copied?.length ? (
+            <span>
+              {t("Copied: {paths}", {
+                paths: setup.bootstrap_copied.join(", "),
+              })}
+            </span>
+          ) : null}
+          {setup.bootstrap_linked?.length ? (
+            <span>
+              {t("Shared: {paths}", {
+                paths: setup.bootstrap_linked.join(", "),
+              })}
+            </span>
+          ) : null}
+          {(setup.bootstrap_skipped ?? []).map((entry) => (
+            <span key={entry.path} className="text-warning">
+              {t("Skipped {path}: {reason}", {
+                path: entry.path,
+                reason: entry.reason,
+              })}
+            </span>
+          ))}
+        </div>
+      ) : null}
       <ol className="mt-2 flex flex-col gap-1">
         {setup.setup_actions.map((action) => {
           const commands = action.commands
@@ -269,6 +336,38 @@ export function WorktreeSetupCard({
           );
         })}
       </ol>
+      {canGate && needsGateAction ? (
+        <div className="mt-2 flex flex-wrap items-center gap-1">
+          <Button
+            size="sm"
+            variant="ghost"
+            data-testid="worktree-setup-skip"
+            onClick={() => {
+              void onCommand?.({
+                method: "workspace_setup_skip",
+                project_id: projectId,
+                workspace_id: workspaceId,
+              });
+            }}
+          >
+            {t("Skip setup and run")}
+          </Button>
+          <Button
+            size="sm"
+            variant="ghost"
+            data-testid="worktree-setup-retry"
+            onClick={() => {
+              void onCommand?.({
+                method: "workspace_setup_retry",
+                project_id: projectId,
+                workspace_id: workspaceId,
+              });
+            }}
+          >
+            {t("Retry setup")}
+          </Button>
+        </div>
+      ) : null}
       {canClose ? (
         <div className="mt-2 flex flex-wrap items-center gap-1">
           <Button

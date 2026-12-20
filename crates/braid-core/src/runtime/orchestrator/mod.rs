@@ -24,8 +24,8 @@ use braid_protocol::domain::{
     SubagentItemKind, SubagentRun, SubagentStatus, Thread, ThreadStatus, ToolCallMetadata,
     ToolCallProgress, ToolCallStatus, TrustWarning, Turn, TurnStatus, UserMessage, Workspace,
     WorkspaceCleanResult, WorkspaceFinishResult, WorkspaceKind, WorkspaceMergeResult,
-    WorkspaceMode, WorkspaceReopenResult, WorkspaceStatus, WorktreeSetupAction,
-    WorktreeSetupPayload, WorktreeSetupStatus,
+    WorkspaceMode, WorkspaceReopenResult, WorkspaceSetupGate, WorkspaceStatus, WorktreeSetupAction,
+    WorktreeSetupPayload, WorktreeSetupStartup, WorktreeSetupStatus,
 };
 use braid_protocol::error::ErrorCode;
 use braid_protocol::http::{ErrorBody, PullRequestRecord, TextGenerationSource};
@@ -43,7 +43,8 @@ use crate::ports::{
     AdapterError, CheckpointDeletion, CheckpointRequest, CheckpointRestoreRequest,
     CheckpointSnapshot, GitWorkspacePort, NormalizedAgentEvent, PortError, ProviderAdapter,
     ProviderRegistry, PullRequestPort, PullRequestSyncRequest, QuickActionSpawnRequest, SteerInput,
-    WorktreeReopenRequest, WorktreeRequest, worktree_lock_reason,
+    WorktreeBootstrapOutcome, WorktreeBootstrapRequest, WorktreeReopenRequest, WorktreeRequest,
+    worktree_lock_reason,
 };
 use crate::runtime::approval_router::ApprovalRouter;
 use crate::runtime::background_tasks::{self, TaskCandidate};
@@ -80,6 +81,7 @@ mod fork;
 mod messages;
 mod projects;
 mod quick_actions;
+mod review_notes;
 mod subscriptions;
 mod threads;
 mod workspaces;
@@ -143,6 +145,9 @@ impl Runtime {
         supervisor.set_max_provider_processes(
             usize::try_from(config.max_provider_processes).unwrap_or(usize::MAX),
         );
+        if let Some(handle) = config.cli_env.clone() {
+            supervisor.set_cli_env(handle);
+        }
 
         let outbox = OutboxWorker::new(storage.clone(), OUTBOX_LEASE);
         outbox.register(
@@ -628,6 +633,20 @@ impl RuntimeHandle {
             .map_err(|_| CoreError::InvalidState("runtime stopped before replying".to_owned()))??;
         let (reply, response) = oneshot::channel();
         self.tx
+            .send(RuntimeRequest::RecoverSetupGates { reply })
+            .await
+            .map_err(|_| CoreError::InvalidState("runtime is not accepting commands".to_owned()))?;
+        let recovered = response
+            .await
+            .map_err(|_| CoreError::InvalidState("runtime stopped before replying".to_owned()))??;
+        if recovered > 0 {
+            tracing::info!(
+                workspaces = recovered,
+                "released waiting setup gates left by a previous host process"
+            );
+        }
+        let (reply, response) = oneshot::channel();
+        self.tx
             .send(RuntimeRequest::NormalizeQueuedThreads { reply })
             .await
             .map_err(|_| CoreError::InvalidState("runtime is not accepting commands".to_owned()))?;
@@ -730,6 +749,19 @@ enum RuntimeRequest {
     },
     /// Notice from a worker that one supervised turn slot ended, so a waiting queue can drain.
     TurnSlotReleased { thread_id: String },
+    /// Notice from the setup watcher that a workspace's setup terminal is no longer running.
+    WorkspaceSetupSettled { workspace_id: String },
+    /// Complete a workspace setup retry whose setup actions ran off the actor loop.
+    WorkspaceSetupRetryReady {
+        command_id: String,
+        plan: workspaces::WorkspaceSetupRetryPlan,
+        result: Result<threads::PreparedSetupActions, CoreError>,
+        reply: oneshot::Sender<Result<CommandResponse, CoreError>>,
+    },
+    /// Release every waiting setup gate left from a previous host process.
+    RecoverSetupGates {
+        reply: oneshot::Sender<Result<usize, CoreError>>,
+    },
     /// Mark every active worktree whose checkout was removed outside Braid as cleaned.
     ReconcileRemovedWorkspaces {
         reply: oneshot::Sender<Result<usize, CoreError>>,
@@ -933,6 +965,14 @@ enum Action {
     /// Drop the exited terminal replay buffers of a released workspace.
     PurgeExitedSessions {
         workspace_id: String,
+    },
+    /// Poll a workspace's setup terminal off the actor and report when it exits.
+    PollSetupCompletion {
+        workspace_id: String,
+    },
+    /// Drain the idle queue of a thread after its setup gate released.
+    DrainThread {
+        thread_id: String,
     },
 }
 
@@ -1187,6 +1227,18 @@ impl Actor {
                             workspace_id,
                         } => {
                             self.handle_workspace_reopen_command(
+                                command_id,
+                                project_id,
+                                workspace_id,
+                                reply,
+                            )
+                            .await;
+                        }
+                        Command::WorkspaceSetupRetry {
+                            project_id,
+                            workspace_id,
+                        } => {
+                            self.handle_workspace_setup_retry_command(
                                 command_id,
                                 project_id,
                                 workspace_id,
@@ -1536,6 +1588,31 @@ impl Actor {
                         );
                     }
                 }
+                RuntimeRequest::WorkspaceSetupSettled { workspace_id } => {
+                    if let Err(error) = self.settle_workspace_setup_gate(&workspace_id).await {
+                        tracing::warn!(
+                            %workspace_id,
+                            %error,
+                            "settling a workspace setup gate failed"
+                        );
+                    }
+                }
+                RuntimeRequest::WorkspaceSetupRetryReady {
+                    command_id,
+                    plan,
+                    result,
+                    reply,
+                } => {
+                    let response = self
+                        .finish_workspace_setup_retry(command_id.clone(), plan, result)
+                        .await;
+                    self.release_operation(&command_id);
+                    let _ = reply.send(response);
+                }
+                RuntimeRequest::RecoverSetupGates { reply } => {
+                    let result = self.recover_workspace_setup_gates().await;
+                    let _ = reply.send(result);
+                }
                 RuntimeRequest::ReconcileRemovedWorkspaces { reply } => {
                     let result = self.reconcile_removed_workspaces().await;
                     let _ = reply.send(result);
@@ -1866,6 +1943,7 @@ impl Actor {
             | Command::WorkspaceClean { .. }
             | Command::WorkspaceFinish { .. }
             | Command::WorkspaceReopen { .. }
+            | Command::WorkspaceSetupRetry { .. }
             | Command::CheckpointRestore { .. }
             | Command::CheckpointUndoRestore { .. }
             | Command::QuickActionRun { .. }
@@ -1942,6 +2020,61 @@ impl Actor {
                     now,
                 )
                 .await?
+            }
+            Command::WorkspaceSetupSkip {
+                project_id,
+                workspace_id,
+            } => {
+                self.plan_workspace_setup_skip(&mut transaction, &project_id, &workspace_id, now)
+                    .await?
+            }
+            Command::ReviewNoteCreate {
+                workspace_id,
+                path,
+                side,
+                start_line,
+                end_line,
+                snippet,
+                body,
+            } => {
+                self.plan_review_note_create(
+                    &mut transaction,
+                    workspace_id,
+                    path,
+                    side,
+                    start_line,
+                    end_line,
+                    snippet,
+                    body,
+                    now,
+                )
+                .await?
+            }
+            Command::ReviewNoteUpdate {
+                note_id,
+                body,
+                status,
+                start_line,
+                end_line,
+                snippet,
+            } => {
+                self.plan_review_note_update(
+                    &mut transaction,
+                    review_notes::ReviewNoteUpdate {
+                        note_id,
+                        body,
+                        status,
+                        start_line,
+                        end_line,
+                        snippet,
+                    },
+                    now,
+                )
+                .await?
+            }
+            Command::ReviewNoteDelete { note_id } => {
+                self.plan_review_note_delete(&mut transaction, note_id)
+                    .await?
             }
         };
 
@@ -2664,6 +2797,44 @@ impl Actor {
                             %error,
                             "purging exited terminal replay buffers failed"
                         );
+                    }
+                }
+                Action::PollSetupCompletion { workspace_id } => {
+                    let quick_action = self.ports.quick_action.clone();
+                    let requests = self.requests.clone();
+                    tokio::spawn(async move {
+                        let deadline = tokio::time::Instant::now() + Duration::from_secs(30 * 60);
+                        loop {
+                            tokio::time::sleep(Duration::from_millis(150)).await;
+                            match quick_action.has_running_pty(&workspace_id).await {
+                                Ok(false) => break,
+                                Ok(true) if tokio::time::Instant::now() < deadline => {}
+                                Ok(true) => break,
+                                Err(_) => break,
+                            }
+                        }
+                        let _ = requests
+                            .send(RuntimeRequest::WorkspaceSetupSettled { workspace_id })
+                            .await;
+                    });
+                }
+                Action::DrainThread { thread_id } => {
+                    // Re-enter through the actor channel so the drain commits on a later loop turn
+                    // instead of recursing through `execute` while this action list is still live.
+                    if let Err(error) = self
+                        .requests
+                        .try_send(RuntimeRequest::TurnSlotReleased { thread_id })
+                    {
+                        use tokio::sync::mpsc::error::TrySendError;
+                        match error {
+                            TrySendError::Full(request) => {
+                                let requests = self.requests.clone();
+                                tokio::spawn(async move {
+                                    let _ = requests.send(request).await;
+                                });
+                            }
+                            TrySendError::Closed(_) => {}
+                        }
                     }
                 }
             }

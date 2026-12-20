@@ -264,6 +264,9 @@ const RESULT_DTO_METHODS: &[&str] = &[
     "subagent_history",
     "subagent_steer",
     "subagent_cancel",
+    "review_note_create",
+    "review_note_update",
+    "review_note_delete",
 ];
 
 /// One JSON-RPC frame pushing a server event to a subscribed client.
@@ -561,17 +564,24 @@ async fn handle_request(
         }
         // Provider discovery runs off the serialized runtime command path, so the control channel
         // answers it from the registry directly. This is the explicit picker refresh, so an
-        // installed provider with a degraded catalog may start its managed server on demand.
+        // installed provider with a degraded catalog may start its managed server on demand; the
+        // refresh runs off this socket's request loop so later commands are not queued behind it.
         "provider_refresh" => {
-            let result = ProviderRefreshResult {
-                providers: state.providers.refresh_on_demand().await,
-            };
-            send(out, success(id, json!(result))).await;
+            let providers = Arc::clone(&state.providers);
+            let out = out.clone();
+            tokio::spawn(async move {
+                let result = ProviderRefreshResult {
+                    providers: providers.refresh_on_demand().await,
+                };
+                send(&out, success(id, json!(result))).await;
+            });
         }
         // Provider update maintenance also answers directly: a check can wait on the network and a
-        // job poll must never serialize behind a running turn command.
+        // job poll must never serialize behind a running turn command. The check itself runs off
+        // this socket's request loop so later commands on the same connection are not queued
+        // behind its network lookups.
         "provider_update_check" | "provider.update_check" => {
-            let Some(maintenance) = state.provider_maintenance.as_deref() else {
+            let Some(maintenance) = state.provider_maintenance.as_ref().map(Arc::clone) else {
                 send(
                     out,
                     error_frame(id, -32601, "provider maintenance is unavailable"),
@@ -579,10 +589,13 @@ async fn handle_request(
                 .await;
                 return;
             };
-            let result = ProviderUpdateCheckResult {
-                providers: maintenance.check().await,
-            };
-            send(out, success(id, json!(result))).await;
+            let out = out.clone();
+            tokio::spawn(async move {
+                let result = ProviderUpdateCheckResult {
+                    providers: maintenance.check().await,
+                };
+                send(&out, success(id, json!(result))).await;
+            });
         }
         "provider_update_start" | "provider.update_start" => {
             let Some(maintenance) = state.provider_maintenance.as_deref() else {
@@ -1065,6 +1078,10 @@ pub(crate) fn host_descriptor(state: &ServerState) -> HostDescriptor {
             supports_handoff: true,
             supports_workspace_reopen: true,
             supports_background_tasks: true,
+            supports_worktree_bootstrap: true,
+            supports_review_notes: true,
+            supports_worktree_resources: true,
+            supports_cli_control: true,
         },
     }
 }

@@ -143,6 +143,26 @@ pub struct HostCapabilities {
     /// Whether this host projects long-running work as background tasks.
     #[serde(default)]
     pub supports_background_tasks: bool,
+    /// Whether this host materializes worktree bootstrap config and serves its settings API.
+    #[serde(default)]
+    #[ts(as = "Option<bool>")]
+    #[ts(optional)]
+    pub supports_worktree_bootstrap: bool,
+    /// Whether this host persists line-anchored diff review notes.
+    #[serde(default)]
+    #[ts(as = "Option<bool>")]
+    #[ts(optional)]
+    pub supports_review_notes: bool,
+    /// Whether this host serves the worktree resource manager and cleanup rules.
+    #[serde(default)]
+    #[ts(as = "Option<bool>")]
+    #[ts(optional)]
+    pub supports_worktree_resources: bool,
+    /// Whether this host serves the local CLI control channel and Braid skill settings.
+    #[serde(default)]
+    #[ts(as = "Option<bool>")]
+    #[ts(optional)]
+    pub supports_cli_control: bool,
 }
 
 /// A model offered by a provider, with its supported reasoning levels.

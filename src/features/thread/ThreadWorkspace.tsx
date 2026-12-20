@@ -39,6 +39,7 @@ import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import { Card, CardContent, CardHeader, CardTitle } from "@/components/ui/card";
 import { useEscapeDismiss } from "@/components/ui/escape-layer";
+import { subscribeComposerInsert } from "@/lib/composer-insert";
 import { useT } from "@/lib/i18n";
 import { cn } from "@/lib/utils";
 import type { HostConnectionStatus } from "../hosts";
@@ -545,6 +546,7 @@ export function ThreadWorkspace({
   );
   /** Whether the narrow-window context overlay is open over the conversation. */
   const [contextOpen, setContextOpen] = useState(false);
+  const [composerEpoch, setComposerEpoch] = useState(0);
   /**
    * Live `Working for` fold disclosure the reader chose, kept per conversation
    * so switching threads away and back restores the same state.
@@ -845,6 +847,39 @@ export function ThreadWorkspace({
     composerDefaults,
     descriptor?.available_providers ?? [],
   );
+  // Review notes can append a generated batch to this thread's composer
+  // without remounting the workspace or losing attachments and posture.
+  useEffect(() => {
+    if (threadId === null) {
+      return;
+    }
+    return subscribeComposerInsert((request) => {
+      if (request.threadId !== threadId) {
+        return;
+      }
+      const base =
+        latestComposerInputRef.current ??
+        composerInputsRef.current.get(threadId) ??
+        initialComposerInput;
+      const current = base?.text?.trimEnd() ?? "";
+      const nextText = current ? `${current}\n\n${request.text}` : request.text;
+      const next: ComposerInputState = {
+        text: nextText,
+        attachments: base?.attachments ?? [],
+        selectedExtensions: base?.selectedExtensions ?? [],
+        providerId: base?.providerId ?? resolvedDefaults.providerId,
+        modelId: base?.modelId ?? resolvedDefaults.modelId,
+        reasoningEffort:
+          base?.reasoningEffort ?? resolvedDefaults.reasoningEffort ?? "",
+        permissionMode: base?.permissionMode ?? resolvedDefaults.permissionMode,
+      };
+      latestComposerInputRef.current = next;
+      composerInputsRef.current.set(threadId, next);
+      writeThreadInput(threadId, next);
+      setComposerEpoch((value) => value + 1);
+    });
+  }, [initialComposerInput, resolvedDefaults, threadId]);
+
   const draftThread: Thread = {
     thread_id: "",
     project_id: selectedProjectId ?? "",
@@ -1617,7 +1652,7 @@ export function ThreadWorkspace({
               </div>
             ) : null}
             <Composer
-              key={thread.thread_id}
+              key={`${thread.thread_id}:${composerEpoch}`}
               thread={thread}
               descriptor={descriptor}
               running={running}

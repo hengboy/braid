@@ -1085,6 +1085,9 @@ export function VirtualTimeline({
       return (
         <WorktreeSetupCard
           activity={activity}
+          projectId={workspace?.project_id ?? null}
+          workspaceId={workspace?.workspace_id ?? null}
+          onCommand={onCommand}
           onCloseTerminal={onCloseTerminal}
           onWatchTail={onWatchTail}
         />

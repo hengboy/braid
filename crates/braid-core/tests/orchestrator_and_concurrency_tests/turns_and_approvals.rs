@@ -215,11 +215,6 @@ async fn fresh_turn_context_has_empty_session_environment() {
     assert!(rig.status(&turn_id, TurnStatus::Completed).await);
     let contexts: Vec<TurnContext> = rig.provider.contexts();
     let context = contexts.last().expect("turn context");
-    assert_eq!(
-        context.env.len(),
-        1,
-        "a fresh turn exposes only the process tag for cleanup attribution"
-    );
     let process_tag = context
         .env
         .iter()
@@ -228,6 +223,19 @@ async fn fresh_turn_context_has_empty_session_environment() {
     assert_eq!(
         process_tag.1, context.thread_id,
         "the process tag identifies the owning thread"
+    );
+    for key in ["BRAID_THREAD_ID", "BRAID_WORKSPACE_ID", "BRAID_PROJECT_ID"] {
+        assert!(
+            context
+                .env
+                .iter()
+                .any(|(name, value)| name == key && !value.is_empty()),
+            "provider env should carry {key}"
+        );
+    }
+    assert!(
+        !context.env.iter().any(|(name, _)| name == "BRAID_TOKEN"),
+        "a runtime without a bound listener must not inject a token"
     );
     rig.handle.shutdown().await;
 }

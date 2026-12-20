@@ -629,11 +629,13 @@ pub(super) fn setup_warning_activity(
     }
 }
 
-/// Timeline card describing the checkout and ordered setup actions of a new worktree.
+/// Timeline card describing the checkout, bootstrap and ordered setup actions of a new worktree.
 pub(super) fn push_worktree_setup_card(
     thread: &Thread,
     workspace: &Workspace,
     setup_actions: Vec<WorktreeSetupAction>,
+    bootstrap: crate::ports::WorktreeBootstrapOutcome,
+    setup_startup: WorktreeSetupStartup,
     now: i64,
     outcome: &mut Outcome,
 ) -> Result<(), CoreError> {
@@ -642,6 +644,10 @@ pub(super) fn push_worktree_setup_card(
         base_branch: workspace.base_branch.clone(),
         path: workspace.worktree_path.clone(),
         setup_actions,
+        bootstrap_copied: bootstrap.copied,
+        bootstrap_linked: bootstrap.linked,
+        bootstrap_skipped: bootstrap.skipped,
+        setup_startup,
     };
     outcome.events.push((
         "activity",
@@ -825,8 +831,8 @@ pub(super) async fn insert_workspace(
     sqlx::query(
         "INSERT INTO proj_workspaces \
          (workspace_id, project_id, kind, status, branch_name, worktree_path, created_at, \
-          updated_at, base_branch) \
-         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
+          updated_at, base_branch, setup_gate) \
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
     )
     .bind(&workspace.workspace_id)
     .bind(&workspace.project_id)
@@ -837,6 +843,7 @@ pub(super) async fn insert_workspace(
     .bind(workspace.created_at)
     .bind(workspace.updated_at)
     .bind(&workspace.base_branch)
+    .bind(workspace.setup_gate.as_str())
     .execute(&mut **transaction)
     .await?;
     Ok(())

@@ -15,7 +15,7 @@ use std::fs::{File, OpenOptions};
 use std::path::{Component, Path, PathBuf};
 
 use braid_protocol::domain::{
-    PermissionMode, QuickActionCommand, QuickActionTrustStatus, TrustWarning,
+    PermissionMode, QuickActionCommand, QuickActionTrustStatus, TrustWarning, WorktreeSetupStartup,
 };
 use fs2::FileExt;
 use serde::{Deserialize, Serialize};
@@ -26,6 +26,30 @@ use crate::error::CoreError;
 /// Name of the workspace configuration file inside a worktree's `.braid` directory.
 const CONFIG_FILE: &str = "config.toml";
 
+/// Largest number of entries a `[worktree]` path list may declare.
+const MAX_WORKTREE_PATH_ENTRIES: usize = 100;
+
+/// Normalized `[worktree]` bootstrap configuration of one workspace.
+#[derive(Clone, Debug, PartialEq)]
+pub struct WorktreeBootstrapConfig {
+    /// Relative gitignored files/directories copied from the primary checkout.
+    pub copy: Vec<String>,
+    /// Relative gitignored directories symlinked from the primary checkout.
+    pub shared_directories: Vec<String>,
+    /// Whether the first message waits for setup actions before dispatching.
+    pub setup_startup: WorktreeSetupStartup,
+}
+
+impl Default for WorktreeBootstrapConfig {
+    fn default() -> Self {
+        Self {
+            copy: Vec::new(),
+            shared_directories: Vec::new(),
+            setup_startup: WorktreeSetupStartup::Wait,
+        }
+    }
+}
+
 /// Everything the host derives from one workspace's untrusted `config.toml`.
 #[derive(Clone, Debug, PartialEq)]
 pub struct WorkspaceConfig {
@@ -35,6 +59,10 @@ pub struct WorkspaceConfig {
     pub actions: Vec<QuickActionCommand>,
     /// Action identifiers declared under `setup_actions`.
     pub setup_action_ids: Vec<String>,
+    /// Action identifiers declared under `archive_actions`.
+    pub archive_action_ids: Vec<String>,
+    /// Normalized worktree bootstrap configuration.
+    pub worktree: WorktreeBootstrapConfig,
     /// Fail-safe remarks raised while reading the file.
     pub warnings: Vec<TrustWarning>,
     /// Whether the file could not be read or parsed at all.
@@ -50,6 +78,8 @@ impl Default for WorkspaceConfig {
             permission_mode: PermissionMode::Supervised,
             actions: Vec::new(),
             setup_action_ids: Vec::new(),
+            archive_action_ids: Vec::new(),
+            worktree: WorktreeBootstrapConfig::default(),
             warnings: Vec::new(),
             parse_failed: false,
         }
@@ -62,6 +92,36 @@ impl WorkspaceConfig {
         self.setup_action_ids
             .iter()
             .any(|declared| declared == action_id)
+    }
+
+    /// Whether `action_id` was declared as an archive action.
+    pub fn is_archive_action(&self, action_id: &str) -> bool {
+        self.archive_action_ids
+            .iter()
+            .any(|declared| declared == action_id)
+    }
+
+    /// Group every declared command by its `action_id`, preserving first-seen order.
+    pub fn commands_by_action(
+        &self,
+        action_ids: &[String],
+    ) -> Vec<(String, Vec<QuickActionCommand>)> {
+        let mut groups: Vec<(String, Vec<QuickActionCommand>)> = Vec::new();
+        for action_id in action_ids {
+            if groups.iter().any(|(existing, _)| existing == action_id) {
+                continue;
+            }
+            let commands: Vec<QuickActionCommand> = self
+                .actions
+                .iter()
+                .filter(|command| &command.action_id == action_id)
+                .cloned()
+                .collect();
+            if !commands.is_empty() {
+                groups.push((action_id.clone(), commands));
+            }
+        }
+        groups
     }
 }
 
@@ -107,9 +167,158 @@ pub fn parse_workspace_config(path: &Path) -> WorkspaceConfig {
     }
 
     let root = path.parent().and_then(Path::parent).map(Path::to_path_buf);
-    collect_actions(&mut config, root.as_deref(), raw.setup_actions, true, path);
-    collect_actions(&mut config, root.as_deref(), raw.quick_actions, false, path);
+    collect_actions(
+        &mut config,
+        root.as_deref(),
+        raw.setup_actions,
+        ActionDeclaration::Setup,
+        path,
+    );
+    collect_actions(
+        &mut config,
+        root.as_deref(),
+        raw.archive_actions,
+        ActionDeclaration::Archive,
+        path,
+    );
+    collect_actions(
+        &mut config,
+        root.as_deref(),
+        raw.quick_actions,
+        ActionDeclaration::Quick,
+        path,
+    );
+    config.worktree = parse_worktree_config(raw.worktree, &mut config.warnings);
     config
+}
+
+/// Read the hostile `[worktree]` table fail-safe: invalid entries are dropped with a warning.
+fn parse_worktree_config(
+    raw: Option<RawWorktreeConfig>,
+    warnings: &mut Vec<TrustWarning>,
+) -> WorktreeBootstrapConfig {
+    let Some(raw) = raw else {
+        return WorktreeBootstrapConfig::default();
+    };
+    let copy = parse_worktree_path_list(raw.copy, "copy", warnings);
+    let shared_directories =
+        parse_worktree_path_list(raw.shared_directories, "shared_directories", warnings);
+    let setup_startup = match raw.setup_startup {
+        None => WorktreeSetupStartup::Wait,
+        Some(toml::Value::String(value)) => match value.as_str() {
+            "wait" => WorktreeSetupStartup::Wait,
+            "immediate" => WorktreeSetupStartup::Immediate,
+            other => {
+                warnings.push(warning(
+                    "",
+                    format!("worktree setup_startup `{other}` is invalid and fell back to wait"),
+                ));
+                WorktreeSetupStartup::Wait
+            }
+        },
+        Some(_) => {
+            warnings.push(warning(
+                "",
+                "worktree setup_startup must be a string; fell back to wait",
+            ));
+            WorktreeSetupStartup::Wait
+        }
+    };
+    WorktreeBootstrapConfig {
+        copy,
+        shared_directories,
+        setup_startup,
+    }
+}
+
+fn parse_worktree_path_list(
+    raw: Option<toml::Value>,
+    field: &str,
+    warnings: &mut Vec<TrustWarning>,
+) -> Vec<String> {
+    let Some(raw) = raw else {
+        return Vec::new();
+    };
+    let toml::Value::Array(entries) = raw else {
+        warnings.push(warning(
+            "",
+            format!("worktree {field} must be an array of relative paths"),
+        ));
+        return Vec::new();
+    };
+    let mut accepted = Vec::new();
+    for entry in entries {
+        let Some(text) = entry.as_str() else {
+            warnings.push(warning(
+                "",
+                format!("worktree {field} entry was dropped because it is not a string"),
+            ));
+            continue;
+        };
+        match validate_worktree_path(text) {
+            Ok(normalized) => {
+                if accepted.iter().any(|existing| existing == &normalized) {
+                    continue;
+                }
+                if accepted.len() >= MAX_WORKTREE_PATH_ENTRIES {
+                    warnings.push(warning(
+                        "",
+                        format!(
+                            "worktree {field} exceeds the {MAX_WORKTREE_PATH_ENTRIES}-entry cap; entry `{text}` was dropped"
+                        ),
+                    ));
+                    continue;
+                }
+                accepted.push(normalized);
+            }
+            Err(message) => warnings.push(warning(
+                "",
+                format!("worktree {field} entry `{text}` was dropped: {message}"),
+            )),
+        }
+    }
+    accepted
+}
+
+/// Validate and normalize one worktree bootstrap relative path.
+///
+/// The path must be non-empty, relative, free of `..`, NUL and `.git` segments. The returned value
+/// is the `/`-separated normalized form.
+pub fn validate_worktree_path(path: &str) -> Result<String, String> {
+    if path.trim().is_empty() {
+        return Err("path must not be empty".to_owned());
+    }
+    if path.contains('\0') {
+        return Err("path must not contain NUL bytes".to_owned());
+    }
+    let candidate = Path::new(path);
+    if candidate.is_absolute() {
+        return Err("path must be relative".to_owned());
+    }
+    let mut segments = Vec::new();
+    for component in candidate.components() {
+        match component {
+            Component::CurDir => {}
+            Component::Normal(segment) => {
+                let text = segment.to_string_lossy();
+                if text.is_empty() {
+                    return Err("path has an empty segment".to_owned());
+                }
+                if text.eq_ignore_ascii_case(".git") {
+                    return Err("path must not contain a .git segment".to_owned());
+                }
+                segments.push(text.into_owned());
+            }
+            Component::ParentDir => return Err("path must not contain `..`".to_owned()),
+            Component::RootDir | Component::Prefix(_) => {
+                return Err("path must be relative".to_owned());
+            }
+        }
+    }
+    if segments.is_empty() {
+        return Err("path must name an entry inside the workspace".to_owned());
+    }
+    Ok(segments.join("/"))
 }
 
 /// Path of the configuration file inside a workspace root.
@@ -240,6 +449,21 @@ impl TrustStore {
         self.write(&store)
     }
 
+    /// Remove any recorded trust for one action so its next run requires approval again.
+    pub fn untrust(&self, project_root: &Path, action_id: &str) -> Result<(), CoreError> {
+        let root = canonical_root(project_root);
+        let _lock = self.lock_exclusive()?;
+        let mut store = self.read()?;
+        let before = store.entries.len();
+        store
+            .entries
+            .retain(|entry| !(entry.project_root == root && entry.action_id.as_str() == action_id));
+        if store.entries.len() != before {
+            self.write(&store)?;
+        }
+        Ok(())
+    }
+
     fn read(&self) -> Result<TrustFile, CoreError> {
         match std::fs::read_to_string(&self.path) {
             Ok(contents) => Ok(serde_json::from_str(&contents)?),
@@ -290,7 +514,28 @@ struct RawWorkspaceConfig {
     #[serde(default)]
     setup_actions: Option<Vec<RawAction>>,
     #[serde(default)]
+    archive_actions: Option<Vec<RawAction>>,
+    #[serde(default)]
     quick_actions: Option<Vec<RawAction>>,
+    #[serde(default)]
+    worktree: Option<RawWorktreeConfig>,
+}
+
+#[derive(Deserialize)]
+struct RawWorktreeConfig {
+    #[serde(default)]
+    copy: Option<toml::Value>,
+    #[serde(default)]
+    shared_directories: Option<toml::Value>,
+    #[serde(default)]
+    setup_startup: Option<toml::Value>,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ActionDeclaration {
+    Setup,
+    Archive,
+    Quick,
 }
 
 #[derive(Deserialize)]
@@ -345,7 +590,7 @@ fn collect_actions(
     config: &mut WorkspaceConfig,
     root: Option<&Path>,
     declared: Option<Vec<RawAction>>,
-    setup: bool,
+    declaration: ActionDeclaration,
     path: &Path,
 ) {
     for raw in declared.unwrap_or_default() {
@@ -382,8 +627,10 @@ fn collect_actions(
             ));
             continue;
         }
-        if setup {
-            config.setup_action_ids.push(raw.action_id.clone());
+        match declaration {
+            ActionDeclaration::Setup => config.setup_action_ids.push(raw.action_id.clone()),
+            ActionDeclaration::Archive => config.archive_action_ids.push(raw.action_id.clone()),
+            ActionDeclaration::Quick => {}
         }
         config.actions.push(QuickActionCommand {
             action_id: raw.action_id,
@@ -396,7 +643,7 @@ fn collect_actions(
 }
 
 /// Whether `key` is a portable shell identifier an environment variable may use.
-fn is_valid_env_key(key: &str) -> bool {
+pub fn is_valid_env_key(key: &str) -> bool {
     let mut chars = key.chars();
     matches!(chars.next(), Some(first) if first.is_ascii_alphabetic() || first == '_')
         && chars.all(|ch| ch.is_ascii_alphanumeric() || ch == '_')

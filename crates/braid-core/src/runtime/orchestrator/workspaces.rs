@@ -1053,11 +1053,12 @@ impl Actor {
                     return;
                 }
                 let ports = self.ports.clone();
+                let trust = self.trust.clone();
                 let requests = self.requests.clone();
                 let task_command_id = command_id.clone();
                 let task_plan = plan.clone();
                 tokio::spawn(async move {
-                    let result = run_workspace_clean_external(&ports, &task_plan).await;
+                    let result = run_workspace_clean_external(&ports, trust, &task_plan).await;
                     let _ = requests
                         .send(RuntimeRequest::WorkspaceCleanReady {
                             command_id: task_command_id,
@@ -1108,9 +1109,16 @@ impl Actor {
                 "a workspace with active or queued turns cannot be cleaned",
             )));
         }
+        let project_root: String =
+            sqlx::query_scalar("SELECT root_path FROM proj_projects WHERE project_id = ?")
+                .bind(project_id)
+                .fetch_optional(&mut **transaction)
+                .await?
+                .unwrap_or_default();
         Ok(Preflight::External(WorkspaceCleanPlan {
             project_id: project_id.to_owned(),
             workspace,
+            project_root,
             force,
             now,
         }))
@@ -1968,6 +1976,7 @@ pub(super) struct WorkspaceMergePlan {
 pub(super) struct WorkspaceCleanPlan {
     pub(super) project_id: String,
     pub(super) workspace: Workspace,
+    pub(super) project_root: String,
     pub(super) force: bool,
     pub(super) now: i64,
 }
@@ -2043,6 +2052,7 @@ async fn run_workspace_finish_external(
 
 async fn run_workspace_clean_external(
     ports: &RuntimePorts,
+    trust: crate::trust::TrustStore,
     plan: &WorkspaceCleanPlan,
 ) -> Result<(), PortError> {
     if ports
@@ -2054,6 +2064,110 @@ async fn run_workspace_clean_external(
             "a workspace with a running terminal session cannot be cleaned",
         ));
     }
+    let worktree_root = PathBuf::from(&plan.workspace.worktree_path);
+    let primary_root = PathBuf::from(&plan.project_root);
+    if !worktree_root.is_dir() {
+        return ports
+            .git
+            .remove_worktree(
+                &plan.project_id,
+                Path::new(&plan.workspace.worktree_path),
+                plan.force,
+            )
+            .await;
+    }
+    let worktree_config = crate::trust::workspace_config_path(&worktree_root);
+    let primary_config = crate::trust::workspace_config_path(&primary_root);
+    let config = tokio::task::spawn_blocking(move || {
+        let path = if worktree_config.is_file() {
+            worktree_config
+        } else {
+            primary_config
+        };
+        crate::trust::parse_workspace_config(&path)
+    })
+    .await
+    .map_err(|error| {
+        PortError::new(
+            ErrorCode::Internal,
+            format!("reading the workspace config failed: {error}"),
+        )
+    })?;
+    if config.parse_failed {
+        let message = config
+            .warnings
+            .first()
+            .map(|warning| warning.message.clone())
+            .unwrap_or_else(|| "workspace config is not valid".to_owned());
+        return Err(PortError::new(ErrorCode::ValidationFailed, message));
+    }
+    if config.archive_action_ids.is_empty() {
+        return ports
+            .git
+            .remove_worktree(
+                &plan.project_id,
+                Path::new(&plan.workspace.worktree_path),
+                plan.force,
+            )
+            .await;
+    }
+    for warning in &config.warnings {
+        if config
+            .archive_action_ids
+            .iter()
+            .any(|action_id| action_id == &warning.action_id)
+        {
+            return Err(PortError::new(
+                ErrorCode::ValidationFailed,
+                format!(
+                    "archive action `{}` is not usable: {}",
+                    warning.action_id, warning.message
+                ),
+            ));
+        }
+    }
+    for (action_id, commands) in config.commands_by_action(&config.archive_action_ids) {
+        let digest = crate::trust::canonical_sha256(&action_id, &commands);
+        let trusted = matches!(
+            trust.status(Path::new(&plan.project_root), &action_id, &digest),
+            Ok(QuickActionTrustStatus::Trusted)
+        );
+        if !trusted {
+            return Err(PortError::new(
+                ErrorCode::ValidationFailed,
+                format!(
+                    "archive action `{action_id}` is not trusted for this project; approve it \
+                     before cleaning the workspace"
+                ),
+            ));
+        }
+        ports
+            .quick_action
+            .spawn_action(QuickActionSpawnRequest {
+                workspace_id: plan.workspace.workspace_id.clone(),
+                worktree_path: worktree_root.clone(),
+                action_id: action_id.clone(),
+                commands,
+            })
+            .await?;
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(60);
+        loop {
+            match ports
+                .quick_action
+                .has_running_pty(&plan.workspace.workspace_id)
+                .await?
+            {
+                false => break,
+                true if tokio::time::Instant::now() >= deadline => {
+                    return Err(PortError::new(
+                        ErrorCode::InvalidState,
+                        format!("archive action `{action_id}` did not finish before clean"),
+                    ));
+                }
+                true => tokio::time::sleep(Duration::from_millis(50)).await,
+            }
+        }
+    }
     ports
         .git
         .remove_worktree(
@@ -2062,6 +2176,450 @@ async fn run_workspace_clean_external(
             plan.force,
         )
         .await
+}
+
+/// Validated inputs of a worktree setup retry.
+#[derive(Clone)]
+pub(super) struct WorkspaceSetupRetryPlan {
+    pub(super) project_id: String,
+    pub(super) workspace: Workspace,
+    pub(super) thread: Thread,
+    pub(super) project_root: String,
+    pub(super) now: i64,
+}
+
+impl Actor {
+    /// Skip a waiting setup gate, releasing the queued first turns of its workspace.
+    pub(super) async fn plan_workspace_setup_skip(
+        &self,
+        transaction: &mut Transaction<'_, Sqlite>,
+        project_id: &str,
+        workspace_id: &str,
+        now: i64,
+    ) -> Result<Outcome, CoreError> {
+        let Some(workspace) = load_workspace(transaction, workspace_id).await? else {
+            return Ok(Outcome::rejected_with(
+                workspace_id,
+                ErrorCode::NotFound,
+                format!("workspace `{workspace_id}` does not exist"),
+            ));
+        };
+        if workspace.project_id != project_id {
+            return Ok(Outcome::rejected_with(
+                workspace_id,
+                ErrorCode::ValidationFailed,
+                "workspace does not belong to the requested project",
+            ));
+        }
+        if workspace.status != WorkspaceStatus::Active {
+            return Ok(Outcome::rejected_with(
+                workspace_id,
+                ErrorCode::InvalidState,
+                "only an active workspace has a setup gate to skip",
+            ));
+        }
+        let mut updated = workspace.clone();
+        updated.setup_gate = WorkspaceSetupGate::Skipped;
+        updated.updated_at = now;
+        sqlx::query(
+            "UPDATE proj_workspaces SET setup_gate = 'skipped', updated_at = ? \
+             WHERE workspace_id = ?",
+        )
+        .bind(now)
+        .bind(workspace_id)
+        .execute(&mut **transaction)
+        .await?;
+        let released = release_setup_held_threads(transaction, workspace_id, now).await?;
+        let mut outcome = Outcome::accepted(workspace_id);
+        outcome.notices.push(WorkspaceNotice {
+            workspace_id: workspace_id.to_owned(),
+            event: ServerEvent::WorkspaceUpdated { workspace: updated },
+        });
+        for thread_id in &released {
+            outcome.actions.push(Action::DrainThread {
+                thread_id: thread_id.clone(),
+            });
+        }
+        outcome.data = json!({
+            "workspace_id": workspace_id,
+            "setup_gate": "skipped",
+            "released_thread_ids": released,
+        });
+        Ok(outcome)
+    }
+
+    /// Release a waiting setup gate once its setup terminal exits, publishing the update.
+    pub(super) async fn settle_workspace_setup_gate(
+        &self,
+        workspace_id: &str,
+    ) -> Result<bool, CoreError> {
+        self.release_workspace_setup_gate(workspace_id, WorkspaceSetupGate::None, false)
+            .await
+    }
+
+    /// Release every waiting setup gate left by a previous host process to avoid a deadlock.
+    pub(super) async fn recover_workspace_setup_gates(&self) -> Result<usize, CoreError> {
+        let workspace_ids: Vec<String> = sqlx::query_scalar(
+            "SELECT workspace_id FROM proj_workspaces WHERE setup_gate = 'waiting'",
+        )
+        .fetch_all(self.storage.read_pool())
+        .await?;
+        let mut released = 0;
+        for workspace_id in workspace_ids {
+            if self
+                .release_workspace_setup_gate(&workspace_id, WorkspaceSetupGate::None, true)
+                .await?
+            {
+                released += 1;
+            }
+        }
+        Ok(released)
+    }
+
+    async fn release_workspace_setup_gate(
+        &self,
+        workspace_id: &str,
+        target: WorkspaceSetupGate,
+        ignore_pending_approvals: bool,
+    ) -> Result<bool, CoreError> {
+        let now = crate::now_ms();
+        let mut transaction = self.storage.begin_write().await?;
+        let Some(workspace) = load_workspace(&mut transaction, workspace_id).await? else {
+            transaction.rollback().await?;
+            return Ok(false);
+        };
+        if workspace.setup_gate != WorkspaceSetupGate::Waiting {
+            transaction.rollback().await?;
+            return Ok(false);
+        }
+        if !ignore_pending_approvals {
+            let pending: i64 = sqlx::query_scalar(
+                "SELECT COUNT(*) FROM proj_action_approvals \
+                 WHERE workspace_id = ? AND status = 'pending'",
+            )
+            .bind(workspace_id)
+            .fetch_one(&mut *transaction)
+            .await?;
+            if pending > 0 {
+                transaction.rollback().await?;
+                return Ok(false);
+            }
+        }
+        sqlx::query(
+            "UPDATE proj_workspaces SET setup_gate = ?, updated_at = ? WHERE workspace_id = ?",
+        )
+        .bind(target.as_str())
+        .bind(now)
+        .bind(workspace_id)
+        .execute(&mut *transaction)
+        .await?;
+        let released = release_setup_held_threads(&mut transaction, workspace_id, now).await?;
+        let mut updated = workspace;
+        updated.setup_gate = target;
+        updated.updated_at = now;
+        transaction.commit().await.map_err(CoreError::Storage)?;
+        self.publish_notices(vec![WorkspaceNotice {
+            workspace_id: workspace_id.to_owned(),
+            event: ServerEvent::WorkspaceUpdated { workspace: updated },
+        }])
+        .await;
+        for thread_id in released {
+            if let Err(error) = self.drain_idle_thread_queue(&thread_id).await {
+                tracing::warn!(
+                    %thread_id,
+                    %error,
+                    "draining a setup-held thread failed"
+                );
+            }
+        }
+        Ok(true)
+    }
+
+    /// Start a setup retry whose config, trust and terminal work run off the actor loop.
+    pub(super) async fn handle_workspace_setup_retry_command(
+        &self,
+        command_id: String,
+        project_id: String,
+        workspace_id: String,
+        reply: oneshot::Sender<Result<CommandResponse, CoreError>>,
+    ) {
+        let now = crate::now_ms();
+        match self.receipt_response(&command_id).await {
+            Ok(Some(response)) => {
+                let _ = reply.send(Ok(response));
+                return;
+            }
+            Ok(None) => {}
+            Err(error) => {
+                let _ = reply.send(Err(error));
+                return;
+            }
+        }
+        if self.command_in_flight(&command_id) {
+            let _ = reply.send(Ok(CommandResponse {
+                command_id,
+                status: CommandStatus::Rejected,
+                data: Value::Null,
+                error: Some(ErrorBody {
+                    code: ErrorCode::InvalidState,
+                    message: "the command is still being applied".to_owned(),
+                    detail: None,
+                }),
+            }));
+            return;
+        }
+        let mut transaction = match self.storage.begin_write().await {
+            Ok(transaction) => transaction,
+            Err(error) => {
+                let _ = reply.send(Err(error));
+                return;
+            }
+        };
+        let preflight = match self
+            .preflight_workspace_setup_retry(&mut transaction, &project_id, &workspace_id, now)
+            .await
+        {
+            Ok(preflight) => preflight,
+            Err(error) => {
+                let _ = reply.send(Err(error));
+                return;
+            }
+        };
+        match preflight {
+            Preflight::Complete(outcome) => {
+                let response = self
+                    .commit_command_outcome(&command_id, transaction, *outcome, now)
+                    .await;
+                let _ = reply.send(response);
+            }
+            Preflight::External(plan) => {
+                if let Err(error) = transaction.rollback().await {
+                    let _ = reply.send(Err(CoreError::Storage(error)));
+                    return;
+                }
+                let keys = vec![Self::project_operation_key(&plan.project_id)];
+                if !self.reserve_operation(&command_id, &keys) {
+                    let response = self
+                        .reject_command(
+                            &command_id,
+                            &workspace_id,
+                            ErrorCode::InvalidState,
+                            "a workspace operation is already running for this project".to_owned(),
+                            now,
+                        )
+                        .await;
+                    let _ = reply.send(response);
+                    return;
+                }
+                let ports = self.ports.clone();
+                let trust = self.trust.clone();
+                let requests = self.requests.clone();
+                let task_command_id = command_id.clone();
+                let task_plan = plan.clone();
+                tokio::spawn(async move {
+                    let result = threads::prepare_setup_actions(
+                        ports,
+                        trust,
+                        task_plan.thread.clone(),
+                        task_plan.workspace.clone(),
+                        task_plan.project_root.clone(),
+                        task_plan.now,
+                    )
+                    .await;
+                    let _ = requests
+                        .send(RuntimeRequest::WorkspaceSetupRetryReady {
+                            command_id: task_command_id,
+                            plan: task_plan,
+                            result,
+                            reply,
+                        })
+                        .await;
+                });
+            }
+        }
+    }
+
+    async fn preflight_workspace_setup_retry(
+        &self,
+        transaction: &mut Transaction<'_, Sqlite>,
+        project_id: &str,
+        workspace_id: &str,
+        now: i64,
+    ) -> Result<Preflight<WorkspaceSetupRetryPlan>, CoreError> {
+        let Some(workspace) = load_workspace(transaction, workspace_id).await? else {
+            return Ok(Preflight::complete(Outcome::rejected_with(
+                workspace_id,
+                ErrorCode::NotFound,
+                format!("workspace `{workspace_id}` does not exist"),
+            )));
+        };
+        if workspace.project_id != project_id {
+            return Ok(Preflight::complete(Outcome::rejected_with(
+                workspace_id,
+                ErrorCode::ValidationFailed,
+                "workspace does not belong to the requested project",
+            )));
+        }
+        if workspace.kind != WorkspaceKind::Worktree || workspace.status != WorkspaceStatus::Active
+        {
+            return Ok(Preflight::complete(Outcome::rejected_with(
+                workspace_id,
+                ErrorCode::InvalidState,
+                "only an active isolated worktree can retry setup",
+            )));
+        }
+        let thread_id: Option<String> = sqlx::query_scalar(
+            "SELECT thread_id FROM proj_threads WHERE workspace_id = ? AND archived_at IS NULL \
+             ORDER BY updated_at DESC, thread_id LIMIT 1",
+        )
+        .bind(workspace_id)
+        .fetch_optional(&mut **transaction)
+        .await?;
+        let Some(thread_id) = thread_id else {
+            return Ok(Preflight::complete(Outcome::rejected_with(
+                workspace_id,
+                ErrorCode::InvalidState,
+                "workspace has no thread to attach a setup retry to",
+            )));
+        };
+        let Some(thread) = load_thread(transaction, &thread_id).await? else {
+            return Ok(Preflight::complete(Outcome::rejected_with(
+                workspace_id,
+                ErrorCode::NotFound,
+                format!("thread `{thread_id}` does not exist"),
+            )));
+        };
+        let project_root: String =
+            sqlx::query_scalar("SELECT root_path FROM proj_projects WHERE project_id = ?")
+                .bind(project_id)
+                .fetch_optional(&mut **transaction)
+                .await?
+                .unwrap_or_default();
+        Ok(Preflight::External(WorkspaceSetupRetryPlan {
+            project_id: project_id.to_owned(),
+            workspace,
+            thread,
+            project_root,
+            now,
+        }))
+    }
+
+    /// Commit a setup retry after its setup actions ran off the actor loop.
+    pub(super) async fn finish_workspace_setup_retry(
+        &self,
+        command_id: String,
+        plan: WorkspaceSetupRetryPlan,
+        result: Result<threads::PreparedSetupActions, CoreError>,
+    ) -> Result<CommandResponse, CoreError> {
+        let prepared = result?;
+        let now = crate::now_ms();
+        let mut transaction = self.storage.begin_write().await?;
+        let Some(mut workspace) =
+            load_workspace(&mut transaction, &plan.workspace.workspace_id).await?
+        else {
+            transaction.rollback().await?;
+            return self
+                .reject_command(
+                    &command_id,
+                    &plan.workspace.workspace_id,
+                    ErrorCode::NotFound,
+                    "workspace no longer exists".to_owned(),
+                    now,
+                )
+                .await;
+        };
+        if workspace.status != WorkspaceStatus::Active {
+            transaction.rollback().await?;
+            return self
+                .reject_command(
+                    &command_id,
+                    &plan.workspace.workspace_id,
+                    ErrorCode::InvalidState,
+                    "workspace is no longer active".to_owned(),
+                    now,
+                )
+                .await;
+        }
+        let Some(thread) = load_thread(&mut transaction, &plan.thread.thread_id).await? else {
+            transaction.rollback().await?;
+            return self
+                .reject_command(
+                    &command_id,
+                    &plan.workspace.workspace_id,
+                    ErrorCode::NotFound,
+                    "thread no longer exists".to_owned(),
+                    now,
+                )
+                .await;
+        };
+        workspace.setup_gate = if prepared.gate_wait {
+            WorkspaceSetupGate::Waiting
+        } else {
+            WorkspaceSetupGate::None
+        };
+        workspace.updated_at = now;
+        sqlx::query(
+            "UPDATE proj_workspaces SET setup_gate = ?, updated_at = ? WHERE workspace_id = ?",
+        )
+        .bind(workspace.setup_gate.as_str())
+        .bind(now)
+        .bind(&plan.workspace.workspace_id)
+        .execute(&mut *transaction)
+        .await?;
+        let mut outcome = Outcome::accepted(&plan.workspace.workspace_id);
+        outcome.notices.push(WorkspaceNotice {
+            workspace_id: plan.workspace.workspace_id.clone(),
+            event: ServerEvent::WorkspaceUpdated {
+                workspace: workspace.clone(),
+            },
+        });
+        threads::apply_prepared_setup_actions(
+            &mut transaction,
+            &thread,
+            &workspace,
+            prepared,
+            &mut outcome,
+            now,
+        )
+        .await?;
+        if workspace.setup_gate != WorkspaceSetupGate::Waiting {
+            for thread_id in
+                release_setup_held_threads(&mut transaction, &plan.workspace.workspace_id, now)
+                    .await?
+            {
+                outcome.actions.push(Action::DrainThread { thread_id });
+            }
+        }
+        outcome.data = serde_json::to_value(&workspace)?;
+        self.commit_command_outcome(&command_id, transaction, outcome, now)
+            .await
+    }
+}
+
+/// Clear the setup-induced queue hold of every thread attached to `workspace_id`.
+async fn release_setup_held_threads(
+    transaction: &mut Transaction<'_, Sqlite>,
+    workspace_id: &str,
+    now: i64,
+) -> Result<Vec<String>, CoreError> {
+    let held: Vec<String> = sqlx::query_scalar(
+        "SELECT thread_id FROM proj_threads \
+         WHERE workspace_id = ? AND archived_at IS NULL AND queue_held = 1",
+    )
+    .bind(workspace_id)
+    .fetch_all(&mut **transaction)
+    .await?;
+    if !held.is_empty() {
+        sqlx::query(
+            "UPDATE proj_threads SET queue_held = 0, updated_at = ? \
+             WHERE workspace_id = ? AND archived_at IS NULL AND queue_held = 1",
+        )
+        .bind(now)
+        .bind(workspace_id)
+        .execute(&mut **transaction)
+        .await?;
+    }
+    Ok(held)
 }
 
 /// Validated inputs of one checkpoint restore.

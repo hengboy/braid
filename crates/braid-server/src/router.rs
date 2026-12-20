@@ -34,6 +34,7 @@ use tower_http::trace::TraceLayer;
 use crate::api_attachments;
 use crate::api_auth;
 use crate::api_blobs;
+use crate::api_cli_control;
 use crate::api_diagnostics;
 use crate::api_extensions;
 use crate::api_files;
@@ -43,8 +44,11 @@ use crate::api_git;
 use crate::api_health;
 use crate::api_hosts;
 use crate::api_projects;
+use crate::api_review_notes;
 use crate::api_threads;
 use crate::api_usage;
+use crate::api_worktree_config;
+use crate::api_worktree_resources;
 use crate::config::memory_credential_present;
 use crate::state::ServerState;
 use crate::ws_pty;
@@ -287,6 +291,33 @@ pub fn build_router(state: Arc<ServerState>) -> Router {
         .route(
             "/projects/{project_id}/quick-actions",
             get(api_git::quick_actions),
+        )
+        .route(
+            "/cli-control",
+            get(api_cli_control::get_cli_control).patch(api_cli_control::update_cli_control),
+        )
+        .route(
+            "/braid-skill",
+            get(api_cli_control::get_braid_skill).post(api_cli_control::install_braid_skill),
+        )
+        .route(
+            "/worktree-resources",
+            get(api_worktree_resources::list_worktree_resources),
+        )
+        .route(
+            "/worktree-cleanup-rules",
+            get(api_worktree_resources::get_worktree_cleanup_rules)
+                .patch(api_worktree_resources::update_worktree_cleanup_rules),
+        )
+        .route(
+            "/workspaces/{workspace_id}/review-notes",
+            get(api_review_notes::list_review_notes),
+        )
+        .route(
+            "/projects/{project_id}/worktree-config",
+            get(api_worktree_config::get_worktree_config)
+                .put(api_worktree_config::update_worktree_config)
+                .patch(api_worktree_config::update_worktree_config),
         )
         .route(
             "/projects/{project_id}/pull-requests",

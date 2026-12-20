@@ -9,14 +9,15 @@ use braid_protocol::domain::{
     ActionApproval, ActionApprovalOutcome, ActionApprovalStatus, Activity, Approval,
     ApprovalDecision, ApprovalKind, ApprovalRequest, ApprovalStatus, BackgroundTaskKind,
     BackgroundTaskSource, BackgroundTaskStatus, BackgroundTaskSummary, CheckpointKind,
-    InteractionMode, MergeConflict, PermissionMode, Project, QuickActionCommand, ServerEvent,
-    SubagentCapabilities, SubagentItem, SubagentItemKind, SubagentRun, SubagentStatus,
-    SubagentSummary, Thread, ThreadStatus, ToolCallProgress, Turn, TurnItem, TurnStatus, TurnUsage,
-    UserMessage, Workspace, WorkspaceKind, WorkspaceStatus,
+    InteractionMode, MergeConflict, PermissionMode, Project, QuickActionCommand, ReviewNote,
+    ReviewNoteSide, ReviewNoteStatus, ServerEvent, SubagentCapabilities, SubagentItem,
+    SubagentItemKind, SubagentRun, SubagentStatus, SubagentSummary, Thread, ThreadStatus,
+    ToolCallProgress, Turn, TurnItem, TurnStatus, TurnUsage, UserMessage, Workspace, WorkspaceKind,
+    WorkspaceStatus,
 };
 use braid_protocol::http::{
     AttachmentInfo, ThreadMatchKind, ThreadSearchResponse, ThreadSearchResult, UsageBucket,
-    UsageCost, UsageGroup, UsageSummary,
+    UsageCost, UsageGroup, UsageSummary, WorktreeCleanupRules,
 };
 use braid_protocol::rpc::EventEnvelope;
 use sqlx::query::Query;
@@ -39,7 +40,7 @@ pub(crate) const PROJECT_COLUMNS: &str =
 /// Selected columns of a persisted workspace, in the order [`workspace_from_row`] reads them.
 pub(crate) const WORKSPACE_COLUMNS: &str = "workspace_id, project_id, kind, status, branch_name, \
      worktree_path, created_at, updated_at, base_branch, merge_conflict_target_branch, \
-     merge_conflict_at";
+     merge_conflict_at, setup_gate";
 
 /// Selected columns of a persisted thread, in the order [`thread_from_row`] reads them.
 ///
@@ -93,6 +94,10 @@ pub(crate) const ATTACHMENT_COLUMNS: &str =
 pub(crate) const ACTION_APPROVAL_COLUMNS: &str = "approval_id, project_id, workspace_id, \
      thread_id, action_id, canonical_commands_json, command_sha256, status, outcome, created_at, \
      resolved_at";
+
+/// Selected columns of a persisted review note, in the order [`review_note_from_row`] reads them.
+pub(crate) const REVIEW_NOTE_COLUMNS: &str = "note_id, project_id, workspace_id, path, side, \
+     start_line, end_line, snippet, body, status, created_at, updated_at";
 
 /// Selected columns of a cached forge analysis, in the order [`forge_analysis_from_row`] reads
 /// them.
@@ -548,6 +553,7 @@ impl Storage {
             updated_at: timestamp,
             base_branch: None,
             merge_conflict: None,
+            setup_gate: braid_protocol::domain::WorkspaceSetupGate::None,
         };
 
         let mut transaction = self.begin_write().await?;
@@ -750,6 +756,68 @@ impl Storage {
             .fetch_all_read(sqlx::query(AssertSqlSafe(sql)).bind(project_id))
             .await?;
         rows.iter().map(workspace_from_row).collect()
+    }
+
+    /// List every thread of one project including archived rows, used by the resource manager.
+    pub async fn list_threads_for_resources(
+        &self,
+        project_id: &str,
+    ) -> Result<Vec<Thread>, CoreError> {
+        let sql = format!(
+            "SELECT {THREAD_COLUMNS} FROM proj_threads WHERE project_id = ? \
+             ORDER BY updated_at DESC, thread_id"
+        );
+        let rows = self
+            .fetch_all_read(sqlx::query(AssertSqlSafe(sql)).bind(project_id))
+            .await?;
+        rows.iter().map(thread_from_row).collect()
+    }
+
+    /// Read the host-wide worktree cleanup rules; a missing row means disabled with seven days.
+    pub async fn get_worktree_cleanup_rules(&self) -> Result<WorktreeCleanupRules, CoreError> {
+        let row = sqlx::query(
+            "SELECT enabled, idle_days, updated_at FROM host_worktree_cleanup_rules WHERE id = 1",
+        )
+        .fetch_optional(self.read_pool())
+        .await?;
+        match row {
+            Some(row) => Ok(WorktreeCleanupRules {
+                enabled: row.try_get::<i64, _>("enabled")? != 0,
+                idle_days: row.try_get::<i64, _>("idle_days")?.max(1) as u32,
+                updated_at: row.try_get("updated_at")?,
+            }),
+            None => Ok(WorktreeCleanupRules {
+                enabled: false,
+                idle_days: 7,
+                updated_at: 0,
+            }),
+        }
+    }
+
+    /// Persist the host-wide worktree cleanup rules and return the stored row.
+    pub async fn set_worktree_cleanup_rules(
+        &self,
+        enabled: bool,
+        idle_days: u32,
+        now: i64,
+    ) -> Result<WorktreeCleanupRules, CoreError> {
+        let idle = i64::from(idle_days.clamp(1, 3650));
+        sqlx::query(
+            "INSERT INTO host_worktree_cleanup_rules (id, enabled, idle_days, updated_at) \
+             VALUES (1, ?, ?, ?) \
+             ON CONFLICT(id) DO UPDATE SET enabled = excluded.enabled, \
+             idle_days = excluded.idle_days, updated_at = excluded.updated_at",
+        )
+        .bind(if enabled { 1_i64 } else { 0_i64 })
+        .bind(idle)
+        .bind(now)
+        .execute(self.write_pool())
+        .await?;
+        Ok(WorktreeCleanupRules {
+            enabled,
+            idle_days: idle as u32,
+            updated_at: now,
+        })
     }
 
     /// Every isolated checkout the host still owns, ordered by creation.
@@ -1759,6 +1827,21 @@ impl Storage {
     }
 
     /// Look up one workspace by identifier.
+    /// List every persisted review note of one workspace, oldest first.
+    pub async fn list_review_notes(
+        &self,
+        workspace_id: &str,
+    ) -> Result<Vec<ReviewNote>, CoreError> {
+        let sql = format!(
+            "SELECT {REVIEW_NOTE_COLUMNS} FROM proj_review_notes WHERE workspace_id = ? \
+             ORDER BY created_at, note_id"
+        );
+        let rows = self
+            .fetch_all_read(sqlx::query(AssertSqlSafe(sql)).bind(workspace_id))
+            .await?;
+        rows.iter().map(review_note_from_row).collect()
+    }
+
     pub async fn get_workspace(&self, workspace_id: &str) -> Result<Option<Workspace>, CoreError> {
         let sql = format!("SELECT {WORKSPACE_COLUMNS} FROM proj_workspaces WHERE workspace_id = ?");
         let rows = self
@@ -3607,6 +3690,31 @@ async fn no_project_in_tx(
 }
 
 /// Decode a workspace projection row selected with [`WORKSPACE_COLUMNS`].
+pub(crate) fn review_note_from_row(row: &SqliteRow) -> Result<ReviewNote, CoreError> {
+    let side: String = row.try_get("side")?;
+    let status: String = row.try_get("status")?;
+    Ok(ReviewNote {
+        note_id: row.try_get("note_id")?,
+        project_id: row.try_get("project_id")?,
+        workspace_id: row.try_get("workspace_id")?,
+        path: row.try_get("path")?,
+        side: match side.as_str() {
+            "old" => ReviewNoteSide::Old,
+            _ => ReviewNoteSide::New,
+        },
+        start_line: row.try_get("start_line")?,
+        end_line: row.try_get("end_line")?,
+        snippet: row.try_get("snippet")?,
+        body: row.try_get("body")?,
+        status: match status.as_str() {
+            "resolved" => ReviewNoteStatus::Resolved,
+            _ => ReviewNoteStatus::Open,
+        },
+        created_at: row.try_get("created_at")?,
+        updated_at: row.try_get("updated_at")?,
+    })
+}
+
 pub(crate) fn workspace_from_row(row: &SqliteRow) -> Result<Workspace, CoreError> {
     Ok(Workspace {
         workspace_id: row.try_get("workspace_id")?,
@@ -3627,6 +3735,7 @@ pub(crate) fn workspace_from_row(row: &SqliteRow) -> Result<Workspace, CoreError
             }
             _ => None,
         },
+        setup_gate: decode_wire_enum(row.try_get::<String, _>("setup_gate")?.as_str())?,
     })
 }
 

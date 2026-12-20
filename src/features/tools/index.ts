@@ -15,3 +15,10 @@ export {
   useToolWorkflowState,
 } from "./toolWorkflow";
 export { UsagePanel } from "./UsagePanel";
+export {
+  type WorktreeCleanupRules,
+  type WorktreeResource,
+  type WorktreeResourcesHttp,
+  WorktreeResourcesPanel,
+  type WorktreeResourcesPanelProps,
+} from "./WorktreeResourcesPanel";

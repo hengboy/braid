@@ -5,10 +5,13 @@
 //! binds a listener that prints one operator banner. The remaining commands mint pairing codes and
 //! administer paired devices against that same data directory.
 
+mod client;
+mod commands;
 mod embedded_web;
 mod hooks;
 mod logging;
 mod secret_file;
+mod skills;
 mod tools;
 
 use std::net::SocketAddr;
@@ -70,6 +73,36 @@ enum Command {
         #[command(subcommand)]
         action: hooks::HooksAction,
     },
+    /// Inspect registered projects on a running host.
+    Project {
+        #[command(subcommand)]
+        action: commands::ProjectAction,
+    },
+    /// Create, inspect, message or wait for running-host threads.
+    Thread {
+        #[command(subcommand)]
+        action: commands::ThreadAction,
+    },
+    /// List or remove running-host worktrees.
+    Worktree {
+        #[command(subcommand)]
+        action: commands::WorktreeAction,
+    },
+    /// Read a running thread's workspace diff.
+    Diff {
+        #[command(subcommand)]
+        action: commands::DiffAction,
+    },
+    /// List checkpoints of a running thread.
+    Checkpoint {
+        #[command(subcommand)]
+        action: commands::CheckpointAction,
+    },
+    /// Inspect or install the Braid agent skill.
+    Skills {
+        #[command(subcommand)]
+        action: skills::SkillsAction,
+    },
 }
 
 /// Options of `braid serve`.
@@ -108,15 +141,51 @@ async fn main() -> Result<()> {
     // database, secret and pairing state the host itself uses.
     let data_dir = default_data_dir();
     let log_handle = logging::init_logging(&data_dir);
-    let result = match command {
-        Command::Serve(args) => run_serve(args, data_dir).await,
-        Command::Pair => run_pair(&data_dir).await,
-        Command::Auth { action } => run_auth(action, &data_dir).await,
-        Command::Tools { action } => tools::run_tools(action, &data_dir).await,
-        Command::Hooks { action } => hooks::run_hooks(action, &data_dir).await,
+    let code = match command {
+        Command::Serve(args) => {
+            run_serve(args, data_dir).await?;
+            0
+        }
+        Command::Pair => {
+            run_pair(&data_dir).await?;
+            0
+        }
+        Command::Auth { action } => {
+            run_auth(action, &data_dir).await?;
+            0
+        }
+        Command::Tools { action } => {
+            tools::run_tools(action, &data_dir).await?;
+            0
+        }
+        Command::Hooks { action } => {
+            hooks::run_hooks(action, &data_dir).await?;
+            0
+        }
+        Command::Project { action } => {
+            commands::run(commands::ClientAction::Project { action }, &data_dir).await
+        }
+        Command::Thread { action } => {
+            commands::run(commands::ClientAction::Thread { action }, &data_dir).await
+        }
+        Command::Worktree { action } => {
+            commands::run(commands::ClientAction::Worktree { action }, &data_dir).await
+        }
+        Command::Diff { action } => {
+            commands::run(commands::ClientAction::Diff { action }, &data_dir).await
+        }
+        Command::Checkpoint { action } => {
+            commands::run(commands::ClientAction::Checkpoint { action }, &data_dir).await
+        }
+        Command::Skills { action } => {
+            commands::run(commands::ClientAction::Skills { action }, &data_dir).await
+        }
     };
     log_handle.flush();
-    result
+    if code != 0 {
+        std::process::exit(code);
+    }
+    Ok(())
 }
 
 /// Serve the local host until the process is asked to stop.
@@ -147,17 +216,15 @@ async fn run_serve(args: ServeArgs, data_dir: PathBuf) -> Result<()> {
     // current run and is never written into the data directory. The file remains a read fallback
     // for an operator-supplied secret.
     let memory_token = match secret_file::environment_token() {
-        Some(token) => Some(token),
+        Some(token) => token,
         None => secrets
             .get(secret_file::AUTH_TOKEN_KEY)
             .await
             .ok()
-            .flatten(),
+            .flatten()
+            .unwrap_or_else(TokenService::generate_token),
     };
-    let tokens = match &memory_token {
-        Some(token) => TokenService::with_memory_token(storage.clone(), token),
-        None => TokenService::new(storage.clone()),
-    };
+    let tokens = TokenService::with_memory_token(storage.clone(), &memory_token);
 
     // The decision runs after the database is open so a host paired in an earlier run can bind
     // remotely again without repeating `--pair`.
@@ -195,8 +262,12 @@ async fn run_serve(args: ServeArgs, data_dir: PathBuf) -> Result<()> {
     let watcher = assembly::workspace_watcher(&config);
     let ports = assembly::runtime_ports(&config, Arc::clone(&pty), Arc::clone(&watcher));
 
-    let runtime_config =
+    let cli_env = Arc::new(std::sync::RwLock::new(
+        None::<braid_core::runtime::HostCliEnv>,
+    ));
+    let mut runtime_config =
         assembly::runtime_config(&config, limits, &data_dir, identity.host_id.clone(), hooks);
+    runtime_config.cli_env = Some(Arc::clone(&cli_env));
     let runtime = Runtime::spawn_with_ports(
         storage.clone(),
         Arc::clone(&providers.providers),
@@ -267,9 +338,22 @@ async fn run_serve(args: ServeArgs, data_dir: PathBuf) -> Result<()> {
         state.identity.host_id.clone(),
         providers.catalog_updates,
     );
+    let cleanup_scheduler = braid_server::spawn_worktree_cleanup_scheduler(Arc::clone(&state));
 
     let server = serve_host(state).await.context("bind the host listener")?;
-    println!("braid listening on http://{}", server.addr());
+    let bound = server.addr();
+    let env_addr = if bound.ip().is_unspecified() {
+        format!("127.0.0.1:{}", bound.port())
+    } else {
+        bound.to_string()
+    };
+    if let Ok(mut slot) = cli_env.write() {
+        *slot = Some(braid_core::runtime::HostCliEnv {
+            host_url: format!("http://{env_addr}"),
+            token: memory_token.clone(),
+        });
+    }
+    println!("braid listening on http://{bound}");
 
     if args.pair {
         let code = pairing
@@ -281,6 +365,7 @@ async fn run_serve(args: ServeArgs, data_dir: PathBuf) -> Result<()> {
     wait_for_shutdown().await;
     bridge.abort();
     catalog_forwarder.abort();
+    cleanup_scheduler.abort();
     server.shutdown().await;
     pty.shutdown().await;
     runtime.shutdown().await;

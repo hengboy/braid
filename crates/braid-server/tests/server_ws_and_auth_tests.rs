@@ -3843,6 +3843,59 @@ async fn provider_update_check_does_not_block_the_runtime_command_path() {
     handle.shutdown().await;
 }
 
+// A slow provider check must not queue later requests on the same control socket.
+#[tokio::test]
+async fn provider_update_check_does_not_block_later_socket_requests() {
+    let r = rig().await;
+    let gate = Arc::new(Notify::new());
+    let maintenance =
+        FakeMaintenance::new(vec![available_check("codex", "codex update")]).gated(gate.clone());
+    let state = maintenance_state_with(&r, maintenance.clone());
+    let handle = serve(state).await.expect("serve");
+    let auth = auth_protocol(MEMORY_TOKEN);
+    let mut ws = ws_connect(
+        handle.addr(),
+        &r.origin,
+        &[PROTOCOL_V1, auth.as_str()],
+        None,
+    )
+    .await;
+
+    ws.send(json!({
+        "jsonrpc": "2.0",
+        "id": 11,
+        "method": "provider_update_check",
+        "params": {},
+    }))
+    .await;
+    for _ in 0..300 {
+        if maintenance.check_calls() > 0 {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    assert!(maintenance.check_calls() > 0, "the check must be in flight");
+
+    let started = Instant::now();
+    let hello = rpc(
+        &mut ws,
+        12,
+        "session.hello",
+        json!({ "protocol_version": 3, "min_compatible_protocol": 1 }),
+    )
+    .await;
+    assert!(hello["session_id"].is_string(), "{hello}");
+    assert!(
+        started.elapsed() < Duration::from_secs(2),
+        "a provider check must not delay a later request on the same socket"
+    );
+
+    gate.notify_one();
+    let checked = ws.response(11, "provider_update_check").await;
+    assert!(checked["providers"].is_array(), "{checked}");
+    handle.shutdown().await;
+}
+
 // REQ-015 / AC-021 / AC-033: the WS snapshot carries subagent summaries, history answers ordered
 // items, and an unknown run is a canonical `not_found` rather than an unknown method.
 #[tokio::test]

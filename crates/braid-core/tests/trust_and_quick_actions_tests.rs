@@ -378,3 +378,188 @@ fn trust_store_file_is_private_on_unix() {
         assert_eq!(mode, 0o600, "the trust store must be private on Unix");
     }
 }
+
+// Worktree bootstrap config and archive actions parse fail-safe with normalized paths.
+#[test]
+fn worktree_bootstrap_and_archive_actions_parse_and_validate() {
+    use braid_core::trust::validate_worktree_path;
+    use braid_protocol::domain::WorktreeSetupStartup;
+
+    let dir = tempfile::tempdir().expect("temp workspace root");
+    let path = write_braid_config(
+        dir.path(),
+        r#"
+[worktree]
+copy = ["data/", "./env", "../escape", "/abs", ".git/config", "a/../b", "env", ".", "node_modules/.cache"]
+shared_directories = ["cache", ".git", "cache", "a/../b"]
+setup_startup = "immediate"
+
+[[setup_actions]]
+action_id = "setup"
+command = "echo"
+args = ["setup"]
+cwd = "."
+
+[[archive_actions]]
+action_id = "cleanup"
+command = "echo"
+args = ["cleanup"]
+cwd = "."
+
+[[quick_actions]]
+action_id = "quick"
+command = "echo"
+args = ["quick"]
+cwd = "."
+"#,
+    );
+    let parsed = parse_workspace_config(&path);
+    assert!(!parsed.parse_failed, "valid config must parse");
+    assert_eq!(
+        parsed.worktree.copy,
+        vec!["data", "env", "node_modules/.cache"]
+    );
+    assert_eq!(parsed.worktree.shared_directories, vec!["cache"]);
+    assert_eq!(
+        parsed.worktree.setup_startup,
+        WorktreeSetupStartup::Immediate
+    );
+    assert_eq!(parsed.setup_action_ids, vec!["setup"]);
+    assert_eq!(parsed.archive_action_ids, vec!["cleanup"]);
+    assert!(parsed.is_setup_action("setup"));
+    assert!(!parsed.is_setup_action("cleanup"));
+    assert!(parsed.is_archive_action("cleanup"));
+    assert!(!parsed.is_archive_action("quick"));
+    assert!(!parsed.is_setup_action("quick"));
+    assert_eq!(
+        parsed.actions.len(),
+        3,
+        "all declared actions stay in the list"
+    );
+    assert!(
+        parsed.warnings.len() >= 6,
+        "every dropped path must warn: {:?}",
+        parsed.warnings
+    );
+
+    for bad in [
+        "",
+        "   ",
+        ".",
+        "/etc",
+        "../outside",
+        "a/../b",
+        "a/.git/b",
+        "bad\0path",
+    ] {
+        assert!(
+            validate_worktree_path(bad).is_err(),
+            "path {bad:?} must be refused"
+        );
+    }
+    assert_eq!(validate_worktree_path("./a/b").expect("normalized"), "a/b");
+}
+
+// Missing setup_startup defaults to wait; an invalid value warns and falls back to wait.
+#[test]
+fn worktree_setup_startup_defaults_and_invalid_values_fall_back() {
+    use braid_protocol::domain::WorktreeSetupStartup;
+
+    let dir = tempfile::tempdir().expect("temp workspace root");
+    let path = write_braid_config(dir.path(), "[worktree]\ncopy = [\"env\"]\n");
+    let parsed = parse_workspace_config(&path);
+    assert_eq!(parsed.worktree.setup_startup, WorktreeSetupStartup::Wait);
+    assert!(!parsed.parse_failed);
+    assert!(parsed.warnings.is_empty());
+
+    let dir = tempfile::tempdir().expect("temp workspace root");
+    let path = write_braid_config(
+        dir.path(),
+        "[worktree]\nsetup_startup = \"later\"\ncopy = \"not-an-array\"\n",
+    );
+    let parsed = parse_workspace_config(&path);
+    assert!(
+        !parsed.parse_failed,
+        "wrong worktree shape must not fail the document"
+    );
+    assert_eq!(parsed.worktree.setup_startup, WorktreeSetupStartup::Wait);
+    assert!(parsed.worktree.copy.is_empty());
+    assert!(
+        parsed
+            .warnings
+            .iter()
+            .any(|warning| warning.message.contains("setup_startup"))
+    );
+    assert!(
+        parsed
+            .warnings
+            .iter()
+            .any(|warning| warning.message.contains("copy"))
+    );
+}
+
+// A hostile copy/shared list is capped at one hundred entries with a warning.
+#[test]
+fn worktree_path_lists_are_capped_at_one_hundred_entries() {
+    let dir = tempfile::tempdir().expect("temp workspace root");
+    let entries = (0..120)
+        .map(|index| format!("\"dir-{index}\""))
+        .collect::<Vec<_>>()
+        .join(", ");
+    let contents = format!("[worktree]\ncopy = [{entries}]\n");
+    let path = write_braid_config(dir.path(), &contents);
+    let parsed = parse_workspace_config(&path);
+    assert_eq!(parsed.worktree.copy.len(), 100);
+    assert!(
+        parsed
+            .warnings
+            .iter()
+            .any(|warning| warning.message.contains("cap"))
+    );
+}
+
+// Archive actions are collected separately while the existing canonical digest still governs trust.
+#[test]
+fn archive_actions_use_the_existing_canonical_digest() {
+    use braid_core::trust::validate_worktree_path;
+    let _ = validate_worktree_path;
+
+    let dir = tempfile::tempdir().expect("temp workspace root");
+    let root = dir.path().canonicalize().expect("canonical root");
+    let path = write_braid_config(
+        &root,
+        r#"
+[[archive_actions]]
+action_id = "cleanup"
+command = "rm"
+args = ["-rf", "tmp"]
+cwd = "."
+
+[[archive_actions]]
+action_id = "cleanup"
+command = "echo"
+args = ["done"]
+cwd = "."
+"#,
+    );
+    let parsed = parse_workspace_config(&path);
+    let groups = parsed.commands_by_action(&parsed.archive_action_ids);
+    assert_eq!(groups.len(), 1);
+    assert_eq!(groups[0].1.len(), 2);
+    let digest = canonical_sha256("cleanup", &groups[0].1);
+    let store = TrustStore::new(dir.path().join("trusted_actions.json"));
+    assert_eq!(
+        store.status(&root, "cleanup", &digest).expect("status"),
+        QuickActionTrustStatus::Untrusted
+    );
+    store.trust(&root, "cleanup", &digest).expect("trust");
+    assert_eq!(
+        store.status(&root, "cleanup", &digest).expect("status"),
+        QuickActionTrustStatus::Trusted
+    );
+    store.untrust(&root, "cleanup").expect("untrust");
+    assert_eq!(
+        store.status(&root, "cleanup", &digest).expect("status"),
+        QuickActionTrustStatus::Untrusted
+    );
+}

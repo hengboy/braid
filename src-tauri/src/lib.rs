@@ -420,8 +420,12 @@ async fn start_host(
     let watcher = assembly::workspace_watcher(&config);
     let ports = assembly::runtime_ports(&config, Arc::clone(&pty), Arc::clone(&watcher));
 
-    let runtime_config =
+    let cli_env = Arc::new(std::sync::RwLock::new(
+        None::<braid_core::runtime::HostCliEnv>,
+    ));
+    let mut runtime_config =
         assembly::runtime_config(&config, limits, &data_dir, identity.host_id.clone(), hooks);
+    runtime_config.cli_env = Some(Arc::clone(&cli_env));
     let runtime_handle = Runtime::spawn_with_ports(
         storage.clone(),
         Arc::clone(&providers.providers),
@@ -500,10 +504,17 @@ async fn start_host(
             ..ServerCollaborators::default()
         },
     );
+    let _cleanup_scheduler = braid_server::spawn_worktree_cleanup_scheduler(Arc::clone(&state));
     let server = serve(state)
         .await
         .context("bind the embedded host listener")?;
     let addr = server.addr();
+    if let Ok(mut slot) = cli_env.write() {
+        *slot = Some(braid_core::runtime::HostCliEnv {
+            host_url: format!("http://{addr}"),
+            token: session_token.clone(),
+        });
+    }
     let endpoint = LocalHostEndpoint {
         host_id,
         ws_url: format!("ws://{addr}/ws/rpc"),
@@ -562,6 +573,10 @@ fn host_descriptor(
             supports_handoff: true,
             supports_workspace_reopen: true,
             supports_background_tasks: true,
+            supports_worktree_bootstrap: true,
+            supports_review_notes: true,
+            supports_worktree_resources: true,
+            supports_cli_control: true,
         },
     }
 }

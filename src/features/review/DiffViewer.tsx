@@ -28,12 +28,23 @@ import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import { Dialog } from "@/components/ui/dialog";
 import { type HighlightToken, requestHighlight } from "@/lib/code-highlight";
+import { requestComposerInsert } from "@/lib/composer-insert";
 import { describeError } from "@/lib/errors";
 import { type Translate, useT } from "@/lib/i18n";
 import { useResolvedTheme } from "@/lib/theme";
 import { cn } from "@/lib/utils";
 import { AgentFilesRail } from "./AgentFilesRail";
 import { FileKindIcon, fileKind } from "./fileIcons";
+import { ReviewNoteCard, ReviewNoteEditor } from "./ReviewNoteThread";
+import {
+  buildReviewPrompt,
+  normalizeSnippet,
+  parseReviewNote,
+  parseReviewNotesResponse,
+  type ReviewNote,
+  type ReviewNoteDisplay,
+  type ReviewNoteSide,
+} from "./review-notes";
 
 /** Structural host client the review surfaces depend on. */
 export type ReviewClient = {
@@ -46,6 +57,7 @@ export type ReviewClient = {
       projectId: string,
       params?: DiffQueryParams,
     ) => Promise<PaginatedDiffResponse>;
+    listReviewNotes?: (workspaceId: string) => Promise<unknown>;
   };
 };
 
@@ -305,13 +317,124 @@ const ROW_TONE: Record<DiffLine["kind"], string> = {
   deletion: "bg-danger-surface text-danger",
 };
 
+type NoteSelection = {
+  filePath: string;
+  side: ReviewNoteSide;
+  startLine: number;
+  endLine: number;
+  snippet: string;
+};
+
+type ReviewRenderContext = {
+  readOnly: boolean;
+  selection: NoteSelection | null;
+  notesByAnchor: Map<string, ReviewNoteDisplay[]>;
+  busyNoteId: string | null;
+  onSelectLine: (
+    filePath: string,
+    side: ReviewNoteSide,
+    lineNumber: number,
+    extend: boolean,
+  ) => void;
+  onResolve: (note: ReviewNoteDisplay) => void;
+  onReopen: (note: ReviewNoteDisplay) => void;
+  onDelete: (note: ReviewNoteDisplay) => void;
+  onRelocate: (note: ReviewNoteDisplay) => void;
+  onSaveNote: (text: string) => Promise<boolean>;
+  onCancelEdit: () => void;
+};
+
+function reviewAnchorKey(
+  path: string,
+  side: ReviewNoteSide,
+  lineNumber: number,
+): string {
+  return `${path}|${side}|${lineNumber}`;
+}
+
+function ReviewThread({
+  filePath,
+  side,
+  lineNumber,
+  review,
+}: {
+  filePath: string;
+  side: ReviewNoteSide;
+  lineNumber: number;
+  review: ReviewRenderContext;
+}) {
+  const key = reviewAnchorKey(filePath, side, lineNumber);
+  const notes = review.notesByAnchor.get(key) ?? [];
+  const selection = review.selection;
+  const editing =
+    selection !== null &&
+    selection.filePath === filePath &&
+    selection.side === side &&
+    selection.endLine === lineNumber;
+  if (notes.length === 0 && !editing) {
+    return null;
+  }
+  const range = selection
+    ? selection.startLine === selection.endLine
+      ? `L${selection.endLine}`
+      : `L${selection.startLine}-L${selection.endLine}`
+    : "";
+  return (
+    <div
+      data-review-thread={key}
+      className="border-t border-border/60 bg-surface/70 py-1.5"
+    >
+      {notes.map((note) => (
+        <ReviewNoteCard
+          key={note.note_id}
+          note={note}
+          busy={review.busyNoteId === note.note_id}
+          readOnly={review.readOnly}
+          onResolve={review.onResolve}
+          onReopen={review.onReopen}
+          onDelete={review.onDelete}
+          onRelocate={review.onRelocate}
+        />
+      ))}
+      {editing && selection ? (
+        <ReviewNoteEditor
+          range={range}
+          onSave={review.onSaveNote}
+          onCancel={review.onCancelEdit}
+        />
+      ) : null}
+    </div>
+  );
+}
+
+function lineIsSelected(
+  review: ReviewRenderContext,
+  path: string,
+  side: ReviewNoteSide,
+  lineNumber: number | null,
+): boolean {
+  const selection = review.selection;
+  if (!selection || lineNumber === null) {
+    return false;
+  }
+  return (
+    selection.filePath === path &&
+    selection.side === side &&
+    lineNumber >= selection.startLine &&
+    lineNumber <= selection.endLine
+  );
+}
+
 function UnifiedFile({
   file,
   tokens,
+  review,
 }: {
   file: DiffFile;
   tokens: HighlightToken[][] | null;
+  review: ReviewRenderContext;
 }) {
+  const t = useT();
   return (
     <div className="flex flex-col">
       {file.hunks.map((hunk, hunkIndex) => (
@@ -319,30 +442,86 @@ function UnifiedFile({
           <div className="bg-surface-muted px-2 font-mono text-xs text-muted-foreground">
             {hunk.header}
           </div>
-          {hunk.lines.map((line) => (
-            <div
-              key={`${file.path}-${line.tokenIndex}`}
-              className={cn(
-                "flex gap-2 px-2 font-mono text-xs whitespace-pre",
-                ROW_TONE[line.kind],
-              )}
-            >
-              <span className="w-10 shrink-0 text-right text-muted-foreground">
-                {line.oldNumber ?? ""}
-              </span>
-              <span className="w-10 shrink-0 text-right text-muted-foreground">
-                {line.newNumber ?? ""}
-              </span>
-              <span className="w-3 shrink-0">
-                {line.kind === "addition"
-                  ? "+"
-                  : line.kind === "deletion"
-                    ? "-"
-                    : " "}
-              </span>
-              <HighlightedLine line={line} tokens={tokens} />
-            </div>
-          ))}
+          {hunk.lines.map((line) => {
+            const side: ReviewNoteSide =
+              line.kind === "deletion" ? "old" : "new";
+            const lineNumber = side === "old" ? line.oldNumber : line.newNumber;
+            const selected = lineIsSelected(
+              review,
+              file.path,
+              side,
+              lineNumber,
+            );
+            const hasNotes =
+              lineNumber !== null &&
+              (review.notesByAnchor.get(
+                reviewAnchorKey(file.path, side, lineNumber),
+              )?.length ?? 0) > 0;
+            return (
+              <div key={`${file.path}-${line.tokenIndex}`}>
+                <button
+                  type="button"
+                  data-review-line={
+                    lineNumber === null ? undefined : `${side}:${lineNumber}`
+                  }
+                  disabled={review.readOnly || lineNumber === null}
+                  onClick={
+                    lineNumber === null
+                      ? undefined
+                      : (event) => {
+                          review.onSelectLine(
+                            file.path,
+                            side,
+                            lineNumber,
+                            event.shiftKey,
+                          );
+                        }
+                  }
+                  className={cn(
+                    "group flex w-full gap-2 border-l-2 border-l-transparent px-2 text-left font-mono text-xs whitespace-pre",
+                    ROW_TONE[line.kind],
+                    selected && "ring-1 ring-inset ring-accent",
+                    hasNotes && "border-l-warning",
+                    lineNumber !== null &&
+                      !review.readOnly &&
+                      "cursor-pointer hover:bg-surface-muted/40",
+                  )}
+                >
+                  <span className="w-10 shrink-0 text-right text-muted-foreground">
+                    {line.oldNumber ?? ""}
+                  </span>
+                  <span className="w-10 shrink-0 text-right text-muted-foreground">
+                    {line.newNumber ?? ""}
+                  </span>
+                  <span className="w-3 shrink-0">
+                    {line.kind === "addition"
+                      ? "+"
+                      : line.kind === "deletion"
+                        ? "-"
+                        : " "}
+                  </span>
+                  <HighlightedLine line={line} tokens={tokens} />
+                  {lineNumber !== null && !review.readOnly ? (
+                    <span
+                      aria-hidden="true"
+                      title={t("Add review note")}
+                      className="ml-auto shrink-0 px-1 text-muted-foreground opacity-0 group-hover:opacity-100"
+                    >
+                      +
+                    </span>
+                  ) : null}
+                </button>
+                {lineNumber !== null ? (
+                  <ReviewThread
+                    filePath={file.path}
+                    side={side}
+                    lineNumber={lineNumber}
+                    review={review}
+                  />
+                ) : null}
+              </div>
+            );
+          })}
         </div>
       ))}
     </div>
@@ -352,10 +531,13 @@ function UnifiedFile({
 function SplitFile({
   file,
   tokens,
+  review,
 }: {
   file: DiffFile;
   tokens: HighlightToken[][] | null;
+  review: ReviewRenderContext;
 }) {
+  const t = useT();
   return (
     <div className="flex flex-col">
       {file.hunks.map((hunk, hunkIndex) => (
@@ -365,26 +547,110 @@ function SplitFile({
           </div>
           {toSplitRows(hunk.lines).map((row) => {
             const key = `${file.path}-${row.left?.tokenIndex ?? "x"}-${row.right?.tokenIndex ?? "x"}`;
+            const anchors: Array<{ side: ReviewNoteSide; lineNumber: number }> =
+              [];
+            const pushAnchor = (line: DiffLine, column: number) => {
+              const side: ReviewNoteSide =
+                column === 0 && line.kind === "deletion" ? "old" : "new";
+              const lineNumber =
+                side === "old" ? line.oldNumber : line.newNumber;
+              if (
+                lineNumber !== null &&
+                !anchors.some(
+                  (anchor) =>
+                    anchor.side === side && anchor.lineNumber === lineNumber,
+                )
+              ) {
+                anchors.push({ side, lineNumber });
+              }
+            };
+            if (row.left) pushAnchor(row.left, 0);
+            if (row.right) pushAnchor(row.right, 1);
             return (
-              <div key={key} className="grid grid-cols-2 gap-px">
-                {[row.left, row.right].map((line, side) =>
-                  line ? (
-                    <div
-                      key={`${key}-${side}`}
-                      className={cn(
-                        "flex gap-2 px-2 font-mono text-xs whitespace-pre",
-                        ROW_TONE[line.kind],
-                      )}
-                    >
-                      <span className="w-10 shrink-0 text-right text-muted-foreground">
-                        {line.oldNumber ?? line.newNumber ?? ""}
-                      </span>
-                      <HighlightedLine line={line} tokens={tokens} />
-                    </div>
-                  ) : (
-                    <div key={`${key}-${side}-empty`} className="px-2" />
-                  ),
-                )}
+              <div key={key}>
+                <div className="grid grid-cols-2 gap-px">
+                  {[row.left, row.right].map((line, column) =>
+                    line ? (
+                      (() => {
+                        const side: ReviewNoteSide =
+                          column === 0 && line.kind === "deletion"
+                            ? "old"
+                            : "new";
+                        const lineNumber =
+                          side === "old" ? line.oldNumber : line.newNumber;
+                        const selected = lineIsSelected(
+                          review,
+                          file.path,
+                          side,
+                          lineNumber,
+                        );
+                        const hasNotes =
+                          lineNumber !== null &&
+                          (review.notesByAnchor.get(
+                            reviewAnchorKey(file.path, side, lineNumber),
+                          )?.length ?? 0) > 0;
+                        return (
+                          <button
+                            type="button"
+                            key={`${key}-${column}`}
+                            data-review-line={
+                              lineNumber === null
+                                ? undefined
+                                : `${side}:${lineNumber}`
+                            }
+                            disabled={review.readOnly || lineNumber === null}
+                            onClick={
+                              lineNumber === null
+                                ? undefined
+                                : (event) => {
+                                    review.onSelectLine(
+                                      file.path,
+                                      side,
+                                      lineNumber,
+                                      event.shiftKey,
+                                    );
+                                  }
+                            }
+                            className={cn(
+                              "group flex w-full gap-2 border-l-2 border-l-transparent px-2 text-left font-mono text-xs whitespace-pre",
+                              ROW_TONE[line.kind],
+                              selected && "ring-1 ring-inset ring-accent",
+                              hasNotes && "border-l-warning",
+                              lineNumber !== null &&
+                                !review.readOnly &&
+                                "cursor-pointer hover:bg-surface-muted/40",
+                            )}
+                          >
+                            <span className="w-10 shrink-0 text-right text-muted-foreground">
+                              {line.oldNumber ?? line.newNumber ?? ""}
+                            </span>
+                            <HighlightedLine line={line} tokens={tokens} />
+                            {lineNumber !== null && !review.readOnly ? (
+                              <span
+                                aria-hidden="true"
+                                title={t("Add review note")}
+                                className="ml-auto shrink-0 px-1 text-muted-foreground opacity-0 group-hover:opacity-100"
+                              >
+                                +
+                              </span>
+                            ) : null}
+                          </button>
+                        );
+                      })()
+                    ) : (
+                      <div key={`${key}-${column}-empty`} className="px-2" />
+                    ),
+                  )}
+                </div>
+                {anchors.map((anchor) => (
+                  <ReviewThread
+                    key={`${anchor.side}:${anchor.lineNumber}`}
+                    filePath={file.path}
+                    side={anchor.side}
+                    lineNumber={anchor.lineNumber}
+                    review={review}
+                  />
+                ))}
               </div>
             );
           })}
@@ -403,6 +669,7 @@ function FileSection({
   view,
   collapsed,
   onToggle,
+  review,
 }: {
   path: string;
   language: string;
@@ -412,6 +679,7 @@ function FileSection({
   view: DiffViewSettings;
   collapsed: boolean;
   onToggle: () => void;
+  review: ReviewRenderContext;
 }) {
   const t = useT();
   const [visible, setVisible] = useState(false);
@@ -517,11 +785,11 @@ function FileSection({
       </button>
       {collapsed ? null : view === "split" ? (
         <div className="overflow-x-auto">
-          <SplitFile file={file} tokens={tokens} />
+          <SplitFile file={file} tokens={tokens} review={review} />
         </div>
       ) : (
         <div className="overflow-x-auto">
-          <UnifiedFile file={file} tokens={tokens} />
+          <UnifiedFile file={file} tokens={tokens} review={review} />
         </div>
       )}
       {!collapsed && limited.truncated ? (
@@ -653,6 +921,42 @@ type DiffRow = {
   file: DiffFile;
 };
 
+/** Reads one side's line texts keyed by its old/new line number. */
+function linesForSide(
+  file: DiffFile,
+  side: ReviewNoteSide,
+): Map<number, string> {
+  const lines = new Map<number, string>();
+  for (const hunk of file.hunks) {
+    for (const line of hunk.lines) {
+      const number = side === "old" ? line.oldNumber : line.newNumber;
+      if (number !== null) {
+        lines.set(number, line.text);
+      }
+    }
+  }
+  return lines;
+}
+
+/** Collects an inclusive line range's snippet, or null when any line is gone. */
+function collectSnippet(
+  file: DiffFile,
+  side: ReviewNoteSide,
+  startLine: number,
+  endLine: number,
+): string | null {
+  const lines = linesForSide(file, side);
+  const texts: string[] = [];
+  for (let line = startLine; line <= endLine; line += 1) {
+    const text = lines.get(line);
+    if (text === undefined) {
+      return null;
+    }
+    texts.push(text);
+  }
+  return texts.join("\n");
+}
+
 /**
  * Whole workspace diff. Pierre parses each unified patch and Shiki (in a
  * worker) tokenizes it on demand, while a failed worker degrades to plain
@@ -694,6 +998,19 @@ export function DiffViewer({
   const [forceClean, setForceClean] = useState(false);
   const [skippedRestore, setSkippedRestore] =
     useState<PendingSkippedRestore | null>(null);
+  const [reviewNotes, setReviewNotes] = useState<ReviewNote[]>([]);
+  const [reviewNotesStatus, setReviewNotesStatus] = useState<
+    "idle" | "loading" | "ready" | "error"
+  >("idle");
+  const [reviewNotesError, setReviewNotesError] = useState<string | null>(null);
+  const [reviewNotesRefresh, setReviewNotesRefresh] = useState(0);
+  const [noteSelection, setNoteSelection] = useState<NoteSelection | null>(
+    null,
+  );
+  const [busyNoteId, setBusyNoteId] = useState<string | null>(null);
+  const [reviewSendOpen, setReviewSendOpen] = useState(false);
+  const [reviewPromptDraft, setReviewPromptDraft] = useState("");
+  const [reviewNotice, setReviewNotice] = useState<string | null>(null);
   const [railWidth, setRailWidth] = useState<number | null>(() => {
     const stored = client.store?.getState().preferences.diff?.railWidth;
     return typeof stored === "number" && Number.isFinite(stored) && stored > 0
@@ -730,6 +1047,9 @@ export function DiffViewer({
   );
   const supportsDiff =
     descriptor?.capabilities.supports_paginated_diff !== false;
+  const listReviewNotes = client.http.listReviewNotes;
+  const supportsReviewNotes =
+    descriptor?.capabilities.supports_review_notes === true;
 
   const fileChangeVersion = useSyncExternalStore(
     store ? store.subscribe : noopSubscribe,
@@ -836,6 +1156,102 @@ export function DiffViewer({
   const summaryByPath = useMemo(
     () => new Map((bundle?.files ?? []).map((file) => [file.path, file])),
     [bundle],
+  );
+  useEffect(() => {
+    let cancelled = false;
+    setNoteSelection(null);
+    if (!supportsReviewNotes || typeof listReviewNotes !== "function") {
+      setReviewNotes([]);
+      setReviewNotesStatus("ready");
+      setReviewNotesError(null);
+      return;
+    }
+    setReviewNotesStatus((current) =>
+      current === "ready" ? "ready" : "loading",
+    );
+    void listReviewNotes(workspace.workspace_id)
+      .then((response) => {
+        if (cancelled) {
+          return;
+        }
+        setReviewNotes(parseReviewNotesResponse(response));
+        setReviewNotesStatus("ready");
+        setReviewNotesError(null);
+      })
+      .catch((error: unknown) => {
+        if (cancelled) {
+          return;
+        }
+        setReviewNotesStatus("error");
+        setReviewNotesError(describeError(error));
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [
+    fileChangeVersion,
+    hostId,
+    listReviewNotes,
+    reviewNotesRefresh,
+    supportsReviewNotes,
+    workspace.workspace_id,
+  ]);
+
+  const reviewNotesDisplay = useMemo<ReviewNoteDisplay[]>(() => {
+    const byPath = new Map(files.map(({ file }) => [file.path, file]));
+    return reviewNotes.map((note) => {
+      const file = byPath.get(note.path);
+      if (!file) {
+        return { ...note, outdated: true };
+      }
+      const current = collectSnippet(
+        file,
+        note.side,
+        note.start_line,
+        note.end_line,
+      );
+      const outdated =
+        current === null ||
+        normalizeSnippet(current) !== normalizeSnippet(note.snippet);
+      return { ...note, outdated };
+    });
+  }, [files, reviewNotes]);
+
+  const { notesByAnchor, detachedNotes } = useMemo(() => {
+    const byAnchor = new Map<string, ReviewNoteDisplay[]>();
+    const detached: ReviewNoteDisplay[] = [];
+    const filesByPath = new Map(files.map(({ file }) => [file.path, file]));
+    for (const note of reviewNotesDisplay) {
+      const file = filesByPath.get(note.path);
+      if (!file) {
+        detached.push(note);
+        continue;
+      }
+      const lineNumbers = [...linesForSide(file, note.side).keys()];
+      if (lineNumbers.length === 0) {
+        detached.push(note);
+        continue;
+      }
+      const available = new Set(lineNumbers);
+      let anchorLine = note.end_line;
+      if (!available.has(anchorLine)) {
+        anchorLine = lineNumbers.reduce((best, candidate) =>
+          Math.abs(candidate - anchorLine) < Math.abs(best - anchorLine)
+            ? candidate
+            : best,
+        );
+      }
+      const key = reviewAnchorKey(note.path, note.side, anchorLine);
+      const entries = byAnchor.get(key) ?? [];
+      entries.push(note);
+      byAnchor.set(key, entries);
+    }
+    return { notesByAnchor: byAnchor, detachedNotes: detached };
+  }, [files, reviewNotesDisplay]);
+
+  const openReviewNotes = useMemo(
+    () => reviewNotesDisplay.filter((note) => note.status === "open"),
+    [reviewNotesDisplay],
   );
   // The rail indexes the same patch array, so a row index always addresses the
   // matching diff section; per-file counts come from the summary map.
@@ -1267,6 +1683,206 @@ export function DiffViewer({
     });
   };
 
+  const parseNoteResult = (result: unknown): ReviewNote | null => {
+    const failure = commandFailure(result, t);
+    if (failure) {
+      reportFailure(failure.message);
+      return null;
+    }
+    const record = asRecord(result);
+    const data =
+      record && asRecord(record.data) ? asRecord(record.data) : record;
+    const nested = data ? asRecord(data.note) : null;
+    const candidate = nested ?? data;
+    const parsed = parseReviewNote(candidate ?? result);
+    if (!parsed) {
+      reportFailure(t("The host returned an invalid review note."));
+      return null;
+    }
+    return parsed;
+  };
+
+  const createReviewNote = async (text: string): Promise<boolean> => {
+    if (!noteSelection) {
+      return false;
+    }
+    const selection = noteSelection;
+    setBusyNoteId("new");
+    const result = await runCommand({
+      method: "review_note_create",
+      workspace_id: workspace.workspace_id,
+      path: selection.filePath,
+      side: selection.side,
+      start_line: selection.startLine,
+      end_line: selection.endLine,
+      snippet: selection.snippet,
+      body: text,
+    });
+    setBusyNoteId(null);
+    const note = parseNoteResult(result);
+    if (!note) {
+      return false;
+    }
+    setReviewNotes((current) => [
+      ...current.filter((entry) => entry.note_id !== note.note_id),
+      note,
+    ]);
+    setNoteSelection(null);
+    setReviewNotice(t("Review note added."));
+    return true;
+  };
+
+  const updateReviewNote = async (
+    noteId: string,
+    patch: Record<string, unknown>,
+  ): Promise<ReviewNote | null> => {
+    setBusyNoteId(noteId);
+    const result = await runCommand({
+      method: "review_note_update",
+      note_id: noteId,
+      ...patch,
+    });
+    setBusyNoteId(null);
+    const updated = parseNoteResult(result);
+    if (!updated) {
+      return null;
+    }
+    setReviewNotes((current) =>
+      current.map((entry) =>
+        entry.note_id === updated.note_id ? updated : entry,
+      ),
+    );
+    return updated;
+  };
+
+  const resolveReviewNote = (note: ReviewNoteDisplay) => {
+    void updateReviewNote(note.note_id, { status: "resolved" });
+  };
+
+  const reopenReviewNote = (note: ReviewNoteDisplay) => {
+    void updateReviewNote(note.note_id, { status: "open" });
+  };
+
+  const deleteReviewNote = async (note: ReviewNoteDisplay) => {
+    setBusyNoteId(note.note_id);
+    const result = await runCommand({
+      method: "review_note_delete",
+      note_id: note.note_id,
+    });
+    setBusyNoteId(null);
+    const failure = commandFailure(result, t);
+    if (failure) {
+      reportFailure(failure.message);
+      return;
+    }
+    setReviewNotes((current) =>
+      current.filter((entry) => entry.note_id !== note.note_id),
+    );
+  };
+
+  const relocateReviewNote = (note: ReviewNoteDisplay) => {
+    const file = files.find((row) => row.file.path === note.path)?.file;
+    if (!file) {
+      reportFailure(t("The file for this note is no longer in the diff."));
+      return;
+    }
+    const numbers = [...linesForSide(file, note.side).keys()];
+    if (numbers.length === 0) {
+      reportFailure(t("No lines remain on this side of the diff."));
+      return;
+    }
+    const target = numbers.reduce((best, candidate) =>
+      Math.abs(candidate - note.start_line) < Math.abs(best - note.start_line)
+        ? candidate
+        : best,
+    );
+    const snippet = collectSnippet(file, note.side, target, target) ?? "";
+    void updateReviewNote(note.note_id, {
+      start_line: target,
+      end_line: target,
+      snippet,
+    });
+  };
+
+  const handleSelectLine = (
+    filePath: string,
+    side: ReviewNoteSide,
+    lineNumber: number,
+    extend: boolean,
+  ) => {
+    if (!supportsReviewNotes) {
+      reportFailure(t("Review notes are unavailable on this host version."));
+      return;
+    }
+    const file = files.find((row) => row.file.path === filePath)?.file;
+    if (!file) {
+      return;
+    }
+    if (
+      extend &&
+      noteSelection &&
+      noteSelection.filePath === filePath &&
+      noteSelection.side === side
+    ) {
+      const startLine = Math.min(noteSelection.startLine, lineNumber);
+      const endLine = Math.max(noteSelection.endLine, lineNumber);
+      const snippet = collectSnippet(file, side, startLine, endLine);
+      if (snippet === null) {
+        return;
+      }
+      setNoteSelection({ filePath, side, startLine, endLine, snippet });
+      return;
+    }
+    const snippet = collectSnippet(file, side, lineNumber, lineNumber);
+    if (snippet === null) {
+      return;
+    }
+    setNoteSelection({
+      filePath,
+      side,
+      startLine: lineNumber,
+      endLine: lineNumber,
+      snippet,
+    });
+  };
+
+  const openReviewSendDialog = () => {
+    const prompt = buildReviewPrompt(reviewNotesDisplay);
+    if (!prompt) {
+      return;
+    }
+    setReviewPromptDraft(prompt);
+    setReviewSendOpen(true);
+  };
+
+  const insertReviewPrompt = () => {
+    const prompt = reviewPromptDraft.trim();
+    if (!prompt) {
+      return;
+    }
+    requestComposerInsert(threadId, prompt);
+    setReviewSendOpen(false);
+    setReviewNotice(
+      t(
+        "Review notes were inserted into the composer. Review and send them when ready.",
+      ),
+    );
+  };
+
+  const reviewRender: ReviewRenderContext = {
+    readOnly: !supportsReviewNotes,
+    selection: noteSelection,
+    notesByAnchor,
+    busyNoteId,
+    onSelectLine: handleSelectLine,
+    onResolve: resolveReviewNote,
+    onReopen: reopenReviewNote,
+    onDelete: (note) => void deleteReviewNote(note),
+    onRelocate: relocateReviewNote,
+    onSaveNote: createReviewNote,
+    onCancelEdit: () => setNoteSelection(null),
+  };
+
   const fileRestoreAvailable =
     workspaceExclusive &&
     workspace.kind === "worktree" &&
@@ -1318,7 +1934,30 @@ export function DiffViewer({
             <span className="text-danger">−{totalDeletions}</span>
           </span>
         </span>
+        {supportsReviewNotes ? (
+          <span
+            data-testid="review-notes-open-count"
+            className="inline-flex items-center gap-1 rounded-full border border-border bg-surface-muted px-2 py-0.5 text-[11px] text-muted-foreground"
+          >
+            {t("{count} review notes open", { count: openReviewNotes.length })}
+          </span>
+        ) : null}
         <div className="ml-auto flex flex-wrap items-center gap-1">
+          {supportsReviewNotes ? (
+            <Button
+              size="sm"
+              variant="ghost"
+              data-testid="review-notes-send"
+              disabled={openReviewNotes.length === 0 || noteSelection !== null}
+              onClick={openReviewSendDialog}
+            >
+              {openReviewNotes.length > 0
+                ? t("Send review notes ({count})", {
+                    count: openReviewNotes.length,
+                  })
+                : t("Send review notes")}
+            </Button>
+          ) : null}
           <Button
             size="sm"
             variant="ghost"
@@ -1436,6 +2075,54 @@ export function DiffViewer({
           {t(note)}
         </p>
       ) : null}
+      {descriptor !== undefined && !supportsReviewNotes ? (
+        <p
+          data-testid="review-notes-readonly"
+          className="border-b border-border bg-surface-muted px-3 py-1 text-xs text-muted-foreground"
+        >
+          {t(
+            "Review notes are unavailable on this host version. Upgrade the host to annotate diffs.",
+          )}
+        </p>
+      ) : null}
+      {reviewNotesStatus === "loading" ? (
+        <p className="border-b border-border bg-surface-muted px-3 py-1 text-xs text-muted-foreground">
+          {t("Loading review notes…")}
+        </p>
+      ) : null}
+      {reviewNotesStatus === "error" ? (
+        <div
+          role="alert"
+          className="flex items-center gap-2 border-b border-border bg-danger-surface px-3 py-1 text-xs text-danger"
+        >
+          <span className="min-w-0 flex-1">
+            {reviewNotesError ?? t("Review notes could not be loaded.")}
+          </span>
+          <Button
+            size="sm"
+            variant="outline"
+            onClick={() => setReviewNotesRefresh((value) => value + 1)}
+          >
+            {t("Retry")}
+          </Button>
+        </div>
+      ) : null}
+      {reviewNotice ? (
+        <div
+          role="status"
+          className="flex items-center gap-2 border-b border-border bg-success-surface px-3 py-1 text-xs text-success"
+        >
+          <span className="min-w-0 flex-1">{reviewNotice}</span>
+          <button
+            type="button"
+            aria-label={t("Dismiss review note notice")}
+            onClick={() => setReviewNotice(null)}
+            className="rounded px-1 hover:bg-surface-muted"
+          >
+            ×
+          </button>
+        </div>
+      ) : null}
 
       <div className="flex flex-wrap items-center gap-1 border-b border-border bg-surface/70 px-3 py-1">
         <Button
@@ -1542,10 +2229,32 @@ export function DiffViewer({
                   view={view}
                   collapsed={collapsed.has(patch.path)}
                   onToggle={() => toggleCollapsed(patch.path)}
+                  review={reviewRender}
                 />
               </div>
             );
           })}
+          {detachedNotes.length > 0 ? (
+            <div className="rounded-md border border-border bg-surface">
+              <div className="border-b border-border px-2 py-1 text-xs font-medium text-muted-foreground">
+                {t("Review notes on files no longer in the diff")}
+              </div>
+              <div className="py-1.5">
+                {detachedNotes.map((note) => (
+                  <ReviewNoteCard
+                    key={note.note_id}
+                    note={note}
+                    busy={busyNoteId === note.note_id}
+                    readOnly={!supportsReviewNotes}
+                    onResolve={resolveReviewNote}
+                    onReopen={reopenReviewNote}
+                    onDelete={(entry) => void deleteReviewNote(entry)}
+                    onRelocate={relocateReviewNote}
+                  />
+                ))}
+              </div>
+            </div>
+          ) : null}
         </div>
         <hr
           tabIndex={0}
@@ -1618,6 +2327,34 @@ export function DiffViewer({
           </Button>
           <Button onClick={confirmSkippedRestore}>
             {t("Confirm restore")}
+          </Button>
+        </div>
+      </Dialog>
+
+      <Dialog
+        open={reviewSendOpen}
+        onOpenChange={setReviewSendOpen}
+        title={t("Send review notes to agent")}
+        description={t(
+          "Unresolved review notes are grouped by file and inserted into the composer for you to edit before sending.",
+        )}
+      >
+        <textarea
+          aria-label={t("Review prompt")}
+          rows={12}
+          value={reviewPromptDraft}
+          onChange={(event) => setReviewPromptDraft(event.target.value)}
+          className="w-full resize-y rounded-md border border-border bg-surface px-2 py-1.5 font-mono text-xs text-foreground outline-none focus-visible:border-accent"
+        />
+        <div className="mt-2 flex justify-end gap-2">
+          <Button variant="outline" onClick={() => setReviewSendOpen(false)}>
+            {t("Cancel")}
+          </Button>
+          <Button
+            disabled={!reviewPromptDraft.trim()}
+            onClick={insertReviewPrompt}
+          >
+            {t("Insert into composer")}
           </Button>
         </div>
       </Dialog>

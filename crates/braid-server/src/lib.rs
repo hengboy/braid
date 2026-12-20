@@ -10,6 +10,7 @@
 mod api_attachments;
 mod api_auth;
 mod api_blobs;
+mod api_cli_control;
 mod api_diagnostics;
 mod api_extensions;
 mod api_files;
@@ -19,8 +20,11 @@ mod api_git;
 mod api_health;
 mod api_hosts;
 mod api_projects;
+mod api_review_notes;
 mod api_threads;
 mod api_usage;
+mod api_worktree_config;
+mod api_worktree_resources;
 pub mod assembly;
 pub mod config;
 mod download;
@@ -30,6 +34,7 @@ pub mod state;
 pub mod ws_pty;
 pub mod ws_rpc;
 
+pub use api_worktree_resources::spawn_worktree_cleanup_scheduler;
 pub use config::ServerConfig;
 pub use router::{ServerHandle, build_router, serve};
 pub use state::{ServerCollaborators, ServerState, StaticAssets};

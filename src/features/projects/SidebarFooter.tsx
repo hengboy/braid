@@ -3,13 +3,14 @@ import {
   ChartNoAxesColumn,
   CircleDot,
   GitPullRequest,
+  HardDrive,
   Settings,
 } from "lucide-react";
 import type { ReactNode } from "react";
 import { useT } from "@/lib/i18n";
 
 /** Host-wide tool pages the footer can open in the workspace pane. */
-export type SidebarTool = "usage" | "pull-requests" | "issues";
+export type SidebarTool = "usage" | "pull-requests" | "issues" | "worktrees";
 
 /** Transient arrangement notice shown above the footer controls. */
 export type SidebarUndoNotice = {
@@ -71,6 +72,18 @@ export function SidebarFooter({
         className="m-0 flex min-w-0 items-center justify-between gap-0.5 border-0 p-0"
       >
         <div className="flex min-w-0 items-center gap-0.5">
+          {capabilities?.supports_worktree_resources === true ? (
+            <button
+              type="button"
+              aria-label={t("Worktrees")}
+              title={t("Worktrees")}
+              aria-pressed={activeTool === "worktrees"}
+              onClick={() => onOpenTool?.("worktrees")}
+              className={controlClass}
+            >
+              <HardDrive aria-hidden="true" className="size-4" />
+            </button>
+          ) : null}
           {capabilities?.supports_pr_sync === true ? (
             <button
               type="button"

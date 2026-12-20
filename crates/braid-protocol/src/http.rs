@@ -4,8 +4,8 @@ use serde::{Deserialize, Serialize};
 use ts_rs::TS;
 
 use crate::domain::{
-    ActionApproval, CheckpointRecord, Project, QuickActionSummary, Thread, TrustWarning, Turn,
-    TurnUsage, Workspace,
+    ActionApproval, CheckpointRecord, Project, QuickActionCommand, QuickActionSummary, ReviewNote,
+    Thread, TrustWarning, Turn, TurnUsage, Workspace, WorktreeRisk, WorktreeSetupStartup,
 };
 use crate::error::ErrorCode;
 use crate::host::HostDescriptor;
@@ -310,6 +310,142 @@ pub struct QuickActionsResponse {
     pub actions: Vec<QuickActionSummary>,
     pub warnings: Vec<TrustWarning>,
     pub pending_approvals: Vec<ActionApproval>,
+}
+
+/// Normalized worktree bootstrap and setup/archive action configuration of one project.
+///
+/// Returned by `GET /api/projects/:id/worktree-config`. `editable` is false when the project root
+/// is missing, not a Git repository or cannot accept a `.braid/config.toml`.
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Default, TS)]
+#[serde(default)]
+#[ts(export_to = "../../packages/protocol-ts/src/http.d.ts")]
+pub struct WorktreeConfigResponse {
+    pub project_id: String,
+    pub copy: Vec<String>,
+    pub shared_directories: Vec<String>,
+    pub setup_startup: WorktreeSetupStartup,
+    pub setup_actions: Vec<QuickActionSummary>,
+    pub archive_actions: Vec<QuickActionSummary>,
+    pub warnings: Vec<TrustWarning>,
+    pub editable: bool,
+}
+
+/// Request body for updating a project's `.braid/config.toml` worktree settings.
+///
+/// Every field is optional: an omitted field keeps what the file already declares.
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Default, TS)]
+#[serde(default)]
+#[ts(export_to = "../../packages/protocol-ts/src/http.d.ts")]
+pub struct UpdateWorktreeConfigRequest {
+    #[serde(default)]
+    #[ts(optional = nullable)]
+    pub copy: Option<Vec<String>>,
+    #[serde(default)]
+    #[ts(optional = nullable)]
+    pub shared_directories: Option<Vec<String>>,
+    #[serde(default)]
+    #[ts(optional = nullable)]
+    pub setup_startup: Option<WorktreeSetupStartup>,
+    #[serde(default)]
+    #[ts(optional = nullable)]
+    pub setup_actions: Option<Vec<QuickActionCommand>>,
+    #[serde(default)]
+    #[ts(optional = nullable)]
+    pub archive_actions: Option<Vec<QuickActionCommand>>,
+}
+
+/// Review notes of one workspace, oldest first.
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Default, TS)]
+#[serde(default)]
+#[ts(export_to = "../../packages/protocol-ts/src/http.d.ts")]
+pub struct ReviewNotesResponse {
+    pub notes: Vec<ReviewNote>,
+}
+
+/// One workspace row of the host worktree resource manager.
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Default, TS)]
+#[serde(default)]
+#[ts(export_to = "../../packages/protocol-ts/src/http.d.ts")]
+pub struct WorktreeResource {
+    pub workspace_id: String,
+    pub project_id: String,
+    pub project_name: String,
+    pub branch_name: String,
+    #[serde(default)]
+    #[ts(optional = nullable)]
+    pub thread_id: Option<String>,
+    #[serde(default)]
+    #[ts(optional = nullable)]
+    pub thread_title: Option<String>,
+    pub kind: crate::domain::WorkspaceKind,
+    pub workspace_status: crate::domain::WorkspaceStatus,
+    pub archived: bool,
+    pub size_bytes: u64,
+    pub dirty_files: u32,
+    pub unmerged_commits: u32,
+    pub last_activity_ms: i64,
+    pub risk: WorktreeRisk,
+    pub eligible: bool,
+}
+
+/// Host-wide automatic cleanup rule state.
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Default, TS)]
+#[serde(default)]
+#[ts(export_to = "../../packages/protocol-ts/src/http.d.ts")]
+pub struct WorktreeCleanupRules {
+    pub enabled: bool,
+    pub idle_days: u32,
+    pub updated_at: i64,
+}
+
+/// Request body for updating the host-wide worktree cleanup rules.
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Default, TS)]
+#[serde(default)]
+#[ts(export_to = "../../packages/protocol-ts/src/http.d.ts")]
+pub struct UpdateWorktreeCleanupRulesRequest {
+    pub enabled: bool,
+    pub idle_days: u32,
+}
+
+/// Worktree resource rows plus the active automatic cleanup rules.
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Default, TS)]
+#[serde(default)]
+#[ts(export_to = "../../packages/protocol-ts/src/http.d.ts")]
+pub struct WorktreeResourcesResponse {
+    pub worktrees: Vec<WorktreeResource>,
+    pub rules: WorktreeCleanupRules,
+}
+
+/// One agent skill target inspected by the CLI settings surface.
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Default, TS)]
+#[serde(default)]
+#[ts(export_to = "../../packages/protocol-ts/src/http.d.ts")]
+pub struct BraidSkillTarget {
+    pub target: String,
+    pub path: String,
+    pub installed: bool,
+    pub up_to_date: bool,
+}
+
+/// CLI control-channel and Braid skill status of one host.
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Default, TS)]
+#[serde(default)]
+#[ts(export_to = "../../packages/protocol-ts/src/http.d.ts")]
+pub struct CliControlStatus {
+    pub available: bool,
+    pub enabled: bool,
+    #[serde(default)]
+    #[ts(optional = nullable)]
+    pub url: Option<String>,
+    pub skill_targets: Vec<BraidSkillTarget>,
+}
+
+/// Request body for enabling or disabling the local CLI control channel.
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Default, TS)]
+#[serde(default)]
+#[ts(export_to = "../../packages/protocol-ts/src/http.d.ts")]
+pub struct UpdateCliControlRequest {
+    pub enabled: bool,
 }
 
 /// Per-file diff counts shown in the file navigator.

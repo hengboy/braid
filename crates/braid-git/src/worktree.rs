@@ -23,9 +23,10 @@ use crate::{args, git_capture, git_failure_message, git_succeeds, git_text, iden
 use async_trait::async_trait;
 use braid_core::ports::{
     CheckpointDeletion, CheckpointRequest, CheckpointRestoreOutcome, CheckpointRestoreRequest,
-    CheckpointSnapshot, GitWorkspacePort, PortError, WorktreeCheckout, WorktreeFinishOutcome,
-    WorktreeFinishRequest, WorktreeMergeOutcome, WorktreeMergeRequest, WorktreeReopenOutcome,
-    WorktreeReopenRequest, WorktreeRequest,
+    CheckpointSnapshot, GitWorkspacePort, PortError, WorktreeBootstrapOutcome,
+    WorktreeBootstrapRequest, WorktreeCheckout, WorktreeFinishOutcome, WorktreeFinishRequest,
+    WorktreeMergeOutcome, WorktreeMergeRequest, WorktreeReopenOutcome, WorktreeReopenRequest,
+    WorktreeRequest,
 };
 
 /// Configuration for the managed worktree root.
@@ -1621,6 +1622,13 @@ impl GitWorkspacePort for GitWorkspace {
         request: WorktreeRequest,
     ) -> Result<WorktreeCheckout, PortError> {
         Ok(self.create_worktree_inner(request).await?)
+    }
+
+    async fn materialize_worktree_bootstrap(
+        &self,
+        request: WorktreeBootstrapRequest,
+    ) -> Result<WorktreeBootstrapOutcome, PortError> {
+        Ok(crate::bootstrap::materialize(request).await?)
     }
 
     async fn reopen_worktree(

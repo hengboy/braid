@@ -2664,3 +2664,180 @@ async fn diff_rate_limits_a_hammering_token() {
     let body = limited_body.expect("hammering diff must eventually return 429");
     assert_eq!(body["code"], json!("rate_limited"), "{body}");
 }
+
+// Worktree configuration API reads normalized fields, writes atomically while preserving unrelated
+// document content, drops trust for edited actions and rejects escaping paths.
+#[cfg(unix)]
+#[tokio::test]
+async fn worktree_config_api_round_trip_and_path_rejection() {
+    use braid_core::trust::{TrustStore, canonical_sha256};
+    use braid_protocol::domain::QuickActionCommand;
+
+    let repo = GitRepo::init("worktree-config");
+    repo.write(
+        ".braid/config.toml",
+        r#"# keep this comment
+permission_mode = "supervised"
+
+[[quick_actions]]
+action_id = "fmt"
+command = "echo"
+args = ["fmt"]
+cwd = "."
+
+[[setup_actions]]
+action_id = "setup"
+command = "echo"
+args = ["setup"]
+cwd = "."
+"#,
+    );
+    repo.commit("declare config");
+    let rig = new_rig(&repo.root, MockTurnScript::default()).await;
+
+    let setup_command = QuickActionCommand {
+        action_id: "setup".to_owned(),
+        command: "echo".to_owned(),
+        args: vec!["setup".to_owned()],
+        cwd: ".".to_owned(),
+        ..Default::default()
+    };
+    let setup_digest = canonical_sha256("setup", std::slice::from_ref(&setup_command));
+    TrustStore::new(&rig.state.trust_store_path)
+        .trust(&repo.root, "setup", &setup_digest)
+        .expect("seed trust");
+
+    let config_uri = format!("/api/projects/{}/worktree-config", rig.project_id);
+    let (status, _, body) =
+        response_json(http(&rig.state, bearer(req("GET", &config_uri), TOKEN)).await).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["copy"], json!([]));
+    assert_eq!(body["shared_directories"], json!([]));
+    assert_eq!(body["setup_startup"], json!("wait"));
+    assert_eq!(body["editable"], json!(true));
+    assert_eq!(body["setup_actions"][0]["action_id"], json!("setup"));
+    assert_eq!(body["setup_actions"][0]["trust"], json!("trusted"));
+    assert_eq!(body["archive_actions"], json!([]));
+
+    let archive_command = json!({
+        "action_id": "cleanup",
+        "command": "echo",
+        "args": ["cleanup"],
+        "cwd": ".",
+        "env": {},
+    });
+    let update = json!({
+        "copy": ["env", "./data"],
+        "shared_directories": ["cache"],
+        "setup_startup": "immediate",
+        "setup_actions": [{
+            "action_id": "setup",
+            "command": "echo",
+            "args": ["setup"],
+            "cwd": ".",
+            "env": {},
+        }],
+        "archive_actions": [archive_command],
+    });
+    let request = Request::builder()
+        .method("PUT")
+        .uri(&config_uri)
+        .header("content-type", "application/json")
+        .body(Body::from(update.to_string()))
+        .expect("put request");
+    let (status, _, body) = response_json(http(&rig.state, bearer(request, TOKEN)).await).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["copy"], json!(["env", "data"]));
+    assert_eq!(body["shared_directories"], json!(["cache"]));
+    assert_eq!(body["setup_startup"], json!("immediate"));
+    assert_eq!(body["setup_actions"][0]["trust"], json!("untrusted"));
+    assert_eq!(body["archive_actions"][0]["action_id"], json!("cleanup"));
+    assert_eq!(body["archive_actions"][0]["trust"], json!("untrusted"));
+    assert_eq!(body["editable"], json!(true));
+
+    let written =
+        std::fs::read_to_string(repo.root.join(".braid/config.toml")).expect("read written config");
+    assert!(written.contains("# keep this comment"), "{written}");
+    assert!(written.contains("permission_mode"), "{written}");
+    assert!(written.contains("[[quick_actions]]"), "{written}");
+    assert!(written.contains("action_id = \"fmt\""), "{written}");
+    assert!(written.contains("[[archive_actions]]"), "{written}");
+
+    let patch = Request::builder()
+        .method("PATCH")
+        .uri(&config_uri)
+        .header("content-type", "application/json")
+        .body(Body::from(json!({ "setup_startup": "wait" }).to_string()))
+        .expect("patch request");
+    let (status, _, body) = response_json(http(&rig.state, bearer(patch, TOKEN)).await).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["setup_startup"], json!("wait"));
+    assert_eq!(body["copy"], json!(["env", "data"]));
+    assert_eq!(body["archive_actions"][0]["action_id"], json!("cleanup"));
+
+    let before = std::fs::read_to_string(repo.root.join(".braid/config.toml"))
+        .expect("read config before rejection");
+    for bad_copy in [
+        json!(["../escape"]),
+        json!(["/abs"]),
+        json!([".git/config"]),
+        json!([""]),
+    ] {
+        let request = Request::builder()
+            .method("PUT")
+            .uri(&config_uri)
+            .header("content-type", "application/json")
+            .body(Body::from(json!({ "copy": bad_copy }).to_string()))
+            .expect("bad put request");
+        let (status, _, body) = response_json(http(&rig.state, bearer(request, TOKEN)).await).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
+        assert_eq!(body["code"], json!("validation_failed"), "{body}");
+    }
+    assert_eq!(
+        std::fs::read_to_string(repo.root.join(".braid/config.toml"))
+            .expect("read config after rejection"),
+        before,
+        "a rejected path must not rewrite the config"
+    );
+
+    let (status, _, body) = response_json(
+        http(
+            &rig.state,
+            bearer(req("GET", "/api/projects/missing/worktree-config"), TOKEN),
+        )
+        .await,
+    )
+    .await;
+    assert_error(status, &body, "not_found", "missing project");
+
+    let plain_dir = TempDir::new().expect("plain dir");
+    let plain = rig
+        .storage
+        .create_project(
+            "Plain",
+            &plain_dir
+                .path()
+                .canonicalize()
+                .expect("canonical plain")
+                .to_string_lossy(),
+            "main",
+        )
+        .await
+        .expect("plain project");
+    let (status, _, body) = response_json(
+        http(
+            &rig.state,
+            bearer(
+                req(
+                    "GET",
+                    &format!("/api/projects/{}/worktree-config", plain.project_id),
+                ),
+                TOKEN,
+            ),
+        )
+        .await,
+    )
+    .await;
+    assert_error(status, &body, "invalid_state", "non-repo project");
+    rig.handle.shutdown().await;
+}

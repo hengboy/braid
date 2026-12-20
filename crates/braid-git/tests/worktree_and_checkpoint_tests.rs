@@ -8,8 +8,8 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use braid_core::ports::{
     CheckpointDeletion, CheckpointRequest, CheckpointRestoreRequest, GitWorkspacePort, PortError,
-    WorktreeCheckout, WorktreeFinishRequest, WorktreeMergeRequest, WorktreeReopenRequest,
-    WorktreeRequest,
+    WorktreeBootstrapRequest, WorktreeCheckout, WorktreeFinishRequest, WorktreeMergeRequest,
+    WorktreeReopenRequest, WorktreeRequest,
 };
 use braid_git::{GitWorkspace, GitWorkspaceConfig};
 use braid_protocol::domain::CheckpointKind;
@@ -3911,5 +3911,125 @@ async fn reopen_submodule_reconcile_failure_cleans_new_parent_branch_and_worktre
         ),
         backend_branch_head,
         "existing submodule branch survives reconcile rollback"
+    );
+}
+
+// Worktree bootstrap copies gitignored entries independently and symlinks shared directories.
+#[cfg(unix)]
+#[tokio::test]
+async fn worktree_bootstrap_copies_links_and_skips_with_reasons() {
+    let repo = Repo::init("bootstrap");
+    repo.write(
+        ".gitignore",
+        "ignored.txt\nignored-dir/\nshared/\n.env\nescape-link\n",
+    );
+    repo.write("tracked.txt", "tracked\n");
+    repo.commit("base");
+    repo.write("ignored.txt", "primary-secret\n");
+    repo.write("ignored-dir/a.txt", "a\n");
+    repo.write("shared/s.txt", "shared\n");
+    repo.write(".env", "PRIMARY=1\n");
+    repo.write("not-ignored.txt", "plain\n");
+    let outside = tempfile::tempdir().expect("outside dir");
+    std::fs::write(outside.path().join("victim.txt"), "outside").expect("victim");
+    std::os::unix::fs::symlink(outside.path(), repo.root.join("escape-link"))
+        .expect("escaping symlink");
+    let root = root_for("bootstrap");
+    let ws = git_workspace(&root);
+    let wt = checkout(&ws, &repo, "ws-bootstrap").await;
+    std::fs::write(wt.worktree_path.join(".env"), "WORKTREE=1\n").expect("existing destination");
+
+    let outcome = ws
+        .materialize_worktree_bootstrap(WorktreeBootstrapRequest {
+            project_id: "project-ws-bootstrap".to_owned(),
+            repository_root: repo.root.clone(),
+            worktree_path: wt.worktree_path.clone(),
+            copy: vec![
+                "ignored.txt".to_owned(),
+                "ignored-dir".to_owned(),
+                ".env".to_owned(),
+                "tracked.txt".to_owned(),
+                "not-ignored.txt".to_owned(),
+                "missing.txt".to_owned(),
+                "escape-link".to_owned(),
+                "../outside".to_owned(),
+            ],
+            shared_directories: vec!["shared".to_owned(), "tracked.txt".to_owned()],
+        })
+        .await
+        .expect("bootstrap runs");
+
+    assert_eq!(outcome.copied, vec!["ignored.txt", "ignored-dir"]);
+    assert_eq!(outcome.linked, vec!["shared"]);
+    assert_eq!(
+        std::fs::read_to_string(wt.worktree_path.join("ignored-dir/a.txt")).expect("copied dir"),
+        "a\n"
+    );
+    assert_eq!(
+        std::fs::read_to_string(wt.worktree_path.join(".env")).expect("preserved destination"),
+        "WORKTREE=1\n",
+        "an existing destination must be preserved"
+    );
+    let reason_for = |path: &str| {
+        outcome
+            .skipped
+            .iter()
+            .find(|skip| skip.path == path)
+            .map(|skip| skip.reason.clone())
+            .unwrap_or_default()
+    };
+    assert!(
+        reason_for(".env").contains("already exists"),
+        "{:?}",
+        outcome.skipped
+    );
+    assert!(
+        reason_for("tracked.txt").contains("tracked"),
+        "{:?}",
+        outcome.skipped
+    );
+    assert!(
+        reason_for("not-ignored.txt").contains("gitignored"),
+        "{:?}",
+        outcome.skipped
+    );
+    assert!(
+        reason_for("missing.txt").contains("does not exist"),
+        "{:?}",
+        outcome.skipped
+    );
+    assert!(
+        reason_for("escape-link").contains("escapes"),
+        "{:?}",
+        outcome.skipped
+    );
+    assert!(
+        reason_for("shared").is_empty(),
+        "one shared entry is linked: {:?}",
+        outcome.skipped
+    );
+
+    let shared_link = wt.worktree_path.join("shared");
+    let metadata = std::fs::symlink_metadata(&shared_link).expect("shared link");
+    assert!(
+        metadata.file_type().is_symlink(),
+        "shared entry is a symlink"
+    );
+    assert_eq!(
+        std::fs::canonicalize(&shared_link).expect("canonical link"),
+        std::fs::canonicalize(repo.root.join("shared")).expect("canonical source")
+    );
+    std::fs::write(repo.root.join("shared/new.txt"), "new\n").expect("new shared file");
+    assert!(
+        shared_link.join("new.txt").exists(),
+        "the shared symlink reads the primary checkout"
+    );
+
+    // Independent copy: changing the primary file does not change the worktree copy.
+    std::fs::write(repo.root.join("ignored.txt"), "changed-primary\n").expect("modify primary");
+    assert_eq!(
+        std::fs::read_to_string(wt.worktree_path.join("ignored.txt")).expect("copied file"),
+        "primary-secret\n",
+        "copied entries must be independent of the primary checkout"
     );
 }

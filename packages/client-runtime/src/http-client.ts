@@ -5,6 +5,7 @@ import type {
   AuthTokenInfo,
   CheckpointRecord,
   CheckpointsResponse,
+  CliControlStatus,
   CommitMessageRequest,
   CommitMessageResponse,
   CreateProjectRequest,
@@ -39,14 +40,19 @@ import type {
   RemoteHostSummary,
   RemoteHostsResponse,
   ResearchResponse,
+  ReviewNotesResponse,
   Thread,
   ThreadSearchResponse,
   Turn,
   UpdateProjectRequest,
   UpdateRemoteHostRequest,
+  UpdateWorktreeConfigRequest,
   UsageSummary,
   Workspace,
   WorkspacesResponse,
+  WorktreeCleanupRules,
+  WorktreeConfigResponse,
+  WorktreeResourcesResponse,
 } from "@braid/protocol-ts";
 import { bindInstanceMethods } from "./bind-methods";
 import { isRecord } from "./record";
@@ -365,6 +371,76 @@ export class HttpClient {
       `/api/threads/${encodeURIComponent(threadId)}/checkpoints`,
     );
     return response.checkpoints;
+  }
+
+  /** Host-persisted line-anchored review notes of one workspace. */
+  async listReviewNotes(workspaceId: string): Promise<ReviewNotesResponse> {
+    return this.send<ReviewNotesResponse>(
+      "GET",
+      `/api/workspaces/${encodeURIComponent(workspaceId)}/review-notes`,
+    );
+  }
+
+  /** Normalized worktree cold-start settings of one project. */
+  getWorktreeConfig(projectId: string): Promise<WorktreeConfigResponse> {
+    return this.send<WorktreeConfigResponse>(
+      "GET",
+      `/api/projects/${encodeURIComponent(projectId)}/worktree-config`,
+    );
+  }
+
+  /** Patch a project's `.braid/config.toml` worktree settings. */
+  updateWorktreeConfig(
+    projectId: string,
+    body: UpdateWorktreeConfigRequest,
+  ): Promise<WorktreeConfigResponse> {
+    return this.send<WorktreeConfigResponse>(
+      "PATCH",
+      `/api/projects/${encodeURIComponent(projectId)}/worktree-config`,
+      body,
+    );
+  }
+
+  /** Whether the local CLI control channel is enabled and where the Braid skill is installed. */
+  getCliControl(): Promise<CliControlStatus> {
+    return this.send<CliControlStatus>("GET", "/api/cli-control");
+  }
+
+  /** Enable or disable the local CLI control channel. */
+  updateCliControl(enabled: boolean): Promise<CliControlStatus> {
+    return this.send<CliControlStatus>("PATCH", "/api/cli-control", {
+      enabled,
+    });
+  }
+
+  /** Re-read CLI control and Braid skill status. */
+  getBraidSkill(): Promise<CliControlStatus> {
+    return this.send<CliControlStatus>("GET", "/api/braid-skill");
+  }
+
+  /** Install the Braid skill into the known agent skill directories. */
+  installBraidSkill(): Promise<CliControlStatus> {
+    return this.send<CliControlStatus>("POST", "/api/braid-skill");
+  }
+
+  /** Disk and Git risk rows plus active cleanup rules for all worktrees. */
+  getWorktreeResources(): Promise<WorktreeResourcesResponse> {
+    return this.send<WorktreeResourcesResponse>(
+      "GET",
+      "/api/worktree-resources",
+    );
+  }
+
+  /** Update the host-wide worktree cleanup rules. */
+  updateWorktreeCleanupRules(rules: {
+    enabled: boolean;
+    idle_days: number;
+  }): Promise<WorktreeCleanupRules> {
+    return this.send<WorktreeCleanupRules>(
+      "PATCH",
+      "/api/worktree-cleanup-rules",
+      rules,
+    );
   }
 
   /**

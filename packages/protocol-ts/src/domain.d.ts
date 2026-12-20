@@ -208,6 +208,21 @@ export type QueueReorderResult = { thread_id: string, queued_turns: Array<Turn>,
 export type RestoreMode = "files_and_conversation" | "conversation_only" | "unknown";
 
 /**
+ * One host-persisted, line-anchored note on a workspace diff.
+ */
+export type ReviewNote = { note_id: string, project_id: string, workspace_id: string, path: string, side: ReviewNoteSide, start_line: number, end_line: number, snippet: string, body: string, status: ReviewNoteStatus, created_at: number, updated_at: number, };
+
+/**
+ * Which side of a unified diff a review note anchors to.
+ */
+export type ReviewNoteSide = "old" | "new" | "unknown";
+
+/**
+ * Whether one line-anchored review note is still open or has been resolved.
+ */
+export type ReviewNoteStatus = "open" | "resolved" | "unknown";
+
+/**
  * Everything a host pushes to subscribed clients over `/ws/rpc`.
  *
  * An unrecognized `type` degrades to the `Unknown` fallback, while a known type with a malformed
@@ -398,7 +413,11 @@ export type UserMessage = { text: string, attachments: Array<string>, };
 /**
  * A checkout of a project, either the main tree or an isolated worktree.
  */
-export type Workspace = { workspace_id: string, project_id: string, kind: WorkspaceKind, status: WorkspaceStatus, branch_name: string, worktree_path: string, created_at: number, updated_at: number, base_branch?: string | null, merge_conflict?: MergeConflict | null, };
+export type Workspace = { workspace_id: string, project_id: string, kind: WorkspaceKind, status: WorkspaceStatus, branch_name: string, worktree_path: string, created_at: number, updated_at: number, base_branch?: string | null, merge_conflict?: MergeConflict | null, 
+/**
+ * Durable setup gate that holds the first turn while worktree setup runs.
+ */
+setup_gate?: WorkspaceSetupGate, };
 
 /**
  * The workspace left behind by a clean request and the approvals it cancelled.
@@ -441,9 +460,24 @@ branch_recreated: boolean,
 branch_integrated: boolean, };
 
 /**
+ * Durable setup gate of a workspace whose first turn waits for worktree setup.
+ */
+export type WorkspaceSetupGate = "none" | "waiting" | "skipped" | "unknown";
+
+/**
  * Lifecycle of a workspace checkout.
  */
 export type WorkspaceStatus = "active" | "archived" | "cleaned" | "unknown";
+
+/**
+ * One worktree bootstrap entry that could not be materialized, with its reason.
+ */
+export type WorktreeBootstrapSkipped = { path: string, reason: string, };
+
+/**
+ * Cleanup risk class of one worktree resource row.
+ */
+export type WorktreeRisk = "main" | "safe" | "unmerged" | "dirty" | "unknown";
 
 /**
  * One setup action attached to a freshly created isolated worktree.
@@ -465,7 +499,28 @@ reason?: string | null, };
 /**
  * Timeline payload describing the checkout and ordered setup actions of a new worktree.
  */
-export type WorktreeSetupPayload = { branch: string, base_branch?: string | null, path: string, setup_actions: Array<WorktreeSetupAction>, };
+export type WorktreeSetupPayload = { branch: string, base_branch?: string | null, path: string, setup_actions: Array<WorktreeSetupAction>, 
+/**
+ * Gitignored entries copied from the project's primary checkout.
+ */
+bootstrap_copied?: Array<string>, 
+/**
+ * Gitignored directories symlinked from the project's primary checkout.
+ */
+bootstrap_linked?: Array<string>, 
+/**
+ * Bootstrap entries skipped with their reason.
+ */
+bootstrap_skipped?: Array<WorktreeBootstrapSkipped>, 
+/**
+ * Startup policy declared by the workspace config; defaults to `wait`.
+ */
+setup_startup?: WorktreeSetupStartup, };
+
+/**
+ * When a new isolated worktree allows the first message to be dispatched relative to setup.
+ */
+export type WorktreeSetupStartup = "wait" | "immediate" | "unknown";
 
 /**
  * Lifecycle of one setup action on a newly created isolated worktree.

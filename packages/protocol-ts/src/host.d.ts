@@ -8,7 +8,23 @@ export type HostCapabilities = { supports_pty: boolean, supports_steering: boole
 /**
  * Whether this host projects long-running work as background tasks.
  */
-supports_background_tasks: boolean, };
+supports_background_tasks: boolean, 
+/**
+ * Whether this host materializes worktree bootstrap config and serves its settings API.
+ */
+supports_worktree_bootstrap?: boolean, 
+/**
+ * Whether this host persists line-anchored diff review notes.
+ */
+supports_review_notes?: boolean, 
+/**
+ * Whether this host serves the worktree resource manager and cleanup rules.
+ */
+supports_worktree_resources?: boolean, 
+/**
+ * Whether this host serves the local CLI control channel and Braid skill settings.
+ */
+supports_cli_control?: boolean, };
 
 /**
  * Host identity and capabilities exchanged during `session.hello`.

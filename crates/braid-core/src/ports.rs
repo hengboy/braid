@@ -15,6 +15,7 @@ use braid_protocol::domain::{
     ApprovalDecision, ApprovalKind, ApprovalRequest, BackgroundTaskStatus, BackgroundTaskSummary,
     CheckpointKind, InteractionMode, PermissionMode, QuickActionCommand, SubagentCapabilities,
     SubagentItemKind, SubagentStatus, ToolCallMetadata, ToolCallStatus, TurnUsage, UserMessage,
+    WorktreeBootstrapSkipped,
 };
 use braid_protocol::error::ErrorCode;
 use braid_protocol::host::{
@@ -744,6 +745,32 @@ pub struct WorktreeCheckout {
     pub base_branch: String,
 }
 
+/// A request to materialize gitignored bootstrap entries into a new worktree.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct WorktreeBootstrapRequest {
+    /// Project whose primary checkout is the source.
+    pub project_id: String,
+    /// Primary checkout of the project.
+    pub repository_root: PathBuf,
+    /// New worktree that receives the entries.
+    pub worktree_path: PathBuf,
+    /// Relative gitignored entries copied independently.
+    pub copy: Vec<String>,
+    /// Relative gitignored directories symlinked to the primary checkout.
+    pub shared_directories: Vec<String>,
+}
+
+/// Result of materializing one worktree's bootstrap entries.
+#[derive(Clone, Debug, PartialEq, Default)]
+pub struct WorktreeBootstrapOutcome {
+    /// Relative entries copied from the primary checkout.
+    pub copied: Vec<String>,
+    /// Relative entries symlinked from the primary checkout.
+    pub linked: Vec<String>,
+    /// Entries skipped with the reason they were not materialized.
+    pub skipped: Vec<WorktreeBootstrapSkipped>,
+}
+
 /// One checkpoint snapshot request from the runtime.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct CheckpointRequest {
@@ -867,6 +894,17 @@ pub trait GitWorkspacePort: Send + Sync {
         &self,
         request: WorktreeRequest,
     ) -> Result<WorktreeCheckout, PortError>;
+
+    /// Copy or symlink the configured gitignored bootstrap entries into a new worktree.
+    ///
+    /// Implementations bound total bytes and entries, refuse symlink escapes, preserve existing
+    /// destinations and report every skipped entry with its reason instead of failing the call.
+    async fn materialize_worktree_bootstrap(
+        &self,
+        _request: WorktreeBootstrapRequest,
+    ) -> Result<WorktreeBootstrapOutcome, PortError> {
+        Ok(WorktreeBootstrapOutcome::default())
+    }
 
     /// Remove a managed worktree, refusing a dirty tree unless `force` is set.
     async fn remove_worktree(

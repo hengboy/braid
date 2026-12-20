@@ -99,6 +99,36 @@ wire_enum! {
 }
 
 wire_enum! {
+    /// When a new isolated worktree allows the first message to be dispatched relative to setup.
+    #[ts(export_to = "../../packages/protocol-ts/src/domain.d.ts")]
+    WorktreeSetupStartup {
+        Wait => "wait",
+        Immediate => "immediate",
+    }
+}
+
+wire_enum! {
+    /// Durable setup gate of a workspace whose first turn waits for worktree setup.
+    #[ts(export_to = "../../packages/protocol-ts/src/domain.d.ts")]
+    WorkspaceSetupGate {
+        None => "none",
+        Waiting => "waiting",
+        Skipped => "skipped",
+    }
+}
+
+wire_enum! {
+    /// Cleanup risk class of one worktree resource row.
+    #[ts(export_to = "../../packages/protocol-ts/src/domain.d.ts")]
+    WorktreeRisk {
+        Main => "main",
+        Safe => "safe",
+        Unmerged => "unmerged",
+        Dirty => "dirty",
+    }
+}
+
+wire_enum! {
     /// How a new thread selects its workspace checkout.
     #[ts(export_to = "../../packages/protocol-ts/src/domain.d.ts")]
     WorkspaceMode {
@@ -377,6 +407,11 @@ pub struct Workspace {
     #[serde(default)]
     #[ts(optional = nullable)]
     pub merge_conflict: Option<MergeConflict>,
+    /// Durable setup gate that holds the first turn while worktree setup runs.
+    #[serde(default)]
+    #[ts(as = "Option<WorkspaceSetupGate>")]
+    #[ts(optional)]
+    pub setup_gate: WorkspaceSetupGate,
 }
 
 /// A durable conversation that outlives any single agent subprocess.
@@ -934,6 +969,43 @@ pub struct QuickActionCommand {
 }
 
 wire_enum! {
+    /// Whether one line-anchored review note is still open or has been resolved.
+    #[ts(export_to = "../../packages/protocol-ts/src/domain.d.ts")]
+    ReviewNoteStatus {
+        Open => "open",
+        Resolved => "resolved",
+    }
+}
+
+wire_enum! {
+    /// Which side of a unified diff a review note anchors to.
+    #[ts(export_to = "../../packages/protocol-ts/src/domain.d.ts")]
+    ReviewNoteSide {
+        Old => "old",
+        New => "new",
+    }
+}
+
+/// One host-persisted, line-anchored note on a workspace diff.
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Default, TS)]
+#[serde(default)]
+#[ts(export_to = "../../packages/protocol-ts/src/domain.d.ts")]
+pub struct ReviewNote {
+    pub note_id: String,
+    pub project_id: String,
+    pub workspace_id: String,
+    pub path: String,
+    pub side: ReviewNoteSide,
+    pub start_line: i64,
+    pub end_line: i64,
+    pub snippet: String,
+    pub body: String,
+    pub status: ReviewNoteStatus,
+    pub created_at: i64,
+    pub updated_at: i64,
+}
+
+wire_enum! {
     /// Lifecycle of one setup action on a newly created isolated worktree.
     #[ts(export_to = "../../packages/protocol-ts/src/domain.d.ts")]
     WorktreeSetupStatus {
@@ -964,6 +1036,15 @@ pub struct WorktreeSetupAction {
     pub reason: Option<String>,
 }
 
+/// One worktree bootstrap entry that could not be materialized, with its reason.
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Default, TS)]
+#[serde(default)]
+#[ts(export_to = "../../packages/protocol-ts/src/domain.d.ts")]
+pub struct WorktreeBootstrapSkipped {
+    pub path: String,
+    pub reason: String,
+}
+
 /// Timeline payload describing the checkout and ordered setup actions of a new worktree.
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Default, TS)]
 #[serde(default)]
@@ -975,6 +1056,22 @@ pub struct WorktreeSetupPayload {
     pub base_branch: Option<String>,
     pub path: String,
     pub setup_actions: Vec<WorktreeSetupAction>,
+    /// Gitignored entries copied from the project's primary checkout.
+    #[ts(as = "Option<Vec<String>>")]
+    #[ts(optional)]
+    pub bootstrap_copied: Vec<String>,
+    /// Gitignored directories symlinked from the project's primary checkout.
+    #[ts(as = "Option<Vec<String>>")]
+    #[ts(optional)]
+    pub bootstrap_linked: Vec<String>,
+    /// Bootstrap entries skipped with their reason.
+    #[ts(as = "Option<Vec<WorktreeBootstrapSkipped>>")]
+    #[ts(optional)]
+    pub bootstrap_skipped: Vec<WorktreeBootstrapSkipped>,
+    /// Startup policy declared by the workspace config; defaults to `wait`.
+    #[ts(as = "Option<WorktreeSetupStartup>")]
+    #[ts(optional)]
+    pub setup_startup: WorktreeSetupStartup,
 }
 
 /// A repository Quick Action as declared by an untrusted workspace config file.

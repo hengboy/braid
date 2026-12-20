@@ -280,6 +280,13 @@ pub(crate) fn parse_turn_status(raw: &str) -> TurnStatus {
     }
 }
 
+/// Host endpoint and credential injected into provider children for the `braid` CLI.
+#[derive(Clone, Debug)]
+pub struct HostCliEnv {
+    pub host_url: String,
+    pub token: String,
+}
+
 /// Tunables shared by every runtime component.
 #[derive(Clone, Debug)]
 pub struct RuntimeConfig {
@@ -322,6 +329,8 @@ pub struct RuntimeConfig {
     pub hooks: Vec<hooks::HookSpec>,
     /// Upper bound on one fast-model short-text generation call.
     pub lightweight_generation_timeout: Duration,
+    /// Shared endpoint/credential set after the listener binds, injected into provider children.
+    pub cli_env: Option<Arc<std::sync::RwLock<Option<HostCliEnv>>>>,
 }
 
 impl Default for RuntimeConfig {
@@ -354,6 +363,7 @@ impl Default for RuntimeConfig {
             // Short generated text must never hold a command or effect open indefinitely, so the
             // default budget falls back to local text after fifteen seconds.
             lightweight_generation_timeout: Duration::from_secs(15),
+            cli_env: None,
         }
     }
 }

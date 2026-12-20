@@ -1100,6 +1100,8 @@ struct B3Rig {
     _dir: tempfile::TempDir,
     storage: Storage,
     handle: RuntimeHandle,
+    provider: Arc<MockProvider>,
+    ports: Arc<FakePorts>,
     quick: Arc<B3QuickPorts>,
     pid: String,
     main_ws: String,
@@ -1123,7 +1125,8 @@ impl B3Rig {
         let storage = open_storage(dir.path()).await;
         let blobs = BlobStore::new(dir.path().join("blobs"));
         let provider = Arc::new(MockProvider::new("codex", caps(true, true, true)));
-        let registry: Arc<dyn ProviderRegistry> = Arc::new(MockRegistry::new(vec![provider]));
+        let registry: Arc<dyn ProviderRegistry> =
+            Arc::new(MockRegistry::new(vec![provider.clone()]));
         let ports = Arc::new(FakePorts::default());
         let quick = Arc::new(B3QuickPorts::default());
         let runtime_config = RuntimeConfig {
@@ -1178,6 +1181,8 @@ impl B3Rig {
             _dir: dir,
             storage,
             handle,
+            provider,
+            ports,
             quick,
             pid,
             main_ws,
@@ -1333,4 +1338,5 @@ async fn setup_card_activities(storage: &Storage, thread_id: &str) -> Vec<Value>
 mod b1;
 mod b2;
 mod b3;
+mod b4;
 mod workspace_reopen;

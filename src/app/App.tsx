@@ -27,6 +27,7 @@ import type {
   AuthTokenInfo,
   BackgroundTaskSummary,
   CheckpointRecord,
+  CliControlStatus,
   CommitMessageRequest,
   CommitMessageResponse,
   CreateProjectRequest,
@@ -61,8 +62,12 @@ import type {
   Turn,
   UpdateProjectRequest,
   UpdateRemoteHostRequest,
+  UpdateWorktreeConfigRequest,
   UsageSummary,
   Workspace,
+  WorktreeCleanupRules,
+  WorktreeConfigResponse,
+  WorktreeResourcesResponse,
 } from "@braid/protocol-ts";
 import { useQuery, useQueryClient } from "@tanstack/react-query";
 import { FolderPlus, PanelLeft, SquarePen } from "lucide-react";
@@ -132,6 +137,7 @@ import {
   type ToolNavTarget,
   UsagePanel,
   useToolWorkflowState,
+  WorktreeResourcesPanel,
 } from "../features/tools";
 import { describeError, failureOf } from "../lib/errors";
 import {
@@ -202,6 +208,22 @@ export type AppHttp = {
   ) => Promise<ThreadSearchResponse>;
   /** Aggregated token and cost usage over the host's optional trailing period. */
   getUsage?: (days?: number) => Promise<UsageSummary>;
+  /** Worktree cold-start configuration of one project. */
+  getWorktreeConfig?: (projectId: string) => Promise<WorktreeConfigResponse>;
+  updateWorktreeConfig?: (
+    projectId: string,
+    body: UpdateWorktreeConfigRequest,
+  ) => Promise<WorktreeConfigResponse>;
+  /** Worktree resource manager rows and cleanup rules. */
+  getWorktreeResources?: () => Promise<WorktreeResourcesResponse>;
+  updateWorktreeCleanupRules?: (rules: {
+    enabled: boolean;
+    idle_days: number;
+  }) => Promise<WorktreeCleanupRules>;
+  /** Local CLI control channel and Braid skill status. */
+  getCliControl?: () => Promise<CliControlStatus>;
+  updateCliControl?: (enabled: boolean) => Promise<CliControlStatus>;
+  installBraidSkill?: () => Promise<CliControlStatus>;
   /** Live open pull requests of one project, or its unavailable state. */
   getProjectPullRequests?: (projectId: string) => Promise<ProjectPullRequests>;
   /** Live open issues of one project, or its unavailable state. */
@@ -2658,6 +2680,14 @@ function AppContent({
           selectThread(threadId, projectId)
         }
       />
+    ) : toolPage === "worktrees" ? (
+      <WorktreeResourcesPanel
+        key={`${client.hostId}:worktrees`}
+        hostId={client.hostId}
+        http={client.http}
+        onCommand={runCommand}
+        onBack={toolBack}
+      />
     ) : null;
 
   // The workspace breadcrumb names the project the pane shows: the selected
@@ -3303,6 +3333,11 @@ function AppContent({
             projects={knownProjects}
             focusedProjectId={focusedProjectId}
             onToggleAutoWorktree={toggleAutoWorktree}
+            onLoadWorktreeConfig={client.http.getWorktreeConfig}
+            onSaveWorktreeConfig={client.http.updateWorktreeConfig}
+            onLoadCliControl={client.http.getCliControl}
+            onSetCliControl={client.http.updateCliControl}
+            onInstallBraidSkill={client.http.installBraidSkill}
             themePreference={theme.preference}
             onThemePreferenceChange={theme.setPreference}
             languagePreference={languagePreference}
