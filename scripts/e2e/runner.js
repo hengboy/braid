@@ -1,5 +1,5 @@
 #!/usr/bin/env node
-// Fixed browser E2E runner: one isolated sandbox, one real host, 13 suites and
+// Fixed browser E2E runner: one isolated sandbox, one real host, 14 suites and
 // one versioned JSON/HTML report.
 
 import { spawnSync } from "node:child_process";

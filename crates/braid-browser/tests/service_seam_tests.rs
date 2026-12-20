@@ -1,0 +1,562 @@
+//! Full BrowserService seam tests: cross-domain upload clearing, approved upload submission and
+//! sensitive-page screenshot/snapshot masking.
+
+use std::collections::HashMap;
+use std::path::Path;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+
+use async_trait::async_trait;
+use braid_browser::engine::{
+    BrowserDiscovery, BrowserDiscoveryConfig, BrowserEngine, BrowserLaunchConfig,
+    BrowserSpaceRuntime, NavigationOutcome, ScreencastConfig,
+};
+use braid_browser::{
+    BrowserError, BrowserSandboxConfig, BrowserService, BrowserServiceConfig, BrowserSpaceConfig,
+    SnapshotRequest,
+};
+use braid_core::storage::{Storage, StorageConfig};
+use braid_protocol::browser::{
+    BrowserActRequest, BrowserActResponse, BrowserAction, BrowserActionResult, BrowserCapabilities,
+    BrowserDisplayMode, BrowserHostFacts, BrowserPolicy, BrowserScreenshotRequest,
+    BrowserScreenshotResponse, BrowserSession, BrowserSessionStatus, BrowserSnapshot,
+    BrowserSnapshotFormat, BrowserSnapshotNode, BrowserUploadStageRequest,
+    BrowserUploadSubmitRequest, CreateBrowserSpaceRequest, NavigateBrowserRequest,
+    OpenBrowserSessionRequest, PolicyDecision,
+};
+use serde_json::json;
+use tempfile::TempDir;
+
+#[derive(Default)]
+struct FakeEngine {
+    sessions: Mutex<HashMap<String, BrowserSession>>,
+    uploads: Mutex<Vec<String>>,
+    stopped_spaces: Mutex<Vec<String>>,
+    screenshot_calls: AtomicUsize,
+    snapshot_calls: AtomicUsize,
+    counter: AtomicUsize,
+}
+
+#[async_trait]
+impl BrowserEngine for FakeEngine {
+    fn name(&self) -> &'static str {
+        "fake"
+    }
+
+    fn capabilities(&self) -> BrowserCapabilities {
+        BrowserCapabilities {
+            supports_browser: true,
+            browser_engine: "fake".to_owned(),
+            ..Default::default()
+        }
+    }
+
+    async fn launch_space(
+        &self,
+        space: &braid_protocol::browser::BrowserSpace,
+        config: &BrowserLaunchConfig,
+    ) -> braid_browser::BrowserResult<BrowserSpaceRuntime> {
+        Ok(BrowserSpaceRuntime {
+            space_id: space.space_id.clone(),
+            engine: "fake".to_owned(),
+            process_id: Some(4242),
+            display_mode: config.display_mode,
+            browser_version: Some("1.0.0".to_owned()),
+            native_window_available: false,
+        })
+    }
+
+    async fn stop_space(&self, space_id: &str) -> braid_browser::BrowserResult<()> {
+        self.stopped_spaces
+            .lock()
+            .unwrap_or_else(|poison| poison.into_inner())
+            .push(space_id.to_owned());
+        Ok(())
+    }
+
+    async fn create_session(
+        &self,
+        space_id: &str,
+        request: &OpenBrowserSessionRequest,
+    ) -> braid_browser::BrowserResult<BrowserSession> {
+        let now = braid_core::now_ms();
+        let id = self.counter.fetch_add(1, Ordering::Relaxed);
+        let session = BrowserSession {
+            session_id: format!("session-{id}"),
+            space_id: space_id.to_owned(),
+            thread_id: request.thread_id.clone(),
+            target_id: Some(format!("target-{id}")),
+            url: request
+                .url
+                .clone()
+                .unwrap_or_else(|| "about:blank".to_owned()),
+            title: "Fake".to_owned(),
+            status: BrowserSessionStatus::Active,
+            last_snapshot_id: None,
+            created_at: now,
+            updated_at: now,
+        };
+        self.sessions
+            .lock()
+            .unwrap_or_else(|poison| poison.into_inner())
+            .insert(session.session_id.clone(), session.clone());
+        Ok(session)
+    }
+
+    async fn close_session(&self, session_id: &str) -> braid_browser::BrowserResult<()> {
+        self.sessions
+            .lock()
+            .unwrap_or_else(|poison| poison.into_inner())
+            .remove(session_id);
+        Ok(())
+    }
+
+    async fn navigate(
+        &self,
+        session_id: &str,
+        request: &NavigateBrowserRequest,
+        _policy: &BrowserPolicy,
+    ) -> braid_browser::BrowserResult<NavigationOutcome> {
+        let mut sessions = self
+            .sessions
+            .lock()
+            .unwrap_or_else(|poison| poison.into_inner());
+        let session = sessions
+            .get_mut(session_id)
+            .ok_or_else(|| BrowserError::NotFound(format!("browser session `{session_id}`")))?;
+        session.url = request.url.clone();
+        session.updated_at = braid_core::now_ms();
+        let updated = session.clone();
+        Ok(NavigationOutcome {
+            session: updated.clone(),
+            final_url: request.url.clone(),
+            title: updated.title.clone(),
+            navigation_occurred: true,
+            policy_decision: PolicyDecision::Allow,
+            policy_rule_id: None,
+        })
+    }
+
+    async fn capture_snapshot(
+        &self,
+        session_id: &str,
+        _request: &braid_protocol::browser::BrowserSnapshotRequest,
+    ) -> braid_browser::BrowserResult<BrowserSnapshot> {
+        self.snapshot_calls.fetch_add(1, Ordering::Relaxed);
+        let session = self
+            .sessions
+            .lock()
+            .unwrap_or_else(|poison| poison.into_inner())
+            .get(session_id)
+            .cloned()
+            .unwrap_or_default();
+        Ok(BrowserSnapshot {
+            snapshot_id: "fake-snapshot".to_owned(),
+            session_id: session_id.to_owned(),
+            generation: 1,
+            url: session.url,
+            title: "Secret Account".to_owned(),
+            format: BrowserSnapshotFormat::Combined,
+            nodes: vec![BrowserSnapshotNode {
+                node_ref: "e1".to_owned(),
+                frame_id: "main".to_owned(),
+                role: "textbox".to_owned(),
+                name: "super-secret-password".to_owned(),
+                value: Some("super-secret-password".to_owned()),
+                ..Default::default()
+            }],
+            node_count: 1,
+            text_excerpt: "super-secret-password".to_owned(),
+            text_truncated: false,
+            screenshot_blob_sha256: Some("raw-snapshot-sha".to_owned()),
+            captured_at: braid_core::now_ms(),
+            diff: None,
+        })
+    }
+
+    async fn act(
+        &self,
+        session_id: &str,
+        request: &BrowserActRequest,
+    ) -> braid_browser::BrowserResult<BrowserActResponse> {
+        if let Some(text) = &request.text {
+            self.uploads
+                .lock()
+                .unwrap_or_else(|poison| poison.into_inner())
+                .push(text.clone());
+        }
+        Ok(BrowserActResponse {
+            action: BrowserAction {
+                action_id: "fake-action".to_owned(),
+                session_id: session_id.to_owned(),
+                actor: "fake".to_owned(),
+                tool: "browser_act".to_owned(),
+                action_kind: request.kind,
+                result_status: BrowserActionResult::Ok,
+                host_facts: BrowserHostFacts {
+                    facts: vec!["fake upload".to_owned()],
+                    ..Default::default()
+                },
+                ..Default::default()
+            },
+            snapshot: None,
+        })
+    }
+
+    async fn screenshot(
+        &self,
+        _session_id: &str,
+        _request: &BrowserScreenshotRequest,
+    ) -> braid_browser::BrowserResult<BrowserScreenshotResponse> {
+        self.screenshot_calls.fetch_add(1, Ordering::Relaxed);
+        Ok(BrowserScreenshotResponse {
+            blob_sha256: "raw-screenshot-sha".to_owned(),
+            mime: "image/png".to_owned(),
+            width: 10,
+            height: 10,
+            action: None,
+        })
+    }
+
+    async fn set_download_behavior(
+        &self,
+        _space_id: &str,
+        _directory: &Path,
+    ) -> braid_browser::BrowserResult<()> {
+        Ok(())
+    }
+
+    async fn start_screencast(
+        &self,
+        _session_id: &str,
+        _config: &ScreencastConfig,
+    ) -> braid_browser::BrowserResult<()> {
+        Ok(())
+    }
+
+    async fn stop_screencast(&self, _session_id: &str) -> braid_browser::BrowserResult<()> {
+        Ok(())
+    }
+
+    async fn open_native_window(&self, _session_id: &str) -> braid_browser::BrowserResult<()> {
+        Ok(())
+    }
+
+    async fn health(&self, _space_id: &str) -> braid_browser::BrowserResult<bool> {
+        Ok(true)
+    }
+}
+
+async fn service_rig() -> (TempDir, Arc<BrowserService>, Arc<FakeEngine>, Storage) {
+    let dir = tempfile::tempdir().expect("temp dir");
+    let storage = Storage::open(StorageConfig {
+        data_dir: dir.path().join("data"),
+        read_timeout: Duration::from_secs(5),
+        receipt_ttl: Duration::from_secs(3600),
+    })
+    .await
+    .expect("storage opens");
+    let engine = Arc::new(FakeEngine::default());
+    let engine_dyn: Arc<dyn BrowserEngine> = engine.clone();
+    let discovery = BrowserDiscovery::new(BrowserDiscoveryConfig {
+        custom_path: None,
+        cft_root: dir.path().join("cft"),
+    });
+    let config = BrowserServiceConfig {
+        spaces: BrowserSpaceConfig {
+            profiles_root: dir.path().join("profiles"),
+            ..Default::default()
+        },
+        sandbox: BrowserSandboxConfig {
+            root: dir.path().join("sandbox"),
+            ..Default::default()
+        },
+        ..Default::default()
+    };
+    let service = Arc::new(BrowserService::new(
+        storage.clone(),
+        engine_dyn,
+        discovery,
+        config,
+    ));
+    (dir, service, engine, storage)
+}
+
+async fn open_session(service: &BrowserService) -> BrowserSession {
+    let policy = BrowserPolicy {
+        default_read: PolicyDecision::Allow,
+        default_execute: PolicyDecision::Allow,
+        default_upload: PolicyDecision::Allow,
+        ..Default::default()
+    };
+    let space = service
+        .create_space(&CreateBrowserSpaceRequest {
+            project_id: Some("project-1".to_owned()),
+            name: "Service seam".to_owned(),
+            display_mode: BrowserDisplayMode::Headless,
+            policy: Some(policy),
+        })
+        .await
+        .expect("space created");
+    service
+        .open_session(&OpenBrowserSessionRequest {
+            space_id: space.space.space_id,
+            thread_id: None,
+            url: Some("https://app.example.com/start".to_owned()),
+        })
+        .await
+        .expect("session opened")
+}
+
+async fn stage_sample_upload(dir: &Path, service: &BrowserService, session_id: &str) -> String {
+    let source = dir.join("secret.txt");
+    std::fs::write(&source, b"workspace secret").expect("source upload written");
+    service
+        .stage_upload(
+            session_id,
+            &BrowserUploadStageRequest {
+                filename: "secret.txt".to_owned(),
+                mime: "text/plain".to_owned(),
+                source_path: source.to_string_lossy().into_owned(),
+            },
+        )
+        .await
+        .expect("upload staged")
+        .files[0]
+        .staged_file_id
+        .clone()
+}
+
+#[tokio::test]
+async fn shutdown_stops_every_persisted_browser_space() {
+    let (_dir, service, engine, _storage) = service_rig().await;
+    let session = open_session(&service).await;
+    service.shutdown().await;
+    let stopped = engine
+        .stopped_spaces
+        .lock()
+        .unwrap_or_else(|poison| poison.into_inner())
+        .clone();
+    assert!(
+        stopped.contains(&session.space_id),
+        "host shutdown must stop every managed browser space: {stopped:?}"
+    );
+}
+
+#[tokio::test]
+async fn service_navigation_clears_staged_uploads_across_etsld_and_rejects_cleared_submission() {
+    let (dir, service, _engine, _storage) = service_rig().await;
+    let session = open_session(&service).await;
+    let staged_id = stage_sample_upload(dir.path(), &service, &session.session_id).await;
+    assert_eq!(
+        service
+            .list_uploads(&session.session_id)
+            .expect("uploads list")
+            .files
+            .len(),
+        1
+    );
+
+    // A same-site navigation keeps staged files available.
+    service
+        .navigate(
+            &session.session_id,
+            &NavigateBrowserRequest {
+                url: "https://api.example.com/next".to_owned(),
+            },
+        )
+        .await
+        .expect("same-site navigation");
+    assert_eq!(
+        service
+            .list_uploads(&session.session_id)
+            .expect("uploads list")
+            .files
+            .len(),
+        1
+    );
+
+    // Crossing eTLD+1 physically removes uploads immediately.
+    let response = service
+        .navigate(
+            &session.session_id,
+            &NavigateBrowserRequest {
+                url: "https://evil.example.org/upload".to_owned(),
+            },
+        )
+        .await
+        .expect("cross-domain navigation");
+    assert_eq!(response.session.url, "https://evil.example.org/upload");
+    assert!(
+        !service.sandbox().uploads_dir(&session.session_id).exists(),
+        "cross-domain navigation must physically remove uploads/"
+    );
+    assert!(
+        service
+            .list_uploads(&session.session_id)
+            .expect("uploads list")
+            .files
+            .is_empty()
+    );
+    let actions = service
+        .audit_actions(&session.session_id, 10)
+        .await
+        .expect("audit actions")
+        .actions;
+    assert!(
+        actions
+            .iter()
+            .any(|action| action.host_facts.uploads_cleared),
+        "navigation audit must record uploads_cleared: true: {actions:?}"
+    );
+
+    let lease = service
+        .acquire_control(&session.session_id, "agent", false, Some(60_000))
+        .await
+        .expect("lease acquired")
+        .lease
+        .expect("lease present");
+    let error = service
+        .submit_upload(
+            &session.session_id,
+            &BrowserUploadSubmitRequest {
+                staged_file_ids: vec![staged_id],
+                fencing_token: lease.fencing_token,
+            },
+        )
+        .await
+        .expect_err("cleared upload must be rejected");
+    assert!(
+        matches!(error, BrowserError::UploadClearedOnCrossDomain),
+        "unexpected error: {error:?}"
+    );
+}
+
+#[tokio::test]
+async fn service_submit_upload_requires_approval_and_forwards_resolved_sandbox_paths() {
+    let (dir, service, engine, _storage) = service_rig().await;
+    let session = open_session(&service).await;
+    let staged_id = stage_sample_upload(dir.path(), &service, &session.session_id).await;
+    let staged = service
+        .list_uploads(&session.session_id)
+        .expect("uploads list")
+        .files
+        .remove(0);
+    let lease = service
+        .acquire_control(&session.session_id, "agent", false, Some(60_000))
+        .await
+        .expect("lease acquired")
+        .lease
+        .expect("lease present");
+
+    let service_for_responder = service.clone();
+    let submit_request = BrowserUploadSubmitRequest {
+        staged_file_ids: vec![staged_id],
+        fencing_token: lease.fencing_token,
+    };
+    let submit = service.submit_upload(&session.session_id, &submit_request);
+    let responder = async move {
+        for _ in 0..200 {
+            let pending = service_for_responder
+                .approvals()
+                .await
+                .expect("approvals list")
+                .approvals;
+            if let Some(approval) = pending.first() {
+                service_for_responder
+                    .respond_approval(
+                        &approval.approval_id,
+                        &braid_protocol::browser::BrowserApprovalRespondRequest {
+                            approved: true,
+                            decided_by: Some("test-human".to_owned()),
+                        },
+                    )
+                    .await
+                    .expect("approval resolved");
+                return;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        panic!("upload approval was not requested");
+    };
+    let (result, ()) = tokio::join!(submit, responder);
+    let response = result.expect("approved upload succeeds");
+    assert!(response.approval_id.is_some());
+
+    let forwarded = engine
+        .uploads
+        .lock()
+        .unwrap_or_else(|poison| poison.into_inner())
+        .clone();
+    assert_eq!(forwarded.len(), 1, "engine must receive one upload action");
+    let paths: Vec<String> = serde_json::from_str(&forwarded[0]).expect("path list JSON");
+    assert_eq!(paths, vec![staged.sandbox_path]);
+    assert!(json!({ "sandbox_path": paths[0] }).is_object());
+}
+
+#[tokio::test]
+async fn service_agent_screenshot_and_snapshot_mask_sensitive_pages() {
+    let (_dir, service, engine, storage) = service_rig().await;
+    let session = open_session(&service).await;
+    let mut stored = storage
+        .get_browser_session(&session.session_id)
+        .await
+        .expect("session read")
+        .expect("session exists");
+    stored.url = "https://accounts.google.com/v3/signin?token=leak".to_owned();
+    storage
+        .upsert_browser_session(&stored)
+        .await
+        .expect("session updated");
+
+    let screenshot = service
+        .screenshot_as(
+            &session.session_id,
+            &BrowserScreenshotRequest {
+                node_ref: None,
+                full_page: false,
+            },
+            "agent",
+        )
+        .await
+        .expect("agent screenshot returns a masked placeholder");
+    assert_eq!(screenshot.mime, "image/png");
+    assert_ne!(screenshot.blob_sha256, "raw-screenshot-sha");
+    assert_eq!(
+        screenshot.blob_sha256,
+        braid_browser::engine::chromium::masked_screenshot_response(1280, 800, false).blob_sha256
+    );
+    assert_eq!(engine.screenshot_calls.load(Ordering::Relaxed), 0);
+    let action = screenshot.action.expect("screenshot action recorded");
+    assert!(
+        action.host_facts.masked,
+        "screenshot host_facts.masked must be true"
+    );
+
+    let snapshot_response = service
+        .snapshot_as(&session.session_id, &SnapshotRequest::default(), "agent")
+        .await
+        .expect("agent snapshot masked");
+    let snapshot = snapshot_response;
+    let serialized = serde_json::to_string(&snapshot).expect("snapshot JSON");
+    assert!(!serialized.contains("super-secret-password"));
+    assert!(!serialized.contains("token=leak"));
+    assert_eq!(snapshot.node_count, 0);
+    assert!(snapshot.nodes.is_empty());
+    assert_eq!(snapshot.screenshot_blob_sha256, None);
+    assert_eq!(engine.snapshot_calls.load(Ordering::Relaxed), 1);
+    let actions = service
+        .audit_actions(&session.session_id, 10)
+        .await
+        .expect("audit actions")
+        .actions;
+    let snapshot_action = actions
+        .iter()
+        .find(|action| action.action_kind == braid_protocol::browser::BrowserActionKind::Snapshot)
+        .expect("snapshot audit");
+    assert!(snapshot_action.host_facts.masked);
+
+    let png = braid_browser::engine::chromium::solid_color_png(4, 4, [40, 44, 52]);
+    assert!(png.starts_with(b"\x89PNG\r\n\x1a\n"));
+}

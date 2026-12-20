@@ -114,7 +114,8 @@ check_crate braid-core braid-protocol
 check_crate braid-adapters braid-protocol braid-core
 check_crate braid-git braid-protocol braid-core
 check_crate braid-pty braid-protocol braid-core
-check_crate braid-server braid-protocol braid-core braid-adapters braid-git braid-pty
+check_crate braid-browser braid-protocol braid-core
+check_crate braid-server braid-protocol braid-core braid-adapters braid-git braid-pty braid-browser
 check_crate braid-cli braid-protocol braid-core braid-adapters braid-git braid-pty braid-server
 
 echo "== src-tauri L5 dependencies stay within the shared host stack"
@@ -200,7 +201,7 @@ pass "no Vercel AI SDK dependencies declared"
 
 if [ "$strict_final" -eq 1 ]; then
   echo "== Final target completeness (--strict-final)"
-  for crate in braid-protocol braid-core braid-adapters braid-git braid-pty braid-server braid-cli; do
+  for crate in braid-protocol braid-core braid-adapters braid-git braid-pty braid-browser braid-server braid-cli; do
     if [ ! -f "crates/$crate/Cargo.toml" ]; then
       fail "strict-final: crates/$crate/Cargo.toml missing"
       continue

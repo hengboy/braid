@@ -38,6 +38,7 @@ use tokio::io::BufReader;
 use tokio::process::{ChildStdin, ChildStdout};
 use tokio::sync::{Mutex as AsyncMutex, mpsc, oneshot};
 
+use crate::acp::browser_mcp::{self, BrowserMcpBinding};
 use crate::executable;
 use crate::process::{
     self, ActivityMonitor, ActivityStage, ManagedProcess, StderrAuthProbe, WatchdogTimeouts,
@@ -1054,14 +1055,71 @@ impl ProviderAdapter for ClaudeCliAdapter {
         }
 
         let program = self.program()?;
-        let args = self.turn_args(&ctx);
+        let mut binding = BrowserMcpBinding {
+            provider: "claude".to_owned(),
+            actor: "claude".to_owned(),
+            thread_id: Some(ctx.thread_id.clone()),
+            turn_id: Some(ctx.turn_id.clone()),
+            project_id: None,
+            subagent_id: None,
+            restricted_browser_only: false,
+            session_ids: Vec::new(),
+        };
+        browser_mcp::apply_env_restrictions(&mut binding, &ctx.env);
+        let browser_access = browser_mcp::resolve_access(&binding).await;
+        let restricted = binding.restricted_browser_only
+            || browser_access
+                .as_ref()
+                .is_some_and(|access| access.restricted_browser_only);
+        if restricted && browser_access.is_none() {
+            return Err(AdapterError::Spawn(
+                "restricted browser subagent requires a valid single-session browser token"
+                    .to_owned(),
+            ));
+        }
+        let mut args = self.turn_args(&ctx);
+        if restricted {
+            args.extend(browser_mcp::claude_subagent_args());
+        }
+        let mut browser_env = Vec::new();
+        let mut config_cleanup = None;
+        if let Some(access) = browser_access.as_ref() {
+            let command = browser_mcp::resolve_braid_command();
+            let config = browser_mcp::claude_mcp_config_json(&command, access);
+            match browser_mcp::write_private_config_file(&config) {
+                Ok(path) => {
+                    args.push("--mcp-config".to_owned());
+                    args.push(path.to_string_lossy().into_owned());
+                    config_cleanup = Some(path);
+                }
+                Err(error) => {
+                    tracing::warn!(%error, "writing the Claude MCP config failed");
+                }
+            }
+            browser_env = browser_mcp::stdio_env(access);
+        }
         // Encode attachments before spawning so an unreadable blob never leaves an orphan child.
         let content = protocol::user_content(&ctx.provider_user_text(), &ctx.resolved_attachments)?;
         // Session-scoped variables are merged over the adapter defaults and applied to the child
         // only, so two sessions can hold distinct provider state without touching the host env.
         let mut env = self.env.clone();
         env.extend(ctx.env.iter().cloned());
-        let (process, io) = ManagedProcess::spawn(&program, &args, &ctx.cwd, &env)?;
+        env.extend(browser_env);
+        let (process, io) = match ManagedProcess::spawn(&program, &args, &ctx.cwd, &env) {
+            Ok(spawned) => spawned,
+            Err(error) => {
+                if let Some(path) = config_cleanup {
+                    let _ = tokio::fs::remove_file(path).await;
+                }
+                return Err(error);
+            }
+        };
+        if let Some(path) = config_cleanup {
+            tokio::spawn(async move {
+                tokio::time::sleep(Duration::from_secs(60)).await;
+                let _ = tokio::fs::remove_file(path).await;
+            });
+        }
         let monitor = Arc::new(ActivityMonitor::new());
         process::spawn_stderr_drain(
             io.stderr,

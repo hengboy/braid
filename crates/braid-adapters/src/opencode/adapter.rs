@@ -43,6 +43,7 @@ use tokio::sync::Mutex as AsyncMutex;
 use tokio::sync::{Notify, mpsc, watch};
 use tokio::task::AbortHandle;
 
+use crate::acp::browser_mcp::{self, BrowserMcpAccess, BrowserMcpBinding};
 use crate::executable;
 use crate::extensions::list_agent_extensions;
 use crate::process::{self, ActivityMonitor, ActivityStage, ManagedProcess, WatchdogTimeouts};
@@ -1210,6 +1211,8 @@ pub struct OpenCodeAdapter {
     executable_program: Option<PathBuf>,
     client: reqwest::Client,
     managed: AsyncMutex<HashMap<String, Arc<ManagedServer>>>,
+    /// Dedicated managed servers for restricted browser-only subagent turns, keyed by tab scope.
+    managed_restricted: AsyncMutex<HashMap<String, Arc<ManagedServer>>>,
     watchdog: WatchdogTimeouts,
     turns: Arc<TurnTable>,
     /// Provider background jobs tracked across turns, keyed by job id.
@@ -1257,6 +1260,7 @@ impl OpenCodeAdapter {
             executable_program: executable::find_executable("opencode"),
             client: reqwest::Client::new(),
             managed: AsyncMutex::new(HashMap::new()),
+            managed_restricted: AsyncMutex::new(HashMap::new()),
             watchdog: WatchdogTimeouts::default(),
             turns: Arc::new(TurnTable::default()),
             jobs: Arc::new(Mutex::new(HashMap::new())),
@@ -1353,15 +1357,89 @@ impl OpenCodeAdapter {
         self
     }
 
-    /// Resolves the server this turn talks to, starting the managed child at most once.
+    /// Builds the browser MCP binding for one turn context.
+    fn browser_binding(&self, ctx: Option<&TurnContext>) -> BrowserMcpBinding {
+        let mut binding = BrowserMcpBinding {
+            provider: "opencode".to_owned(),
+            actor: "opencode".to_owned(),
+            thread_id: ctx.map(|ctx| ctx.thread_id.clone()),
+            turn_id: ctx.map(|ctx| ctx.turn_id.clone()),
+            project_id: None,
+            subagent_id: None,
+            restricted_browser_only: false,
+            session_ids: Vec::new(),
+        };
+        if let Some(ctx) = ctx {
+            browser_mcp::apply_env_restrictions(&mut binding, &ctx.env);
+        }
+        binding
+    }
+
+    /// Resolves scoped browser MCP access for the turn context, when the host provides one.
+    async fn browser_access(&self, ctx: Option<&TurnContext>) -> Option<BrowserMcpAccess> {
+        self.browser_access_for_turn(ctx).await.1
+    }
+
+    /// Resolves the binding's restriction flag together with its scoped browser access.
+    async fn browser_access_for_turn(
+        &self,
+        ctx: Option<&TurnContext>,
+    ) -> (bool, Option<BrowserMcpAccess>) {
+        let binding = self.browser_binding(ctx);
+        let restricted = binding.restricted_browser_only;
+        (restricted, browser_mcp::resolve_access(&binding).await)
+    }
+
+    /// Resolves the server this turn talks to, keeping restricted subagent turns isolated.
     async fn endpoint(&self, ctx: &TurnContext) -> Result<Arc<ServerEndpoint>, AdapterError> {
+        let (restricted, access) = self.browser_access_for_turn(Some(ctx)).await;
+        if restricted {
+            if self.attached_url.is_some() {
+                return Err(AdapterError::Unsupported(
+                    "restricted browser subagent requires a managed OpenCode server".to_owned(),
+                ));
+            }
+            let Some(access) = access else {
+                return Err(AdapterError::Spawn(
+                    "restricted browser subagent requires a valid single-session browser token"
+                        .to_owned(),
+                ));
+            };
+            return self
+                .restricted_managed_endpoint(&ctx.cwd, &ctx.env, &access)
+                .await;
+        }
         if let Some(url) = &self.attached_url {
             return Ok(Arc::new(ServerEndpoint {
                 base_url: url.clone(),
                 password: self.password.clone(),
             }));
         }
-        self.managed_endpoint(&ctx.cwd, &ctx.env).await
+        self.managed_endpoint(&ctx.cwd, &ctx.env, access.as_ref())
+            .await
+    }
+
+    /// Resolves the isolated managed server for a restricted browser-only subagent turn.
+    async fn restricted_managed_endpoint(
+        &self,
+        cwd: &std::path::Path,
+        env: &[(String, String)],
+        access: &BrowserMcpAccess,
+    ) -> Result<Arc<ServerEndpoint>, AdapterError> {
+        let key = access.session_ids.join(",");
+        let mut managed = self.managed_restricted.lock().await;
+        if let Some(server) = managed.get(&key)
+            && !server.process.has_exited()
+        {
+            return Ok(server.endpoint.clone());
+        }
+        if let Some(server) = managed.remove(&key) {
+            server.process.terminate().await;
+        }
+        let server = self.spawn_managed(cwd, env, Some(access)).await?;
+        let endpoint = server.endpoint.clone();
+        managed.insert(key, server);
+        Ok(endpoint)
     }
 
     /// Resolves the shared managed server, starting it in `cwd` when none runs yet.
@@ -1372,6 +1450,7 @@ impl OpenCodeAdapter {
         &self,
         cwd: &std::path::Path,
         env: &[(String, String)],
+        access: Option<&BrowserMcpAccess>,
     ) -> Result<Arc<ServerEndpoint>, AdapterError> {
         let mut managed = self.managed.lock().await;
         if let Some(server) = managed.get(MANAGED_SERVER_KEY) {
@@ -1381,7 +1460,7 @@ impl OpenCodeAdapter {
                 .unwrap_or_else(|poison| poison.into_inner()) = Instant::now();
             return Ok(server.endpoint.clone());
         }
-        let server = self.spawn_managed(cwd, env).await?;
+        let server = self.spawn_managed(cwd, env, access).await?;
         let endpoint = server.endpoint.clone();
         managed.insert(MANAGED_SERVER_KEY.to_owned(), server);
         self.notify_managed_ready();
@@ -1491,6 +1570,7 @@ impl OpenCodeAdapter {
         &self,
         cwd: &std::path::Path,
         env: &[(String, String)],
+        access: Option<&BrowserMcpAccess>,
     ) -> Result<Arc<ManagedServer>, AdapterError> {
         let program = self
             .executable_program
@@ -1498,7 +1578,7 @@ impl OpenCodeAdapter {
             .ok_or_else(|| AdapterError::Spawn("`opencode` was not found on PATH".to_owned()))?;
         let program = program.to_string_lossy().into_owned();
         let args: Vec<String> = MANAGED_ARGS.iter().map(|arg| (*arg).to_owned()).collect();
-        let mut env = self.managed_env(env);
+        let mut env = self.managed_env(env, access);
         // One shared server can serve several threads, so it must not inherit a single
         // thread's process tag; stopping one thread would otherwise attribute every sibling.
         env.retain(|(name, _)| name != braid_core::runtime::SESSION_PROCESS_TAG_ENV);
@@ -1590,27 +1670,45 @@ impl OpenCodeAdapter {
 
     /// Environment the managed `opencode serve` starts with, including the inline config document.
     ///
-    /// The user's config file is never modified: the MCP policy overrides and the intrinsic
-    /// `experimental.todo` flag are expressed as one inline config document that OpenCode merges
-    /// over that file. A document the host or the operator already carries in
+    /// The user's config file is never modified: the MCP policy overrides, browser access and the
+    /// intrinsic `experimental.todo` flag are expressed as one inline config document that OpenCode
+    /// merges over that file. A document the host or the operator already carries in
     /// `OPENCODE_CONFIG_CONTENT` is the merge base, so keys it declared are preserved.
-    fn managed_env(&self, env: &[(String, String)]) -> Vec<(String, String)> {
+    fn managed_env(
+        &self,
+        env: &[(String, String)],
+        access: Option<&BrowserMcpAccess>,
+    ) -> Vec<(String, String)> {
         let mut env = env.to_vec();
-        let config_path = self
-            .extension_home
-            .as_ref()
-            .map(|home| home.join(mcp_policy::USER_CONFIG_RELATIVE_PATH));
         let existing = env
             .iter()
             .rev()
             .find(|(key, _)| key == mcp_policy::CONFIG_CONTENT_ENV)
             .map(|(_, value)| value.clone())
             .or_else(|| std::env::var(mcp_policy::CONFIG_CONTENT_ENV).ok());
-        let content = mcp_policy::managed_config_content(
+        let config_path = self
+            .extension_home
+            .as_ref()
+            .map(|home| home.join(mcp_policy::USER_CONFIG_RELATIVE_PATH));
+        let base = mcp_policy::managed_config_content(
             self.mcp_policy,
             config_path.as_deref(),
             existing.as_deref(),
         );
+        let content = if let Some(access) = access.filter(|access| access.restricted_browser_only) {
+            browser_mcp::merge_opencode_subagent_config(Some(&base), access)
+        } else {
+            match (config_path.as_deref(), access) {
+                (Some(path), Some(access)) => mcp_policy::browser_config_content(
+                    self.mcp_policy,
+                    path,
+                    existing.as_deref(),
+                    access,
+                ),
+                (_, Some(access)) => browser_mcp::merge_opencode_config(Some(&base), access),
+                (_, None) => base,
+            }
+        };
         env.push((mcp_policy::CONFIG_CONTENT_ENV.to_owned(), content));
         env
     }
@@ -2148,7 +2246,11 @@ impl ProviderAdapter for OpenCodeAdapter {
                 if self.executable_program.is_none() {
                     return Ok(vec![fallback_model()]);
                 }
-                match self.managed_endpoint(&std::env::temp_dir(), &[]).await {
+                let (_, access) = self.browser_access_for_turn(None).await;
+                match self
+                    .managed_endpoint(&std::env::temp_dir(), &[], access.as_ref())
+                    .await
+                {
                     Ok(endpoint) => (endpoint, true),
                     Err(error) => {
                         tracing::warn!(
@@ -2616,7 +2718,11 @@ impl ProviderAdapter for OpenCodeAdapter {
                 base_url: url.clone(),
                 password: self.password.clone(),
             }),
-            None => self.managed_endpoint(&std::env::temp_dir(), &[]).await?,
+            None => {
+                let access = self.browser_access(None).await;
+                self.managed_endpoint(&std::env::temp_dir(), &[], access.as_ref())
+                    .await?
+            }
         };
         let path = format!("/api/session/{session_id}/fork");
         let response = self
@@ -2728,6 +2834,11 @@ impl ProviderAdapter for OpenCodeAdapter {
             }
             // Every server is gone, so no late reply can resolve against its sessions.
             self.turns.clear();
+        }
+        drop(managed);
+        let mut restricted = self.managed_restricted.lock().await;
+        for (_, server) in restricted.drain() {
+            server.process.terminate().await;
         }
     }
 }

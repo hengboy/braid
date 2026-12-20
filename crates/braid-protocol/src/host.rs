@@ -163,6 +163,27 @@ pub struct HostCapabilities {
     #[ts(as = "Option<bool>")]
     #[ts(optional)]
     pub supports_cli_control: bool,
+    /// Whether this host serves the browser automation surface.
+    #[serde(default)]
+    pub supports_browser: bool,
+    /// Whether this host can open a native browser window.
+    #[serde(default)]
+    pub supports_native_browser_window: bool,
+    /// Whether this host streams browser screencast frames.
+    #[serde(default)]
+    pub supports_browser_screencast: bool,
+    /// Whether this host tracks browser downloads.
+    #[serde(default)]
+    pub supports_browser_downloads: bool,
+    /// Whether this host exposes browser developer tools.
+    #[serde(default)]
+    pub supports_browser_devtools: bool,
+    /// Whether this host can download the managed browser runtime.
+    #[serde(default)]
+    pub supports_cft_download: bool,
+    /// Managed browser engine name advertised by this host.
+    #[serde(default)]
+    pub browser_engine: String,
 }
 
 /// A model offered by a provider, with its supported reasoning levels.

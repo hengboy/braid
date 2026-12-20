@@ -34,6 +34,7 @@ use tower_http::trace::TraceLayer;
 use crate::api_attachments;
 use crate::api_auth;
 use crate::api_blobs;
+use crate::api_browser;
 use crate::api_cli_control;
 use crate::api_diagnostics;
 use crate::api_extensions;
@@ -50,7 +51,9 @@ use crate::api_usage;
 use crate::api_worktree_config;
 use crate::api_worktree_resources;
 use crate::config::memory_credential_present;
+use crate::mcp::{self, BrowserGateway};
 use crate::state::ServerState;
+use crate::ws_browser;
 use crate::ws_pty;
 use crate::ws_rpc;
 
@@ -251,10 +254,148 @@ impl RateLimiter {
 
 /// Build the complete application router for `state`.
 pub fn build_router(state: Arc<ServerState>) -> Router {
+    let (router, _browser) = build_router_with_browser(state);
+    router
+}
+
+fn build_router_with_browser(state: Arc<ServerState>) -> (Router, Arc<BrowserGateway>) {
+    let gateway = crate::assembly::browser_gateway(&state);
     let protected = Router::new()
         .route("/auth/logout", post(api_auth::logout))
         .route("/auth/tokens", get(api_auth::list_tokens))
         .route("/auth/tokens/{token_id}", delete(api_auth::revoke_token))
+        .route("/browser/capabilities", get(api_browser::capabilities))
+        .route("/browser/runtime", get(api_browser::runtime_status))
+        .route("/browser/runtime/status", get(api_browser::runtime_status))
+        .route(
+            "/browser/runtime/prepare",
+            post(api_browser::prepare_runtime),
+        )
+        .route(
+            "/browser/runtime/install-cft",
+            post(api_browser::prepare_runtime),
+        )
+        .route(
+            "/browser/spaces",
+            get(api_browser::list_spaces).post(api_browser::create_space),
+        )
+        .route("/browser/spaces/ensure", post(api_browser::ensure_space))
+        .route(
+            "/browser/spaces/{space_id}",
+            get(api_browser::get_space).delete(api_browser::delete_space),
+        )
+        .route(
+            "/browser/spaces/{space_id}/policy",
+            patch(api_browser::update_policy),
+        )
+        .route(
+            "/browser/sessions",
+            get(api_browser::list_sessions).post(api_browser::open_session),
+        )
+        .route(
+            "/browser/sessions/{session_id}",
+            delete(api_browser::close_session),
+        )
+        .route(
+            "/browser/sessions/{session_id}/navigate",
+            post(api_browser::navigate),
+        )
+        .route(
+            "/browser/sessions/{session_id}/back",
+            post(api_browser::back),
+        )
+        .route(
+            "/browser/sessions/{session_id}/forward",
+            post(api_browser::forward),
+        )
+        .route(
+            "/browser/sessions/{session_id}/reload",
+            post(api_browser::reload),
+        )
+        .route(
+            "/browser/sessions/{session_id}/stop",
+            post(api_browser::stop),
+        )
+        .route(
+            "/browser/sessions/{session_id}/snapshot",
+            post(api_browser::snapshot),
+        )
+        .route("/browser/sessions/{session_id}/act", post(api_browser::act))
+        .route(
+            "/browser/sessions/{session_id}/screenshot",
+            post(api_browser::screenshot),
+        )
+        .route(
+            "/browser/sessions/{session_id}/network",
+            get(api_browser::network),
+        )
+        .route(
+            "/browser/sessions/{session_id}/lease",
+            get(api_browser::lease),
+        )
+        .route(
+            "/browser/sessions/{session_id}/takeover",
+            post(api_browser::takeover),
+        )
+        .route(
+            "/browser/sessions/{session_id}/release-control",
+            post(api_browser::release_control),
+        )
+        .route(
+            "/browser/sessions/{session_id}/open_native_window",
+            post(api_browser::open_native_window),
+        )
+        .route(
+            "/browser/sessions/{session_id}/open-native-window",
+            post(api_browser::open_native_window),
+        )
+        .route(
+            "/browser/sessions/{session_id}/uploads/stage",
+            post(api_browser::stage_upload),
+        )
+        .route(
+            "/browser/sessions/{session_id}/uploads",
+            get(api_browser::list_uploads),
+        )
+        .route(
+            "/browser/sessions/{session_id}/uploads/submit",
+            post(api_browser::submit_upload),
+        )
+        .route(
+            "/browser/sessions/{session_id}/downloads",
+            get(api_browser::downloads),
+        )
+        .route(
+            "/browser/downloads/{download_id}",
+            get(api_browser::download),
+        )
+        .route(
+            "/browser/sessions/{session_id}/audit",
+            get(api_browser::audit),
+        )
+        .route("/browser/approvals", get(api_browser::approvals))
+        .route(
+            "/browser/approvals/{approval_id}/respond",
+            post(api_browser::respond_approval),
+        )
+        .route("/browser/tokens", post(api_browser::mint_token))
+        .route("/browser/tokens/mint", post(api_browser::mint_token))
+        .route(
+            "/browser/subagents",
+            get(api_browser::list_subagents).post(api_browser::start_subagent),
+        )
+        .route(
+            "/browser/subagents/{run_id}",
+            get(api_browser::get_subagent),
+        )
+        .route(
+            "/browser/subagents/{run_id}/message",
+            post(api_browser::message_subagent),
+        )
+        .route(
+            "/browser/subagents/{run_id}/stop",
+            post(api_browser::stop_subagent),
+        )
         .route(
             "/projects",
             get(api_projects::list_projects).post(api_projects::create_project),
@@ -443,7 +584,10 @@ pub fn build_router(state: Arc<ServerState>) -> Router {
         .merge(Router::new().nest("/api", uploads))
         .route("/ws/rpc", get(ws_rpc::handler))
         .route("/ws/pty/{session_id}", get(ws_pty::handler))
-        .with_state(state.clone());
+        .route("/ws/browser/{session_id}", get(ws_browser::handler))
+        .route("/mcp", post(mcp::handler))
+        .with_state(state.clone())
+        .layer(Extension(Arc::clone(&gateway)));
 
     if let Some(web_dist) = &state.config.web_dist {
         let index = web_dist.join("index.html");
@@ -456,6 +600,8 @@ pub fn build_router(state: Arc<ServerState>) -> Router {
             .route("/api/{*rest}", any(unmatched_api))
             .route("/ws", any(unmatched_api))
             .route("/ws/{*rest}", any(unmatched_api))
+            .route("/mcp", any(unmatched_api))
+            .route("/mcp/{*rest}", any(unmatched_api))
             .with_state(state.clone())
             .fallback_service(ServeDir::new(web_dist).fallback(ServeFile::new(index)));
         router = router.fallback_service(static_router);
@@ -468,12 +614,14 @@ pub fn build_router(state: Arc<ServerState>) -> Router {
             .route("/api/{*rest}", any(unmatched_api))
             .route("/ws", any(unmatched_api))
             .route("/ws/{*rest}", any(unmatched_api))
+            .route("/mcp", any(unmatched_api))
+            .route("/mcp/{*rest}", any(unmatched_api))
             .fallback(embedded_asset)
             .with_state(state.clone());
         router = router.fallback_service(static_router);
     }
 
-    router
+    let router = router
         .layer(Extension(rate_limiter))
         .layer(middleware::from_fn_with_state(
             state.clone(),
@@ -481,12 +629,18 @@ pub fn build_router(state: Arc<ServerState>) -> Router {
         ))
         .layer(CompressionLayer::new())
         .layer(cors_layer(state.clone()))
-        .layer(TraceLayer::new_for_http())
+        .layer(TraceLayer::new_for_http());
+    (router, gateway)
 }
 
 /// Whether `path` is served by the static web fallback rather than the API or WebSocket surface.
 fn is_static_path(path: &str) -> bool {
-    !(path == "/api" || path.starts_with("/api/") || path == "/ws" || path.starts_with("/ws/"))
+    !(path == "/api"
+        || path.starts_with("/api/")
+        || path == "/ws"
+        || path.starts_with("/ws/")
+        || path == "/mcp"
+        || path.starts_with("/mcp/"))
 }
 
 /// Attach the strict static-web Content-Security-Policy to every hosted HTML response.
@@ -599,7 +753,13 @@ async fn embedded_asset(State(state): State<Arc<ServerState>>, uri: Uri) -> Resp
         return (StatusCode::OK, [(header::CONTENT_TYPE, mime)], body).into_response();
     }
     let path = uri.path();
-    if path == "/api" || path.starts_with("/api/") || path == "/ws" || path.starts_with("/ws/") {
+    if path == "/api"
+        || path.starts_with("/api/")
+        || path == "/ws"
+        || path.starts_with("/ws/")
+        || path == "/mcp"
+        || path.starts_with("/mcp/")
+    {
         return StatusCode::NOT_FOUND.into_response();
     }
     match assets.get("index.html") {
@@ -614,6 +774,7 @@ async fn embedded_asset(State(state): State<Arc<ServerState>>, uri: Uri) -> Resp
 pub struct ServerHandle {
     addr: SocketAddr,
     task: Mutex<Option<JoinHandle<()>>>,
+    browser: Option<Arc<BrowserGateway>>,
 }
 
 impl ServerHandle {
@@ -622,12 +783,20 @@ impl ServerHandle {
         self.addr
     }
 
-    /// Stop serving and release the listener. Calling it again is a no-op.
+    /// Stop serving, release the listener and reclaim every managed browser process.
+    ///
+    /// Calling it again is a no-op apart from an idempotent browser shutdown check.
     pub async fn shutdown(&self) {
-        let mut slot = self.task.lock().await;
-        if let Some(task) = slot.take() {
-            task.abort();
-            let _ = task.await;
+        {
+            let mut slot = self.task.lock().await;
+            if let Some(task) = slot.take() {
+                task.abort();
+                let _ = task.await;
+            }
+        }
+        if let Some(browser) = &self.browser {
+            browser.shutdown().await;
+            braid_adapters::acp::browser_mcp::clear_provider();
         }
     }
 }
@@ -640,7 +809,8 @@ pub async fn serve(state: Arc<ServerState>) -> Result<ServerHandle, CoreError> {
     ensure_bindable(&state).await?;
     let listener = tokio::net::TcpListener::bind(state.config.bind).await?;
     let addr = listener.local_addr()?;
-    let router = build_router(state);
+    let (router, browser) = build_router_with_browser(state);
+    browser.set_base_url(format!("http://{addr}"));
     let task = tokio::spawn(async move {
         let service = router.into_make_service_with_connect_info::<SocketAddr>();
         if let Err(error) = axum::serve(listener, service).await {
@@ -650,6 +820,7 @@ pub async fn serve(state: Arc<ServerState>) -> Result<ServerHandle, CoreError> {
     Ok(ServerHandle {
         addr,
         task: Mutex::new(Some(task)),
+        browser: Some(browser),
     })
 }
 

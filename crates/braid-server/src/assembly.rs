@@ -36,6 +36,23 @@ use braid_protocol::host::ProviderHealthStatus;
 use braid_protocol::rpc::EventEnvelope;
 use braid_pty::{PtyManager, PtyManagerConfig};
 
+use crate::mcp::BrowserGateway;
+use crate::state::ServerState;
+
+/// Assemble the shared browser control plane and MCP gateway for one listener.
+///
+/// The resulting gateway owns the [`braid_browser::BrowserService`] used by REST, WebSocket and
+/// MCP callers; [`crate::ServerHandle::shutdown`] calls its shutdown hook so every managed browser
+/// process and pending approval is reclaimed when the host stops.
+pub fn browser_gateway(state: &ServerState) -> Arc<BrowserGateway> {
+    if let Some(gateway) = state.installed_browser_gateway() {
+        return gateway;
+    }
+    let gateway = BrowserGateway::new(state);
+    state.set_browser_gateway(gateway.clone());
+    gateway
+}
+
 /// Upper bound on provider probing before the host is announced.
 ///
 /// A provider probe runs an installed CLI, which can be arbitrarily slow; the

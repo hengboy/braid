@@ -1513,3 +1513,46 @@ test("completed result forwards SDK token usage", async () => {
     },
   });
 });
+
+test("restricted browser subagent turns only expose the braid-browser MCP server", async () => {
+  const captured: QueryOptions[] = [];
+  const manager = new SessionManager({
+    createMcpServer: () => ({ marker: "injected-mcp" }),
+    queryFn: ({ options }) => {
+      captured.push(options);
+      return (async function* () {
+        yield successResult();
+      })();
+    },
+  });
+
+  await withTimeout(
+    runTurn(
+      manager,
+      paramsFor("turn-restricted", "/repo", {
+        env: {
+          BRAID_HOST_URL: "http://127.0.0.1:7420",
+          BRAID_BROWSER_TOKEN: "scoped-browser-token",
+          BRAID_BROWSER_RESTRICTED: "1",
+          BRAID_BROWSER_SUBAGENT_ID: "run-1",
+        },
+      }),
+    ),
+    2000,
+    "restricted browser turn",
+  );
+
+  const options = captured[0];
+  expect(options.allowedTools).toEqual(["mcp__braid-browser__*"]);
+  expect(options.disallowedTools).toContain("Bash");
+  expect(options.disallowedTools).toContain("Write");
+  expect(Object.keys(options.mcpServers)).toEqual(["braid-browser"]);
+  const browser = options.mcpServers["braid-browser"];
+  expect(browser.type).toBe("http");
+  expect(browser.url).toBe("http://127.0.0.1:7420/mcp");
+  expect(browser.headers).toEqual({
+    Authorization: "Bearer scoped-browser-token",
+  });
+  expect(containsInjectedServer(options, false)).toBe(false);
+  expect(options.env.BRAID_BROWSER_SUBAGENT_ID).toBe("run-1");
+});

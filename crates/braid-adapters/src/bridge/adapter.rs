@@ -32,6 +32,7 @@ use braid_protocol::host::{
 use serde_json::{Map, Value, json};
 use tokio::sync::{Mutex as AsyncMutex, mpsc, oneshot};
 
+use crate::acp::browser_mcp::{self, BrowserMcpBinding};
 use crate::executable;
 use crate::process::{self, ActivityMonitor, ManagedProcess, WatchdogTimeouts};
 
@@ -948,9 +949,30 @@ impl ProviderAdapter for ClaudeSdkBridgeAdapter {
 
     async fn start_turn(
         &self,
-        ctx: TurnContext,
+        mut ctx: TurnContext,
         tx: mpsc::Sender<NormalizedAgentEvent>,
     ) -> Result<TurnHandle, AdapterError> {
+        let mut browser_binding = BrowserMcpBinding {
+            provider: "claude_sdk".to_owned(),
+            actor: "claude_sdk".to_owned(),
+            thread_id: Some(ctx.thread_id.clone()),
+            turn_id: Some(ctx.turn_id.clone()),
+            project_id: None,
+            subagent_id: None,
+            restricted_browser_only: false,
+            session_ids: Vec::new(),
+        };
+        browser_mcp::apply_env_restrictions(&mut browser_binding, &ctx.env);
+        let browser_access = browser_mcp::resolve_access(&browser_binding).await;
+        if browser_binding.restricted_browser_only && browser_access.is_none() {
+            return Err(AdapterError::Spawn(
+                "restricted browser subagent requires a valid single-session browser token"
+                    .to_owned(),
+            ));
+        }
+        if let Some(access) = browser_access {
+            ctx.env.extend(browser_mcp::stdio_env(&access));
+        }
         let sidecar = self.ensure_sidecar(&ctx).await?;
         // The sender is registered before the request so an eager answer is never dropped.
         let monitor = Arc::new(ActivityMonitor::new());

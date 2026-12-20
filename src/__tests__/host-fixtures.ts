@@ -18,6 +18,13 @@ export const defaultHostCapabilities = {
   supports_issue_sync: false,
   supports_workspace_reopen: false,
   supports_background_tasks: true,
+  supports_browser: false,
+  supports_native_browser_window: false,
+  supports_browser_screencast: false,
+  supports_browser_downloads: false,
+  supports_browser_devtools: false,
+  supports_cft_download: false,
+  browser_engine: "",
 } satisfies HostCapabilities;
 
 export type HostDescriptorOverrides = Omit<

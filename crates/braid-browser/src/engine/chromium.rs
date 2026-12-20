@@ -1,0 +1,2981 @@
+//! Managed Chromium engine.
+//!
+//! On macOS and Linux the engine launches an isolated Chromium process with
+//! `--remote-debugging-pipe` (no listening TCP port), owns its process group through `setsid`,
+//! stages termination as `SIGTERM -> 2s -> SIGKILL`, and multiplexes CDP over the NUL-delimited
+//! pipe. Sessions map to flattened CDP targets; screencast frames are decoded, framed with the
+//! binary [`ScreencastFrameHeader`] and acknowledged with a bounded in-flight permit pool.
+
+use std::collections::{BTreeMap, HashMap};
+use std::io::Write;
+use std::path::{Path, PathBuf};
+use std::process::Stdio;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, LazyLock};
+use std::time::{Duration, Instant};
+
+use async_trait::async_trait;
+use braid_protocol::browser::{
+    BrowserActRequest, BrowserActResponse, BrowserAction, BrowserActionKind,
+    BrowserActionPermission, BrowserActionResult, BrowserCapabilities, BrowserDisplayMode,
+    BrowserDownload, BrowserDownloadStatus, BrowserHostFacts, BrowserNavigateResponse,
+    BrowserNetworkEntry, BrowserPolicy, BrowserScreenshotRequest, BrowserScreenshotResponse,
+    BrowserSession, BrowserSessionStatus, BrowserSnapshot, BrowserSnapshotFormat,
+    BrowserSnapshotNode, BrowserSnapshotRequest, BrowserSpace, NavigateBrowserRequest,
+    OpenBrowserSessionRequest, PolicyDecision, SCREENCAST_FRAME_FLAG_KEYFRAME,
+    SCREENCAST_FRAME_FORMAT_JPEG, SCREENCAST_FRAME_HEADER_LEN, SCREENCAST_FRAME_MAGIC,
+    SCREENCAST_FRAME_VERSION, ScreencastFrameHeader,
+};
+use serde_json::{Value, json};
+use sha2::{Digest, Sha256};
+use tokio::io::AsyncBufReadExt;
+use tokio::sync::{Mutex, broadcast, watch};
+use uuid::Uuid;
+
+#[cfg(not(unix))]
+use crate::cdp::LoopbackWsTransport;
+use crate::cdp::transport::base64_decode;
+use crate::cdp::{CdpClient, CdpTransport, PipeTransport};
+use crate::engine::discovery::BrowserDiscovery;
+use crate::engine::{
+    BrowserEngine, BrowserLaunchConfig, BrowserSpaceRuntime, EngineEvent, NativeWindowBounds,
+    NavigationOutcome, SCREENCAST_MAX_FRAMES_IN_FLIGHT, ScreencastConfig,
+};
+use crate::error::{BrowserError, BrowserResult};
+use crate::policy::PolicyEngine;
+use crate::sandbox::ensure_private_dir_sync;
+
+/// How long Chrome receives after `SIGTERM` before the process group is killed.
+const TERMINATE_GRACE: Duration = Duration::from_secs(2);
+/// Browser startup handshake budget.
+const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(20);
+/// Page load event wait budget after a navigation command.
+const LOAD_EVENT_TIMEOUT: Duration = Duration::from_secs(8);
+
+/// Static configuration of the managed Chromium engine.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ChromiumEngineConfig {
+    pub executable_path: Option<PathBuf>,
+    pub extra_args: Vec<String>,
+    pub engine_name: String,
+}
+
+impl Default for ChromiumEngineConfig {
+    fn default() -> Self {
+        Self {
+            executable_path: None,
+            extra_args: Vec::new(),
+            engine_name: "chromium".to_owned(),
+        }
+    }
+}
+
+/// One binary screencast frame ready to fan out to WebSocket subscribers.
+#[derive(Debug, Clone)]
+pub struct ScreencastFrame {
+    pub session_id: String,
+    pub header: ScreencastFrameHeader,
+    pub bytes: Vec<u8>,
+}
+
+/// Color used for masked screenshot placeholders on sensitive pages.
+const MASKED_SCREENSHOT_COLOR: [u8; 3] = [40, 44, 52];
+/// Base64 JPEG solid-color placeholder sent to screencast clients on sensitive pages.
+const MASKED_SCREENCAST_JPEG_BASE64: &str = "/9j/4AAQSkZJRgABAgAAAQABAAD//gAQTGF2YzYzLjI0LjEwMAD/2wBDAAg+Pkk+SVVVVVVVVWRdZGhoaGRkZGRoaGhwcHCDg4NwcHBoaHBwfHyDg4+Tj4eHg4eTk5ubm7q6srLZ2eD/////xABMAAEBAAAAAAAAAAAAAAAAAAAABwEBAQAAAAAAAAAAAAAAAAAAAgMQAQAAAAAAAAAAAAAAAAAAAAARAQAAAAAAAAAAAAAAAAAAAAD/wAARCAAQABADASIAAhEAAxEA/9oADAMBAAIRAxEAPwCVgKA//9k=";
+
+static MASKED_SCREENCAST_JPEG: LazyLock<Vec<u8>> = LazyLock::new(|| {
+    base64_decode(MASKED_SCREENCAST_JPEG_BASE64)
+        .expect("embedded masked screencast JPEG must be valid base64")
+});
+
+/// Solid-color PNG bytes used when a sensitive page screenshot must never expose page pixels.
+pub fn solid_color_png(width: u32, height: u32, color: [u8; 3]) -> Vec<u8> {
+    let width = width.clamp(1, 2048);
+    let height = height.clamp(1, 2048);
+    let mut row = Vec::with_capacity(width as usize * 3 + 1);
+    row.push(0);
+    for _ in 0..width {
+        row.extend_from_slice(&color);
+    }
+    let mut scanlines = Vec::with_capacity(row.len() * height as usize);
+    for _ in 0..height {
+        scanlines.extend_from_slice(&row);
+    }
+    let mut encoder = flate2::write::ZlibEncoder::new(Vec::new(), flate2::Compression::default());
+    encoder
+        .write_all(&scanlines)
+        .expect("writing to an in-memory zlib encoder cannot fail");
+    let compressed = encoder
+        .finish()
+        .expect("finishing an in-memory zlib encoder cannot fail");
+    let mut png = Vec::new();
+    png.extend_from_slice(b"\x89PNG\r\n\x1a\n");
+    let mut ihdr = Vec::with_capacity(13);
+    ihdr.extend_from_slice(&width.to_be_bytes());
+    ihdr.extend_from_slice(&height.to_be_bytes());
+    ihdr.extend_from_slice(&[8, 2, 0, 0, 0]);
+    push_png_chunk(&mut png, b"IHDR", &ihdr);
+    push_png_chunk(&mut png, b"IDAT", &compressed);
+    push_png_chunk(&mut png, b"IEND", &[]);
+    png
+}
+
+fn push_png_chunk(out: &mut Vec<u8>, kind: &[u8; 4], data: &[u8]) {
+    out.extend_from_slice(&(data.len() as u32).to_be_bytes());
+    out.extend_from_slice(kind);
+    out.extend_from_slice(data);
+    let mut crc = 0xFFFF_FFFFu32;
+    for byte in kind.iter().chain(data.iter()) {
+        crc ^= u32::from(*byte);
+        for _ in 0..8 {
+            crc = if crc & 1 != 0 {
+                (crc >> 1) ^ 0xEDB8_8320
+            } else {
+                crc >> 1
+            };
+        }
+    }
+    out.extend_from_slice(&(!crc).to_be_bytes());
+}
+
+/// Build a solid-color masked screenshot response for a sensitive identity or payment page.
+pub fn masked_screenshot_response(
+    width: u32,
+    height: u32,
+    _full_page: bool,
+) -> BrowserScreenshotResponse {
+    let width = width.max(1);
+    let height = height.max(1);
+    let bytes = solid_color_png(width, height, MASKED_SCREENSHOT_COLOR);
+    BrowserScreenshotResponse {
+        blob_sha256: hex::encode(Sha256::digest(&bytes)),
+        mime: "image/png".to_owned(),
+        width,
+        height,
+        action: None,
+    }
+}
+
+/// Build the wire-aligned header for one screencast frame.
+fn screencast_header(
+    seq: u64,
+    config: &ScreencastConfig,
+    width: u32,
+    height: u32,
+    format: u8,
+    payload_len: usize,
+) -> ScreencastFrameHeader {
+    ScreencastFrameHeader {
+        magic: SCREENCAST_FRAME_MAGIC,
+        version: SCREENCAST_FRAME_VERSION,
+        flags: SCREENCAST_FRAME_FLAG_KEYFRAME,
+        seq,
+        width: width.max(1),
+        height: height.max(1),
+        dpr_x100: u16::try_from(config.dpr_x100).unwrap_or(u16::MAX),
+        format,
+        payload_len: u32::try_from(payload_len).unwrap_or(u32::MAX),
+    }
+}
+
+/// Encode a wire-aligned binary screencast frame: 29-byte header followed by the codec payload.
+pub fn build_screencast_frame(
+    seq: u64,
+    config: &ScreencastConfig,
+    width: u32,
+    height: u32,
+    format: u8,
+    payload: &[u8],
+) -> Vec<u8> {
+    let header = screencast_header(seq, config, width, height, format, payload.len());
+    let mut out = Vec::with_capacity(SCREENCAST_FRAME_HEADER_LEN + payload.len());
+    out.extend_from_slice(&header.encode());
+    out.extend_from_slice(payload);
+    out
+}
+
+/// Concrete transport used by the managed engine.
+enum EngineTransport {
+    Pipe(PipeTransport),
+    #[cfg(not(unix))]
+    Websocket(LoopbackWsTransport),
+}
+
+#[async_trait]
+impl CdpTransport for EngineTransport {
+    async fn send_frame(&self, payload: &[u8]) -> BrowserResult<()> {
+        match self {
+            Self::Pipe(transport) => transport.send_frame(payload).await,
+            #[cfg(not(unix))]
+            Self::Websocket(transport) => transport.send_frame(payload).await,
+        }
+    }
+
+    async fn recv_frame(&self) -> BrowserResult<Option<Vec<u8>>> {
+        match self {
+            Self::Pipe(transport) => transport.recv_frame().await,
+            #[cfg(not(unix))]
+            Self::Websocket(transport) => transport.recv_frame().await,
+        }
+    }
+
+    async fn recv_frame_into(&self, buf: &mut Vec<u8>) -> BrowserResult<bool> {
+        match self {
+            Self::Pipe(transport) => transport.recv_frame_into(buf).await,
+            #[cfg(not(unix))]
+            Self::Websocket(transport) => transport.recv_frame_into(buf).await,
+        }
+    }
+
+    async fn close(&self) -> BrowserResult<()> {
+        match self {
+            Self::Pipe(transport) => transport.close().await,
+            #[cfg(not(unix))]
+            Self::Websocket(transport) => transport.close().await,
+        }
+    }
+
+    fn is_open(&self) -> bool {
+        match self {
+            Self::Pipe(transport) => transport.is_open(),
+            #[cfg(not(unix))]
+            Self::Websocket(transport) => transport.is_open(),
+        }
+    }
+
+    fn transport_name(&self) -> &'static str {
+        match self {
+            Self::Pipe(transport) => transport.transport_name(),
+            #[cfg(not(unix))]
+            Self::Websocket(transport) => transport.transport_name(),
+        }
+    }
+}
+
+type EngineClient = CdpClient<EngineTransport>;
+
+#[derive(Debug, Clone)]
+struct StoredSnapshot {
+    snapshot_id: String,
+    refs: HashMap<String, (f64, f64)>,
+}
+
+#[derive(Debug, Clone)]
+struct SessionRuntime {
+    session_id: String,
+    space_id: String,
+    thread_id: Option<String>,
+    target_id: String,
+    cdp_session_id: String,
+    url: String,
+    title: String,
+    status: BrowserSessionStatus,
+    generation: u64,
+    snapshot: Option<StoredSnapshot>,
+    created_at: i64,
+    updated_at: i64,
+}
+
+impl SessionRuntime {
+    fn to_browser_session(&self) -> BrowserSession {
+        BrowserSession {
+            session_id: self.session_id.clone(),
+            space_id: self.space_id.clone(),
+            thread_id: self.thread_id.clone(),
+            target_id: Some(self.target_id.clone()),
+            url: self.url.clone(),
+            title: self.title.clone(),
+            status: self.status,
+            last_snapshot_id: self
+                .snapshot
+                .as_ref()
+                .map(|snapshot| snapshot.snapshot_id.clone()),
+            created_at: self.created_at,
+            updated_at: self.updated_at,
+        }
+    }
+
+    fn is_live(&self) -> bool {
+        !matches!(
+            self.status,
+            BrowserSessionStatus::Closed | BrowserSessionStatus::Crashed
+        )
+    }
+}
+
+#[derive(Debug, Clone)]
+struct ScreencastState {
+    config: ScreencastConfig,
+    seq: u64,
+}
+
+struct SpaceRuntime {
+    launch_id: String,
+    profile_dir: PathBuf,
+    display_mode: BrowserDisplayMode,
+    executable: PathBuf,
+    extra_args: Vec<String>,
+    pid: u32,
+    pgid: u32,
+    browser_version: Option<String>,
+    client: Arc<EngineClient>,
+    pid_file: PathBuf,
+    alive: Arc<AtomicBool>,
+    exited_tx: watch::Sender<bool>,
+    child: Arc<Mutex<tokio::process::Child>>,
+    event_task: tokio::task::AbortHandle,
+    intentional_stop: Arc<AtomicBool>,
+    restarting: Arc<AtomicBool>,
+}
+
+#[derive(Default)]
+struct EngineState {
+    spaces: HashMap<String, Arc<SpaceRuntime>>,
+    sessions: HashMap<String, SessionRuntime>,
+    screencasts: HashMap<String, ScreencastState>,
+}
+
+/// Managed Chromium engine implementation.
+#[derive(Clone)]
+pub struct ChromiumEngine {
+    config: ChromiumEngineConfig,
+    state: Arc<Mutex<EngineState>>,
+    events: broadcast::Sender<EngineEvent>,
+    screencast_tx: broadcast::Sender<Arc<ScreencastFrame>>,
+    ack_permits: Arc<tokio::sync::Semaphore>,
+}
+
+impl Default for ChromiumEngine {
+    fn default() -> Self {
+        Self::new(ChromiumEngineConfig::default())
+    }
+}
+
+impl std::fmt::Debug for ChromiumEngine {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter
+            .debug_struct("ChromiumEngine")
+            .field("config", &self.config)
+            .finish_non_exhaustive()
+    }
+}
+
+impl ChromiumEngine {
+    /// Create an engine with the supplied configuration.
+    pub fn new(config: ChromiumEngineConfig) -> Self {
+        let (events, _) = broadcast::channel(512);
+        let (screencast_tx, _) = broadcast::channel(16);
+        Self {
+            config,
+            state: Arc::new(Mutex::new(EngineState::default())),
+            events,
+            screencast_tx,
+            ack_permits: Arc::new(tokio::sync::Semaphore::new(
+                SCREENCAST_MAX_FRAMES_IN_FLIGHT as usize,
+            )),
+        }
+    }
+
+    /// Reference to the static engine configuration.
+    pub fn config(&self) -> &ChromiumEngineConfig {
+        &self.config
+    }
+
+    /// Subscribe to binary screencast frames emitted by every active session.
+    pub fn subscribe_screencast(&self) -> broadcast::Receiver<Arc<ScreencastFrame>> {
+        self.screencast_tx.subscribe()
+    }
+
+    /// Baseline launch arguments for an isolated managed Chromium process.
+    ///
+    /// Chrome 136+ ignores remote debugging flags for the default profile, so a dedicated
+    /// `--user-data-dir` is mandatory. `--app` is intentionally never passed so the native window
+    /// keeps its address bar and TLS lock icon.
+    pub fn build_launch_args(profile_dir: &Path, display_mode: BrowserDisplayMode) -> Vec<String> {
+        let mut args = vec![
+            format!("--user-data-dir={}", profile_dir.display()),
+            "--remote-debugging-pipe".to_owned(),
+            "--no-first-run".to_owned(),
+            "--no-default-browser-check".to_owned(),
+            "--password-store=basic".to_owned(),
+            "--use-mock-keychain".to_owned(),
+            "--disable-search-engine-choice-screen".to_owned(),
+            "--disable-sync".to_owned(),
+            "--disable-background-timer-throttling".to_owned(),
+            "--disable-renderer-backgrounding".to_owned(),
+            "--disable-backgrounding-occluded-windows".to_owned(),
+        ];
+        if display_mode == BrowserDisplayMode::Headless {
+            args.push("--headless=new".to_owned());
+        }
+        args
+    }
+
+    /// Reconfigure a running screencast with new viewport/quality settings.
+    pub async fn reconfigure_screencast(
+        &self,
+        session_id: &str,
+        config: &ScreencastConfig,
+    ) -> BrowserResult<()> {
+        let active = {
+            let state = self.state.lock().await;
+            state.screencasts.contains_key(session_id)
+        };
+        if !active {
+            return Err(BrowserError::NotFound(format!(
+                "active screencast for session `{session_id}`"
+            )));
+        }
+        self.stop_screencast(session_id).await?;
+        self.start_screencast(session_id, config).await
+    }
+
+    async fn active_session(
+        &self,
+        session_id: &str,
+    ) -> BrowserResult<(Arc<SpaceRuntime>, SessionRuntime)> {
+        let (space, session) = {
+            let state = self.state.lock().await;
+            let session =
+                state.sessions.get(session_id).cloned().ok_or_else(|| {
+                    BrowserError::NotFound(format!("browser session `{session_id}`"))
+                })?;
+            if !session.is_live() {
+                return Err(BrowserError::SessionClosed);
+            }
+            let space = state
+                .spaces
+                .get(&session.space_id)
+                .cloned()
+                .ok_or(BrowserError::SessionClosed)?;
+            (space, session)
+        };
+        if !space.alive.load(Ordering::Acquire) {
+            return Err(BrowserError::SessionClosed);
+        }
+        Ok((space, session))
+    }
+
+    async fn start_process(
+        &self,
+        space_id: String,
+        profile_dir: PathBuf,
+        display_mode: BrowserDisplayMode,
+        executable: PathBuf,
+        extra_args: Vec<String>,
+    ) -> BrowserResult<Arc<SpaceRuntime>> {
+        ensure_private_dir_sync(&profile_dir)?;
+        cleanup_profile_orphan(&profile_dir).await;
+        let launch_id = Uuid::now_v7().to_string();
+        let pid_file = profile_dir.join(".braid-chrome.pid");
+
+        let mut args = Self::build_launch_args(&profile_dir, display_mode);
+        #[cfg(not(unix))]
+        {
+            args.retain(|arg| arg != "--remote-debugging-pipe");
+            args.push("--remote-debugging-port=0".to_owned());
+        }
+        for arg in extra_args.iter().filter(|arg| {
+            !arg.starts_with("--user-data-dir") && !arg.starts_with("--remote-debugging-port")
+        }) {
+            if arg == "--app" || arg.starts_with("--app=") {
+                continue;
+            }
+            args.push(arg.clone());
+        }
+
+        let (transport, mut child) = spawn_browser(&executable, &args, &profile_dir).await?;
+        let pid = child.id().ok_or_else(|| {
+            BrowserError::Internal("spawned browser has no process id".to_owned())
+        })?;
+        let pgid = pid;
+        let launch_record = json!({
+            "pid": pid,
+            "pgid": pgid,
+            "launch_id": launch_id,
+            "profile_dir": profile_dir.display().to_string(),
+            "started_at_ms": braid_core::now_ms(),
+        });
+        let _ = tokio::fs::write(&pid_file, serde_json::to_vec(&launch_record)?).await;
+        restrict_file_permissions(&pid_file);
+
+        let stderr_task = child.stderr.take().map(|stderr| {
+            tokio::spawn(async move {
+                let reader = tokio::io::BufReader::new(stderr);
+                let mut lines = reader.lines();
+                while let Ok(Some(line)) = lines.next_line().await {
+                    tracing::debug!(target: "braid_browser::chrome", "{line}");
+                }
+            })
+        });
+
+        let client = Arc::new(EngineClient::new(Arc::new(transport)));
+        let version_result =
+            tokio::time::timeout(HANDSHAKE_TIMEOUT, client.browser_version()).await;
+        let browser_version = match version_result {
+            Ok(Ok(value)) => value
+                .get("product")
+                .and_then(Value::as_str)
+                .or_else(|| value.get("userAgent").and_then(Value::as_str))
+                .map(str::to_owned),
+            Ok(Err(error)) => {
+                terminate_spawned_child(&mut child, pid).await;
+                let _ = tokio::fs::remove_file(&pid_file).await;
+                return Err(BrowserError::Cdp(format!(
+                    "browser handshake failed: {error}"
+                )));
+            }
+            Err(_) => {
+                terminate_spawned_child(&mut child, pid).await;
+                let _ = tokio::fs::remove_file(&pid_file).await;
+                return Err(BrowserError::Cdp("browser handshake timed out".to_owned()));
+            }
+        };
+        let alive = Arc::new(AtomicBool::new(true));
+        let (exited_tx, _) = watch::channel(false);
+        let intentional_stop = Arc::new(AtomicBool::new(false));
+        let restarting = Arc::new(AtomicBool::new(false));
+        let child_handle = Arc::new(Mutex::new(child));
+
+        let event_task = self.spawn_event_listener(
+            space_id.clone(),
+            Arc::clone(&client),
+            Arc::clone(&self.state),
+            self.screencast_tx.clone(),
+            Arc::clone(&self.ack_permits),
+            self.events.clone(),
+        );
+        let runtime = Arc::new(SpaceRuntime {
+            launch_id: launch_id.clone(),
+            profile_dir: profile_dir.clone(),
+            display_mode,
+            executable,
+            extra_args,
+            pid,
+            pgid,
+            browser_version: browser_version.clone(),
+            client: Arc::clone(&client),
+            pid_file: pid_file.clone(),
+            alive: Arc::clone(&alive),
+            exited_tx: exited_tx.clone(),
+            child: Arc::clone(&child_handle),
+            event_task: event_task.abort_handle(),
+            intentional_stop: Arc::clone(&intentional_stop),
+            restarting: Arc::clone(&restarting),
+        });
+        {
+            let mut state = self.state.lock().await;
+            state.spaces.insert(space_id.clone(), Arc::clone(&runtime));
+        }
+        let _ = client
+            .send_command(
+                "Target.setDiscoverTargets",
+                json!({ "discover": true }),
+                None,
+            )
+            .await;
+
+        let waiter_state = Arc::clone(&self.state);
+        let waiter_events = self.events.clone();
+        let waiter_space_id = space_id.clone();
+        let waiter_launch_id = launch_id;
+        tokio::spawn(async move {
+            let status = loop {
+                let next = {
+                    let mut child = child_handle.lock().await;
+                    child.try_wait()
+                };
+                match next {
+                    Ok(Some(status)) => break Some(status),
+                    Ok(None) => tokio::time::sleep(Duration::from_millis(50)).await,
+                    Err(_) => break None,
+                }
+            };
+            alive.store(false, Ordering::Release);
+            let _ = tokio::fs::remove_file(&pid_file).await;
+            let is_restarting = restarting.load(Ordering::Acquire);
+            let is_intentional = intentional_stop.load(Ordering::Acquire);
+            if !is_restarting {
+                let mut closed_sessions = Vec::new();
+                {
+                    let mut state = waiter_state.lock().await;
+                    if state
+                        .spaces
+                        .get(&waiter_space_id)
+                        .is_some_and(|space| space.launch_id == waiter_launch_id)
+                    {
+                        state.spaces.remove(&waiter_space_id);
+                    }
+                    for (session_id, session) in state.sessions.iter_mut() {
+                        if session.space_id == waiter_space_id && session.is_live() {
+                            session.status = if is_intentional {
+                                BrowserSessionStatus::Closed
+                            } else {
+                                BrowserSessionStatus::Crashed
+                            };
+                            session.updated_at = braid_core::now_ms();
+                            closed_sessions.push(session_id.clone());
+                        }
+                    }
+                    let stale_screecasts: Vec<String> = state
+                        .screencasts
+                        .keys()
+                        .filter(|session_id| {
+                            state
+                                .sessions
+                                .get(*session_id)
+                                .is_none_or(|session| session.space_id == waiter_space_id)
+                        })
+                        .cloned()
+                        .collect();
+                    for session_id in stale_screecasts {
+                        state.screencasts.remove(&session_id);
+                    }
+                }
+                let exit_code = status.and_then(|status| status.code());
+                let _ = waiter_events.send(EngineEvent::ProcessExited {
+                    space_id: waiter_space_id.clone(),
+                    code: exit_code,
+                });
+                for session_id in closed_sessions {
+                    let _ = waiter_events.send(EngineEvent::SessionClosed {
+                        session_id,
+                        space_id: waiter_space_id.clone(),
+                        crashed: !is_intentional,
+                    });
+                }
+            }
+            let _ = exited_tx.send_replace(true);
+            if let Some(stderr_task) = stderr_task {
+                stderr_task.abort();
+            }
+        });
+        Ok(runtime)
+    }
+
+    fn spawn_event_listener(
+        &self,
+        space_id: String,
+        client: Arc<EngineClient>,
+        state: Arc<Mutex<EngineState>>,
+        screencast_tx: broadcast::Sender<Arc<ScreencastFrame>>,
+        ack_permits: Arc<tokio::sync::Semaphore>,
+        engine_events: broadcast::Sender<EngineEvent>,
+    ) -> tokio::task::JoinHandle<()> {
+        let mut events = client.subscribe_events();
+        tokio::spawn(async move {
+            let mut pending_network: HashMap<String, BrowserNetworkEntry> = HashMap::new();
+            loop {
+                let event = match events.recv().await {
+                    Ok(event) => event,
+                    Err(broadcast::error::RecvError::Lagged(_)) => continue,
+                    Err(broadcast::error::RecvError::Closed) => break,
+                };
+                let Some(method) = event.method.as_deref() else {
+                    continue;
+                };
+                match method {
+                    "Target.targetDestroyed" => {
+                        let Some(target_id) = event
+                            .params
+                            .as_ref()
+                            .and_then(|params| params.get("targetId"))
+                            .and_then(Value::as_str)
+                            .map(str::to_owned)
+                        else {
+                            continue;
+                        };
+                        let mut closed = None;
+                        {
+                            let mut guard = state.lock().await;
+                            for (session_id, session) in guard.sessions.iter_mut() {
+                                if session.space_id == space_id
+                                    && session.target_id == target_id
+                                    && session.is_live()
+                                {
+                                    session.status = BrowserSessionStatus::Closed;
+                                    session.updated_at = braid_core::now_ms();
+                                    closed = Some(session_id.clone());
+                                    break;
+                                }
+                            }
+                            if let Some(session_id) = &closed {
+                                guard.screencasts.remove(session_id);
+                            }
+                        }
+                        let _ = engine_events.send(EngineEvent::TargetDestroyed {
+                            space_id: space_id.clone(),
+                            session_id: closed.clone(),
+                            target_id,
+                        });
+                        if let Some(session_id) = closed {
+                            let _ = engine_events.send(EngineEvent::SessionClosed {
+                                session_id,
+                                space_id: space_id.clone(),
+                                crashed: false,
+                            });
+                        }
+                    }
+                    "Target.detachedFromTarget" => {
+                        let Some(target_id) = event
+                            .params
+                            .as_ref()
+                            .and_then(|params| params.get("targetId"))
+                            .and_then(Value::as_str)
+                            .map(str::to_owned)
+                        else {
+                            continue;
+                        };
+                        let mut closed = None;
+                        {
+                            let mut guard = state.lock().await;
+                            for (session_id, session) in guard.sessions.iter_mut() {
+                                if session.space_id == space_id
+                                    && session.target_id == target_id
+                                    && session.is_live()
+                                {
+                                    session.status = BrowserSessionStatus::Closed;
+                                    session.updated_at = braid_core::now_ms();
+                                    closed = Some(session_id.clone());
+                                    break;
+                                }
+                            }
+                            if let Some(session_id) = &closed {
+                                guard.screencasts.remove(session_id);
+                            }
+                        }
+                        if let Some(session_id) = closed {
+                            let _ = engine_events.send(EngineEvent::SessionClosed {
+                                session_id,
+                                space_id: space_id.clone(),
+                                crashed: false,
+                            });
+                        }
+                    }
+                    "Target.targetInfoChanged" => {
+                        let Some(info) = event
+                            .params
+                            .as_ref()
+                            .and_then(|params| params.get("targetInfo"))
+                        else {
+                            continue;
+                        };
+                        let target_id = info.get("targetId").and_then(Value::as_str);
+                        let title = info
+                            .get("title")
+                            .and_then(Value::as_str)
+                            .unwrap_or_default()
+                            .to_owned();
+                        let url = info.get("url").and_then(Value::as_str).map(str::to_owned);
+                        let mut updated = None;
+                        {
+                            let mut guard = state.lock().await;
+                            if let Some(target_id) = target_id {
+                                for (session_id, session) in guard.sessions.iter_mut() {
+                                    if session.space_id == space_id
+                                        && session.target_id == target_id
+                                        && session.is_live()
+                                    {
+                                        if let Some(url) = &url
+                                            && !url.is_empty()
+                                        {
+                                            session.url = url.clone();
+                                        }
+                                        if !title.is_empty() {
+                                            session.title = title.clone();
+                                        }
+                                        session.updated_at = braid_core::now_ms();
+                                        updated = Some((
+                                            session_id.clone(),
+                                            session.url.clone(),
+                                            session.title.clone(),
+                                        ));
+                                        break;
+                                    }
+                                }
+                            }
+                        }
+                        if let Some((session_id, url, title)) = updated {
+                            let _ = engine_events.send(EngineEvent::SessionUpdated {
+                                session_id,
+                                space_id: space_id.clone(),
+                                url,
+                                title,
+                            });
+                        }
+                    }
+                    "Page.frameNavigated" => {
+                        let Some(frame) =
+                            event.params.as_ref().and_then(|params| params.get("frame"))
+                        else {
+                            continue;
+                        };
+                        if frame.get("parentId").and_then(Value::as_str).is_some() {
+                            continue;
+                        }
+                        let Some(url) = frame.get("url").and_then(Value::as_str) else {
+                            continue;
+                        };
+                        let cdp_session = event.session_id.clone();
+                        let mut updated = None;
+                        {
+                            let mut guard = state.lock().await;
+                            for (session_id, session) in guard.sessions.iter_mut() {
+                                if session.space_id == space_id
+                                    && cdp_session.as_deref()
+                                        == Some(session.cdp_session_id.as_str())
+                                    && session.is_live()
+                                {
+                                    session.url = url.to_owned();
+                                    session.updated_at = braid_core::now_ms();
+                                    updated = Some((
+                                        session_id.clone(),
+                                        session.url.clone(),
+                                        session.title.clone(),
+                                    ));
+                                    break;
+                                }
+                            }
+                        }
+                        if let Some((session_id, url, title)) = updated {
+                            let _ = engine_events.send(EngineEvent::SessionUpdated {
+                                session_id,
+                                space_id: space_id.clone(),
+                                url,
+                                title,
+                            });
+                        }
+                    }
+                    "Page.screencastFrame" => {
+                        let Some(params) = event.params.as_ref() else {
+                            continue;
+                        };
+                        let Some(cdp_session) = event.session_id.clone() else {
+                            continue;
+                        };
+                        let frame_session_id =
+                            params.get("sessionId").and_then(Value::as_i64).unwrap_or(0);
+                        let encoded = params
+                            .get("data")
+                            .and_then(Value::as_str)
+                            .unwrap_or_default();
+                        let metadata = params.get("metadata").cloned().unwrap_or(Value::Null);
+                        let our_session = {
+                            let guard = state.lock().await;
+                            guard
+                                .sessions
+                                .values()
+                                .find(|session| {
+                                    session.space_id == space_id
+                                        && session.cdp_session_id == cdp_session
+                                })
+                                .map(|session| (session.session_id.clone(), session.url.clone()))
+                        };
+                        if let Some((session_id, session_url)) = our_session {
+                            let sensitive = PolicyEngine::new().is_sensitive_host(&session_url);
+                            let screencast_state = {
+                                let mut guard = state.lock().await;
+                                guard.screencasts.get_mut(&session_id).map(|screencast| {
+                                    screencast.seq = screencast.seq.saturating_add(1);
+                                    (screencast.config, screencast.seq)
+                                })
+                            };
+                            // Sensitive pages never leak raw pixels into the frame broadcaster.
+                            let payload = if sensitive {
+                                Ok(MASKED_SCREENCAST_JPEG.clone())
+                            } else {
+                                base64_decode(encoded)
+                            };
+                            if let Some((config, seq)) = screencast_state
+                                && let Ok(payload) = payload
+                            {
+                                let device_width = metadata
+                                    .get("deviceWidth")
+                                    .and_then(Value::as_f64)
+                                    .unwrap_or(0.0);
+                                let device_height = metadata
+                                    .get("deviceHeight")
+                                    .and_then(Value::as_f64)
+                                    .unwrap_or(0.0);
+                                let width = if device_width > 0.0 {
+                                    (device_width * f64::from(config.dpr_x100) / 100.0)
+                                        .round()
+                                        .clamp(1.0, f64::from(u32::MAX))
+                                        as u32
+                                } else {
+                                    config.max_width.max(1)
+                                };
+                                let height = if device_height > 0.0 {
+                                    (device_height * f64::from(config.dpr_x100) / 100.0)
+                                        .round()
+                                        .clamp(1.0, f64::from(u32::MAX))
+                                        as u32
+                                } else {
+                                    config.max_height.max(1)
+                                };
+                                let bytes = build_screencast_frame(
+                                    seq,
+                                    &config,
+                                    width,
+                                    height,
+                                    SCREENCAST_FRAME_FORMAT_JPEG,
+                                    &payload,
+                                );
+                                let header = screencast_header(
+                                    seq,
+                                    &config,
+                                    width,
+                                    height,
+                                    SCREENCAST_FRAME_FORMAT_JPEG,
+                                    payload.len(),
+                                );
+                                let _ = screencast_tx.send(Arc::new(ScreencastFrame {
+                                    session_id: session_id.clone(),
+                                    header,
+                                    bytes,
+                                }));
+                            }
+                        }
+                        let ack_client = Arc::clone(&client);
+                        let ack_permits = Arc::clone(&ack_permits);
+                        tokio::spawn(async move {
+                            let Ok(_permit) = ack_permits.acquire_owned().await else {
+                                return;
+                            };
+                            let _ = ack_client
+                                .send_command(
+                                    "Page.screencastFrameAck",
+                                    json!({ "sessionId": frame_session_id }),
+                                    Some(&cdp_session),
+                                )
+                                .await;
+                        });
+                    }
+                    "Network.requestWillBeSent" => {
+                        let Some(params) = event.params.as_ref() else {
+                            continue;
+                        };
+                        let Some(request_id) = params.get("requestId").and_then(Value::as_str)
+                        else {
+                            continue;
+                        };
+                        let Some(request) = params.get("request").and_then(Value::as_object) else {
+                            continue;
+                        };
+                        let Some(url) = request.get("url").and_then(Value::as_str) else {
+                            continue;
+                        };
+                        if !url.starts_with("http://") && !url.starts_with("https://") {
+                            continue;
+                        }
+                        let cdp_session = event.session_id.clone();
+                        let our_session_id = {
+                            let guard = state.lock().await;
+                            guard
+                                .sessions
+                                .values()
+                                .find(|session| {
+                                    session.space_id == space_id
+                                        && cdp_session.as_deref()
+                                            == Some(session.cdp_session_id.as_str())
+                                })
+                                .map(|session| session.session_id.clone())
+                        };
+                        let Some(session_id) = our_session_id else {
+                            continue;
+                        };
+                        let method = request
+                            .get("method")
+                            .and_then(Value::as_str)
+                            .unwrap_or("GET")
+                            .to_owned();
+                        let resource_type = params
+                            .get("type")
+                            .and_then(Value::as_str)
+                            .unwrap_or_default()
+                            .to_owned();
+                        let mut headers = BTreeMap::new();
+                        if let Some(map) = request.get("headers").and_then(Value::as_object) {
+                            for (name, value) in map {
+                                if let Some(value) = value.as_str() {
+                                    headers.insert(name.clone(), value.to_owned());
+                                }
+                            }
+                        }
+                        let now = braid_core::now_ms();
+                        let key =
+                            format!("{}:{request_id}", cdp_session.clone().unwrap_or_default());
+                        if let Some(existing) = pending_network.get_mut(&key) {
+                            existing.url = url.to_owned();
+                            existing.method = method;
+                            existing.resource_type = resource_type;
+                            existing.redacted_headers = headers;
+                            existing.started_at = now;
+                            existing.status = None;
+                            existing.status_text = None;
+                            existing.mime_type = None;
+                            existing.failed = false;
+                            existing.failure_reason = None;
+                            existing.duration_ms = None;
+                        } else {
+                            pending_network.insert(
+                                key,
+                                BrowserNetworkEntry {
+                                    request_id: request_id.to_owned(),
+                                    session_id,
+                                    url: url.to_owned(),
+                                    method,
+                                    resource_type,
+                                    status: None,
+                                    status_text: None,
+                                    mime_type: None,
+                                    started_at: now,
+                                    duration_ms: None,
+                                    failed: false,
+                                    failure_reason: None,
+                                    redacted_headers: headers,
+                                },
+                            );
+                        }
+                    }
+                    "Network.responseReceived" => {
+                        let Some(params) = event.params.as_ref() else {
+                            continue;
+                        };
+                        let Some(request_id) = params.get("requestId").and_then(Value::as_str)
+                        else {
+                            continue;
+                        };
+                        let Some(response) = params.get("response").and_then(Value::as_object)
+                        else {
+                            continue;
+                        };
+                        let key = format!(
+                            "{}:{request_id}",
+                            event.session_id.clone().unwrap_or_default()
+                        );
+                        if let Some(entry) = pending_network.get_mut(&key) {
+                            entry.status = response
+                                .get("status")
+                                .and_then(Value::as_u64)
+                                .and_then(|status| u16::try_from(status).ok());
+                            entry.status_text = response
+                                .get("statusText")
+                                .and_then(Value::as_str)
+                                .map(str::to_owned);
+                            entry.mime_type = response
+                                .get("mimeType")
+                                .and_then(Value::as_str)
+                                .map(str::to_owned);
+                            if let Some(map) = response.get("headers").and_then(Value::as_object) {
+                                for (name, value) in map {
+                                    if let Some(value) = value.as_str() {
+                                        entry
+                                            .redacted_headers
+                                            .insert(name.clone(), value.to_owned());
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    "Network.loadingFailed" | "Network.loadingFinished" => {
+                        let Some(params) = event.params.as_ref() else {
+                            continue;
+                        };
+                        let Some(request_id) = params.get("requestId").and_then(Value::as_str)
+                        else {
+                            continue;
+                        };
+                        let key = format!(
+                            "{}:{request_id}",
+                            event.session_id.clone().unwrap_or_default()
+                        );
+                        let Some(mut entry) = pending_network.remove(&key) else {
+                            continue;
+                        };
+                        let now = braid_core::now_ms();
+                        entry.duration_ms =
+                            Some((now.saturating_sub(entry.started_at)).max(0) as u64);
+                        if method == "Network.loadingFailed" {
+                            entry.failed = true;
+                            entry.failure_reason = params
+                                .get("errorText")
+                                .and_then(Value::as_str)
+                                .map(str::to_owned);
+                        }
+                        let _ = engine_events.send(EngineEvent::NetworkEntry {
+                            entry: Box::new(entry),
+                        });
+                    }
+                    "Page.downloadWillBegin" => {
+                        let Some(params) = event.params.as_ref() else {
+                            continue;
+                        };
+                        let Some(guid) = params.get("guid").and_then(Value::as_str) else {
+                            continue;
+                        };
+                        let filename = params
+                            .get("suggestedFilename")
+                            .and_then(Value::as_str)
+                            .unwrap_or_default()
+                            .to_owned();
+                        if !PolicyEngine::new().is_executable_download(&filename, "") {
+                            continue;
+                        }
+                        let cancel_client = Arc::clone(&client);
+                        let cancel_guid = guid.to_owned();
+                        tokio::spawn(async move {
+                            let _ = cancel_client
+                                .send_command(
+                                    "Browser.cancelDownload",
+                                    json!({ "guid": cancel_guid }),
+                                    None,
+                                )
+                                .await;
+                        });
+                        let cdp_session = event.session_id.clone();
+                        let our_session_id = {
+                            let guard = state.lock().await;
+                            guard
+                                .sessions
+                                .values()
+                                .find(|session| {
+                                    session.space_id == space_id
+                                        && cdp_session.as_deref()
+                                            == Some(session.cdp_session_id.as_str())
+                                })
+                                .map(|session| session.session_id.clone())
+                        };
+                        let Some(session_id) = our_session_id else {
+                            continue;
+                        };
+                        let now = braid_core::now_ms();
+                        let _ = engine_events.send(EngineEvent::DownloadDenied {
+                            download: Box::new(BrowserDownload {
+                                download_id: guid.to_owned(),
+                                session_id,
+                                url: params
+                                    .get("url")
+                                    .and_then(Value::as_str)
+                                    .unwrap_or_default()
+                                    .to_owned(),
+                                redirect_origin: None,
+                                filename,
+                                mime: String::new(),
+                                size_bytes: 0,
+                                sandbox_path: String::new(),
+                                status: BrowserDownloadStatus::Denied,
+                                approval_id: None,
+                                created_at: now,
+                                updated_at: now,
+                            }),
+                        });
+                    }
+                    _ => {}
+                }
+            }
+        })
+    }
+
+    async fn stop_space_impl(&self, space_id: &str, restart: bool) -> BrowserResult<()> {
+        let space = {
+            let mut state = self.state.lock().await;
+            state.spaces.remove(space_id)
+        };
+        let Some(space) = space else {
+            return Ok(());
+        };
+        if restart {
+            space.restarting.store(true, Ordering::Release);
+        } else {
+            space.intentional_stop.store(true, Ordering::Release);
+        }
+        #[cfg(unix)]
+        {
+            unsafe {
+                kill(-(space.pgid as i32), SIGTERM);
+            }
+            let mut rx = space.exited_tx.subscribe();
+            let _ = tokio::time::timeout(TERMINATE_GRACE, rx.wait_for(|done| *done)).await;
+            if !*space.exited_tx.borrow() {
+                unsafe {
+                    kill(-(space.pgid as i32), SIGKILL);
+                }
+                let mut kill_rx = space.exited_tx.subscribe();
+                let _ =
+                    tokio::time::timeout(Duration::from_secs(1), kill_rx.wait_for(|done| *done))
+                        .await;
+                if !*space.exited_tx.borrow() {
+                    let mut child = space.child.lock().await;
+                    let _ = child.start_kill();
+                    let _ = child.wait().await;
+                }
+            }
+        }
+        #[cfg(not(unix))]
+        {
+            {
+                let mut child = space.child.lock().await;
+                let _ = child.start_kill();
+            }
+            let mut rx = space.exited_tx.subscribe();
+            let _ = tokio::time::timeout(TERMINATE_GRACE, rx.wait_for(|done| *done)).await;
+        }
+        space.event_task.abort();
+        let _ = space.client.close().await;
+        let _ = tokio::fs::remove_file(&space.pid_file).await;
+        Ok(())
+    }
+
+    async fn restart_space_as_headful(&self, space_id: &str) -> BrowserResult<()> {
+        let (space, saved_sessions) = {
+            let state = self.state.lock().await;
+            let space = state.spaces.get(space_id).cloned().ok_or_else(|| {
+                BrowserError::NotFound(format!("running browser space `{space_id}`"))
+            })?;
+            if space.display_mode == BrowserDisplayMode::Headful {
+                return Ok(());
+            }
+            let sessions: Vec<(String, String, Option<String>)> = state
+                .sessions
+                .values()
+                .filter(|session| session.space_id == space_id && session.is_live())
+                .map(|session| {
+                    (
+                        session.session_id.clone(),
+                        session.url.clone(),
+                        session.thread_id.clone(),
+                    )
+                })
+                .collect();
+            (space, sessions)
+        };
+        let profile_dir = space.profile_dir.clone();
+        let executable = space.executable.clone();
+        let extra_args = space.extra_args.clone();
+        self.stop_space_impl(space_id, true).await?;
+        let runtime = self
+            .start_process(
+                space_id.to_owned(),
+                profile_dir,
+                BrowserDisplayMode::Headful,
+                executable,
+                extra_args,
+            )
+            .await?;
+        let client = Arc::clone(&runtime.client);
+        for (session_id, url, _) in saved_sessions {
+            let target_url = if url.is_empty() {
+                "about:blank".to_owned()
+            } else {
+                url.clone()
+            };
+            let target_id = client.create_target(&target_url).await?;
+            let cdp_session_id = attach_target(&client, &target_id).await?;
+            enable_session_domains(&client, &cdp_session_id).await;
+            let mut state = self.state.lock().await;
+            if let Some(session) = state.sessions.get_mut(&session_id) {
+                session.target_id = target_id;
+                session.cdp_session_id = cdp_session_id;
+                session.url = target_url;
+                session.status = BrowserSessionStatus::Active;
+                session.updated_at = braid_core::now_ms();
+            }
+        }
+        Ok(())
+    }
+
+    async fn browser_set_download_behavior(
+        &self,
+        client: &EngineClient,
+        directory: &Path,
+    ) -> BrowserResult<()> {
+        client
+            .send_command(
+                "Browser.setDownloadBehavior",
+                json!({
+                    "behavior": "allow",
+                    "downloadPath": directory.display().to_string(),
+                    "eventsEnabled": true,
+                }),
+                None,
+            )
+            .await?;
+        Ok(())
+    }
+}
+
+#[async_trait]
+impl BrowserEngine for ChromiumEngine {
+    fn name(&self) -> &'static str {
+        "chromium"
+    }
+
+    fn capabilities(&self) -> BrowserCapabilities {
+        let native_window = !(cfg!(target_os = "linux")
+            && std::env::var_os("DISPLAY").is_none()
+            && std::env::var_os("WAYLAND_DISPLAY").is_none());
+        BrowserCapabilities {
+            supports_browser: true,
+            browser_engine: self.config.engine_name.clone(),
+            supports_native_browser_window: native_window,
+            supports_browser_screencast: true,
+            supports_browser_downloads: true,
+            supports_browser_devtools: false,
+            supports_cft_download: true,
+        }
+    }
+
+    async fn launch_space(
+        &self,
+        space: &BrowserSpace,
+        config: &BrowserLaunchConfig,
+    ) -> BrowserResult<BrowserSpaceRuntime> {
+        {
+            let state = self.state.lock().await;
+            if let Some(existing) = state.spaces.get(&space.space_id)
+                && existing.alive.load(Ordering::Acquire)
+                && existing.display_mode == config.display_mode
+            {
+                return Ok(BrowserSpaceRuntime {
+                    space_id: space.space_id.clone(),
+                    engine: self.config.engine_name.clone(),
+                    process_id: Some(existing.pid),
+                    display_mode: existing.display_mode,
+                    browser_version: existing.browser_version.clone(),
+                    native_window_available: existing.display_mode == BrowserDisplayMode::Headful,
+                });
+            }
+        }
+        let _ = self.stop_space_impl(&space.space_id, false).await;
+        let executable = match config
+            .executable_path
+            .clone()
+            .or_else(|| self.config.executable_path.clone())
+        {
+            Some(path) => path,
+            None => BrowserDiscovery::default()
+                .discover()
+                .await?
+                .map(|installation| installation.executable_path)
+                .ok_or(BrowserError::BrowserNotInstalled)?,
+        };
+        let mut extra_args = self.config.extra_args.clone();
+        extra_args.extend(config.extra_args.iter().cloned());
+        let runtime = self
+            .start_process(
+                space.space_id.clone(),
+                config.profile_dir.clone(),
+                config.display_mode,
+                executable,
+                extra_args,
+            )
+            .await?;
+        Ok(BrowserSpaceRuntime {
+            space_id: space.space_id.clone(),
+            engine: self.config.engine_name.clone(),
+            process_id: Some(runtime.pid),
+            display_mode: runtime.display_mode,
+            browser_version: runtime.browser_version.clone(),
+            native_window_available: runtime.display_mode == BrowserDisplayMode::Headful,
+        })
+    }
+
+    async fn stop_space(&self, space_id: &str) -> BrowserResult<()> {
+        self.stop_space_impl(space_id, false).await
+    }
+
+    async fn create_session(
+        &self,
+        space_id: &str,
+        request: &OpenBrowserSessionRequest,
+    ) -> BrowserResult<BrowserSession> {
+        let space = {
+            let state = self.state.lock().await;
+            state.spaces.get(space_id).cloned().ok_or_else(|| {
+                BrowserError::NotFound(format!("running browser space `{space_id}`"))
+            })?
+        };
+        if !space.alive.load(Ordering::Acquire) {
+            return Err(BrowserError::SessionClosed);
+        }
+        let url = request
+            .url
+            .clone()
+            .filter(|url| !url.is_empty())
+            .unwrap_or_else(|| "about:blank".to_owned());
+        let target_id = space.client.create_target(&url).await?;
+        let cdp_session_id = match attach_target(&space.client, &target_id).await {
+            Ok(session_id) => session_id,
+            Err(error) => {
+                let _ = space
+                    .client
+                    .send_command("Target.closeTarget", json!({ "targetId": target_id }), None)
+                    .await;
+                return Err(error);
+            }
+        };
+        enable_session_domains(&space.client, &cdp_session_id).await;
+        let session_id = Uuid::now_v7().to_string();
+        let now = braid_core::now_ms();
+        let session = SessionRuntime {
+            session_id: session_id.clone(),
+            space_id: space_id.to_owned(),
+            thread_id: request.thread_id.clone(),
+            target_id,
+            cdp_session_id,
+            url,
+            title: String::new(),
+            status: BrowserSessionStatus::Active,
+            generation: 0,
+            snapshot: None,
+            created_at: now,
+            updated_at: now,
+        };
+        let browser_session = session.to_browser_session();
+        {
+            let mut state = self.state.lock().await;
+            state.sessions.insert(session_id, session);
+        }
+        Ok(browser_session)
+    }
+
+    async fn close_session(&self, session_id: &str) -> BrowserResult<()> {
+        let (space, target_id, was_live) = {
+            let state = self.state.lock().await;
+            let session = state
+                .sessions
+                .get(session_id)
+                .ok_or_else(|| BrowserError::NotFound(format!("browser session `{session_id}`")))?;
+            let space = state.spaces.get(&session.space_id).cloned();
+            (space, session.target_id.clone(), session.is_live())
+        };
+        if let Some(space) = &space
+            && was_live
+        {
+            let _ = space
+                .client
+                .send_command("Target.closeTarget", json!({ "targetId": target_id }), None)
+                .await;
+        }
+        let mut state = self.state.lock().await;
+        if let Some(session) = state.sessions.get_mut(session_id) {
+            session.status = BrowserSessionStatus::Closed;
+            session.updated_at = braid_core::now_ms();
+        }
+        state.screencasts.remove(session_id);
+        Ok(())
+    }
+
+    async fn navigate(
+        &self,
+        session_id: &str,
+        request: &NavigateBrowserRequest,
+        policy: &BrowserPolicy,
+    ) -> BrowserResult<NavigationOutcome> {
+        let evaluation = PolicyEngine::new().evaluate_url(
+            policy,
+            &request.url,
+            BrowserActionPermission::ExecuteUrl,
+        );
+        if evaluation.decision == PolicyDecision::Deny {
+            return Err(BrowserError::PolicyDenied(
+                evaluation
+                    .reason
+                    .clone()
+                    .unwrap_or_else(|| "navigation denied by space policy".to_owned()),
+            ));
+        }
+        let (space, session) = self.active_session(session_id).await?;
+        let mut events = space.client.subscribe_events();
+        let result = space
+            .client
+            .send_command(
+                "Page.navigate",
+                json!({ "url": request.url }),
+                Some(&session.cdp_session_id),
+            )
+            .await?;
+        if let Some(error_text) = result
+            .get("errorText")
+            .and_then(Value::as_str)
+            .filter(|text| !text.is_empty())
+        {
+            return Err(BrowserError::Cdp(format!(
+                "navigation to `{}` failed: {error_text}",
+                request.url
+            )));
+        }
+        let cdp_session_id = session.cdp_session_id.clone();
+        let _ = CdpClient::<EngineTransport>::wait_for_event_on(
+            &mut events,
+            "Page.loadEventFired",
+            LOAD_EVENT_TIMEOUT,
+            |event| event.session_id.as_deref() == Some(cdp_session_id.as_str()),
+        )
+        .await;
+        let (final_url, title) = refresh_session_metadata(&space.client, &cdp_session_id)
+            .await
+            .unwrap_or_else(|| (request.url.clone(), session.title.clone()));
+        let updated_session = {
+            let mut state = self.state.lock().await;
+            let Some(runtime) = state.sessions.get_mut(session_id) else {
+                return Err(BrowserError::SessionClosed);
+            };
+            if !runtime.is_live() {
+                return Err(BrowserError::SessionClosed);
+            }
+            runtime.url = final_url.clone();
+            if !title.is_empty() {
+                runtime.title = title.clone();
+            }
+            runtime.status = BrowserSessionStatus::Active;
+            runtime.updated_at = braid_core::now_ms();
+            runtime.to_browser_session()
+        };
+        let _ = self.events.send(EngineEvent::SessionUpdated {
+            session_id: session_id.to_owned(),
+            space_id: session.space_id.clone(),
+            url: final_url.clone(),
+            title: updated_session.title.clone(),
+        });
+        Ok(NavigationOutcome {
+            session: updated_session,
+            final_url,
+            title,
+            navigation_occurred: true,
+            policy_decision: evaluation.decision,
+            policy_rule_id: evaluation.rule_id,
+        })
+    }
+
+    async fn capture_snapshot(
+        &self,
+        session_id: &str,
+        request: &BrowserSnapshotRequest,
+    ) -> BrowserResult<BrowserSnapshot> {
+        let (space, session) = self.active_session(session_id).await?;
+        let max_nodes = request.max_nodes.unwrap_or(200).clamp(1, 1_000);
+        let script = format!(
+            r#"(() => {{
+                const selector = 'a[href],button,input,select,textarea,[role="button"],[role="link"],[contenteditable="true"],summary';
+                const elements = Array.from(document.querySelectorAll(selector));
+                const nodes = [];
+                let index = 0;
+                for (const element of elements) {{
+                    if (index >= {max_nodes}) break;
+                    const rect = element.getBoundingClientRect();
+                    if (rect.width <= 0 || rect.height <= 0) continue;
+                    index += 1;
+                    nodes.push({{
+                        ref: 'e' + index,
+                        role: (element.getAttribute('role') || element.tagName || '').toLowerCase(),
+                        name: (element.getAttribute('aria-label') || element.innerText || element.value || element.placeholder || '').trim().slice(0, 160),
+                        value: typeof element.value === 'string' ? element.value.slice(0, 200) : null,
+                        url: typeof element.href === 'string' ? element.href : null,
+                        x: rect.left + rect.width / 2,
+                        y: rect.top + rect.height / 2,
+                        width: rect.width,
+                        height: rect.height,
+                        disabled: !!element.disabled,
+                    }});
+                }}
+                const text = document.body ? (document.body.innerText || '') : '';
+                return JSON.stringify({{
+                    url: location.href,
+                    title: document.title,
+                    text: text.slice(0, 8192),
+                    text_truncated: text.length > 8192,
+                    nodes,
+                }});
+            }})()"#
+        );
+        let result = space
+            .client
+            .send_command(
+                "Runtime.evaluate",
+                json!({
+                    "expression": script,
+                    "returnByValue": true,
+                    "awaitPromise": false,
+                }),
+                Some(&session.cdp_session_id),
+            )
+            .await?;
+        let raw = result
+            .get("result")
+            .and_then(|value| value.get("value"))
+            .and_then(Value::as_str)
+            .ok_or_else(|| {
+                BrowserError::Cdp("snapshot script returned no serialized payload".to_owned())
+            })?;
+        let payload: Value = serde_json::from_str(raw)?;
+        let mut nodes = Vec::new();
+        let mut refs = HashMap::new();
+        for item in payload
+            .get("nodes")
+            .and_then(Value::as_array)
+            .into_iter()
+            .flatten()
+        {
+            let node_ref = item
+                .get("ref")
+                .and_then(Value::as_str)
+                .unwrap_or_default()
+                .to_owned();
+            let x = item.get("x").and_then(Value::as_f64).unwrap_or(0.0);
+            let y = item.get("y").and_then(Value::as_f64).unwrap_or(0.0);
+            refs.insert(node_ref.clone(), (x, y));
+            nodes.push(BrowserSnapshotNode {
+                node_ref,
+                frame_id: session.cdp_session_id.clone(),
+                backend_node_id: None,
+                role: item
+                    .get("role")
+                    .and_then(Value::as_str)
+                    .unwrap_or_default()
+                    .to_owned(),
+                name: item
+                    .get("name")
+                    .and_then(Value::as_str)
+                    .unwrap_or_default()
+                    .to_owned(),
+                value: item.get("value").and_then(Value::as_str).map(str::to_owned),
+                url: item.get("url").and_then(Value::as_str).map(str::to_owned),
+                x,
+                y,
+                width: item.get("width").and_then(Value::as_f64).unwrap_or(0.0),
+                height: item.get("height").and_then(Value::as_f64).unwrap_or(0.0),
+                visible: true,
+                interactive: true,
+                disabled: item
+                    .get("disabled")
+                    .and_then(Value::as_bool)
+                    .unwrap_or(false),
+            });
+        }
+        let snapshot_id = Uuid::now_v7().to_string();
+        let now = braid_core::now_ms();
+        let url = payload
+            .get("url")
+            .and_then(Value::as_str)
+            .unwrap_or(&session.url)
+            .to_owned();
+        let title = payload
+            .get("title")
+            .and_then(Value::as_str)
+            .unwrap_or(&session.title)
+            .to_owned();
+        let text_excerpt = payload
+            .get("text")
+            .and_then(Value::as_str)
+            .unwrap_or_default()
+            .to_owned();
+        let text_truncated = payload
+            .get("text_truncated")
+            .and_then(Value::as_bool)
+            .unwrap_or(false);
+        let generation = {
+            let mut state = self.state.lock().await;
+            let runtime = state
+                .sessions
+                .get_mut(session_id)
+                .ok_or(BrowserError::SessionClosed)?;
+            runtime.generation = runtime.generation.saturating_add(1);
+            runtime.snapshot = Some(StoredSnapshot {
+                snapshot_id: snapshot_id.clone(),
+                refs,
+            });
+            runtime.url = url.clone();
+            runtime.title = title.clone();
+            runtime.updated_at = now;
+            runtime.generation
+        };
+        Ok(BrowserSnapshot {
+            snapshot_id,
+            session_id: session_id.to_owned(),
+            generation,
+            url,
+            title,
+            format: BrowserSnapshotFormat::Combined,
+            node_count: u32::try_from(nodes.len()).unwrap_or(u32::MAX),
+            nodes,
+            text_excerpt,
+            text_truncated,
+            screenshot_blob_sha256: None,
+            captured_at: now,
+            diff: None,
+        })
+    }
+
+    async fn act(
+        &self,
+        session_id: &str,
+        request: &BrowserActRequest,
+    ) -> BrowserResult<BrowserActResponse> {
+        let started_at = braid_core::now_ms();
+        let (space, session) = self.active_session(session_id).await?;
+        if !request.snapshot_id.is_empty() {
+            let matches = session
+                .snapshot
+                .as_ref()
+                .is_some_and(|snapshot| snapshot.snapshot_id == request.snapshot_id);
+            if !matches {
+                return Err(BrowserError::StaleSnapshot);
+            }
+        }
+        let resolve_point = || -> BrowserResult<(f64, f64)> {
+            if let (Some(x), Some(y)) = (request.x, request.y) {
+                return Ok((x, y));
+            }
+            session
+                .snapshot
+                .as_ref()
+                .and_then(|snapshot| snapshot.refs.get(&request.node_ref))
+                .copied()
+                .ok_or(BrowserError::StaleSnapshot)
+        };
+        let cdp_session = Some(session.cdp_session_id.as_str());
+        match request.kind {
+            BrowserActionKind::Back => {
+                let history = space
+                    .client
+                    .send_command("Page.getNavigationHistory", json!({}), cdp_session)
+                    .await?;
+                let index = history
+                    .get("currentIndex")
+                    .and_then(Value::as_i64)
+                    .unwrap_or(0);
+                let entries = history
+                    .get("entries")
+                    .and_then(Value::as_array)
+                    .cloned()
+                    .unwrap_or_default();
+                if index > 0 {
+                    let entry_id = entries
+                        .get((index - 1) as usize)
+                        .and_then(|entry| entry.get("id"))
+                        .and_then(Value::as_i64)
+                        .ok_or_else(|| BrowserError::Cdp("no previous history entry".to_owned()))?;
+                    space
+                        .client
+                        .send_command(
+                            "Page.navigateToHistoryEntry",
+                            json!({ "entryId": entry_id }),
+                            cdp_session,
+                        )
+                        .await?;
+                }
+            }
+            BrowserActionKind::Forward => {
+                let history = space
+                    .client
+                    .send_command("Page.getNavigationHistory", json!({}), cdp_session)
+                    .await?;
+                let index = history
+                    .get("currentIndex")
+                    .and_then(Value::as_i64)
+                    .unwrap_or(0);
+                let entries = history
+                    .get("entries")
+                    .and_then(Value::as_array)
+                    .cloned()
+                    .unwrap_or_default();
+                let next = (index + 1) as usize;
+                if let Some(entry_id) = entries
+                    .get(next)
+                    .and_then(|entry| entry.get("id"))
+                    .and_then(Value::as_i64)
+                {
+                    space
+                        .client
+                        .send_command(
+                            "Page.navigateToHistoryEntry",
+                            json!({ "entryId": entry_id }),
+                            cdp_session,
+                        )
+                        .await?;
+                }
+            }
+            BrowserActionKind::Reload => {
+                space
+                    .client
+                    .send_command("Page.reload", json!({ "ignoreCache": false }), cdp_session)
+                    .await?;
+            }
+            BrowserActionKind::Navigate => {
+                let url = request.url.clone().ok_or_else(|| {
+                    BrowserError::InvalidRequest("navigate action requires a url".to_owned())
+                })?;
+                space
+                    .client
+                    .send_command("Page.navigate", json!({ "url": url }), cdp_session)
+                    .await?;
+            }
+            BrowserActionKind::Click
+            | BrowserActionKind::DblClick
+            | BrowserActionKind::Hover
+            | BrowserActionKind::Type
+            | BrowserActionKind::Press => {
+                let (x, y) = if matches!(
+                    request.kind,
+                    BrowserActionKind::Type | BrowserActionKind::Press
+                ) && request.x.is_none()
+                    && request.node_ref.is_empty()
+                {
+                    (1.0, 1.0)
+                } else {
+                    resolve_point()?
+                };
+                match request.kind {
+                    BrowserActionKind::Hover => {
+                        space
+                            .client
+                            .send_command(
+                                "Input.dispatchMouseEvent",
+                                json!({ "type": "mouseMoved", "x": x, "y": y }),
+                                cdp_session,
+                            )
+                            .await?;
+                    }
+                    BrowserActionKind::Click | BrowserActionKind::DblClick => {
+                        let count = if request.kind == BrowserActionKind::DblClick {
+                            2
+                        } else {
+                            1
+                        };
+                        space
+                            .client
+                            .send_command(
+                                "Input.dispatchMouseEvent",
+                                json!({ "type": "mouseMoved", "x": x, "y": y }),
+                                cdp_session,
+                            )
+                            .await?;
+                        for click_count in 1..=count {
+                            space
+                                .client
+                                .send_command(
+                                    "Input.dispatchMouseEvent",
+                                    json!({
+                                        "type": "mousePressed",
+                                        "x": x,
+                                        "y": y,
+                                        "button": "left",
+                                        "clickCount": click_count,
+                                    }),
+                                    cdp_session,
+                                )
+                                .await?;
+                            space
+                                .client
+                                .send_command(
+                                    "Input.dispatchMouseEvent",
+                                    json!({
+                                        "type": "mouseReleased",
+                                        "x": x,
+                                        "y": y,
+                                        "button": "left",
+                                        "clickCount": click_count,
+                                    }),
+                                    cdp_session,
+                                )
+                                .await?;
+                        }
+                    }
+                    BrowserActionKind::Type => {
+                        let text = request.text.clone().unwrap_or_default();
+                        space
+                            .client
+                            .send_command("Input.insertText", json!({ "text": text }), cdp_session)
+                            .await?;
+                    }
+                    BrowserActionKind::Press => {
+                        let key = request.key.clone().ok_or_else(|| {
+                            BrowserError::InvalidRequest("press action requires a key".to_owned())
+                        })?;
+                        space
+                            .client
+                            .send_command(
+                                "Input.dispatchKeyEvent",
+                                json!({
+                                    "type": "keyDown",
+                                    "key": key,
+                                    "text": if key.chars().count() == 1 { key.clone() } else { String::new() },
+                                }),
+                                cdp_session,
+                            )
+                            .await?;
+                        space
+                            .client
+                            .send_command(
+                                "Input.dispatchKeyEvent",
+                                json!({ "type": "keyUp", "key": key }),
+                                cdp_session,
+                            )
+                            .await?;
+                    }
+                    _ => unreachable!(),
+                }
+            }
+            BrowserActionKind::Scroll => {
+                let (x, y) = resolve_point().unwrap_or((400.0, 300.0));
+                space
+                    .client
+                    .send_command(
+                        "Input.dispatchMouseEvent",
+                        json!({
+                            "type": "mouseWheel",
+                            "x": x,
+                            "y": y,
+                            "deltaX": request.delta_x.unwrap_or(0.0),
+                            "deltaY": request.delta_y.unwrap_or(0.0),
+                        }),
+                        cdp_session,
+                    )
+                    .await?;
+            }
+            BrowserActionKind::Drag => {
+                let (x, y) = resolve_point()?;
+                let end_x = x + request.delta_x.unwrap_or(0.0);
+                let end_y = y + request.delta_y.unwrap_or(0.0);
+                space
+                    .client
+                    .send_command(
+                        "Input.dispatchMouseEvent",
+                        json!({ "type": "mouseMoved", "x": x, "y": y }),
+                        cdp_session,
+                    )
+                    .await?;
+                space
+                    .client
+                    .send_command(
+                        "Input.dispatchMouseEvent",
+                        json!({
+                            "type": "mousePressed",
+                            "x": x,
+                            "y": y,
+                            "button": "left",
+                            "clickCount": 1,
+                        }),
+                        cdp_session,
+                    )
+                    .await?;
+                space
+                    .client
+                    .send_command(
+                        "Input.dispatchMouseEvent",
+                        json!({
+                            "type": "mouseMoved",
+                            "x": end_x,
+                            "y": end_y,
+                            "button": "left",
+                            "buttons": 1,
+                        }),
+                        cdp_session,
+                    )
+                    .await?;
+                space
+                    .client
+                    .send_command(
+                        "Input.dispatchMouseEvent",
+                        json!({
+                            "type": "mouseReleased",
+                            "x": end_x,
+                            "y": end_y,
+                            "button": "left",
+                            "clickCount": 1,
+                        }),
+                        cdp_session,
+                    )
+                    .await?;
+            }
+            BrowserActionKind::Wait => {
+                let wait_ms = request.wait_ms.unwrap_or(0).min(30_000);
+                if wait_ms > 0 {
+                    tokio::time::sleep(Duration::from_millis(wait_ms)).await;
+                }
+            }
+            BrowserActionKind::Upload => {
+                let paths: Vec<String> = request
+                    .text
+                    .as_deref()
+                    .ok_or_else(|| {
+                        BrowserError::InvalidRequest(
+                            "upload action requires staged file paths".to_owned(),
+                        )
+                    })
+                    .and_then(|text| {
+                        serde_json::from_str::<Vec<String>>(text).map_err(|error| {
+                            BrowserError::InvalidRequest(format!(
+                                "upload action paths are invalid: {error}"
+                            ))
+                        })
+                    })?;
+                if paths.is_empty() {
+                    return Err(BrowserError::InvalidRequest(
+                        "upload action requires at least one staged file".to_owned(),
+                    ));
+                }
+                for path in &paths {
+                    if !Path::new(path).is_file() {
+                        return Err(BrowserError::InvalidRequest(format!(
+                            "staged upload file does not exist: {path}"
+                        )));
+                    }
+                }
+                let mut events = space.client.subscribe_events();
+                space
+                    .client
+                    .send_command(
+                        "Page.setInterceptFileChooserDialog",
+                        json!({ "enabled": true }),
+                        cdp_session,
+                    )
+                    .await?;
+                let upload_result: BrowserResult<()> = async {
+                    let mut attached = false;
+                    let can_click = !request.node_ref.is_empty()
+                        || (request.x.is_some() && request.y.is_some());
+                    if can_click && let Ok((x, y)) = resolve_point() {
+                        space
+                            .client
+                            .send_command(
+                                "Input.dispatchMouseEvent",
+                                json!({ "type": "mousePressed", "x": x, "y": y, "button": "left", "clickCount": 1 }),
+                                cdp_session,
+                            )
+                            .await?;
+                        space
+                            .client
+                            .send_command(
+                                "Input.dispatchMouseEvent",
+                                json!({ "type": "mouseReleased", "x": x, "y": y, "button": "left", "clickCount": 1 }),
+                                cdp_session,
+                            )
+                            .await?;
+                        let cdp_session_id = session.cdp_session_id.clone();
+                        if let Ok(event) = CdpClient::<EngineTransport>::wait_for_event_on(
+                            &mut events,
+                            "Page.fileChooserOpened",
+                            Duration::from_secs(2),
+                            |event| event.session_id.as_deref() == Some(cdp_session_id.as_str()),
+                        )
+                        .await
+                            && let Some(backend_node_id) = event
+                                .params
+                                .as_ref()
+                                .and_then(|params| params.get("backendNodeId"))
+                                .and_then(Value::as_i64)
+                        {
+                            space
+                                .client
+                                .send_command(
+                                    "DOM.setFileInputFiles",
+                                    json!({ "files": paths, "backendNodeId": backend_node_id }),
+                                    cdp_session,
+                                )
+                                .await?;
+                            attached = true;
+                        }
+                    }
+                    if !attached {
+                        let document = space
+                            .client
+                            .send_command("DOM.getDocument", json!({ "depth": 0 }), cdp_session)
+                            .await?;
+                        let root_node_id = document
+                            .get("root")
+                            .and_then(|root| root.get("nodeId"))
+                            .and_then(Value::as_i64)
+                            .ok_or_else(|| {
+                                BrowserError::Cdp(
+                                    "DOM.getDocument returned no root nodeId".to_owned(),
+                                )
+                            })?;
+                        let query = space
+                            .client
+                            .send_command(
+                                "DOM.querySelector",
+                                json!({
+                                    "nodeId": root_node_id,
+                                    "selector": "input[type=file]",
+                                }),
+                                cdp_session,
+                            )
+                            .await?;
+                        let node_id = query.get("nodeId").and_then(Value::as_i64).unwrap_or(0);
+                        if node_id <= 0 {
+                            return Err(BrowserError::NotFound(
+                                "no file input found on the current page".to_owned(),
+                            ));
+                        }
+                        space
+                            .client
+                            .send_command(
+                                "DOM.setFileInputFiles",
+                                json!({ "files": paths, "nodeId": node_id }),
+                                cdp_session,
+                            )
+                            .await?;
+                    }
+                    Ok(())
+                }
+                .await;
+                let _ = space
+                    .client
+                    .send_command(
+                        "Page.setInterceptFileChooserDialog",
+                        json!({ "enabled": false }),
+                        cdp_session,
+                    )
+                    .await;
+                upload_result?;
+            }
+            other => {
+                return Err(BrowserError::Unsupported(format!(
+                    "action kind {other:?} is not supported by the Chromium act primitive"
+                )));
+            }
+        }
+        let finished_at = braid_core::now_ms();
+        let input_digest = hex::encode(Sha256::digest(serde_json::to_vec(request)?));
+        let origin = url::Url::parse(&session.url)
+            .ok()
+            .and_then(|url| {
+                url.host_str()
+                    .map(|host| format!("{}://{}", url.scheme(), host))
+            })
+            .unwrap_or_default();
+        let action = BrowserAction {
+            action_id: Uuid::now_v7().to_string(),
+            session_id: session_id.to_owned(),
+            turn_id: None,
+            actor: "chromium".to_owned(),
+            tool: "browser_act".to_owned(),
+            origin: origin.clone(),
+            action_kind: request.kind,
+            input_digest,
+            result_status: BrowserActionResult::Ok,
+            host_facts: BrowserHostFacts {
+                facts: vec!["executed via CDP".to_owned()],
+                final_url: Some(session.url.clone()),
+                origin: (!origin.is_empty()).then_some(origin),
+                navigation_hops: Vec::new(),
+                blocked_redirect_count: 0,
+                uploads_cleared: false,
+                masked: false,
+                download_path: None,
+                screenshot_blob_sha256: None,
+            },
+            approval_id: None,
+            trace_id: Uuid::now_v7().to_string(),
+            started_at,
+            finished_at: Some(finished_at),
+        };
+        Ok(BrowserActResponse {
+            action,
+            snapshot: None,
+        })
+    }
+
+    async fn screenshot(
+        &self,
+        session_id: &str,
+        request: &BrowserScreenshotRequest,
+    ) -> BrowserResult<BrowserScreenshotResponse> {
+        let (space, session) = self.active_session(session_id).await?;
+        if PolicyEngine::new().is_sensitive_host(&session.url) {
+            let (width, height) = viewport_dimensions(&space.client, &session.cdp_session_id).await;
+            return Ok(masked_screenshot_response(
+                width.unwrap_or(1280),
+                height.unwrap_or(800),
+                request.full_page,
+            ));
+        }
+        let result = space
+            .client
+            .send_command(
+                "Page.captureScreenshot",
+                json!({
+                    "format": "png",
+                    "fromSurface": true,
+                    "captureBeyondViewport": request.full_page,
+                }),
+                Some(&session.cdp_session_id),
+            )
+            .await?;
+        let encoded = result.get("data").and_then(Value::as_str).ok_or_else(|| {
+            BrowserError::Cdp("Page.captureScreenshot returned no data".to_owned())
+        })?;
+        let bytes = base64_decode(encoded).map_err(BrowserError::Cdp)?;
+        let blob_sha256 = hex::encode(Sha256::digest(&bytes));
+        let mut width = 0u32;
+        let mut height = 0u32;
+        if let Ok(metrics) = space
+            .client
+            .send_command(
+                "Page.getLayoutMetrics",
+                json!({}),
+                Some(&session.cdp_session_id),
+            )
+            .await
+        {
+            let viewport = metrics
+                .get("cssVisualViewport")
+                .or_else(|| metrics.get("cssLayoutViewport"));
+            if let Some(viewport) = viewport {
+                width = viewport
+                    .get("clientWidth")
+                    .and_then(Value::as_f64)
+                    .unwrap_or(0.0)
+                    .round() as u32;
+                height = viewport
+                    .get("clientHeight")
+                    .and_then(Value::as_f64)
+                    .unwrap_or(0.0)
+                    .round() as u32;
+            }
+        }
+        Ok(BrowserScreenshotResponse {
+            blob_sha256,
+            mime: "image/png".to_owned(),
+            width,
+            height,
+            action: None,
+        })
+    }
+
+    async fn set_download_behavior(&self, space_id: &str, directory: &Path) -> BrowserResult<()> {
+        ensure_private_dir_sync(directory)?;
+        let space = {
+            let state = self.state.lock().await;
+            state.spaces.get(space_id).cloned().ok_or_else(|| {
+                BrowserError::NotFound(format!("running browser space `{space_id}`"))
+            })?
+        };
+        self.browser_set_download_behavior(&space.client, directory)
+            .await
+    }
+
+    async fn start_screencast(
+        &self,
+        session_id: &str,
+        config: &ScreencastConfig,
+    ) -> BrowserResult<()> {
+        let (space, session) = self.active_session(session_id).await?;
+        let config = ScreencastConfig {
+            max_width: config.max_width.max(1),
+            max_height: config.max_height.max(1),
+            dpr_x100: config.dpr_x100.max(1),
+            max_fps: config.max_fps.clamp(1, 60),
+            quality: config.quality.clamp(1, 100),
+        };
+        let was_active = {
+            let mut state = self.state.lock().await;
+            let was_active = state.screencasts.contains_key(session_id);
+            state
+                .screencasts
+                .insert(session_id.to_owned(), ScreencastState { config, seq: 0 });
+            was_active
+        };
+        if was_active {
+            let _ = space
+                .client
+                .send_command(
+                    "Page.stopScreencast",
+                    json!({}),
+                    Some(&session.cdp_session_id),
+                )
+                .await;
+        }
+        // An explicit Retina DPR treats max_width/max_height as CSS viewport dimensions: scale
+        // the emulated device metrics and the capture cap so header and JPEG match physical
+        // pixels. The default dpr_x100=100 keeps the existing UI streaming path unchanged.
+        let dpr_scale = f64::from(config.dpr_x100) / 100.0;
+        let (capture_width, capture_height) = if config.dpr_x100 > 100 {
+            let _ = space
+                .client
+                .send_command(
+                    "Emulation.setDeviceMetricsOverride",
+                    json!({
+                        "width": config.max_width,
+                        "height": config.max_height,
+                        "deviceScaleFactor": dpr_scale,
+                        "mobile": false,
+                    }),
+                    Some(&session.cdp_session_id),
+                )
+                .await;
+            (
+                (f64::from(config.max_width) * dpr_scale)
+                    .round()
+                    .clamp(1.0, f64::from(u32::MAX)) as u32,
+                (f64::from(config.max_height) * dpr_scale)
+                    .round()
+                    .clamp(1.0, f64::from(u32::MAX)) as u32,
+            )
+        } else {
+            (config.max_width, config.max_height)
+        };
+        let every_nth_frame = (60 / config.max_fps).max(1);
+        let result = space
+            .client
+            .send_command(
+                "Page.startScreencast",
+                json!({
+                    "format": "jpeg",
+                    "quality": config.quality,
+                    "maxWidth": capture_width,
+                    "maxHeight": capture_height,
+                    "everyNthFrame": every_nth_frame,
+                }),
+                Some(&session.cdp_session_id),
+            )
+            .await;
+        if let Err(error) = result {
+            let mut state = self.state.lock().await;
+            state.screencasts.remove(session_id);
+            return Err(error);
+        }
+        Ok(())
+    }
+
+    async fn stop_screencast(&self, session_id: &str) -> BrowserResult<()> {
+        let (space, session) = {
+            let state = self.state.lock().await;
+            let session =
+                state.sessions.get(session_id).cloned().ok_or_else(|| {
+                    BrowserError::NotFound(format!("browser session `{session_id}`"))
+                })?;
+            let space = state.spaces.get(&session.space_id).cloned();
+            (space, session)
+        };
+        {
+            let mut state = self.state.lock().await;
+            state.screencasts.remove(session_id);
+        }
+        if let Some(space) = space
+            && space.alive.load(Ordering::Acquire)
+        {
+            let _ = space
+                .client
+                .send_command(
+                    "Page.stopScreencast",
+                    json!({}),
+                    Some(&session.cdp_session_id),
+                )
+                .await;
+        }
+        Ok(())
+    }
+
+    async fn open_native_window(&self, session_id: &str) -> BrowserResult<()> {
+        self.open_native_window_with_bounds(session_id, None).await
+    }
+
+    fn subscribe_events(&self) -> Option<broadcast::Receiver<EngineEvent>> {
+        Some(self.events.subscribe())
+    }
+
+    async fn open_native_window_with_bounds(
+        &self,
+        session_id: &str,
+        bounds: Option<NativeWindowBounds>,
+    ) -> BrowserResult<()> {
+        let (space, mut session) = self.active_session(session_id).await?;
+        if space.display_mode == BrowserDisplayMode::Headless {
+            self.restart_space_as_headful(&session.space_id).await?;
+            let refreshed = {
+                let state = self.state.lock().await;
+                state
+                    .sessions
+                    .get(session_id)
+                    .cloned()
+                    .ok_or(BrowserError::SessionClosed)?
+            };
+            session = refreshed;
+            let space = {
+                let state = self.state.lock().await;
+                state
+                    .spaces
+                    .get(&session.space_id)
+                    .cloned()
+                    .ok_or(BrowserError::SessionClosed)?
+            };
+            return self.open_native_window_on(&space, &session, bounds).await;
+        }
+        self.open_native_window_on(&space, &session, bounds).await
+    }
+
+    async fn health(&self, space_id: &str) -> BrowserResult<bool> {
+        let state = self.state.lock().await;
+        Ok(state
+            .spaces
+            .get(space_id)
+            .is_some_and(|space| space.alive.load(Ordering::Acquire)))
+    }
+}
+
+impl ChromiumEngine {
+    async fn open_native_window_on(
+        &self,
+        space: &SpaceRuntime,
+        session: &SessionRuntime,
+        bounds: Option<NativeWindowBounds>,
+    ) -> BrowserResult<()> {
+        let _ = space
+            .client
+            .send_command(
+                "Page.bringToFront",
+                json!({}),
+                Some(&session.cdp_session_id),
+            )
+            .await;
+        let _ = space
+            .client
+            .send_command(
+                "Target.activateTarget",
+                json!({ "targetId": session.target_id }),
+                None,
+            )
+            .await;
+        let window = space
+            .client
+            .send_command(
+                "Browser.getWindowForTarget",
+                json!({ "targetId": session.target_id }),
+                None,
+            )
+            .await?;
+        let window_id = window
+            .get("windowId")
+            .and_then(Value::as_i64)
+            .ok_or_else(|| {
+                BrowserError::Cdp("Browser.getWindowForTarget returned no windowId".to_owned())
+            })?;
+        let current_state = window
+            .get("bounds")
+            .and_then(|value| value.get("windowState"))
+            .and_then(Value::as_str);
+        if current_state != Some("normal") {
+            let _ = space
+                .client
+                .send_command(
+                    "Browser.setWindowBounds",
+                    json!({ "windowId": window_id, "bounds": { "windowState": "normal" } }),
+                    None,
+                )
+                .await;
+        }
+        let target_bounds = bounds.map(|host| {
+            let width = host.width.max(800) as i32;
+            let height = host.height.max(600) as i32;
+            json!({
+                "left": host.x + host.width as i32,
+                "top": host.y,
+                "width": width,
+                "height": height,
+                "windowState": "normal",
+            })
+        });
+        if let Some(target_bounds) = target_bounds {
+            space
+                .client
+                .send_command(
+                    "Browser.setWindowBounds",
+                    json!({ "windowId": window_id, "bounds": target_bounds }),
+                    None,
+                )
+                .await?;
+        }
+        Ok(())
+    }
+}
+
+/// Keep the unused import visible in the public contract for Wave 1 navigation results.
+pub type ChromiumNavigateResponse = BrowserNavigateResponse;
+
+async fn attach_target(client: &EngineClient, target_id: &str) -> BrowserResult<String> {
+    let attach = client
+        .send_command(
+            "Target.attachToTarget",
+            json!({ "targetId": target_id, "flatten": true }),
+            None,
+        )
+        .await?;
+    Ok(attach
+        .get("sessionId")
+        .and_then(Value::as_str)
+        .map(str::to_owned)
+        .unwrap_or_else(|| target_id.to_owned()))
+}
+
+async fn enable_session_domains(client: &EngineClient, cdp_session_id: &str) {
+    for domain in [
+        "Page.enable",
+        "Runtime.enable",
+        "Network.enable",
+        "DOM.enable",
+    ] {
+        let _ = client
+            .send_command(domain, json!({}), Some(cdp_session_id))
+            .await;
+    }
+}
+
+async fn viewport_dimensions(
+    client: &EngineClient,
+    cdp_session_id: &str,
+) -> (Option<u32>, Option<u32>) {
+    let Ok(metrics) = client
+        .send_command("Page.getLayoutMetrics", json!({}), Some(cdp_session_id))
+        .await
+    else {
+        return (None, None);
+    };
+    let viewport = metrics
+        .get("cssVisualViewport")
+        .or_else(|| metrics.get("cssLayoutViewport"));
+    let Some(viewport) = viewport else {
+        return (None, None);
+    };
+    let width = viewport
+        .get("clientWidth")
+        .and_then(Value::as_f64)
+        .map(|value| value.round() as u32)
+        .filter(|value| *value > 0);
+    let height = viewport
+        .get("clientHeight")
+        .and_then(Value::as_f64)
+        .map(|value| value.round() as u32)
+        .filter(|value| *value > 0);
+    (width, height)
+}
+
+async fn refresh_session_metadata(
+    client: &EngineClient,
+    cdp_session_id: &str,
+) -> Option<(String, String)> {
+    let result = client
+        .send_command(
+            "Runtime.evaluate",
+            json!({
+                "expression": "JSON.stringify({url: location.href, title: document.title})",
+                "returnByValue": true,
+            }),
+            Some(cdp_session_id),
+        )
+        .await
+        .ok()?;
+    let raw = result.get("result")?.get("value")?.as_str()?;
+    let parsed: Value = serde_json::from_str(raw).ok()?;
+    let url = parsed.get("url")?.as_str()?.to_owned();
+    let title = parsed
+        .get("title")
+        .and_then(Value::as_str)
+        .unwrap_or_default()
+        .to_owned();
+    Some((url, title))
+}
+
+fn restrict_file_permissions(path: &Path) {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        if let Ok(metadata) = std::fs::metadata(path) {
+            let mut permissions = metadata.permissions();
+            permissions.set_mode(0o600);
+            let _ = std::fs::set_permissions(path, permissions);
+        }
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = path;
+    }
+}
+
+async fn spawn_browser(
+    executable: &Path,
+    args: &[String],
+    profile_dir: &Path,
+) -> BrowserResult<(EngineTransport, tokio::process::Child)> {
+    #[cfg(unix)]
+    {
+        let _ = profile_dir;
+        spawn_with_pipe(executable, args).await
+    }
+    #[cfg(not(unix))]
+    {
+        spawn_with_loopback_ws(executable, args, profile_dir).await
+    }
+}
+
+#[cfg(unix)]
+const SIGTERM: i32 = 15;
+#[cfg(unix)]
+const SIGKILL: i32 = 9;
+
+#[cfg(unix)]
+unsafe extern "C" {
+    fn setsid() -> i32;
+    fn kill(pid: i32, sig: i32) -> i32;
+}
+
+#[cfg(unix)]
+async fn spawn_with_pipe(
+    executable: &Path,
+    args: &[String],
+) -> BrowserResult<(EngineTransport, tokio::process::Child)> {
+    let (parent_writer, child_reader) = tokio::net::unix::pipe::pipe().map_err(BrowserError::Io)?;
+    let (child_writer, parent_reader) = tokio::net::unix::pipe::pipe().map_err(BrowserError::Io)?;
+    // Chrome expects blocking descriptors on fd 3 (read) and fd 4 (write). Tokio pipe ends are
+    // created with `O_CLOEXEC | O_NONBLOCK`, so convert the child ends to blocking mode first;
+    // the parent ends keep their non-blocking async semantics.
+    let child_read_owned = child_reader.into_blocking_fd().map_err(BrowserError::Io)?;
+    let child_write_owned = child_writer.into_blocking_fd().map_err(BrowserError::Io)?;
+    let child_read_fd = {
+        use std::os::fd::AsRawFd;
+        child_read_owned.as_raw_fd()
+    };
+    let child_write_fd = {
+        use std::os::fd::AsRawFd;
+        child_write_owned.as_raw_fd()
+    };
+    let mut command = tokio::process::Command::new(executable);
+    command
+        .args(args)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::piped());
+    // Safety: the pre-exec closure only performs async-signal-safe descriptor and session calls.
+    unsafe {
+        command.pre_exec(move || {
+            if setsid() < 0 {
+                return Err(std::io::Error::last_os_error());
+            }
+            relocate_child_pipe_fds(child_read_fd, child_write_fd)
+        });
+    }
+    let child = command.spawn().map_err(BrowserError::Io)?;
+    drop(child_read_owned);
+    drop(child_write_owned);
+    let transport = EngineTransport::Pipe(PipeTransport::from_tokio_pipes(
+        parent_reader,
+        parent_writer,
+    ));
+    Ok((transport, child))
+}
+
+/// Install the child ends of the CDP pipes on file descriptors 3 and 4 with blocking mode and
+/// `FD_CLOEXEC` cleared.
+#[cfg(unix)]
+fn relocate_child_pipe_fds(
+    child_read_fd: std::os::fd::RawFd,
+    child_write_fd: std::os::fd::RawFd,
+) -> std::io::Result<()> {
+    relocate_pipe_fds_to(child_read_fd, child_write_fd, 3, 4)
+}
+
+/// Move two pipe descriptors onto the target descriptors safely, including when a source
+/// descriptor already overlaps either target (for example `child_read_fd == 4` or
+/// `child_write_fd == 3`). Both sources are duplicated to high descriptors before either target
+/// is overwritten, so swapping or self-referential moves never leave a stale duplicate.
+#[cfg(unix)]
+fn relocate_pipe_fds_to(
+    source_read_fd: std::os::fd::RawFd,
+    source_write_fd: std::os::fd::RawFd,
+    read_target: std::os::fd::RawFd,
+    write_target: std::os::fd::RawFd,
+) -> std::io::Result<()> {
+    unsafe {
+        let high_in = libc::fcntl(source_read_fd, libc::F_DUPFD, 10);
+        if high_in < 0 {
+            return Err(std::io::Error::last_os_error());
+        }
+        let high_out = libc::fcntl(source_write_fd, libc::F_DUPFD, 10);
+        if high_out < 0 {
+            let error = std::io::Error::last_os_error();
+            libc::close(high_in);
+            return Err(error);
+        }
+        if libc::dup2(high_in, read_target) < 0 {
+            let error = std::io::Error::last_os_error();
+            libc::close(high_in);
+            libc::close(high_out);
+            return Err(error);
+        }
+        if libc::dup2(high_out, write_target) < 0 {
+            let error = std::io::Error::last_os_error();
+            libc::close(high_in);
+            libc::close(high_out);
+            return Err(error);
+        }
+        libc::close(high_in);
+        libc::close(high_out);
+        configure_child_cdp_fd(read_target)?;
+        configure_child_cdp_fd(write_target)
+    }
+}
+
+/// Clear `O_NONBLOCK` and `FD_CLOEXEC` so Chrome sees blocking, inheritable pipe descriptors.
+#[cfg(unix)]
+fn configure_child_cdp_fd(fd: std::os::fd::RawFd) -> std::io::Result<()> {
+    unsafe {
+        let status = libc::fcntl(fd, libc::F_GETFL);
+        if status < 0 {
+            return Err(std::io::Error::last_os_error());
+        }
+        if status & libc::O_NONBLOCK != 0
+            && libc::fcntl(fd, libc::F_SETFL, status & !libc::O_NONBLOCK) < 0
+        {
+            return Err(std::io::Error::last_os_error());
+        }
+        if libc::fcntl(fd, libc::F_SETFD, 0) < 0 {
+            return Err(std::io::Error::last_os_error());
+        }
+    }
+    Ok(())
+}
+
+#[cfg(not(unix))]
+async fn spawn_with_loopback_ws(
+    executable: &Path,
+    args: &[String],
+    profile_dir: &Path,
+) -> BrowserResult<(EngineTransport, tokio::process::Child)> {
+    let mut command = tokio::process::Command::new(executable);
+    command
+        .args(args)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::piped());
+    let mut child = command.spawn().map_err(BrowserError::Io)?;
+    let pid = child.id().unwrap_or(0);
+    let port_file = profile_dir.join("DevToolsActivePort");
+    let deadline = Instant::now() + HANDSHAKE_TIMEOUT;
+    loop {
+        if let Ok(contents) = tokio::fs::read_to_string(&port_file).await {
+            let mut lines = contents.lines();
+            if let (Some(port), Some(path)) = (lines.next(), lines.next()) {
+                let url = format!("ws://127.0.0.1:{port}{path}");
+                match LoopbackWsTransport::connect(&url).await {
+                    Ok(transport) => return Ok((EngineTransport::Websocket(transport), child)),
+                    Err(error) => {
+                        tracing::debug!(%error, "loopback WebSocket connect retry");
+                    }
+                }
+            }
+        }
+        if Instant::now() >= deadline {
+            terminate_spawned_child(&mut child, pid).await;
+            return Err(BrowserError::Cdp(
+                "Chrome DevTools endpoint did not become ready".to_owned(),
+            ));
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+}
+
+async fn terminate_spawned_child(child: &mut tokio::process::Child, pid: u32) {
+    #[cfg(unix)]
+    {
+        unsafe {
+            kill(-(pid as i32), SIGTERM);
+        }
+        let _ = tokio::time::timeout(Duration::from_millis(500), child.wait()).await;
+        if child.try_wait().ok().flatten().is_none() {
+            unsafe {
+                kill(-(pid as i32), SIGKILL);
+            }
+            let _ = child.kill().await;
+        }
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = child.kill().await;
+    }
+}
+
+async fn cleanup_profile_orphan(profile_dir: &Path) {
+    let pid_file = profile_dir.join(".braid-chrome.pid");
+    let Ok(contents) = tokio::fs::read_to_string(&pid_file).await else {
+        return;
+    };
+    let parsed: Value = serde_json::from_str(&contents).unwrap_or(Value::Null);
+    let pid = parsed
+        .get("pid")
+        .and_then(Value::as_u64)
+        .and_then(|pid| i32::try_from(pid).ok())
+        .unwrap_or(0);
+    #[cfg(unix)]
+    if pid > 1 && orphan_matches_profile(pid, profile_dir) {
+        unsafe {
+            kill(-pid, SIGTERM);
+        }
+        let deadline = Instant::now() + TERMINATE_GRACE;
+        while Instant::now() < deadline && process_exists(pid) {
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        if process_exists(pid) {
+            unsafe {
+                kill(-pid, SIGKILL);
+            }
+        }
+    }
+    let _ = tokio::fs::remove_file(&pid_file).await;
+}
+
+#[cfg(unix)]
+fn process_exists(pid: i32) -> bool {
+    unsafe { kill(pid, 0) == 0 }
+}
+
+#[cfg(unix)]
+fn orphan_matches_profile(pid: i32, profile_dir: &Path) -> bool {
+    let output = std::process::Command::new("ps")
+        .arg("-p")
+        .arg(pid.to_string())
+        .arg("-o")
+        .arg("command=")
+        .output();
+    output
+        .ok()
+        .map(|output| {
+            let command = String::from_utf8_lossy(&output.stdout);
+            command.contains(&profile_dir.display().to_string())
+        })
+        .unwrap_or(false)
+}
+
+#[cfg(not(unix))]
+fn process_exists(_pid: i32) -> bool {
+    false
+}
+
+#[cfg(all(test, unix))]
+mod pipe_fd_tests {
+    use super::*;
+    use std::os::fd::RawFd;
+
+    struct FdGuard(Vec<RawFd>);
+
+    impl FdGuard {
+        fn track(&mut self, fd: RawFd) {
+            self.0.push(fd);
+        }
+
+        fn untrack(&mut self, fd: RawFd) {
+            self.0.retain(|tracked| *tracked != fd);
+        }
+    }
+
+    impl Drop for FdGuard {
+        fn drop(&mut self) {
+            for fd in self.0.drain(..) {
+                unsafe {
+                    libc::close(fd);
+                }
+            }
+        }
+    }
+
+    fn make_pipe(guard: &mut FdGuard) -> (RawFd, RawFd) {
+        let mut fds = [-1; 2];
+        assert_eq!(unsafe { libc::pipe(fds.as_mut_ptr()) }, 0);
+        guard.track(fds[0]);
+        guard.track(fds[1]);
+        (fds[0], fds[1])
+    }
+
+    /// Move `fd` onto `target`, closing the original descriptor.
+    fn move_fd(fd: RawFd, target: RawFd, guard: &mut FdGuard) {
+        if fd == target {
+            return;
+        }
+        assert_eq!(unsafe { libc::dup2(fd, target) }, target);
+        guard.untrack(fd);
+        guard.track(target);
+        unsafe {
+            libc::close(fd);
+        }
+    }
+
+    fn make_nonblocking_cloexec(fd: RawFd) {
+        unsafe {
+            let status = libc::fcntl(fd, libc::F_GETFL);
+            assert!(status >= 0);
+            assert_eq!(libc::fcntl(fd, libc::F_SETFL, status | libc::O_NONBLOCK), 0);
+            assert_eq!(libc::fcntl(fd, libc::F_SETFD, libc::FD_CLOEXEC), 0);
+        }
+    }
+
+    fn assert_blocking_inheritable(fd: RawFd) {
+        unsafe {
+            let status = libc::fcntl(fd, libc::F_GETFL);
+            assert!(status >= 0);
+            assert_eq!(status & libc::O_NONBLOCK, 0);
+            let fd_flags = libc::fcntl(fd, libc::F_GETFD);
+            assert!(fd_flags >= 0);
+            assert_eq!(fd_flags & libc::FD_CLOEXEC, 0);
+        }
+    }
+
+    fn roundtrip(write_fd: RawFd, read_fd: RawFd, message: &[u8]) {
+        let written = unsafe {
+            libc::write(
+                write_fd,
+                message.as_ptr().cast::<libc::c_void>(),
+                message.len(),
+            )
+        };
+        assert_eq!(written, message.len() as isize);
+        let mut buffer = [0u8; 32];
+        let read = unsafe {
+            libc::read(
+                read_fd,
+                buffer.as_mut_ptr().cast::<libc::c_void>(),
+                buffer.len(),
+            )
+        };
+        assert_eq!(read, message.len() as isize);
+        assert_eq!(&buffer[..message.len()], message);
+    }
+
+    #[test]
+    fn relocate_clears_nonblocking_and_cloexec_when_sources_already_are_targets() {
+        let mut guard = FdGuard(Vec::new());
+        let (r_in, w_in) = make_pipe(&mut guard);
+        let (r_out, w_out) = make_pipe(&mut guard);
+        move_fd(r_in, 60, &mut guard);
+        move_fd(w_out, 61, &mut guard);
+        make_nonblocking_cloexec(60);
+        make_nonblocking_cloexec(61);
+
+        relocate_pipe_fds_to(60, 61, 60, 61).expect("relocation succeeds");
+
+        assert_blocking_inheritable(60);
+        assert_blocking_inheritable(61);
+        roundtrip(w_in, 60, b"to-chrome");
+        roundtrip(61, r_out, b"from-chrome");
+    }
+
+    #[test]
+    fn relocate_swaps_overlapping_sources_without_clobbering_either_direction() {
+        let mut guard = FdGuard(Vec::new());
+        let (r_in, w_in) = make_pipe(&mut guard);
+        let (r_out, w_out) = make_pipe(&mut guard);
+        // child_read source sits on target 63 while child_write source sits on target 62.
+        move_fd(r_in, 63, &mut guard);
+        move_fd(w_out, 62, &mut guard);
+        make_nonblocking_cloexec(63);
+        make_nonblocking_cloexec(62);
+
+        relocate_pipe_fds_to(63, 62, 62, 63).expect("relocation succeeds");
+
+        assert_blocking_inheritable(62);
+        assert_blocking_inheritable(63);
+        roundtrip(w_in, 62, b"swapped-to-chrome");
+        roundtrip(63, r_out, b"swapped-from-chrome");
+    }
+}

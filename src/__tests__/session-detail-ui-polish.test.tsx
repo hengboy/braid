@@ -120,6 +120,7 @@ function makeSubagent(
     },
     item_count: 1,
     last_sequence: 1,
+    isolated_browser_only: false,
     ...overrides,
   };
 }

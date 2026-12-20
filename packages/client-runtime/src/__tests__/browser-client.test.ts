@@ -1,0 +1,1329 @@
+/** @vitest-environment jsdom */
+
+import type {
+  BrowserAction,
+  BrowserApproval,
+  BrowserDownload,
+  BrowserDownloadProgress,
+  BrowserHostFacts,
+  BrowserNetworkResponse,
+  BrowserPolicy,
+  BrowserRuntimeStatusResponse,
+  BrowserSession,
+  BrowserSpace,
+  BrowserSubagentDetailResponse,
+  BrowserSubagentHostFacts,
+  BrowserSubagentRun,
+  BrowserSubagentStep,
+  ControlLease,
+  EventEnvelope,
+  StartBrowserSubagentRequest,
+} from "@braid/protocol-ts";
+import { describe, expect, it, vi } from "vitest";
+import {
+  BrowserClient,
+  type BrowserSocket,
+  encodeScreencastFrame,
+  parseBrowserHostMessage,
+  parseScreencastFrame,
+  SCREENCAST_FRAME_FLAG_KEYFRAME,
+  SCREENCAST_FRAME_FORMAT_JPEG,
+  SCREENCAST_FRAME_HEADER_LEN,
+} from "../browser-client";
+import { HttpError } from "../http-client";
+import { createBraidStore } from "../store";
+
+function jsonResponse(body: unknown, status = 200): Response {
+  return {
+    ok: status >= 200 && status < 300,
+    status,
+    json: async () => body,
+    text: async () => JSON.stringify(body),
+  } as unknown as Response;
+}
+
+type RecordedRequest = {
+  url: string;
+  method: string;
+  headers: Record<string, string>;
+  body: unknown;
+  credentials?: RequestCredentials;
+};
+
+function requestRecorder(responder: (request: RecordedRequest) => Response): {
+  fetchImpl: (url: string, init?: RequestInit) => Promise<Response>;
+  calls: RecordedRequest[];
+} {
+  const calls: RecordedRequest[] = [];
+  const fetchImpl = async (url: string, init?: RequestInit) => {
+    const headers = (init?.headers ?? {}) as Record<string, string>;
+    const recorded: RecordedRequest = {
+      url,
+      method: init?.method ?? "GET",
+      headers,
+      body: typeof init?.body === "string" ? JSON.parse(init.body) : undefined,
+      credentials: init?.credentials,
+    };
+    calls.push(recorded);
+    return responder(recorded);
+  };
+  return { fetchImpl, calls };
+}
+
+class FakeSocket implements BrowserSocket {
+  readyState = 0;
+  binaryType?: string;
+  sent: string[] = [];
+  closed = false;
+  onopen?: () => void;
+  onmessage?: (event: { data: unknown }) => void;
+  onclose?: () => void;
+  onerror?: () => void;
+
+  constructor(
+    readonly url: string,
+    readonly protocols: string[],
+  ) {}
+
+  send(data: string | ArrayBufferLike | Blob | ArrayBufferView): void {
+    if (typeof data === "string") {
+      this.sent.push(data);
+    }
+  }
+
+  close(): void {
+    this.closed = true;
+    this.readyState = 3;
+    this.onclose?.();
+  }
+
+  open(): void {
+    this.readyState = 1;
+    this.onopen?.();
+  }
+
+  pushJson(value: unknown): void {
+    this.onmessage?.({ data: JSON.stringify(value) });
+  }
+
+  pushBinary(bytes: Uint8Array): void {
+    this.onmessage?.({ data: bytes });
+  }
+}
+
+const EMPTY_POLICY: BrowserPolicy = {
+  default_read: "allow",
+  default_execute: "ask",
+  default_download: "ask",
+  default_upload: "ask",
+  allow_script_evaluation: false,
+  trusted_dev_origins: [],
+  allowed_origins: [],
+  blocked_origins: [],
+  allowed_localhost_ports: [],
+  rules: [],
+  updated_at: 1,
+};
+
+function spaceFixture(overrides: Partial<BrowserSpace> = {}): BrowserSpace {
+  return {
+    space_id: "space-1",
+    project_id: "project-1",
+    name: "Braid",
+    profile_dir_name: "project-project-1",
+    display_mode: "headful",
+    policy: EMPTY_POLICY,
+    status: "active",
+    browser_version: "131.0",
+    pid: 42,
+    created_at: 1,
+    updated_at: 1,
+    ...overrides,
+  };
+}
+
+function sessionFixture(
+  overrides: Partial<BrowserSession> = {},
+): BrowserSession {
+  return {
+    session_id: "session-1",
+    space_id: "space-1",
+    thread_id: null,
+    target_id: "target-1",
+    url: "https://example.com",
+    title: "Example",
+    status: "active",
+    last_snapshot_id: null,
+    created_at: 1,
+    updated_at: 1,
+    ...overrides,
+  };
+}
+
+function leaseFixture(overrides: Partial<ControlLease> = {}): ControlLease {
+  return {
+    session_id: "session-1",
+    lease_id: "lease-1",
+    owner_kind: "agent",
+    owner_id: "agent-1",
+    fencing_token: 7,
+    status: "active",
+    acquired_at: 1,
+    expires_at: 10,
+    updated_at: 1,
+    ...overrides,
+  };
+}
+
+function approvalFixture(
+  overrides: Partial<BrowserApproval> = {},
+): BrowserApproval {
+  return {
+    approval_id: "approval-1",
+    session_id: "session-1",
+    thread_id: null,
+    turn_id: null,
+    action_kind: "upload_file",
+    target_origin: "https://example.com",
+    payload_summary: {},
+    status: "pending",
+    decided_by: null,
+    created_at: 1,
+    decided_at: null,
+    ...overrides,
+  };
+}
+
+function downloadFixture(
+  overrides: Partial<BrowserDownload> = {},
+): BrowserDownload {
+  return {
+    download_id: "download-1",
+    session_id: "session-1",
+    url: "https://example.com/file.pdf",
+    redirect_origin: null,
+    filename: "file.pdf",
+    mime: "application/pdf",
+    size_bytes: 128,
+    sandbox_path: "/sandbox/session-1/downloads/file.pdf",
+    status: "completed",
+    approval_id: null,
+    created_at: 1,
+    updated_at: 1,
+    ...overrides,
+  };
+}
+
+function progressFixture(
+  overrides: Partial<BrowserDownloadProgress> = {},
+): BrowserDownloadProgress {
+  return {
+    runtime: "downloading",
+    source: "chrome-for-testing",
+    version: "131.0",
+    bytes_downloaded: 50,
+    total_bytes: 100,
+    percent: 50,
+    message: null,
+    error: null,
+    install_path: null,
+    updated_at: 1,
+    ...overrides,
+  };
+}
+
+function actionHostFactsFixture(
+  overrides: Partial<BrowserHostFacts> = {},
+): BrowserHostFacts {
+  return {
+    facts: [],
+    final_url: "https://example.com",
+    origin: "https://example.com",
+    navigation_hops: [],
+    blocked_redirect_count: 0,
+    uploads_cleared: false,
+    masked: false,
+    download_path: null,
+    screenshot_blob_sha256: null,
+    ...overrides,
+  };
+}
+
+function subagentHostFactsFixture(
+  overrides: Partial<BrowserSubagentHostFacts> = {},
+): BrowserSubagentHostFacts {
+  return {
+    visited_origins: ["https://example.com"],
+    blocked_origins: [],
+    denied_approvals: 0,
+    masked_pages: 0,
+    uploads_cleared: 0,
+    action_count: 1,
+    final_url: "https://example.com",
+    screenshot_blob_sha256s: [],
+    ...overrides,
+  };
+}
+
+function subagentRunFixture(
+  overrides: Partial<BrowserSubagentRun> = {},
+): BrowserSubagentRun {
+  return {
+    run_id: "run-1",
+    space_id: "space-1",
+    session_id: "session-1",
+    project_id: "project-1",
+    thread_id: "thread-1",
+    parent_turn_id: null,
+    actor: "agent-1",
+    task: "Summarize the docs",
+    status: "running",
+    fencing_token: 7,
+    isolated_tools_only: true,
+    step_count: 1,
+    final_url: "https://example.com",
+    untrusted_summary: null,
+    host_facts: subagentHostFactsFixture(),
+    screenshot_blob_sha256s: [],
+    error: null,
+    created_at: 1,
+    updated_at: 1,
+    finished_at: null,
+    ...overrides,
+  };
+}
+
+function subagentStepFixture(
+  overrides: Partial<BrowserSubagentStep> = {},
+): BrowserSubagentStep {
+  return {
+    step_id: "step-1",
+    run_id: "run-1",
+    seq: 1,
+    tool: "browser_navigate",
+    origin: "https://example.com",
+    status: "ok",
+    summary: "Opened the docs",
+    screenshot_blob_sha256: null,
+    host_facts: actionHostFactsFixture(),
+    created_at: 1,
+    duration_ms: 12,
+    ...overrides,
+  };
+}
+
+function subagentDetailFixture(
+  overrides: Partial<BrowserSubagentDetailResponse> = {},
+): BrowserSubagentDetailResponse {
+  return {
+    run: subagentRunFixture(),
+    steps: [subagentStepFixture()],
+    ...overrides,
+  };
+}
+
+describe("parseScreencastFrame", () => {
+  it("decodes the little-endian header and payload slice", () => {
+    const payload = new Uint8Array([0xff, 0xd8, 0x11, 0x22, 0x33]);
+    const encoded = encodeScreencastFrame(
+      {
+        version: 1,
+        flags: SCREENCAST_FRAME_FLAG_KEYFRAME,
+        seq: 0x1_0000_0002,
+        width: 1280,
+        height: 720,
+        dprX100: 200,
+        format: SCREENCAST_FRAME_FORMAT_JPEG,
+        payloadLen: payload.byteLength,
+      },
+      payload,
+    );
+    expect(encoded.byteLength).toBe(
+      SCREENCAST_FRAME_HEADER_LEN + payload.byteLength,
+    );
+
+    const parsed = parseScreencastFrame(encoded);
+    expect(parsed).not.toBeNull();
+    expect(parsed?.header.seq).toBe(0x1_0000_0002);
+    expect(parsed?.seq).toBe(0x1_0000_0002);
+    expect(parsed?.width).toBe(1280);
+    expect(parsed?.height).toBe(720);
+    expect(parsed?.dpr).toBe(2);
+    expect(parsed?.keyframe).toBe(true);
+    expect(parsed?.format).toBe("jpeg");
+    expect(parsed?.mime).toBe("image/jpeg");
+    expect(Array.from(parsed?.payload ?? [])).toEqual(Array.from(payload));
+
+    const fromArrayBuffer = parseScreencastFrame(
+      encoded.buffer.slice(
+        encoded.byteOffset,
+        encoded.byteOffset + encoded.byteLength,
+      ) as ArrayBuffer,
+    );
+    expect(fromArrayBuffer?.seq).toBe(parsed?.seq);
+  });
+
+  it("rejects short buffers, bad magic, bad version and payload-length mismatch", () => {
+    const encoded = encodeScreencastFrame(
+      {
+        version: 1,
+        flags: 0,
+        seq: 1,
+        width: 10,
+        height: 10,
+        dprX100: 100,
+        format: SCREENCAST_FRAME_FORMAT_JPEG,
+        payloadLen: 2,
+      },
+      new Uint8Array([1, 2]),
+    );
+    expect(parseScreencastFrame(encoded.subarray(0, 28))).toBeNull();
+
+    const badMagic = encoded.slice();
+    badMagic[0] = 0x58;
+    expect(parseScreencastFrame(badMagic)).toBeNull();
+
+    const badVersion = encoded.slice();
+    badVersion[4] = 2;
+    expect(parseScreencastFrame(badVersion)).toBeNull();
+
+    const badPayload = encoded.slice();
+    new DataView(badPayload.buffer).setUint32(25, 9, true);
+    expect(parseScreencastFrame(badPayload)).toBeNull();
+  });
+});
+
+describe("BrowserSessionStream", () => {
+  it("derives the browser socket URL, negotiates auth and flushes queued controls", () => {
+    const sockets: FakeSocket[] = [];
+    const client = new BrowserClient({
+      baseUrl: "http://127.0.0.1:9000/",
+      token: "secret-token",
+      makeSocket: (url, protocols) => {
+        const socket = new FakeSocket(url, protocols);
+        sockets.push(socket);
+        return socket;
+      },
+    });
+    const clientWithoutBasePath = new BrowserClient({
+      baseUrl: "http://127.0.0.1:9000",
+      wsUrl: "ws://127.0.0.1:9000/ws/rpc",
+      token: "secret-token",
+      makeSocket: (url, protocols) => {
+        const socket = new FakeSocket(url, protocols);
+        sockets.push(socket);
+        return socket;
+      },
+    });
+    expect(sockets).toHaveLength(0);
+
+    const stream = client.connectSession("session-1");
+    const secondStream = clientWithoutBasePath.connectSession("session 2");
+    const socket = sockets[0];
+    expect(socket).toBeDefined();
+    expect(socket?.url).toBe("ws://127.0.0.1:9000/ws/browser/session-1");
+    expect(socket?.protocols).toEqual(["braid.v1", "auth.secret-token"]);
+    expect(socket?.binaryType).toBe("arraybuffer");
+    expect(sockets[1]?.url).toBe("ws://127.0.0.1:9000/ws/browser/session%202");
+    expect(stream.getStatus()).toBe("connecting");
+
+    stream.startScreencast({ maxWidth: 1600, maxHeight: 1000, maxFps: 30 });
+    stream.sendInput({ kind: "click", x: 10, y: 20, button: "left" });
+    stream.openNativeWindow({ x: 100, y: 50, width: 900, height: 700 });
+    expect(socket?.sent).toEqual([]);
+
+    socket?.open();
+    expect(stream.getStatus()).toBe("open");
+    const frames = (socket?.sent ?? []).map(
+      (raw) => JSON.parse(raw) as Record<string, unknown>,
+    );
+    expect(frames[0]).toEqual({
+      type: "subscribe",
+      session_id: "session-1",
+    });
+    expect(frames[1]).toMatchObject({
+      type: "start_screencast",
+      session_id: "session-1",
+      max_width: 1600,
+      max_height: 1000,
+      max_fps: 30,
+    });
+    expect(frames[2]).toMatchObject({
+      type: "input",
+      session_id: "session-1",
+      event: { kind: "click", x: 10, y: 20, button: "left" },
+    });
+    expect(frames[3]).toMatchObject({
+      type: "open_native_window",
+      session_id: "session-1",
+      main_window_bounds: { x: 100, y: 50, width: 900, height: 700 },
+    });
+
+    stream.close();
+    secondStream.close();
+    expect(socket?.closed).toBe(true);
+  });
+
+  it("dispatches decoded binary frames and typed host messages to listeners", () => {
+    let socket: FakeSocket | null = null;
+    const client = new BrowserClient({
+      baseUrl: "http://127.0.0.1:9000",
+      makeSocket: (url, protocols) => {
+        socket = new FakeSocket(url, protocols);
+        return socket;
+      },
+    });
+    const onFrame = vi.fn();
+    const onMessage = vi.fn();
+    const onError = vi.fn();
+    const stream = client.connectSession("session-1", {
+      onFrame,
+      onMessage,
+      onError,
+    });
+    const detachedListener = vi.fn();
+    const unsubscribe = stream.subscribe({ onMessage: detachedListener });
+    expect(socket).not.toBeNull();
+    const activeSocket = socket as unknown as FakeSocket;
+    expect(activeSocket.protocols).toEqual(["braid.v1"]);
+
+    const encoded = encodeScreencastFrame(
+      {
+        version: 1,
+        flags: 0,
+        seq: 4,
+        width: 800,
+        height: 600,
+        dprX100: 100,
+        format: SCREENCAST_FRAME_FORMAT_JPEG,
+        payloadLen: 1,
+      },
+      new Uint8Array([7]),
+    );
+    activeSocket.pushBinary(encoded);
+    expect(onFrame).toHaveBeenCalledTimes(1);
+    expect(onFrame.mock.calls[0]?.[0]).toMatchObject({
+      seq: 4,
+      width: 800,
+      height: 600,
+      mime: "image/jpeg",
+    });
+
+    activeSocket.pushJson({ type: "lease_changed", session_id: "session-1" });
+    expect(onMessage).toHaveBeenCalledWith({
+      type: "lease_changed",
+      session_id: "session-1",
+      lease: null,
+    });
+    expect(detachedListener).toHaveBeenCalledTimes(1);
+
+    activeSocket.pushJson({ type: "future_frame", value: 1 });
+    expect(onMessage).toHaveBeenLastCalledWith({ type: "unknown" });
+
+    activeSocket.pushJson({
+      type: "error",
+      code: "policy_denied",
+      message: "no",
+    });
+    expect(onError).toHaveBeenCalledWith({
+      type: "error",
+      code: "policy_denied",
+      message: "no",
+    });
+
+    activeSocket.pushJson({ type: "pong", server_time: 99 });
+    expect(onMessage).toHaveBeenLastCalledWith({
+      type: "pong",
+      server_time: 99,
+    });
+
+    const listenerCallsBeforeUnsubscribe = detachedListener.mock.calls.length;
+    expect(listenerCallsBeforeUnsubscribe).toBe(4);
+    unsubscribe();
+    activeSocket.pushJson({
+      type: "session_updated",
+      session: sessionFixture(),
+    });
+    expect(detachedListener).toHaveBeenCalledTimes(
+      listenerCallsBeforeUnsubscribe,
+    );
+    expect(parseBrowserHostMessage("not json")).toBeNull();
+  });
+});
+
+describe("parseBrowserHostMessage subagent frames", () => {
+  it("parses subagent_updated and subagent_step_recorded frames", () => {
+    const run = subagentRunFixture();
+    const step = subagentStepFixture();
+    expect(
+      parseBrowserHostMessage(
+        JSON.stringify({ type: "subagent_updated", run }),
+      ),
+    ).toEqual({ type: "subagent_updated", run });
+    expect(
+      parseBrowserHostMessage(
+        JSON.stringify({
+          type: "subagent_step_recorded",
+          run_id: "run-1",
+          step,
+        }),
+      ),
+    ).toEqual({
+      type: "subagent_step_recorded",
+      run_id: "run-1",
+      step,
+    });
+  });
+
+  it("rejects malformed subagent frames", () => {
+    expect(
+      parseBrowserHostMessage(JSON.stringify({ type: "subagent_updated" })),
+    ).toBeNull();
+    expect(
+      parseBrowserHostMessage(
+        JSON.stringify({ type: "subagent_updated", run: "nope" }),
+      ),
+    ).toBeNull();
+    expect(
+      parseBrowserHostMessage(
+        JSON.stringify({
+          type: "subagent_step_recorded",
+          step: subagentStepFixture(),
+        }),
+      ),
+    ).toBeNull();
+    expect(
+      parseBrowserHostMessage(
+        JSON.stringify({
+          type: "subagent_step_recorded",
+          run_id: 7,
+          step: subagentStepFixture(),
+        }),
+      ),
+    ).toBeNull();
+    expect(
+      parseBrowserHostMessage(
+        JSON.stringify({
+          type: "subagent_step_recorded",
+          run_id: "run-1",
+          step: null,
+        }),
+      ),
+    ).toBeNull();
+    expect(
+      parseBrowserHostMessage(
+        JSON.stringify({ type: "subagent_updated", run: {} }),
+      ),
+    ).toBeNull();
+    for (const field of ["host_facts", "run_id", "session_id", "status"]) {
+      const partialRun: Record<string, unknown> = {
+        ...subagentRunFixture(),
+      };
+      delete partialRun[field];
+      expect(
+        parseBrowserHostMessage(
+          JSON.stringify({ type: "subagent_updated", run: partialRun }),
+        ),
+      ).toBeNull();
+    }
+    expect(
+      parseBrowserHostMessage(
+        JSON.stringify({
+          type: "subagent_step_recorded",
+          run_id: "run-1",
+          step: {},
+        }),
+      ),
+    ).toBeNull();
+    const stepWithoutHostFacts: Record<string, unknown> = {
+      ...subagentStepFixture(),
+    };
+    delete stepWithoutHostFacts.host_facts;
+    expect(
+      parseBrowserHostMessage(
+        JSON.stringify({
+          type: "subagent_step_recorded",
+          run_id: "run-1",
+          step: stepWithoutHostFacts,
+        }),
+      ),
+    ).toBeNull();
+    const stepWithoutMasked: Record<string, unknown> = {
+      ...subagentStepFixture(),
+      host_facts: { ...actionHostFactsFixture() },
+    };
+    delete (stepWithoutMasked.host_facts as Record<string, unknown>).masked;
+    expect(
+      parseBrowserHostMessage(
+        JSON.stringify({
+          type: "subagent_step_recorded",
+          run_id: "run-1",
+          step: stepWithoutMasked,
+        }),
+      ),
+    ).toBeNull();
+  });
+
+  it("dispatches subagent frames on a browser stream", () => {
+    let socket: FakeSocket | null = null;
+    const client = new BrowserClient({
+      baseUrl: "http://127.0.0.1:9000",
+      makeSocket: (url, protocols) => {
+        socket = new FakeSocket(url, protocols);
+        return socket;
+      },
+    });
+    const onMessage = vi.fn();
+    client.connectSession("session-1", { onMessage });
+    const activeSocket = socket as unknown as FakeSocket;
+    const run = subagentRunFixture();
+    const step = subagentStepFixture();
+    activeSocket.pushJson({ type: "subagent_updated", run });
+    activeSocket.pushJson({
+      type: "subagent_step_recorded",
+      run_id: "run-1",
+      step,
+    });
+    expect(onMessage).toHaveBeenNthCalledWith(1, {
+      type: "subagent_updated",
+      run,
+    });
+    expect(onMessage).toHaveBeenNthCalledWith(2, {
+      type: "subagent_step_recorded",
+      run_id: "run-1",
+      step,
+    });
+  });
+});
+
+describe("BrowserClient HTTP surface", () => {
+  it("binds every prototype method so detached references stay callable", async () => {
+    const { fetchImpl, calls } = requestRecorder((request) => {
+      if (request.url.includes("/spaces")) {
+        return jsonResponse({ spaces: [spaceFixture()] });
+      }
+      if (request.url.includes("/respond")) {
+        return jsonResponse({
+          approval: approvalFixture({ status: "approved" }),
+        });
+      }
+      return jsonResponse({ sessions: [] });
+    });
+    const client = new BrowserClient({
+      baseUrl: "http://127.0.0.1:9000",
+      token: "tok",
+      fetchImpl,
+    });
+    const prototypeMethods = Object.getOwnPropertyNames(
+      BrowserClient.prototype,
+    ).filter((name) => name !== "constructor");
+    expect(prototypeMethods.length).toBeGreaterThan(20);
+    for (const name of prototypeMethods) {
+      expect(
+        Object.hasOwn(client, name),
+        `BrowserClient.${name} must be bound as an own property`,
+      ).toBe(true);
+    }
+
+    const detachedSpaceList = client.listSpaces;
+    const spaces = await detachedSpaceList("project-1");
+    expect(spaces).toHaveLength(1);
+    expect(calls[0]?.url).toBe(
+      "http://127.0.0.1:9000/api/browser/spaces?project_id=project-1",
+    );
+    expect(calls[0]?.headers.authorization).toBe("Bearer tok");
+    expect(calls[0]?.credentials).toBe("omit");
+
+    const detachedRespond = client.respondApproval;
+    const approval = await detachedRespond("approval-1", { approved: true });
+    expect(approval.status).toBe("approved");
+    expect(calls[1]?.method).toBe("POST");
+    expect(calls[1]?.url).toBe(
+      "http://127.0.0.1:9000/api/browser/approvals/approval-1/respond",
+    );
+    expect(calls[1]?.body).toEqual({ approved: true });
+  });
+
+  it("serializes navigate, takeover, downloads and runtime requests", async () => {
+    const navigateResponse = {
+      session: sessionFixture({ url: "https://braid.dev/docs" }),
+      snapshot: null,
+    };
+    const { fetchImpl, calls } = requestRecorder((request) => {
+      if (request.url.endsWith("/navigate")) {
+        return jsonResponse(navigateResponse);
+      }
+      if (request.url.endsWith("/takeover")) {
+        return jsonResponse({
+          session_id: "session-1",
+          lease: leaseFixture({ owner_kind: "human", fencing_token: 8 }),
+        });
+      }
+      if (request.url.includes("/downloads")) {
+        return jsonResponse({ downloads: [downloadFixture()] });
+      }
+      if (request.url.endsWith("/runtime/prepare")) {
+        const status: BrowserRuntimeStatusResponse = {
+          status: "downloading",
+          capabilities: {
+            supports_browser: true,
+            browser_engine: "chromium",
+            supports_native_browser_window: true,
+            supports_browser_screencast: true,
+            supports_browser_downloads: true,
+            supports_browser_devtools: false,
+            supports_cft_download: true,
+          },
+          progress: progressFixture(),
+        };
+        return jsonResponse(status);
+      }
+      if (request.url.endsWith("/runtime")) {
+        return jsonResponse({
+          status: "not_installed",
+          capabilities: {
+            supports_browser: true,
+            browser_engine: "chromium",
+            supports_native_browser_window: true,
+            supports_browser_screencast: true,
+            supports_browser_downloads: true,
+            supports_browser_devtools: false,
+            supports_cft_download: true,
+          },
+          progress: null,
+        });
+      }
+      return jsonResponse({}, 404);
+    });
+    const client = new BrowserClient({
+      baseUrl: "http://127.0.0.1:9000",
+      fetchImpl,
+    });
+
+    const navigated = await client.navigate("session-1", "https://braid.dev");
+    expect(navigated.session.url).toBe("https://braid.dev/docs");
+    expect(calls[0]?.body).toEqual({ url: "https://braid.dev" });
+    expect(calls[0]?.credentials).toBe("include");
+    expect(calls[0]?.headers.authorization).toBeUndefined();
+    expect(calls[0]?.headers["content-type"]).toBe("application/json");
+
+    const lease = await client.takeover("session-1");
+    expect(lease.lease?.owner_kind).toBe("human");
+    expect(calls[1]?.body).toEqual({});
+
+    const downloads = await client.listDownloads("session-1", 20);
+    expect(downloads).toHaveLength(1);
+    expect(calls[2]?.url).toBe(
+      "http://127.0.0.1:9000/api/browser/sessions/session-1/downloads?limit=20",
+    );
+
+    const prepared = await client.prepareRuntime();
+    expect(prepared.status).toBe("downloading");
+    expect(calls[3]?.url).toBe(
+      "http://127.0.0.1:9000/api/browser/runtime/prepare",
+    );
+    expect(calls[3]?.body).toEqual({ force: false });
+
+    const runtime = await client.getRuntimeStatus();
+    expect(runtime.status).toBe("not_installed");
+  });
+
+  it("serializes browser subagent requests and unwraps results", async () => {
+    const run = subagentRunFixture();
+    const detail = subagentDetailFixture();
+    const { fetchImpl, calls } = requestRecorder((request) => {
+      if (request.url.endsWith("/message")) {
+        return jsonResponse({
+          run: subagentRunFixture({ updated_at: 2 }),
+        });
+      }
+      if (request.url.endsWith("/stop")) {
+        return jsonResponse({
+          run: subagentRunFixture({ status: "cancelled", updated_at: 3 }),
+        });
+      }
+      if (request.url.includes("/api/browser/subagents/")) {
+        return jsonResponse(detail);
+      }
+      if (
+        request.url.endsWith("/api/browser/subagents") &&
+        request.method === "POST"
+      ) {
+        return jsonResponse({ run });
+      }
+      if (
+        request.url.includes("/api/browser/subagents") &&
+        request.method === "GET"
+      ) {
+        return jsonResponse({ runs: [run] });
+      }
+      return jsonResponse({}, 404);
+    });
+    const client = new BrowserClient({
+      baseUrl: "http://127.0.0.1:9000",
+      fetchImpl,
+    });
+
+    const all = await client.listSubagents();
+    expect(all).toEqual([run]);
+    expect(calls[0]?.method).toBe("GET");
+    expect(calls[0]?.url).toBe("http://127.0.0.1:9000/api/browser/subagents");
+
+    const filtered = await client.listSubagents({
+      projectId: "project-1",
+      sessionId: "session-1",
+      threadId: "thread-1",
+    });
+    expect(filtered.map((item) => item.run_id)).toEqual(["run-1"]);
+    expect(calls[1]?.url).toBe(
+      "http://127.0.0.1:9000/api/browser/subagents?project_id=project-1&session_id=session-1&thread_id=thread-1",
+    );
+
+    await client.listSubagents({
+      projectId: null,
+      sessionId: null,
+      threadId: null,
+    });
+    expect(calls[2]?.url).toBe("http://127.0.0.1:9000/api/browser/subagents");
+
+    const startRequest: StartBrowserSubagentRequest = {
+      project_id: "project-1",
+      space_id: "space-1",
+      thread_id: "thread-1",
+      parent_turn_id: "turn-1",
+      task: "Summarize the docs",
+      url: "https://example.com",
+      max_steps: 4,
+    };
+    const started = await client.startSubagent(startRequest);
+    expect(started.run_id).toBe("run-1");
+    expect(calls[3]?.method).toBe("POST");
+    expect(calls[3]?.url).toBe("http://127.0.0.1:9000/api/browser/subagents");
+    expect(calls[3]?.body).toEqual(startRequest);
+    expect(calls[3]?.headers["content-type"]).toBe("application/json");
+
+    const detachedDetail = client.getSubagentDetail;
+    const fetchedDetail = await detachedDetail("run/1 2");
+    expect(fetchedDetail).toEqual(detail);
+    expect(calls[4]?.method).toBe("GET");
+    expect(calls[4]?.url).toBe(
+      "http://127.0.0.1:9000/api/browser/subagents/run%2F1%202",
+    );
+
+    const messaged = await client.messageSubagent("run/1 2", "keep going");
+    expect(messaged.updated_at).toBe(2);
+    expect(calls[5]?.method).toBe("POST");
+    expect(calls[5]?.url).toBe(
+      "http://127.0.0.1:9000/api/browser/subagents/run%2F1%202/message",
+    );
+    expect(calls[5]?.body).toEqual({ message: "keep going" });
+
+    await client.messageSubagent("run-1", {
+      message: "next",
+      url: "https://example.com/next",
+      max_steps: 3,
+    });
+    expect(calls[6]?.body).toEqual({
+      message: "next",
+      url: "https://example.com/next",
+      max_steps: 3,
+    });
+
+    const stopped = await client.stopSubagent("run/1 2");
+    expect(stopped.status).toBe("cancelled");
+    expect(calls[7]?.method).toBe("POST");
+    expect(calls[7]?.url).toBe(
+      "http://127.0.0.1:9000/api/browser/subagents/run%2F1%202/stop",
+    );
+    expect(calls[7]?.body).toBeUndefined();
+    expect(calls[7]?.headers["content-type"]).toBeUndefined();
+  });
+
+  it("rejects non-2xx responses with an HttpError carrying the host body", async () => {
+    const { fetchImpl } = requestRecorder(() =>
+      jsonResponse(
+        { code: "policy_denied", message: "origin blocked", detail: "rule-1" },
+        403,
+      ),
+    );
+    const client = new BrowserClient({
+      baseUrl: "http://127.0.0.1:9000",
+      fetchImpl,
+    });
+    await expect(
+      client.navigate("session-1", { url: "http://169.254.169.254" }),
+    ).rejects.toMatchObject({
+      name: "HttpError",
+      status: 403,
+      message: "origin blocked",
+    });
+    try {
+      await client.navigate("session-1", { url: "http://169.254.169.254" });
+    } catch (error) {
+      expect(error).toBeInstanceOf(HttpError);
+      expect((error as HttpError).body?.detail).toBe("rule-1");
+    }
+  });
+});
+
+describe("browser store event projection", () => {
+  it("projects space, session, lease, approval, download and runtime events into the host slice", () => {
+    const store = createBraidStore();
+    const hostId = "host-1";
+    const apply = (event: EventEnvelope["event"], seq = 0) => {
+      store.applyEvent(hostId, { seq, stream_id: "host", event });
+    };
+
+    const space = spaceFixture();
+    apply({ type: "browser_space_updated", space });
+    let browser = store.getState().hosts[hostId]?.browser;
+    expect(browser?.spaces).toEqual([space]);
+
+    const session = sessionFixture();
+    apply({ type: "browser_session_updated", session });
+    browser = store.getState().hosts[hostId]?.browser;
+    expect(browser?.sessions.map((item) => item.session_id)).toEqual([
+      "session-1",
+    ]);
+
+    const waitingSession = sessionFixture({ status: "waiting_human" });
+    apply({ type: "browser_session_updated", session: waitingSession });
+    browser = store.getState().hosts[hostId]?.browser;
+    expect(browser?.sessions[0]?.status).toBe("waiting_human");
+
+    const lease = leaseFixture();
+    apply({ type: "browser_lease_changed", session_id: "session-1", lease });
+    browser = store.getState().hosts[hostId]?.browser;
+    expect(browser?.leasesBySessionId["session-1"]).toEqual(lease);
+
+    apply({
+      type: "browser_lease_changed",
+      session_id: "session-1",
+      lease: null,
+    });
+    browser = store.getState().hosts[hostId]?.browser;
+    expect(browser?.leasesBySessionId["session-1"]).toBeNull();
+
+    const approval = approvalFixture();
+    apply({ type: "browser_approval_requested", approval });
+    browser = store.getState().hosts[hostId]?.browser;
+    expect(browser?.approvalsById["approval-1"]?.status).toBe("pending");
+
+    const approved = approvalFixture({
+      status: "approved",
+      decided_by: "human",
+    });
+    apply({ type: "browser_approval_resolved", approval: approved });
+    browser = store.getState().hosts[hostId]?.browser;
+    expect(browser?.approvalsById["approval-1"]?.status).toBe("approved");
+
+    const download = downloadFixture();
+    apply({ type: "browser_download_updated", download });
+    const updatedDownload = downloadFixture({
+      status: "downloading",
+      updated_at: 2,
+    });
+    apply({ type: "browser_download_updated", download: updatedDownload });
+    browser = store.getState().hosts[hostId]?.browser;
+    expect(browser?.downloadsBySessionId["session-1"]).toHaveLength(1);
+    expect(browser?.downloadsBySessionId["session-1"]?.[0]?.status).toBe(
+      "downloading",
+    );
+
+    const runtimeStatus: BrowserRuntimeStatusResponse = {
+      status: "not_installed",
+      capabilities: {
+        supports_browser: true,
+        browser_engine: "chromium",
+        supports_native_browser_window: true,
+        supports_browser_screencast: true,
+        supports_browser_downloads: true,
+        supports_browser_devtools: false,
+        supports_cft_download: true,
+      },
+      progress: null,
+    };
+    store.setBrowserRuntimeStatus(hostId, runtimeStatus);
+    const progress = progressFixture({ percent: 75 });
+    apply({ type: "browser_runtime_download_progress", progress });
+    browser = store.getState().hosts[hostId]?.browser;
+    expect(browser?.runtimeProgress).toEqual(progress);
+    expect(browser?.runtimeStatus?.status).toBe("downloading");
+    expect(browser?.runtimeStatus?.progress).toEqual(progress);
+  });
+
+  it("projects browser subagent runs and steps with dedupe and ordering", () => {
+    const store = createBraidStore();
+    const hostId = "host-3";
+    const apply = (event: EventEnvelope["event"], seq = 0) => {
+      store.applyEvent(hostId, { seq, stream_id: "host", event });
+    };
+
+    const run = subagentRunFixture();
+    apply({ type: "browser_subagent_updated", run });
+    let browser = store.getState().hosts[hostId]?.browser;
+    expect(browser?.subagentsById["run-1"]).toEqual(run);
+    const firstRunState = browser;
+
+    const completed = subagentRunFixture({
+      status: "completed",
+      updated_at: 2,
+      finished_at: 2,
+    });
+    apply({ type: "browser_subagent_updated", run: completed });
+    browser = store.getState().hosts[hostId]?.browser;
+    expect(browser?.subagentsById["run-1"]?.status).toBe("completed");
+    expect(firstRunState?.subagentsById["run-1"]?.status).toBe("running");
+    expect(firstRunState?.subagentsById).not.toBe(browser?.subagentsById);
+
+    const stepTwo = subagentStepFixture({ step_id: "step-2", seq: 2 });
+    const stepOne = subagentStepFixture({ step_id: "step-1", seq: 1 });
+    apply({
+      type: "browser_subagent_step_recorded",
+      run_id: "run-1",
+      step: stepTwo,
+    });
+    const beforeReplay = store.getState().hosts[hostId]?.browser;
+    apply({
+      type: "browser_subagent_step_recorded",
+      run_id: "run-1",
+      step: stepOne,
+    });
+    apply({
+      type: "browser_subagent_step_recorded",
+      run_id: "run-1",
+      step: stepTwo,
+    });
+    browser = store.getState().hosts[hostId]?.browser;
+    expect(
+      browser?.subagentStepsByRunId["run-1"]?.map((step) => step.step_id),
+    ).toEqual(["step-1", "step-2"]);
+    expect(browser?.subagentStepsByRunId["run-1"]).toHaveLength(2);
+    expect(
+      beforeReplay?.subagentStepsByRunId["run-1"]?.map((step) => step.step_id),
+    ).toEqual(["step-2"]);
+    expect(beforeReplay?.subagentStepsByRunId).not.toBe(
+      browser?.subagentStepsByRunId,
+    );
+
+    const stepUpdated = subagentStepFixture({
+      step_id: "step-1",
+      seq: 1,
+      status: "failed",
+      summary: "retried",
+    });
+    apply({
+      type: "browser_subagent_step_recorded",
+      run_id: "run-1",
+      step: stepUpdated,
+    });
+    browser = store.getState().hosts[hostId]?.browser;
+    expect(browser?.subagentStepsByRunId["run-1"]).toHaveLength(2);
+    expect(browser?.subagentStepsByRunId["run-1"]?.[0]).toEqual(stepUpdated);
+  });
+
+  it("supports direct browser subagent actions with immutable updates", () => {
+    const store = createBraidStore();
+    const hostId = "host-4";
+    const runA = subagentRunFixture({ run_id: "run-a" });
+    const runB = subagentRunFixture({ run_id: "run-b", task: "Second" });
+    store.setBrowserSubagents(hostId, [runA, runB]);
+    let browser = store.getState().hosts[hostId]?.browser;
+    expect(Object.keys(browser?.subagentsById ?? {})).toEqual([
+      "run-a",
+      "run-b",
+    ]);
+    const afterSet = browser;
+
+    const stepA = subagentStepFixture({ run_id: "run-a" });
+    store.upsertBrowserSubagentStep(hostId, "run-a", stepA);
+    browser = store.getState().hosts[hostId]?.browser;
+    expect(browser?.subagentStepsByRunId["run-a"]).toEqual([stepA]);
+    expect(afterSet?.subagentStepsByRunId).toEqual({});
+
+    store.upsertBrowserSubagent(
+      hostId,
+      subagentRunFixture({ run_id: "run-a", status: "completed" }),
+    );
+    browser = store.getState().hosts[hostId]?.browser;
+    expect(browser?.subagentsById["run-a"]?.status).toBe("completed");
+    expect(afterSet?.subagentsById["run-a"]?.status).toBe("running");
+    expect(Object.keys(browser?.subagentsById ?? {})).toEqual([
+      "run-a",
+      "run-b",
+    ]);
+
+    const sortedSteps = [
+      subagentStepFixture({ run_id: "run-a", step_id: "step-3", seq: 3 }),
+      subagentStepFixture({ run_id: "run-a", step_id: "step-2", seq: 2 }),
+    ];
+    store.setBrowserSubagentDetail(
+      hostId,
+      subagentRunFixture({
+        run_id: "run-a",
+        status: "completed",
+        step_count: 2,
+      }),
+      sortedSteps,
+    );
+    browser = store.getState().hosts[hostId]?.browser;
+    expect(
+      browser?.subagentStepsByRunId["run-a"]?.map((step) => step.step_id),
+    ).toEqual(["step-2", "step-3"]);
+    expect(browser?.subagentsById["run-b"]?.run_id).toBe("run-b");
+    expect(sortedSteps.map((step) => step.step_id)).toEqual([
+      "step-3",
+      "step-2",
+    ]);
+
+    store.upsertBrowserSubagentStep(
+      hostId,
+      "run-tie",
+      subagentStepFixture({ run_id: "run-tie", step_id: "b", seq: 1 }),
+    );
+    store.upsertBrowserSubagentStep(
+      hostId,
+      "run-tie",
+      subagentStepFixture({ run_id: "run-tie", step_id: "a", seq: 1 }),
+    );
+    browser = store.getState().hosts[hostId]?.browser;
+    expect(
+      browser?.subagentStepsByRunId["run-tie"]?.map((step) => step.step_id),
+    ).toEqual(["a", "b"]);
+
+    store.setBrowserSubagents(hostId, [runB]);
+    browser = store.getState().hosts[hostId]?.browser;
+    expect(Object.keys(browser?.subagentsById ?? {})).toEqual(["run-b"]);
+    expect(
+      browser?.subagentStepsByRunId["run-a"]?.map((step) => step.step_id),
+    ).toEqual(["step-2", "step-3"]);
+  });
+
+  it("ignores stale browser subagent runs and preserves newer steps on detail load", () => {
+    const store = createBraidStore();
+    const hostId = "host-5";
+    const apply = (event: EventEnvelope["event"], seq = 0) => {
+      store.applyEvent(hostId, { seq, stream_id: "host", event });
+    };
+
+    const newer = subagentRunFixture({
+      status: "completed",
+      updated_at: 5,
+    });
+    store.upsertBrowserSubagent(hostId, newer);
+    const beforeStaleUpsert = store.getState().hosts[hostId]?.browser;
+    store.upsertBrowserSubagent(
+      hostId,
+      subagentRunFixture({ status: "running", updated_at: 4 }),
+    );
+    const afterStaleUpsert = store.getState().hosts[hostId]?.browser;
+    expect(afterStaleUpsert?.subagentsById["run-1"]?.status).toBe("completed");
+    expect(afterStaleUpsert?.subagentsById).toBe(
+      beforeStaleUpsert?.subagentsById,
+    );
+
+    store.upsertBrowserSubagent(
+      hostId,
+      subagentRunFixture({
+        status: "failed",
+        updated_at: 6,
+        finished_at: 6,
+      }),
+    );
+    expect(
+      store.getState().hosts[hostId]?.browser.subagentsById["run-1"]?.status,
+    ).toBe("failed");
+
+    // A listed run with an older updated_at must not regress a newer run.
+    store.upsertBrowserSubagent(
+      hostId,
+      subagentRunFixture({ status: "running", updated_at: 2 }),
+    );
+    expect(
+      store.getState().hosts[hostId]?.browser.subagentsById["run-1"]?.status,
+    ).toBe("failed");
+
+    apply(
+      {
+        type: "browser_subagent_updated",
+        run: subagentRunFixture({
+          status: "completed",
+          updated_at: 7,
+          finished_at: 7,
+        }),
+      },
+      1,
+    );
+    const beforeStaleEvent = store.getState().hosts[hostId]?.browser;
+    apply(
+      {
+        type: "browser_subagent_updated",
+        run: subagentRunFixture({ status: "running", updated_at: 6 }),
+      },
+      2,
+    );
+    const afterStaleEvent = store.getState().hosts[hostId]?.browser;
+    expect(afterStaleEvent?.subagentsById["run-1"]?.status).toBe("completed");
+    expect(afterStaleEvent?.subagentsById).toBe(
+      beforeStaleEvent?.subagentsById,
+    );
+
+    store.upsertBrowserSubagentStep(
+      hostId,
+      "run-1",
+      subagentStepFixture({ step_id: "step-1", seq: 1 }),
+    );
+    store.upsertBrowserSubagentStep(
+      hostId,
+      "run-1",
+      subagentStepFixture({ step_id: "step-old", seq: 2 }),
+    );
+    store.upsertBrowserSubagentStep(
+      hostId,
+      "run-1",
+      subagentStepFixture({ step_id: "step-3", seq: 4 }),
+    );
+    const refreshedStepOne = subagentStepFixture({
+      step_id: "step-1",
+      seq: 1,
+      summary: "refreshed",
+    });
+    store.setBrowserSubagentDetail(
+      hostId,
+      subagentRunFixture({ status: "running", updated_at: 4 }),
+      [subagentStepFixture({ step_id: "step-4", seq: 3 }), refreshedStepOne],
+    );
+    const browser = store.getState().hosts[hostId]?.browser;
+    expect(browser?.subagentsById["run-1"]?.status).toBe("completed");
+    expect(browser?.subagentsById["run-1"]?.updated_at).toBe(7);
+    expect(
+      browser?.subagentStepsByRunId["run-1"]?.map((step) => step.step_id),
+    ).toEqual(["step-1", "step-4", "step-3"]);
+    expect(browser?.subagentStepsByRunId["run-1"]?.[0]).toEqual(
+      refreshedStepOne,
+    );
+  });
+
+  it("supports direct browser slice setters and removal helpers", () => {
+    const store = createBraidStore();
+    const hostId = "host-2";
+    const session = sessionFixture();
+    store.setBrowserSessions(hostId, [session]);
+    store.setBrowserLease(hostId, "session-1", leaseFixture());
+    const actions: BrowserAction[] = [];
+    const network: BrowserNetworkResponse = { entries: [], console: [] };
+    store.setBrowserAudit(hostId, "session-1", actions);
+    store.setBrowserNetwork(hostId, "session-1", network);
+    store.upsertBrowserDownload(hostId, downloadFixture());
+    let browser = store.getState().hosts[hostId]?.browser;
+    expect(browser?.leasesBySessionId["session-1"]?.fencing_token).toBe(7);
+    expect(browser?.auditBySessionId["session-1"]).toEqual([]);
+    expect(browser?.networkBySessionId["session-1"]).toEqual(network);
+    expect(browser?.downloadsBySessionId["session-1"]).toHaveLength(1);
+
+    store.removeBrowserSession(hostId, "session-1");
+    browser = store.getState().hosts[hostId]?.browser;
+    expect(browser?.sessions).toEqual([]);
+    expect(browser?.leasesBySessionId["session-1"]).toBeUndefined();
+  });
+});

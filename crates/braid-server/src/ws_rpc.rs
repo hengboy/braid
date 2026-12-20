@@ -538,6 +538,7 @@ async fn handle_request(
                         pending_approvals: global.pending_approvals.clone(),
                         pending_action_approvals: global.pending_action_approvals.clone(),
                         auth_required_threads: global.auth_required_threads.clone(),
+                        pending_browser_approvals: Vec::new(),
                     };
                     let _guard = gate.lock().await;
                     if let Some(previous) = subscriptions.global.take() {
@@ -1053,6 +1054,7 @@ async fn attachments_belong_to_thread(
 
 /// Describe this host for `session.hello`, the readiness frame and the diagnostics bundle.
 pub(crate) fn host_descriptor(state: &ServerState) -> HostDescriptor {
+    let browser = state.browser_capabilities();
     HostDescriptor {
         host_id: state.identity.host_id.clone(),
         display_name: state.identity.display_name.clone(),
@@ -1082,6 +1084,13 @@ pub(crate) fn host_descriptor(state: &ServerState) -> HostDescriptor {
             supports_review_notes: true,
             supports_worktree_resources: true,
             supports_cli_control: true,
+            supports_browser: browser.supports_browser,
+            supports_native_browser_window: browser.supports_native_browser_window,
+            supports_browser_screencast: browser.supports_browser_screencast,
+            supports_browser_downloads: browser.supports_browser_downloads,
+            supports_browser_devtools: browser.supports_browser_devtools,
+            supports_cft_download: browser.supports_cft_download,
+            browser_engine: browser.browser_engine,
         },
     }
 }

@@ -10,6 +10,7 @@ mod commands;
 mod embedded_web;
 mod hooks;
 mod logging;
+mod mcp;
 mod secret_file;
 mod skills;
 mod tools;
@@ -103,6 +104,8 @@ enum Command {
         #[command(subcommand)]
         action: skills::SkillsAction,
     },
+    /// Run a stdio MCP proxy forwarding to the host's `/mcp` endpoint.
+    Mcp,
 }
 
 /// Options of `braid serve`.
@@ -179,6 +182,10 @@ async fn main() -> Result<()> {
         }
         Command::Skills { action } => {
             commands::run(commands::ClientAction::Skills { action }, &data_dir).await
+        }
+        Command::Mcp => {
+            mcp::run_mcp()?;
+            0
         }
     };
     log_handle.flush();

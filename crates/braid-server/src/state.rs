@@ -3,7 +3,7 @@
 use std::collections::VecDeque;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::time::Duration;
 
 use braid_core::auth::{PairingStore, TokenService};
@@ -14,9 +14,11 @@ use braid_core::ports::{ProviderMaintenance, ProviderRegistry};
 use braid_core::runtime::{RuntimeHandle, RuntimePorts};
 use braid_core::storage::{Storage, default_data_dir};
 use braid_git::GitDiffService;
+use braid_protocol::browser::BrowserCapabilities;
 use braid_pty::{PtyManager, PtyManagerConfig};
 
 use crate::config::{DEFAULT_MAX_ATTACHMENT_BYTES, DEFAULT_MAX_PTY_SESSIONS, ServerConfig};
+use crate::mcp::BrowserGateway;
 
 /// Static web assets compiled into the host binary.
 ///
@@ -153,6 +155,10 @@ pub struct ServerState {
     recently_redeemed: Mutex<VecDeque<[u8; 32]>>,
     /// Per-source throttle for failed terminal session attaches and deletes.
     pub(crate) pty_attach_throttle: crate::ws_pty::AttachThrottle,
+    /// Shared browser gateway built once for this listener.
+    browser_gateway: OnceLock<Arc<BrowserGateway>>,
+    /// Browser capabilities reported by the shared gateway's runtime service.
+    browser_capabilities: OnceLock<BrowserCapabilities>,
 }
 
 impl ServerState {
@@ -225,7 +231,35 @@ impl ServerState {
             sessions: AtomicU64::new(0),
             recently_redeemed: Mutex::new(VecDeque::new()),
             pty_attach_throttle: crate::ws_pty::AttachThrottle::default(),
+            browser_gateway: OnceLock::new(),
+            browser_capabilities: OnceLock::new(),
         })
+    }
+
+    /// Return the shared browser gateway, or `None` before the router built it.
+    pub(crate) fn installed_browser_gateway(&self) -> Option<Arc<BrowserGateway>> {
+        self.browser_gateway.get().cloned()
+    }
+
+    /// Store the single browser gateway created for this listener.
+    pub(crate) fn set_browser_gateway(&self, gateway: Arc<BrowserGateway>) {
+        let _ = self.browser_gateway.set(gateway);
+    }
+
+    /// Install a prebuilt browser gateway for this listener, used by embedders and tests.
+    pub fn install_browser_gateway(&self, gateway: Arc<BrowserGateway>) {
+        self.set_browser_capabilities(gateway.service().capabilities());
+        let _ = self.browser_gateway.set(gateway);
+    }
+
+    /// Record the capabilities reported by the browser runtime service.
+    pub(crate) fn set_browser_capabilities(&self, capabilities: BrowserCapabilities) {
+        let _ = self.browser_capabilities.set(capabilities);
+    }
+
+    /// Browser capabilities reported by the shared `BrowserService::capabilities`.
+    pub fn browser_capabilities(&self) -> BrowserCapabilities {
+        self.browser_capabilities.get().cloned().unwrap_or_default()
     }
 
     /// Whether this listener already burned the pairing code with `digest`.

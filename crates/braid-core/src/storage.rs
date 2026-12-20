@@ -28,6 +28,8 @@ use sqlx::sqlite::{
 use sqlx::{AssertSqlSafe, Row, Sqlite, Transaction};
 use uuid::Uuid;
 
+pub mod browser;
+
 use crate::blob_store::BlobStore;
 use crate::error::CoreError;
 use crate::ports::ResolvedAttachment;
@@ -3963,6 +3965,9 @@ pub(crate) fn subagent_from_row(row: &SqliteRow) -> Result<SubagentRun, CoreErro
         item_count: row.try_get("item_count")?,
         last_sequence: row.try_get("last_sequence")?,
         changed_files: Vec::new(),
+        browser_session_id: None,
+        browser_run_id: None,
+        isolated_browser_only: false,
     })
 }
 

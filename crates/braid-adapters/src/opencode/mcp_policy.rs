@@ -11,6 +11,8 @@ use std::path::Path;
 use braid_core::config::OpenCodeMcpPolicy;
 use serde_json::{Value, json};
 
+use crate::acp::browser_mcp::{self, BrowserMcpAccess};
+
 /// Environment variable carrying an inline OpenCode config document.
 pub(crate) const CONFIG_CONTENT_ENV: &str = "OPENCODE_CONFIG_CONTENT";
 
@@ -82,6 +84,22 @@ fn object_at<'a>(
     entry
         .as_object_mut()
         .expect("value ensured to be an object")
+}
+
+/// Merge the loopback Streamable HTTP `braid-browser` server over the policy-adjusted config.
+///
+/// OpenCode's default `remote_only` policy strips local command MCP servers, so the browser
+/// gateway is injected as a remote server pointing at the host loopback `/mcp` endpoint with its
+/// scoped Bearer authorization header. The function always returns a document because the browser
+/// entry must survive even when the user file is absent or the policy injects no local overrides.
+pub(crate) fn browser_config_content(
+    policy: OpenCodeMcpPolicy,
+    user_config: &Path,
+    existing: Option<&str>,
+    access: &BrowserMcpAccess,
+) -> String {
+    let base = managed_config_content(policy, Some(user_config), existing);
+    browser_mcp::merge_opencode_config(Some(&base), access)
 }
 
 /// Reads the `mcp.servers` object of one config document, empty when it declares none.

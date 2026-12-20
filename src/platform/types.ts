@@ -4,6 +4,14 @@ export type PlatformMode = "tauri" | "web";
 /** Native window operations exposed by the desktop shell. */
 export type WindowControlAction = "minimize" | "maximize" | "close" | "reload";
 
+/** Outer rectangle of the workbench window in logical screen coordinates. */
+export type WindowBounds = {
+  x: number;
+  y: number;
+  width: number;
+  height: number;
+};
+
 /** Severity level forwarded from the workbench into the desktop log file. */
 export type WebviewLogLevel = "info" | "warn" | "error";
 
@@ -138,6 +146,8 @@ export interface Platform {
   /** Shows a path in the operating system's file manager. */
   revealInFileManager(path: string): Promise<void>;
   windowControl(action: WindowControlAction): Promise<void>;
+  /** Read-only outer bounds of the workbench window for docking native Chrome. */
+  getMainWindowBounds?(): Promise<WindowBounds | null>;
   updateTrayBadge(count: number | null): Promise<void>;
   /** Replaces the tray status menu content with the supplied model. */
   updateTrayMenu(model: TrayMenuModel): Promise<void>;

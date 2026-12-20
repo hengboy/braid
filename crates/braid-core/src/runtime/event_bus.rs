@@ -643,6 +643,15 @@ fn is_summary_event(event: &ServerEvent) -> bool {
             | ServerEvent::PullRequestsUpdated { .. }
             | ServerEvent::RemoteHostsUpdated { .. }
             | ServerEvent::ProvidersUpdated { .. }
+            | ServerEvent::BrowserSpaceUpdated { .. }
+            | ServerEvent::BrowserSessionUpdated { .. }
+            | ServerEvent::BrowserLeaseChanged { .. }
+            | ServerEvent::BrowserApprovalRequested { .. }
+            | ServerEvent::BrowserApprovalResolved { .. }
+            | ServerEvent::BrowserDownloadUpdated { .. }
+            | ServerEvent::BrowserRuntimeDownloadProgress { .. }
+            | ServerEvent::BrowserSubagentUpdated { .. }
+            | ServerEvent::BrowserSubagentStepRecorded { .. }
     )
 }
 

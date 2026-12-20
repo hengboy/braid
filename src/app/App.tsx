@@ -7,6 +7,7 @@ import {
   asRecord,
   type BraidState,
   type BraidStoreApi,
+  BrowserClient,
   type ComposerDefaultPreferences,
   checkpointKeys,
   DEFAULT_NEW_THREAD_SHORTCUT,
@@ -70,7 +71,7 @@ import type {
   WorktreeResourcesResponse,
 } from "@braid/protocol-ts";
 import { useQuery, useQueryClient } from "@tanstack/react-query";
-import { FolderPlus, PanelLeft, SquarePen } from "lucide-react";
+import { FolderPlus, Globe, PanelLeft, SquarePen } from "lucide-react";
 import {
   type ComponentType,
   lazy,
@@ -1085,6 +1086,7 @@ function AppContent({
     client.store.setPreferences({ layout: { sidebarCollapsed: collapsed } });
   };
 
+  const browserToggleRef = useRef<() => void>(() => {});
   // A shortcut listener outlives individual renders, so it reads the latest
   // handlers through a ref instead of re-registering on every state change.
   const keyboardHandlers = useRef({
@@ -1092,6 +1094,7 @@ function AppContent({
     back: () => {},
     forward: () => {},
     togglePalette: () => {},
+    toggleBrowser: () => {},
     paletteBlocked: false,
   });
   useEffect(() => {
@@ -1100,6 +1103,7 @@ function AppContent({
       back: navigateBack,
       forward: navigateForward,
       togglePalette: () => setPaletteOpen((current) => !current),
+      toggleBrowser: () => browserToggleRef.current(),
       // A blocking modal already owns the keyboard; Mod+K stays inert.
       paletteBlocked:
         settingsOpen ||
@@ -1111,6 +1115,18 @@ function AppContent({
   useEffect(() => {
     const onKeyDown = (event: KeyboardEvent) => {
       const modifier = event.metaKey || event.ctrlKey;
+      if (
+        modifier &&
+        event.shiftKey &&
+        !event.altKey &&
+        event.key.toLowerCase() === "b"
+      ) {
+        if (!keyboardHandlers.current.paletteBlocked) {
+          event.preventDefault();
+          keyboardHandlers.current.toggleBrowser();
+        }
+        return;
+      }
       if (modifier && !event.altKey && !event.shiftKey) {
         const key = event.key.toLowerCase();
         if (key === "b") {
@@ -1148,6 +1164,14 @@ function AppContent({
   const [selectedThreadSync, setSelectedThreadSync] =
     useState<SelectedThreadSync | null>(null);
   const [threadSyncNonce, setThreadSyncNonce] = useState(0);
+  const [browserNotice, setBrowserNotice] = useState<{
+    kind: "approval" | "waiting_human";
+    message: string;
+    sessionId: string;
+  } | null>(null);
+  const [browserFocusSessionId, setBrowserFocusSessionId] = useState<
+    string | null
+  >(null);
 
   const sidebarWidth = preferences.layout?.sidebarWidth;
   const sidebarPercent = preferences.layout?.sidebarPercent;
@@ -1489,6 +1513,10 @@ function AppContent({
     openToolCall,
     openBlob,
     openAttachment,
+    canOpenBrowser,
+    browserActive,
+    openBrowser,
+    toggleBrowserTab,
     toggleDrawerWidth,
     closeNarrowDrawer,
   } = useReviewDrawer({
@@ -1501,6 +1529,18 @@ function AppContent({
     drawerSizeForRegion,
     drawerPanelRef,
   });
+
+  const browserClient = useMemo(() => {
+    if (!client.baseUrl) {
+      return null;
+    }
+    return new BrowserClient({
+      baseUrl: client.baseUrl,
+      token: client.ptyToken,
+      wsUrl: client.wsUrl,
+    });
+  }, [client.baseUrl, client.ptyToken, client.wsUrl]);
+  browserToggleRef.current = toggleBrowserTab;
 
   const handleOpenBackgroundTask = useCallback(
     (taskId: string) => {
@@ -1656,6 +1696,26 @@ function AppContent({
     }
     return client.onEvent((envelope) => {
       client.store.applyEvent(client.hostId, envelope);
+      const event = envelope.event;
+      if (
+        event.type === "browser_approval_requested" &&
+        event.approval.status === "pending"
+      ) {
+        setBrowserNotice({
+          kind: "approval",
+          message: `浏览器请求审批：${event.approval.action_kind} @ ${event.approval.target_origin}`,
+          sessionId: event.approval.session_id,
+        });
+      } else if (
+        event.type === "browser_session_updated" &&
+        event.session.status === "waiting_human"
+      ) {
+        setBrowserNotice({
+          kind: "waiting_human",
+          message: `浏览器会话「${event.session.title || event.session.url || event.session.session_id}」等待人工接管`,
+          sessionId: event.session.session_id,
+        });
+      }
     });
   }, [client]);
 
@@ -2558,6 +2618,21 @@ function AppContent({
           <SquarePen aria-hidden="true" className="size-3.5 shrink-0" />
           {t("New Thread")}
         </Button>
+        <Button
+          size="sm"
+          variant="secondary"
+          title="打开项目隔离浏览器 (Cmd/Ctrl+Shift+B)"
+          aria-pressed={browserActive}
+          disabled={!canOpenBrowser}
+          onClick={() => {
+            toggleBrowserTab();
+            setBrowserNotice(null);
+          }}
+          className="w-full shrink-0 justify-start gap-1.5"
+        >
+          <Globe aria-hidden="true" className="size-3.5 shrink-0" />
+          Browser
+        </Button>
       </div>
       <div className="flex min-h-0 flex-1 flex-col">
         <ThreadErrorHintsProvider hints={threadErrorHints}>
@@ -2948,6 +3023,14 @@ function AppContent({
         workspaceExclusive={workspaceExclusive}
         checkpoints={checkpointsQuery.data ?? []}
         onGenerateCommitMessage={generateCommitMessage}
+        browserClient={browserClient}
+        browserProjectName={
+          headerProject?.projectName ??
+          (drawerProjectId === NO_PROJECT_ID
+            ? noProjectProject?.name
+            : undefined)
+        }
+        focusBrowserSessionId={browserFocusSessionId}
         onActivateTab={activateTab}
         onCloseTab={closeTab}
         onCloseOtherTabs={closeOtherTabs}
@@ -3016,6 +3099,10 @@ function AppContent({
                 onOpenFile={openFile}
                 onOpenDiff={openDiff}
                 onOpenBlob={openBlob}
+                onOpenBrowserSession={(sessionId) => {
+                  setBrowserFocusSessionId(sessionId);
+                  openBrowser();
+                }}
               />
             </Suspense>
           );
@@ -3074,6 +3161,15 @@ function AppContent({
       },
     },
   });
+  if (canOpenBrowser) {
+    paletteItems.push({
+      id: "open_browser",
+      label: "Open Browser",
+      group: "Navigate",
+      keywords: ["browser", "web", "globe", "chrome"],
+      run: () => openBrowser(),
+    });
+  }
 
   return (
     <div
@@ -3113,6 +3209,41 @@ function AppContent({
           >
             {t("Dismiss")}
           </Button>
+        </div>
+      ) : null}
+      {browserNotice ? (
+        <div
+          role="status"
+          className="flex items-center justify-between gap-2 border-b border-accent/40 bg-accent/10 px-4 py-1 text-xs text-foreground"
+        >
+          <span className="flex min-w-0 items-center gap-1.5">
+            <Globe
+              aria-hidden="true"
+              className="size-3.5 shrink-0 text-accent"
+            />
+            <span className="min-w-0 truncate">{browserNotice.message}</span>
+          </span>
+          <span className="flex shrink-0 items-center gap-1">
+            {canOpenBrowser ? (
+              <Button
+                size="sm"
+                variant="secondary"
+                onClick={() => {
+                  openBrowser();
+                  setBrowserNotice(null);
+                }}
+              >
+                打开浏览器
+              </Button>
+            ) : null}
+            <Button
+              size="sm"
+              variant="ghost"
+              onClick={() => setBrowserNotice(null)}
+            >
+              Dismiss
+            </Button>
+          </span>
         </div>
       ) : null}
       {narrow ? (

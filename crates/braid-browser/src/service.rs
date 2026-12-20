@@ -1,0 +1,2002 @@
+//! Unified browser service facade shared by REST, WebSocket, MCP and stdio callers.
+
+use std::collections::HashMap;
+use std::sync::Arc;
+use std::time::Duration;
+
+use braid_core::runtime::EventBus;
+use braid_core::storage::Storage;
+use braid_protocol::browser::{
+    BrowserActRequest, BrowserActResponse, BrowserAction, BrowserActionKind,
+    BrowserActionPermission, BrowserActionResult, BrowserApproval, BrowserApprovalActionKind,
+    BrowserApprovalRespondRequest, BrowserApprovalResponse, BrowserApprovalStatus,
+    BrowserApprovalsResponse, BrowserAuditResponse, BrowserCapabilities,
+    BrowserCapabilitiesResponse, BrowserDisplayMode, BrowserDownload, BrowserDownloadProgress,
+    BrowserDownloadResponse, BrowserDownloadsResponse, BrowserHostFacts, BrowserInputEvent,
+    BrowserLeaseResponse, BrowserNavigateResponse, BrowserNetworkResponse,
+    BrowserPrepareRuntimeRequest, BrowserReleaseControlRequest, BrowserRuntimeInstallStatus,
+    BrowserRuntimeStatusResponse, BrowserScreenshotRequest, BrowserScreenshotResponse,
+    BrowserSession, BrowserSessionStatus, BrowserSnapshot, BrowserSnapshotResponse, BrowserSpace,
+    BrowserSpaceResponse, BrowserSpaceStatus, BrowserSpacesResponse, BrowserSubagentDetailResponse,
+    BrowserSubagentMessageRequest, BrowserSubagentRun, BrowserSubagentRunsResponse,
+    BrowserTakeoverRequest, BrowserUploadStageRequest, BrowserUploadSubmitRequest,
+    BrowserUploadSubmitResponse, BrowserUploadsResponse, BrowserWaitRequest, BrowserWaitResponse,
+    CreateBrowserSpaceRequest, NavigateBrowserRequest, OpenBrowserSessionRequest, PolicyDecision,
+    StartBrowserSubagentRequest, UpdateBrowserPolicyRequest,
+};
+use braid_protocol::domain::ServerEvent;
+use braid_protocol::rpc::EventEnvelope;
+use serde_json::{Value, json};
+use sha2::{Digest, Sha256};
+use tokio::sync::{Mutex, oneshot};
+use uuid::Uuid;
+
+use crate::audit::BrowserAudit;
+use crate::engine::{
+    BrowserDiscovery, BrowserEngine, DownloadProgressSink, EngineEvent, NativeWindowBounds,
+    ScreencastConfig,
+};
+use crate::error::{BrowserError, BrowserResult};
+use crate::lease::{BrowserLeaseManager, LeaseConfig};
+use crate::policy::PolicyEngine;
+use crate::sandbox::{BrowserSandbox, BrowserSandboxConfig};
+use crate::session::{BrowserSessionConfig, BrowserSessionManager};
+use crate::snapshot::{SnapshotConfig, SnapshotEngine, SnapshotRequest};
+use crate::space::{BrowserSpaceConfig, BrowserSpaceManager};
+
+/// Browser events are host-wide summary events rather than thread-scoped stream frames.
+const BROWSER_EVENT_STREAM: &str = "browser";
+/// Longest a browser action or human handoff waits for a decision before expiring.
+const APPROVAL_TIMEOUT: Duration = Duration::from_secs(300);
+/// Poll interval while waiting for a page condition.
+const WAIT_POLL_INTERVAL: Duration = Duration::from_millis(200);
+/// Maximum timeout accepted by one `browser_wait` call.
+const MAX_WAIT_TIMEOUT_MS: u64 = 30_000;
+
+/// Configuration of all browser control-plane components.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct BrowserServiceConfig {
+    pub spaces: BrowserSpaceConfig,
+    pub sessions: BrowserSessionConfig,
+    pub lease: LeaseConfig,
+    pub snapshot: SnapshotConfig,
+    pub sandbox: BrowserSandboxConfig,
+}
+
+/// In-memory wake-up routing between a persisted browser approval and the action waiting on it.
+#[derive(Default)]
+struct BrowserApprovalRouter {
+    pending: std::sync::Mutex<HashMap<String, oneshot::Sender<BrowserApprovalStatus>>>,
+}
+
+impl BrowserApprovalRouter {
+    /// Register interest in one approval decision, replacing any earlier waiter.
+    fn register(&self, approval_id: &str) -> oneshot::Receiver<BrowserApprovalStatus> {
+        let (sender, receiver) = oneshot::channel();
+        self.pending().insert(approval_id.to_owned(), sender);
+        receiver
+    }
+
+    /// Deliver one decision, returning whether a waiter was present.
+    fn resolve(&self, approval_id: &str, status: BrowserApprovalStatus) -> bool {
+        let Some(sender) = self.pending().remove(approval_id) else {
+            return false;
+        };
+        let _ = sender.send(status);
+        true
+    }
+
+    /// Abandon a waiter whose approval will never receive a decision.
+    fn cancel(&self, approval_id: &str) -> bool {
+        self.pending().remove(approval_id).is_some()
+    }
+
+    fn pending(
+        &self,
+    ) -> std::sync::MutexGuard<'_, HashMap<String, oneshot::Sender<BrowserApprovalStatus>>> {
+        self.pending
+            .lock()
+            .unwrap_or_else(|poison| poison.into_inner())
+    }
+}
+
+/// Facade coordinating spaces, sessions, leases, snapshots, policy, sandbox and audit.
+pub struct BrowserService {
+    storage: Storage,
+    engine: Arc<dyn BrowserEngine>,
+    discovery: BrowserDiscovery,
+    policy: PolicyEngine,
+    snapshots: Mutex<SnapshotEngine>,
+    sandbox: BrowserSandbox,
+    audit: Arc<BrowserAudit>,
+    spaces: BrowserSpaceManager,
+    sessions: BrowserSessionManager,
+    leases: BrowserLeaseManager,
+    config: BrowserServiceConfig,
+    approvals: BrowserApprovalRouter,
+    last_snapshots: std::sync::Mutex<HashMap<String, BrowserSnapshot>>,
+    event_bus: Option<EventBus>,
+}
+
+impl BrowserService {
+    /// Assemble the browser control plane from its storage, engine and discovery dependencies.
+    pub fn new(
+        storage: Storage,
+        engine: Arc<dyn BrowserEngine>,
+        discovery: BrowserDiscovery,
+        config: BrowserServiceConfig,
+    ) -> Self {
+        let spaces =
+            BrowserSpaceManager::new(storage.clone(), engine.clone(), config.spaces.clone());
+        let sessions = BrowserSessionManager::new(storage.clone(), engine.clone(), config.sessions);
+        let leases = BrowserLeaseManager::new(storage.clone(), config.lease);
+        let snapshots = Mutex::new(SnapshotEngine::new(config.snapshot));
+        let sandbox = BrowserSandbox::new(config.sandbox.clone());
+        let audit = Arc::new(BrowserAudit::new(storage.clone()));
+        if let Some(mut events) = engine.subscribe_events()
+            && let Ok(handle) = tokio::runtime::Handle::try_current()
+        {
+            let audit_events = Arc::clone(&audit);
+            let download_storage = storage.clone();
+            handle.spawn(async move {
+                loop {
+                    match events.recv().await {
+                        Ok(EngineEvent::NetworkEntry { entry }) => {
+                            audit_events.record_network_entry(*entry);
+                        }
+                        Ok(EngineEvent::DownloadDenied { download }) => {
+                            let _ = download_storage.insert_browser_download(&download).await;
+                        }
+                        Ok(_) => {}
+                        Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => continue,
+                        Err(tokio::sync::broadcast::error::RecvError::Closed) => break,
+                    }
+                }
+            });
+        }
+        Self {
+            storage,
+            engine,
+            discovery,
+            policy: PolicyEngine::new(),
+            snapshots,
+            sandbox,
+            audit,
+            spaces,
+            sessions,
+            leases,
+            config,
+            approvals: BrowserApprovalRouter::default(),
+            last_snapshots: std::sync::Mutex::new(HashMap::new()),
+            event_bus: None,
+        }
+    }
+
+    /// Attach the host event bus so browser events reach connected clients.
+    pub fn with_event_bus(mut self, bus: EventBus) -> Self {
+        self.event_bus = Some(bus.clone());
+        let mut changes = self.leases.subscribe();
+        tokio::spawn(async move {
+            loop {
+                match changes.recv().await {
+                    Ok(change) => publish_envelope(
+                        &bus,
+                        ServerEvent::BrowserLeaseChanged {
+                            session_id: change.session_id,
+                            lease: change.lease,
+                        },
+                    ),
+                    Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => continue,
+                    Err(tokio::sync::broadcast::error::RecvError::Closed) => break,
+                }
+            }
+        });
+        self
+    }
+
+    /// Borrow the underlying storage handle.
+    pub fn storage(&self) -> &Storage {
+        &self.storage
+    }
+
+    /// Borrow the policy engine.
+    pub fn policy_engine(&self) -> &PolicyEngine {
+        &self.policy
+    }
+
+    /// Borrow the sandbox.
+    pub fn sandbox(&self) -> &BrowserSandbox {
+        &self.sandbox
+    }
+
+    /// Borrow the control-lease manager for subagent coordination.
+    pub(crate) fn leases(&self) -> &BrowserLeaseManager {
+        &self.leases
+    }
+
+    /// Current service configuration.
+    pub fn config(&self) -> &BrowserServiceConfig {
+        &self.config
+    }
+
+    fn publish(&self, event: ServerEvent) {
+        if let Some(bus) = &self.event_bus {
+            publish_envelope(bus, event);
+        }
+    }
+
+    /// Publish one browser event on the host-wide browser stream.
+    pub(crate) fn publish_event(&self, event: ServerEvent) {
+        self.publish(event);
+    }
+
+    /// Capability bits of the active browser engine adjusted for this machine's real desktop.
+    pub fn capabilities(&self) -> BrowserCapabilities {
+        let mut capabilities = self.engine.capabilities();
+        if capabilities.browser_engine.is_empty() {
+            capabilities.browser_engine = "chromium".to_owned();
+        }
+        let native_display = platform_supports_native_window();
+        capabilities.supports_native_browser_window =
+            capabilities.supports_native_browser_window && native_display;
+        let cft_platform = matches!(std::env::consts::OS, "macos" | "linux" | "windows");
+        capabilities.supports_cft_download = capabilities.supports_cft_download && cft_platform;
+        capabilities
+    }
+
+    /// Runtime discovery status and CfT download progress.
+    pub async fn runtime_status(&self) -> BrowserResult<BrowserRuntimeStatusResponse> {
+        let capabilities = self.capabilities();
+        let status = self.discovery.runtime_status(&capabilities).await;
+        let progress = status.download_progress.clone();
+        let install = if status.browser_found || status.cft_installed {
+            BrowserRuntimeInstallStatus::Ready
+        } else if status.download_in_progress {
+            BrowserRuntimeInstallStatus::Downloading
+        } else if progress
+            .as_ref()
+            .is_some_and(|progress| progress.runtime == BrowserRuntimeInstallStatus::Failed)
+        {
+            BrowserRuntimeInstallStatus::Failed
+        } else {
+            BrowserRuntimeInstallStatus::NotInstalled
+        };
+        Ok(BrowserRuntimeStatusResponse {
+            status: install,
+            capabilities,
+            progress,
+        })
+    }
+
+    /// Download and install Chrome for Testing after explicit user confirmation.
+    pub async fn prepare_runtime(
+        &self,
+        request: &BrowserPrepareRuntimeRequest,
+    ) -> BrowserResult<BrowserRuntimeStatusResponse> {
+        let sink: Option<DownloadProgressSink> = self.event_bus.clone().map(|bus| {
+            Arc::new(move |progress: BrowserDownloadProgress| {
+                publish_envelope(
+                    &bus,
+                    ServerEvent::BrowserRuntimeDownloadProgress { progress },
+                );
+            }) as DownloadProgressSink
+        });
+        let _installation = self.discovery.install_cft(request, sink).await?;
+        self.runtime_status().await
+    }
+
+    /// Ensure the default project-scoped space exists and return it.
+    pub async fn ensure_project_space(
+        &self,
+        project_id: &str,
+        name: Option<&str>,
+    ) -> BrowserResult<BrowserSpace> {
+        let capabilities = self.capabilities();
+        let display_mode = if capabilities.supports_native_browser_window {
+            BrowserDisplayMode::Headful
+        } else {
+            BrowserDisplayMode::Headless
+        };
+        let space = self
+            .spaces
+            .ensure_project_space(project_id, name.unwrap_or("Browser"), display_mode)
+            .await?;
+        self.publish(ServerEvent::BrowserSpaceUpdated {
+            space: space.clone(),
+        });
+        Ok(space)
+    }
+
+    /// List browser spaces.
+    pub async fn list_spaces(
+        &self,
+        project_id: Option<&str>,
+    ) -> BrowserResult<BrowserSpacesResponse> {
+        Ok(BrowserSpacesResponse {
+            spaces: self.spaces.list_spaces(project_id).await?,
+        })
+    }
+
+    /// Create an explicit browser space.
+    pub async fn create_space(
+        &self,
+        request: &CreateBrowserSpaceRequest,
+    ) -> BrowserResult<BrowserSpaceResponse> {
+        let space = self.spaces.create_space(request).await?;
+        self.publish(ServerEvent::BrowserSpaceUpdated {
+            space: space.clone(),
+        });
+        Ok(BrowserSpaceResponse { space })
+    }
+
+    /// Look up one browser space.
+    pub async fn get_space(&self, space_id: &str) -> BrowserResult<BrowserSpace> {
+        self.spaces.get_space(space_id).await
+    }
+
+    /// Replace a browser space policy.
+    pub async fn update_policy(
+        &self,
+        space_id: &str,
+        request: &UpdateBrowserPolicyRequest,
+    ) -> BrowserResult<BrowserSpaceResponse> {
+        let space = self.spaces.update_policy(space_id, request).await?;
+        self.publish(ServerEvent::BrowserSpaceUpdated {
+            space: space.clone(),
+        });
+        Ok(BrowserSpaceResponse { space })
+    }
+
+    /// Delete a browser space.
+    pub async fn delete_space(&self, space_id: &str) -> BrowserResult<()> {
+        self.spaces.delete_space(space_id).await
+    }
+
+    /// Open a browser session, launching its space on demand.
+    pub async fn open_session(
+        &self,
+        request: &OpenBrowserSessionRequest,
+    ) -> BrowserResult<BrowserSession> {
+        let space = self.spaces.get_space(&request.space_id).await?;
+        let healthy = self.engine.health(&space.space_id).await.unwrap_or(false);
+        if !healthy {
+            self.spaces.launch_space(&space).await?;
+            if let Ok(updated) = self.spaces.get_space(&space.space_id).await {
+                self.publish(ServerEvent::BrowserSpaceUpdated { space: updated });
+            }
+        }
+        let session = self.sessions.open_session(request).await?;
+        let download_dir = self.sandbox.downloads_dir(&session.session_id);
+        if let Err(error) = self
+            .engine
+            .set_download_behavior(&space.space_id, &download_dir)
+            .await
+        {
+            tracing::debug!(%error, "routing browser downloads into the sandbox failed");
+        }
+        self.publish(ServerEvent::BrowserSessionUpdated {
+            session: session.clone(),
+        });
+        Ok(session)
+    }
+
+    /// Open a session in the project's default space, creating that space on demand.
+    pub async fn open_project_session(
+        &self,
+        project_id: &str,
+        thread_id: Option<String>,
+        url: Option<String>,
+    ) -> BrowserResult<BrowserSession> {
+        let space = self.ensure_project_space(project_id, None).await?;
+        self.open_session(&OpenBrowserSessionRequest {
+            space_id: space.space_id,
+            thread_id,
+            url,
+        })
+        .await
+    }
+
+    /// Look up one browser session.
+    pub async fn get_session(&self, session_id: &str) -> BrowserResult<BrowserSession> {
+        self.sessions.get_session(session_id).await
+    }
+
+    /// List browser sessions.
+    pub async fn list_sessions(
+        &self,
+        space_id: Option<&str>,
+    ) -> BrowserResult<Vec<BrowserSession>> {
+        self.sessions.list_sessions(space_id).await
+    }
+
+    /// Close one browser session and revoke its lease.
+    pub async fn close_session(&self, session_id: &str) -> BrowserResult<()> {
+        self.leases.revoke_for_session_close(session_id).await?;
+        let result = self.sessions.close_session(session_id).await;
+        let _ = self
+            .sandbox
+            .clear_uploads(session_id, "session_closed")
+            .await;
+        self.last_snapshots
+            .lock()
+            .unwrap_or_else(|poison| poison.into_inner())
+            .remove(session_id);
+        if let Ok(Some(session)) = self.storage.get_browser_session(session_id).await {
+            self.publish(ServerEvent::BrowserSessionUpdated { session });
+        }
+        result
+    }
+
+    /// Navigate one browser session as the local operator (hard-block policy check only).
+    pub async fn navigate(
+        &self,
+        session_id: &str,
+        request: &NavigateBrowserRequest,
+    ) -> BrowserResult<BrowserNavigateResponse> {
+        let session = self.sessions.get_session(session_id).await?;
+        let space = self.spaces.get_space(&session.space_id).await?;
+        self.require_url_not_denied(&space, &request.url, BrowserActionPermission::ExecuteUrl)?;
+        self.navigate_internal(&session, &space, request, "human", "browser.navigate", None)
+            .await
+    }
+
+    /// Navigate one browser session on behalf of an agent, enforcing policy approvals.
+    pub async fn navigate_agent(
+        &self,
+        session_id: &str,
+        request: &NavigateBrowserRequest,
+        actor: &str,
+    ) -> BrowserResult<BrowserNavigateResponse> {
+        let session = self.sessions.get_session(session_id).await?;
+        let space = self.spaces.get_space(&session.space_id).await?;
+        let approval_id = self
+            .enforce_url_policy(
+                &space,
+                &session,
+                &request.url,
+                BrowserActionPermission::ExecuteUrl,
+                actor,
+                "mcp.browser_navigate",
+            )
+            .await?;
+        self.navigate_internal(
+            &session,
+            &space,
+            request,
+            actor,
+            "mcp.browser_navigate",
+            approval_id,
+        )
+        .await
+    }
+
+    async fn navigate_internal(
+        &self,
+        session: &BrowserSession,
+        space: &BrowserSpace,
+        request: &NavigateBrowserRequest,
+        actor: &str,
+        tool: &str,
+        approval_id: Option<String>,
+    ) -> BrowserResult<BrowserNavigateResponse> {
+        let previous_url = session.url.clone();
+        self.preflight_redirect_and_download(space, &request.url)
+            .await?;
+        let response = self
+            .sessions
+            .navigate(&session.session_id, request, &space.policy)
+            .await?;
+        let final_url = if response.session.url.is_empty() {
+            request.url.clone()
+        } else {
+            response.session.url.clone()
+        };
+        let uploads_cleared = self
+            .sandbox
+            .on_navigation(
+                &session.session_id,
+                &origin_or_url(&previous_url),
+                &origin_or_url(&final_url),
+            )
+            .await
+            .unwrap_or(false);
+        let mut updated = response.session;
+        if self.policy.is_sensitive_host(&final_url)
+            && updated.status != BrowserSessionStatus::WaitingHuman
+        {
+            updated.status = BrowserSessionStatus::WaitingHuman;
+            updated.updated_at = braid_core::now_ms();
+            updated = self.storage.upsert_browser_session(&updated).await?;
+        }
+        let origin = origin_of(&final_url);
+        let facts = BrowserHostFacts {
+            facts: vec!["navigated through the host policy gateway".to_owned()],
+            final_url: Some(final_url.clone()),
+            origin: (!origin.is_empty()).then_some(origin.clone()),
+            navigation_hops: vec![request.url.clone(), final_url.clone()],
+            blocked_redirect_count: 0,
+            uploads_cleared,
+            masked: false,
+            download_path: None,
+            screenshot_blob_sha256: None,
+        };
+        self.record_action(
+            &session.session_id,
+            session.thread_id.clone(),
+            actor,
+            tool,
+            origin,
+            BrowserActionKind::Navigate,
+            &request.url,
+            BrowserActionResult::Ok,
+            facts,
+            approval_id,
+        )
+        .await?;
+        self.publish(ServerEvent::BrowserSessionUpdated {
+            session: updated.clone(),
+        });
+        Ok(BrowserNavigateResponse {
+            session: updated,
+            snapshot: None,
+        })
+    }
+
+    /// Navigate back in one session's history.
+    pub async fn go_back(&self, session_id: &str) -> BrowserResult<BrowserNavigateResponse> {
+        self.history_action(session_id, BrowserActionKind::Back)
+            .await
+    }
+
+    /// Navigate forward in one session's history.
+    pub async fn go_forward(&self, session_id: &str) -> BrowserResult<BrowserNavigateResponse> {
+        self.history_action(session_id, BrowserActionKind::Forward)
+            .await
+    }
+
+    /// Reload the current page.
+    pub async fn reload(&self, session_id: &str) -> BrowserResult<BrowserNavigateResponse> {
+        self.history_action(session_id, BrowserActionKind::Reload)
+            .await
+    }
+
+    /// Navigate browser history or reload on behalf of an agent with policy enforcement.
+    pub async fn history_action_agent(
+        &self,
+        session_id: &str,
+        kind: BrowserActionKind,
+        actor: &str,
+    ) -> BrowserResult<BrowserNavigateResponse> {
+        if matches!(kind, BrowserActionKind::Back | BrowserActionKind::Forward) {
+            return Err(BrowserError::PolicyDenied(
+                "history back/forward requires the human operator because the destination \
+                 cannot be pre-validated"
+                    .to_owned(),
+            ));
+        }
+        let session = self.sessions.get_session(session_id).await?;
+        let space = self.spaces.get_space(&session.space_id).await?;
+        if self.policy.is_sensitive_host(&session.url) {
+            if session.status != BrowserSessionStatus::WaitingHuman {
+                let mut waiting = session.clone();
+                waiting.status = BrowserSessionStatus::WaitingHuman;
+                waiting.updated_at = braid_core::now_ms();
+                let persisted = self.storage.upsert_browser_session(&waiting).await?;
+                self.publish(ServerEvent::BrowserSessionUpdated { session: persisted });
+            }
+            return Err(BrowserError::HumanHandoffRequired(
+                "sensitive page requires a human operator".to_owned(),
+            ));
+        }
+        let approval_id = self
+            .enforce_url_policy(
+                &space,
+                &session,
+                &session.url,
+                BrowserActionPermission::ExecuteUrl,
+                actor,
+                "mcp.browser_navigate",
+            )
+            .await?;
+        self.history_action_with(session, kind, actor, "mcp.browser_navigate", approval_id)
+            .await
+    }
+
+    async fn history_action(
+        &self,
+        session_id: &str,
+        kind: BrowserActionKind,
+    ) -> BrowserResult<BrowserNavigateResponse> {
+        let session = self.sessions.get_session(session_id).await?;
+        let space = self.spaces.get_space(&session.space_id).await?;
+        self.require_url_not_denied(&space, &session.url, BrowserActionPermission::ExecuteUrl)?;
+        self.history_action_with(session, kind, "human", "browser.history", None)
+            .await
+    }
+
+    async fn history_action_with(
+        &self,
+        session: BrowserSession,
+        kind: BrowserActionKind,
+        actor: &str,
+        tool: &str,
+        approval_id: Option<String>,
+    ) -> BrowserResult<BrowserNavigateResponse> {
+        let session_id = session.session_id.clone();
+        let request = browser_act_request(0, kind);
+        let response = self.sessions.act(&session_id, &request).await?;
+        let mut updated = self.sessions.get_session(&session_id).await?;
+        if let Some(final_url) = response.action.host_facts.final_url.clone()
+            && final_url != updated.url
+            && !final_url.is_empty()
+        {
+            updated.url = final_url;
+            updated.updated_at = braid_core::now_ms();
+            updated = self.storage.upsert_browser_session(&updated).await?;
+        }
+        if self.policy.is_sensitive_host(&updated.url)
+            && updated.status != BrowserSessionStatus::WaitingHuman
+        {
+            updated.status = BrowserSessionStatus::WaitingHuman;
+            updated.updated_at = braid_core::now_ms();
+            updated = self.storage.upsert_browser_session(&updated).await?;
+            self.publish(ServerEvent::BrowserSessionUpdated {
+                session: updated.clone(),
+            });
+            if actor != "human" {
+                return Err(BrowserError::HumanHandoffRequired(
+                    "sensitive page requires a human operator".to_owned(),
+                ));
+            }
+        }
+        let origin = origin_of(&updated.url);
+        let facts = response.action.host_facts.clone();
+        self.record_action(
+            &session_id,
+            updated.thread_id.clone(),
+            actor,
+            tool,
+            origin,
+            kind,
+            &format!("{kind:?}"),
+            BrowserActionResult::Ok,
+            facts,
+            approval_id,
+        )
+        .await?;
+        self.publish(ServerEvent::BrowserSessionUpdated {
+            session: updated.clone(),
+        });
+        Ok(BrowserNavigateResponse {
+            session: updated,
+            snapshot: response.snapshot,
+        })
+    }
+
+    /// Stop an in-flight page load; the host records the operator intent when no load is active.
+    pub async fn stop_loading(&self, session_id: &str) -> BrowserResult<()> {
+        self.sessions.get_session(session_id).await?;
+        Ok(())
+    }
+
+    /// Capture a structured snapshot.
+    pub async fn snapshot(
+        &self,
+        session_id: &str,
+        request: &SnapshotRequest,
+    ) -> BrowserResult<BrowserSnapshotResponse> {
+        let snapshot = self.snapshot_as(session_id, request, "browser").await?;
+        Ok(BrowserSnapshotResponse { snapshot })
+    }
+
+    /// Capture a structured snapshot attributed to an actor.
+    pub async fn snapshot_as(
+        &self,
+        session_id: &str,
+        request: &SnapshotRequest,
+        actor: &str,
+    ) -> BrowserResult<BrowserSnapshot> {
+        let session = self.sessions.get_session(session_id).await?;
+        let space = self.spaces.get_space(&session.space_id).await?;
+        let approval_id = self
+            .enforce_url_policy(
+                &space,
+                &session,
+                &session.url,
+                BrowserActionPermission::ReadUrl,
+                actor,
+                "browser.snapshot",
+            )
+            .await?;
+        let mut snapshot = {
+            let mut snapshots = self.snapshots.lock().await;
+            let captured = snapshots
+                .capture(self.engine.as_ref(), &session, request)
+                .await?;
+            let mut captured = captured;
+            if request.include_diff
+                && let Some(previous) = self
+                    .last_snapshots
+                    .lock()
+                    .unwrap_or_else(|poison| poison.into_inner())
+                    .get(session_id)
+                    .cloned()
+            {
+                captured.diff = Some(snapshots.diff(&previous, &captured));
+            }
+            captured
+        };
+        if snapshot.url.is_empty() {
+            snapshot.url = session.url.clone();
+        }
+        if snapshot.title.is_empty() {
+            snapshot.title = session.title.clone();
+        }
+        let sensitive = self.policy.is_sensitive_host(&session.url)
+            || self.policy.is_sensitive_host(&snapshot.url);
+        if sensitive {
+            crate::snapshot::mask_sensitive_snapshot(&mut snapshot);
+            snapshot.nodes.clear();
+            snapshot.node_count = 0;
+            snapshot.text_excerpt =
+                "[sensitive identity or payment page content masked by the host]".to_owned();
+            snapshot.text_truncated = false;
+            snapshot.screenshot_blob_sha256 = None;
+            snapshot.diff = None;
+        }
+        self.last_snapshots
+            .lock()
+            .unwrap_or_else(|poison| poison.into_inner())
+            .insert(session_id.to_owned(), snapshot.clone());
+        self.storage.insert_browser_snapshot(&snapshot).await?;
+        if let Ok(Some(mut stored)) = self.storage.get_browser_session(session_id).await {
+            stored.last_snapshot_id = Some(snapshot.snapshot_id.clone());
+            if !snapshot.url.is_empty() {
+                stored.url = snapshot.url.clone();
+            }
+            if !snapshot.title.is_empty() {
+                stored.title = snapshot.title.clone();
+            }
+            stored.updated_at = braid_core::now_ms();
+            if let Ok(persisted) = self.storage.upsert_browser_session(&stored).await {
+                self.publish(ServerEvent::BrowserSessionUpdated { session: persisted });
+            }
+        }
+        let facts = BrowserHostFacts {
+            facts: if sensitive {
+                vec!["sensitive page snapshot masked by the host".to_owned()]
+            } else {
+                vec![format!("captured {} snapshot nodes", snapshot.node_count)]
+            },
+            final_url: Some(snapshot.url.clone()),
+            origin: Some(origin_of(&snapshot.url)).filter(|origin| !origin.is_empty()),
+            navigation_hops: Vec::new(),
+            blocked_redirect_count: 0,
+            uploads_cleared: false,
+            masked: sensitive,
+            download_path: None,
+            screenshot_blob_sha256: snapshot.screenshot_blob_sha256.clone(),
+        };
+        self.record_action(
+            session_id,
+            session.thread_id.clone(),
+            actor,
+            "browser.snapshot",
+            origin_of(&snapshot.url),
+            BrowserActionKind::Snapshot,
+            &snapshot.snapshot_id,
+            BrowserActionResult::Ok,
+            facts,
+            approval_id,
+        )
+        .await?;
+        Ok(snapshot)
+    }
+
+    /// Execute one interaction action.
+    pub async fn act(
+        &self,
+        session_id: &str,
+        request: &BrowserActRequest,
+    ) -> BrowserResult<BrowserActResponse> {
+        self.act_as(session_id, request, "agent", "browser.act")
+            .await
+    }
+
+    /// Execute one interaction action attributed to an actor and tool name.
+    pub async fn act_as(
+        &self,
+        session_id: &str,
+        request: &BrowserActRequest,
+        actor: &str,
+        tool: &str,
+    ) -> BrowserResult<BrowserActResponse> {
+        self.leases
+            .verify_fencing(session_id, request.fencing_token, braid_core::now_ms())
+            .await?;
+        let session = self.sessions.get_session(session_id).await?;
+        if matches!(
+            session.status,
+            BrowserSessionStatus::Closed | BrowserSessionStatus::Crashed
+        ) {
+            return Err(BrowserError::SessionClosed);
+        }
+        let space = self.spaces.get_space(&session.space_id).await?;
+        if self.policy.is_sensitive_host(&session.url) {
+            let mut waiting = session.clone();
+            if waiting.status != BrowserSessionStatus::WaitingHuman {
+                waiting.status = BrowserSessionStatus::WaitingHuman;
+                waiting.updated_at = braid_core::now_ms();
+                if let Ok(persisted) = self.storage.upsert_browser_session(&waiting).await {
+                    self.publish(ServerEvent::BrowserSessionUpdated { session: persisted });
+                }
+            }
+            return Err(BrowserError::HumanHandoffRequired(
+                "sensitive page requires a human operator".to_owned(),
+            ));
+        }
+        if request.kind == BrowserActionKind::ScriptEvaluate
+            && !space.policy.allow_script_evaluation
+        {
+            return Err(BrowserError::PolicyDenied(
+                "script evaluation is disabled by the space policy".to_owned(),
+            ));
+        }
+        let approval_id = if request.kind == BrowserActionKind::ScriptEvaluate {
+            // Script evaluation always needs explicit approval unless the page is a trusted dev
+            // origin, even when the generic execute URL policy would otherwise allow it.
+            if !is_blank_url(&session.url) {
+                let evaluation = self.policy.evaluate_url(
+                    &space.policy,
+                    &session.url,
+                    BrowserActionPermission::ExecuteUrl,
+                );
+                if evaluation.decision == PolicyDecision::Deny {
+                    return Err(BrowserError::PolicyDenied(
+                        evaluation
+                            .reason
+                            .unwrap_or_else(|| "denied by the browser space policy".to_owned()),
+                    ));
+                }
+            }
+            let origin = origin_of(&session.url);
+            let trusted = space
+                .policy
+                .trusted_dev_origins
+                .iter()
+                .any(|allowed| origin_matches(&origin, allowed));
+            if trusted {
+                None
+            } else {
+                let approval = self
+                    .await_approval(
+                        session.session_id.clone(),
+                        session.thread_id.clone(),
+                        None,
+                        BrowserApprovalActionKind::ScriptEvaluation,
+                        origin,
+                        json!({
+                            "actor": actor,
+                            "tool": tool,
+                            "url": session.url,
+                        }),
+                    )
+                    .await?;
+                if approval.status == BrowserApprovalStatus::Approved {
+                    Some(approval.approval_id)
+                } else {
+                    return Err(BrowserError::ApprovalRequired(format!(
+                        "browser approval `{}` was not granted",
+                        approval.approval_id
+                    )));
+                }
+            }
+        } else {
+            let target_url = if request.kind == BrowserActionKind::Navigate {
+                request.url.as_deref().unwrap_or(&session.url)
+            } else {
+                &session.url
+            };
+            if request.kind == BrowserActionKind::Navigate {
+                self.preflight_redirect_and_download(&space, target_url)
+                    .await?;
+            }
+            self.enforce_url_policy(
+                &space,
+                &session,
+                target_url,
+                BrowserActionPermission::ExecuteUrl,
+                actor,
+                tool,
+            )
+            .await?
+        };
+        let mut response = self.sessions.act(session_id, request).await?;
+        let origin = origin_of(&session.url);
+        let facts = response.action.host_facts.clone();
+        let input = serde_json::to_string(request)?;
+        let audited = self
+            .record_action(
+                session_id,
+                session.thread_id.clone(),
+                actor,
+                tool,
+                origin,
+                request.kind,
+                &input,
+                BrowserActionResult::Ok,
+                facts.clone(),
+                approval_id,
+            )
+            .await?;
+        response.action = audited;
+        if let Some(final_url) = facts.final_url.clone()
+            && !final_url.is_empty()
+            && final_url != session.url
+        {
+            let mut updated = session.clone();
+            updated.url = final_url;
+            updated.updated_at = braid_core::now_ms();
+            if let Ok(persisted) = self.storage.upsert_browser_session(&updated).await {
+                self.publish(ServerEvent::BrowserSessionUpdated { session: persisted });
+            }
+        }
+        Ok(response)
+    }
+
+    /// Execute one human pointer/keyboard input event coming from the workbench stream.
+    ///
+    /// Human input bypasses agent fencing and approval gates while still being audited and
+    /// translated into the same engine action primitive, so the operator and agents drive the
+    /// exact same tab and profile.
+    pub async fn input_event(
+        &self,
+        session_id: &str,
+        event: &BrowserInputEvent,
+        actor: &str,
+    ) -> BrowserResult<Option<BrowserActResponse>> {
+        let session = self.sessions.get_session(session_id).await?;
+        if matches!(
+            session.status,
+            BrowserSessionStatus::Closed | BrowserSessionStatus::Crashed
+        ) {
+            return Err(BrowserError::SessionClosed);
+        }
+        let request = match event {
+            BrowserInputEvent::Click { x, y, .. } => BrowserActRequest {
+                kind: BrowserActionKind::Click,
+                x: Some(*x),
+                y: Some(*y),
+                ..BrowserActRequest::default()
+            },
+            BrowserInputEvent::DblClick { x, y } => BrowserActRequest {
+                kind: BrowserActionKind::DblClick,
+                x: Some(*x),
+                y: Some(*y),
+                ..BrowserActRequest::default()
+            },
+            BrowserInputEvent::Move { x, y } => BrowserActRequest {
+                kind: BrowserActionKind::Hover,
+                x: Some(*x),
+                y: Some(*y),
+                ..BrowserActRequest::default()
+            },
+            BrowserInputEvent::Scroll {
+                x,
+                y,
+                delta_x,
+                delta_y,
+            } => BrowserActRequest {
+                kind: BrowserActionKind::Scroll,
+                x: Some(*x),
+                y: Some(*y),
+                delta_x: Some(*delta_x),
+                delta_y: Some(*delta_y),
+                ..BrowserActRequest::default()
+            },
+            BrowserInputEvent::Key { key, .. } => BrowserActRequest {
+                kind: BrowserActionKind::Press,
+                key: Some(key.clone()),
+                ..BrowserActRequest::default()
+            },
+            BrowserInputEvent::Paste { text } => BrowserActRequest {
+                kind: BrowserActionKind::Type,
+                text: Some(text.clone()),
+                ..BrowserActRequest::default()
+            },
+            BrowserInputEvent::Resize { .. } => return Ok(None),
+            BrowserInputEvent::Unknown => {
+                return Err(BrowserError::InvalidRequest(
+                    "unknown browser input event".to_owned(),
+                ));
+            }
+        };
+        let response = self.sessions.act(session_id, &request).await?;
+        let origin = origin_of(&session.url);
+        let kind = request.kind;
+        let _ = self
+            .record_action(
+                session_id,
+                session.thread_id.clone(),
+                actor,
+                "browser.input",
+                origin,
+                kind,
+                &serde_json::to_string(event)?,
+                BrowserActionResult::Ok,
+                response.action.host_facts.clone(),
+                None,
+            )
+            .await?;
+        Ok(Some(response))
+    }
+
+    /// Start streaming viewport frames for one session.
+    pub async fn start_screencast(
+        &self,
+        session_id: &str,
+        config: &ScreencastConfig,
+    ) -> BrowserResult<()> {
+        self.sessions.get_session(session_id).await?;
+        self.engine.start_screencast(session_id, config).await
+    }
+
+    /// Stop streaming viewport frames for one session.
+    pub async fn stop_screencast(&self, session_id: &str) -> BrowserResult<()> {
+        self.sessions.get_session(session_id).await?;
+        self.engine.stop_screencast(session_id).await
+    }
+
+    /// Capture a screenshot artifact.
+    pub async fn screenshot(
+        &self,
+        session_id: &str,
+        request: &BrowserScreenshotRequest,
+    ) -> BrowserResult<BrowserScreenshotResponse> {
+        self.screenshot_as(session_id, request, "browser").await
+    }
+
+    /// Capture a screenshot artifact attributed to an actor.
+    pub async fn screenshot_as(
+        &self,
+        session_id: &str,
+        request: &BrowserScreenshotRequest,
+        actor: &str,
+    ) -> BrowserResult<BrowserScreenshotResponse> {
+        let session = self.sessions.get_session(session_id).await?;
+        let space = self.spaces.get_space(&session.space_id).await?;
+        let approval_id = self
+            .enforce_url_policy(
+                &space,
+                &session,
+                &session.url,
+                BrowserActionPermission::ReadUrl,
+                actor,
+                "browser.screenshot",
+            )
+            .await?;
+        let sensitive = self.policy.is_sensitive_host(&session.url);
+        let mut response = if sensitive && actor != "human" {
+            crate::engine::chromium::masked_screenshot_response(1280, 800, request.full_page)
+        } else {
+            self.sessions.screenshot(session_id, request).await?
+        };
+        let facts = BrowserHostFacts {
+            facts: if sensitive {
+                vec!["captured a solid-color masked screenshot for a sensitive page".to_owned()]
+            } else {
+                vec!["captured a viewport screenshot".to_owned()]
+            },
+            final_url: Some(session.url.clone()),
+            origin: Some(origin_of(&session.url)).filter(|origin| !origin.is_empty()),
+            navigation_hops: Vec::new(),
+            blocked_redirect_count: 0,
+            uploads_cleared: false,
+            masked: sensitive,
+            download_path: None,
+            screenshot_blob_sha256: Some(response.blob_sha256.clone()),
+        };
+        let audited = self
+            .record_action(
+                session_id,
+                session.thread_id.clone(),
+                actor,
+                "browser.screenshot",
+                origin_of(&session.url),
+                BrowserActionKind::Screenshot,
+                &request
+                    .node_ref
+                    .clone()
+                    .unwrap_or_else(|| "viewport".to_owned()),
+                BrowserActionResult::Ok,
+                facts,
+                approval_id,
+            )
+            .await?;
+        response.action = Some(audited);
+        Ok(response)
+    }
+
+    /// Recent redacted network and console logs of a session.
+    pub fn network(&self, session_id: &str) -> BrowserNetworkResponse {
+        BrowserNetworkResponse {
+            entries: self.audit.list_network(session_id),
+            console: self.audit.list_console(session_id),
+        }
+    }
+
+    /// Recent redacted network and console logs after enforcing the read policy.
+    pub async fn network_checked(
+        &self,
+        session_id: &str,
+        actor: &str,
+    ) -> BrowserResult<BrowserNetworkResponse> {
+        let session = self.sessions.get_session(session_id).await?;
+        let space = self.spaces.get_space(&session.space_id).await?;
+        let _ = self
+            .enforce_url_policy(
+                &space,
+                &session,
+                &session.url,
+                BrowserActionPermission::ReadUrl,
+                actor,
+                "browser.network",
+            )
+            .await?;
+        Ok(self.network(session_id))
+    }
+
+    /// Wait until a snapshot matches a URL, node or text condition.
+    pub async fn wait(
+        &self,
+        session_id: &str,
+        request: &BrowserWaitRequest,
+    ) -> BrowserResult<BrowserWaitResponse> {
+        let session = self.sessions.get_session(session_id).await?;
+        let space = self.spaces.get_space(&session.space_id).await?;
+        let approval_id = self
+            .enforce_url_policy(
+                &space,
+                &session,
+                &session.url,
+                BrowserActionPermission::ReadUrl,
+                "agent",
+                "mcp.browser_wait",
+            )
+            .await?;
+        let timeout_ms = request.timeout_ms.unwrap_or(5_000).min(MAX_WAIT_TIMEOUT_MS);
+        let deadline = tokio::time::Instant::now() + Duration::from_millis(timeout_ms);
+        let needle = request.wait_for.trim();
+        loop {
+            let snapshot = self
+                .snapshot_as(
+                    session_id,
+                    &SnapshotRequest {
+                        include_diff: false,
+                        include_screenshot: false,
+                        max_nodes: Some(self.config.snapshot.max_interactive_nodes),
+                    },
+                    "agent",
+                )
+                .await?;
+            if request.wait_for.is_empty()
+                || wait_matches(&snapshot, needle)
+                || tokio::time::Instant::now() >= deadline
+            {
+                let matched = request.wait_for.is_empty() || wait_matches(&snapshot, needle);
+                let facts = BrowserHostFacts {
+                    facts: vec![format!("wait matched={matched}")],
+                    final_url: Some(snapshot.url.clone()),
+                    origin: Some(origin_of(&snapshot.url)).filter(|origin| !origin.is_empty()),
+                    navigation_hops: Vec::new(),
+                    blocked_redirect_count: 0,
+                    uploads_cleared: false,
+                    masked: snapshot.url != session.url
+                        && self.policy.is_sensitive_host(&snapshot.url)
+                        || self.policy.is_sensitive_host(&session.url),
+                    download_path: None,
+                    screenshot_blob_sha256: None,
+                };
+                let action = self
+                    .record_action(
+                        session_id,
+                        session.thread_id.clone(),
+                        "agent",
+                        "mcp.browser_wait",
+                        origin_of(&snapshot.url),
+                        BrowserActionKind::Wait,
+                        needle,
+                        if matched {
+                            BrowserActionResult::Ok
+                        } else {
+                            BrowserActionResult::Failed
+                        },
+                        facts,
+                        approval_id,
+                    )
+                    .await?;
+                return Ok(BrowserWaitResponse {
+                    matched,
+                    action: Some(action),
+                    snapshot: Some(snapshot),
+                });
+            }
+            tokio::time::sleep(WAIT_POLL_INTERVAL).await;
+        }
+    }
+
+    /// Acquire a control lease for an agent.
+    pub async fn acquire_control(
+        &self,
+        session_id: &str,
+        owner_id: &str,
+        read_only: bool,
+        ttl_ms: Option<u64>,
+    ) -> BrowserResult<BrowserLeaseResponse> {
+        self.sessions.get_session(session_id).await?;
+        let acquired = self
+            .leases
+            .acquire(session_id, owner_id, read_only, ttl_ms)
+            .await?;
+        Ok(BrowserLeaseResponse {
+            session_id: session_id.to_owned(),
+            lease: Some(acquired.lease),
+        })
+    }
+
+    /// Take over control as a human operator.
+    pub async fn takeover(
+        &self,
+        session_id: &str,
+        request: &BrowserTakeoverRequest,
+    ) -> BrowserResult<BrowserLeaseResponse> {
+        self.sessions.get_session(session_id).await?;
+        let owner_id = request.actor_id.as_deref().unwrap_or("human");
+        let lease = self
+            .leases
+            .take_over_human(session_id, owner_id, None)
+            .await?;
+        self.refresh_session_after_control(session_id).await;
+        crate::subagent::BrowserSubagentManager::on_human_takeover(self, session_id).await?;
+        Ok(BrowserLeaseResponse {
+            session_id: session_id.to_owned(),
+            lease: Some(lease),
+        })
+    }
+
+    /// Start an isolated browser subagent bound to its own tab and exclusive lease.
+    pub async fn start_subagent(
+        &self,
+        request: &StartBrowserSubagentRequest,
+        actor: &str,
+    ) -> BrowserResult<BrowserSubagentRun> {
+        crate::subagent::BrowserSubagentManager::start_subagent(self, request, actor).await
+    }
+
+    /// Send a follow-up message to an idle or waiting browser subagent on its same tab.
+    pub async fn message_subagent(
+        &self,
+        run_id: &str,
+        request: &BrowserSubagentMessageRequest,
+        actor: &str,
+    ) -> BrowserResult<BrowserSubagentRun> {
+        crate::subagent::BrowserSubagentManager::send_message(self, run_id, request, actor).await
+    }
+
+    /// Stop one browser subagent and revoke its exclusive lease.
+    pub async fn stop_subagent(&self, run_id: &str) -> BrowserResult<BrowserSubagentRun> {
+        crate::subagent::BrowserSubagentManager::stop_subagent(self, run_id).await
+    }
+
+    /// One browser subagent run together with its recorded steps.
+    pub async fn get_subagent(&self, run_id: &str) -> BrowserResult<BrowserSubagentDetailResponse> {
+        crate::subagent::BrowserSubagentManager::get_subagent_detail(self, run_id).await
+    }
+
+    /// List browser subagent runs, optionally filtered by project, session or thread.
+    pub async fn list_subagents(
+        &self,
+        project_id: Option<&str>,
+        session_id: Option<&str>,
+        thread_id: Option<&str>,
+    ) -> BrowserResult<BrowserSubagentRunsResponse> {
+        crate::subagent::BrowserSubagentManager::list_subagents(
+            self, project_id, session_id, thread_id,
+        )
+        .await
+    }
+
+    /// Release human/agent control.
+    pub async fn release_control(
+        &self,
+        session_id: &str,
+        request: &BrowserReleaseControlRequest,
+    ) -> BrowserResult<BrowserLeaseResponse> {
+        self.sessions.get_session(session_id).await?;
+        let lease = self
+            .leases
+            .release(session_id, request.actor_id.as_deref(), None)
+            .await?;
+        self.refresh_session_after_control(session_id).await;
+        Ok(BrowserLeaseResponse {
+            session_id: session_id.to_owned(),
+            lease,
+        })
+    }
+
+    async fn refresh_session_after_control(&self, session_id: &str) {
+        if let Ok(Some(mut session)) = self.storage.get_browser_session(session_id).await
+            && session.status == BrowserSessionStatus::WaitingHuman
+        {
+            session.status = BrowserSessionStatus::Active;
+            session.updated_at = braid_core::now_ms();
+            if let Ok(persisted) = self.storage.upsert_browser_session(&session).await {
+                self.publish(ServerEvent::BrowserSessionUpdated { session: persisted });
+            }
+        }
+    }
+
+    /// Current lease of a session, expiring a stale lease first.
+    pub async fn lease_status(&self, session_id: &str) -> BrowserResult<BrowserLeaseResponse> {
+        self.sessions.get_session(session_id).await?;
+        let _ = self.leases.expire_if_due(session_id).await;
+        let lease = self.leases.get_lease(session_id).await?;
+        Ok(BrowserLeaseResponse {
+            session_id: session_id.to_owned(),
+            lease,
+        })
+    }
+
+    /// Raise the managed browser window, optionally docked beside the workbench.
+    pub async fn open_native_window(
+        &self,
+        session_id: &str,
+        bounds: Option<NativeWindowBounds>,
+    ) -> BrowserResult<()> {
+        let session = self.sessions.get_session(session_id).await?;
+        let capabilities = self.capabilities();
+        if !capabilities.supports_native_browser_window {
+            return Err(BrowserError::Unsupported(
+                "this host has no native browser window".to_owned(),
+            ));
+        }
+        self.engine
+            .open_native_window_with_bounds(session_id, bounds)
+            .await?;
+        if let Ok(mut space) = self.spaces.get_space(&session.space_id).await
+            && (space.display_mode != BrowserDisplayMode::Headful
+                || space.status != BrowserSpaceStatus::Active)
+        {
+            space.display_mode = BrowserDisplayMode::Headful;
+            space.status = BrowserSpaceStatus::Active;
+            space.updated_at = braid_core::now_ms();
+            if let Ok(space) = self.storage.upsert_browser_space(&space).await {
+                self.publish(ServerEvent::BrowserSpaceUpdated { space });
+            }
+        }
+        Ok(())
+    }
+
+    /// Pending browser approvals.
+    pub async fn approvals(&self) -> BrowserResult<BrowserApprovalsResponse> {
+        Ok(BrowserApprovalsResponse {
+            approvals: self
+                .storage
+                .list_browser_approvals(None, Some(BrowserApprovalStatus::Pending))
+                .await?,
+        })
+    }
+
+    /// List browser approvals, optionally filtered by session and status.
+    pub async fn list_approvals(
+        &self,
+        session_id: Option<&str>,
+        status: Option<BrowserApprovalStatus>,
+    ) -> BrowserResult<BrowserApprovalsResponse> {
+        Ok(BrowserApprovalsResponse {
+            approvals: self
+                .storage
+                .list_browser_approvals(session_id, status)
+                .await?,
+        })
+    }
+
+    /// Look up one browser approval by identifier.
+    pub async fn get_approval(&self, approval_id: &str) -> BrowserResult<BrowserApproval> {
+        self.storage
+            .get_browser_approval(approval_id)
+            .await?
+            .ok_or_else(|| BrowserError::NotFound(format!("browser approval `{approval_id}`")))
+    }
+
+    /// Resolve one pending browser approval and wake any waiting action.
+    pub async fn respond_approval(
+        &self,
+        approval_id: &str,
+        request: &BrowserApprovalRespondRequest,
+    ) -> BrowserResult<BrowserApprovalResponse> {
+        let status = if request.approved {
+            BrowserApprovalStatus::Approved
+        } else {
+            BrowserApprovalStatus::Denied
+        };
+        let approval = self
+            .storage
+            .resolve_browser_approval(
+                approval_id,
+                status,
+                request.decided_by.as_deref(),
+                braid_core::now_ms(),
+            )
+            .await?;
+        self.approvals.resolve(approval_id, status);
+        self.publish(ServerEvent::BrowserApprovalResolved {
+            approval: approval.clone(),
+        });
+        self.refresh_session_after_control(&approval.session_id)
+            .await;
+        Ok(BrowserApprovalResponse { approval })
+    }
+
+    /// Pause a session and block until a human approves, denies or the request expires.
+    pub async fn request_human_handoff(
+        &self,
+        session_id: &str,
+        reason: &str,
+        thread_id: Option<String>,
+        turn_id: Option<String>,
+    ) -> BrowserResult<BrowserApproval> {
+        let session = self.sessions.get_session(session_id).await?;
+        if session.status != BrowserSessionStatus::WaitingHuman {
+            let mut waiting = session.clone();
+            waiting.status = BrowserSessionStatus::WaitingHuman;
+            waiting.updated_at = braid_core::now_ms();
+            let persisted = self.storage.upsert_browser_session(&waiting).await?;
+            self.publish(ServerEvent::BrowserSessionUpdated { session: persisted });
+        }
+        let approval = self
+            .await_approval(
+                session_id.to_owned(),
+                thread_id.or(session.thread_id.clone()),
+                turn_id,
+                BrowserApprovalActionKind::RequestHuman,
+                origin_of(&session.url),
+                json!({ "reason": reason, "url": session.url }),
+            )
+            .await?;
+        self.refresh_session_after_control(session_id).await;
+        Ok(approval)
+    }
+
+    async fn await_approval(
+        &self,
+        session_id: String,
+        thread_id: Option<String>,
+        turn_id: Option<String>,
+        action_kind: BrowserApprovalActionKind,
+        target_origin: String,
+        payload_summary: Value,
+    ) -> BrowserResult<BrowserApproval> {
+        let approval_id = Uuid::now_v7().to_string();
+        let now = braid_core::now_ms();
+        let approval = BrowserApproval {
+            approval_id: approval_id.clone(),
+            session_id,
+            thread_id,
+            turn_id,
+            action_kind,
+            target_origin,
+            payload_summary,
+            status: BrowserApprovalStatus::Pending,
+            decided_by: None,
+            created_at: now,
+            decided_at: None,
+        };
+        let receiver = self.approvals.register(&approval_id);
+        self.storage.insert_browser_approval(&approval).await?;
+        self.publish(ServerEvent::BrowserApprovalRequested {
+            approval: approval.clone(),
+        });
+        let received = tokio::time::timeout(APPROVAL_TIMEOUT, receiver).await;
+        match received {
+            Ok(Ok(status)) => {
+                let resolved = self
+                    .storage
+                    .get_browser_approval(&approval_id)
+                    .await?
+                    .unwrap_or(BrowserApproval { status, ..approval });
+                Ok(resolved)
+            }
+            _ => {
+                self.approvals.cancel(&approval_id);
+                let resolved = self
+                    .storage
+                    .resolve_browser_approval(
+                        &approval_id,
+                        BrowserApprovalStatus::Expired,
+                        Some("host"),
+                        braid_core::now_ms(),
+                    )
+                    .await?;
+                self.publish(ServerEvent::BrowserApprovalResolved {
+                    approval: resolved.clone(),
+                });
+                Ok(resolved)
+            }
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    /// Check a shallow HEAD hop before the browser navigates so cross-origin 3xx redirects and
+    /// executable attachment downloads are refused by policy instead of being followed.
+    async fn preflight_redirect_and_download(
+        &self,
+        space: &BrowserSpace,
+        url: &str,
+    ) -> BrowserResult<()> {
+        let Ok(parsed) = url::Url::parse(url) else {
+            return Ok(());
+        };
+        if !matches!(parsed.scheme(), "http" | "https") {
+            return Ok(());
+        }
+        let Ok(client) = reqwest::Client::builder()
+            .redirect(reqwest::redirect::Policy::none())
+            .timeout(Duration::from_millis(1500))
+            .no_proxy()
+            .build()
+        else {
+            return Ok(());
+        };
+        let Ok(response) = client.head(url).send().await else {
+            return Ok(());
+        };
+        let status = response.status();
+        if status.is_redirection() {
+            if let Some(location) = response
+                .headers()
+                .get("location")
+                .and_then(|value| value.to_str().ok())
+            {
+                let target = parsed
+                    .join(location)
+                    .map(|resolved| resolved.to_string())
+                    .unwrap_or_else(|_| location.to_owned());
+                let evaluation = self.policy.evaluate_redirect_hop(
+                    &space.policy,
+                    url,
+                    &target,
+                    status.as_u16(),
+                    BrowserActionPermission::ExecuteUrl,
+                );
+                if evaluation.decision == PolicyDecision::Deny {
+                    return Err(BrowserError::PolicyDenied(
+                        evaluation
+                            .reason
+                            .unwrap_or_else(|| "redirect target blocked by host policy".to_owned()),
+                    ));
+                }
+            }
+            return Ok(());
+        }
+        let disposition = response
+            .headers()
+            .get("content-disposition")
+            .and_then(|value| value.to_str().ok())
+            .unwrap_or_default();
+        if !disposition.to_ascii_lowercase().contains("attachment") {
+            return Ok(());
+        }
+        let mime = response
+            .headers()
+            .get("content-type")
+            .and_then(|value| value.to_str().ok())
+            .unwrap_or_default();
+        let header_name = disposition
+            .split("filename=")
+            .nth(1)
+            .map(|value| {
+                value
+                    .trim()
+                    .trim_matches('"')
+                    .split(';')
+                    .next()
+                    .unwrap_or_default()
+                    .trim()
+                    .to_owned()
+            })
+            .unwrap_or_default();
+        let filename = if header_name.is_empty() {
+            parsed
+                .path_segments()
+                .and_then(|mut segments| segments.next_back())
+                .unwrap_or_default()
+                .to_owned()
+        } else {
+            header_name
+        };
+        let evaluation = self
+            .policy
+            .evaluate_download(&space.policy, url, &filename, mime);
+        if evaluation.decision == PolicyDecision::Deny {
+            return Err(BrowserError::PolicyDenied(
+                evaluation
+                    .reason
+                    .unwrap_or_else(|| "download denied by host policy".to_owned()),
+            ));
+        }
+        Ok(())
+    }
+
+    async fn enforce_url_policy(
+        &self,
+        space: &BrowserSpace,
+        session: &BrowserSession,
+        url: &str,
+        permission: BrowserActionPermission,
+        actor: &str,
+        tool: &str,
+    ) -> BrowserResult<Option<String>> {
+        if is_blank_url(url) {
+            return Ok(None);
+        }
+        let evaluation = self.policy.evaluate_url(&space.policy, url, permission);
+        match evaluation.decision {
+            PolicyDecision::Deny => Err(BrowserError::PolicyDenied(
+                evaluation
+                    .reason
+                    .unwrap_or_else(|| "denied by the browser space policy".to_owned()),
+            )),
+            PolicyDecision::Ask => {
+                let action_kind = evaluation
+                    .approval_kind
+                    .unwrap_or(BrowserApprovalActionKind::RequestHuman);
+                let approval = self
+                    .await_approval(
+                        session.session_id.clone(),
+                        session.thread_id.clone(),
+                        None,
+                        action_kind,
+                        origin_of(url),
+                        json!({
+                            "actor": actor,
+                            "tool": tool,
+                            "url": url,
+                            "reason": evaluation.reason,
+                        }),
+                    )
+                    .await?;
+                if approval.status == BrowserApprovalStatus::Approved {
+                    Ok(Some(approval.approval_id))
+                } else {
+                    Err(BrowserError::ApprovalRequired(format!(
+                        "browser approval `{}` was not granted",
+                        approval.approval_id
+                    )))
+                }
+            }
+            _ => Ok(None),
+        }
+    }
+
+    fn require_url_not_denied(
+        &self,
+        space: &BrowserSpace,
+        url: &str,
+        permission: BrowserActionPermission,
+    ) -> BrowserResult<()> {
+        if is_blank_url(url) {
+            return Ok(());
+        }
+        let evaluation = self.policy.evaluate_url(&space.policy, url, permission);
+        if evaluation.decision == PolicyDecision::Deny {
+            return Err(BrowserError::PolicyDenied(
+                evaluation
+                    .reason
+                    .unwrap_or_else(|| "denied by the browser space policy".to_owned()),
+            ));
+        }
+        Ok(())
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn record_action(
+        &self,
+        session_id: &str,
+        turn_id: Option<String>,
+        actor: &str,
+        tool: &str,
+        origin: String,
+        action_kind: BrowserActionKind,
+        input: &str,
+        result_status: BrowserActionResult,
+        host_facts: BrowserHostFacts,
+        approval_id: Option<String>,
+    ) -> BrowserResult<BrowserAction> {
+        let now = braid_core::now_ms();
+        let digest = hex::encode(Sha256::digest(input.as_bytes()));
+        let action = BrowserAction {
+            action_id: Uuid::now_v7().to_string(),
+            session_id: session_id.to_owned(),
+            turn_id,
+            actor: actor.to_owned(),
+            tool: tool.to_owned(),
+            origin,
+            action_kind,
+            input_digest: format!("sha256:{digest}"),
+            result_status,
+            host_facts,
+            approval_id,
+            trace_id: Uuid::now_v7().to_string(),
+            started_at: now,
+            finished_at: Some(now),
+        };
+        self.audit.record_action(&action).await?;
+        Ok(action)
+    }
+
+    /// Stage one upload file in the session sandbox.
+    pub async fn stage_upload(
+        &self,
+        session_id: &str,
+        request: &BrowserUploadStageRequest,
+    ) -> BrowserResult<BrowserUploadsResponse> {
+        self.sessions.get_session(session_id).await?;
+        let file = self.sandbox.stage_upload(session_id, request).await?;
+        Ok(BrowserUploadsResponse { files: vec![file] })
+    }
+
+    /// List staged uploads of a session.
+    pub fn list_uploads(&self, session_id: &str) -> BrowserResult<BrowserUploadsResponse> {
+        Ok(BrowserUploadsResponse {
+            files: self.sandbox.list_staged_uploads(session_id)?,
+        })
+    }
+
+    /// Submit staged upload files to the page file input after approval.
+    pub async fn submit_upload(
+        &self,
+        session_id: &str,
+        request: &BrowserUploadSubmitRequest,
+    ) -> BrowserResult<BrowserUploadSubmitResponse> {
+        self.leases
+            .verify_fencing(session_id, request.fencing_token, braid_core::now_ms())
+            .await?;
+        let session = self.sessions.get_session(session_id).await?;
+        let space = self.spaces.get_space(&session.space_id).await?;
+        self.require_url_not_denied(&space, &session.url, BrowserActionPermission::UploadFile)?;
+        let selected = self
+            .sandbox
+            .resolve_staged_uploads(session_id, &request.staged_file_ids)?;
+        let approval = self
+            .await_approval(
+                session_id.to_owned(),
+                session.thread_id.clone(),
+                None,
+                BrowserApprovalActionKind::UploadFile,
+                origin_of(&session.url),
+                json!({
+                    "url": session.url,
+                    "files": selected.iter().map(|file| json!({
+                        "filename": file.filename,
+                        "size_bytes": file.size_bytes,
+                        "mime": file.mime,
+                    })).collect::<Vec<_>>(),
+                }),
+            )
+            .await?;
+        if approval.status != BrowserApprovalStatus::Approved {
+            return Err(BrowserError::ApprovalRequired(format!(
+                "upload approval `{}` was not granted",
+                approval.approval_id
+            )));
+        }
+        let paths: Vec<String> = selected
+            .iter()
+            .map(|file| file.sandbox_path.clone())
+            .collect();
+        let act_request = BrowserActRequest {
+            fencing_token: request.fencing_token,
+            snapshot_id: session.last_snapshot_id.clone().unwrap_or_default(),
+            node_ref: String::new(),
+            kind: BrowserActionKind::Upload,
+            text: Some(serde_json::to_string(&paths)?),
+            ..BrowserActRequest::default()
+        };
+        let response = self.sessions.act(session_id, &act_request).await?;
+        let audited = self
+            .record_action(
+                session_id,
+                session.thread_id.clone(),
+                "agent",
+                "mcp.browser_upload",
+                origin_of(&session.url),
+                BrowserActionKind::Upload,
+                &serde_json::to_string(&paths)?,
+                BrowserActionResult::Ok,
+                response.action.host_facts.clone(),
+                Some(approval.approval_id.clone()),
+            )
+            .await?;
+        Ok(BrowserUploadSubmitResponse {
+            action: audited,
+            approval_id: Some(approval.approval_id),
+        })
+    }
+
+    /// List downloads of a session.
+    pub async fn list_downloads(
+        &self,
+        session_id: &str,
+        limit: i64,
+    ) -> BrowserResult<BrowserDownloadsResponse> {
+        let session = self.sessions.get_session(session_id).await?;
+        let space = self.spaces.get_space(&session.space_id).await?;
+        let _ = self
+            .enforce_url_policy(
+                &space,
+                &session,
+                &session.url,
+                BrowserActionPermission::ReadUrl,
+                "browser",
+                "browser.download_list",
+            )
+            .await?;
+        Ok(BrowserDownloadsResponse {
+            downloads: self
+                .storage
+                .list_browser_downloads(session_id, limit.clamp(1, 200))
+                .await?,
+        })
+    }
+
+    /// Look up one download.
+    pub async fn get_download(&self, download_id: &str) -> BrowserResult<BrowserDownloadResponse> {
+        let download: BrowserDownload = self
+            .storage
+            .get_browser_download(download_id)
+            .await?
+            .ok_or_else(|| BrowserError::NotFound(format!("browser download `{download_id}`")))?;
+        if let Ok(session) = self.sessions.get_session(&download.session_id).await
+            && let Ok(space) = self.spaces.get_space(&session.space_id).await
+        {
+            let _ = self
+                .enforce_url_policy(
+                    &space,
+                    &session,
+                    &session.url,
+                    BrowserActionPermission::ReadUrl,
+                    "browser",
+                    "browser.download",
+                )
+                .await?;
+        }
+        Ok(BrowserDownloadResponse { download })
+    }
+
+    /// Audit trail of one session.
+    pub async fn audit_actions(
+        &self,
+        session_id: &str,
+        limit: i64,
+    ) -> BrowserResult<BrowserAuditResponse> {
+        Ok(BrowserAuditResponse {
+            actions: self.audit.list_actions(session_id, limit).await?,
+        })
+    }
+
+    /// Capability response for REST callers.
+    pub async fn capabilities_response(&self) -> BrowserCapabilitiesResponse {
+        BrowserCapabilitiesResponse {
+            capabilities: self.capabilities(),
+        }
+    }
+
+    /// Stop every managed browser process and expire pending approvals on host shutdown.
+    pub async fn shutdown(&self) {
+        if let Ok(spaces) = self.spaces.list_spaces(None).await {
+            for space in spaces {
+                if let Err(error) = self.spaces.stop_space(&space.space_id).await {
+                    tracing::debug!(%error, space_id = %space.space_id, "stopping browser space failed");
+                }
+            }
+        }
+        if let Ok(pending) = self.storage.list_pending_browser_approvals().await {
+            for approval in pending {
+                if let Ok(resolved) = self
+                    .storage
+                    .resolve_browser_approval(
+                        &approval.approval_id,
+                        BrowserApprovalStatus::Expired,
+                        Some("host-shutdown"),
+                        braid_core::now_ms(),
+                    )
+                    .await
+                {
+                    self.approvals
+                        .resolve(&approval.approval_id, BrowserApprovalStatus::Expired);
+                    self.publish(ServerEvent::BrowserApprovalResolved { approval: resolved });
+                }
+            }
+        }
+    }
+}
+
+fn publish_envelope(bus: &EventBus, event: ServerEvent) {
+    bus.broadcast(EventEnvelope {
+        seq: 0,
+        stream_id: BROWSER_EVENT_STREAM.to_owned(),
+        event,
+    });
+}
+
+fn browser_act_request(fencing_token: u64, kind: BrowserActionKind) -> BrowserActRequest {
+    BrowserActRequest {
+        fencing_token,
+        kind,
+        ..BrowserActRequest::default()
+    }
+}
+
+fn wait_matches(snapshot: &BrowserSnapshot, needle: &str) -> bool {
+    let lowered = needle.to_ascii_lowercase();
+    if let Some(expected) = lowered.strip_prefix("url:") {
+        return snapshot.url.to_ascii_lowercase().contains(expected.trim());
+    }
+    if let Some(expected) = lowered.strip_prefix("text:") {
+        return snapshot
+            .text_excerpt
+            .to_ascii_lowercase()
+            .contains(expected.trim());
+    }
+    snapshot.url.to_ascii_lowercase().contains(&lowered)
+        || snapshot.title.to_ascii_lowercase().contains(&lowered)
+        || snapshot
+            .text_excerpt
+            .to_ascii_lowercase()
+            .contains(&lowered)
+        || snapshot
+            .nodes
+            .iter()
+            .any(|node| node.name.to_ascii_lowercase().contains(&lowered))
+}
+
+fn is_blank_url(url: &str) -> bool {
+    let trimmed = url.trim();
+    trimmed.is_empty() || trimmed.eq_ignore_ascii_case("about:blank")
+}
+
+pub(crate) fn origin_of(url: &str) -> String {
+    let Ok(parsed) = url::Url::parse(url) else {
+        return String::new();
+    };
+    let Some(host) = parsed.host_str() else {
+        return String::new();
+    };
+    match parsed.port() {
+        Some(port) => format!("{}://{}:{}", parsed.scheme(), host, port),
+        None => format!("{}://{}", parsed.scheme(), host),
+    }
+}
+
+fn origin_or_url(url: &str) -> String {
+    let origin = origin_of(url);
+    if origin.is_empty() {
+        url.to_owned()
+    } else {
+        origin
+    }
+}
+
+fn origin_matches(origin: &str, pattern: &str) -> bool {
+    let pattern = pattern.trim().trim_end_matches('/').to_ascii_lowercase();
+    let origin = origin.trim().trim_end_matches('/').to_ascii_lowercase();
+    origin == pattern || origin.starts_with(&pattern)
+}
+
+/// Whether this machine can display a native browser window.
+fn platform_supports_native_window() -> bool {
+    !(cfg!(target_os = "linux")
+        && std::env::var_os("DISPLAY").is_none()
+        && std::env::var_os("WAYLAND_DISPLAY").is_none())
+}

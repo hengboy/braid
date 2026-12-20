@@ -33,7 +33,7 @@ cargo run -q -p braid-protocol --bin export-ts -- --check
 
 if [ -n "$check_dir" ]; then
   drift=0
-  for name in host.d.ts domain.d.ts rpc.d.ts http.d.ts error.d.ts index.ts; do
+  for name in browser.d.ts host.d.ts domain.d.ts rpc.d.ts http.d.ts error.d.ts index.ts; do
     expected="packages/protocol-ts/src/$name"
     actual="$check_dir/$name"
     if [ ! -f "$actual" ]; then

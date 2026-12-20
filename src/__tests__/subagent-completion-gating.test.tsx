@@ -99,6 +99,9 @@ function makeRun(overrides: Partial<SubagentSummary> = {}): SubagentSummary {
     item_count: 0,
     last_sequence: 0,
     changed_files: [],
+    browser_session_id: null,
+    browser_run_id: null,
+    isolated_browser_only: false,
     ...overrides,
   };
 }

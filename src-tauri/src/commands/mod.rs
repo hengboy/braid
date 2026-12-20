@@ -219,6 +219,41 @@ pub fn reveal_in_file_manager(path: String) -> Result<(), String> {
     launch_reveal(&path)
 }
 
+/// Outer rectangle of the main workbench window in logical screen coordinates.
+#[derive(Clone, Copy, Debug, PartialEq, Serialize)]
+pub struct MainWindowBounds {
+    /// Horizontal screen coordinate of the window's left edge.
+    pub x: f64,
+    /// Vertical screen coordinate of the window's top edge.
+    pub y: f64,
+    /// Window width in logical pixels.
+    pub width: f64,
+    /// Window height in logical pixels.
+    pub height: f64,
+}
+
+/// Read the main window's outer rectangle without mutating or focusing it.
+///
+/// The managed browser window uses these bounds to dock beside the workbench on
+/// desktop hosts; browser tabs fall back to `null` in the web adapter.
+#[tauri::command]
+pub fn get_main_window_bounds(window: WebviewWindow) -> Result<MainWindowBounds, String> {
+    let position = window.outer_position().map_err(|error| error.to_string())?;
+    let size = window.outer_size().map_err(|error| error.to_string())?;
+    let scale = window.scale_factor().map_err(|error| error.to_string())?;
+    let factor = if scale.is_finite() && scale > 0.0 {
+        scale
+    } else {
+        1.0
+    };
+    Ok(MainWindowBounds {
+        x: f64::from(position.x) / factor,
+        y: f64::from(position.y) / factor,
+        width: f64::from(size.width) / factor,
+        height: f64::from(size.height) / factor,
+    })
+}
+
 /// Apply a window control action from the custom title bar or recovery shortcuts.
 #[tauri::command]
 pub fn window_control(window: WebviewWindow, action: String) -> Result<(), String> {

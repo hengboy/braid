@@ -10,6 +10,8 @@ use crate::domain::{
 use crate::error::ErrorCode;
 use crate::host::HostDescriptor;
 
+pub use crate::browser::*;
+
 /// Liveness and compatibility summary returned by `GET /api/health`.
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Default, TS)]
 #[serde(default)]

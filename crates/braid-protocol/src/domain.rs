@@ -6,6 +6,10 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use ts_rs::TS;
 
+use crate::browser::{
+    BrowserApproval, BrowserDownload, BrowserDownloadProgress, BrowserSession, BrowserSpace,
+    BrowserSubagentRun, BrowserSubagentStep, ControlLease,
+};
 use crate::host::ProviderSummary;
 use crate::http::{PullRequestRecord, RemoteHostSummary};
 use crate::rpc::TurnHotSnapshot;
@@ -790,6 +794,14 @@ pub struct SubagentRun {
     /// Files the child run wrote, projected by the host on completion.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub changed_files: Vec<ToolFileChange>,
+    #[serde(default)]
+    #[ts(optional = nullable)]
+    pub browser_session_id: Option<String>,
+    #[serde(default)]
+    #[ts(optional = nullable)]
+    pub browser_run_id: Option<String>,
+    #[serde(default)]
+    pub isolated_browser_only: bool,
 }
 
 /// The bounded run summary carried by a parent thread snapshot.
@@ -834,6 +846,14 @@ pub struct SubagentSummary {
     #[serde(default)]
     #[ts(optional = nullable)]
     pub changed_files: Vec<ToolFileChange>,
+    #[serde(default)]
+    #[ts(optional = nullable)]
+    pub browser_session_id: Option<String>,
+    #[serde(default)]
+    #[ts(optional = nullable)]
+    pub browser_run_id: Option<String>,
+    #[serde(default)]
+    pub isolated_browser_only: bool,
 }
 
 impl From<SubagentRun> for SubagentSummary {
@@ -873,6 +893,9 @@ impl From<SubagentRun> for SubagentSummary {
             item_count: run.item_count,
             last_sequence: run.last_sequence,
             changed_files: run.changed_files,
+            browser_session_id: run.browser_session_id,
+            browser_run_id: run.browser_run_id,
+            isolated_browser_only: run.isolated_browser_only,
         }
     }
 }
@@ -1524,6 +1547,37 @@ pub enum ServerEvent {
     ProvidersUpdated {
         providers: Vec<ProviderSummary>,
     },
+    BrowserSpaceUpdated {
+        space: BrowserSpace,
+    },
+    BrowserSessionUpdated {
+        session: BrowserSession,
+    },
+    BrowserLeaseChanged {
+        session_id: String,
+        #[serde(default)]
+        #[ts(optional = nullable)]
+        lease: Option<ControlLease>,
+    },
+    BrowserApprovalRequested {
+        approval: BrowserApproval,
+    },
+    BrowserApprovalResolved {
+        approval: BrowserApproval,
+    },
+    BrowserDownloadUpdated {
+        download: BrowserDownload,
+    },
+    BrowserRuntimeDownloadProgress {
+        progress: BrowserDownloadProgress,
+    },
+    BrowserSubagentUpdated {
+        run: BrowserSubagentRun,
+    },
+    BrowserSubagentStepRecorded {
+        run_id: String,
+        step: BrowserSubagentStep,
+    },
     /// Forward-compatibility fallback for event types introduced by a newer peer.
     #[default]
     Unknown,
@@ -1566,6 +1620,15 @@ const KNOWN_SERVER_EVENT_TAGS: &[&str] = &[
     "remote_hosts_updated",
     "background_task_updated",
     "providers_updated",
+    "browser_space_updated",
+    "browser_session_updated",
+    "browser_lease_changed",
+    "browser_approval_requested",
+    "browser_approval_resolved",
+    "browser_download_updated",
+    "browser_runtime_download_progress",
+    "browser_subagent_updated",
+    "browser_subagent_step_recorded",
 ];
 
 /// Decodable mirror of the known [`ServerEvent`] variants.
@@ -1713,6 +1776,36 @@ enum KnownServerEvent {
     },
     ProvidersUpdated {
         providers: Vec<ProviderSummary>,
+    },
+    BrowserSpaceUpdated {
+        space: BrowserSpace,
+    },
+    BrowserSessionUpdated {
+        session: BrowserSession,
+    },
+    BrowserLeaseChanged {
+        session_id: String,
+        #[serde(default)]
+        lease: Option<ControlLease>,
+    },
+    BrowserApprovalRequested {
+        approval: BrowserApproval,
+    },
+    BrowserApprovalResolved {
+        approval: BrowserApproval,
+    },
+    BrowserDownloadUpdated {
+        download: BrowserDownload,
+    },
+    BrowserRuntimeDownloadProgress {
+        progress: BrowserDownloadProgress,
+    },
+    BrowserSubagentUpdated {
+        run: BrowserSubagentRun,
+    },
+    BrowserSubagentStepRecorded {
+        run_id: String,
+        step: BrowserSubagentStep,
     },
 }
 
@@ -1877,6 +1970,31 @@ impl From<KnownServerEvent> for ServerEvent {
             }
             KnownServerEvent::ProvidersUpdated { providers } => {
                 Self::ProvidersUpdated { providers }
+            }
+            KnownServerEvent::BrowserSpaceUpdated { space } => Self::BrowserSpaceUpdated { space },
+            KnownServerEvent::BrowserSessionUpdated { session } => {
+                Self::BrowserSessionUpdated { session }
+            }
+            KnownServerEvent::BrowserLeaseChanged { session_id, lease } => {
+                Self::BrowserLeaseChanged { session_id, lease }
+            }
+            KnownServerEvent::BrowserApprovalRequested { approval } => {
+                Self::BrowserApprovalRequested { approval }
+            }
+            KnownServerEvent::BrowserApprovalResolved { approval } => {
+                Self::BrowserApprovalResolved { approval }
+            }
+            KnownServerEvent::BrowserDownloadUpdated { download } => {
+                Self::BrowserDownloadUpdated { download }
+            }
+            KnownServerEvent::BrowserRuntimeDownloadProgress { progress } => {
+                Self::BrowserRuntimeDownloadProgress { progress }
+            }
+            KnownServerEvent::BrowserSubagentUpdated { run } => {
+                Self::BrowserSubagentUpdated { run }
+            }
+            KnownServerEvent::BrowserSubagentStepRecorded { run_id, step } => {
+                Self::BrowserSubagentStepRecorded { run_id, step }
             }
         }
     }
