@@ -706,6 +706,12 @@ struct JobTracking {
     live: bool,
 }
 
+#[derive(Default)]
+struct StepClock {
+    started_at: Option<u64>,
+    streamed_at: Option<u64>,
+}
+
 /// Per-turn state shared by the stream reader and the public adapter calls.
 struct TurnRuntime {
     turn_id: String,
@@ -723,6 +729,8 @@ struct TurnRuntime {
     session_usages: Arc<Mutex<HashMap<String, TurnUsage>>>,
     /// Per-turn usage accumulated from durable `session.step.ended` frames.
     step_usage: Mutex<Option<TurnUsage>>,
+    /// Timing of the parent model step currently running, taken from step lifecycle frames.
+    step_clock: Mutex<StepClock>,
     /// Ordered fields of each structured form observed for this turn, keyed by form id.
     form_fields: Mutex<HashMap<String, Vec<protocol::FormField>>>,
     /// Child sessions and their launching tool calls.
@@ -819,6 +827,12 @@ impl TurnRuntime {
                 existing.input_tokens = existing.input_tokens.saturating_add(usage.input_tokens);
                 existing.output_tokens = existing.output_tokens.saturating_add(usage.output_tokens);
                 existing.total_tokens = existing.total_tokens.saturating_add(usage.total_tokens);
+                existing.generation_ms = match (existing.generation_ms, usage.generation_ms) {
+                    (Some(left), Some(right)) => Some(left.saturating_add(right)),
+                    (Some(left), None) => Some(left),
+                    (None, Some(right)) => Some(right),
+                    (None, None) => None,
+                };
                 existing.cost_usd = match (existing.cost_usd, usage.cost_usd) {
                     (Some(left), Some(right)) => Some(left + right),
                     (Some(left), None) => Some(left),
@@ -828,6 +842,40 @@ impl TurnRuntime {
             }
             None => *total = Some(usage),
         }
+    }
+
+    fn step_started(&self, at: u64) {
+        *self
+            .step_clock
+            .lock()
+            .unwrap_or_else(|poison| poison.into_inner()) = StepClock {
+            started_at: Some(at),
+            streamed_at: None,
+        };
+    }
+
+    fn step_streamed(&self, at: u64) {
+        let mut clock = self
+            .step_clock
+            .lock()
+            .unwrap_or_else(|poison| poison.into_inner());
+        if clock.started_at.is_some() {
+            clock.streamed_at = Some(at);
+        }
+    }
+
+    fn finish_step(&self, mut usage: TurnUsage, ended_at: Option<u64>) {
+        let mut clock = self
+            .step_clock
+            .lock()
+            .unwrap_or_else(|poison| poison.into_inner());
+        usage.generation_ms = match (clock.started_at, clock.streamed_at.or(ended_at)) {
+            (Some(started), Some(ended)) if ended >= started => Some(ended - started),
+            _ => None,
+        };
+        *clock = StepClock::default();
+        drop(clock);
+        self.accumulate_step_usage(usage);
     }
 
     /// Usage reported for this turn: durable step totals first, then the ephemeral session delta.
@@ -1070,6 +1118,7 @@ fn usage_delta(cumulative: &TurnUsage, baseline: &TurnUsage) -> TurnUsage {
             .total_tokens
             .saturating_sub(baseline.total_tokens),
         cost_usd,
+        generation_ms: None,
     }
 }
 
@@ -2370,6 +2419,7 @@ impl ProviderAdapter for OpenCodeAdapter {
             usage_baseline: Mutex::new(usage_baseline),
             session_usages: Arc::clone(&self.session_usages),
             step_usage: Mutex::new(None),
+            step_clock: Mutex::new(StepClock::default()),
             form_fields: Mutex::new(HashMap::new()),
             subagents: Mutex::new(SubagentTracker::default()),
             jobs: Mutex::new(HashSet::new()),
@@ -3237,8 +3287,16 @@ async fn ingest(
         apply_job_update(runtime, session_id, job, tx, false).await;
         return false;
     }
+    if let Some(started) = protocol::step_started_at(&frame, session_id) {
+        runtime.step_started(started);
+        return false;
+    }
+    if let Some(streamed) = protocol::step_streamed_at(&frame, session_id) {
+        runtime.step_streamed(streamed);
+        return false;
+    }
     if let Some(step) = protocol::step_usage(&frame, session_id) {
-        runtime.accumulate_step_usage(step);
+        runtime.finish_step(step, protocol::frame_created(&frame));
         return false;
     }
     if let Some(cumulative) = protocol::usage_update(&frame, session_id) {
@@ -3915,6 +3973,7 @@ mod tests {
             usage_baseline: Mutex::new(TurnUsage::default()),
             session_usages: Arc::new(Mutex::new(HashMap::new())),
             step_usage: Mutex::new(None),
+            step_clock: Mutex::new(StepClock::default()),
             form_fields: Mutex::new(HashMap::new()),
             subagents: Mutex::new(SubagentTracker::default()),
             jobs: Mutex::new(HashSet::new()),

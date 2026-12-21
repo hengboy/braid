@@ -230,6 +230,7 @@ fn subtract_usage(cumulative: &TurnUsage, baseline: &TurnUsage) -> TurnUsage {
             .total_tokens
             .saturating_sub(baseline.total_tokens),
         cost_usd: None,
+        generation_ms: None,
     }
 }
 

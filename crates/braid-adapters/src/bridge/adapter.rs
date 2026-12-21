@@ -772,6 +772,7 @@ fn usage(value: Option<&Value>) -> Option<TurnUsage> {
         output_tokens: output,
         total_tokens: total,
         cost_usd: value.get("cost_usd").and_then(Value::as_f64),
+        generation_ms: None,
     })
 }
 

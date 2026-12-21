@@ -524,6 +524,11 @@ pub struct TurnUsage {
     pub output_tokens: u64,
     pub total_tokens: u64,
     pub cost_usd: Option<f64>,
+    /// Summed model generation time for the turn in milliseconds, when the provider reports
+    /// per-step timing. Excludes tool execution and other gaps between provider requests.
+    #[serde(default)]
+    #[ts(optional = nullable)]
+    pub generation_ms: Option<u64>,
 }
 
 /// A pending or resolved human-in-the-loop request.

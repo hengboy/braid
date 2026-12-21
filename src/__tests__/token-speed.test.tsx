@@ -24,34 +24,154 @@ describe("token speed calculations", () => {
         total_tokens: 580,
         cost_usd: null,
       },
+      items: [
+        {
+          item_id: "turn-1:item:0",
+          ordinal: 0,
+          kind: "reasoning" as const,
+          created_at: 2_000,
+          finished_at: 3_000,
+        },
+        {
+          item_id: "turn-1:item:1",
+          ordinal: 1,
+          kind: "tool_call" as const,
+          created_at: 3_000,
+          finished_at: 9_000,
+        },
+        {
+          item_id: "turn-1:item:2",
+          ordinal: 2,
+          kind: "assistant_text" as const,
+          created_at: 9_500,
+          finished_at: 11_500,
+        },
+      ],
     };
     expect(turnTtftMs(turn)).toBe(820);
-    expect(turnTps(turn)).toBeCloseTo(480 / 12.22, 4);
+    expect(turnTps(turn)).toBeCloseTo(160, 4);
     expect(formatTtft(820)).toBe("820ms");
     expect(formatTtft(1_460)).toBe("1.46s");
-    expect(formatTps(480 / 12.22)).toBe("39.3 tok/s");
+    expect(formatTps(160)).toBe("160.0 tok/s");
     expect(formatTtft(null)).toBe("—");
     expect(formatTps(null)).toBe("—");
   });
 
-  it("divides output tokens by the whole attempt window including the first-token wait", () => {
+  it("divides output tokens by streamed generation time across provider requests", () => {
     const turn = {
       status: "completed" as const,
       started_at: 1_000,
-      first_token_at: 7_000,
-      finished_at: 11_000,
+      first_token_at: 2_000,
+      finished_at: 62_000,
+      usage: {
+        input_tokens: 100,
+        output_tokens: 900,
+        total_tokens: 1_000,
+        cost_usd: null,
+      },
+      items: [
+        {
+          item_id: "turn-1:item:0",
+          ordinal: 0,
+          kind: "reasoning" as const,
+          created_at: 2_000,
+          finished_at: 3_000,
+        },
+        {
+          item_id: "turn-1:item:1",
+          ordinal: 1,
+          kind: "tool_call" as const,
+          created_at: 3_000,
+          finished_at: 30_000,
+        },
+        {
+          item_id: "turn-1:item:2",
+          ordinal: 2,
+          kind: "assistant_text" as const,
+          created_at: 30_000,
+          finished_at: 32_000,
+        },
+        {
+          item_id: "turn-1:item:3",
+          ordinal: 3,
+          kind: "reasoning" as const,
+          created_at: 40_000,
+          finished_at: 45_000,
+        },
+        {
+          item_id: "turn-1:item:4",
+          ordinal: 4,
+          kind: "tool_call" as const,
+          created_at: 45_000,
+          finished_at: 60_000,
+        },
+        {
+          item_id: "turn-1:item:5",
+          ordinal: 5,
+          kind: "assistant_text" as const,
+          created_at: 60_000,
+          finished_at: 61_000,
+        },
+      ],
+    };
+    // 9s of streamed reasoning and answer time, not the 61s whole turn.
+    expect(turnTps(turn)).toBeCloseTo(100, 4);
+  });
+
+  it("prefers provider-reported generation time over item-derived windows", () => {
+    const turn = {
+      status: "completed" as const,
+      started_at: 1_785_112_221,
+      first_token_at: 1_785_112_862,
+      finished_at: 1_785_148_484,
+      usage: {
+        input_tokens: 87_055,
+        output_tokens: 1_720,
+        total_tokens: 88_775,
+        cost_usd: 0,
+        generation_ms: 12_981,
+      },
+      items: [],
+    };
+    // Real turn 01a29621: 7 requests summing 1720 tokens over 12.981s of
+    // generation time. The AI gateway's weighted per-request TPS was 132.5.
+    expect(turnTps(turn)).toBeCloseTo(132.5, 1);
+    expect(formatTps(turnTps(turn))).toBe("132.5 tok/s");
+  });
+
+  it("merges overlapping streamed segments so concurrent timestamps are counted once", () => {
+    const turn = {
+      started_at: 1_000,
+      first_token_at: 2_000,
+      finished_at: 10_000,
       usage: {
         input_tokens: 100,
         output_tokens: 400,
         total_tokens: 500,
         cost_usd: null,
       },
+      items: [
+        {
+          item_id: "turn-1:item:0",
+          ordinal: 0,
+          kind: "reasoning" as const,
+          created_at: 2_000,
+          finished_at: 4_000,
+        },
+        {
+          item_id: "turn-1:item:1",
+          ordinal: 1,
+          kind: "assistant_text" as const,
+          created_at: 3_000,
+          finished_at: 6_000,
+        },
+      ],
     };
-    // 400 tokens / 10s whole attempt, not 400 / 4s from first token.
-    expect(turnTps(turn)).toBeCloseTo(40, 4);
+    // Union is 2s..6s = 4s, so 400 / 4s = 100 tok/s.
+    expect(turnTps(turn)).toBeCloseTo(100, 4);
   });
 
-  it("requires a positive attempt window and an explicit token count, not a first-token timestamp", () => {
+  it("falls back to the generation window, then the whole turn, when items are unavailable", () => {
     const usage = {
       input_tokens: 100,
       output_tokens: 400,
@@ -61,11 +181,28 @@ describe("token speed calculations", () => {
     expect(
       turnTps({
         started_at: 1_000,
+        first_token_at: 7_000,
+        finished_at: 11_000,
+        usage,
+      }),
+    ).toBeCloseTo(100, 4);
+    expect(
+      turnTps({
+        started_at: 1_000,
         first_token_at: null,
         finished_at: 11_000,
         usage,
       }),
     ).toBeCloseTo(40, 4);
+  });
+
+  it("requires a positive attempt window and an explicit token count", () => {
+    const usage = {
+      input_tokens: 100,
+      output_tokens: 400,
+      total_tokens: 500,
+      cost_usd: null,
+    };
     expect(
       turnTps({
         started_at: 1_000,
@@ -76,8 +213,16 @@ describe("token speed calculations", () => {
     ).toBeNull();
     expect(
       turnTps({
+        started_at: 1_000,
+        first_token_at: 12_000,
+        finished_at: 11_000,
+        usage,
+      }),
+    ).toBeNull();
+    expect(
+      turnTps({
         started_at: null,
-        first_token_at: 2_000,
+        first_token_at: null,
         finished_at: 11_000,
         usage,
       }),
@@ -116,6 +261,29 @@ describe("MessageBubble token speed action bar", () => {
         firstTokenAt={1_820}
         finishedAt={13_220}
         outputTokens={480}
+        items={[
+          {
+            item_id: "turn-1:item:0",
+            ordinal: 0,
+            kind: "reasoning",
+            created_at: 2_000,
+            finished_at: 3_000,
+          },
+          {
+            item_id: "turn-1:item:1",
+            ordinal: 1,
+            kind: "tool_call",
+            created_at: 3_000,
+            finished_at: 9_000,
+          },
+          {
+            item_id: "turn-1:item:2",
+            ordinal: 2,
+            kind: "assistant_text",
+            created_at: 9_500,
+            finished_at: 11_500,
+          },
+        ]}
         promptText="question"
         showTokenSpeed
       />,
@@ -129,7 +297,7 @@ describe("MessageBubble token speed action bar", () => {
     const tps = screen.getByTestId("turn-tps");
     expect(time).not.toBeNull();
     expect(ttft).toHaveTextContent("TTFT820ms");
-    expect(tps).toHaveTextContent("TPS39.3 tok/s");
+    expect(tps).toHaveTextContent("TPS160.0 tok/s");
     const row = ttft.parentElement as HTMLElement;
     expect(row.className).not.toContain("opacity-0");
 
@@ -141,6 +309,22 @@ describe("MessageBubble token speed action bar", () => {
       ).toBeTruthy();
     }
     expect(within(row).getByText("TTFT")).toBeInTheDocument();
+  });
+
+  it("uses provider-reported generation time when present on the bubble", () => {
+    render(
+      <MessageBubble
+        author="assistant"
+        text="hello"
+        startedAt={1_785_112_221}
+        firstTokenAt={1_785_112_862}
+        finishedAt={1_785_148_484}
+        outputTokens={1_720}
+        generationMs={12_981}
+        showTokenSpeed
+      />,
+    );
+    expect(screen.getByTestId("turn-tps")).toHaveTextContent("TPS132.5 tok/s");
   });
 
   it("renders persisted turn TTFT and TPS on the final answer inside the timeline", () => {
@@ -174,7 +358,29 @@ describe("MessageBubble token speed action bar", () => {
             assistant_blob_sha256: null,
             checkpoint_id: null,
             tool_calls: [],
-            items: [],
+            items: [
+              {
+                item_id: "turn-1:item:0",
+                ordinal: 0,
+                kind: "reasoning",
+                created_at: 2_000,
+                finished_at: 3_000,
+              },
+              {
+                item_id: "turn-1:item:1",
+                ordinal: 1,
+                kind: "tool_call",
+                created_at: 3_000,
+                finished_at: 9_000,
+              },
+              {
+                item_id: "turn-1:item:2",
+                ordinal: 2,
+                kind: "assistant_text",
+                created_at: 9_500,
+                finished_at: 11_500,
+              },
+            ],
             rolled_back_at: null,
             rolled_back_by_checkpoint_id: null,
           },
@@ -182,7 +388,7 @@ describe("MessageBubble token speed action bar", () => {
       />,
     );
     expect(screen.getByTestId("turn-ttft")).toHaveTextContent("TTFT820ms");
-    expect(screen.getByTestId("turn-tps")).toHaveTextContent("TPS39.3 tok/s");
+    expect(screen.getByTestId("turn-tps")).toHaveTextContent("TPS160.0 tok/s");
   });
 
   it("shows an em dash when the turn has no speed data", () => {

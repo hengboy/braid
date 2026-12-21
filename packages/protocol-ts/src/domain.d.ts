@@ -404,7 +404,12 @@ export type TurnStatus = "queued" | "preparing" | "running" | "waiting_approval"
 /**
  * Token and cost accounting for a completed turn.
  */
-export type TurnUsage = { input_tokens: number, output_tokens: number, total_tokens: number, cost_usd: number | null, };
+export type TurnUsage = { input_tokens: number, output_tokens: number, total_tokens: number, cost_usd: number | null, 
+/**
+ * Summed model generation time for the turn in milliseconds, when the provider reports
+ * per-step timing. Excludes tool execution and other gaps between provider requests.
+ */
+generation_ms?: number | null, };
 
 /**
  * The prompt and attachments that started a turn.
