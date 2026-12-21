@@ -1853,11 +1853,16 @@ describe("sidebar tool pages", () => {
       callsBefore,
     );
 
-    // External link safety.
+    // External link safety: the app's session link opener owns navigation, so
+    // the anchor keeps its hardened fallback attributes without target=_blank.
     const link = within(
       screen.getByRole("region", { name: "Beta pull requests" }),
     ).getByRole("link", { name: /Beta only/i });
-    expect(link).toHaveAttribute("target", "_blank");
+    expect(link).toHaveAttribute(
+      "href",
+      "https://github.com/acme/proj-b/pull/3",
+    );
+    expect(link).not.toHaveAttribute("target");
     expect(link).toHaveAttribute("rel", "noopener noreferrer");
   });
 
@@ -2052,7 +2057,11 @@ describe("sidebar tool pages", () => {
     const link = within(
       screen.getByRole("region", { name: "Beta issues" }),
     ).getByRole("link", { name: /Beta only/i });
-    expect(link).toHaveAttribute("target", "_blank");
+    expect(link).toHaveAttribute(
+      "href",
+      "https://github.com/acme/proj-b/issues/3",
+    );
+    expect(link).not.toHaveAttribute("target");
     expect(link).toHaveAttribute("rel", "noopener noreferrer");
   });
 

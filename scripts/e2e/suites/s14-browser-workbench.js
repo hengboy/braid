@@ -1,6 +1,7 @@
 // S14 covers the standalone browser workbench end to end through the real UI,
 // the scoped REST/MCP surfaces, the dedicated `/ws/browser` screencast stream
-// and a real managed Chromium process launched with the portless CDP pipe.
+// and a real managed Chromium process (portless CDP pipe by default, loopback
+// CDP under the E2E runner's explicit test gate).
 //
 // The suite keeps every page local: each case starts an in-process HTTP fixture
 // on an OS-assigned `127.0.0.1` port and explicitly allows that port through the
@@ -3314,6 +3315,60 @@ export default defineSuite({
         } finally {
           await local.close();
         }
+      },
+    }),
+    defineCase({
+      id: "S14-C08",
+      title: "The E2E runner attaches Playwright to the host-managed Chromium",
+      tags: ["browser"],
+      async run(ctx) {
+        const page = await ensureBaseline(ctx);
+
+        await ctx.step(
+          "S14-C08-S01",
+          "The runner's managed browser space, session and DevTools port are visible through the host API",
+          async ({ check }) => {
+            const managed = ctx.sandbox.e2eBrowser;
+            check(
+              Boolean(managed) &&
+                typeof managed.cdpUrl === "string" &&
+                managed.cdpUrl.startsWith("ws://127.0.0.1:"),
+              "The E2E runner did not record a managed loopback CDP attachment.",
+            );
+            if (!managed) return;
+            check(
+              existsSync(path.join(managed.profileDir, "DevToolsActivePort")),
+              `The managed browser profile lacks DevToolsActivePort: ${managed.profileDir}`,
+            );
+            const spaces =
+              (await api(ctx, "GET", "/api/browser/spaces")).spaces ?? [];
+            const space = spaces.find(
+              (item) => item.space_id === managed.space.space_id,
+            );
+            check(
+              Boolean(space),
+              `The runner's browser space ${managed.space.space_id} is not listed by the host.`,
+            );
+            const sessions =
+              (await api(ctx, "GET", "/api/browser/sessions")).sessions ?? [];
+            const session = sessions.find(
+              (item) => item.session_id === managed.session.session_id,
+            );
+            check(
+              Boolean(session),
+              `The runner's browser session ${managed.session.session_id} is not listed by the host.`,
+            );
+            check(
+              session?.space_id === space?.space_id,
+              "The runner's browser session is not bound to the runner's space.",
+            );
+            check(
+              managed.space.name === "E2E Playwright",
+              `The runner's browser space was named ${managed.space.name}.`,
+            );
+          },
+          { page },
+        );
       },
     }),
   ],

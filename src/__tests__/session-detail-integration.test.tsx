@@ -904,4 +904,66 @@ describe("session detail integration", () => {
       platformHarness.mode = "web";
     }
   });
+
+  it("routes a Cmd click on an HTML path to the host preview in the built-in browser", async () => {
+    const user = userEvent.setup();
+    const turns = [
+      turn({
+        assistant_message: "See public/index.html and src/app/App.tsx.",
+      }),
+    ];
+    const client = createFakeClient(turns);
+    client.store.setHostDescriptor(client.hostId, hostDescriptor());
+    seedThread(client, turns, [], []);
+    const preview = {
+      url: "http://127.0.0.1:4321/preview/tok/public/index.html",
+      origin: "http://127.0.0.1:4321",
+      port: 4321,
+    };
+    const openFilePreview = vi.fn(async () => preview);
+    Object.assign(client.http, { openFilePreview });
+    platformHarness.openInExternalEditor.mockClear();
+    platformHarness.mode = "tauri";
+
+    try {
+      renderApp(client);
+      await openSeededThread(user, "Session detail thread");
+      const htmlPill = await screen.findByRole("button", {
+        name: "Open public/index.html in a tab",
+      });
+
+      fireEvent.click(htmlPill, { metaKey: true });
+      await waitFor(() =>
+        expect(openFilePreview).toHaveBeenCalledWith({
+          workspace_id: "ws-detail",
+          project_id: null,
+          path: "public/index.html",
+        }),
+      );
+      await waitFor(() =>
+        expect(
+          document.querySelector('[data-workbench-tab-kind="browser"]'),
+          "the preview URL opens in the built-in browser tab",
+        ).not.toBeNull(),
+      );
+      expect(
+        document.querySelector('[data-workbench-tab-id^="file:"]'),
+        "a Cmd click on HTML must not open the file tab",
+      ).toBeNull();
+      expect(platformHarness.openInExternalEditor).not.toHaveBeenCalled();
+
+      const sourcePill = await screen.findByRole("button", {
+        name: "Open src/app/App.tsx in a tab",
+      });
+      fireEvent.click(sourcePill, { metaKey: true });
+      await waitFor(() =>
+        expect(platformHarness.openInExternalEditor).toHaveBeenCalledWith(
+          "/work/braid/src/app/App.tsx",
+        ),
+      );
+      expect(openFilePreview).toHaveBeenCalledTimes(1);
+    } finally {
+      platformHarness.mode = "web";
+    }
+  });
 });

@@ -1080,6 +1080,8 @@ impl ProviderAdapter for ClaudeCliAdapter {
         let mut args = self.turn_args(&ctx);
         if restricted {
             args.extend(browser_mcp::claude_subagent_args());
+        } else if browser_access.is_some() {
+            args.extend(browser_mcp::claude_native_web_tools_disabled_args());
         }
         let mut browser_env = Vec::new();
         let mut config_cleanup = None;

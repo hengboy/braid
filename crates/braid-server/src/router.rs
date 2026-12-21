@@ -44,6 +44,7 @@ use crate::api_fs;
 use crate::api_git;
 use crate::api_health;
 use crate::api_hosts;
+use crate::api_preview;
 use crate::api_projects;
 use crate::api_review_notes;
 use crate::api_threads;
@@ -525,6 +526,7 @@ fn build_router_with_browser(state: Arc<ServerState>) -> (Router, Arc<BrowserGat
             "/projects/{project_id}/file",
             get(api_files::preview_project),
         )
+        .route("/previews", post(api_preview::open))
         .route(
             "/projects/{project_id}/files/search",
             get(api_files::search_project),
@@ -787,6 +789,7 @@ pub struct ServerHandle {
     addr: SocketAddr,
     task: Mutex<Option<JoinHandle<()>>>,
     browser: Option<Arc<BrowserGateway>>,
+    state: Arc<ServerState>,
 }
 
 impl ServerHandle {
@@ -810,6 +813,7 @@ impl ServerHandle {
             browser.shutdown().await;
             braid_adapters::acp::browser_mcp::clear_provider();
         }
+        self.state.shutdown_preview().await;
     }
 }
 
@@ -821,7 +825,7 @@ pub async fn serve(state: Arc<ServerState>) -> Result<ServerHandle, CoreError> {
     ensure_bindable(&state).await?;
     let listener = tokio::net::TcpListener::bind(state.config.bind).await?;
     let addr = listener.local_addr()?;
-    let (router, browser) = build_router_with_browser(state);
+    let (router, browser) = build_router_with_browser(state.clone());
     browser.set_base_url(format!("http://{addr}"));
     let task = tokio::spawn(async move {
         let service = router.into_make_service_with_connect_info::<SocketAddr>();
@@ -833,6 +837,7 @@ pub async fn serve(state: Arc<ServerState>) -> Result<ServerHandle, CoreError> {
         addr,
         task: Mutex::new(Some(task)),
         browser: Some(browser),
+        state,
     })
 }
 

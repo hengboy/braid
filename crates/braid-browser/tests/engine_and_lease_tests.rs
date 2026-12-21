@@ -1003,6 +1003,7 @@ async fn chromium_engine_args_and_error_paths_are_safe() {
     let profile = PathBuf::from("/tmp/braid-profile-test");
     let headful = ChromiumEngine::build_launch_args(&profile, BrowserDisplayMode::Headful);
     assert!(headful.iter().any(|arg| arg == "--remote-debugging-pipe"));
+    assert!(!headful.iter().any(|arg| arg == "--remote-allow-origins=*"));
     assert!(headful.iter().any(|arg| arg == "--password-store=basic"));
     assert!(headful.iter().any(|arg| arg == "--use-mock-keychain"));
     assert!(
@@ -1063,6 +1064,17 @@ async fn chromium_engine_args_and_error_paths_are_safe() {
 
     let policy = BrowserPolicy::default();
     assert_eq!(policy.default_read, PolicyDecision::Allow);
+
+    assert!(!ChromiumEngineConfig::default().loopback_cdp);
+    let mut loopback = ChromiumEngine::build_launch_args(&profile, BrowserDisplayMode::Headful);
+    ChromiumEngine::apply_loopback_cdp_args(&mut loopback);
+    assert!(!loopback.iter().any(|arg| arg == "--remote-debugging-pipe"));
+    assert!(
+        loopback
+            .iter()
+            .any(|arg| arg == "--remote-debugging-port=0")
+    );
+    assert!(loopback.iter().any(|arg| arg == "--remote-allow-origins=*"));
 }
 
 #[tokio::test]

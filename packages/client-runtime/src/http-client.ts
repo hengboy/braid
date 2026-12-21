@@ -19,6 +19,8 @@ import type {
   InitProjectRequest,
   LogoutResponse,
   MergePullRequestResponse,
+  OpenPreviewRequest,
+  OpenPreviewResponse,
   PaginatedDiffResponse,
   PairRequest,
   PairResponse,
@@ -727,6 +729,14 @@ export class HttpClient {
     return this.download(
       `/api/projects/${encodeURIComponent(projectId)}/file${queryString({ path })}`,
     );
+  }
+
+  /**
+   * Opens one local HTML/SVG preview in the built-in browser. The host answers
+   * the capability URL of its loopback preview listener.
+   */
+  openFilePreview(request: OpenPreviewRequest): Promise<OpenPreviewResponse> {
+    return this.send<OpenPreviewResponse>("POST", "/api/previews", request);
   }
 
   /** Bounded recursive search of one workspace's regular files. */

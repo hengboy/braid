@@ -41,6 +41,8 @@ import type {
   HealthResponse,
   InitProjectRequest,
   MergePullRequestResponse,
+  OpenPreviewRequest,
+  OpenPreviewResponse,
   PaginatedDiffResponse,
   PairRequest,
   PairResponse,
@@ -257,6 +259,10 @@ export type AppHttp = {
   getWorkspaceFile?: (workspaceId: string, path: string) => Promise<Blob>;
   /** Reads one registered project file as raw bytes, confined to its root. */
   getProjectFile?: (projectId: string, path: string) => Promise<Blob>;
+  /** Opens one local HTML/SVG preview in the built-in browser. */
+  openFilePreview?: (
+    request: OpenPreviewRequest,
+  ) => Promise<OpenPreviewResponse>;
   pair: (request: PairRequest) => Promise<PairResponse>;
   listWorkspaces?: (projectId: string) => Promise<Workspace[]>;
   /** Whether a project's root is a Git repository the host can isolate. */
@@ -413,6 +419,19 @@ const DEFAULT_SIDEBAR_PERCENT = 19;
 const MIN_SIDEBAR_WIDTH = 240;
 const MAX_SIDEBAR_WIDTH = 480;
 const DEFAULT_WORKSPACE_PERCENT = 76;
+
+const WEB_PREVIEW_EXTENSIONS = new Set(["html", "htm", "xhtml", "svg"]);
+
+/** Whether a Cmd/Ctrl-click should preview this file in the built-in browser. */
+function isWebPreviewPath(path: string): boolean {
+  const base = path.split(/[\\/]/).pop() ?? path;
+  const dot = base.lastIndexOf(".");
+  return (
+    dot > 0 &&
+    dot < base.length - 1 &&
+    WEB_PREVIEW_EXTENSIONS.has(base.slice(dot + 1).toLowerCase())
+  );
+}
 
 function clampSidebarWidth(width: number): number {
   return Math.min(
@@ -1577,6 +1596,10 @@ function AppContent({
       if (!canOpenBrowser || !isHttpUrl(url)) {
         return false;
       }
+      // A tool page replaces the workspace pane, so leave it before focusing
+      // the workbench browser tab; otherwise the tab would open behind it.
+      setToolPage(null);
+      setToolNavTarget(null);
       const id = ++browserOpenRequestIdRef.current;
       setBrowserOpenRequest({ id, url });
       openBrowser();
@@ -1645,14 +1668,32 @@ function AppContent({
     [backgroundTasks, openBackgroundTask, selectedThread],
   );
 
-  // A Cmd/Ctrl click on a timeline path asks the desktop shell to hand the file
-  // to the OS default handler, which is how an `.html` file reaches its
-  // browser; every other click keeps the right-pane file tab, and a browser,
-  // remote host, unresolved path or native failure falls back to that tab.
+  // A Cmd/Ctrl click on a timeline path previews HTML/SVG through the host's
+  // loopback preview listener inside the built-in browser; any other path asks
+  // the desktop shell to hand the file to the OS default handler. Every other
+  // click keeps the right-pane file tab, and a missing preview source, browser
+  // scope, unresolved path or failure falls back to that tab.
   const openFile = useCallback<OpenFileHandler>(
     (path, line, options) => {
       if (!options?.external) {
         openFileInTab(path, line);
+        return;
+      }
+      if (isWebPreviewPath(path)) {
+        const preview = drawerFiles?.preview;
+        if (!preview || !canOpenBrowser) {
+          openFileInTab(path, line);
+          return;
+        }
+        void preview(path)
+          .then((response) => {
+            if (!openSessionLink(response.url)) {
+              throw new Error(
+                t("Could not open preview in the built-in browser."),
+              );
+            }
+          })
+          .catch(() => openFileInTab(path, line));
         return;
       }
       const target = externalFilePath(drawerFiles?.root ?? "", path);
@@ -1664,7 +1705,15 @@ function AppContent({
         .then((platform) => platform.openInExternalEditor(target))
         .catch(() => openFileInTab(path, line));
     },
-    [drawerFiles?.root, localDesktopHost, openFileInTab],
+    [
+      canOpenBrowser,
+      drawerFiles?.preview,
+      drawerFiles?.root,
+      localDesktopHost,
+      openFileInTab,
+      openSessionLink,
+      t,
+    ],
   );
 
   const checkpointsQuery = useQuery({
@@ -3262,6 +3311,7 @@ function AppContent({
         canOpenFiles={canOpenFiles}
         canOpenDiff={canOpenDiff}
         onOpenFile={openFile}
+        onOpenBrowserUrl={openSessionLink}
         onOpenBlob={openBlob}
         expanded={drawerExpanded}
         onToggleExpand={toggleDrawerWidth}
@@ -3734,6 +3784,8 @@ function AppContent({
   );
 
   return (
-    <SessionLinkProvider value={openSessionLink}>{appRoot}</SessionLinkProvider>
+    <SessionLinkProvider value={canOpenBrowser ? openSessionLink : null}>
+      {appRoot}
+    </SessionLinkProvider>
   );
 }

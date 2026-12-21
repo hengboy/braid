@@ -3,6 +3,7 @@ import type {
   FileSearchResponse,
   FsListEntry,
   FsListResponse,
+  OpenPreviewResponse,
 } from "@braid/protocol-ts";
 import {
   ChevronRight,
@@ -25,6 +26,8 @@ export type FilesSource = {
   read: (path: string) => Promise<Blob>;
   /** Bounded recursive backend search; absent or rejecting sources fall back. */
   search?: (query: string) => Promise<FileSearchResponse>;
+  /** Opens one active file in the built-in browser when the host supports it. */
+  preview?: (path: string) => Promise<OpenPreviewResponse>;
 };
 
 export type FilesPanelProps = {

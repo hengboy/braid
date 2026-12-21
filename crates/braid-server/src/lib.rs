@@ -20,6 +20,7 @@ mod api_fs;
 mod api_git;
 mod api_health;
 mod api_hosts;
+mod api_preview;
 mod api_projects;
 mod api_review_notes;
 mod api_threads;

@@ -3,6 +3,8 @@ import type {
   AttachmentInfo,
   FileSearchResponse,
   FsListResponse,
+  OpenPreviewRequest,
+  OpenPreviewResponse,
   Project,
   Thread,
   ToolCallProgress,
@@ -392,6 +394,9 @@ type DrawerClient = {
       projectId: string,
       query: string,
     ) => Promise<FileSearchResponse>;
+    openFilePreview?: (
+      request: OpenPreviewRequest,
+    ) => Promise<OpenPreviewResponse>;
   };
 };
 
@@ -571,6 +576,7 @@ export function useReviewDrawer(input: {
   const workspaceFileRead = client.http.getWorkspaceFile;
   const workspaceSearch = client.http.searchWorkspaceFiles;
   const projectSearch = client.http.searchProjectFiles;
+  const openFilePreview = client.http.openFilePreview;
 
   const drawerFiles = useMemo<FilesSource | undefined>(() => {
     if (!hasRealProject || !drawerFilesRoot || !listFs) {
@@ -597,6 +603,24 @@ export function useReviewDrawer(input: {
           : projectSearch && drawerProjectId
             ? (query: string) => projectSearch(drawerProjectId, query)
             : undefined,
+      preview: openFilePreview
+        ? (path: string) => {
+            const target = relativePath(path);
+            return openFilePreview(
+              drawerWorkspaceId
+                ? {
+                    workspace_id: drawerWorkspaceId,
+                    project_id: null,
+                    path: target,
+                  }
+                : {
+                    workspace_id: null,
+                    project_id: drawerProjectId,
+                    path: target,
+                  },
+            );
+          }
+        : undefined,
     };
   }, [
     drawerFilesRoot,
@@ -604,6 +628,7 @@ export function useReviewDrawer(input: {
     drawerWorkspaceId,
     hasRealProject,
     listFs,
+    openFilePreview,
     projectFileRead,
     projectSearch,
     workspaceFileRead,

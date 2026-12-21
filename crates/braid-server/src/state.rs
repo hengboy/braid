@@ -17,6 +17,7 @@ use braid_git::GitDiffService;
 use braid_protocol::browser::BrowserCapabilities;
 use braid_pty::{PtyManager, PtyManagerConfig};
 
+use crate::api_preview::PreviewService;
 use crate::config::{DEFAULT_MAX_ATTACHMENT_BYTES, DEFAULT_MAX_PTY_SESSIONS, ServerConfig};
 use crate::mcp::BrowserGateway;
 
@@ -159,6 +160,8 @@ pub struct ServerState {
     browser_gateway: OnceLock<Arc<BrowserGateway>>,
     /// Browser capabilities reported by the shared gateway's runtime service.
     browser_capabilities: OnceLock<BrowserCapabilities>,
+    /// Lazily started token-scoped loopback preview listener.
+    pub(crate) preview: tokio::sync::OnceCell<Arc<PreviewService>>,
 }
 
 impl ServerState {
@@ -233,7 +236,23 @@ impl ServerState {
             pty_attach_throttle: crate::ws_pty::AttachThrottle::default(),
             browser_gateway: OnceLock::new(),
             browser_capabilities: OnceLock::new(),
+            preview: tokio::sync::OnceCell::new(),
         })
+    }
+
+    /// Return the lazily started loopback preview listener, binding it on first use.
+    pub(crate) async fn preview_service(&self) -> std::io::Result<Arc<PreviewService>> {
+        self.preview
+            .get_or_try_init(|| async { PreviewService::start(&self.data_dir).await })
+            .await
+            .cloned()
+    }
+
+    /// Stop the loopback preview listener when it was started.
+    pub(crate) async fn shutdown_preview(&self) {
+        if let Some(service) = self.preview.get() {
+            service.shutdown().await;
+        }
     }
 
     /// Return the shared browser gateway, or `None` before the router built it.

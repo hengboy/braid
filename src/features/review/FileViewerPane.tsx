@@ -17,6 +17,8 @@ export type FileViewerPaneProps = {
   mimeTypeHint?: string | null;
   /** Rejects active extensions (html/svg/xml/js) from text/image rendering. */
   blockActiveExtensions?: boolean;
+  /** Opens the active file in the built-in browser when the host supports it. */
+  onPreviewWeb?: () => Promise<void>;
 };
 
 type ViewerState =
@@ -49,6 +51,9 @@ const TEXT_MIME_TYPES = new Set([
 
 const OPAQUE_MESSAGE = "Preview not available for this file type.";
 const ACTIVE_MESSAGE = "Active content is not previewed.";
+const PREVIEW_WEB_BUTTON = "Preview in Browser";
+const PREVIEW_WEB_OPENING = "Opening preview…";
+const PREVIEW_WEB_ERROR = "Could not open preview in the built-in browser.";
 const NOT_UTF8_MESSAGE = "This file is not UTF-8 text — preview not available.";
 const NOT_FOUND_MESSAGE = "File not found.";
 const TOO_LARGE_MESSAGE = "File is too large to preview (limit 2 MiB).";
@@ -86,15 +91,33 @@ export function FileViewerPane({
   readBlob,
   mimeTypeHint = null,
   blockActiveExtensions = true,
+  onPreviewWeb,
 }: FileViewerPaneProps) {
   const t = useT();
   const [state, setState] = useState<ViewerState>({ status: "loading" });
   const [lightboxOpen, setLightboxOpen] = useState(false);
   const [reloadNonce, setReloadNonce] = useState(0);
+  const [previewBusy, setPreviewBusy] = useState(false);
+  const [previewError, setPreviewError] = useState<string | null>(null);
   const requestId = useRef(0);
   const urls = useRef<Set<string>>(new Set());
   const readBlobRef = useRef(readBlob);
   readBlobRef.current = readBlob;
+
+  const openInBrowser = async () => {
+    if (!onPreviewWeb || previewBusy) {
+      return;
+    }
+    setPreviewBusy(true);
+    setPreviewError(null);
+    try {
+      await onPreviewWeb();
+    } catch {
+      setPreviewError(PREVIEW_WEB_ERROR);
+    } finally {
+      setPreviewBusy(false);
+    }
+  };
 
   const revokeUrls = useCallback(() => {
     for (const url of urls.current) {
@@ -116,6 +139,8 @@ export function FileViewerPane({
     requestId.current = current;
     revokeUrls();
     setLightboxOpen(false);
+    setPreviewBusy(false);
+    setPreviewError(null);
     setState({ status: "loading" });
 
     void (async () => {
@@ -267,9 +292,25 @@ export function FileViewerPane({
 
         {state.status === "opaque" ? (
           <div className="flex flex-col items-start gap-2">
-            <p className="break-words text-xs text-muted-foreground">
-              {t(state.reason)}
-            </p>
+            {state.reason === ACTIVE_MESSAGE && onPreviewWeb ? (
+              <Button
+                size="sm"
+                variant="outline"
+                disabled={previewBusy}
+                onClick={() => void openInBrowser()}
+              >
+                {previewBusy ? t(PREVIEW_WEB_OPENING) : t(PREVIEW_WEB_BUTTON)}
+              </Button>
+            ) : (
+              <p className="break-words text-xs text-muted-foreground">
+                {t(state.reason)}
+              </p>
+            )}
+            {previewError ? (
+              <p role="alert" className="break-words text-xs text-danger">
+                {t(previewError)}
+              </p>
+            ) : null}
             <a
               href={state.url}
               download={name}

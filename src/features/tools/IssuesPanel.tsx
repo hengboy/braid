@@ -2,6 +2,7 @@ import type { IssueSummary, Project, ProjectIssues } from "@braid/protocol-ts";
 import { useQueries, useQueryClient } from "@tanstack/react-query";
 import { ArrowLeft, Check, ExternalLink, RefreshCw } from "lucide-react";
 import { useEffect, useMemo, useState } from "react";
+import { useSessionLinkOpener } from "@/components/agentic/session-link-context";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
 import { describeError } from "@/lib/errors";
@@ -152,6 +153,7 @@ export function IssuesPanel({
   onOpenThread,
 }: IssuesPanelProps) {
   const t = useT();
+  const opener = useSessionLinkOpener();
   const queryClient = useQueryClient();
   const localWorkflow = useToolWorkflowState(hostId);
   const workflow = workflowProp ?? localWorkflow;
@@ -536,8 +538,23 @@ export function IssuesPanel({
             {url && isHttpUrl(url) ? (
               <a
                 href={url}
-                target="_blank"
+                target={opener ? undefined : "_blank"}
                 rel="noopener noreferrer"
+                onClick={(event) => {
+                  if (opener && isHttpUrl(url) && opener(url)) {
+                    event.preventDefault();
+                  }
+                }}
+                onAuxClick={(event) => {
+                  if (
+                    event.button === 1 &&
+                    opener &&
+                    isHttpUrl(url) &&
+                    opener(url)
+                  ) {
+                    event.preventDefault();
+                  }
+                }}
                 className="inline-flex min-w-0 items-center gap-1 text-sm font-medium hover:underline"
               >
                 <span className="shrink-0 tabular-nums text-muted-foreground">
@@ -705,8 +722,25 @@ export function IssuesPanel({
           {row && rowUrl(row) && isHttpUrl(rowUrl(row)) ? (
             <a
               href={rowUrl(row)}
-              target="_blank"
+              target={opener ? undefined : "_blank"}
               rel="noopener noreferrer"
+              onClick={(event) => {
+                const target = rowUrl(row);
+                if (opener && isHttpUrl(target) && opener(target)) {
+                  event.preventDefault();
+                }
+              }}
+              onAuxClick={(event) => {
+                const target = rowUrl(row);
+                if (
+                  event.button === 1 &&
+                  opener &&
+                  isHttpUrl(target) &&
+                  opener(target)
+                ) {
+                  event.preventDefault();
+                }
+              }}
               className="inline-flex min-w-0 items-center gap-1 text-sm font-medium hover:underline"
             >
               <span className="min-w-0 truncate">{rowTitle(row)}</span>

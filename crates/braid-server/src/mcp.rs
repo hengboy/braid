@@ -8,6 +8,7 @@
 use std::collections::HashMap;
 use std::future::Future;
 use std::net::SocketAddr;
+use std::path::PathBuf;
 use std::pin::Pin;
 use std::sync::{Arc, Mutex, RwLock};
 
@@ -212,11 +213,22 @@ impl BrowserGateway {
             },
             ..BrowserServiceConfig::default()
         };
+        let loopback_cdp = std::env::var("BRAID_BROWSER_LOOPBACK_CDP")
+            .map(|value| value == "1")
+            .unwrap_or(false);
+        let chrome_path = std::env::var("BRAID_BROWSER_CHROME_PATH")
+            .ok()
+            .map(|value| value.trim().to_owned())
+            .filter(|value| !value.is_empty())
+            .map(PathBuf::from);
         let discovery = BrowserDiscovery::new(BrowserDiscoveryConfig {
-            custom_path: None,
+            custom_path: chrome_path,
             cft_root: data_dir.join("tools").join("cft"),
         });
-        let engine = ChromiumEngine::new(ChromiumEngineConfig::default());
+        let engine = ChromiumEngine::new(ChromiumEngineConfig {
+            loopback_cdp,
+            ..ChromiumEngineConfig::default()
+        });
         let bus = (*state.runtime.bus()).clone();
         let service = BrowserService::new(
             state.storage.clone(),
