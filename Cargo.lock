@@ -606,7 +606,7 @@ dependencies = [
 
 [[package]]
 name = "braid-adapters"
-version = "0.1.0"
+version = "0.3.0"
 dependencies = [
  "agent-client-protocol",
  "async-trait",
@@ -633,7 +633,7 @@ dependencies = [
 
 [[package]]
 name = "braid-browser"
-version = "0.1.0"
+version = "0.3.0"
 dependencies = [
  "async-trait",
  "braid-core",
@@ -655,7 +655,7 @@ dependencies = [
 
 [[package]]
 name = "braid-cli"
-version = "0.1.0"
+version = "0.3.0"
 dependencies = [
  "anyhow",
  "async-trait",
@@ -685,7 +685,7 @@ dependencies = [
 
 [[package]]
 name = "braid-core"
-version = "0.1.0"
+version = "0.3.0"
 dependencies = [
  "anyhow",
  "async-trait",
@@ -713,7 +713,7 @@ dependencies = [
 
 [[package]]
 name = "braid-desktop"
-version = "0.1.0"
+version = "0.3.0"
 dependencies = [
  "anyhow",
  "apple-native-keyring-store",
@@ -748,7 +748,7 @@ dependencies = [
 
 [[package]]
 name = "braid-git"
-version = "0.1.0"
+version = "0.3.0"
 dependencies = [
  "async-trait",
  "braid-core",
@@ -764,7 +764,7 @@ dependencies = [
 
 [[package]]
 name = "braid-protocol"
-version = "0.1.0"
+version = "0.3.0"
 dependencies = [
  "serde",
  "serde_json",
@@ -773,7 +773,7 @@ dependencies = [
 
 [[package]]
 name = "braid-pty"
-version = "0.1.0"
+version = "0.3.0"
 dependencies = [
  "async-trait",
  "braid-core",
@@ -789,7 +789,7 @@ dependencies = [
 
 [[package]]
 name = "braid-server"
-version = "0.1.0"
+version = "0.3.0"
 dependencies = [
  "async-trait",
  "axum",
