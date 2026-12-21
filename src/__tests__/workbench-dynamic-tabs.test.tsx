@@ -203,6 +203,35 @@ describe("dynamic workbench tab state machine", () => {
     }
   });
 
+  it("reuses an existing browser tab without resetting its page title", () => {
+    const id = "browser:thread:local:thread-1";
+    let state = upsertTab(EMPTY_TAB_STATE, {
+      id,
+      kind: "browser",
+      projectId: "proj-1",
+      threadId: "thread-1",
+      title: "Browser · braid",
+    });
+    expect(state.tabs).toHaveLength(1);
+    expect(state.tabs[0]?.title).toBe("Browser · braid");
+
+    state = {
+      ...state,
+      tabs: state.tabs.map((tab) =>
+        tab.kind === "browser" ? { ...tab, title: "Linked Docs" } : tab,
+      ),
+    };
+    state = upsertTab(state, {
+      id,
+      kind: "browser",
+      projectId: "proj-1",
+      threadId: "thread-1",
+      title: "Browser · braid",
+    });
+    expect(state.tabs).toHaveLength(1);
+    expect(state.tabs[0]?.title).toBe("Linked Docs");
+  });
+
   it("merges file line and tool/attachment metadata when reusing existing tabs", () => {
     let state: ScopedTabState = EMPTY_TAB_STATE;
     state = upsertTab(state, {

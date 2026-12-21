@@ -25,6 +25,7 @@ import type { Components } from "react-markdown";
 import Markdown from "react-markdown";
 import remarkGfm from "remark-gfm";
 import { useT } from "../../lib/i18n";
+import { isHttpUrl } from "../../lib/url";
 import { cn } from "../../lib/utils";
 import { CommitFileListCard } from "./changed-files-summary";
 import { CodeBlock } from "./code-block";
@@ -45,6 +46,7 @@ import {
 import { ImageLightbox } from "./image-lightbox";
 import type { OpenFileHandler } from "./open-file";
 import { type DetailsSegment, splitDetailsSegments } from "./rehype-details";
+import { useSessionLinkOpener } from "./session-link-context";
 
 /** Schemes Braid navigation supports, plus relative and anchor targets. */
 const SAFE_PROTOCOL = /^(?:https?:|mailto:|braid-ctx:)/i;
@@ -567,6 +569,7 @@ function MarkdownLink({
   handlers: PillHandlers;
   children: ReactNode;
 }) {
+  const opener = useSessionLinkOpener();
   const pill = href ? parsePillHref(href) : null;
   if (pill) {
     return <FilePill target={pill} handlers={handlers} />;
@@ -588,7 +591,25 @@ function MarkdownLink({
     );
   }
   return (
-    <a href={target} rel="noopener noreferrer">
+    <a
+      href={target}
+      rel="noopener noreferrer"
+      onClick={(event) => {
+        if (opener && isHttpUrl(target) && opener(target)) {
+          event.preventDefault();
+        }
+      }}
+      onAuxClick={(event) => {
+        if (
+          event.button === 1 &&
+          opener &&
+          isHttpUrl(target) &&
+          opener(target)
+        ) {
+          event.preventDefault();
+        }
+      }}
+    >
       {children}
     </a>
   );

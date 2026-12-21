@@ -58,7 +58,7 @@ Read this file first: it is the map. Layer ownership, boundaries, commands, conv
 
 ## Workbench
 
-`src/` is the React workbench over `packages/client-runtime`; `src/features/review`, `src/features/hosts` and `src/features/command-palette` are consumed through their `index.ts` barrels. Composer, timeline, subagent pane, review panel, sidebar, command palette, hosts and settings contracts are asserted under `src/__tests__/` and recorded in `docs/workbench-contracts.md`.
+`src/` is the React workbench over `packages/client-runtime`; `src/features/review`, `src/features/hosts` and `src/features/command-palette` are consumed through their `index.ts` barrels. Composer, timeline, subagent pane, review panel, sidebar, command palette, hosts and settings contracts are asserted under `src/__tests__/` and recorded in `docs/workbench-contracts.md`. Session `http(s)` links open in the single right-hand browser tab through a reusable human browser session (never a subagent/agent session), with page-title sync and an in-panel retry/system-browser failure card.
 
 ## Commands
 

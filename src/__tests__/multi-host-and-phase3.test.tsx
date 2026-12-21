@@ -1052,6 +1052,7 @@ describe("remote filesystem browsing and capability degradation", () => {
       pickExternalPath: vi.fn(async () => null),
       saveTextFile: vi.fn(async () => null),
       openInExternalEditor: vi.fn(async () => undefined),
+      openExternalUrl: vi.fn(async () => undefined),
       revealInFileManager: vi.fn(async () => undefined),
       windowControl: vi.fn(async () => undefined),
       updateTrayBadge: vi.fn(async () => undefined),

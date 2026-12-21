@@ -219,6 +219,15 @@ pub fn reveal_in_file_manager(path: String) -> Result<(), String> {
     launch_reveal(&path)
 }
 
+/// Hand one validated `http`/`https` URL to the operating system's default browser.
+///
+/// Any other scheme, a missing host, or a value carrying whitespace or control characters is
+/// refused before a browser process is spawned.
+#[tauri::command]
+pub fn open_external_url(url: String) -> Result<(), String> {
+    launch_external_url(&url)
+}
+
 /// Outer rectangle of the main workbench window in logical screen coordinates.
 #[derive(Clone, Copy, Debug, PartialEq, Serialize)]
 pub struct MainWindowBounds {
@@ -603,6 +612,115 @@ pub fn launch_reveal(path: &str) -> Result<(), String> {
     Ok(())
 }
 
+/// Validate an external URL before it reaches a browser launch.
+///
+/// Only an absolute `http` or `https` URL with a non-empty host is accepted. Empty values and any
+/// value carrying whitespace or control characters are refused, and the authority is parsed by
+/// hand so the shell needs no additional URL dependency.
+pub fn validate_external_url(raw: &str) -> Result<String, String> {
+    if raw.is_empty() {
+        return Err("url must not be empty".to_owned());
+    }
+    if raw
+        .chars()
+        .any(|character| character.is_whitespace() || character.is_control())
+    {
+        return Err("url must not contain whitespace or control characters".to_owned());
+    }
+    let Some((scheme, remainder)) = raw.split_once("://") else {
+        return Err("url must be an absolute http or https URL".to_owned());
+    };
+    if !scheme.eq_ignore_ascii_case("http") && !scheme.eq_ignore_ascii_case("https") {
+        return Err(format!("unsupported URL scheme `{scheme}`"));
+    }
+    let authority_end = remainder.find(['/', '?', '#']).unwrap_or(remainder.len());
+    let authority = &remainder[..authority_end];
+    if authority.is_empty() {
+        return Err("url must include a host".to_owned());
+    }
+    let host_port = authority
+        .rsplit_once('@')
+        .map(|(_, host)| host)
+        .unwrap_or(authority);
+    if let Some(rest) = host_port.strip_prefix('[') {
+        let Some((inside, after)) = rest.split_once(']') else {
+            return Err("url host is malformed".to_owned());
+        };
+        if inside.is_empty()
+            || !inside
+                .chars()
+                .all(|character| character.is_ascii_hexdigit() || matches!(character, ':' | '.'))
+        {
+            return Err("url host is malformed".to_owned());
+        }
+        if !after.is_empty() {
+            let Some(port) = after.strip_prefix(':') else {
+                return Err("url host is malformed".to_owned());
+            };
+            if !is_valid_port(port) {
+                return Err("url host is malformed".to_owned());
+            }
+        }
+    } else {
+        let (host, port) = match host_port.split_once(':') {
+            Some((host, port)) => (host, Some(port)),
+            None => (host_port, None),
+        };
+        if host.is_empty() || host.contains(':') || host.contains('\\') {
+            return Err("url must include a host".to_owned());
+        }
+        if let Some(port) = port
+            && !is_valid_port(port)
+        {
+            return Err("url host is malformed".to_owned());
+        }
+    }
+    Ok(raw.to_owned())
+}
+
+/// Whether `port` is a non-empty run of decimal digits in the `u16` range.
+fn is_valid_port(port: &str) -> bool {
+    !port.is_empty()
+        && port.bytes().all(|byte| byte.is_ascii_digit())
+        && port.parse::<u16>().is_ok()
+}
+
+/// Build the shell-free command that opens `url` in the platform default browser.
+///
+/// The URL is validated to be an absolute `http`/`https` URL with a host and is passed as its own
+/// argument: macOS uses `open -- <url>`, Windows uses `explorer.exe <url>` and Linux uses
+/// `xdg-open <url>`, so the handler never runs through a shell and never receives an option.
+pub fn external_url_launch_spec(url: &str) -> Result<(String, Vec<String>), String> {
+    let target = validate_external_url(url)?;
+
+    #[cfg(target_os = "macos")]
+    let (program, args) = ("open".to_owned(), vec!["--".to_owned(), target]);
+
+    #[cfg(target_os = "windows")]
+    let (program, args) = ("explorer.exe".to_owned(), vec![target]);
+
+    #[cfg(all(unix, not(target_os = "macos")))]
+    let (program, args) = ("xdg-open".to_owned(), vec![target]);
+
+    Ok((program, args))
+}
+
+/// Build the browser command for `url` and spawn it without waiting for the browser to exit.
+///
+/// The spawned child is reaped on a detached thread so a long-lived shell never accumulates
+/// zombies while the browser keeps running.
+pub fn launch_external_url(url: &str) -> Result<(), String> {
+    let (program, args) = external_url_launch_spec(url)?;
+    let mut child = Command::new(&program)
+        .args(&args)
+        .spawn()
+        .map_err(|error| format!("failed to open the URL: {error}"))?;
+    std::thread::spawn(move || {
+        let _ = child.wait();
+    });
+    Ok(())
+}
+
 /// Validate and launch an external editor with the same guards the Tauri command applies.
 pub fn open_in_editor(path: &str, editor: Option<&str>) -> Result<(), String> {
     launch_editor(path, editor)
@@ -656,5 +774,63 @@ mod tests {
         let detail2 = detail2.expect("detail retained");
         assert!(detail2.ends_with("...[truncated]"));
         assert!(detail2.len() <= MAX_WEBVIEW_LOG_DETAIL_BYTES + "...[truncated]".len());
+    }
+
+    #[test]
+    fn external_url_launch_spec_accepts_http_and_https_urls() {
+        for url in [
+            "http://example.com",
+            "https://example.com/path?q=1#frag",
+            "https://example.com:8443/docs",
+            "https://[::1]:8443/docs",
+            "HTTPS://Example.COM",
+            "https://user@example.com/a",
+        ] {
+            let (program, args) = external_url_launch_spec(url).expect("valid URL");
+            assert!(!program.is_empty());
+            assert_eq!(args.last().map(String::as_str), Some(url));
+        }
+
+        #[cfg(target_os = "macos")]
+        {
+            let (program, args) =
+                external_url_launch_spec("https://example.com").expect("valid URL");
+            assert_eq!(program, "open");
+            assert_eq!(
+                args,
+                vec!["--".to_owned(), "https://example.com".to_owned()]
+            );
+        }
+    }
+
+    #[test]
+    fn external_url_launch_spec_rejects_unsupported_and_unsafe_urls() {
+        for url in [
+            "",
+            "   ",
+            "example.com",
+            "ftp://example.com",
+            "file:///etc/passwd",
+            "javascript:alert(1)",
+            "braid-ctx://workspace/one",
+            "https://",
+            "http:///path",
+            "http://:80",
+            "https://example.com:",
+            "https://example.com:notaport",
+            "https://host:70000",
+            "https://example.com/a b",
+            " https://example.com",
+            "https://example.com ",
+            "https://example.com/\n",
+            "https://example.com/\u{0}",
+            "https://example.com/\u{7}",
+        ] {
+            assert!(
+                external_url_launch_spec(url).is_err(),
+                "unsafe or unsupported URL {url:?} must be rejected"
+            );
+        }
+        assert!(open_external_url("ftp://example.com".to_owned()).is_err());
     }
 }

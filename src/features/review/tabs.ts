@@ -250,6 +250,11 @@ function mergeTab(
       attachment: incoming.attachment ?? existing.attachment,
     };
   }
+  if (existing.kind === "browser" && incoming.kind === "browser") {
+    // The browser tab keeps the page title reported by the active session;
+    // re-opening the tab only refreshes its scope fields.
+    return { ...existing, ...incoming, title: existing.title };
+  }
   return { ...existing, ...incoming } as WorkbenchTab;
 }
 

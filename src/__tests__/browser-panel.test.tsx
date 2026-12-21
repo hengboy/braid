@@ -29,11 +29,27 @@ import {
   within,
 } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
+import { useState } from "react";
 import { afterEach, describe, expect, it, vi } from "vitest";
+
+const platformMock = vi.hoisted(() => ({
+  openExternalUrl: vi.fn(async (_url: string) => {}),
+}));
+
+vi.mock("@/platform", () => ({
+  platformMode: "web",
+  getPlatform: async () => ({
+    mode: "web",
+    openExternalUrl: platformMock.openExternalUrl,
+  }),
+}));
+
 import {
   BrowserApprovalCard,
+  type BrowserOpenUrlRequest,
   BrowserPanel,
   normalizeBrowserAddress,
+  pickHumanBrowserSession,
   splitBrowserUrl,
 } from "../features/browser";
 import { SubagentPanel } from "../features/thread/SubagentPanel";
@@ -292,6 +308,7 @@ type HostFixture = {
   runtime: BrowserRuntimeStatusResponse;
   spaces: BrowserSpace[];
   sessions: BrowserSession[];
+  leases?: Record<string, ControlLease | null>;
   approvals: BrowserApproval[];
   downloads: BrowserDownload[];
   audit: BrowserAction[];
@@ -418,6 +435,16 @@ function installFetch(host: HostFixture): {
       );
       return jsonResponse({ session: updated, snapshot: null });
     }
+    const leaseReadMatch = /^\/api\/browser\/sessions\/([^/]+)\/lease$/.exec(
+      path,
+    );
+    if (method === "GET" && leaseReadMatch) {
+      const sessionId = decodeURIComponent(leaseReadMatch[1] ?? "");
+      return jsonResponse({
+        session_id: sessionId,
+        lease: host.leases?.[sessionId] ?? null,
+      });
+    }
     const leaseActionMatch =
       /^\/api\/browser\/sessions\/([^/]+)\/(takeover|release-control)$/.exec(
         path,
@@ -425,12 +452,14 @@ function installFetch(host: HostFixture): {
     if (method === "POST" && leaseActionMatch) {
       const sessionId = decodeURIComponent(leaseActionMatch[1] ?? "");
       const action = leaseActionMatch[2];
+      const lease =
+        action === "takeover"
+          ? (host.takeoverLease ?? null)
+          : (host.releaseLease ?? null);
+      host.leases = { ...(host.leases ?? {}), [sessionId]: lease };
       return jsonResponse({
         session_id: sessionId,
-        lease:
-          action === "takeover"
-            ? (host.takeoverLease ?? null)
-            : (host.releaseLease ?? null),
+        lease,
       });
     }
     if (method === "GET" && path === "/api/browser/approvals") {
@@ -604,6 +633,10 @@ function renderPanel(
       inner: (url: string, init?: RequestInit) => Promise<Response>,
     ) => (url: string, init?: RequestInit) => Promise<Response>;
     focusSessionId?: string | null;
+    openUrlRequest?: BrowserOpenUrlRequest | null;
+    onOpenUrlHandled?: (requestId: number) => void;
+    onTitleChange?: (title: string) => void;
+    onActiveSessionChange?: (sessionId: string | null) => void;
   } = {},
 ) {
   const store = options.store ?? createBraidStore();
@@ -628,9 +661,72 @@ function renderPanel(
       threadId="thread-1"
       focusSessionId={options.focusSessionId}
       resolveMainWindowBounds={options.resolveMainWindowBounds}
+      openUrlRequest={options.openUrlRequest}
+      onOpenUrlHandled={options.onOpenUrlHandled}
+      onTitleChange={options.onTitleChange}
+      onActiveSessionChange={options.onActiveSessionChange}
     />,
   );
   return { ...view, store, client, sockets, calls, host };
+}
+
+/**
+ * App-like harness: wires `onActiveSessionChange` back into `focusSessionId`
+ * the same way `App` does, so focus propagation is exercised in tests.
+ */
+function renderPanelWithFocus(
+  host: HostFixture,
+  options: {
+    store?: BraidStoreApi;
+    wrapFetch?: (
+      inner: (url: string, init?: RequestInit) => Promise<Response>,
+    ) => (url: string, init?: RequestInit) => Promise<Response>;
+    initialFocusSessionId?: string | null;
+    openUrlRequest?: BrowserOpenUrlRequest | null;
+    onOpenUrlHandled?: (requestId: number) => void;
+    onTitleChange?: (title: string) => void;
+    onActiveSessionChange?: (sessionId: string | null) => void;
+  } = {},
+) {
+  const store = options.store ?? createBraidStore();
+  const { fetchImpl, calls } = installFetch(host);
+  const sockets: FakeSocket[] = [];
+  const client = new BrowserClient({
+    baseUrl: "http://127.0.0.1:9000",
+    token: "session-token",
+    fetchImpl: options.wrapFetch ? options.wrapFetch(fetchImpl) : fetchImpl,
+    makeSocket: (url, protocols) => {
+      const socket = new FakeSocket(url, protocols);
+      sockets.push(socket);
+      return socket;
+    },
+  });
+  const focusChanges: Array<string | null> = [];
+  function Harness() {
+    const [focus, setFocus] = useState<string | null>(
+      options.initialFocusSessionId ?? null,
+    );
+    return (
+      <BrowserPanel
+        client={{ hostId: HOST_ID, store }}
+        browserClient={client}
+        projectId="project-1"
+        projectName="Braid"
+        threadId="thread-1"
+        focusSessionId={focus}
+        openUrlRequest={options.openUrlRequest}
+        onOpenUrlHandled={options.onOpenUrlHandled}
+        onTitleChange={options.onTitleChange}
+        onActiveSessionChange={(sessionId) => {
+          focusChanges.push(sessionId);
+          setFocus(sessionId);
+          options.onActiveSessionChange?.(sessionId);
+        }}
+      />
+    );
+  }
+  const view = render(<Harness />);
+  return { ...view, store, client, sockets, calls, host, focusChanges };
 }
 
 describe("BrowserToolbar helpers", () => {
@@ -659,6 +755,93 @@ describe("BrowserToolbar helpers", () => {
       secure: false,
       scheme: "http",
     });
+  });
+});
+
+describe("pickHumanBrowserSession", () => {
+  it("excludes closed, crashed and active agent-leased sessions and prefers thread then newest", () => {
+    const closed = sessionFixture({ session_id: "closed", status: "closed" });
+    const crashed = sessionFixture({
+      session_id: "crashed",
+      status: "crashed",
+    });
+    const agentLeased = sessionFixture({
+      session_id: "agent-leased",
+      updated_at: 50,
+    });
+    const otherThreadNewest = sessionFixture({
+      session_id: "other-thread",
+      thread_id: "thread-2",
+      updated_at: 40,
+    });
+    const threadOlder = sessionFixture({
+      session_id: "thread-1-old",
+      thread_id: "thread-1",
+      updated_at: 10,
+    });
+    const threadNewer = sessionFixture({
+      session_id: "thread-1-new",
+      thread_id: "thread-1",
+      updated_at: 30,
+    });
+    const humanLease = leaseFixture({
+      session_id: "thread-1-old",
+      owner_kind: "human",
+      status: "active",
+    });
+    const agentLease = leaseFixture({
+      session_id: "agent-leased",
+      owner_kind: "agent",
+      status: "active",
+    });
+    const candidates = [
+      { session: closed, lease: null },
+      { session: crashed, lease: null },
+      { session: agentLeased, lease: agentLease },
+      { session: otherThreadNewest, lease: null },
+      { session: threadOlder, lease: humanLease },
+      { session: threadNewer, lease: null },
+    ];
+    expect(pickHumanBrowserSession(candidates, "thread-1")?.session_id).toBe(
+      "thread-1-new",
+    );
+    expect(pickHumanBrowserSession(candidates, "thread-9")?.session_id).toBe(
+      "other-thread",
+    );
+    expect(pickHumanBrowserSession(candidates, null)?.session_id).toBe(
+      "other-thread",
+    );
+
+    const tieA = sessionFixture({
+      session_id: "tie-b",
+      thread_id: "thread-1",
+      updated_at: 5,
+    });
+    const tieB = sessionFixture({
+      session_id: "tie-a",
+      thread_id: "thread-1",
+      updated_at: 5,
+    });
+    expect(
+      pickHumanBrowserSession(
+        [
+          { session: tieA, lease: null },
+          { session: tieB, lease: null },
+        ],
+        "thread-1",
+      )?.session_id,
+    ).toBe("tie-a");
+
+    expect(
+      pickHumanBrowserSession(
+        [
+          { session: agentLeased, lease: agentLease },
+          { session: closed, lease: null },
+          { session: crashed, lease: null },
+        ],
+        "thread-1",
+      ),
+    ).toBeNull();
   });
 });
 
@@ -1564,6 +1747,660 @@ describe("BrowserPanel", () => {
           call.path === "/api/browser/subagents/run-1/message",
       ),
     ).toBe(false);
+  });
+
+  it("reuses a human session for a pending link instead of a running subagent session", async () => {
+    const onOpenUrlHandled = vi.fn();
+    const onTitleChange = vi.fn();
+    const onActiveSessionChange = vi.fn();
+    const targetUrl = "https://docs.example.org/guide";
+    const host = createHostFixture({
+      sessions: [
+        sessionFixture({
+          session_id: "session-human",
+          thread_id: "thread-1",
+          url: "https://example.com",
+          title: "Human Tab",
+          updated_at: 10,
+        }),
+        sessionFixture({
+          session_id: "session-agent",
+          thread_id: "thread-1",
+          url: "https://agent.example.com",
+          title: "Agent Tab",
+          updated_at: 99,
+        }),
+        sessionFixture({
+          session_id: "session-leased",
+          thread_id: "thread-1",
+          url: "https://leased.example.com",
+          title: "Leased Tab",
+          updated_at: 50,
+        }),
+      ],
+      leases: {
+        "session-human": null,
+        "session-agent": leaseFixture({
+          session_id: "session-agent",
+          owner_kind: "agent",
+          status: "active",
+        }),
+        "session-leased": leaseFixture({
+          session_id: "session-leased",
+          owner_kind: "agent",
+          status: "active",
+        }),
+      },
+      subagents: [
+        subagentRunFixture({
+          run_id: "run-agent",
+          session_id: "session-agent",
+          status: "running",
+          updated_at: 99,
+        }),
+      ],
+    });
+    const view = renderPanel(host, {
+      openUrlRequest: { id: 11, url: targetUrl },
+      onOpenUrlHandled,
+      onTitleChange,
+      onActiveSessionChange,
+    });
+
+    await waitFor(() =>
+      expect(
+        view.calls.some(
+          (call) =>
+            call.method === "POST" &&
+            call.path === "/api/browser/sessions/session-human/navigate" &&
+            JSON.stringify(call.body) === JSON.stringify({ url: targetUrl }),
+        ),
+      ).toBe(true),
+    );
+    await waitFor(() =>
+      expect(
+        view.container.querySelector("[data-browser-panel]"),
+      ).toHaveAttribute("data-browser-session-id", "session-human"),
+    );
+    await waitFor(() =>
+      expect(onTitleChange).toHaveBeenCalledWith("Navigated"),
+    );
+
+    expect(onOpenUrlHandled).toHaveBeenCalledTimes(1);
+    expect(onOpenUrlHandled).toHaveBeenCalledWith(11);
+    expect(onActiveSessionChange).toHaveBeenCalledWith("session-human");
+    expect(
+      view.calls.some(
+        (call) =>
+          call.method === "POST" && call.path === "/api/browser/sessions",
+      ),
+    ).toBe(false);
+    expect(
+      view.calls.some(
+        (call) =>
+          call.method === "POST" &&
+          call.path === "/api/browser/sessions/session-human/takeover",
+      ),
+    ).toBe(true);
+    const otherSessionMutations = view.calls.filter(
+      (call) =>
+        call.method === "POST" &&
+        (call.path.startsWith("/api/browser/sessions/session-agent/") ||
+          call.path.startsWith("/api/browser/sessions/session-leased/")),
+    );
+    expect(otherSessionMutations).toEqual([]);
+  });
+
+  it("creates a new human session when only a running subagent session exists", async () => {
+    const onOpenUrlHandled = vi.fn();
+    const onActiveSessionChange = vi.fn();
+    const targetUrl = "https://docs.example.org/fresh";
+    const host = createHostFixture({
+      sessions: [
+        sessionFixture({
+          session_id: "session-agent",
+          thread_id: "thread-1",
+          url: "https://agent.example.com",
+          title: "Agent Tab",
+        }),
+      ],
+      leases: {
+        "session-agent": leaseFixture({
+          session_id: "session-agent",
+          owner_kind: "agent",
+          status: "active",
+        }),
+      },
+      subagents: [
+        subagentRunFixture({
+          run_id: "run-agent",
+          session_id: "session-agent",
+          status: "running",
+        }),
+      ],
+    });
+    const view = renderPanel(host, {
+      openUrlRequest: { id: 12, url: targetUrl },
+      onOpenUrlHandled,
+      onActiveSessionChange,
+    });
+
+    await waitFor(() =>
+      expect(
+        view.calls.some(
+          (call) =>
+            call.method === "POST" && call.path === "/api/browser/sessions",
+        ),
+      ).toBe(true),
+    );
+    const createCall = view.calls.find(
+      (call) => call.method === "POST" && call.path === "/api/browser/sessions",
+    );
+    expect(createCall?.body).toEqual({
+      space_id: "space-1",
+      thread_id: "thread-1",
+      url: null,
+    });
+    await waitFor(() =>
+      expect(
+        view.calls.some(
+          (call) =>
+            call.method === "POST" &&
+            call.path === "/api/browser/sessions/session-2/navigate" &&
+            JSON.stringify(call.body) === JSON.stringify({ url: targetUrl }),
+        ),
+      ).toBe(true),
+    );
+    await waitFor(() =>
+      expect(
+        view.container.querySelector("[data-browser-panel]"),
+      ).toHaveAttribute("data-browser-session-id", "session-2"),
+    );
+    expect(
+      view.calls.some(
+        (call) =>
+          call.method === "POST" &&
+          call.path === "/api/browser/sessions/session-2/takeover",
+      ),
+    ).toBe(true);
+    expect(
+      view.calls.some(
+        (call) =>
+          call.method === "POST" &&
+          call.path.startsWith("/api/browser/sessions/session-agent/"),
+      ),
+    ).toBe(false);
+    expect(onOpenUrlHandled).toHaveBeenCalledTimes(1);
+    expect(onOpenUrlHandled).toHaveBeenCalledWith(12);
+    expect(onActiveSessionChange).toHaveBeenCalledWith("session-2");
+  });
+
+  it("opens only one human session for a pending link when the space has no sessions yet", async () => {
+    const targetUrl = "https://fresh.example.org/start";
+    const host = createHostFixture({ sessions: [], leases: {} });
+    const view = renderPanel(host, {
+      openUrlRequest: { id: 14, url: targetUrl },
+      onOpenUrlHandled: vi.fn(),
+    });
+
+    await waitFor(() =>
+      expect(
+        view.calls.some(
+          (call) =>
+            call.method === "POST" &&
+            call.path === "/api/browser/sessions/session-1/navigate" &&
+            JSON.stringify(call.body) === JSON.stringify({ url: targetUrl }),
+        ),
+      ).toBe(true),
+    );
+    const createCalls = view.calls.filter(
+      (call) => call.method === "POST" && call.path === "/api/browser/sessions",
+    );
+    expect(createCalls).toHaveLength(1);
+    expect(createCalls[0]?.body).toEqual({
+      space_id: "space-1",
+      thread_id: "thread-1",
+      url: null,
+    });
+  });
+
+  it("shows an in-panel failure card with retry and system-browser open on a rejected navigation", async () => {
+    const user = userEvent.setup();
+    const failedUrl = "https://down.example.org/start";
+    platformMock.openExternalUrl.mockReset();
+    platformMock.openExternalUrl.mockResolvedValue(undefined);
+    let navigateAttempt = 0;
+    const onOpenUrlHandled = vi.fn();
+    const host = createHostFixture();
+    renderPanel(host, {
+      openUrlRequest: { id: 13, url: failedUrl },
+      onOpenUrlHandled,
+      wrapFetch: (inner) => async (url, init) => {
+        if (
+          init?.method === "POST" &&
+          url.endsWith("/api/browser/sessions/session-1/navigate")
+        ) {
+          navigateAttempt += 1;
+          if (navigateAttempt === 1) {
+            return jsonResponse(
+              {
+                code: "navigation_failed",
+                message: "目标页面拒绝访问",
+              },
+              500,
+            );
+          }
+        }
+        return inner(url, init);
+      },
+    });
+
+    expect(await screen.findByText("页面加载失败")).toBeInTheDocument();
+    expect(screen.getByText(failedUrl)).toBeInTheDocument();
+    expect(screen.getByText("目标页面拒绝访问")).toBeInTheDocument();
+    const retryButton = screen.getByRole("button", { name: "重试" });
+    const externalButton = screen.getByRole("button", {
+      name: "用系统浏览器打开",
+    });
+
+    await user.click(externalButton);
+    await waitFor(() =>
+      expect(platformMock.openExternalUrl).toHaveBeenCalledWith(failedUrl),
+    );
+    expect(navigateAttempt).toBe(1);
+
+    await user.click(retryButton);
+    await waitFor(() =>
+      expect(screen.queryByText("页面加载失败")).not.toBeInTheDocument(),
+    );
+    await waitFor(() =>
+      expect(screen.getByRole("textbox", { name: "Address bar" })).toHaveValue(
+        failedUrl,
+      ),
+    );
+    expect(navigateAttempt).toBe(2);
+    expect(onOpenUrlHandled).toHaveBeenCalledTimes(1);
+  });
+
+  it("clears the link failure card when the address bar navigates to a working URL", async () => {
+    const user = userEvent.setup();
+    const failedUrl = "https://down.example.org/start";
+    const recoveryUrl = "recover.example.org/ok";
+    const host = createHostFixture();
+    const view = renderPanel(host, {
+      openUrlRequest: { id: 15, url: failedUrl },
+      onOpenUrlHandled: vi.fn(),
+      wrapFetch: (inner) => async (url, init) => {
+        if (
+          init?.method === "POST" &&
+          url.endsWith("/api/browser/sessions/session-1/navigate") &&
+          JSON.parse(String(init.body)).url === failedUrl
+        ) {
+          return jsonResponse(
+            { code: "navigation_failed", message: "目标页面拒绝访问" },
+            500,
+          );
+        }
+        return inner(url, init);
+      },
+    });
+
+    expect(await screen.findByTestId("browser-link-error")).toBeInTheDocument();
+    const address = screen.getByRole("textbox", { name: "Address bar" });
+    await waitFor(() => expect(address).toHaveValue("https://example.com"));
+    await user.clear(address);
+    await user.type(address, `${recoveryUrl}{Enter}`);
+
+    await waitFor(() =>
+      expect(screen.queryByTestId("browser-link-error")).toBeNull(),
+    );
+    await waitFor(() =>
+      expect(
+        view.calls.some(
+          (call) =>
+            call.method === "POST" &&
+            call.path === "/api/browser/sessions/session-1/navigate" &&
+            JSON.stringify(call.body) ===
+              JSON.stringify({ url: "https://recover.example.org/ok" }),
+        ),
+      ).toBe(true),
+    );
+  });
+
+  it("clears the link failure card when switching to another browser session tab", async () => {
+    const user = userEvent.setup();
+    const failedUrl = "https://down.example.org/start";
+    const host = createHostFixture({
+      sessions: [
+        sessionFixture({
+          session_id: "session-1",
+          title: "Example",
+          url: "https://example.com",
+          updated_at: 10,
+        }),
+        sessionFixture({
+          session_id: "session-2",
+          title: "Second",
+          url: "https://second.example.com",
+          updated_at: 5,
+        }),
+      ],
+    });
+    const view = renderPanel(host, {
+      openUrlRequest: { id: 16, url: failedUrl },
+      onOpenUrlHandled: vi.fn(),
+      wrapFetch: (inner) => async (url, init) => {
+        if (
+          init?.method === "POST" &&
+          url.endsWith("/api/browser/sessions/session-1/navigate")
+        ) {
+          return jsonResponse(
+            { code: "navigation_failed", message: "目标页面拒绝访问" },
+            500,
+          );
+        }
+        return inner(url, init);
+      },
+    });
+
+    expect(await screen.findByTestId("browser-link-error")).toBeInTheDocument();
+    await user.click(screen.getByRole("tab", { name: "Second" }));
+    await waitFor(() =>
+      expect(screen.queryByTestId("browser-link-error")).toBeNull(),
+    );
+    await waitFor(() =>
+      expect(
+        view.container.querySelector("[data-browser-panel]"),
+      ).toHaveAttribute("data-browser-session-id", "session-2"),
+    );
+  });
+
+  it("dismisses the link failure card and surfaces system-browser errors inline", async () => {
+    const user = userEvent.setup();
+    const failedUrl = "https://down.example.org/start";
+    platformMock.openExternalUrl.mockReset();
+    platformMock.openExternalUrl.mockRejectedValueOnce(
+      new Error("系统浏览器不可用"),
+    );
+    const host = createHostFixture();
+    renderPanel(host, {
+      openUrlRequest: { id: 17, url: failedUrl },
+      onOpenUrlHandled: vi.fn(),
+      wrapFetch: (inner) => async (url, init) => {
+        if (
+          init?.method === "POST" &&
+          url.endsWith("/api/browser/sessions/session-1/navigate")
+        ) {
+          return jsonResponse(
+            { code: "navigation_failed", message: "目标页面拒绝访问" },
+            500,
+          );
+        }
+        return inner(url, init);
+      },
+    });
+
+    const card = await screen.findByTestId("browser-link-error");
+    await user.click(
+      within(card).getByRole("button", { name: "用系统浏览器打开" }),
+    );
+    expect(await screen.findByText("系统浏览器不可用")).toBeInTheDocument();
+    await user.click(within(card).getByRole("button", { name: "关闭" }));
+    await waitFor(() =>
+      expect(screen.queryByTestId("browser-link-error")).toBeNull(),
+    );
+    platformMock.openExternalUrl.mockReset();
+    platformMock.openExternalUrl.mockResolvedValue(undefined);
+  });
+
+  it("creates a new human session when the subagent listing fails", async () => {
+    const targetUrl = "https://docs.example.org/fresh";
+    const host = createHostFixture({
+      sessions: [
+        sessionFixture({
+          session_id: "session-1",
+          thread_id: "thread-1",
+          title: "Unleasured Tab",
+        }),
+      ],
+      leases: { "session-1": null },
+    });
+    const view = renderPanel(host, {
+      openUrlRequest: { id: 18, url: targetUrl },
+      onOpenUrlHandled: vi.fn(),
+      wrapFetch: (inner) => async (url, init) => {
+        if (
+          (init?.method ?? "GET") === "GET" &&
+          new URL(url).pathname === "/api/browser/subagents"
+        ) {
+          return jsonResponse(
+            { code: "unavailable", message: "subagent list failed" },
+            500,
+          );
+        }
+        return inner(url, init);
+      },
+    });
+
+    await waitFor(() =>
+      expect(
+        view.calls.some(
+          (call) =>
+            call.method === "POST" &&
+            call.path === "/api/browser/sessions/session-2/navigate" &&
+            JSON.stringify(call.body) === JSON.stringify({ url: targetUrl }),
+        ),
+      ).toBe(true),
+    );
+    expect(
+      view.calls.some(
+        (call) =>
+          call.method === "POST" &&
+          call.path.startsWith("/api/browser/sessions/session-1/"),
+      ),
+    ).toBe(false);
+  });
+
+  it("shows the failure card and only navigates after a successful takeover", async () => {
+    const user = userEvent.setup();
+    const targetUrl = "https://docs.example.org/retry";
+    let takeoverAttempt = 0;
+    const host = createHostFixture();
+    const view = renderPanel(host, {
+      openUrlRequest: { id: 19, url: targetUrl },
+      onOpenUrlHandled: vi.fn(),
+      wrapFetch: (inner) => async (url, init) => {
+        if (
+          init?.method === "POST" &&
+          url.endsWith("/api/browser/sessions/session-1/takeover")
+        ) {
+          takeoverAttempt += 1;
+          if (takeoverAttempt === 1) {
+            return jsonResponse(
+              { code: "takeover_failed", message: "接管失败" },
+              500,
+            );
+          }
+        }
+        return inner(url, init);
+      },
+    });
+
+    const card = await screen.findByTestId("browser-link-error");
+    expect(card).toHaveTextContent("接管失败");
+    expect(
+      view.calls.some(
+        (call) =>
+          call.method === "POST" &&
+          call.path === "/api/browser/sessions/session-1/navigate",
+      ),
+    ).toBe(false);
+
+    await user.click(within(card).getByRole("button", { name: "重试" }));
+    await waitFor(() =>
+      expect(
+        view.calls.some(
+          (call) =>
+            call.method === "POST" &&
+            call.path === "/api/browser/sessions/session-1/navigate" &&
+            JSON.stringify(call.body) === JSON.stringify({ url: targetUrl }),
+        ),
+      ).toBe(true),
+    );
+    await waitFor(() =>
+      expect(screen.queryByTestId("browser-link-error")).toBeNull(),
+    );
+  });
+
+  it("keeps the failure card visible after focus propagation on a rejected navigation", async () => {
+    const user = userEvent.setup();
+    const failedUrl = "https://down.example.org/focus";
+    let navigateAttempt = 0;
+    const host = createHostFixture({ sessions: [], leases: {} });
+    const view = renderPanelWithFocus(host, {
+      openUrlRequest: { id: 21, url: failedUrl },
+      onOpenUrlHandled: vi.fn(),
+      wrapFetch: (inner) => async (url, init) => {
+        if (
+          init?.method === "POST" &&
+          url.endsWith("/api/browser/sessions/session-1/navigate")
+        ) {
+          navigateAttempt += 1;
+          if (navigateAttempt === 1) {
+            return jsonResponse(
+              { code: "navigation_failed", message: "目标页面拒绝访问" },
+              500,
+            );
+          }
+        }
+        return inner(url, init);
+      },
+    });
+
+    expect(await screen.findByTestId("browser-link-error")).toBeInTheDocument();
+    await waitFor(() => expect(view.focusChanges).toContain("session-1"));
+    await act(async () => {
+      await Promise.resolve();
+    });
+    expect(screen.getByTestId("browser-link-error")).toBeInTheDocument();
+    expect(screen.getByRole("button", { name: "重试" })).toBeInTheDocument();
+    expect(
+      screen.getByRole("button", { name: "用系统浏览器打开" }),
+    ).toBeInTheDocument();
+    expect(navigateAttempt).toBe(1);
+
+    await user.click(screen.getByRole("button", { name: "重试" }));
+    await waitFor(() =>
+      expect(screen.queryByTestId("browser-link-error")).toBeNull(),
+    );
+    await waitFor(() => expect(navigateAttempt).toBe(2));
+  });
+
+  it("keeps the takeover failure card visible after focus propagation without navigating", async () => {
+    const user = userEvent.setup();
+    const targetUrl = "https://docs.example.org/takeover";
+    let takeoverAttempt = 0;
+    const host = createHostFixture({ sessions: [], leases: {} });
+    const view = renderPanelWithFocus(host, {
+      openUrlRequest: { id: 22, url: targetUrl },
+      onOpenUrlHandled: vi.fn(),
+      wrapFetch: (inner) => async (url, init) => {
+        if (
+          init?.method === "POST" &&
+          url.endsWith("/api/browser/sessions/session-1/takeover")
+        ) {
+          takeoverAttempt += 1;
+          if (takeoverAttempt === 1) {
+            return jsonResponse(
+              { code: "takeover_failed", message: "接管失败" },
+              500,
+            );
+          }
+        }
+        return inner(url, init);
+      },
+    });
+
+    const card = await screen.findByTestId("browser-link-error");
+    expect(card).toHaveTextContent("接管失败");
+    await waitFor(() => expect(view.focusChanges).toContain("session-1"));
+    await act(async () => {
+      await Promise.resolve();
+    });
+    expect(screen.getByTestId("browser-link-error")).toBeInTheDocument();
+    expect(screen.getByRole("button", { name: "重试" })).toBeInTheDocument();
+    expect(
+      screen.getByRole("button", { name: "用系统浏览器打开" }),
+    ).toBeInTheDocument();
+    expect(
+      view.calls.some(
+        (call) => call.method === "POST" && call.path.endsWith("/navigate"),
+      ),
+    ).toBe(false);
+
+    await user.click(screen.getByRole("button", { name: "重试" }));
+    await waitFor(() =>
+      expect(
+        view.calls.some(
+          (call) =>
+            call.method === "POST" &&
+            call.path === "/api/browser/sessions/session-1/navigate" &&
+            JSON.stringify(call.body) === JSON.stringify({ url: targetUrl }),
+        ),
+      ).toBe(true),
+    );
+    await waitFor(() =>
+      expect(screen.queryByTestId("browser-link-error")).toBeNull(),
+    );
+  });
+
+  it("keeps an early link failure visible instead of auto-selecting a session", async () => {
+    const user = userEvent.setup();
+    const host = createHostFixture({
+      sessions: [
+        sessionFixture({
+          session_id: "session-1",
+          title: "Existing Tab",
+          url: "https://example.com",
+        }),
+      ],
+    });
+    let listSessionsCalls = 0;
+    const view = renderPanelWithFocus(host, {
+      openUrlRequest: { id: 23, url: "https://down.example.org/fail" },
+      onOpenUrlHandled: vi.fn(),
+      wrapFetch: (inner) => async (url, init) => {
+        if (
+          (init?.method ?? "GET") === "GET" &&
+          new URL(url).pathname === "/api/browser/sessions"
+        ) {
+          listSessionsCalls += 1;
+          if (listSessionsCalls === 2) {
+            return jsonResponse(
+              { code: "unavailable", message: "会话列表读取失败" },
+              500,
+            );
+          }
+        }
+        return inner(url, init);
+      },
+    });
+
+    const card = await screen.findByTestId("browser-link-error");
+    expect(card).toHaveTextContent("会话列表读取失败");
+    await act(async () => {
+      await Promise.resolve();
+    });
+    expect(screen.getByTestId("browser-link-error")).toBeInTheDocument();
+    expect(
+      view.container.querySelector("[data-browser-panel]"),
+    ).toHaveAttribute("data-browser-session-id", "");
+    expect(listSessionsCalls).toBe(2);
+
+    await user.click(screen.getByRole("button", { name: "关闭" }));
+    await waitFor(() =>
+      expect(screen.queryByTestId("browser-link-error")).toBeNull(),
+    );
   });
 });
 

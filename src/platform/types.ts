@@ -145,6 +145,8 @@ export interface Platform {
   openInExternalEditor(path: string): Promise<void>;
   /** Shows a path in the operating system's file manager. */
   revealInFileManager(path: string): Promise<void>;
+  /** Hands one validated `http`/`https` URL to the operating system's default browser. */
+  openExternalUrl(url: string): Promise<void>;
   windowControl(action: WindowControlAction): Promise<void>;
   /** Read-only outer bounds of the workbench window for docking native Chrome. */
   getMainWindowBounds?(): Promise<WindowBounds | null>;

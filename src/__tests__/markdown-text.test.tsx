@@ -1,3 +1,4 @@
+import type { ToolCallProgress } from "@braid/protocol-ts";
 import {
   act,
   fireEvent,
@@ -15,6 +16,8 @@ import {
   splitStreamingMarkdown,
 } from "../components/agentic/markdown-text";
 import { MessageBubble } from "../components/agentic/message-bubble";
+import { SessionLinkProvider } from "../components/agentic/session-link-context";
+import { ToolCallInspector } from "../components/agentic/tool-call-inspector";
 import { formatWorkDuration } from "../components/agentic/work-log";
 import { codeLanguageLabel, highlightLanguage } from "../lib/code-highlight";
 
@@ -22,6 +25,92 @@ type XssWindow = Window & { __braidXss?: number };
 
 function unsafeWindow(): XssWindow {
   return window as XssWindow;
+}
+
+/**
+ * Clicks `element` and reports whether the event was prevented after React's
+ * handlers ran. The observing listener also prevents the final default so
+ * jsdom never attempts a real navigation.
+ */
+function clickPrevented(element: Element): boolean {
+  let prevented = false;
+  const observer = (event: Event) => {
+    prevented = event.defaultPrevented;
+    event.preventDefault();
+  };
+  window.addEventListener("click", observer, { once: true });
+  try {
+    fireEvent.click(element);
+  } finally {
+    window.removeEventListener("click", observer);
+  }
+  return prevented;
+}
+
+function middleClick(element: Element): MouseEvent {
+  const event = new MouseEvent("auxclick", {
+    bubbles: true,
+    cancelable: true,
+    button: 1,
+  });
+  fireEvent(element, event);
+  return event;
+}
+
+const WEB_SEARCH_URL =
+  "https://doc.rust-lang.org/book/ch04-01-what-is-ownership.html";
+
+function webSearchTool(): ToolCallProgress {
+  return {
+    tool_call_id: "web-search-1",
+    name: "web_search",
+    category: "web_search",
+    title: "Search the web",
+    status: "completed",
+    input: "rust ownership",
+    output_preview: null,
+    blob_sha256: null,
+    started_at: 1_000,
+    finished_at: 1_500,
+    metadata: {
+      files: [],
+      todos: [],
+      web: {
+        query: "rust ownership",
+        results: [
+          {
+            title: "Ownership chapter",
+            url: WEB_SEARCH_URL,
+            snippet: "ownership-snippet-only",
+          },
+        ],
+      },
+    },
+  };
+}
+
+function webFetchTool(): ToolCallProgress {
+  return {
+    tool_call_id: "web-fetch-1",
+    name: "web_fetch",
+    category: "web_fetch",
+    title: "Fetch docs",
+    status: "completed",
+    input: null,
+    output_preview: null,
+    blob_sha256: null,
+    started_at: 2_000,
+    finished_at: 2_500,
+    metadata: {
+      files: [],
+      todos: [],
+      web: {
+        url: "https://example.com/docs",
+        results: [],
+        content: "Fetched document body",
+      },
+    },
+  };
 }
 
 describe("assistant markdown output", () => {
@@ -1167,5 +1256,147 @@ describe("streaming Markdown", () => {
     expect(
       screen.getByRole("button", { name: /Render formatted Markdown/i }),
     ).toBeInTheDocument();
+  });
+});
+
+describe("session link interception", () => {
+  it("routes an https Markdown link through the provider and prevents default navigation", () => {
+    const opener = vi.fn(() => true);
+    const openSpy = vi.spyOn(window, "open").mockImplementation(() => null);
+    try {
+      render(
+        <SessionLinkProvider value={opener}>
+          <MessageBubble
+            author="assistant"
+            text="See [docs](https://example.com/docs) for details."
+          />
+        </SessionLinkProvider>,
+      );
+
+      const link = screen.getByRole("link", { name: "docs" });
+      expect(link).toHaveAttribute("href", "https://example.com/docs");
+      expect(link).toHaveAttribute("rel", "noopener noreferrer");
+      expect(clickPrevented(link)).toBe(true);
+      expect(opener).toHaveBeenCalledWith("https://example.com/docs");
+      expect(openSpy).not.toHaveBeenCalled();
+    } finally {
+      openSpy.mockRestore();
+    }
+  });
+
+  it("leaves the anchor default intact when the provider opener declines the link", () => {
+    const opener = vi.fn(() => false);
+    render(
+      <SessionLinkProvider value={opener}>
+        <MarkdownText text="See [docs](https://example.com/docs)." />
+      </SessionLinkProvider>,
+    );
+
+    const link = screen.getByRole("link", { name: "docs" });
+    expect(clickPrevented(link)).toBe(false);
+    expect(opener).toHaveBeenCalledWith("https://example.com/docs");
+  });
+
+  it("routes a middle-click on an https Markdown link through the provider", () => {
+    const opener = vi.fn(() => true);
+    render(
+      <SessionLinkProvider value={opener}>
+        <MarkdownText text="See [docs](https://example.com/docs)." />
+      </SessionLinkProvider>,
+    );
+
+    const link = screen.getByRole("link", { name: "docs" });
+    const event = middleClick(link);
+    expect(event.defaultPrevented).toBe(true);
+    expect(opener).toHaveBeenCalledWith("https://example.com/docs");
+  });
+
+  it("never calls the opener for mailto, relative or braid-ctx links", () => {
+    const opener = vi.fn(() => true);
+    render(
+      <SessionLinkProvider value={opener}>
+        <MarkdownText
+          text={[
+            "[mail](mailto:hi@example.com)",
+            "[relative](./notes.md)",
+            "[anchor](#section)",
+            "[ctx](braid-ctx://workspace/one)",
+          ].join(" ")}
+        />
+      </SessionLinkProvider>,
+    );
+
+    for (const name of ["mail", "relative", "anchor", "ctx"]) {
+      const link = screen.getByRole("link", { name });
+      expect(clickPrevented(link), `${name} stays a normal link`).toBe(false);
+    }
+    expect(opener).not.toHaveBeenCalled();
+  });
+
+  it("keeps a normal anchor without a session link provider", () => {
+    const openSpy = vi.spyOn(window, "open").mockImplementation(() => null);
+    try {
+      render(
+        <MessageBubble
+          author="assistant"
+          text="See [docs](https://example.com/docs)."
+        />,
+      );
+
+      const link = screen.getByRole("link", { name: "docs" });
+      expect(link).toHaveAttribute("href", "https://example.com/docs");
+      expect(link).toHaveAttribute("rel", "noopener noreferrer");
+      expect(link).not.toHaveAttribute("target");
+      expect(openSpy).not.toHaveBeenCalled();
+    } finally {
+      openSpy.mockRestore();
+    }
+  });
+
+  it("routes a web_search evidence link through the provider", () => {
+    const opener = vi.fn(() => true);
+    const openSpy = vi.spyOn(window, "open").mockImplementation(() => null);
+    try {
+      render(
+        <SessionLinkProvider value={opener}>
+          <ToolCallInspector tool={webSearchTool()} />
+        </SessionLinkProvider>,
+      );
+
+      const link = screen.getByRole("link", { name: /Ownership chapter/i });
+      expect(link).toHaveAttribute("href", WEB_SEARCH_URL);
+      expect(link).not.toHaveAttribute("target");
+      expect(clickPrevented(link)).toBe(true);
+      expect(opener).toHaveBeenCalledWith(WEB_SEARCH_URL);
+      expect(openSpy).not.toHaveBeenCalled();
+    } finally {
+      openSpy.mockRestore();
+    }
+  });
+
+  it("routes a web_fetch evidence link through the provider on click and middle-click", () => {
+    const opener = vi.fn(() => true);
+    render(
+      <SessionLinkProvider value={opener}>
+        <ToolCallInspector tool={webFetchTool()} />
+      </SessionLinkProvider>,
+    );
+
+    const link = screen.getByRole("link", {
+      name: "https://example.com/docs",
+    });
+    expect(link).not.toHaveAttribute("target");
+    expect(clickPrevented(link)).toBe(true);
+    expect(middleClick(link).defaultPrevented).toBe(true);
+    expect(opener).toHaveBeenNthCalledWith(1, "https://example.com/docs");
+    expect(opener).toHaveBeenNthCalledWith(2, "https://example.com/docs");
+  });
+
+  it("keeps target=_blank on tool evidence links without a provider", () => {
+    render(<ToolCallInspector tool={webSearchTool()} />);
+
+    const link = screen.getByRole("link", { name: /Ownership chapter/i });
+    expect(link).toHaveAttribute("target", "_blank");
+    expect(link).toHaveAttribute("rel", "noopener noreferrer");
   });
 });

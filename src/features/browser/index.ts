@@ -10,6 +10,7 @@ export { BrowserCanvas } from "./BrowserCanvas";
 export type { BrowserDownloadsDrawerProps } from "./BrowserDownloadsDrawer";
 export { BrowserDownloadsDrawer } from "./BrowserDownloadsDrawer";
 export type {
+  BrowserOpenUrlRequest,
   BrowserPanelClient,
   BrowserPanelProps,
 } from "./BrowserPanel";
@@ -31,3 +32,5 @@ export {
   normalizeBrowserAddress,
   splitBrowserUrl,
 } from "./BrowserToolbar";
+export type { HumanSessionCandidate } from "./human-session";
+export { pickHumanBrowserSession } from "./human-session";

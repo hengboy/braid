@@ -681,6 +681,7 @@ pub fn run() {
             commands::save_text_file,
             commands::open_in_external_editor,
             commands::reveal_in_file_manager,
+            commands::open_external_url,
             commands::get_main_window_bounds,
             commands::window_control,
             commands::log_webview,

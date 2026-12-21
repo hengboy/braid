@@ -1,3 +1,4 @@
+import { isHttpUrl } from "../lib/url";
 import type { Platform } from "./types";
 
 function currentOrigin(): string {
@@ -60,6 +61,14 @@ export function createWebAdapter(): Platform {
       throw new Error(
         "revealing a path in the file manager is not available in browser mode",
       );
+    },
+    async openExternalUrl(url) {
+      if (!isHttpUrl(url)) {
+        throw new Error(
+          `refusing to open a non-http(s) URL in the system browser: ${url}`,
+        );
+      }
+      window.open(url, "_blank", "noopener,noreferrer");
     },
     async windowControl(action) {
       if (action === "reload" && typeof window !== "undefined") {

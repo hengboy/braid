@@ -46,6 +46,7 @@ export const WORKBENCH_TABS_STORAGE_KEY = "braid.workbench-tabs";
 export const MAX_WORKBENCH_TAB_SCOPES = 24;
 export const MAX_WORKBENCH_TABS_PER_SCOPE = 20;
 export const MAX_WORKBENCH_TABS_STORAGE_BYTES = 128 * 1024;
+const MAX_BROWSER_TAB_TITLE_LENGTH = 120;
 
 const MAX_SCOPE_KEY_LENGTH = 512;
 
@@ -432,6 +433,8 @@ export type ReviewDrawer = {
   browserActive: boolean;
   /** Opens or focuses the project browser tab in the current scope. */
   openBrowser: () => void;
+  /** Updates the current scope's browser tab label from the active page title. */
+  setBrowserTabTitle: (title: string) => void;
   /** Toolbar shortcut: focuses the browser tab, or closes it when it is the sole tab. */
   toggleBrowserTab: () => void;
   toggleDrawerWidth: () => void;
@@ -869,6 +872,27 @@ export function useReviewDrawer(input: {
     updateCurrentScope,
   ]);
 
+  const setBrowserTabTitle = useCallback(
+    (title: string) => {
+      const normalized = title.trim().slice(0, MAX_BROWSER_TAB_TITLE_LENGTH);
+      if (!normalized) {
+        return;
+      }
+      updateCurrentScope((current) => {
+        let changed = false;
+        const nextTabs = current.tabs.map((tab) => {
+          if (tab.kind !== "browser" || tab.title === normalized) {
+            return tab;
+          }
+          changed = true;
+          return { ...tab, title: normalized };
+        });
+        return changed ? { ...current, tabs: nextTabs } : current;
+      });
+    },
+    [updateCurrentScope],
+  );
+
   const toggleBrowserTab = useCallback(() => {
     if (!scopeKey) {
       return;
@@ -961,6 +985,7 @@ export function useReviewDrawer(input: {
     canOpenBrowser,
     browserActive,
     openBrowser,
+    setBrowserTabTitle,
     toggleBrowserTab,
     toggleDrawerWidth,
     closeNarrowDrawer: closeAllTabs,
