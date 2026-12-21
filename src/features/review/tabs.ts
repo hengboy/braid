@@ -1,4 +1,8 @@
-import type { AttachmentInfo, ToolCallProgress } from "@braid/protocol-ts";
+import type {
+  AttachmentInfo,
+  FileSearchEntry,
+  ToolCallProgress,
+} from "@braid/protocol-ts";
 
 /** Scope that backs a file tree or single-file viewer tab. */
 export type FileTabScope = "workspace" | "project";
@@ -106,6 +110,27 @@ export type WorkbenchTab =
   | BrowserTab;
 
 export type WorkbenchTabKind = WorkbenchTab["kind"];
+
+/** Picks the workspace file a bare file name refers to, if one matches. */
+export function resolveBareFilePath(
+  path: string,
+  entries: FileSearchEntry[],
+): string {
+  const exact = entries.find((entry) => entry.path === path);
+  if (exact) {
+    return exact.path;
+  }
+  const needle = path.toLowerCase();
+  const matches = entries
+    .filter((entry) => tabFileBaseName(entry.path).toLowerCase() === needle)
+    .map((entry) => entry.path)
+    .sort(
+      (left, right) =>
+        left.split("/").length - right.split("/").length ||
+        left.localeCompare(right),
+    );
+  return matches[0] ?? path;
+}
 
 /** Normalizes a file path relative to an optional scope root for tab identity. */
 export function normalizeTabFilePath(

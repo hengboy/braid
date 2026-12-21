@@ -25,6 +25,7 @@ import {
   normalizeTabFilePath,
   removeTab,
   removeTabsToRight,
+  resolveBareFilePath,
   type ScopedTabState,
   subagentTabId,
   tabFileBaseName,
@@ -751,19 +752,40 @@ export function useReviewDrawer(input: {
       if (!normalized) {
         return;
       }
-      updateCurrentScope((current) =>
-        upsertTab(current, {
-          id: fileTabId(fileScope, fileScopeId, normalized),
-          kind: "file",
-          scope: fileScope,
-          scopeId: fileScopeId,
-          path: normalized,
-          title: tabFileBaseName(normalized),
-          line: line ?? undefined,
-        }),
-      );
+      const openPath = (path: string) =>
+        updateCurrentScope((current) =>
+          upsertTab(current, {
+            id: fileTabId(fileScope, fileScopeId, path),
+            kind: "file",
+            scope: fileScope,
+            scopeId: fileScopeId,
+            path,
+            title: tabFileBaseName(path),
+            line: line ?? undefined,
+          }),
+        );
+      const search = drawerFiles?.search;
+      if (normalized.includes("/") || !search) {
+        openPath(normalized);
+        return;
+      }
+      void search(normalized)
+        .then((response) => {
+          const resolved = normalizeTabFilePath(
+            resolveBareFilePath(normalized, response.entries),
+            drawerFilesRoot,
+          );
+          openPath(resolved || normalized);
+        })
+        .catch(() => openPath(normalized));
     },
-    [drawerFilesRoot, fileScope, fileScopeId, updateCurrentScope],
+    [
+      drawerFiles?.search,
+      drawerFilesRoot,
+      fileScope,
+      fileScopeId,
+      updateCurrentScope,
+    ],
   );
 
   const openSubagent = useCallback(

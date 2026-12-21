@@ -656,6 +656,85 @@ describe("dynamic multi-tab right workbench integration", () => {
     expect(await within(panel).findByText(/Braid Readme/)).toBeInTheDocument();
   });
 
+  it("resolves a bare assistant file name through workspace search before opening the file tab", async () => {
+    const user = userEvent.setup();
+    const client = createFakeClient();
+    client.store.setHostDescriptor(client.hostId, hostDescriptor());
+    client.http.listProjects.mockResolvedValue([project()]);
+    client.http.listThreads.mockResolvedValue([thread()]);
+    setupFilesClient(client);
+    const searchWorkspaceFiles = vi.fn(
+      async (_workspaceId: string, query: string) => ({
+        entries:
+          query === "quotaFormat.ts"
+            ? [
+                {
+                  path: "src/features/provider-quota/quotaFormat.ts",
+                  name: "quotaFormat.ts",
+                },
+              ]
+            : [],
+        truncated: false,
+      }),
+    );
+    const getWorkspaceFile = vi.fn(
+      async (_workspaceId: string, path: string) => {
+        if (path === "src/features/provider-quota/quotaFormat.ts") {
+          return new Blob(["export function compactQuotaSummary() {}\n"], {
+            type: "text/plain; charset=utf-8",
+          });
+        }
+        throw Object.assign(new Error("File not found"), {
+          status: 404,
+          code: "not_found",
+        });
+      },
+    );
+    Object.assign(client.http, { searchWorkspaceFiles, getWorkspaceFile });
+    seedThread(
+      client,
+      {},
+      {
+        turns: [
+          persistedTurn({
+            assistant_message: "修改 `quotaFormat.ts` 中的额度摘要函数。",
+          }),
+        ],
+      },
+    );
+
+    renderApp(client);
+    await openThread("Auth refactor");
+
+    await user.click(
+      await screen.findByRole("button", {
+        name: "Open quotaFormat.ts in a tab",
+      }),
+    );
+    const panel = await screen.findByRole("region", {
+      name: "Workbench panel",
+    });
+    await waitFor(() =>
+      expect(searchWorkspaceFiles).toHaveBeenCalledWith(
+        "ws-1",
+        "quotaFormat.ts",
+      ),
+    );
+    await waitFor(() =>
+      expect(getWorkspaceFile).toHaveBeenCalledWith(
+        "ws-1",
+        "src/features/provider-quota/quotaFormat.ts",
+      ),
+    );
+    expect(
+      within(panel).getByRole("tab", { name: "quotaFormat.ts" }),
+    ).toHaveAttribute("aria-selected", "true");
+    expect(
+      await within(panel).findByText(/compactQuotaSummary/),
+    ).toBeInTheDocument();
+    expect(within(panel).queryByText("File not found.")).toBeNull();
+  });
+
   it("opens a file tab from an assistant path pill and Review from a change-summary pill", async () => {
     const user = userEvent.setup();
     const client = createFakeClient();

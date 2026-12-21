@@ -33,6 +33,7 @@ export {
   normalizeTabFilePath,
   removeTab,
   removeTabsToRight,
+  resolveBareFilePath,
   type ScopedTabState,
   type SubagentTab,
   subagentTabId,
