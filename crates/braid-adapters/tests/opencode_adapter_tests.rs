@@ -2228,7 +2228,8 @@ async fn usage_updated_before_completion_is_reflected_in_turn_usage() {
             event,
             NormalizedAgentEvent::TurnCompleted { usage: Some(usage) }
                 if usage.input_tokens == 11
-                    && usage.output_tokens == 22
+                    && usage.output_tokens == 25
+                    && usage.total_tokens == 36
                     && usage.cost_usd == Some(0.25)
         )),
         "TurnCompleted should carry the latest usage.updated tokens and cost: {events:?}"
@@ -2243,9 +2244,15 @@ async fn step_ended_usage_is_summed_without_waiting_for_usage_updated() {
     let server = start_mock(
         "secret",
         vec![
-            json!({"type":"session.step.ended","data":{"sessionID":"session-2","assistantMessageID":"other","cost":99.0,"tokens":{"input":999,"output":999,"reasoning":0,"cache":{"read":0,"write":0}}}}).to_string(),
-            json!({"type":"session.step.ended","data":{"sessionID":"session-1","assistantMessageID":"msg-1","cost":0.25,"tokens":{"input":10,"output":20,"reasoning":3,"cache":{"read":0,"write":0}}}}).to_string(),
-            json!({"type":"session.step.ended","data":{"sessionID":"session-1","assistantMessageID":"msg-2","cost":0.5,"tokens":{"input":5,"output":30,"reasoning":0,"cache":{"read":0,"write":0}}}}).to_string(),
+            json!({"type":"session.step.started","created":900,"data":{"sessionID":"session-2","assistantMessageID":"other"}}).to_string(),
+            json!({"type":"session.step.streamed","created":950,"data":{"sessionID":"session-2","assistantMessageID":"other"}}).to_string(),
+            json!({"type":"session.step.ended","created":990,"data":{"sessionID":"session-2","assistantMessageID":"other","cost":99.0,"tokens":{"input":999,"output":999,"reasoning":0,"cache":{"read":0,"write":0}}}}).to_string(),
+            json!({"type":"session.step.started","created":1000,"data":{"sessionID":"session-1","assistantMessageID":"msg-1"}}).to_string(),
+            json!({"type":"session.step.streamed","created":2500,"data":{"sessionID":"session-1","assistantMessageID":"msg-1"}}).to_string(),
+            json!({"type":"session.step.ended","created":2600,"data":{"sessionID":"session-1","assistantMessageID":"msg-1","cost":0.25,"tokens":{"input":10,"output":20,"reasoning":3,"cache":{"read":0,"write":0}}}}).to_string(),
+            json!({"type":"session.step.started","created":3000,"data":{"sessionID":"session-1","assistantMessageID":"msg-2"}}).to_string(),
+            json!({"type":"session.step.streamed","created":4100,"data":{"sessionID":"session-1","assistantMessageID":"msg-2"}}).to_string(),
+            json!({"type":"session.step.ended","created":4200,"data":{"sessionID":"session-1","assistantMessageID":"msg-2","cost":0.5,"tokens":{"input":5,"output":30,"reasoning":0,"cache":{"read":0,"write":0}}}}).to_string(),
             json!({"type":"session.execution.succeeded","data":{"sessionID":"session-1"}}).to_string(),
         ],
         "recovered final",
@@ -2265,11 +2272,12 @@ async fn step_ended_usage_is_summed_without_waiting_for_usage_updated() {
             event,
             NormalizedAgentEvent::TurnCompleted { usage: Some(usage) }
                 if usage.input_tokens == 15
-                    && usage.output_tokens == 50
-                    && usage.total_tokens == 65
+                    && usage.output_tokens == 53
+                    && usage.total_tokens == 68
                     && usage.cost_usd == Some(0.75)
+                    && usage.generation_ms == Some(2600)
         )),
-        "TurnCompleted should sum durable step.ended usage for its own session: {events:?}"
+        "TurnCompleted should sum durable step.ended usage and generation time for its own session: {events:?}"
     );
 }
 
@@ -2302,6 +2310,7 @@ async fn cumulative_session_usage_is_reported_as_a_per_turn_delta() {
                     && usage.output_tokens == 22
                     && usage.total_tokens == 33
                     && usage.cost_usd == Some(0.25)
+                    && usage.generation_ms.is_none()
         )),
         "first turn should report its own usage: {first:?}"
     );
@@ -2327,6 +2336,7 @@ async fn cumulative_session_usage_is_reported_as_a_per_turn_delta() {
                     && usage.output_tokens == 18
                     && usage.total_tokens == 22
                     && usage.cost_usd == Some(0.25)
+                    && usage.generation_ms.is_none()
         )),
         "second turn should subtract the session baseline: {second:?}"
     );

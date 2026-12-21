@@ -523,5 +523,6 @@ pub(crate) fn extract_prompt_usage(result: &Value) -> Option<TurnUsage> {
         output_tokens: usage.output_tokens,
         total_tokens,
         cost_usd: None,
+        generation_ms: None,
     })
 }

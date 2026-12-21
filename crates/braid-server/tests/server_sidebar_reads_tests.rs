@@ -320,6 +320,7 @@ async fn usage_route_clamps_days_and_omits_cost_for_a_mixed_group() {
             output_tokens: tokens - tokens / 2,
             total_tokens: tokens,
             cost_usd: cost,
+            generation_ms: None,
         };
         rig.storage
             .execute_write(&format!(

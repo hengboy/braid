@@ -334,6 +334,7 @@ fn usage(tokens: u64, cost: Option<f64>) -> TurnUsage {
         output_tokens: tokens - tokens / 2,
         total_tokens: tokens,
         cost_usd: cost,
+        generation_ms: None,
     }
 }
 

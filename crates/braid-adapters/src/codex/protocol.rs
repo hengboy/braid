@@ -663,6 +663,7 @@ pub(crate) fn usage(value: Option<&Value>) -> Option<TurnUsage> {
         output_tokens: output,
         total_tokens: input + output,
         cost_usd: None,
+        generation_ms: None,
     })
 }
 

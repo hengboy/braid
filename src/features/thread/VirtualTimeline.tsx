@@ -8,6 +8,7 @@ import type {
   ToolCallProgress,
   Turn,
   TurnHotSnapshot,
+  TurnItem,
   Workspace,
 } from "@braid/protocol-ts";
 import { useVirtualizer } from "@tanstack/react-virtual";
@@ -1194,6 +1195,8 @@ export function VirtualTimeline({
       tokenSpeed?: {
         firstTokenAt?: number | null;
         outputTokens?: number | null;
+        generationMs?: number | null;
+        items?: readonly TurnItem[] | null;
       };
       /** Whether this turn performed implementation work that shows delivery chrome. */
       implementationTurn?: boolean;
@@ -1244,6 +1247,8 @@ export function VirtualTimeline({
             streaming={options.streaming === true && !segment.isFinal}
             firstTokenAt={options.tokenSpeed?.firstTokenAt ?? null}
             outputTokens={options.tokenSpeed?.outputTokens ?? null}
+            generationMs={options.tokenSpeed?.generationMs ?? null}
+            items={options.tokenSpeed?.items ?? null}
             showTokenSpeed={options.tokenSpeed !== undefined}
             completionMeta={
               isDeliveryFinal ? options.completionMeta : undefined
@@ -1432,6 +1437,8 @@ export function VirtualTimeline({
                     ? {
                         firstTokenAt: turn.first_token_at ?? null,
                         outputTokens: turn.usage?.output_tokens ?? null,
+                        generationMs: turn.usage?.generation_ms ?? null,
+                        items: turn.items ?? null,
                       }
                     : undefined,
                 implementationTurn: isImplementationTurn,
@@ -1564,6 +1571,8 @@ export function VirtualTimeline({
                     ? {
                         firstTokenAt: hot.first_token_at ?? null,
                         outputTokens: null,
+                        generationMs: null,
+                        items: hot.items ?? null,
                       }
                     : undefined,
               },

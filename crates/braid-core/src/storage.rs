@@ -3473,6 +3473,7 @@ impl UsageAccumulator {
             output_tokens: self.output_tokens,
             total_tokens: self.total_tokens,
             cost_usd,
+            generation_ms: None,
         }
     }
 

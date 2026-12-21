@@ -1,4 +1,8 @@
-import type { AttachmentInfo, ToolCallProgress } from "@braid/protocol-ts";
+import type {
+  AttachmentInfo,
+  ToolCallProgress,
+  TurnItem,
+} from "@braid/protocol-ts";
 import { memo, type ReactNode, useCallback, useEffect, useState } from "react";
 import { useT } from "../../lib/i18n";
 import { computeTps, formatTps, formatTtft } from "../../lib/token-speed";
@@ -49,6 +53,10 @@ export type MessageBubbleProps = {
   firstTokenAt?: number | null;
   /** The turn's output token count, for TPS once the turn finished. */
   outputTokens?: number | null;
+  /** Provider-reported generation time in milliseconds, preferred over item timing. */
+  generationMs?: number | null;
+  /** Timeline segments used to isolate active model generation from tool waits. */
+  items?: readonly TurnItem[] | null;
   /** Whether this bubble carries the turn's TTFT / TPS metrics. */
   showTokenSpeed?: boolean;
   /**
@@ -173,6 +181,8 @@ export const MessageBubble = memo(function MessageBubble({
   timestamp,
   firstTokenAt,
   outputTokens,
+  generationMs,
+  items,
   showTokenSpeed = false,
   promptText,
   enhanceCompletionReport = false,
@@ -190,8 +200,11 @@ export const MessageBubble = memo(function MessageBubble({
     isAssistant && streaming && startedAt != null && firstTokenAt == null;
   const tps = computeTps({
     started_at: startedAt,
+    first_token_at: firstTokenAt,
     finished_at: finishedAt,
     output_tokens: outputTokens,
+    generation_ms: generationMs,
+    items,
   });
   const collapsible = !isAssistant && text.length > LONG_MESSAGE_THRESHOLD;
   const showsAttachments =
@@ -340,7 +353,7 @@ export const MessageBubble = memo(function MessageBubble({
               </span>
               <span
                 className="inline-flex items-center gap-1 rounded-md border border-border/60 bg-surface-muted/60 px-1.5 py-0.5 text-2xs whitespace-nowrap text-muted-foreground tabular-nums"
-                title="Average output tokens per second over the whole turn (start to completion, including wait for the first token)"
+                title="Output tokens per second during active model generation (excludes tool execution and waiting)"
                 data-testid="turn-tps"
               >
                 <span className="font-medium tracking-wide">TPS</span>

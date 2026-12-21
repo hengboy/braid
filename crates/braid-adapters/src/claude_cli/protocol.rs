@@ -256,6 +256,7 @@ pub(crate) fn usage(value: Option<&Value>) -> Option<TurnUsage> {
         output_tokens: output,
         total_tokens: input + output,
         cost_usd: value.get("total_cost_usd").and_then(Value::as_f64),
+        generation_ms: None,
     })
 }
 
