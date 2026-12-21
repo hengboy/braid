@@ -2972,6 +2972,106 @@ describe("project groups, sections and row interactions", () => {
     expect(screen.getByRole("menuitem", { name: "Copy" })).toBeInTheDocument();
   });
 
+  it("expands the Copy submenu on hover and copies the branch and thread reference", async () => {
+    const user = userEvent.setup();
+    const writeText = vi.fn(async (_text: string): Promise<void> => {});
+    const originalClipboard = Object.getOwnPropertyDescriptor(
+      navigator,
+      "clipboard",
+    );
+    Object.defineProperty(navigator, "clipboard", {
+      configurable: true,
+      value: { writeText },
+    });
+    try {
+      const client = projectionClient(createFakeClient().client);
+      client.store.setHostDescriptor(HOST_ID, descriptor());
+      client.http.listProjects.mockResolvedValue([project("proj-a", "Alpha")]);
+      seedRows(client, [
+        arranged({
+          thread_id: "row",
+          project_id: "proj-a",
+          title: "Hover row",
+        }),
+      ]);
+      renderApp(client);
+      await sidebar();
+      await waitFor(() => expect(card("row")).not.toBeNull());
+
+      fireEvent.mouseEnter(card("row"));
+      await user.click(
+        within(card("row")).getByRole("button", { name: "Thread actions" }),
+      );
+      expect(
+        screen.queryByRole("menuitem", { name: "Thread name" }),
+      ).toBeNull();
+      await user.hover(screen.getByRole("menuitem", { name: "Copy" }));
+      const threadName = await screen.findByRole("menuitem", {
+        name: "Thread name",
+      });
+      expect(threadName).toBeInTheDocument();
+      expect(
+        screen.getByRole("menuitem", { name: "Branch" }),
+      ).toBeInTheDocument();
+
+      await user.click(
+        screen.getByRole("menuitem", { name: "Thread reference" }),
+      );
+      expect(writeText).toHaveBeenCalledWith("braid-ctx://v1/thread/row");
+    } finally {
+      if (originalClipboard) {
+        Object.defineProperty(navigator, "clipboard", originalClipboard);
+      } else {
+        Reflect.deleteProperty(navigator, "clipboard");
+      }
+    }
+  });
+
+  it("offers fork and merge-conflict ignore actions in the card actions menu", async () => {
+    const user = userEvent.setup();
+    const client = projectionClient(createFakeClient().client);
+    client.store.setHostDescriptor(HOST_ID, descriptor());
+    client.http.listProjects.mockResolvedValue([project("proj-a", "Alpha")]);
+    seedRows(client, [
+      arranged({ thread_id: "row", project_id: "proj-a", title: "Action row" }),
+    ]);
+    renderApp(client);
+    await sidebar();
+    await waitFor(() => expect(card("row")).not.toBeNull());
+    applyWorkspaceConflict(client, "ws-1", 983);
+    await waitFor(() =>
+      expect(
+        card("row").querySelector('[data-thread-run-state="conflict"]'),
+      ).not.toBeNull(),
+    );
+
+    fireEvent.mouseEnter(card("row"));
+    await user.click(
+      within(card("row")).getByRole("button", { name: "Thread actions" }),
+    );
+    await user.click(
+      await screen.findByRole("menuitem", { name: "Ignore merge conflict" }),
+    );
+    await waitFor(() =>
+      expect(
+        dispatched(client, "workspace_dismiss_merge_conflict"),
+      ).toHaveLength(1),
+    );
+
+    fireEvent.mouseEnter(card("row"));
+    await user.click(
+      within(card("row")).getByRole("button", { name: "Thread actions" }),
+    );
+    await user.click(
+      await screen.findByRole("menuitem", { name: "Fork conversation" }),
+    );
+    await waitFor(() =>
+      expect(dispatched(client, "thread_fork")).toEqual([
+        expect.objectContaining({ thread_id: "row" }),
+      ]),
+    );
+  });
+
   it("exposes archive and overflow actions on hover/focus, pins via menu and saves inline rename on Enter", async () => {
     const user = userEvent.setup();
     const client = projectionClient(createFakeClient().client);

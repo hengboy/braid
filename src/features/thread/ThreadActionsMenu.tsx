@@ -4,7 +4,11 @@ import {
   Copy,
   Folder,
   FolderTree,
+  GitBranch,
+  GitFork,
+  GitMerge,
   Hash,
+  Link2,
   MessageSquareText,
   MoreHorizontal,
   Pencil,
@@ -24,6 +28,8 @@ import { useT } from "@/lib/i18n";
 export type ThreadCopyTarget =
   | "thread_name"
   | "thread_id"
+  | "thread_reference"
+  | "branch_name"
   | "project_name"
   | "project_path";
 
@@ -32,9 +38,15 @@ export type ThreadActionsMenuProps = {
   archived: boolean;
   /** Whether the row is currently pinned. */
   pinned?: boolean;
+  /** Checkout branch shown in the preview; copied when present. */
+  branchName?: string | null;
+  /** Whether the row's workspace records a merge conflict. */
+  mergeConflict?: boolean;
   onPin?: () => void;
   onUnpin?: () => void;
   onRename: () => void;
+  onFork?: () => void;
+  onDismissMergeConflict?: () => void;
   onCopy: (target: ThreadCopyTarget) => void;
   onArchive: () => void;
   onUnarchive: () => void;
@@ -43,16 +55,20 @@ export type ThreadActionsMenuProps = {
 };
 
 /**
- * Overflow actions of one conversation card: pin/unpin, rename, copy its
- * identifying values, archive or unarchive it, and delete it behind a
- * confirmation.
+ * Overflow actions of one conversation card: pin/unpin, rename, fork the
+ * conversation, copy its identifying values, archive or unarchive it, clear a
+ * recorded merge conflict and delete it behind a confirmation.
  */
 export function ThreadActionsMenu({
   archived,
   pinned = false,
+  branchName,
+  mergeConflict = false,
   onPin,
   onUnpin,
   onRename,
+  onFork,
+  onDismissMergeConflict,
   onCopy,
   onArchive,
   onUnarchive,
@@ -60,6 +76,7 @@ export function ThreadActionsMenu({
   onOpenChange,
 }: ThreadActionsMenuProps) {
   const t = useT();
+  const copyableBranch = branchName?.trim();
   return (
     <Menu
       triggerLabel={t("Thread actions")}
@@ -83,6 +100,20 @@ export function ThreadActionsMenu({
       <MenuItem icon={<Pencil className="size-3.5" />} onClick={onRename}>
         {t("Rename")}
       </MenuItem>
+      {onFork ? (
+        <MenuItem icon={<GitFork className="size-3.5" />} onClick={onFork}>
+          {t("Fork conversation")}
+        </MenuItem>
+      ) : null}
+      {mergeConflict && onDismissMergeConflict ? (
+        <MenuItem
+          icon={<GitMerge className="size-3.5" />}
+          onClick={onDismissMergeConflict}
+        >
+          {t("Ignore merge conflict")}
+        </MenuItem>
+      ) : null}
+      <MenuSeparator />
       <MenuSubmenu label={t("Copy")} icon={<Copy className="size-3.5" />}>
         <MenuItem
           icon={<MessageSquareText className="size-3.5" />}
@@ -97,6 +128,20 @@ export function ThreadActionsMenu({
           {t("Thread ID")}
         </MenuItem>
         <MenuItem
+          icon={<Link2 className="size-3.5" />}
+          onClick={() => onCopy("thread_reference")}
+        >
+          {t("Thread reference")}
+        </MenuItem>
+        {copyableBranch ? (
+          <MenuItem
+            icon={<GitBranch className="size-3.5" />}
+            onClick={() => onCopy("branch_name")}
+          >
+            {t("Branch")}
+          </MenuItem>
+        ) : null}
+        <MenuItem
           icon={<Folder className="size-3.5" />}
           onClick={() => onCopy("project_name")}
         >
@@ -109,6 +154,7 @@ export function ThreadActionsMenu({
           {t("Project path")}
         </MenuItem>
       </MenuSubmenu>
+      <MenuSeparator />
       <MenuItem
         icon={
           archived ? (

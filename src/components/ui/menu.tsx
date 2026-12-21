@@ -107,15 +107,18 @@ export type MenuSubmenuProps = {
 };
 
 /**
- * A nested menu opened by activating its trigger rather than by hovering, so
- * pointer, keyboard and assistive activation all take the same path.
+ * A nested menu whose flyout opens as soon as the pointer enters its trigger
+ * and stays reachable by click, Enter, Space or ArrowRight, so pointer,
+ * keyboard and assistive activation all take the same path.
  */
 export function MenuSubmenu({ label, icon, children }: MenuSubmenuProps) {
   const [open, setOpen] = useState(false);
   return (
     <BaseMenu.SubmenuRoot open={open} onOpenChange={setOpen}>
       <BaseMenu.SubmenuTrigger
-        openOnHover={false}
+        openOnHover
+        delay={0}
+        closeDelay={80}
         // Like the root trigger, open on the press itself so the nested rows
         // exist as soon as the click returns.
         onMouseDown={(event) => {

@@ -139,6 +139,7 @@ export type ThreadListColumnProps = {
   onArchiveThread?: (threadId: string) => void;
   onUnarchiveThread?: (threadId: string) => void;
   onRenameThread?: (threadId: string, title: string) => void;
+  onForkThread?: (threadId: string) => void;
   onDeleteThread?: (threadId: string) => void;
 };
 
@@ -249,6 +250,7 @@ export function ThreadListColumn({
   onArchiveThread,
   onUnarchiveThread,
   onRenameThread,
+  onForkThread,
   onDeleteThread,
 }: ThreadListColumnProps) {
   const { language, t } = useI18n();
@@ -479,6 +481,8 @@ export function ThreadListColumn({
         onArchive={onArchiveThread}
         onUnarchive={onUnarchiveThread}
         onRename={onRenameThread}
+        onFork={onForkThread}
+        onDismissMergeConflict={onDismissMergeConflict}
         onDelete={onDeleteThread}
       />
     );

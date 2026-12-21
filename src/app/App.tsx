@@ -17,6 +17,7 @@ import {
   projectBranchesKeys,
   projectKeys,
   resolveUpdateChecksPreferences,
+  threadKeys,
   workspaceKeys,
 } from "@braid/client-runtime";
 import type {
@@ -150,7 +151,7 @@ import {
 import { useTheme } from "../lib/theme";
 import type { ApprovalOpenTarget, TrayAction } from "../platform";
 import { getPlatform, platformMode } from "../platform";
-import { nextCommandId } from "./command-results";
+import { createdThreadFromCommand, nextCommandId } from "./command-results";
 import {
   eventMatchesShortcut,
   resolvedNewThreadShortcut,
@@ -1986,6 +1987,51 @@ function AppContent({
   };
 
   /**
+   * Forks one conversation row into a new thread on the same shared workspace
+   * and opens the new fork. The host is the authority on eligibility, so its
+   * refusal keeps the source row in place and reports the canonical reason.
+   */
+  const forkThread = async (threadId: string) => {
+    const source = knownThreadRows.find((row) => row.thread_id === threadId);
+    const sourceProjectId = source?.project_id;
+    const result = await runCommand({
+      method: "thread_fork",
+      thread_id: threadId,
+    });
+    if (asRecord(result)?.ok === false) {
+      return;
+    }
+    const created = createdThreadFromCommand(result);
+    if (!created) {
+      return;
+    }
+    const current = client.store.getState().hosts[client.hostId]?.threads ?? [];
+    if (!current.some((thread) => thread.thread_id === created.thread_id)) {
+      client.store.setThreads(
+        client.hostId,
+        created.project_id || sourceProjectId || "",
+        [...current, created],
+      );
+    }
+    const projectId = created.project_id || sourceProjectId;
+    if (projectId) {
+      revealProject(projectId);
+      setNewThreadProjectId(projectId);
+      setExplicitProjectId(projectId);
+      await queryClient.invalidateQueries({
+        queryKey: workspaceKeys.byProject(client.hostId, projectId).queryKey,
+      });
+    }
+    setAtHome(false);
+    setExplicitThreadId(created.thread_id);
+    // The fork commits a new thread row; a mutation refresh reconciles the
+    // merged row with the committed projection.
+    await queryClient.invalidateQueries({
+      queryKey: threadKeys.all(client.hostId),
+    });
+  };
+
+  /**
    * Clears a recorded merge conflict from the workspace a sidebar row binds, so
    * the Conflict mark leaves both the card and the session context panel.
    */
@@ -2683,6 +2729,7 @@ function AppContent({
             onArchiveThread={archiveThread}
             onUnarchiveThread={unarchiveThread}
             onRenameThread={renameThread}
+            onForkThread={(threadId) => void forkThread(threadId)}
             onDeleteThread={deleteThread}
             onPinThread={pinThread}
             onUnpinThread={unpinThread}

@@ -83,6 +83,7 @@ export type ProjectSidebarProps = {
   onArchiveThread?: (threadId: string) => void;
   onUnarchiveThread?: (threadId: string) => void;
   onRenameThread?: (threadId: string, title: string) => void;
+  onForkThread?: (threadId: string) => void;
   onDeleteThread?: (threadId: string) => void;
   onPinThread?: (threadId: string) => void;
   onUnpinThread?: (threadId: string) => void;
@@ -130,6 +131,7 @@ export function ProjectSidebar({
   onArchiveThread,
   onUnarchiveThread,
   onRenameThread,
+  onForkThread,
   onDeleteThread,
   onPinThread,
   onUnpinThread,
@@ -331,6 +333,7 @@ export function ProjectSidebar({
         onArchiveThread={onArchiveThread}
         onUnarchiveThread={onUnarchiveThread}
         onRenameThread={onRenameThread}
+        onForkThread={onForkThread}
         onDeleteThread={onDeleteThread}
         onPinThread={onPinThread}
         onUnpinThread={onUnpinThread}

@@ -33,6 +33,7 @@ import { cn } from "@/lib/utils";
 import { ThreadActionsMenu, type ThreadCopyTarget } from "./ThreadActionsMenu";
 import { type ThreadErrorHint, ThreadErrorPeek } from "./ThreadErrorPeek";
 import { ProjectBadge, threadStatusLabel } from "./thread-card-meta";
+import { threadReference } from "./thread-drag";
 import { type StatusDot, threadDisplayTitle } from "./thread-sections";
 
 const MONTHS = [
@@ -253,6 +254,8 @@ export type ThreadRowProps = {
   onArchive?: (threadId: string) => void;
   onUnarchive?: (threadId: string) => void;
   onRename?: (threadId: string, title: string) => void;
+  onFork?: (threadId: string) => void;
+  onDismissMergeConflict?: (threadId: string) => void;
   onDelete?: (threadId: string) => void;
 };
 
@@ -296,6 +299,8 @@ export function ThreadRow({
   onArchive,
   onUnarchive,
   onRename,
+  onFork,
+  onDismissMergeConflict,
   onDelete,
 }: ThreadRowProps) {
   const t = useT();
@@ -416,9 +421,13 @@ export function ThreadRow({
         ? title
         : target === "thread_id"
           ? thread.thread_id
-          : target === "project_name"
-            ? projectName
-            : projectPath;
+          : target === "thread_reference"
+            ? threadReference(thread.thread_id)
+            : target === "branch_name"
+              ? (effectiveBranch ?? "")
+              : target === "project_name"
+                ? projectName
+                : projectPath;
     try {
       await navigator.clipboard.writeText(value);
       setCopyError(null);
@@ -811,9 +820,17 @@ export function ThreadRow({
             <ThreadActionsMenu
               archived={archived}
               pinned={pinned}
+              branchName={effectiveBranch}
+              mergeConflict={mergeConflict !== null}
               onPin={() => onPin?.(thread.thread_id)}
               onUnpin={() => onUnpin?.(thread.thread_id)}
               onRename={beginRename}
+              onFork={onFork ? () => onFork(thread.thread_id) : undefined}
+              onDismissMergeConflict={
+                onDismissMergeConflict
+                  ? () => onDismissMergeConflict(thread.thread_id)
+                  : undefined
+              }
               onCopy={(target) => void copyValue(target)}
               onArchive={() => onArchive?.(thread.thread_id)}
               onUnarchive={() => onUnarchive?.(thread.thread_id)}
