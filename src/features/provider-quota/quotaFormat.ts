@@ -73,6 +73,65 @@ export function formatQuotaDuration(
   return t("{seconds}s", { seconds });
 }
 
+/** Formats a provider plan for visible labels, capitalizing a lowercase plan. */
+export function formatQuotaPlan(plan: string): string {
+  const trimmed = plan.trim();
+  if (!trimmed) {
+    return trimmed;
+  }
+  return trimmed === trimmed.toLowerCase()
+    ? `${trimmed[0]?.toUpperCase() ?? ""}${trimmed.slice(1)}`
+    : trimmed;
+}
+
+/** Plan label shown on a provider row: plan when known, note when unsupported. */
+export function quotaPickerPlanLabel(
+  snapshot: ProviderQuotaSnapshot | undefined,
+  t: Translate,
+): string | null {
+  if (!snapshot) {
+    return null;
+  }
+  if (snapshot.status === "unsupported") {
+    return t("No official plan");
+  }
+  const plan = snapshot.plan?.trim();
+  return plan ? formatQuotaPlan(plan) : null;
+}
+
+/**
+ * Stale partial-failure note shown under dimmed cached windows; includes how
+ * old the last successful read is when a timestamp exists.
+ */
+export function quotaStaleNote(
+  updatedAt: number | null | undefined,
+  nowMs: number,
+  t: Translate,
+): string {
+  if (
+    typeof updatedAt !== "number" ||
+    !Number.isFinite(updatedAt) ||
+    updatedAt <= 0
+  ) {
+    return t("Last successful read");
+  }
+  const seconds = Math.max(
+    0,
+    Math.floor((nowMs - timestampToMs(updatedAt)) / 1000),
+  );
+  return t("Last successful read: {age}, reusing cached result", {
+    age: relativeAge(seconds, t),
+  });
+}
+
+/** Local clock HH:MM for the next automatic refresh. */
+export function formatNextRefreshClock(ms: number): string {
+  const date = new Date(ms);
+  const hours = String(date.getHours()).padStart(2, "0");
+  const minutes = String(date.getMinutes()).padStart(2, "0");
+  return `${hours}:${minutes}`;
+}
+
 /** Localized window label, with the optional scope label appended. */
 export function quotaWindowLabel(
   window: ProviderQuotaWindow,
@@ -345,7 +404,7 @@ export function compactStatusCopy(
     case "not_installed":
       return t("CLI not detected");
     case "unsupported":
-      return t("No plan quota");
+      return t("No official plan quota");
     case "error":
       return t("Read failed");
     case "ready": {
@@ -355,53 +414,6 @@ export function compactStatusCopy(
     default:
       return t("Quota unavailable");
   }
-}
-
-/** Remaining seconds before a snapshot may be refreshed manually. */
-export function cooldownSeconds(
-  snapshot: ProviderQuotaSnapshot,
-  nowMs: number,
-): number {
-  const allowedAt = snapshot.refresh_allowed_at;
-  if (
-    typeof allowedAt !== "number" ||
-    !Number.isFinite(allowedAt) ||
-    allowedAt <= 0
-  ) {
-    return 0;
-  }
-  const diffMs = timestampToMs(allowedAt) - nowMs;
-  return diffMs <= 0 ? 0 : Math.ceil(diffMs / 1000);
-}
-
-/** Snapshots the backend will actually attempt to refresh on demand. */
-export function refreshableSnapshots(
-  snapshots: readonly ProviderQuotaSnapshot[],
-): ProviderQuotaSnapshot[] {
-  return snapshots.filter(
-    (snapshot) => snapshot.status === "ready" || snapshot.status === "error",
-  );
-}
-
-export function refreshCooldownSeconds(
-  snapshots: readonly ProviderQuotaSnapshot[],
-  nowMs: number,
-): number {
-  return refreshableSnapshots(snapshots).reduce(
-    (max, snapshot) => Math.max(max, cooldownSeconds(snapshot, nowMs)),
-    0,
-  );
-}
-
-export function allRefreshableCoolingDown(
-  snapshots: readonly ProviderQuotaSnapshot[],
-  nowMs: number,
-): boolean {
-  const refreshable = refreshableSnapshots(snapshots);
-  return (
-    refreshable.length > 0 &&
-    refreshable.every((snapshot) => cooldownSeconds(snapshot, nowMs) > 0)
-  );
 }
 
 /** Earliest next automatic refresh timestamp, normalized to milliseconds. */
@@ -537,13 +549,68 @@ export function quotaStatusCopy(
   }
 }
 
+/** Static provider-specific explanation of the fields the quota read parses. */
+export function quotaFieldNotes(
+  snapshot: ProviderQuotaSnapshot,
+  t: Translate,
+): string[] {
+  const provider = canonicalQuotaProviderId(snapshot.provider_id);
+  switch (provider) {
+    case "claude":
+      return [
+        t(
+          "Claude result text uses Current session for the 5-hour window and Current week for the weekly window; remaining is 100 minus used.",
+        ),
+        t(
+          "The local /usage slash command is read locally and does not send a model request.",
+        ),
+      ];
+    case "codex":
+      return [
+        t(
+          "Codex rateLimits.primary and rateLimits.secondary are RateLimitWindow values with usedPercent, windowDurationMins and resetsAt; 300 minutes is the 5-hour window and 10080 minutes is the weekly window.",
+        ),
+        t("Remaining quota is 100 minus usedPercent."),
+      ];
+    case "antigravity":
+      return [
+        t(
+          "Antigravity reads command.data.groups[].buckets[] with window (weekly or 5h), remaining_fraction and reset_time; remaining is round(remaining_fraction * 100), and group names are shown as returned.",
+        ),
+      ];
+    case "opencode":
+      return [
+        t(
+          "The OpenCode CLI only exposes stats and local usage, with no official plan quota command.",
+        ),
+      ];
+    default:
+      return [];
+  }
+}
+
+/** Localized status line shown in the details modal header. */
+export function quotaDetailsStatus(
+  snapshot: ProviderQuotaSnapshot,
+  t: Translate,
+): string {
+  switch (snapshot.status) {
+    case "ready":
+      return t("Read succeeded");
+    case "error":
+      return t("Read failed");
+    default:
+      return quotaStatusCopy(snapshot, t).title;
+  }
+}
+
 export function quotaStatusBadgeLabel(
   snapshot: ProviderQuotaSnapshot,
   t: Translate,
 ): string {
   switch (snapshot.status) {
     case "ready":
-      return snapshot.stale ? t("Stale") : t("Ready");
+      return snapshot.stale ? t("Stale") : t("Normal");
     case "api_key_only":
       return t("API key");
     case "auth_required":

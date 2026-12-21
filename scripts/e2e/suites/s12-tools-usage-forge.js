@@ -1250,7 +1250,7 @@ export default defineSuite({
                     "Used 16%",
                     "Used 22%",
                   ].every((needle) => text.includes(needle)) &&
-                  text.includes("plus"),
+                  text.includes("Plus"),
                 "Codex quota card",
                 LONG_TIMEOUT,
               );
@@ -1319,8 +1319,7 @@ export default defineSuite({
                 opencodeCard,
                 (text) =>
                   /No official plan quota/i.test(text) &&
-                  /does not expose an official plan quota/i.test(text) &&
-                  reasonText.every((needle) => text.includes(needle)),
+                  /does not expose an official plan quota/i.test(text),
                 "OpenCode quota card",
                 LONG_TIMEOUT,
               );
@@ -1329,11 +1328,52 @@ export default defineSuite({
                 "The OpenCode card did not explain that no official plan quota exists.",
               );
               check(
+                !/Check OpenCode API\/Zen billing separately/i.test(
+                  opencodeText,
+                ),
+                "The OpenCode card leaked the raw backend hint outside the details dialog.",
+              );
+              check(
                 (await opencodeCard
                   .getByRole("button", { name: /refresh|retry/i })
                   .count()) === 0,
                 "The unsupported OpenCode card rendered a refresh action.",
               );
+              const viewNote = opencodeCard.getByRole("button", {
+                name: /View note/i,
+              });
+              await viewNote.click();
+              const detailDialog = page.getByRole("dialog", {
+                name: /OpenCode · Quota read details/i,
+              });
+              await detailDialog.waitFor({
+                state: "visible",
+                timeout: DEFAULT_TIMEOUT,
+              });
+              const detailText = (
+                (await detailDialog.textContent()) ?? ""
+              ).trim();
+              check(
+                detailText.includes("Source command / RPC") &&
+                  detailText.includes("Field notes") &&
+                  detailText.includes("Read-only · no credentials") &&
+                  detailText.includes("No raw output") &&
+                  reasonText.every((needle) => detailText.includes(needle)),
+                `The OpenCode details dialog missed fields or the backend reason: "${detailText.slice(0, 400)}".`,
+              );
+              check(
+                (await detailDialog
+                  .getByRole("button", { name: /Close and retry/i })
+                  .count()) === 0,
+                "The unsupported details dialog offered a retry action.",
+              );
+              await detailDialog
+                .getByRole("button", { name: "Close", exact: true })
+                .click();
+              await detailDialog.waitFor({
+                state: "hidden",
+                timeout: DEFAULT_TIMEOUT,
+              });
               const actionNames = await section
                 .locator("button, a")
                 .evaluateAll((nodes) =>
@@ -1359,7 +1399,7 @@ export default defineSuite({
 
           await ctx.step(
             "S12-C05-S03",
-            "Refresh all updates timestamps and re-enters the manual cooldown",
+            "Refresh all bypasses cache immediately without a cooldown",
             async ({ check }) => {
               const section = quotaSection(page);
               const refreshAll = section
@@ -1385,17 +1425,10 @@ export default defineSuite({
                   snapshot,
                 ]),
               );
-              if (await refreshAll.isDisabled()) {
-                const label = ((await refreshAll.textContent()) ?? "").trim();
-                check(
-                  /^Refresh in \d+s$/.test(label),
-                  `The disabled Refresh all button did not show a cooldown label: "${label}".`,
-                );
-              }
-              const enabled = await waitForEnabled(refreshAll, 90_000);
+              const enabled = await waitForEnabled(refreshAll, 5_000);
               check(
                 enabled,
-                "The Refresh all button never became enabled after the initial cooldown.",
+                "The Refresh all button was disabled before any refresh.",
               );
               const enabledLabel = (
                 (await refreshAll.textContent()) ?? ""
@@ -1405,20 +1438,24 @@ export default defineSuite({
                 `The enabled button was labeled "${enabledLabel}" instead of Refresh all.`,
               );
 
-              const refreshResponsePromise = page.waitForResponse(
-                (response) =>
-                  new URL(response.url()).pathname ===
-                    "/api/provider-quotas/refresh" &&
-                  response.request().method() === "POST",
-                { timeout: DEFAULT_TIMEOUT },
-              );
-              await refreshAll.click();
-              const refreshResponse = await refreshResponsePromise;
-              check(
-                refreshResponse.status() === 200,
-                `POST /api/provider-quotas/refresh answered HTTP ${refreshResponse.status()}.`,
-              );
-              const refreshed = await refreshResponse.json();
+              const clickRefresh = async () => {
+                const refreshResponsePromise = page.waitForResponse(
+                  (response) =>
+                    new URL(response.url()).pathname ===
+                      "/api/provider-quotas/refresh" &&
+                    response.request().method() === "POST",
+                  { timeout: DEFAULT_TIMEOUT },
+                );
+                await refreshAll.click();
+                const refreshResponse = await refreshResponsePromise;
+                check(
+                  refreshResponse.status() === 200,
+                  `POST /api/provider-quotas/refresh answered HTTP ${refreshResponse.status()}.`,
+                );
+                return refreshResponse.json();
+              };
+
+              const refreshed = await clickRefresh();
               check(
                 refreshed &&
                   Array.isArray(refreshed.snapshots) &&
@@ -1447,35 +1484,42 @@ export default defineSuite({
                 "Refresh all did not advance the response generated_at timestamp.",
               );
 
-              const coolingText = await waitForTextContent(
+              const afterLabel = await waitForTextContent(
                 refreshAll,
-                (text) => /^Refresh in \d+s$/.test(text.trim()),
-                "Refresh all cooldown label",
+                (text) => /^Refresh all$/i.test(text.trim()),
+                "Refresh all button label after refreshing",
                 DEFAULT_TIMEOUT,
               );
               check(
-                await refreshAll.isDisabled(),
-                "The Refresh all button stayed enabled inside the manual cooldown.",
+                await waitForEnabled(refreshAll, DEFAULT_TIMEOUT),
+                `Refresh all stayed disabled after refreshing: "${afterLabel}".`,
               );
-              check(
-                /^Refresh in \d+s$/.test(coolingText.trim()),
-                `The Refresh all button did not show a seconds cooldown: "${coolingText.trim()}".`,
-              );
-              const now = Date.now();
-              const coolingSnapshots = refreshed.snapshots.filter((snapshot) =>
-                ["claude", "codex", "antigravity"].includes(
+
+              const refreshedAgain = await clickRefresh();
+              const firstById = new Map(
+                (refreshed.snapshots ?? []).map((snapshot) => [
                   snapshot.provider_id,
-                ),
+                  snapshot,
+                ]),
+              );
+              const changedAgain = ["claude", "codex", "antigravity"].filter(
+                (id) => {
+                  const previous = firstById.get(id);
+                  const next = refreshedAgain.snapshots?.find(
+                    (snapshot) => snapshot.provider_id === id,
+                  );
+                  return (
+                    next &&
+                    snapshotTimestamp(next) !== snapshotTimestamp(previous) &&
+                    next.status === "ready"
+                  );
+                },
               );
               check(
-                coolingSnapshots.every(
-                  (snapshot) =>
-                    typeof snapshot.refresh_allowed_at === "number" &&
-                    snapshot.refresh_allowed_at > now,
-                ),
-                "Refreshed snapshots did not carry a future refresh_allowed_at cooldown.",
+                changedAgain.length === 3,
+                `A second immediate refresh did not bypass the cache (changed: ${changedAgain.join(",")}).`,
               );
-              quota = refreshed;
+              quota = refreshedAgain;
             },
             { page },
           );
@@ -1545,6 +1589,22 @@ export default defineSuite({
                   summaryText.includes(`5h ${sessionRemaining}%`) &&
                   summaryText.includes(`Weekly ${weeklyRemaining}%`),
                 `The picker Claude quota line was not the concise 5h/Weekly summary: "${summaryText}".`,
+              );
+              check(
+                (await claudeOption
+                  .locator("[data-picker-quota-dot]")
+                  .count()) === 1,
+                "The picker quota row did not render its status dot.",
+              );
+              const codexOption = agents
+                .getByRole("option", { name: /^Codex/ })
+                .first();
+              const codexText = (
+                (await codexOption.textContent()) ?? ""
+              ).trim();
+              check(
+                /\bPlus\b/.test(codexText),
+                `The Codex picker row did not show its plan label: "${codexText}".`,
               );
 
               const antigravityOption = agents
@@ -1624,8 +1684,15 @@ export default defineSuite({
                 state: "visible",
                 timeout: LONG_TIMEOUT,
               });
+              const footerText = ((await footer.textContent()) ?? "").trim();
+              check(
+                footerText.includes(
+                  "Reuses cache for 1 min · checks every 5 min while open",
+                ),
+                `The picker footer did not show the cache/auto-refresh note: "${footerText}".`,
+              );
               const refresh = footer
-                .getByRole("button", { name: /^Refresh( in \d+s)?$/ })
+                .getByRole("button", { name: /^Refresh quota$/ })
                 .first();
               await refresh.waitFor({
                 state: "visible",
@@ -1633,12 +1700,22 @@ export default defineSuite({
               });
               const refreshLabel = ((await refresh.textContent()) ?? "").trim();
               check(
-                /^Refresh in \d+s$/.test(refreshLabel),
-                `The picker footer did not show the active cooldown: "${refreshLabel}".`,
+                /^Refresh quota$/.test(refreshLabel) &&
+                  !(await refresh.isDisabled()),
+                `The picker footer refresh control was not an enabled Refresh quota button: "${refreshLabel}".`,
               );
+              const pickerRefreshPromise = page.waitForResponse(
+                (response) =>
+                  new URL(response.url()).pathname ===
+                    "/api/provider-quotas/refresh" &&
+                  response.request().method() === "POST",
+                { timeout: DEFAULT_TIMEOUT },
+              );
+              await refresh.click();
+              const pickerRefresh = await pickerRefreshPromise;
               check(
-                await refresh.isDisabled(),
-                "The picker footer refresh control stayed enabled during cooldown.",
+                pickerRefresh.status() === 200,
+                `Picker refresh answered HTTP ${pickerRefresh.status()}.`,
               );
               const fullUsage = footer
                 .getByRole("button", { name: /^Full usage/ })

@@ -51,6 +51,7 @@ import {
   PickerQuotaFooter,
   PickerQuotaSummary,
   type ProviderQuotaHttp,
+  quotaPickerPlanLabel,
   useProviderQuotas,
 } from "../provider-quota";
 import {
@@ -1455,6 +1456,9 @@ export function Composer({
       quotaActive &&
       canonical !== null &&
       (quotaSnapshot !== undefined || quota.isLoading);
+    const planLabel = quotaActive
+      ? quotaPickerPlanLabel(quotaSnapshot, t)
+      : null;
     return (
       <div
         key={options.id}
@@ -1504,7 +1508,19 @@ export function Composer({
           />
         )}
         <span className="flex min-w-0 flex-1 flex-col">
-          <span className="truncate text-sm font-medium">{options.label}</span>
+          <span className="flex min-w-0 items-center gap-1.5">
+            <span className="min-w-0 truncate text-sm font-medium">
+              {options.label}
+            </span>
+            {planLabel ? (
+              <span
+                data-picker-plan-label={planLabel}
+                className="shrink-0 text-[10px] text-muted-foreground"
+              >
+                {planLabel}
+              </span>
+            ) : null}
+          </span>
           {showQuotaLine ? (
             <PickerQuotaSummary
               snapshot={quotaSnapshot}

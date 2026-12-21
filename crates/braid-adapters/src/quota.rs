@@ -1,9 +1,10 @@
 //! Official-plan quota reads for locally installed provider CLIs.
 //!
 //! Only the local embedded host exposes this surface. Each provider is read through its own CLI
-//! probe, bounded by an eight-second timeout, then cached with a manual-refresh cooldown, an
-//! automatic refresh schedule and a failure backoff. The service serializes reads behind one
-//! operation lock so concurrent requests coalesce instead of spawning duplicate probes.
+//! probe, bounded by an eight-second timeout, then cached with an automatic refresh schedule and a
+//! failure backoff. Manual reads bypass the cache and cooldown and reset the provider's failure
+//! count. The service serializes reads behind one operation lock so concurrent requests coalesce
+//! instead of spawning duplicate probes.
 
 use std::process::Stdio;
 use std::sync::{Arc, Mutex};
@@ -21,7 +22,7 @@ use tokio::process::Command;
 
 use crate::executable::find_executable;
 
-/// Per-provider cooldown applied after a manual refresh finishes.
+/// Advertised per-provider refresh-allowed delay after a read; manual reads ignore it.
 pub const MANUAL_COOLDOWN_SECS: i64 = 60;
 /// Automatic refresh interval after a successful read.
 pub const AUTO_REFRESH_SECS: i64 = 300;
@@ -149,7 +150,7 @@ pub trait QuotaProbe: Send + Sync {
 pub enum QuotaReadMode {
     /// Refresh providers whose automatic schedule is due.
     Automatic,
-    /// Refresh every provider not in manual cooldown, or only the named provider.
+    /// Probe every supported provider immediately, or only the named provider.
     Manual(Option<QuotaProvider>),
 }
 
@@ -289,7 +290,8 @@ fn bounded_raw(stdout: &str, stderr: &str, transcript: &str) -> Option<String> {
             text.push_str(stderr);
         }
     }
-    let trimmed = text.trim();
+    let redacted = braid_core::redaction::redact(&text);
+    let trimmed = redacted.trim();
     if trimmed.is_empty() {
         None
     } else {
@@ -298,7 +300,8 @@ fn bounded_raw(stdout: &str, stderr: &str, transcript: &str) -> Option<String> {
 }
 
 fn bounded_text(text: &str) -> Option<String> {
-    let trimmed = text.trim();
+    let redacted = braid_core::redaction::redact(text);
+    let trimmed = redacted.trim();
     if trimmed.is_empty() {
         None
     } else {
@@ -474,7 +477,7 @@ fn strip_ansi(input: &str) -> String {
         if ch == '\u{1b}' {
             if chars.peek() == Some(&'[') {
                 chars.next();
-                while let Some(next) = chars.next() {
+                for next in chars.by_ref() {
                     if ('@'..='~').contains(&next) {
                         break;
                     }
@@ -1092,7 +1095,10 @@ fn days_from_civil(year: i64, month: i64, day: i64) -> i64 {
 
 // ---- Service ----------------------------------------------------------------------------------
 
-/// Cached quota snapshots with per-provider cooldown, schedule and failure backoff.
+/// Cached quota snapshots with an automatic schedule and failure backoff.
+///
+/// Manual reads probe supported providers immediately, bypassing the schedule and cooldown, and
+/// reset each provider's previous failure count before the new outcome is applied.
 pub struct ProviderQuotaService {
     probe: Arc<dyn QuotaProbe>,
     clock: Arc<dyn Fn() -> i64 + Send + Sync>,
@@ -1124,6 +1130,7 @@ impl ProviderQuotaService {
     pub async fn read(&self, mode: QuotaReadMode) -> ProviderQuotasResponse {
         let _operation = self.operation.lock().await;
         let started_at = (self.clock)();
+        let manual = matches!(mode, QuotaReadMode::Manual(_));
         let due: Vec<QuotaProvider> = {
             let records = self
                 .records
@@ -1146,25 +1153,14 @@ impl ProviderQuotaService {
                 }
                 QuotaReadMode::Manual(None) => {
                     for provider in QuotaProvider::ALL {
-                        if provider.is_unsupported() {
-                            continue;
-                        }
-                        let allowed_at = records[provider.index()]
-                            .as_ref()
-                            .and_then(|record| record.refresh_allowed_at);
-                        if allowed_at.is_none_or(|at| started_at >= at) {
+                        if !provider.is_unsupported() {
                             due.push(provider);
                         }
                     }
                 }
                 QuotaReadMode::Manual(Some(provider)) => {
                     if !provider.is_unsupported() {
-                        let allowed_at = records[provider.index()]
-                            .as_ref()
-                            .and_then(|record| record.refresh_allowed_at);
-                        if allowed_at.is_none_or(|at| started_at >= at) {
-                            due.push(provider);
-                        }
+                        due.push(provider);
                     }
                 }
             }
@@ -1201,7 +1197,10 @@ impl ProviderQuotaService {
                 .lock()
                 .unwrap_or_else(|error| error.into_inner());
             for (provider, outcome) in outcomes {
-                let previous = records[provider.index()].clone();
+                let mut previous = records[provider.index()].clone();
+                if manual && let Some(record) = previous.as_mut() {
+                    record.consecutive_failures = 0;
+                }
                 records[provider.index()] = Some(apply_outcome(
                     provider,
                     previous.as_ref(),
@@ -1494,6 +1493,46 @@ mod tests {
         let truncated = truncate_chars(&text, RAW_OUTPUT_CHARS);
         assert_eq!(truncated.chars().count(), RAW_OUTPUT_CHARS);
         assert!(truncated.chars().all(|ch| ch == '你'));
+    }
+
+    #[test]
+    fn raw_output_redacts_credentials_and_keeps_quota_text() {
+        let credential = "0123456789abcdef".repeat(4);
+        let stdout = format!(
+            "Current session\n42% used\nResets 5pm (America/Los_Angeles)\nAuthorization: Bearer {credential}\n"
+        );
+        let raw = bounded_raw(&stdout, "", "").expect("raw output");
+        assert!(raw.contains("Current session\n42% used"), "{raw}");
+        assert!(raw.contains("Resets 5pm (America/Los_Angeles)"), "{raw}");
+        assert!(!raw.contains(&credential), "{raw}");
+        assert!(raw.contains("[redacted]"), "{raw}");
+
+        let transcript = format!("{{\"status\":\"ready\"}} token={credential}");
+        let text = bounded_text(&transcript).expect("bounded transcript");
+        assert!(text.contains("{\"status\":\"ready\"}"), "{text}");
+        assert!(!text.contains(&credential), "{text}");
+        assert!(text.contains("[redacted]"), "{text}");
+    }
+
+    #[test]
+    fn raw_output_redacts_before_truncation() {
+        let credential = "0123456789abcdef".repeat(4);
+        let prefix = "Current session 42% used\n".repeat(159);
+        let stdout = format!("{prefix}{}{credential}", " ".repeat(15));
+        let raw = bounded_raw(&stdout, "", "").expect("raw output");
+        assert_eq!(raw.chars().count(), RAW_OUTPUT_CHARS);
+        assert!(!raw.contains(&credential[..10]), "{raw}");
+        assert!(raw.contains("[redacted]"), "{raw}");
+    }
+
+    #[test]
+    fn strip_ansi_handles_single_final_byte_sequences() {
+        assert_eq!(strip_ansi("\u{1b}[m42% used\n"), "42% used\n");
+        assert_eq!(
+            strip_ansi("Current session\n42% used\u{1b}[K\nResets 5pm\n"),
+            "Current session\n42% used\nResets 5pm\n"
+        );
+        assert_eq!(strip_ansi("\u{1b}[1m42% used\u{1b}[0m"), "42% used");
     }
 
     #[test]
