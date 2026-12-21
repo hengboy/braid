@@ -769,6 +769,208 @@ export default defineSuite({
           },
           { page },
         );
+
+        await ctx.step(
+          "S07-C02-S05",
+          "Thread top bar keeps only actions while context shortcuts customize and persist",
+          async ({ check }) => {
+            const workspace = page.locator(
+              'section[aria-label="Thread workspace"]',
+            );
+            const shortcuts = page.locator(
+              '[data-testid="session-context-shortcuts"]',
+            );
+            await shortcuts.waitFor({
+              state: "visible",
+              timeout: DEFAULT_TIMEOUT,
+            });
+            check(
+              (await shortcuts
+                .locator('[data-testid="session-context-shortcut-files"]')
+                .count()) === 1 &&
+                (await shortcuts
+                  .locator('[data-testid="session-context-shortcut-browser"]')
+                  .count()) === 1 &&
+                (await shortcuts
+                  .locator('[data-testid="session-context-shortcut-review"]')
+                  .count()) === 1,
+              "The context panel must offer Files, Browser and Review shortcuts.",
+            );
+            check(
+              await workspace
+                .getByRole("button", { name: "Review", exact: true })
+                .evaluate((el) =>
+                  Boolean(
+                    el.closest('[data-testid="session-context-shortcuts"]'),
+                  ),
+                ),
+              "Review must live in the context panel shortcut list.",
+            );
+            check(
+              await workspace
+                .getByRole("button", { name: "Files", exact: true })
+                .evaluate((el) =>
+                  Boolean(
+                    el.closest('[data-testid="session-context-shortcuts"]'),
+                  ),
+                ),
+              "Files must live in the context panel shortcut list.",
+            );
+            check(
+              (await workspace
+                .locator('button[aria-label="New workbench tab"]')
+                .count()) === 0,
+              "The closed session top bar must not render a workbench menu trigger.",
+            );
+            check(
+              (await workspace
+                .getByRole("button", { name: "Archive thread", exact: true })
+                .count()) === 0 &&
+                (await workspace
+                  .getByRole("button", {
+                    name: "Unarchive thread",
+                    exact: true,
+                  })
+                  .count()) === 0,
+              "The session top bar must not render an independent archive button.",
+            );
+            const actions = workspace.getByRole("button", {
+              name: "Thread actions",
+              exact: true,
+            });
+            check(
+              (await actions.count()) === 1,
+              "The session top bar must expose exactly one Thread actions menu.",
+            );
+            await actions.click();
+            const menu = page.getByRole("menu", {
+              name: "Thread actions",
+              exact: true,
+            });
+            await menu.waitFor({ state: "visible", timeout: DEFAULT_TIMEOUT });
+            check(
+              await menu
+                .getByRole("menuitem", { name: "Archive", exact: true })
+                .isVisible(),
+              "The top bar Thread actions menu must contain Archive.",
+            );
+            await page.keyboard.press("Escape");
+            await menu.waitFor({
+              state: "hidden",
+              timeout: DEFAULT_TIMEOUT,
+            });
+
+            await page.getByTestId("session-context-shortcut-files").click();
+            await page
+              .getByRole("region", { name: "Workbench panel" })
+              .waitFor({ state: "visible", timeout: DEFAULT_TIMEOUT });
+            await page
+              .getByRole("tab", { name: "Files", exact: true })
+              .waitFor({ state: "visible", timeout: DEFAULT_TIMEOUT });
+            check(
+              await page
+                .getByRole("region", { name: "Workbench panel" })
+                .isVisible(),
+              "Files shortcut must open the workbench.",
+            );
+            await closeReview(page);
+            await shortcuts.waitFor({
+              state: "visible",
+              timeout: DEFAULT_TIMEOUT,
+            });
+
+            await page.getByTestId("session-context-customize").click();
+            const dialog = page.getByRole("dialog", {
+              name: "Customize session context",
+              exact: true,
+            });
+            await dialog.waitFor({
+              state: "visible",
+              timeout: DEFAULT_TIMEOUT,
+            });
+            await dialog
+              .getByRole("checkbox", { name: "Steps", exact: true })
+              .uncheck();
+            await page.waitForFunction(
+              () =>
+                document.querySelector(
+                  '[data-testid="session-context-tasks"]',
+                ) === null,
+              undefined,
+              { timeout: DEFAULT_TIMEOUT },
+            );
+            const persistedHidden = await page.evaluate(() => {
+              const raw = localStorage.getItem("braid.preferences");
+              return raw
+                ? (JSON.parse(raw).contextPanel?.hidden ?? null)
+                : null;
+            });
+            check(
+              Array.isArray(persistedHidden) &&
+                persistedHidden.includes("steps"),
+              "Hiding Steps must persist contextPanel.hidden under braid.preferences.",
+            );
+            await page.keyboard.press("Escape");
+
+            await page.reload({ waitUntil: "networkidle" });
+            await page
+              .getByRole("button", { name: "Search threads", exact: true })
+              .waitFor({ state: "visible", timeout: DEFAULT_TIMEOUT });
+            await selectProject(page, "e2e-repo");
+            await page
+              .locator(
+                `[data-thread-card][data-thread-id="${threadId}"] > button`,
+              )
+              .first()
+              .click();
+            await shortcuts.waitFor({
+              state: "visible",
+              timeout: DEFAULT_TIMEOUT,
+            });
+            check(
+              (await page
+                .locator('[data-testid="session-context-tasks"]')
+                .count()) === 0,
+              "Hidden Steps must stay hidden after a real page reload.",
+            );
+            await page.getByTestId("session-context-customize").click();
+            const reloadedDialog = page.getByRole("dialog", {
+              name: "Customize session context",
+              exact: true,
+            });
+            await reloadedDialog.waitFor({
+              state: "visible",
+              timeout: DEFAULT_TIMEOUT,
+            });
+            check(
+              !(await reloadedDialog
+                .getByRole("checkbox", { name: "Steps", exact: true })
+                .isChecked()),
+              "The reloaded customize dialog must keep Steps unchecked.",
+            );
+            await page.getByTestId("session-context-customize-reset").click();
+            await page
+              .locator('[data-testid="session-context-tasks"]')
+              .waitFor({ state: "visible", timeout: DEFAULT_TIMEOUT });
+            check(
+              await reloadedDialog
+                .getByRole("checkbox", { name: "Steps", exact: true })
+                .isChecked(),
+              "Reset to defaults must restore Steps.",
+            );
+            await page.keyboard.press("Escape");
+
+            await page.getByTestId("session-context-shortcut-review").click();
+            await page
+              .getByRole("region", { name: "Workbench panel" })
+              .waitFor({ state: "visible", timeout: DEFAULT_TIMEOUT });
+            await page
+              .getByRole("tab", { name: "Review", exact: true })
+              .waitFor({ state: "visible", timeout: DEFAULT_TIMEOUT });
+            await closeReview(page);
+          },
+          { page },
+        );
       },
     }),
     defineCase({

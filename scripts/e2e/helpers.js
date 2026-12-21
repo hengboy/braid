@@ -568,11 +568,26 @@ export async function openReview(page, tab = "diff") {
   const tabButton = page.getByRole("tab", {
     name: new RegExp(`^${triggerName}$`, "i"),
   });
-  if (!(await panel.isVisible().catch(() => false))) {
-    const shortcut = page.locator(`[data-testid="${shortcutId}"]`);
-    await shortcut.waitFor({ state: "visible", timeout: DEFAULT_TIMEOUT });
-    await shortcut.click();
-  } else if ((await tabButton.count()) === 0) {
+  const shortcut = page.locator(`[data-testid="${shortcutId}"]`);
+  // A restored workbench tab opens the lazy panel asynchronously after a
+  // reload, so wait for either the panel or a visible context shortcut before
+  // deciding which entry point to use.
+  const deadline = Date.now() + DEFAULT_TIMEOUT;
+  while (Date.now() < deadline) {
+    if (await panel.isVisible().catch(() => false)) {
+      break;
+    }
+    if (
+      (await shortcut.isVisible().catch(() => false)) &&
+      (await shortcut.isEnabled().catch(() => false))
+    ) {
+      await shortcut.click();
+      break;
+    }
+    await delay(50);
+  }
+  await panel.waitFor({ state: "visible", timeout: DEFAULT_TIMEOUT });
+  if ((await tabButton.count()) === 0) {
     const trigger = panel
       .getByRole("button", { name: "New workbench tab", exact: true })
       .first();
@@ -584,7 +599,6 @@ export async function openReview(page, tab = "diff") {
     await item.waitFor({ state: "visible", timeout: DEFAULT_TIMEOUT });
     await item.click();
   }
-  await panel.waitFor({ state: "visible", timeout: DEFAULT_TIMEOUT });
   await tabButton.waitFor({ state: "visible", timeout: DEFAULT_TIMEOUT });
   await tabButton.click();
 }

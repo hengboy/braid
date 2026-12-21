@@ -285,6 +285,43 @@ describe("session context integration", () => {
     await waitFor(() => expect(storedContextPanelHidden()).toBeUndefined());
   });
 
+  it("dismisses the narrow context overlay when a shortcut opens the workbench", async () => {
+    const user = userEvent.setup();
+    const client = setupThreadClient();
+    renderApp(client);
+    await openThread("Auth refactor");
+
+    const workspace = screen.getByRole("region", {
+      name: "Thread workspace",
+    });
+    const trigger = within(workspace).getByRole("button", {
+      name: "Session context",
+    });
+    const column = screen.getByTestId("session-context-panel")
+      .parentElement as HTMLElement;
+    await user.click(trigger);
+    expect(trigger).toHaveAttribute("aria-expanded", "true");
+    expect(
+      document.querySelector("[data-session-context-backdrop]"),
+    ).not.toBeNull();
+    expect(column.className.split(/\s+/)).toContain("absolute");
+
+    await user.click(
+      within(screen.getByTestId("session-context-shortcuts")).getByRole(
+        "button",
+        { name: "Files" },
+      ),
+    );
+    expect(
+      await screen.findByRole("region", { name: "Workbench panel" }),
+    ).toBeInTheDocument();
+    expect(trigger).toHaveAttribute("aria-expanded", "false");
+    expect(
+      document.querySelector("[data-session-context-backdrop]"),
+    ).toBeNull();
+    expect(column.className.split(/\s+/)).not.toContain("absolute");
+  });
+
   it("hides context panel shortcuts for No Project threads", async () => {
     const client = createFakeClient();
     client.store.setHostDescriptor(client.hostId, hostDescriptor());

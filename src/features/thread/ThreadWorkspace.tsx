@@ -1747,17 +1747,46 @@ export function ThreadWorkspace({
                 onOpenBackgroundTask={openBackgroundTaskFromPanel}
                 onCancelBackgroundTask={cancelBackgroundTaskFromPanel}
                 onOpenFiles={
-                  hiddenSpace ? undefined : (onOpenFiles ?? onToggleFiles)
+                  hiddenSpace
+                    ? undefined
+                    : (() => {
+                        const open = onOpenFiles ?? onToggleFiles;
+                        return open
+                          ? () => {
+                              setContextOpen(false);
+                              open();
+                            }
+                          : undefined;
+                      })()
                 }
                 canOpenFiles={
                   hiddenSpace
                     ? undefined
                     : (canOpenFiles ?? Boolean(onOpenFiles || onToggleFiles))
                 }
-                onOpenBrowser={hiddenSpace ? undefined : onOpenBrowser}
+                onOpenBrowser={
+                  hiddenSpace
+                    ? undefined
+                    : onOpenBrowser
+                      ? () => {
+                          setContextOpen(false);
+                          onOpenBrowser();
+                        }
+                      : undefined
+                }
                 canOpenBrowser={hiddenSpace ? undefined : canOpenBrowser}
                 onOpenReview={
-                  hiddenSpace ? undefined : (onOpenDiff ?? onToggleReview)
+                  hiddenSpace
+                    ? undefined
+                    : (() => {
+                        const open = onOpenDiff ?? onToggleReview;
+                        return open
+                          ? () => {
+                              setContextOpen(false);
+                              open();
+                            }
+                          : undefined;
+                      })()
                 }
                 canOpenReview={
                   hiddenSpace
