@@ -1101,6 +1101,40 @@ describe("session context panel", () => {
     expect(column.className.split(/\s+/)).not.toContain("@min-[720px]:hidden");
   });
 
+  it("suppresses the narrow context trigger and overlay while the workbench drawer is open", async () => {
+    const user = userEvent.setup();
+    const client = createFakeClient();
+    client.store.setHostDescriptor(client.hostId, hostDescriptor());
+    seedOpenThread(client, { turns: [usageTurn()] });
+    renderApp(client);
+    await openThread("Auth refactor");
+
+    const trigger = screen.getByRole("button", { name: "Session context" });
+    const column = contextPanel().parentElement as HTMLElement;
+    expect(trigger.className.split(/\s+/)).not.toContain("hidden");
+
+    await user.click(screen.getByTestId("session-context-changes-open"));
+    await screen.findByRole("region", { name: "Workbench panel" });
+
+    expect(trigger.className.split(/\s+/)).toContain("hidden");
+    await user.click(trigger);
+    expect(trigger).toHaveAttribute("aria-expanded", "false");
+    expect(
+      document.querySelector("[data-session-context-backdrop]"),
+    ).toBeNull();
+    expect(column.className.split(/\s+/)).toContain("hidden");
+    expect(column.className.split(/\s+/)).not.toContain("absolute");
+
+    await user.click(
+      within(
+        await screen.findByRole("region", { name: "Workbench panel" }),
+      ).getByRole("button", { name: "Close panel" }),
+    );
+    await waitFor(() =>
+      expect(trigger.className.split(/\s+/)).not.toContain("hidden"),
+    );
+  });
+
   it("opens the single context card as a narrow overlay and dismisses it", async () => {
     const user = userEvent.setup();
     const client = createFakeClient();

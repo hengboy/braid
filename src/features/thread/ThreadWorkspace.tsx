@@ -817,8 +817,17 @@ export function ThreadWorkspace({
     setContextOpen(false);
   }, [threadId]);
 
+  const contextOverlayOpen = contextOpen && !drawerOpen;
+  // Opening the dynamic workbench drawer hands it the conversation's right
+  // edge, so it also dismisses and suppresses the narrow context overlay.
+  useEffect(() => {
+    if (drawerOpen) {
+      setContextOpen(false);
+    }
+  }, [drawerOpen]);
+
   // The narrow context overlay joins the shared non-modal Escape stack.
-  useEscapeDismiss(contextOpen, () => setContextOpen(false));
+  useEscapeDismiss(contextOverlayOpen, () => setContextOpen(false));
 
   useEffect(() => {
     const resolutions = approvals.filter(
@@ -1564,10 +1573,14 @@ export function ThreadWorkspace({
               size="sm"
               variant="ghost"
               aria-label={t("Session context")}
-              aria-expanded={contextOpen}
+              aria-expanded={contextOverlayOpen}
               title={t("Session context")}
-              onClick={() => setContextOpen((open) => !open)}
-              className="@min-[720px]:hidden"
+              onClick={() => {
+                if (!drawerOpen) {
+                  setContextOpen((open) => !open);
+                }
+              }}
+              className={cn("@min-[720px]:hidden", drawerOpen && "hidden")}
             >
               <Info aria-hidden="true" className="size-3.5" />
             </Button>
@@ -1772,7 +1785,7 @@ export function ThreadWorkspace({
               )}
             </div>
 
-            {contextOpen ? (
+            {contextOverlayOpen ? (
               <div
                 data-session-context-backdrop
                 aria-hidden="true"
@@ -1784,7 +1797,7 @@ export function ThreadWorkspace({
             <div
               className={cn(
                 "shrink-0",
-                contextOpen
+                contextOverlayOpen
                   ? "absolute top-2 right-3 z-30 w-72 max-w-[calc(100%-1.5rem)] shadow-2xl"
                   : "hidden",
                 // The wide card yields to the dynamic tab drawer so the drawer
