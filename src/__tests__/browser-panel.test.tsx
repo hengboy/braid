@@ -134,7 +134,7 @@ function spaceFixture(overrides: Partial<BrowserSpace> = {}): BrowserSpace {
     project_id: "project-1",
     name: "Braid Project Space",
     profile_dir_name: "project-project-1",
-    display_mode: "headful",
+    display_mode: "headless",
     policy: EMPTY_POLICY,
     status: "active",
     browser_version: "131.0",
@@ -377,6 +377,20 @@ function installFetch(host: HostFixture): {
     }
     if (method === "GET" && path === "/api/browser/spaces") {
       return jsonResponse({ spaces: host.spaces });
+    }
+    if (method === "POST" && path === "/api/browser/spaces/ensure") {
+      const requested = body as Partial<BrowserSpace>;
+      const existing = host.spaces.find(
+        (space) =>
+          (space.project_id ?? null) === (requested.project_id ?? null),
+      );
+      if (existing) {
+        const updated = { ...existing, ...requested };
+        host.spaces = host.spaces.map((space) =>
+          space.space_id === existing.space_id ? updated : space,
+        );
+        return jsonResponse({ space: updated });
+      }
     }
     if (
       method === "POST" &&
@@ -973,6 +987,77 @@ describe("BrowserPanel", () => {
           call.method === "POST" && call.path === "/api/browser/sessions",
       ),
     ).toBe(true);
+  });
+
+  it("creates the project browser space headless by default", async () => {
+    const host = createHostFixture({ spaces: [], sessions: [] });
+    const view = renderPanel(host);
+
+    await waitFor(() =>
+      expect(
+        view.calls.some(
+          (call) =>
+            call.method === "POST" &&
+            call.path === "/api/browser/spaces/ensure",
+        ),
+      ).toBe(true),
+    );
+    const ensureCall = view.calls.find(
+      (call) =>
+        call.method === "POST" && call.path === "/api/browser/spaces/ensure",
+    );
+    expect(ensureCall?.body).toMatchObject({
+      project_id: "project-1",
+      display_mode: "headless",
+    });
+    await waitFor(() =>
+      expect(
+        view.calls.some(
+          (call) =>
+            call.method === "POST" && call.path === "/api/browser/sessions",
+        ),
+      ).toBe(true),
+    );
+  });
+
+  it("resets a persisted headful project space to headless before opening a session", async () => {
+    const host = createHostFixture({
+      spaces: [spaceFixture({ display_mode: "headful" })],
+      sessions: [],
+    });
+    const view = renderPanel(host);
+
+    await waitFor(() =>
+      expect(
+        view.calls.some(
+          (call) =>
+            call.method === "POST" &&
+            call.path === "/api/browser/spaces/ensure",
+        ),
+      ).toBe(true),
+    );
+    const ensureIndex = view.calls.findIndex(
+      (call) =>
+        call.method === "POST" && call.path === "/api/browser/spaces/ensure",
+    );
+    const ensureCall = view.calls[ensureIndex];
+    expect(ensureCall?.body).toMatchObject({
+      project_id: "project-1",
+      display_mode: "headless",
+    });
+    await waitFor(() =>
+      expect(
+        view.calls.some(
+          (call) =>
+            call.method === "POST" && call.path === "/api/browser/sessions",
+        ),
+      ).toBe(true),
+    );
+    const sessionIndex = view.calls.findIndex(
+      (call) => call.method === "POST" && call.path === "/api/browser/sessions",
+    );
+    expect(ensureIndex).toBeLessThan(sessionIndex);
+    expect(host.spaces[0]?.display_mode).toBe("headless");
   });
 
   it("removes the agent overlay instantly on Take Control and returns control through the lease API", async () => {

@@ -310,19 +310,24 @@ export function BrowserPanel({
         spaces.find(
           (item) => (item.project_id ?? null) === (projectId ?? null),
         ) ?? spaces[0];
-      let nextSpaces = spaces;
-      if (!space) {
+      let storedSpaces = spaces;
+      if (!space || (projectId && space.display_mode !== "headless")) {
         const request = {
           project_id: projectId ?? null,
           name: projectName?.trim() || "Browser",
-          display_mode: "headful" as const,
+          display_mode: "headless" as const,
         };
-        space = projectId
+        const ensured = projectId
           ? await browser.ensureProjectSpace(request)
           : await browser.createSpace(request);
-        nextSpaces = [...spaces, space];
+        storedSpaces = spaces.some((item) => item.space_id === ensured.space_id)
+          ? spaces.map((item) =>
+              item.space_id === ensured.space_id ? ensured : item,
+            )
+          : [...spaces, ensured];
+        space = ensured;
       }
-      store.setBrowserSpaces(hostId, nextSpaces);
+      store.setBrowserSpaces(hostId, storedSpaces);
       const sessions = await browser.listSessions();
       store.setBrowserSessions(hostId, sessions);
       const liveSpaceSessions = sessions.filter(

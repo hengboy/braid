@@ -1284,6 +1284,42 @@ describe("session link interception", () => {
     }
   });
 
+  it("routes a URL-only inline code span through the provider as a real link", () => {
+    const opener = vi.fn(() => true);
+    render(
+      <SessionLinkProvider value={opener}>
+        <MarkdownText text="服务地址：`http://127.0.0.1:17420`。" />
+      </SessionLinkProvider>,
+    );
+
+    const link = screen.getByRole("link", {
+      name: "http://127.0.0.1:17420",
+    });
+    expect(link).toHaveAttribute("href", "http://127.0.0.1:17420");
+    expect(link).toHaveAttribute("rel", "noopener noreferrer");
+    expect(clickPrevented(link)).toBe(true);
+    expect(opener).toHaveBeenCalledWith("http://127.0.0.1:17420");
+  });
+
+  it("keeps ordinary inline code and fenced URL code inert", () => {
+    const opener = vi.fn(() => true);
+    render(
+      <SessionLinkProvider value={opener}>
+        <MarkdownText
+          text={[
+            "Keep `const value = 1` as code.",
+            "```",
+            "http://127.0.0.1:17420",
+            "```",
+          ].join("\n")}
+        />
+      </SessionLinkProvider>,
+    );
+
+    expect(screen.queryByRole("link")).not.toBeInTheDocument();
+    expect(opener).not.toHaveBeenCalled();
+  });
+
   it("leaves the anchor default intact when the provider opener declines the link", () => {
     const opener = vi.fn(() => false);
     render(

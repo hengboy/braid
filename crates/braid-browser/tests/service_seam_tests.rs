@@ -50,6 +50,7 @@ impl BrowserEngine for FakeEngine {
     fn capabilities(&self) -> BrowserCapabilities {
         BrowserCapabilities {
             supports_browser: true,
+            supports_native_browser_window: true,
             browser_engine: "fake".to_owned(),
             ..Default::default()
         }
@@ -364,6 +365,41 @@ async fn stage_sample_upload(dir: &Path, service: &BrowserService, session_id: &
         .files[0]
         .staged_file_id
         .clone()
+}
+
+#[tokio::test]
+async fn ensure_project_space_defaults_headless_and_normalizes_existing_headful() {
+    let (_dir, service, engine, _storage) = service_rig().await;
+    let created = service
+        .ensure_project_space("project-default", Some("Default"))
+        .await
+        .expect("default project space");
+    assert_eq!(created.display_mode, BrowserDisplayMode::Headless);
+
+    let existing = service
+        .create_space(&CreateBrowserSpaceRequest {
+            project_id: Some("project-existing".to_owned()),
+            name: "Existing".to_owned(),
+            display_mode: BrowserDisplayMode::Headful,
+            policy: None,
+        })
+        .await
+        .expect("existing headful space")
+        .space;
+    let normalized = service
+        .ensure_project_space("project-existing", Some("Existing"))
+        .await
+        .expect("normalized project space");
+    assert_eq!(normalized.space_id, existing.space_id);
+    assert_eq!(normalized.display_mode, BrowserDisplayMode::Headless);
+    assert!(
+        engine
+            .stopped_spaces
+            .lock()
+            .unwrap_or_else(|poison| poison.into_inner())
+            .contains(&existing.space_id),
+        "normalizing an existing headful space must stop it before relaunch"
+    );
 }
 
 #[tokio::test]

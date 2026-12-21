@@ -9,8 +9,8 @@ use std::sync::Arc;
 
 use braid_core::storage::Storage;
 use braid_protocol::browser::{
-    BrowserDisplayMode, BrowserPolicy, BrowserSpace, BrowserSpaceStatus, CreateBrowserSpaceRequest,
-    UpdateBrowserPolicyRequest,
+    BrowserDisplayMode, BrowserPolicy, BrowserSessionStatus, BrowserSpace, BrowserSpaceStatus,
+    CreateBrowserSpaceRequest, UpdateBrowserPolicyRequest,
 };
 use sha2::{Digest, Sha256};
 use uuid::Uuid;
@@ -112,7 +112,32 @@ impl BrowserSpaceManager {
             .await?;
         if let Some(space) = existing.into_iter().next() {
             let _ = self.ensure_private_profile_dir(&space)?;
-            return Ok(space);
+            if space.display_mode == display_mode {
+                return Ok(space);
+            }
+            let _ = self.engine.stop_space(&space.space_id).await;
+            let now = braid_core::now_ms();
+            let mut updated = space;
+            updated.display_mode = display_mode;
+            updated.status = BrowserSpaceStatus::Closed;
+            updated.pid = None;
+            updated.updated_at = now;
+            let updated = self.storage.upsert_browser_space(&updated).await?;
+            for mut session in self
+                .storage
+                .list_browser_sessions(Some(&updated.space_id))
+                .await?
+            {
+                if !matches!(
+                    session.status,
+                    BrowserSessionStatus::Closed | BrowserSessionStatus::Crashed
+                ) {
+                    session.status = BrowserSessionStatus::Closed;
+                    session.updated_at = now;
+                    let _ = self.storage.upsert_browser_session(&session).await;
+                }
+            }
+            return Ok(updated);
         }
         let space_id = Uuid::now_v7().to_string();
         let now = braid_core::now_ms();

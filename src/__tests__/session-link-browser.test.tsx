@@ -67,7 +67,7 @@ function spaceFixture(overrides: Partial<BrowserSpace> = {}): BrowserSpace {
     project_id: "proj-1",
     name: "Braid Space",
     profile_dir_name: "project-proj-1",
-    display_mode: "headful",
+    display_mode: "headless",
     policy: EMPTY_POLICY,
     status: "active",
     browser_version: "131.0",
