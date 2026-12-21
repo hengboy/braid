@@ -41,7 +41,6 @@ import {
   useRef,
   useState,
 } from "react";
-import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import { Dialog } from "@/components/ui/dialog";
 import { failureOr } from "@/lib/errors";
@@ -54,7 +53,7 @@ import { ComposerSettingsPanel } from "./ComposerSettings";
 import type { HostSwitcherHost } from "./HostSwitcher";
 import { HostsSettingsPanel } from "./HostsSettings";
 import { NotificationsSettingsPanel } from "./NotificationsSettings";
-import { ProjectWorktreeConfigPanel } from "./ProjectWorktreeConfigPanel";
+import { ProjectsSettingsPanel } from "./ProjectsSettingsPanel";
 import { ProviderSettingsPanel } from "./ProviderSettingsPanel";
 import { ShortcutSettings } from "./ShortcutSettings";
 import type { DesktopUpdateController } from "./useDesktopUpdate";
@@ -121,6 +120,10 @@ export type HostSettingsDialogProps = {
     projectId: string,
     body: UpdateWorktreeConfigRequest,
   ) => Promise<WorktreeConfigResponse>;
+  /** Whether the host's project list is still loading. */
+  projectsLoading?: boolean;
+  /** Whether the host's project list failed to load. */
+  projectsError?: boolean;
   onLoadCliControl?: () => Promise<CliControlStatus>;
   onSetCliControl?: (enabled: boolean) => Promise<CliControlStatus>;
   onInstallBraidSkill?: () => Promise<CliControlStatus>;
@@ -333,6 +336,8 @@ export function HostSettingsDialog({
   focusedProjectId,
   onLoadWorktreeConfig,
   onSaveWorktreeConfig,
+  projectsLoading,
+  projectsError,
   onLoadCliControl,
   onSetCliControl,
   onInstallBraidSkill,
@@ -379,17 +384,7 @@ export function HostSettingsDialog({
     null,
   );
   const [exporting, setExporting] = useState(false);
-  const [updatingProjects, setUpdatingProjects] = useState<
-    Record<string, true>
-  >({});
-  const [expandedWorktreeProject, setExpandedWorktreeProject] = useState<
-    string | null
-  >(null);
-  const [projectErrors, setProjectErrors] = useState<Record<string, string>>(
-    {},
-  );
   const sequence = useRef(0);
-  const projectCards = useRef(new Map<string, HTMLLIElement>());
   const scrollContainer = useRef<HTMLDivElement | null>(null);
   const latest = useRef({ loadTokens, downloadDiagnostics });
   useEffect(() => {
@@ -429,8 +424,6 @@ export function HostSettingsDialog({
     setRevokeError(null);
     setExportError(null);
     setConfirmingTokenId(null);
-    setUpdatingProjects({});
-    setProjectErrors({});
   }, [hostId]);
 
   useEffect(() => {
@@ -460,15 +453,9 @@ export function HostSettingsDialog({
     if (!open || !focusedProjectId) {
       return;
     }
-    // A project-row entry point opens Settings on the Projects pane, so the
-    // chosen card exists by the time the next frame runs.
+    // A project-row entry point opens Settings on the Projects pane, where the
+    // chosen project card claims focus on the next frame.
     setCategory("projects");
-    // The dialog's own open-focus pass runs in the same commit, so the project
-    // card claims focus on the next frame to win over the popup itself.
-    const frame = requestAnimationFrame(() => {
-      projectCards.current.get(focusedProjectId)?.focus();
-    });
-    return () => cancelAnimationFrame(frame);
   }, [open, focusedProjectId]);
 
   const requestClose = () => {
@@ -513,38 +500,6 @@ export function HostSettingsDialog({
       setExportError(failureOr(error, ""));
     } finally {
       setExporting(false);
-    }
-  };
-
-  /**
-   * Persists one project's auto-worktree policy. Only the toggled project is
-   * marked pending, and a rejection stays inside that project's own card.
-   */
-  const toggleProject = async (project: Project, enabled: boolean) => {
-    const toggle = onToggleAutoWorktree;
-    if (!toggle) {
-      return;
-    }
-    const projectId = project.project_id;
-    setProjectErrors((current) => {
-      const next = { ...current };
-      delete next[projectId];
-      return next;
-    });
-    setUpdatingProjects((current) => ({ ...current, [projectId]: true }));
-    try {
-      await toggle(projectId, enabled);
-    } catch (error) {
-      setProjectErrors((current) => ({
-        ...current,
-        [projectId]: failureOr(error, ""),
-      }));
-    } finally {
-      setUpdatingProjects((current) => {
-        const next = { ...current };
-        delete next[projectId];
-        return next;
-      });
     }
   };
 
@@ -795,157 +750,19 @@ export function HostSettingsDialog({
         return <NotificationsSettingsPanel />;
       case "projects":
         return (
-          <section className="flex flex-col gap-3">
-            <div className="flex items-center justify-between gap-2">
-              <h3 className="text-xs font-semibold tracking-wide text-foreground uppercase">
-                {t("Projects")}
-              </h3>
-              <span className="text-xs text-muted-foreground">
-                {projects.length}
-              </span>
-            </div>
-            {projects.length === 0 ? (
-              <p className="text-xs text-muted-foreground">
-                {t("No projects registered on this host.")}
-              </p>
-            ) : (
-              <ul className="flex flex-col gap-2">
-                {projects.map((project) => {
-                  const projectId = project.project_id;
-                  const pending = projectId in updatingProjects;
-                  const checked = project.auto_worktree === true;
-                  return (
-                    <li
-                      key={projectId}
-                      ref={(element) => {
-                        if (element) {
-                          projectCards.current.set(projectId, element);
-                        } else {
-                          projectCards.current.delete(projectId);
-                        }
-                      }}
-                      data-project-card={projectId}
-                      tabIndex={-1}
-                      className="flex flex-col gap-3 rounded-md border border-border bg-surface p-3 outline-none focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-focus"
-                    >
-                      <div className="flex items-start justify-between gap-2">
-                        <div className="flex min-w-0 flex-col">
-                          <span className="truncate text-sm font-medium text-foreground">
-                            {project.name}
-                          </span>
-                          <span
-                            className="truncate text-xs text-muted-foreground"
-                            title={project.root_path}
-                          >
-                            {project.root_path}
-                          </span>
-                        </div>
-                        <Badge tone="neutral">{project.default_branch}</Badge>
-                      </div>
-                      <div className="flex items-center justify-between gap-3 border-t border-border pt-3">
-                        <div className="flex min-w-0 flex-col">
-                          <span className="text-xs font-medium text-foreground">
-                            {t("Auto worktree")}
-                          </span>
-                          <span className="text-[0.65rem] text-muted-foreground">
-                            {t(
-                              "Automatically create an isolated Git worktree for new threads.",
-                            )}
-                          </span>
-                        </div>
-                        <label
-                          htmlFor={`project-auto-worktree-${projectId}`}
-                          className="relative inline-flex shrink-0 cursor-pointer items-center"
-                        >
-                          <input
-                            id={`project-auto-worktree-${projectId}`}
-                            type="checkbox"
-                            aria-label={t("Auto worktree for {name}", {
-                              name: project.name,
-                            })}
-                            className="peer sr-only"
-                            checked={checked}
-                            disabled={pending}
-                            onChange={(event) =>
-                              void toggleProject(project, event.target.checked)
-                            }
-                          />
-                          <span
-                            aria-hidden="true"
-                            className={cn(
-                              "relative inline-block h-5 w-9 rounded-full border transition-colors",
-                              "peer-focus-visible:outline-2 peer-focus-visible:outline-offset-2 peer-focus-visible:outline-focus",
-                              checked
-                                ? "border-accent bg-accent"
-                                : "border-border bg-surface-muted",
-                              pending && "opacity-45",
-                            )}
-                          >
-                            <span
-                              aria-hidden="true"
-                              className={cn(
-                                "absolute top-1/2 left-0.5 size-4 -translate-y-1/2 rounded-full shadow-sm transition-transform",
-                                checked
-                                  ? "translate-x-4 bg-accent-foreground"
-                                  : "bg-surface-raised",
-                              )}
-                            />
-                          </span>
-                        </label>
-                      </div>
-                      {onLoadWorktreeConfig && onSaveWorktreeConfig ? (
-                        <div className="flex items-center justify-between gap-3 border-t border-border pt-3">
-                          <div className="flex min-w-0 flex-col">
-                            <span className="text-xs font-medium text-foreground">
-                              {t("Worktree cold start")}
-                            </span>
-                            <span className="text-[0.65rem] text-muted-foreground">
-                              {t(
-                                "Copy ignored files, share directories and run setup actions for new worktrees.",
-                              )}
-                            </span>
-                          </div>
-                          <Button
-                            size="sm"
-                            variant="outline"
-                            data-testid={`worktree-config-toggle-${projectId}`}
-                            onClick={() =>
-                              setExpandedWorktreeProject((current) =>
-                                current === projectId ? null : projectId,
-                              )
-                            }
-                          >
-                            {expandedWorktreeProject === projectId
-                              ? t("Hide")
-                              : t("Configure")}
-                          </Button>
-                        </div>
-                      ) : null}
-                      {expandedWorktreeProject === projectId &&
-                      onLoadWorktreeConfig &&
-                      onSaveWorktreeConfig ? (
-                        <ProjectWorktreeConfigPanel
-                          project={project}
-                          loadConfig={onLoadWorktreeConfig}
-                          saveConfig={onSaveWorktreeConfig}
-                          editableByHost={
-                            descriptor?.capabilities
-                              .supports_worktree_bootstrap === true
-                          }
-                          onClose={() => setExpandedWorktreeProject(null)}
-                        />
-                      ) : null}
-                      {projectErrors[projectId] ? (
-                        <p role="alert" className="text-xs text-danger">
-                          {projectErrors[projectId]}
-                        </p>
-                      ) : null}
-                    </li>
-                  );
-                })}
-              </ul>
-            )}
-          </section>
+          <ProjectsSettingsPanel
+            key={hostId ?? "local"}
+            projects={projects}
+            onToggleAutoWorktree={onToggleAutoWorktree}
+            focusedProjectId={focusedProjectId}
+            onLoadWorktreeConfig={onLoadWorktreeConfig}
+            onSaveWorktreeConfig={onSaveWorktreeConfig}
+            editableByHost={
+              descriptor?.capabilities.supports_worktree_bootstrap === true
+            }
+            loading={projectsLoading}
+            error={projectsError}
+          />
         );
       case "providers":
         return checks !== undefined || availableProviders !== undefined ? (
