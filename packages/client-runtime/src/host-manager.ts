@@ -196,6 +196,10 @@ export class HostManager {
   private readonly registrations = new Map<string, RemoteHostRegistration>();
   private readonly updateListeners = new Set<() => void>();
   private readonly wireOffs = new Map<string, Array<() => void>>();
+  private readonly globalSubscriptions = new WeakMap<
+    HostConnection,
+    Promise<void>
+  >();
   private readonly latencyTimers = new Map<
     string,
     ReturnType<typeof setInterval>
@@ -497,22 +501,23 @@ export class HostManager {
       if (status === "connected") {
         connection.descriptor =
           connection.rpc.descriptor ?? connection.descriptor;
+        // Every connected socket, whether from `connectHost` or a manual
+        // `rpc.connect()`, carries its own host-wide summary stream. The
+        // in-flight dedupe keeps `connectHost` and this listener from doubling
+        // the request on the initial connection.
+        void this.subscribeGlobal(connection);
         if (previous === "reconnecting") {
-          // A reconnect replaces the socket, so the host-wide summary stream it
-          // carried is gone; re-subscribing makes approvals and auth prompts
-          // issued while this host was unreachable visible again. The first
-          // successful connect is subscribed by `connectHost` after its
-          // descriptor is known. A new session also needs a fresh latency
-          // measurement, and its probe timer is re-armed in case the previous
-          // one was cleared.
-          void this.subscribeGlobal(connection);
+          // A reconnect replaces the socket; re-arm the latency measurement
+          // and probe timer in case the previous one was cleared.
           void this.probeLatency(connection);
           this.scheduleLatencyProbe(connection);
         }
       } else {
-        // A lost socket invalidates the latency reading, and the summary
-        // snapshot it carried stays stale until `global.subscribe` answers on
-        // the next session.
+        // The subscription belonged to the lost socket, so a fresh connect
+        // must subscribe again. A lost socket also invalidates the latency
+        // reading, and the summary snapshot stays stale until `global.subscribe`
+        // answers on the next session.
+        this.globalSubscriptions.delete(connection);
         connection.rttMs = undefined;
         if (previous === "connected") {
           this.globals.set(connection.hostId, emptyGlobalState());
@@ -538,13 +543,26 @@ export class HostManager {
     this.scheduleLatencyProbe(connection);
   }
 
-  private async subscribeGlobal(connection: HostConnection): Promise<void> {
-    let snapshot: GlobalSubscribeResult;
-    try {
-      snapshot = await connection.rpc.globalSubscribe();
-    } catch {
-      return;
+  private subscribeGlobal(connection: HostConnection): Promise<void> {
+    const existing = this.globalSubscriptions.get(connection);
+    if (existing !== undefined) {
+      return existing;
     }
+    const subscription = this.runGlobalSubscription(connection).catch(() => {
+      // A failed subscription must not pin the dedupe entry, or the next
+      // reconnect could never retry it.
+      if (this.globalSubscriptions.get(connection) === subscription) {
+        this.globalSubscriptions.delete(connection);
+      }
+    });
+    this.globalSubscriptions.set(connection, subscription);
+    return subscription;
+  }
+
+  private async runGlobalSubscription(
+    connection: HostConnection,
+  ): Promise<void> {
+    const snapshot = await connection.rpc.globalSubscribe();
     this.applyGlobalSnapshot(connection.hostId, snapshot);
     this.notify();
   }

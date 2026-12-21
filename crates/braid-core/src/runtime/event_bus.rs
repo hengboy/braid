@@ -645,6 +645,7 @@ fn is_summary_event(event: &ServerEvent) -> bool {
             | ServerEvent::ProvidersUpdated { .. }
             | ServerEvent::BrowserSpaceUpdated { .. }
             | ServerEvent::BrowserSessionUpdated { .. }
+            | ServerEvent::BrowserSessionOpenedByAgent { .. }
             | ServerEvent::BrowserLeaseChanged { .. }
             | ServerEvent::BrowserApprovalRequested { .. }
             | ServerEvent::BrowserApprovalResolved { .. }

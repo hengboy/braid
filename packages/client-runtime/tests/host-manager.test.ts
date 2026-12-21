@@ -674,6 +674,55 @@ describe("HostManager connection pool", () => {
 });
 
 describe("HostManager reconnect global subscription", () => {
+  it("manual_connect_after_initial_failure_subscribes_global_once_and_applies_snapshot", async () => {
+    const approval = pendingApproval("ap-pair", "t-pair");
+    const h = createHarness({
+      platformMode: "web",
+      failConnectAttempts: { local: 1 },
+      globalsByHost: {
+        local: {
+          pending_approvals: [approval],
+          pending_action_approvals: [] as ActionApproval[],
+          auth_required_threads: [],
+        },
+      },
+    });
+    await h.start();
+    await settle();
+    expect(h.manager.get("local")?.status).toBe("reconnecting");
+    expect(h.sockets).toHaveLength(1);
+    expect(
+      h.sockets
+        .flatMap((socket) => socket.sent)
+        .filter((frame) => frame.method === "global_subscribe"),
+    ).toHaveLength(0);
+
+    const rpc = h.manager.rpc("local");
+    expect(rpc).toBeDefined();
+    const statuses: string[] = [];
+    rpc?.onStatus((status) => statuses.push(status));
+    await rpc?.connect();
+    await settle();
+
+    // The manual connect goes reconnecting -> connecting -> connected, so the
+    // connected transition must still trigger one global subscription.
+    expect(statuses).toEqual(["connecting", "connected"]);
+    expect(h.manager.get("local")?.status).toBe("connected");
+    expect(h.sockets.length).toBeGreaterThan(1);
+    const reconnected = h.sockets[h.sockets.length - 1];
+    expect(
+      reconnected?.sent.filter((frame) => frame.method === "global_subscribe"),
+    ).toHaveLength(1);
+    expect(
+      h.sockets
+        .flatMap((socket) => socket.sent)
+        .filter((frame) => frame.method === "global_subscribe"),
+    ).toHaveLength(1);
+    expect(h.manager.pendingApprovals()).toEqual([
+      { hostId: "local", approval },
+    ]);
+  });
+
   it("fresh_global_subscribe_after_reconnect_restores_pending_approval", async () => {
     vi.useFakeTimers();
     try {

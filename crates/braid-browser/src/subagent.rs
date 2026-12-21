@@ -50,6 +50,7 @@ impl BrowserSubagentManager {
         service: &BrowserService,
         request: &StartBrowserSubagentRequest,
         actor: &str,
+        agent_opened: bool,
     ) -> BrowserResult<BrowserSubagentRun> {
         let task = request.task.trim();
         if task.is_empty() {
@@ -60,13 +61,16 @@ impl BrowserSubagentManager {
         let space = resolve_space(service, request).await?;
         let run_id = Uuid::now_v7().to_string();
         let owner = owner_id(&run_id);
-        let session = service
-            .open_session(&OpenBrowserSessionRequest {
-                space_id: space.space_id.clone(),
-                thread_id: request.thread_id.clone(),
-                url: None,
-            })
-            .await?;
+        let open_request = OpenBrowserSessionRequest {
+            space_id: space.space_id.clone(),
+            thread_id: request.thread_id.clone(),
+            url: None,
+        };
+        let session = if agent_opened {
+            service.open_agent_session(&open_request).await?
+        } else {
+            service.open_session(&open_request).await?
+        };
         let acquired = service
             .leases()
             .acquire(&session.session_id, &owner, false, None)

@@ -252,6 +252,12 @@ export type UiPreferences = {
 
 const DEFAULT_SIDEBAR_COLLAPSED = false;
 
+/** One agent-opened browser session awaiting the workbench's open decision. */
+export type PendingBrowserAgentOpen = {
+  sessionId: string;
+  projectId: string | null;
+};
+
 /**
  * Browser control-plane projection of one host: isolated spaces, live
  * sessions, fencing-token leases, pending approvals, isolated downloads,
@@ -260,6 +266,8 @@ const DEFAULT_SIDEBAR_COLLAPSED = false;
 export type BrowserState = {
   spaces: BrowserSpace[];
   sessions: BrowserSession[];
+  /** Agent-opened sessions in arrival order until the workbench consumes them. */
+  pendingAgentOpens: PendingBrowserAgentOpen[];
   leasesBySessionId: Record<string, ControlLease | null>;
   approvalsById: Record<string, BrowserApproval>;
   downloadsBySessionId: Record<string, BrowserDownload[]>;
@@ -275,6 +283,7 @@ function emptyBrowserState(): BrowserState {
   return {
     spaces: [],
     sessions: [],
+    pendingAgentOpens: [],
     leasesBySessionId: {},
     approvalsById: {},
     downloadsBySessionId: {},
@@ -454,6 +463,8 @@ export type BraidStoreApi = StoreApi<BraidState> & {
     sessionId: string,
     lease: ControlLease | null,
   ): void;
+  /** Drops the named sessions from the pending agent-open queue. */
+  consumeBrowserAgentOpens(hostId: HostId, sessionIds: readonly string[]): void;
   /** Inserts or replaces one browser approval request. */
   setBrowserApproval(hostId: HostId, approval: BrowserApproval): void;
   /** Replaces the isolated download list of one session. */
@@ -2960,6 +2971,25 @@ function reduceEvent(
         ...applied,
         browser: upsertBrowserSession(applied.browser, event.session),
       };
+    case "browser_session_opened_by_agent": {
+      const browser = upsertBrowserSession(applied.browser, event.session);
+      const sessionId = event.session.session_id;
+      if (
+        browser.pendingAgentOpens.some((entry) => entry.sessionId === sessionId)
+      ) {
+        return { ...applied, browser };
+      }
+      return {
+        ...applied,
+        browser: {
+          ...browser,
+          pendingAgentOpens: [
+            ...browser.pendingAgentOpens,
+            { sessionId, projectId: event.project_id ?? null },
+          ],
+        },
+      };
+    }
     case "browser_lease_changed":
       return {
         ...applied,
@@ -3777,6 +3807,23 @@ export function createBraidStore(): BraidStoreApi {
         ...host,
         browser: withBrowserLease(host.browser, sessionId, lease),
       }));
+    },
+    consumeBrowserAgentOpens(hostId, sessionIds) {
+      if (sessionIds.length === 0) {
+        return;
+      }
+      const consumed = new Set(sessionIds);
+      updateHost(hostId, (host) => {
+        const pending = host.browser.pendingAgentOpens;
+        const next = pending.filter((entry) => !consumed.has(entry.sessionId));
+        if (next.length === pending.length) {
+          return null;
+        }
+        return {
+          ...host,
+          browser: { ...host.browser, pendingAgentOpens: next },
+        };
+      });
     },
     setBrowserApproval(hostId, approval) {
       updateHost(hostId, (host) => ({
