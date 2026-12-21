@@ -34,7 +34,7 @@ import { Button } from "@/components/ui/button";
 import { ContextMenu, ContextMenuItem } from "@/components/ui/context-menu";
 import { type Translate, useT } from "@/lib/i18n";
 import { cn } from "@/lib/utils";
-import { BrowserPanel } from "../browser";
+import { type BrowserOpenUrlRequest, BrowserPanel } from "../browser";
 import { BackgroundTaskPane } from "./BackgroundTaskPane";
 import {
   DiffViewer,
@@ -120,6 +120,14 @@ export type WorkbenchPanelProps = {
   browserProjectName?: string;
   /** Isolated browser session the browser tab should focus on. */
   focusBrowserSessionId?: string | null;
+  /** Pending request to open one URL in the built-in browser. */
+  openUrlRequest?: BrowserOpenUrlRequest | null;
+  /** Called once when the browser panel has consumed a link-open request. */
+  onOpenUrlHandled?: (requestId: number) => void;
+  /** Reports the active browser page title for the workbench tab label. */
+  onBrowserTitleChange?: (title: string) => void;
+  /** Reports the active browser session id so a remount restores it. */
+  onBrowserActiveSessionChange?: (sessionId: string | null) => void;
 };
 
 /** Commit-message generation progress of the active workspace scope. */
@@ -272,6 +280,10 @@ export function WorkbenchPanel({
   browserClient,
   browserProjectName,
   focusBrowserSessionId,
+  openUrlRequest,
+  onOpenUrlHandled,
+  onBrowserTitleChange,
+  onBrowserActiveSessionChange,
 }: WorkbenchPanelProps) {
   const t = useT();
   const [view, setView] = useState<DiffViewSettings>(() =>
@@ -764,6 +776,10 @@ export function WorkbenchPanel({
             projectName={browserProjectName}
             threadId={activeTab.threadId ?? threadId ?? null}
             focusSessionId={focusBrowserSessionId}
+            openUrlRequest={openUrlRequest}
+            onOpenUrlHandled={onOpenUrlHandled}
+            onTitleChange={onBrowserTitleChange}
+            onActiveSessionChange={onBrowserActiveSessionChange}
           />
         ) : (
           <p className="px-3 pt-2 text-xs text-muted-foreground">

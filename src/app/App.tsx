@@ -90,9 +90,11 @@ import {
   externalFilePath,
   type OpenFileHandler,
 } from "../components/agentic/open-file";
+import { SessionLinkProvider } from "../components/agentic/session-link-context";
 import { Button } from "../components/ui/button";
 import { Dialog } from "../components/ui/dialog";
 import { useEscapeDismiss } from "../components/ui/escape-layer";
+import type { BrowserOpenUrlRequest } from "../features/browser";
 import { buildPaletteItems } from "../features/command-palette/paletteItems";
 import { HostHeader } from "../features/host-status/HostHeader";
 import { SidebarUpdateCenter } from "../features/host-status/SidebarUpdateCenter";
@@ -149,6 +151,7 @@ import {
   useI18n,
 } from "../lib/i18n";
 import { useTheme } from "../lib/theme";
+import { isHttpUrl } from "../lib/url";
 import type { ApprovalOpenTarget, TrayAction } from "../platform";
 import { getPlatform, platformMode } from "../platform";
 import { createdThreadFromCommand, nextCommandId } from "./command-results";
@@ -1173,6 +1176,9 @@ function AppContent({
   const [browserFocusSessionId, setBrowserFocusSessionId] = useState<
     string | null
   >(null);
+  const [browserOpenRequest, setBrowserOpenRequest] =
+    useState<BrowserOpenUrlRequest | null>(null);
+  const browserOpenRequestIdRef = useRef(0);
 
   const sidebarWidth = preferences.layout?.sidebarWidth;
   const sidebarPercent = preferences.layout?.sidebarPercent;
@@ -1517,6 +1523,7 @@ function AppContent({
     canOpenBrowser,
     browserActive,
     openBrowser,
+    setBrowserTabTitle,
     toggleBrowserTab,
     toggleDrawerWidth,
     closeNarrowDrawer,
@@ -1542,6 +1549,47 @@ function AppContent({
     });
   }, [client.baseUrl, client.ptyToken, client.wsUrl]);
   browserToggleRef.current = toggleBrowserTab;
+
+  // A pending link target belongs to the scope that clicked it; switching host,
+  // thread or project drops it instead of firing in another conversation.
+  useEffect(() => {
+    setBrowserOpenRequest(null);
+  }, [client.hostId, selectedThreadId, drawerProjectId]);
+
+  const openSessionLink = useCallback(
+    (url: string): boolean => {
+      if (!canOpenBrowser || !isHttpUrl(url)) {
+        return false;
+      }
+      const id = ++browserOpenRequestIdRef.current;
+      setBrowserOpenRequest({ id, url });
+      openBrowser();
+      setBrowserNotice(null);
+      return true;
+    },
+    [canOpenBrowser, openBrowser],
+  );
+
+  const handleBrowserOpenUrlHandled = useCallback((id: number) => {
+    setBrowserOpenRequest((current) =>
+      current && current.id === id ? null : current,
+    );
+  }, []);
+
+  const handleCloseTab = useCallback(
+    (tabId: string) => {
+      if (tabId.startsWith("browser:")) {
+        setBrowserOpenRequest(null);
+      }
+      closeTab(tabId);
+    },
+    [closeTab],
+  );
+
+  const handleCloseAllTabs = useCallback(() => {
+    setBrowserOpenRequest(null);
+    closeAllTabs();
+  }, [closeAllTabs]);
 
   const handleOpenBackgroundTask = useCallback(
     (taskId: string) => {
@@ -3078,11 +3126,15 @@ function AppContent({
             : undefined)
         }
         focusBrowserSessionId={browserFocusSessionId}
+        openUrlRequest={browserOpenRequest}
+        onOpenUrlHandled={handleBrowserOpenUrlHandled}
+        onBrowserTitleChange={setBrowserTabTitle}
+        onBrowserActiveSessionChange={setBrowserFocusSessionId}
         onActivateTab={activateTab}
-        onCloseTab={closeTab}
+        onCloseTab={handleCloseTab}
         onCloseOtherTabs={closeOtherTabs}
         onCloseTabsToRight={closeTabsToRight}
-        onCloseAllTabs={closeAllTabs}
+        onCloseAllTabs={handleCloseAllTabs}
         onOpenDiff={openDiff}
         onOpenFiles={openFiles}
         onOpenFile={openFile}
@@ -3218,7 +3270,7 @@ function AppContent({
     });
   }
 
-  return (
+  const appRoot = (
     <div
       className="relative flex h-screen flex-col bg-background text-foreground"
       data-titlebar={macTitlebar ? "macos" : undefined}
@@ -3591,5 +3643,9 @@ function AppContent({
         onPair={pair}
       />
     </div>
+  );
+
+  return (
+    <SessionLinkProvider value={openSessionLink}>{appRoot}</SessionLinkProvider>
   );
 }

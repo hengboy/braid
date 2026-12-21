@@ -68,6 +68,7 @@ export function createTauriAdapter(): Platform {
       invoke<void>("open_in_external_editor", { path }),
     revealInFileManager: (path) =>
       invoke<void>("reveal_in_file_manager", { path }),
+    openExternalUrl: (url) => invoke<void>("open_external_url", { url }),
     windowControl: (action) => invoke<void>("window_control", { action }),
     getMainWindowBounds: async () => {
       const bounds = await invoke<WindowBounds>("get_main_window_bounds");

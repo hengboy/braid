@@ -23,6 +23,7 @@ import {
   useWorkspaceRoot,
 } from "./file-preview";
 import type { OpenFileHandler } from "./open-file";
+import { useSessionLinkOpener } from "./session-link-context";
 import { extractToolFileDiffs, type FileDiffEntry } from "./tool-diff";
 import { prettyToolInput, toolInputField, toolInputObject } from "./tool-input";
 
@@ -370,6 +371,7 @@ function FileSearchEvidence({
 
 function WebSearchEvidence({ tool }: { tool: ToolCallProgress }) {
   const t = useT();
+  const opener = useSessionLinkOpener();
   const web = tool.metadata?.web;
   return (
     <>
@@ -386,8 +388,18 @@ function WebSearchEvidence({ tool }: { tool: ToolCallProgress }) {
                 {isHttpUrl(result.url) ? (
                   <a
                     href={result.url}
-                    target="_blank"
+                    target={opener ? undefined : "_blank"}
                     rel="noopener noreferrer"
+                    onClick={(event) => {
+                      if (opener?.(result.url)) {
+                        event.preventDefault();
+                      }
+                    }}
+                    onAuxClick={(event) => {
+                      if (event.button === 1 && opener?.(result.url)) {
+                        event.preventDefault();
+                      }
+                    }}
                     className="inline-flex items-center gap-1 break-all font-medium text-accent hover:underline"
                   >
                     <span>{result.title || result.url}</span>
@@ -419,6 +431,7 @@ function WebSearchEvidence({ tool }: { tool: ToolCallProgress }) {
 
 function WebFetchEvidence({ tool }: { tool: ToolCallProgress }) {
   const t = useT();
+  const opener = useSessionLinkOpener();
   const web = tool.metadata?.web;
   const url = web?.url ?? tool.input;
   return (
@@ -428,8 +441,18 @@ function WebFetchEvidence({ tool }: { tool: ToolCallProgress }) {
           isHttpUrl(url) ? (
             <a
               href={url}
-              target="_blank"
+              target={opener ? undefined : "_blank"}
               rel="noopener noreferrer"
+              onClick={(event) => {
+                if (opener?.(url)) {
+                  event.preventDefault();
+                }
+              }}
+              onAuxClick={(event) => {
+                if (event.button === 1 && opener?.(url)) {
+                  event.preventDefault();
+                }
+              }}
               className="inline-flex items-center gap-1 break-all font-mono text-xs text-accent hover:underline"
             >
               <span>{url}</span>

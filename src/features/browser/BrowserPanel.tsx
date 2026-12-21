@@ -9,9 +9,16 @@ import {
 import type {
   BrowserApproval,
   BrowserSession,
+  BrowserSubagentRun,
   HostToClient,
 } from "@braid/protocol-ts";
-import { AlertTriangle, Globe, LoaderCircle, RefreshCw } from "lucide-react";
+import {
+  AlertTriangle,
+  ExternalLink,
+  Globe,
+  LoaderCircle,
+  RefreshCw,
+} from "lucide-react";
 import {
   type KeyboardEvent as ReactKeyboardEvent,
   useCallback,
@@ -36,6 +43,10 @@ import {
   BrowserSubagentStrip,
 } from "./BrowserSubagentStrip";
 import { type BrowserControlMode, BrowserToolbar } from "./BrowserToolbar";
+import {
+  type HumanSessionCandidate,
+  pickHumanBrowserSession,
+} from "./human-session";
 
 export type BrowserPanelClient = {
   hostId: string;
@@ -43,6 +54,12 @@ export type BrowserPanelClient = {
   baseUrl?: string;
   wsUrl?: string;
   token?: string;
+};
+
+/** One pending workbench request to open a URL in the built-in browser. */
+export type BrowserOpenUrlRequest = {
+  id: number;
+  url: string;
 };
 
 export type BrowserPanelProps = {
@@ -56,6 +73,14 @@ export type BrowserPanelProps = {
   focusSessionId?: string | null;
   /** Read-only desktop window bounds resolver, falling back to the platform adapter. */
   resolveMainWindowBounds?: () => Promise<BrowserWindowBounds | null>;
+  /** Pending request to open one URL in the human browser session. */
+  openUrlRequest?: BrowserOpenUrlRequest | null;
+  /** Called once when `openUrlRequest` has been consumed. */
+  onOpenUrlHandled?: (requestId: number) => void;
+  /** Reports the active page title for the workbench tab label. */
+  onTitleChange?: (title: string) => void;
+  /** Reports the active browser session id, so a remount restores it. */
+  onActiveSessionChange?: (sessionId: string | null) => void;
 };
 
 function errorMessage(error: unknown): string {
@@ -77,6 +102,10 @@ export function BrowserPanel({
   threadId = null,
   focusSessionId = null,
   resolveMainWindowBounds,
+  openUrlRequest = null,
+  onOpenUrlHandled,
+  onTitleChange,
+  onActiveSessionChange,
 }: BrowserPanelProps) {
   const { hostId, store } = client;
 
@@ -134,12 +163,92 @@ export function BrowserPanel({
   const [stopBusy, setStopBusy] = useState(false);
   const [delegateBusy, setDelegateBusy] = useState(false);
   const [delegateError, setDelegateError] = useState<string | null>(null);
+  const [linkOpening, setLinkOpening] = useState<string | null>(null);
+  const [linkOpenError, setLinkOpenError] = useState<{
+    url: string;
+    message: string;
+  } | null>(null);
+  const [linkExternalError, setLinkExternalError] = useState<string | null>(
+    null,
+  );
 
   const bootRef = useRef<{ key: string; promise: Promise<void> } | null>(null);
   const controlBusyRef = useRef(false);
   const stopBusyRef = useRef(false);
   const followupBusyRef = useRef(false);
   const delegateBusyRef = useRef(false);
+  const mountedRef = useRef(true);
+  const consumedRequestIdsRef = useRef<Set<number>>(new Set());
+  const linkOpenChainRef = useRef<Promise<void>>(Promise.resolve());
+  const linkOpenSequenceRef = useRef(0);
+  const linkOpsPendingRef = useRef(0);
+  const openUrlInHumanSessionRef = useRef<(url: string) => Promise<void>>(
+    async () => {},
+  );
+  const openUrlRequestRef = useRef<BrowserOpenUrlRequest | null>(null);
+  const onOpenUrlHandledRef = useRef<((requestId: number) => void) | undefined>(
+    undefined,
+  );
+  const onTitleChangeRef = useRef<((title: string) => void) | undefined>(
+    undefined,
+  );
+  const onActiveSessionChangeRef = useRef<
+    ((sessionId: string | null) => void) | undefined
+  >(undefined);
+  const activeSessionIdRef = useRef<string | null>(null);
+  const focusSessionIdRef = useRef<string | null>(null);
+  const appliedFocusSessionIdRef = useRef<string | null>(null);
+  const lastReportedActiveSessionRef = useRef<string | null | undefined>(
+    undefined,
+  );
+
+  openUrlRequestRef.current = openUrlRequest ?? null;
+  onOpenUrlHandledRef.current = onOpenUrlHandled;
+  onTitleChangeRef.current = onTitleChange;
+  onActiveSessionChangeRef.current = onActiveSessionChange;
+  activeSessionIdRef.current = activeSessionId;
+  focusSessionIdRef.current = focusSessionId;
+
+  const pendingOpenRequest =
+    openUrlRequest && !consumedRequestIdsRef.current.has(openUrlRequest.id)
+      ? openUrlRequest
+      : null;
+  const linkFlowGuardingSelection =
+    pendingOpenRequest !== null ||
+    linkOpening !== null ||
+    linkOpsPendingRef.current > 0 ||
+    linkOpenError !== null;
+
+  useEffect(() => {
+    mountedRef.current = true;
+    return () => {
+      mountedRef.current = false;
+    };
+  }, []);
+
+  const reportActiveSession = useCallback(
+    (sessionId: string | null, force = false) => {
+      if (!force && lastReportedActiveSessionRef.current === sessionId) {
+        return;
+      }
+      lastReportedActiveSessionRef.current = sessionId;
+      onActiveSessionChangeRef.current?.(sessionId);
+    },
+    [],
+  );
+
+  const clearLinkErrors = useCallback(() => {
+    setLinkOpenError(null);
+    setLinkExternalError(null);
+  }, []);
+
+  const selectSession = useCallback(
+    (sessionId: string | null) => {
+      setActiveSessionId(sessionId);
+      reportActiveSession(sessionId);
+    },
+    [reportActiveSession],
+  );
 
   // Boot: inspect runtime, ensure the project-isolated space, reuse or open a
   // session tab and hydrate pending approvals.
@@ -180,20 +289,41 @@ export function BrowserPanel({
       const spaceSessions = sessions.filter(
         (item) => item.space_id === space.space_id && item.status !== "closed",
       );
-      if (spaceSessions.length === 0) {
+      const pendingLinkRequest = openUrlRequestRef.current;
+      if (pendingLinkRequest) {
+        // A pending link request chooses or creates the human session; keep
+        // boot from opening an extra about:blank tab or auto-selecting one.
+      } else if (spaceSessions.length === 0) {
         const opened = await browser.openSession({
           space_id: space.space_id,
           thread_id: threadId ?? null,
           url: "about:blank",
         });
         store.upsertBrowserSession(hostId, opened);
-        setActiveSessionId(opened.session_id);
+        if (active) {
+          selectSession(opened.session_id);
+        }
       } else {
-        setActiveSessionId((current) =>
-          current && spaceSessions.some((item) => item.session_id === current)
-            ? current
-            : (spaceSessions[0]?.session_id ?? current),
-        );
+        const focusId = focusSessionIdRef.current;
+        const focusedSessionId =
+          focusId && spaceSessions.some((item) => item.session_id === focusId)
+            ? focusId
+            : null;
+        const nextSessionId =
+          activeSessionIdRef.current &&
+          spaceSessions.some(
+            (item) => item.session_id === activeSessionIdRef.current,
+          )
+            ? activeSessionIdRef.current
+            : (focusedSessionId ??
+              spaceSessions[0]?.session_id ??
+              activeSessionIdRef.current);
+        if (focusedSessionId) {
+          appliedFocusSessionIdRef.current = focusedSessionId;
+        }
+        if (active) {
+          selectSession(nextSessionId);
+        }
       }
       try {
         const approvals = await browser.getApprovals();
@@ -233,6 +363,7 @@ export function BrowserPanel({
     hostId,
     projectId,
     projectName,
+    selectSession,
     store,
     threadId,
   ]);
@@ -254,11 +385,33 @@ export function BrowserPanel({
 
   const activeSession =
     spaceSessions.find((session) => session.session_id === activeSessionId) ??
-    spaceSessions[0] ??
-    null;
+    (linkFlowGuardingSelection
+      ? null
+      : (spaceSessions.find(
+          (session) => session.session_id === focusSessionId,
+        ) ??
+        spaceSessions[0] ??
+        null));
   const effectiveSessionId = activeSession?.session_id ?? null;
 
+  const activeTitleRaw = activeSession?.title?.trim() ?? "";
+  const activeSessionTitle =
+    activeTitleRaw &&
+    activeTitleRaw.toLowerCase() !== "about:blank" &&
+    activeTitleRaw.toLowerCase() !== "new tab"
+      ? activeTitleRaw
+      : projectName
+        ? `Browser · ${projectName}`
+        : "Browser";
+
   useEffect(() => {
+    onTitleChangeRef.current?.(activeSessionTitle);
+  }, [activeSessionTitle]);
+
+  useEffect(() => {
+    if (linkFlowGuardingSelection) {
+      return;
+    }
     if (
       spaceSessions.length > 0 &&
       (!activeSessionId ||
@@ -266,19 +419,48 @@ export function BrowserPanel({
           (session) => session.session_id === activeSessionId,
         ))
     ) {
-      setActiveSessionId(spaceSessions[0]?.session_id ?? null);
+      const focusedSessionId =
+        focusSessionId &&
+        spaceSessions.some((session) => session.session_id === focusSessionId)
+          ? focusSessionId
+          : null;
+      selectSession(focusedSessionId ?? spaceSessions[0]?.session_id ?? null);
     }
-  }, [activeSessionId, spaceSessions]);
+  }, [
+    activeSessionId,
+    focusSessionId,
+    linkFlowGuardingSelection,
+    selectSession,
+    spaceSessions,
+  ]);
 
   const focusSessionAvailable = Boolean(
     focusSessionId &&
       spaceSessions.some((session) => session.session_id === focusSessionId),
   );
   useEffect(() => {
-    if (focusSessionId && focusSessionAvailable) {
-      setActiveSessionId(focusSessionId);
+    if (!focusSessionId) {
+      appliedFocusSessionIdRef.current = null;
     }
-  }, [focusSessionAvailable, focusSessionId]);
+  }, [focusSessionId]);
+  useEffect(() => {
+    if (!focusSessionId || !focusSessionAvailable) {
+      return;
+    }
+    if (linkFlowGuardingSelection) {
+      return;
+    }
+    if (appliedFocusSessionIdRef.current === focusSessionId) {
+      return;
+    }
+    appliedFocusSessionIdRef.current = focusSessionId;
+    selectSession(focusSessionId);
+  }, [
+    focusSessionAvailable,
+    focusSessionId,
+    linkFlowGuardingSelection,
+    selectSession,
+  ]);
 
   // Load the subagent runs for the current project/thread/tab scope. Failures
   // keep the last projection so a transient host error never blanks the strip.
@@ -514,6 +696,8 @@ export function BrowserPanel({
     }
     setLoading(true);
     setActionError(null);
+    setLinkOpenError(null);
+    setLinkExternalError(null);
     try {
       const response = await browser.navigate(activeSession.session_id, {
         url,
@@ -536,6 +720,8 @@ export function BrowserPanel({
     }
     setLoading(true);
     setActionError(null);
+    setLinkOpenError(null);
+    setLinkExternalError(null);
     try {
       const response = await action(activeSession.session_id);
       store.upsertBrowserSession(hostId, response.session);
@@ -571,7 +757,7 @@ export function BrowserPanel({
         sessionId !== activeSession?.session_id &&
         spaceSessions.some((session) => session.session_id === sessionId)
       ) {
-        setActiveSessionId(sessionId);
+        selectSession(sessionId);
       }
     } catch (error) {
       setLocalHumanSessionId((current) =>
@@ -660,7 +846,8 @@ export function BrowserPanel({
         url: "about:blank",
       });
       store.upsertBrowserSession(hostId, opened);
-      setActiveSessionId(opened.session_id);
+      clearLinkErrors();
+      selectSession(opened.session_id);
     } catch (error) {
       setActionError(errorMessage(error));
     }
@@ -678,7 +865,8 @@ export function BrowserPanel({
         (session) => session.session_id !== sessionId,
       );
       if (activeSessionId === sessionId) {
-        setActiveSessionId(remaining[0]?.session_id ?? null);
+        clearLinkErrors();
+        selectSession(remaining[0]?.session_id ?? null);
       }
       if (remaining.length === 0 && activeSpace) {
         const opened = await browser.openSession({
@@ -687,7 +875,8 @@ export function BrowserPanel({
           url: "about:blank",
         });
         store.upsertBrowserSession(hostId, opened);
-        setActiveSessionId(opened.session_id);
+        clearLinkErrors();
+        selectSession(opened.session_id);
       }
     } catch (error) {
       setActionError(errorMessage(error));
@@ -793,7 +982,7 @@ export function BrowserPanel({
       } catch {
         // Session refresh is best-effort; the run is already projected.
       }
-      setActiveSessionId(run.session_id);
+      selectSession(run.session_id);
       setDelegateOpen(false);
       setDelegateError(null);
     } catch (error) {
@@ -840,6 +1029,118 @@ export function BrowserPanel({
     }
   };
 
+  const enqueueOpenUrl = useCallback((url: string) => {
+    linkOpsPendingRef.current += 1;
+    const queued = linkOpenChainRef.current
+      .catch(() => {})
+      .then(() => openUrlInHumanSessionRef.current(url))
+      .finally(() => {
+        linkOpsPendingRef.current = Math.max(0, linkOpsPendingRef.current - 1);
+      });
+    linkOpenChainRef.current = queued.catch(() => {});
+    return queued;
+  }, []);
+
+  const openUrlInHumanSession = async (url: string) => {
+    if (!browser || !activeSpace) {
+      return;
+    }
+    const spaceId = activeSpace.space_id;
+    const sequence = ++linkOpenSequenceRef.current;
+    setLinkOpenError(null);
+    setLinkExternalError(null);
+    setActionError(null);
+    setLoading(true);
+    setLinkOpening(url);
+    try {
+      const allSessions = await browser.listSessions();
+      store.setBrowserSessions(hostId, allSessions);
+      let runs: BrowserSubagentRun[] = [];
+      let subagentListingFailed = false;
+      try {
+        runs = await browser.listSubagents(
+          projectId ? { projectId } : threadId ? { threadId } : {},
+        );
+      } catch {
+        // Without the subagent listing we cannot tell which sessions belong
+        // to subagents, so never reuse an existing candidate; create a fresh
+        // human session instead of risking a completed subagent session.
+        runs = [];
+        subagentListingFailed = true;
+      }
+      const agentSessionIds = new Set(runs.map((run) => run.session_id));
+      const candidates: HumanSessionCandidate[] = [];
+      if (!subagentListingFailed) {
+        for (const session of allSessions) {
+          if (session.space_id !== spaceId) {
+            continue;
+          }
+          if (session.status === "closed" || session.status === "crashed") {
+            continue;
+          }
+          if (agentSessionIds.has(session.session_id)) {
+            continue;
+          }
+          try {
+            const leaseResponse = await browser.lease(session.session_id);
+            candidates.push({ session, lease: leaseResponse.lease ?? null });
+          } catch {
+            // Unknown ownership is not safely human: exclude this candidate.
+          }
+        }
+      }
+      let human = pickHumanBrowserSession(candidates, threadId);
+      if (!human) {
+        human = await browser.openSession({
+          space_id: spaceId,
+          thread_id: threadId ?? null,
+          url: null,
+        });
+        store.upsertBrowserSession(hostId, human);
+      }
+      reportActiveSession(human.session_id, true);
+      if (mountedRef.current) {
+        appliedFocusSessionIdRef.current = human.session_id;
+        setActiveSessionId(human.session_id);
+      }
+      const takeoverResponse = await browser.takeover(human.session_id);
+      store.setBrowserLease(
+        hostId,
+        human.session_id,
+        takeoverResponse.lease ?? null,
+      );
+      if (mountedRef.current) {
+        setLocalHumanSessionId(human.session_id);
+      }
+      const navigateResponse = await browser.navigate(human.session_id, {
+        url,
+      });
+      store.upsertBrowserSession(hostId, navigateResponse.session);
+    } catch (error) {
+      if (mountedRef.current && linkOpenSequenceRef.current === sequence) {
+        setLinkOpenError({ url, message: errorMessage(error) });
+      }
+    } finally {
+      if (mountedRef.current && linkOpenSequenceRef.current === sequence) {
+        setLoading(false);
+        setLinkOpening(null);
+      }
+    }
+  };
+  openUrlInHumanSessionRef.current = openUrlInHumanSession;
+
+  const openLinkErrorInSystemBrowser = async (url: string) => {
+    setLinkExternalError(null);
+    try {
+      const platform = await getPlatform();
+      await platform.openExternalUrl(url);
+    } catch (error) {
+      if (mountedRef.current) {
+        setLinkExternalError(errorMessage(error));
+      }
+    }
+  };
+
   const handleRootKeyDown = (event: ReactKeyboardEvent<HTMLDivElement>) => {
     if (
       (event.metaKey || event.ctrlKey) &&
@@ -876,6 +1177,33 @@ export function BrowserPanel({
     ? (browserState.auditBySessionId[effectiveSessionId] ?? [])
     : [];
   const visibleError = actionError ?? streamError;
+
+  // Consume a pending link-open request once boot, runtime and space are ready.
+  useEffect(() => {
+    if (!browser || !activeSpace) {
+      return;
+    }
+    if (booting || bootError || !runtimeReady) {
+      return;
+    }
+    if (!pendingOpenRequest) {
+      return;
+    }
+    if (consumedRequestIdsRef.current.has(pendingOpenRequest.id)) {
+      return;
+    }
+    consumedRequestIdsRef.current.add(pendingOpenRequest.id);
+    onOpenUrlHandledRef.current?.(pendingOpenRequest.id);
+    void enqueueOpenUrl(pendingOpenRequest.url);
+  }, [
+    activeSpace,
+    bootError,
+    booting,
+    browser,
+    enqueueOpenUrl,
+    pendingOpenRequest,
+    runtimeReady,
+  ]);
 
   return (
     <section
@@ -925,7 +1253,10 @@ export function BrowserPanel({
           spaceName={activeSpace.name || projectName || "Browser"}
           sessions={spaceSessions}
           activeSessionId={effectiveSessionId}
-          onActivateSession={setActiveSessionId}
+          onActivateSession={(sessionId) => {
+            clearLinkErrors();
+            selectSession(sessionId);
+          }}
           onCloseSession={(sessionId) => void closeTab(sessionId)}
           onNewSession={() => void openNewTab()}
           controlMode={controlMode}
@@ -1093,6 +1424,87 @@ export function BrowserPanel({
               }
               error={null}
             />
+            {linkOpening ? (
+              <div className="pointer-events-none absolute inset-x-3 top-3 z-20 flex justify-center">
+                <div
+                  role="status"
+                  className="flex max-w-full items-center gap-2 rounded-full border border-border/70 bg-surface-raised/90 px-3 py-1.5 text-xs text-muted-foreground shadow-lg backdrop-blur"
+                >
+                  <LoaderCircle
+                    aria-hidden="true"
+                    className="size-3.5 shrink-0 animate-spin text-accent"
+                  />
+                  <span className="shrink-0">正在打开</span>
+                  <span className="min-w-0 truncate font-mono text-[11px] text-foreground">
+                    {linkOpening}
+                  </span>
+                </div>
+              </div>
+            ) : null}
+            {linkOpenError ? (
+              <div className="absolute inset-0 z-30 flex items-center justify-center bg-surface/85 p-4 backdrop-blur-sm">
+                <Card
+                  className="w-full max-w-md border-danger/40 shadow-2xl"
+                  data-testid="browser-link-error"
+                >
+                  <CardHeader>
+                    <div className="flex items-center gap-2">
+                      <span className="flex size-8 shrink-0 items-center justify-center rounded-lg bg-danger-surface text-danger">
+                        <AlertTriangle aria-hidden="true" className="size-4" />
+                      </span>
+                      <CardTitle>页面加载失败</CardTitle>
+                    </div>
+                  </CardHeader>
+                  <CardContent className="flex flex-col gap-2.5 text-xs">
+                    <p className="font-mono break-all text-muted-foreground">
+                      {linkOpenError.url}
+                    </p>
+                    <p role="alert" className="break-words text-danger">
+                      {linkOpenError.message}
+                    </p>
+                    {linkExternalError ? (
+                      <p role="alert" className="break-words text-danger">
+                        {linkExternalError}
+                      </p>
+                    ) : null}
+                    <div className="flex flex-wrap gap-2">
+                      <Button
+                        size="sm"
+                        variant="secondary"
+                        onClick={() => {
+                          setLinkOpenError(null);
+                          setLinkExternalError(null);
+                          void enqueueOpenUrl(linkOpenError.url);
+                        }}
+                      >
+                        <RefreshCw aria-hidden="true" className="size-3.5" />
+                        重试
+                      </Button>
+                      <Button
+                        size="sm"
+                        variant="secondary"
+                        onClick={() =>
+                          void openLinkErrorInSystemBrowser(linkOpenError.url)
+                        }
+                      >
+                        <ExternalLink aria-hidden="true" className="size-3.5" />
+                        用系统浏览器打开
+                      </Button>
+                      <Button
+                        size="sm"
+                        variant="secondary"
+                        onClick={() => {
+                          setLinkOpenError(null);
+                          setLinkExternalError(null);
+                        }}
+                      >
+                        关闭
+                      </Button>
+                    </div>
+                  </CardContent>
+                </Card>
+              </div>
+            ) : null}
             {pendingApprovals.length > 0 ? (
               <div className="pointer-events-none absolute inset-x-3 bottom-3 z-20 mx-auto flex max-h-[72%] max-w-md flex-col gap-2 overflow-y-auto">
                 {pendingApprovals.map((approval) => (

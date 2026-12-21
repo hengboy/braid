@@ -17,12 +17,14 @@ import { setTimeout as delay } from "node:timers/promises";
 import { chromium as playwrightChromium } from "playwright-core";
 
 import {
+  createThreadViaRpc,
   DEFAULT_TIMEOUT,
   ensureBaseline,
   ensureProject,
   LONG_TIMEOUT,
   projectByName,
   selectProject,
+  waitForWorkbench,
 } from "../helpers.js";
 import { defineCase, defineSuite } from "../suite-context.js";
 
@@ -53,6 +55,48 @@ const BROWSER_TOOLS = [
   "browser_subagent_status",
   "browser_subagent_stop",
 ];
+
+/** Runs one SQL seed against the host's SQLite database with busy retries. */
+function runSeedSql(home, sql) {
+  const db = path.join(home, ".braid", "braid.db");
+  if (!existsSync(db)) {
+    throw new Error(`Host database missing: ${db}`);
+  }
+  let lastError = "";
+  for (let attempt = 0; attempt < 12; attempt += 1) {
+    const result = spawnSync("sqlite3", [db], { input: sql, encoding: "utf8" });
+    if (result.status === 0) return;
+    lastError = `${result.stderr ?? ""}${result.stdout ?? ""}`.trim();
+    spawnSync("sleep", ["0.25"]);
+  }
+  throw new Error(`SQL seed failed: ${lastError}`);
+}
+
+/** Doubles single quotes so a value is safe inside one SQL string literal. */
+function sqlText(value) {
+  return String(value).replace(/'/g, "''");
+}
+
+/** Seeds one completed assistant turn with Markdown links for the session timeline. */
+function seedSessionLinkTurn(home, { threadId, assistantMessage }) {
+  const now = Date.now();
+  const turnId = `${threadId}-link-turn`;
+  const sql = `
+PRAGMA busy_timeout = 10000;
+BEGIN IMMEDIATE;
+DELETE FROM proj_turns WHERE thread_id = '${sqlText(threadId)}';
+INSERT INTO proj_turns
+  (turn_id, thread_id, ordinal, status, provider, model, reasoning_effort,
+   user_message_json, created_at, started_at, finished_at, assistant_message,
+   tool_calls_json)
+  VALUES ('${sqlText(turnId)}', '${sqlText(threadId)}', 1, 'completed', 'codex',
+    'gpt-6-luna', 'medium',
+    '{"text":"share the local docs links","attachments":[]}',
+    ${now}, ${now}, ${now}, '${sqlText(assistantMessage)}', '[]');
+COMMIT;
+`;
+  runSeedSql(home, sql);
+}
 
 let nextMcpId = 100;
 
@@ -2950,6 +2994,239 @@ export default defineSuite({
                 mcpStopped.isError !== true &&
                   mcpStopped.structuredContent?.run?.status === "cancelled",
                 `browser_subagent_stop diverged from the cancelled workbench state: ${toolFailureText(mcpStopped)}`,
+              );
+            },
+            { page },
+          );
+        } finally {
+          await local.close();
+        }
+      },
+    }),
+    defineCase({
+      id: "S14-C07",
+      title: "Session output links open in the single built-in browser tab",
+      tags: ["core", "browser"],
+      timeout: 300_000,
+      async run(ctx) {
+        const { page, repo } = await baselinePage(ctx);
+        const runtime = await ensureLocalBrowserRuntime(ctx);
+        const local = await startLocalBrowserServer();
+        try {
+          const space = await ensureProjectSpace(
+            ctx,
+            repo.project_id,
+            REPO_PROJECT,
+          );
+          const freshSpace = await getSpace(ctx, space.space_id);
+          await patchSpacePolicy(ctx, space.space_id, {
+            ...freshSpace.policy,
+            allowed_localhost_ports: [local.port],
+          });
+          const thread = await createThreadViaRpc(
+            page,
+            repo.project_id,
+            "Session link acceptance",
+          );
+          const assistantMessage = [
+            `First local page: [Local Page](${local.origin}/).`,
+            `Second local page: [Page Two](${local.origin}/page2).`,
+            `Blocked local page: [Blocked Port](http://127.0.0.1:9/blocked).`,
+          ].join("\n\n");
+          seedSessionLinkTurn(ctx.sandbox.primaryHost.home, {
+            threadId: thread.thread_id,
+            assistantMessage,
+          });
+          await page.reload({ waitUntil: "networkidle" });
+          await waitForWorkbench(page);
+          await selectProject(page, REPO_PROJECT);
+          const threadButton = page.locator(
+            `[data-thread-card][data-thread-id="${thread.thread_id}"] > button`,
+          );
+          await threadButton.waitFor({
+            state: "visible",
+            timeout: LONG_TIMEOUT,
+          });
+          await threadButton.click();
+          const workbenchUrl = page.url();
+          let sessionId = "";
+
+          await ctx.step(
+            "S14-C07-S01",
+            "Clicking a session link opens the right-side Browser tab without navigating the workbench",
+            async ({ check }) => {
+              check(
+                runtime.ready,
+                "A real local Chrome runtime is required for session-link acceptance.",
+              );
+              if (!runtime.ready) return;
+              const link = page.getByRole("link", {
+                name: "Local Page",
+                exact: true,
+              });
+              await link.waitFor({ state: "visible", timeout: LONG_TIMEOUT });
+              await link.click();
+              const panel = page.locator('section[aria-label="Browser panel"]');
+              await panel.waitFor({
+                state: "visible",
+                timeout: LONG_TIMEOUT,
+              });
+              await waitForBrowserSession(page);
+              sessionId = await currentSessionId(page);
+              await waitForSession(
+                ctx,
+                sessionId,
+                (session) =>
+                  session.url === `${local.origin}/` &&
+                  session.title === "Braid Browser Test",
+                "The session link did not navigate the human browser session to the local fixture.",
+              );
+              await waitForAddress(page, `${local.origin}/`);
+              const tabs = page.locator(
+                '[data-workbench-tab-kind="browser"] [role="tab"]',
+              );
+              check(
+                (await tabs.count()) === 1,
+                `Expected one Browser tab after the link click, received ${await tabs.count()}.`,
+              );
+              await panel
+                .getByRole("tab", { name: "Braid Browser Test", exact: true })
+                .waitFor({ state: "visible", timeout: LONG_TIMEOUT });
+              const live = (await sessionsForSpace(ctx, space.space_id)).filter(
+                (item) => item.status !== "closed",
+              );
+              check(
+                live.length === 1 && live[0].session_id === sessionId,
+                `Session link created an unexpected session set: ${JSON.stringify(live.map((item) => item.session_id))}`,
+              );
+              check(
+                live[0]?.url === `${local.origin}/`,
+                `Session link left the human session at ${live[0]?.url}.`,
+              );
+              check(
+                page.url() === workbenchUrl,
+                "Clicking a session link navigated the workbench page away.",
+              );
+              check(
+                (await page
+                  .getByRole("region", { name: "Workbench panel" })
+                  .count()) === 1,
+                "The workbench panel disappeared after clicking the session link.",
+              );
+              check(
+                local.hits.includes("/"),
+                "The local fixture server never received the browser request for /.",
+              );
+            },
+            { page },
+          );
+
+          await ctx.step(
+            "S14-C07-S02",
+            "A second session link reuses the same Browser tab and human session",
+            async ({ check }) => {
+              const link = page.getByRole("link", {
+                name: "Page Two",
+                exact: true,
+              });
+              await link.click();
+              await waitForSession(
+                ctx,
+                sessionId,
+                (session) =>
+                  session.url === `${local.origin}/page2` &&
+                  session.title === "Braid Browser Page Two",
+                "The second link did not navigate the same browser session to page two.",
+              );
+              await waitForAddress(page, `${local.origin}/page2`);
+              const panel = page.locator('section[aria-label="Browser panel"]');
+              await panel
+                .getByRole("tab", {
+                  name: "Braid Browser Page Two",
+                  exact: true,
+                })
+                .waitFor({ state: "visible", timeout: LONG_TIMEOUT });
+              const tabs = page.locator(
+                '[data-workbench-tab-kind="browser"] [role="tab"]',
+              );
+              check(
+                (await tabs.count()) === 1,
+                `Second link click created extra Browser tabs: ${await tabs.count()}.`,
+              );
+              check(
+                (await currentSessionId(page)) === sessionId,
+                "Second link click switched away from the human session.",
+              );
+              const live = (await sessionsForSpace(ctx, space.space_id)).filter(
+                (item) => item.status !== "closed",
+              );
+              check(
+                live.length === 1 && live[0].session_id === sessionId,
+                "Second link click created a new browser session instead of reusing the human session.",
+              );
+              check(
+                page.url() === workbenchUrl,
+                "Second link click navigated the workbench page away.",
+              );
+              check(
+                local.hits.includes("/page2"),
+                "The local fixture server never received the browser request for /page2.",
+              );
+            },
+            { page },
+          );
+
+          await ctx.step(
+            "S14-C07-S03",
+            "A blocked URL stays in the right panel with a dismissible failure card",
+            async ({ check }) => {
+              const link = page.getByRole("link", {
+                name: "Blocked Port",
+                exact: true,
+              });
+              await link.click();
+              const panel = page.locator('section[aria-label="Browser panel"]');
+              const card = panel.getByTestId("browser-link-error");
+              await card.waitFor({ state: "visible", timeout: LONG_TIMEOUT });
+              const text = (await card.textContent()) ?? "";
+              check(
+                text.includes("页面加载失败"),
+                "Failure card did not show the load failure title.",
+              );
+              check(
+                text.includes("127.0.0.1:9/blocked"),
+                "Failure card did not name the blocked URL.",
+              );
+              check(
+                await card.getByRole("button", { name: "重试" }).isVisible(),
+                "Failure card is missing the retry action.",
+              );
+              check(
+                await card
+                  .getByRole("button", { name: "用系统浏览器打开" })
+                  .isVisible(),
+                "Failure card is missing the system-browser action.",
+              );
+              check(
+                page.url() === workbenchUrl,
+                "Failure card navigation left the workbench page.",
+              );
+              await delay(300);
+              check(
+                await card.isVisible(),
+                "Failure card was dismissed automatically after focus effects settled.",
+              );
+              await card.getByRole("button", { name: "关闭" }).click();
+              await card.waitFor({ state: "hidden", timeout: DEFAULT_TIMEOUT });
+              check(
+                (await currentSessionId(page)) === sessionId,
+                "Closing the failure card changed the active human session.",
+              );
+              check(
+                (await page
+                  .locator('[data-workbench-tab-kind="browser"] [role="tab"]')
+                  .count()) === 1,
+                "Failure recovery created extra Browser tabs.",
               );
             },
             { page },
