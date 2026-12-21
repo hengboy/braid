@@ -501,6 +501,61 @@ async fn discovery_finds_custom_browser_and_cached_cft() {
 }
 
 #[tokio::test]
+async fn ensuring_existing_project_space_headless_stops_headful_runtime() {
+    let dir = test_dir();
+    let storage = open_storage(&dir.path().join("data")).await;
+    let engine = Arc::new(MockEngine::new());
+    let profiles_root = dir.path().join("profiles");
+    let manager = BrowserSpaceManager::new(
+        storage.clone(),
+        engine.clone(),
+        BrowserSpaceConfig {
+            profiles_root,
+            max_sessions_per_space: 16,
+            max_sessions_total: 64,
+        },
+    );
+    let space = manager
+        .ensure_project_space("proj-mode", "Mode", BrowserDisplayMode::Headful)
+        .await
+        .expect("headful space");
+    let now = braid_core::now_ms();
+    storage
+        .upsert_browser_session(&BrowserSession {
+            session_id: "session-mode".to_owned(),
+            space_id: space.space_id.clone(),
+            status: BrowserSessionStatus::Active,
+            created_at: now,
+            updated_at: now,
+            ..Default::default()
+        })
+        .await
+        .expect("session row");
+
+    let normalized = manager
+        .ensure_project_space("proj-mode", "Mode", BrowserDisplayMode::Headless)
+        .await
+        .expect("normalized space");
+    assert_eq!(normalized.space_id, space.space_id);
+    assert_eq!(normalized.display_mode, BrowserDisplayMode::Headless);
+    assert_eq!(normalized.status, BrowserSpaceStatus::Closed);
+    assert!(
+        engine
+            .stopped
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .contains(&space.space_id),
+        "switching a space to headless must stop its headful runtime"
+    );
+    let session = storage
+        .get_browser_session("session-mode")
+        .await
+        .expect("session read")
+        .expect("session present");
+    assert_eq!(session.status, BrowserSessionStatus::Closed);
+}
+
+#[tokio::test]
 async fn project_spaces_are_isolated_private_and_persisted() {
     let dir = test_dir();
     let storage = open_storage(&dir.path().join("data")).await;

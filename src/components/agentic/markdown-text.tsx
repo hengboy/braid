@@ -616,6 +616,60 @@ function MarkdownLink({
 }
 
 /**
+ * Inline code stays inert except when the entire span is one http(s) URL:
+ * assistant output often wraps links in backticks, so that URL still routes
+ * through the shared session link opener and opens the built-in browser tab.
+ */
+function InlineCode({
+  className,
+  children,
+}: {
+  className?: string;
+  children?: ReactNode;
+}) {
+  const opener = useSessionLinkOpener();
+  const isBlock = typeof className === "string" && /language-/.test(className);
+  if (isBlock) {
+    return (
+      <code
+        className={cn(
+          "font-mono",
+          "block text-xs whitespace-pre text-foreground",
+        )}
+      >
+        {children}
+      </code>
+    );
+  }
+  const raw = textOf(children);
+  const target = raw.trim();
+  if (raw === target && isHttpUrl(target)) {
+    return (
+      <code className="font-mono">
+        <a
+          href={target}
+          rel="noopener noreferrer"
+          className="break-all"
+          onClick={(event) => {
+            if (opener?.(target)) {
+              event.preventDefault();
+            }
+          }}
+          onAuxClick={(event) => {
+            if (event.button === 1 && opener?.(target)) {
+              event.preventDefault();
+            }
+          }}
+        >
+          {target}
+        </a>
+      </code>
+    );
+  }
+  return <code className="font-mono">{children}</code>;
+}
+
+/**
  * The full element mapping for one set of pill handlers. Built per render from
  * `MarkdownText`'s `useMemo`, so the pill closures always match the current
  * callbacks.
@@ -677,20 +731,9 @@ function buildComponents(
       }
       return <CodeBlock code={rawCode} language={language} title={title} />;
     },
-    code: ({ className, children }) => {
-      const isBlock =
-        typeof className === "string" && /language-/.test(className);
-      return (
-        <code
-          className={cn(
-            "font-mono",
-            isBlock && "block text-xs whitespace-pre text-foreground",
-          )}
-        >
-          {children}
-        </code>
-      );
-    },
+    code: ({ className, children }) => (
+      <InlineCode className={className}>{children}</InlineCode>
+    ),
     table: ({ children }) => (
       <div className="chat-markdown-table-container overflow-x-auto">
         <table>{children}</table>

@@ -293,15 +293,13 @@ impl BrowserService {
         project_id: &str,
         name: Option<&str>,
     ) -> BrowserResult<BrowserSpace> {
-        let capabilities = self.capabilities();
-        let display_mode = if capabilities.supports_native_browser_window {
-            BrowserDisplayMode::Headful
-        } else {
-            BrowserDisplayMode::Headless
-        };
         let space = self
             .spaces
-            .ensure_project_space(project_id, name.unwrap_or("Browser"), display_mode)
+            .ensure_project_space(
+                project_id,
+                name.unwrap_or("Browser"),
+                BrowserDisplayMode::Headless,
+            )
             .await?;
         self.publish(ServerEvent::BrowserSpaceUpdated {
             space: space.clone(),
