@@ -39,6 +39,7 @@ export type HostProjections = {
   projectsQuery: {
     data?: Project[];
     isPending: boolean;
+    isError: boolean;
   };
   threadsQuery: { data?: Array<readonly [string, Thread[]]> };
   noProjectKey: QueryKey;

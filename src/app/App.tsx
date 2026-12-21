@@ -3561,6 +3561,8 @@ function AppContent({
             onRevoke={deviceSettings.revokeToken}
             downloadDiagnostics={deviceSettings.downloadDiagnostics}
             projects={knownProjects}
+            projectsLoading={projectsQuery.isPending}
+            projectsError={projectsQuery.isError}
             focusedProjectId={focusedProjectId}
             onToggleAutoWorktree={toggleAutoWorktree}
             onLoadWorktreeConfig={client.http.getWorktreeConfig}
