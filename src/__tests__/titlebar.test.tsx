@@ -276,8 +276,7 @@ describe("macOS titlebar row", () => {
     )) {
       expect(control).not.toHaveAttribute("data-tauri-drag-region");
     }
-    const review = screen.getByRole("button", { name: /review/i });
-    review.click(); // handler wired
+    screen.getByRole("button", { name: "Session context" }).click(); // handler wired
     const rename = screen.getByRole("button", { name: /rename thread/i });
     rename.click();
 

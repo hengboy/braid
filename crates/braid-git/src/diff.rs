@@ -134,12 +134,14 @@ fn diff_page(request: &DiffRequest) -> Result<PaginatedDiffResponse, GitError> {
             .clone()
             .unwrap_or_else(|| request.project_root.clone());
         let worktree = canonical_repository(&worktree)?;
+        reject_live_diff_while_operation_in_progress(&worktree)?;
+        let head_before = live_head(&worktree);
         let base = match &request.base_ref {
             Some(base_ref) => resolve_commit(&worktree, base_ref)?,
-            None => git_text(&worktree, &args(&["rev-parse", "--verify", "HEAD"]))
-                .unwrap_or_else(|_| EMPTY_TREE.to_owned()),
+            None => head_before.clone().unwrap_or_else(|| EMPTY_TREE.to_owned()),
         };
         files = numstat(&worktree, &args(&["diff", "--numstat", "-z", &base]))?;
+        reject_live_diff_while_operation_in_progress(&worktree)?;
 
         let mut untracked = Vec::new();
         if request.base_ref.is_none() {
@@ -188,6 +190,12 @@ fn diff_page(request: &DiffRequest) -> Result<PaginatedDiffResponse, GitError> {
                     patch,
                 });
             }
+        }
+        reject_live_diff_while_operation_in_progress(&worktree)?;
+        if live_head(&worktree) != head_before {
+            return Err(GitError::invalid_state(
+                "a live diff is unavailable while repository HEAD is changing",
+            ));
         }
         files = page.to_vec();
     }
@@ -244,6 +252,24 @@ fn line_totals(files: &[ChangedFile]) -> (u32, u32) {
     files.iter().fold((0, 0), |(additions, deletions), file| {
         (additions + file.additions, deletions + file.deletions)
     })
+}
+
+/// Reject a live diff while the checkout is mid-merge, rebase, cherry-pick or revert.
+///
+/// Git updates the working tree before HEAD during a merge, so a live diff taken in that window
+/// would report transient deletions and additions that never existed as a real change.
+fn reject_live_diff_while_operation_in_progress(worktree: &Path) -> Result<(), GitError> {
+    if crate::worktree::merge_in_progress(worktree)? {
+        return Err(GitError::invalid_state(
+            "a live diff is unavailable while a merge is in progress",
+        ));
+    }
+    Ok(())
+}
+
+/// Current HEAD commit, or `None` when the repository has no commits yet.
+fn live_head(worktree: &Path) -> Option<String> {
+    git_text(worktree, &args(&["rev-parse", "--verify", "HEAD"])).ok()
 }
 
 fn numstat(dir: &Path, arguments: &[String]) -> Result<Vec<ChangedFile>, GitError> {

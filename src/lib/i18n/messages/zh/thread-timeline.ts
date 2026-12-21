@@ -42,6 +42,7 @@ export const zhThreadTimeline: Record<string, string> = {
   "Copy remote URL": "复制远程 URL",
   "Could not copy to clipboard.": "无法复制到剪贴板。",
   "Could not load the full item.": "无法加载完整条目。",
+  "Could not read changes.": "无法读取更改。",
   "Could not read the push preview.": "无法读取推送预览。",
   "Could not upload the attachment.": "无法上传附件。",
   "Current run only · Enter to steer · Shift+Enter for newline":
@@ -126,6 +127,7 @@ export const zhThreadTimeline: Record<string, string> = {
   "Raw error:": "原始报错：",
   "Read-only run: this provider does not stream child events, so only the launch record and final result are available.":
     "只读运行：此提供方不流式传输子级事件，因此仅可查看启动记录和最终结果。",
+  "Reading changes…": "正在读取更改…",
   "Reading commits…": "正在读取提交…",
   "Reading steps…": "正在读取步骤清单…",
   "Reason: {reason}": "原因：{reason}",
@@ -136,6 +138,7 @@ export const zhThreadTimeline: Record<string, string> = {
   "Reset to defaults": "恢复默认",
   Retry: "重试",
   Review: "审查",
+  "Review and changes summary": "审查与改动摘要",
   "Review needs a project workspace.": "审查需要项目工作区。",
   "Run interrupted": "运行已中断",
   Running: "运行中",

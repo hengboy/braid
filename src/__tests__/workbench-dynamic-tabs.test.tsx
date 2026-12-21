@@ -386,7 +386,7 @@ describe("dynamic multi-tab right workbench integration", () => {
     ).toBeNull();
 
     // Open Review -> single Review tab appears; no fixed Files/Terminal/Quick actions tabs.
-    await user.click(screen.getByRole("button", { name: "Review" }));
+    await user.click(screen.getByTestId("session-context-changes-open"));
     const panel = await screen.findByRole("region", {
       name: "Workbench panel",
     });
@@ -410,7 +410,7 @@ describe("dynamic multi-tab right workbench integration", () => {
     );
 
     // Clicking Review while Files is active focuses existing Review tab (does not duplicate).
-    await user.click(screen.getByRole("button", { name: "Review" }));
+    await user.click(screen.getByTestId("session-context-changes-open"));
     expect(within(panel).getAllByRole("tab")).toHaveLength(2);
     expect(within(panel).getByRole("tab", { name: "Review" })).toHaveAttribute(
       "aria-selected",
@@ -1002,7 +1002,7 @@ describe("dynamic multi-tab right workbench integration", () => {
     await openThread("Auth refactor");
 
     // Open Review, Files, README.md, src/app.ts -> 4 tabs total.
-    await user.click(screen.getByRole("button", { name: "Review" }));
+    await user.click(screen.getByTestId("session-context-changes-open"));
     await user.click(screen.getByRole("button", { name: "Files" }));
     const panel = await screen.findByRole("region", {
       name: "Workbench panel",
@@ -1098,7 +1098,7 @@ describe("dynamic multi-tab right workbench integration", () => {
 
     const firstRender = renderApp(client);
     await openThread("Thread Alpha");
-    await user.click(screen.getByRole("button", { name: "Review" }));
+    await user.click(screen.getByTestId("session-context-changes-open"));
     const panelA = await screen.findByRole("region", {
       name: "Workbench panel",
     });
@@ -1193,7 +1193,7 @@ describe("dynamic multi-tab right workbench integration", () => {
 
     renderApp(client);
     await openThread("Thread Alpha");
-    await user.click(screen.getByRole("button", { name: "Review" }));
+    await user.click(screen.getByTestId("session-context-changes-open"));
     await screen.findByRole("region", { name: "Workbench panel" });
 
     await openThread("Thread Beta");
@@ -1249,7 +1249,7 @@ describe("dynamic multi-tab right workbench integration", () => {
     expect(
       screen.queryByRole("region", { name: "Workbench panel" }),
     ).toBeNull();
-    await user.click(screen.getByRole("button", { name: "Review" }));
+    await user.click(screen.getByTestId("session-context-changes-open"));
     await screen.findByRole("region", { name: "Workbench panel" });
     await waitFor(() => {
       expect(storedScopes()[scope]?.tabs.map((tab) => tab.kind)).toEqual([
@@ -1675,7 +1675,7 @@ describe("dynamic multi-tab right workbench integration", () => {
     fireEvent.keyDown(document, { key: "Escape" });
 
     // Open Review, then press F -> opens Files tab; press D -> activates Review; T/Q do nothing.
-    await user.click(screen.getByRole("button", { name: "Review" }));
+    await user.click(screen.getByTestId("session-context-changes-open"));
     const panel = await screen.findByRole("region", {
       name: "Workbench panel",
     });

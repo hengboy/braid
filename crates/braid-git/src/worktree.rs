@@ -2188,7 +2188,7 @@ pub(crate) fn worktree_is_dirty(dir: &Path) -> Result<bool, GitError> {
 }
 
 /// Whether the main checkout is in the middle of a merge, rebase, cherry-pick or revert.
-fn merge_in_progress(main_root: &Path) -> Result<bool, GitError> {
+pub(crate) fn merge_in_progress(main_root: &Path) -> Result<bool, GitError> {
     let git_dir = git_text(
         main_root,
         &args(&["rev-parse", "--path-format=absolute", "--git-dir"]),

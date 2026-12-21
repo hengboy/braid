@@ -10,7 +10,13 @@ import {
   QueryClientContext,
   useQuery,
 } from "@tanstack/react-query";
-import { useContext, useEffect, useRef, useSyncExternalStore } from "react";
+import {
+  useCallback,
+  useContext,
+  useEffect,
+  useRef,
+  useSyncExternalStore,
+} from "react";
 
 /** Host client pieces the session card reads its live diff totals from. */
 export type SessionChangesSource = {
@@ -30,6 +36,16 @@ export type SessionChangeTotals = {
   files: number;
   additions: number;
   deletions: number;
+};
+
+/** Read state of the checkout's live diff totals. */
+export type SessionChangesStatus = "loading" | "error" | "ready";
+
+/** Live diff totals of the session card and how the latest read went. */
+export type SessionChangesResult = {
+  status: SessionChangesStatus;
+  totals: SessionChangeTotals | null;
+  retry: () => void;
 };
 
 /** Files requested per diff page. */
@@ -104,8 +120,9 @@ export function useWorkspaceChangeRefetch(
  * single page; only when an older host omits them does it fall back to
  * following pages. It stays disabled unless the workspace is an active Git
  * checkout with a diff reader, and refreshes on the host's file-change signal
- * so a burst of writes costs one request. A failed read yields `null`, which
- * the card shows as zero instead of surfacing an error.
+ * so a burst of writes costs one request. A failed read keeps any prior totals
+ * and surfaces `error` only when no totals were ever read; an inactive
+ * workspace reports `ready` with no totals so the card shows zero.
  */
 export function useSessionChanges({
   source,
@@ -115,7 +132,7 @@ export function useSessionChanges({
   source?: SessionChangesSource;
   workspace?: Workspace | null;
   enabled?: boolean;
-}): SessionChangeTotals | null {
+}): SessionChangesResult {
   const hostId = source?.hostId ?? "";
   const getDiff = source?.getDiff;
   const projectId = workspace?.project_id ?? "";
@@ -182,10 +199,26 @@ export function useSessionChanges({
 
   // A file-change event for this checkout refreshes the totals; the helper
   // folds a burst into one diff read.
-  useWorkspaceChangeRefetch(source, workspaceId, active, totalsQuery.refetch);
+  const retry = useCallback(() => {
+    void totalsQuery.refetch();
+  }, [totalsQuery.refetch]);
+  useWorkspaceChangeRefetch(source, workspaceId, active, retry);
 
   // A disabled query keeps its last successful page in the cache, so the gate
   // also has to drop the display: a checkout cleaned after its totals loaded
   // must not keep stale uncommitted totals.
-  return active ? (totalsQuery.data ?? null) : null;
+  if (!active) {
+    return { status: "ready", totals: null, retry };
+  }
+  // React Query keeps the last successful page when a background refetch fails,
+  // so existing totals stay ready instead of flashing an error or zero. A
+  // retry after an initial error shows the loading row until it settles.
+  const totals = totalsQuery.data ?? null;
+  const status: SessionChangesStatus =
+    totals !== null
+      ? "ready"
+      : totalsQuery.isError && !totalsQuery.isFetching
+        ? "error"
+        : "loading";
+  return { status, totals, retry };
 }

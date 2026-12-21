@@ -101,72 +101,66 @@ function openCustomize() {
 }
 
 describe("session context customize", () => {
-  it("renders Files, Browser and Review shortcuts in order and invokes their callbacks", () => {
+  it("renders Files and Browser shortcuts in order and invokes their callbacks", () => {
     const onOpenFiles = vi.fn();
     const onOpenBrowser = vi.fn();
-    const onOpenReview = vi.fn();
-    renderPanel({ onOpenFiles, onOpenBrowser, onOpenReview });
+    renderPanel({ onOpenFiles, onOpenBrowser });
 
     const shortcuts = screen.getByTestId("session-context-shortcuts");
     const buttons = within(shortcuts).getAllByRole("button");
     expect(buttons.map((button) => button.getAttribute("aria-label"))).toEqual([
       "Files",
       "Browser",
-      "Review",
     ]);
     expect(
       buttons.map((button) => button.querySelector("span")?.textContent),
-    ).toEqual(["Files", "Browser", "Review"]);
+    ).toEqual(["Files", "Browser"]);
     expect(
       within(screen.getByTestId("session-context-panel")).getByRole("button", {
         name: "Files",
       }),
     ).toBe(buttons[0]);
+    expect(
+      within(screen.getByTestId("session-context-panel")).queryByRole(
+        "button",
+        {
+          name: "Review",
+        },
+      ),
+    ).toBeNull();
 
     fireEvent.click(buttons[0] as HTMLElement);
     fireEvent.click(buttons[1] as HTMLElement);
-    fireEvent.click(buttons[2] as HTMLElement);
     expect(onOpenFiles).toHaveBeenCalledTimes(1);
     expect(onOpenBrowser).toHaveBeenCalledTimes(1);
-    expect(onOpenReview).toHaveBeenCalledTimes(1);
   });
 
   it("disables a shortcut when its capability is false and shows why", () => {
     const onOpenFiles = vi.fn();
     const onOpenBrowser = vi.fn();
-    const onOpenReview = vi.fn();
     renderPanel({
       onOpenFiles,
       canOpenFiles: false,
       onOpenBrowser,
       canOpenBrowser: false,
-      onOpenReview,
-      canOpenReview: false,
     });
 
     const shortcuts = screen.getByTestId("session-context-shortcuts");
     const files = within(shortcuts).getByRole("button", { name: "Files" });
     const browser = within(shortcuts).getByRole("button", { name: "Browser" });
-    const review = within(shortcuts).getByRole("button", { name: "Review" });
     expect(files).toBeDisabled();
     expect(browser).toBeDisabled();
-    expect(review).toBeDisabled();
     expect(
       within(shortcuts).getByText("Files need a project workspace."),
     ).toBeInTheDocument();
     expect(
       within(shortcuts).getByText("Browser is unavailable on this host."),
     ).toBeInTheDocument();
-    expect(
-      within(shortcuts).getByText("Review needs a project workspace."),
-    ).toBeInTheDocument();
 
     fireEvent.click(files);
     fireEvent.click(browser);
-    fireEvent.click(review);
     expect(onOpenFiles).not.toHaveBeenCalled();
     expect(onOpenBrowser).not.toHaveBeenCalled();
-    expect(onOpenReview).not.toHaveBeenCalled();
   });
 
   it("renders only the shortcuts whose callbacks were passed", () => {
@@ -184,12 +178,11 @@ describe("session context customize", () => {
     ).toBeNull();
   });
 
-  it("omits the shortcut section when files, browser and review are hidden", () => {
+  it("omits the shortcut section when files and browser are hidden", () => {
     renderPanel({
       onOpenFiles: () => {},
       onOpenBrowser: () => {},
-      onOpenReview: () => {},
-      hiddenItems: ["files", "browser", "review"],
+      hiddenItems: ["files", "browser"],
     });
     expect(screen.queryByTestId("session-context-shortcuts")).toBeNull();
   });
@@ -215,8 +208,7 @@ describe("session context customize", () => {
     const itemLabels: Record<ContextPanelItem, string> = {
       files: "Files",
       browser: "Browser",
-      review: "Review",
-      changes: "Changes",
+      reviewChanges: "Review and changes summary",
       push: "Push Repository",
       workspace: "Workspace",
       steps: "Steps",
@@ -229,6 +221,12 @@ describe("session context customize", () => {
         within(dialog).getByRole("checkbox", { name: itemLabels[item] }),
       ).toBeChecked();
     }
+    expect(
+      within(dialog)
+        .getAllByRole("checkbox")
+        .slice(1)
+        .map((box) => box.closest("label")?.textContent?.trim()),
+    ).toEqual(CONTEXT_PANEL_ITEMS.map((item) => itemLabels[item]));
     expect(
       within(dialog).getByText("Display preferences are saved on this device."),
     ).toBeInTheDocument();
@@ -246,9 +244,16 @@ describe("session context customize", () => {
     expect(onHiddenItemsChange).toHaveBeenLastCalledWith([]);
 
     // Hide two items in fixed order, then reset clears both.
-    fireEvent.click(within(dialog).getByRole("checkbox", { name: "Changes" }));
+    fireEvent.click(
+      within(dialog).getByRole("checkbox", {
+        name: "Review and changes summary",
+      }),
+    );
     fireEvent.click(steps);
-    expect(onHiddenItemsChange).toHaveBeenLastCalledWith(["changes", "steps"]);
+    expect(onHiddenItemsChange).toHaveBeenLastCalledWith([
+      "reviewChanges",
+      "steps",
+    ]);
     expect(screen.queryByTestId("session-context-changes")).toBeNull();
     expect(screen.queryByTestId("session-context-tasks")).toBeNull();
     expect(
@@ -265,13 +270,17 @@ describe("session context customize", () => {
       within(dialog).getByRole("checkbox", { name: "Steps" }),
     ).toBeChecked();
     expect(
-      within(dialog).getByRole("checkbox", { name: "Changes" }),
+      within(dialog).getByRole("checkbox", {
+        name: "Review and changes summary",
+      }),
     ).toBeChecked();
   });
 
   it("hides every section whose item is in hiddenItems but keeps the host row", () => {
     renderPanel({
       ...fullProps,
+      onOpenFiles: () => {},
+      onOpenBrowser: () => {},
       hiddenItems: [...CONTEXT_PANEL_ITEMS],
     });
     const panel = screen.getByTestId("session-context-panel");
@@ -293,6 +302,15 @@ describe("session context customize", () => {
     expect(
       within(panel).getByTestId("session-context-customize"),
     ).toBeInTheDocument();
+  });
+
+  it("hides the merged Changes row when reviewChanges is hidden", () => {
+    renderPanel({
+      ...fullProps,
+      onOpenChanges: () => {},
+      hiddenItems: ["reviewChanges"],
+    });
+    expect(screen.queryByTestId("session-context-changes")).toBeNull();
   });
 
   it("applies local visibility preferences when hiddenItems is not passed", () => {

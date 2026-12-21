@@ -1606,7 +1606,7 @@ describe("real App workbench wiring", () => {
       ),
     );
 
-    fireEvent.click(screen.getByRole("button", { name: /^review$/i }));
+    fireEvent.click(screen.getByTestId("session-context-changes-open"));
     fireEvent.click(
       await screen.findByRole("button", { name: /generate commit message/i }),
     );

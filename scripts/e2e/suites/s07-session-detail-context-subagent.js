@@ -793,18 +793,19 @@ export default defineSuite({
                   .count()) === 1 &&
                 (await shortcuts
                   .locator('[data-testid="session-context-shortcut-review"]')
-                  .count()) === 1,
-              "The context panel must offer Files, Browser and Review shortcuts.",
+                  .count()) === 0,
+              "The context panel shortcuts must offer only Files and Browser.",
             );
             check(
-              await workspace
-                .getByRole("button", { name: "Review", exact: true })
-                .evaluate((el) =>
-                  Boolean(
-                    el.closest('[data-testid="session-context-shortcuts"]'),
-                  ),
-                ),
-              "Review must live in the context panel shortcut list.",
+              (await workspace
+                .locator('[data-testid="session-context-changes-open"]')
+                .count()) === 1 &&
+                (
+                  await workspace
+                    .getByTestId("session-context-changes-open")
+                    .getAttribute("title")
+                )?.includes("Open in Review"),
+              "Changes must be the single context-panel entry into Review.",
             );
             check(
               await workspace
@@ -960,7 +961,7 @@ export default defineSuite({
             );
             await page.keyboard.press("Escape");
 
-            await page.getByTestId("session-context-shortcut-review").click();
+            await page.getByTestId("session-context-changes-open").click();
             await page
               .getByRole("region", { name: "Workbench panel" })
               .waitFor({ state: "visible", timeout: DEFAULT_TIMEOUT });

@@ -392,7 +392,7 @@ describe("Braid workbench app flow — part 2", () => {
       within(workspace).queryByText("codex-model-1"),
     ).not.toBeInTheDocument();
     expect(
-      within(workspace).getByRole("button", { name: "Review" }),
+      within(workspace).getByTestId("session-context-changes-open"),
     ).toBeInTheDocument();
     expect(
       within(workspace).getByRole("button", { name: /rename/i }),
@@ -414,7 +414,7 @@ describe("Braid workbench app flow — part 2", () => {
       name: /thread workspace/i,
     });
     expect(
-      within(longWorkspace).getByRole("button", { name: /review/i }),
+      within(longWorkspace).getByTestId("session-context-changes-open"),
     ).toBeInTheDocument();
     expect(
       within(longWorkspace).getByRole("button", { name: /rename/i }),

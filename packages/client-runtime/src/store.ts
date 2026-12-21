@@ -160,8 +160,7 @@ export type AppearancePreferences = {
 export const CONTEXT_PANEL_ITEMS = [
   "files",
   "browser",
-  "review",
-  "changes",
+  "reviewChanges",
   "push",
   "workspace",
   "steps",
@@ -738,21 +737,36 @@ function readAppearance(value: unknown): AppearancePreferences | undefined {
 /**
  * Reads the stored context panel visibility group, keeping only known items,
  * deduplicated and normalized to the fixed {@link CONTEXT_PANEL_ITEMS} order.
- * Unknown fields and non-string entries are dropped; an empty list yields no
- * value so the default (all visible) stays live.
+ * Legacy separate `review` and `changes` entries migrate to the merged
+ * `reviewChanges` item only when both were hidden; hiding just one leaves the
+ * merged row visible. Unknown fields and non-string entries are dropped; an
+ * empty list yields no value so the default (all visible) stays live.
  */
 function readContextPanel(value: unknown): ContextPanelPreferences | undefined {
   if (!isRecord(value) || !Array.isArray(value.hidden)) {
     return undefined;
   }
   const kept = new Set<ContextPanelItem>();
+  let legacyReview = false;
+  let legacyChanges = false;
   for (const entry of value.hidden) {
+    if (entry === "review") {
+      legacyReview = true;
+      continue;
+    }
+    if (entry === "changes") {
+      legacyChanges = true;
+      continue;
+    }
     if (
       typeof entry === "string" &&
       (CONTEXT_PANEL_ITEMS as readonly string[]).includes(entry)
     ) {
       kept.add(entry as ContextPanelItem);
     }
+  }
+  if (legacyReview && legacyChanges) {
+    kept.add("reviewChanges");
   }
   const hidden = CONTEXT_PANEL_ITEMS.filter((item) => kept.has(item));
   return hidden.length > 0 ? { hidden } : undefined;
