@@ -736,7 +736,7 @@ fn finish_turn(pending: PendingTurn) -> Option<AgentHistoryTurn> {
     } else {
         Some(pending.assistant_parts.join("\n"))
     };
-    let finished_at = assistant_text.as_ref().and_then(|_| pending.finished_at);
+    let finished_at = assistant_text.as_ref().and(pending.finished_at);
     Some(AgentHistoryTurn {
         user_text,
         assistant_text,

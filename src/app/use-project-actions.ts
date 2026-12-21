@@ -252,14 +252,15 @@ export function useProjectActions(input: {
     // An initial project-list read may still hold an answer from before this
     // registration; keep its cache in sync so a later host switch cannot paint
     // the new project away before the refetch lands.
+    const cacheHadProjects =
+      queryClient.getQueryData<Project[]>(projectsKey.queryKey) !== undefined;
     queryClient.setQueryData<Project[]>(projectsKey.queryKey, (rows) =>
       rows === undefined ||
       rows.some((project) => project.project_id === created.project_id)
         ? rows
         : [...rows, created],
     );
-    await Promise.all([
-      queryClient.invalidateQueries({ queryKey: projectsKey.queryKey }),
+    const refreshes = [
       queryClient.invalidateQueries({
         queryKey: [...threadKeys.all(client.hostId), "composite"],
       }),
@@ -267,7 +268,13 @@ export function useProjectActions(input: {
         queryKey: workspaceKeys.byProject(client.hostId, created.project_id)
           .queryKey,
       }),
-    ]);
+    ];
+    if (!cacheHadProjects) {
+      refreshes.push(
+        queryClient.invalidateQueries({ queryKey: projectsKey.queryKey }),
+      );
+    }
+    await Promise.all(refreshes);
   };
 
   const createProject = async (request: CreateProjectRequest) => {

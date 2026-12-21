@@ -2039,13 +2039,15 @@ impl Actor {
             } => {
                 self.plan_review_note_create(
                     &mut transaction,
-                    workspace_id,
-                    path,
-                    side,
-                    start_line,
-                    end_line,
-                    snippet,
-                    body,
+                    review_notes::ReviewNoteCreate {
+                        workspace_id,
+                        path,
+                        side,
+                        start_line,
+                        end_line,
+                        snippet,
+                        body,
+                    },
                     now,
                 )
                 .await?
