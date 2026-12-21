@@ -96,6 +96,8 @@ export type ComposerDraft = {
   worktree?: boolean;
   /** Local branch the new worktree forks from; only sent with `worktree`. */
   worktreeBaseBranch?: string;
+  /** Starts the new conversation in the main checkout instead of `auto`. */
+  mainCheckout?: boolean;
 };
 
 /**
@@ -621,8 +623,9 @@ export function Composer({
   const [permissionsOpen, setPermissionsOpen] = useState(false);
   const [menu, setMenu] = useState<ContextMenu>(null);
   // Draft-only worktree posture: the selected local branch is the fork point,
-  // never a switch of the project's main checkout.
-  const [worktreeOn, setWorktreeOn] = useState(false);
+  // never a switch of the project's main checkout. `null` follows the project's
+  // Auto worktree default; a toggle records the operator's choice for this draft.
+  const [worktreeChoice, setWorktreeChoice] = useState<boolean | null>(null);
   const [selectedBase, setSelectedBase] = useState("");
   const [branchQuery, setBranchQuery] = useState("");
   const [uploadError, setUploadError] = useState<string | null>(null);
@@ -1003,17 +1006,22 @@ export function Composer({
   // otherwise disables the start entry instead of letting the click fail later.
   const worktreeDisabled = repositoryAvailable === false;
   // `auto_worktree` makes the project default resolve to an isolated worktree,
-  // so the worktree entry is what a plain New Thread lands on and the menu names
-  // it instead of leaving the effective default implicit.
-  const autoWorktreeDefault =
-    !worktreeDisabled &&
+  // so a fresh draft checks the worktree box and the bound-thread menu marks the
+  // isolated entry as the effective default instead of leaving it implicit.
+  const projectAutoWorktree =
     projectRows.find((row) => row.project_id === selectedProjectId)
       ?.auto_worktree === true;
+  const autoWorktreeDefault = !worktreeDisabled && projectAutoWorktree;
   // A threadless draft with a visible project replaces the branch menu with a
   // selector: the chosen branch only seeds a worktree, and sending the first
   // message is the create entry. A bound thread keeps the existing menu.
   const draftBranchPicker =
     !workspace && Boolean(onStartThread) && !hiddenSpace;
+  // A fresh draft starts on the project's Auto worktree default until the
+  // operator toggles the box; the choice lasts only for this draft.
+  const worktreeOn = draftBranchPicker
+    ? (worktreeChoice ?? autoWorktreeDefault)
+    : false;
   const fetchedBranches = projectBranches?.branches ?? [];
   const projectDefaultBranch = projectBranches
     ? (fetchedBranches.find((branch) => branch.is_default)?.name ??
@@ -1331,9 +1339,15 @@ export function Composer({
         deliveryIntent,
         attachments: attachments.map((attachment) => attachment.attachment_id),
         // Only a draft selector pick carries a worktree posture; every other
-        // composer keeps the plain draft shape the host already accepts.
-        ...(draftBranchPicker && worktreeOn
-          ? { worktree: true, worktreeBaseBranch: selectedBase || undefined }
+        // composer keeps the plain draft shape the host already accepts. An
+        // Auto worktree project the operator unchecks asks for `main` explicitly
+        // instead of letting `auto` resolve back to a worktree.
+        ...(draftBranchPicker
+          ? worktreeOn
+            ? { worktree: true, worktreeBaseBranch: selectedBase || undefined }
+            : projectAutoWorktree
+              ? { mainCheckout: true }
+              : {}
           : {}),
       });
     } catch {
@@ -2035,7 +2049,7 @@ export function Composer({
                             if (branchPickerDisabled) {
                               return;
                             }
-                            setWorktreeOn((current) => !current);
+                            setWorktreeChoice(!worktreeOn);
                             setSelectedBase(
                               (current) =>
                                 current ||
@@ -2051,7 +2065,7 @@ export function Composer({
                             }
                             if (event.key === "Enter" || event.key === " ") {
                               event.preventDefault();
-                              setWorktreeOn((current) => !current);
+                              setWorktreeChoice(!worktreeOn);
                               setSelectedBase(
                                 (current) =>
                                   current ||
