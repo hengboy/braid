@@ -4804,6 +4804,32 @@ describe("review drawer diff behavior", () => {
     expect(await screen.findByText("new-b")).toBeInTheDocument();
   });
 
+  it("keeps offscreen diff bodies out of layout with a line-count placeholder", async () => {
+    const client = createFakeClient();
+    const user = userEvent.setup();
+    client.http.getDiff.mockResolvedValue({
+      files: [{ path: "src/a.ts", additions: 1, deletions: 1 }],
+      patches: [{ path: "src/a.ts", patch: "@@ -1 +1 @@\n-old-a\n+new-a" }],
+      next_cursor: null,
+      has_more: false,
+      total_files: 1,
+    });
+    renderHarness(client, { tab: "diff" });
+
+    const newLine = await screen.findByText("new-a");
+    const body = newLine.closest(".overflow-x-auto");
+    expect(body?.getAttribute("style")).toContain("content-visibility: auto");
+    expect(body?.getAttribute("style")).toContain(
+      "contain-intrinsic-size: auto 48px",
+    );
+
+    await user.click(screen.getByRole("button", { name: "Split" }));
+    const splitLine = await screen.findByText("new-a");
+    expect(
+      splitLine.closest(".overflow-x-auto")?.getAttribute("style"),
+    ).toContain("contain-intrinsic-size: auto 32px");
+  });
+
   it("the rail filters paths and opens a folded file when selected", async () => {
     const client = createFakeClient();
     const user = userEvent.setup();

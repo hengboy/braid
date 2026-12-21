@@ -15,6 +15,7 @@ import { parsePatchFiles } from "@pierre/diffs";
 import { useQuery } from "@tanstack/react-query";
 import { ChevronDown, ChevronRight } from "lucide-react";
 import {
+  type CSSProperties,
   type KeyboardEvent,
   type PointerEvent,
   useEffect,
@@ -74,6 +75,8 @@ const RAIL_DEFAULT_WIDTH = "clamp(180px, 28%, 340px)";
 export const LARGE_DIFF_FILE_COUNT = 50;
 export const LARGE_DIFF_LINE_THRESHOLD = 2000;
 export const LARGE_DIFF_LINE_CHUNK = 400;
+/** Matches the `text-xs` line height of every diff row and hunk header. */
+const DIFF_ROW_HEIGHT_PX = 16;
 
 /** Keeps only the first `limit` rendered lines across all hunks. */
 export function limitDiffHunks(
@@ -712,6 +715,22 @@ function FileSection({
     () => limited.hunks.flatMap((hunk) => hunk.lines.map((line) => line.text)),
     [limited.hunks],
   );
+  // Offscreen file bodies skip layout and paint through `content-visibility`,
+  // while this line-count placeholder keeps the scroll extent stable.
+  const estimatedBodyHeight = useMemo(() => {
+    const rows = limited.hunks.reduce(
+      (sum, hunk) =>
+        sum +
+        1 +
+        (view === "split" ? toSplitRows(hunk.lines).length : hunk.lines.length),
+      0,
+    );
+    return Math.max(DIFF_ROW_HEIGHT_PX, rows * DIFF_ROW_HEIGHT_PX);
+  }, [limited.hunks, view]);
+  const bodyStyle = {
+    contentVisibility: "auto",
+    containIntrinsicSize: `auto ${estimatedBodyHeight}px`,
+  } satisfies CSSProperties;
   // Only a section at or near the viewport spends a worker request; a host
   // without IntersectionObserver degrades to highlighting immediately.
   useEffect(() => {
@@ -783,13 +802,13 @@ function FileSection({
           </Badge>
         ) : null}
       </button>
-      {collapsed ? null : view === "split" ? (
-        <div className="overflow-x-auto">
-          <SplitFile file={file} tokens={tokens} review={review} />
-        </div>
-      ) : (
-        <div className="overflow-x-auto">
-          <UnifiedFile file={file} tokens={tokens} review={review} />
+      {collapsed ? null : (
+        <div className="overflow-x-auto" style={bodyStyle}>
+          {view === "split" ? (
+            <SplitFile file={file} tokens={tokens} review={review} />
+          ) : (
+            <UnifiedFile file={file} tokens={tokens} review={review} />
+          )}
         </div>
       )}
       {!collapsed && limited.truncated ? (
