@@ -945,7 +945,7 @@ describe("review workbench, queue and attachments", () => {
     expect(
       screen.queryByRole("region", { name: "Workbench panel" }),
     ).toBeNull();
-    await user.click(screen.getByRole("button", { name: /^review$/i }));
+    await user.click(screen.getByTestId("session-context-changes-open"));
     expect(await screen.findByRole("tab", { name: "Review" })).toHaveAttribute(
       "aria-selected",
       "true",
@@ -4720,7 +4720,7 @@ describe("review drawer diff behavior", () => {
     await waitFor(() =>
       expect(client.http.listCheckpoints).toHaveBeenCalledWith("thread-1"),
     );
-    await user.click(await screen.findByRole("button", { name: /review/i }));
+    await user.click(await screen.findByTestId("session-context-changes-open"));
     await waitFor(() => expect(client.http.getDiff).toHaveBeenCalled());
     expect(
       client.http.getDiff.mock.calls.every(([, params]) =>

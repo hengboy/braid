@@ -938,12 +938,18 @@ describe("home and thread shell", () => {
       expect.arrayContaining(["text-sm", "text-muted-foreground"]),
     );
 
-    const reviews = within(workspace).getAllByRole("button", {
-      name: "Review",
-    });
-    expect(reviews).toHaveLength(1);
-    expect(reviews[0]).toBe(
-      within(workspace).getByTestId("session-context-shortcut-review"),
+    expect(
+      within(workspace).queryByTestId("session-context-shortcut-review"),
+    ).toBeNull();
+    expect(
+      within(workspace).queryByRole("button", { name: "Review" }),
+    ).toBeNull();
+    const changesRow = within(workspace).getByTestId(
+      "session-context-changes-open",
+    );
+    expect(changesRow).toHaveAttribute(
+      "title",
+      expect.stringContaining("Open in Review"),
     );
     // The title itself owns the rename action; the pencil button is gone.
     expect(
@@ -1023,7 +1029,9 @@ describe("home and thread shell", () => {
     });
     await user.clear(blurInput);
     await user.type(blurInput, "Renamed by blur");
-    await user.click(within(workspace).getByRole("button", { name: "Review" }));
+    await user.click(
+      within(workspace).getByTestId("session-context-host-status"),
+    );
     await waitFor(() =>
       expect(dispatched(client, "thread_rename")).toHaveLength(2),
     );

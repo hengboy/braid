@@ -206,8 +206,6 @@ export type ThreadWorkspaceProps = {
   canOpenBrowser?: boolean;
   /** Whether the closed-panel workbench menu can offer the Files tab. */
   canOpenFiles?: boolean;
-  /** Whether the closed-panel workbench menu can offer the Review tab. */
-  canOpenDiff?: boolean;
   /** Opens or focuses the browser tab from the closed-panel workbench menu. */
   onOpenBrowser?: () => void;
   /** Opens or focuses the Files tab from the closed-panel workbench menu. */
@@ -526,7 +524,6 @@ export function ThreadWorkspace({
   onToggleFiles,
   canOpenBrowser,
   canOpenFiles,
-  canOpenDiff,
   onOpenBrowser,
   onOpenFiles,
   browserAttention,
@@ -670,7 +667,11 @@ export function ThreadWorkspace({
   // The hidden "No Project" space binds no checkout, so the card names neither
   // a workspace nor live diff totals there.
   const hiddenSpace = thread?.project_id === NO_PROJECT_ID;
-  const sessionChanges = useSessionChanges({
+  const {
+    status: changesStatus,
+    totals: sessionChanges,
+    retry: retrySessionChanges,
+  } = useSessionChanges({
     source: changesSource,
     workspace: hiddenSpace ? null : workspace,
     enabled: descriptor?.capabilities.supports_paginated_diff !== false,
@@ -1790,6 +1791,8 @@ export function ThreadWorkspace({
                 onRetrySteps={onRetrySteps}
                 workspace={hiddenSpace ? null : workspace}
                 changes={sessionChanges}
+                changesStatus={changesStatus}
+                onRetryChanges={retrySessionChanges}
                 onOpenChanges={openChangesFromPanel}
                 remoteUrl={hiddenSpace ? null : remoteUrl}
                 push={hiddenSpace ? null : sessionPush}
@@ -1833,24 +1836,6 @@ export function ThreadWorkspace({
                       : undefined
                 }
                 canOpenBrowser={hiddenSpace ? undefined : canOpenBrowser}
-                onOpenReview={
-                  hiddenSpace
-                    ? undefined
-                    : (() => {
-                        const open = onOpenDiff ?? onToggleReview;
-                        return open
-                          ? () => {
-                              setContextOpen(false);
-                              open();
-                            }
-                          : undefined;
-                      })()
-                }
-                canOpenReview={
-                  hiddenSpace
-                    ? undefined
-                    : (canOpenDiff ?? Boolean(onOpenDiff || onToggleReview))
-                }
                 hiddenItems={contextPanelHidden}
                 onHiddenItemsChange={onContextPanelHiddenChange}
               />

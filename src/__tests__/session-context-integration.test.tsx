@@ -156,6 +156,18 @@ describe("session context integration", () => {
       .parentElement as HTMLElement;
     const shortcuts = screen.getByTestId("session-context-shortcuts");
     expect(panelWrapper.className).toContain("@min-[720px]:block");
+    expect(
+      within(shortcuts)
+        .getAllByRole("button")
+        .map((button) => button.getAttribute("aria-label")),
+      "Review is not a shortcut; the Changes row owns it",
+    ).toEqual(["Files", "Browser"]);
+    expect(
+      within(screen.getByTestId("session-context-panel")).queryByRole(
+        "button",
+        { name: "Review" },
+      ),
+    ).toBeNull();
 
     await user.click(within(shortcuts).getByRole("button", { name: "Files" }));
     let drawer = await screen.findByRole("region", {
@@ -199,7 +211,7 @@ describe("session context integration", () => {
     );
     expect(panelWrapper.className).toContain("@min-[720px]:block");
 
-    await user.click(within(shortcuts).getByRole("button", { name: "Review" }));
+    await user.click(screen.getByTestId("session-context-changes-open"));
     drawer = await screen.findByRole("region", {
       name: "Workbench panel",
     });
@@ -248,19 +260,30 @@ describe("session context integration", () => {
 
     expect(screen.getByTestId("session-context-tasks")).toBeInTheDocument();
     expect(screen.getByTestId("session-context-artifacts")).toBeInTheDocument();
+    expect(screen.getByTestId("session-context-changes")).toBeInTheDocument();
 
     await user.click(screen.getByTestId("session-context-customize"));
     const dialog = screen.getByRole("dialog", {
       name: "Customize session context",
     });
+    await user.click(
+      within(dialog).getByRole("checkbox", {
+        name: "Review and changes summary",
+      }),
+    );
     await user.click(within(dialog).getByRole("checkbox", { name: "Steps" }));
     await user.click(
       within(dialog).getByRole("checkbox", { name: "Artifacts" }),
     );
+    expect(screen.queryByTestId("session-context-changes")).toBeNull();
     expect(screen.queryByTestId("session-context-tasks")).toBeNull();
     expect(screen.queryByTestId("session-context-artifacts")).toBeNull();
     await waitFor(() =>
-      expect(storedContextPanelHidden()).toEqual(["steps", "artifacts"]),
+      expect(storedContextPanelHidden()).toEqual([
+        "reviewChanges",
+        "steps",
+        "artifacts",
+      ]),
     );
 
     // Simulate a refresh: a new store reads the persisted preferences back.
@@ -268,6 +291,7 @@ describe("session context integration", () => {
     const reloaded = setupThreadClient([turn]);
     renderApp(reloaded);
     await openThread("Auth refactor");
+    expect(screen.queryByTestId("session-context-changes")).toBeNull();
     expect(screen.queryByTestId("session-context-tasks")).toBeNull();
     expect(screen.queryByTestId("session-context-artifacts")).toBeNull();
 
@@ -280,6 +304,7 @@ describe("session context integration", () => {
         name: "Reset to defaults",
       }),
     );
+    expect(screen.getByTestId("session-context-changes")).toBeInTheDocument();
     expect(screen.getByTestId("session-context-tasks")).toBeInTheDocument();
     expect(screen.getByTestId("session-context-artifacts")).toBeInTheDocument();
     await waitFor(() => expect(storedContextPanelHidden()).toBeUndefined());

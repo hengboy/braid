@@ -329,7 +329,7 @@ describe("Braid workbench app flow — part 4", () => {
 
     renderApp(client);
     await openThread("Auth refactor");
-    await user.click(await screen.findByRole("button", { name: /review/i }));
+    await user.click(await screen.findByTestId("session-context-changes-open"));
     const before = client.http.listWorkspaces.mock.calls.length;
     await user.click(await screen.findByRole("button", { name: /^clean$/i }));
 

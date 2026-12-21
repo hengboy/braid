@@ -622,7 +622,7 @@ describe("sidebar tool pages", () => {
     expect(
       screen.queryByRole("region", { name: "Workbench panel" }),
     ).toBeNull();
-    await user.click(await screen.findByRole("button", { name: "Review" }));
+    await user.click(await screen.findByTestId("session-context-changes-open"));
     expect(
       await screen.findByRole("region", { name: "Workbench panel" }),
     ).toBeInTheDocument();

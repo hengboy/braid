@@ -3366,7 +3366,6 @@ function AppContent({
         onOpenBrowser={openBrowser}
         canOpenBrowser={canOpenBrowser}
         canOpenFiles={canOpenFiles}
-        canOpenDiff={canOpenDiff}
         browserAttention={selectedThreadBrowserAttention}
         onOpenBrowserSession={openBrowserSession}
         onOpenFile={openFile}

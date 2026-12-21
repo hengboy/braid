@@ -395,6 +395,40 @@ async fn diff_totals_count_untracked_and_deleted_files() {
 }
 
 #[tokio::test]
+async fn live_diff_rejects_a_merge_in_progress_and_recovers_after_abort() {
+    let repo = Repo::init("merge-in-progress");
+    repo.write_at(&repo.root, "keep.txt", "base keep\n");
+    repo.write_at(&repo.root, "remove.txt", "base remove\n");
+    repo.commit("base");
+
+    repo.git(&["checkout", "-q", "-b", "feature"]);
+    repo.write_at(&repo.root, "keep.txt", "feature keep\n");
+    std::fs::remove_file(repo.root.join("remove.txt")).expect("delete tracked file on feature");
+    repo.commit("feature changes");
+
+    repo.git(&["checkout", "-q", "main"]);
+    repo.git(&["merge", "--no-ff", "--no-commit", "feature"]);
+    assert!(
+        repo.root.join(".git/MERGE_HEAD").exists(),
+        "merge is paused before committing"
+    );
+
+    let service = GitDiffService::new();
+    let mut request = diff_request(&repo.root, Some(&repo.root), None, 0);
+    request.include_patches = false;
+    let result = service.diff(request).await;
+    assert_diff_error(result, ErrorCode::InvalidState);
+
+    repo.git(&["merge", "--abort"]);
+    let page = service
+        .diff(diff_request(&repo.root, Some(&repo.root), None, 0))
+        .await
+        .expect("live diff after merge abort");
+    assert_eq!(page.total_files, Some(0));
+    assert!(page.files.is_empty());
+}
+
+#[tokio::test]
 async fn file_path_restricts_the_diff_to_one_file() {
     let repo = large_repo("onefile", 3, 1000);
     let wt = checkout(&repo, "ws-onefile", "onefile").await;

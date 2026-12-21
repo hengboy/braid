@@ -1540,6 +1540,9 @@ describe("composer project registration and No Project context", () => {
     expect(
       within(workspace).queryByRole("button", { name: /^Review$/i }),
     ).not.toBeInTheDocument();
+    expect(
+      within(workspace).queryByTestId("session-context-changes-open"),
+    ).toBeNull();
     expect(screen.queryByLabelText("Branch")).not.toBeInTheDocument();
   });
 

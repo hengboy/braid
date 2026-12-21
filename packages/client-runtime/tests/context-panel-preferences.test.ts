@@ -1,7 +1,7 @@
 /** @vitest-environment jsdom */
 
 import { beforeEach, describe, expect, it } from "vitest";
-import { createBraidStore } from "../src/store";
+import { CONTEXT_PANEL_ITEMS, createBraidStore } from "../src/store";
 
 const PREFERENCES_KEY = "braid.preferences";
 
@@ -19,6 +19,20 @@ beforeEach(() => {
 });
 
 describe("persisted context panel preferences", () => {
+  it("exposes_the_merged_reviewChanges_item_in_default_order", () => {
+    expect(CONTEXT_PANEL_ITEMS).toEqual([
+      "files",
+      "browser",
+      "reviewChanges",
+      "push",
+      "workspace",
+      "steps",
+      "artifacts",
+      "subagents",
+      "backgroundTasks",
+    ]);
+  });
+
   it("defaults_to_undefined_when_the_group_was_never_stored", () => {
     const store = createBraidStore();
     expect(store.getState().preferences.contextPanel).toBeUndefined();
@@ -146,5 +160,97 @@ describe("persisted context panel preferences", () => {
 
     expect(store.getState().preferences.contextPanel).toBeUndefined();
     expect(storedPreferences().contextPanel).toBeUndefined();
+  });
+
+  it("migrates_both_legacy_review_and_changes_to_reviewChanges", () => {
+    seedPreferences({
+      contextPanel: { hidden: ["changes", "review", "steps"] },
+    });
+    expect(createBraidStore().getState().preferences.contextPanel).toEqual({
+      hidden: ["reviewChanges", "steps"],
+    });
+  });
+
+  it("leaves_the_merged_row_visible_when_only_legacy_review_was_hidden", () => {
+    seedPreferences({ contextPanel: { hidden: ["review"] } });
+    expect(
+      createBraidStore().getState().preferences.contextPanel,
+    ).toBeUndefined();
+  });
+
+  it("leaves_the_merged_row_visible_when_only_legacy_changes_was_hidden", () => {
+    seedPreferences({ contextPanel: { hidden: ["changes"] } });
+    expect(
+      createBraidStore().getState().preferences.contextPanel,
+    ).toBeUndefined();
+  });
+
+  it("keeps_an_explicitly_hidden_reviewChanges_entry", () => {
+    seedPreferences({ contextPanel: { hidden: ["reviewChanges"] } });
+    expect(createBraidStore().getState().preferences.contextPanel).toEqual({
+      hidden: ["reviewChanges"],
+    });
+  });
+
+  it("mixes_legacy_merged_and_unknown_entries_without_duplicates", () => {
+    seedPreferences({
+      contextPanel: {
+        hidden: [
+          "steps",
+          "changes",
+          "review",
+          "reviewChanges",
+          "bogus",
+          "push",
+          "review-custom",
+        ],
+      },
+    });
+    expect(createBraidStore().getState().preferences.contextPanel).toEqual({
+      hidden: ["reviewChanges", "push", "steps"],
+    });
+
+    window.localStorage.clear();
+    seedPreferences({
+      contextPanel: { hidden: ["reviewChanges", "review"] },
+    });
+    expect(createBraidStore().getState().preferences.contextPanel).toEqual({
+      hidden: ["reviewChanges"],
+    });
+
+    window.localStorage.clear();
+    seedPreferences({ contextPanel: { hidden: ["review", "bogus", 7] } });
+    expect(
+      createBraidStore().getState().preferences.contextPanel,
+    ).toBeUndefined();
+  });
+
+  it("normalizes_legacy_entries_through_setpreferences", () => {
+    const store = createBraidStore();
+    store.setPreferences({
+      contextPanel: {
+        hidden: ["changes", "review"] as unknown as "reviewChanges"[],
+      },
+    });
+
+    expect(store.getState().preferences.contextPanel).toEqual({
+      hidden: ["reviewChanges"],
+    });
+    expect(storedPreferences().contextPanel).toEqual({
+      hidden: ["reviewChanges"],
+    });
+  });
+
+  it("writes_the_new_reviewChanges_key_in_fixed_order", () => {
+    const store = createBraidStore();
+    store.setPreferences({
+      contextPanel: { hidden: ["reviewChanges", "files"] },
+    });
+    expect(store.getState().preferences.contextPanel).toEqual({
+      hidden: ["files", "reviewChanges"],
+    });
+    expect(createBraidStore().getState().preferences.contextPanel).toEqual({
+      hidden: ["files", "reviewChanges"],
+    });
   });
 });

@@ -563,7 +563,7 @@ export async function openReview(page, tab = "diff") {
   const shortcutId =
     tab === "files"
       ? "session-context-shortcut-files"
-      : "session-context-shortcut-review";
+      : "session-context-changes-open";
   const panel = page.getByRole("region", { name: "Workbench panel" });
   const tabButton = page.getByRole("tab", {
     name: new RegExp(`^${triggerName}$`, "i"),

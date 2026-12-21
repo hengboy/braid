@@ -1080,7 +1080,7 @@ describe("session context panel", () => {
     expect(column.className.split(/\s+/)).toContain("@min-[720px]:block");
     expect(column.className.split(/\s+/)).not.toContain("@min-[720px]:hidden");
 
-    await user.click(screen.getByRole("button", { name: "Review" }));
+    await user.click(screen.getByTestId("session-context-changes-open"));
     await screen.findByRole("region", { name: "Workbench panel" });
 
     expect(column.className.split(/\s+/)).toContain("@min-[720px]:hidden");
@@ -1243,6 +1243,11 @@ describe("session context panel", () => {
     expect(status).toHaveAttribute("title", "Uncommitted · 2 files");
     expect(status).toHaveClass("text-warning");
     expect(status.querySelector(".lucide-pencil")).not.toBeNull();
+    expect(
+      within(panel)
+        .getByTestId("session-context-changes-open")
+        .querySelector(".lucide-chevron-right"),
+    ).not.toBeNull();
     expect(within(panel).queryByText("Uncommitted")).toBeNull();
     expect(client.http.getDiff).toHaveBeenCalledWith(
       "proj-1",
@@ -1638,7 +1643,8 @@ describe("session context panel", () => {
     expect(status.querySelector(".lucide-cloud-upload")).not.toBeNull();
   });
 
-  it("does not claim pushed before the diff totals arrive", async () => {
+  it("shows a loading Changes row without claiming pushed before diff totals arrive", async () => {
+    const user = userEvent.setup();
     const client = createFakeClient();
     client.store.setHostDescriptor(
       client.hostId,
@@ -1669,11 +1675,175 @@ describe("session context panel", () => {
       expect(client.http.getPushPreview).toHaveBeenCalledWith("ws-1"),
     );
     expect(
+      within(panel).getByTestId("session-context-changes-loading"),
+    ).toBeInTheDocument();
+    expect(within(panel).getByText("Reading changes…")).toBeInTheDocument();
+    expect(
+      within(panel).queryByTestId("session-context-changes-status"),
+    ).toBeNull();
+    expect(
+      within(panel).queryByTestId("session-context-changes-additions"),
+    ).toBeNull();
+    expect(
+      within(panel).queryByTestId("session-context-changes-deletions"),
+    ).toBeNull();
+    expect(within(panel).queryByText("0 files")).toBeNull();
+    expect(within(panel).queryByText("Pushed")).toBeNull();
+
+    // The loading row still opens the Review tab.
+    await user.click(within(panel).getByTestId("session-context-changes-open"));
+    expect(await screen.findByRole("tab", { name: "Review" })).toHaveAttribute(
+      "aria-selected",
+      "true",
+    );
+  });
+
+  it("reports a failed diff read and restores totals when Retry succeeds", async () => {
+    const user = userEvent.setup();
+    const client = createFakeClient();
+    client.store.setHostDescriptor(
+      client.hostId,
+      makeHostDescriptor({
+        host_id: client.hostId,
+        capabilities: { supports_paginated_diff: true },
+      }),
+    );
+    client.http.getDiff
+      .mockRejectedValueOnce(new Error("merge in progress"))
+      .mockResolvedValue({
+        files: [{ path: "a.ts", additions: 4, deletions: 2 }],
+        patches: [],
+        has_more: false,
+        next_cursor: null,
+      });
+    seedOpenThread(client, { turns: [usageTurn()] });
+    renderApp(client);
+    await openThread("Auth refactor");
+
+    const panel = contextPanel();
+    const retry = await within(panel).findByTestId(
+      "session-context-changes-retry",
+    );
+    const open = within(panel).getByTestId("session-context-changes-open");
+    expect(retry).toHaveTextContent("Retry");
+    expect(open.contains(retry)).toBe(false);
+    expect(
+      within(panel).getByText("Could not read changes."),
+    ).toBeInTheDocument();
+    expect(open.querySelector(".lucide-triangle-alert")).not.toBeNull();
+    expect(
+      within(panel).queryByTestId("session-context-changes-status"),
+    ).toBeNull();
+    expect(
+      within(panel).queryByTestId("session-context-changes-additions"),
+    ).toBeNull();
+    expect(
+      within(panel).queryByTestId("session-context-changes-deletions"),
+    ).toBeNull();
+    expect(within(panel).queryByText("0 files")).toBeNull();
+
+    await user.click(retry);
+    await waitFor(() =>
+      expect(
+        within(panel).getByTestId("session-context-changes-additions"),
+      ).toHaveTextContent("+4"),
+    );
+    expect(
+      within(panel).getByTestId("session-context-changes-deletions"),
+    ).toHaveTextContent("-2");
+    expect(within(panel).getByText("1 file")).toBeInTheDocument();
+    expect(
+      within(panel).queryByTestId("session-context-changes-retry"),
+    ).toBeNull();
+    expect(
+      screen.queryByRole("tab", { name: "Review" }),
+      "Retry does not open Review",
+    ).toBeNull();
+  });
+
+  it("opens Review from an error Changes row", async () => {
+    const user = userEvent.setup();
+    const client = createFakeClient();
+    client.store.setHostDescriptor(
+      client.hostId,
+      makeHostDescriptor({
+        host_id: client.hostId,
+        capabilities: { supports_paginated_diff: true },
+      }),
+    );
+    client.http.getDiff.mockRejectedValue(new Error("merge in progress"));
+    seedOpenThread(client, { turns: [usageTurn()] });
+    renderApp(client);
+    await openThread("Auth refactor");
+
+    const panel = contextPanel();
+    await within(panel).findByTestId("session-context-changes-retry");
+    await user.click(within(panel).getByTestId("session-context-changes-open"));
+    expect(await screen.findByRole("tab", { name: "Review" })).toHaveAttribute(
+      "aria-selected",
+      "true",
+    );
+  });
+
+  it("retains prior totals when a background refetch fails", async () => {
+    const client = createFakeClient();
+    client.store.setHostDescriptor(
+      client.hostId,
+      makeHostDescriptor({
+        host_id: client.hostId,
+        capabilities: { supports_paginated_diff: true },
+      }),
+    );
+    client.http.getDiff
+      .mockResolvedValueOnce({
+        files: [{ path: "a.ts", additions: 2, deletions: 1 }],
+        patches: [],
+        has_more: false,
+        next_cursor: null,
+      })
+      .mockRejectedValueOnce(new Error("merge in progress"));
+    seedOpenThread(client, { turns: [usageTurn()] });
+    renderApp(client);
+    await openThread("Auth refactor");
+
+    const panel = contextPanel();
+    await waitFor(() =>
+      expect(
+        within(panel).getByTestId("session-context-changes-additions"),
+      ).toHaveTextContent("+2"),
+    );
+
+    act(() => {
+      client.emit({
+        seq: 0,
+        stream_id: client.hostId,
+        event: { type: "workspace_files_changed", workspace_id: "ws-1" },
+      });
+    });
+    await waitFor(() => expect(client.http.getDiff).toHaveBeenCalledTimes(2));
+    await act(async () => {});
+
+    expect(
+      within(panel).getByTestId("session-context-changes-additions"),
+    ).toHaveTextContent("+2");
+    expect(
+      within(panel).getByTestId("session-context-changes-deletions"),
+    ).toHaveTextContent("-1");
+    expect(
       within(panel).getByTestId("session-context-changes-status"),
-    ).toHaveAttribute("aria-label", "Committed");
+    ).toHaveAttribute("aria-label", "Uncommitted");
+    expect(within(panel).getByText("1 file")).toBeInTheDocument();
+    expect(within(panel).queryByText("Could not read changes.")).toBeNull();
+    expect(
+      within(panel).queryByTestId("session-context-changes-retry"),
+    ).toBeNull();
+    expect(
+      within(panel).queryByTestId("session-context-changes-loading"),
+    ).toBeNull();
   });
 
   it("keeps the Changes row at zero when the checkout has an empty diff", async () => {
+    const user = userEvent.setup();
     let settled = false;
     const client = createFakeClient();
     client.store.setHostDescriptor(
@@ -1712,6 +1882,13 @@ describe("session context panel", () => {
     expect(
       within(panel).getByTestId("session-context-changes-deletions"),
     ).toHaveTextContent("-0");
+
+    // A clean checkout's row is still the Review entry.
+    await user.click(within(panel).getByTestId("session-context-changes-open"));
+    expect(await screen.findByRole("tab", { name: "Review" })).toHaveAttribute(
+      "aria-selected",
+      "true",
+    );
   });
 
   it("keeps a zeroed Changes row for a cleaned workspace and issues no diff call", async () => {

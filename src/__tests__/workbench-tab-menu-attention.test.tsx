@@ -177,8 +177,8 @@ describe("generic workbench tab menu", () => {
     ).not.toBeNull();
     expect(await screen.findByTestId("browser-panel-stub")).toBeInTheDocument();
 
-    // The context panel Review shortcut still focuses the open Review tab.
-    await user.click(within(shortcuts).getByRole("button", { name: "Review" }));
+    // The context panel Changes row still focuses the open Review tab.
+    await user.click(screen.getByTestId("session-context-changes-open"));
     expect(within(panel).getByRole("tab", { name: "Review" })).toHaveAttribute(
       "aria-selected",
       "true",

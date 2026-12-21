@@ -28,7 +28,6 @@ import {
   Laptop,
   ListTodo,
   type LucideIcon,
-  PanelRight,
   Pencil,
   SlidersHorizontal,
   Square,
@@ -53,7 +52,10 @@ import type { HostConnectionStatus } from "../hosts";
 import type { SessionArtifact } from "./session-artifacts";
 import { formatRelativeActivity } from "./ThreadRow";
 import type { SessionPushPreview } from "./usePushPreview";
-import type { SessionChangeTotals } from "./useSessionChanges";
+import type {
+  SessionChangesStatus,
+  SessionChangeTotals,
+} from "./useSessionChanges";
 
 export type SessionContextPanelProps = {
   /** Display name of the host this conversation runs on. */
@@ -68,6 +70,10 @@ export type SessionContextPanelProps = {
    * card's layout does not jump when a session has no changes.
    */
   changes?: SessionChangeTotals | null;
+  /** Read state of the live diff totals; loading and error replace the totals. */
+  changesStatus?: SessionChangesStatus;
+  /** Retries the failed diff read; offered only on the error row. */
+  onRetryChanges?: () => void;
   /** Opens or focuses the checkout's diff tab in the right-hand workbench. */
   onOpenChanges?: () => void;
   /** Origin remote URL of the project; absent hides the Push Repository row. */
@@ -126,10 +132,6 @@ export type SessionContextPanelProps = {
   onOpenBrowser?: () => void;
   /** Whether the Browser shortcut is usable; absent means usable. */
   canOpenBrowser?: boolean;
-  /** Opens or focuses the review workbench tab. */
-  onOpenReview?: () => void;
-  /** Whether the Review shortcut is usable; absent means usable. */
-  canOpenReview?: boolean;
   /**
    * Context panel items the user chose to hide; absent falls back to the
    * component's own local visibility state.
@@ -143,8 +145,7 @@ export type SessionContextPanelProps = {
 const CONTEXT_PANEL_ITEM_LABELS: Record<ContextPanelItem, string> = {
   files: "Files",
   browser: "Browser",
-  review: "Review",
-  changes: "Changes",
+  reviewChanges: "Review and changes summary",
   push: "Push Repository",
   workspace: "Workspace",
   steps: "Steps",
@@ -439,6 +440,8 @@ export function SessionContextPanel({
   hostStatus,
   workspace,
   changes,
+  changesStatus = "ready",
+  onRetryChanges,
   onOpenChanges,
   remoteUrl,
   push,
@@ -457,8 +460,6 @@ export function SessionContextPanel({
   canOpenFiles,
   onOpenBrowser,
   canOpenBrowser,
-  onOpenReview,
-  canOpenReview,
   hiddenItems,
   onHiddenItemsChange,
 }: SessionContextPanelProps) {
@@ -712,7 +713,7 @@ export function SessionContextPanel({
     setLocalHiddenItems([]);
   };
   const contextShortcuts: {
-    item: "files" | "browser" | "review";
+    item: "files" | "browser";
     label: string;
     unavailable: string;
     icon: LucideIcon;
@@ -737,16 +738,6 @@ export function SessionContextPanel({
       icon: Globe,
       canOpen: canOpenBrowser !== false,
       onOpen: onOpenBrowser,
-    });
-  }
-  if (onOpenReview && !hiddenSet.has("review")) {
-    contextShortcuts.push({
-      item: "review",
-      label: "Review",
-      unavailable: "Review needs a project workspace.",
-      icon: PanelRight,
-      canOpen: canOpenReview !== false,
-      onOpen: onOpenReview,
     });
   }
 
@@ -834,55 +825,105 @@ export function SessionContextPanel({
         </div>
       ) : null}
 
-      {showsChanges && !hiddenSet.has("changes") ? (
+      {showsChanges && !hiddenSet.has("reviewChanges") ? (
         <div
           className="border-t border-border"
           data-testid="session-context-changes"
         >
-          <button
-            type="button"
-            data-testid="session-context-changes-open"
-            title={`${statusDetail} · ${t("Open in Review")}`}
-            onClick={onOpenChanges}
-            className="flex w-full cursor-pointer items-center gap-1 px-2.5 py-2 text-left text-xs transition-colors hover:bg-surface-muted focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-focus"
-          >
-            <FileDiff
-              aria-hidden="true"
-              className="size-3.5 shrink-0 text-muted-foreground"
-            />
-            <span className="shrink-0 text-muted-foreground">
-              {t("Changes")}
-            </span>
-            <span
-              role="img"
-              aria-label={t(changeStatus.label)}
-              title={statusDetail}
-              data-testid="session-context-changes-status"
-              className={cn(
-                "inline-grid size-3.5 shrink-0 place-items-center",
-                changeStatus.tone,
-              )}
+          <div className="flex min-w-0 items-center">
+            <button
+              type="button"
+              data-testid="session-context-changes-open"
+              title={
+                changesStatus === "ready"
+                  ? `${statusDetail} · ${t("Open in Review")}`
+                  : t("Open in Review")
+              }
+              onClick={onOpenChanges}
+              className="flex min-w-0 flex-1 cursor-pointer items-center gap-1 px-2.5 py-2 text-left text-xs transition-colors hover:bg-surface-muted focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-focus"
             >
-              <ChangeStatusIcon aria-hidden="true" className="size-3.5" />
-            </span>
-            <span className="shrink-0 whitespace-nowrap text-[11px] text-muted-foreground">
-              {fileCountLabel}
-            </span>
-            <span className="ml-auto flex shrink-0 items-center gap-1.5 tabular-nums">
-              <span
-                data-testid="session-context-changes-additions"
-                className="text-success"
-              >
-                +{changeTotals.additions}
+              <FileDiff
+                aria-hidden="true"
+                className="size-3.5 shrink-0 text-muted-foreground"
+              />
+              <span className="shrink-0 text-muted-foreground">
+                {t("Changes")}
               </span>
-              <span
-                data-testid="session-context-changes-deletions"
-                className="text-danger"
+              {changesStatus === "loading" ? (
+                <>
+                  <span
+                    data-testid="session-context-changes-loading"
+                    className="inline-flex shrink-0"
+                  >
+                    <Spinner className="size-3.5 shrink-0 text-accent" />
+                  </span>
+                  <span className="min-w-0 flex-1 truncate text-[11px] text-muted-foreground">
+                    {t("Reading changes…")}
+                  </span>
+                  <ChevronRight
+                    aria-hidden="true"
+                    className="size-3 shrink-0 text-muted-foreground"
+                  />
+                </>
+              ) : changesStatus === "error" ? (
+                <>
+                  <TriangleAlert
+                    aria-hidden="true"
+                    className="size-3.5 shrink-0 text-warning"
+                  />
+                  <span className="min-w-0 flex-1 truncate text-[11px] text-muted-foreground">
+                    {t("Could not read changes.")}
+                  </span>
+                </>
+              ) : (
+                <>
+                  <span
+                    role="img"
+                    aria-label={t(changeStatus.label)}
+                    title={statusDetail}
+                    data-testid="session-context-changes-status"
+                    className={cn(
+                      "inline-grid size-3.5 shrink-0 place-items-center",
+                      changeStatus.tone,
+                    )}
+                  >
+                    <ChangeStatusIcon aria-hidden="true" className="size-3.5" />
+                  </span>
+                  <span className="shrink-0 whitespace-nowrap text-[11px] text-muted-foreground">
+                    {fileCountLabel}
+                  </span>
+                  <span className="ml-auto flex shrink-0 items-center gap-1.5 tabular-nums">
+                    <span
+                      data-testid="session-context-changes-additions"
+                      className="text-success"
+                    >
+                      +{changeTotals.additions}
+                    </span>
+                    <span
+                      data-testid="session-context-changes-deletions"
+                      className="text-danger"
+                    >
+                      -{changeTotals.deletions}
+                    </span>
+                  </span>
+                  <ChevronRight
+                    aria-hidden="true"
+                    className="size-3 shrink-0 text-muted-foreground"
+                  />
+                </>
+              )}
+            </button>
+            {changesStatus === "error" ? (
+              <button
+                type="button"
+                data-testid="session-context-changes-retry"
+                onClick={onRetryChanges}
+                className="mr-2 shrink-0 cursor-pointer text-[11px] text-muted-foreground underline underline-offset-2 hover:text-foreground focus-visible:outline-2 focus-visible:outline-offset-1 focus-visible:outline-focus"
               >
-                -{changeTotals.deletions}
-              </span>
-            </span>
-          </button>
+                {t("Retry")}
+              </button>
+            ) : null}
+          </div>
         </div>
       ) : null}
 
