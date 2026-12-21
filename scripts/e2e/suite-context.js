@@ -170,6 +170,7 @@ class CaseContext {
   async newPage({
     viewport,
     authenticated = true,
+    onboarded = true,
     host,
     bypassCSP = false,
   } = {}) {
@@ -184,6 +185,51 @@ class CaseContext {
     const page = pages[0] ?? (await context.newPage());
     if (!this.defaultPage) this.defaultPage = page;
     this.attachDiagnostics(page, context);
+    if (targetHost && onboarded) {
+      // Existing suites expect a local embedded host to open the workbench
+      // directly, while first-run tests opt out with `onboarded: false`.
+      // Seeding the completion timestamp keeps the onboarding gate closed and
+      // preserves any other stored preference fields.
+      await context.addInitScript(() => {
+        if (location.protocol !== "http:" && location.protocol !== "https:") {
+          return;
+        }
+        try {
+          const key = "braid.preferences";
+          const raw = window.localStorage.getItem(key);
+          let stored = {};
+          try {
+            const parsed = raw ? JSON.parse(raw) : null;
+            if (
+              parsed &&
+              typeof parsed === "object" &&
+              !Array.isArray(parsed)
+            ) {
+              stored = parsed;
+            }
+          } catch {
+            stored = {};
+          }
+          const existing = stored.agentSetup;
+          if (
+            existing &&
+            typeof existing === "object" &&
+            typeof existing.completedAt === "number" &&
+            Number.isFinite(existing.completedAt) &&
+            existing.completedAt > 0
+          ) {
+            return;
+          }
+          stored.agentSetup = {
+            ...(existing && typeof existing === "object" ? existing : {}),
+            completedAt: Date.now(),
+          };
+          window.localStorage.setItem(key, JSON.stringify(stored));
+        } catch {
+          // Blocked storage leaves the first-run gate at its default.
+        }
+      });
+    }
     if (targetHost && authenticated) {
       let token = this.shared.tokens.get(targetHost.name);
       if (!token) {

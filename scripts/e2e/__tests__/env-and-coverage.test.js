@@ -9,6 +9,7 @@ import {
   existsSync,
   mkdirSync,
   mkdtempSync,
+  readdirSync,
   readFileSync,
   rmSync,
   statSync,
@@ -194,6 +195,149 @@ test("createSandbox builds an isolated, disposable environment", async (t) => {
       false,
       "cleanup must remove the root",
     );
+  } finally {
+    await sandbox.cleanup();
+  }
+});
+
+/** Every `.jsonl` file under one directory tree, sorted for stable assertions. */
+function jsonlFiles(root) {
+  const files = [];
+  const walk = (dir) => {
+    let entries;
+    try {
+      entries = readdirSync(dir, { withFileTypes: true });
+    } catch {
+      return;
+    }
+    for (const entry of entries) {
+      const full = path.join(dir, entry.name);
+      if (entry.isDirectory()) walk(full);
+      else if (entry.name.endsWith(".jsonl")) files.push(full);
+    }
+  };
+  walk(root);
+  return files.sort();
+}
+
+/** Reads one JSONL fixture as parsed records. */
+function readJsonl(file) {
+  return readFileSync(file, "utf8")
+    .trim()
+    .split("\n")
+    .map((line) => JSON.parse(line));
+}
+
+test("the sandbox seeds and writes real Claude Code and Codex history fixtures", async (t) => {
+  const repoRoot = tempRoot(t);
+  writeArtifacts(repoRoot);
+
+  const sandbox = await createSandbox({
+    repoRoot,
+    skipFreshnessCheck: true,
+    live: false,
+  });
+  try {
+    const seededClaude = jsonlFiles(
+      path.join(sandbox.home, ".claude", "projects"),
+    );
+    const seededCodex = jsonlFiles(
+      path.join(sandbox.home, ".codex", "sessions"),
+    );
+    assert.equal(
+      seededClaude.length,
+      4,
+      "the default HOME must hold three repo and one plain Claude sessions",
+    );
+    assert.equal(
+      seededCodex.length,
+      1,
+      "the default HOME must hold one Codex rollout",
+    );
+
+    const freshHome = sandbox.createHome("history");
+    sandbox.writeAgentHistory(freshHome);
+    const claudeFiles = jsonlFiles(path.join(freshHome, ".claude", "projects"));
+    const codexFiles = jsonlFiles(path.join(freshHome, ".codex", "sessions"));
+    assert.equal(claudeFiles.length, 4);
+    assert.equal(codexFiles.length, 1);
+
+    const repoClaude = [];
+    const plainClaude = [];
+    const sessionIds = new Set();
+    for (const file of claudeFiles) {
+      const records = readJsonl(file);
+      assert.equal(
+        records.length,
+        4,
+        `${file} must hold two user/assistant turns`,
+      );
+      const first = records[0];
+      assert.equal(first.type, "user");
+      assert.equal(first.message.role, "user");
+      assert.equal(typeof first.message.content, "string");
+      assert.ok(
+        Number.isFinite(Date.parse(first.timestamp)),
+        `${file} must carry an ISO timestamp`,
+      );
+      assert.ok(
+        !sessionIds.has(first.sessionId),
+        `duplicate Claude session id ${first.sessionId}`,
+      );
+      sessionIds.add(first.sessionId);
+      assert.equal(path.basename(file), `${first.sessionId}.jsonl`);
+      const assistant = records[1];
+      assert.equal(assistant.type, "assistant");
+      assert.equal(assistant.message.role, "assistant");
+      assert.equal(assistant.message.content[0].type, "text");
+      assert.equal(assistant.sessionId, first.sessionId);
+      assert.equal(assistant.cwd, first.cwd);
+      if (first.cwd === sandbox.repoRoot) repoClaude.push(first);
+      else if (first.cwd === sandbox.plainRoot) plainClaude.push(first);
+      else assert.fail(`unexpected Claude cwd ${first.cwd}`);
+    }
+    assert.equal(repoClaude.length, 3);
+    assert.equal(plainClaude.length, 1);
+    const repoPrompts = new Set(
+      repoClaude.map((record) => record.message.content),
+    );
+    for (let index = 1; index <= 3; index += 1) {
+      assert.ok(
+        repoPrompts.has(`E2E import hello ${index}`),
+        `missing E2E import hello ${index}`,
+      );
+    }
+    assert.ok(
+      plainClaude[0].message.content.includes("E2E plain"),
+      "the plain folder session must carry its own unique text",
+    );
+
+    const codexFile = codexFiles[0];
+    assert.match(path.basename(codexFile), /^rollout-.*\.jsonl$/);
+    assert.ok(
+      codexFile.includes(
+        `${path.sep}2026${path.sep}12${path.sep}20${path.sep}`,
+      ),
+      `Codex rollout must live under the dated sessions tree: ${codexFile}`,
+    );
+    const codexRecords = readJsonl(codexFile);
+    assert.equal(codexRecords[0].type, "session_meta");
+    assert.equal(codexRecords[0].payload.cwd, sandbox.repoRoot);
+    assert.equal(codexRecords[0].payload.id, "e2e-codex-repo-4");
+    assert.ok(
+      Number.isFinite(Date.parse(codexRecords[0].payload.timestamp)),
+      "Codex session_meta must carry an ISO timestamp",
+    );
+    const items = codexRecords.slice(1);
+    assert.equal(items.length, 4, "Codex rollout must hold two turns");
+    assert.equal(items[0].type, "response_item");
+    assert.equal(items[0].payload.type, "message");
+    assert.equal(items[0].payload.role, "user");
+    assert.equal(items[0].payload.content[0].type, "input_text");
+    assert.equal(items[0].payload.content[0].text, "E2E import hello 4");
+    assert.equal(items[1].payload.role, "assistant");
+    assert.equal(items[1].payload.content[0].type, "output_text");
+    assert.equal(items[1].payload.content[0].text, "E2E imported answer 4");
   } finally {
     await sandbox.cleanup();
   }

@@ -81,12 +81,14 @@ use braid_protocol::http::{
     WorktreeResource, WorktreeResourcesResponse,
 };
 use braid_protocol::rpc::{
-    Command, CommandEnvelope, CommandResponse, CommandStatus, EventEnvelope, GlobalSubscribeResult,
-    HelloParams, HelloResult, MessageSubmitParams, PongResult, ProviderRefreshResult,
-    ProviderUpdateCheck, ProviderUpdateCheckResult, ProviderUpdateStart, ProviderUpdateStartParams,
-    ProviderUpdateStatusParams, RpcErrorObject, RpcErrorResponse, RpcId, RpcRequest, RpcSuccess,
-    SubagentHistoryResult, ThreadCreateParams, ThreadSubscribeParams, ThreadSubscribeResult,
-    TurnHotSnapshot, UpdateAvailability, UpdateJob, UpdateJobStatus,
+    AgentSessionProjectCandidate, AgentSessionsImportParams, AgentSessionsImportResult,
+    AgentSessionsScanResult, Command, CommandEnvelope, CommandResponse, CommandStatus,
+    EventEnvelope, GlobalSubscribeResult, HelloParams, HelloResult, MessageSubmitParams,
+    PongResult, ProviderRefreshResult, ProviderUpdateCheck, ProviderUpdateCheckResult,
+    ProviderUpdateStart, ProviderUpdateStartParams, ProviderUpdateStatusParams, RpcErrorObject,
+    RpcErrorResponse, RpcId, RpcRequest, RpcSuccess, SubagentHistoryResult, ThreadCreateParams,
+    ThreadSubscribeParams, ThreadSubscribeResult, TurnHotSnapshot, UpdateAvailability, UpdateJob,
+    UpdateJobStatus,
 };
 
 /// Header written at the top of every generated file.
@@ -343,6 +345,10 @@ fn domain_module(cfg: &Config) -> String {
 
 fn rpc_module(cfg: &Config) -> String {
     render_module(&[
+        chunk::<AgentSessionProjectCandidate>(cfg),
+        chunk::<AgentSessionsImportParams>(cfg),
+        chunk::<AgentSessionsImportResult>(cfg),
+        chunk::<AgentSessionsScanResult>(cfg),
         chunk::<Command>(cfg),
         chunk::<CommandEnvelope>(cfg),
         chunk::<CommandResponse>(cfg),

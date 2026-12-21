@@ -1,3 +1,4 @@
+import { zhAgentSetup } from "./agent-setup";
 import { zhBrowser } from "./browser";
 import { zhComponents } from "./components";
 import { zhFoundation } from "./foundation";
@@ -18,4 +19,5 @@ export const ZH_MESSAGES: Record<string, string> = {
   ...zhThreadComposer,
   ...zhThreadTimeline,
   ...zhBrowser,
+  ...zhAgentSetup,
 };

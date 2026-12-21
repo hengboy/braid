@@ -1,11 +1,12 @@
 {
   "version": 1,
   "minimums": {
-    "suites": 14,
-    "cases": 50,
-    "screenshots": 203
+    "suites": 15,
+    "cases": 53,
+    "screenshots": 219
   },
   "features": {
+    "src/features/agent-setup": ["S15"],
     "src/features/approval-popover": ["S13"],
     "src/features/browser": ["S14"],
     "src/features/command-palette": ["S11"],
