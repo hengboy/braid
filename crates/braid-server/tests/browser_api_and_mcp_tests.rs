@@ -55,6 +55,7 @@ const BROWSER_PORT: u16 = 65_123;
 #[derive(Default)]
 struct FakeBrowserEngine {
     sessions: Mutex<HashMap<String, BrowserSession>>,
+    zoom_percent: AtomicUsize,
     counter: AtomicUsize,
 }
 
@@ -251,6 +252,33 @@ impl BrowserEngine for FakeBrowserEngine {
 
     async fn open_native_window(&self, _session_id: &str) -> braid_browser::BrowserResult<()> {
         Ok(())
+    }
+
+    async fn find_in_page(
+        &self,
+        _session_id: &str,
+        text: &str,
+        _forward: bool,
+        _find_next: bool,
+    ) -> braid_browser::BrowserResult<(u32, u32)> {
+        if text.trim().is_empty() {
+            Ok((0, 0))
+        } else {
+            Ok((4, 2))
+        }
+    }
+
+    async fn set_zoom(&self, _session_id: &str, percent: u32) -> braid_browser::BrowserResult<()> {
+        self.zoom_percent.store(percent as usize, Ordering::Relaxed);
+        Ok(())
+    }
+
+    async fn navigation_state(
+        &self,
+        _session_id: &str,
+    ) -> braid_browser::BrowserResult<(bool, bool, u32)> {
+        let zoom = self.zoom_percent.load(Ordering::Relaxed);
+        Ok((true, false, if zoom == 0 { 100 } else { zoom as u32 }))
     }
 
     async fn health(&self, _space_id: &str) -> braid_browser::BrowserResult<bool> {
@@ -646,6 +674,124 @@ async fn rest_browser_routes_enforce_auth_and_origin_csrf() {
     )
     .await;
     assert_eq!(status, StatusCode::NO_CONTENT);
+}
+
+#[tokio::test]
+async fn rest_browser_find_zoom_history_routes_validate_auth_and_sessions() {
+    let rig = rig().await;
+    let space_id = create_space(&rig, Some(&rig.project_id)).await;
+    seed_session(&rig.storage, &space_id, "session-1").await;
+
+    let find_body = json!({ "text": "braid", "forward": true, "find_next": true });
+    let (status, _) = send(
+        &rig,
+        RequestSpec::post("/api/browser/sessions/session-1/find", find_body.clone()),
+    )
+    .await;
+    assert_eq!(status, StatusCode::UNAUTHORIZED);
+    let (status, _) = send(
+        &rig,
+        RequestSpec::get("/api/browser/sessions/session-1/history"),
+    )
+    .await;
+    assert_eq!(status, StatusCode::UNAUTHORIZED);
+
+    // A cookie-authenticated write still needs an accepted Origin.
+    let (status, _) = send(
+        &rig,
+        RequestSpec::post(
+            "/api/browser/sessions/session-1/zoom",
+            json!({ "percent": 150 }),
+        )
+        .cookie(DEVICE_TOKEN)
+        .host("localhost:5173"),
+    )
+    .await;
+    assert_eq!(status, StatusCode::FORBIDDEN);
+
+    for (path, body) in [
+        (
+            "/api/browser/sessions/missing/find",
+            Some(find_body.clone()),
+        ),
+        (
+            "/api/browser/sessions/missing/zoom",
+            Some(json!({ "percent": 150 })),
+        ),
+        ("/api/browser/sessions/missing/history", None),
+    ] {
+        let spec = match body {
+            Some(body) => RequestSpec::post(path, body).bearer(DEVICE_TOKEN),
+            None => RequestSpec::get(path).bearer(DEVICE_TOKEN),
+        };
+        let (status, _) = send(&rig, spec).await;
+        assert_eq!(
+            status,
+            StatusCode::NOT_FOUND,
+            "missing session on {path} must map to 404"
+        );
+    }
+
+    let (status, found) = send(
+        &rig,
+        RequestSpec::post("/api/browser/sessions/session-1/find", find_body).bearer(DEVICE_TOKEN),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "find failed: {found}");
+    assert_eq!(found["matches_count"], json!(4));
+    assert_eq!(found["active_match_ordinal"], json!(2));
+
+    let (status, cleared) = send(
+        &rig,
+        RequestSpec::post(
+            "/api/browser/sessions/session-1/find",
+            json!({ "text": "", "forward": false, "find_next": false }),
+        )
+        .bearer(DEVICE_TOKEN),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(cleared["matches_count"], json!(0));
+    assert_eq!(cleared["active_match_ordinal"], json!(0));
+
+    let (status, zoomed) = send(
+        &rig,
+        RequestSpec::post(
+            "/api/browser/sessions/session-1/zoom",
+            json!({ "percent": 900 }),
+        )
+        .bearer(DEVICE_TOKEN),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "zoom failed: {zoomed}");
+    assert_eq!(zoomed["percent"], json!(300));
+
+    let (status, zoomed) = send(
+        &rig,
+        RequestSpec::post(
+            "/api/browser/sessions/session-1/zoom",
+            json!({ "percent": 150 }),
+        )
+        .bearer(DEVICE_TOKEN),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(zoomed["percent"], json!(150));
+
+    let (status, history) = send(
+        &rig,
+        RequestSpec::get("/api/browser/sessions/session-1/history").bearer(DEVICE_TOKEN),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "history failed: {history}");
+    assert_eq!(
+        history,
+        json!({
+            "can_go_back": true,
+            "can_go_forward": false,
+            "zoom_percent": 150
+        })
+    );
 }
 
 #[tokio::test]

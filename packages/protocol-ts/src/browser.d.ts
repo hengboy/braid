@@ -121,6 +121,21 @@ export type BrowserDownloadsResponse = { downloads: Array<BrowserDownload>, };
 export type BrowserErrorCode = "control_revoked" | "stale_snapshot" | "policy_denied" | "human_handoff_required" | "approval_required" | "session_closed" | "upload_cleared_on_cross_domain" | "resource_limit_exceeded" | "browser_not_installed" | "invalid_request" | "not_found" | "lease_expired" | "internal" | "unknown";
 
 /**
+ * Request body for searching text on the current page of a browser session.
+ */
+export type BrowserFindRequest = { text: string, forward: boolean, find_next: boolean, };
+
+/**
+ * Match count and active match ordinal of an in-page find.
+ */
+export type BrowserFindResponse = { matches_count: number, active_match_ordinal: number, };
+
+/**
+ * Navigation availability and zoom state of a browser session.
+ */
+export type BrowserHistoryResponse = { can_go_back: boolean, can_go_forward: boolean, zoom_percent: number, };
+
+/**
  * Host-observed facts recorded with one browser action.
  */
 export type BrowserHostFacts = { facts: Array<string>, final_url?: string | null, origin?: string | null, navigation_hops: Array<string>, blocked_redirect_count: number, uploads_cleared: boolean, 
@@ -343,6 +358,16 @@ export type BrowserWaitRequest = { snapshot_id?: string | null, wait_for: string
  * Browser wait result with the matched flag and optional action and snapshot.
  */
 export type BrowserWaitResponse = { matched: boolean, action?: BrowserAction | null, snapshot?: BrowserSnapshot | null, };
+
+/**
+ * Request body for setting the page zoom percentage of a browser session.
+ */
+export type BrowserZoomRequest = { percent: number, };
+
+/**
+ * Effective page zoom percentage of a browser session.
+ */
+export type BrowserZoomResponse = { percent: number, };
 
 /**
  * A browser control frame sent from a client to the host.

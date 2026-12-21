@@ -272,6 +272,10 @@ struct SessionRuntime {
     status: BrowserSessionStatus,
     generation: u64,
     snapshot: Option<StoredSnapshot>,
+    /// Layout CSS zoom percentage persisted in memory for this session.
+    zoom_percent: u32,
+    /// CDP identifier of the new-document zoom script currently installed for this session.
+    zoom_script_id: Option<String>,
     created_at: i64,
     updated_at: i64,
 }
@@ -1236,7 +1240,7 @@ impl ChromiumEngine {
             if space.display_mode == BrowserDisplayMode::Headful {
                 return Ok(());
             }
-            let sessions: Vec<(String, String, Option<String>)> = state
+            let sessions: Vec<(String, String, Option<String>, u32)> = state
                 .sessions
                 .values()
                 .filter(|session| session.space_id == space_id && session.is_live())
@@ -1245,6 +1249,7 @@ impl ChromiumEngine {
                         session.session_id.clone(),
                         session.url.clone(),
                         session.thread_id.clone(),
+                        session.zoom_percent,
                     )
                 })
                 .collect();
@@ -1264,7 +1269,7 @@ impl ChromiumEngine {
             )
             .await?;
         let client = Arc::clone(&runtime.client);
-        for (session_id, url, _) in saved_sessions {
+        for (session_id, url, _, zoom_percent) in saved_sessions {
             let target_url = if url.is_empty() {
                 "about:blank".to_owned()
             } else {
@@ -1273,12 +1278,19 @@ impl ChromiumEngine {
             let target_id = client.create_target(&target_url).await?;
             let cdp_session_id = attach_target(&client, &target_id).await?;
             enable_session_domains(&client, &cdp_session_id).await;
+            let zoom_script_id = if zoom_percent != 100 {
+                apply_zoom_to_document(&client, &cdp_session_id, zoom_percent).await?;
+                replace_zoom_persist_script(&client, &cdp_session_id, None, zoom_percent).await?
+            } else {
+                None
+            };
             let mut state = self.state.lock().await;
             if let Some(session) = state.sessions.get_mut(&session_id) {
                 session.target_id = target_id;
                 session.cdp_session_id = cdp_session_id;
                 session.url = target_url;
                 session.status = BrowserSessionStatus::Active;
+                session.zoom_script_id = zoom_script_id;
                 session.updated_at = braid_core::now_ms();
             }
         }
@@ -1429,6 +1441,8 @@ impl BrowserEngine for ChromiumEngine {
             status: BrowserSessionStatus::Active,
             generation: 0,
             snapshot: None,
+            zoom_percent: 100,
+            zoom_script_id: None,
             created_at: now,
             updated_at: now,
         };
@@ -2415,6 +2429,79 @@ impl BrowserEngine for ChromiumEngine {
             .get(space_id)
             .is_some_and(|space| space.alive.load(Ordering::Acquire)))
     }
+
+    async fn find_in_page(
+        &self,
+        session_id: &str,
+        text: &str,
+        forward: bool,
+        find_next: bool,
+    ) -> BrowserResult<(u32, u32)> {
+        let (space, session) = self.active_session(session_id).await?;
+        let script = find_in_page_script(text, forward, find_next);
+        let result = space
+            .client
+            .send_command(
+                "Runtime.evaluate",
+                json!({
+                    "expression": script,
+                    "returnByValue": true,
+                    "awaitPromise": false,
+                }),
+                Some(&session.cdp_session_id),
+            )
+            .await?;
+        let raw = result
+            .pointer("/result/value")
+            .and_then(Value::as_str)
+            .ok_or_else(|| {
+                BrowserError::Cdp("find script returned no serialized result".to_owned())
+            })?;
+        parse_find_result(raw)
+    }
+
+    async fn set_zoom(&self, session_id: &str, percent: u32) -> BrowserResult<()> {
+        let percent = percent.clamp(25, 300);
+        let (space, session) = self.active_session(session_id).await?;
+        apply_zoom_to_document(&space.client, &session.cdp_session_id, percent).await?;
+        let new_script_id = replace_zoom_persist_script(
+            &space.client,
+            &session.cdp_session_id,
+            session.zoom_script_id.as_deref(),
+            percent,
+        )
+        .await?;
+        let mut state = self.state.lock().await;
+        let runtime = state
+            .sessions
+            .get_mut(session_id)
+            .ok_or(BrowserError::SessionClosed)?;
+        runtime.zoom_percent = percent;
+        runtime.zoom_script_id = new_script_id;
+        runtime.updated_at = braid_core::now_ms();
+        Ok(())
+    }
+
+    async fn navigation_state(&self, session_id: &str) -> BrowserResult<(bool, bool, u32)> {
+        let (space, session) = self.active_session(session_id).await?;
+        let history = space
+            .client
+            .send_command(
+                "Page.getNavigationHistory",
+                json!({}),
+                Some(&session.cdp_session_id),
+            )
+            .await?;
+        let index = history
+            .get("currentIndex")
+            .and_then(Value::as_i64)
+            .unwrap_or(0);
+        let entry_count = history
+            .get("entries")
+            .and_then(Value::as_array)
+            .map_or(0, |entries| entries.len() as i64);
+        Ok((index > 0, index + 1 < entry_count, session.zoom_percent))
+    }
 }
 
 impl ChromiumEngine {
@@ -2522,6 +2609,197 @@ async fn enable_session_domains(client: &EngineClient, cdp_session_id: &str) {
             .send_command(domain, json!({}), Some(cdp_session_id))
             .await;
     }
+}
+
+/// Injected page-find script template; placeholders are replaced before evaluation.
+///
+/// Current Chrome rejects `Page.findInPage` with `-32601`, so find runs in the page through the
+/// CSS Custom Highlight API and keeps its ranges on `window.__braidFind`.
+const FIND_IN_PAGE_JS: &str = r#"(() => {
+  const query = __BRAID_FIND_QUERY__;
+  const findNext = __BRAID_FIND_NEXT__;
+  const direction = __BRAID_FIND_DIRECTION__;
+  const clear = () => {
+    try { delete window.__braidFind; } catch (_) { window.__braidFind = undefined; }
+    if (window.CSS && CSS.highlights) {
+      CSS.highlights.delete('braid-find');
+      CSS.highlights.delete('braid-find-active');
+    }
+    const style = document.getElementById('__braid-find-style');
+    if (style) style.remove();
+  };
+  if (typeof query !== 'string' || query.trim().length === 0) {
+    clear();
+    return '0:0';
+  }
+  const collect = () => {
+    const ranges = [];
+    const lower = query.toLowerCase();
+    const skip = { SCRIPT: true, STYLE: true, NOSCRIPT: true, TEXTAREA: true };
+    if (!document.body) return ranges;
+    const walker = document.createTreeWalker(document.body, NodeFilter.SHOW_TEXT, {
+      acceptNode(node) {
+        const parent = node.parentElement;
+        if (!parent || skip[parent.tagName]) return NodeFilter.FILTER_REJECT;
+        return node.data && node.data.length > 0 ? NodeFilter.FILTER_ACCEPT : NodeFilter.FILTER_REJECT;
+      },
+    });
+    let node;
+    while ((node = walker.nextNode())) {
+      const haystack = node.data.toLowerCase();
+      let from = 0;
+      while (ranges.length < 1000) {
+        const at = haystack.indexOf(lower, from);
+        if (at < 0) break;
+        const range = document.createRange();
+        range.setStart(node, at);
+        range.setEnd(node, at + query.length);
+        ranges.push(range);
+        from = at + Math.max(1, query.length);
+      }
+      if (ranges.length >= 1000) break;
+    }
+    return ranges;
+  };
+  let state = window.__braidFind;
+  if (findNext && state && state.text === query && Array.isArray(state.ranges) && state.ranges.length > 0) {
+    state.index = (state.index + direction + state.ranges.length) % state.ranges.length;
+  } else {
+    const ranges = collect();
+    state = { text: query, ranges, index: 0 };
+    window.__braidFind = state;
+  }
+  if (!state.ranges.length) {
+    clear();
+    return '0:0';
+  }
+  let style = document.getElementById('__braid-find-style');
+  if (!style) {
+    style = document.createElement('style');
+    style.id = '__braid-find-style';
+    style.textContent = '::highlight(braid-find) { background-color: #fde047; color: #111; } ::highlight(braid-find-active) { background-color: #f97316; color: #111; }';
+    (document.head || document.documentElement).appendChild(style);
+  }
+  if (window.CSS && CSS.highlights && typeof Highlight === 'function') {
+    CSS.highlights.set('braid-find', new Highlight(...state.ranges));
+    CSS.highlights.set('braid-find-active', new Highlight(state.ranges[state.index]));
+  }
+  const active = state.ranges[state.index];
+  const container = active.startContainer;
+  const element = container.nodeType === Node.ELEMENT_NODE ? container : container.parentElement;
+  if (element && typeof element.scrollIntoView === 'function') {
+    element.scrollIntoView({ block: 'center', inline: 'nearest' });
+  }
+  return state.ranges.length + ':' + (state.index + 1);
+})()"#;
+
+/// Build the injected JS run by `Runtime.evaluate` for one find/next request.
+fn find_in_page_script(text: &str, forward: bool, find_next: bool) -> String {
+    let query = serde_json::to_string(text).unwrap_or_else(|_| "\"\"".to_owned());
+    FIND_IN_PAGE_JS
+        .replace(
+            "__BRAID_FIND_NEXT__",
+            if find_next { "true" } else { "false" },
+        )
+        .replace("__BRAID_FIND_DIRECTION__", if forward { "1" } else { "-1" })
+        .replace("__BRAID_FIND_QUERY__", &query)
+}
+
+fn parse_find_result(raw: &str) -> BrowserResult<(u32, u32)> {
+    let (matches, ordinal) = raw.split_once(':').ok_or_else(|| {
+        BrowserError::Cdp(format!("find script returned malformed result `{raw}`"))
+    })?;
+    let matches = matches.parse::<u32>().map_err(|_| {
+        BrowserError::Cdp(format!(
+            "find script returned malformed match count `{raw}`"
+        ))
+    })?;
+    let ordinal = ordinal.parse::<u32>().map_err(|_| {
+        BrowserError::Cdp(format!(
+            "find script returned malformed match ordinal `{raw}`"
+        ))
+    })?;
+    Ok((matches, ordinal))
+}
+
+fn zoom_factor(percent: u32) -> String {
+    format!("{}", f64::from(percent) / 100.0)
+}
+
+/// Build the JS that applies layout CSS zoom to the current document.
+fn apply_zoom_script(percent: u32) -> String {
+    if percent == 100 {
+        "(() => { if (document.documentElement) document.documentElement.style.removeProperty('zoom'); })()"
+            .to_owned()
+    } else {
+        let factor = zoom_factor(percent);
+        format!(
+            "(() => {{ if (document.documentElement) {{ document.documentElement.style.setProperty('zoom', '{factor}'); }} }})()"
+        )
+    }
+}
+
+/// Build the new-document script installed by `Page.addScriptToEvaluateOnNewDocument`.
+fn zoom_persist_script(percent: u32) -> String {
+    let factor = zoom_factor(percent);
+    format!(
+        "(() => {{ const apply = () => {{ if (document.documentElement) {{ document.documentElement.style.setProperty('zoom', '{factor}'); }} }}; apply(); if (document.readyState === 'loading') {{ document.addEventListener('DOMContentLoaded', apply, {{ once: true }}); }} }})();"
+    )
+}
+
+async fn apply_zoom_to_document(
+    client: &EngineClient,
+    cdp_session_id: &str,
+    percent: u32,
+) -> BrowserResult<()> {
+    client
+        .send_command(
+            "Runtime.evaluate",
+            json!({
+                "expression": apply_zoom_script(percent),
+                "returnByValue": true,
+                "awaitPromise": false,
+            }),
+            Some(cdp_session_id),
+        )
+        .await?;
+    Ok(())
+}
+
+async fn replace_zoom_persist_script(
+    client: &EngineClient,
+    cdp_session_id: &str,
+    previous_script_id: Option<&str>,
+    percent: u32,
+) -> BrowserResult<Option<String>> {
+    if let Some(identifier) = previous_script_id {
+        client
+            .send_command(
+                "Page.removeScriptToEvaluateOnNewDocument",
+                json!({ "identifier": identifier }),
+                Some(cdp_session_id),
+            )
+            .await?;
+    }
+    if percent == 100 {
+        return Ok(None);
+    }
+    let result = client
+        .send_command(
+            "Page.addScriptToEvaluateOnNewDocument",
+            json!({ "source": zoom_persist_script(percent) }),
+            Some(cdp_session_id),
+        )
+        .await?;
+    let identifier = result
+        .get("identifier")
+        .and_then(Value::as_str)
+        .ok_or_else(|| {
+            BrowserError::Cdp(
+                "Page.addScriptToEvaluateOnNewDocument returned no identifier".to_owned(),
+            )
+        })?;
+    Ok(Some(identifier.to_owned()))
 }
 
 async fn viewport_dimensions(
@@ -2977,5 +3255,48 @@ mod pipe_fd_tests {
         assert_blocking_inheritable(63);
         roundtrip(w_in, 62, b"swapped-to-chrome");
         roundtrip(63, r_out, b"swapped-from-chrome");
+    }
+}
+
+#[cfg(test)]
+mod find_and_zoom_script_tests {
+    use super::*;
+
+    #[test]
+    fn find_script_embeds_an_escaped_query_and_direction() {
+        let script = find_in_page_script("a\"b\\c</script>\n", false, true);
+        assert!(script.contains(r#"const query = "a\"b\\c</script>\n";"#));
+        assert!(script.contains("const findNext = true;"));
+        assert!(script.contains("const direction = -1;"));
+        assert!(script.contains("CSS.highlights.set('braid-find'"));
+        assert!(script.contains("CSS.highlights.set('braid-find-active'"));
+        assert!(script.contains("__braid-find-style"));
+        assert!(script.contains("document.createTreeWalker"));
+        assert!(!script.contains("__BRAID_FIND_"));
+    }
+
+    #[test]
+    fn find_result_parsing_rejects_malformed_values() {
+        assert_eq!(parse_find_result("0:0").unwrap(), (0, 0));
+        assert_eq!(parse_find_result("12:3").unwrap(), (12, 3));
+        assert!(matches!(
+            parse_find_result("nope"),
+            Err(BrowserError::Cdp(_))
+        ));
+        assert!(matches!(
+            parse_find_result("x:1"),
+            Err(BrowserError::Cdp(_))
+        ));
+    }
+
+    #[test]
+    fn zoom_scripts_apply_layout_zoom_and_persist_across_documents() {
+        assert!(apply_zoom_script(100).contains("removeProperty('zoom')"));
+        assert!(apply_zoom_script(150).contains("setProperty('zoom', '1.5')"));
+        assert!(apply_zoom_script(133).contains("setProperty('zoom', '1.33')"));
+        let persist = zoom_persist_script(125);
+        assert!(persist.contains("setProperty('zoom', '1.25')"));
+        assert!(persist.contains("DOMContentLoaded"));
+        assert!(persist.contains("apply();"));
     }
 }

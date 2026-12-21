@@ -1254,6 +1254,73 @@ pub struct BrowserAuditResponse {
     pub actions: Vec<BrowserAction>,
 }
 
+/// Request body for searching text on the current page of a browser session.
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Default, TS)]
+#[serde(default)]
+#[ts(export_to = "../../packages/protocol-ts/src/browser.d.ts")]
+pub struct BrowserFindRequest {
+    pub text: String,
+    pub forward: bool,
+    pub find_next: bool,
+}
+
+/// Match count and active match ordinal of an in-page find.
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Default, TS)]
+#[serde(default)]
+#[ts(export_to = "../../packages/protocol-ts/src/browser.d.ts")]
+pub struct BrowserFindResponse {
+    pub matches_count: u32,
+    pub active_match_ordinal: u32,
+}
+
+/// Request body for setting the page zoom percentage of a browser session.
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, TS)]
+#[serde(default)]
+#[ts(export_to = "../../packages/protocol-ts/src/browser.d.ts")]
+pub struct BrowserZoomRequest {
+    pub percent: u32,
+}
+
+impl Default for BrowserZoomRequest {
+    fn default() -> Self {
+        Self { percent: 100 }
+    }
+}
+
+/// Effective page zoom percentage of a browser session.
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, TS)]
+#[serde(default)]
+#[ts(export_to = "../../packages/protocol-ts/src/browser.d.ts")]
+pub struct BrowserZoomResponse {
+    pub percent: u32,
+}
+
+impl Default for BrowserZoomResponse {
+    fn default() -> Self {
+        Self { percent: 100 }
+    }
+}
+
+/// Navigation availability and zoom state of a browser session.
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, TS)]
+#[serde(default)]
+#[ts(export_to = "../../packages/protocol-ts/src/browser.d.ts")]
+pub struct BrowserHistoryResponse {
+    pub can_go_back: bool,
+    pub can_go_forward: bool,
+    pub zoom_percent: u32,
+}
+
+impl Default for BrowserHistoryResponse {
+    fn default() -> Self {
+        Self {
+            can_go_back: false,
+            can_go_forward: false,
+            zoom_percent: 100,
+        }
+    }
+}
+
 wire_enum! {
     /// Lifecycle of one isolated browser subagent run.
     #[ts(export_to = "../../packages/protocol-ts/src/browser.d.ts")]
@@ -1837,5 +1904,75 @@ mod tests {
             }
             other => panic!("unexpected frame: {other:?}"),
         }
+    }
+
+    #[test]
+    fn browser_find_zoom_history_dtos_default_and_round_trip() {
+        let find: BrowserFindRequest = serde_json::from_value(json!({})).unwrap();
+        assert_eq!(
+            find,
+            BrowserFindRequest {
+                text: String::new(),
+                forward: false,
+                find_next: false,
+            }
+        );
+        let find_request = BrowserFindRequest {
+            text: "needle".to_owned(),
+            forward: true,
+            find_next: true,
+        };
+        assert_eq!(
+            serde_json::from_value::<BrowserFindRequest>(
+                serde_json::to_value(&find_request).unwrap()
+            )
+            .unwrap(),
+            find_request
+        );
+        let find_response = BrowserFindResponse {
+            matches_count: 4,
+            active_match_ordinal: 2,
+        };
+        assert_eq!(
+            serde_json::from_value::<BrowserFindResponse>(
+                serde_json::to_value(&find_response).unwrap()
+            )
+            .unwrap(),
+            find_response
+        );
+
+        let zoom: BrowserZoomRequest = serde_json::from_value(json!({})).unwrap();
+        assert_eq!(zoom.percent, 100);
+        assert_eq!(BrowserZoomRequest::default().percent, 100);
+        assert_eq!(
+            serde_json::to_value(BrowserZoomRequest { percent: 150 }).unwrap(),
+            json!({ "percent": 150 })
+        );
+        let zoom_response: BrowserZoomResponse = serde_json::from_value(json!({})).unwrap();
+        assert_eq!(zoom_response.percent, 100);
+        assert_eq!(BrowserZoomResponse::default().percent, 100);
+
+        let history: BrowserHistoryResponse =
+            serde_json::from_value(json!({ "can_go_back": true })).unwrap();
+        assert_eq!(
+            history,
+            BrowserHistoryResponse {
+                can_go_back: true,
+                can_go_forward: false,
+                zoom_percent: 100,
+            }
+        );
+        let history = BrowserHistoryResponse {
+            can_go_back: false,
+            can_go_forward: true,
+            zoom_percent: 125,
+        };
+        assert_eq!(
+            serde_json::from_value::<BrowserHistoryResponse>(
+                serde_json::to_value(&history).unwrap()
+            )
+            .unwrap(),
+            history
+        );
     }
 }

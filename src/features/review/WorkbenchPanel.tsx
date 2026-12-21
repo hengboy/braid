@@ -46,6 +46,7 @@ import { FileViewerPane } from "./FileViewerPane";
 import { FileKindIcon, fileKind } from "./fileIcons";
 import { BlobViewerPane, ToolCallPane } from "./ToolCallPane";
 import type { SubagentTab, WorkbenchTab } from "./tabs";
+import { WorkbenchTabMenu } from "./WorkbenchTabMenu";
 
 export type SubagentTabMeta = {
   title?: string;
@@ -81,6 +82,14 @@ export type WorkbenchPanelProps = {
   onOpenDiff?: (path?: string | null) => void;
   /** Opens or focuses the Files tab (also triggered by `F` while open). */
   onOpenFiles?: () => void;
+  /** Opens or focuses the browser tab from the workbench tab menu. */
+  onOpenBrowser?: () => void;
+  /** Whether this scope offers the browser tab. */
+  canOpenBrowser?: boolean;
+  /** Whether this scope offers the Files tab. */
+  canOpenFiles?: boolean;
+  /** Whether this scope offers the Review (Diff) tab. */
+  canOpenDiff?: boolean;
   /** Opens or focuses a single-file viewer tab. */
   onOpenFile?: (path: string) => void;
   /** Opens or focuses a spilled blob output tab. */
@@ -263,6 +272,10 @@ export function WorkbenchPanel({
   onCloseAllTabs,
   onOpenDiff,
   onOpenFiles,
+  onOpenBrowser,
+  canOpenBrowser,
+  canOpenFiles,
+  canOpenDiff,
   onOpenFile,
   onOpenBlob,
   expanded,
@@ -573,6 +586,16 @@ export function WorkbenchPanel({
             );
           })}
         </div>
+
+        <WorkbenchTabMenu
+          canOpenBrowser={canOpenBrowser}
+          canOpenFiles={canOpenFiles}
+          canOpenDiff={canOpenDiff}
+          onOpenBrowser={onOpenBrowser}
+          onOpenFiles={onOpenFiles}
+          onOpenDiff={onOpenDiff ? () => onOpenDiff() : undefined}
+          className="shrink-0"
+        />
 
         <Button
           size="sm"

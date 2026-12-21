@@ -45,3 +45,5 @@ export {
 } from "./tabs";
 export type { SubagentTabMeta, WorkbenchPanelProps } from "./WorkbenchPanel";
 export { readDiffView, WorkbenchPanel } from "./WorkbenchPanel";
+export type { WorkbenchTabMenuProps } from "./WorkbenchTabMenu";
+export { WorkbenchTabMenu } from "./WorkbenchTabMenu";

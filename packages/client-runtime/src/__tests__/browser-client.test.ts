@@ -939,6 +939,68 @@ describe("BrowserClient HTTP surface", () => {
     expect(calls[7]?.headers["content-type"]).toBeUndefined();
   });
 
+  it("serializes find, zoom and history requests", async () => {
+    const { fetchImpl, calls } = requestRecorder((request) => {
+      if (request.url.endsWith("/find")) {
+        return jsonResponse({ matches_count: 4, active_match_ordinal: 2 });
+      }
+      if (request.url.endsWith("/zoom")) {
+        return jsonResponse({ percent: 126 });
+      }
+      if (request.url.endsWith("/history")) {
+        return jsonResponse({
+          can_go_back: true,
+          can_go_forward: false,
+          zoom_percent: 126,
+        });
+      }
+      return jsonResponse({}, 404);
+    });
+    const client = new BrowserClient({
+      baseUrl: "http://127.0.0.1:9000",
+      fetchImpl,
+    });
+
+    const found = await client.findInPage("session/1 2", {
+      text: "needle",
+      forward: true,
+      find_next: true,
+    });
+    expect(found).toEqual({ matches_count: 4, active_match_ordinal: 2 });
+    expect(calls[0]?.method).toBe("POST");
+    expect(calls[0]?.url).toBe(
+      "http://127.0.0.1:9000/api/browser/sessions/session%2F1%202/find",
+    );
+    expect(calls[0]?.body).toEqual({
+      text: "needle",
+      forward: true,
+      find_next: true,
+    });
+    expect(calls[0]?.headers["content-type"]).toBe("application/json");
+
+    const zoomed = await client.setZoom("session-1", 125.6);
+    expect(zoomed).toEqual({ percent: 126 });
+    expect(calls[1]?.method).toBe("POST");
+    expect(calls[1]?.url).toBe(
+      "http://127.0.0.1:9000/api/browser/sessions/session-1/zoom",
+    );
+    expect(calls[1]?.body).toEqual({ percent: 126 });
+    expect(calls[1]?.headers["content-type"]).toBe("application/json");
+
+    const history = await client.getHistory("session/1 2");
+    expect(history).toEqual({
+      can_go_back: true,
+      can_go_forward: false,
+      zoom_percent: 126,
+    });
+    expect(calls[2]?.method).toBe("GET");
+    expect(calls[2]?.url).toBe(
+      "http://127.0.0.1:9000/api/browser/sessions/session%2F1%202/history",
+    );
+    expect(calls[2]?.body).toBeUndefined();
+    expect(calls[2]?.headers["content-type"]).toBeUndefined();
+  });
+
   it("rejects non-2xx responses with an HttpError carrying the host body", async () => {
     const { fetchImpl } = requestRecorder(() =>
       jsonResponse(

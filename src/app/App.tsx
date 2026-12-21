@@ -72,7 +72,7 @@ import type {
   WorktreeResourcesResponse,
 } from "@braid/protocol-ts";
 import { useQuery, useQueryClient } from "@tanstack/react-query";
-import { FolderPlus, Globe, PanelLeft, SquarePen } from "lucide-react";
+import { FolderPlus, PanelLeft, SquarePen } from "lucide-react";
 import {
   type ComponentType,
   lazy,
@@ -126,6 +126,7 @@ import type { ThreadErrorHint } from "../features/thread/ThreadErrorPeek";
 import { ThreadErrorHintsProvider } from "../features/thread/ThreadListColumn";
 import { ThreadSearchDialog } from "../features/thread/ThreadSearchDialog";
 import {
+  type BrowserAttention,
   ThreadWorkspace,
   type ThreadWorkspaceProps,
 } from "../features/thread/ThreadWorkspace";
@@ -1168,14 +1169,12 @@ function AppContent({
   const [selectedThreadSync, setSelectedThreadSync] =
     useState<SelectedThreadSync | null>(null);
   const [threadSyncNonce, setThreadSyncNonce] = useState(0);
-  const [browserNotice, setBrowserNotice] = useState<{
-    kind: "approval" | "waiting_human";
-    message: string;
-    sessionId: string;
-  } | null>(null);
-  const [browserFocusSessionId, setBrowserFocusSessionId] = useState<
-    string | null
-  >(null);
+  const [browserAttentionBySession, setBrowserAttentionBySession] = useState<
+    Record<string, BrowserAttention>
+  >({});
+  const [browserActiveByScope, setBrowserActiveByScope] = useState<
+    Record<string, string | null>
+  >({});
   const [browserOpenRequest, setBrowserOpenRequest] =
     useState<BrowserOpenUrlRequest | null>(null);
   const browserOpenRequestIdRef = useRef(0);
@@ -1514,6 +1513,8 @@ function AppContent({
     toggleFilesTab,
     openDiff,
     openFiles,
+    canOpenFiles,
+    canOpenDiff,
     openFile: openFileInTab,
     openSubagent,
     openBackgroundTask,
@@ -1521,7 +1522,6 @@ function AppContent({
     openBlob,
     openAttachment,
     canOpenBrowser,
-    browserActive,
     openBrowser,
     setBrowserTabTitle,
     toggleBrowserTab,
@@ -1537,6 +1537,22 @@ function AppContent({
     drawerSizeForRegion,
     drawerPanelRef,
   });
+
+  // The active browser session mirror is keyed by the workbench scope so a
+  // fresh Browser tab in another thread defaults to that thread instead of
+  // inheriting the previous thread's session; switching back restores its own.
+  const browserScopeKey = `${client.hostId}\u0000${selectedThreadId ?? ""}\u0000${drawerProjectId ?? ""}`;
+  const browserFocusSessionId = browserActiveByScope[browserScopeKey] ?? null;
+  const setBrowserFocusSessionId = useCallback(
+    (sessionId: string | null) => {
+      setBrowserActiveByScope((current) =>
+        current[browserScopeKey] === sessionId
+          ? current
+          : { ...current, [browserScopeKey]: sessionId },
+      );
+    },
+    [browserScopeKey],
+  );
 
   const browserClient = useMemo(() => {
     if (!client.baseUrl) {
@@ -1564,11 +1580,34 @@ function AppContent({
       const id = ++browserOpenRequestIdRef.current;
       setBrowserOpenRequest({ id, url });
       openBrowser();
-      setBrowserNotice(null);
       return true;
     },
     [canOpenBrowser, openBrowser],
   );
+
+  const openBrowserSession = useCallback(
+    (sessionId: string) => {
+      setBrowserFocusSessionId(sessionId);
+      setBrowserOpenRequest(null);
+      openBrowser();
+    },
+    [openBrowser],
+  );
+
+  const selectedThreadBrowserAttention =
+    useMemo<BrowserAttention | null>(() => {
+      if (!selectedThread) {
+        return null;
+      }
+      const entries = Object.values(browserAttentionBySession).filter(
+        (entry) => entry.threadId === selectedThread.thread_id,
+      );
+      return (
+        entries.find((entry) => entry.kind === "approval") ??
+        entries.find((entry) => entry.kind === "waiting_human") ??
+        null
+      );
+    }, [browserAttentionBySession, selectedThread]);
 
   const handleBrowserOpenUrlHandled = useCallback((id: number) => {
     setBrowserOpenRequest((current) =>
@@ -1750,19 +1789,108 @@ function AppContent({
         event.type === "browser_approval_requested" &&
         event.approval.status === "pending"
       ) {
-        setBrowserNotice({
-          kind: "approval",
-          message: `浏览器请求审批：${event.approval.action_kind} @ ${event.approval.target_origin}`,
-          sessionId: event.approval.session_id,
+        const sessionId = event.approval.session_id;
+        const session = client.store
+          .getState()
+          .hosts[client.hostId]?.browser.sessions.find(
+            (candidate) => candidate.session_id === sessionId,
+          );
+        setBrowserAttentionBySession((current) => {
+          const existing = current[sessionId];
+          return {
+            ...current,
+            [sessionId]: {
+              kind: "approval",
+              sessionId,
+              threadId:
+                event.approval.thread_id ??
+                session?.thread_id ??
+                existing?.threadId ??
+                null,
+              action: event.approval.action_kind,
+              origin: event.approval.target_origin,
+              title: session?.title ?? existing?.title,
+            },
+          };
         });
-      } else if (
-        event.type === "browser_session_updated" &&
-        event.session.status === "waiting_human"
-      ) {
-        setBrowserNotice({
-          kind: "waiting_human",
-          message: `浏览器会话「${event.session.title || event.session.url || event.session.session_id}」等待人工接管`,
-          sessionId: event.session.session_id,
+      } else if (event.type === "browser_approval_resolved") {
+        const sessionId = event.approval.session_id;
+        setBrowserAttentionBySession((current) => {
+          if (current[sessionId]?.kind !== "approval") {
+            return current;
+          }
+          const next = { ...current };
+          delete next[sessionId];
+          return next;
+        });
+      } else if (event.type === "browser_session_updated") {
+        const session = event.session;
+        const sessionId = session.session_id;
+        setBrowserAttentionBySession((current) => {
+          const existing = current[sessionId];
+          if (!existing) {
+            if (session.status !== "waiting_human") {
+              return current;
+            }
+            return {
+              ...current,
+              [sessionId]: {
+                kind: "waiting_human",
+                sessionId,
+                threadId: session.thread_id ?? null,
+                title: session.title.trim() || session.url.trim() || sessionId,
+              },
+            };
+          }
+          if (session.status === "closed" || session.status === "crashed") {
+            const next = { ...current };
+            delete next[sessionId];
+            return next;
+          }
+          if (
+            existing.kind === "waiting_human" &&
+            session.status !== "waiting_human"
+          ) {
+            // The handoff resolved (takeover, release, or sensitive-page
+            // clearance); the waiting card must not outlive the wait state.
+            const next = { ...current };
+            delete next[sessionId];
+            return next;
+          }
+          const threadId = existing.threadId ?? session.thread_id ?? null;
+          const sessionTitle = session.title.trim() || session.url.trim();
+          const title =
+            existing.kind === "waiting_human"
+              ? sessionTitle || existing.title
+              : (existing.title ?? (sessionTitle || undefined));
+          if (
+            session.status === "waiting_human" &&
+            existing.kind !== "approval"
+          ) {
+            if (
+              existing.kind === "waiting_human" &&
+              threadId === existing.threadId &&
+              title === existing.title
+            ) {
+              return current;
+            }
+            return {
+              ...current,
+              [sessionId]: {
+                ...existing,
+                kind: "waiting_human",
+                threadId,
+                title,
+              },
+            };
+          }
+          if (threadId === existing.threadId && title === existing.title) {
+            return current;
+          }
+          return {
+            ...current,
+            [sessionId]: { ...existing, threadId, title },
+          };
         });
       }
     });
@@ -2712,21 +2840,6 @@ function AppContent({
           <SquarePen aria-hidden="true" className="size-3.5 shrink-0" />
           {t("New Thread")}
         </Button>
-        <Button
-          size="sm"
-          variant="secondary"
-          title="打开项目隔离浏览器 (Cmd/Ctrl+Shift+B)"
-          aria-pressed={browserActive}
-          disabled={!canOpenBrowser}
-          onClick={() => {
-            toggleBrowserTab();
-            setBrowserNotice(null);
-          }}
-          className="w-full shrink-0 justify-start gap-1.5"
-        >
-          <Globe aria-hidden="true" className="size-3.5 shrink-0" />
-          Browser
-        </Button>
       </div>
       <div className="flex min-h-0 flex-1 flex-col">
         <ThreadErrorHintsProvider hints={threadErrorHints}>
@@ -2971,6 +3084,13 @@ function AppContent({
         onGetAttachment={getAttachment}
         onRenameThread={renameThread}
         onOpenDiff={openDiff}
+        onOpenFiles={openFiles}
+        onOpenBrowser={openBrowser}
+        canOpenBrowser={canOpenBrowser}
+        canOpenFiles={canOpenFiles}
+        canOpenDiff={canOpenDiff}
+        browserAttention={selectedThreadBrowserAttention}
+        onOpenBrowserSession={openBrowserSession}
         onOpenFile={openFile}
         onOpenSubagent={openSubagent}
         backgroundTasks={backgroundTasks}
@@ -3137,6 +3257,10 @@ function AppContent({
         onCloseAllTabs={handleCloseAllTabs}
         onOpenDiff={openDiff}
         onOpenFiles={openFiles}
+        onOpenBrowser={openBrowser}
+        canOpenBrowser={canOpenBrowser}
+        canOpenFiles={canOpenFiles}
+        canOpenDiff={canOpenDiff}
         onOpenFile={openFile}
         onOpenBlob={openBlob}
         expanded={drawerExpanded}
@@ -3198,10 +3322,7 @@ function AppContent({
                 onOpenFile={openFile}
                 onOpenDiff={openDiff}
                 onOpenBlob={openBlob}
-                onOpenBrowserSession={(sessionId) => {
-                  setBrowserFocusSessionId(sessionId);
-                  openBrowser();
-                }}
+                onOpenBrowserSession={openBrowserSession}
               />
             </Suspense>
           );
@@ -3308,41 +3429,6 @@ function AppContent({
           >
             {t("Dismiss")}
           </Button>
-        </div>
-      ) : null}
-      {browserNotice ? (
-        <div
-          role="status"
-          className="flex items-center justify-between gap-2 border-b border-accent/40 bg-accent/10 px-4 py-1 text-xs text-foreground"
-        >
-          <span className="flex min-w-0 items-center gap-1.5">
-            <Globe
-              aria-hidden="true"
-              className="size-3.5 shrink-0 text-accent"
-            />
-            <span className="min-w-0 truncate">{browserNotice.message}</span>
-          </span>
-          <span className="flex shrink-0 items-center gap-1">
-            {canOpenBrowser ? (
-              <Button
-                size="sm"
-                variant="secondary"
-                onClick={() => {
-                  openBrowser();
-                  setBrowserNotice(null);
-                }}
-              >
-                打开浏览器
-              </Button>
-            ) : null}
-            <Button
-              size="sm"
-              variant="ghost"
-              onClick={() => setBrowserNotice(null)}
-            >
-              Dismiss
-            </Button>
-          </span>
         </div>
       ) : null}
       {narrow ? (

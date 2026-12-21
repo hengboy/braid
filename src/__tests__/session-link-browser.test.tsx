@@ -290,6 +290,16 @@ function installBrowserFetch(
       if (method === "GET" && path === "/api/browser/approvals") {
         return jsonResponse({ approvals: [] });
       }
+      const historyMatch = /^\/api\/browser\/sessions\/([^/]+)\/history$/.exec(
+        path,
+      );
+      if (method === "GET" && historyMatch) {
+        return jsonResponse({
+          can_go_back: false,
+          can_go_forward: false,
+          zoom_percent: 100,
+        });
+      }
       if (method === "GET" && path === "/api/browser/subagents") {
         return jsonResponse({ runs: subagents });
       }

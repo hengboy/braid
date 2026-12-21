@@ -38,11 +38,18 @@ import {
 import { BrowserAuditDrawer } from "./BrowserAuditDrawer";
 import { BrowserCanvas } from "./BrowserCanvas";
 import { BrowserDownloadsDrawer } from "./BrowserDownloadsDrawer";
+import { BrowserStartPage } from "./BrowserStartPage";
 import {
   BrowserDelegateForm,
   BrowserSubagentStrip,
 } from "./BrowserSubagentStrip";
-import { type BrowserControlMode, BrowserToolbar } from "./BrowserToolbar";
+import {
+  type BrowserControlMode,
+  type BrowserFindResult,
+  type BrowserTabScope,
+  BrowserToolbar,
+  browserSessionLabel,
+} from "./BrowserToolbar";
 import {
   type HumanSessionCandidate,
   pickHumanBrowserSession,
@@ -88,6 +95,27 @@ function errorMessage(error: unknown): string {
     ? error.message
     : "浏览器请求失败";
 }
+
+function isBlankBrowserUrl(url: string | null | undefined): boolean {
+  const trimmed = (url ?? "").trim().toLowerCase();
+  return trimmed === "" || trimmed === "about:blank";
+}
+
+function isHttpUrl(url: string | null | undefined): boolean {
+  return /^https?:\/\//i.test((url ?? "").trim());
+}
+
+type SessionHistoryCache = {
+  canGoBack: boolean;
+  canGoForward: boolean;
+  zoomPercent: number;
+};
+
+const DEFAULT_HISTORY: SessionHistoryCache = {
+  canGoBack: false,
+  canGoForward: false,
+  zoomPercent: 100,
+};
 
 /**
  * Workbench browser surface: isolated Space/session orchestration, live
@@ -171,8 +199,19 @@ export function BrowserPanel({
   const [linkExternalError, setLinkExternalError] = useState<string | null>(
     null,
   );
+  const [tabScope, setTabScope] = useState<BrowserTabScope>("thread");
+  const [historyBySessionId, setHistoryBySessionId] = useState<
+    Record<string, SessionHistoryCache>
+  >({});
+  const [findOpen, setFindOpen] = useState(false);
+  const [findQuery, setFindQuery] = useState("");
+  const [findResult, setFindResult] = useState<BrowserFindResult | null>(null);
+  const [findFocusSignal, setFindFocusSignal] = useState(0);
 
   const bootRef = useRef<{ key: string; promise: Promise<void> } | null>(null);
+  const historySeqRef = useRef<Record<string, number>>({});
+  const findSeqRef = useRef(0);
+  const previousFindSessionRef = useRef<string | null>(null);
   const controlBusyRef = useRef(false);
   const stopBusyRef = useRef(false);
   const followupBusyRef = useRef(false);
@@ -286,14 +325,30 @@ export function BrowserPanel({
       store.setBrowserSpaces(hostId, nextSpaces);
       const sessions = await browser.listSessions();
       store.setBrowserSessions(hostId, sessions);
-      const spaceSessions = sessions.filter(
+      const liveSpaceSessions = sessions.filter(
         (item) => item.space_id === space.space_id && item.status !== "closed",
       );
+      const threadScopedSessions = liveSpaceSessions.filter(
+        (item) => (item.thread_id ?? null) === (threadId ?? null),
+      );
       const pendingLinkRequest = openUrlRequestRef.current;
+      const focusId = focusSessionIdRef.current;
+      const focusedSession = focusId
+        ? liveSpaceSessions.find((item) => item.session_id === focusId)
+        : undefined;
+      const focusedOutsideThread =
+        focusedSession !== undefined &&
+        (focusedSession.thread_id ?? null) !== (threadId ?? null);
       if (pendingLinkRequest) {
         // A pending link request chooses or creates the human session; keep
         // boot from opening an extra about:blank tab or auto-selecting one.
-      } else if (spaceSessions.length === 0) {
+      } else if (focusedOutsideThread && focusedSession) {
+        appliedFocusSessionIdRef.current = focusedSession.session_id;
+        if (active) {
+          setTabScope("project");
+          selectSession(focusedSession.session_id);
+        }
+      } else if (threadScopedSessions.length === 0) {
         const opened = await browser.openSession({
           space_id: space.space_id,
           thread_id: threadId ?? null,
@@ -304,20 +359,25 @@ export function BrowserPanel({
           selectSession(opened.session_id);
         }
       } else {
-        const focusId = focusSessionIdRef.current;
         const focusedSessionId =
-          focusId && spaceSessions.some((item) => item.session_id === focusId)
-            ? focusId
+          focusedSession &&
+          threadScopedSessions.some(
+            (item) => item.session_id === focusedSession.session_id,
+          )
+            ? focusedSession.session_id
             : null;
-        const nextSessionId =
+        const activeSessionInScope =
           activeSessionIdRef.current &&
-          spaceSessions.some(
+          threadScopedSessions.some(
             (item) => item.session_id === activeSessionIdRef.current,
           )
             ? activeSessionIdRef.current
-            : (focusedSessionId ??
-              spaceSessions[0]?.session_id ??
-              activeSessionIdRef.current);
+            : null;
+        const nextSessionId =
+          activeSessionInScope ??
+          focusedSessionId ??
+          threadScopedSessions[0]?.session_id ??
+          activeSessionIdRef.current;
         if (focusedSessionId) {
           appliedFocusSessionIdRef.current = focusedSessionId;
         }
@@ -383,14 +443,40 @@ export function BrowserPanel({
     [activeSpace?.space_id, browserState.sessions],
   );
 
+  const threadSessions = useMemo(
+    () =>
+      spaceSessions.filter(
+        (session) => (session.thread_id ?? null) === (threadId ?? null),
+      ),
+    [spaceSessions, threadId],
+  );
+
+  const visibleSessions =
+    tabScope === "project" ? spaceSessions : threadSessions;
+
+  const agentSessionIds = useMemo(() => {
+    const ids = new Set<string>();
+    for (const run of Object.values(browserState.subagentsById)) {
+      ids.add(run.session_id);
+    }
+    for (const [sessionId, lease] of Object.entries(
+      browserState.leasesBySessionId,
+    )) {
+      if (lease && lease.status === "active" && lease.owner_kind === "agent") {
+        ids.add(sessionId);
+      }
+    }
+    return ids;
+  }, [browserState.leasesBySessionId, browserState.subagentsById]);
+
   const activeSession =
-    spaceSessions.find((session) => session.session_id === activeSessionId) ??
+    visibleSessions.find((session) => session.session_id === activeSessionId) ??
     (linkFlowGuardingSelection
       ? null
-      : (spaceSessions.find(
+      : (visibleSessions.find(
           (session) => session.session_id === focusSessionId,
         ) ??
-        spaceSessions[0] ??
+        visibleSessions[0] ??
         null));
   const effectiveSessionId = activeSession?.session_id ?? null;
 
@@ -413,25 +499,25 @@ export function BrowserPanel({
       return;
     }
     if (
-      spaceSessions.length > 0 &&
+      visibleSessions.length > 0 &&
       (!activeSessionId ||
-        !spaceSessions.some(
+        !visibleSessions.some(
           (session) => session.session_id === activeSessionId,
         ))
     ) {
       const focusedSessionId =
         focusSessionId &&
-        spaceSessions.some((session) => session.session_id === focusSessionId)
+        visibleSessions.some((session) => session.session_id === focusSessionId)
           ? focusSessionId
           : null;
-      selectSession(focusedSessionId ?? spaceSessions[0]?.session_id ?? null);
+      selectSession(focusedSessionId ?? visibleSessions[0]?.session_id ?? null);
     }
   }, [
     activeSessionId,
     focusSessionId,
     linkFlowGuardingSelection,
     selectSession,
-    spaceSessions,
+    visibleSessions,
   ]);
 
   const focusSessionAvailable = Boolean(
@@ -454,12 +540,23 @@ export function BrowserPanel({
       return;
     }
     appliedFocusSessionIdRef.current = focusSessionId;
+    const focusedSession = spaceSessions.find(
+      (session) => session.session_id === focusSessionId,
+    );
+    if (
+      focusedSession &&
+      (focusedSession.thread_id ?? null) !== (threadId ?? null)
+    ) {
+      setTabScope("project");
+    }
     selectSession(focusSessionId);
   }, [
     focusSessionAvailable,
     focusSessionId,
     linkFlowGuardingSelection,
     selectSession,
+    spaceSessions,
+    threadId,
   ]);
 
   // Load the subagent runs for the current project/thread/tab scope. Failures
@@ -540,6 +637,62 @@ export function BrowserPanel({
     }
   }, [browserState.runtimeStatus, runtimeStage]);
 
+  const refreshHistory = useCallback(
+    async (sessionId: string) => {
+      if (!browser || typeof browser.getHistory !== "function") {
+        return;
+      }
+      const sequence = (historySeqRef.current[sessionId] ?? 0) + 1;
+      historySeqRef.current[sessionId] = sequence;
+      try {
+        const response = await browser.getHistory(sessionId);
+        if (historySeqRef.current[sessionId] !== sequence) {
+          return;
+        }
+        if (!mountedRef.current) {
+          return;
+        }
+        setHistoryBySessionId((current) => ({
+          ...current,
+          [sessionId]: {
+            canGoBack: response.can_go_back,
+            canGoForward: response.can_go_forward,
+            zoomPercent: response.zoom_percent,
+          },
+        }));
+      } catch {
+        // History availability is best-effort; keep the last cached state.
+      }
+    },
+    [browser],
+  );
+
+  useEffect(() => {
+    if (!effectiveSessionId) {
+      return;
+    }
+    void refreshHistory(effectiveSessionId);
+  }, [effectiveSessionId, refreshHistory]);
+
+  // Reset the find bar on session changes and clear highlights on the previous
+  // page best-effort so stale highlights never follow the user across tabs.
+  useEffect(() => {
+    const previous = previousFindSessionRef.current;
+    if (previous === effectiveSessionId) {
+      return;
+    }
+    previousFindSessionRef.current = effectiveSessionId;
+    findSeqRef.current += 1;
+    setFindOpen(false);
+    setFindQuery("");
+    setFindResult(null);
+    if (previous && browser && typeof browser.findInPage === "function") {
+      void browser
+        .findInPage(previous, { text: "", forward: true, find_next: false })
+        .catch(() => {});
+    }
+  }, [browser, effectiveSessionId]);
+
   const handleHostMessage = useCallback(
     (message: HostToClient) => {
       switch (message.type) {
@@ -552,9 +705,11 @@ export function BrowserPanel({
               message.lease ?? null,
             );
           }
+          void refreshHistory(message.session.session_id);
           break;
         case "session_updated":
           store.upsertBrowserSession(hostId, message.session);
+          void refreshHistory(message.session.session_id);
           break;
         case "lease_changed":
           store.setBrowserLease(
@@ -598,7 +753,7 @@ export function BrowserPanel({
           break;
       }
     },
-    [hostId, store],
+    [hostId, refreshHistory, store],
   );
 
   // Connect the dedicated browser control stream for the active session.
@@ -703,6 +858,7 @@ export function BrowserPanel({
         url,
       });
       store.upsertBrowserSession(hostId, response.session);
+      void refreshHistory(response.session.session_id);
     } catch (error) {
       setActionError(errorMessage(error));
     } finally {
@@ -725,6 +881,7 @@ export function BrowserPanel({
     try {
       const response = await action(activeSession.session_id);
       store.upsertBrowserSession(hostId, response.session);
+      void refreshHistory(response.session.session_id);
     } catch (error) {
       setActionError(errorMessage(error));
     } finally {
@@ -861,7 +1018,7 @@ export function BrowserPanel({
     try {
       await browser.closeSession(sessionId);
       store.removeBrowserSession(hostId, sessionId);
-      const remaining = spaceSessions.filter(
+      const remaining = visibleSessions.filter(
         (session) => session.session_id !== sessionId,
       );
       if (activeSessionId === sessionId) {
@@ -880,6 +1037,18 @@ export function BrowserPanel({
       }
     } catch (error) {
       setActionError(errorMessage(error));
+    }
+  };
+
+  const toggleTabScope = () => {
+    if (tabScope === "thread") {
+      setTabScope("project");
+      return;
+    }
+    setTabScope("thread");
+    if (threadSessions.length === 0 && activeSpace) {
+      clearLinkErrors();
+      void openNewTab();
     }
   };
 
@@ -1068,7 +1237,7 @@ export function BrowserPanel({
         runs = [];
         subagentListingFailed = true;
       }
-      const agentSessionIds = new Set(runs.map((run) => run.session_id));
+      const agentRunSessionIds = new Set(runs.map((run) => run.session_id));
       const candidates: HumanSessionCandidate[] = [];
       if (!subagentListingFailed) {
         for (const session of allSessions) {
@@ -1078,7 +1247,7 @@ export function BrowserPanel({
           if (session.status === "closed" || session.status === "crashed") {
             continue;
           }
-          if (agentSessionIds.has(session.session_id)) {
+          if (agentRunSessionIds.has(session.session_id)) {
             continue;
           }
           try {
@@ -1116,6 +1285,7 @@ export function BrowserPanel({
         url,
       });
       store.upsertBrowserSession(hostId, navigateResponse.session);
+      void refreshHistory(human.session_id);
     } catch (error) {
       if (mountedRef.current && linkOpenSequenceRef.current === sequence) {
         setLinkOpenError({ url, message: errorMessage(error) });
@@ -1141,16 +1311,167 @@ export function BrowserPanel({
     }
   };
 
-  const handleRootKeyDown = (event: ReactKeyboardEvent<HTMLDivElement>) => {
+  const clearFindHighlights = (sessionId: string) => {
+    if (!browser || typeof browser.findInPage !== "function") {
+      return;
+    }
+    void browser
+      .findInPage(sessionId, { text: "", forward: true, find_next: false })
+      .catch(() => {});
+  };
+
+  const openFind = () => {
+    if (!effectiveSessionId) {
+      return;
+    }
+    setFindOpen(true);
+    setFindFocusSignal((signal) => signal + 1);
+  };
+
+  const closeFind = () => {
+    findSeqRef.current += 1;
+    setFindOpen(false);
+    setFindQuery("");
+    setFindResult(null);
+    if (effectiveSessionId) {
+      clearFindHighlights(effectiveSessionId);
+    }
+  };
+
+  const requestFind = (
+    sessionId: string,
+    text: string,
+    forward: boolean,
+    findNext: boolean,
+  ) => {
+    if (!browser || typeof browser.findInPage !== "function") {
+      return;
+    }
+    if (text.length === 0) {
+      findSeqRef.current += 1;
+      setFindResult(null);
+      clearFindHighlights(sessionId);
+      return;
+    }
+    const sequence = ++findSeqRef.current;
+    void browser
+      .findInPage(sessionId, { text, forward, find_next: findNext })
+      .then((response) => {
+        if (findSeqRef.current !== sequence || !mountedRef.current) {
+          return;
+        }
+        setFindResult({
+          matchesCount: response.matches_count,
+          activeMatchOrdinal: response.active_match_ordinal,
+        });
+      })
+      .catch(() => {});
+  };
+
+  const handleFindQueryChange = (next: string) => {
+    setFindQuery(next);
+    if (!effectiveSessionId) {
+      return;
+    }
+    requestFind(effectiveSessionId, next, true, false);
+  };
+
+  const handleFindNext = () => {
+    if (!effectiveSessionId || findQuery.length === 0) {
+      return;
+    }
+    requestFind(effectiveSessionId, findQuery, true, true);
+  };
+
+  const handleFindPrevious = () => {
+    if (!effectiveSessionId || findQuery.length === 0) {
+      return;
+    }
+    requestFind(effectiveSessionId, findQuery, false, true);
+  };
+
+  const applyZoom = async (percent: number) => {
     if (
-      (event.metaKey || event.ctrlKey) &&
-      !event.altKey &&
-      event.key.toLowerCase() === "l"
+      !browser ||
+      !effectiveSessionId ||
+      controlMode === "agent" ||
+      typeof browser.setZoom !== "function"
     ) {
+      return;
+    }
+    const sessionId = effectiveSessionId;
+    setActionError(null);
+    try {
+      const response = await browser.setZoom(sessionId, percent);
+      if (!mountedRef.current) {
+        return;
+      }
+      setHistoryBySessionId((current) => ({
+        ...current,
+        [sessionId]: {
+          ...(current[sessionId] ?? DEFAULT_HISTORY),
+          zoomPercent: response.percent,
+        },
+      }));
+    } catch (error) {
+      if (mountedRef.current) {
+        setActionError(errorMessage(error));
+      }
+    }
+  };
+
+  const openSessionInSystemBrowser = async () => {
+    const url = activeSession?.url;
+    if (!isHttpUrl(url)) {
+      return;
+    }
+    setActionError(null);
+    try {
+      const platform = await getPlatform();
+      await platform.openExternalUrl(url ?? "");
+    } catch (error) {
+      if (mountedRef.current) {
+        setActionError(errorMessage(error));
+      }
+    }
+  };
+
+  const handleOpenQuickLink = (sessionId: string) => {
+    const target = spaceSessions.find(
+      (session) => session.session_id === sessionId,
+    );
+    if (target && (target.thread_id ?? null) !== (threadId ?? null)) {
+      setTabScope("project");
+    }
+    clearLinkErrors();
+    selectSession(sessionId);
+  };
+
+  const handleRootKeyDown = (event: ReactKeyboardEvent<HTMLDivElement>) => {
+    if (event.defaultPrevented) {
+      return;
+    }
+    const key = event.key.toLowerCase();
+    if ((event.metaKey || event.ctrlKey) && !event.altKey && key === "l") {
       event.preventDefault();
       event.stopPropagation();
       addressInputRef.current?.focus();
       addressInputRef.current?.select();
+      return;
+    }
+    if ((event.metaKey || event.ctrlKey) && !event.altKey && key === "f") {
+      if (!effectiveSessionId) {
+        return;
+      }
+      event.preventDefault();
+      event.stopPropagation();
+      openFind();
+      return;
+    }
+    if (event.key === "Escape" && findOpen) {
+      event.preventDefault();
+      event.stopPropagation();
+      closeFind();
     }
   };
 
@@ -1177,6 +1498,28 @@ export function BrowserPanel({
     ? (browserState.auditBySessionId[effectiveSessionId] ?? [])
     : [];
   const visibleError = actionError ?? streamError;
+  const activeHistory = effectiveSessionId
+    ? (historyBySessionId[effectiveSessionId] ?? DEFAULT_HISTORY)
+    : DEFAULT_HISTORY;
+  const quickLinks = spaceSessions
+    .filter(
+      (session) =>
+        session.session_id !== effectiveSessionId &&
+        !agentSessionIds.has(session.session_id) &&
+        isHttpUrl(session.url),
+    )
+    .map((session) => ({
+      sessionId: session.session_id,
+      label: browserSessionLabel(session),
+      url: session.url,
+    }));
+  const startPageVisible = Boolean(
+    activeSession &&
+      isBlankBrowserUrl(activeSession.url) &&
+      !loading &&
+      !booting &&
+      !linkFlowGuardingSelection,
+  );
 
   // Consume a pending link-open request once boot, runtime and space are ready.
   useEffect(() => {
@@ -1208,7 +1551,7 @@ export function BrowserPanel({
   return (
     <section
       aria-label="Browser panel"
-      className="flex h-full min-h-0 flex-col bg-surface/40"
+      className="@container flex h-full min-h-0 flex-col bg-surface/40"
       data-browser-panel=""
       data-browser-session-id={effectiveSessionId ?? ""}
       data-browser-control-mode={controlMode}
@@ -1220,8 +1563,8 @@ export function BrowserPanel({
         <BrowserToolbar
           key={effectiveSessionId ?? "browser"}
           sessionUrl={activeSession.url}
-          canGoBack={Boolean(activeSession)}
-          canGoForward={Boolean(activeSession)}
+          canGoBack={activeHistory.canGoBack}
+          canGoForward={activeHistory.canGoForward}
           loading={loading}
           onBack={() =>
             void navigateHistory((id) => {
@@ -1251,7 +1594,7 @@ export function BrowserPanel({
           onNavigate={(url) => void navigate(url)}
           addressInputRef={addressInputRef}
           spaceName={activeSpace.name || projectName || "Browser"}
-          sessions={spaceSessions}
+          sessions={visibleSessions}
           activeSessionId={effectiveSessionId}
           onActivateSession={(sessionId) => {
             clearLinkErrors();
@@ -1259,6 +1602,9 @@ export function BrowserPanel({
           }}
           onCloseSession={(sessionId) => void closeTab(sessionId)}
           onNewSession={() => void openNewTab()}
+          tabScope={tabScope}
+          onToggleTabScope={toggleTabScope}
+          agentSessionIds={agentSessionIds}
           controlMode={controlMode}
           controlBusy={controlBusy}
           onTakeControl={() => void takeControl()}
@@ -1275,6 +1621,19 @@ export function BrowserPanel({
             setDelegateOpen((open) => !open);
             setDelegateError(null);
           }}
+          onOpenExternal={() => void openSessionInSystemBrowser()}
+          zoomPercent={activeHistory.zoomPercent}
+          zoomDisabled={controlMode === "agent"}
+          onZoomChange={(percent) => void applyZoom(percent)}
+          findOpen={findOpen}
+          findQuery={findQuery}
+          findResult={findResult}
+          findFocusSignal={findFocusSignal}
+          onFindOpen={openFind}
+          onFindClose={closeFind}
+          onFindQueryChange={handleFindQueryChange}
+          onFindNext={handleFindNext}
+          onFindPrevious={handleFindPrevious}
         />
       ) : null}
 
@@ -1424,6 +1783,14 @@ export function BrowserPanel({
               }
               error={null}
             />
+            {startPageVisible ? (
+              <BrowserStartPage
+                key={effectiveSessionId ?? "start-page"}
+                quickLinks={quickLinks}
+                onNavigate={(url) => void navigate(url)}
+                onOpenSession={handleOpenQuickLink}
+              />
+            ) : null}
             {linkOpening ? (
               <div className="pointer-events-none absolute inset-x-3 top-3 z-20 flex justify-center">
                 <div

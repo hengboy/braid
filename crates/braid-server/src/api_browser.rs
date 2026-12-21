@@ -18,14 +18,15 @@ use braid_core::error::CoreError;
 use braid_protocol::browser::{
     BrowserActRequest, BrowserApprovalRespondRequest, BrowserApprovalResponse,
     BrowserApprovalsResponse, BrowserAuditResponse as AuditResponse, BrowserCapabilitiesResponse,
-    BrowserDownloadResponse, BrowserDownloadsResponse, BrowserNavigateResponse,
-    BrowserNetworkResponse, BrowserPrepareRuntimeRequest, BrowserRuntimeStatusResponse,
-    BrowserScreenshotRequest, BrowserScreenshotResponse, BrowserSessionResponse,
-    BrowserSessionsResponse, BrowserSnapshotRequest, BrowserSnapshotResponse, BrowserSpaceResponse,
-    BrowserSpacesResponse, BrowserSubagentDetailResponse, BrowserSubagentMessageRequest,
-    BrowserSubagentRunResponse, BrowserSubagentRunsResponse, BrowserTakeoverRequest,
-    BrowserUploadStageRequest, BrowserUploadSubmitRequest, BrowserUploadSubmitResponse,
-    BrowserUploadsResponse, CreateBrowserSpaceRequest, NavigateBrowserRequest,
+    BrowserDownloadResponse, BrowserDownloadsResponse, BrowserFindRequest, BrowserFindResponse,
+    BrowserHistoryResponse, BrowserNavigateResponse, BrowserNetworkResponse,
+    BrowserPrepareRuntimeRequest, BrowserRuntimeStatusResponse, BrowserScreenshotRequest,
+    BrowserScreenshotResponse, BrowserSessionResponse, BrowserSessionsResponse,
+    BrowserSnapshotRequest, BrowserSnapshotResponse, BrowserSpaceResponse, BrowserSpacesResponse,
+    BrowserSubagentDetailResponse, BrowserSubagentMessageRequest, BrowserSubagentRunResponse,
+    BrowserSubagentRunsResponse, BrowserTakeoverRequest, BrowserUploadStageRequest,
+    BrowserUploadSubmitRequest, BrowserUploadSubmitResponse, BrowserUploadsResponse,
+    BrowserZoomRequest, BrowserZoomResponse, CreateBrowserSpaceRequest, NavigateBrowserRequest,
     OpenBrowserSessionRequest, StartBrowserSubagentRequest, UpdateBrowserPolicyRequest,
 };
 use braid_protocol::error::ErrorCode;
@@ -286,6 +287,38 @@ pub(crate) async fn stop(
 ) -> Result<StatusCode, ApiError> {
     gateway.service().stop_loading(&session_id).await?;
     Ok(StatusCode::NO_CONTENT)
+}
+
+pub(crate) async fn find_in_page(
+    Extension(gateway): Extension<Arc<BrowserGateway>>,
+    Path(session_id): Path<String>,
+    body: Result<Json<BrowserFindRequest>, JsonRejection>,
+) -> Result<Json<BrowserFindResponse>, ApiError> {
+    let Json(request) = body.map_err(reject)?;
+    Ok(Json(
+        gateway
+            .service()
+            .find_in_page(&session_id, &request)
+            .await?,
+    ))
+}
+
+pub(crate) async fn set_zoom(
+    Extension(gateway): Extension<Arc<BrowserGateway>>,
+    Path(session_id): Path<String>,
+    body: Result<Json<BrowserZoomRequest>, JsonRejection>,
+) -> Result<Json<BrowserZoomResponse>, ApiError> {
+    let Json(request) = body.map_err(reject)?;
+    Ok(Json(
+        gateway.service().set_zoom(&session_id, &request).await?,
+    ))
+}
+
+pub(crate) async fn history_state(
+    Extension(gateway): Extension<Arc<BrowserGateway>>,
+    Path(session_id): Path<String>,
+) -> Result<Json<BrowserHistoryResponse>, ApiError> {
+    Ok(Json(gateway.service().history_state(&session_id).await?))
 }
 
 pub(crate) async fn snapshot(

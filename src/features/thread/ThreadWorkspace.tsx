@@ -43,6 +43,7 @@ import { subscribeComposerInsert } from "@/lib/composer-insert";
 import { useT } from "@/lib/i18n";
 import { cn } from "@/lib/utils";
 import type { HostConnectionStatus } from "../hosts";
+import { WorkbenchTabMenu } from "../review";
 import {
   Composer,
   type ComposerDraft,
@@ -105,6 +106,16 @@ function storedDraftInput(
       : {}),
   };
 }
+
+/** One thread-scoped browser notice rendered above the conversation timeline. */
+export type BrowserAttention = {
+  kind: "approval" | "waiting_human";
+  sessionId: string;
+  threadId?: string | null;
+  action?: string;
+  origin?: string;
+  title?: string;
+};
 
 export type ThreadWorkspaceProps = {
   descriptor?: HostDescriptor;
@@ -186,6 +197,20 @@ export type ThreadWorkspaceProps = {
   filesOpen?: boolean;
   /** Opens or toggles the Files dynamic tab. */
   onToggleFiles?: () => void;
+  /** Whether the closed-panel workbench menu can offer the browser tab. */
+  canOpenBrowser?: boolean;
+  /** Whether the closed-panel workbench menu can offer the Files tab. */
+  canOpenFiles?: boolean;
+  /** Whether the closed-panel workbench menu can offer the Review tab. */
+  canOpenDiff?: boolean;
+  /** Opens or focuses the browser tab from the closed-panel workbench menu. */
+  onOpenBrowser?: () => void;
+  /** Opens or focuses the Files tab from the closed-panel workbench menu. */
+  onOpenFiles?: () => void;
+  /** Thread-scoped browser approval or waiting notice shown above the timeline. */
+  browserAttention?: BrowserAttention | null;
+  /** Opens the built-in browser focused on one browser session. */
+  onOpenBrowserSession?: (sessionId: string) => void;
   /** Display name of the thread's project, shown in the workspace breadcrumb. */
   projectName?: string;
   /**
@@ -468,6 +493,13 @@ export function ThreadWorkspace({
   drawerOpen = false,
   filesOpen = false,
   onToggleFiles,
+  canOpenBrowser,
+  canOpenFiles,
+  canOpenDiff,
+  onOpenBrowser,
+  onOpenFiles,
+  browserAttention,
+  onOpenBrowserSession,
   projectName,
   projectId,
   onNewThreadInProject,
@@ -994,17 +1026,30 @@ export function ThreadWorkspace({
               </span>
               {selectedProjectId !== null &&
               selectedProjectId !== NO_PROJECT_ID ? (
-                <Button
-                  size="sm"
-                  variant="ghost"
-                  aria-label={t("Files")}
-                  aria-expanded={filesOpen}
-                  title={t("Files")}
-                  className="ml-auto shrink-0"
-                  onClick={onToggleFiles ?? onToggleReview}
-                >
-                  <FolderTree aria-hidden="true" className="size-3.5" />
-                </Button>
+                <div className="ml-auto flex shrink-0 items-center gap-1">
+                  <Button
+                    size="sm"
+                    variant="ghost"
+                    aria-label={t("Files")}
+                    aria-expanded={filesOpen}
+                    title={t("Files")}
+                    className="shrink-0"
+                    onClick={onToggleFiles ?? onToggleReview}
+                  >
+                    <FolderTree aria-hidden="true" className="size-3.5" />
+                  </Button>
+                  {!drawerOpen ? (
+                    <WorkbenchTabMenu
+                      showLabel
+                      canOpenBrowser={canOpenBrowser}
+                      canOpenFiles={canOpenFiles}
+                      canOpenDiff={canOpenDiff}
+                      onOpenBrowser={onOpenBrowser}
+                      onOpenFiles={onOpenFiles}
+                      onOpenDiff={onOpenDiff}
+                    />
+                  ) : null}
+                </div>
               ) : null}
             </div>
           ) : null}
@@ -1415,6 +1460,16 @@ export function ThreadWorkspace({
                 >
                   <PanelRight aria-hidden="true" className="size-3.5" />
                 </Button>
+                {!drawerOpen ? (
+                  <WorkbenchTabMenu
+                    canOpenBrowser={canOpenBrowser}
+                    canOpenFiles={canOpenFiles}
+                    canOpenDiff={canOpenDiff}
+                    onOpenBrowser={onOpenBrowser}
+                    onOpenFiles={onOpenFiles}
+                    onOpenDiff={onOpenDiff}
+                  />
+                ) : null}
               </>
             )}
           </div>
@@ -1488,6 +1543,47 @@ export function ThreadWorkspace({
                     </Button>
                   ) : null}
                 </div>
+              ) : null}
+
+              {browserAttention ? (
+                <Card className="mx-4 mt-2 border-warning/60 bg-warning-surface">
+                  <CardHeader>
+                    <CardTitle>
+                      {browserAttention.kind === "approval"
+                        ? t("Browser approval needed")
+                        : t("Browser needs you")}
+                    </CardTitle>
+                    {onOpenBrowserSession ? (
+                      <Button
+                        size="sm"
+                        variant="outline"
+                        onClick={() =>
+                          onOpenBrowserSession(browserAttention.sessionId)
+                        }
+                      >
+                        {t("Open browser")}
+                      </Button>
+                    ) : null}
+                  </CardHeader>
+                  <CardContent>
+                    <p>
+                      {browserAttention.kind === "approval"
+                        ? t("Browser wants to run {action} on {origin}.", {
+                            action: browserAttention.action ?? "",
+                            origin: browserAttention.origin ?? "",
+                          })
+                        : t(
+                            "Browser is waiting for you to sign in or take over.",
+                          )}
+                    </p>
+                    {browserAttention.kind === "waiting_human" &&
+                    browserAttention.title ? (
+                      <p className="mt-1 text-xs text-muted-foreground">
+                        {browserAttention.title}
+                      </p>
+                    ) : null}
+                  </CardContent>
+                </Card>
               ) : null}
 
               {!onOpenSubagent && openSubagentId ? (
