@@ -31,6 +31,7 @@ import type {
   ProjectIssues,
   ProjectPullRequests,
   ProjectRepositoryResponse,
+  ProviderQuotasResponse,
   PtyCreateRequest,
   PtySessionInfo,
   PtySessionsResponse,
@@ -573,6 +574,21 @@ export class HttpClient {
     return this.send<UsageSummary>(
       "GET",
       `/api/usage${queryString(days === undefined ? {} : { days })}`,
+    );
+  }
+
+  /** Official-plan quota snapshots, available on the local embedded host only. */
+  getProviderQuotas(): Promise<ProviderQuotasResponse> {
+    return this.send<ProviderQuotasResponse>("GET", "/api/provider-quotas");
+  }
+
+  /** Manually refreshes one provider's quota, or every provider when omitted. */
+  refreshProviderQuotas(providerId?: string): Promise<ProviderQuotasResponse> {
+    const body = providerId === undefined ? {} : { provider_id: providerId };
+    return this.send<ProviderQuotasResponse>(
+      "POST",
+      "/api/provider-quotas/refresh",
+      body,
     );
   }
 

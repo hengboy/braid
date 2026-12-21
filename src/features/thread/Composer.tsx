@@ -47,6 +47,13 @@ import { Button } from "@/components/ui/button";
 import { type Translate, useT } from "@/lib/i18n";
 import { cn } from "@/lib/utils";
 import {
+  canonicalQuotaProviderId,
+  PickerQuotaFooter,
+  PickerQuotaSummary,
+  type ProviderQuotaHttp,
+  useProviderQuotas,
+} from "../provider-quota";
+import {
   composeExtensionMessage,
   extensionToken,
   filterAgentExtensions,
@@ -193,6 +200,13 @@ export type ComposerProps = {
    * or closes the picker.
    */
   onRefreshProviders?: () => void;
+  /** Local-only official plan quota HTTP surface for the model picker. */
+  providerQuotaHttp?: ProviderQuotaHttp;
+  providerQuotaLocalOnly?: boolean;
+  /** Host id whose quota cache key the picker reads. */
+  quotaHostId?: string;
+  /** Opens the Usage page from the picker's full-usage entry. */
+  onOpenUsage?: () => void;
   /**
    * Lists the skills and commands the selected agent loads for this thread's
    * project. Absent, or a capability bit of false, keeps the `@` menu hidden.
@@ -555,6 +569,10 @@ export function Composer({
   favoriteModels = [],
   onToggleFavoriteModel,
   onRefreshProviders,
+  providerQuotaHttp,
+  providerQuotaLocalOnly,
+  quotaHostId,
+  onOpenUsage,
   onLoadAgentExtensions,
   hideContextBar = false,
   defaults,
@@ -668,6 +686,14 @@ export function Composer({
   // The provider of the previous render, so a restored draft is not cleared by
   // the mount-time run of the provider-change effect below.
   const extensionProviderRef = useRef(providerId);
+  const quotaActive =
+    providerQuotaLocalOnly === true &&
+    typeof providerQuotaHttp?.getProviderQuotas === "function";
+  const quota = useProviderQuotas({
+    hostId: quotaHostId ?? "local",
+    http: providerQuotaHttp,
+    enabled: modelOpen && quotaActive,
+  });
 
   useEffect(() => {
     const dismissOutside = (event: PointerEvent) => {
@@ -1409,6 +1435,20 @@ export function Composer({
     favorites?: boolean;
   }) => {
     const selected = options.id === modelGroup;
+    const canonical = options.favorites
+      ? null
+      : canonicalQuotaProviderId(options.id);
+    const quotaSnapshot =
+      quotaActive && canonical
+        ? quota.data?.snapshots.find(
+            (snapshot) =>
+              canonicalQuotaProviderId(snapshot.provider_id) === canonical,
+          )
+        : undefined;
+    const showQuotaLine =
+      quotaActive &&
+      canonical !== null &&
+      (quotaSnapshot !== undefined || quota.isLoading);
     return (
       <div
         key={options.id}
@@ -1456,8 +1496,14 @@ export function Composer({
             )}
           />
         )}
-        <span className="min-w-0 flex-1 truncate text-sm font-medium">
-          {options.label}
+        <span className="flex min-w-0 flex-1 flex-col">
+          <span className="truncate text-sm font-medium">{options.label}</span>
+          {showQuotaLine ? (
+            <PickerQuotaSummary
+              snapshot={quotaSnapshot}
+              loading={quota.isLoading}
+            />
+          ) : null}
         </span>
         {!options.favorites &&
         (options.health === "unauthenticated" || options.health === "error") ? (
@@ -2530,84 +2576,101 @@ export function Composer({
               <ChevronDown aria-hidden="true" className="size-3" />
             </button>
             {modelOpen ? (
-              <div className={CASCADE_PANEL}>
+              <div className={cn(CASCADE_PANEL, quotaActive && "flex-col")}>
                 <div
-                  className={cn(
-                    "w-32 shrink-0 border-r border-border sm:w-44",
-                    CASCADE_COLUMN,
-                  )}
+                  className={quotaActive ? "flex min-h-0 flex-1" : "contents"}
                 >
-                  <div className={CASCADE_HEADING}>{t("Agents")}</div>
                   <div
-                    ref={agentsRef}
-                    role="listbox"
-                    aria-label={t("Agents")}
-                    className={CASCADE_SCROLL}
-                  >
-                    {renderAgentOption({
-                      id: "favorites",
-                      label: t("Favorites"),
-                      favorites: true,
-                    })}
-                    {agents.map((agent) =>
-                      renderAgentOption({
-                        id: agent.id,
-                        label: agent.label,
-                        health: agent.health,
-                      }),
-                    )}
-                  </div>
-                </div>
-                <div className={cn("w-60 shrink-0 sm:w-72", CASCADE_COLUMN)}>
-                  <div className={CASCADE_HEADING}>
-                    {modelGroup === "favorites"
-                      ? t("Favorite Models")
-                      : t("Models")}
-                  </div>
-                  <div
-                    ref={modelsRef}
-                    role="listbox"
-                    aria-label={t("Models")}
-                    className={CASCADE_SCROLL}
-                  >
-                    {groupRows.length === 0 && modelGroup === "favorites" ? (
-                      <p className="px-2 py-1 text-[11px] leading-snug text-muted-foreground">
-                        {t(
-                          "No favorite models yet. Click the star next to any model to pin it here.",
-                        )}
-                      </p>
-                    ) : (
-                      groupRows.map((row) =>
-                        renderModelRow(
-                          row.agent,
-                          row.model,
-                          modelGroup === "favorites",
-                        ),
-                      )
-                    )}
-                  </div>
-                </div>
-                {compact ? null : (
-                  <fieldset
                     className={cn(
-                      "m-0 w-44 shrink-0 border-0 border-l border-border p-0",
+                      "w-40 shrink-0 border-r border-border sm:w-52",
                       CASCADE_COLUMN,
                     )}
                   >
-                    <div className={CASCADE_HEADING}>
-                      {t("Thinking effort")}
+                    <div className={CASCADE_HEADING}>{t("Agents")}</div>
+                    <div
+                      ref={agentsRef}
+                      role="listbox"
+                      aria-label={t("Agents")}
+                      className={CASCADE_SCROLL}
+                    >
+                      {renderAgentOption({
+                        id: "favorites",
+                        label: t("Favorites"),
+                        favorites: true,
+                      })}
+                      {agents.map((agent) =>
+                        renderAgentOption({
+                          id: agent.id,
+                          label: agent.label,
+                          health: agent.health,
+                        }),
+                      )}
                     </div>
-                    {effortAgent &&
-                    effortModelRow &&
-                    effortValues.length > 0 ? (
-                      renderEffortList(effortAgent, effortModelRow)
-                    ) : (
-                      <p className="min-h-0 flex-1 overflow-y-auto px-2 py-1 text-[11px] leading-snug text-muted-foreground">
-                        {t("Click a model to choose its thinking effort.")}
-                      </p>
-                    )}
-                  </fieldset>
-                )}
+                  </div>
+                  <div className={cn("w-60 shrink-0 sm:w-72", CASCADE_COLUMN)}>
+                    <div className={CASCADE_HEADING}>
+                      {modelGroup === "favorites"
+                        ? t("Favorite Models")
+                        : t("Models")}
+                    </div>
+                    <div
+                      ref={modelsRef}
+                      role="listbox"
+                      aria-label={t("Models")}
+                      className={CASCADE_SCROLL}
+                    >
+                      {groupRows.length === 0 && modelGroup === "favorites" ? (
+                        <p className="px-2 py-1 text-[11px] leading-snug text-muted-foreground">
+                          {t(
+                            "No favorite models yet. Click the star next to any model to pin it here.",
+                          )}
+                        </p>
+                      ) : (
+                        groupRows.map((row) =>
+                          renderModelRow(
+                            row.agent,
+                            row.model,
+                            modelGroup === "favorites",
+                          ),
+                        )
+                      )}
+                    </div>
+                  </div>
+                  {compact ? null : (
+                    <fieldset
+                      className={cn(
+                        "m-0 w-44 shrink-0 border-0 border-l border-border p-0",
+                        CASCADE_COLUMN,
+                      )}
+                    >
+                      <div className={CASCADE_HEADING}>
+                        {t("Thinking effort")}
+                      </div>
+                      {effortAgent &&
+                      effortModelRow &&
+                      effortValues.length > 0 ? (
+                        renderEffortList(effortAgent, effortModelRow)
+                      ) : (
+                        <p className="min-h-0 flex-1 overflow-y-auto px-2 py-1 text-[11px] leading-snug text-muted-foreground">
+                          {t("Click a model to choose its thinking effort.")}
+                        </p>
+                      )}
+                    </fieldset>
+                  )}
+                </div>
+                {quotaActive ? (
+                  <PickerQuotaFooter
+                    quota={quota}
+                    onOpenUsage={
+                      onOpenUsage
+                        ? () => {
+                            closeModelPicker();
+                            onOpenUsage();
+                          }
+                        : undefined
+                    }
+                  />
+                ) : null}
               </div>
             ) : null}
           </div>

@@ -306,6 +306,44 @@ export type ProjectBranchesResponse = { is_repository: boolean, default_branch: 
 export type ProjectIssues = { project_id: string, issues: Array<IssueSummary>, unavailable: boolean, };
 
 /**
+ * A named group of quota windows, such as one model family.
+ */
+export type ProviderQuotaGroup = { id: string, name: string, windows: Array<ProviderQuotaWindow>, };
+
+/**
+ * Request body for refreshing one provider's quota, or every provider when absent.
+ */
+export type ProviderQuotaRefreshRequest = { provider_id?: string | null, };
+
+/**
+ * Last known official-plan quota for one provider.
+ */
+export type ProviderQuotaSnapshot = { provider_id: string, display_name: string, status: ProviderQuotaStatus, plan?: string | null, source: string, groups: Array<ProviderQuotaGroup>, message?: string | null, hint?: string | null, raw_output?: string | null, duration_ms?: number | null, exit_code?: number | null, 
+/**
+ * Unix timestamp in milliseconds of the last successful read.
+ */
+updated_at?: number | null, last_attempt_at?: number | null, refresh_allowed_at?: number | null, next_refresh_at?: number | null, stale: boolean, consecutive_failures: number, };
+
+/**
+ * Availability of one provider's official-plan quota read.
+ */
+export type ProviderQuotaStatus = "ready" | "auth_required" | "api_key_only" | "not_installed" | "unsupported" | "error" | "unknown";
+
+/**
+ * One quota window reported by a provider's official plan.
+ */
+export type ProviderQuotaWindow = { id: string, window_minutes?: number | null, remaining_percent: number, used_percent: number, 
+/**
+ * Unix timestamp in seconds when this window resets.
+ */
+resets_at?: number | null, reset_text?: string | null, label?: string | null, };
+
+/**
+ * Official-plan quota snapshots for every known provider.
+ */
+export type ProviderQuotasResponse = { generated_at: number, manual_cooldown_secs: number, auto_refresh_secs: number, cache_ttl_secs: number, snapshots: Array<ProviderQuotaSnapshot>, };
+
+/**
  * Default projects directory advertised by `GET /api/projects/defaults`.
  *
  * `null` means this host could derive no directory that lies inside its allowed project roots and

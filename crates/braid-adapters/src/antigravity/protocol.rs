@@ -36,6 +36,7 @@ pub(crate) fn mentions_antigravity_auth_failure(text: &str) -> bool {
         || lowered.contains("auth required")
         || lowered.contains("not logged in")
         || lowered.contains("login required")
+        || lowered.contains("sign in")
         || crate::executable::mentions_auth_failure(text)
 }
 

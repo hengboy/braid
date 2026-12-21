@@ -17,5 +17,6 @@ pub mod extensions;
 pub mod maintenance;
 pub mod opencode;
 pub mod process;
+pub mod quota;
 pub mod registry;
 pub mod tools;

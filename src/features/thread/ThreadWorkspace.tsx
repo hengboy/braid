@@ -46,6 +46,7 @@ import { useT } from "@/lib/i18n";
 import { cn } from "@/lib/utils";
 import type { AgentSetupSummary } from "../agent-setup";
 import type { HostConnectionStatus } from "../hosts";
+import type { ProviderQuotaHttp } from "../provider-quota";
 import {
   Composer,
   type ComposerDraft,
@@ -296,6 +297,11 @@ export type ThreadWorkspaceProps = {
   onToggleFavoriteModel?: (providerId: string, modelId: string) => void;
   /** Asks the host for a current provider catalog when a picker opens. */
   onRefreshProviders?: () => void;
+  /** Local-only official plan quota HTTP surface for the composer picker. */
+  providerQuotaHttp?: ProviderQuotaHttp;
+  providerQuotaLocalOnly?: boolean;
+  /** Opens the Usage page from the picker's full-usage entry. */
+  onOpenUsage?: () => void;
   /** Renames the thread; the header edits the title inline when supplied. */
   onRenameThread?: (threadId: string, title: string) => void;
   /** Pins the selected thread. */
@@ -562,6 +568,9 @@ export function ThreadWorkspace({
   favoriteModels,
   onToggleFavoriteModel,
   onRefreshProviders,
+  providerQuotaHttp,
+  providerQuotaLocalOnly,
+  onOpenUsage,
   onRenameThread,
   onPinThread,
   onUnpinThread,
@@ -1243,6 +1252,10 @@ export function ThreadWorkspace({
                 favoriteModels={favoriteModels}
                 onToggleFavoriteModel={onToggleFavoriteModel}
                 onRefreshProviders={onRefreshProviders}
+                providerQuotaHttp={providerQuotaHttp}
+                providerQuotaLocalOnly={providerQuotaLocalOnly}
+                quotaHostId={hostId}
+                onOpenUsage={onOpenUsage}
                 onLoadAgentExtensions={onLoadAgentExtensions}
                 defaults={resolvedDefaults}
                 adoptDefaultsOnChange
@@ -1950,6 +1963,10 @@ export function ThreadWorkspace({
               favoriteModels={favoriteModels}
               onToggleFavoriteModel={onToggleFavoriteModel}
               onRefreshProviders={onRefreshProviders}
+              providerQuotaHttp={providerQuotaHttp}
+              providerQuotaLocalOnly={providerQuotaLocalOnly}
+              quotaHostId={hostId}
+              onOpenUsage={onOpenUsage}
               onLoadAgentExtensions={onLoadAgentExtensions}
               onDefaultsChange={onComposerDefaultsChange}
               initialInput={initialComposerInput}
