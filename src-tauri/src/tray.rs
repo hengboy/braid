@@ -13,7 +13,7 @@ use tauri::menu::{
 };
 use tauri::{AppHandle, Emitter, Manager, Runtime};
 
-use crate::{ExitAction, LocalHostHandle, confirm_busy_exit, handle_exit_event};
+use crate::{ExitAction, LocalHostHandle, confirm_quit, handle_exit_event};
 
 /// Most hosts the status menu lists, matching the workbench's peer budget.
 pub const MAX_TRAY_HOSTS: usize = 12;
@@ -449,6 +449,33 @@ fn menu_item_refs<R: Runtime>(items: &[MenuItemKind<R>]) -> Vec<&dyn IsMenuItem<
         .collect()
 }
 
+/// Build the macOS application menu, replacing the predefined quit entry with one routed through
+/// the shell so Cmd+Q asks for confirmation and shuts the host down instead of terminating
+/// immediately.
+#[cfg(target_os = "macos")]
+pub(crate) fn build_app_menu<R: Runtime>(app: &AppHandle<R>) -> tauri::Result<Menu<R>> {
+    let menu = Menu::default(app)?;
+    let Some(MenuItemKind::Submenu(app_menu)) = menu.items()?.into_iter().next() else {
+        return Ok(menu);
+    };
+    let items = app_menu.items()?;
+    if items.len() >= 2 && matches!(items.last(), Some(MenuItemKind::Predefined(_))) {
+        app_menu.remove_at(items.len() - 1)?;
+        app_menu.remove_at(items.len() - 2)?;
+        let separator = PredefinedMenuItem::separator(app)?;
+        app_menu.append(&separator)?;
+    }
+    let quit = MenuItem::with_id(
+        app,
+        "app-quit",
+        format!("Quit {}", app.package_info().name),
+        true,
+        Some("CmdOrCtrl+Q"),
+    )?;
+    app_menu.append(&quit)?;
+    Ok(menu)
+}
+
 /// Route a selected native menu entry.
 ///
 /// Reveal, about and quit stay inside the shell so they work even when the webview is hidden or
@@ -458,7 +485,7 @@ pub(crate) fn handle_menu_event(app: &AppHandle, id: &str) {
     match id {
         "open" => show_main_window(app),
         "about" => show_about(app),
-        "quit" => quit(app),
+        "quit" | "app-quit" => quit(app),
         other => {
             if let Some(action) = action_for_menu_id(other) {
                 if action_reveals_window(&action) {
@@ -507,7 +534,7 @@ fn quit(app: &AppHandle) {
         let action = tauri::async_runtime::block_on(handle_exit_event(
             &handle,
             has_active_turn,
-            &confirm_busy_exit,
+            &confirm_quit,
         ));
         if action == ExitAction::Block {
             return;

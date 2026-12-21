@@ -117,10 +117,10 @@ pub async fn handle_exit_request(
     action
 }
 
-/// Apply an application-exit event, asking `confirm` before stopping busy work.
+/// Apply an application-exit event, asking `confirm` before stopping work.
 ///
-/// A host with no active turn and no live terminal shuts down without prompting. A busy host asks
-/// the operator once per attempt: a declined prompt keeps the host serving, so a later attempt
+/// Every operator-initiated exit asks once through a native dialog, passing whether a turn or
+/// terminal is still running. A declined prompt keeps the host serving, so a later attempt
 /// prompts again. `confirm` is injected so tests can script the answer without a native dialog.
 ///
 /// The shutdown itself remembers the decision, so a repeated request after a confirmed exit
@@ -131,25 +131,33 @@ pub async fn handle_exit_event<F>(
     confirm: &F,
 ) -> ExitAction
 where
-    F: Fn() -> bool + ?Sized,
+    F: Fn(bool) -> bool + ?Sized,
 {
     if handle.runtime_is_shutdown() {
         return ExitAction::Allow;
     }
     let busy = has_active_turn || handle.has_running_pty().await;
     tracing::debug!(busy, "desktop exit requested");
-    if busy && !confirm() {
+    if !confirm(busy) {
         return ExitAction::Block;
     }
     handle.shutdown().await;
     ExitAction::Allow
 }
 
-/// Ask the operator to confirm leaving while a turn or terminal session is still running.
-pub(crate) fn confirm_busy_exit() -> bool {
+/// Ask the operator to confirm quitting, warning when a turn or terminal session is still running.
+pub(crate) fn confirm_quit(busy: bool) -> bool {
+    let (title, description) = if busy {
+        (
+            "Braid is still working",
+            "A turn or terminal session is still running. Quit Braid and stop it?",
+        )
+    } else {
+        ("Quit Braid?", "Are you sure you want to quit Braid?")
+    };
     rfd::MessageDialog::new()
-        .set_title("Braid is still working")
-        .set_description("A turn or terminal session is still running. Quit Braid and stop it?")
+        .set_title(title)
+        .set_description(description)
         .set_buttons(rfd::MessageButtons::YesNo)
         .show()
         == rfd::MessageDialogResult::Yes
@@ -606,7 +614,13 @@ pub fn run() {
     let builder = tauri::Builder::default()
         .plugin(tauri_plugin_notification::init())
         .plugin(tauri_plugin_updater::Builder::new().build())
-        .plugin(tauri_plugin_process::init());
+        .plugin(tauri_plugin_process::init())
+        .on_menu_event(|app, event| {
+            crate::tray::handle_menu_event(app, event.id().as_ref());
+        });
+
+    #[cfg(target_os = "macos")]
+    let builder = builder.menu(tray::build_app_menu);
 
     #[cfg(any(target_os = "macos", target_os = "ios"))]
     let builder = builder.on_web_content_process_terminate(|webview| {
@@ -647,10 +661,7 @@ pub fn run() {
             )));
             let mut tray = tauri::tray::TrayIconBuilder::with_id("braid")
                 .tooltip(commands::tray_badge(None).1)
-                .menu(&menu)
-                .on_menu_event(|app, event| {
-                    crate::tray::handle_menu_event(app, event.id().as_ref());
-                });
+                .menu(&menu);
             #[cfg(target_os = "macos")]
             {
                 // A template image is drawn by macOS in the current menu bar foreground color
@@ -721,7 +732,7 @@ pub fn run() {
                 let action = tauri::async_runtime::block_on(handle_exit_event(
                     &handle,
                     has_active_turn,
-                    &confirm_busy_exit,
+                    &confirm_quit,
                 ));
                 if action == ExitAction::Block {
                     api.prevent_exit();

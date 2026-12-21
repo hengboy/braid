@@ -520,8 +520,8 @@ publishes; its native entries keep working while the window is hidden.
   additive `GET /api/recent-threads?limit=<n>` route (default 8, clamped to `1..=20`). A peer that
   predates the route shows an empty section instead of an error.
 - **Settings…**, **About Braid** (a native dialog with the app version, protocol version and host
-  identity) and **Quit Braid**, which reuses the busy confirmation and shuts the embedded host down
-  before exiting.
+  identity) and **Quit Braid**, which shares the quit confirmation used by macOS Cmd+Q and shuts
+  the embedded host down before exiting.
 
 The workbench publishes at most 12 hosts and 8 recent threads with labels clamped to 60 characters,
 publishes only a changed signature so an unchanged menu is never rebuilt, and routes a selected entry

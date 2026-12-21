@@ -453,7 +453,7 @@ cargo tauri build                                # 需要 Tauri CLI
   `GET /api/recent-threads?limit=<n>` 路由读取（默认 8，钳制在 `1..=20`）。早于该路由的对等宿主显示
   空分区，而不是报错。
 - **Settings…**、**About Braid**（原生对话框，显示应用版本、协议版本与宿主身份）与 **Quit Braid**，
-  后者复用忙碌确认，并在退出前关闭内嵌宿主。
+  后者与 macOS 的 Cmd+Q 共用退出确认弹框，并在退出前关闭内嵌宿主。
 
 工作台至多发布 12 个宿主与 8 个最近会话，标签截断到 60 个字符，仅在签名变化时发布，因此内容未变的菜单
 不会重建，并把选中的条目通过双命令托盘 IPC 组（`update_tray_badge`、`update_tray_menu`）或

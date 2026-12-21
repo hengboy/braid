@@ -700,10 +700,13 @@ async fn exit_guard_blocks_unconfirmed_active_exit_and_shuts_down_when_allowed()
     );
 }
 
-// The busy-exit confirmation is injected as a predicate so no native prompt is shown and each
+// The quit confirmation is injected as a predicate so no native prompt is shown and each
 // prompt can be counted. Window close no longer exits, so only the application exit guard uses it.
-fn scripted_confirm<'a>(prompts: &'a Cell<usize>, answers: &'a [bool]) -> impl Fn() -> bool + 'a {
-    move || {
+fn scripted_confirm<'a>(
+    prompts: &'a Cell<usize>,
+    answers: &'a [bool],
+) -> impl Fn(bool) -> bool + 'a {
+    move |_busy: bool| {
         let index = prompts.get().min(answers.len().saturating_sub(1));
         prompts.set(prompts.get() + 1);
         answers.get(index).copied().unwrap_or(false)
@@ -780,7 +783,7 @@ async fn confirmed_busy_exit_shuts_down_once_and_repeated_request_does_not_repro
 }
 
 #[tokio::test]
-async fn idle_exit_skips_prompting_and_shuts_down_cleanly() {
+async fn idle_exit_confirms_before_shutting_down_and_can_be_cancelled() {
     let home = isolated_braid_home();
     let handle = start_local_host(home.path().to_path_buf()).expect("host for an idle exit");
     let addr = handle
@@ -789,19 +792,30 @@ async fn idle_exit_skips_prompting_and_shuts_down_cleanly() {
         .trim_start_matches("http://")
         .to_owned();
     let prompts = Cell::new(0);
-    // A `false` answer would block the exit if the helper prompted while idle.
-    let confirm = scripted_confirm(&prompts, &[false, false]);
-
+    let decline = scripted_confirm(&prompts, &[false]);
     assert_eq!(
-        handle_exit_event(&handle, false, &confirm).await,
-        ExitAction::Allow,
-        "an idle exit must be allowed"
+        handle_exit_event(&handle, false, &decline).await,
+        ExitAction::Block,
+        "a declined idle exit must be cancelled"
     );
     assert_eq!(
         prompts.get(),
-        0,
-        "an idle exit must never invoke the confirmation dialog"
+        1,
+        "an idle exit must still ask for confirmation"
     );
+    assert!(!handle.runtime_is_shutdown());
+    assert!(
+        tokio::net::TcpStream::connect(addr.as_str()).await.is_ok(),
+        "a declined idle exit must keep the host serving"
+    );
+
+    let accept = scripted_confirm(&prompts, &[true]);
+    assert_eq!(
+        handle_exit_event(&handle, false, &accept).await,
+        ExitAction::Allow,
+        "a confirmed idle exit must be allowed"
+    );
+    assert_eq!(prompts.get(), 2, "a confirmed idle exit prompts once");
     assert!(handle.runtime_is_shutdown());
     assert!(tokio::net::TcpStream::connect(addr.as_str()).await.is_err());
 }
