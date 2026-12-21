@@ -290,10 +290,38 @@ async function baselinePage(ctx) {
   return { page, repo };
 }
 
-function sidebarBrowserButton(page) {
-  return page
-    .getByTestId("sidebar-toolbar")
-    .getByRole("button", { name: "Browser", exact: true });
+async function workbenchTabTrigger(page) {
+  const buttons = page.getByRole("button", {
+    name: "New workbench tab",
+    exact: true,
+  });
+  const deadline = Date.now() + DEFAULT_TIMEOUT;
+  while (Date.now() < deadline) {
+    const count = await buttons.count();
+    for (let index = 0; index < count; index += 1) {
+      const candidate = buttons.nth(index);
+      if (await candidate.isVisible().catch(() => false)) {
+        return candidate;
+      }
+    }
+    await delay(50);
+  }
+  return null;
+}
+
+async function openBrowserOverflow(panel) {
+  const more = panel.getByRole("button", {
+    name: "More browser actions",
+    exact: true,
+  });
+  await more.waitFor({ state: "visible", timeout: DEFAULT_TIMEOUT });
+  await more.click();
+  const menu = panel.getByRole("menu", {
+    name: "More browser actions",
+    exact: true,
+  });
+  await menu.waitFor({ state: "visible", timeout: DEFAULT_TIMEOUT });
+  return menu;
 }
 
 async function openBrowserTab(page) {
@@ -301,9 +329,18 @@ async function openBrowserTab(page) {
   if (await panel.isVisible().catch(() => false)) {
     return panel;
   }
-  const button = sidebarBrowserButton(page);
-  await button.waitFor({ state: "visible", timeout: DEFAULT_TIMEOUT });
-  await button.click();
+  const trigger = await workbenchTabTrigger(page);
+  if (!trigger) {
+    throw new Error(
+      'No "New workbench tab" trigger became visible to open the Browser tab.',
+    );
+  }
+  await trigger.click();
+  const item = page
+    .getByRole("menuitem", { name: "Browser", exact: true })
+    .first();
+  await item.waitFor({ state: "visible", timeout: DEFAULT_TIMEOUT });
+  await item.click();
   await panel.waitFor({ state: "visible", timeout: DEFAULT_TIMEOUT });
   return panel;
 }
@@ -793,7 +830,7 @@ export default defineSuite({
 
         await ctx.step(
           "S14-C01-S01",
-          "Open the BrowserTab from the toolbar and auto-create the project-isolated Space",
+          "Open the Browser tab from the workbench + menu and auto-create the project-isolated Space",
           async ({ check }) => {
             const spacesBefore = await spacesForProject(ctx, repo.project_id);
             const panel = await openBrowserTab(page);
@@ -1230,9 +1267,23 @@ export default defineSuite({
                 (session) => session.url === `${local.origin}/page2`,
                 "The active tab did not navigate to page two before history checks.",
               );
-              await panel
-                .getByRole("button", { name: "Back", exact: true })
-                .click();
+              const backButton = panel.getByRole("button", {
+                name: "Back",
+                exact: true,
+              });
+              const forwardButton = panel.getByRole("button", {
+                name: "Forward",
+                exact: true,
+              });
+              await waitForCondition(
+                async () => !(await backButton.isDisabled()),
+                "Back did not become enabled from real host history after navigating to page two.",
+              );
+              check(
+                await forwardButton.isDisabled(),
+                "Forward was enabled before any history traversal.",
+              );
+              await backButton.click();
               await waitForSession(
                 ctx,
                 sessionId,
@@ -1243,9 +1294,11 @@ export default defineSuite({
                 (await getSession(ctx, sessionId)).url === `${local.origin}/`,
                 "The host projection kept the pre-Back URL.",
               );
-              await panel
-                .getByRole("button", { name: "Forward", exact: true })
-                .click();
+              await waitForCondition(
+                async () => !(await forwardButton.isDisabled()),
+                "Forward did not become enabled from real host history after Back.",
+              );
+              await forwardButton.click();
               await waitForSession(
                 ctx,
                 sessionId,
@@ -1356,7 +1409,7 @@ export default defineSuite({
             );
             await waitForControlMode(page, "agent");
             check(
-              ((await panel.textContent()) ?? "").includes("Agent 控制中"),
+              ((await panel.textContent()) ?? "").includes("Agent in control"),
               "The toolbar did not switch to agent control.",
             );
           },
@@ -1365,10 +1418,10 @@ export default defineSuite({
 
         await ctx.step(
           "S14-C03-S02",
-          "A human clicks Take Control and preempts the agent lease",
+          "A human clicks Stop and take over and preempts the agent lease",
           async ({ check }) => {
             const takeover = panel.getByRole("button", {
-              name: "接管 (Take Control)",
+              name: "Stop and take over",
               exact: true,
             });
             await takeover.waitFor({
@@ -1379,17 +1432,17 @@ export default defineSuite({
             await waitForControlMode(page, "human");
             const panelText = (await panel.textContent()) ?? "";
             check(
-              panelText.includes("人工接管中"),
+              panelText.includes("Human in control"),
               "The toolbar did not switch to human control.",
             );
             check(
               await panel
                 .getByRole("button", {
-                  name: "归还控制 (Return Control)",
+                  name: "Return control",
                   exact: true,
                 })
                 .isVisible(),
-              "Return Control was not offered after takeover.",
+              "Return control was not offered after takeover.",
             );
             const lease = (
               await api(
@@ -1439,13 +1492,13 @@ export default defineSuite({
           async ({ check }) => {
             await panel
               .getByRole("button", {
-                name: "归还控制 (Return Control)",
+                name: "Return control",
                 exact: true,
               })
               .click();
             await waitForControlMode(page, "idle");
             check(
-              ((await panel.textContent()) ?? "").includes("空闲"),
+              ((await panel.textContent()) ?? "").includes("Idle"),
               "The toolbar did not return to the idle control state.",
             );
             const released = (
@@ -1852,8 +1905,9 @@ export default defineSuite({
               const activePanel = page.locator(
                 'section[aria-label="Browser panel"]',
               );
-              await activePanel
-                .getByRole("button", { name: "Downloads", exact: true })
+              const downloadsMenu = await openBrowserOverflow(activePanel);
+              await downloadsMenu
+                .getByRole("menuitem", { name: "Downloads", exact: true })
                 .click();
               const downloadsDrawer = activePanel.locator(
                 'aside[aria-label="隔离下载记录"]',
@@ -1884,11 +1938,9 @@ export default defineSuite({
                   "The downloads drawer did not render every isolated download record.",
                 );
               }
-              await activePanel
-                .getByRole("button", {
-                  name: "Audit & network",
-                  exact: true,
-                })
+              const auditMenu = await openBrowserOverflow(activePanel);
+              await auditMenu
+                .getByRole("menuitem", { name: "Audit & network", exact: true })
                 .click();
               const auditDrawer = activePanel.locator(
                 'aside[aria-label="审计与脱敏网络日志"]',
@@ -2784,14 +2836,23 @@ export default defineSuite({
                   `Persisted subagent step ${step.seq} lacked host-verified origin or summary.`,
                 );
               }
-              const delegateButton = page.getByTestId("browser-delegate-btn");
-              await delegateButton
-                .waitFor({ state: "attached", timeout: DEFAULT_TIMEOUT })
-                .catch(() => undefined);
+              const delegateMenu = await openBrowserOverflow(panel);
+              const delegateButton = delegateMenu.getByTestId(
+                "browser-delegate-btn",
+              );
+              await delegateButton.waitFor({
+                state: "visible",
+                timeout: DEFAULT_TIMEOUT,
+              });
               check(
                 (await delegateButton.count()) > 0,
-                "The Browser workbench did not expose browser-delegate-btn.",
+                "The Browser workbench did not expose browser-delegate-btn in the overflow menu.",
               );
+              await page.keyboard.press("Escape");
+              await delegateMenu.waitFor({
+                state: "hidden",
+                timeout: DEFAULT_TIMEOUT,
+              });
             },
             { page },
           );
@@ -2873,7 +2934,7 @@ export default defineSuite({
                 `Restricted subagent kept acting after human takeover: ${toolFailureText(fenced)}`,
               );
               const returnControl = panel.getByRole("button", {
-                name: "归还控制 (Return Control)",
+                name: "Return control",
                 exact: true,
               });
               await returnControl.waitFor({
@@ -3050,6 +3111,7 @@ export default defineSuite({
           await threadButton.click();
           const workbenchUrl = page.url();
           let sessionId = "";
+          let baselineSessionIds = new Set();
 
           await ctx.step(
             "S14-C07-S01",
@@ -3060,6 +3122,11 @@ export default defineSuite({
                 "A real local Chrome runtime is required for session-link acceptance.",
               );
               if (!runtime.ready) return;
+              baselineSessionIds = new Set(
+                (await sessionsForSpace(ctx, space.space_id))
+                  .filter((item) => item.status !== "closed")
+                  .map((item) => item.session_id),
+              );
               const link = page.getByRole("link", {
                 name: "Local Page",
                 exact: true,
@@ -3095,13 +3162,21 @@ export default defineSuite({
               const live = (await sessionsForSpace(ctx, space.space_id)).filter(
                 (item) => item.status !== "closed",
               );
-              check(
-                live.length === 1 && live[0].session_id === sessionId,
-                `Session link created an unexpected session set: ${JSON.stringify(live.map((item) => item.session_id))}`,
+              const added = live.filter(
+                (item) => !baselineSessionIds.has(item.session_id),
               );
               check(
-                live[0]?.url === `${local.origin}/`,
-                `Session link left the human session at ${live[0]?.url}.`,
+                added.length === 1 &&
+                  added[0].session_id === sessionId &&
+                  (added[0].thread_id ?? null) === thread.thread_id,
+                `Session link created an unexpected session set: ${JSON.stringify(live.map((item) => item.session_id))}`,
+              );
+              const linkedSession = live.find(
+                (item) => item.session_id === sessionId,
+              );
+              check(
+                linkedSession?.url === `${local.origin}/`,
+                `Session link left the human session at ${linkedSession?.url}.`,
               );
               check(
                 page.url() === workbenchUrl,
@@ -3160,8 +3235,13 @@ export default defineSuite({
               const live = (await sessionsForSpace(ctx, space.space_id)).filter(
                 (item) => item.status !== "closed",
               );
+              const added = live.filter(
+                (item) => !baselineSessionIds.has(item.session_id),
+              );
               check(
-                live.length === 1 && live[0].session_id === sessionId,
+                added.length === 1 &&
+                  added[0].session_id === sessionId &&
+                  live.some((item) => item.session_id === sessionId),
                 "Second link click created a new browser session instead of reusing the human session.",
               );
               check(

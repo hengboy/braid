@@ -317,6 +317,18 @@ fn build_router_with_browser(state: Arc<ServerState>) -> (Router, Arc<BrowserGat
             post(api_browser::stop),
         )
         .route(
+            "/browser/sessions/{session_id}/find",
+            post(api_browser::find_in_page),
+        )
+        .route(
+            "/browser/sessions/{session_id}/zoom",
+            post(api_browser::set_zoom),
+        )
+        .route(
+            "/browser/sessions/{session_id}/history",
+            get(api_browser::history_state),
+        )
+        .route(
             "/browser/sessions/{session_id}/snapshot",
             post(api_browser::snapshot),
         )

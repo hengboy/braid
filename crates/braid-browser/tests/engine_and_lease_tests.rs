@@ -1064,3 +1064,36 @@ async fn chromium_engine_args_and_error_paths_are_safe() {
     let policy = BrowserPolicy::default();
     assert_eq!(policy.default_read, PolicyDecision::Allow);
 }
+
+#[tokio::test]
+async fn default_engine_find_zoom_history_methods_and_chromium_missing_session() {
+    let mock = MockEngine::new();
+    assert!(matches!(
+        mock.find_in_page("session-1", "needle", true, false).await,
+        Err(BrowserError::Unsupported(_))
+    ));
+    assert!(matches!(
+        mock.set_zoom("session-1", 150).await,
+        Err(BrowserError::Unsupported(_))
+    ));
+    assert_eq!(
+        mock.navigation_state("session-1").await.expect("state"),
+        (false, false, 100)
+    );
+
+    let chromium = ChromiumEngine::new(ChromiumEngineConfig::default());
+    assert!(matches!(
+        chromium
+            .find_in_page("missing-session", "needle", true, false)
+            .await,
+        Err(BrowserError::NotFound(_))
+    ));
+    assert!(matches!(
+        chromium.set_zoom("missing-session", 150).await,
+        Err(BrowserError::NotFound(_))
+    ));
+    assert!(matches!(
+        chromium.navigation_state("missing-session").await,
+        Err(BrowserError::NotFound(_))
+    ));
+}

@@ -10,7 +10,7 @@ use braid_protocol::browser::{
     BrowserSpace, NavigateBrowserRequest, OpenBrowserSessionRequest, PolicyDecision,
 };
 
-use crate::error::BrowserResult;
+use crate::error::{BrowserError, BrowserResult};
 
 pub mod chromium;
 pub mod discovery;
@@ -206,6 +206,30 @@ pub trait BrowserEngine: Send + Sync {
     /// Subscribe to runtime session/process lifecycle events, when the engine publishes them.
     fn subscribe_events(&self) -> Option<tokio::sync::broadcast::Receiver<EngineEvent>> {
         None
+    }
+
+    /// Search the current page text and return `(matches_count, active_match_ordinal)`.
+    async fn find_in_page(
+        &self,
+        session_id: &str,
+        text: &str,
+        forward: bool,
+        find_next: bool,
+    ) -> BrowserResult<(u32, u32)> {
+        let _ = (session_id, text, forward, find_next);
+        Err(BrowserError::Unsupported("page find".to_owned()))
+    }
+
+    /// Set the page zoom percentage of one session.
+    async fn set_zoom(&self, session_id: &str, percent: u32) -> BrowserResult<()> {
+        let _ = (session_id, percent);
+        Err(BrowserError::Unsupported("page zoom".to_owned()))
+    }
+
+    /// Return `(can_go_back, can_go_forward, zoom_percent)` for one session.
+    async fn navigation_state(&self, session_id: &str) -> BrowserResult<(bool, bool, u32)> {
+        let _ = session_id;
+        Ok((false, false, 100))
     }
 
     /// Whether the space's browser process is still healthy.

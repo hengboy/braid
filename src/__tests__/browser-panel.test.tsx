@@ -319,6 +319,14 @@ type HostFixture = {
   takeoverLease?: ControlLease | null;
   releaseLease?: ControlLease | null;
   navigateUrl?: string;
+  history?: Record<
+    string,
+    { can_go_back: boolean; can_go_forward: boolean; zoom_percent: number }
+  >;
+  findResponse?: (
+    sessionId: string,
+    request: { text: string; forward: boolean; find_next: boolean },
+  ) => { matches_count: number; active_match_ordinal: number };
 };
 
 type RecordedCall = {
@@ -444,6 +452,55 @@ function installFetch(host: HostFixture): {
         session_id: sessionId,
         lease: host.leases?.[sessionId] ?? null,
       });
+    }
+    host.history ??= {};
+    const historyMatch = /^\/api\/browser\/sessions\/([^/]+)\/history$/.exec(
+      path,
+    );
+    if (method === "GET" && historyMatch) {
+      const sessionId = decodeURIComponent(historyMatch[1] ?? "");
+      return jsonResponse(
+        host.history[sessionId] ?? {
+          can_go_back: false,
+          can_go_forward: false,
+          zoom_percent: 100,
+        },
+      );
+    }
+    const zoomMatch = /^\/api\/browser\/sessions\/([^/]+)\/zoom$/.exec(path);
+    if (method === "POST" && zoomMatch) {
+      const sessionId = decodeURIComponent(zoomMatch[1] ?? "");
+      const request = body as { percent?: number };
+      const percent =
+        typeof request?.percent === "number" ? request.percent : 100;
+      host.history[sessionId] = {
+        ...(host.history[sessionId] ?? {
+          can_go_back: false,
+          can_go_forward: false,
+          zoom_percent: 100,
+        }),
+        zoom_percent: percent,
+      };
+      return jsonResponse({ percent });
+    }
+    const findMatch = /^\/api\/browser\/sessions\/([^/]+)\/find$/.exec(path);
+    if (method === "POST" && findMatch) {
+      const sessionId = decodeURIComponent(findMatch[1] ?? "");
+      const request = body as {
+        text?: string;
+        forward?: boolean;
+        find_next?: boolean;
+      };
+      const text = request?.text ?? "";
+      const result = host.findResponse?.(sessionId, {
+        text,
+        forward: request?.forward ?? true,
+        find_next: request?.find_next ?? false,
+      }) ?? {
+        matches_count: text.length > 0 ? 3 : 0,
+        active_match_ordinal: text.length > 0 ? 1 : 0,
+      };
+      return jsonResponse(result);
     }
     const leaseActionMatch =
       /^\/api\/browser\/sessions\/([^/]+)\/(takeover|release-control)$/.exec(
@@ -759,7 +816,7 @@ describe("BrowserToolbar helpers", () => {
 });
 
 describe("pickHumanBrowserSession", () => {
-  it("excludes closed, crashed and active agent-leased sessions and prefers thread then newest", () => {
+  it("excludes closed, crashed and active agent-leased sessions and stays strict to the current thread", () => {
     const closed = sessionFixture({ session_id: "closed", status: "closed" });
     const crashed = sessionFixture({
       session_id: "crashed",
@@ -805,12 +862,32 @@ describe("pickHumanBrowserSession", () => {
     expect(pickHumanBrowserSession(candidates, "thread-1")?.session_id).toBe(
       "thread-1-new",
     );
-    expect(pickHumanBrowserSession(candidates, "thread-9")?.session_id).toBe(
-      "other-thread",
-    );
-    expect(pickHumanBrowserSession(candidates, null)?.session_id).toBe(
-      "other-thread",
-    );
+    expect(pickHumanBrowserSession(candidates, "thread-9")).toBeNull();
+    expect(pickHumanBrowserSession(candidates, null)).toBeNull();
+
+    const nullThread = sessionFixture({
+      session_id: "null-thread",
+      thread_id: null,
+      updated_at: 1,
+    });
+    expect(
+      pickHumanBrowserSession(
+        [
+          { session: nullThread, lease: null },
+          { session: threadNewer, lease: null },
+        ],
+        null,
+      )?.session_id,
+    ).toBe("null-thread");
+    expect(
+      pickHumanBrowserSession(
+        [
+          { session: nullThread, lease: null },
+          { session: threadNewer, lease: null },
+        ],
+        "thread-1",
+      )?.session_id,
+    ).toBe("thread-1-new");
 
     const tieA = sessionFixture({
       session_id: "tie-b",
@@ -934,28 +1011,26 @@ describe("BrowserPanel", () => {
         "https://example.com",
       ),
     );
-    expect(screen.getByText("Agent 控制中")).toBeInTheDocument();
+    expect(screen.getByText("Agent in control")).toBeInTheDocument();
     expect(screen.getByText("Navigating…")).toBeInTheDocument();
     expect(
-      screen.getByRole("button", { name: "接管 (Take Control)" }),
+      screen.getByRole("button", { name: "Stop and take over" }),
     ).toBeInTheDocument();
 
     const socket = view.sockets[0];
     expect(socket).toBeDefined();
     socket?.open();
 
-    fireEvent.click(
-      screen.getByRole("button", { name: "接管 (Take Control)" }),
-    );
+    fireEvent.click(screen.getByRole("button", { name: "Stop and take over" }));
     // The overlay disappears before the lease round trip resolves.
     expect(screen.queryByText("Navigating…")).not.toBeInTheDocument();
     expect(
-      screen.getByRole("button", { name: "归还控制 (Return Control)" }),
+      screen.getByRole("button", { name: "Return control" }),
     ).toBeInTheDocument();
 
     releaseTakeover();
     await waitFor(() =>
-      expect(screen.getByText("人工接管中")).toBeInTheDocument(),
+      expect(screen.getByText("Human in control")).toBeInTheDocument(),
     );
     expect(
       view.store.getState().hosts[HOST_ID]?.browser.leasesBySessionId[
@@ -965,7 +1040,7 @@ describe("BrowserPanel", () => {
 
     await userEvent
       .setup()
-      .click(screen.getByRole("button", { name: "归还控制 (Return Control)" }));
+      .click(screen.getByRole("button", { name: "Return control" }));
     await waitFor(() =>
       expect(
         view.store.getState().hosts[HOST_ID]?.browser.leasesBySessionId[
@@ -973,7 +1048,7 @@ describe("BrowserPanel", () => {
         ],
       ).toBeNull(),
     );
-    await waitFor(() => expect(screen.getByText("空闲")).toBeInTheDocument());
+    await waitFor(() => expect(screen.getByText("Idle")).toBeInTheDocument());
     expect(
       view.calls.some(
         (call) =>
@@ -983,8 +1058,9 @@ describe("BrowserPanel", () => {
     ).toBe(true);
 
     fireEvent.click(
-      screen.getByRole("button", { name: "原生窗口 (Native Window)" }),
+      screen.getByRole("button", { name: "More browser actions" }),
     );
+    fireEvent.click(screen.getByRole("menuitem", { name: "Native window" }));
     await waitFor(() => {
       const nativeFrame = socket
         ?.sentFrames()
@@ -1327,7 +1403,10 @@ describe("BrowserPanel", () => {
         "https://example.com",
       ),
     );
-    await user.click(screen.getByRole("button", { name: "Downloads" }));
+    await user.click(
+      screen.getByRole("button", { name: "More browser actions" }),
+    );
+    await user.click(screen.getByRole("menuitem", { name: "Downloads" }));
     expect(
       await screen.findByRole("complementary", { name: "隔离下载记录" }),
     ).toBeInTheDocument();
@@ -1347,7 +1426,10 @@ describe("BrowserPanel", () => {
       ).not.toBeInTheDocument(),
     );
 
-    await user.click(screen.getByRole("button", { name: "Audit & network" }));
+    await user.click(
+      screen.getByRole("button", { name: "More browser actions" }),
+    );
+    await user.click(screen.getByRole("menuitem", { name: "Audit & network" }));
     expect(
       await screen.findByRole("complementary", {
         name: "审计与脱敏网络日志",
@@ -1542,6 +1624,9 @@ describe("BrowserPanel", () => {
         "https://example.com",
       ),
     );
+    await user.click(
+      screen.getByRole("button", { name: "More browser actions" }),
+    );
     await user.click(screen.getByTestId("browser-delegate-btn"));
     expect(screen.getByTestId("browser-delegate-task")).toBeInTheDocument();
 
@@ -1552,6 +1637,9 @@ describe("BrowserPanel", () => {
       ).not.toBeInTheDocument(),
     );
 
+    await user.click(
+      screen.getByRole("button", { name: "More browser actions" }),
+    );
     await user.click(screen.getByTestId("browser-delegate-btn"));
     await user.type(
       screen.getByTestId("browser-delegate-task"),
@@ -2400,6 +2488,725 @@ describe("BrowserPanel", () => {
     await user.click(screen.getByRole("button", { name: "关闭" }));
     await waitFor(() =>
       expect(screen.queryByTestId("browser-link-error")).toBeNull(),
+    );
+  });
+
+  it("drives Back and Forward from real host history and refreshes it on session_updated", async () => {
+    const host = createHostFixture({
+      history: {
+        "session-1": {
+          can_go_back: true,
+          can_go_forward: false,
+          zoom_percent: 100,
+        },
+      },
+    });
+    const view = renderPanel(host);
+    await waitFor(() =>
+      expect(screen.getByRole("button", { name: "Back" })).not.toBeDisabled(),
+    );
+    expect(screen.getByRole("button", { name: "Forward" })).toBeDisabled();
+    expect(
+      view.calls.some(
+        (call) =>
+          call.method === "GET" &&
+          call.path === "/api/browser/sessions/session-1/history",
+      ),
+    ).toBe(true);
+
+    const socket = view.sockets[0];
+    socket?.open();
+    host.history = {
+      "session-1": {
+        can_go_back: false,
+        can_go_forward: true,
+        zoom_percent: 100,
+      },
+    };
+    const historyCallsBefore = view.calls.filter(
+      (call) =>
+        call.method === "GET" &&
+        call.path === "/api/browser/sessions/session-1/history",
+    ).length;
+    act(() => {
+      socket?.pushJson({
+        type: "session_updated",
+        session: sessionFixture(),
+      });
+    });
+    await waitFor(() =>
+      expect(
+        view.calls.filter(
+          (call) =>
+            call.method === "GET" &&
+            call.path === "/api/browser/sessions/session-1/history",
+        ).length,
+      ).toBeGreaterThan(historyCallsBefore),
+    );
+    await waitFor(() =>
+      expect(
+        screen.getByRole("button", { name: "Forward" }),
+      ).not.toBeDisabled(),
+    );
+    expect(screen.getByRole("button", { name: "Back" })).toBeDisabled();
+  });
+
+  it("changes zoom via overflow presets, shows the percent chip and disables zoom while the agent controls", async () => {
+    const user = userEvent.setup();
+    const host = createHostFixture();
+    const view = renderPanel(host);
+    await waitFor(() =>
+      expect(screen.getByRole("textbox", { name: "Address bar" })).toHaveValue(
+        "https://example.com",
+      ),
+    );
+    await user.click(
+      screen.getByRole("button", { name: "More browser actions" }),
+    );
+    expect(screen.getByRole("button", { name: "100%" })).toHaveAttribute(
+      "aria-pressed",
+      "true",
+    );
+    await user.click(screen.getByRole("button", { name: "125%" }));
+    await waitFor(() =>
+      expect(
+        view.calls.some(
+          (call) =>
+            call.method === "POST" &&
+            call.path === "/api/browser/sessions/session-1/zoom" &&
+            JSON.stringify(call.body) === JSON.stringify({ percent: 125 }),
+        ),
+      ).toBe(true),
+    );
+    const chip = await screen.findByTestId("browser-zoom-chip");
+    await waitFor(() =>
+      expect(chip).toHaveAttribute("aria-label", "Zoom 125%"),
+    );
+    expect(chip).toHaveTextContent("125%");
+    expect(screen.getByRole("button", { name: "125%" })).toHaveAttribute(
+      "aria-pressed",
+      "true",
+    );
+
+    await user.keyboard("{Escape}");
+    await waitFor(() =>
+      expect(screen.queryByRole("menu")).not.toBeInTheDocument(),
+    );
+    await user.click(chip);
+    expect(screen.getByRole("menu")).toBeInTheDocument();
+
+    act(() => {
+      view.store.setBrowserLease(
+        HOST_ID,
+        "session-1",
+        leaseFixture({ owner_kind: "agent" }),
+      );
+    });
+    await waitFor(() =>
+      expect(screen.getByRole("button", { name: "125%" })).toBeDisabled(),
+    );
+  });
+
+  it("opens the active URL in the system browser from the overflow menu", async () => {
+    const user = userEvent.setup();
+    platformMock.openExternalUrl.mockReset();
+    platformMock.openExternalUrl.mockResolvedValue(undefined);
+    const host = createHostFixture();
+    renderPanel(host);
+    await waitFor(() =>
+      expect(screen.getByRole("textbox", { name: "Address bar" })).toHaveValue(
+        "https://example.com",
+      ),
+    );
+    await user.click(
+      screen.getByRole("button", { name: "More browser actions" }),
+    );
+    await user.click(
+      screen.getByRole("menuitem", { name: "Open in system browser" }),
+    );
+    await waitFor(() =>
+      expect(platformMock.openExternalUrl).toHaveBeenCalledWith(
+        "https://example.com",
+      ),
+    );
+  });
+
+  it("opens the find bar with Cmd/Ctrl+F, searches live, steps matches and clears highlights", async () => {
+    const user = userEvent.setup();
+    const host = createHostFixture({
+      findResponse: (_sessionId, request) => ({
+        matches_count: request.text.length === 0 ? 0 : 3,
+        active_match_ordinal:
+          request.text.length === 0
+            ? 0
+            : request.find_next
+              ? request.forward
+                ? 2
+                : 1
+              : 1,
+      }),
+    });
+    const view = renderPanel(host);
+    await waitFor(() =>
+      expect(screen.getByRole("textbox", { name: "Address bar" })).toHaveValue(
+        "https://example.com",
+      ),
+    );
+    const panel = view.container.querySelector(
+      "[data-browser-panel]",
+    ) as HTMLElement;
+    fireEvent.keyDown(panel, { key: "f", metaKey: true });
+    const findInput = await screen.findByRole("textbox", {
+      name: "Find in page",
+    });
+    expect(findInput).toHaveFocus();
+
+    await user.type(findInput, "hello");
+    await waitFor(() =>
+      expect(
+        view.calls.some(
+          (call) =>
+            call.method === "POST" &&
+            call.path === "/api/browser/sessions/session-1/find" &&
+            JSON.stringify(call.body) ===
+              JSON.stringify({
+                text: "hello",
+                forward: true,
+                find_next: false,
+              }),
+        ),
+      ).toBe(true),
+    );
+    await waitFor(() => expect(screen.getByText("1 of 3")).toBeInTheDocument());
+
+    await user.click(screen.getByRole("button", { name: "Next match" }));
+    await waitFor(() =>
+      expect(
+        view.calls.some(
+          (call) =>
+            call.method === "POST" &&
+            call.path === "/api/browser/sessions/session-1/find" &&
+            JSON.stringify(call.body) ===
+              JSON.stringify({
+                text: "hello",
+                forward: true,
+                find_next: true,
+              }),
+        ),
+      ).toBe(true),
+    );
+    await waitFor(() => expect(screen.getByText("2 of 3")).toBeInTheDocument());
+
+    await user.click(screen.getByRole("button", { name: "Previous match" }));
+    await waitFor(() =>
+      expect(
+        view.calls.some(
+          (call) =>
+            call.method === "POST" &&
+            call.path === "/api/browser/sessions/session-1/find" &&
+            JSON.stringify(call.body) ===
+              JSON.stringify({
+                text: "hello",
+                forward: false,
+                find_next: true,
+              }),
+        ),
+      ).toBe(true),
+    );
+
+    const nextCallsBefore = view.calls.filter(
+      (call) =>
+        call.path === "/api/browser/sessions/session-1/find" &&
+        (call.body as { find_next?: boolean } | undefined)?.find_next ===
+          true &&
+        (call.body as { forward?: boolean } | undefined)?.forward === true,
+    ).length;
+    await user.type(findInput, "{Enter}");
+    await waitFor(() =>
+      expect(
+        view.calls.filter(
+          (call) =>
+            call.path === "/api/browser/sessions/session-1/find" &&
+            (call.body as { find_next?: boolean } | undefined)?.find_next ===
+              true &&
+            (call.body as { forward?: boolean } | undefined)?.forward === true,
+        ).length,
+      ).toBeGreaterThan(nextCallsBefore),
+    );
+
+    await user.clear(findInput);
+    await waitFor(() =>
+      expect(
+        view.calls.some(
+          (call) =>
+            call.path === "/api/browser/sessions/session-1/find" &&
+            JSON.stringify(call.body) ===
+              JSON.stringify({
+                text: "",
+                forward: true,
+                find_next: false,
+              }),
+        ),
+      ).toBe(true),
+    );
+    await waitFor(() =>
+      expect(screen.queryByText("2 of 3")).not.toBeInTheDocument(),
+    );
+
+    await user.type(findInput, "zzz");
+    await waitFor(() =>
+      expect(
+        view.calls.some(
+          (call) =>
+            call.path === "/api/browser/sessions/session-1/find" &&
+            (call.body as { text?: string } | undefined)?.text === "zzz",
+        ),
+      ).toBe(true),
+    );
+
+    fireEvent.keyDown(panel, { key: "Escape" });
+    await waitFor(() =>
+      expect(
+        screen.queryByRole("textbox", { name: "Find in page" }),
+      ).not.toBeInTheDocument(),
+    );
+  });
+
+  it("shows No matches when the find result has zero matches", async () => {
+    const user = userEvent.setup();
+    const host = createHostFixture({
+      findResponse: () => ({ matches_count: 0, active_match_ordinal: 0 }),
+    });
+    const view = renderPanel(host);
+    await waitFor(() =>
+      expect(screen.getByRole("textbox", { name: "Address bar" })).toHaveValue(
+        "https://example.com",
+      ),
+    );
+    const panel = view.container.querySelector(
+      "[data-browser-panel]",
+    ) as HTMLElement;
+    fireEvent.keyDown(panel, { key: "f", ctrlKey: true });
+    const findInput = await screen.findByRole("textbox", {
+      name: "Find in page",
+    });
+    await user.type(findInput, "absent");
+    expect(await screen.findByText("No matches")).toBeInTheDocument();
+  });
+
+  it("resets the find bar and clears highlights when switching tabs", async () => {
+    const user = userEvent.setup();
+    const host = createHostFixture({
+      sessions: [
+        sessionFixture({
+          session_id: "session-1",
+          thread_id: "thread-1",
+          title: "First",
+          url: "https://first.example.com",
+        }),
+        sessionFixture({
+          session_id: "session-2",
+          thread_id: "thread-1",
+          title: "Second",
+          url: "https://second.example.com",
+        }),
+      ],
+    });
+    const view = renderPanel(host);
+    await waitFor(() =>
+      expect(screen.getByRole("textbox", { name: "Address bar" })).toHaveValue(
+        "https://first.example.com",
+      ),
+    );
+    const panel = view.container.querySelector(
+      "[data-browser-panel]",
+    ) as HTMLElement;
+    fireEvent.keyDown(panel, { key: "f", metaKey: true });
+    const findInput = await screen.findByRole("textbox", {
+      name: "Find in page",
+    });
+    await user.type(findInput, "hello");
+    await waitFor(() =>
+      expect(
+        view.calls.some(
+          (call) =>
+            call.path === "/api/browser/sessions/session-1/find" &&
+            (call.body as { text?: string } | undefined)?.text === "hello",
+        ),
+      ).toBe(true),
+    );
+    await user.click(screen.getByRole("tab", { name: "Second" }));
+    await waitFor(() =>
+      expect(
+        screen.queryByRole("textbox", { name: "Find in page" }),
+      ).not.toBeInTheDocument(),
+    );
+    await waitFor(() =>
+      expect(
+        view.calls.some(
+          (call) =>
+            call.path === "/api/browser/sessions/session-1/find" &&
+            JSON.stringify(call.body) ===
+              JSON.stringify({
+                text: "",
+                forward: true,
+                find_next: false,
+              }),
+        ),
+      ).toBe(true),
+    );
+  });
+
+  it("shows the new-tab start page for about:blank, navigates and switches to quick-link human tabs", async () => {
+    const user = userEvent.setup();
+    const host = createHostFixture({
+      sessions: [
+        sessionFixture({
+          session_id: "session-blank",
+          thread_id: "thread-1",
+          url: "about:blank",
+          title: "New Tab",
+          updated_at: 10,
+        }),
+        sessionFixture({
+          session_id: "session-docs",
+          thread_id: "thread-2",
+          url: "https://docs.example.org/guide",
+          title: "Linked Docs",
+          updated_at: 9,
+        }),
+        sessionFixture({
+          session_id: "session-agent",
+          thread_id: "thread-1",
+          url: "https://agent.example.org/",
+          title: "Agent Tab",
+          updated_at: 11,
+        }),
+      ],
+      leases: {
+        "session-agent": leaseFixture({
+          session_id: "session-agent",
+          owner_kind: "agent",
+          status: "active",
+        }),
+      },
+      subagents: [
+        subagentRunFixture({
+          run_id: "run-agent",
+          session_id: "session-agent",
+          status: "running",
+        }),
+      ],
+    });
+    const view = renderPanel(host);
+    const start = await screen.findByTestId("browser-start-page");
+    expect(
+      within(start).getByRole("heading", { name: "New Tab" }),
+    ).toBeInTheDocument();
+    expect(
+      within(start).getByText(
+        "Pages you open here stay in this project's isolated browser space.",
+      ),
+    ).toBeInTheDocument();
+    expect(
+      within(start).getByText(
+        "Braid never shares sign-in state between projects.",
+      ),
+    ).toBeInTheDocument();
+    expect(within(start).queryByText("Agent Tab")).not.toBeInTheDocument();
+    expect(
+      within(start).getByRole("textbox", { name: "Start page address" }),
+    ).toBeInTheDocument();
+    expect(
+      within(start).queryByRole("textbox", { name: "Address bar" }),
+    ).not.toBeInTheDocument();
+
+    await user.click(
+      within(start).getByRole("button", { name: /Linked Docs/ }),
+    );
+    await waitFor(() =>
+      expect(
+        view.container.querySelector("[data-browser-panel]"),
+      ).toHaveAttribute("data-browser-session-id", "session-docs"),
+    );
+    await waitFor(() =>
+      expect(
+        screen.queryByTestId("browser-start-page"),
+      ).not.toBeInTheDocument(),
+    );
+    expect(screen.getByTestId("browser-tab-scope")).toHaveAttribute(
+      "aria-label",
+      "Show current thread tabs",
+    );
+
+    await user.click(screen.getByRole("tab", { name: "New Tab" }));
+    const startAgain = await screen.findByTestId("browser-start-page");
+    const startAddress = within(startAgain).getByRole("textbox", {
+      name: "Start page address",
+    });
+    await user.type(startAddress, "example.org{Enter}");
+    await waitFor(() =>
+      expect(
+        view.calls.some(
+          (call) =>
+            call.method === "POST" &&
+            call.path === "/api/browser/sessions/session-blank/navigate" &&
+            JSON.stringify(call.body) ===
+              JSON.stringify({ url: "https://example.org" }),
+        ),
+      ).toBe(true),
+    );
+    await waitFor(() =>
+      expect(
+        screen.queryByTestId("browser-start-page"),
+      ).not.toBeInTheDocument(),
+    );
+  });
+
+  it("keeps the start page hidden while a pending link request is opening", async () => {
+    let releaseNavigate: () => void = () => {};
+    const gate = new Promise<void>((resolve) => {
+      releaseNavigate = resolve;
+    });
+    const host = createHostFixture({ sessions: [], leases: {} });
+    const view = renderPanel(host, {
+      openUrlRequest: { id: 31, url: "https://docs.example.org/guide" },
+      onOpenUrlHandled: vi.fn(),
+      wrapFetch: (inner) => async (url, init) => {
+        if (
+          init?.method === "POST" &&
+          url.includes("/sessions/") &&
+          url.endsWith("/navigate")
+        ) {
+          await gate;
+        }
+        return inner(url, init);
+      },
+    });
+    await waitFor(() =>
+      expect(
+        view.calls.some(
+          (call) =>
+            call.method === "POST" && call.path === "/api/browser/sessions",
+        ),
+      ).toBe(true),
+    );
+    await waitFor(() =>
+      expect(
+        view.container.querySelector("[data-browser-panel]"),
+      ).toHaveAttribute("data-browser-session-id", "session-1"),
+    );
+    expect(screen.queryByTestId("browser-start-page")).not.toBeInTheDocument();
+    releaseNavigate();
+    await waitFor(() =>
+      expect(
+        view.calls.some(
+          (call) =>
+            call.method === "POST" &&
+            call.path === "/api/browser/sessions/session-1/navigate",
+        ),
+      ).toBe(true),
+    );
+  });
+
+  it("defaults session tabs to the current thread, toggles to all project tabs and hides owner badges from tab names", async () => {
+    const user = userEvent.setup();
+    const host = createHostFixture({
+      sessions: [
+        sessionFixture({
+          session_id: "session-1",
+          thread_id: "thread-1",
+          title: "Thread One Tab",
+          url: "https://one.example.com",
+        }),
+        sessionFixture({
+          session_id: "session-2",
+          thread_id: "thread-2",
+          title: "Thread Two Tab",
+          url: "https://two.example.com",
+        }),
+        sessionFixture({
+          session_id: "session-agent",
+          thread_id: "thread-1",
+          title: "Agent Tab",
+          url: "https://agent.example.com",
+          updated_at: 5,
+        }),
+      ],
+      subagents: [
+        subagentRunFixture({
+          run_id: "run-agent",
+          session_id: "session-agent",
+          status: "running",
+        }),
+      ],
+    });
+    renderPanel(host);
+    const humanTab = await screen.findByRole("tab", {
+      name: "Thread One Tab",
+    });
+    const agentTab = screen.getByRole("tab", { name: "Agent Tab" });
+    expect(agentTab).toBeInTheDocument();
+    expect(
+      screen.queryByRole("tab", { name: "Thread Two Tab" }),
+    ).not.toBeInTheDocument();
+    expect(within(humanTab).getByText("You")).toHaveAttribute(
+      "aria-hidden",
+      "true",
+    );
+    expect(within(agentTab).getByText("Agent")).toHaveAttribute(
+      "aria-hidden",
+      "true",
+    );
+
+    const scopeToggle = screen.getByTestId("browser-tab-scope");
+    expect(scopeToggle).toHaveAttribute("aria-label", "Show all project tabs");
+    await user.click(scopeToggle);
+    expect(
+      await screen.findByRole("tab", { name: "Thread Two Tab" }),
+    ).toBeInTheDocument();
+    expect(scopeToggle).toHaveAttribute(
+      "aria-label",
+      "Show current thread tabs",
+    );
+    await user.click(scopeToggle);
+    await waitFor(() =>
+      expect(
+        screen.queryByRole("tab", { name: "Thread Two Tab" }),
+      ).not.toBeInTheDocument(),
+    );
+  });
+
+  it("switches tab scope to project when focusSessionId targets a session from another thread", async () => {
+    const host = createHostFixture({
+      sessions: [
+        sessionFixture({
+          session_id: "session-1",
+          thread_id: "thread-1",
+          title: "Thread One Tab",
+          url: "https://one.example.com",
+        }),
+        sessionFixture({
+          session_id: "session-2",
+          thread_id: "thread-2",
+          title: "Other Thread Tab",
+          url: "https://two.example.com",
+        }),
+      ],
+    });
+    const view = renderPanel(host, { focusSessionId: "session-2" });
+    await waitFor(() =>
+      expect(
+        view.container.querySelector("[data-browser-panel]"),
+      ).toHaveAttribute("data-browser-session-id", "session-2"),
+    );
+    expect(
+      screen.getByRole("tab", { name: "Other Thread Tab" }),
+    ).toHaveAttribute("aria-selected", "true");
+    expect(
+      screen.getByRole("tab", { name: "Thread One Tab" }),
+    ).toBeInTheDocument();
+    expect(screen.getByTestId("browser-tab-scope")).toHaveAttribute(
+      "aria-label",
+      "Show current thread tabs",
+    );
+  });
+
+  it("creates a new about:blank session for the current thread when the last visible tab closes", async () => {
+    const user = userEvent.setup();
+    const host = createHostFixture();
+    const view = renderPanel(host);
+    await waitFor(() =>
+      expect(screen.getByRole("textbox", { name: "Address bar" })).toHaveValue(
+        "https://example.com",
+      ),
+    );
+    await user.click(screen.getByRole("button", { name: "Close tab Example" }));
+    await waitFor(() =>
+      expect(
+        view.calls.some(
+          (call) =>
+            call.method === "POST" && call.path === "/api/browser/sessions",
+        ),
+      ).toBe(true),
+    );
+    const createCall = view.calls.find(
+      (call) => call.method === "POST" && call.path === "/api/browser/sessions",
+    );
+    expect(createCall?.body).toEqual({
+      space_id: "space-1",
+      thread_id: "thread-1",
+      url: "about:blank",
+    });
+    await waitFor(() =>
+      expect(screen.getByRole("textbox", { name: "Address bar" })).toHaveValue(
+        "about:blank",
+      ),
+    );
+    expect(await screen.findByTestId("browser-start-page")).toBeInTheDocument();
+  });
+
+  it("does not reuse a human session from another thread for a link open", async () => {
+    const targetUrl = "https://docs.example.org/guide";
+    const host = createHostFixture({
+      sessions: [
+        sessionFixture({
+          session_id: "session-other",
+          thread_id: "thread-2",
+          url: "https://other.example.com",
+          title: "Other Thread Tab",
+        }),
+      ],
+      leases: { "session-other": null },
+    });
+    const view = renderPanel(host, {
+      openUrlRequest: { id: 32, url: targetUrl },
+      onOpenUrlHandled: vi.fn(),
+    });
+    await waitFor(() =>
+      expect(
+        view.calls.some(
+          (call) =>
+            call.method === "POST" &&
+            call.path === "/api/browser/sessions/session-2/navigate" &&
+            JSON.stringify(call.body) === JSON.stringify({ url: targetUrl }),
+        ),
+      ).toBe(true),
+    );
+    const createCall = view.calls.find(
+      (call) => call.method === "POST" && call.path === "/api/browser/sessions",
+    );
+    expect(createCall?.body).toEqual({
+      space_id: "space-1",
+      thread_id: "thread-1",
+      url: null,
+    });
+    expect(
+      view.calls.some(
+        (call) =>
+          call.method === "POST" &&
+          call.path.startsWith("/api/browser/sessions/session-other/"),
+      ),
+    ).toBe(false);
+  });
+
+  it("folds the state pill text and primary CTA label at narrow container widths while keeping the tab strip scrollable", async () => {
+    const host = createHostFixture();
+    const view = renderPanel(host);
+    await waitFor(() =>
+      expect(screen.getByRole("textbox", { name: "Address bar" })).toHaveValue(
+        "https://example.com",
+      ),
+    );
+    const panel = view.container.querySelector(
+      "[data-browser-panel]",
+    ) as HTMLElement;
+    expect(panel.className).toContain("@container");
+    const cta = screen.getByRole("button", { name: "Stop and take over" });
+    expect(cta.querySelector("span")).toHaveClass("hidden");
+    expect(screen.getByText("Idle")).toHaveClass("hidden");
+    expect(screen.getByRole("tablist", { name: "Browser tabs" })).toHaveClass(
+      "overflow-x-auto",
     );
   });
 });

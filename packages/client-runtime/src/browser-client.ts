@@ -11,6 +11,9 @@ import type {
   BrowserDownload,
   BrowserDownloadResponse,
   BrowserDownloadsResponse,
+  BrowserFindRequest,
+  BrowserFindResponse,
+  BrowserHistoryResponse,
   BrowserInputEvent,
   BrowserLeaseResponse,
   BrowserNavigateResponse,
@@ -40,6 +43,8 @@ import type {
   BrowserUploadSubmitRequest,
   BrowserUploadSubmitResponse,
   BrowserUploadsResponse,
+  BrowserZoomRequest,
+  BrowserZoomResponse,
   ClientToHost,
   ControlLease,
   CreateBrowserSpaceRequest,
@@ -899,6 +904,33 @@ export class BrowserClient {
     await this.send<void>(
       "POST",
       `/api/browser/sessions/${encodeURIComponent(sessionId)}/stop`,
+    );
+  }
+
+  findInPage(
+    sessionId: string,
+    request: BrowserFindRequest,
+  ): Promise<BrowserFindResponse> {
+    return this.send<BrowserFindResponse>(
+      "POST",
+      `/api/browser/sessions/${encodeURIComponent(sessionId)}/find`,
+      request,
+    );
+  }
+
+  setZoom(sessionId: string, percent: number): Promise<BrowserZoomResponse> {
+    const request: BrowserZoomRequest = { percent: Math.round(percent) };
+    return this.send<BrowserZoomResponse>(
+      "POST",
+      `/api/browser/sessions/${encodeURIComponent(sessionId)}/zoom`,
+      request,
+    );
+  }
+
+  getHistory(sessionId: string): Promise<BrowserHistoryResponse> {
+    return this.send<BrowserHistoryResponse>(
+      "GET",
+      `/api/browser/sessions/${encodeURIComponent(sessionId)}/history`,
     );
   }
 

@@ -12,17 +12,19 @@ use braid_protocol::browser::{
     BrowserApprovalRespondRequest, BrowserApprovalResponse, BrowserApprovalStatus,
     BrowserApprovalsResponse, BrowserAuditResponse, BrowserCapabilities,
     BrowserCapabilitiesResponse, BrowserDisplayMode, BrowserDownload, BrowserDownloadProgress,
-    BrowserDownloadResponse, BrowserDownloadsResponse, BrowserHostFacts, BrowserInputEvent,
-    BrowserLeaseResponse, BrowserNavigateResponse, BrowserNetworkResponse,
-    BrowserPrepareRuntimeRequest, BrowserReleaseControlRequest, BrowserRuntimeInstallStatus,
-    BrowserRuntimeStatusResponse, BrowserScreenshotRequest, BrowserScreenshotResponse,
-    BrowserSession, BrowserSessionStatus, BrowserSnapshot, BrowserSnapshotResponse, BrowserSpace,
-    BrowserSpaceResponse, BrowserSpaceStatus, BrowserSpacesResponse, BrowserSubagentDetailResponse,
+    BrowserDownloadResponse, BrowserDownloadsResponse, BrowserFindRequest, BrowserFindResponse,
+    BrowserHistoryResponse, BrowserHostFacts, BrowserInputEvent, BrowserLeaseResponse,
+    BrowserNavigateResponse, BrowserNetworkResponse, BrowserPrepareRuntimeRequest,
+    BrowserReleaseControlRequest, BrowserRuntimeInstallStatus, BrowserRuntimeStatusResponse,
+    BrowserScreenshotRequest, BrowserScreenshotResponse, BrowserSession, BrowserSessionStatus,
+    BrowserSnapshot, BrowserSnapshotResponse, BrowserSpace, BrowserSpaceResponse,
+    BrowserSpaceStatus, BrowserSpacesResponse, BrowserSubagentDetailResponse,
     BrowserSubagentMessageRequest, BrowserSubagentRun, BrowserSubagentRunsResponse,
     BrowserTakeoverRequest, BrowserUploadStageRequest, BrowserUploadSubmitRequest,
     BrowserUploadSubmitResponse, BrowserUploadsResponse, BrowserWaitRequest, BrowserWaitResponse,
-    CreateBrowserSpaceRequest, NavigateBrowserRequest, OpenBrowserSessionRequest, PolicyDecision,
-    StartBrowserSubagentRequest, UpdateBrowserPolicyRequest,
+    BrowserZoomRequest, BrowserZoomResponse, CreateBrowserSpaceRequest, NavigateBrowserRequest,
+    OpenBrowserSessionRequest, PolicyDecision, StartBrowserSubagentRequest,
+    UpdateBrowserPolicyRequest,
 };
 use braid_protocol::domain::ServerEvent;
 use braid_protocol::rpc::EventEnvelope;
@@ -677,6 +679,52 @@ impl BrowserService {
     pub async fn stop_loading(&self, session_id: &str) -> BrowserResult<()> {
         self.sessions.get_session(session_id).await?;
         Ok(())
+    }
+
+    /// Search the current page as a human-only ephemeral UI control (no lease or audit gate).
+    pub async fn find_in_page(
+        &self,
+        session_id: &str,
+        request: &BrowserFindRequest,
+    ) -> BrowserResult<BrowserFindResponse> {
+        self.sessions.get_session(session_id).await?;
+        let (matches_count, active_match_ordinal) = self
+            .engine
+            .find_in_page(
+                session_id,
+                &request.text,
+                request.forward,
+                request.find_next,
+            )
+            .await?;
+        Ok(BrowserFindResponse {
+            matches_count,
+            active_match_ordinal,
+        })
+    }
+
+    /// Set the page zoom percentage of one session as a human-only ephemeral UI control.
+    pub async fn set_zoom(
+        &self,
+        session_id: &str,
+        request: &BrowserZoomRequest,
+    ) -> BrowserResult<BrowserZoomResponse> {
+        self.sessions.get_session(session_id).await?;
+        let percent = request.percent.clamp(25, 300);
+        self.engine.set_zoom(session_id, percent).await?;
+        Ok(BrowserZoomResponse { percent })
+    }
+
+    /// Navigation back/forward availability and zoom state for one session.
+    pub async fn history_state(&self, session_id: &str) -> BrowserResult<BrowserHistoryResponse> {
+        self.sessions.get_session(session_id).await?;
+        let (can_go_back, can_go_forward, zoom_percent) =
+            self.engine.navigation_state(session_id).await?;
+        Ok(BrowserHistoryResponse {
+            can_go_back,
+            can_go_forward,
+            zoom_percent,
+        })
     }
 
     /// Capture a structured snapshot.

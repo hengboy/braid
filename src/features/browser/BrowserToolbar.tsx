@@ -3,14 +3,21 @@ import {
   ArrowLeft,
   ArrowRight,
   Bot,
+  ChevronDown,
+  ChevronUp,
   Download,
+  Ellipsis,
+  ExternalLink,
   Globe,
   Hand,
+  Layers,
+  LoaderCircle,
   Lock,
   MonitorUp,
   Plus,
   RefreshCw,
   ScrollText,
+  Search,
   ShieldAlert,
   ShieldCheck,
   Square,
@@ -18,6 +25,7 @@ import {
 } from "lucide-react";
 import {
   type FormEvent,
+  type KeyboardEvent as ReactKeyboardEvent,
   type RefObject,
   useEffect,
   useRef,
@@ -25,10 +33,23 @@ import {
 } from "react";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
+import { useEscapeDismiss } from "@/components/ui/escape-layer";
+import { useT } from "@/lib/i18n";
 import { cn } from "@/lib/utils";
 
 /** Who currently drives the hosted page. */
 export type BrowserControlMode = "agent" | "human" | "waiting_human" | "idle";
+
+/** Whether session tabs show only the current thread or the whole project Space. */
+export type BrowserTabScope = "thread" | "project";
+
+/** One in-page find result reported by the host. */
+export type BrowserFindResult = {
+  matchesCount: number;
+  activeMatchOrdinal: number;
+};
+
+export const ZOOM_PRESETS = [80, 90, 100, 110, 125, 150, 200] as const;
 
 export type BrowserToolbarProps = {
   sessionUrl: string;
@@ -47,6 +68,9 @@ export type BrowserToolbarProps = {
   onActivateSession: (sessionId: string) => void;
   onCloseSession: (sessionId: string) => void;
   onNewSession: () => void;
+  tabScope: BrowserTabScope;
+  onToggleTabScope: () => void;
+  agentSessionIds?: ReadonlySet<string>;
   controlMode: BrowserControlMode;
   controlBusy?: boolean;
   onTakeControl: () => void;
@@ -60,32 +84,48 @@ export type BrowserToolbarProps = {
   onToggleAudit: () => void;
   delegateOpen?: boolean;
   onToggleDelegate?: () => void;
+  onOpenExternal: () => void;
+  zoomPercent: number;
+  zoomDisabled?: boolean;
+  onZoomChange: (percent: number) => void;
+  findOpen: boolean;
+  findQuery: string;
+  findResult: BrowserFindResult | null;
+  findFocusSignal: number;
+  onFindOpen: () => void;
+  onFindClose: () => void;
+  onFindQueryChange: (query: string) => void;
+  onFindNext: () => void;
+  onFindPrevious: () => void;
 };
 
 const iconButtonClass =
   "inline-flex size-7 shrink-0 items-center justify-center rounded-md text-muted-foreground transition-colors hover:bg-surface-muted hover:text-foreground focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-focus disabled:pointer-events-none disabled:opacity-40";
+
+const menuItemClass =
+  "flex w-full items-center gap-2 rounded-sm px-2 py-1.5 text-left text-xs text-muted-foreground transition-colors hover:bg-surface-muted hover:text-foreground focus-visible:outline-2 focus-visible:outline-offset-1 focus-visible:outline-focus disabled:pointer-events-none disabled:opacity-40";
 
 const CONTROL_META: Record<
   BrowserControlMode,
   { label: string; pill: string; dot: string }
 > = {
   agent: {
-    label: "Agent 控制中",
+    label: "Agent in control",
     pill: "border-accent/40 bg-accent/10 text-accent",
     dot: "bg-accent",
   },
   human: {
-    label: "人工接管中",
+    label: "Human in control",
     pill: "border-success/40 bg-success-surface text-success",
     dot: "bg-success",
   },
   waiting_human: {
-    label: "等待人工介入",
+    label: "Waiting for human",
     pill: "border-warning/50 bg-warning-surface text-warning",
     dot: "bg-warning",
   },
   idle: {
-    label: "空闲",
+    label: "Idle",
     pill: "border-border bg-surface-muted text-muted-foreground",
     dot: "bg-muted-foreground",
   },
@@ -148,7 +188,8 @@ export function normalizeBrowserAddress(raw: string): string | null {
   return `https://www.google.com/search?q=${encodeURIComponent(trimmed)}`;
 }
 
-function sessionLabel(session: BrowserSession): string {
+/** Human-readable tab label derived from the page title or URL host. */
+export function browserSessionLabel(session: BrowserSession): string {
   const title = session.title?.trim();
   if (title && title.toLowerCase() !== "about:blank") {
     return title;
@@ -161,10 +202,16 @@ function sessionLabel(session: BrowserSession): string {
   }
 }
 
+function isHttpUrl(url: string): boolean {
+  return /^https?:\/\//i.test(url.trim());
+}
+
 /**
- * Browser chrome above the screencast canvas: navigation controls, a modern
- * origin-highlighting address bar, isolated Space indicator, same-Space tab
- * strip, control-ownership pill and the takeover / native-window actions.
+ * Browser chrome above the screencast canvas: single primary navigation row
+ * with an origin-highlighting address bar, control ownership, a primary control
+ * CTA and a `...` overflow menu; a second row holds the Space chip, tab scope
+ * toggle and horizontally scrollable session tabs; the find bar appears below
+ * only while open.
  */
 export function BrowserToolbar({
   sessionUrl,
@@ -183,6 +230,9 @@ export function BrowserToolbar({
   onActivateSession,
   onCloseSession,
   onNewSession,
+  tabScope,
+  onToggleTabScope,
+  agentSessionIds,
   controlMode,
   controlBusy = false,
   onTakeControl,
@@ -196,11 +246,29 @@ export function BrowserToolbar({
   onToggleAudit,
   delegateOpen = false,
   onToggleDelegate,
+  onOpenExternal,
+  zoomPercent,
+  zoomDisabled = false,
+  onZoomChange,
+  findOpen,
+  findQuery,
+  findResult,
+  findFocusSignal,
+  onFindOpen,
+  onFindClose,
+  onFindQueryChange,
+  onFindNext,
+  onFindPrevious,
 }: BrowserToolbarProps) {
+  const t = useT();
   const [address, setAddress] = useState(sessionUrl ?? "");
   const [editing, setEditing] = useState(false);
+  const [overflowOpen, setOverflowOpen] = useState(false);
   const localInputRef = useRef<HTMLInputElement | null>(null);
+  const findInputRef = useRef<HTMLInputElement | null>(null);
   const selectTimerRef = useRef<number | null>(null);
+
+  useEscapeDismiss(overflowOpen, () => setOverflowOpen(false));
 
   useEffect(() => {
     if (!editing) {
@@ -216,6 +284,17 @@ export function BrowserToolbar({
       }
     };
   }, []);
+
+  useEffect(() => {
+    if (!findOpen) {
+      return;
+    }
+    const node = findInputRef.current;
+    if (node) {
+      node.focus();
+      node.select();
+    }
+  }, [findOpen, findFocusSignal]);
 
   const setInputRef = (node: HTMLInputElement | null) => {
     localInputRef.current = node;
@@ -233,6 +312,17 @@ export function BrowserToolbar({
     localInputRef.current?.blur();
   };
 
+  const handleFindKeyDown = (event: ReactKeyboardEvent<HTMLInputElement>) => {
+    if (event.key === "Enter") {
+      event.preventDefault();
+      if (event.shiftKey) {
+        onFindPrevious();
+      } else {
+        onFindNext();
+      }
+    }
+  };
+
   const parts = splitBrowserUrl(sessionUrl ?? "");
   const control = CONTROL_META[controlMode];
   const pendingDownloads = downloads.filter(
@@ -241,14 +331,29 @@ export function BrowserToolbar({
       download.status === "pending" ||
       download.status === "pending_approval",
   ).length;
+  const showZoomChip = zoomPercent !== 100;
+  const findSummary =
+    findQuery.length === 0
+      ? ""
+      : findResult === null
+        ? ""
+        : findResult.matchesCount === 0
+          ? t("No matches")
+          : t("{active} of {total}", {
+              active: findResult.activeMatchOrdinal,
+              total: findResult.matchesCount,
+            });
 
   return (
-    <div className="flex shrink-0 flex-col gap-1.5 border-b border-border bg-surface/90 px-2 py-1.5 backdrop-blur">
-      <div className="flex flex-wrap items-center gap-1">
+    <div
+      data-browser-toolbar=""
+      className="relative z-50 flex shrink-0 flex-col gap-1.5 border-b border-border bg-surface/90 px-2 py-1.5 backdrop-blur"
+    >
+      <div className="flex min-w-0 items-center gap-1">
         <button
           type="button"
-          aria-label="Back"
-          title="Back"
+          aria-label={t("Back")}
+          title={t("Back")}
           disabled={!canGoBack}
           onClick={onBack}
           className={iconButtonClass}
@@ -257,8 +362,8 @@ export function BrowserToolbar({
         </button>
         <button
           type="button"
-          aria-label="Forward"
-          title="Forward"
+          aria-label={t("Forward")}
+          title={t("Forward")}
           disabled={!canGoForward}
           onClick={onForward}
           className={iconButtonClass}
@@ -267,8 +372,8 @@ export function BrowserToolbar({
         </button>
         <button
           type="button"
-          aria-label="Reload"
-          title="Reload"
+          aria-label={t("Reload")}
+          title={t("Reload")}
           onClick={onReload}
           className={iconButtonClass}
         >
@@ -279,8 +384,8 @@ export function BrowserToolbar({
         </button>
         <button
           type="button"
-          aria-label="Stop loading"
-          title="Stop"
+          aria-label={t("Stop loading")}
+          title={t("Stop")}
           disabled={!loading}
           onClick={onStop}
           className={iconButtonClass}
@@ -290,7 +395,7 @@ export function BrowserToolbar({
 
         <form
           onSubmit={submitAddress}
-          className="flex min-w-[160px] flex-1 items-center gap-1.5 rounded-full border border-border bg-surface-raised/80 py-1 pr-2 pl-2 shadow-xs transition-colors focus-within:border-accent/70 focus-within:ring-2 focus-within:ring-accent/15"
+          className="flex min-w-0 flex-1 items-center gap-1.5 rounded-full border border-border bg-surface-raised/80 py-1 pr-2 pl-2 shadow-xs transition-colors focus-within:border-accent/70 focus-within:ring-2 focus-within:ring-accent/15"
         >
           {parts.scheme === "https" ? (
             <Lock
@@ -325,7 +430,7 @@ export function BrowserToolbar({
             <input
               ref={setInputRef}
               aria-label="Address bar"
-              placeholder="Search or enter URL"
+              placeholder={t("Search or enter URL")}
               value={address}
               spellCheck={false}
               autoComplete="off"
@@ -359,11 +464,25 @@ export function BrowserToolbar({
           </div>
         </form>
 
+        {showZoomChip ? (
+          <button
+            type="button"
+            data-testid="browser-zoom-chip"
+            aria-label={t("Zoom {percent}%", { percent: zoomPercent })}
+            title={t("Zoom {percent}%", { percent: zoomPercent })}
+            onClick={() => setOverflowOpen(true)}
+            className="inline-flex h-6 shrink-0 items-center rounded-full border border-border bg-surface-raised/80 px-1.5 font-mono text-[10px] text-muted-foreground transition-colors hover:bg-surface-muted hover:text-foreground focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-focus"
+          >
+            {zoomPercent}%
+          </button>
+        ) : null}
+
         <span
           className={cn(
             "inline-flex shrink-0 items-center gap-1.5 rounded-full border px-2 py-1 text-[11px] font-medium",
             control.pill,
           )}
+          title={t(control.label)}
           aria-live="polite"
         >
           <span className="relative flex size-1.5">
@@ -384,108 +503,278 @@ export function BrowserToolbar({
               )}
             />
           </span>
-          {control.label}
+          <span className="hidden @min-[480px]:inline">{t(control.label)}</span>
         </span>
 
         {controlMode === "human" ? (
           <Button
             size="sm"
-            aria-label="归还控制 (Return Control)"
-            title="归还将控制权交还 Agent (Return Control)"
+            aria-label={t("Return control")}
+            title={t("Return control")}
             disabled={controlBusy}
             className="shrink-0 border-none bg-success text-accent-foreground hover:bg-success/90 active:bg-success/80"
             onClick={onReturnControl}
           >
             <Hand aria-hidden="true" className="size-3.5" />
-            归还控制
+            <span className="hidden @min-[460px]:inline">
+              {t("Return control")}
+            </span>
           </Button>
         ) : (
           <Button
             size="sm"
             variant="danger"
-            aria-label="接管 (Take Control)"
-            title="接管浏览器控制权 (Take Control)"
+            aria-label={t("Stop and take over")}
+            title={t("Stop and take over")}
             disabled={controlBusy}
             className="shrink-0 shadow-[0_0_0_1px_rgba(255,255,255,0.08),0_4px_14px_-4px_rgba(220,70,50,0.7)]"
             onClick={onTakeControl}
           >
             <Hand aria-hidden="true" className="size-3.5" />
-            接管
+            <span className="hidden @min-[460px]:inline">
+              {t("Stop and take over")}
+            </span>
           </Button>
         )}
 
-        <Button
-          size="sm"
-          variant="secondary"
-          aria-label="原生窗口 (Native Window)"
-          title={
-            nativeWindowSupported
-              ? "在原生 Chrome 窗口打开并完成登录 / 2FA / 中文输入"
-              : "当前宿主不支持原生浏览器窗口"
-          }
-          disabled={!nativeWindowSupported}
-          className="shrink-0"
-          onClick={onOpenNativeWindow}
-        >
-          <MonitorUp aria-hidden="true" className="size-3.5" />
-          原生窗口
-        </Button>
-
-        {onToggleDelegate ? (
-          <Button
-            size="sm"
-            variant="secondary"
-            data-testid="browser-delegate-btn"
-            aria-label="隔离委派"
-            aria-expanded={delegateOpen}
-            title="隔离委派浏览器子代理 (Delegate)"
-            className={cn(
-              "shrink-0",
-              delegateOpen && "border-accent/60 bg-accent/10 text-accent",
-            )}
-            onClick={onToggleDelegate}
-          >
-            <Bot aria-hidden="true" className="size-3.5" />
-            隔离委派
-          </Button>
-        ) : null}
-
-        <button
-          type="button"
-          aria-label="Downloads"
-          title="Downloads"
-          aria-expanded={downloadsOpen}
-          onClick={onToggleDownloads}
-          className={cn(
-            iconButtonClass,
-            "relative",
-            downloadsOpen && "bg-surface-muted text-foreground",
-          )}
-        >
-          <Download aria-hidden="true" className="size-4" />
-          {pendingDownloads > 0 ? (
-            <span
+        <div className="relative shrink-0">
+          {overflowOpen ? (
+            <div
               aria-hidden="true"
-              className="absolute -top-0.5 -right-0.5 flex h-4 min-w-4 items-center justify-center rounded-full bg-accent px-1 text-[9px] leading-none font-semibold text-accent-foreground"
-            >
-              {pendingDownloads}
-            </span>
+              className="fixed inset-0 z-40"
+              onClick={() => setOverflowOpen(false)}
+            />
           ) : null}
-        </button>
-        <button
-          type="button"
-          aria-label="Audit & network"
-          title="Audit & network log"
-          aria-expanded={auditOpen}
-          onClick={onToggleAudit}
-          className={cn(
-            iconButtonClass,
-            auditOpen && "bg-surface-muted text-foreground",
-          )}
-        >
-          <ScrollText aria-hidden="true" className="size-4" />
-        </button>
+          <button
+            type="button"
+            aria-label={t("More browser actions")}
+            title={t("More browser actions")}
+            aria-haspopup="menu"
+            aria-expanded={overflowOpen}
+            onClick={() => setOverflowOpen((open) => !open)}
+            className={cn(
+              iconButtonClass,
+              "relative z-50",
+              overflowOpen && "bg-surface-muted text-foreground",
+            )}
+          >
+            <Ellipsis aria-hidden="true" className="size-4" />
+          </button>
+          {overflowOpen ? (
+            <div
+              role="menu"
+              aria-label={t("More browser actions")}
+              className="absolute top-full right-0 z-50 mt-1 flex w-64 flex-col gap-0.5 rounded-card border border-border-strong bg-surface-raised p-1 text-xs text-foreground shadow-2xl"
+            >
+              <button
+                type="button"
+                role="menuitem"
+                className={menuItemClass}
+                onClick={() => {
+                  setOverflowOpen(false);
+                  onFindOpen();
+                }}
+              >
+                <Search aria-hidden="true" className="size-3.5 shrink-0" />
+                <span className="truncate">{t("Find in page")}</span>
+              </button>
+
+              <fieldset
+                aria-label={t("Zoom")}
+                className="m-0 flex min-w-0 flex-col gap-1 rounded-sm border-0 p-2 py-1"
+              >
+                <legend className="p-0 text-[11px] font-medium text-muted-foreground">
+                  {t("Zoom")}
+                </legend>
+                <div className="flex flex-wrap gap-1">
+                  {ZOOM_PRESETS.map((preset) => (
+                    <button
+                      key={preset}
+                      type="button"
+                      aria-pressed={zoomPercent === preset}
+                      disabled={zoomDisabled}
+                      onClick={() => onZoomChange(preset)}
+                      className={cn(
+                        "rounded-sm border px-1.5 py-0.5 font-mono text-[11px] transition-colors focus-visible:outline-2 focus-visible:outline-offset-1 focus-visible:outline-focus disabled:pointer-events-none disabled:opacity-40",
+                        zoomPercent === preset
+                          ? "border-accent/60 bg-accent/15 text-accent"
+                          : "border-border text-muted-foreground hover:bg-surface-muted hover:text-foreground",
+                      )}
+                    >
+                      {preset}%
+                    </button>
+                  ))}
+                </div>
+              </fieldset>
+
+              <div className="my-0.5 h-px bg-border" />
+
+              <button
+                type="button"
+                role="menuitem"
+                aria-label={t("Native window")}
+                disabled={!nativeWindowSupported}
+                title={
+                  nativeWindowSupported
+                    ? t("Native window")
+                    : "当前宿主不支持原生浏览器窗口"
+                }
+                className={menuItemClass}
+                onClick={() => {
+                  setOverflowOpen(false);
+                  onOpenNativeWindow();
+                }}
+              >
+                <MonitorUp aria-hidden="true" className="size-3.5 shrink-0" />
+                <span className="truncate">{t("Native window")}</span>
+              </button>
+
+              {onToggleDelegate ? (
+                <button
+                  type="button"
+                  role="menuitem"
+                  data-testid="browser-delegate-btn"
+                  aria-label={t("Delegate to isolated Browser Subagent")}
+                  aria-expanded={delegateOpen}
+                  title={t("Delegate to isolated Browser Subagent")}
+                  className={cn(
+                    menuItemClass,
+                    delegateOpen && "bg-accent/10 text-accent",
+                  )}
+                  onClick={() => {
+                    setOverflowOpen(false);
+                    onToggleDelegate();
+                  }}
+                >
+                  <Bot aria-hidden="true" className="size-3.5 shrink-0" />
+                  <span className="truncate">
+                    {t("Delegate to isolated Browser Subagent")}
+                  </span>
+                </button>
+              ) : null}
+
+              <button
+                type="button"
+                role="menuitem"
+                aria-label={t("Downloads")}
+                title={t("Downloads")}
+                aria-expanded={downloadsOpen}
+                className={cn(
+                  menuItemClass,
+                  downloadsOpen && "text-foreground",
+                )}
+                onClick={() => {
+                  setOverflowOpen(false);
+                  onToggleDownloads();
+                }}
+              >
+                <Download aria-hidden="true" className="size-3.5 shrink-0" />
+                <span className="truncate">{t("Downloads")}</span>
+                {pendingDownloads > 0 ? (
+                  <span
+                    aria-hidden="true"
+                    className="ml-auto flex h-4 min-w-4 items-center justify-center rounded-full bg-accent px-1 text-[9px] leading-none font-semibold text-accent-foreground"
+                  >
+                    {pendingDownloads}
+                  </span>
+                ) : null}
+              </button>
+
+              <button
+                type="button"
+                role="menuitem"
+                aria-label={t("Audit & network")}
+                title={t("Audit & network log")}
+                aria-expanded={auditOpen}
+                className={cn(menuItemClass, auditOpen && "text-foreground")}
+                onClick={() => {
+                  setOverflowOpen(false);
+                  onToggleAudit();
+                }}
+              >
+                <ScrollText aria-hidden="true" className="size-3.5 shrink-0" />
+                <span className="truncate">{t("Audit & network")}</span>
+              </button>
+
+              <button
+                type="button"
+                role="menuitem"
+                aria-label={t("Open in system browser")}
+                title={t("Open in system browser")}
+                disabled={!isHttpUrl(sessionUrl ?? "")}
+                className={menuItemClass}
+                onClick={() => {
+                  setOverflowOpen(false);
+                  onOpenExternal();
+                }}
+              >
+                <ExternalLink
+                  aria-hidden="true"
+                  className="size-3.5 shrink-0"
+                />
+                <span className="truncate">{t("Open in system browser")}</span>
+              </button>
+            </div>
+          ) : null}
+        </div>
       </div>
+
+      {findOpen ? (
+        <div
+          data-testid="browser-find-bar"
+          className="flex min-w-0 items-center gap-1 rounded-md border border-border bg-surface-raised/85 px-2 py-1 shadow-xs"
+        >
+          <Search
+            aria-hidden="true"
+            className="size-3.5 shrink-0 text-muted-foreground"
+          />
+          <input
+            ref={findInputRef}
+            aria-label={t("Find in page")}
+            placeholder={t("Find in page")}
+            value={findQuery}
+            spellCheck={false}
+            autoComplete="off"
+            className="h-5 min-w-0 flex-1 bg-transparent text-xs text-foreground outline-none placeholder:text-muted-foreground"
+            onChange={(event) => onFindQueryChange(event.target.value)}
+            onKeyDown={handleFindKeyDown}
+          />
+          <span
+            role="status"
+            aria-live="polite"
+            className="shrink-0 font-mono text-[11px] text-muted-foreground"
+          >
+            {findSummary}
+          </span>
+          <button
+            type="button"
+            aria-label={t("Previous match")}
+            title={t("Previous match")}
+            onClick={onFindPrevious}
+            className={iconButtonClass}
+          >
+            <ChevronUp aria-hidden="true" className="size-4" />
+          </button>
+          <button
+            type="button"
+            aria-label={t("Next match")}
+            title={t("Next match")}
+            onClick={onFindNext}
+            className={iconButtonClass}
+          >
+            <ChevronDown aria-hidden="true" className="size-4" />
+          </button>
+          <button
+            type="button"
+            aria-label={t("Close find bar")}
+            title={t("Close find bar")}
+            onClick={onFindClose}
+            className={iconButtonClass}
+          >
+            <X aria-hidden="true" className="size-4" />
+          </button>
+        </div>
+      ) : null}
 
       <div className="flex min-w-0 items-center gap-1.5">
         <div
@@ -507,6 +796,29 @@ export function BrowserToolbar({
           </Badge>
         </div>
 
+        <button
+          type="button"
+          data-testid="browser-tab-scope"
+          aria-label={
+            tabScope === "thread"
+              ? t("Show all project tabs")
+              : t("Show current thread tabs")
+          }
+          title={
+            tabScope === "thread"
+              ? t("Show all project tabs")
+              : t("Show current thread tabs")
+          }
+          aria-pressed={tabScope === "project"}
+          onClick={onToggleTabScope}
+          className={cn(
+            iconButtonClass,
+            tabScope === "project" && "bg-surface-muted text-foreground",
+          )}
+        >
+          <Layers aria-hidden="true" className="size-4" />
+        </button>
+
         <div
           role="tablist"
           aria-label="Browser tabs"
@@ -514,7 +826,9 @@ export function BrowserToolbar({
         >
           {sessions.map((session) => {
             const active = session.session_id === activeSessionId;
-            const label = sessionLabel(session);
+            const label = browserSessionLabel(session);
+            const ownerIsAgent =
+              agentSessionIds?.has(session.session_id) ?? false;
             return (
               <div
                 key={session.session_id}
@@ -537,16 +851,36 @@ export function BrowserToolbar({
                   )}
                   onClick={() => onActivateSession(session.session_id)}
                 >
-                  <Globe
+                  {active && loading ? (
+                    <LoaderCircle
+                      aria-hidden="true"
+                      className="size-3 shrink-0 animate-spin text-accent"
+                    />
+                  ) : (
+                    <Globe
+                      aria-hidden="true"
+                      className="size-3 shrink-0 opacity-70"
+                    />
+                  )}
+                  <span className="max-w-28 truncate">
+                    {label === "New Tab" ? t("New Tab") : label}
+                  </span>
+                  <span
                     aria-hidden="true"
-                    className="size-3 shrink-0 opacity-70"
-                  />
-                  <span className="max-w-28 truncate">{label}</span>
+                    className={cn(
+                      "shrink-0 rounded-sm px-1 text-[9px] leading-4 font-medium",
+                      ownerIsAgent
+                        ? "bg-accent/15 text-accent"
+                        : "bg-surface-muted text-muted-foreground",
+                    )}
+                  >
+                    {ownerIsAgent ? t("Agent") : t("You")}
+                  </span>
                 </button>
                 <button
                   type="button"
-                  aria-label={`Close tab ${label}`}
-                  title={`Close tab ${label}`}
+                  aria-label={`Close tab ${label === "New Tab" ? t("New Tab") : label}`}
+                  title={`Close tab ${label === "New Tab" ? t("New Tab") : label}`}
                   className={cn(
                     "mr-0.5 flex size-4 shrink-0 items-center justify-center rounded-sm text-muted-foreground transition-colors",
                     "hover:bg-surface-muted hover:text-foreground focus-visible:outline-2 focus-visible:outline-offset-1 focus-visible:outline-accent",
@@ -566,8 +900,8 @@ export function BrowserToolbar({
           })}
           <button
             type="button"
-            aria-label="New tab"
-            title="New tab"
+            aria-label={t("New tab")}
+            title={t("New tab")}
             onClick={onNewSession}
             className="inline-flex size-6 shrink-0 items-center justify-center rounded-md text-muted-foreground transition-colors hover:bg-surface-muted hover:text-foreground focus-visible:outline-2 focus-visible:outline-offset-1 focus-visible:outline-focus"
           >

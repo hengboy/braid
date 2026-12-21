@@ -19,11 +19,11 @@ use braid_browser::{
 use braid_core::storage::{Storage, StorageConfig};
 use braid_protocol::browser::{
     BrowserActRequest, BrowserActResponse, BrowserAction, BrowserActionResult, BrowserCapabilities,
-    BrowserDisplayMode, BrowserHostFacts, BrowserPolicy, BrowserScreenshotRequest,
-    BrowserScreenshotResponse, BrowserSession, BrowserSessionStatus, BrowserSnapshot,
-    BrowserSnapshotFormat, BrowserSnapshotNode, BrowserUploadStageRequest,
-    BrowserUploadSubmitRequest, CreateBrowserSpaceRequest, NavigateBrowserRequest,
-    OpenBrowserSessionRequest, PolicyDecision,
+    BrowserDisplayMode, BrowserFindRequest, BrowserHistoryResponse, BrowserHostFacts,
+    BrowserPolicy, BrowserScreenshotRequest, BrowserScreenshotResponse, BrowserSession,
+    BrowserSessionStatus, BrowserSnapshot, BrowserSnapshotFormat, BrowserSnapshotNode,
+    BrowserUploadStageRequest, BrowserUploadSubmitRequest, BrowserZoomRequest,
+    CreateBrowserSpaceRequest, NavigateBrowserRequest, OpenBrowserSessionRequest, PolicyDecision,
 };
 use serde_json::json;
 use tempfile::TempDir;
@@ -35,6 +35,9 @@ struct FakeEngine {
     stopped_spaces: Mutex<Vec<String>>,
     screenshot_calls: AtomicUsize,
     snapshot_calls: AtomicUsize,
+    find_calls: Mutex<Vec<(String, bool, bool)>>,
+    zoom_values: Mutex<Vec<u32>>,
+    zoom_percent: AtomicUsize,
     counter: AtomicUsize,
 }
 
@@ -241,6 +244,41 @@ impl BrowserEngine for FakeEngine {
 
     async fn open_native_window(&self, _session_id: &str) -> braid_browser::BrowserResult<()> {
         Ok(())
+    }
+
+    async fn find_in_page(
+        &self,
+        _session_id: &str,
+        text: &str,
+        forward: bool,
+        find_next: bool,
+    ) -> braid_browser::BrowserResult<(u32, u32)> {
+        self.find_calls
+            .lock()
+            .unwrap_or_else(|poison| poison.into_inner())
+            .push((text.to_owned(), forward, find_next));
+        if text.trim().is_empty() {
+            Ok((0, 0))
+        } else {
+            Ok((3, 2))
+        }
+    }
+
+    async fn set_zoom(&self, _session_id: &str, percent: u32) -> braid_browser::BrowserResult<()> {
+        self.zoom_values
+            .lock()
+            .unwrap_or_else(|poison| poison.into_inner())
+            .push(percent);
+        self.zoom_percent.store(percent as usize, Ordering::Relaxed);
+        Ok(())
+    }
+
+    async fn navigation_state(
+        &self,
+        _session_id: &str,
+    ) -> braid_browser::BrowserResult<(bool, bool, u32)> {
+        let zoom = self.zoom_percent.load(Ordering::Relaxed);
+        Ok((true, true, if zoom == 0 { 100 } else { zoom as u32 }))
     }
 
     async fn health(&self, _space_id: &str) -> braid_browser::BrowserResult<bool> {
@@ -559,4 +597,107 @@ async fn service_agent_screenshot_and_snapshot_mask_sensitive_pages() {
 
     let png = braid_browser::engine::chromium::solid_color_png(4, 4, [40, 44, 52]);
     assert!(png.starts_with(b"\x89PNG\r\n\x1a\n"));
+}
+
+#[tokio::test]
+async fn service_find_zoom_and_history_validate_sessions_and_clamp_zoom() {
+    let (_dir, service, engine, _storage) = service_rig().await;
+    let session = open_session(&service).await;
+
+    let found = service
+        .find_in_page(
+            &session.session_id,
+            &BrowserFindRequest {
+                text: "needle".to_owned(),
+                forward: false,
+                find_next: true,
+            },
+        )
+        .await
+        .expect("find succeeds");
+    assert_eq!(found.matches_count, 3);
+    assert_eq!(found.active_match_ordinal, 2);
+    assert_eq!(
+        engine
+            .find_calls
+            .lock()
+            .unwrap_or_else(|poison| poison.into_inner())
+            .as_slice(),
+        &[("needle".to_owned(), false, true)]
+    );
+
+    let cleared = service
+        .find_in_page(&session.session_id, &BrowserFindRequest::default())
+        .await
+        .expect("empty find clears");
+    assert_eq!(cleared.matches_count, 0);
+    assert_eq!(cleared.active_match_ordinal, 0);
+    assert_eq!(
+        engine
+            .find_calls
+            .lock()
+            .unwrap_or_else(|poison| poison.into_inner())
+            .last()
+            .cloned(),
+        Some((String::new(), false, false))
+    );
+
+    let low = service
+        .set_zoom(&session.session_id, &BrowserZoomRequest { percent: 1 })
+        .await
+        .expect("zoom clamps low");
+    assert_eq!(low.percent, 25);
+    let high = service
+        .set_zoom(&session.session_id, &BrowserZoomRequest { percent: 900 })
+        .await
+        .expect("zoom clamps high");
+    assert_eq!(high.percent, 300);
+    let exact = service
+        .set_zoom(&session.session_id, &BrowserZoomRequest { percent: 150 })
+        .await
+        .expect("zoom accepted");
+    assert_eq!(exact.percent, 150);
+    assert_eq!(
+        engine
+            .zoom_values
+            .lock()
+            .unwrap_or_else(|poison| poison.into_inner())
+            .as_slice(),
+        &[25, 300, 150]
+    );
+
+    let history = service
+        .history_state(&session.session_id)
+        .await
+        .expect("history state");
+    assert_eq!(
+        history,
+        BrowserHistoryResponse {
+            can_go_back: true,
+            can_go_forward: true,
+            zoom_percent: 150,
+        }
+    );
+
+    let missing_find = service
+        .find_in_page(
+            "missing-session",
+            &BrowserFindRequest {
+                text: "needle".to_owned(),
+                ..Default::default()
+            },
+        )
+        .await
+        .expect_err("missing session find must fail");
+    assert!(matches!(missing_find, BrowserError::NotFound(_)));
+    let missing_zoom = service
+        .set_zoom("missing-session", &BrowserZoomRequest { percent: 150 })
+        .await
+        .expect_err("missing session zoom must fail");
+    assert!(matches!(missing_zoom, BrowserError::NotFound(_)));
+    let missing_history = service
+        .history_state("missing-session")
+        .await
+        .expect_err("missing session history must fail");
+    assert!(matches!(missing_history, BrowserError::NotFound(_)));
 }
