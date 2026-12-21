@@ -77,6 +77,12 @@ export const LARGE_DIFF_LINE_THRESHOLD = 2000;
 export const LARGE_DIFF_LINE_CHUNK = 400;
 /** Matches the `text-xs` line height of every diff row and hunk header. */
 const DIFF_ROW_HEIGHT_PX = 16;
+/** Delay that folds a burst of workspace file changes into one diff read. */
+const FILE_CHANGE_REFRESH_DELAY_MS = 500;
+/** Retries granted to a diff read refused by the host's rate limiter. */
+const RATE_LIMIT_RETRIES = 3;
+/** Delay between rate-limited diff attempts, giving the token bucket time to refill. */
+const RATE_LIMIT_RETRY_DELAY_MS = 500;
 
 /** Keeps only the first `limit` rendered lines across all hunks. */
 export function limitDiffHunks(
@@ -905,6 +911,18 @@ function commandFailure(
   };
 }
 
+/** Whether a rejected diff query was refused by the host's rate limiter. */
+function isRateLimitedFailure(error: unknown): boolean {
+  const record = asRecord(error);
+  return (
+    record?.code === "rate_limited" ||
+    record?.status === 429 ||
+    /too many requests/i.test(
+      typeof record?.message === "string" ? record.message : "",
+    )
+  );
+}
+
 export type DiffViewerProps = {
   client: ReviewClient;
   projectId: string;
@@ -1118,6 +1136,9 @@ export function DiffViewer({
         ? collectAllDiffPages(getDiff, projectId, diffParams, { signal })
         : Promise.reject(new Error(t("This host does not expose diffs."))),
     enabled: queriesEnabled,
+    retry: (failureCount, error) =>
+      failureCount < RATE_LIMIT_RETRIES && isRateLimitedFailure(error),
+    retryDelay: RATE_LIMIT_RETRY_DELAY_MS,
   });
 
   const diffFailure = commandFailure(diffQuery.error, t);
@@ -1156,11 +1177,14 @@ export function DiffViewer({
     if (!queriesEnabled) {
       return;
     }
-    setRefreshNote({
-      scope: scopeKey,
-      note: "Workspace files changed. The diff was refreshed.",
-    });
-    void diffQuery.refetch();
+    const timer = window.setTimeout(() => {
+      setRefreshNote({
+        scope: scopeKey,
+        note: "Workspace files changed. The diff was refreshed.",
+      });
+      void diffQuery.refetch();
+    }, FILE_CHANGE_REFRESH_DELAY_MS);
+    return () => window.clearTimeout(timer);
   }, [fileChangeVersion, queriesEnabled, scopeKey, diffQuery.refetch]);
 
   const bundle = queriesEnabled ? (diffQuery.data ?? null) : null;

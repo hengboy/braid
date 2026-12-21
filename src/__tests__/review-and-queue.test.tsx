@@ -2,6 +2,7 @@ import {
   type BraidStoreApi,
   createBraidStore,
   HttpClient,
+  HttpError,
 } from "@braid/client-runtime";
 import type {
   ActionApproval,
@@ -2615,6 +2616,71 @@ describe("review workbench, queue and attachments", () => {
       expect(client.http.getDiff.mock.calls.length).toBeGreaterThan(before),
     );
     expect(screen.getByText(/the diff was refreshed/i)).toBeInTheDocument();
+  });
+
+  it("coalesces a burst of workspace file changes into one diff refresh", async () => {
+    const client = createFakeClient();
+    client.http.getDiff.mockResolvedValue({
+      files: [{ path: "src/a.ts", additions: 1, deletions: 1 }],
+      patches: [{ path: "src/a.ts", patch: "@@ -1 +1 @@\n-old-a\n+new-a" }],
+      next_cursor: null,
+      has_more: false,
+      total_files: 1,
+    });
+    renderHarness(client, { tab: "diff" });
+
+    expect(await screen.findByText("new-a")).toBeInTheDocument();
+    const before = client.http.getDiff.mock.calls.length;
+    for (let index = 0; index < 40; index += 1) {
+      act(() => {
+        client.emit({
+          seq: 2,
+          stream_id: HOST,
+          event: { type: "workspace_files_changed", workspace_id: "ws-1" },
+        });
+      });
+    }
+    expect(client.http.getDiff).toHaveBeenCalledTimes(before);
+    await waitFor(
+      () => expect(client.http.getDiff).toHaveBeenCalledTimes(before + 1),
+      { timeout: 2_000 },
+    );
+    expect(screen.queryByRole("alert")).not.toBeInTheDocument();
+  });
+
+  it("retries a rate-limited diff read instead of reporting an error", async () => {
+    const client = createFakeClient();
+    const page: PaginatedDiffResponse = {
+      files: [{ path: "src/a.ts", additions: 1, deletions: 1 }],
+      patches: [{ path: "src/a.ts", patch: "@@ -1 +1 @@\n-old-a\n+new-a" }],
+      next_cursor: null,
+      has_more: false,
+      total_files: 1,
+    };
+    client.http.getDiff
+      .mockResolvedValueOnce(page)
+      .mockRejectedValueOnce(
+        new HttpError(429, {
+          code: "rate_limited",
+          message: "too many requests to diff; retry shortly",
+          detail: null,
+        }),
+      )
+      .mockResolvedValue(page);
+    renderHarness(client, { tab: "diff" });
+
+    expect(await screen.findByText("new-a")).toBeInTheDocument();
+    act(() => {
+      client.emit({
+        seq: 2,
+        stream_id: HOST,
+        event: { type: "workspace_files_changed", workspace_id: "ws-1" },
+      });
+    });
+    await waitFor(() => expect(client.http.getDiff).toHaveBeenCalledTimes(3), {
+      timeout: 3_000,
+    });
+    expect(screen.queryByRole("alert")).not.toBeInTheDocument();
   });
 
   it("an older paged host is followed and merged in order", async () => {
