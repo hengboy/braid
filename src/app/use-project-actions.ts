@@ -1,6 +1,7 @@
 import {
   asRecord,
   NO_PROJECT_ID,
+  projectKeys,
   threadKeys,
   workspaceKeys,
 } from "@braid/client-runtime";
@@ -247,7 +248,18 @@ export function useProjectActions(input: {
     }
     setExplicitProjectId(created.project_id);
     setNewThreadProjectId(created.project_id);
+    const projectsKey = projectKeys.list(client.hostId);
+    // An initial project-list read may still hold an answer from before this
+    // registration; keep its cache in sync so a later host switch cannot paint
+    // the new project away before the refetch lands.
+    queryClient.setQueryData<Project[]>(projectsKey.queryKey, (rows) =>
+      rows === undefined ||
+      rows.some((project) => project.project_id === created.project_id)
+        ? rows
+        : [...rows, created],
+    );
     await Promise.all([
+      queryClient.invalidateQueries({ queryKey: projectsKey.queryKey }),
       queryClient.invalidateQueries({
         queryKey: [...threadKeys.all(client.hostId), "composite"],
       }),
