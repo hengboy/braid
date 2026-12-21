@@ -90,6 +90,10 @@ export type HostSettingsDialogProps = {
   ) => Promise<unknown> | unknown;
   /** Re-runs the provider update check for the active host on demand. */
   onCheckProviders?: () => Promise<unknown> | unknown;
+  /** Opens the first-run agent setup guide, optionally focused on one provider. */
+  onOpenFirstRunGuide?: (providerId?: string) => void;
+  /** Whether this host can manage agent setup (local embedded only). */
+  agentSetupEnabled?: boolean;
   /** Device-local automatic update check schedule. */
   updateChecks?: UpdateChecksPreferences;
   /** Persists a new automatic update check schedule. */
@@ -320,6 +324,8 @@ export function HostSettingsDialog({
   providerRunningId,
   onStartProviderUpdate,
   onCheckProviders,
+  onOpenFirstRunGuide,
+  agentSetupEnabled,
   updateChecks,
   onUpdateChecksChange,
   loadTokens,
@@ -960,6 +966,8 @@ export function HostSettingsDialog({
             runningProviderId={providerRunningId}
             onStart={onStartProviderUpdate}
             onCheck={onCheckProviders}
+            onOpenSetup={onOpenFirstRunGuide}
+            agentSetupEnabled={agentSetupEnabled}
             updateChecks={updateChecks}
             onUpdateChecksChange={onUpdateChecksChange}
           />

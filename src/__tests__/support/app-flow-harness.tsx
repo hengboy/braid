@@ -1398,7 +1398,40 @@ function makeFakeConnection(
   };
 }
 
-async function importWorkbench(h: BootstrapHarness): Promise<void> {
+async function importWorkbench(
+  h: BootstrapHarness,
+  options: { onboarded?: boolean } = {},
+): Promise<void> {
+  if (options.onboarded !== false) {
+    // Existing workbench flows start on a device that already finished the
+    // first-run agent guide; fresh-gate tests opt out with `onboarded: false`.
+    let stored: Record<string, unknown> = {};
+    try {
+      const parsed: unknown = JSON.parse(
+        window.localStorage.getItem("braid.preferences") ?? "{}",
+      );
+      if (parsed && typeof parsed === "object" && !Array.isArray(parsed)) {
+        stored = parsed as Record<string, unknown>;
+      }
+    } catch {
+      stored = {};
+    }
+    const currentSetup =
+      stored.agentSetup &&
+      typeof stored.agentSetup === "object" &&
+      !Array.isArray(stored.agentSetup)
+        ? (stored.agentSetup as Record<string, unknown>)
+        : {};
+    const completedAt = currentSetup.completedAt;
+    if (
+      typeof completedAt !== "number" ||
+      !Number.isFinite(completedAt) ||
+      completedAt <= 0
+    ) {
+      stored.agentSetup = { ...currentSetup, completedAt: 1 };
+      window.localStorage.setItem("braid.preferences", JSON.stringify(stored));
+    }
+  }
   vi.resetModules();
   const root = document.createElement("div");
   root.id = "root";

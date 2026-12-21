@@ -6,6 +6,7 @@
 //! transient events out as flat `braid.event` frames.
 
 use std::collections::HashMap;
+use std::path::Path;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, LazyLock, Mutex};
 
@@ -19,10 +20,12 @@ use braid_core::runtime::event_bus::{GlobalSubscription, Subscription, thread_st
 use braid_protocol::domain::ServerEvent;
 use braid_protocol::host::{HostCapabilities, HostDescriptor};
 use braid_protocol::rpc::{
-    Command, CommandEnvelope, CommandStatus, EventEnvelope, GlobalSubscribeResult, HelloParams,
-    HelloResult, PongResult, ProviderRefreshResult, ProviderUpdateCheckResult,
-    ProviderUpdateStartParams, ProviderUpdateStatusParams, RpcErrorObject, RpcErrorResponse, RpcId,
-    RpcRequest, RpcSuccess, ThreadSubscribeParams, ThreadSubscribeResult,
+    AgentSessionProjectCandidate, AgentSessionsImportParams, AgentSessionsImportResult,
+    AgentSessionsScanResult, Command, CommandEnvelope, CommandStatus, EventEnvelope,
+    GlobalSubscribeResult, HelloParams, HelloResult, PongResult, ProviderRefreshResult,
+    ProviderUpdateCheckResult, ProviderUpdateStartParams, ProviderUpdateStatusParams,
+    RpcErrorObject, RpcErrorResponse, RpcId, RpcRequest, RpcSuccess, ThreadSubscribeParams,
+    ThreadSubscribeResult,
 };
 use braid_protocol::{MIN_COMPATIBLE_PROTOCOL, PROTOCOL_VERSION, WS_SUBPROTOCOL};
 use futures_util::{SinkExt, StreamExt};
@@ -60,6 +63,8 @@ const ORIGIN_COOLDOWN_BASE_MS: i64 = 30_000;
 const ORIGIN_COOLDOWN_MAX_MS: i64 = 300_000;
 /// Maximum distinct keys retained by the in-memory `Origin` failure throttle.
 const ORIGIN_THROTTLE_CAPACITY: usize = 512;
+/// Largest number of project paths one agent history import request may select.
+const MAX_AGENT_SESSION_IMPORT_PATHS: usize = 100;
 
 static COMMAND_SEQ: AtomicU64 = AtomicU64::new(0);
 static ORIGIN_THROTTLE: LazyLock<Mutex<OriginFailureThrottle>> =
@@ -620,6 +625,46 @@ async fn handle_request(
                 .await;
             send(out, success(id, json!(result))).await;
         }
+        // Agent history discovery and import run off the serialized runtime command path and off
+        // this socket's request loop, because scanning and file reads touch the local filesystem.
+        "agent_sessions_scan" | "agent.sessions_scan" => {
+            let state = Arc::clone(state);
+            let out = out.clone();
+            tokio::spawn(async move {
+                let frame = match agent_sessions_scan_result(&state).await {
+                    Ok(result) => success(id, json!(result)),
+                    Err(error) => error_frame(id, -32000, error),
+                };
+                send(&out, frame).await;
+            });
+        }
+        "agent_sessions_import" | "agent.sessions_import" => {
+            let Ok(params) = serde_json::from_value::<AgentSessionsImportParams>(params) else {
+                send(
+                    out,
+                    error_frame(id, -32602, "invalid agent sessions import parameters"),
+                )
+                .await;
+                return;
+            };
+            if params.paths.is_empty() || params.paths.len() > MAX_AGENT_SESSION_IMPORT_PATHS {
+                send(
+                    out,
+                    error_frame(id, -32602, "invalid agent sessions import parameters"),
+                )
+                .await;
+                return;
+            }
+            let state = Arc::clone(state);
+            let out = out.clone();
+            tokio::spawn(async move {
+                let frame = match agent_sessions_import_result(&state, params.paths).await {
+                    Ok(result) => success(id, json!(result)),
+                    Err(error) => error_frame(id, -32000, error),
+                };
+                send(&out, frame).await;
+            });
+        }
         "provider_update_status" | "provider.update_status" => {
             let Some(maintenance) = state.provider_maintenance.as_deref() else {
                 send(
@@ -700,6 +745,133 @@ async fn handle_request(
             };
             send(out, frame).await;
         }
+    }
+}
+
+async fn agent_sessions_scan_result(
+    state: &ServerState,
+) -> Result<AgentSessionsScanResult, String> {
+    let projects = state
+        .storage
+        .list_projects()
+        .await
+        .map_err(|error| error.to_string())?;
+    let known_projects: Vec<(String, String)> = projects
+        .into_iter()
+        .map(|project| (project.project_id, project.root_path))
+        .collect();
+    let home = state.home_dir.clone();
+    tokio::task::spawn_blocking(move || {
+        let scan = braid_adapters::agent_sessions::scan_agent_sessions(&home);
+        let candidates = scan
+            .candidates
+            .into_iter()
+            .map(|candidate| {
+                let project_id = known_projects
+                    .iter()
+                    .find(|(_, root_path)| paths_match(root_path, &candidate.path))
+                    .map(|(project_id, _)| project_id.clone());
+                let already_imported = project_id.is_some();
+                AgentSessionProjectCandidate {
+                    path: candidate.path,
+                    title: candidate.title,
+                    project_id,
+                    sources: candidate.sources,
+                    thread_count: candidate.thread_count,
+                    last_active_at: candidate.last_active_at,
+                    already_imported,
+                    repo: candidate.repo,
+                }
+            })
+            .collect();
+        AgentSessionsScanResult {
+            candidates,
+            truncated: scan.truncated,
+        }
+    })
+    .await
+    .map_err(|error| format!("agent session scan task failed: {error}"))
+}
+
+async fn agent_sessions_import_result(
+    state: &ServerState,
+    paths: Vec<String>,
+) -> Result<AgentSessionsImportResult, String> {
+    let home = state.home_dir.clone();
+    let requested = paths;
+    let selected = tokio::task::spawn_blocking(move || {
+        let scan = braid_adapters::agent_sessions::scan_agent_sessions(&home);
+        let mut selected = Vec::new();
+        for candidate in scan.candidates {
+            let requested_match = requested
+                .iter()
+                .any(|path| paths_match(path, &candidate.path));
+            if !requested_match {
+                continue;
+            }
+            if selected.iter().any(
+                |existing: &braid_adapters::agent_sessions::AgentSessionProject| {
+                    existing.path == candidate.path
+                },
+            ) {
+                continue;
+            }
+            selected.push(candidate);
+        }
+        selected
+    })
+    .await
+    .map_err(|error| format!("agent session scan task failed: {error}"))?;
+
+    let mut projects: Vec<braid_protocol::domain::Project> = Vec::new();
+    let mut imported_threads = 0u32;
+    let mut skipped_threads = 0u32;
+    for candidate in selected {
+        let home = state.home_dir.clone();
+        let candidate_path = candidate.path.clone();
+        let sources = candidate.sources.clone();
+        let read = tokio::task::spawn_blocking(move || {
+            braid_adapters::agent_sessions::read_agent_sessions(
+                &home,
+                Path::new(&candidate_path),
+                &sources,
+            )
+        })
+        .await
+        .map_err(|error| format!("agent session read task failed: {error}"))?;
+        let outcome = state
+            .storage
+            .import_agent_history_project(&candidate.title, &candidate.path, "main", &read.sessions)
+            .await
+            .map_err(|error| error.to_string())?;
+        if !projects
+            .iter()
+            .any(|project| project.project_id == outcome.project.project_id)
+        {
+            projects.push(outcome.project);
+        }
+        imported_threads = imported_threads.saturating_add(outcome.imported_threads);
+        skipped_threads = skipped_threads
+            .saturating_add(outcome.skipped_threads)
+            .saturating_add(read.skipped_sessions);
+    }
+    let imported_projects = u32::try_from(projects.len()).unwrap_or(u32::MAX);
+    Ok(AgentSessionsImportResult {
+        projects,
+        imported_projects,
+        imported_threads,
+        skipped_threads,
+    })
+}
+
+/// Compare two filesystem paths by exact text or by canonical form when both resolve.
+fn paths_match(left: &str, right: &str) -> bool {
+    if left == right {
+        return true;
+    }
+    match (std::fs::canonicalize(left), std::fs::canonicalize(right)) {
+        (Ok(left), Ok(right)) => left == right,
+        _ => false,
     }
 }
 

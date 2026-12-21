@@ -28,6 +28,7 @@ use sqlx::sqlite::{
 use sqlx::{AssertSqlSafe, Row, Sqlite, Transaction};
 use uuid::Uuid;
 
+pub mod agent_history;
 pub mod browser;
 
 use crate::blob_store::BlobStore;

@@ -5072,3 +5072,160 @@ async fn ws_zero_delta_coalesce_config_emits_each_delta_separately() {
     );
     handle.shutdown().await;
 }
+
+// ---- Agent history scan/import RPC ------------------------------------------------------------
+
+#[tokio::test]
+async fn agent_sessions_scan_and_import_round_trip_is_idempotent() {
+    let r = rig().await;
+    let home = TempDir::new().expect("home");
+    let project = home.path().join("history-project");
+    std::fs::create_dir_all(&project).expect("project dir");
+    let canonical_project = std::fs::canonicalize(&project).expect("canonical project");
+    std::fs::create_dir_all(canonical_project.join(".git")).expect("git dir");
+    std::fs::write(
+        canonical_project.join(".git/config"),
+        "[remote \"origin\"]\n\turl = https://github.com/owner/history-project.git\n",
+    )
+    .expect("git config");
+    let claude_dir = home.path().join(".claude/projects/-history-project");
+    std::fs::create_dir_all(&claude_dir).expect("claude dir");
+    let content = format!(
+        concat!(
+            "{{\"type\":\"user\",\"cwd\":\"{}\",\"sessionId\":\"sess-1\",\"timestamp\":\"2026-11-20T07:16:05Z\",\"message\":{{\"role\":\"user\",\"content\":\"Hello there\"}}}}\n",
+            "{{\"type\":\"assistant\",\"cwd\":\"{}\",\"sessionId\":\"sess-1\",\"timestamp\":\"2026-11-20T07:16:06Z\",\"message\":{{\"role\":\"assistant\",\"model\":\"claude-sonnet\",\"content\":[{{\"type\":\"text\",\"text\":\"General Kenobi\"}}]}}}}\n"
+        ),
+        canonical_project.display(),
+        canonical_project.display()
+    );
+    std::fs::write(claude_dir.join("sess-1.jsonl"), content).expect("claude session");
+
+    let state = state_with(
+        &r,
+        r.state.config.clone(),
+        ServerCollaborators {
+            home_dir: Some(home.path().to_path_buf()),
+            ..ServerCollaborators::default()
+        },
+    );
+    let handle = serve(state).await.expect("serve");
+    let auth = auth_protocol(MEMORY_TOKEN);
+    let mut ws = ws_connect(
+        handle.addr(),
+        &r.origin,
+        &[PROTOCOL_V1, auth.as_str()],
+        None,
+    )
+    .await;
+    let _ = rpc(
+        &mut ws,
+        1,
+        "session.hello",
+        json!({
+            "client_name": "agent-sessions-test",
+            "protocol_version": 3,
+            "min_compatible_protocol": 3,
+        }),
+    )
+    .await;
+
+    let canonical_text = canonical_project.to_string_lossy().to_string();
+    let scan = rpc(&mut ws, 2, "agent.sessions_scan", json!({})).await;
+    assert_eq!(scan["truncated"], json!(false));
+    let candidates = scan["candidates"].as_array().expect("candidates");
+    let candidate = candidates
+        .iter()
+        .find(|candidate| candidate["path"] == json!(canonical_text))
+        .expect("history project candidate");
+    assert_eq!(candidate["title"], json!("history-project"));
+    assert_eq!(candidate["sources"], json!(["claude"]));
+    assert_eq!(candidate["thread_count"], json!(1));
+    assert_eq!(candidate["already_imported"], json!(false));
+    assert!(candidate["project_id"].is_null());
+    assert_eq!(candidate["repo"], json!("github.com/owner/history-project"));
+
+    let empty = rpc_frame(&mut ws, 3, "agent_sessions_import", json!({ "paths": [] })).await;
+    assert_eq!(empty["error"]["code"], json!(-32602));
+    let too_many_paths: Vec<String> = (0..101).map(|index| format!("/tmp/{index}")).collect();
+    let too_many = rpc_frame(
+        &mut ws,
+        4,
+        "agent_sessions_import",
+        json!({ "paths": too_many_paths }),
+    )
+    .await;
+    assert_eq!(too_many["error"]["code"], json!(-32602));
+
+    let result = rpc(
+        &mut ws,
+        5,
+        "agent.sessions_import",
+        json!({ "paths": [canonical_text] }),
+    )
+    .await;
+    assert_eq!(result["imported_projects"], json!(1));
+    assert_eq!(result["imported_threads"], json!(1));
+    assert_eq!(result["skipped_threads"], json!(0));
+    let projects = result["projects"].as_array().expect("projects");
+    assert_eq!(projects.len(), 1);
+    let project_id = projects[0]["project_id"]
+        .as_str()
+        .expect("project id")
+        .to_owned();
+    assert_eq!(projects[0]["root_path"], json!(canonical_text));
+
+    let threads = r.storage.list_threads(&project_id).await.expect("threads");
+    assert_eq!(threads.len(), 1);
+    assert_eq!(threads[0].provider, "claude");
+    assert_eq!(threads[0].provider_session_id.as_deref(), Some("sess-1"));
+    assert_eq!(threads[0].model, "claude-sonnet");
+    assert_eq!(threads[0].title, "Hello there");
+    let turns = r
+        .storage
+        .list_turns(&threads[0].thread_id)
+        .await
+        .expect("turns");
+    assert_eq!(turns.len(), 1);
+    assert_eq!(turns[0].user_message.text, "Hello there");
+    assert_eq!(
+        turns[0].assistant_message.as_deref(),
+        Some("General Kenobi")
+    );
+
+    let again = rpc(
+        &mut ws,
+        6,
+        "agent_sessions_import",
+        json!({ "paths": [canonical_text] }),
+    )
+    .await;
+    assert_eq!(again["imported_projects"], json!(1));
+    assert_eq!(again["imported_threads"], json!(0));
+    assert_eq!(again["skipped_threads"], json!(1));
+    let threads = r.storage.list_threads(&project_id).await.expect("threads");
+    assert_eq!(threads.len(), 1);
+
+    let rescanned = rpc(&mut ws, 7, "agent_sessions_scan", json!({})).await;
+    let candidate = rescanned["candidates"]
+        .as_array()
+        .expect("candidates")
+        .iter()
+        .find(|candidate| candidate["path"] == json!(canonical_text))
+        .expect("history project candidate");
+    assert_eq!(candidate["already_imported"], json!(true));
+    assert_eq!(candidate["project_id"], json!(project_id));
+
+    let unmatched = rpc(
+        &mut ws,
+        8,
+        "agent_sessions_import",
+        json!({ "paths": ["/definitely/not/a/discovered/project"] }),
+    )
+    .await;
+    assert_eq!(unmatched["imported_projects"], json!(0));
+    assert_eq!(unmatched["imported_threads"], json!(0));
+    assert_eq!(unmatched["skipped_threads"], json!(0));
+    assert_eq!(unmatched["projects"], json!([]));
+
+    handle.shutdown().await;
+}

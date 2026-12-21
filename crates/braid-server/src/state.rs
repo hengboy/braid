@@ -74,6 +74,9 @@ pub struct ServerCollaborators {
     pub embedded_web: Option<Arc<dyn StaticAssets>>,
     /// Provider update checks and jobs, absent on a host that does not maintain its CLIs.
     pub provider_maintenance: Option<Arc<dyn ProviderMaintenance>>,
+    /// Home directory whose local agent histories are scanned for import, defaulting to the
+    /// current user's home.
+    pub home_dir: Option<PathBuf>,
 }
 
 impl Default for ServerCollaborators {
@@ -97,6 +100,7 @@ impl Default for ServerCollaborators {
             lightweight_generation_timeout: DEFAULT_LIGHTWEIGHT_GENERATION_TIMEOUT,
             embedded_web: None,
             provider_maintenance: None,
+            home_dir: None,
         }
     }
 }
@@ -149,6 +153,8 @@ pub struct ServerState {
     pub embedded_web: Option<Arc<dyn StaticAssets>>,
     /// Provider update checks and jobs, absent when this host does not maintain its CLIs.
     pub provider_maintenance: Option<Arc<dyn ProviderMaintenance>>,
+    /// Home directory whose local agent histories are scanned for import.
+    pub home_dir: PathBuf,
     /// Monotonic counter used to label WebSocket sessions.
     sessions: AtomicU64,
     /// Digests of pairing codes this listener already burned, newest last.
@@ -228,6 +234,9 @@ impl ServerState {
             lightweight_generation_timeout: collaborators.lightweight_generation_timeout,
             embedded_web: collaborators.embedded_web,
             provider_maintenance: collaborators.provider_maintenance,
+            home_dir: collaborators.home_dir.unwrap_or_else(|| {
+                braid_core::storage::default_home_directory().unwrap_or_else(|| PathBuf::from("."))
+            }),
             sessions: AtomicU64::new(0),
             recently_redeemed: Mutex::new(VecDeque::new()),
             pty_attach_throttle: crate::ws_pty::AttachThrottle::default(),

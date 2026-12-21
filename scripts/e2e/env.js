@@ -243,6 +243,101 @@ function createPlainDir(root) {
   writeFileSync(path.join(root, "todo.md"), "- not a git repository\n");
 }
 
+const AGENT_HISTORY_CLAUDE_MODEL = "claude-sonnet-4-5-e2e";
+
+function isoAt(ms) {
+  return new Date(ms).toISOString();
+}
+
+/** Encodes a project path the way Claude Code names its history directory. */
+function encodeClaudeProjectDir(root) {
+  return root.replace(/[/\\:]/g, "-");
+}
+
+/** Writes one Claude Code session JSONL with two user/assistant turns. */
+function writeClaudeSessionFixture(
+  filePath,
+  { cwd, sessionId, baseMs, userTexts, assistantTexts },
+) {
+  const lines = [];
+  for (let index = 0; index < userTexts.length; index += 1) {
+    const userAt = baseMs + index * 5_000;
+    const assistantAt = userAt + 1_500;
+    lines.push(
+      JSON.stringify({
+        type: "user",
+        cwd,
+        sessionId,
+        timestamp: isoAt(userAt),
+        message: { role: "user", content: userTexts[index] },
+      }),
+    );
+    lines.push(
+      JSON.stringify({
+        type: "assistant",
+        cwd,
+        sessionId,
+        timestamp: isoAt(assistantAt),
+        message: {
+          role: "assistant",
+          model: AGENT_HISTORY_CLAUDE_MODEL,
+          content: [{ type: "text", text: assistantTexts[index] }],
+        },
+      }),
+    );
+  }
+  mkdirSync(path.dirname(filePath), { recursive: true });
+  writeFileSync(filePath, `${lines.join("\n")}\n`);
+}
+
+/** Writes one Codex rollout JSONL with a session header and message items. */
+function writeCodexSessionFixture(
+  filePath,
+  { cwd, sessionId, baseMs, userTexts, assistantTexts },
+) {
+  const lines = [
+    JSON.stringify({
+      timestamp: isoAt(baseMs),
+      type: "session_meta",
+      payload: {
+        id: sessionId,
+        cwd,
+        timestamp: isoAt(baseMs),
+        originator: "codex_cli_rs",
+        cli_version: "0.0.0-e2e",
+      },
+    }),
+  ];
+  for (let index = 0; index < userTexts.length; index += 1) {
+    const userAt = baseMs + index * 5_000;
+    const assistantAt = userAt + 1_500;
+    lines.push(
+      JSON.stringify({
+        timestamp: isoAt(userAt),
+        type: "response_item",
+        payload: {
+          type: "message",
+          role: "user",
+          content: [{ type: "input_text", text: userTexts[index] }],
+        },
+      }),
+    );
+    lines.push(
+      JSON.stringify({
+        timestamp: isoAt(assistantAt),
+        type: "response_item",
+        payload: {
+          type: "message",
+          role: "assistant",
+          content: [{ type: "output_text", text: assistantTexts[index] }],
+        },
+      }),
+    );
+  }
+  mkdirSync(path.dirname(filePath), { recursive: true });
+  writeFileSync(filePath, `${lines.join("\n")}\n`);
+}
+
 function installSignalHandlers() {
   if (signalHandlersInstalled) return;
   signalHandlersInstalled = true;
@@ -320,6 +415,83 @@ export async function createSandbox({
   });
   createE2eRepo(repoRootPath, originRoot);
   createPlainDir(plainRoot);
+
+  /**
+   * Writes real Claude Code and Codex session-history JSONL for the sandbox's
+   * Git project and plain folder into one host HOME.
+   */
+  const writeAgentHistory = (targetHome = home) => {
+    const now = Date.now();
+    const repoClaudeDir = path.join(
+      targetHome,
+      ".claude",
+      "projects",
+      encodeClaudeProjectDir(repoRootPath),
+    );
+    for (let index = 1; index <= 3; index += 1) {
+      const sessionId = `e2e-claude-repo-${index}`;
+      writeClaudeSessionFixture(
+        path.join(repoClaudeDir, `${sessionId}.jsonl`),
+        {
+          cwd: repoRootPath,
+          sessionId,
+          baseMs: now - 4 * 60_000 - index * 1_000,
+          userTexts: [
+            `E2E import hello ${index}`,
+            `E2E import follow-up ${index}`,
+          ],
+          assistantTexts: [
+            `E2E imported answer ${index}`,
+            `E2E imported follow-up answer ${index}`,
+          ],
+        },
+      );
+    }
+    const codexSessionId = "e2e-codex-repo-4";
+    writeCodexSessionFixture(
+      path.join(
+        targetHome,
+        ".codex",
+        "sessions",
+        "2026",
+        "12",
+        "20",
+        `rollout-2026-12-20T10-00-00-${codexSessionId}.jsonl`,
+      ),
+      {
+        cwd: repoRootPath,
+        sessionId: codexSessionId,
+        baseMs: now - 4 * 60_000 - 4_000,
+        userTexts: ["E2E import hello 4", "E2E import follow-up 4"],
+        assistantTexts: [
+          "E2E imported answer 4",
+          "E2E imported follow-up answer 4",
+        ],
+      },
+    );
+
+    const plainClaudeDir = path.join(
+      targetHome,
+      ".claude",
+      "projects",
+      encodeClaudeProjectDir(plainRoot),
+    );
+    const plainSessionId = "e2e-claude-plain-1";
+    writeClaudeSessionFixture(
+      path.join(plainClaudeDir, `${plainSessionId}.jsonl`),
+      {
+        cwd: plainRoot,
+        sessionId: plainSessionId,
+        baseMs: now - 4 * 60_000 - 5_000,
+        userTexts: ["E2E plain import hello", "E2E plain import follow-up"],
+        assistantTexts: [
+          "E2E plain imported answer",
+          "E2E plain imported follow-up answer",
+        ],
+      },
+    );
+  };
+  writeAgentHistory(home);
 
   const stagedBinary = path.join(stageDir, "braid");
   copyFileSync(artifacts.binary, stagedBinary);
@@ -501,6 +673,7 @@ export async function createSandbox({
       });
       return peerHome;
     },
+    writeAgentHistory,
     git(args, cwd = repoRootPath) {
       return runGit(args, cwd);
     },

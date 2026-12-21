@@ -156,6 +156,14 @@ export type AppearancePreferences = {
   seasonalEffects?: boolean;
 };
 
+/**
+ * Device-local first-run agent setup record. `completedAt` marks the device as
+ * finished with the guide, so a reopened guide keeps the original timestamp.
+ */
+export type AgentSetupPreferences = {
+  completedAt?: number;
+};
+
 /** Device-local automatic provider update check cadence presets, in hours. */
 export type UpdateCheckIntervalHours = 1 | 6 | 12 | 24;
 
@@ -221,6 +229,7 @@ export type UiPreferences = {
   appearance?: AppearancePreferences;
   language?: LanguagePreference;
   updateChecks?: UpdateChecksPreferences;
+  agentSetup?: AgentSetupPreferences;
 };
 
 const DEFAULT_SIDEBAR_COLLAPSED = false;
@@ -726,6 +735,24 @@ function readUpdateChecks(value: unknown): UpdateChecksPreferences | undefined {
   return Object.keys(updateChecks).length > 0 ? updateChecks : undefined;
 }
 
+/**
+ * Reads the stored first-run agent setup record, keeping only a finite
+ * positive completion timestamp. Any other shape yields no value.
+ */
+function readAgentSetup(value: unknown): AgentSetupPreferences | undefined {
+  if (!isRecord(value)) {
+    return undefined;
+  }
+  if (
+    typeof value.completedAt === "number" &&
+    Number.isFinite(value.completedAt) &&
+    value.completedAt > 0
+  ) {
+    return { completedAt: value.completedAt };
+  }
+  return undefined;
+}
+
 /** Upper bound on persisted favorite models, keeping the first seen. */
 const FAVORITE_MODELS_LIMIT = 100;
 
@@ -928,6 +955,10 @@ function readPreferences(): StoredPreferences {
   if (updateChecks) {
     preferences.updateChecks = updateChecks;
   }
+  const agentSetup = readAgentSetup(parsed.agentSetup);
+  if (agentSetup) {
+    preferences.agentSetup = agentSetup;
+  }
   return preferences;
 }
 
@@ -994,6 +1025,11 @@ function writePreferences(preferences: StoredPreferences): void {
   if (updateChecks) {
     serialized.updateChecks = updateChecks;
   }
+  // Revalidate so a non-finite or non-positive timestamp never reaches storage.
+  const agentSetup = readAgentSetup(preferences.agentSetup);
+  if (agentSetup) {
+    serialized.agentSetup = agentSetup;
+  }
   try {
     storage.setItem(PREFERENCES_KEY, JSON.stringify(serialized));
   } catch {
@@ -1045,6 +1081,9 @@ function mergePreferences(
     updateChecks: patch.updateChecks
       ? readUpdateChecks({ ...current.updateChecks, ...patch.updateChecks })
       : current.updateChecks,
+    agentSetup: patch.agentSetup
+      ? readAgentSetup({ ...current.agentSetup, ...patch.agentSetup })
+      : current.agentSetup,
   };
 }
 

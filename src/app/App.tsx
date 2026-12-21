@@ -23,6 +23,9 @@ import {
 import type {
   Activity,
   AgentExtensionList,
+  AgentSessionProjectCandidate,
+  AgentSessionsImportResult,
+  AgentSessionsScanResult,
   Approval,
   ApprovalDecision,
   AttachmentInfo,
@@ -94,6 +97,12 @@ import { SessionLinkProvider } from "../components/agentic/session-link-context"
 import { Button } from "../components/ui/button";
 import { Dialog } from "../components/ui/dialog";
 import { useEscapeDismiss } from "../components/ui/escape-layer";
+import {
+  type AgentSetupCompleteResult,
+  AgentSetupPage,
+  type AgentSetupSummary,
+  providerDisplayName,
+} from "../features/agent-setup";
 import type { BrowserOpenUrlRequest } from "../features/browser";
 import { buildPaletteItems } from "../features/command-palette/paletteItems";
 import { HostHeader } from "../features/host-status/HostHeader";
@@ -442,6 +451,91 @@ function isProviderSummary(value: unknown): value is ProviderSummary {
 /** Whether a refresh answer carries provider summaries a descriptor can hold. */
 function isProviderSummaryList(value: unknown): value is ProviderSummary[] {
   return Array.isArray(value) && value.every(isProviderSummary);
+}
+
+/** Whether one scanned project candidate carries the fields the guide renders. */
+function isAgentSessionProjectCandidate(
+  value: unknown,
+): value is AgentSessionProjectCandidate {
+  const candidate = asRecord(value);
+  if (!candidate) {
+    return false;
+  }
+  return Boolean(
+    typeof candidate.path === "string" &&
+      typeof candidate.title === "string" &&
+      Array.isArray(candidate.sources) &&
+      candidate.sources.every((source) => typeof source === "string") &&
+      typeof candidate.thread_count === "number" &&
+      typeof candidate.already_imported === "boolean" &&
+      (candidate.project_id === undefined ||
+        candidate.project_id === null ||
+        typeof candidate.project_id === "string") &&
+      (candidate.last_active_at === undefined ||
+        candidate.last_active_at === null ||
+        typeof candidate.last_active_at === "number") &&
+      (candidate.repo === undefined ||
+        candidate.repo === null ||
+        typeof candidate.repo === "string"),
+  );
+}
+
+/** Reads the agent history scan reply, rejecting malformed rows. */
+function readAgentSessionsScanResult(
+  value: unknown,
+): AgentSessionsScanResult | null {
+  const record = asRecord(value);
+  if (
+    !record ||
+    !Array.isArray(record.candidates) ||
+    !record.candidates.every(isAgentSessionProjectCandidate)
+  ) {
+    return null;
+  }
+  return {
+    candidates: record.candidates,
+    truncated: record.truncated === true,
+  };
+}
+
+/** Whether one returned import project row carries the fields the store keeps. */
+function isImportedProject(value: unknown): value is Project {
+  const project = asRecord(value);
+  return Boolean(
+    project &&
+      typeof project.project_id === "string" &&
+      typeof project.name === "string" &&
+      typeof project.root_path === "string" &&
+      typeof project.default_branch === "string" &&
+      typeof project.created_at === "number" &&
+      typeof project.updated_at === "number",
+  );
+}
+
+/** Reads the agent history import reply, rejecting malformed projects. */
+function readAgentSessionsImportResult(
+  value: unknown,
+): AgentSessionsImportResult | null {
+  const record = asRecord(value);
+  if (
+    !record ||
+    !Array.isArray(record.projects) ||
+    !record.projects.every(isImportedProject)
+  ) {
+    return null;
+  }
+  const count = (candidate: unknown, fallback: number): number =>
+    typeof candidate === "number" &&
+    Number.isFinite(candidate) &&
+    candidate >= 0
+      ? candidate
+      : fallback;
+  return {
+    projects: record.projects,
+    imported_projects: count(record.imported_projects, record.projects.length),
+    imported_threads: count(record.imported_threads, 0),
+    skipped_threads: count(record.skipped_threads, 0),
+  };
 }
 
 /** Whether one provider summary carries a usable authoritative model catalog. */
@@ -931,6 +1025,13 @@ function AppContent({
   const [settingsOpen, setSettingsOpen] = useState(false);
   const [settingsCategory, setSettingsCategory] =
     useState<SettingsCategory>("appearance");
+  const [agentSetupOpen, setAgentSetupOpen] = useState<{
+    open: boolean;
+    providerId?: string;
+  }>({ open: false });
+  const [agentSetupSummary, setAgentSetupSummary] =
+    useState<AgentSetupSummary | null>(null);
+  const [providerRefreshSettled, setProviderRefreshSettled] = useState(false);
   /** Keyboard-invoked command palette visibility. */
   const [paletteOpen, setPaletteOpen] = useState(false);
   const [searchOpen, setSearchOpen] = useState(false);
@@ -975,6 +1076,8 @@ function AppContent({
     previousHostId.current = client.hostId;
     setToolPage(null);
     setToolNavTarget(null);
+    setAgentSetupOpen({ open: false });
+    setAgentSetupSummary(null);
     if (
       (client.store.getState().preferences.sidebar?.collapsedProjects?.length ??
         0) > 0
@@ -2126,6 +2229,109 @@ function AppContent({
     }
   }, [client]);
 
+  /** Scans local agent session histories for importable project folders. */
+  const scanAgentSessions =
+    useCallback(async (): Promise<AgentSessionsScanResult> => {
+      const result = await client.submit({ method: "agent_sessions_scan" });
+      const scan = readAgentSessionsScanResult(result);
+      if (!scan) {
+        throw new Error("The project history scan returned an invalid result.");
+      }
+      return scan;
+    }, [client]);
+
+  /** Imports the selected history project paths into this host. */
+  const importAgentSessions = useCallback(
+    async (paths: string[]): Promise<AgentSessionsImportResult> => {
+      const result = await client.submit({
+        method: "agent_sessions_import",
+        paths,
+      });
+      const imported = readAgentSessionsImportResult(result);
+      if (!imported) {
+        throw new Error("The project import returned an invalid result.");
+      }
+      return imported;
+    },
+    [client],
+  );
+
+  /**
+   * Persists the first-run completion record, the chosen default agent posture
+   * and any imported history projects, then closes the guide and records the
+   * workbench summary banner.
+   */
+  const completeAgentSetup = useCallback(
+    (result: AgentSetupCompleteResult) => {
+      const state = client.store.getState();
+      const existingCompletedAt = state.preferences.agentSetup?.completedAt;
+      client.store.setPreferences({
+        agentSetup: { completedAt: existingCompletedAt ?? Date.now() },
+      });
+
+      let providerName: string | undefined;
+      if (result.providerId) {
+        const provider = state.hosts[
+          hostId
+        ]?.descriptor?.available_providers.find(
+          (entry) => entry.provider_id === result.providerId,
+        );
+        providerName = provider
+          ? providerDisplayName(provider)
+          : result.providerId;
+        const firstModel = provider?.models[0];
+        client.store.setPreferences({
+          composerDefaults: {
+            providerId: result.providerId,
+            modelId: firstModel?.model_id ?? "",
+            reasoningEffort: firstModel?.default_reasoning_effort ?? null,
+          },
+        });
+      }
+
+      const importedProjects = result.importedProjects ?? [];
+      const importedCount =
+        result.importedProjectsCount ?? importedProjects.length;
+      if (importedProjects.length > 0 || importedCount > 0) {
+        if (importedProjects.length > 0) {
+          const currentProjects =
+            client.store.getState().hosts[hostId]?.projects ?? [];
+          const merged = [...currentProjects];
+          for (const project of importedProjects) {
+            const index = merged.findIndex(
+              (entry) =>
+                entry.project_id === project.project_id ||
+                entry.root_path === project.root_path,
+            );
+            if (index >= 0) {
+              merged[index] = project;
+            } else {
+              merged.push(project);
+            }
+          }
+          client.store.setProjects(hostId, merged);
+        }
+        void queryClient.invalidateQueries({
+          queryKey: projectKeys.all(hostId),
+        });
+        void queryClient.invalidateQueries({
+          queryKey: threadKeys.all(hostId),
+        });
+      }
+
+      if (providerName || importedCount > 0) {
+        setAgentSetupSummary({
+          providerName,
+          importedProjects: importedCount,
+          importedThreads: result.importedThreads ?? 0,
+          skippedThreads: result.skippedThreads,
+        });
+      }
+      setAgentSetupOpen({ open: false });
+    },
+    [client, hostId, queryClient],
+  );
+
   // The host hydrates its cached catalog before probing the CLIs out of band, so
   // a descriptor can arrive with a stale not-ready row, an empty list or a
   // degraded placeholder catalog. One refresh per client reconciles it with the
@@ -2133,7 +2339,9 @@ function AppContent({
   // provider that stays not ready or a rejected answer cannot loop, and a fresh
   // client object is allowed its own single attempt.
   const convergedClients = useRef(new WeakSet<BraidClient>());
+  const settlingClient = useRef<BraidClient | null>(null);
   useEffect(() => {
+    settlingClient.current = client;
     const providers = descriptor?.available_providers;
     const stale =
       providers !== undefined &&
@@ -2143,11 +2351,20 @@ function AppContent({
             provider.health.status !== "ready" ||
             provider.catalog_is_authoritative === false,
         ));
-    if (!stale || convergedClients.current.has(client)) {
+    if (!stale) {
+      setProviderRefreshSettled(true);
+      return;
+    }
+    if (convergedClients.current.has(client)) {
       return;
     }
     convergedClients.current.add(client);
-    void refreshProviders();
+    setProviderRefreshSettled(false);
+    void refreshProviders().finally(() => {
+      if (settlingClient.current === client) {
+        setProviderRefreshSettled(true);
+      }
+    });
   }, [client, descriptor, refreshProviders]);
 
   /**
@@ -3031,6 +3248,10 @@ function AppContent({
         onComposerDefaultsChange={updateComposerDefaults}
         seasonalEffects={seasonalEffects}
         onDisableSeasonalEffects={() => setSeasonalEffects(false)}
+        providersSettled={providerRefreshSettled}
+        agentSetupSummary={agentSetupSummary}
+        onDismissAgentSetupSummary={() => setAgentSetupSummary(null)}
+        onOpenAgentSettings={() => openSettingsCategory("providers")}
       />
     ) : (
       <section
@@ -3269,6 +3490,11 @@ function AppContent({
       run: () => openBrowser(),
     });
   }
+
+  const agentSetupCompleted = preferences.agentSetup?.completedAt !== undefined;
+  const showAgentSetup =
+    descriptor?.kind === "local_embedded" &&
+    (agentSetupOpen.open || !agentSetupCompleted);
 
   const appRoot = (
     <div
@@ -3552,6 +3778,13 @@ function AppContent({
             providerRunningId={updateCenter.runningProviderId}
             onStartProviderUpdate={updateCenter.startProviderUpdate}
             onCheckProviders={updateCenter.checkProviders}
+            onOpenFirstRunGuide={(providerId) => {
+              setSettingsOpen(false);
+              setFocusedProjectId(null);
+              setHostDialog(null);
+              setAgentSetupOpen({ open: true, providerId });
+            }}
+            agentSetupEnabled={descriptor?.kind === "local_embedded"}
             updateChecks={updateChecks}
             onUpdateChecksChange={(next) =>
               client.store.setPreferences({ updateChecks: next })
@@ -3642,6 +3875,22 @@ function AppContent({
         open={platformMode === "web" && !descriptor && !paired}
         onPair={pair}
       />
+      {showAgentSetup ? (
+        <AgentSetupPage
+          key={client.hostId}
+          providers={descriptor?.available_providers}
+          initialProviderId={agentSetupOpen.providerId}
+          onComplete={completeAgentSetup}
+          onRefreshProviders={refreshProviders}
+          onScanAgentSessions={scanAgentSessions}
+          onImportAgentSessions={importAgentSessions}
+          onCancel={
+            agentSetupOpen.open
+              ? () => setAgentSetupOpen({ open: false })
+              : undefined
+          }
+        />
+      ) : null}
     </div>
   );
 

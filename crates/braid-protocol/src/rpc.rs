@@ -7,7 +7,7 @@ use ts_rs::TS;
 use crate::browser::BrowserApproval;
 use crate::domain::{
     ActionApproval, ActionApprovalOutcome, Activity, Approval, ApprovalDecision,
-    BackgroundTaskSummary, DeliveryIntent, DispatchMode, InteractionMode, PermissionMode,
+    BackgroundTaskSummary, DeliveryIntent, DispatchMode, InteractionMode, PermissionMode, Project,
     RestoreMode, ReviewNoteSide, ReviewNoteStatus, ServerEvent, SubagentItem, SubagentRun,
     SubagentSummary, Thread, ToolCallProgress, Turn, TurnItem, UserMessage, WorkspaceMode,
 };
@@ -1085,6 +1085,55 @@ pub struct ProviderUpdateStartParams {
 #[ts(export_to = "../../packages/protocol-ts/src/rpc.d.ts")]
 pub struct ProviderUpdateStatusParams {
     pub job_id: String,
+}
+
+/// One project directory discovered while scanning local agent session histories.
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Default, TS)]
+#[serde(default)]
+#[ts(export_to = "../../packages/protocol-ts/src/rpc.d.ts")]
+pub struct AgentSessionProjectCandidate {
+    pub path: String,
+    pub title: String,
+    #[serde(default)]
+    #[ts(optional = nullable)]
+    pub project_id: Option<String>,
+    pub sources: Vec<String>,
+    pub thread_count: u32,
+    #[serde(default)]
+    #[ts(optional = nullable)]
+    pub last_active_at: Option<i64>,
+    pub already_imported: bool,
+    #[serde(default)]
+    #[ts(optional = nullable)]
+    pub repo: Option<String>,
+}
+
+/// Result of scanning local agent session histories for importable projects.
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Default, TS)]
+#[serde(default)]
+#[ts(export_to = "../../packages/protocol-ts/src/rpc.d.ts")]
+pub struct AgentSessionsScanResult {
+    pub candidates: Vec<AgentSessionProjectCandidate>,
+    pub truncated: bool,
+}
+
+/// Parameters for importing selected agent history projects.
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Default, TS)]
+#[serde(default)]
+#[ts(export_to = "../../packages/protocol-ts/src/rpc.d.ts")]
+pub struct AgentSessionsImportParams {
+    pub paths: Vec<String>,
+}
+
+/// Result of importing selected agent history projects.
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Default, TS)]
+#[serde(default)]
+#[ts(export_to = "../../packages/protocol-ts/src/rpc.d.ts")]
+pub struct AgentSessionsImportResult {
+    pub projects: Vec<Project>,
+    pub imported_projects: u32,
+    pub imported_threads: u32,
+    pub skipped_threads: u32,
 }
 
 /// The heartbeat reply returned by `session_ping`.

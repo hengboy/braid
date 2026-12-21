@@ -42,6 +42,7 @@ import { useEscapeDismiss } from "@/components/ui/escape-layer";
 import { subscribeComposerInsert } from "@/lib/composer-insert";
 import { useT } from "@/lib/i18n";
 import { cn } from "@/lib/utils";
+import type { AgentSetupSummary } from "../agent-setup";
 import type { HostConnectionStatus } from "../hosts";
 import {
   Composer,
@@ -295,6 +296,14 @@ export type ThreadWorkspaceProps = {
   seasonalEffects?: boolean;
   /** Persists the seasonal effect's dismissal from the composer corner control. */
   onDisableSeasonalEffects?: () => void;
+  /** Whether the host's provider catalog has finished its initial probe. */
+  providersSettled?: boolean;
+  /** Workbench summary of the just-finished first-run agent setup. */
+  agentSetupSummary?: AgentSetupSummary | null;
+  /** Dismisses the first-run setup summary banner. */
+  onDismissAgentSetupSummary?: () => void;
+  /** Opens Settings on the Providers category for agent setup actions. */
+  onOpenAgentSettings?: () => void;
 };
 
 /**
@@ -510,6 +519,10 @@ export function ThreadWorkspace({
   onComposerDefaultsChange,
   seasonalEffects,
   onDisableSeasonalEffects,
+  providersSettled = true,
+  agentSetupSummary,
+  onDismissAgentSetupSummary,
+  onOpenAgentSettings,
 }: ThreadWorkspaceProps) {
   const t = useT();
   const hasHot = (hotTurnId ?? null) !== null;
@@ -946,6 +959,80 @@ export function ThreadWorkspace({
     }
   }, [running]);
 
+  const availableProviders = descriptor?.available_providers ?? [];
+  const noAgentReady =
+    providersSettled !== false &&
+    availableProviders.length > 0 &&
+    !availableProviders.some(
+      (provider) => provider.health.status === "ready",
+    ) &&
+    !availableProviders.some(
+      (provider) => provider.health.status === "unknown",
+    );
+  const agentSetupBanners = (
+    <>
+      {noAgentReady ? (
+        <div
+          role="status"
+          className="mx-4 mt-2 flex flex-wrap items-center justify-between gap-2 rounded-md border border-warning/60 bg-warning-surface px-3 py-2 text-xs text-foreground"
+        >
+          <span className="min-w-0 flex-1">
+            {t("No agent is ready. Set one up in Settings → Providers.")}
+          </span>
+          {onOpenAgentSettings ? (
+            <Button size="sm" variant="outline" onClick={onOpenAgentSettings}>
+              {t("Open settings")}
+            </Button>
+          ) : null}
+        </div>
+      ) : null}
+      {agentSetupSummary ? (
+        <div
+          role="status"
+          className="mx-4 mt-2 flex items-start justify-between gap-3 rounded-md border border-success/60 bg-success-surface px-3 py-2 text-xs text-foreground"
+        >
+          <div className="flex min-w-0 flex-1 flex-col gap-0.5">
+            <p className="font-medium text-success">
+              {agentSetupSummary.providerName
+                ? t(
+                    "Setup complete — {agent} is ready and set as the default agent.",
+                    { agent: agentSetupSummary.providerName },
+                  )
+                : t("Setup complete.")}
+            </p>
+            {agentSetupSummary.importedProjects > 0 ? (
+              <p className="text-success">
+                {t("Imported {projects} · {threads}", {
+                  projects:
+                    agentSetupSummary.importedProjects === 1
+                      ? t("1 project")
+                      : t("{count} projects", {
+                          count: agentSetupSummary.importedProjects,
+                        }),
+                  threads:
+                    agentSetupSummary.importedThreads === 1
+                      ? t("1 thread")
+                      : t("{count} threads", {
+                          count: agentSetupSummary.importedThreads,
+                        }),
+                })}
+              </p>
+            ) : null}
+          </div>
+          {onDismissAgentSetupSummary ? (
+            <Button
+              size="sm"
+              variant="ghost"
+              onClick={onDismissAgentSetupSummary}
+            >
+              {t("Dismiss")}
+            </Button>
+          ) : null}
+        </div>
+      ) : null}
+    </>
+  );
+
   if (!thread) {
     const showDraftComposer = selectedProjectId !== null;
     const hasProjects = (projects ?? []).length > 0;
@@ -1008,6 +1095,7 @@ export function ThreadWorkspace({
               ) : null}
             </div>
           ) : null}
+          {agentSetupBanners}
           <div className="flex min-h-0 flex-1 flex-col items-center justify-center gap-5 px-6 text-center">
             <img
               src="/favicon.svg"
@@ -1433,6 +1521,7 @@ export function ThreadWorkspace({
         <div className="relative flex min-h-0 min-w-0 flex-1 flex-col">
           <div className="flex min-h-0 min-w-0 flex-1 flex-col @min-[720px]:flex-row">
             <div className="flex min-h-0 min-w-0 flex-1 flex-col">
+              {agentSetupBanners}
               {thread.status === "interrupted" ? (
                 <Card className="mx-4 mt-2 border-warning/60 bg-warning-surface">
                   <CardHeader>

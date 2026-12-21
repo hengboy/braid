@@ -7,6 +7,7 @@
 //! watchdog are shared between adapters.
 
 pub mod acp;
+pub mod agent_sessions;
 pub mod antigravity;
 pub mod bridge;
 pub mod claude_cli;
