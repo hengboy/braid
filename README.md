@@ -628,8 +628,9 @@ Archived section above the footer.
   chords, desktop notification preferences, per-project Auto worktree, provider updates, remote-host
   management, paired devices with inline revoke confirmation, and host identity, desktop updates and
   diagnostics; the notification and host-management groups show a browser build a desktop-only notice.
-- **Provider maintenance.** Only compiled descriptors can run: `codex update`, `claude update` and
-  `opencode upgrade`. A client sees the exact command and starts it only by confirming its digest;
+- **Provider maintenance.** Only compiled descriptors can run: `codex update`, `claude update`,
+  `opencode upgrade` and `agy update`. A client sees the exact command and starts it only by
+  confirming its digest;
   one host-wide slot runs at most one job, bounded to fifteen minutes with a 16 KiB output tail, and
   success is reported only after a post-update health probe reaches at least the expected latest
   version. ACP agents and the Claude Agent SDK bridge have no descriptor and report unsupported.

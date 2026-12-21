@@ -295,8 +295,8 @@ impl Clock for FakeClock {
     }
 }
 
-/// Records every executed `(program, args)` once, can answer the `opencode --version` probe and
-/// can upgrade a version slot on run.
+/// Records every executed `(program, args)` once, can answer the CLI `--version` probe and can
+/// upgrade a version slot on run.
 struct FakeRunner {
     outcome: CommandOutcome,
     version_outcome: Mutex<Option<CommandOutcome>>,
@@ -316,7 +316,7 @@ impl FakeRunner {
         })
     }
 
-    /// Answer the read-only `opencode --version` probe while other commands keep `outcome`.
+    /// Answer the read-only `--version` probe while other commands keep `outcome`.
     fn answering_version(self: &Arc<Self>, version: &str) -> Arc<Self> {
         *self
             .version_outcome
@@ -352,8 +352,7 @@ impl UpdateCommandRunner for FakeRunner {
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .clone();
-        if program == "opencode"
-            && args.len() == 1
+        if args.len() == 1
             && args[0] == "--version"
             && let Some(outcome) = version_outcome
         {
@@ -498,6 +497,7 @@ async fn check_reports_versions_command_and_digest_for_builtin_providers() {
     let codex = FakeProvider::new("codex", "1.0.0", true);
     let claude = FakeProvider::new("claude", "2.0.0", true);
     let opencode = FakeProvider::new("opencode", "0.5.0", true);
+    let antigravity = FakeProvider::new("antigravity", "1.5.30", true);
     let acp = FakeProvider::new("acp-agent", "1.0.0", true);
     let sdk = FakeProvider::new("claude_sdk", "1.0.0", true);
 
@@ -505,10 +505,11 @@ async fn check_reports_versions_command_and_digest_for_builtin_providers() {
     lookup.push("codex", Ok("2.0.0".to_owned()));
     lookup.push("claude", Ok("2.0.0".to_owned()));
     lookup.push("opencode", Ok("0.6.0".to_owned()));
+    lookup.push("antigravity", Ok("1.6.1".to_owned()));
     lookup.push("acp-agent", Ok("9.0.0".to_owned()));
     lookup.push("claude_sdk", Ok("9.0.0".to_owned()));
     let (maintenance, _) = service(
-        vec![codex, claude, opencode, acp, sdk],
+        vec![codex, claude, opencode, antigravity, acp, sdk],
         lookup.clone(),
         FakeRunner::new(success("ok")).answering_version("0.5.0"),
         FakeClock::new(),
@@ -540,6 +541,16 @@ async fn check_reports_versions_command_and_digest_for_builtin_providers() {
     assert_eq!(c.latest_version.as_deref(), Some("2.0.0"));
     assert_no_action(c);
 
+    let c = check_for(&checks, "antigravity");
+    assert_eq!(c.installed_version.as_deref(), Some("1.5.30"));
+    assert_eq!(c.latest_version.as_deref(), Some("1.6.1"));
+    assert_eq!(c.availability, UpdateAvailability::Available);
+    assert_eq!(c.command.as_deref(), Some("agy update"));
+    assert_eq!(
+        c.command_digest.as_deref(),
+        Some(digest("agy update").as_str())
+    );
+
     for unsupported in ["acp-agent", "claude_sdk"] {
         let c = check_for(&checks, unsupported);
         assert_eq!(
@@ -551,9 +562,42 @@ async fn check_reports_versions_command_and_digest_for_builtin_providers() {
     }
     assert_eq!(
         lookup.calls(),
-        3,
+        4,
         "only compiled descriptors look up a latest version"
     );
+}
+
+#[tokio::test]
+async fn antigravity_update_runs_agy_update_and_verifies_the_probed_version() {
+    let provider = FakeProvider::new("antigravity", "1.5.30", true);
+    let slot = provider.version_slot();
+    let lookup = FakeLookup::new();
+    lookup.push("antigravity", Ok("1.6.1".to_owned()));
+    let runner = FakeRunner::new(success("Updated Antigravity CLI to 1.6.1"))
+        .upgrading(slot, "1.6.1")
+        .answering_version("1.6.1");
+    let (maintenance, _) = service(vec![provider], lookup, runner.clone(), FakeClock::new());
+
+    let checks = maintenance.check().await;
+    let c = check_for(&checks, "antigravity");
+    assert_eq!(c.availability, UpdateAvailability::Available);
+    let expected = c.command_digest.clone().expect("available update digest");
+    let job_id = maintenance
+        .start("antigravity", &expected)
+        .await
+        .expect("matching digest starts");
+    let job = wait_status(&maintenance, &job_id, UpdateJobStatus::Succeeded).await;
+
+    assert_eq!(
+        runner.calls(),
+        vec![
+            ("agy".to_owned(), vec!["update".to_owned()]),
+            ("agy".to_owned(), vec!["--version".to_owned()]),
+        ],
+        "the compiled Antigravity update must run `agy update` once and verify with `agy --version`"
+    );
+    assert_eq!(job.provider_id, "antigravity");
+    assert!(job.restart_advisory.is_none());
 }
 
 #[tokio::test]

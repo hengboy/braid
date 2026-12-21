@@ -531,8 +531,8 @@ cargo tauri build                                # 需要 Tauri CLI
   与收藏模型、键盘快捷键、桌面通知偏好、按项目的 Auto worktree、provider 更新、远程宿主管理、带行内
   撤销确认的已配对设备，以及宿主身份、桌面更新与诊断；Notifications 与 Hosts 分组在浏览器构建中显示
   桌面端专属提示。
-- **Provider 维护。** 只有编译内置的描述符可以执行：`codex update`、`claude update` 与
-  `opencode upgrade`。客户端看到确切的命令，并只能通过确认其摘要来启动；一个宿主级槽位串行执行，
+- **Provider 维护。** 只有编译内置的描述符可以执行：`codex update`、`claude update`、
+  `opencode upgrade` 与 `agy update`。客户端看到确切的命令，并只能通过确认其摘要来启动；一个宿主级槽位串行执行，
   任务上限十五分钟并保留 16 KiB 输出尾部，只有更新后的健康探测达到至少期望的最新版本才报告成功。
   ACP 智能体与 Claude Agent SDK 桥接没有描述符，报告不支持。
 - **桌面更新。** 桌面外壳仍注册 Tauri updater 与 process 插件，授予 `updater:default` 与

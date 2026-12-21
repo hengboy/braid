@@ -1,12 +1,13 @@
 //! Provider CLI update maintenance.
 //!
-//! The service checks the installed built-in Codex, Claude Code and OpenCode CLIs against their
-//! published versions, then runs the one compiled update command a client confirms by digest. Only
-//! these compiled descriptors can execute; ACP agents and the Claude SDK bridge report an
-//! unsupported state and never reach a process. A single host-wide slot serializes updates, output
-//! is bounded to a trailing window, and success is reported only after a bounded installed-version
-//! probe shows the fetched latest version. OpenCode's latest version is the v2 GitHub Releases
-//! channel (`anomalyco/opencode`), not the legacy npm package.
+//! The service checks the installed built-in Codex, Claude Code, OpenCode and Antigravity CLIs
+//! against their published versions, then runs the one compiled update command a client confirms
+//! by digest. Only these compiled descriptors can execute; ACP agents and the Claude SDK bridge
+//! report an unsupported state and never reach a process. A single host-wide slot serializes
+//! updates, output is bounded to a trailing window, and success is reported only after a bounded
+//! installed-version probe shows the fetched latest version. OpenCode's latest version is the v2
+//! GitHub Releases channel (`anomalyco/opencode`), not the legacy npm package, and Antigravity's
+//! comes from the official CLI auto-updater's stable-version banner.
 
 use std::collections::{HashMap, VecDeque};
 use std::future::Future;
@@ -153,6 +154,11 @@ const DESCRIPTORS: &[Descriptor] = &[
         program: "opencode",
         args: &["upgrade"],
     },
+    Descriptor {
+        provider_id: "antigravity",
+        program: "agy",
+        args: &["update"],
+    },
 ];
 
 fn descriptor_for(provider_id: &str) -> Option<&'static Descriptor> {
@@ -232,6 +238,29 @@ fn parse_opencode_latest(body: &str) -> Result<String, LookupError> {
         .and_then(serde_json::Value::as_str)
         .ok_or(LookupError::Invalid)?;
     parse_opencode_release_tag(tag).ok_or(LookupError::Invalid)
+}
+
+/// Extracts the stable Antigravity CLI version from the auto-updater's plain-text banner
+/// (`Antigravity CLI auto updater is running! Stable Version: 1.6.1. Rolled out to 100%`).
+fn parse_antigravity_latest(body: &str) -> Result<String, LookupError> {
+    let (_, rest) = body
+        .split_once("Stable Version:")
+        .ok_or(LookupError::Invalid)?;
+    let token = rest
+        .split_whitespace()
+        .next()
+        .ok_or(LookupError::Invalid)?
+        .trim_end_matches('.');
+    if token.is_empty()
+        || !token
+            .bytes()
+            .all(|byte| byte.is_ascii_digit() || byte == b'.')
+    {
+        return Err(LookupError::Invalid);
+    }
+    parse_version(token)
+        .map(|_| token.to_owned())
+        .ok_or(LookupError::Invalid)
 }
 
 /// Read the provider adapter's reported version after an update.
@@ -536,9 +565,10 @@ impl ProviderMaintenanceService {
             let status = if exit_code == Some(0) {
                 // A registry refresh may still serve its throttled catalog, so verification reads
                 // the installed version fresh. OpenCode's adapter detail is an attached URL or
-                // executable path rather than a version, so its own bounded CLI probe is
-                // authoritative there; a timed-out or failed probe verifies nothing.
-                let probe = if provider == "opencode" {
+                // executable path rather than a version, and Antigravity's full health probe runs
+                // the slow `agy models` catalog fetch, so both providers' own bounded `--version`
+                // probe is authoritative; a timed-out or failed probe verifies nothing.
+                let probe = if matches!(provider.as_str(), "opencode" | "antigravity") {
                     probe_cli_version(runner.as_ref(), &program)
                         .await
                         .and_then(|raw| parse_version(&raw))
@@ -739,6 +769,12 @@ impl HttpLatestVersionLookup {
         const URL: &str = "https://api.github.com/repos/anomalyco/opencode/releases/latest";
         parse_opencode_latest(&self.text(URL).await?)
     }
+
+    /// Antigravity's official CLI auto-updater banner names the stable version it serves.
+    async fn antigravity(&self) -> Result<String, LookupError> {
+        const URL: &str = "https://antigravity-cli-auto-updater-974169037036.us-central1.run.app";
+        parse_antigravity_latest(&self.text(URL).await?)
+    }
 }
 
 #[async_trait]
@@ -748,6 +784,7 @@ impl LatestVersionLookup for HttpLatestVersionLookup {
             "codex" => self.codex().await,
             "claude" => self.claude().await,
             "opencode" => self.opencode().await,
+            "antigravity" => self.antigravity().await,
             _ => Err(LookupError::Invalid),
         }
     }
@@ -970,6 +1007,30 @@ mod tests {
         );
         assert_eq!(parse_opencode_latest("{}"), Err(LookupError::Invalid));
         assert_eq!(parse_opencode_latest("not json"), Err(LookupError::Invalid));
+    }
+
+    #[test]
+    fn antigravity_banner_extracts_stable_version() {
+        assert_eq!(
+            parse_antigravity_latest(
+                "Antigravity CLI auto updater is running! Stable Version: 1.6.1. Rolled out to 100%"
+            ),
+            Ok("1.6.1".to_owned())
+        );
+        for rejected in [
+            "",
+            "Antigravity CLI auto updater is running!",
+            "Stable Version: . Rolled out to 100%",
+            "Stable Version: 1.6.1-preview. Rolled out to 100%",
+            "Stable Version: one. Rolled out to 100%",
+            "Stable Version: 1. Rolled out to 100%",
+        ] {
+            assert_eq!(
+                parse_antigravity_latest(rejected),
+                Err(LookupError::Invalid),
+                "{rejected:?} must not be accepted as the latest version"
+            );
+        }
     }
 
     #[test]
