@@ -281,6 +281,28 @@ async function bootstrap(): Promise<void> {
       } catch {
         // The host is unreachable or the session is missing.
       }
+      // Seed running background tasks across every thread so sidebar cards for
+      // threads this tab has not subscribed to still show their live state.
+      try {
+        const tasks = await connection.http.listRunningBackgroundTasks();
+        for (const task of tasks) {
+          const existing = store
+            .getState()
+            .hosts[connection.hostId]?.backgroundTasksByThread[
+              task.thread_id
+            ]?.find((item) => item.task_id === task.task_id);
+          if (existing && existing.updated_at >= task.updated_at) {
+            continue;
+          }
+          store.applyEvent(connection.hostId, {
+            seq: 0,
+            stream_id: `thread:${task.thread_id}`,
+            event: { type: "background_task_updated", task },
+          });
+        }
+      } catch {
+        // Older peers may not expose the running-task summary; live events still work.
+      }
     })();
   };
 

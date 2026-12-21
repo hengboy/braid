@@ -4,8 +4,9 @@ use serde::{Deserialize, Serialize};
 use ts_rs::TS;
 
 use crate::domain::{
-    ActionApproval, CheckpointRecord, Project, QuickActionCommand, QuickActionSummary, ReviewNote,
-    Thread, TrustWarning, Turn, TurnUsage, Workspace, WorktreeRisk, WorktreeSetupStartup,
+    ActionApproval, BackgroundTaskSummary, CheckpointRecord, Project, QuickActionCommand,
+    QuickActionSummary, ReviewNote, Thread, TrustWarning, Turn, TurnUsage, Workspace, WorktreeRisk,
+    WorktreeSetupStartup,
 };
 use crate::error::ErrorCode;
 use crate::host::HostDescriptor;
@@ -265,6 +266,14 @@ pub struct ProjectsResponse {
 #[ts(export_to = "../../packages/protocol-ts/src/http.d.ts")]
 pub struct ThreadsResponse {
     pub threads: Vec<Thread>,
+}
+
+/// Background task listing returned by `GET /api/background-tasks/running`.
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Default, TS)]
+#[serde(default)]
+#[ts(export_to = "../../packages/protocol-ts/src/http.d.ts")]
+pub struct RunningBackgroundTasksResponse {
+    pub background_tasks: Vec<BackgroundTaskSummary>,
 }
 
 /// Turn listing returned by `GET /api/threads/:id/turns`.

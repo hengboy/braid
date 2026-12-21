@@ -641,6 +641,7 @@ fn is_summary_event(event: &ServerEvent) -> bool {
             | ServerEvent::ThreadDeleted { .. }
             | ServerEvent::ProjectDeleted { .. }
             | ServerEvent::PullRequestsUpdated { .. }
+            | ServerEvent::BackgroundTaskUpdated { .. }
             | ServerEvent::RemoteHostsUpdated { .. }
             | ServerEvent::ProvidersUpdated { .. }
             | ServerEvent::BrowserSpaceUpdated { .. }

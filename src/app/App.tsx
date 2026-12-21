@@ -911,6 +911,18 @@ function AppContent({
     () => new Set(Object.keys(hostCompletionMarks ?? {})),
     [hostCompletionMarks],
   );
+  // A finished turn whose background tasks are still running keeps its card's
+  // running mark instead of Done until the last task ends; the host status and
+  // sidebar group stay untouched.
+  const backgroundRunningThreadIds = useMemo(() => {
+    const ids = new Set<string>();
+    for (const [threadId, tasks] of Object.entries(backgroundTasksByThread)) {
+      if (tasks.some((task) => task.status === "running")) {
+        ids.add(threadId);
+      }
+    }
+    return ids;
+  }, [backgroundTasksByThread]);
   // Conversations with browser-local unsent text keep a Draft card mark.
   const draftThreadIds = useThreadDraftIds();
   // One failure hint per thread for the sidebar peek, reduced from the latest
@@ -3207,6 +3219,7 @@ function AppContent({
             archivedThreads={sidebarArchivedThreads}
             storedArchivedThreads={sidebarStoredArchivedThreads}
             doneThreadIds={doneThreadIds}
+            backgroundRunningThreadIds={backgroundRunningThreadIds}
             draftThreadIds={draftThreadIds}
             onDismissMergeConflict={dismissMergeConflict}
             onArchiveThread={archiveThread}

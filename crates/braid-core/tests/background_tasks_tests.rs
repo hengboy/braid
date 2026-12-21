@@ -408,6 +408,12 @@ async fn storage_round_trips_lists_closes_and_deletes_background_tasks() {
         .expect("list");
     assert_eq!(listed.len(), 1);
     assert_eq!(listed[0].updated_at, 2_000);
+    let running = storage
+        .list_running_background_tasks()
+        .await
+        .expect("list running");
+    assert_eq!(running.len(), 1);
+    assert_eq!(running[0].task_id, "task-1");
 
     let closed = storage
         .close_running_background_tasks_for_turn("turn-1", BackgroundTaskStatus::Cancelled, 3_000)
@@ -416,6 +422,14 @@ async fn storage_round_trips_lists_closes_and_deletes_background_tasks() {
     assert_eq!(closed.len(), 1);
     assert_eq!(closed[0].status, BackgroundTaskStatus::Cancelled);
     assert_eq!(closed[0].finished_at, Some(3_000));
+    assert!(
+        storage
+            .list_running_background_tasks()
+            .await
+            .expect("list running after close")
+            .is_empty(),
+        "a closed task must leave the running list"
+    );
     let again = storage
         .close_running_background_tasks_for_turn("turn-1", BackgroundTaskStatus::Failed, 4_000)
         .await

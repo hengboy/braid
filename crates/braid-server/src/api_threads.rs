@@ -6,7 +6,7 @@ use std::sync::Arc;
 use axum::Json;
 use axum::extract::{Query, State};
 use braid_protocol::error::ErrorCode;
-use braid_protocol::http::ThreadSearchResponse;
+use braid_protocol::http::{RunningBackgroundTasksResponse, ThreadSearchResponse};
 
 use crate::router::ApiError;
 use crate::state::ServerState;
@@ -53,4 +53,12 @@ pub(crate) async fn search(
         .search_threads(query, &project_ids, limit)
         .await?;
     Ok(Json(response))
+}
+
+/// Every background task still running on this host, across all threads.
+pub(crate) async fn list_running_background_tasks(
+    State(state): State<Arc<ServerState>>,
+) -> Result<Json<RunningBackgroundTasksResponse>, ApiError> {
+    let background_tasks = state.storage.list_running_background_tasks().await?;
+    Ok(Json(RunningBackgroundTasksResponse { background_tasks }))
 }
