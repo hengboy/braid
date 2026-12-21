@@ -22,15 +22,15 @@ pub fn worktree_resource_usage(path: &Path, base_branch: &str) -> WorktreeResour
         return usage;
     }
     usage.size_bytes = directory_size(path);
-    if let Ok(output) = git_capture(path, &args(&["status", "--porcelain"])) {
-        if output.status.success() {
-            usage.dirty_files = output
-                .stdout
-                .split(|byte| *byte == b'\n')
-                .filter(|line| !line.is_empty())
-                .count()
-                .min(u32::MAX as usize) as u32;
-        }
+    if let Ok(output) = git_capture(path, &args(&["status", "--porcelain"]))
+        && output.status.success()
+    {
+        usage.dirty_files = output
+            .stdout
+            .split(|byte| *byte == b'\n')
+            .filter(|line| !line.is_empty())
+            .count()
+            .min(u32::MAX as usize) as u32;
     }
     let base = base_branch.trim();
     if !base.is_empty() {

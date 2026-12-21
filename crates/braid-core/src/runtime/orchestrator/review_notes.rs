@@ -48,6 +48,17 @@ fn validate_note_lines(start_line: i64, end_line: i64) -> Result<(), String> {
     Ok(())
 }
 
+/// Fields for one new persisted review note.
+pub(super) struct ReviewNoteCreate {
+    pub(super) workspace_id: String,
+    pub(super) path: String,
+    pub(super) side: ReviewNoteSide,
+    pub(super) start_line: i64,
+    pub(super) end_line: i64,
+    pub(super) snippet: String,
+    pub(super) body: String,
+}
+
 /// Partial update fields for one persisted review note.
 pub(super) struct ReviewNoteUpdate {
     pub(super) note_id: String,
@@ -62,15 +73,18 @@ impl Actor {
     pub(super) async fn plan_review_note_create(
         &self,
         transaction: &mut Transaction<'_, Sqlite>,
-        workspace_id: String,
-        path: String,
-        side: ReviewNoteSide,
-        start_line: i64,
-        end_line: i64,
-        snippet: String,
-        body: String,
+        create: ReviewNoteCreate,
         now: i64,
     ) -> Result<Outcome, CoreError> {
+        let ReviewNoteCreate {
+            workspace_id,
+            path,
+            side,
+            start_line,
+            end_line,
+            snippet,
+            body,
+        } = create;
         let project_id: Option<String> =
             sqlx::query_scalar("SELECT project_id FROM proj_workspaces WHERE workspace_id = ?")
                 .bind(&workspace_id)

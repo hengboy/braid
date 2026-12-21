@@ -38,6 +38,15 @@ pub struct GitWorkspaceConfig {
     pub previous_worktrees_roots: Vec<PathBuf>,
 }
 
+/// Shared locations and naming for one submodule worktree recursion level.
+#[derive(Clone, Copy)]
+struct SubmoduleWorktreeEnv<'a> {
+    worktree_path: &'a Path,
+    main_root: &'a Path,
+    branch_name: &'a str,
+    lock_reason: &'a str,
+}
+
 /// Git-backed implementation of the workspace and checkpoint port.
 pub struct GitWorkspace {
     pub(crate) config: GitWorkspaceConfig,
@@ -410,15 +419,13 @@ impl GitWorkspace {
         lock_reason: &str,
     ) -> Result<(), GitError> {
         let mut created: Vec<CreatedSubmoduleWorktree> = Vec::new();
-        let result = self.create_submodule_worktrees_in(
+        let env = SubmoduleWorktreeEnv {
             worktree_path,
             main_root,
             branch_name,
             lock_reason,
-            "",
-            0,
-            &mut created,
-        );
+        };
+        let result = self.create_submodule_worktrees_in(&env, "", 0, &mut created);
         if let Err(error) = result {
             rollback_created_submodule_worktrees(&created);
             return Err(error);
@@ -428,14 +435,17 @@ impl GitWorkspace {
 
     fn create_submodule_worktrees_in(
         &self,
-        worktree_path: &Path,
-        main_root: &Path,
-        branch_name: &str,
-        lock_reason: &str,
+        env: &SubmoduleWorktreeEnv<'_>,
         prefix: &str,
         depth: usize,
         created: &mut Vec<CreatedSubmoduleWorktree>,
     ) -> Result<(), GitError> {
+        let SubmoduleWorktreeEnv {
+            worktree_path,
+            main_root,
+            branch_name,
+            lock_reason,
+        } = *env;
         if depth > MAX_SUBMODULE_DEPTH {
             return Err(GitError::validation(format!(
                 "submodule nesting exceeds {MAX_SUBMODULE_DEPTH} levels"
@@ -474,15 +484,13 @@ impl GitWorkspace {
             if let Err(error) = self.lock_checkout(&submodule.main, &sub_worktree, lock_reason) {
                 return Err(with_submodule_context(&full_path, error));
             }
-            self.create_submodule_worktrees_in(
-                &sub_worktree,
-                &submodule.main,
+            let child_env = SubmoduleWorktreeEnv {
+                worktree_path: &sub_worktree,
+                main_root: &submodule.main,
                 branch_name,
                 lock_reason,
-                &full_path,
-                depth + 1,
-                created,
-            )?;
+            };
+            self.create_submodule_worktrees_in(&child_env, &full_path, depth + 1, created)?;
         }
         Ok(())
     }
@@ -500,15 +508,13 @@ impl GitWorkspace {
         lock_reason: &str,
     ) -> Result<(), GitError> {
         let mut created: Vec<CreatedSubmoduleWorktree> = Vec::new();
-        let result = self.reconcile_submodule_worktrees_in(
+        let env = SubmoduleWorktreeEnv {
             worktree_path,
             main_root,
             branch_name,
             lock_reason,
-            "",
-            0,
-            &mut created,
-        );
+        };
+        let result = self.reconcile_submodule_worktrees_in(&env, "", 0, &mut created);
         if let Err(error) = result {
             rollback_created_submodule_worktrees(&created);
             return Err(error);
@@ -518,14 +524,17 @@ impl GitWorkspace {
 
     fn reconcile_submodule_worktrees_in(
         &self,
-        worktree_path: &Path,
-        main_root: &Path,
-        branch_name: &str,
-        lock_reason: &str,
+        env: &SubmoduleWorktreeEnv<'_>,
         prefix: &str,
         depth: usize,
         created: &mut Vec<CreatedSubmoduleWorktree>,
     ) -> Result<(), GitError> {
+        let SubmoduleWorktreeEnv {
+            worktree_path,
+            main_root,
+            branch_name,
+            lock_reason,
+        } = *env;
         if depth > MAX_SUBMODULE_DEPTH {
             return Err(GitError::validation(format!(
                 "submodule nesting exceeds {MAX_SUBMODULE_DEPTH} levels"
@@ -562,11 +571,14 @@ impl GitWorkspace {
                         }
                         self.lock_checkout(&submodule.main, &sub_worktree, lock_reason)
                             .map_err(|error| with_submodule_context(&full_path, error))?;
-                        self.reconcile_submodule_worktrees_in(
-                            &sub_worktree,
-                            &submodule.main,
+                        let child_env = SubmoduleWorktreeEnv {
+                            worktree_path: &sub_worktree,
+                            main_root: &submodule.main,
                             branch_name,
                             lock_reason,
+                        };
+                        self.reconcile_submodule_worktrees_in(
+                            &child_env,
                             &full_path,
                             depth + 1,
                             created,
@@ -633,15 +645,13 @@ impl GitWorkspace {
             if let Err(error) = self.lock_checkout(&submodule.main, &sub_worktree, lock_reason) {
                 return Err(with_submodule_context(&full_path, error));
             }
-            self.reconcile_submodule_worktrees_in(
-                &sub_worktree,
-                &submodule.main,
+            let child_env = SubmoduleWorktreeEnv {
+                worktree_path: &sub_worktree,
+                main_root: &submodule.main,
                 branch_name,
                 lock_reason,
-                &full_path,
-                depth + 1,
-                created,
-            )?;
+            };
+            self.reconcile_submodule_worktrees_in(&child_env, &full_path, depth + 1, created)?;
         }
         Ok(())
     }
