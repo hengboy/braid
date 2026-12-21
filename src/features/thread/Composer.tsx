@@ -453,7 +453,7 @@ function useCompactViewport(): boolean {
 // One fixed panel height keeps the cascade steady while a click loads the
 // effort column; each column scrolls inside that height.
 const CASCADE_PANEL =
-  "absolute bottom-full left-0 z-30 mb-1.5 flex h-72 max-w-[calc(100vw-2rem)] overflow-hidden rounded-md border border-border-strong bg-surface-raised shadow-2xl";
+  "absolute bottom-full left-0 z-30 mb-1.5 flex h-80 max-w-[calc(100vw-2rem)] overflow-hidden rounded-md border border-border-strong bg-surface-raised shadow-2xl";
 
 const CASCADE_HEADING =
   "shrink-0 px-2 pt-1 pb-1.5 mb-1 border-b border-border text-[10px] font-semibold tracking-wider text-muted-foreground uppercase";
@@ -710,7 +710,13 @@ export function Composer({
       if (!branchMenuRef.current?.contains(target)) {
         setMenu((current) => (current === "branch" ? null : current));
       }
-      if (!modelMenuRef.current?.contains(target)) {
+      if (
+        !modelMenuRef.current?.contains(target) &&
+        !(
+          target instanceof Element &&
+          target.closest("[data-picker-quota-tooltip]")
+        )
+      ) {
         setModelOpen(false);
         setEffortModel(null);
       }
@@ -1453,6 +1459,7 @@ export function Composer({
       <div
         key={options.id}
         role="option"
+        aria-label={options.label}
         aria-selected={selected}
         tabIndex={0}
         title={options.label}
@@ -1502,6 +1509,7 @@ export function Composer({
             <PickerQuotaSummary
               snapshot={quotaSnapshot}
               loading={quota.isLoading}
+              nowMs={quota.nowMs}
             />
           ) : null}
         </span>
@@ -2582,7 +2590,7 @@ export function Composer({
                 >
                   <div
                     className={cn(
-                      "w-40 shrink-0 border-r border-border sm:w-52",
+                      "w-48 shrink-0 border-r border-border sm:w-60",
                       CASCADE_COLUMN,
                     )}
                   >

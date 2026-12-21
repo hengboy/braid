@@ -129,6 +129,7 @@ import {
   type SidebarTool,
 } from "../features/projects/SidebarFooter";
 import { SidebarProjectFilter } from "../features/projects/SidebarProjectFilter";
+import { providerQuotaQueryKey } from "../features/provider-quota";
 import { useThreadDraftIds } from "../features/thread/composer-drafts";
 import {
   resolveAnalysisRunner,
@@ -2522,6 +2523,7 @@ function AppContent({
   // provider that stays not ready or a rejected answer cannot loop, and a fresh
   // client object is allowed its own single attempt.
   const convergedClients = useRef(new WeakSet<BraidClient>());
+  const settlingClients = useRef(new WeakSet<BraidClient>());
   const settlingClient = useRef<BraidClient | null>(null);
   useEffect(() => {
     settlingClient.current = client;
@@ -2535,6 +2537,9 @@ function AppContent({
             provider.catalog_is_authoritative === false,
         ));
     if (!stale) {
+      if (settlingClients.current.has(client)) {
+        return;
+      }
       setProviderRefreshSettled(true);
       return;
     }
@@ -2542,13 +2547,58 @@ function AppContent({
       return;
     }
     convergedClients.current.add(client);
+    settlingClients.current.add(client);
     setProviderRefreshSettled(false);
     void refreshProviders().finally(() => {
+      settlingClients.current.delete(client);
       if (settlingClient.current === client) {
         setProviderRefreshSettled(true);
       }
     });
   }, [client, descriptor, refreshProviders]);
+
+  // After the provider catalog settles on a local embedded host, preload the
+  // official-plan quota cache once per client object so the composer picker
+  // and Usage page reuse the seeded answer. A new client object is allowed its
+  // own single attempt; failures stay silent and surfaces read on demand.
+  const quotaRefreshedClients = useRef(new WeakSet<BraidClient>());
+  useEffect(() => {
+    if (!providerRefreshSettled) {
+      return;
+    }
+    if (descriptor?.kind !== "local_embedded") {
+      return;
+    }
+    const providers = descriptor.available_providers;
+    if (!providers || providers.length === 0) {
+      return;
+    }
+    if (settlingClients.current.has(client)) {
+      return;
+    }
+    const refreshQuotas = client.http.refreshProviderQuotas;
+    if (typeof refreshQuotas !== "function") {
+      return;
+    }
+    if (quotaRefreshedClients.current.has(client)) {
+      return;
+    }
+    quotaRefreshedClients.current.add(client);
+    void Promise.resolve()
+      .then(() => refreshQuotas.call(client.http))
+      .then((response) => {
+        if (!response || !Array.isArray(response.snapshots)) {
+          return;
+        }
+        queryClient.setQueryData(
+          providerQuotaQueryKey(client.hostId),
+          response,
+        );
+      })
+      .catch(() => {
+        // The startup quota refresh is best effort.
+      });
+  }, [client, descriptor, providerRefreshSettled, queryClient]);
 
   /**
    * Asks the host for a commit message from the thread's diff. An empty diff is

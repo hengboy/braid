@@ -22,13 +22,13 @@ import {
   formatQuotaDuration,
   formatRemainingPercent,
   formatUsedWithReset,
-  isLowQuota,
   nextAutoRefreshAt,
   quotaLastAttemptAge,
   quotaRemainingPercent,
   quotaResetText,
   quotaStatusBadgeLabel,
   quotaStatusCopy,
+  quotaTone,
   quotaUpdatedAge,
   quotaWindowLabel,
   refreshableSnapshots,
@@ -70,17 +70,21 @@ function QuotaWindowRow({
 }) {
   const t = useT();
   const remaining = quotaRemainingPercent(window);
-  const low = isLowQuota(window.remaining_percent);
+  const tone = quotaTone(window.remaining_percent);
   const label = quotaWindowLabel(window, t);
   const reset = quotaResetText(window, nowMs, t);
   return (
-    <li className="flex min-w-0 flex-col gap-1">
+    <li data-quota-tone={tone} className="flex min-w-0 flex-col gap-1">
       <div className="flex items-baseline justify-between gap-2 text-[11px]">
         <span className="min-w-0 truncate">{label}</span>
         <span
           className={cn(
             "shrink-0 font-medium tabular-nums",
-            low && "text-danger",
+            tone === "danger"
+              ? "text-danger"
+              : tone === "warning"
+                ? "text-warning"
+                : undefined,
           )}
         >
           {formatRemainingPercent(window, t)}
@@ -97,7 +101,11 @@ function QuotaWindowRow({
         <span
           className={cn(
             "block h-full rounded-full",
-            low ? "bg-danger" : "bg-accent",
+            tone === "danger"
+              ? "bg-danger"
+              : tone === "warning"
+                ? "bg-warning"
+                : "bg-success",
           )}
           style={{ width: `${remaining}%` }}
         />
