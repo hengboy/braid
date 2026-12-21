@@ -50,11 +50,16 @@ const branchesFixture = {
 
 async function renderDraft(
   user: User,
-  options: { branches?: typeof branchesFixture } = {},
+  options: {
+    branches?: typeof branchesFixture;
+    autoWorktree?: boolean;
+  } = {},
 ): Promise<FakeClient> {
   const client = createFakeClient();
   client.store.setHostDescriptor(client.hostId, hostDescriptor());
-  client.http.listProjects.mockResolvedValue([project()]);
+  client.http.listProjects.mockResolvedValue([
+    { ...project(), ...(options.autoWorktree ? { auto_worktree: true } : {}) },
+  ]);
   client.http.listThreads.mockResolvedValue([]);
   client.http.listWorkspaces.mockResolvedValue([
     workspaceFixture({ kind: "main", branch_name: "main" }),
@@ -349,6 +354,89 @@ describe("draft branch picker", () => {
     const create = dispatched(client, "thread_create")[0];
     expect(create).toEqual(expect.objectContaining({ workspace_mode: "auto" }));
     expect(create).not.toHaveProperty("worktree_base_branch");
+  });
+
+  it("checks the worktree box by default for an Auto worktree project", async () => {
+    const user = userEvent.setup();
+    const client = await renderDraft(user, {
+      branches: branchesFixture,
+      autoWorktree: true,
+    });
+
+    const picker = await openPicker(user);
+    const checkbox = within(picker).getByRole("menuitemcheckbox", {
+      name: /start in a new isolated worktree/i,
+    });
+    await waitFor(() =>
+      expect(checkbox).toHaveAttribute("aria-checked", "true"),
+    );
+    expect(screen.getByTestId("draft-worktree-tag")).toBeInTheDocument();
+    await user.click(screen.getByLabelText("Branch"));
+    expect(
+      screen.getByRole("button", { name: "Start in New Worktree" }),
+    ).toBeInTheDocument();
+
+    const composer = screen.getByPlaceholderText(
+      "Ask anything, @ for skills and commands",
+    );
+    await user.type(composer, "start in the project worktree");
+    await user.click(
+      screen.getByRole("button", { name: "Start in New Worktree" }),
+    );
+    await waitFor(() =>
+      expect(dispatched(client, "thread_create")).toHaveLength(1),
+    );
+    expect(dispatched(client, "thread_create")[0]).toEqual(
+      expect.objectContaining({
+        workspace_mode: "worktree",
+        worktree_base_branch: "main",
+      }),
+    );
+  });
+
+  it("lets a draft opt out to the main checkout and resets the default next time", async () => {
+    const user = userEvent.setup();
+    const client = await renderDraft(user, {
+      branches: branchesFixture,
+      autoWorktree: true,
+    });
+
+    const picker = await openPicker(user);
+    const checkbox = within(picker).getByRole("menuitemcheckbox", {
+      name: /start in a new isolated worktree/i,
+    });
+    await waitFor(() =>
+      expect(checkbox).toHaveAttribute("aria-checked", "true"),
+    );
+    await user.click(checkbox);
+    expect(screen.getByRole("button", { name: "Send" })).toBeInTheDocument();
+
+    const composer = screen.getByPlaceholderText(
+      "Ask anything, @ for skills and commands",
+    );
+    await user.type(composer, "keep this one in main");
+    await user.click(screen.getByRole("button", { name: "Send" }));
+    await waitFor(() =>
+      expect(dispatched(client, "thread_create")).toHaveLength(1),
+    );
+    const create = dispatched(client, "thread_create")[0];
+    expect(create).toEqual(expect.objectContaining({ workspace_mode: "main" }));
+    expect(create).not.toHaveProperty("worktree_base_branch");
+
+    await screen.findByRole("button", { name: "Auth refactor" });
+    const sidebar = await screen.findByRole("complementary", {
+      name: /projects/i,
+    });
+    await user.click(
+      within(sidebar).getByRole("button", { name: "New thread in braid" }),
+    );
+    await screen.findByText("What should we build in braid?");
+    const nextPicker = await openPicker(user);
+    expect(
+      within(nextPicker).getByRole("menuitemcheckbox", {
+        name: /start in a new isolated worktree/i,
+      }),
+    ).toHaveAttribute("aria-checked", "true");
   });
 
   it("marks the checked button without adding a composer chip", async () => {

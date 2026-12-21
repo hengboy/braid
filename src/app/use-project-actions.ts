@@ -634,8 +634,12 @@ export function useProjectActions(input: {
           reasoning_effort: draft.reasoningEffort,
           permission_mode: draft.permissionMode,
           interaction_mode: draft.interactionMode,
-          workspace_mode: draft.worktree ? "worktree" : "auto",
-          // The base travels only with an isolated worktree request; the default
+          workspace_mode: draft.worktree
+            ? "worktree"
+            : draft.mainCheckout
+              ? "main"
+              : "auto",
+          // The base travels only with an isolated worktree request; the plain
           // draft path stays byte-for-byte the old `workspace_mode: "auto"`.
           ...(draft.worktree && draft.worktreeBaseBranch
             ? { worktree_base_branch: draft.worktreeBaseBranch }
