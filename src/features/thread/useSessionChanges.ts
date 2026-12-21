@@ -36,8 +36,11 @@ export type SessionChangeTotals = {
 const PAGE_LIMIT = 100;
 /** Bound on followed pages so a misbehaving host cannot loop forever. */
 const MAX_PAGES = 20;
-/** Delay that folds a burst of file-change events into one diff read. */
-const REFRESH_DELAY_MS = 200;
+/** Delay that folds a burst of file-change events into one diff read.
+ *
+ * Longer than the host watcher's 300 ms debounce window, so sustained writes
+ * collapse into one trailing read instead of draining the diff rate limit. */
+const REFRESH_DELAY_MS = 500;
 
 function noopSubscribe() {
   return () => {};
