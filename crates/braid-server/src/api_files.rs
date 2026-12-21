@@ -74,7 +74,7 @@ const ACTIVE_EXTENSIONS: [&str; 9] = [
 /// Only refusal text differs between the two boundaries; every confinement, typing, size and header
 /// rule is shared.
 #[derive(Clone, Copy)]
-enum PreviewBoundary {
+pub(crate) enum PreviewBoundary {
     Workspace,
     Project,
 }
@@ -88,22 +88,22 @@ impl PreviewBoundary {
     }
 
     /// The recorded root could not be resolved or is no longer a directory.
-    fn unavailable(self) -> ApiError {
+    pub(crate) fn unavailable(self) -> ApiError {
         ApiError::not_found(format!("{} directory is unavailable", self.label()))
     }
 
     /// The requested path is the boundary root itself, which is never a previewable file.
-    fn root_is_not_a_file(self) -> ApiError {
+    pub(crate) fn root_is_not_a_file(self) -> ApiError {
         forbidden(format!("the {} root is not a file", self.label()))
     }
 
     /// The requested path resolved outside the boundary root.
-    fn escaped(self) -> ApiError {
+    pub(crate) fn escaped(self) -> ApiError {
         forbidden(format!("the requested path escapes the {}", self.label()))
     }
 
     /// Map a filesystem failure onto the canonical HTTP failures for this boundary.
-    fn io_error(self, error: io::Error) -> ApiError {
+    pub(crate) fn io_error(self, error: io::Error) -> ApiError {
         match error.kind() {
             io::ErrorKind::NotFound => {
                 ApiError::not_found(format!("{} file not found", self.label()))
@@ -247,43 +247,11 @@ async fn preview_in_root(
     boundary: PreviewBoundary,
     requested: &str,
 ) -> Result<Response, ApiError> {
-    let root_is_directory = tokio::fs::metadata(root)
-        .await
-        .is_ok_and(|metadata| metadata.is_dir());
-    if !root_is_directory {
-        return Err(boundary.unavailable());
-    }
-
-    let target = resolve_target(root, requested)?;
-    let canonical = tokio::fs::canonicalize(&target)
-        .await
-        .map_err(|error| boundary.io_error(error))?;
+    let canonical = confine_target(root, Some(&state.data_dir), boundary, requested).await?;
 
     // The boundary root itself is a directory, not a previewable file.
     if canonical == root {
         return Err(boundary.root_is_not_a_file());
-    }
-    let in_root = canonical.starts_with(root);
-    if !in_root {
-        return Err(boundary.escaped());
-    }
-    let data_dir = tokio::fs::canonicalize(&state.data_dir)
-        .await
-        .map_err(|_| {
-            ApiError::new(
-                StatusCode::INTERNAL_SERVER_ERROR,
-                ErrorCode::Internal,
-                "host data directory is unavailable",
-            )
-        })?;
-    // A managed worktree checkout may itself live under the host data directory. When the
-    // recorded root is inside `data_dir`, the containment check above is the boundary and the file
-    // is a legitimate workspace file. Any path that is not inside the registered root was already
-    // refused above, so a non-root file under `data_dir` still never leaves this route.
-    if !root.starts_with(&data_dir) && canonical.starts_with(&data_dir) {
-        return Err(forbidden(
-            "the requested path is inside the host data directory",
-        ));
     }
 
     let metadata = tokio::fs::metadata(&canonical)
@@ -490,6 +458,64 @@ fn walk_matching_files(
     });
     let entries = hits.into_iter().take(limit).map(|hit| hit.entry).collect();
     FileSearchResponse { entries, truncated }
+}
+
+/// Resolve `requested` to a canonical path confined to the already canonical `root`.
+///
+/// The root must still be a directory, a relative request is resolved under it, and the
+/// canonical target must stay inside the root and outside the host data directory when the root
+/// is not itself a managed workspace under that directory. Shared by the `/file` routes and the
+/// loopback preview server so both enforce the same confinement.
+pub(crate) async fn confine_target(
+    root: &Path,
+    data_dir: Option<&Path>,
+    boundary: PreviewBoundary,
+    requested: &str,
+) -> Result<PathBuf, ApiError> {
+    let root_is_directory = tokio::fs::metadata(root)
+        .await
+        .is_ok_and(|metadata| metadata.is_dir());
+    if !root_is_directory {
+        return Err(boundary.unavailable());
+    }
+    let target = resolve_target(root, requested)?;
+    let canonical = tokio::fs::canonicalize(&target)
+        .await
+        .map_err(|error| boundary.io_error(error))?;
+    ensure_confined(root, data_dir, boundary, &canonical).await?;
+    Ok(canonical)
+}
+
+/// Require one already canonical path to stay inside `root` and outside the host data directory.
+pub(crate) async fn ensure_confined(
+    root: &Path,
+    data_dir: Option<&Path>,
+    boundary: PreviewBoundary,
+    canonical: &Path,
+) -> Result<(), ApiError> {
+    if !canonical.starts_with(root) {
+        return Err(boundary.escaped());
+    }
+    if let Some(data_dir) = data_dir {
+        let data_dir = tokio::fs::canonicalize(data_dir).await.map_err(|_| {
+            ApiError::new(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                ErrorCode::Internal,
+                "host data directory is unavailable",
+            )
+        })?;
+        // A managed worktree checkout may itself live under the host data directory. When the
+        // recorded root is inside `data_dir`, the containment check above is the boundary and the
+        // file is a legitimate workspace file. Any path that is not inside the registered root
+        // was already refused above, so a non-root file under `data_dir` still never leaves this
+        // route.
+        if !root.starts_with(&data_dir) && canonical.starts_with(&data_dir) {
+            return Err(forbidden(
+                "the requested path is inside the host data directory",
+            ));
+        }
+    }
+    Ok(())
 }
 
 /// Turn one requested path into the filesystem path to canonicalize.

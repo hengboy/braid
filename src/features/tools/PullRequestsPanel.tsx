@@ -6,6 +6,7 @@ import type {
 import { useQueries, useQueryClient } from "@tanstack/react-query";
 import { ArrowLeft, Check, Copy, ExternalLink, RefreshCw } from "lucide-react";
 import { useEffect, useMemo, useState } from "react";
+import { useSessionLinkOpener } from "@/components/agentic/session-link-context";
 import { Button } from "@/components/ui/button";
 import { describeError } from "@/lib/errors";
 import { useT } from "@/lib/i18n";
@@ -155,6 +156,7 @@ export function PullRequestsPanel({
   onOpenThread,
 }: PullRequestsPanelProps) {
   const t = useT();
+  const opener = useSessionLinkOpener();
   const queryClient = useQueryClient();
   const localWorkflow = useToolWorkflowState(hostId);
   const workflow = workflowProp ?? localWorkflow;
@@ -569,8 +571,27 @@ export function PullRequestsPanel({
             {isHttpUrl(pullRequest.url) ? (
               <a
                 href={pullRequest.url}
-                target="_blank"
+                target={opener ? undefined : "_blank"}
                 rel="noopener noreferrer"
+                onClick={(event) => {
+                  if (
+                    opener &&
+                    isHttpUrl(pullRequest.url) &&
+                    opener(pullRequest.url)
+                  ) {
+                    event.preventDefault();
+                  }
+                }}
+                onAuxClick={(event) => {
+                  if (
+                    event.button === 1 &&
+                    opener &&
+                    isHttpUrl(pullRequest.url) &&
+                    opener(pullRequest.url)
+                  ) {
+                    event.preventDefault();
+                  }
+                }}
                 className="inline-flex min-w-0 items-center gap-1 text-sm font-medium hover:underline"
               >
                 <span className="min-w-0 truncate">
@@ -735,8 +756,27 @@ export function PullRequestsPanel({
           {pullRequest && isHttpUrl(pullRequest.url) ? (
             <a
               href={pullRequest.url}
-              target="_blank"
+              target={opener ? undefined : "_blank"}
               rel="noopener noreferrer"
+              onClick={(event) => {
+                if (
+                  opener &&
+                  isHttpUrl(pullRequest.url) &&
+                  opener(pullRequest.url)
+                ) {
+                  event.preventDefault();
+                }
+              }}
+              onAuxClick={(event) => {
+                if (
+                  event.button === 1 &&
+                  opener &&
+                  isHttpUrl(pullRequest.url) &&
+                  opener(pullRequest.url)
+                ) {
+                  event.preventDefault();
+                }
+              }}
               className="inline-flex min-w-0 items-center gap-1 text-sm font-medium hover:underline"
             >
               <span className="min-w-0 truncate">
@@ -919,8 +959,27 @@ export function PullRequestsPanel({
           {pullRequest && isHttpUrl(pullRequest.url) ? (
             <a
               href={pullRequest.url}
-              target="_blank"
+              target={opener ? undefined : "_blank"}
               rel="noopener noreferrer"
+              onClick={(event) => {
+                if (
+                  opener &&
+                  isHttpUrl(pullRequest.url) &&
+                  opener(pullRequest.url)
+                ) {
+                  event.preventDefault();
+                }
+              }}
+              onAuxClick={(event) => {
+                if (
+                  event.button === 1 &&
+                  opener &&
+                  isHttpUrl(pullRequest.url) &&
+                  opener(pullRequest.url)
+                ) {
+                  event.preventDefault();
+                }
+              }}
               className="inline-flex min-w-0 items-center gap-1 text-sm font-medium hover:underline"
             >
               <span className="min-w-0 truncate">

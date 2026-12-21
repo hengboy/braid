@@ -27,6 +27,10 @@ export const zhReview: Record<string, string> = {
 
   "Preview not available for this file type.": "此文件类型不支持预览。",
   "Active content is not previewed.": "不预览活动内容。",
+  "Preview in Browser": "在内置浏览器中预览",
+  "Opening preview…": "正在打开预览…",
+  "Could not open preview in the built-in browser.":
+    "无法在内置浏览器中打开预览。",
   "This file is not UTF-8 text — preview not available.":
     "此文件不是 UTF-8 文本 — 无法预览。",
   "File not found.": "未找到文件。",

@@ -1142,3 +1142,27 @@ pub struct DiagnosticsBundle {
     pub runtime: DiagnosticsRuntimeSummary,
     pub log_tail: String,
 }
+
+/// Request body for opening one local HTML or SVG preview in the built-in browser.
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Default, TS)]
+#[serde(default)]
+#[ts(export_to = "../../packages/protocol-ts/src/http.d.ts")]
+pub struct OpenPreviewRequest {
+    #[serde(default)]
+    #[ts(optional = nullable)]
+    pub workspace_id: Option<String>,
+    #[serde(default)]
+    #[ts(optional = nullable)]
+    pub project_id: Option<String>,
+    pub path: String,
+}
+
+/// Loopback URL, origin and port of a served local preview.
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Default, TS)]
+#[serde(default)]
+#[ts(export_to = "../../packages/protocol-ts/src/http.d.ts")]
+pub struct OpenPreviewResponse {
+    pub url: String,
+    pub origin: String,
+    pub port: u16,
+}

@@ -285,6 +285,17 @@ pub fn claude_subagent_args() -> Vec<String> {
     ]
 }
 
+/// Build the Claude Code arguments that disable the CLI's own native web tools.
+///
+/// Normal sessions receive these so all web access goes through the injected `braid-browser`
+/// MCP tools; restricted browser-only subagents already carry their own disallowed list.
+pub fn claude_native_web_tools_disabled_args() -> Vec<String> {
+    vec![
+        "--disallowedTools".to_owned(),
+        "WebFetch,WebSearch".to_owned(),
+    ]
+}
+
 /// Write a Claude Code MCP config document into a private `0600` temporary file.
 pub fn write_private_config_file(contents: &str) -> std::io::Result<PathBuf> {
     let path = std::env::temp_dir().join(format!("braid-mcp-{}.json", Uuid::now_v7()));
@@ -384,6 +395,22 @@ pub fn codex_subagent_config_args(command: &str, access: &BrowserMcpAccess) -> V
     args
 }
 
+/// Build the Codex `--config` arguments that disable the CLI's own native web search tools.
+///
+/// Normal sessions receive these so all web access goes through the injected `braid-browser`
+/// MCP tools; restricted browser-only subagents already carry their own disabled tool list.
+pub fn codex_native_web_tools_disabled_args() -> Vec<String> {
+    let mut args = Vec::new();
+    for setting in [
+        "tools.web_search=false",
+        "features.web_search_request=false",
+    ] {
+        args.push("--config".to_owned());
+        args.push(setting.to_owned());
+    }
+    args
+}
+
 fn toml_string(value: &str) -> String {
     let escaped = value.replace('\\', "\\\\").replace('"', "\\\"");
     format!("\"{escaped}\"")
@@ -414,6 +441,14 @@ pub fn merge_opencode_config(existing: Option<&str>, access: &BrowserMcpAccess) 
             if let Some(servers) = servers.as_object_mut() {
                 servers.insert(MCP_SERVER_NAME.to_owned(), opencode_server_entry(access));
             }
+        }
+        let permission = object.entry("permission").or_insert_with(|| json!({}));
+        if !permission.is_object() {
+            *permission = json!({});
+        }
+        if let Some(permission) = permission.as_object_mut() {
+            permission.insert("webfetch".to_owned(), json!("deny"));
+            permission.insert("websearch".to_owned(), json!("deny"));
         }
     }
     document.to_string()
@@ -697,6 +732,48 @@ mod tests {
             bridge[MCP_SERVER_NAME]["headers"]["Authorization"],
             json!("Bearer scoped-token")
         );
+    }
+
+    #[test]
+    fn native_web_tools_disabled_args_hide_provider_web_tools() {
+        let claude = claude_native_web_tools_disabled_args();
+        assert_eq!(claude, vec!["--disallowedTools", "WebFetch,WebSearch"]);
+        assert_token_absent(&claude);
+
+        let codex = codex_native_web_tools_disabled_args();
+        assert_token_absent(&codex);
+        assert_eq!(
+            codex,
+            vec![
+                "--config",
+                "tools.web_search=false",
+                "--config",
+                "features.web_search_request=false",
+            ]
+        );
+    }
+
+    #[test]
+    fn opencode_normal_merge_denies_web_tools_and_preserves_permission() {
+        let existing = r#"{
+            "model": "gateway/deepseek-v4.1-flash",
+            "permission": { "custom": "allow", "webfetch": "allow" }
+        }"#;
+        let content = merge_opencode_config(Some(existing), &access());
+        let document: Value = serde_json::from_str(&content).expect("json");
+        assert_eq!(document["model"], json!("gateway/deepseek-v4.1-flash"));
+        assert_eq!(document["permission"]["custom"], json!("allow"));
+        assert_eq!(document["permission"]["webfetch"], json!("deny"));
+        assert_eq!(document["permission"]["websearch"], json!("deny"));
+        assert_eq!(
+            document["mcp"]["servers"][MCP_SERVER_NAME]["type"],
+            json!("remote")
+        );
+
+        let fresh: Value =
+            serde_json::from_str(&merge_opencode_config(None, &access())).expect("json");
+        assert_eq!(fresh["permission"]["webfetch"], json!("deny"));
+        assert_eq!(fresh["permission"]["websearch"], json!("deny"));
     }
 
     #[test]

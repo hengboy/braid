@@ -32,10 +32,8 @@ use tokio::io::AsyncBufReadExt;
 use tokio::sync::{Mutex, broadcast, watch};
 use uuid::Uuid;
 
-#[cfg(not(unix))]
-use crate::cdp::LoopbackWsTransport;
 use crate::cdp::transport::base64_decode;
-use crate::cdp::{CdpClient, CdpTransport, PipeTransport};
+use crate::cdp::{CdpClient, CdpTransport, LoopbackWsTransport, PipeTransport};
 use crate::engine::discovery::BrowserDiscovery;
 use crate::engine::{
     BrowserEngine, BrowserLaunchConfig, BrowserSpaceRuntime, EngineEvent, NativeWindowBounds,
@@ -58,6 +56,9 @@ pub struct ChromiumEngineConfig {
     pub executable_path: Option<PathBuf>,
     pub extra_args: Vec<String>,
     pub engine_name: String,
+    /// Expose the managed Chromium's CDP endpoint on a loopback port instead of the pipe.
+    /// Enabled only by an explicit test env gate; production keeps the portless pipe.
+    pub loopback_cdp: bool,
 }
 
 impl Default for ChromiumEngineConfig {
@@ -66,6 +67,7 @@ impl Default for ChromiumEngineConfig {
             executable_path: None,
             extra_args: Vec::new(),
             engine_name: "chromium".to_owned(),
+            loopback_cdp: false,
         }
     }
 }
@@ -197,7 +199,6 @@ pub fn build_screencast_frame(
 /// Concrete transport used by the managed engine.
 enum EngineTransport {
     Pipe(PipeTransport),
-    #[cfg(not(unix))]
     Websocket(LoopbackWsTransport),
 }
 
@@ -206,7 +207,6 @@ impl CdpTransport for EngineTransport {
     async fn send_frame(&self, payload: &[u8]) -> BrowserResult<()> {
         match self {
             Self::Pipe(transport) => transport.send_frame(payload).await,
-            #[cfg(not(unix))]
             Self::Websocket(transport) => transport.send_frame(payload).await,
         }
     }
@@ -214,7 +214,6 @@ impl CdpTransport for EngineTransport {
     async fn recv_frame(&self) -> BrowserResult<Option<Vec<u8>>> {
         match self {
             Self::Pipe(transport) => transport.recv_frame().await,
-            #[cfg(not(unix))]
             Self::Websocket(transport) => transport.recv_frame().await,
         }
     }
@@ -222,7 +221,6 @@ impl CdpTransport for EngineTransport {
     async fn recv_frame_into(&self, buf: &mut Vec<u8>) -> BrowserResult<bool> {
         match self {
             Self::Pipe(transport) => transport.recv_frame_into(buf).await,
-            #[cfg(not(unix))]
             Self::Websocket(transport) => transport.recv_frame_into(buf).await,
         }
     }
@@ -230,7 +228,6 @@ impl CdpTransport for EngineTransport {
     async fn close(&self) -> BrowserResult<()> {
         match self {
             Self::Pipe(transport) => transport.close().await,
-            #[cfg(not(unix))]
             Self::Websocket(transport) => transport.close().await,
         }
     }
@@ -238,7 +235,6 @@ impl CdpTransport for EngineTransport {
     fn is_open(&self) -> bool {
         match self {
             Self::Pipe(transport) => transport.is_open(),
-            #[cfg(not(unix))]
             Self::Websocket(transport) => transport.is_open(),
         }
     }
@@ -246,7 +242,6 @@ impl CdpTransport for EngineTransport {
     fn transport_name(&self) -> &'static str {
         match self {
             Self::Pipe(transport) => transport.transport_name(),
-            #[cfg(not(unix))]
             Self::Websocket(transport) => transport.transport_name(),
         }
     }
@@ -415,6 +410,17 @@ impl ChromiumEngine {
         args
     }
 
+    /// Replace the pipe transport arguments with a loopback CDP port for test automation.
+    ///
+    /// Chrome rejects cross-origin DevTools clients unless their origin is allowed, so the wildcard
+    /// `--remote-allow-origins=*` accompanies the ephemeral (`0`) port. This is only applied behind
+    /// the explicit loopback test gate and never in production.
+    pub fn apply_loopback_cdp_args(args: &mut Vec<String>) {
+        args.retain(|arg| arg != "--remote-debugging-pipe");
+        args.push("--remote-debugging-port=0".to_owned());
+        args.push("--remote-allow-origins=*".to_owned());
+    }
+
     /// Reconfigure a running screencast with new viewport/quality settings.
     pub async fn reconfigure_screencast(
         &self,
@@ -473,11 +479,19 @@ impl ChromiumEngine {
         let launch_id = Uuid::now_v7().to_string();
         let pid_file = profile_dir.join(".braid-chrome.pid");
 
+        let loopback_cdp = self.config.loopback_cdp;
         let mut args = Self::build_launch_args(&profile_dir, display_mode);
         #[cfg(not(unix))]
         {
             args.retain(|arg| arg != "--remote-debugging-pipe");
             args.push("--remote-debugging-port=0".to_owned());
+            if loopback_cdp {
+                args.push("--remote-allow-origins=*".to_owned());
+            }
+        }
+        #[cfg(unix)]
+        if loopback_cdp {
+            Self::apply_loopback_cdp_args(&mut args);
         }
         for arg in extra_args.iter().filter(|arg| {
             !arg.starts_with("--user-data-dir") && !arg.starts_with("--remote-debugging-port")
@@ -488,7 +502,8 @@ impl ChromiumEngine {
             args.push(arg.clone());
         }
 
-        let (transport, mut child) = spawn_browser(&executable, &args, &profile_dir).await?;
+        let (transport, mut child) =
+            spawn_browser(&executable, &args, &profile_dir, loopback_cdp).await?;
         let pid = child.id().ok_or_else(|| {
             BrowserError::Internal("spawned browser has no process id".to_owned())
         })?;
@@ -2877,14 +2892,20 @@ async fn spawn_browser(
     executable: &Path,
     args: &[String],
     profile_dir: &Path,
+    loopback_cdp: bool,
 ) -> BrowserResult<(EngineTransport, tokio::process::Child)> {
     #[cfg(unix)]
     {
-        let _ = profile_dir;
-        spawn_with_pipe(executable, args).await
+        if loopback_cdp {
+            spawn_with_loopback_ws(executable, args, profile_dir).await
+        } else {
+            let _ = profile_dir;
+            spawn_with_pipe(executable, args).await
+        }
     }
     #[cfg(not(unix))]
     {
+        let _ = loopback_cdp;
         spawn_with_loopback_ws(executable, args, profile_dir).await
     }
 }
@@ -3016,7 +3037,6 @@ fn configure_child_cdp_fd(fd: std::os::fd::RawFd) -> std::io::Result<()> {
     Ok(())
 }
 
-#[cfg(not(unix))]
 async fn spawn_with_loopback_ws(
     executable: &Path,
     args: &[String],
@@ -3028,6 +3048,16 @@ async fn spawn_with_loopback_ws(
         .stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::piped());
+    // Keep process-group cleanup (`kill(-pid)`) working in the loopback test mode too.
+    #[cfg(unix)]
+    unsafe {
+        command.pre_exec(|| {
+            if setsid() < 0 {
+                return Err(std::io::Error::last_os_error());
+            }
+            Ok(())
+        });
+    }
     let mut child = command.spawn().map_err(BrowserError::Io)?;
     let pid = child.id().unwrap_or(0);
     let port_file = profile_dir.join("DevToolsActivePort");

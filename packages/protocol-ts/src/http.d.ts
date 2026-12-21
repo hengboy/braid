@@ -241,6 +241,16 @@ export type LogoutResponse = { ok: boolean, };
 export type MergePullRequestResponse = { merged: boolean, };
 
 /**
+ * Request body for opening one local HTML or SVG preview in the built-in browser.
+ */
+export type OpenPreviewRequest = { workspace_id?: string | null, project_id?: string | null, path: string, };
+
+/**
+ * Loopback URL, origin and port of a served local preview.
+ */
+export type OpenPreviewResponse = { url: string, origin: string, port: number, };
+
+/**
  * One page of a workspace diff.
  *
  * A non-empty `next_cursor` names the offset of the following page. The `total_*` fields describe

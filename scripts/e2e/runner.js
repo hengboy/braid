@@ -3,6 +3,7 @@
 // one versioned JSON/HTML report.
 
 import { spawnSync } from "node:child_process";
+import { randomBytes } from "node:crypto";
 import {
   cpSync,
   existsSync,
@@ -14,6 +15,7 @@ import {
 import { createRequire } from "node:module";
 import path from "node:path";
 import process from "node:process";
+import { setTimeout as delay } from "node:timers/promises";
 import { fileURLToPath } from "node:url";
 
 import { chromium } from "playwright-core";
@@ -128,34 +130,50 @@ function printHelp() {
   --fail-fast             Stop after the first failed case
   --keep-env              Keep the sandbox after the run
   --keep-on-fail          Keep the sandbox only when a case failed
-  --headed                Show the browser
+  --headed                Show the managed Chromium window
   --live                  Use the operator's real provider CLIs
   --skip-freshness-check  Do not warn about stale build artifacts
-  --chrome <path>         Chrome executable (default BRAID_CHROME_PATH)
+  --chrome <path>         Chrome executable for host browser discovery (default BRAID_CHROME_PATH)
 `);
 }
 
-function findChrome(explicit) {
-  if (explicit) {
-    if (!existsSync(explicit)) throw new Error(`Chrome not found: ${explicit}`);
-    return explicit;
+/** Sends one bearer-authenticated JSON request to the host API. */
+async function hostJson(baseUrl, token, method, urlPath, body) {
+  const response = await fetch(`${baseUrl}${urlPath}`, {
+    method,
+    headers: {
+      accept: "application/json",
+      authorization: `Bearer ${token}`,
+      ...(body === undefined ? {} : { "content-type": "application/json" }),
+    },
+    body: body === undefined ? undefined : JSON.stringify(body),
+  });
+  const text = await response.text();
+  if (!response.ok) {
+    throw new Error(
+      `${method} ${urlPath} failed: HTTP ${response.status} ${text}`,
+    );
   }
-  const candidates = [
-    "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome",
-    "/Applications/Chromium.app/Contents/MacOS/Chromium",
-    "/Applications/Google Chrome Canary.app/Contents/MacOS/Google Chrome Canary",
-    "C:\\Program Files\\Google\\Chrome\\Application\\chrome.exe",
-    "C:\\Program Files (x86)\\Google\\Chrome\\Application\\chrome.exe",
-    "/usr/bin/google-chrome",
-    "/usr/bin/google-chrome-stable",
-    "/usr/bin/chromium",
-    "/usr/bin/chromium-browser",
-  ];
-  for (const candidate of candidates) {
-    if (existsSync(candidate)) return candidate;
+  return text ? JSON.parse(text) : null;
+}
+
+/** Waits for Chromium's DevToolsActivePort file and reads its endpoint. */
+async function waitForDevToolsActivePort(profileDir, timeout = 30_000) {
+  const portFile = path.join(profileDir, "DevToolsActivePort");
+  const deadline = Date.now() + timeout;
+  while (Date.now() < deadline) {
+    if (existsSync(portFile)) {
+      const [port, browserPath] = readFileSync(portFile, "utf8")
+        .split(/\r?\n/)
+        .map((line) => line.trim());
+      if (/^\d+$/.test(port ?? "") && (browserPath ?? "").startsWith("/")) {
+        return { port: Number(port), browserPath };
+      }
+    }
+    await delay(100);
   }
   throw new Error(
-    "No local Chrome/Chromium executable found. Set BRAID_CHROME_PATH.",
+    `Timed out waiting for ${portFile} from the managed Chromium.`,
   );
 }
 
@@ -263,6 +281,7 @@ async function main() {
 
   let sandbox = null;
   let browser = null;
+  let browserVersion = "";
   let primaryHost = null;
   let sandboxState = { cleaned: false, kept: false, root: "" };
   const suiteRecords = [];
@@ -281,21 +300,64 @@ async function main() {
     sandboxState.root = sandbox.root;
     console.log(`E2E sandbox: ${sandbox.root}`);
 
-    const host = await sandbox.startHost({ name: "primary" });
+    const runnerToken = randomBytes(32).toString("hex");
+    const browserEnv = {
+      BRAID_AUTH_TOKEN: runnerToken,
+      BRAID_BROWSER_LOOPBACK_CDP: "1",
+    };
+    if (options.chromePath) {
+      if (!existsSync(options.chromePath)) {
+        throw new Error(`Chrome not found: ${options.chromePath}`);
+      }
+      browserEnv.BRAID_BROWSER_CHROME_PATH = options.chromePath;
+    }
+    const host = await sandbox.startHost({
+      name: "primary",
+      extraEnv: browserEnv,
+    });
     await host.ready();
     primaryHost = host;
     sandbox.primaryHost = primaryHost;
     console.log(`E2E host: ${primaryHost.baseUrl}`);
 
-    const executablePath = findChrome(options.chromePath);
-    const externalWs = process.env.BRAID_E2E_BROWSER_WS;
-    browser = externalWs
-      ? await chromium.connect(externalWs)
-      : await chromium.launch({
-          executablePath,
-          headless: !options.headed,
-          args: ["--no-sandbox", "--disable-setuid-sandbox"],
-        });
+    const spaceResponse = await hostJson(
+      primaryHost.baseUrl,
+      runnerToken,
+      "POST",
+      "/api/browser/spaces",
+      {
+        project_id: null,
+        name: "E2E Playwright",
+        display_mode: options.headed ? "headful" : "headless",
+      },
+    );
+    const space = spaceResponse.space;
+    const sessionResponse = await hostJson(
+      primaryHost.baseUrl,
+      runnerToken,
+      "POST",
+      "/api/browser/sessions",
+      { space_id: space.space_id, thread_id: null, url: "about:blank" },
+    );
+    const session = sessionResponse.session;
+    const profileDir = path.join(
+      sandbox.home,
+      ".braid",
+      "browser-profiles",
+      space.profile_dir_name,
+    );
+    const { port, browserPath } = await waitForDevToolsActivePort(profileDir);
+    const cdpUrl = `ws://127.0.0.1:${port}${browserPath}`;
+    browser = await chromium.connectOverCDP(cdpUrl);
+    browserVersion = browser.version();
+    sandbox.e2eBrowser = {
+      space,
+      session,
+      cdpUrl,
+      profileDir,
+      token: runnerToken,
+    };
+    console.log(`E2E browser: managed Chromium over ${cdpUrl}`);
     const shared = createRunState();
     shared.hosts.set("primary", primaryHost);
 
@@ -365,8 +427,14 @@ async function main() {
     runError = error;
     sandbox?.killHostsSync();
   } finally {
-    if (browser && !process.env.BRAID_E2E_BROWSER_WS) {
-      await browser.close().catch(() => undefined);
+    const managedBrowser = sandbox?.e2eBrowser;
+    if (managedBrowser && primaryHost?.baseUrl) {
+      await hostJson(
+        primaryHost.baseUrl,
+        managedBrowser.token,
+        "DELETE",
+        `/api/browser/spaces/${encodeURIComponent(managedBrowser.space.space_id)}`,
+      ).catch(() => undefined);
     }
     if (sandbox) {
       const result = await sandbox.cleanup();
@@ -388,7 +456,9 @@ async function main() {
     branch: git(["rev-parse", "--abbrev-ref", "HEAD"]),
     sha: git(["rev-parse", "--short", "HEAD"]),
     node: process.version,
-    chrome: browser ? browser.version() : "",
+    chrome: browserVersion,
+    browser: "managed-chromium",
+    cdp: "loopback",
     playwright: playwrightVersion,
     platform: `${process.platform}-${process.arch}`,
     live: options.live,
@@ -441,11 +511,9 @@ async function main() {
   if (runError) console.error(`  fatal: ${runError.message}`);
   const failed = report.run.status === "failed" || missingShots.length > 0;
   process.exitCode = failed ? 1 : 0;
-  if (process.env.BRAID_E2E_BROWSER_WS) {
-    // A connected browser keeps a socket open; leave it for the browser
-    // server and end this client with the report's exit code.
-    process.exit(failed ? 1 : 0);
-  }
+  // The report is written; exit explicitly so the host-owned Chromium CDP
+  // socket cannot keep this driver alive after the sandbox is gone.
+  process.exit(failed ? 1 : 0);
 }
 
 main().catch((error) => {

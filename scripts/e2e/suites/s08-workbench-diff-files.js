@@ -56,6 +56,64 @@ async function waitForNewThread(
   throw new Error(`No new thread appeared in project ${projectId}`);
 }
 
+/** Polls the project's browser spaces for a matching built-in browser session. */
+async function waitForProjectBrowserSession(
+  page,
+  projectId,
+  predicate,
+  message,
+  timeout = LONG_TIMEOUT,
+) {
+  const deadline = Date.now() + timeout;
+  let seen = [];
+  while (Date.now() < deadline) {
+    const spaceResponse = await apiJson(
+      page,
+      `/api/browser/spaces?project_id=${encodeURIComponent(projectId)}`,
+    );
+    for (const space of spaceResponse.spaces ?? []) {
+      const sessionResponse = await apiJson(
+        page,
+        `/api/browser/sessions?space_id=${encodeURIComponent(space.space_id)}`,
+      );
+      const sessions = sessionResponse.sessions ?? [];
+      seen = sessions.map((item) => ({
+        url: item.url,
+        title: item.title,
+        status: item.status,
+      }));
+      const match = sessions.find(predicate);
+      if (match) return { space, session: match };
+    }
+    await delay(150);
+  }
+  throw new Error(`${message} (sessions: ${JSON.stringify(seen)})`);
+}
+
+/** Removes browser spaces this case created so later suites see a clean host. */
+async function deleteNewProjectSpaces(page, projectId, knownSpaceIds) {
+  try {
+    const response = await apiJson(
+      page,
+      `/api/browser/spaces?project_id=${encodeURIComponent(projectId)}`,
+    );
+    for (const space of response.spaces ?? []) {
+      if (knownSpaceIds.has(space.space_id)) continue;
+      await page.evaluate(
+        async (target) => {
+          await fetch(target, {
+            method: "DELETE",
+            credentials: "same-origin",
+          });
+        },
+        `/api/browser/spaces/${encodeURIComponent(space.space_id)}`,
+      );
+    }
+  } catch {
+    // Cleanup is best effort; the case result already carries the failure.
+  }
+}
+
 /**
  * Creates one isolated `e2e-repo` conversation, completes one deterministic
  * turn on it and returns the thread plus its worktree on disk.
@@ -775,6 +833,189 @@ export default defineSuite({
           },
           { page },
         );
+      },
+    }),
+    defineCase({
+      id: "S08-C04",
+      title: "HTML and SVG previews open in the built-in browser",
+      tags: ["core", "review"],
+      async run(ctx) {
+        const page = await ensureBaseline(ctx);
+        const projectId = await projectIdByName(page, "e2e-repo");
+        const existingSpaces = new Set(
+          (
+            (
+              await apiJson(
+                page,
+                `/api/browser/spaces?project_id=${encodeURIComponent(projectId)}`,
+              )
+            ).spaces ?? []
+          ).map((space) => space.space_id),
+        );
+
+        try {
+          await ctx.step(
+            "S08-C04-S01",
+            "An HTML file preview opens in the built-in browser with its relative stylesheet",
+            async ({ check }) => {
+              const opened = await openWorktreeThread(page, projectId);
+              const worktree = opened.path;
+              writeFileSync(
+                path.join(worktree, "preview-page.html"),
+                `<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <title>Built-in Preview OK</title>
+  <link rel="stylesheet" href="preview-style.css" />
+</head>
+<body>
+  <h1 id="status">Waiting for script</h1>
+  <script>
+    document.getElementById("status").textContent = "Preview script ran";
+  </script>
+</body>
+</html>
+`,
+              );
+              writeFileSync(
+                path.join(worktree, "preview-style.css"),
+                "h1 { color: #123456; }\n",
+              );
+              writeFileSync(
+                path.join(worktree, "preview-diagram.svg"),
+                '<svg xmlns="http://www.w3.org/2000/svg" width="160" height="48"><text x="8" y="28">SVG Preview</text></svg>\n',
+              );
+
+              await openReview(page, "files");
+              const file = page.getByRole("button", {
+                name: "preview-page.html",
+                exact: true,
+              });
+              await file.waitFor({ state: "visible", timeout: LONG_TIMEOUT });
+              await file.click();
+              const pane = page.locator('[data-testid="file-viewer-pane"]');
+              await pane.waitFor({
+                state: "visible",
+                timeout: DEFAULT_TIMEOUT,
+              });
+              const preview = page.getByRole("button", {
+                name: "Preview in Browser",
+                exact: true,
+              });
+              await preview.waitFor({
+                state: "visible",
+                timeout: DEFAULT_TIMEOUT,
+              });
+              await preview.click();
+
+              const panel = page.locator('section[aria-label="Browser panel"]');
+              await panel.waitFor({
+                state: "visible",
+                timeout: LONG_TIMEOUT,
+              });
+              const { space, session } = await waitForProjectBrowserSession(
+                page,
+                projectId,
+                (item) =>
+                  typeof item.url === "string" &&
+                  item.url.startsWith("http://127.0.0.1:") &&
+                  item.url.includes("preview-page.html") &&
+                  item.title === "Built-in Preview OK",
+                "The HTML preview did not open in the built-in browser.",
+              );
+              check(
+                space.project_id === projectId,
+                `The HTML preview opened in space "${space.name}" instead of the project space.`,
+              );
+              check(
+                session.url.startsWith("http://127.0.0.1:"),
+                `The preview URL is not a loopback URL: ${session.url}`,
+              );
+              const stylesheet = await page.request.get(
+                new URL("preview-style.css", session.url).toString(),
+              );
+              check(
+                stylesheet.status() === 200,
+                `The preview stylesheet answered HTTP ${stylesheet.status()}.`,
+              );
+              check(
+                (stylesheet.headers()["content-type"] ?? "")
+                  .toLowerCase()
+                  .startsWith("text/css"),
+                `The preview stylesheet content type was ${stylesheet.headers()["content-type"] ?? "missing"}.`,
+              );
+            },
+            { page },
+          );
+
+          await ctx.step(
+            "S08-C04-S02",
+            "An SVG file preview opens in the built-in browser as image/svg+xml",
+            async ({ check }) => {
+              await openReview(page, "files");
+              const file = page.getByRole("button", {
+                name: "preview-diagram.svg",
+                exact: true,
+              });
+              await file.waitFor({
+                state: "visible",
+                timeout: DEFAULT_TIMEOUT,
+              });
+              await file.click();
+              const pane = page.locator('[data-testid="file-viewer-pane"]');
+              await pane.waitFor({
+                state: "visible",
+                timeout: DEFAULT_TIMEOUT,
+              });
+              const preview = page.getByRole("button", {
+                name: "Preview in Browser",
+                exact: true,
+              });
+              await preview.waitFor({
+                state: "visible",
+                timeout: DEFAULT_TIMEOUT,
+              });
+              await preview.click();
+
+              const panel = page.locator('section[aria-label="Browser panel"]');
+              await panel.waitFor({
+                state: "visible",
+                timeout: LONG_TIMEOUT,
+              });
+              const { session } = await waitForProjectBrowserSession(
+                page,
+                projectId,
+                (item) =>
+                  typeof item.url === "string" &&
+                  item.url.includes("preview-diagram.svg"),
+                "The SVG preview did not open in the built-in browser.",
+              );
+              check(
+                session.url.includes("preview-diagram.svg"),
+                `The SVG preview session stayed at ${session.url}.`,
+              );
+              const svg = await page.request.get(session.url);
+              check(
+                svg.status() === 200,
+                `The SVG preview answered HTTP ${svg.status()}.`,
+              );
+              check(
+                (svg.headers()["content-type"] ?? "")
+                  .toLowerCase()
+                  .includes("image/svg+xml"),
+                `The SVG preview content type was ${svg.headers()["content-type"] ?? "missing"}.`,
+              );
+              check(
+                (await svg.text()).includes("SVG Preview"),
+                "The SVG preview body did not contain the rendered text.",
+              );
+            },
+            { page },
+          );
+        } finally {
+          await deleteNewProjectSpaces(page, projectId, existingSpaces);
+        }
       },
     }),
   ],

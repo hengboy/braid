@@ -732,13 +732,14 @@ process memory, stores peer device tokens in the OS keychain and provider creden
 | Live CLI acceptance | `BRAID_LIVE_CLI_SMOKE=1 cargo test -p braid-adapters --test live_cli_smoke -- --ignored --nocapture` |
 
 `--strict-final` additionally requires every layer entry file and a built `dist/`, so run
-`pnpm build` first. The browser E2E check runs two real-Chrome profiles against a local binary:
+`pnpm build` first. The browser E2E check attaches Playwright over loopback CDP to the host-managed
+Chromium inside two real-Chrome profiles against a local binary:
 a pure-browser host serving the embedded client from a directory with no `dist/`, and a desktop
 bridge that drives one loopback local host plus two peers, switching hosts, disconnecting one peer
 and aggregating another peer's approval. The live suite requires authenticated `codex` and `claude`
 binaries; a missing or unauthenticated CLI is a failure, never a skip. CI runs the single
 `pnpm verify` gate, a separate Linux workflow proves the copied single binary needs no Node or Bun,
-and the browser E2E check stays a local real-Chrome check.
+and the browser E2E check stays a local managed-Chromium check.
 
 ### Verification
 

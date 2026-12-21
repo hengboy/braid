@@ -622,11 +622,12 @@ Host 和外部自动化；桌面应用已经发送原生通知，把其中的 `o
 | 真实 CLI 验收 | `BRAID_LIVE_CLI_SMOKE=1 cargo test -p braid-adapters --test live_cli_smoke -- --ignored --nocapture` |
 
 `--strict-final` 还会要求每个层入口文件与已构建的 `dist/`，因此请先执行 `pnpm build`。浏览器 E2E
-检查用本地二进制运行两个真实 Chrome 场景：一个在没有 `dist/` 的目录中以纯浏览器方式托管内嵌客户端，
+检查通过回环 CDP 将 Playwright 附着到宿主托管的内置 Chromium，用本地二进制运行两个真实浏览器场景：
+一个在没有 `dist/` 的目录中以纯浏览器方式托管内嵌客户端，
 另一个通过桌面桥接驱动一个回环本地宿主与两个对等宿主，切换宿主、断开其中一个并聚合另一个的审批。
 实时套件需要已登录的 `codex` 与 `claude`；缺失或未登录的 CLI 视为失败，绝不跳过。CI 只运行单一的
 `pnpm verify` 门禁，另有独立的 Linux 工作流证明复制出的单二进制不需要 Node 或 Bun，浏览器 E2E 检查
-仍是本地真实 Chrome 检查。
+仍是本地托管 Chromium 检查。
 
 ### 校验
 

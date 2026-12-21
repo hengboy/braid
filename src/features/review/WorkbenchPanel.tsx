@@ -92,6 +92,8 @@ export type WorkbenchPanelProps = {
   canOpenDiff?: boolean;
   /** Opens or focuses a single-file viewer tab. */
   onOpenFile?: (path: string) => void;
+  /** Opens one preview URL in the built-in browser, returning whether it did. */
+  onOpenBrowserUrl?: (url: string) => boolean;
   /** Opens or focuses a spilled blob output tab. */
   onOpenBlob?: (sha256: string, title: string) => void;
   /** Whether the panel currently occupies the widened desktop width. */
@@ -277,6 +279,7 @@ export function WorkbenchPanel({
   canOpenFiles,
   canOpenDiff,
   onOpenFile,
+  onOpenBrowserUrl,
   onOpenBlob,
   expanded,
   onToggleExpand,
@@ -440,6 +443,18 @@ export function WorkbenchPanel({
   const menuTabIndex = tabMenu
     ? tabs.findIndex((tab) => tab.id === tabMenu.tabId)
     : -1;
+  const previewFile = files?.preview;
+  const previewActiveFile =
+    previewFile && onOpenBrowserUrl && activeTab.kind === "file"
+      ? async () => {
+          const response = await previewFile(activeTab.path);
+          if (!onOpenBrowserUrl(response.url)) {
+            throw new Error(
+              t("Could not open preview in the built-in browser."),
+            );
+          }
+        }
+      : undefined;
 
   return (
     <section
@@ -710,6 +725,7 @@ export function WorkbenchPanel({
             name={activeTab.title}
             subtitle={activeTab.path}
             readBlob={() => files.read(activeTab.path)}
+            onPreviewWeb={previewActiveFile}
           />
         ) : (
           <p className="px-3 pt-2 text-xs text-muted-foreground">

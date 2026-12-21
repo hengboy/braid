@@ -730,7 +730,9 @@ impl ProviderAdapter for CodexAdapter {
             config_args = if access.restricted_browser_only {
                 browser_mcp::codex_subagent_config_args(&command, access)
             } else {
-                browser_mcp::codex_config_args(&command, access)
+                let mut args = browser_mcp::codex_config_args(&command, access);
+                args.extend(browser_mcp::codex_native_web_tools_disabled_args());
+                args
             };
         }
         let AppServer {
