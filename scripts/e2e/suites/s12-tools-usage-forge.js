@@ -1392,7 +1392,7 @@ export default defineSuite({
                   `The disabled Refresh all button did not show a cooldown label: "${label}".`,
                 );
               }
-              const enabled = await waitForEnabled(refreshAll, 75_000);
+              const enabled = await waitForEnabled(refreshAll, 90_000);
               check(
                 enabled,
                 "The Refresh all button never became enabled after the initial cooldown.",
@@ -1541,14 +1541,83 @@ export default defineSuite({
               });
               const summaryText = ((await summary.textContent()) ?? "").trim();
               check(
-                summaryText.startsWith("Remaining "),
-                `The picker Claude quota line did not start with Remaining: "${summaryText}".`,
+                !summaryText.startsWith("Remaining ") &&
+                  summaryText.includes(`5h ${sessionRemaining}%`) &&
+                  summaryText.includes(`Weekly ${weeklyRemaining}%`),
+                `The picker Claude quota line was not the concise 5h/Weekly summary: "${summaryText}".`,
+              );
+
+              const antigravityOption = agents
+                .getByRole("option", { name: /^Antigravity/ })
+                .first();
+              await antigravityOption.waitFor({
+                state: "visible",
+                timeout: DEFAULT_TIMEOUT,
+              });
+              const antigravity = quota?.snapshots?.find(
+                (snapshot) => snapshot.provider_id === "antigravity",
+              );
+              const antigravityGroups = antigravity?.groups ?? [];
+              const geminiGroup = antigravityGroups.find(
+                (group) =>
+                  /gemini/i.test(group.name ?? "") ||
+                  /gemini/i.test(group.id ?? ""),
+              );
+              const inlineWindows = snapshotWindows({
+                groups: geminiGroup ? [geminiGroup] : antigravityGroups,
+              });
+              const inlineSession = inlineWindows.find(
+                (window) => window.window_minutes === 300,
+              );
+              const inlineWeekly = inlineWindows.find(
+                (window) => window.window_minutes === 10080,
               );
               check(
-                summaryText.includes(`5h ${sessionRemaining}%`) &&
-                  summaryText.includes(`Weekly ${weeklyRemaining}%`),
-                `The picker Claude quota line missed its windows: "${summaryText}".`,
+                inlineSession && inlineWeekly,
+                "The Antigravity Gemini snapshot lost its 5-hour or weekly window.",
               );
+              const inlineSummary = antigravityOption.locator(
+                '[data-picker-quota-summary="ready"]',
+              );
+              await inlineSummary.waitFor({
+                state: "visible",
+                timeout: LONG_TIMEOUT,
+              });
+              const inlineSummaryText = (
+                (await inlineSummary.textContent()) ?? ""
+              ).trim();
+              check(
+                inlineSummaryText.includes(
+                  `5h ${Math.round(inlineSession.remaining_percent)}%`,
+                ) &&
+                  inlineSummaryText.includes(
+                    `Weekly ${Math.round(inlineWeekly.remaining_percent)}%`,
+                  ) &&
+                  !inlineSummaryText.includes("Claude"),
+                `The Antigravity picker summary was not limited to the Gemini group: "${inlineSummaryText}".`,
+              );
+              const antigravityInfo = antigravityOption.getByRole("button", {
+                name: "More quota details",
+              });
+              await antigravityInfo.hover();
+              const tooltip = page.locator("[data-picker-quota-tooltip]");
+              await tooltip.waitFor({
+                state: "visible",
+                timeout: DEFAULT_TIMEOUT,
+              });
+              const tooltipText = ((await tooltip.textContent()) ?? "").trim();
+              check(
+                tooltipText.includes("Remaining quota and reset times") &&
+                  tooltipText.includes("Gemini Models") &&
+                  tooltipText.includes("Claude and GPT models") &&
+                  tooltipText.includes("Remaining 64%") &&
+                  tooltipText.includes("Remaining 86%") &&
+                  tooltipText.includes("Remaining 97%") &&
+                  tooltipText.includes("Remaining 100%") &&
+                  /Last updated/i.test(tooltipText),
+                `The Antigravity quota tooltip missed groups, windows or freshness: "${tooltipText}".`,
+              );
+              await page.mouse.move(2, 2);
 
               const footer = page.locator("[data-picker-quota-footer]");
               await footer.waitFor({

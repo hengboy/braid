@@ -9,6 +9,22 @@ import { canonicalQuotaProviderId } from "./types";
 /** Remaining percentages below this threshold render in the danger tone. */
 export const LOW_QUOTA_THRESHOLD = 15;
 
+/** Remaining percentages below this threshold render in the warning tone. */
+export const WARNING_QUOTA_THRESHOLD = 30;
+
+export type QuotaTone = "ok" | "warning" | "danger";
+
+/** Unified quota color tone for the picker and the usage page. */
+export function quotaTone(remainingPercent: number): QuotaTone {
+  if (remainingPercent < LOW_QUOTA_THRESHOLD) {
+    return "danger";
+  }
+  if (remainingPercent < WARNING_QUOTA_THRESHOLD) {
+    return "warning";
+  }
+  return "ok";
+}
+
 /** Wire timestamps may be seconds or milliseconds; normalize both to ms. */
 export function timestampToMs(value: number): number {
   return Math.abs(value) < 1e12 ? value * 1000 : value;
@@ -164,6 +180,28 @@ export function quotaUpdatedAge(
   return t("Updated {age}", { age: relativeAge(seconds, t) });
 }
 
+export function quotaLastUpdatedAge(
+  updatedAt: number | null | undefined,
+  nowMs: number,
+  t: Translate,
+): string | null {
+  if (
+    typeof updatedAt !== "number" ||
+    !Number.isFinite(updatedAt) ||
+    updatedAt <= 0
+  ) {
+    return null;
+  }
+  const seconds = Math.max(
+    0,
+    Math.floor((nowMs - timestampToMs(updatedAt)) / 1000),
+  );
+  if (seconds < 60) {
+    return t("Last updated just now");
+  }
+  return t("Last updated {age}", { age: relativeAge(seconds, t) });
+}
+
 export function quotaLastAttemptAge(
   lastAttemptAt: number | null | undefined,
   nowMs: number,
@@ -211,22 +249,39 @@ function compactWindowPart(
 
 export type CompactQuotaSummary = {
   summary: string;
+  tone: QuotaTone;
   low: boolean;
 };
 
+function isGeminiGroup(group: ProviderQuotaSnapshot["groups"][number]) {
+  return (
+    group.name.toLowerCase().includes("gemini") ||
+    group.id.toLowerCase().includes("gemini")
+  );
+}
+
 /**
- * Minimum remaining percent per window length across every group, ordered
- * shortest first so the 5-hour window leads the weekly window.
+ * Minimum remaining percent per window length, ordered shortest first so the
+ * 5-hour window leads the weekly window. Non-Antigravity snapshots merge every
+ * readable group; Antigravity narrows to its Gemini group when one exists.
  */
 export function compactQuotaSummary(
   snapshot: ProviderQuotaSnapshot,
   t: Translate,
 ): CompactQuotaSummary | null {
+  const readableGroups = snapshot.groups.filter((group) =>
+    group.windows.some((window) => Number.isFinite(window.remaining_percent)),
+  );
+  let selectedGroups = readableGroups;
+  if (canonicalQuotaProviderId(snapshot.provider_id) === "antigravity") {
+    const geminiGroup = snapshot.groups.find(isGeminiGroup);
+    selectedGroups = geminiGroup ? [geminiGroup] : readableGroups;
+  }
   const byWindow = new Map<
     string,
     { minutes: number | null; remaining: number }
   >();
-  for (const group of snapshot.groups) {
+  for (const group of selectedGroups) {
     for (const window of group.windows) {
       if (!Number.isFinite(window.remaining_percent)) {
         continue;
@@ -244,9 +299,6 @@ export function compactQuotaSummary(
       }
     }
   }
-  if (byWindow.size === 0) {
-    return null;
-  }
   const entries = [...byWindow.values()].sort((left, right) => {
     if (left.minutes === right.minutes) {
       return 0;
@@ -259,14 +311,23 @@ export function compactQuotaSummary(
     }
     return left.minutes - right.minutes;
   });
-  let low = false;
-  const parts = entries.map((entry) => {
-    if (isLowQuota(entry.remaining)) {
-      low = true;
+  if (entries.length === 0) {
+    return null;
+  }
+  let tone: QuotaTone = "ok";
+  const parts: string[] = [];
+  for (const entry of entries) {
+    const entryTone = quotaTone(entry.remaining);
+    if (entryTone === "danger") {
+      tone = "danger";
+    } else if (entryTone === "warning" && tone === "ok") {
+      tone = "warning";
     }
-    return compactWindowPart(entry.minutes, Math.round(entry.remaining), t);
-  });
-  return { summary: parts.join(" · "), low };
+    parts.push(
+      compactWindowPart(entry.minutes, Math.round(entry.remaining), t),
+    );
+  }
+  return { summary: parts.join(" · "), tone, low: tone === "danger" };
 }
 
 /** Short status copy used inside the compact composer picker rows. */
@@ -289,9 +350,7 @@ export function compactStatusCopy(
       return t("Read failed");
     case "ready": {
       const summary = compactQuotaSummary(snapshot, t);
-      return summary
-        ? t("Remaining {summary}", { summary: summary.summary })
-        : t("Ready");
+      return summary ? summary.summary : t("Ready");
     }
     default:
       return t("Quota unavailable");
