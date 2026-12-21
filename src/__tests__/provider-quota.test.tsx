@@ -18,7 +18,10 @@ import type { ReactNode } from "react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import {
   compactQuotaSummary,
+  formatNextRefreshClock,
+  formatQuotaPlan,
   quotaLastUpdatedAge,
+  quotaStaleNote,
   quotaTone,
   useProviderQuotas,
 } from "../features/provider-quota";
@@ -294,17 +297,19 @@ describe("provider official-plan quota section", () => {
         "Sign in with a Claude subscription account to read official 5-hour and weekly windows.",
       ),
     ).toBeInTheDocument();
+    expect(within(claude).queryByText(/Backend message/)).toBeNull();
     expect(
-      within(claude).getByText(
-        "Backend message: Claude CLI is configured with an API key",
-      ),
-    ).toBeInTheDocument();
+      within(claude).queryByText("Claude CLI is configured with an API key"),
+    ).toBeNull();
     expect(
       within(claude).queryByRole("button", { name: /Refresh|Retry/i }),
     ).toBeNull();
     expect(
       within(claude).queryByRole("button", { name: /Sign in|Install|Copy/i }),
     ).toBeNull();
+    expect(
+      within(claude).getByRole("button", { name: "View details" }),
+    ).toBeInTheDocument();
     expect(claude.querySelector('[data-agent-logo="claude"]')).not.toBeNull();
 
     const codex = within(section).getByRole("article", { name: "Codex" });
@@ -315,8 +320,12 @@ describe("provider official-plan quota section", () => {
     expect(within(codex).getByText(/Used 16% · Resets in/)).toBeInTheDocument();
     expect(within(codex).getByText(/Used 22% · Mon 9:00/)).toBeInTheDocument();
     expect(within(codex).getByText("Plus")).toBeInTheDocument();
+    expect(within(codex).getByText("Normal")).toBeInTheDocument();
     expect(
       within(codex).getByRole("button", { name: "Refresh" }),
+    ).toBeInTheDocument();
+    expect(
+      within(codex).getByRole("button", { name: "View details" }),
     ).toBeInTheDocument();
     expect(codex.querySelector('[data-agent-logo="codex"]')).not.toBeNull();
 
@@ -332,6 +341,9 @@ describe("provider official-plan quota section", () => {
     expect(
       within(opencode).queryByRole("button", { name: /Refresh|Retry/i }),
     ).toBeNull();
+    expect(
+      within(opencode).getByRole("button", { name: "View note" }),
+    ).toBeInTheDocument();
     expect(
       opencode.querySelector('[data-agent-logo="opencode"]'),
     ).not.toBeNull();
@@ -388,6 +400,10 @@ describe("provider official-plan quota section", () => {
       ),
     ).toBeInTheDocument();
     expect(
+      within(antigravity).queryByText(/Launch the CLI without arguments/),
+    ).toBeNull();
+    expect(within(antigravity).queryByText(/Backend message/)).toBeNull();
+    expect(
       within(antigravity).queryByRole("button", { name: /Refresh|Retry/i }),
     ).toBeNull();
     expect(
@@ -397,7 +413,7 @@ describe("provider official-plan quota section", () => {
     ).toBeNull();
   });
 
-  it("disables refresh all and per-card refresh during the server cooldown", async () => {
+  it("does not disable refresh controls during the server cooldown and refreshes immediately", async () => {
     const user = userEvent.setup();
     const now = Date.now();
     const snapshots = baseSnapshots(now).map((snapshot) =>
@@ -405,7 +421,7 @@ describe("provider official-plan quota section", () => {
         ? { ...snapshot, refresh_allowed_at: now + 42_000 }
         : snapshot,
     );
-    mountApp({ response: quotaResponse(now, snapshots) });
+    const { fakes } = mountApp({ response: quotaResponse(now, snapshots) });
     const usage = await openUsage(user);
     const section = await within(usage).findByRole("region", {
       name: "Official plan quotas",
@@ -413,17 +429,24 @@ describe("provider official-plan quota section", () => {
     const codex = await within(section).findByRole("article", {
       name: "Codex",
     });
-    const cardRefresh = within(codex).getByRole("button", {
-      name: /^Refresh in \d+s$/,
-    });
-    expect(cardRefresh).toBeDisabled();
+    await waitFor(() =>
+      expect(fakes.refreshProviderQuotas).toHaveBeenCalledTimes(1),
+    );
+    const cardRefresh = within(codex).getByRole("button", { name: "Refresh" });
+    expect(cardRefresh).toBeEnabled();
     const refreshAll = within(section).getByRole("button", {
-      name: /^Refresh in \d+s$/,
+      name: "Refresh all",
     });
-    expect(refreshAll).toBeDisabled();
+    expect(refreshAll).toBeEnabled();
+    expect(within(section).queryByText(/Refresh in \d+s/)).toBeNull();
+    await user.click(cardRefresh);
+    await waitFor(() =>
+      expect(fakes.refreshProviderQuotas).toHaveBeenCalledTimes(2),
+    );
+    expect(fakes.refreshProviderQuotas).toHaveBeenLastCalledWith("codex");
   });
 
-  it("refreshes all providers and applies the returned response and cooldown", async () => {
+  it("refreshes all providers and applies the returned response without a cooldown lock", async () => {
     const user = userEvent.setup();
     const now = Date.now();
     const initial = quotaResponse(now);
@@ -489,15 +512,41 @@ describe("provider official-plan quota section", () => {
     );
     expect(fakes.refreshProviderQuotas).toHaveBeenLastCalledWith(undefined);
     expect(await within(codex).findByText("Remaining 50%")).toBeInTheDocument();
-    const cooldownButton = within(codex).getByRole("button", {
-      name: /^Refresh in \d+s$/,
-    });
-    expect(cooldownButton).toBeDisabled();
+    const cardRefresh = within(codex).getByRole("button", { name: "Refresh" });
+    expect(cardRefresh).toBeEnabled();
+    expect(within(section).queryByText(/Refresh in \d+s/)).toBeNull();
   });
 
-  it("toggles inline details with source, timing and raw output", async () => {
+  it("shows Refreshing… on usage refresh buttons while pending", async () => {
     const user = userEvent.setup();
-    mountApp({ response: quotaResponse(Date.now()) });
+    const now = Date.now();
+    const response = quotaResponse(now);
+    const client = createFakeClient();
+    client.store.setHostDescriptor(HOST_ID, quotaDescriptor());
+    client.http.listProjects.mockResolvedValue([project()]);
+    seedThread(client);
+    let calls = 0;
+    let resolveRefresh: ((value: ProviderQuotasResponse) => void) | null = null;
+    const fakes = attachQuota(
+      client,
+      async () => response,
+      () => {
+        calls += 1;
+        if (calls === 1) {
+          return Promise.resolve(response);
+        }
+        return new Promise<ProviderQuotasResponse>((resolve) => {
+          resolveRefresh = resolve;
+        });
+      },
+    );
+    renderApp(client);
+    await waitFor(() =>
+      expect(fakes.refreshProviderQuotas).toHaveBeenCalledTimes(1),
+    );
+    await act(async () => {
+      await Promise.resolve();
+    });
     const usage = await openUsage(user);
     const section = await within(usage).findByRole("region", {
       name: "Official plan quotas",
@@ -505,23 +554,307 @@ describe("provider official-plan quota section", () => {
     const codex = await within(section).findByRole("article", {
       name: "Codex",
     });
-    expect(within(codex).queryByText("raw-codex-quota-output")).toBeNull();
-    const details = within(codex).getByRole("button", { name: "Details" });
-    expect(details).toHaveAttribute("aria-expanded", "false");
-    await user.click(details);
-    expect(details).toHaveAttribute("aria-expanded", "true");
+    await user.click(
+      within(section).getByRole("button", { name: "Refresh all" }),
+    );
+    const refreshingButtons = within(section).getAllByRole("button", {
+      name: "Refreshing…",
+    });
+    expect(refreshingButtons.length).toBeGreaterThanOrEqual(2);
+    for (const button of refreshingButtons) {
+      expect(button).toBeDisabled();
+    }
     expect(
-      await within(codex).findByText("raw-codex-quota-output"),
+      within(codex).getByRole("button", { name: "Refreshing…" }),
+    ).toBeDisabled();
+    await act(async () => {
+      resolveRefresh?.(response);
+      await Promise.resolve();
+    });
+    await waitFor(() =>
+      expect(
+        within(section).queryByRole("button", { name: "Refreshing…" }),
+      ).toBeNull(),
+    );
+    expect(
+      within(section).getByRole("button", { name: "Refresh all" }),
+    ).toBeEnabled();
+    expect(
+      within(codex).getByRole("button", { name: "Refresh" }),
+    ).toBeEnabled();
+  });
+
+  it("opens the details modal with source, field notes, raw output and copy feedback", async () => {
+    const user = userEvent.setup();
+    const originalClipboard = Object.getOwnPropertyDescriptor(
+      navigator,
+      "clipboard",
+    );
+    const writeText = vi.fn(async () => undefined);
+    Object.defineProperty(navigator, "clipboard", {
+      value: { writeText },
+      configurable: true,
+      writable: true,
+    });
+    try {
+      mountApp({ response: quotaResponse(Date.now()) });
+      const usage = await openUsage(user);
+      const section = await within(usage).findByRole("region", {
+        name: "Official plan quotas",
+      });
+      const codex = await within(section).findByRole("article", {
+        name: "Codex",
+      });
+      expect(screen.queryByRole("dialog")).toBeNull();
+      expect(within(codex).queryByText("raw-codex-quota-output")).toBeNull();
+      await user.click(
+        within(codex).getByRole("button", { name: "View details" }),
+      );
+      const dialog = await screen.findByRole("dialog", {
+        name: "Codex · Quota read details",
+      });
+      expect(within(dialog).getByText(/Read succeeded/)).toBeInTheDocument();
+      expect(within(dialog).getByText(/Plan Plus/)).toBeInTheDocument();
+      expect(
+        within(dialog).getByText("Source command / RPC"),
+      ).toBeInTheDocument();
+      expect(
+        within(dialog).getByText("codex app-server account/rateLimits/read"),
+      ).toBeInTheDocument();
+      expect(within(dialog).getByText("123 ms")).toBeInTheDocument();
+      expect(
+        within(dialog).getByText("Exit code").nextElementSibling,
+      ).toHaveTextContent("0");
+      expect(within(dialog).getByText("Field notes")).toBeInTheDocument();
+      expect(
+        within(dialog).getByText(/rateLimits\.primary/),
+      ).toBeInTheDocument();
+      expect(
+        within(dialog).getByText("Raw output (redacted, read-only)"),
+      ).toBeInTheDocument();
+      expect(
+        within(dialog).getByText("Read-only · no credentials"),
+      ).toBeInTheDocument();
+      expect(
+        within(dialog).getByText("raw-codex-quota-output"),
+      ).toBeInTheDocument();
+      expect(
+        within(dialog).getByText(
+          "Local host only; actual fields and commands depend on the local CLI version.",
+        ),
+      ).toBeInTheDocument();
+      expect(
+        within(dialog).queryByRole("button", { name: "Close and retry" }),
+      ).toBeNull();
+      const copyButton = within(dialog).getByRole("button", {
+        name: "Copy raw output",
+      });
+      expect(copyButton).toBeEnabled();
+      await user.click(copyButton);
+      await waitFor(() =>
+        expect(writeText).toHaveBeenCalledWith("raw-codex-quota-output"),
+      );
+      expect(
+        await within(dialog).findByText("Copied raw output"),
+      ).toBeInTheDocument();
+      writeText.mockRejectedValueOnce(new Error("clipboard denied"));
+      await user.click(copyButton);
+      expect(
+        await within(dialog).findByText("Could not copy to clipboard."),
+      ).toBeInTheDocument();
+      await user.click(within(dialog).getByRole("button", { name: "Close" }));
+      await waitFor(() => expect(screen.queryByRole("dialog")).toBeNull());
+      await user.click(
+        within(codex).getByRole("button", { name: "View details" }),
+      );
+      await screen.findByRole("dialog", {
+        name: "Codex · Quota read details",
+      });
+      await user.keyboard("{Escape}");
+      await waitFor(() => expect(screen.queryByRole("dialog")).toBeNull());
+    } finally {
+      if (originalClipboard) {
+        Object.defineProperty(navigator, "clipboard", originalClipboard);
+      } else {
+        Reflect.deleteProperty(navigator, "clipboard");
+      }
+    }
+  });
+
+  it("offers close-and-retry only for error details and retries that provider", async () => {
+    const user = userEvent.setup();
+    const now = Date.now();
+    const snapshots = baseSnapshots(now).map((snapshot) =>
+      snapshot.provider_id === "codex"
+        ? { ...snapshot, status: "error" as const, message: "codex timed out" }
+        : snapshot,
+    );
+    const { fakes } = mountApp({ response: quotaResponse(now, snapshots) });
+    const usage = await openUsage(user);
+    const section = await within(usage).findByRole("region", {
+      name: "Official plan quotas",
+    });
+    const codex = await within(section).findByRole("article", {
+      name: "Codex",
+    });
+    await waitFor(() =>
+      expect(fakes.refreshProviderQuotas).toHaveBeenCalledTimes(1),
+    );
+    await user.click(
+      within(codex).getByRole("button", { name: "View details" }),
+    );
+    const dialog = await screen.findByRole("dialog", {
+      name: "Codex · Quota read details",
+    });
+    expect(within(dialog).getByText(/Read failed/)).toBeInTheDocument();
+    await user.click(
+      within(dialog).getByRole("button", { name: "Close and retry" }),
+    );
+    await waitFor(() => expect(screen.queryByRole("dialog")).toBeNull());
+    await waitFor(() =>
+      expect(fakes.refreshProviderQuotas).toHaveBeenCalledTimes(2),
+    );
+    expect(fakes.refreshProviderQuotas).toHaveBeenLastCalledWith("codex");
+
+    const claude = await within(section).findByRole("article", {
+      name: "Claude Code",
+    });
+    await user.click(
+      within(claude).getByRole("button", { name: "View details" }),
+    );
+    const authDialog = await screen.findByRole("dialog", {
+      name: "Claude Code · Quota read details",
+    });
+    expect(
+      within(authDialog).queryByRole("button", { name: "Close and retry" }),
+    ).toBeNull();
+    expect(within(authDialog).getByText("No raw output")).toBeInTheDocument();
+    expect(
+      within(authDialog).getByRole("button", { name: "Copy raw output" }),
+    ).toBeDisabled();
+    await user.click(within(authDialog).getByRole("button", { name: "Close" }));
+    await waitFor(() => expect(screen.queryByRole("dialog")).toBeNull());
+  });
+
+  it("renders one empty state when every snapshot is not installed or unsupported", async () => {
+    const user = userEvent.setup();
+    const now = Date.now();
+    const snapshots = [
+      snapshotFixture({
+        provider_id: "claude",
+        display_name: "Claude Code",
+        status: "not_installed",
+        message: "Claude Code is not installed",
+        hint: "Install Claude Code and make sure `claude` is on PATH.",
+      }),
+      snapshotFixture({
+        provider_id: "opencode",
+        display_name: "OpenCode",
+        status: "unsupported",
+        message: "no official quota command",
+      }),
+    ];
+    mountApp({ response: quotaResponse(now, snapshots) });
+    const usage = await openUsage(user);
+    const section = await within(usage).findByRole("region", {
+      name: "Official plan quotas",
+    });
+    expect(
+      await within(section).findByText(
+        "No local agent CLI quota sources were found.",
+      ),
     ).toBeInTheDocument();
     expect(
-      within(codex).getByText("codex app-server account/rateLimits/read"),
+      within(section).getByText(
+        "Check the local agent CLIs on this host, then refresh.",
+      ),
     ).toBeInTheDocument();
-    expect(within(codex).getByText("Source")).toBeInTheDocument();
-    expect(within(codex).getByText("123 ms")).toBeInTheDocument();
-    expect(within(codex).getByText("Exit code")).toBeInTheDocument();
+    expect(within(section).queryAllByRole("article")).toHaveLength(0);
     expect(
-      within(codex).getByRole("button", { name: "Hide details" }),
+      within(section).getByRole("button", { name: "Refresh all" }),
     ).toBeInTheDocument();
+    expect(within(section).queryByText(/Install Claude Code/)).toBeNull();
+    expect(within(section).queryByText(/not installed/)).toBeNull();
+  });
+
+  it("does not render raw backend install or sign-in hints in cards", async () => {
+    const user = userEvent.setup();
+    const now = Date.now();
+    const snapshots = baseSnapshots(now).map((snapshot) => {
+      if (snapshot.provider_id === "claude") {
+        return {
+          ...snapshot,
+          status: "not_installed" as const,
+          message: "Claude Code is not installed",
+          hint: "Install Claude Code and make sure `claude` is on PATH.",
+        };
+      }
+      if (snapshot.provider_id === "codex") {
+        return {
+          ...snapshot,
+          status: "auth_required" as const,
+          message: "Sign in with ChatGPT to continue",
+          hint: "Run codex login --device-auth",
+        };
+      }
+      return snapshot;
+    });
+    mountApp({ response: quotaResponse(now, snapshots) });
+    const usage = await openUsage(user);
+    const section = await within(usage).findByRole("region", {
+      name: "Official plan quotas",
+    });
+    const claude = await within(section).findByRole("article", {
+      name: "Claude Code",
+    });
+    expect(
+      within(claude).getByText("Local CLI not detected"),
+    ).toBeInTheDocument();
+    expect(
+      within(claude).getByText(
+        "The local CLI for this provider was not found on this host.",
+      ),
+    ).toBeInTheDocument();
+    expect(
+      within(claude).getByText(
+        "Check the local install and sign-in for this CLI, then refresh.",
+      ),
+    ).toBeInTheDocument();
+    expect(within(claude).queryByText(/Install Claude Code/)).toBeNull();
+    expect(
+      within(claude).queryByText(/Claude Code is not installed/),
+    ).toBeNull();
+    expect(within(claude).queryByText(/Backend message/)).toBeNull();
+    expect(within(claude).queryByText(/Backend hint/)).toBeNull();
+    const codex = within(section).getByRole("article", { name: "Codex" });
+    expect(within(codex).getAllByText("Not signed in").length).toBeGreaterThan(
+      0,
+    );
+    expect(within(codex).queryByText(/Run codex login/)).toBeNull();
+    expect(
+      within(codex).queryByText(/Sign in with ChatGPT to continue/),
+    ).toBeNull();
+  });
+
+  it("shows the next automatic refresh as a local clock time", async () => {
+    const user = userEvent.setup();
+    const now = Date.now();
+    const nextAt = now + 300_000;
+    const snapshots = baseSnapshots(now).map((snapshot) => ({
+      ...snapshot,
+      next_refresh_at: nextAt,
+    }));
+    mountApp({ response: quotaResponse(now, snapshots) });
+    const usage = await openUsage(user);
+    const section = await within(usage).findByRole("region", {
+      name: "Official plan quotas",
+    });
+    const subtitle = await within(section).findByText(
+      /Auto refresh every 5 min while visible/,
+    );
+    expect(subtitle).toHaveTextContent(
+      ` · next auto refresh at ${formatNextRefreshClock(nextAt)}`,
+    );
   });
 
   it("marks remaining below 15 percent as danger and 15 to 29 percent as warning", async () => {
@@ -624,7 +957,11 @@ describe("provider official-plan quota section", () => {
     expect(
       within(codex).getByText(/Backend message: codex timed out/),
     ).toBeInTheDocument();
-    expect(within(codex).getByText("Last successful read")).toBeInTheDocument();
+    expect(
+      within(codex).getByText(
+        /Last successful read: 2 min ago, reusing cached result/,
+      ),
+    ).toBeInTheDocument();
     expect(within(codex).getByText("Remaining 70%")).toBeInTheDocument();
     expect(
       within(codex).getByRole("button", { name: "Retry" }),
@@ -647,10 +984,15 @@ describe("provider official-plan quota section", () => {
 });
 
 describe("provider quota in the composer model picker", () => {
-  it("shows compact quota lines, refreshes, and opens full usage", async () => {
+  it("shows compact quota lines, dots, plan labels, refreshes, and opens full usage", async () => {
     const user = userEvent.setup();
     const now = Date.now();
-    const { fakes } = mountApp({ response: quotaResponse(now) });
+    const snapshots = baseSnapshots(now).map((snapshot) =>
+      snapshot.provider_id === "codex"
+        ? { ...snapshot, refresh_allowed_at: now + 42_000 }
+        : snapshot,
+    );
+    const { fakes } = mountApp({ response: quotaResponse(now, snapshots) });
     const agents = await openModels(user);
 
     const claude = within(agents).getByRole("option", {
@@ -660,22 +1002,53 @@ describe("provider quota in the composer model picker", () => {
     expect(
       within(claude).queryByRole("button", { name: "More quota details" }),
     ).toBeNull();
-    expect(
-      claude.querySelector('[data-picker-quota-summary="api_key_only"]'),
-    ).toHaveClass("whitespace-normal");
+    const claudeLine = claude.querySelector(
+      '[data-picker-quota-summary="api_key_only"]',
+    );
+    expect(claudeLine).toHaveClass("whitespace-normal");
+    expect(claudeLine).toHaveAttribute(
+      "title",
+      "Claude CLI is configured with an API key",
+    );
+    const claudeDot = claude.querySelector('[data-picker-quota-dot="auth"]');
+    expect(claudeDot).not.toBeNull();
+    expect(claudeDot).toHaveClass("bg-warning");
+    expect(claude.querySelector("[data-picker-plan-label]")).toBeNull();
+
     const codex = within(agents).getByRole("option", { name: "Codex" });
     expect(codex).toHaveTextContent("5h 84% · Weekly 78%");
     expect(codex).not.toHaveTextContent("Remaining ");
+    expect(codex.querySelector("[data-picker-plan-label]")).toHaveTextContent(
+      "Plus",
+    );
+    const codexDot = codex.querySelector('[data-picker-quota-dot="ok"]');
+    expect(codexDot).not.toBeNull();
+    expect(codexDot).toHaveClass("bg-success");
+
     const antigravity = within(agents).getByRole("option", {
       name: "Antigravity",
     });
     expect(antigravity).toHaveTextContent("Weekly 86%");
     expect(antigravity).not.toHaveTextContent("Claude");
     expect(antigravity).not.toHaveTextContent("64%");
+
     const opencode = within(agents).getByRole("option", {
       name: "OpenCode",
     });
-    expect(opencode).toHaveTextContent("No plan quota");
+    expect(opencode).toHaveTextContent("No official plan quota");
+    expect(
+      opencode.querySelector("[data-picker-plan-label]"),
+    ).toHaveTextContent("No official plan");
+    const opencodeLine = opencode.querySelector(
+      '[data-picker-quota-summary="unsupported"]',
+    );
+    expect(opencodeLine).toHaveAttribute("title", "no official quota command");
+    const opencodeDot = opencode.querySelector(
+      '[data-picker-quota-dot="muted"]',
+    );
+    expect(opencodeDot).not.toBeNull();
+    expect(opencodeDot).toHaveClass("bg-muted-foreground/40");
+
     const codexLine = codex.querySelector(
       '[data-picker-quota-summary="ready"]',
     );
@@ -691,12 +1064,18 @@ describe("provider quota in the composer model picker", () => {
       return;
     }
     expect(
-      within(footer).getByText(/Auto refresh 5 min · cache 60s/),
+      within(footer).getByText(
+        "Reuses cache for 1 min · checks every 5 min while open",
+      ),
     ).toBeInTheDocument();
     await waitFor(() =>
       expect(fakes.refreshProviderQuotas).toHaveBeenCalledTimes(1),
     );
-    await user.click(within(footer).getByRole("button", { name: "Refresh" }));
+    const refresh = within(footer).getByRole("button", {
+      name: "Refresh quota",
+    });
+    expect(refresh).toBeEnabled();
+    await user.click(refresh);
     await waitFor(() =>
       expect(fakes.refreshProviderQuotas).toHaveBeenCalledTimes(2),
     );
@@ -742,6 +1121,107 @@ describe("provider quota in the composer model picker", () => {
     expect(line).toHaveAttribute("data-quota-low", "true");
     expect(line).toHaveAttribute("data-quota-tone", "danger");
     expect(line).toHaveClass("text-danger");
+  });
+
+  it("shows warning and danger ready dots and capitalizes lowercase plans", async () => {
+    const user = userEvent.setup();
+    const now = Date.now();
+    const snapshots = baseSnapshots(now).map((snapshot) =>
+      snapshot.provider_id === "codex"
+        ? {
+            ...snapshot,
+            plan: "plus",
+            groups: [
+              {
+                id: "codex",
+                name: "Codex",
+                windows: [
+                  windowFixture({
+                    id: "5h",
+                    window_minutes: 300,
+                    remaining_percent: 20,
+                    used_percent: 80,
+                  }),
+                ],
+              },
+            ],
+          }
+        : snapshot.provider_id === "antigravity"
+          ? {
+              ...snapshot,
+              plan: null,
+              groups: [
+                {
+                  id: "gemini",
+                  name: "Gemini",
+                  windows: [
+                    windowFixture({
+                      id: "ag-5h",
+                      window_minutes: 300,
+                      remaining_percent: 10,
+                      used_percent: 90,
+                    }),
+                  ],
+                },
+              ],
+            }
+          : snapshot,
+    );
+    mountApp({ response: quotaResponse(now, snapshots) });
+    const agents = await openModels(user);
+    const codex = within(agents).getByRole("option", { name: "Codex" });
+    expect(codex.querySelector("[data-picker-plan-label]")).toHaveTextContent(
+      "Plus",
+    );
+    const codexDot = codex.querySelector('[data-picker-quota-dot="warning"]');
+    expect(codexDot).not.toBeNull();
+    expect(codexDot).toHaveClass("bg-warning");
+    const antigravity = within(agents).getByRole("option", {
+      name: "Antigravity",
+    });
+    const agDot = antigravity.querySelector('[data-picker-quota-dot="danger"]');
+    expect(agDot).not.toBeNull();
+    expect(agDot).toHaveClass("bg-danger");
+  });
+
+  it("shows error and not-installed picker dots and detail titles", async () => {
+    const user = userEvent.setup();
+    const now = Date.now();
+    const snapshots = baseSnapshots(now).map((snapshot) => {
+      if (snapshot.provider_id === "claude") {
+        return { ...snapshot, status: "not_installed" as const, message: null };
+      }
+      if (snapshot.provider_id === "codex") {
+        return {
+          ...snapshot,
+          status: "error" as const,
+          message: "codex timed out",
+        };
+      }
+      return snapshot;
+    });
+    mountApp({ response: quotaResponse(now, snapshots) });
+    const agents = await openModels(user);
+    const claude = within(agents).getByRole("option", {
+      name: "Claude Code",
+    });
+    const claudeLine = claude.querySelector(
+      '[data-picker-quota-summary="not_installed"]',
+    );
+    expect(claudeLine).toHaveTextContent("CLI not detected");
+    expect(claudeLine).toHaveAttribute("title", "CLI not detected");
+    const claudeDot = claude.querySelector('[data-picker-quota-dot="muted"]');
+    expect(claudeDot).not.toBeNull();
+    expect(claudeDot).toHaveClass("bg-muted-foreground/40");
+    const codex = within(agents).getByRole("option", { name: "Codex" });
+    const codexLine = codex.querySelector(
+      '[data-picker-quota-summary="error"]',
+    );
+    expect(codexLine).toHaveTextContent("Read failed");
+    expect(codexLine).toHaveAttribute("title", "codex timed out");
+    const codexDot = codex.querySelector('[data-picker-quota-dot="danger"]');
+    expect(codexDot).not.toBeNull();
+    expect(codexDot).toHaveClass("bg-danger");
   });
 
   it("filters the inline Antigravity summary to the Gemini group", async () => {
@@ -1116,13 +1596,18 @@ describe("provider quota in the composer model picker", () => {
     expect(screen.getByRole("listbox", { name: "Agents" })).toBeInTheDocument();
   });
 
-  it("shows a loading skeleton while the quota read is pending", async () => {
+  it("shows a loading skeleton with a gray dot while the quota read is pending", async () => {
     const user = userEvent.setup();
     mountApp({ response: () => new Promise(() => undefined) });
     const agents = await openModels(user);
     expect(
       document.querySelectorAll('[data-picker-quota-summary="loading"]').length,
     ).toBeGreaterThan(0);
+    const loadingDot = document.querySelector(
+      '[data-picker-quota-dot="loading"]',
+    );
+    expect(loadingDot).not.toBeNull();
+    expect(loadingDot).toHaveClass("bg-muted-foreground/40");
     const footer = document.querySelector<HTMLElement>(
       "[data-picker-quota-footer]",
     );
@@ -1131,6 +1616,63 @@ describe("provider quota in the composer model picker", () => {
       expect(within(footer).getByText("Loading quotas…")).toBeInTheDocument();
     }
     expect(agents).toBeInTheDocument();
+  });
+
+  it("shows Refreshing… while a manual picker refresh is pending", async () => {
+    const user = userEvent.setup();
+    const now = Date.now();
+    const response = quotaResponse(now);
+    const client = createFakeClient();
+    client.store.setHostDescriptor(HOST_ID, quotaDescriptor());
+    client.http.listProjects.mockResolvedValue([project()]);
+    seedThread(client);
+    let calls = 0;
+    let resolveRefresh: ((value: ProviderQuotasResponse) => void) | null = null;
+    const fakes = attachQuota(
+      client,
+      async () => response,
+      () => {
+        calls += 1;
+        if (calls === 1) {
+          return Promise.resolve(response);
+        }
+        return new Promise<ProviderQuotasResponse>((resolve) => {
+          resolveRefresh = resolve;
+        });
+      },
+    );
+    renderApp(client);
+    await waitFor(() =>
+      expect(fakes.refreshProviderQuotas).toHaveBeenCalledTimes(1),
+    );
+    const agents = await openModels(user);
+    const footer = document.querySelector<HTMLElement>(
+      "[data-picker-quota-footer]",
+    );
+    expect(footer).not.toBeNull();
+    if (!footer) {
+      return;
+    }
+    expect(agents).toBeInTheDocument();
+    await user.click(
+      within(footer).getByRole("button", { name: "Refresh quota" }),
+    );
+    const refreshing = await within(footer).findByRole("button", {
+      name: "Refreshing…",
+    });
+    expect(refreshing).toBeDisabled();
+    await act(async () => {
+      resolveRefresh?.(response);
+      await Promise.resolve();
+    });
+    await waitFor(() =>
+      expect(
+        within(footer).queryByRole("button", { name: "Refreshing…" }),
+      ).toBeNull(),
+    );
+    expect(
+      within(footer).getByRole("button", { name: "Refresh quota" }),
+    ).toBeEnabled();
   });
 
   it("shows quota unavailable and retries after a query error", async () => {
@@ -1280,6 +1822,37 @@ describe("quota formatting thresholds and last-updated copy", () => {
       "上次更新时间：2 分钟前",
     );
     expect(quotaLastUpdatedAge(null, now, en)).toBeNull();
+  });
+
+  it("formats stale notes, plan labels, next refresh clock and zh mappings", () => {
+    const now = 1_800_000_000_000;
+    const en: Translate = (source, vars) => translate("en", source, vars);
+    const zh: Translate = (source, vars) => translate("zh", source, vars);
+    expect(quotaStaleNote(now - 120_000, now, en)).toBe(
+      "Last successful read: 2 min ago, reusing cached result",
+    );
+    expect(quotaStaleNote(null, now, en)).toBe("Last successful read");
+    expect(quotaStaleNote(now - 120_000, now, zh)).toBe(
+      "上次成功读取：2 分钟前，沿用上次结果（继续使用缓存）",
+    );
+    expect(formatQuotaPlan(" plus ")).toBe("Plus");
+    expect(formatQuotaPlan("Pro")).toBe("Pro");
+    expect(formatNextRefreshClock(new Date(2026, 0, 1, 9, 5).getTime())).toBe(
+      "09:05",
+    );
+    expect(zh("Refresh quota")).toBe("刷新额度");
+    expect(zh("Refreshing…")).toBe("刷新中…");
+    expect(zh("Refresh all")).toBe("刷新全部");
+    expect(zh("View details")).toBe("查看详情");
+    expect(zh("View note")).toBe("查看说明");
+    expect(zh("No official plan")).toBe("无官方套餐");
+    expect(zh("No official plan quota")).toBe("无官方套餐额度");
+    expect(zh("CLI not detected")).toBe("未检测到本机 CLI");
+    expect(zh("Full usage →")).toBe("查看完整额度 →");
+    expect(zh("Normal")).toBe("正常");
+    expect(zh(" · next auto refresh at {time}", { time: "13:52" })).toBe(
+      " · 下次自动刷新 13:52",
+    );
   });
 });
 

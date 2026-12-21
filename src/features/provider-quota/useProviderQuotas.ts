@@ -54,7 +54,7 @@ export type ProviderQuotasController = {
  * Reads official plan quotas for one local host with a 60 s cache reuse,
  * schedules the host's own `next_refresh_at` only while the surface is
  * visible, backs off after network failures, and performs manual refreshes
- * without ever bypassing the server cooldown.
+ * that probe immediately without waiting for the cache cooldown.
  */
 export function useProviderQuotas({
   hostId,

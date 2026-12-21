@@ -1,22 +1,30 @@
 export const zhProviderQuota: Record<string, string> = {
-  " · next auto check in {duration}": " · 下次自动检查将于 {duration} 后进行",
+  " · Plan {plan}": " · 套餐 {plan}",
+  " · next auto refresh at {time}": " · 下次自动刷新 {time}",
   "5-hour window": "5 小时窗口",
   "5h {percent}%": "5 小时 {percent}%",
   "API key": "API 密钥",
   "API key only": "仅使用 API 密钥",
+  "Antigravity reads command.data.groups[].buckets[] with window (weekly or 5h), remaining_fraction and reset_time; remaining is round(remaining_fraction * 100), and group names are shown as returned.":
+    "Antigravity 读取 command.data.groups[].buckets[]，字段为 window（weekly 或 5h）、remaining_fraction、reset_time；剩余 = round(remaining_fraction * 100)，分组名称按原始值显示。",
   "Auto refresh every {minutes} min while visible · {cache}s cache · failure backoff 1–2–4–8–10 min":
     "可见时每 {minutes} 分钟自动刷新 · 缓存 {cache} 秒 · 失败退避 1–2–4–8–10 分钟",
-  "Auto refresh {minutes} min · cache {seconds}s":
-    "每 {minutes} 分钟自动刷新 · 缓存 {seconds} 秒",
-  "Backend hint: {hint}": "后端提示：{hint}",
-  "Backend message: {message}": "后端消息：{message}",
-  "CLI not detected": "未检测到 CLI",
+  "CLI not detected": "未检测到本机 CLI",
   "ChatGPT sign-in required": "需要登录 ChatGPT",
   "Check the local agent CLIs on this host, then refresh.":
-    "请检查此主机上的本地智能体 CLI，然后刷新。",
+    "请检查本机 CLI 安装 / 登录后刷新。",
   "Check the local install and sign-in for this CLI, then refresh.":
     "请检查该 CLI 的本地安装与登录状态，然后刷新。",
+  "Claude result text uses Current session for the 5-hour window and Current week for the weekly window; remaining is 100 minus used.":
+    "Claude 结果文本中的 Current session 对应 5 小时窗口，Current week 对应每周窗口；剩余 = 100 - 已用。",
+  Close: "关闭",
+  "Close and retry": "关闭并重试",
+  "Codex rateLimits.primary and rateLimits.secondary are RateLimitWindow values with usedPercent, windowDurationMins and resetsAt; 300 minutes is the 5-hour window and 10080 minutes is the weekly window.":
+    "Codex rateLimits.primary 与 rateLimits.secondary 是 RateLimitWindow，字段为 usedPercent、windowDurationMins、resetsAt；300 分钟对应 5 小时窗口，10080 分钟对应每周窗口。",
   "Consecutive failures": "连续失败次数",
+  "Copied raw output": "已复制原始输出",
+  "Copy raw output": "复制原始输出",
+  "Could not copy to clipboard.": "复制失败，请手动选择文本",
   "Currently using API key": "当前使用 API 密钥",
   "Daily window": "每日窗口",
   "Daily {percent}%": "每日 {percent}%",
@@ -24,7 +32,8 @@ export const zhProviderQuota: Record<string, string> = {
   Duration: "耗时",
   Error: "错误",
   "Exit code": "退出码",
-  "Full usage →": "完整用量 →",
+  "Field notes": "字段说明",
+  "Full usage →": "查看完整额度 →",
   "Hide details": "收起详情",
   Hint: "提示",
   "Inspect the local CLI and try again.": "请检查本地 CLI 后重试。",
@@ -32,44 +41,57 @@ export const zhProviderQuota: Record<string, string> = {
   "Last attempt just now": "刚刚尝试",
   "Last attempt {age}": "上次尝试：{age}",
   "Last successful read": "上次成功读取",
+  "Last successful read: {age}, reusing cached result":
+    "上次成功读取：{age}，沿用上次结果（继续使用缓存）",
   "Last updated just now": "上次更新时间：刚刚",
   "Last updated {age}": "上次更新时间：{age}",
   "Loading plan quotas…": "正在加载套餐额度…",
   "Loading quotas…": "正在加载额度…",
   "Local CLI not detected": "未检测到本地 CLI",
   "Local host only": "仅限本机",
+  "Local host only; actual fields and commands depend on the local CLI version.":
+    "仅本机 host；实际字段与命令以本机 CLI 版本为准。",
   Message: "消息",
   "More quota details": "更多额度信息",
   "No local agent CLI quota sources were found.":
-    "未找到本地智能体 CLI 额度来源。",
+    "未检测到支持额度读取的本机 CLI",
+  "No official plan": "无官方套餐",
   "No official plan quota": "无官方套餐额度",
-  "No plan quota": "无套餐额度",
+  "No raw output": "无原始输出",
+  Normal: "正常",
   "Not installed": "未安装",
   "Not signed in": "未登录",
   "Official plan quotas": "官方套餐额度",
   "Only estimated cost is available; there are no 5-hour or weekly official windows. Sign in with a Claude subscription account to read plan quota.":
     "仅提供估算费用，没有 5 小时或每周官方窗口。需使用 Claude 订阅账号登录后才能读取套餐额度。",
-  Plan: "套餐",
   "Plan quotas are unavailable on this host.": "此主机无法提供套餐额度。",
+  Plan: "套餐",
   "Primary window": "主要窗口",
   "Primary {percent}%": "主要窗口 {percent}%",
   "Quota unavailable": "额度不可用",
   "Raw output": "原始输出",
+  "Raw output (redacted, read-only)": "原始输出（已脱敏 · 只读）",
   "Read failed": "读取失败",
+  "Read succeeded": "读取成功",
+  "Read-only · no credentials": "只读 · 不含凭据",
   "Reading official plan quota from the local CLI failed.":
     "从本地 CLI 读取官方套餐额度失败。",
   Ready: "就绪",
   Refresh: "刷新",
-  "Refresh all": "全部刷新",
+  "Refresh all": "刷新全部",
   "Refresh failed": "刷新失败",
-  "Refresh in {seconds}s": "{seconds} 秒后可刷新",
+  "Refresh quota": "刷新额度",
+  "Refreshing…": "刷新中…",
   "Remaining quota and reset times": "剩余额度与重置时间",
   "Remaining quota for {window}": "{window}剩余额度",
+  "Remaining quota is 100 minus usedPercent.": "剩余额度 = 100 - usedPercent。",
   "Remaining {percent}%": "剩余 {percent}%",
   "Remaining {summary}": "剩余 {summary}",
   "Resets in {duration}": "{duration}后重置",
   "Resetting soon": "即将重置",
   Retry: "重试",
+  "Reuses cache for 1 min · checks every 5 min while open":
+    "1 分钟内复用缓存 · 打开时每 5 分钟刷新",
   "Run the agy CLI sign-in flow to create local credentials.":
     "请运行 agy CLI 登录流程以生成本地凭据。",
   "Sign in through the local CLI to read official plan quota.":
@@ -80,15 +102,20 @@ export const zhProviderQuota: Record<string, string> = {
     "请使用 Claude 订阅账号登录后读取官方 5 小时与每周窗口。",
   "Sign in with a subscription account in the local CLI to read official plan quota.":
     "请在本地 CLI 中使用订阅账号登录后读取官方套餐额度。",
+  "Source command / RPC": "来源命令 / RPC",
   Source: "来源",
   "Source: {source}": "来源：{source}",
   Stale: "已过期",
   Status: "状态",
   "Status unknown": "状态未知",
+  "The OpenCode CLI only exposes stats and local usage, with no official plan quota command.":
+    "OpenCode CLI 仅提供 stats 与本地用量，没有官方套餐额度命令。",
   "The agy CLI is missing credentials; sign in and store agy credentials before reading plan quota.":
     "agy CLI 缺少凭据；请先登录并保存 agy 凭据后再读取套餐额度。",
   "The host did not answer the official plan quota read.":
     "宿主未响应官方套餐额度读取。",
+  "The local /usage slash command is read locally and does not send a model request.":
+    "本地 /usage 斜杠命令仅在本地读取，不会发起模型请求。",
   "The local CLI for this provider was not found on this host.":
     "未在本机找到该服务商的本地 CLI。",
   "The local CLI has no signed-in account, so official plan quota cannot be read.":
@@ -105,6 +132,8 @@ export const zhProviderQuota: Record<string, string> = {
   "Updated just now": "刚刚更新",
   "Updated {age}": "更新于 {age}",
   "Used {percent}%": "已用 {percent}%",
+  "View details": "查看详情",
+  "View note": "查看说明",
   "Weekly window": "每周窗口",
   "Weekly {percent}%": "每周 {percent}%",
   "account/rateLimits/read returned a ChatGPT authentication required error, so rate limits cannot be read.":
@@ -120,6 +149,7 @@ export const zhProviderQuota: Record<string, string> = {
   "{minutes}m {percent}%": "{minutes} 分钟 {percent}%",
   "{minutes}m {seconds}s": "{minutes} 分 {seconds} 秒",
   "{ms} ms": "{ms} 毫秒",
+  "{name} · Quota read details": "{name} · 额度读取详情",
   "{seconds}s": "{seconds} 秒",
   "{used} · {reset}": "{used} · {reset}",
   "{window} · {scope}": "{window} · {scope}",

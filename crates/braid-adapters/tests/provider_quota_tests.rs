@@ -1,7 +1,8 @@
 //! Deterministic service tests for official-plan provider quota scheduling.
 //!
-//! The probe and clock are injected so refresh coalescing, cooldowns, success schedules, failure
-//! backoff and stale-window retention are proven without touching local CLIs or authentication.
+//! The probe and clock are injected so refresh coalescing, immediate manual probes, success
+//! schedules, failure backoff, manual failure resets and stale-window retention are proven without
+//! touching local CLIs or authentication.
 
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicI64, Ordering};
@@ -222,61 +223,115 @@ async fn automatic_reads_do_not_probe_before_the_five_minute_schedule() {
 }
 
 #[tokio::test]
-async fn manual_refresh_respects_the_sixty_second_cooldown_and_skips_cooling_providers() {
+async fn manual_refresh_probes_immediately_inside_the_sixty_second_window() {
     let (clock, probe, service) = service();
     let start = clock.load(Ordering::SeqCst);
     service.read(QuotaReadMode::Automatic).await;
     probe.clear_calls();
 
     clock.store(start + 30_000, Ordering::SeqCst);
-    let blocked = service
-        .read(QuotaReadMode::Manual(Some(QuotaProvider::Claude)))
-        .await;
-    assert!(
-        probe.calls().is_empty(),
-        "manual refresh must wait out the cooldown"
-    );
-    assert_eq!(
-        snapshot(&blocked, QuotaProvider::Claude).refresh_allowed_at,
-        Some(start + 60_000)
-    );
-
-    clock.store(start + 59_999, Ordering::SeqCst);
-    service
-        .read(QuotaReadMode::Manual(Some(QuotaProvider::Claude)))
-        .await;
-    assert!(probe.calls().is_empty());
-
-    clock.store(start + 60_000, Ordering::SeqCst);
-    let allowed = service
+    let single = service
         .read(QuotaReadMode::Manual(Some(QuotaProvider::Claude)))
         .await;
     assert_eq!(probe.calls(), vec![QuotaProvider::Claude]);
     let now = clock.load(Ordering::SeqCst);
     assert_eq!(
-        snapshot(&allowed, QuotaProvider::Claude).updated_at,
+        snapshot(&single, QuotaProvider::Claude).updated_at,
         Some(now)
     );
     assert_eq!(
-        snapshot(&allowed, QuotaProvider::Claude).refresh_allowed_at,
+        snapshot(&single, QuotaProvider::Claude).refresh_allowed_at,
         Some(now + 60_000)
     );
 
-    // Manual refresh-all only probes providers whose cooldown elapsed; Claude is cooling again.
+    // Manual refresh-all probes every supported provider right away, still inside the window.
     probe.clear_calls();
     clock.store(now + 1_000, Ordering::SeqCst);
     let all = service.read(QuotaReadMode::Manual(None)).await;
     assert_eq!(
         probe.calls(),
-        vec![QuotaProvider::Codex, QuotaProvider::Antigravity]
+        vec![
+            QuotaProvider::Claude,
+            QuotaProvider::Codex,
+            QuotaProvider::Antigravity
+        ]
     );
-    assert_eq!(
-        snapshot(&all, QuotaProvider::Codex).updated_at,
-        Some(now + 1_000)
-    );
-    assert_eq!(snapshot(&all, QuotaProvider::Claude).updated_at, Some(now));
-    // OpenCode stays unprobed even on a manual refresh-all.
     assert!(!probe.calls().contains(&QuotaProvider::OpenCode));
+    let all_now = clock.load(Ordering::SeqCst);
+    for provider in [
+        QuotaProvider::Claude,
+        QuotaProvider::Codex,
+        QuotaProvider::Antigravity,
+    ] {
+        assert_eq!(snapshot(&all, provider).updated_at, Some(all_now));
+    }
+}
+
+#[tokio::test]
+async fn manual_refresh_bypasses_failure_backoff_and_resets_failures() {
+    let (clock, probe, service) = service();
+    let start = clock.load(Ordering::SeqCst);
+    let first = service.read(QuotaReadMode::Automatic).await;
+    let ready = snapshot(&first, QuotaProvider::Claude).clone();
+    let mut now = ready.next_refresh_at.expect("initial schedule");
+    probe.set(
+        QuotaProvider::Claude,
+        QuotaReadOutcome {
+            status: ProviderQuotaStatus::AuthRequired,
+            message: Some("not signed in".to_owned()),
+            raw_output: Some("auth error".to_owned()),
+            duration_ms: Some(3),
+            exit_code: Some(1),
+            ..QuotaReadOutcome::default()
+        },
+    );
+    for expected_failures in 1..=5_u32 {
+        clock.store(now, Ordering::SeqCst);
+        let response = service.read(QuotaReadMode::Automatic).await;
+        let claude = snapshot(&response, QuotaProvider::Claude);
+        assert_eq!(claude.status, ProviderQuotaStatus::AuthRequired);
+        assert_eq!(claude.consecutive_failures, expected_failures);
+        now = claude.next_refresh_at.expect("backoff scheduled");
+    }
+    // Claude is now in the ten-minute backoff slot.
+    assert_eq!(now, clock.load(Ordering::SeqCst) + 600_000);
+
+    // Manual refresh ignores the long backoff, probes immediately, and resets failures to one.
+    probe.clear_calls();
+    let manual_now = now - 550_000;
+    clock.store(manual_now, Ordering::SeqCst);
+    let still_failing = service
+        .read(QuotaReadMode::Manual(Some(QuotaProvider::Claude)))
+        .await;
+    assert_eq!(probe.calls(), vec![QuotaProvider::Claude]);
+    let claude = snapshot(&still_failing, QuotaProvider::Claude);
+    assert_eq!(claude.status, ProviderQuotaStatus::AuthRequired);
+    assert_eq!(claude.consecutive_failures, 1);
+    assert_eq!(claude.next_refresh_at, Some(manual_now + 60_000));
+    assert_eq!(claude.updated_at, Some(start));
+    assert_eq!(claude.groups, ready.groups);
+    assert_eq!(claude.plan, ready.plan);
+    assert!(claude.stale);
+
+    // A successful manual refresh restores the five-minute schedule and clears stale.
+    probe.clear_calls();
+    probe.set_ready(QuotaProvider::Claude, 55.0);
+    let success_now = manual_now + 1_000;
+    clock.store(success_now, Ordering::SeqCst);
+    let recovered = service
+        .read(QuotaReadMode::Manual(Some(QuotaProvider::Claude)))
+        .await;
+    assert_eq!(probe.calls(), vec![QuotaProvider::Claude]);
+    let claude = snapshot(&recovered, QuotaProvider::Claude);
+    assert_eq!(claude.status, ProviderQuotaStatus::Ready);
+    assert_eq!(claude.consecutive_failures, 0);
+    assert!(!claude.stale);
+    assert_eq!(claude.updated_at, Some(success_now));
+    assert_eq!(
+        claude.next_refresh_at,
+        Some(success_now + AUTO_REFRESH_SECS * 1000)
+    );
+    assert_eq!(claude.groups[0].windows[0].remaining_percent, 55.0);
 }
 
 #[tokio::test]

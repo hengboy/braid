@@ -8,7 +8,6 @@ import { Button } from "@/components/ui/button";
 import { useT } from "@/lib/i18n";
 import { cn } from "@/lib/utils";
 import {
-  allRefreshableCoolingDown,
   compactQuotaSummary,
   compactStatusCopy,
   formatRemainingPercent,
@@ -17,7 +16,6 @@ import {
   quotaResetText,
   quotaUpdatedAge,
   quotaWindowLabel,
-  refreshCooldownSeconds,
   timestampToMs,
 } from "./quotaFormat";
 import type { ProviderQuotasController } from "./useProviderQuotas";
@@ -173,11 +171,18 @@ export function PickerQuotaSummary({
   const t = useT();
   if (loading && !snapshot) {
     return (
-      <span
-        aria-hidden="true"
-        data-picker-quota-summary="loading"
-        className="mt-0.5 block h-2.5 w-20 animate-pulse rounded bg-surface-muted"
-      />
+      <span className="mt-0.5 flex min-w-0 items-center gap-1.5">
+        <span
+          aria-hidden="true"
+          data-picker-quota-dot="loading"
+          className="size-1.5 shrink-0 rounded-full bg-muted-foreground/40"
+        />
+        <span
+          aria-hidden="true"
+          data-picker-quota-summary="loading"
+          className="block h-2.5 w-20 animate-pulse rounded bg-surface-muted"
+        />
+      </span>
     );
   }
   if (!snapshot) {
@@ -192,6 +197,18 @@ export function PickerQuotaSummary({
     );
     return (
       <span className="mt-0.5 flex min-w-0 flex-wrap items-start gap-1 text-[10px] leading-snug">
+        <span
+          aria-hidden="true"
+          data-picker-quota-dot={tone}
+          className={cn(
+            "mt-[3px] size-1.5 shrink-0 rounded-full",
+            tone === "danger"
+              ? "bg-danger"
+              : tone === "warning"
+                ? "bg-warning"
+                : "bg-success",
+          )}
+        />
         <span
           aria-hidden="true"
           data-picker-quota-summary="ready"
@@ -215,21 +232,45 @@ export function PickerQuotaSummary({
       </span>
     );
   }
+  const summaryText = compactStatusCopy(snapshot, t);
+  const reason = snapshot.message?.trim() || summaryText;
+  const dotTone =
+    snapshot.status === "error"
+      ? "danger"
+      : snapshot.status === "api_key_only" ||
+          snapshot.status === "auth_required"
+        ? "auth"
+        : "muted";
   return (
-    <span
-      aria-hidden="true"
-      data-picker-quota-summary={snapshot.status}
-      className={cn(
-        "mt-0.5 block text-[10px] leading-snug break-words whitespace-normal",
-        snapshot.status === "error"
-          ? "text-danger"
-          : snapshot.status === "api_key_only" ||
-              snapshot.status === "auth_required"
-            ? "text-warning"
-            : "text-muted-foreground",
-      )}
-    >
-      {compactStatusCopy(snapshot, t)}
+    <span className="mt-0.5 flex min-w-0 items-start gap-1 text-[10px] leading-snug">
+      <span
+        aria-hidden="true"
+        data-picker-quota-dot={dotTone}
+        className={cn(
+          "mt-[3px] size-1.5 shrink-0 rounded-full",
+          dotTone === "danger"
+            ? "bg-danger"
+            : dotTone === "auth"
+              ? "bg-warning"
+              : "bg-muted-foreground/40",
+        )}
+      />
+      <span
+        aria-hidden="true"
+        data-picker-quota-summary={snapshot.status}
+        title={reason}
+        className={cn(
+          "min-w-0 flex-1 text-[10px] leading-snug break-words whitespace-normal",
+          snapshot.status === "error"
+            ? "text-danger"
+            : snapshot.status === "api_key_only" ||
+                snapshot.status === "auth_required"
+              ? "text-warning"
+              : "text-muted-foreground",
+        )}
+      >
+        {summaryText}
+      </span>
     </span>
   );
 }
@@ -241,8 +282,8 @@ export type PickerQuotaFooterProps = {
 
 /**
  * Picker footer beneath the cascade columns: freshness dot, updated age,
- * auto-refresh/cache note, manual refresh with cooldown and the full usage
- * link. The footer only mounts when the local host exposes quota reads.
+ * cache/auto-refresh note, manual refresh and the full usage link. The footer
+ * only mounts when the local host exposes quota reads.
  */
 export function PickerQuotaFooter({
   quota,
@@ -291,18 +332,8 @@ export function PickerQuotaFooter({
     null,
   );
   const updated = quotaUpdatedAge(latestUpdatedAt, quota.nowMs, t);
-  const autoMinutes = Math.max(
-    1,
-    Math.round((data?.auto_refresh_secs ?? 300) / 60),
-  );
-  const cacheSeconds = data?.cache_ttl_secs ?? 60;
-  const cooling = allRefreshableCoolingDown(snapshots, quota.nowMs);
-  const cooldown = refreshCooldownSeconds(snapshots, quota.nowMs);
-  const refreshDisabled = quota.refreshing || cooling;
-  const refreshLabel =
-    cooling && cooldown > 0
-      ? t("Refresh in {seconds}s", { seconds: cooldown })
-      : t("Refresh");
+  const refreshDisabled = quota.refreshing;
+  const refreshLabel = quota.refreshing ? t("Refreshing…") : t("Refresh quota");
 
   return (
     <div
@@ -339,10 +370,7 @@ export function PickerQuotaFooter({
             <>
               {updated ? <span>{updated}</span> : null}
               <span>
-                {t("Auto refresh {minutes} min · cache {seconds}s", {
-                  minutes: autoMinutes,
-                  seconds: cacheSeconds,
-                })}
+                {t("Reuses cache for 1 min · checks every 5 min while open")}
               </span>
             </>
           )}

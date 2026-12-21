@@ -2,7 +2,7 @@
 //!
 //! Only a local embedded host may read locally authenticated CLI quotas; a remote headless host
 //! answers not found. Requests are delegated to the injected quota service, which owns caching,
-//! cooldowns and failure backoff.
+//! automatic refresh scheduling and failure backoff; manual reads bypass them.
 
 use std::sync::Arc;
 

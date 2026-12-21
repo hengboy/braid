@@ -1,8 +1,8 @@
 //! Integration coverage for the local official-plan provider quota routes.
 //!
 //! A fake probe and atomic clock are injected through `ServerCollaborators.provider_quotas`, so the
-//! tests prove authentication, the local-host guard, manual cooldown behavior and provider-id
-//! validation without spawning local CLIs.
+//! tests prove authentication, the local-host guard, immediate manual refresh behavior and
+//! provider-id validation without spawning local CLIs.
 
 use std::net::SocketAddr;
 use std::path::Path;
@@ -231,7 +231,7 @@ async fn provider_quota_routes_require_authentication() {
 }
 
 #[tokio::test]
-async fn provider_quota_get_returns_local_snapshots_and_refresh_respects_cooldown() {
+async fn provider_quota_get_returns_local_snapshots_and_refresh_probes_immediately() {
     let rig = rig(HostKind::LocalEmbedded).await;
     let start = rig.clock.load(Ordering::SeqCst);
 
@@ -260,32 +260,9 @@ async fn provider_quota_get_returns_local_snapshots_and_refresh_respects_cooldow
         ]
     );
 
-    // Immediate manual refresh is inside the 60 s cooldown and must not call the probe.
+    // Immediate manual refresh for one provider probes right away, inside the 60 s window.
     rig.probe.clear_calls();
-    let (status, body) = send(
-        &rig,
-        post_request(
-            "/api/provider-quotas/refresh",
-            true,
-            Some(json!({ "provider_id": "claude" })),
-        ),
-    )
-    .await;
-    assert_eq!(status, StatusCode::OK);
-    assert!(rig.probe.calls().is_empty());
-    assert_eq!(snapshot(&body, "claude")["updated_at"], json!(start));
-
-    // Refresh-all immediately is also fully cooled down.
-    let (status, _) = send(
-        &rig,
-        post_request("/api/provider-quotas/refresh", true, Some(json!({}))),
-    )
-    .await;
-    assert_eq!(status, StatusCode::OK);
-    assert!(rig.probe.calls().is_empty());
-
-    // Advancing the clock past the cooldown allows the named provider refresh.
-    rig.clock.store(start + 60_000, Ordering::SeqCst);
+    rig.clock.store(start + 5_000, Ordering::SeqCst);
     let (status, body) = send(
         &rig,
         post_request(
@@ -299,15 +276,16 @@ async fn provider_quota_get_returns_local_snapshots_and_refresh_respects_cooldow
     assert_eq!(rig.probe.calls(), vec![QuotaProvider::Claude]);
     assert_eq!(
         snapshot(&body, "claude")["updated_at"],
-        json!(start + 60_000)
+        json!(start + 5_000)
     );
     assert_eq!(
         snapshot(&body, "claude")["refresh_allowed_at"],
-        json!(start + 120_000)
+        json!(start + 65_000)
     );
 
-    // Refresh-all at the same moment refreshes only the providers whose cooldown elapsed.
+    // Refresh-all immediately after that still probes every supported provider.
     rig.probe.clear_calls();
+    rig.clock.store(start + 6_000, Ordering::SeqCst);
     let (status, body) = send(
         &rig,
         post_request("/api/provider-quotas/refresh", true, Some(json!({}))),
@@ -316,16 +294,21 @@ async fn provider_quota_get_returns_local_snapshots_and_refresh_respects_cooldow
     assert_eq!(status, StatusCode::OK);
     assert_eq!(
         rig.probe.calls(),
-        vec![QuotaProvider::Codex, QuotaProvider::Antigravity]
+        vec![
+            QuotaProvider::Claude,
+            QuotaProvider::Codex,
+            QuotaProvider::Antigravity
+        ]
     );
-    assert_eq!(
-        snapshot(&body, "codex")["updated_at"],
-        json!(start + 60_000)
-    );
-    assert_eq!(
-        snapshot(&body, "claude")["updated_at"],
-        json!(start + 60_000)
-    );
+    assert!(!rig.probe.calls().contains(&QuotaProvider::OpenCode));
+    for provider_id in ["claude", "codex", "antigravity"] {
+        assert_eq!(
+            snapshot(&body, provider_id)["updated_at"],
+            json!(start + 6_000)
+        );
+    }
+    assert_eq!(snapshot(&body, "opencode")["status"], json!("unsupported"));
+    assert_eq!(snapshot(&body, "opencode")["updated_at"], json!(null));
 }
 
 #[tokio::test]
