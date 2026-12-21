@@ -58,6 +58,8 @@ export type ProjectSidebarProps = {
   storedArchivedThreads?: Thread[];
   /** Thread ids whose last run finished and whose card has not been opened. */
   doneThreadIds?: ReadonlySet<string>;
+  /** Thread ids whose turn ended but still have a running background task. */
+  backgroundRunningThreadIds?: ReadonlySet<string>;
   /** Thread ids carrying browser-local unsent composer text. */
   draftThreadIds?: ReadonlySet<string>;
   /** Clears a recorded workspace merge conflict from its thread's card. */
@@ -115,6 +117,7 @@ export function ProjectSidebar({
   archivedThreads,
   storedArchivedThreads,
   doneThreadIds,
+  backgroundRunningThreadIds,
   draftThreadIds,
   onDismissMergeConflict,
   selectedProjectId,
@@ -328,6 +331,7 @@ export function ProjectSidebar({
         archivedThreads={archivedThreads}
         storedArchivedThreads={storedArchivedThreads}
         doneThreadIds={doneThreadIds}
+        backgroundRunningThreadIds={backgroundRunningThreadIds}
         draftThreadIds={draftThreadIds}
         onDismissMergeConflict={onDismissMergeConflict}
         onArchiveThread={onArchiveThread}

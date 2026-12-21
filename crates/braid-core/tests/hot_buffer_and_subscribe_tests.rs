@@ -1191,8 +1191,8 @@ async fn lagged_raw_receiver_recovers_by_replaying_all_committed_events() {
 
 use braid_core::runtime::event_bus::GlobalSubscription;
 use braid_protocol::domain::{
-    ActionApproval, ActionApprovalStatus, CheckpointRecord, Thread, ToolCallProgress, Turn,
-    Workspace,
+    ActionApproval, ActionApprovalStatus, BackgroundTaskSummary, CheckpointRecord, Thread,
+    ToolCallProgress, Turn, Workspace,
 };
 use braid_protocol::http::{PullRequestRecord, RemoteHostSummary};
 
@@ -1342,6 +1342,13 @@ async fn global_subscription_delivers_only_host_wide_summary_events() {
             ServerEvent::PullRequestsUpdated {
                 thread_id: "t-1".into(),
                 pull_requests: Vec::<PullRequestRecord>::new(),
+            },
+            thread_stream_id("t-1"),
+        ),
+        (
+            "BackgroundTaskUpdated",
+            ServerEvent::BackgroundTaskUpdated {
+                task: BackgroundTaskSummary::default(),
             },
             thread_stream_id("t-1"),
         ),

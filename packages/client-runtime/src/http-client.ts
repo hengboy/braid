@@ -3,6 +3,7 @@ import type {
   AttachmentInfo,
   AttachmentsResponse,
   AuthTokenInfo,
+  BackgroundTaskSummary,
   CheckpointRecord,
   CheckpointsResponse,
   CliControlStatus,
@@ -543,6 +544,14 @@ export class HttpClient {
       "/api/archived-threads",
     );
     return response.threads;
+  }
+
+  /** Background tasks still running across every thread of the host. */
+  async listRunningBackgroundTasks(): Promise<BackgroundTaskSummary[]> {
+    const response = await this.send<{
+      background_tasks: BackgroundTaskSummary[];
+    }>("GET", "/api/background-tasks/running");
+    return response.background_tasks;
   }
 
   /**

@@ -492,6 +492,10 @@ fn build_router_with_browser(state: Arc<ServerState>) -> (Router, Arc<BrowserGat
             post(api_forge::research),
         )
         .route("/threads/search", get(api_threads::search))
+        .route(
+            "/background-tasks/running",
+            get(api_threads::list_running_background_tasks),
+        )
         .route("/usage", get(api_usage::usage))
         .route(
             "/provider-quotas",

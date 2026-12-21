@@ -3,6 +3,7 @@ import { readFileSync } from "node:fs";
 import { resolve } from "node:path";
 import { createBraidStore } from "@braid/client-runtime";
 import type {
+  BackgroundTaskSummary,
   EventEnvelope,
   HostDescriptor,
   Project,
@@ -2049,6 +2050,103 @@ describe("project groups, sections and row interactions", () => {
     await waitFor(() =>
       expect(card("run").querySelector("[data-thread-run-state]")).toBeNull(),
     );
+  });
+
+  it("keeps a finished run's card running while background tasks still run", async () => {
+    const { client } = createFakeClient();
+    client.store.setHostDescriptor(HOST_ID, descriptor());
+    client.http.listProjects.mockResolvedValue([project("proj-a", "Alpha")]);
+    seedRows(client, [
+      arranged({
+        thread_id: "run",
+        project_id: "proj-a",
+        title: "Background row",
+        status: "working",
+      }),
+    ]);
+    renderApp(client);
+    await waitFor(() => expect(card("run")).not.toBeNull());
+
+    const task = (
+      status: BackgroundTaskSummary["status"],
+    ): BackgroundTaskSummary => ({
+      task_id: "task-1",
+      thread_id: "run",
+      turn_id: "turn-1",
+      turn_ordinal: 1,
+      kind: "provider_job",
+      source: "provider_job",
+      status,
+      title: "pnpm verify",
+      badge: "Background",
+      command: "pnpm verify",
+      cwd: null,
+      output_preview: null,
+      output_blob_sha256: null,
+      output_truncated: false,
+      exit_code: status === "completed" ? 0 : null,
+      returned_to_session: false,
+      can_cancel: false,
+      started_at: BASE,
+      finished_at: status === "completed" ? BASE + 200 : null,
+      updated_at: BASE + 100,
+    });
+
+    act(() => {
+      client.store.applyEvent(HOST_ID, {
+        seq: 770,
+        stream_id: "thread:run",
+        event: { type: "background_task_updated", task: task("running") },
+      });
+    });
+    // The turn finishes while the background task keeps running: the row
+    // rejoins its project group and keeps its running mark instead of Done.
+    act(() => {
+      client.store.applyEvent(HOST_ID, {
+        seq: 771,
+        stream_id: "thread:run",
+        event: {
+          type: "thread_updated",
+          thread: arranged({
+            thread_id: "run",
+            project_id: "proj-a",
+            title: "Background row",
+            status: "idle",
+            updated_at: BASE + 300,
+          }),
+        },
+      });
+    });
+    await waitFor(() =>
+      expect(screen.queryByRole("region", { name: "Working" })).toBeNull(),
+    );
+    expect(
+      listScroller().querySelector(
+        '#sidebar-threads-list [data-thread-id="run"]',
+      ),
+    ).not.toBeNull();
+    expect(card("run")).toHaveAttribute("data-status-dot", "accent");
+    expect(card("run").querySelector("[data-running-marker]")).not.toBeNull();
+    expect(card("run").querySelector("[data-thread-run-state]")).toBeNull();
+
+    // Once the last task ends the card shows its normal Done mark.
+    act(() => {
+      client.store.applyEvent(HOST_ID, {
+        seq: 772,
+        stream_id: "thread:run",
+        event: {
+          type: "background_task_updated",
+          task: task("completed"),
+        },
+      });
+    });
+    await waitFor(() =>
+      expect(
+        card("run").querySelector('[data-thread-run-state="done"]'),
+      ).not.toBeNull(),
+    );
+    expect(card("run")).toHaveAttribute("data-status-dot", "none");
+    expect(card("run").querySelector("[data-running-marker]")).toBeNull();
   });
 
   it("keeps a restart-interrupted card in the Working section with its own chip", async () => {

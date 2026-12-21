@@ -130,6 +130,8 @@ export type ThreadListColumnProps = {
   storedArchivedThreads?: Thread[];
   /** Thread ids whose last run finished and whose card has not been opened. */
   doneThreadIds?: ReadonlySet<string>;
+  /** Thread ids whose turn ended but still have a running background task. */
+  backgroundRunningThreadIds?: ReadonlySet<string>;
   /** Thread ids carrying browser-local unsent composer text. */
   draftThreadIds?: ReadonlySet<string>;
   /** Clears a recorded workspace merge conflict from its thread's card. */
@@ -243,6 +245,7 @@ export function ThreadListColumn({
   archivedThreads,
   storedArchivedThreads,
   doneThreadIds,
+  backgroundRunningThreadIds,
   draftThreadIds,
   onDismissMergeConflict,
   onPinThread,
@@ -458,6 +461,9 @@ export function ThreadListColumn({
         statusDot={statusDot(thread)}
         errorHint={errorHints[thread.thread_id] ?? null}
         done={doneThreadIds?.has(thread.thread_id) ?? false}
+        backgroundRunning={
+          backgroundRunningThreadIds?.has(thread.thread_id) ?? false
+        }
         hasDraft={draftThreadIds?.has(thread.thread_id) ?? false}
         mergeConflict={workspace?.merge_conflict ?? null}
         renameRequest={

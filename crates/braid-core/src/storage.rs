@@ -2635,6 +2635,18 @@ impl Storage {
         rows.iter().map(background_task_from_row).collect()
     }
 
+    /// Every background task of any thread that is still running.
+    pub async fn list_running_background_tasks(
+        &self,
+    ) -> Result<Vec<BackgroundTaskSummary>, CoreError> {
+        let sql = format!(
+            "SELECT {BACKGROUND_TASK_COLUMNS} FROM proj_background_tasks \
+             WHERE status = 'running' ORDER BY updated_at DESC, started_at DESC, task_id"
+        );
+        let rows = self.fetch_all_read(sqlx::query(AssertSqlSafe(sql))).await?;
+        rows.iter().map(background_task_from_row).collect()
+    }
+
     /// Converge every running background task of one turn to a terminal status.
     ///
     /// Returns the refreshed rows so the caller can publish them in the same commit. A row that

@@ -239,6 +239,8 @@ export type ThreadRowProps = {
   errorHint?: ThreadErrorHint | null;
   /** Whether the thread's finished run has not been opened yet. */
   done?: boolean;
+  /** Whether the thread still has a running background task after its turn ended. */
+  backgroundRunning?: boolean;
   /** Whether the conversation holds browser-local unsent text. */
   hasDraft?: boolean;
   /** Recorded merge conflict of the workspace the thread binds, if any. */
@@ -290,6 +292,7 @@ export function ThreadRow({
   statusDot = "none",
   errorHint = null,
   done = false,
+  backgroundRunning = false,
   hasDraft = false,
   mergeConflict = null,
   renameRequest,
@@ -361,6 +364,16 @@ export function ThreadRow({
   const showHandoffMark =
     Boolean(handedOffFromProvider) && handedOffFromProvider !== thread.provider;
   const queuedCount = thread.queued_count ?? 0;
+  // A turn that went idle while its background tasks keep running stays
+  // presented as working on the card, without changing its host status or
+  // sidebar group, until the last task ends.
+  const runningBackground = backgroundRunning && thread.status === "idle";
+  const displayStatus: Thread["status"] = runningBackground
+    ? "working"
+    : thread.status;
+  const effectiveStatusDot: StatusDot = runningBackground
+    ? "accent"
+    : statusDot;
   // One mark per card, highest priority first: a workspace conflict suppresses
   // the Done mark of the run that left it, and a queued follow-up outranks an
   // unsent draft the reader can still edit.
@@ -372,15 +385,15 @@ export function ThreadRow({
         ? "queued"
         : hasDraft
           ? "draft"
-          : done && thread.status === "idle"
+          : done && thread.status === "idle" && !runningBackground
             ? "done"
             : thread.status === "interrupted"
               ? "interrupted"
               : null;
-  const showStatusInPreview = mark !== null || thread.status !== "idle";
+  const showStatusInPreview = mark !== null || displayStatus !== "idle";
   const previewStatusLabel =
     mark === null
-      ? threadStatusLabel(thread.status, t)
+      ? threadStatusLabel(displayStatus, t)
       : mark === "conflict"
         ? t("Merge conflict")
         : cardMarkLabel(mark, queuedCount, t);
@@ -390,13 +403,16 @@ export function ThreadRow({
     mark === null || mark === "queued" || mark === "draft";
   // A running row breathes instead of painting a static accent dot.
   const statusSignal =
-    statusDot === "none" ? null : statusDot === "accent" ? (
+    effectiveStatusDot === "none" ? null : effectiveStatusDot === "accent" ? (
       <RunningActivity />
     ) : (
       <span
         aria-hidden="true"
-        data-status-signal={statusDot}
-        className={cn("size-1.5 shrink-0 rounded-full", DOT_CLASS[statusDot])}
+        data-status-signal={effectiveStatusDot}
+        className={cn(
+          "size-1.5 shrink-0 rounded-full",
+          DOT_CLASS[effectiveStatusDot],
+        )}
       />
     );
   // The error peek renders its dot as a sibling button instead of nesting it
@@ -506,16 +522,16 @@ export function ThreadRow({
         {showStatusInPreview ? (
           <div className="flex items-center gap-2">
             <dt className="sr-only">{t("Status")}</dt>
-            {statusDot === "accent" ? (
+            {effectiveStatusDot === "accent" ? (
               <RunningActivity className="mx-1" />
             ) : (
               <span
                 aria-hidden="true"
                 className={cn(
                   "mx-1 size-1.5 shrink-0 rounded-full",
-                  statusDot === "none"
+                  effectiveStatusDot === "none"
                     ? "bg-muted-foreground"
-                    : DOT_CLASS[statusDot],
+                    : DOT_CLASS[effectiveStatusDot],
                 )}
               />
             )}
@@ -610,7 +626,7 @@ export function ThreadRow({
         data-thread-card
         data-thread-id={thread.thread_id}
         data-project-id={projectId}
-        data-status-dot={statusDot}
+        data-status-dot={effectiveStatusDot}
         data-archived={archived ? "true" : undefined}
         data-pinned={pinned ? "true" : undefined}
         data-selected={multiSelected ? "true" : undefined}
@@ -696,7 +712,7 @@ export function ThreadRow({
                 </span>
                 {/* An archived conversation keeps running, so its compact card
                     still marks the in-flight run instead of hiding it. */}
-                {statusDot === "accent" ? <RunningActivity /> : null}
+                {effectiveStatusDot === "accent" ? <RunningActivity /> : null}
                 {agentMarks}
               </>
             ) : (
@@ -734,7 +750,7 @@ export function ThreadRow({
             aria-label={t("View failure reason")}
             title={t("View failure reason")}
             data-testid="thread-error-dot"
-            data-status-signal={statusDot}
+            data-status-signal={effectiveStatusDot}
             aria-expanded={peekOpen}
             onClick={(event) => {
               event.stopPropagation();
