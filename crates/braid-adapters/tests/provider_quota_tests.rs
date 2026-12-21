@@ -110,10 +110,10 @@ fn service() -> (Arc<AtomicI64>, Arc<FakeProbe>, Arc<ProviderQuotaService>) {
     (clock, probe, service)
 }
 
-fn snapshot<'a>(
-    response: &'a braid_protocol::http::ProviderQuotasResponse,
+fn snapshot(
+    response: &braid_protocol::http::ProviderQuotasResponse,
     provider: QuotaProvider,
-) -> &'a braid_protocol::http::ProviderQuotaSnapshot {
+) -> &braid_protocol::http::ProviderQuotaSnapshot {
     response
         .snapshots
         .iter()
