@@ -30,10 +30,13 @@ import { Dialog } from "@/components/ui/dialog";
 import { PreviewCard } from "@/components/ui/preview-card";
 import { type Translate, useT } from "@/lib/i18n";
 import { cn } from "@/lib/utils";
-import { ThreadActionsMenu, type ThreadCopyTarget } from "./ThreadActionsMenu";
+import {
+  ThreadActionsMenu,
+  type ThreadCopyTarget,
+  threadCopyValue,
+} from "./ThreadActionsMenu";
 import { type ThreadErrorHint, ThreadErrorPeek } from "./ThreadErrorPeek";
 import { ProjectBadge, threadStatusLabel } from "./thread-card-meta";
-import { threadReference } from "./thread-drag";
 import { type StatusDot, threadDisplayTitle } from "./thread-sections";
 
 const MONTHS = [
@@ -416,18 +419,14 @@ export function ThreadRow({
   };
 
   const copyValue = async (target: ThreadCopyTarget) => {
-    const value =
-      target === "thread_name"
-        ? title
-        : target === "thread_id"
-          ? thread.thread_id
-          : target === "thread_reference"
-            ? threadReference(thread.thread_id)
-            : target === "branch_name"
-              ? (effectiveBranch ?? "")
-              : target === "project_name"
-                ? projectName
-                : projectPath;
+    const value = threadCopyValue({
+      target,
+      title,
+      threadId: thread.thread_id,
+      branchName: effectiveBranch,
+      projectName,
+      projectPath,
+    });
     try {
       await navigator.clipboard.writeText(value);
       setCopyError(null);

@@ -560,17 +560,31 @@ export async function selectThread(page, index = 0) {
 /** Opens the review drawer on its Diff or Files tab. */
 export async function openReview(page, tab = "diff") {
   const triggerName = tab === "files" ? "Files" : "Review";
-  const trigger = page.getByRole("button", {
-    name: triggerName,
-    exact: true,
-  });
-  await trigger.waitFor({ state: "visible", timeout: DEFAULT_TIMEOUT });
-  if ((await trigger.getAttribute("aria-expanded")) !== "true") {
-    await trigger.click();
-  }
+  const shortcutId =
+    tab === "files"
+      ? "session-context-shortcut-files"
+      : "session-context-shortcut-review";
+  const panel = page.getByRole("region", { name: "Workbench panel" });
   const tabButton = page.getByRole("tab", {
     name: new RegExp(`^${triggerName}$`, "i"),
   });
+  if (!(await panel.isVisible().catch(() => false))) {
+    const shortcut = page.locator(`[data-testid="${shortcutId}"]`);
+    await shortcut.waitFor({ state: "visible", timeout: DEFAULT_TIMEOUT });
+    await shortcut.click();
+  } else if ((await tabButton.count()) === 0) {
+    const trigger = panel
+      .getByRole("button", { name: "New workbench tab", exact: true })
+      .first();
+    await trigger.waitFor({ state: "visible", timeout: DEFAULT_TIMEOUT });
+    await trigger.click();
+    const item = page
+      .getByRole("menuitem", { name: triggerName, exact: true })
+      .first();
+    await item.waitFor({ state: "visible", timeout: DEFAULT_TIMEOUT });
+    await item.click();
+  }
+  await panel.waitFor({ state: "visible", timeout: DEFAULT_TIMEOUT });
   await tabButton.waitFor({ state: "visible", timeout: DEFAULT_TIMEOUT });
   await tabButton.click();
 }

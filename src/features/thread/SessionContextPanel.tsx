@@ -1,3 +1,7 @@
+import {
+  CONTEXT_PANEL_ITEMS,
+  type ContextPanelItem,
+} from "@braid/client-runtime";
 import type {
   BackgroundTaskSummary,
   SubagentSummary,
@@ -16,17 +20,22 @@ import {
   FileDiff,
   FileText,
   Folder,
+  FolderTree,
   GitBranch,
   GitCommitHorizontal,
   GitFork,
+  Globe,
   Laptop,
   ListTodo,
   type LucideIcon,
+  PanelRight,
   Pencil,
+  SlidersHorizontal,
   Square,
   TriangleAlert,
 } from "lucide-react";
 import { useEffect, useMemo, useRef, useState } from "react";
+import { createPortal } from "react-dom";
 import { BackgroundTaskStatusIcon } from "@/components/agentic/background-task-status-icon";
 import { CopyButton } from "@/components/agentic/copy-button";
 import {
@@ -35,6 +44,7 @@ import {
 } from "@/components/agentic/subagent-row";
 import { TerminalRunningIcon } from "@/components/agentic/terminal-running-icon";
 import { Badge } from "@/components/ui/badge";
+import { useEscapeDismiss } from "@/components/ui/escape-layer";
 import { Spinner } from "@/components/ui/spinner";
 import { backgroundTaskCategoryLabel } from "@/lib/background-tasks";
 import { type Translate, useT } from "@/lib/i18n";
@@ -108,6 +118,39 @@ export type SessionContextPanelProps = {
   onCancelBackgroundTask?: (
     task: BackgroundTaskSummary,
   ) => Promise<unknown> | unknown;
+  /** Opens the project's file tree in the right-hand workbench. */
+  onOpenFiles?: () => void;
+  /** Whether the Files shortcut is usable; absent means usable. */
+  canOpenFiles?: boolean;
+  /** Opens or focuses the browser panel. */
+  onOpenBrowser?: () => void;
+  /** Whether the Browser shortcut is usable; absent means usable. */
+  canOpenBrowser?: boolean;
+  /** Opens or focuses the review workbench tab. */
+  onOpenReview?: () => void;
+  /** Whether the Review shortcut is usable; absent means usable. */
+  canOpenReview?: boolean;
+  /**
+   * Context panel items the user chose to hide; absent falls back to the
+   * component's own local visibility state.
+   */
+  hiddenItems?: readonly ContextPanelItem[];
+  /** Reports the next hidden set when the customize popover changes it. */
+  onHiddenItemsChange?: (hidden: ContextPanelItem[]) => void;
+};
+
+/** Human label of one toggleable context panel item. */
+const CONTEXT_PANEL_ITEM_LABELS: Record<ContextPanelItem, string> = {
+  files: "Files",
+  browser: "Browser",
+  review: "Review",
+  changes: "Changes",
+  push: "Push Repository",
+  workspace: "Workspace",
+  steps: "Steps",
+  artifacts: "Artifacts",
+  subagents: "Subagents",
+  backgroundTasks: "Background Tasks",
 };
 
 /** Tone of the read-only host status dot. */
@@ -410,10 +453,28 @@ export function SessionContextPanel({
   backgroundTasks = [],
   onOpenBackgroundTask,
   onCancelBackgroundTask,
+  onOpenFiles,
+  canOpenFiles,
+  onOpenBrowser,
+  canOpenBrowser,
+  onOpenReview,
+  canOpenReview,
+  hiddenItems,
+  onHiddenItemsChange,
 }: SessionContextPanelProps) {
   const t = useT();
   const [historyOpen, setHistoryOpen] = useState(false);
   const [pushOpen, setPushOpen] = useState(false);
+  const [localHiddenItems, setLocalHiddenItems] = useState<ContextPanelItem[]>(
+    [],
+  );
+  const [customizeOpen, setCustomizeOpen] = useState(false);
+  const [customizePosition, setCustomizePosition] = useState({
+    top: 0,
+    right: 8,
+  });
+  const customizeTriggerRef = useRef<HTMLButtonElement | null>(null);
+  const customizePopoverRef = useRef<HTMLDivElement | null>(null);
   const [backgroundTasksOpen, setBackgroundTasksOpen] = useState(true);
   const [backgroundHistoryOpen, setBackgroundHistoryOpen] = useState(false);
   const [artifactsOpen, setArtifactsOpen] = useState(false);
@@ -600,6 +661,94 @@ export function SessionContextPanel({
   // The conversation's markdown deliverables, newest first; the section stays
   // absent until a write tool produced one.
   const artifactRows = artifacts ?? [];
+  const hiddenSet = new Set<ContextPanelItem>(hiddenItems ?? localHiddenItems);
+  useEscapeDismiss(customizeOpen, () => setCustomizeOpen(false));
+  useEffect(() => {
+    if (!customizeOpen) {
+      return;
+    }
+    const onPointerDown = (event: PointerEvent) => {
+      const target = event.target as Node | null;
+      if (
+        target &&
+        (customizeTriggerRef.current?.contains(target) ||
+          customizePopoverRef.current?.contains(target))
+      ) {
+        return;
+      }
+      setCustomizeOpen(false);
+    };
+    document.addEventListener("pointerdown", onPointerDown);
+    return () => document.removeEventListener("pointerdown", onPointerDown);
+  }, [customizeOpen]);
+  const toggleCustomize = () => {
+    if (customizeOpen) {
+      setCustomizeOpen(false);
+      return;
+    }
+    const rect = customizeTriggerRef.current?.getBoundingClientRect();
+    const viewport = window.innerWidth || 0;
+    setCustomizePosition({
+      top: (rect?.bottom ?? 0) + 6,
+      right: Math.max(8, viewport - (rect?.right ?? viewport)),
+    });
+    setCustomizeOpen(true);
+  };
+  const setContextItemVisible = (item: ContextPanelItem, visible: boolean) => {
+    const nextHidden = new Set<ContextPanelItem>(
+      hiddenItems ?? localHiddenItems,
+    );
+    if (visible) {
+      nextHidden.delete(item);
+    } else {
+      nextHidden.add(item);
+    }
+    const next = CONTEXT_PANEL_ITEMS.filter((entry) => nextHidden.has(entry));
+    onHiddenItemsChange?.(next);
+    setLocalHiddenItems(next);
+  };
+  const resetContextItems = () => {
+    onHiddenItemsChange?.([]);
+    setLocalHiddenItems([]);
+  };
+  const contextShortcuts: {
+    item: "files" | "browser" | "review";
+    label: string;
+    unavailable: string;
+    icon: LucideIcon;
+    canOpen: boolean;
+    onOpen: () => void;
+  }[] = [];
+  if (onOpenFiles && !hiddenSet.has("files")) {
+    contextShortcuts.push({
+      item: "files",
+      label: "Files",
+      unavailable: "Files need a project workspace.",
+      icon: FolderTree,
+      canOpen: canOpenFiles !== false,
+      onOpen: onOpenFiles,
+    });
+  }
+  if (onOpenBrowser && !hiddenSet.has("browser")) {
+    contextShortcuts.push({
+      item: "browser",
+      label: "Browser",
+      unavailable: "Browser is unavailable on this host.",
+      icon: Globe,
+      canOpen: canOpenBrowser !== false,
+      onOpen: onOpenBrowser,
+    });
+  }
+  if (onOpenReview && !hiddenSet.has("review")) {
+    contextShortcuts.push({
+      item: "review",
+      label: "Review",
+      unavailable: "Review needs a project workspace.",
+      icon: PanelRight,
+      canOpen: canOpenReview !== false,
+      onOpen: onOpenReview,
+    });
+  }
 
   return (
     <div
@@ -624,9 +773,68 @@ export function SessionContextPanel({
           data-testid="session-context-host-status"
           className={cn("size-1.5 shrink-0 rounded-full", statusTone)}
         />
+        <button
+          ref={customizeTriggerRef}
+          type="button"
+          data-testid="session-context-customize"
+          aria-label={t("Customize session context")}
+          title={t("Customize session context")}
+          aria-haspopup="dialog"
+          aria-expanded={customizeOpen}
+          onClick={toggleCustomize}
+          className="inline-flex size-5 shrink-0 cursor-pointer items-center justify-center rounded-sm text-muted-foreground transition-colors hover:bg-surface-muted hover:text-foreground focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-focus"
+        >
+          <SlidersHorizontal aria-hidden="true" className="size-3.5" />
+        </button>
       </div>
 
-      {showsChanges ? (
+      {contextShortcuts.length > 0 ? (
+        <div
+          className="border-t border-border"
+          data-testid="session-context-shortcuts"
+        >
+          {contextShortcuts.map((shortcut) => {
+            const Icon = shortcut.icon;
+            const reason = shortcut.canOpen ? null : t(shortcut.unavailable);
+            return (
+              <button
+                key={shortcut.item}
+                type="button"
+                data-testid={`session-context-shortcut-${shortcut.item}`}
+                aria-label={t(shortcut.label)}
+                title={reason ?? t(shortcut.label)}
+                disabled={!shortcut.canOpen}
+                onClick={() => {
+                  if (shortcut.canOpen) {
+                    shortcut.onOpen();
+                  }
+                }}
+                className="flex w-full cursor-pointer items-center gap-1.5 px-2.5 py-2 text-left text-xs transition-colors hover:bg-surface-muted focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-focus disabled:cursor-not-allowed disabled:opacity-55 disabled:hover:bg-transparent"
+              >
+                <Icon
+                  aria-hidden="true"
+                  className="size-3.5 shrink-0 text-muted-foreground"
+                />
+                <span className="shrink-0 text-xs text-foreground">
+                  {t(shortcut.label)}
+                </span>
+                {reason ? (
+                  <span className="min-w-0 flex-1 truncate text-[11px] text-muted-foreground">
+                    {reason}
+                  </span>
+                ) : (
+                  <ChevronRight
+                    aria-hidden="true"
+                    className="ml-auto size-3 shrink-0 text-muted-foreground"
+                  />
+                )}
+              </button>
+            );
+          })}
+        </div>
+      ) : null}
+
+      {showsChanges && !hiddenSet.has("changes") ? (
         <div
           className="border-t border-border"
           data-testid="session-context-changes"
@@ -678,7 +886,7 @@ export function SessionContextPanel({
         </div>
       ) : null}
 
-      {remote && push ? (
+      {remote && push && !hiddenSet.has("push") ? (
         <div
           className="border-t border-border"
           data-testid="session-context-push"
@@ -789,7 +997,8 @@ export function SessionContextPanel({
       workspaceMode &&
       workspaceStatus &&
       WorkspaceStatusIcon &&
-      workspaceTitle ? (
+      workspaceTitle &&
+      !hiddenSet.has("workspace") ? (
         <div
           className="border-t border-border"
           data-testid="session-context-workspace"
@@ -843,7 +1052,7 @@ export function SessionContextPanel({
         </div>
       ) : null}
 
-      {showsSteps ? (
+      {showsSteps && !hiddenSet.has("steps") ? (
         <div
           className="border-t border-border"
           data-testid="session-context-tasks"
@@ -998,7 +1207,7 @@ export function SessionContextPanel({
         </div>
       ) : null}
 
-      {artifactRows.length > 0 ? (
+      {artifactRows.length > 0 && !hiddenSet.has("artifacts") ? (
         <div
           className="border-t border-border"
           data-testid="session-context-artifacts"
@@ -1076,7 +1285,7 @@ export function SessionContextPanel({
         </div>
       ) : null}
 
-      {subagents.length > 0 ? (
+      {subagents.length > 0 && !hiddenSet.has("subagents") ? (
         <div className="border-t border-border">
           <div className="flex items-center gap-1.5 px-2.5 py-2">
             <span className="text-xs font-semibold text-foreground">
@@ -1192,7 +1401,7 @@ export function SessionContextPanel({
         </div>
       ) : null}
 
-      {showsBackgroundTasks ? (
+      {showsBackgroundTasks && !hiddenSet.has("backgroundTasks") ? (
         <div
           className="border-t border-border"
           data-testid="session-context-background-tasks"
@@ -1309,6 +1518,64 @@ export function SessionContextPanel({
           ) : null}
         </div>
       ) : null}
+
+      {customizeOpen
+        ? createPortal(
+            <div
+              ref={customizePopoverRef}
+              role="dialog"
+              aria-label={t("Customize session context")}
+              data-testid="session-context-customize-popover"
+              style={{
+                top: customizePosition.top,
+                right: customizePosition.right,
+              }}
+              className="fixed z-50 flex w-[216px] flex-col gap-1 rounded-card border border-border-strong bg-surface-raised p-2 shadow-2xl"
+            >
+              <label className="flex cursor-not-allowed items-center gap-1.5 rounded-sm px-1 py-1 text-xs text-muted-foreground">
+                <input
+                  type="checkbox"
+                  checked
+                  readOnly
+                  disabled
+                  className="size-3.5 shrink-0 accent-accent"
+                />
+                <span>{t("Host and connection status")}</span>
+              </label>
+              <div className="border-t border-border/60" />
+              {CONTEXT_PANEL_ITEMS.map((item) => (
+                <label
+                  key={item}
+                  className="flex cursor-pointer items-center gap-1.5 rounded-sm px-1 py-1 text-xs text-foreground hover:bg-surface-muted"
+                >
+                  <input
+                    type="checkbox"
+                    checked={!hiddenSet.has(item)}
+                    onChange={(event) =>
+                      setContextItemVisible(item, event.target.checked)
+                    }
+                    className="size-3.5 shrink-0 accent-accent"
+                  />
+                  <span>{t(CONTEXT_PANEL_ITEM_LABELS[item])}</span>
+                </label>
+              ))}
+              <div className="mt-0.5 flex flex-col gap-1 border-t border-border/60 pt-1.5">
+                <button
+                  type="button"
+                  data-testid="session-context-customize-reset"
+                  onClick={resetContextItems}
+                  className="w-full cursor-pointer rounded-sm px-1 py-1 text-left text-xs font-medium text-accent transition-colors hover:bg-surface-muted focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-focus"
+                >
+                  {t("Reset to defaults")}
+                </button>
+                <p className="px-1 text-[10px] leading-snug text-muted-foreground">
+                  {t("Display preferences are saved on this device.")}
+                </p>
+              </div>
+            </div>,
+            document.body,
+          )
+        : null}
     </div>
   );
 }

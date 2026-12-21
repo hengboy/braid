@@ -649,10 +649,12 @@ describe("sidebar tool pages", () => {
     expect(
       screen.getByRole("region", { name: "Workbench panel" }),
     ).toBeInTheDocument();
-    expect(screen.getByRole("button", { name: "Review" })).toHaveAttribute(
-      "aria-expanded",
-      "true",
-    );
+    expect(
+      within(screen.getByRole("region", { name: "Workbench panel" })).getByRole(
+        "tab",
+        { name: "Review" },
+      ),
+    ).toHaveAttribute("aria-selected", "true");
     expect(dispatched(client, "thread_create")).toHaveLength(0);
   });
 

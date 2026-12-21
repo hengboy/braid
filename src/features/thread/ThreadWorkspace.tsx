@@ -1,6 +1,7 @@
 import {
   type BraidStoreApi,
   type ComposerDefaultPreferences,
+  type ContextPanelItem,
   type FavoriteModelPreference,
   NO_PROJECT_ID,
 } from "@braid/client-runtime";
@@ -22,7 +23,7 @@ import type {
   Turn,
   Workspace,
 } from "@braid/protocol-ts";
-import { FolderOpen, FolderTree, Info, PanelRight } from "lucide-react";
+import { FolderOpen, FolderTree, Info } from "lucide-react";
 import {
   type ReactNode,
   useCallback,
@@ -38,6 +39,7 @@ import { PendingQuestionPanel } from "@/components/agentic/pending-question-pane
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import { Card, CardContent, CardHeader, CardTitle } from "@/components/ui/card";
+import { Dialog } from "@/components/ui/dialog";
 import { useEscapeDismiss } from "@/components/ui/escape-layer";
 import { subscribeComposerInsert } from "@/lib/composer-insert";
 import { useT } from "@/lib/i18n";
@@ -60,6 +62,11 @@ import { SessionContextPanel } from "./SessionContextPanel";
 import { SubagentPanel } from "./SubagentPanel";
 import { latestSessionArtifacts } from "./session-artifacts";
 import { latestSessionTodos } from "./session-todos";
+import {
+  ThreadActionsMenu,
+  type ThreadCopyTarget,
+  threadCopyValue,
+} from "./ThreadActionsMenu";
 import { ProjectBadge, ScratchProjectIcon } from "./thread-card-meta";
 import { isUnstartedThread, threadDisplayTitle } from "./thread-sections";
 import { type PushPreviewSource, usePushPreview } from "./usePushPreview";
@@ -218,6 +225,12 @@ export type ThreadWorkspaceProps = {
    * space. The breadcrumb renders only when an id and a name are present.
    */
   projectId?: string | null;
+  /** Root path of the project the breadcrumb names, shown in the copy values. */
+  projectPath?: string;
+  /** Context panel items the user hid; absent shows every section. */
+  contextPanelHidden?: readonly ContextPanelItem[];
+  /** Reports the next hidden set when the context panel customize popover changes it. */
+  onContextPanelHiddenChange?: (hidden: ContextPanelItem[]) => void;
   /**
    * Runs the sidebar project-group `New Thread` action for that project: a
    * click on the breadcrumb name resumes that project's unstarted draft or
@@ -287,6 +300,20 @@ export type ThreadWorkspaceProps = {
   onRefreshProviders?: () => void;
   /** Renames the thread; the header edits the title inline when supplied. */
   onRenameThread?: (threadId: string, title: string) => void;
+  /** Pins the selected thread. */
+  onPinThread?: (threadId: string) => void;
+  /** Unpins the selected thread. */
+  onUnpinThread?: (threadId: string) => void;
+  /** Archives the selected thread. */
+  onArchiveThread?: (threadId: string) => void;
+  /** Unarchives the selected thread. */
+  onUnarchiveThread?: (threadId: string) => void;
+  /** Forks the selected thread into a new conversation. */
+  onForkThread?: (threadId: string) => void;
+  /** Deletes the selected thread after confirmation. */
+  onDeleteThread?: (threadId: string) => void;
+  /** Clears the selected thread's recorded merge conflict. */
+  onDismissMergeConflict?: (threadId: string) => void;
   /** Opens the review tab, optionally focused on one changed file path. */
   onOpenDiff?: (path?: string | null) => void;
   /** Opens a workspace file in a dedicated right-pane file tab. */
@@ -488,7 +515,6 @@ export function ThreadWorkspace({
   onGetAttachment,
   repositoryAvailable,
   onLoadAgentExtensions,
-  reviewOpen,
   onToggleReview,
   drawerOpen = false,
   filesOpen = false,
@@ -502,6 +528,9 @@ export function ThreadWorkspace({
   onOpenBrowserSession,
   projectName,
   projectId,
+  projectPath,
+  contextPanelHidden,
+  onContextPanelHiddenChange,
   onNewThreadInProject,
   hosts,
   activeHostId,
@@ -529,6 +558,13 @@ export function ThreadWorkspace({
   onToggleFavoriteModel,
   onRefreshProviders,
   onRenameThread,
+  onPinThread,
+  onUnpinThread,
+  onArchiveThread,
+  onUnarchiveThread,
+  onForkThread,
+  onDeleteThread,
+  onDismissMergeConflict,
   onOpenDiff,
   onOpenFile,
   onOpenSubagent,
@@ -565,6 +601,10 @@ export function ThreadWorkspace({
   const [stopNotice, setStopNotice] = useState(false);
   /** In-progress inline title edit; `null` keeps the title as a heading. */
   const [titleDraft, setTitleDraft] = useState<string | null>(null);
+  /** Whether the delete confirmation dialog is open for the selected thread. */
+  const [confirmingDelete, setConfirmingDelete] = useState(false);
+  /** Failure of the last thread-details copy, shown under the title bar. */
+  const [copyError, setCopyError] = useState<string | null>(null);
   /** Child run whose pane replaces the parent timeline. */
   const [openSubagentId, setOpenSubagentId] = useState<string | null>(null);
   /**
@@ -750,6 +790,8 @@ export function ThreadWorkspace({
     setStopRequest(null);
     setStopNotice(false);
     setTitleDraft(null);
+    setConfirmingDelete(false);
+    setCopyError(null);
     setOpenSubagentId(null);
     setResolvedApprovals([]);
     setQuestionErrors({});
@@ -1258,6 +1300,28 @@ export function ThreadWorkspace({
     setTitleDraft(thread.title);
   };
 
+  const archived =
+    thread.archived_at !== null && thread.archived_at !== undefined;
+  const pinned = thread.pinned_at !== null && thread.pinned_at !== undefined;
+  const effectiveBranchName =
+    workspace?.branch_name?.trim() || draftBranch?.trim() || null;
+  const copyThreadValue = async (target: ThreadCopyTarget) => {
+    const value = threadCopyValue({
+      target,
+      title: threadDisplayTitle(thread.title, t),
+      threadId: thread.thread_id,
+      branchName: effectiveBranchName,
+      projectName: projectName ?? "",
+      projectPath: projectPath ?? "",
+    });
+    try {
+      await navigator.clipboard.writeText(value);
+      setCopyError(null);
+    } catch {
+      setCopyError(t("Could not copy the thread details to the clipboard."));
+    }
+  };
+
   /**
    * Escape abandons the edit without a rename. The flag stops the following
    * blur from committing the draft it is about to clear.
@@ -1436,44 +1500,44 @@ export function ThreadWorkspace({
             >
               <Info aria-hidden="true" className="size-3.5" />
             </Button>
-            {hiddenSpace ? null : (
-              <>
-                {onToggleFiles ? (
-                  <Button
-                    size="sm"
-                    variant="ghost"
-                    aria-label={t("Files")}
-                    aria-expanded={filesOpen}
-                    title={t("Files")}
-                    onClick={onToggleFiles}
-                  >
-                    <FolderTree aria-hidden="true" className="size-3.5" />
-                  </Button>
-                ) : null}
-                <Button
-                  size="sm"
-                  variant="ghost"
-                  aria-label={t("Review")}
-                  aria-expanded={reviewOpen}
-                  title={t("Review")}
-                  onClick={onToggleReview}
-                >
-                  <PanelRight aria-hidden="true" className="size-3.5" />
-                </Button>
-                {!drawerOpen ? (
-                  <WorkbenchTabMenu
-                    canOpenBrowser={canOpenBrowser}
-                    canOpenFiles={canOpenFiles}
-                    canOpenDiff={canOpenDiff}
-                    onOpenBrowser={onOpenBrowser}
-                    onOpenFiles={onOpenFiles}
-                    onOpenDiff={onOpenDiff}
-                  />
-                ) : null}
-              </>
-            )}
+            <ThreadActionsMenu
+              archived={archived}
+              pinned={pinned}
+              branchName={effectiveBranchName}
+              mergeConflict={Boolean(workspace?.merge_conflict ?? null)}
+              onPin={
+                onPinThread ? () => onPinThread(thread.thread_id) : undefined
+              }
+              onUnpin={
+                onUnpinThread
+                  ? () => onUnpinThread(thread.thread_id)
+                  : undefined
+              }
+              onRename={beginTitleEdit}
+              onFork={
+                onForkThread ? () => onForkThread(thread.thread_id) : undefined
+              }
+              onDismissMergeConflict={
+                workspace?.merge_conflict && onDismissMergeConflict
+                  ? () => onDismissMergeConflict(thread.thread_id)
+                  : undefined
+              }
+              onCopy={(target) => void copyThreadValue(target)}
+              onArchive={() => onArchiveThread?.(thread.thread_id)}
+              onUnarchive={() => onUnarchiveThread?.(thread.thread_id)}
+              onDelete={() => setConfirmingDelete(true)}
+            />
           </div>
         </div>
+
+        {copyError ? (
+          <p
+            role="alert"
+            className="border-b border-border px-4 py-1.5 text-xs text-danger"
+          >
+            {copyError}
+          </p>
+        ) : null}
 
         {/*
          * The workspace is a size container: a wide one lays the context card
@@ -1682,6 +1746,26 @@ export function ThreadWorkspace({
                 backgroundTasks={backgroundTasks}
                 onOpenBackgroundTask={openBackgroundTaskFromPanel}
                 onCancelBackgroundTask={cancelBackgroundTaskFromPanel}
+                onOpenFiles={
+                  hiddenSpace ? undefined : (onOpenFiles ?? onToggleFiles)
+                }
+                canOpenFiles={
+                  hiddenSpace
+                    ? undefined
+                    : (canOpenFiles ?? Boolean(onOpenFiles || onToggleFiles))
+                }
+                onOpenBrowser={hiddenSpace ? undefined : onOpenBrowser}
+                canOpenBrowser={hiddenSpace ? undefined : canOpenBrowser}
+                onOpenReview={
+                  hiddenSpace ? undefined : (onOpenDiff ?? onToggleReview)
+                }
+                canOpenReview={
+                  hiddenSpace
+                    ? undefined
+                    : (canOpenDiff ?? Boolean(onOpenDiff || onToggleReview))
+                }
+                hiddenItems={contextPanelHidden}
+                onHiddenItemsChange={onContextPanelHiddenChange}
               />
             </div>
           </div>
@@ -1797,6 +1881,39 @@ export function ThreadWorkspace({
           </div>
         )}
       </section>
+      <Dialog
+        open={confirmingDelete}
+        onOpenChange={(open) => {
+          if (!open) {
+            setConfirmingDelete(false);
+          }
+        }}
+        title={t("Delete thread")}
+        description={t(
+          'Delete "{title}" and its turns? This cannot be undone.',
+          { title: threadDisplayTitle(thread.title, t) },
+        )}
+      >
+        <div className="flex justify-end gap-2">
+          <Button
+            variant="outline"
+            size="sm"
+            onClick={() => setConfirmingDelete(false)}
+          >
+            {t("Cancel")}
+          </Button>
+          <Button
+            variant="danger"
+            size="sm"
+            onClick={() => {
+              setConfirmingDelete(false);
+              onDeleteThread?.(thread.thread_id);
+            }}
+          >
+            {t("Delete thread")}
+          </Button>
+        </div>
+      </Dialog>
     </div>
   );
 }

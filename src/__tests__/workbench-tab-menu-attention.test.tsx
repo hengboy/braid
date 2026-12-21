@@ -118,7 +118,7 @@ describe("generic workbench tab menu", () => {
     ).toBeNull();
   });
 
-  it("closed thread header opens Browser/Files/Review and hides its trigger when the panel opens", async () => {
+  it("closed thread opens Browser/Files/Review from the context panel and the open panel owns the + menu", async () => {
     const user = userEvent.setup();
     const client = createFakeClient();
     client.store.setHostDescriptor(client.hostId, hostDescriptor());
@@ -132,27 +132,14 @@ describe("generic workbench tab menu", () => {
     const workspace = screen.getByRole("region", {
       name: "Thread workspace",
     });
-    const triggers = screen.getAllByRole("button", {
-      name: "New workbench tab",
-    });
-    expect(triggers).toHaveLength(1);
-    const trigger = triggers[0];
-    if (!trigger) {
-      throw new Error("missing workbench tab trigger");
-    }
-    expect(workspace).toContainElement(trigger);
-
-    await user.click(trigger);
+    // The thread top bar no longer carries its own workbench + trigger.
     expect(
-      screen.getByRole("menuitem", { name: "Browser" }),
-    ).toBeInTheDocument();
-    expect(screen.getByRole("menuitem", { name: "Files" })).toBeInTheDocument();
-    expect(
-      screen.getByRole("menuitem", { name: "Review" }),
-    ).toBeInTheDocument();
+      within(workspace).queryByRole("button", { name: "New workbench tab" }),
+    ).toBeNull();
+    const shortcuts = screen.getByTestId("session-context-shortcuts");
 
-    // Choosing Files opens the panel with the Files tab active.
-    await user.click(screen.getByRole("menuitem", { name: "Files" }));
+    // Choosing Files from the context panel opens the panel with the Files tab active.
+    await user.click(within(shortcuts).getByRole("button", { name: "Files" }));
     const panel = await screen.findByRole("region", {
       name: "Workbench panel",
     });
@@ -161,7 +148,7 @@ describe("generic workbench tab menu", () => {
       "true",
     );
 
-    // The closed-header trigger yields to the panel's own tab-bar trigger.
+    // The context panel yields; only the open panel's own tab-bar trigger remains.
     const openTriggers = screen.getAllByRole("button", {
       name: "New workbench tab",
     });
@@ -190,8 +177,8 @@ describe("generic workbench tab menu", () => {
     ).not.toBeNull();
     expect(await screen.findByTestId("browser-panel-stub")).toBeInTheDocument();
 
-    // Existing header Review control still focuses the open Review tab.
-    await user.click(screen.getByRole("button", { name: "Review" }));
+    // The context panel Review shortcut still focuses the open Review tab.
+    await user.click(within(shortcuts).getByRole("button", { name: "Review" }));
     expect(within(panel).getByRole("tab", { name: "Review" })).toHaveAttribute(
       "aria-selected",
       "true",
@@ -392,8 +379,7 @@ describe("thread-scoped browser attention", () => {
     renderApp(client);
     await openThread("Alpha");
 
-    await user.click(screen.getByRole("button", { name: "New workbench tab" }));
-    await user.click(screen.getByRole("menuitem", { name: "Browser" }));
+    await user.click(screen.getByTestId("session-context-shortcut-browser"));
     const alphaStub = await screen.findByTestId("browser-panel-stub");
     await user.click(
       within(alphaStub).getByRole("button", {
@@ -408,8 +394,7 @@ describe("thread-scoped browser attention", () => {
     );
 
     await openThread("Beta");
-    await user.click(screen.getByRole("button", { name: "New workbench tab" }));
-    await user.click(screen.getByRole("menuitem", { name: "Browser" }));
+    await user.click(screen.getByTestId("session-context-shortcut-browser"));
     await waitFor(() =>
       expect(screen.getByTestId("browser-panel-stub")).toHaveAttribute(
         "data-focus-session-id",

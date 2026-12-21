@@ -290,23 +290,24 @@ async function baselinePage(ctx) {
   return { page, repo };
 }
 
-async function workbenchTabTrigger(page) {
-  const buttons = page.getByRole("button", {
-    name: "New workbench tab",
-    exact: true,
-  });
-  const deadline = Date.now() + DEFAULT_TIMEOUT;
-  while (Date.now() < deadline) {
-    const count = await buttons.count();
-    for (let index = 0; index < count; index += 1) {
-      const candidate = buttons.nth(index);
-      if (await candidate.isVisible().catch(() => false)) {
-        return candidate;
-      }
-    }
-    await delay(50);
+async function visibleControl(locator, { enabled = false } = {}) {
+  const count = await locator.count();
+  for (let index = 0; index < count; index += 1) {
+    const candidate = locator.nth(index);
+    if (!(await candidate.isVisible().catch(() => false))) continue;
+    if (enabled && !(await candidate.isEnabled().catch(() => false))) continue;
+    return candidate;
   }
   return null;
+}
+
+async function workbenchTabTrigger(page) {
+  return visibleControl(
+    page.getByRole("button", {
+      name: "New workbench tab",
+      exact: true,
+    }),
+  );
 }
 
 async function openBrowserOverflow(panel) {
@@ -329,20 +330,33 @@ async function openBrowserTab(page) {
   if (await panel.isVisible().catch(() => false)) {
     return panel;
   }
-  const trigger = await workbenchTabTrigger(page);
-  if (!trigger) {
-    throw new Error(
-      'No "New workbench tab" trigger became visible to open the Browser tab.',
-    );
+  const shortcut = page.locator(
+    '[data-testid="session-context-shortcut-browser"]',
+  );
+  const deadline = Date.now() + DEFAULT_TIMEOUT;
+  while (Date.now() < deadline) {
+    const shortcutButton = await visibleControl(shortcut, { enabled: true });
+    if (shortcutButton) {
+      await shortcutButton.click();
+      await panel.waitFor({ state: "visible", timeout: DEFAULT_TIMEOUT });
+      return panel;
+    }
+    const trigger = await workbenchTabTrigger(page);
+    if (trigger) {
+      await trigger.click();
+      const item = page
+        .getByRole("menuitem", { name: "Browser", exact: true })
+        .first();
+      await item.waitFor({ state: "visible", timeout: DEFAULT_TIMEOUT });
+      await item.click();
+      await panel.waitFor({ state: "visible", timeout: DEFAULT_TIMEOUT });
+      return panel;
+    }
+    await delay(50);
   }
-  await trigger.click();
-  const item = page
-    .getByRole("menuitem", { name: "Browser", exact: true })
-    .first();
-  await item.waitFor({ state: "visible", timeout: DEFAULT_TIMEOUT });
-  await item.click();
-  await panel.waitFor({ state: "visible", timeout: DEFAULT_TIMEOUT });
-  return panel;
+  throw new Error(
+    'No Browser entry became visible: neither the session context Browser shortcut nor a "New workbench tab" menu trigger could open the Browser tab.',
+  );
 }
 
 async function waitForBrowserSession(page) {

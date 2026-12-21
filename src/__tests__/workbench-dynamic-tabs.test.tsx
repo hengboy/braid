@@ -365,7 +365,7 @@ describe("dynamic multi-tab right workbench integration", () => {
     localStorage.clear();
   });
 
-  it("stays completely hidden when empty and toggles Review / Files dynamically from header", async () => {
+  it("stays completely hidden when empty and opens Review / Files dynamically from the context panel", async () => {
     const user = userEvent.setup();
     const client = createFakeClient();
     client.store.setHostDescriptor(client.hostId, hostDescriptor());
@@ -427,8 +427,10 @@ describe("dynamic multi-tab right workbench integration", () => {
       "true",
     );
 
-    // Clicking Review again while it is the sole active tab closes it and hides the panel.
-    await user.click(screen.getByRole("button", { name: "Review" }));
+    // Close Review via its tab close button; the empty panel hides.
+    await user.click(
+      within(panel).getByRole("button", { name: "Close Review" }),
+    );
     await waitFor(() =>
       expect(
         screen.queryByRole("region", { name: "Workbench panel" }),
@@ -1213,7 +1215,12 @@ describe("dynamic multi-tab right workbench integration", () => {
         ).getByRole("tab", { name: "Review" }),
       ).toHaveAttribute("aria-selected", "true"),
     );
-    await user.click(screen.getByRole("button", { name: "Review" }));
+    await user.click(
+      within(screen.getByRole("region", { name: "Workbench panel" })).getByRole(
+        "button",
+        { name: "Close Review" },
+      ),
+    );
     await waitFor(() =>
       expect(
         screen.queryByRole("region", { name: "Workbench panel" }),

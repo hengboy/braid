@@ -156,6 +156,24 @@ export type AppearancePreferences = {
   seasonalEffects?: boolean;
 };
 
+/** Identifier of one toggleable panel in the context panel. */
+export const CONTEXT_PANEL_ITEMS = [
+  "files",
+  "browser",
+  "review",
+  "changes",
+  "push",
+  "workspace",
+  "steps",
+  "artifacts",
+  "subagents",
+  "backgroundTasks",
+] as const;
+export type ContextPanelItem = (typeof CONTEXT_PANEL_ITEMS)[number];
+
+/** Persisted context panel visibility; an empty `hidden` means all default. */
+export type ContextPanelPreferences = { hidden?: ContextPanelItem[] };
+
 /** Device-local automatic provider update check cadence presets, in hours. */
 export type UpdateCheckIntervalHours = 1 | 6 | 12 | 24;
 
@@ -219,6 +237,7 @@ export type UiPreferences = {
   composerDefaults?: ComposerDefaultPreferences;
   analysisRunner?: AnalysisRunnerPreferences;
   appearance?: AppearancePreferences;
+  contextPanel?: ContextPanelPreferences;
   language?: LanguagePreference;
   updateChecks?: UpdateChecksPreferences;
 };
@@ -708,6 +727,29 @@ function readAppearance(value: unknown): AppearancePreferences | undefined {
 }
 
 /**
+ * Reads the stored context panel visibility group, keeping only known items,
+ * deduplicated and normalized to the fixed {@link CONTEXT_PANEL_ITEMS} order.
+ * Unknown fields and non-string entries are dropped; an empty list yields no
+ * value so the default (all visible) stays live.
+ */
+function readContextPanel(value: unknown): ContextPanelPreferences | undefined {
+  if (!isRecord(value) || !Array.isArray(value.hidden)) {
+    return undefined;
+  }
+  const kept = new Set<ContextPanelItem>();
+  for (const entry of value.hidden) {
+    if (
+      typeof entry === "string" &&
+      (CONTEXT_PANEL_ITEMS as readonly string[]).includes(entry)
+    ) {
+      kept.add(entry as ContextPanelItem);
+    }
+  }
+  const hidden = CONTEXT_PANEL_ITEMS.filter((item) => kept.has(item));
+  return hidden.length > 0 ? { hidden } : undefined;
+}
+
+/**
  * Reads the stored update check schedule, keeping only a boolean switch and a
  * whitelisted interval preset. Unknown fields and invalid values are dropped,
  * and an empty group yields no value.
@@ -921,6 +963,10 @@ function readPreferences(): StoredPreferences {
   if (appearance) {
     preferences.appearance = appearance;
   }
+  const contextPanel = readContextPanel(parsed.contextPanel);
+  if (contextPanel) {
+    preferences.contextPanel = contextPanel;
+  }
   if (parsed.language === "en" || parsed.language === "zh") {
     preferences.language = parsed.language;
   }
@@ -986,6 +1032,11 @@ function writePreferences(preferences: StoredPreferences): void {
   if (appearance) {
     serialized.appearance = appearance;
   }
+  // Revalidate so unknown items and an empty hidden list never reach storage.
+  const contextPanel = readContextPanel(preferences.contextPanel);
+  if (contextPanel) {
+    serialized.contextPanel = contextPanel;
+  }
   if (preferences.language !== undefined) {
     serialized.language = normalizeLanguagePreference(preferences.language);
   }
@@ -1038,6 +1089,11 @@ function mergePreferences(
     appearance: patch.appearance
       ? readAppearance({ ...current.appearance, ...patch.appearance })
       : current.appearance,
+    contextPanel: patch.contextPanel
+      ? readContextPanel({
+          hidden: patch.contextPanel.hidden ?? current.contextPanel?.hidden,
+        })
+      : current.contextPanel,
     language:
       patch.language !== undefined
         ? normalizeLanguagePreference(patch.language)

@@ -928,7 +928,9 @@ describe("home and thread shell", () => {
       name: "Review",
     });
     expect(reviews).toHaveLength(1);
-    expect(reviews[0]).toHaveAttribute("aria-expanded");
+    expect(reviews[0]).toBe(
+      within(workspace).getByTestId("session-context-shortcut-review"),
+    );
     // The title itself owns the rename action; the pencil button is gone.
     expect(
       within(workspace).getByRole("button", { name: "Rename thread" }),

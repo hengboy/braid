@@ -23,6 +23,7 @@ import {
   MenuSubmenu,
 } from "@/components/ui/menu";
 import { useT } from "@/lib/i18n";
+import { threadReference } from "./thread-drag";
 
 /** Clipboard values the row's Copy submenu offers. */
 export type ThreadCopyTarget =
@@ -32,6 +33,41 @@ export type ThreadCopyTarget =
   | "branch_name"
   | "project_name"
   | "project_path";
+
+/** Values a thread's Copy submenu turns into one clipboard string. */
+export type ThreadCopyValues = {
+  target: ThreadCopyTarget;
+  title: string;
+  threadId: string;
+  branchName?: string | null;
+  projectName: string;
+  projectPath: string;
+};
+
+/** Resolves the clipboard text for one Copy submenu target. */
+export function threadCopyValue({
+  target,
+  title,
+  threadId,
+  branchName,
+  projectName,
+  projectPath,
+}: ThreadCopyValues): string {
+  switch (target) {
+    case "thread_name":
+      return title;
+    case "thread_id":
+      return threadId;
+    case "thread_reference":
+      return threadReference(threadId);
+    case "branch_name":
+      return branchName?.trim() ?? "";
+    case "project_name":
+      return projectName;
+    case "project_path":
+      return projectPath;
+  }
+}
 
 export type ThreadActionsMenuProps = {
   /** Whether the row already carries an archive marker. */

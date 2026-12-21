@@ -2991,6 +2991,12 @@ function AppContent({
     headerProjectId && headerProjectName
       ? { projectId: headerProjectId, projectName: headerProjectName }
       : null;
+  const headerProjectPath = headerProjectId
+    ? headerProjectId === NO_PROJECT_ID
+      ? noProjectProject?.root_path
+      : knownProjects.find((project) => project.project_id === headerProjectId)
+          ?.root_path
+    : undefined;
 
   const getBlob = useCallback(
     (sha256: string) => client.http.getBlob(sha256),
@@ -3083,6 +3089,13 @@ function AppContent({
         onUploadAttachment={uploadAttachment}
         onGetAttachment={getAttachment}
         onRenameThread={renameThread}
+        onPinThread={pinThread}
+        onUnpinThread={unpinThread}
+        onArchiveThread={archiveThread}
+        onUnarchiveThread={unarchiveThread}
+        onForkThread={(threadId) => void forkThread(threadId)}
+        onDeleteThread={deleteThread}
+        onDismissMergeConflict={dismissMergeConflict}
         onOpenDiff={openDiff}
         onOpenFiles={openFiles}
         onOpenBrowser={openBrowser}
@@ -3108,6 +3121,11 @@ function AppContent({
         onToggleFiles={toggleFilesTab}
         projectId={headerProject?.projectId}
         projectName={headerProject?.projectName}
+        projectPath={headerProjectPath}
+        contextPanelHidden={preferences.contextPanel?.hidden}
+        onContextPanelHiddenChange={(hidden) =>
+          client.store.setPreferences({ contextPanel: { hidden } })
+        }
         onNewThreadInProject={(projectId) =>
           void newThreadForProject(projectId, "auto")
         }
