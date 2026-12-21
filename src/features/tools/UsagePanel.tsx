@@ -13,6 +13,10 @@ import { type Translate, useT } from "@/lib/i18n";
 import { projectLabel } from "@/lib/projects";
 import { formatTokenCount, formatTokenNumber } from "@/lib/usage";
 import { cn } from "@/lib/utils";
+import {
+  type ProviderQuotaHttp,
+  ProviderQuotaSection,
+} from "../provider-quota";
 
 /** Trailing periods the usage page offers, in days. */
 const PERIODS = [7, 30, 90] as const;
@@ -48,13 +52,15 @@ const GRANULARITY_TABS: { id: Granularity; label: string }[] = [
 
 export type ToolHttp = {
   getUsage?: (days?: number) => Promise<UsageSummary>;
-};
+} & ProviderQuotaHttp;
 
 export type UsagePanelProps = {
   hostId: string;
   /** Visible projects of the active host, used for project labels. */
   projects: Project[];
   http: ToolHttp;
+  /** Whether this host is the local embedded host that can read CLI quotas. */
+  localOnly?: boolean;
   onBack: () => void;
 };
 
@@ -912,6 +918,7 @@ export function UsagePanel({
   hostId,
   projects,
   http,
+  localOnly = true,
   onBack,
 }: UsagePanelProps) {
   const t = useT();
@@ -1076,6 +1083,12 @@ export function UsagePanel({
           onGranularityChange={setGranularityOverride}
         />
       )}
+
+      <ProviderQuotaSection
+        hostId={hostId}
+        http={http}
+        localOnly={localOnly !== false}
+      />
     </section>
   );
 }

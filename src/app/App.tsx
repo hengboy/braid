@@ -56,6 +56,7 @@ import type {
   ProjectIssues,
   ProjectPullRequests,
   ProjectRepositoryResponse,
+  ProviderQuotasResponse,
   ProviderSummary,
   PushPreviewResponse,
   ResearchResponse,
@@ -225,6 +226,12 @@ export type AppHttp = {
   ) => Promise<ThreadSearchResponse>;
   /** Aggregated token and cost usage over the host's optional trailing period. */
   getUsage?: (days?: number) => Promise<UsageSummary>;
+  /** Local-only official plan quota snapshots. */
+  getProviderQuotas?: () => Promise<ProviderQuotasResponse>;
+  /** Refreshes one or every provider's official plan quota snapshot. */
+  refreshProviderQuotas?: (
+    providerId?: string,
+  ) => Promise<ProviderQuotasResponse>;
   /** Worktree cold-start configuration of one project. */
   getWorktreeConfig?: (projectId: string) => Promise<WorktreeConfigResponse>;
   updateWorktreeConfig?: (
@@ -3192,6 +3199,7 @@ function AppContent({
         hostId={client.hostId}
         projects={knownProjects}
         http={client.http}
+        localOnly={descriptor?.kind === "local_embedded"}
         onBack={toolBack}
       />
     ) : toolPage === "pull-requests" ? (
@@ -3345,6 +3353,9 @@ function AppContent({
         projectBranchesFetching={projectBranchesQuery.isFetching}
         projectBranchesError={projectBranchesQuery.isError}
         onRefreshProjectBranches={projectBranchesQuery.refetch}
+        providerQuotaHttp={client.http}
+        providerQuotaLocalOnly={descriptor?.kind === "local_embedded"}
+        onOpenUsage={() => openToolFromSidebar("usage")}
         attachments={attachments}
         activities={activities}
         onLoadAgentExtensions={loadAgentExtensions}

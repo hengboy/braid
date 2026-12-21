@@ -411,6 +411,29 @@ lines.on("line", (line) => {
       });
       break;
     }
+    case "account/rateLimits/read": {
+      const nowSec = Math.floor(Date.now() / 1000);
+      const rateLimits = {
+        limitId: "codex",
+        planType: "plus",
+        primary: {
+          usedPercent: 16,
+          windowDurationMins: 300,
+          resetsAt: nowSec + 3600,
+        },
+        secondary: {
+          usedPercent: 22,
+          windowDurationMins: 10080,
+          resetsAt: nowSec + 3 * 86400,
+        },
+        credits: { hasCredits: true, unlimited: false, balance: "12.50" },
+      };
+      reply(frame.id, {
+        rateLimits,
+        rateLimitsByLimitId: { codex: rateLimits },
+      });
+      break;
+    }
     case "config/read": {
       if (env.FAKE_CODEX_CONFIG_READ_ERROR === "1") {
         send({

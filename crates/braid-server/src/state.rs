@@ -6,6 +6,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::Duration;
 
+use braid_adapters::quota::ProviderQuotaService;
 use braid_core::auth::{PairingStore, TokenService};
 use braid_core::blob_store::BlobStore;
 use braid_core::host_identity::HostIdentity;
@@ -78,6 +79,8 @@ pub struct ServerCollaborators {
     /// Home directory whose local agent histories are scanned for import, defaulting to the
     /// current user's home.
     pub home_dir: Option<PathBuf>,
+    /// Official-plan provider quota service, defaulting to local CLI probes.
+    pub provider_quotas: Option<Arc<ProviderQuotaService>>,
 }
 
 impl Default for ServerCollaborators {
@@ -102,6 +105,7 @@ impl Default for ServerCollaborators {
             embedded_web: None,
             provider_maintenance: None,
             home_dir: None,
+            provider_quotas: None,
         }
     }
 }
@@ -156,6 +160,8 @@ pub struct ServerState {
     pub provider_maintenance: Option<Arc<dyn ProviderMaintenance>>,
     /// Home directory whose local agent histories are scanned for import.
     pub home_dir: PathBuf,
+    /// Official-plan provider quota service shared by the local quota routes.
+    pub provider_quotas: Arc<ProviderQuotaService>,
     /// Monotonic counter used to label WebSocket sessions.
     sessions: AtomicU64,
     /// Digests of pairing codes this listener already burned, newest last.
@@ -240,6 +246,9 @@ impl ServerState {
             home_dir: collaborators.home_dir.unwrap_or_else(|| {
                 braid_core::storage::default_home_directory().unwrap_or_else(|| PathBuf::from("."))
             }),
+            provider_quotas: collaborators
+                .provider_quotas
+                .unwrap_or_else(ProviderQuotaService::local),
             sessions: AtomicU64::new(0),
             recently_redeemed: Mutex::new(VecDeque::new()),
             pty_attach_throttle: crate::ws_pty::AttachThrottle::default(),

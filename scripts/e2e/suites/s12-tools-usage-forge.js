@@ -3,8 +3,10 @@ import { createServer } from "node:http";
 import {
   DEFAULT_TIMEOUT,
   ensureBaseline,
+  ensureDraft,
   LONG_TIMEOUT,
   projectIdByName,
+  waitForWorkbench,
 } from "../helpers.js";
 import { defineCase, defineSuite, delay } from "../suite-context.js";
 
@@ -188,6 +190,99 @@ async function deleteBrowserSpace(page, spaceId) {
   } catch {
     // Cleanup is best effort; the case result already carries the failure.
   }
+}
+
+/** The official-plan quota section inside the Usage page. */
+function quotaSection(page) {
+  return page.getByRole("region", {
+    name: "Official plan quotas",
+    exact: true,
+  });
+}
+
+/** One provider card inside the official-plan quota section. */
+function quotaCard(section, displayName) {
+  return section.locator(`article[aria-label=${JSON.stringify(displayName)}]`);
+}
+
+/** All quota windows of one provider snapshot across its groups. */
+function snapshotWindows(snapshot) {
+  return (snapshot?.groups ?? []).flatMap((group) => group.windows ?? []);
+}
+
+/** Rounded remaining percentages of one snapshot in group order. */
+function remainingPercents(snapshot) {
+  return snapshotWindows(snapshot).map((window) =>
+    Math.round(window.remaining_percent),
+  );
+}
+
+/** Rounded used percentages of one snapshot in group order. */
+function usedPercents(snapshot) {
+  return snapshotWindows(snapshot).map((window) =>
+    Math.round(window.used_percent),
+  );
+}
+
+/** Polls one locator's text content until its predicate holds. */
+async function waitForTextContent(
+  locator,
+  predicate,
+  label,
+  timeout = DEFAULT_TIMEOUT,
+) {
+  const deadline = Date.now() + timeout;
+  let last = "";
+  while (Date.now() < deadline) {
+    last = (await locator.textContent().catch(() => "")) ?? "";
+    if (predicate(last)) return last;
+    await delay(100);
+  }
+  throw new Error(
+    `${label}: last text was ${JSON.stringify(last.slice(0, 400))}`,
+  );
+}
+
+/** Polls GET /api/provider-quotas until the supported providers are ready. */
+async function waitForQuotaSnapshots(page, timeout = LONG_TIMEOUT) {
+  const deadline = Date.now() + timeout;
+  let last = null;
+  while (Date.now() < deadline) {
+    const response = await apiRequest(page, "GET", "/api/provider-quotas");
+    if (response.ok && response.data) {
+      last = response.data;
+      const byId = new Map(
+        (response.data.snapshots ?? []).map((snapshot) => [
+          snapshot.provider_id,
+          snapshot,
+        ]),
+      );
+      const ready = ["claude", "codex", "antigravity"].every(
+        (id) => byId.get(id)?.status === "ready",
+      );
+      const unsupported = byId.get("opencode")?.status === "unsupported";
+      if (ready && unsupported) return { data: response.data, byId };
+    }
+    await delay(250);
+  }
+  throw new Error(
+    `Provider quotas never became ready with an unsupported OpenCode state: ${JSON.stringify(last)}`,
+  );
+}
+
+/** Waits until a refresh button leaves its disabled cooldown state. */
+async function waitForEnabled(button, timeout) {
+  const deadline = Date.now() + timeout;
+  while (Date.now() < deadline) {
+    if (!(await button.isDisabled().catch(() => true))) return true;
+    await delay(200);
+  }
+  return false;
+}
+
+/** Timestamp field used to tell two quota reads apart. */
+function snapshotTimestamp(snapshot) {
+  return snapshot?.updated_at ?? snapshot?.last_attempt_at ?? null;
 }
 
 /** Local fixture serving the forge-link target pages. */
@@ -1018,6 +1113,485 @@ export default defineSuite({
           if (createdSpace && spaceId) {
             await deleteBrowserSpace(page, spaceId);
           }
+        }
+      },
+    }),
+    defineCase({
+      id: "S12-C05",
+      title: "Official plan quotas in Usage and the composer model picker",
+      tags: ["quota"],
+      timeout: 300_000,
+      async run(ctx) {
+        const home = ctx.sandbox.createHome("s12-quota");
+        const host = await ctx.sandbox.startHost({
+          name: "s12-quota",
+          hostHome: home,
+          args: [
+            "serve",
+            "--bind",
+            ctx.sandbox.nextBindPort(),
+            "--pair",
+            "--local-embedded",
+          ],
+        });
+        await host.ready();
+        const page = await ctx.newPage({ host });
+        let quota = null;
+        try {
+          await page.goto(host.baseUrl, { waitUntil: "networkidle" });
+          await waitForWorkbench(page);
+
+          await ctx.step(
+            "S12-C05-S01",
+            "Render the official plan quota cards from local CLI probes",
+            async ({ check }) => {
+              await sidebarTool(page, "Usage").click();
+              const usage = page.getByRole("region", {
+                name: "Usage",
+                exact: true,
+              });
+              await usage.waitFor({
+                state: "visible",
+                timeout: DEFAULT_TIMEOUT,
+              });
+              const section = quotaSection(page);
+              await section.waitFor({
+                state: "visible",
+                timeout: LONG_TIMEOUT,
+              });
+              check(
+                await section
+                  .getByRole("heading", {
+                    name: "Official plan quotas",
+                    exact: true,
+                  })
+                  .isVisible(),
+                "The Usage page is missing the Official plan quotas heading.",
+              );
+
+              const loaded = await waitForQuotaSnapshots(page);
+              quota = loaded.data;
+              const claude = loaded.byId.get("claude");
+              const codex = loaded.byId.get("codex");
+              const antigravity = loaded.byId.get("antigravity");
+              const opencode = loaded.byId.get("opencode");
+              check(
+                claude?.status === "ready" &&
+                  codex?.status === "ready" &&
+                  antigravity?.status === "ready",
+                `Supported providers were not ready: claude=${claude?.status}, codex=${codex?.status}, antigravity=${antigravity?.status}`,
+              );
+              check(
+                opencode?.status === "unsupported",
+                `OpenCode status was ${opencode?.status} instead of unsupported.`,
+              );
+
+              check(
+                remainingPercents(claude).join(",") === "59,38" &&
+                  usedPercents(claude).join(",") === "41,62",
+                `Claude quota windows do not match the fixture: remaining=${remainingPercents(claude)}, used=${usedPercents(claude)}`,
+              );
+              check(
+                remainingPercents(codex).join(",") === "84,78" &&
+                  usedPercents(codex).join(",") === "16,22",
+                `Codex quota windows do not match the fixture: remaining=${remainingPercents(codex)}, used=${usedPercents(codex)}`,
+              );
+              check(codex?.plan === "plus", `Codex plan was ${codex?.plan}.`);
+              check(
+                remainingPercents(antigravity).join(",") === "86,64,97,100",
+                `Antigravity quota windows do not match the fixture: remaining=${remainingPercents(antigravity)}`,
+              );
+              check(
+                (antigravity?.groups ?? [])
+                  .map((group) => group.name)
+                  .join("|") === "Gemini Models|Claude and GPT models",
+                `Antigravity groups were ${JSON.stringify((antigravity?.groups ?? []).map((group) => group.name))}.`,
+              );
+
+              check(
+                (await section.locator("article").count()) === 4,
+                `The quota section rendered ${await section.locator("article").count()} cards instead of four.`,
+              );
+              const claudeCard = quotaCard(section, "Claude Code");
+              const codexCard = quotaCard(section, "Codex");
+              const antigravityCard = quotaCard(section, "Antigravity");
+              for (const card of [claudeCard, codexCard, antigravityCard]) {
+                await card.waitFor({
+                  state: "visible",
+                  timeout: LONG_TIMEOUT,
+                });
+              }
+
+              const claudeText = await waitForTextContent(
+                claudeCard,
+                (text) =>
+                  [
+                    "Remaining 59%",
+                    "Remaining 38%",
+                    "Used 41%",
+                    "Used 62%",
+                  ].every((needle) => text.includes(needle)) &&
+                  text.includes("Resets 5pm") &&
+                  text.includes("Resets Dec 28"),
+                "Claude Code quota card",
+                LONG_TIMEOUT,
+              );
+              check(
+                claudeText.includes("Remaining 59%") &&
+                  claudeText.includes("Remaining 38%"),
+                "The Claude card did not show both remaining percentages.",
+              );
+              const codexText = await waitForTextContent(
+                codexCard,
+                (text) =>
+                  [
+                    "Remaining 84%",
+                    "Remaining 78%",
+                    "Used 16%",
+                    "Used 22%",
+                  ].every((needle) => text.includes(needle)) &&
+                  text.includes("plus"),
+                "Codex quota card",
+                LONG_TIMEOUT,
+              );
+              check(
+                codexText.includes("Remaining 84%") &&
+                  codexText.includes("Remaining 78%"),
+                "The Codex card did not show both remaining percentages.",
+              );
+              const antigravityText = await waitForTextContent(
+                antigravityCard,
+                (text) =>
+                  [
+                    "Gemini Models",
+                    "Claude and GPT models",
+                    "Remaining 86%",
+                    "Remaining 64%",
+                    "Remaining 97%",
+                    "Remaining 100%",
+                  ].every((needle) => text.includes(needle)),
+                "Antigravity quota card",
+                LONG_TIMEOUT,
+              );
+              check(
+                antigravityText.includes("Gemini Models") &&
+                  antigravityText.includes("Claude and GPT models"),
+                "The Antigravity card did not render both model groups.",
+              );
+              check(
+                (await antigravityCard
+                  .locator('ul[aria-label="Gemini Models"]')
+                  .count()) === 1 &&
+                  (await antigravityCard
+                    .locator('ul[aria-label="Claude and GPT models"]')
+                    .count()) === 1,
+                "The Antigravity card did not label its two quota groups.",
+              );
+            },
+            { page },
+          );
+
+          await ctx.step(
+            "S12-C05-S02",
+            "Show the unsupported OpenCode reason with no login or install actions",
+            async ({ check }) => {
+              const section = quotaSection(page);
+              const opencodeCard = quotaCard(section, "OpenCode");
+              await opencodeCard.waitFor({
+                state: "visible",
+                timeout: LONG_TIMEOUT,
+              });
+              const opencode = quota?.snapshots?.find(
+                (snapshot) => snapshot.provider_id === "opencode",
+              );
+              check(
+                opencode?.status === "unsupported",
+                `OpenCode snapshot status was ${opencode?.status}.`,
+              );
+              const reasonText = [opencode?.message, opencode?.hint].filter(
+                (value) => typeof value === "string" && value.trim().length > 0,
+              );
+              check(
+                reasonText.length > 0,
+                "The unsupported OpenCode snapshot carried no reason text.",
+              );
+              const opencodeText = await waitForTextContent(
+                opencodeCard,
+                (text) =>
+                  /No official plan quota/i.test(text) &&
+                  /does not expose an official plan quota/i.test(text) &&
+                  reasonText.every((needle) => text.includes(needle)),
+                "OpenCode quota card",
+                LONG_TIMEOUT,
+              );
+              check(
+                /No official plan quota/i.test(opencodeText),
+                "The OpenCode card did not explain that no official plan quota exists.",
+              );
+              check(
+                (await opencodeCard
+                  .getByRole("button", { name: /refresh|retry/i })
+                  .count()) === 0,
+                "The unsupported OpenCode card rendered a refresh action.",
+              );
+              const actionNames = await section
+                .locator("button, a")
+                .evaluateAll((nodes) =>
+                  nodes
+                    .map((node) =>
+                      (
+                        node.getAttribute("aria-label") ??
+                        node.textContent ??
+                        ""
+                      ).trim(),
+                    )
+                    .filter(Boolean),
+                );
+              check(
+                !actionNames.some((name) =>
+                  /sign\s*in|log\s*in|login|install|authenticate/i.test(name),
+                ),
+                `Official plan quotas rendered login/install actions: ${JSON.stringify(actionNames)}`,
+              );
+            },
+            { page },
+          );
+
+          await ctx.step(
+            "S12-C05-S03",
+            "Refresh all updates timestamps and re-enters the manual cooldown",
+            async ({ check }) => {
+              const section = quotaSection(page);
+              const refreshAll = section
+                .locator("xpath=./div[1]//button")
+                .first();
+              await refreshAll.waitFor({
+                state: "visible",
+                timeout: DEFAULT_TIMEOUT,
+              });
+              const beforeResponse = await apiRequest(
+                page,
+                "GET",
+                "/api/provider-quotas",
+              );
+              check(
+                beforeResponse.ok && beforeResponse.data,
+                `GET /api/provider-quotas failed before refresh: HTTP ${beforeResponse.status} ${beforeResponse.text}`,
+              );
+              const before = beforeResponse.data;
+              const beforeById = new Map(
+                (before.snapshots ?? []).map((snapshot) => [
+                  snapshot.provider_id,
+                  snapshot,
+                ]),
+              );
+              if (await refreshAll.isDisabled()) {
+                const label = ((await refreshAll.textContent()) ?? "").trim();
+                check(
+                  /^Refresh in \d+s$/.test(label),
+                  `The disabled Refresh all button did not show a cooldown label: "${label}".`,
+                );
+              }
+              const enabled = await waitForEnabled(refreshAll, 75_000);
+              check(
+                enabled,
+                "The Refresh all button never became enabled after the initial cooldown.",
+              );
+              const enabledLabel = (
+                (await refreshAll.textContent()) ?? ""
+              ).trim();
+              check(
+                enabledLabel.includes("Refresh all"),
+                `The enabled button was labeled "${enabledLabel}" instead of Refresh all.`,
+              );
+
+              const refreshResponsePromise = page.waitForResponse(
+                (response) =>
+                  new URL(response.url()).pathname ===
+                    "/api/provider-quotas/refresh" &&
+                  response.request().method() === "POST",
+                { timeout: DEFAULT_TIMEOUT },
+              );
+              await refreshAll.click();
+              const refreshResponse = await refreshResponsePromise;
+              check(
+                refreshResponse.status() === 200,
+                `POST /api/provider-quotas/refresh answered HTTP ${refreshResponse.status()}.`,
+              );
+              const refreshed = await refreshResponse.json();
+              check(
+                refreshed &&
+                  Array.isArray(refreshed.snapshots) &&
+                  refreshed.snapshots.length === 4,
+                "The refresh response did not carry four snapshots.",
+              );
+              const changed = ["claude", "codex", "antigravity"].filter(
+                (id) => {
+                  const previous = beforeById.get(id);
+                  const next = refreshed.snapshots.find(
+                    (snapshot) => snapshot.provider_id === id,
+                  );
+                  return (
+                    next &&
+                    snapshotTimestamp(next) !== snapshotTimestamp(previous) &&
+                    next.status === "ready"
+                  );
+                },
+              );
+              check(
+                changed.length === 3,
+                `Refresh all did not refresh every supported provider (changed: ${changed.join(",")}).`,
+              );
+              check(
+                refreshed.generated_at !== before.generated_at,
+                "Refresh all did not advance the response generated_at timestamp.",
+              );
+
+              const coolingText = await waitForTextContent(
+                refreshAll,
+                (text) => /^Refresh in \d+s$/.test(text.trim()),
+                "Refresh all cooldown label",
+                DEFAULT_TIMEOUT,
+              );
+              check(
+                await refreshAll.isDisabled(),
+                "The Refresh all button stayed enabled inside the manual cooldown.",
+              );
+              check(
+                /^Refresh in \d+s$/.test(coolingText.trim()),
+                `The Refresh all button did not show a seconds cooldown: "${coolingText.trim()}".`,
+              );
+              const now = Date.now();
+              const coolingSnapshots = refreshed.snapshots.filter((snapshot) =>
+                ["claude", "codex", "antigravity"].includes(
+                  snapshot.provider_id,
+                ),
+              );
+              check(
+                coolingSnapshots.every(
+                  (snapshot) =>
+                    typeof snapshot.refresh_allowed_at === "number" &&
+                    snapshot.refresh_allowed_at > now,
+                ),
+                "Refreshed snapshots did not carry a future refresh_allowed_at cooldown.",
+              );
+              quota = refreshed;
+            },
+            { page },
+          );
+
+          await ctx.step(
+            "S12-C05-S04",
+            "Composer model picker shows the compact Claude quota and footer controls",
+            async ({ check }) => {
+              const usage = page.getByRole("region", {
+                name: "Usage",
+                exact: true,
+              });
+              await usage
+                .getByRole("button", { name: "Back", exact: true })
+                .click();
+              await usage.waitFor({
+                state: "hidden",
+                timeout: DEFAULT_TIMEOUT,
+              });
+              await ensureDraft(page);
+              await page.locator("#composer-model").click();
+              const agents = page.getByRole("listbox", {
+                name: "Agents",
+                exact: true,
+              });
+              await agents.waitFor({
+                state: "visible",
+                timeout: DEFAULT_TIMEOUT,
+              });
+              const claudeOption = agents
+                .getByRole("option", { name: /^Claude Code/ })
+                .first();
+              await claudeOption.waitFor({
+                state: "visible",
+                timeout: DEFAULT_TIMEOUT,
+              });
+              const claude = quota?.snapshots?.find(
+                (snapshot) => snapshot.provider_id === "claude",
+              );
+              const windows = snapshotWindows(claude);
+              const sessionWindow = windows.find(
+                (window) => window.window_minutes === 300,
+              );
+              const weeklyWindow = windows.find(
+                (window) => window.window_minutes === 10080,
+              );
+              check(
+                sessionWindow && weeklyWindow,
+                "The Claude snapshot lost its 5-hour or weekly window.",
+              );
+              const sessionRemaining = Math.round(
+                sessionWindow.remaining_percent,
+              );
+              const weeklyRemaining = Math.round(
+                weeklyWindow.remaining_percent,
+              );
+              const summary = claudeOption.locator(
+                '[data-picker-quota-summary="ready"]',
+              );
+              await summary.waitFor({
+                state: "visible",
+                timeout: LONG_TIMEOUT,
+              });
+              const summaryText = ((await summary.textContent()) ?? "").trim();
+              check(
+                summaryText.startsWith("Remaining "),
+                `The picker Claude quota line did not start with Remaining: "${summaryText}".`,
+              );
+              check(
+                summaryText.includes(`5h ${sessionRemaining}%`) &&
+                  summaryText.includes(`Weekly ${weeklyRemaining}%`),
+                `The picker Claude quota line missed its windows: "${summaryText}".`,
+              );
+
+              const footer = page.locator("[data-picker-quota-footer]");
+              await footer.waitFor({
+                state: "visible",
+                timeout: LONG_TIMEOUT,
+              });
+              const refresh = footer
+                .getByRole("button", { name: /^Refresh( in \d+s)?$/ })
+                .first();
+              await refresh.waitFor({
+                state: "visible",
+                timeout: DEFAULT_TIMEOUT,
+              });
+              const refreshLabel = ((await refresh.textContent()) ?? "").trim();
+              check(
+                /^Refresh in \d+s$/.test(refreshLabel),
+                `The picker footer did not show the active cooldown: "${refreshLabel}".`,
+              );
+              check(
+                await refresh.isDisabled(),
+                "The picker footer refresh control stayed enabled during cooldown.",
+              );
+              const fullUsage = footer
+                .getByRole("button", { name: /^Full usage/ })
+                .first();
+              await fullUsage.waitFor({
+                state: "visible",
+                timeout: DEFAULT_TIMEOUT,
+              });
+              check(
+                await fullUsage.isVisible(),
+                "The picker footer is missing its Full usage control.",
+              );
+              await fullUsage.click();
+              await usage.waitFor({
+                state: "visible",
+                timeout: DEFAULT_TIMEOUT,
+              });
+            },
+            { page },
+          );
+        } finally {
+          await host.stop();
         }
       },
     }),

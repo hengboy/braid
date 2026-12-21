@@ -12,6 +12,7 @@ import type {
   ProjectDefaultsResponse,
   ProjectIssues,
   ProjectPullRequests,
+  ProviderQuotasResponse,
   ProviderSummary,
   ServerEvent,
   SubagentCapabilities,
@@ -4529,6 +4530,10 @@ type AdditiveHttp = {
     limit?: number,
   ) => Promise<ThreadSearchResponse>;
   getUsage?: (days?: number) => Promise<UsageSummary>;
+  getProviderQuotas?: () => Promise<ProviderQuotasResponse>;
+  refreshProviderQuotas?: (
+    providerId?: string,
+  ) => Promise<ProviderQuotasResponse>;
   getProjectPullRequests?: (projectId: string) => Promise<ProjectPullRequests>;
   getProjectIssues?: (projectId: string) => Promise<ProjectIssues>;
 };
@@ -4570,6 +4575,52 @@ function usageFixture(): UsageSummary {
     cost,
     daily: [bucket],
     weekly: [{ key: "2026-12-14", usage: totals, cost }],
+  };
+}
+
+function providerQuotasFixture(): ProviderQuotasResponse {
+  return {
+    generated_at: 1000,
+    manual_cooldown_secs: 60,
+    auto_refresh_secs: 300,
+    cache_ttl_secs: 60,
+    snapshots: [
+      {
+        provider_id: "claude",
+        display_name: "Claude Code",
+        status: "ready",
+        plan: "pro",
+        source: 'claude -p "/usage" --output-format json --setting-sources ""',
+        groups: [
+          {
+            id: "claude",
+            name: "Claude Code",
+            windows: [
+              {
+                id: "session",
+                window_minutes: 300,
+                remaining_percent: 75,
+                used_percent: 25,
+                resets_at: 1_900_000_000,
+                reset_text: "Resets 5pm",
+                label: null,
+              },
+            ],
+          },
+        ],
+        message: null,
+        hint: null,
+        raw_output: null,
+        duration_ms: 5,
+        exit_code: 0,
+        updated_at: 1000,
+        last_attempt_at: 1000,
+        refresh_allowed_at: 61_000,
+        next_refresh_at: 301_000,
+        stale: false,
+        consecutive_failures: 0,
+      },
+    ],
   };
 }
 
@@ -4684,6 +4735,54 @@ describe("additive client-runtime reads", () => {
     const allUrl = new URL(String(all.calls[0]?.url));
     expect(allUrl.pathname).toBe("/api/usage");
     expect(Array.from(allUrl.searchParams.keys())).toEqual([]);
+  });
+
+  it("http_client_reads_and_refreshes_provider_quotas", async () => {
+    const quotas = providerQuotasFixture();
+    const read = captureHttp(quotas);
+    const reader = additiveHttp(read.client);
+    expect(
+      typeof reader.getProviderQuotas,
+      "HttpClient.getProviderQuotas",
+    ).toBe("function");
+    expect(
+      typeof reader.refreshProviderQuotas,
+      "HttpClient.refreshProviderQuotas",
+    ).toBe("function");
+    await expect(reader.getProviderQuotas!()).resolves.toEqual(quotas);
+    expect(read.calls[0]?.url).toBe("https://host.example/api/provider-quotas");
+    expect(read.calls[0]?.init.method).toBe("GET");
+    expect(headerValue(read.calls[0]?.init, "Authorization")).toBe(
+      "Bearer device-token",
+    );
+
+    const all = captureHttp(quotas);
+    await expect(
+      additiveHttp(all.client).refreshProviderQuotas!(),
+    ).resolves.toEqual(quotas);
+    expect(all.calls[0]?.url).toBe(
+      "https://host.example/api/provider-quotas/refresh",
+    );
+    expect(all.calls[0]?.init.method).toBe("POST");
+    expect(JSON.parse(String(all.calls[0]?.init.body))).toEqual({});
+    expect(headerValue(all.calls[0]?.init, "content-type")).toBe(
+      "application/json",
+    );
+    expect(headerValue(all.calls[0]?.init, "Authorization")).toBe(
+      "Bearer device-token",
+    );
+
+    const one = captureHttp(quotas);
+    await expect(
+      additiveHttp(one.client).refreshProviderQuotas!("claude"),
+    ).resolves.toEqual(quotas);
+    expect(one.calls[0]?.url).toBe(
+      "https://host.example/api/provider-quotas/refresh",
+    );
+    expect(one.calls[0]?.init.method).toBe("POST");
+    expect(JSON.parse(String(one.calls[0]?.init.body))).toEqual({
+      provider_id: "claude",
+    });
   });
 
   // REQ-011/REQ-012/AC-014: per-project forge reads carry the wire status.

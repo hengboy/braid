@@ -4,6 +4,7 @@ import { zhComponents } from "./components";
 import { zhFoundation } from "./foundation";
 import { zhHosts } from "./hosts";
 import { zhProjectsTools } from "./projects-tools";
+import { zhProviderQuota } from "./provider-quota";
 import { zhReview } from "./review";
 import { zhShell } from "./shell";
 import { zhThreadComposer } from "./thread-composer";
@@ -20,4 +21,5 @@ export const ZH_MESSAGES: Record<string, string> = {
   ...zhThreadTimeline,
   ...zhBrowser,
   ...zhAgentSetup,
+  ...zhProviderQuota,
 };

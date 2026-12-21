@@ -480,6 +480,168 @@ test("fake providers expose deterministic, writable shims", async (t) => {
     encoding: "utf8",
   });
   assert.equal(failed.status, 1);
+
+  const agyShim = path.join(binDir, "agy");
+  assert.ok(existsSync(agyShim), "missing agy shim");
+  assert.notEqual(
+    statSync(agyShim).mode & 0o111,
+    0,
+    "agy shim is not executable",
+  );
+  const agyContent = readFileSync(agyShim, "utf8");
+  assert.ok(
+    agyContent.split("\n")[0] === `#!${process.execPath}` ||
+      agyContent.split("\n")[0] === "#!/usr/bin/env node",
+    "agy shim must start with a node shebang pointing at process.execPath or env node",
+  );
+  const agySyntax = spawnSync(process.execPath, ["--check", agyShim], {
+    encoding: "utf8",
+  });
+  assert.equal(agySyntax.status, 0, `agy shim syntax: ${agySyntax.stderr}`);
+  const agyVersion = spawnSync(agyShim, ["--version"], {
+    cwd: repoRoot,
+    env,
+    encoding: "utf8",
+  });
+  assert.equal(agyVersion.status, 0, agyVersion.stderr);
+  assert.match(agyVersion.stdout, /\d+\.\d+\.\d+/);
+  const agyModels = spawnSync(agyShim, ["models"], {
+    cwd: repoRoot,
+    env,
+    encoding: "utf8",
+  });
+  assert.equal(agyModels.status, 0, agyModels.stderr);
+  assert.match(agyModels.stdout, /gemini-4-neon/);
+  const agyUsage = spawnSync(agyShim, ["usage", "--json"], {
+    cwd: repoRoot,
+    env,
+    encoding: "utf8",
+  });
+  assert.equal(agyUsage.status, 0, agyUsage.stderr);
+  const quota = JSON.parse(agyUsage.stdout);
+  assert.equal(quota.command.name, "usage");
+  assert.equal(quota.command.data.groups.length, 2);
+  const gemini = quota.command.data.groups.find(
+    (group) => group.name === "Gemini Models",
+  );
+  const claudeAndGpt = quota.command.data.groups.find(
+    (group) => group.name === "Claude and GPT models",
+  );
+  assert.ok(gemini && claudeAndGpt, "agy usage must return both quota groups");
+  const geminiWeekly = gemini.buckets.find(
+    (bucket) => bucket.window === "weekly",
+  );
+  const geminiFiveHour = gemini.buckets.find(
+    (bucket) => bucket.window === "5h",
+  );
+  const thirdPartyWeekly = claudeAndGpt.buckets.find(
+    (bucket) => bucket.window === "weekly",
+  );
+  const thirdPartyFiveHour = claudeAndGpt.buckets.find(
+    (bucket) => bucket.window === "5h",
+  );
+  assert.equal(geminiWeekly?.remaining_fraction, 0.86);
+  assert.equal(geminiFiveHour?.remaining_fraction, 0.64);
+  assert.equal(thirdPartyWeekly?.remaining_fraction, 0.97);
+  assert.equal(thirdPartyFiveHour?.remaining_fraction, 1);
+  for (const bucket of [
+    geminiWeekly,
+    geminiFiveHour,
+    thirdPartyWeekly,
+    thirdPartyFiveHour,
+  ]) {
+    assert.ok(bucket, "agy usage bucket missing");
+    assert.ok(
+      Number.isFinite(Date.parse(bucket.reset_time)) &&
+        Date.parse(bucket.reset_time) > Date.now(),
+      `agy usage reset_time must be a future ISO timestamp for ${bucket.id}`,
+    );
+  }
+
+  const claudeUsage = spawnSync(
+    path.join(binDir, "claude"),
+    ["-p", "/usage", "--output-format", "json", "--setting-sources", ""],
+    { cwd: repoRoot, env, encoding: "utf8" },
+  );
+  assert.equal(claudeUsage.status, 0, claudeUsage.stderr);
+  const claudeQuota = JSON.parse(claudeUsage.stdout);
+  assert.equal(claudeQuota.type, "result");
+  assert.equal(claudeQuota.subtype, "success");
+  assert.equal(claudeQuota.local_command, "usage");
+  assert.equal(claudeQuota.is_error, false);
+  assert.equal(claudeQuota.num_turns, 0);
+  assert.match(claudeQuota.result, /Current session\n41% used/);
+  assert.match(claudeQuota.result, /Current week \(all models\)\n62% used/);
+  const claudeVersion = spawnSync(path.join(binDir, "claude"), ["--version"], {
+    cwd: repoRoot,
+    env,
+    encoding: "utf8",
+  });
+  assert.equal(claudeVersion.status, 0, claudeVersion.stderr);
+  assert.match(
+    claudeVersion.stdout,
+    /"type":"system"/,
+    "non-usage claude invocations must still pass through to the fixture",
+  );
+});
+
+test("fake codex app-server answers account/rateLimits/read without breaking initialize", () => {
+  const fixture = path.join(
+    REPO_ROOT,
+    "crates",
+    "braid-adapters",
+    "tests",
+    "fixtures",
+    "fake_codex_app_server.mjs",
+  );
+  const input = `${[
+    JSON.stringify({
+      jsonrpc: "2.0",
+      id: 1,
+      method: "initialize",
+      params: {},
+    }),
+    JSON.stringify({
+      jsonrpc: "2.0",
+      id: 2,
+      method: "account/rateLimits/read",
+      params: null,
+    }),
+    JSON.stringify({
+      jsonrpc: "2.0",
+      id: 3,
+      method: "account/rateLimits/read",
+      params: { accountId: null },
+    }),
+  ].join("\n")}\n`;
+  const result = spawnSync(process.execPath, [fixture], {
+    input,
+    encoding: "utf8",
+    timeout: 10_000,
+  });
+  assert.equal(result.status, 0, result.stderr);
+  const frames = result.stdout
+    .trim()
+    .split("\n")
+    .map((line) => JSON.parse(line));
+  const initialized = frames.find((frame) => frame.id === 1);
+  assert.equal(initialized?.result?.userAgent, "fake-codex");
+  const nowSec = Math.floor(Date.now() / 1000);
+  for (const id of [2, 3]) {
+    const frame = frames.find((candidate) => candidate.id === id);
+    assert.ok(frame, `missing account/rateLimits/read response ${id}`);
+    const { rateLimits, rateLimitsByLimitId } = frame.result;
+    assert.equal(rateLimits.limitId, "codex");
+    assert.equal(rateLimits.planType, "plus");
+    assert.equal(rateLimits.primary.usedPercent, 16);
+    assert.equal(rateLimits.primary.windowDurationMins, 300);
+    assert.equal(rateLimits.secondary.usedPercent, 22);
+    assert.equal(rateLimits.secondary.windowDurationMins, 10080);
+    assert.ok(rateLimits.primary.resetsAt > nowSec);
+    assert.ok(rateLimits.secondary.resetsAt > nowSec);
+    assert.deepEqual(rateLimitsByLimitId.codex, rateLimits);
+    assert.equal(typeof rateLimits.credits, "object");
+  }
 });
 
 test("the coverage manifest maps every feature directory", () => {

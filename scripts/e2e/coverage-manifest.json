@@ -14,6 +14,7 @@
     "src/features/hosts": ["S13"],
     "src/features/pairing": ["S01"],
     "src/features/projects": ["S02"],
+    "src/features/provider-quota": ["S12"],
     "src/features/review": ["S08"],
     "src/features/thread": ["S03", "S04", "S05", "S06", "S07", "S09", "S10"],
     "src/features/tools": ["S12"]

@@ -1166,3 +1166,116 @@ pub struct OpenPreviewResponse {
     pub origin: String,
     pub port: u16,
 }
+
+wire_enum! {
+    /// Availability of one provider's official-plan quota read.
+    #[ts(export_to = "../../packages/protocol-ts/src/http.d.ts")]
+    ProviderQuotaStatus {
+        Ready => "ready",
+        AuthRequired => "auth_required",
+        ApiKeyOnly => "api_key_only",
+        NotInstalled => "not_installed",
+        Unsupported => "unsupported",
+        Error => "error",
+    }
+}
+
+/// One quota window reported by a provider's official plan.
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Default, TS)]
+#[serde(default)]
+#[ts(export_to = "../../packages/protocol-ts/src/http.d.ts")]
+pub struct ProviderQuotaWindow {
+    pub id: String,
+    #[serde(default)]
+    #[ts(optional = nullable)]
+    pub window_minutes: Option<i64>,
+    pub remaining_percent: f64,
+    pub used_percent: f64,
+    /// Unix timestamp in seconds when this window resets.
+    #[serde(default)]
+    #[ts(optional = nullable)]
+    pub resets_at: Option<i64>,
+    #[serde(default)]
+    #[ts(optional = nullable)]
+    pub reset_text: Option<String>,
+    #[serde(default)]
+    #[ts(optional = nullable)]
+    pub label: Option<String>,
+}
+
+/// A named group of quota windows, such as one model family.
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Default, TS)]
+#[serde(default)]
+#[ts(export_to = "../../packages/protocol-ts/src/http.d.ts")]
+pub struct ProviderQuotaGroup {
+    pub id: String,
+    pub name: String,
+    pub windows: Vec<ProviderQuotaWindow>,
+}
+
+/// Last known official-plan quota for one provider.
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Default, TS)]
+#[serde(default)]
+#[ts(export_to = "../../packages/protocol-ts/src/http.d.ts")]
+pub struct ProviderQuotaSnapshot {
+    pub provider_id: String,
+    pub display_name: String,
+    pub status: ProviderQuotaStatus,
+    #[serde(default)]
+    #[ts(optional = nullable)]
+    pub plan: Option<String>,
+    pub source: String,
+    pub groups: Vec<ProviderQuotaGroup>,
+    #[serde(default)]
+    #[ts(optional = nullable)]
+    pub message: Option<String>,
+    #[serde(default)]
+    #[ts(optional = nullable)]
+    pub hint: Option<String>,
+    #[serde(default)]
+    #[ts(optional = nullable)]
+    pub raw_output: Option<String>,
+    #[serde(default)]
+    #[ts(optional = nullable)]
+    pub duration_ms: Option<i64>,
+    #[serde(default)]
+    #[ts(optional = nullable)]
+    pub exit_code: Option<i32>,
+    /// Unix timestamp in milliseconds of the last successful read.
+    #[serde(default)]
+    #[ts(optional = nullable)]
+    pub updated_at: Option<i64>,
+    #[serde(default)]
+    #[ts(optional = nullable)]
+    pub last_attempt_at: Option<i64>,
+    #[serde(default)]
+    #[ts(optional = nullable)]
+    pub refresh_allowed_at: Option<i64>,
+    #[serde(default)]
+    #[ts(optional = nullable)]
+    pub next_refresh_at: Option<i64>,
+    pub stale: bool,
+    pub consecutive_failures: u32,
+}
+
+/// Official-plan quota snapshots for every known provider.
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Default, TS)]
+#[serde(default)]
+#[ts(export_to = "../../packages/protocol-ts/src/http.d.ts")]
+pub struct ProviderQuotasResponse {
+    pub generated_at: i64,
+    pub manual_cooldown_secs: i64,
+    pub auto_refresh_secs: i64,
+    pub cache_ttl_secs: i64,
+    pub snapshots: Vec<ProviderQuotaSnapshot>,
+}
+
+/// Request body for refreshing one provider's quota, or every provider when absent.
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Default, TS)]
+#[serde(default)]
+#[ts(export_to = "../../packages/protocol-ts/src/http.d.ts")]
+pub struct ProviderQuotaRefreshRequest {
+    #[serde(default)]
+    #[ts(optional = nullable)]
+    pub provider_id: Option<String>,
+}

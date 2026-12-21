@@ -46,6 +46,7 @@ use crate::api_health;
 use crate::api_hosts;
 use crate::api_preview;
 use crate::api_projects;
+use crate::api_provider_quota;
 use crate::api_review_notes;
 use crate::api_threads;
 use crate::api_usage;
@@ -492,6 +493,14 @@ fn build_router_with_browser(state: Arc<ServerState>) -> (Router, Arc<BrowserGat
         )
         .route("/threads/search", get(api_threads::search))
         .route("/usage", get(api_usage::usage))
+        .route(
+            "/provider-quotas",
+            get(api_provider_quota::get_provider_quotas),
+        )
+        .route(
+            "/provider-quotas/refresh",
+            post(api_provider_quota::refresh_provider_quotas),
+        )
         .route(
             "/threads/{thread_id}/checkpoints",
             get(api_git::list_checkpoints),
