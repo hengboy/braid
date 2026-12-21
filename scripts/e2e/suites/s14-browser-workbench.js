@@ -334,7 +334,10 @@ async function openBrowserTab(page) {
   const shortcut = page.locator(
     '[data-testid="session-context-shortcut-browser"]',
   );
-  const deadline = Date.now() + DEFAULT_TIMEOUT;
+  // Thread pages expose a direct Browser entry; the current project draft
+  // renders neither shortcut nor menu trigger, so probe briefly before falling
+  // back to the command palette's Open Browser command.
+  const deadline = Date.now() + 1_500;
   while (Date.now() < deadline) {
     const shortcutButton = await visibleControl(shortcut, { enabled: true });
     if (shortcutButton) {
@@ -355,9 +358,20 @@ async function openBrowserTab(page) {
     }
     await delay(50);
   }
-  throw new Error(
-    'No Browser entry became visible: neither the session context Browser shortcut nor a "New workbench tab" menu trigger could open the Browser tab.',
-  );
+  await page.keyboard.press("Control+k");
+  const dialog = page.getByRole("dialog", { name: "Command palette" });
+  await dialog.waitFor({ state: "visible", timeout: DEFAULT_TIMEOUT });
+  const search = dialog.getByRole("combobox", { name: "Search commands" });
+  await search.fill("Open Browser");
+  const option = dialog
+    .getByRole("option")
+    .filter({ hasText: "Open Browser" })
+    .first();
+  await option.waitFor({ state: "visible", timeout: DEFAULT_TIMEOUT });
+  await option.click();
+  await dialog.waitFor({ state: "hidden", timeout: DEFAULT_TIMEOUT });
+  await panel.waitFor({ state: "visible", timeout: DEFAULT_TIMEOUT });
+  return panel;
 }
 
 async function waitForBrowserSession(page) {
@@ -845,7 +859,7 @@ export default defineSuite({
 
         await ctx.step(
           "S14-C01-S01",
-          "Open the Browser tab from the workbench + menu and auto-create the project-isolated Space",
+          "Open the Browser tab from the draft command palette and auto-create the project-isolated Space",
           async ({ check }) => {
             const spacesBefore = await spacesForProject(ctx, repo.project_id);
             const panel = await openBrowserTab(page);
@@ -2154,6 +2168,30 @@ export default defineSuite({
               );
               sessionId = session.session_id;
               spaceId = session.space_id;
+              const browserPanel = page.locator(
+                'section[aria-label="Browser panel"]',
+              );
+              await browserPanel.waitFor({
+                state: "visible",
+                timeout: LONG_TIMEOUT,
+              });
+              await waitForBrowserSession(page);
+              await waitForCondition(
+                async () => (await currentSessionId(page)) === sessionId,
+                "The agent-opened session was not focused in the Browser tab.",
+              );
+              const browserTabs = page.locator(
+                '[data-workbench-tab-kind="browser"] [role="tab"]',
+              );
+              check(
+                (await browserTabs.count()) === 1,
+                "The agent-opened session did not produce exactly one Browser tab.",
+              );
+              check(
+                (await browserTabs.first().getAttribute("aria-selected")) ===
+                  "true",
+                "The auto-opened Browser tab was not selected.",
+              );
               const listed = await mcpTool(ctx, token, "browser_space_list", {
                 project_id: repo.project_id,
               });
@@ -2521,6 +2559,31 @@ export default defineSuite({
               check(
                 Boolean(runId) && Boolean(subagentSessionId),
                 `browser_delegate_task returned no run_id or session_id: ${JSON.stringify(started)}`,
+              );
+              const browserPanel = page.locator(
+                'section[aria-label="Browser panel"]',
+              );
+              await browserPanel.waitFor({
+                state: "visible",
+                timeout: LONG_TIMEOUT,
+              });
+              await waitForBrowserSession(page);
+              await waitForCondition(
+                async () =>
+                  (await currentSessionId(page)) === subagentSessionId,
+                "The subagent's isolated session was not focused in the Browser tab.",
+              );
+              const browserTabs = page.locator(
+                '[data-workbench-tab-kind="browser"] [role="tab"]',
+              );
+              check(
+                (await browserTabs.count()) === 1,
+                "The delegated subagent did not produce exactly one Browser tab.",
+              );
+              check(
+                (await browserTabs.first().getAttribute("aria-selected")) ===
+                  "true",
+                "The auto-opened Browser tab was not selected.",
               );
               check(
                 started.status === "idle",

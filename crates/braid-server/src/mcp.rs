@@ -767,7 +767,7 @@ async fn call_tool(
             )
             .await?;
             let session = service
-                .open_session(&OpenBrowserSessionRequest {
+                .open_agent_session(&OpenBrowserSessionRequest {
                     space_id,
                     thread_id,
                     url: optional_string(&arguments, "url"),
@@ -1142,7 +1142,7 @@ async fn call_tool(
             };
             let task = require_string(&arguments, "task")?.to_owned();
             let run = service
-                .start_subagent(
+                .start_agent_subagent(
                     &StartBrowserSubagentRequest {
                         project_id: project,
                         space_id,

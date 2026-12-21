@@ -180,6 +180,51 @@ fn known_thread_resync_event_round_trips() {
 }
 
 #[test]
+fn browser_session_opened_by_agent_event_round_trips_and_tolerates_missing_project() {
+    let event: ServerEvent = serde_json::from_value(json!({
+        "type": "browser_session_opened_by_agent",
+        "session": { "session_id": "s-1", "space_id": "space-1", "status": "active" },
+        "project_id": "p-1"
+    }))
+    .unwrap();
+    match &event {
+        ServerEvent::BrowserSessionOpenedByAgent {
+            session,
+            project_id,
+        } => {
+            assert_eq!(session.session_id, "s-1");
+            assert_eq!(project_id.as_deref(), Some("p-1"));
+        }
+        other => panic!("expected a browser_session_opened_by_agent event, got {other:?}"),
+    }
+    let value = serde_json::to_value(&event).unwrap();
+    assert_eq!(value["type"], json!("browser_session_opened_by_agent"));
+    assert_eq!(value["session"]["session_id"], json!("s-1"));
+    assert_eq!(value["project_id"], json!("p-1"));
+    let back: ServerEvent = serde_json::from_value(value).unwrap();
+    assert_eq!(back, event);
+
+    let legacy: ServerEvent = serde_json::from_value(json!({
+        "type": "browser_session_opened_by_agent",
+        "session": { "session_id": "s-2", "status": "active" }
+    }))
+    .unwrap();
+    match &legacy {
+        ServerEvent::BrowserSessionOpenedByAgent {
+            session,
+            project_id,
+        } => {
+            assert_eq!(session.session_id, "s-2");
+            assert!(project_id.is_none());
+        }
+        other => panic!("expected a browser_session_opened_by_agent event, got {other:?}"),
+    }
+    let legacy_value = serde_json::to_value(&legacy).unwrap();
+    assert_eq!(legacy_value["project_id"], json!(null));
+    assert!(event_type_is_known("browser_session_opened_by_agent"));
+}
+
+#[test]
 fn thread_keeps_permission_and_interaction_modes_orthogonal() {
     let thread: Thread = serde_json::from_value(json!({
         "thread_id": "t-1",

@@ -357,6 +357,33 @@ impl BrowserService {
         &self,
         request: &OpenBrowserSessionRequest,
     ) -> BrowserResult<BrowserSession> {
+        let (session, _space) = self.open_session_core(request).await?;
+        self.publish(ServerEvent::BrowserSessionUpdated {
+            session: session.clone(),
+        });
+        Ok(session)
+    }
+
+    /// Open a browser session on behalf of an agent, signalling that the agent opened it.
+    pub async fn open_agent_session(
+        &self,
+        request: &OpenBrowserSessionRequest,
+    ) -> BrowserResult<BrowserSession> {
+        let (session, space) = self.open_session_core(request).await?;
+        self.publish(ServerEvent::BrowserSessionUpdated {
+            session: session.clone(),
+        });
+        self.publish(ServerEvent::BrowserSessionOpenedByAgent {
+            session: session.clone(),
+            project_id: space.project_id.clone(),
+        });
+        Ok(session)
+    }
+
+    async fn open_session_core(
+        &self,
+        request: &OpenBrowserSessionRequest,
+    ) -> BrowserResult<(BrowserSession, BrowserSpace)> {
         let space = self.spaces.get_space(&request.space_id).await?;
         let healthy = self.engine.health(&space.space_id).await.unwrap_or(false);
         if !healthy {
@@ -374,10 +401,7 @@ impl BrowserService {
         {
             tracing::debug!(%error, "routing browser downloads into the sandbox failed");
         }
-        self.publish(ServerEvent::BrowserSessionUpdated {
-            session: session.clone(),
-        });
-        Ok(session)
+        Ok((session, space))
     }
 
     /// Open a session in the project's default space, creating that space on demand.
@@ -1316,7 +1340,17 @@ impl BrowserService {
         request: &StartBrowserSubagentRequest,
         actor: &str,
     ) -> BrowserResult<BrowserSubagentRun> {
-        crate::subagent::BrowserSubagentManager::start_subagent(self, request, actor).await
+        crate::subagent::BrowserSubagentManager::start_subagent(self, request, actor, false).await
+    }
+
+    /// Start an isolated browser subagent on behalf of an agent, signalling that the agent opened
+    /// its session.
+    pub async fn start_agent_subagent(
+        &self,
+        request: &StartBrowserSubagentRequest,
+        actor: &str,
+    ) -> BrowserResult<BrowserSubagentRun> {
+        crate::subagent::BrowserSubagentManager::start_subagent(self, request, actor, true).await
     }
 
     /// Send a follow-up message to an idle or waiting browser subagent on its same tab.

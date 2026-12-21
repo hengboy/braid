@@ -1,6 +1,7 @@
 import type {
   AnalysisRunnerPreferences,
   DiffQueryParams,
+  PendingBrowserAgentOpen,
   TurnsQuery,
 } from "@braid/client-runtime";
 import {
@@ -699,6 +700,7 @@ const EMPTY_ATTACHMENTS_BY_THREAD: Record<string, AttachmentInfo[]> = {};
 const EMPTY_ACTIVITIES_BY_THREAD: Record<string, Activity[]> = {};
 const EMPTY_SUBAGENTS_BY_THREAD: Record<string, SubagentSummary[]> = {};
 const EMPTY_BACKGROUND_BY_THREAD: Record<string, BackgroundTaskSummary[]> = {};
+const EMPTY_PENDING_BROWSER_AGENT_OPENS: PendingBrowserAgentOpen[] = [];
 
 /** Projects only the per-host thread status lists completion tracking reads. */
 function selectCompletionHosts(
@@ -830,6 +832,12 @@ function AppContent({
   const projects = useBraidSlice(
     store,
     (state) => state.hosts[hostId]?.projects ?? EMPTY_PROJECTS,
+  );
+  const pendingBrowserAgentOpens = useBraidSlice(
+    store,
+    (state) =>
+      state.hosts[hostId]?.browser.pendingAgentOpens ??
+      EMPTY_PENDING_BROWSER_AGENT_OPENS,
   );
   const hostThreads = useBraidSlice(
     store,
@@ -1732,12 +1740,71 @@ function AppContent({
 
   const openBrowserSession = useCallback(
     (sessionId: string) => {
+      // A tool page replaces the workspace pane, so leave it before focusing
+      // the workbench browser tab; otherwise the tab would open behind it.
+      setToolPage(null);
+      setToolNavTarget(null);
       setBrowserFocusSessionId(sessionId);
       setBrowserOpenRequest(null);
       openBrowser();
     },
-    [openBrowser],
+    [openBrowser, setBrowserFocusSessionId],
   );
+
+  // An agent-opened session asks the workbench to focus the Browser tab once.
+  // Every queued entry is consumed on this pass so a background-thread or
+  // mismatched-project session is dropped instead of opening on a later thread
+  // switch; only the newest matching entry opens.
+  useEffect(() => {
+    if (pendingBrowserAgentOpens.length === 0) {
+      return;
+    }
+    const browser = client.store.getState().hosts[client.hostId]?.browser;
+    const sessions = browser?.sessions ?? [];
+    const spaces = browser?.spaces ?? [];
+    let targetSessionId: string | null = null;
+    for (const entry of pendingBrowserAgentOpens) {
+      const session = sessions.find(
+        (candidate) => candidate.session_id === entry.sessionId,
+      );
+      if (
+        !session ||
+        session.status === "closed" ||
+        session.status === "crashed"
+      ) {
+        continue;
+      }
+      const threadId = session.thread_id ?? null;
+      if (threadId !== null) {
+        if (threadId !== selectedThreadId) {
+          continue;
+        }
+      } else {
+        const projectId =
+          entry.projectId ??
+          spaces.find((space) => space.space_id === session.space_id)
+            ?.project_id ??
+          null;
+        if (projectId === null || projectId !== drawerProjectId) {
+          continue;
+        }
+      }
+      targetSessionId = entry.sessionId;
+    }
+    client.store.consumeBrowserAgentOpens(
+      client.hostId,
+      pendingBrowserAgentOpens.map((entry) => entry.sessionId),
+    );
+    if (targetSessionId) {
+      openBrowserSession(targetSessionId);
+    }
+  }, [
+    client,
+    pendingBrowserAgentOpens,
+    selectedThreadId,
+    drawerProjectId,
+    openBrowserSession,
+  ]);
 
   const selectedThreadBrowserAttention =
     useMemo<BrowserAttention | null>(() => {

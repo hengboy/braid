@@ -1558,6 +1558,13 @@ pub enum ServerEvent {
     BrowserSessionUpdated {
         session: BrowserSession,
     },
+    /// An agent opened a new built-in browser session, distinct from a human or REST open.
+    BrowserSessionOpenedByAgent {
+        session: BrowserSession,
+        #[serde(default)]
+        #[ts(optional = nullable)]
+        project_id: Option<String>,
+    },
     BrowserLeaseChanged {
         session_id: String,
         #[serde(default)]
@@ -1627,6 +1634,7 @@ const KNOWN_SERVER_EVENT_TAGS: &[&str] = &[
     "providers_updated",
     "browser_space_updated",
     "browser_session_updated",
+    "browser_session_opened_by_agent",
     "browser_lease_changed",
     "browser_approval_requested",
     "browser_approval_resolved",
@@ -1787,6 +1795,11 @@ enum KnownServerEvent {
     },
     BrowserSessionUpdated {
         session: BrowserSession,
+    },
+    BrowserSessionOpenedByAgent {
+        session: BrowserSession,
+        #[serde(default)]
+        project_id: Option<String>,
     },
     BrowserLeaseChanged {
         session_id: String,
@@ -1980,6 +1993,13 @@ impl From<KnownServerEvent> for ServerEvent {
             KnownServerEvent::BrowserSessionUpdated { session } => {
                 Self::BrowserSessionUpdated { session }
             }
+            KnownServerEvent::BrowserSessionOpenedByAgent {
+                session,
+                project_id,
+            } => Self::BrowserSessionOpenedByAgent {
+                session,
+                project_id,
+            },
             KnownServerEvent::BrowserLeaseChanged { session_id, lease } => {
                 Self::BrowserLeaseChanged { session_id, lease }
             }

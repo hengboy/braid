@@ -1388,4 +1388,90 @@ describe("browser store event projection", () => {
     expect(browser?.sessions).toEqual([]);
     expect(browser?.leasesBySessionId["session-1"]).toBeUndefined();
   });
+
+  it("queues agent-opened browser sessions and consumes them without touching other pending entries", () => {
+    const store = createBraidStore();
+    const hostId = "host-agent";
+    let seq = 1;
+    const apply = (event: EventEnvelope["event"]) => {
+      store.applyEvent(hostId, { seq: seq++, stream_id: "host", event });
+    };
+
+    apply({
+      type: "browser_session_updated",
+      session: sessionFixture({ session_id: "session-human" }),
+    });
+    let browser = store.getState().hosts[hostId]?.browser;
+    expect(browser?.sessions.map((item) => item.session_id)).toEqual([
+      "session-human",
+    ]);
+    expect(browser?.pendingAgentOpens).toEqual([]);
+
+    apply({
+      type: "browser_session_opened_by_agent",
+      session: sessionFixture({ session_id: "session-agent-1" }),
+      project_id: "project-1",
+    });
+    apply({
+      type: "browser_session_opened_by_agent",
+      session: sessionFixture({ session_id: "session-agent-2" }),
+    });
+    browser = store.getState().hosts[hostId]?.browser;
+    expect(browser?.sessions.map((item) => item.session_id)).toEqual([
+      "session-human",
+      "session-agent-1",
+      "session-agent-2",
+    ]);
+    expect(browser?.pendingAgentOpens).toEqual([
+      { sessionId: "session-agent-1", projectId: "project-1" },
+      { sessionId: "session-agent-2", projectId: null },
+    ]);
+
+    // A replayed agent-open refreshes the row but never duplicates the queue entry.
+    apply({
+      type: "browser_session_opened_by_agent",
+      session: sessionFixture({
+        session_id: "session-agent-1",
+        title: "Updated",
+      }),
+      project_id: "project-1",
+    });
+    browser = store.getState().hosts[hostId]?.browser;
+    expect(browser?.pendingAgentOpens).toEqual([
+      { sessionId: "session-agent-1", projectId: "project-1" },
+      { sessionId: "session-agent-2", projectId: null },
+    ]);
+    expect(
+      browser?.sessions.find((item) => item.session_id === "session-agent-1")
+        ?.title,
+    ).toBe("Updated");
+
+    store.consumeBrowserAgentOpens(hostId, ["session-agent-1"]);
+    browser = store.getState().hosts[hostId]?.browser;
+    expect(browser?.pendingAgentOpens).toEqual([
+      { sessionId: "session-agent-2", projectId: null },
+    ]);
+
+    // Consuming an id that is not queued leaves the slice untouched.
+    const beforeNoop = store.getState().hosts[hostId]?.browser;
+    store.consumeBrowserAgentOpens(hostId, ["session-missing"]);
+    expect(store.getState().hosts[hostId]?.browser).toBe(beforeNoop);
+
+    // A later human/manual update never queues an agent-open.
+    apply({
+      type: "browser_session_updated",
+      session: sessionFixture({
+        session_id: "session-agent-2",
+        status: "active",
+      }),
+    });
+    browser = store.getState().hosts[hostId]?.browser;
+    expect(browser?.pendingAgentOpens).toEqual([
+      { sessionId: "session-agent-2", projectId: null },
+    ]);
+
+    store.consumeBrowserAgentOpens(hostId, ["session-agent-2"]);
+    browser = store.getState().hosts[hostId]?.browser;
+    expect(browser?.pendingAgentOpens).toEqual([]);
+  });
 });

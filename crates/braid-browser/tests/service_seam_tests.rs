@@ -16,6 +16,7 @@ use braid_browser::{
     BrowserError, BrowserSandboxConfig, BrowserService, BrowserServiceConfig, BrowserSpaceConfig,
     SnapshotRequest,
 };
+use braid_core::runtime::EventBus;
 use braid_core::storage::{Storage, StorageConfig};
 use braid_protocol::browser::{
     BrowserActRequest, BrowserActResponse, BrowserAction, BrowserActionResult, BrowserCapabilities,
@@ -24,7 +25,9 @@ use braid_protocol::browser::{
     BrowserSessionStatus, BrowserSnapshot, BrowserSnapshotFormat, BrowserSnapshotNode,
     BrowserUploadStageRequest, BrowserUploadSubmitRequest, BrowserZoomRequest,
     CreateBrowserSpaceRequest, NavigateBrowserRequest, OpenBrowserSessionRequest, PolicyDecision,
+    StartBrowserSubagentRequest,
 };
+use braid_protocol::domain::ServerEvent;
 use serde_json::json;
 use tempfile::TempDir;
 
@@ -287,7 +290,13 @@ impl BrowserEngine for FakeEngine {
     }
 }
 
-async fn service_rig() -> (TempDir, Arc<BrowserService>, Arc<FakeEngine>, Storage) {
+async fn service_rig_with_bus() -> (
+    TempDir,
+    Arc<BrowserService>,
+    Arc<FakeEngine>,
+    Storage,
+    EventBus,
+) {
     let dir = tempfile::tempdir().expect("temp dir");
     let storage = Storage::open(StorageConfig {
         data_dir: dir.path().join("data"),
@@ -313,12 +322,16 @@ async fn service_rig() -> (TempDir, Arc<BrowserService>, Arc<FakeEngine>, Storag
         },
         ..Default::default()
     };
-    let service = Arc::new(BrowserService::new(
-        storage.clone(),
-        engine_dyn,
-        discovery,
-        config,
-    ));
+    let bus = EventBus::new();
+    let service = Arc::new(
+        BrowserService::new(storage.clone(), engine_dyn, discovery, config)
+            .with_event_bus(bus.clone()),
+    );
+    (dir, service, engine, storage, bus)
+}
+
+async fn service_rig() -> (TempDir, Arc<BrowserService>, Arc<FakeEngine>, Storage) {
+    let (dir, service, engine, storage, _bus) = service_rig_with_bus().await;
     (dir, service, engine, storage)
 }
 
@@ -736,4 +749,229 @@ async fn service_find_zoom_and_history_validate_sessions_and_clamp_zoom() {
         .await
         .expect_err("missing session history must fail");
     assert!(matches!(missing_history, BrowserError::NotFound(_)));
+}
+
+#[tokio::test]
+async fn human_open_session_never_emits_agent_opened_signal() {
+    let (_dir, service, _engine, _storage, bus) = service_rig_with_bus().await;
+    let space = service
+        .create_space(&CreateBrowserSpaceRequest {
+            project_id: Some("project-human".to_owned()),
+            name: "Human open".to_owned(),
+            display_mode: BrowserDisplayMode::Headless,
+            policy: None,
+        })
+        .await
+        .expect("space created")
+        .space;
+    let mut events = bus.subscribe_raw();
+    let session = service
+        .open_session(&OpenBrowserSessionRequest {
+            space_id: space.space_id,
+            thread_id: Some("thread-human".to_owned()),
+            url: Some("https://app.example.com/human".to_owned()),
+        })
+        .await
+        .expect("session opened");
+
+    let mut saw_updated = false;
+    while let Ok(envelope) = events.try_recv() {
+        match envelope.event {
+            ServerEvent::BrowserSessionUpdated { session: updated }
+                if updated.session_id == session.session_id =>
+            {
+                saw_updated = true;
+            }
+            ServerEvent::BrowserSessionOpenedByAgent { .. } => {
+                panic!("human open_session must not emit BrowserSessionOpenedByAgent");
+            }
+            _ => {}
+        }
+    }
+    assert!(
+        saw_updated,
+        "human open_session must still publish BrowserSessionUpdated"
+    );
+}
+
+#[tokio::test]
+async fn agent_open_session_emits_agent_opened_signal_with_space_project_id() {
+    let (_dir, service, _engine, storage, bus) = service_rig_with_bus().await;
+    let space = service
+        .create_space(&CreateBrowserSpaceRequest {
+            project_id: Some("project-agent".to_owned()),
+            name: "Agent open".to_owned(),
+            display_mode: BrowserDisplayMode::Headless,
+            policy: None,
+        })
+        .await
+        .expect("space created")
+        .space;
+    let mut events = bus.subscribe_raw();
+    let mut summary = bus
+        .open_global_subscription(&storage)
+        .await
+        .expect("global subscription opens");
+    let session = service
+        .open_agent_session(&OpenBrowserSessionRequest {
+            space_id: space.space_id,
+            thread_id: Some("thread-agent".to_owned()),
+            url: Some("https://app.example.com/agent".to_owned()),
+        })
+        .await
+        .expect("agent session opened");
+
+    let mut updated_index = None;
+    let mut opened = None;
+    let mut ordered = Vec::new();
+    while let Ok(envelope) = events.try_recv() {
+        match envelope.event {
+            ServerEvent::BrowserSessionUpdated { session: updated }
+                if updated.session_id == session.session_id =>
+            {
+                updated_index = Some(ordered.len());
+                ordered.push("updated");
+            }
+            ServerEvent::BrowserSessionOpenedByAgent {
+                session: opened_session,
+                project_id,
+            } => {
+                ordered.push("opened_by_agent");
+                opened = Some((opened_session, project_id));
+            }
+            _ => {}
+        }
+    }
+    let updated_index = updated_index.expect("BrowserSessionUpdated must be published");
+    let (opened_session, project_id) =
+        opened.expect("BrowserSessionOpenedByAgent must be published");
+    assert!(
+        updated_index < ordered.len() - 1,
+        "BrowserSessionOpenedByAgent must follow BrowserSessionUpdated: {ordered:?}"
+    );
+    assert_eq!(opened_session.session_id, session.session_id);
+    assert_eq!(opened_session.space_id, session.space_id);
+    assert_eq!(project_id.as_deref(), Some("project-agent"));
+
+    let mut summary_opened = None;
+    while let Ok(envelope) = summary.rx.try_recv() {
+        if let ServerEvent::BrowserSessionOpenedByAgent {
+            session: s,
+            project_id,
+        } = envelope.event
+        {
+            summary_opened = Some((s.session_id, project_id));
+        }
+    }
+    assert_eq!(
+        summary_opened,
+        Some((session.session_id.clone(), Some("project-agent".to_owned()))),
+        "agent-opened signal must travel on the host-wide summary stream"
+    );
+}
+
+#[tokio::test]
+async fn human_start_subagent_never_emits_agent_opened_signal() {
+    let (_dir, service, _engine, _storage, bus) = service_rig_with_bus().await;
+    let space = service
+        .create_space(&CreateBrowserSpaceRequest {
+            project_id: Some("project-human-subagent".to_owned()),
+            name: "Human subagent".to_owned(),
+            display_mode: BrowserDisplayMode::Headless,
+            policy: None,
+        })
+        .await
+        .expect("space created")
+        .space;
+    let mut events = bus.subscribe_raw();
+    let run = service
+        .start_subagent(
+            &StartBrowserSubagentRequest {
+                project_id: Some("project-human-subagent".to_owned()),
+                space_id: Some(space.space_id),
+                thread_id: Some("thread-human-subagent".to_owned()),
+                parent_turn_id: None,
+                task: "Summarize the active page".to_owned(),
+                url: None,
+                max_steps: None,
+            },
+            "human",
+        )
+        .await
+        .expect("human subagent starts");
+
+    let mut saw_session_updated = false;
+    let mut saw_subagent_updated = false;
+    while let Ok(envelope) = events.try_recv() {
+        match envelope.event {
+            ServerEvent::BrowserSessionUpdated { session }
+                if session.session_id == run.session_id =>
+            {
+                saw_session_updated = true;
+            }
+            ServerEvent::BrowserSubagentUpdated { run: updated }
+                if updated.run_id == run.run_id =>
+            {
+                saw_subagent_updated = true;
+            }
+            ServerEvent::BrowserSessionOpenedByAgent { .. } => {
+                panic!("human start_subagent must not emit BrowserSessionOpenedByAgent");
+            }
+            _ => {}
+        }
+    }
+    assert!(
+        saw_session_updated,
+        "human start_subagent must publish BrowserSessionUpdated for its session"
+    );
+    assert!(
+        saw_subagent_updated,
+        "human start_subagent must publish BrowserSubagentUpdated"
+    );
+}
+
+#[tokio::test]
+async fn agent_start_subagent_emits_agent_opened_signal_with_space_project_id() {
+    let (_dir, service, _engine, _storage, bus) = service_rig_with_bus().await;
+    let space = service
+        .create_space(&CreateBrowserSpaceRequest {
+            project_id: Some("project-agent-subagent".to_owned()),
+            name: "Agent subagent".to_owned(),
+            display_mode: BrowserDisplayMode::Headless,
+            policy: None,
+        })
+        .await
+        .expect("space created")
+        .space;
+    let mut events = bus.subscribe_raw();
+    let run = service
+        .start_agent_subagent(
+            &StartBrowserSubagentRequest {
+                project_id: Some("project-agent-subagent".to_owned()),
+                space_id: Some(space.space_id),
+                thread_id: Some("thread-agent-subagent".to_owned()),
+                parent_turn_id: None,
+                task: "Summarize the active page".to_owned(),
+                url: None,
+                max_steps: None,
+            },
+            "e2e-agent",
+        )
+        .await
+        .expect("agent subagent starts");
+
+    let mut opened = None;
+    while let Ok(envelope) = events.try_recv() {
+        if let ServerEvent::BrowserSessionOpenedByAgent {
+            session: opened_session,
+            project_id,
+        } = envelope.event
+        {
+            opened = Some((opened_session, project_id));
+        }
+    }
+    let (opened_session, project_id) =
+        opened.expect("agent subagent start must publish BrowserSessionOpenedByAgent");
+    assert_eq!(opened_session.session_id, run.session_id);
+    assert_eq!(project_id.as_deref(), Some("project-agent-subagent"));
 }
