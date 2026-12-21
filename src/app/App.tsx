@@ -1624,7 +1624,6 @@ function AppContent({
     drawerProjectId,
     drawerTargetVisible,
     diffActive,
-    filesActive,
     drawerFiles,
     activateTab,
     closeTab,
@@ -3383,7 +3382,6 @@ function AppContent({
         reviewOpen={diffActive}
         onToggleReview={toggleReviewTab}
         drawerOpen={drawerTargetVisible}
-        filesOpen={filesActive}
         onToggleFiles={toggleFilesTab}
         projectId={headerProject?.projectId}
         projectName={headerProject?.projectName}

@@ -185,7 +185,7 @@ describe("generic workbench tab menu", () => {
     );
   });
 
-  it("draft header shows the labelled + Workbench menu with only available entries", async () => {
+  it("draft header omits Workbench and Files controls", async () => {
     const user = userEvent.setup();
     const client = createFakeClient();
     client.store.setHostDescriptor(client.hostId, hostDescriptor());
@@ -196,27 +196,16 @@ describe("generic workbench tab menu", () => {
     await screen.findByRole("button", { name: /^project$/i });
     await chooseLabelledOption(user, /^project$/i, /braid/i);
 
-    const trigger = await screen.findByRole("button", {
-      name: "New workbench tab",
+    const workspace = screen.getByRole("region", {
+      name: "Thread workspace",
     });
-    expect(trigger).toHaveTextContent("Workbench");
-    await user.click(trigger);
+    const newThread = within(workspace).getByText("New thread");
+    const header = newThread.parentElement as HTMLElement;
     expect(
-      screen.getByRole("menuitem", { name: "Browser" }),
-    ).toBeInTheDocument();
-    expect(screen.getByRole("menuitem", { name: "Files" })).toBeInTheDocument();
-    expect(screen.queryByRole("menuitem", { name: "Review" })).toBeNull();
-
-    await user.click(screen.getByRole("menuitem", { name: "Browser" }));
-    const panel = await screen.findByRole("region", {
-      name: "Workbench panel",
-    });
-    expect(
-      panel.querySelector('[data-workbench-tab-kind="browser"]'),
-    ).not.toBeNull();
-    expect(
-      screen.getAllByRole("button", { name: "New workbench tab" }),
-    ).toHaveLength(1);
+      within(header).queryByRole("button", { name: "New workbench tab" }),
+    ).toBeNull();
+    expect(within(header).queryByRole("button", { name: "Files" })).toBeNull();
+    expect(screen.queryByText("Workbench")).toBeNull();
   });
 });
 

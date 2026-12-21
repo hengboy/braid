@@ -28,12 +28,24 @@ import {
   workspaceFixture,
 } from "./support/app-flow-harness";
 
+async function openFilesFromPalette(user: ReturnType<typeof userEvent.setup>) {
+  await user.keyboard("{Meta>}k{/Meta}");
+  const dialog = await screen.findByRole("dialog", {
+    name: "Command palette",
+  });
+  await user.type(
+    within(dialog).getByRole("combobox", { name: "Search commands" }),
+    "open files",
+  );
+  await user.keyboard("{Enter}");
+}
+
 describe("WorkbenchPanel App integration (Step 4)", () => {
   beforeEach(() => {
     localStorage.clear();
   });
 
-  it("draft header (selected project, no thread) shows Files toggle and opens dynamic Files tab", async () => {
+  it("draft header omits Files and Workbench controls while command palette opens dynamic Files tab", async () => {
     const user = userEvent.setup();
     const client = createFakeClient();
     client.store.setHostDescriptor(client.hostId, hostDescriptor());
@@ -67,9 +79,11 @@ describe("WorkbenchPanel App integration (Step 4)", () => {
     expect(
       screen.queryByRole("region", { name: "Workbench panel" }),
     ).toBeNull();
-    const toggle = await screen.findByRole("button", { name: "Files" });
-    expect(toggle).toBeInTheDocument();
-    await user.click(toggle);
+    expect(screen.queryByRole("button", { name: "Files" })).toBeNull();
+    expect(
+      screen.queryByRole("button", { name: "New workbench tab" }),
+    ).toBeNull();
+    await openFilesFromPalette(user);
 
     const panel = await screen.findByRole("region", {
       name: "Workbench panel",
@@ -169,7 +183,7 @@ describe("WorkbenchPanel App integration (Step 4)", () => {
     renderApp(client);
     await screen.findByRole("button", { name: /^project$/i });
     await chooseLabelledOption(user, /^project$/i, /braid/i);
-    await user.click(await screen.findByRole("button", { name: "Files" }));
+    await openFilesFromPalette(user);
     const panel = await screen.findByRole("region", {
       name: "Workbench panel",
     });
@@ -1159,7 +1173,7 @@ describe("WorkbenchPanel width and file-search wiring", () => {
 
     await screen.findByRole("button", { name: /^project$/i });
     await chooseLabelledOption(user, /^project$/i, /braid/i);
-    await user.click(await screen.findByRole("button", { name: "Files" }));
+    await openFilesFromPalette(user);
     const panel = await screen.findByRole("region", {
       name: "Workbench panel",
     });
@@ -1192,7 +1206,7 @@ describe("WorkbenchPanel width and file-search wiring", () => {
 
     await screen.findByRole("button", { name: /^project$/i });
     await chooseLabelledOption(user, /^project$/i, /braid/i);
-    await user.click(await screen.findByRole("button", { name: "Files" }));
+    await openFilesFromPalette(user);
     const panel = await screen.findByRole("region", {
       name: "Workbench panel",
     });

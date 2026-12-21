@@ -23,7 +23,7 @@ import type {
   Turn,
   Workspace,
 } from "@braid/protocol-ts";
-import { FolderOpen, FolderTree, Info } from "lucide-react";
+import { FolderOpen, Info } from "lucide-react";
 import {
   type ReactNode,
   useCallback,
@@ -46,7 +46,6 @@ import { useT } from "@/lib/i18n";
 import { cn } from "@/lib/utils";
 import type { AgentSetupSummary } from "../agent-setup";
 import type { HostConnectionStatus } from "../hosts";
-import { WorkbenchTabMenu } from "../review";
 import {
   Composer,
   type ComposerDraft,
@@ -201,8 +200,6 @@ export type ThreadWorkspaceProps = {
    * renders without a drawer keep the card.
    */
   drawerOpen?: boolean;
-  /** Whether the Files dynamic tab is currently active. */
-  filesOpen?: boolean;
   /** Opens or toggles the Files dynamic tab. */
   onToggleFiles?: () => void;
   /** Whether the closed-panel workbench menu can offer the browser tab. */
@@ -526,7 +523,6 @@ export function ThreadWorkspace({
   onLoadAgentExtensions,
   onToggleReview,
   drawerOpen = false,
-  filesOpen = false,
   onToggleFiles,
   canOpenBrowser,
   canOpenFiles,
@@ -1153,33 +1149,6 @@ export function ThreadWorkspace({
               <span className="min-w-0 truncate text-sm font-semibold">
                 {t("New thread")}
               </span>
-              {selectedProjectId !== null &&
-              selectedProjectId !== NO_PROJECT_ID ? (
-                <div className="ml-auto flex shrink-0 items-center gap-1">
-                  <Button
-                    size="sm"
-                    variant="ghost"
-                    aria-label={t("Files")}
-                    aria-expanded={filesOpen}
-                    title={t("Files")}
-                    className="shrink-0"
-                    onClick={onToggleFiles ?? onToggleReview}
-                  >
-                    <FolderTree aria-hidden="true" className="size-3.5" />
-                  </Button>
-                  {!drawerOpen ? (
-                    <WorkbenchTabMenu
-                      showLabel
-                      canOpenBrowser={canOpenBrowser}
-                      canOpenFiles={canOpenFiles}
-                      canOpenDiff={canOpenDiff}
-                      onOpenBrowser={onOpenBrowser}
-                      onOpenFiles={onOpenFiles}
-                      onOpenDiff={onOpenDiff}
-                    />
-                  ) : null}
-                </div>
-              ) : null}
             </div>
           ) : null}
           {agentSetupBanners}
