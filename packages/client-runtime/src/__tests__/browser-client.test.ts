@@ -1975,3 +1975,127 @@ describe("BrowserClient viewport, appearance, download cancel and upload staging
     });
   });
 });
+
+describe("BrowserClient element grab, console clear and screenshot blob", () => {
+  it("calls grabHover, grabElement, clearConsole and fetchScreenshotBlob", async () => {
+    const pngBlob = new Blob(["png-bytes"], { type: "image/png" });
+    const hash = "a".repeat(64);
+    const { fetchImpl, calls } = requestRecorder((request) => {
+      if (request.url.endsWith("/grab/hover")) {
+        return jsonResponse({
+          found: true,
+          rect: { x: 12.5, y: 24, width: 120, height: 32 },
+          tag_name: "button",
+          role: "button",
+          label: "Save",
+          component_name: "SaveButton",
+          source_file: "src/SaveButton.tsx:18",
+        });
+      }
+      if (request.url.endsWith("/console/clear")) {
+        return {
+          ok: true,
+          status: 204,
+          json: async () => undefined,
+          text: async () => "",
+        } as unknown as Response;
+      }
+      if (request.url.endsWith("/grab")) {
+        return jsonResponse({
+          payload: {
+            url: "https://example.com",
+            title: "Example",
+            tag_name: "button",
+            selector: "#save",
+            element_path: "main > button#save",
+            role: "button",
+            accessible_name: "Save",
+            text_snippet: "Save",
+            html_snippet: '<button id="save">Save</button>',
+            css_classes: ["btn"],
+            react_components: ["SaveButton"],
+            source_file: "src/SaveButton.tsx:18",
+            computed_styles: { display: "inline-flex" },
+            nearby_text: "Cancel | Save",
+            rect: { x: 10, y: 20, width: 120, height: 32 },
+            screenshot_blob_sha256: hash,
+            captured_at: 1700000000000,
+          },
+        });
+      }
+      if (request.url.endsWith(`/api/browser/screenshots/${hash}`)) {
+        return {
+          ok: true,
+          status: 200,
+          blob: async () => pngBlob,
+        } as unknown as Response;
+      }
+      return jsonResponse({}, 404);
+    });
+    const client = new BrowserClient({
+      baseUrl: "http://127.0.0.1:9000",
+      token: "tok",
+      fetchImpl,
+    });
+
+    const hover = await client.grabHover("session/1", { x: 12.5, y: 24 });
+    expect(hover.found).toBe(true);
+    expect(hover.tag_name).toBe("button");
+    expect(hover.component_name).toBe("SaveButton");
+    expect(hover.rect?.width).toBe(120);
+
+    const grabbed = await client.grabElement("session/1", {
+      x: 12.5,
+      y: 24,
+      include_screenshot: true,
+    });
+    expect(grabbed.payload.selector).toBe("#save");
+    expect(grabbed.payload.screenshot_blob_sha256).toBe(hash);
+
+    await client.clearConsole("session/1");
+
+    const blob = await client.fetchScreenshotBlob(hash);
+    expect(blob).toBe(pngBlob);
+
+    expect(calls.map((call) => `${call.method} ${call.url}`)).toEqual([
+      "POST http://127.0.0.1:9000/api/browser/sessions/session%2F1/grab/hover",
+      "POST http://127.0.0.1:9000/api/browser/sessions/session%2F1/grab",
+      "POST http://127.0.0.1:9000/api/browser/sessions/session%2F1/console/clear",
+      `GET http://127.0.0.1:9000/api/browser/screenshots/${hash}`,
+    ]);
+    expect(calls[0]?.body).toEqual({ x: 12.5, y: 24 });
+    expect(calls[0]?.headers["content-type"]).toBe("application/json");
+    expect(calls[1]?.body).toEqual({
+      x: 12.5,
+      y: 24,
+      include_screenshot: true,
+    });
+    expect(calls[2]?.body).toBeUndefined();
+    expect(calls[2]?.headers["content-type"]).toBeUndefined();
+    expect(calls[3]?.method).toBe("GET");
+    expect(calls[3]?.headers.accept).toBe("image/png");
+    expect(calls[3]?.headers.authorization).toBe("Bearer tok");
+  });
+
+  it("maps non-2xx screenshot blob responses to HttpError", async () => {
+    const client = new BrowserClient({
+      baseUrl: "http://127.0.0.1:9000",
+      fetchImpl: async () =>
+        ({
+          ok: false,
+          status: 404,
+          json: async () => ({
+            code: "not_found",
+            message: "screenshot not found",
+          }),
+        }) as unknown as Response,
+    });
+    await expect(
+      client.fetchScreenshotBlob("b".repeat(64)),
+    ).rejects.toMatchObject({
+      name: "HttpError",
+      status: 404,
+      code: "not_found",
+    });
+  });
+});

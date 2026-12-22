@@ -13,7 +13,8 @@ use braid_protocol::browser::{
     BrowserApprovalResponse, BrowserApprovalStatus, BrowserApprovalsResponse, BrowserAuditResponse,
     BrowserCapabilities, BrowserCapabilitiesResponse, BrowserDisplayMode, BrowserDownload,
     BrowserDownloadProgress, BrowserDownloadResponse, BrowserDownloadStatus,
-    BrowserDownloadsResponse, BrowserFindRequest, BrowserFindResponse, BrowserHistoryResponse,
+    BrowserDownloadsResponse, BrowserFindRequest, BrowserFindResponse, BrowserGrabHoverRequest,
+    BrowserGrabHoverResponse, BrowserGrabRequest, BrowserGrabResponse, BrowserHistoryResponse,
     BrowserHostFacts, BrowserInputEvent, BrowserLeaseResponse, BrowserLocalServerEntry,
     BrowserLocalServersResponse, BrowserNavigateResponse, BrowserNetworkResponse,
     BrowserPrepareRuntimeRequest, BrowserReleaseControlRequest, BrowserRuntimeInstallStatus,
@@ -217,6 +218,9 @@ impl BrowserService {
                     match events.recv().await {
                         Ok(EngineEvent::NetworkEntry { entry }) => {
                             audit_events.record_network_entry(*entry);
+                        }
+                        Ok(EngineEvent::ConsoleEntry(entry)) => {
+                            audit_events.record_console_entry(entry);
                         }
                         Ok(EngineEvent::DownloadDenied { download }) => {
                             let download = *download;
@@ -1793,6 +1797,63 @@ impl BrowserService {
         Ok(response)
     }
 
+    /// Probe the deepest element under viewport coordinates `(x, y)` for grab highlighting.
+    pub async fn grab_hover(
+        &self,
+        session_id: &str,
+        request: &BrowserGrabHoverRequest,
+    ) -> BrowserResult<BrowserGrabHoverResponse> {
+        self.sessions.get_session(session_id).await?;
+        if !request.x.is_finite() || !request.y.is_finite() {
+            return Err(BrowserError::InvalidRequest(
+                "grab hover coordinates must be finite numbers".to_owned(),
+            ));
+        }
+        self.engine.grab_hover(session_id, request).await
+    }
+
+    /// Grab structured context of the element at `(x, y)` and persist its optional PNG screenshot.
+    pub async fn grab_element(
+        &self,
+        session_id: &str,
+        request: &BrowserGrabRequest,
+    ) -> BrowserResult<BrowserGrabResponse> {
+        let session = self.sessions.get_session(session_id).await?;
+        let space = self.spaces.get_space(&session.space_id).await?;
+        if self.policy.is_sensitive_host(&session.url) {
+            return Err(BrowserError::PolicyDenied(
+                "element grab is blocked on sensitive identity or payment pages".to_owned(),
+            ));
+        }
+        if !request.x.is_finite() || !request.y.is_finite() {
+            return Err(BrowserError::InvalidRequest(
+                "grab element coordinates must be finite numbers".to_owned(),
+            ));
+        }
+        let _ = self
+            .enforce_url_policy(
+                &space,
+                &session,
+                &session.url,
+                BrowserActionPermission::ReadUrl,
+                "human",
+                "browser.grab",
+            )
+            .await?;
+        let (payload, png_bytes) = self.engine.grab_element(session_id, request).await?;
+        let mut payload = crate::engine::grab::clamp_and_redact_grab_payload(payload);
+        if self.policy.is_sensitive_host(&payload.url) {
+            return Err(BrowserError::PolicyDenied(
+                "element grab is blocked on sensitive identity or payment pages".to_owned(),
+            ));
+        }
+        if let Some(bytes) = png_bytes {
+            let sha256 = self.storage.blob_store().put(&bytes).await?;
+            payload.screenshot_blob_sha256 = Some(sha256);
+        }
+        Ok(BrowserGrabResponse { payload })
+    }
+
     /// Recent redacted network and console logs of a session.
     pub fn network(&self, session_id: &str) -> BrowserNetworkResponse {
         BrowserNetworkResponse {
@@ -1820,6 +1881,13 @@ impl BrowserService {
             )
             .await?;
         Ok(self.network(session_id))
+    }
+
+    /// Clear captured console entries for one session.
+    pub async fn clear_console(&self, session_id: &str) -> BrowserResult<()> {
+        self.sessions.get_session(session_id).await?;
+        self.audit.clear_console(session_id);
+        Ok(())
     }
 
     /// Wait until a snapshot matches a URL, node or text condition.

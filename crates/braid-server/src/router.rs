@@ -381,6 +381,18 @@ fn build_router_with_browser(state: Arc<ServerState>) -> (Router, Arc<BrowserGat
             post(api_browser::screenshot),
         )
         .route(
+            "/browser/sessions/{session_id}/grab/hover",
+            post(api_browser::grab_hover),
+        )
+        .route(
+            "/browser/sessions/{session_id}/grab",
+            post(api_browser::grab_element),
+        )
+        .route(
+            "/browser/sessions/{session_id}/console/clear",
+            post(api_browser::clear_console),
+        )
+        .route(
             "/browser/screenshots/{sha256}",
             get(api_browser::screenshot_blob),
         )

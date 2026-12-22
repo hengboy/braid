@@ -20,7 +20,8 @@ use braid_protocol::browser::{
     AllowLocalServerRequest, BrowserActRequest, BrowserAppearanceRequest,
     BrowserApprovalRespondRequest, BrowserApprovalResponse, BrowserApprovalsResponse,
     BrowserAuditResponse as AuditResponse, BrowserCapabilitiesResponse, BrowserDownloadResponse,
-    BrowserDownloadsResponse, BrowserFindRequest, BrowserFindResponse, BrowserHistoryResponse,
+    BrowserDownloadsResponse, BrowserFindRequest, BrowserFindResponse, BrowserGrabHoverRequest,
+    BrowserGrabHoverResponse, BrowserGrabRequest, BrowserGrabResponse, BrowserHistoryResponse,
     BrowserLocalServersResponse, BrowserMuteRequest, BrowserNavigateResponse,
     BrowserNetworkResponse, BrowserPrepareRuntimeRequest, BrowserRuntimeStatusResponse,
     BrowserScreenshotRequest, BrowserScreenshotResponse, BrowserSessionResponse,
@@ -518,6 +519,39 @@ pub(crate) async fn screenshot(
     Ok(Json(
         gateway.service().screenshot(&session_id, &request).await?,
     ))
+}
+
+pub(crate) async fn grab_hover(
+    Extension(gateway): Extension<Arc<BrowserGateway>>,
+    Path(session_id): Path<String>,
+    body: Result<Json<BrowserGrabHoverRequest>, JsonRejection>,
+) -> Result<Json<BrowserGrabHoverResponse>, ApiError> {
+    let Json(request) = body.map_err(reject)?;
+    Ok(Json(
+        gateway.service().grab_hover(&session_id, &request).await?,
+    ))
+}
+
+pub(crate) async fn grab_element(
+    Extension(gateway): Extension<Arc<BrowserGateway>>,
+    Path(session_id): Path<String>,
+    body: Result<Json<BrowserGrabRequest>, JsonRejection>,
+) -> Result<Json<BrowserGrabResponse>, ApiError> {
+    let Json(request) = body.map_err(reject)?;
+    Ok(Json(
+        gateway
+            .service()
+            .grab_element(&session_id, &request)
+            .await?,
+    ))
+}
+
+pub(crate) async fn clear_console(
+    Extension(gateway): Extension<Arc<BrowserGateway>>,
+    Path(session_id): Path<String>,
+) -> Result<StatusCode, ApiError> {
+    gateway.service().clear_console(&session_id).await?;
+    Ok(StatusCode::NO_CONTENT)
 }
 
 pub(crate) async fn screenshot_blob(

@@ -18,13 +18,15 @@ use async_trait::async_trait;
 use braid_protocol::browser::{
     BrowserActRequest, BrowserActResponse, BrowserAction, BrowserActionKind,
     BrowserActionPermission, BrowserActionResult, BrowserAppearanceMode, BrowserCapabilities,
-    BrowserDisplayMode, BrowserDownload, BrowserDownloadStatus, BrowserHostFacts,
-    BrowserNavigateResponse, BrowserNavigationError, BrowserNetworkEntry, BrowserPolicy,
-    BrowserScreenshotRequest, BrowserScreenshotResponse, BrowserSession, BrowserSessionStatus,
-    BrowserSnapshot, BrowserSnapshotFormat, BrowserSnapshotNode, BrowserSnapshotRequest,
-    BrowserSpace, NavigateBrowserRequest, OpenBrowserSessionRequest, PolicyDecision,
-    SCREENCAST_FRAME_FLAG_KEYFRAME, SCREENCAST_FRAME_FORMAT_JPEG, SCREENCAST_FRAME_HEADER_LEN,
-    SCREENCAST_FRAME_MAGIC, SCREENCAST_FRAME_VERSION, ScreencastFrameHeader,
+    BrowserConsoleEntry, BrowserConsoleLevel, BrowserDisplayMode, BrowserDownload,
+    BrowserDownloadStatus, BrowserGrabHoverRequest, BrowserGrabHoverResponse, BrowserGrabPayload,
+    BrowserGrabRequest, BrowserHostFacts, BrowserNavigateResponse, BrowserNavigationError,
+    BrowserNetworkEntry, BrowserPolicy, BrowserScreenshotRequest, BrowserScreenshotResponse,
+    BrowserSession, BrowserSessionStatus, BrowserSnapshot, BrowserSnapshotFormat,
+    BrowserSnapshotNode, BrowserSnapshotRequest, BrowserSpace, NavigateBrowserRequest,
+    OpenBrowserSessionRequest, PolicyDecision, SCREENCAST_FRAME_FLAG_KEYFRAME,
+    SCREENCAST_FRAME_FORMAT_JPEG, SCREENCAST_FRAME_HEADER_LEN, SCREENCAST_FRAME_MAGIC,
+    SCREENCAST_FRAME_VERSION, ScreencastFrameHeader,
 };
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
@@ -36,6 +38,10 @@ use crate::cdp::transport::base64_decode;
 use crate::cdp::{CdpClient, CdpTransport, LoopbackWsTransport, PipeTransport};
 use crate::engine::certificate::classify_navigation_error;
 use crate::engine::discovery::BrowserDiscovery;
+use crate::engine::grab::{
+    GrabElementClip, build_grab_element_script, build_grab_hover_script, parse_grab_element_result,
+    parse_grab_hover_result,
+};
 use crate::engine::{
     BrowserEngine, BrowserLaunchConfig, BrowserSpaceRuntime, DownloadEvent, EngineEvent,
     NativeWindowBounds, NavigationOutcome, SCREENCAST_MAX_FRAMES_IN_FLIGHT, ScreencastConfig,
@@ -403,6 +409,89 @@ fn cdp_byte_count(value: Option<&Value>) -> Option<u64> {
     } else {
         None
     }
+}
+
+/// Map CDP `Runtime.consoleAPICalled` type names onto the wire console level.
+fn console_level_from_runtime(kind: &str) -> BrowserConsoleLevel {
+    match kind.trim().to_ascii_lowercase().as_str() {
+        "error" | "assert" => BrowserConsoleLevel::Error,
+        "warning" | "warn" => BrowserConsoleLevel::Warning,
+        "debug" | "verbose" | "trace" => BrowserConsoleLevel::Debug,
+        _ => BrowserConsoleLevel::Info,
+    }
+}
+
+/// Map CDP `Log.entryAdded` level names onto the wire console level.
+fn console_level_from_log(level: &str) -> BrowserConsoleLevel {
+    match level.trim().to_ascii_lowercase().as_str() {
+        "error" | "fatal" => BrowserConsoleLevel::Error,
+        "warning" | "warn" => BrowserConsoleLevel::Warning,
+        "verbose" | "debug" => BrowserConsoleLevel::Debug,
+        _ => BrowserConsoleLevel::Info,
+    }
+}
+
+/// Convert a CDP timestamp (seconds or milliseconds since epoch) into milliseconds.
+fn console_timestamp_ms(value: Option<&Value>) -> i64 {
+    let now = braid_core::now_ms();
+    let Some(raw) = value
+        .and_then(Value::as_f64)
+        .filter(|raw| raw.is_finite() && *raw > 0.0)
+    else {
+        return now;
+    };
+    let millis = if raw < 10_000_000_000.0 {
+        raw * 1000.0
+    } else {
+        raw
+    };
+    if millis.is_finite() && millis >= 0.0 && millis <= i64::MAX as f64 {
+        millis.round() as i64
+    } else {
+        now
+    }
+}
+
+/// Format one CDP `RemoteObject` argument into readable console text.
+fn format_console_remote_object(arg: &Value) -> String {
+    if let Some(value) = arg.get("value") {
+        return match value {
+            Value::String(text) => text.clone(),
+            Value::Null => "null".to_owned(),
+            Value::Bool(flag) => flag.to_string(),
+            Value::Number(number) => number.to_string(),
+            other => other.to_string(),
+        };
+    }
+    if let Some(description) = arg
+        .get("description")
+        .and_then(Value::as_str)
+        .filter(|text| !text.is_empty())
+    {
+        return description.to_owned();
+    }
+    if let Some(raw) = arg.get("unserializableValue").and_then(Value::as_str) {
+        return raw.to_owned();
+    }
+    if let Some(kind) = arg.get("type").and_then(Value::as_str) {
+        return match kind {
+            "undefined" => "undefined".to_owned(),
+            other => other.to_owned(),
+        };
+    }
+    String::new()
+}
+
+/// Join all `Runtime.consoleAPICalled` arguments into one redacted-later text line.
+fn format_console_arguments(args: Option<&Value>) -> String {
+    let Some(arguments) = args.and_then(Value::as_array) else {
+        return String::new();
+    };
+    arguments
+        .iter()
+        .map(format_console_remote_object)
+        .collect::<Vec<_>>()
+        .join(" ")
 }
 
 /// Managed Chromium engine implementation.
@@ -1389,6 +1478,120 @@ impl ChromiumEngine {
                             entry: Box::new(entry),
                         });
                     }
+                    "Runtime.consoleAPICalled" => {
+                        let Some(params) = event.params.as_ref() else {
+                            continue;
+                        };
+                        let Some(cdp_session) = event.session_id.clone() else {
+                            continue;
+                        };
+                        let session_id = {
+                            let guard = state.lock().await;
+                            guard
+                                .sessions
+                                .values()
+                                .find(|session| {
+                                    session.space_id == space_id
+                                        && session.cdp_session_id == cdp_session
+                                        && session.is_live()
+                                })
+                                .map(|session| session.session_id.clone())
+                        };
+                        let Some(session_id) = session_id else {
+                            continue;
+                        };
+                        let level = console_level_from_runtime(
+                            params.get("type").and_then(Value::as_str).unwrap_or("log"),
+                        );
+                        let text = format_console_arguments(params.get("args"));
+                        let frame = params
+                            .get("stackTrace")
+                            .and_then(|trace| trace.get("callFrames"))
+                            .and_then(Value::as_array)
+                            .and_then(|frames| frames.first());
+                        let url = frame
+                            .and_then(|frame| frame.get("url"))
+                            .and_then(Value::as_str)
+                            .filter(|url| !url.is_empty())
+                            .map(str::to_owned);
+                        let line = frame
+                            .and_then(|frame| frame.get("lineNumber"))
+                            .and_then(Value::as_u64)
+                            .and_then(|line| u32::try_from(line).ok());
+                        let column = frame
+                            .and_then(|frame| frame.get("columnNumber"))
+                            .and_then(Value::as_u64)
+                            .and_then(|column| u32::try_from(column).ok());
+                        let entry = BrowserConsoleEntry {
+                            entry_id: Uuid::now_v7().to_string(),
+                            session_id,
+                            level,
+                            text,
+                            url,
+                            line,
+                            column,
+                            timestamp: console_timestamp_ms(params.get("timestamp")),
+                        };
+                        let _ = engine_events.send(EngineEvent::ConsoleEntry(entry));
+                    }
+                    "Log.entryAdded" => {
+                        let Some(params) = event.params.as_ref() else {
+                            continue;
+                        };
+                        let Some(entry) = params.get("entry") else {
+                            continue;
+                        };
+                        let Some(cdp_session) = event.session_id.clone() else {
+                            continue;
+                        };
+                        let session_id = {
+                            let guard = state.lock().await;
+                            guard
+                                .sessions
+                                .values()
+                                .find(|session| {
+                                    session.space_id == space_id
+                                        && session.cdp_session_id == cdp_session
+                                        && session.is_live()
+                                })
+                                .map(|session| session.session_id.clone())
+                        };
+                        let Some(session_id) = session_id else {
+                            continue;
+                        };
+                        let level = console_level_from_log(
+                            entry.get("level").and_then(Value::as_str).unwrap_or("info"),
+                        );
+                        let text = entry
+                            .get("text")
+                            .and_then(Value::as_str)
+                            .unwrap_or_default()
+                            .to_owned();
+                        let url = entry
+                            .get("url")
+                            .and_then(Value::as_str)
+                            .filter(|url| !url.is_empty())
+                            .map(str::to_owned);
+                        let line = entry
+                            .get("lineNumber")
+                            .and_then(Value::as_u64)
+                            .and_then(|line| u32::try_from(line).ok());
+                        let column = entry
+                            .get("columnNumber")
+                            .and_then(Value::as_u64)
+                            .and_then(|column| u32::try_from(column).ok());
+                        let console_entry = BrowserConsoleEntry {
+                            entry_id: Uuid::now_v7().to_string(),
+                            session_id,
+                            level,
+                            text,
+                            url,
+                            line,
+                            column,
+                            timestamp: console_timestamp_ms(entry.get("timestamp")),
+                        };
+                        let _ = engine_events.send(EngineEvent::ConsoleEntry(console_entry));
+                    }
                     "Browser.downloadWillBegin" | "Page.downloadWillBegin" => {
                         let Some(params) = event.params.as_ref() else {
                             continue;
@@ -1768,7 +1971,7 @@ impl BrowserEngine for ChromiumEngine {
             supports_native_browser_window: native_window,
             supports_browser_screencast: true,
             supports_browser_downloads: true,
-            supports_browser_devtools: false,
+            supports_browser_devtools: true,
             supports_cft_download: true,
         }
     }
@@ -2762,6 +2965,59 @@ impl BrowserEngine for ChromiumEngine {
             .map(|stored| (stored.x, stored.y))
     }
 
+    async fn grab_hover(
+        &self,
+        session_id: &str,
+        request: &BrowserGrabHoverRequest,
+    ) -> BrowserResult<BrowserGrabHoverResponse> {
+        if !request.x.is_finite() || !request.y.is_finite() {
+            return Err(BrowserError::InvalidRequest(
+                "grab hover coordinates must be finite numbers".to_owned(),
+            ));
+        }
+        let (space, session) = self.active_session(session_id).await?;
+        let raw = evaluate_grab_script(
+            &space.client,
+            &session.cdp_session_id,
+            build_grab_hover_script(request.x, request.y),
+            "grab hover",
+        )
+        .await?;
+        parse_grab_hover_result(&raw)
+    }
+
+    async fn grab_element(
+        &self,
+        session_id: &str,
+        request: &BrowserGrabRequest,
+    ) -> BrowserResult<(BrowserGrabPayload, Option<Vec<u8>>)> {
+        if !request.x.is_finite() || !request.y.is_finite() {
+            return Err(BrowserError::InvalidRequest(
+                "grab element coordinates must be finite numbers".to_owned(),
+            ));
+        }
+        let (space, session) = self.active_session(session_id).await?;
+        let raw = evaluate_grab_script(
+            &space.client,
+            &session.cdp_session_id,
+            build_grab_element_script(request.x, request.y),
+            "grab element",
+        )
+        .await?;
+        let (payload, clip) = parse_grab_element_result(&raw, &session.url, &session.title)?;
+        let png = if request.include_screenshot {
+            match clip {
+                Some(clip) => {
+                    capture_element_clip(&space.client, &session.cdp_session_id, clip).await?
+                }
+                None => None,
+            }
+        } else {
+            None
+        };
+        Ok((payload, png))
+    }
+
     async fn screenshot(
         &self,
         session_id: &str,
@@ -3475,6 +3731,7 @@ async fn enable_session_domains(client: &EngineClient, cdp_session_id: &str) {
     for domain in [
         "Page.enable",
         "Runtime.enable",
+        "Log.enable",
         "Network.enable",
         "DOM.enable",
     ] {
@@ -4405,6 +4662,56 @@ pub(crate) fn cdp_key_modifiers(modifiers: &[String]) -> u32 {
         }
     }
     mask
+}
+
+/// Evaluate one read-only grab script in the page and return its serialized JSON string.
+async fn evaluate_grab_script(
+    client: &EngineClient,
+    cdp_session_id: &str,
+    script: String,
+    label: &str,
+) -> BrowserResult<String> {
+    let result = client
+        .send_command(
+            "Runtime.evaluate",
+            json!({
+                "expression": script,
+                "returnByValue": true,
+                "awaitPromise": false,
+            }),
+            Some(cdp_session_id),
+        )
+        .await?;
+    result
+        .pointer("/result/value")
+        .and_then(Value::as_str)
+        .map(str::to_owned)
+        .ok_or_else(|| BrowserError::Cdp(format!("{label} script returned no serialized result")))
+}
+
+/// Capture a PNG clipped to the grabbed element's page-space rectangle.
+async fn capture_element_clip(
+    client: &EngineClient,
+    cdp_session_id: &str,
+    clip: GrabElementClip,
+) -> BrowserResult<Option<Vec<u8>>> {
+    let params = build_screenshot_params(
+        true,
+        Some(ScreenshotClip {
+            x: clip.x,
+            y: clip.y,
+            width: clip.width,
+            height: clip.height,
+        }),
+    );
+    let result = client
+        .send_command("Page.captureScreenshot", params, Some(cdp_session_id))
+        .await?;
+    let encoded = result
+        .get("data")
+        .and_then(Value::as_str)
+        .ok_or_else(|| BrowserError::Cdp("Page.captureScreenshot returned no data".to_owned()))?;
+    Ok(Some(base64_decode(encoded).map_err(BrowserError::Cdp)?))
 }
 
 /// Build the parameter object for `Page.captureScreenshot`.

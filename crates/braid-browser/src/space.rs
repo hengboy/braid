@@ -189,8 +189,10 @@ impl BrowserSpaceManager {
         request: &UpdateBrowserPolicyRequest,
     ) -> BrowserResult<BrowserSpace> {
         let mut space = self.get_space(space_id).await?;
+        let now = braid_core::now_ms();
         space.policy = request.policy.clone();
-        space.updated_at = braid_core::now_ms();
+        space.policy.updated_at = now;
+        space.updated_at = now;
         Ok(self.storage.upsert_browser_space(&space).await?)
     }
 

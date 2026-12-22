@@ -5,10 +5,12 @@ use std::path::{Path, PathBuf};
 use async_trait::async_trait;
 use braid_protocol::browser::{
     BrowserActRequest, BrowserActResponse, BrowserActionKind, BrowserAppearanceMode,
-    BrowserCapabilities, BrowserDisplayMode, BrowserDownload, BrowserNavigateResponse,
-    BrowserNavigationError, BrowserNetworkEntry, BrowserPolicy, BrowserScreenshotRequest,
-    BrowserScreenshotResponse, BrowserSession, BrowserSnapshot, BrowserSnapshotRequest,
-    BrowserSpace, NavigateBrowserRequest, OpenBrowserSessionRequest, PolicyDecision,
+    BrowserCapabilities, BrowserConsoleEntry, BrowserDisplayMode, BrowserDownload,
+    BrowserGrabHoverRequest, BrowserGrabHoverResponse, BrowserGrabPayload, BrowserGrabRequest,
+    BrowserNavigateResponse, BrowserNavigationError, BrowserNetworkEntry, BrowserPolicy,
+    BrowserScreenshotRequest, BrowserScreenshotResponse, BrowserSession, BrowserSnapshot,
+    BrowserSnapshotRequest, BrowserSpace, NavigateBrowserRequest, OpenBrowserSessionRequest,
+    PolicyDecision,
 };
 
 use crate::error::{BrowserError, BrowserResult};
@@ -16,6 +18,7 @@ use crate::error::{BrowserError, BrowserResult};
 pub mod certificate;
 pub mod chromium;
 pub mod discovery;
+pub mod grab;
 
 pub use certificate::{
     ApprovedCertificateChallenge, DEFAULT_CERT_CHALLENGE_TTL_MS, LocalCertificateTrustController,
@@ -109,6 +112,8 @@ pub enum EngineEvent {
     ProcessExited { space_id: String, code: Option<i32> },
     /// A completed or failed redacted network request for one session.
     NetworkEntry { entry: Box<BrowserNetworkEntry> },
+    /// One console entry captured through CDP `Runtime.consoleAPICalled` or `Log.entryAdded`.
+    ConsoleEntry(BrowserConsoleEntry),
     /// A high-risk executable download was cancelled before reaching disk.
     DownloadDenied { download: Box<BrowserDownload> },
     /// Lifecycle update for one tracked safe download.
@@ -226,6 +231,27 @@ pub trait BrowserEngine: Send + Sync {
     /// Resolve the viewport center point `(x, y)` of a snapshot node reference, when known.
     async fn resolve_ref_point(&self, _session_id: &str, _node_ref: &str) -> Option<(f64, f64)> {
         None
+    }
+
+    /// Probe the deepest element under viewport coordinates `(x, y)` for grab highlighting.
+    async fn grab_hover(
+        &self,
+        _session_id: &str,
+        _request: &BrowserGrabHoverRequest,
+    ) -> BrowserResult<BrowserGrabHoverResponse> {
+        Err(BrowserError::Unsupported("element grab hover".to_owned()))
+    }
+
+    /// Grab structured DOM, style and framework context of the element at `(x, y)`.
+    ///
+    /// Returns the clamped payload together with an optional element-cropped PNG when
+    /// `include_screenshot` was requested.
+    async fn grab_element(
+        &self,
+        _session_id: &str,
+        _request: &BrowserGrabRequest,
+    ) -> BrowserResult<(BrowserGrabPayload, Option<Vec<u8>>)> {
+        Err(BrowserError::Unsupported("element grab".to_owned()))
     }
 
     /// Capture a screenshot artifact of the viewport or an element.

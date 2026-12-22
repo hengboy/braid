@@ -2,7 +2,7 @@
 //! MCP initialize/tools/list/tool calls, asynchronous approval wake-up routing and the five
 //! harness MCP configuration builders.
 
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::net::SocketAddr;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
@@ -34,9 +34,11 @@ use braid_core::testing::{MockProvider, MockRegistry};
 use braid_protocol::browser::{
     BrowserActRequest, BrowserActResponse, BrowserAction, BrowserActionResult,
     BrowserAppearanceMode, BrowserCapabilities, BrowserDownload, BrowserDownloadStatus,
-    BrowserHostFacts, BrowserPolicy, BrowserScreenshotRequest, BrowserScreenshotResponse,
-    BrowserSession, BrowserSessionStatus, BrowserSnapshot, BrowserSnapshotFormat,
-    BrowserSnapshotNode, NavigateBrowserRequest, OpenBrowserSessionRequest, PolicyDecision,
+    BrowserGrabHoverRequest, BrowserGrabHoverResponse, BrowserGrabPayload, BrowserGrabRect,
+    BrowserGrabRequest, BrowserHostFacts, BrowserPolicy, BrowserScreenshotRequest,
+    BrowserScreenshotResponse, BrowserSession, BrowserSessionStatus, BrowserSnapshot,
+    BrowserSnapshotFormat, BrowserSnapshotNode, NavigateBrowserRequest, OpenBrowserSessionRequest,
+    PolicyDecision,
 };
 use braid_protocol::host::HostKind;
 use braid_server::ServerCollaborators;
@@ -268,6 +270,62 @@ impl BrowserEngine for FakeBrowserEngine {
             },
             Some(bytes),
         ))
+    }
+
+    async fn grab_hover(
+        &self,
+        _session_id: &str,
+        request: &BrowserGrabHoverRequest,
+    ) -> braid_browser::BrowserResult<BrowserGrabHoverResponse> {
+        Ok(BrowserGrabHoverResponse {
+            found: true,
+            rect: Some(BrowserGrabRect {
+                x: request.x,
+                y: request.y,
+                width: 120.0,
+                height: 32.0,
+            }),
+            tag_name: Some("button".to_owned()),
+            role: Some("button".to_owned()),
+            label: Some("Save".to_owned()),
+            component_name: Some("SaveButton".to_owned()),
+            source_file: Some("src/SaveButton.tsx:18".to_owned()),
+        })
+    }
+
+    async fn grab_element(
+        &self,
+        _session_id: &str,
+        request: &BrowserGrabRequest,
+    ) -> braid_browser::BrowserResult<(BrowserGrabPayload, Option<Vec<u8>>)> {
+        let payload = BrowserGrabPayload {
+            url: "https://example.test/".to_owned(),
+            title: "Example".to_owned(),
+            tag_name: "button".to_owned(),
+            selector: "#save".to_owned(),
+            element_path: "main > button#save".to_owned(),
+            role: Some("button".to_owned()),
+            accessible_name: Some("Save".to_owned()),
+            text_snippet: "Save".to_owned(),
+            html_snippet: "<button id=\"save\">Save</button>".to_owned(),
+            css_classes: vec!["btn".to_owned()],
+            react_components: vec!["SaveButton".to_owned()],
+            source_file: Some("src/SaveButton.tsx:18".to_owned()),
+            computed_styles: BTreeMap::from([("display".to_owned(), "inline-flex".to_owned())]),
+            nearby_text: "Cancel | Save".to_owned(),
+            rect: BrowserGrabRect {
+                x: 10.0,
+                y: 20.0,
+                width: 120.0,
+                height: 32.0,
+            },
+            screenshot_blob_sha256: None,
+            captured_at: braid_core::now_ms(),
+        };
+        let png = request
+            .include_screenshot
+            .then(|| braid_browser::engine::chromium::solid_color_png(10, 10, [12, 34, 56]));
+        Ok((payload, png))
     }
 
     async fn set_ignore_certificate_errors(
@@ -2779,4 +2837,126 @@ async fn viewport_appearance_download_cancel_rest_routes_and_upload_stage_mcp_lo
         error_text.contains("policy_denied"),
         "browser_subagent must receive policy_denied: {error_text}"
     );
+}
+
+#[tokio::test]
+async fn rest_browser_grab_and_console_clear_routes_validate_and_respond() {
+    let rig = rig().await;
+    let space_id = create_space(&rig, Some(&rig.project_id)).await;
+    seed_session(&rig.storage, &space_id, "session-1").await;
+
+    let hover_body = json!({ "x": 12.5, "y": 24.0 });
+    let grab_body = json!({ "x": 12.5, "y": 24.0, "include_screenshot": true });
+
+    // 1. All three new routes require authentication.
+    for (path, body) in [
+        (
+            "/api/browser/sessions/session-1/grab/hover",
+            Some(hover_body.clone()),
+        ),
+        (
+            "/api/browser/sessions/session-1/grab",
+            Some(grab_body.clone()),
+        ),
+        ("/api/browser/sessions/session-1/console/clear", None),
+    ] {
+        let spec = match body {
+            Some(body) => RequestSpec::post(path, body),
+            None => RequestSpec::post_empty(path),
+        };
+        let (status, _) = send(&rig, spec).await;
+        assert_eq!(status, StatusCode::UNAUTHORIZED, "unauthenticated {path}");
+    }
+
+    // 2. Missing sessions map to 404 on all three routes.
+    for (path, body) in [
+        (
+            "/api/browser/sessions/missing/grab/hover",
+            Some(hover_body.clone()),
+        ),
+        (
+            "/api/browser/sessions/missing/grab",
+            Some(grab_body.clone()),
+        ),
+        ("/api/browser/sessions/missing/console/clear", None),
+    ] {
+        let spec = match body {
+            Some(body) => RequestSpec::post(path, body).bearer(DEVICE_TOKEN),
+            None => RequestSpec::post_empty(path).bearer(DEVICE_TOKEN),
+        };
+        let (status, _) = send(&rig, spec).await;
+        assert_eq!(status, StatusCode::NOT_FOUND, "missing session on {path}");
+    }
+
+    // 3. Hover returns the highlighted element metadata.
+    let (status, hover) = send(
+        &rig,
+        RequestSpec::post("/api/browser/sessions/session-1/grab/hover", hover_body)
+            .bearer(DEVICE_TOKEN),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "grab hover failed: {hover}");
+    assert_eq!(hover["found"], json!(true));
+    assert_eq!(hover["tag_name"], json!("button"));
+    assert_eq!(hover["component_name"], json!("SaveButton"));
+    assert_eq!(hover["rect"]["width"], json!(120.0));
+
+    // 4. Grab persists the element-cropped PNG and returns its blob hash.
+    let (status, grabbed) = send(
+        &rig,
+        RequestSpec::post("/api/browser/sessions/session-1/grab", grab_body).bearer(DEVICE_TOKEN),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "grab element failed: {grabbed}");
+    let payload = &grabbed["payload"];
+    assert_eq!(payload["tag_name"], json!("button"));
+    assert_eq!(payload["selector"], json!("#save"));
+    assert_eq!(payload["computed_styles"]["display"], json!("inline-flex"));
+    let sha256 = payload["screenshot_blob_sha256"]
+        .as_str()
+        .expect("screenshot_blob_sha256");
+    assert_eq!(sha256.len(), 64);
+    let blob_req = Request::builder()
+        .method("GET")
+        .uri(format!("/api/browser/screenshots/{sha256}"))
+        .header(header::HOST, "127.0.0.1:7420")
+        .header(header::AUTHORIZATION, format!("Bearer {DEVICE_TOKEN}"))
+        .extension(ConnectInfo(SocketAddr::from(([127, 0, 0, 1], 40000))))
+        .body(Body::empty())
+        .expect("blob request");
+    let blob_resp = rig.router.clone().oneshot(blob_req).await.expect("oneshot");
+    assert_eq!(blob_resp.status(), StatusCode::OK);
+    assert_eq!(
+        blob_resp
+            .headers()
+            .get(header::CONTENT_TYPE)
+            .and_then(|value| value.to_str().ok()),
+        Some("image/png")
+    );
+
+    let (status, grabbed_without_shot) = send(
+        &rig,
+        RequestSpec::post(
+            "/api/browser/sessions/session-1/grab",
+            json!({ "x": 12.5, "y": 24.0, "include_screenshot": false }),
+        )
+        .bearer(DEVICE_TOKEN),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert!(
+        grabbed_without_shot["payload"]
+            .get("screenshot_blob_sha256")
+            .is_none()
+            || grabbed_without_shot["payload"]["screenshot_blob_sha256"].is_null()
+    );
+
+    // 5. Clear console returns 204 No Content.
+    let (status, _) = send(
+        &rig,
+        RequestSpec::post_empty("/api/browser/sessions/session-1/console/clear")
+            .bearer(DEVICE_TOKEN),
+    )
+    .await;
+    assert_eq!(status, StatusCode::NO_CONTENT);
 }

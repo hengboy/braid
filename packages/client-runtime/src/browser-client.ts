@@ -17,6 +17,10 @@ import type {
   BrowserDownloadsResponse,
   BrowserFindRequest,
   BrowserFindResponse,
+  BrowserGrabHoverRequest,
+  BrowserGrabHoverResponse,
+  BrowserGrabRequest,
+  BrowserGrabResponse,
   BrowserHistoryResponse,
   BrowserInputEvent,
   BrowserLeaseResponse,
@@ -1126,11 +1130,59 @@ export class BrowserClient {
     );
   }
 
+  grabHover(
+    sessionId: string,
+    request: BrowserGrabHoverRequest,
+  ): Promise<BrowserGrabHoverResponse> {
+    return this.send<BrowserGrabHoverResponse>(
+      "POST",
+      `/api/browser/sessions/${encodeURIComponent(sessionId)}/grab/hover`,
+      request,
+    );
+  }
+
+  grabElement(
+    sessionId: string,
+    request: BrowserGrabRequest,
+  ): Promise<BrowserGrabResponse> {
+    return this.send<BrowserGrabResponse>(
+      "POST",
+      `/api/browser/sessions/${encodeURIComponent(sessionId)}/grab`,
+      request,
+    );
+  }
+
   network(sessionId: string): Promise<BrowserNetworkResponse> {
     return this.send<BrowserNetworkResponse>(
       "GET",
       `/api/browser/sessions/${encodeURIComponent(sessionId)}/network`,
     );
+  }
+
+  async clearConsole(sessionId: string): Promise<void> {
+    await this.send<void>(
+      "POST",
+      `/api/browser/sessions/${encodeURIComponent(sessionId)}/console/clear`,
+    );
+  }
+
+  async fetchScreenshotBlob(sha256: string): Promise<Blob> {
+    const headers: Record<string, string> = { accept: "image/png" };
+    if (this.token) {
+      headers.authorization = `Bearer ${this.token}`;
+    }
+    const response = await this.fetchImpl(
+      `${this.baseUrl}/api/browser/screenshots/${encodeURIComponent(sha256)}`,
+      {
+        method: "GET",
+        headers,
+        credentials: this.credentials(),
+      },
+    );
+    if (!response.ok) {
+      throw new HttpError(response.status, await readBrowserFailure(response));
+    }
+    return await response.blob();
   }
 
   lease(sessionId: string): Promise<BrowserLeaseResponse> {

@@ -146,6 +146,36 @@ export type BrowserFindRequest = { text: string, forward: boolean, find_next: bo
 export type BrowserFindResponse = { matches_count: number, active_match_ordinal: number, };
 
 /**
+ * Request body for probing the element under viewport coordinates `(x, y)`.
+ */
+export type BrowserGrabHoverRequest = { x: number, y: number, };
+
+/**
+ * Lightweight metadata of the hovered element for visual overlay highlighting.
+ */
+export type BrowserGrabHoverResponse = { found: boolean, rect?: BrowserGrabRect | null, tag_name?: string | null, role?: string | null, label?: string | null, component_name?: string | null, source_file?: string | null, };
+
+/**
+ * Host-clamped and redacted structured DOM, style and framework context of one grabbed element.
+ */
+export type BrowserGrabPayload = { url: string, title: string, tag_name: string, selector: string, element_path: string, role?: string | null, accessible_name?: string | null, text_snippet: string, html_snippet: string, css_classes: Array<string>, react_components: Array<string>, source_file?: string | null, computed_styles: { [key in string]: string }, nearby_text: string, rect: BrowserGrabRect, screenshot_blob_sha256?: string | null, captured_at: number, };
+
+/**
+ * Viewport bounding rectangle of one inspected or grabbed DOM element.
+ */
+export type BrowserGrabRect = { x: number, y: number, width: number, height: number, };
+
+/**
+ * Request body for grabbing structured context of the element at `(x, y)`.
+ */
+export type BrowserGrabRequest = { x: number, y: number, include_screenshot: boolean, };
+
+/**
+ * Response wrapper returning one grabbed element payload.
+ */
+export type BrowserGrabResponse = { payload: BrowserGrabPayload, };
+
+/**
  * Navigation availability and zoom state of a browser session.
  */
 export type BrowserHistoryResponse = { can_go_back: boolean, can_go_forward: boolean, zoom_percent: number, };

@@ -607,7 +607,7 @@ pub struct BrowserNetworkEntry {
 }
 
 /// One console message captured from a browser session.
-#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Default, TS)]
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq, Default, TS)]
 #[serde(default)]
 #[ts(export_to = "../../packages/protocol-ts/src/browser.d.ts")]
 pub struct BrowserConsoleEntry {
@@ -1688,6 +1688,109 @@ pub struct BrowserSubagentDetailResponse {
     pub steps: Vec<BrowserSubagentStep>,
 }
 
+/// Viewport bounding rectangle of one inspected or grabbed DOM element.
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Default, TS)]
+#[serde(default)]
+#[ts(export_to = "../../packages/protocol-ts/src/browser.d.ts")]
+pub struct BrowserGrabRect {
+    pub x: f64,
+    pub y: f64,
+    pub width: f64,
+    pub height: f64,
+}
+
+/// Request body for probing the element under viewport coordinates `(x, y)`.
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Default, TS)]
+#[serde(default)]
+#[ts(export_to = "../../packages/protocol-ts/src/browser.d.ts")]
+pub struct BrowserGrabHoverRequest {
+    pub x: f64,
+    pub y: f64,
+}
+
+/// Lightweight metadata of the hovered element for visual overlay highlighting.
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Default, TS)]
+#[serde(default)]
+#[ts(export_to = "../../packages/protocol-ts/src/browser.d.ts")]
+pub struct BrowserGrabHoverResponse {
+    pub found: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional = nullable)]
+    pub rect: Option<BrowserGrabRect>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional = nullable)]
+    pub tag_name: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional = nullable)]
+    pub role: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional = nullable)]
+    pub label: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional = nullable)]
+    pub component_name: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional = nullable)]
+    pub source_file: Option<String>,
+}
+
+/// Request body for grabbing structured context of the element at `(x, y)`.
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Default, TS)]
+#[serde(default)]
+#[ts(export_to = "../../packages/protocol-ts/src/browser.d.ts")]
+pub struct BrowserGrabRequest {
+    pub x: f64,
+    pub y: f64,
+    #[serde(default)]
+    pub include_screenshot: bool,
+}
+
+/// Host-clamped and redacted structured DOM, style and framework context of one grabbed element.
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Default, TS)]
+#[serde(default)]
+#[ts(export_to = "../../packages/protocol-ts/src/browser.d.ts")]
+pub struct BrowserGrabPayload {
+    pub url: String,
+    pub title: String,
+    pub tag_name: String,
+    pub selector: String,
+    pub element_path: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional = nullable)]
+    pub role: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional = nullable)]
+    pub accessible_name: Option<String>,
+    #[serde(default)]
+    pub text_snippet: String,
+    #[serde(default)]
+    pub html_snippet: String,
+    #[serde(default)]
+    pub css_classes: Vec<String>,
+    #[serde(default)]
+    pub react_components: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional = nullable)]
+    pub source_file: Option<String>,
+    #[serde(default)]
+    pub computed_styles: BTreeMap<String, String>,
+    #[serde(default)]
+    pub nearby_text: String,
+    pub rect: BrowserGrabRect,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional = nullable)]
+    pub screenshot_blob_sha256: Option<String>,
+    pub captured_at: i64,
+}
+
+/// Response wrapper returning one grabbed element payload.
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Default, TS)]
+#[serde(default)]
+#[ts(export_to = "../../packages/protocol-ts/src/browser.d.ts")]
+pub struct BrowserGrabResponse {
+    pub payload: BrowserGrabPayload,
+}
+
 #[cfg(test)]
 mod tests {
     use serde_json::json;
@@ -2534,6 +2637,81 @@ mod tests {
         assert_eq!(
             serde_json::from_value::<BrowserDownload>(rich_json).unwrap(),
             rich_download
+        );
+    }
+
+    #[test]
+    fn browser_grab_dtos_default_and_round_trip() {
+        let hover_req: BrowserGrabHoverRequest =
+            serde_json::from_value(json!({ "x": 12.5, "y": 34.0 })).unwrap();
+        assert_eq!(hover_req.x, 12.5);
+        assert_eq!(hover_req.y, 34.0);
+
+        let empty_hover: BrowserGrabHoverResponse = serde_json::from_value(json!({})).unwrap();
+        assert!(!empty_hover.found);
+        assert_eq!(empty_hover.rect, None);
+        let empty_hover_json = serde_json::to_value(&empty_hover).unwrap();
+        assert!(empty_hover_json.get("rect").is_none());
+        assert!(empty_hover_json.get("tag_name").is_none());
+        assert!(empty_hover_json.get("component_name").is_none());
+
+        let rich_hover = BrowserGrabHoverResponse {
+            found: true,
+            rect: Some(BrowserGrabRect {
+                x: 10.0,
+                y: 20.0,
+                width: 120.0,
+                height: 40.0,
+            }),
+            tag_name: Some("button".to_owned()),
+            role: Some("button".to_owned()),
+            label: Some("Submit".to_owned()),
+            component_name: Some("SubmitButton".to_owned()),
+            source_file: Some("src/App.tsx:42".to_owned()),
+        };
+        assert_eq!(
+            serde_json::from_value::<BrowserGrabHoverResponse>(
+                serde_json::to_value(&rich_hover).unwrap()
+            )
+            .unwrap(),
+            rich_hover
+        );
+
+        let grab_req: BrowserGrabRequest =
+            serde_json::from_value(json!({ "x": 100.0, "y": 200.0 })).unwrap();
+        assert!(!grab_req.include_screenshot);
+
+        let mut styles = BTreeMap::new();
+        styles.insert("display".to_owned(), "flex".to_owned());
+        let payload = BrowserGrabPayload {
+            url: "https://example.com".to_owned(),
+            title: "Example".to_owned(),
+            tag_name: "button".to_owned(),
+            selector: "#save".to_owned(),
+            element_path: "main > button#save".to_owned(),
+            role: Some("button".to_owned()),
+            accessible_name: Some("Save".to_owned()),
+            text_snippet: "Save".to_owned(),
+            html_snippet: "<button id=\"save\">Save</button>".to_owned(),
+            css_classes: vec!["btn".to_owned()],
+            react_components: vec!["SaveButton".to_owned()],
+            source_file: Some("src/SaveButton.tsx:12".to_owned()),
+            computed_styles: styles,
+            nearby_text: "Cancel Save".to_owned(),
+            rect: BrowserGrabRect {
+                x: 10.0,
+                y: 20.0,
+                width: 80.0,
+                height: 32.0,
+            },
+            screenshot_blob_sha256: Some("abc123".to_owned()),
+            captured_at: 1_700_000_000_000,
+        };
+        let resp = BrowserGrabResponse { payload };
+        assert_eq!(
+            serde_json::from_value::<BrowserGrabResponse>(serde_json::to_value(&resp).unwrap())
+                .unwrap(),
+            resp
         );
     }
 }

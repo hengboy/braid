@@ -1,13 +1,14 @@
 //! Full BrowserService seam tests: cross-domain upload clearing, approved upload submission and
 //! sensitive-page screenshot/snapshot masking.
 
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::path::Path;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use async_trait::async_trait;
+use braid_browser::audit::{MAX_CONSOLE_TEXT_BYTES, REDACTED_PLACEHOLDER};
 use braid_browser::engine::{
     BrowserDiscovery, BrowserDiscoveryConfig, BrowserEngine, BrowserLaunchConfig,
     BrowserSpaceRuntime, DownloadEvent, EngineEvent, NavigationOutcome, ScreencastConfig,
@@ -22,13 +23,15 @@ use braid_core::storage::{Storage, StorageConfig};
 use braid_protocol::browser::{
     AllowLocalServerRequest, BrowserActRequest, BrowserActResponse, BrowserAction,
     BrowserActionKind, BrowserActionResult, BrowserAppearanceMode, BrowserApprovalRespondRequest,
-    BrowserCapabilities, BrowserDisplayMode, BrowserDownloadStatus, BrowserFindRequest,
-    BrowserHistoryResponse, BrowserHostFacts, BrowserInputEvent, BrowserNavigationErrorKind,
-    BrowserPolicy, BrowserScreenshotRequest, BrowserScreenshotResponse, BrowserSession,
-    BrowserSessionStatus, BrowserSnapshot, BrowserSnapshotFormat, BrowserSnapshotNode,
-    BrowserUploadStageRequest, BrowserUploadSubmitRequest, BrowserViewportRequest,
-    BrowserZoomRequest, CreateBrowserSpaceRequest, NavigateBrowserRequest,
-    OpenBrowserSessionRequest, PolicyDecision, StartBrowserSubagentRequest,
+    BrowserCapabilities, BrowserConsoleEntry, BrowserConsoleLevel, BrowserDisplayMode,
+    BrowserDownloadStatus, BrowserFindRequest, BrowserGrabHoverRequest, BrowserGrabHoverResponse,
+    BrowserGrabPayload, BrowserGrabRect, BrowserGrabRequest, BrowserHistoryResponse,
+    BrowserHostFacts, BrowserInputEvent, BrowserNavigationErrorKind, BrowserPolicy,
+    BrowserScreenshotRequest, BrowserScreenshotResponse, BrowserSession, BrowserSessionStatus,
+    BrowserSnapshot, BrowserSnapshotFormat, BrowserSnapshotNode, BrowserUploadStageRequest,
+    BrowserUploadSubmitRequest, BrowserViewportRequest, BrowserZoomRequest,
+    CreateBrowserSpaceRequest, NavigateBrowserRequest, OpenBrowserSessionRequest, PolicyDecision,
+    StartBrowserSubagentRequest, UpdateBrowserPolicyRequest,
 };
 use braid_protocol::domain::ServerEvent;
 use serde_json::json;
@@ -60,6 +63,9 @@ struct FakeEngine {
     act_requests: Mutex<Vec<BrowserActRequest>>,
     ref_points: Mutex<HashMap<String, (f64, f64)>>,
     screenshot_png: Mutex<Option<Vec<u8>>>,
+    grab_hover_calls: Mutex<Vec<(String, f64, f64)>>,
+    grab_element_calls: Mutex<Vec<(String, BrowserGrabRequest)>>,
+    grab_png: Mutex<Option<Vec<u8>>>,
     events_tx: broadcast::Sender<EngineEvent>,
     counter: AtomicUsize,
 }
@@ -90,6 +96,9 @@ impl Default for FakeEngine {
             act_requests: Mutex::new(Vec::new()),
             ref_points: Mutex::new(HashMap::new()),
             screenshot_png: Mutex::new(None),
+            grab_hover_calls: Mutex::new(Vec::new()),
+            grab_element_calls: Mutex::new(Vec::new()),
+            grab_png: Mutex::new(None),
             events_tx,
             counter: AtomicUsize::new(0),
         }
@@ -305,6 +314,75 @@ impl BrowserEngine for FakeEngine {
             .unwrap_or_else(|poison| poison.into_inner())
             .get(node_ref)
             .copied()
+    }
+
+    async fn grab_hover(
+        &self,
+        session_id: &str,
+        request: &BrowserGrabHoverRequest,
+    ) -> braid_browser::BrowserResult<BrowserGrabHoverResponse> {
+        self.grab_hover_calls
+            .lock()
+            .unwrap_or_else(|poison| poison.into_inner())
+            .push((session_id.to_owned(), request.x, request.y));
+        Ok(BrowserGrabHoverResponse {
+            found: true,
+            rect: Some(BrowserGrabRect {
+                x: request.x,
+                y: request.y,
+                width: 120.0,
+                height: 32.0,
+            }),
+            tag_name: Some("button".to_owned()),
+            role: Some("button".to_owned()),
+            label: Some("Save".to_owned()),
+            component_name: Some("SaveButton".to_owned()),
+            source_file: Some("src/SaveButton.tsx:18".to_owned()),
+        })
+    }
+
+    async fn grab_element(
+        &self,
+        session_id: &str,
+        request: &BrowserGrabRequest,
+    ) -> braid_browser::BrowserResult<(BrowserGrabPayload, Option<Vec<u8>>)> {
+        self.grab_element_calls
+            .lock()
+            .unwrap_or_else(|poison| poison.into_inner())
+            .push((session_id.to_owned(), request.clone()));
+        let payload = BrowserGrabPayload {
+            url: "https://app.example.com/start".to_owned(),
+            title: "Element".to_owned(),
+            tag_name: "button".to_owned(),
+            selector: "#save".to_owned(),
+            element_path: "main > button#save".to_owned(),
+            role: Some("button".to_owned()),
+            accessible_name: Some("Save".to_owned()),
+            text_snippet: "Save Bearer secret-token-123".to_owned(),
+            html_snippet: "<button id=\"save\">Save</button>".to_owned(),
+            css_classes: vec!["btn".to_owned()],
+            react_components: vec!["SaveButton".to_owned()],
+            source_file: Some("src/SaveButton.tsx:18".to_owned()),
+            computed_styles: BTreeMap::from([("display".to_owned(), "inline-flex".to_owned())]),
+            nearby_text: "Cancel | Save".to_owned(),
+            rect: BrowserGrabRect {
+                x: 10.0,
+                y: 20.0,
+                width: 120.0,
+                height: 32.0,
+            },
+            screenshot_blob_sha256: None,
+            captured_at: braid_core::now_ms(),
+        };
+        let png = if request.include_screenshot {
+            self.grab_png
+                .lock()
+                .unwrap_or_else(|poison| poison.into_inner())
+                .clone()
+        } else {
+            None
+        };
+        Ok((payload, png))
     }
 
     async fn screenshot(
@@ -2671,4 +2749,215 @@ async fn viewport_presets_reset_and_appearance_emulation() {
             (session.session_id.clone(), BrowserAppearanceMode::System),
         ]
     );
+}
+
+#[tokio::test]
+async fn element_grab_hover_screenshot_persists_and_sensitive_page_is_denied() {
+    let (_dir, service, engine, storage) = service_rig().await;
+    let session = open_session(&service).await;
+
+    let hover = service
+        .grab_hover(
+            &session.session_id,
+            &BrowserGrabHoverRequest { x: 42.5, y: 88.0 },
+        )
+        .await
+        .expect("grab hover");
+    assert!(hover.found);
+    assert_eq!(hover.tag_name.as_deref(), Some("button"));
+    assert_eq!(hover.component_name.as_deref(), Some("SaveButton"));
+    assert_eq!(hover.rect.expect("hover rect").width, 120.0);
+    assert_eq!(
+        *engine
+            .grab_hover_calls
+            .lock()
+            .unwrap_or_else(|poison| poison.into_inner()),
+        vec![(session.session_id.clone(), 42.5, 88.0)]
+    );
+
+    let sample_png = braid_browser::engine::chromium::solid_color_png(8, 8, [9, 8, 7]);
+    *engine
+        .grab_png
+        .lock()
+        .unwrap_or_else(|poison| poison.into_inner()) = Some(sample_png.clone());
+
+    let grabbed = service
+        .grab_element(
+            &session.session_id,
+            &BrowserGrabRequest {
+                x: 42.5,
+                y: 88.0,
+                include_screenshot: true,
+            },
+        )
+        .await
+        .expect("grab element");
+    let sha = grabbed
+        .payload
+        .screenshot_blob_sha256
+        .clone()
+        .expect("screenshot sha256 must be backfilled");
+    assert_eq!(sha.len(), 64);
+    let stored = storage
+        .blob_store()
+        .get(&sha)
+        .await
+        .expect("grabbed element PNG must exist in BlobStore");
+    assert_eq!(stored, sample_png);
+    assert_eq!(grabbed.payload.tag_name, "button");
+    assert!(!grabbed.payload.text_snippet.contains("secret-token-123"));
+    assert!(
+        grabbed.payload.text_snippet.contains(REDACTED_PLACEHOLDER),
+        "service must re-redact untrusted payload: {}",
+        grabbed.payload.text_snippet
+    );
+    let calls = engine
+        .grab_element_calls
+        .lock()
+        .unwrap_or_else(|poison| poison.into_inner())
+        .clone();
+    assert_eq!(calls.len(), 1);
+    assert_eq!(calls[0].0, session.session_id);
+    assert!(calls[0].1.include_screenshot);
+
+    let without_shot = service
+        .grab_element(
+            &session.session_id,
+            &BrowserGrabRequest {
+                x: 1.0,
+                y: 2.0,
+                include_screenshot: false,
+            },
+        )
+        .await
+        .expect("grab element without screenshot");
+    assert!(without_shot.payload.screenshot_blob_sha256.is_none());
+
+    // Sensitive identity/payment pages must be denied before any DOM extraction or screenshot.
+    let mut stored_session = storage
+        .get_browser_session(&session.session_id)
+        .await
+        .expect("session read")
+        .expect("session exists");
+    stored_session.url = "https://checkout.stripe.com/pay/cs_test".to_owned();
+    storage
+        .upsert_browser_session(&stored_session)
+        .await
+        .expect("session updated");
+    let before = engine
+        .grab_element_calls
+        .lock()
+        .unwrap_or_else(|poison| poison.into_inner())
+        .len();
+    let error = service
+        .grab_element(
+            &session.session_id,
+            &BrowserGrabRequest {
+                x: 10.0,
+                y: 20.0,
+                include_screenshot: true,
+            },
+        )
+        .await
+        .expect_err("sensitive page grab must be denied");
+    assert!(
+        matches!(error, BrowserError::PolicyDenied(_)),
+        "expected PolicyDenied, got {error:?}"
+    );
+    let after = engine
+        .grab_element_calls
+        .lock()
+        .unwrap_or_else(|poison| poison.into_inner())
+        .len();
+    assert_eq!(
+        before, after,
+        "sensitive page must be rejected before calling the engine"
+    );
+}
+
+#[tokio::test]
+async fn console_entries_are_captured_redacted_truncated_and_cleared() {
+    let (_dir, service, engine, _storage) = service_rig().await;
+    let session = open_session(&service).await;
+    let long_text = format!(
+        "Bearer secret-console-token sk-proj-abc123456789xyz {}",
+        "汉".repeat(1200)
+    );
+    let _ = engine
+        .events_tx
+        .send(EngineEvent::ConsoleEntry(BrowserConsoleEntry {
+            entry_id: "console-entry-1".to_owned(),
+            session_id: session.session_id.clone(),
+            level: BrowserConsoleLevel::Error,
+            text: long_text,
+            url: Some("https://app.example.com/page?access_token=leaked-token&ok=1".to_owned()),
+            line: Some(12),
+            column: Some(4),
+            timestamp: 1_700_000_000_000,
+        }));
+
+    let mut console = Vec::new();
+    for _ in 0..50 {
+        console = service.network(&session.session_id).console;
+        if !console.is_empty() {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    assert_eq!(
+        console.len(),
+        1,
+        "console entry must reach the audit buffer"
+    );
+    let entry = &console[0];
+    assert_eq!(entry.entry_id, "console-entry-1");
+    assert_eq!(entry.level, BrowserConsoleLevel::Error);
+    assert_eq!(entry.line, Some(12));
+    assert_eq!(entry.column, Some(4));
+    assert!(entry.text.len() <= MAX_CONSOLE_TEXT_BYTES);
+    assert!(entry.text.is_char_boundary(entry.text.len()));
+    assert!(!entry.text.contains("secret-console-token"));
+    assert!(!entry.text.contains("sk-proj-abc123456789xyz"));
+    assert!(entry.text.contains(REDACTED_PLACEHOLDER));
+    let url = entry.url.as_deref().unwrap_or_default();
+    assert!(!url.contains("leaked-token"), "url leaked secret: {url}");
+    assert!(url.contains("ok=1"));
+
+    service
+        .clear_console(&session.session_id)
+        .await
+        .expect("clear console");
+    assert!(service.network(&session.session_id).console.is_empty());
+    assert!(
+        matches!(
+            service.clear_console("missing-session").await,
+            Err(BrowserError::NotFound(_))
+        ),
+        "clearing a missing session must return NotFound"
+    );
+}
+
+#[tokio::test]
+async fn update_policy_refreshes_policy_and_space_updated_at() {
+    let (_dir, service, _engine, _storage) = service_rig().await;
+    let created = service
+        .create_space(&CreateBrowserSpaceRequest {
+            project_id: None,
+            name: "Policy timestamps".to_owned(),
+            display_mode: BrowserDisplayMode::Headless,
+            policy: None,
+        })
+        .await
+        .expect("space created")
+        .space;
+    assert_eq!(created.policy.updated_at, 0);
+    let mut policy = created.policy.clone();
+    policy.default_read = PolicyDecision::Ask;
+    let updated = service
+        .update_policy(&created.space_id, &UpdateBrowserPolicyRequest { policy })
+        .await
+        .expect("policy updated")
+        .space;
+    assert!(updated.policy.updated_at > 0);
+    assert_eq!(updated.policy.updated_at, updated.updated_at);
 }
