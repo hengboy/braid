@@ -950,6 +950,90 @@ async fn fs_list_enforces_auth_path_hygiene_and_vanished_paths() {
     assert_eq!(body_json(gone).await["code"], json!("not_found"));
 }
 
+// Session artifacts may live outside the workspace; `/api/fs/file` previews one regular absolute
+// file safely, refuses relative/traversal/directory paths and never exposes the host data dir.
+#[tokio::test]
+async fn fs_file_previews_absolute_documents_and_refuses_unsafe_paths() {
+    let root = TempDir::new().expect("artifact root");
+    let report = root.path().join("report.md");
+    std::fs::write(&report, "# report body").expect("write report");
+    let directory = root.path().join("folder");
+    std::fs::create_dir(&directory).expect("create directory");
+    let r = new_rig(HostKind::LocalEmbedded, None).await;
+    let router = build_router(r.state.clone());
+
+    assert_eq!(
+        http(router.clone(), request("GET", "/api/fs/file"))
+            .await
+            .status(),
+        StatusCode::UNAUTHORIZED
+    );
+
+    let report_query = format!("/api/fs/file?path={}", encode_path(&report));
+    let served = http(
+        router.clone(),
+        with_bearer(request("GET", &report_query), MEMORY_TOKEN),
+    )
+    .await;
+    assert_eq!(served.status(), StatusCode::OK);
+    assert_eq!(
+        served
+            .headers()
+            .get("content-type")
+            .and_then(|value| value.to_str().ok()),
+        Some("text/plain; charset=utf-8")
+    );
+    let body = to_bytes(served.into_body(), 1024 * 1024)
+        .await
+        .expect("read preview body");
+    assert_eq!(&body[..], b"# report body");
+
+    let relative = "/api/fs/file?path=report.md";
+    let refused = http(
+        router.clone(),
+        with_bearer(request("GET", relative), MEMORY_TOKEN),
+    )
+    .await;
+    assert_eq!(refused.status(), StatusCode::FORBIDDEN);
+    assert_eq!(body_json(refused).await["code"], json!("forbidden"));
+
+    let traversal = format!(
+        "/api/fs/file?path={}",
+        encode_path(&PathBuf::from(format!(
+            "{}/../outside.md",
+            root.path().to_string_lossy()
+        )))
+    );
+    let refused = http(
+        router.clone(),
+        with_bearer(request("GET", &traversal), MEMORY_TOKEN),
+    )
+    .await;
+    assert_eq!(refused.status(), StatusCode::FORBIDDEN);
+    assert_eq!(body_json(refused).await["code"], json!("forbidden"));
+
+    let directory_query = format!("/api/fs/file?path={}", encode_path(&directory));
+    let refused = http(
+        router.clone(),
+        with_bearer(request("GET", &directory_query), MEMORY_TOKEN),
+    )
+    .await;
+    assert_eq!(refused.status(), StatusCode::FORBIDDEN);
+    assert_eq!(body_json(refused).await["code"], json!("forbidden"));
+
+    std::fs::create_dir_all(&r.state.data_dir).expect("host data dir");
+    let secret = r.state.data_dir.join("secret.md");
+    std::fs::write(&secret, "secret").expect("write host data file");
+    let secret_query = format!("/api/fs/file?path={}", encode_path(&secret));
+    let refused = http(
+        router,
+        with_bearer(request("GET", &secret_query), MEMORY_TOKEN),
+    )
+    .await;
+    assert_eq!(refused.status(), StatusCode::FORBIDDEN);
+    assert_eq!(body_json(refused).await["code"], json!("forbidden"));
+}
+
 // AC-007: parent navigation walks from a listed directory up to the filesystem root.
 #[tokio::test]
 async fn fs_list_allows_parent_navigation_to_the_filesystem_root() {

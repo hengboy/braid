@@ -6,7 +6,7 @@ import type {
 } from "@braid/protocol-ts";
 import { act, screen, waitFor, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
-import { beforeEach, describe, expect, it } from "vitest";
+import { beforeEach, describe, expect, it, vi } from "vitest";
 import { makeHostDescriptor } from "./host-fixtures";
 import {
   backgroundTaskSummary,
@@ -69,9 +69,10 @@ function todoTurn(todos: ToolTodoItem[], overrides: Partial<Turn> = {}): Turn {
   });
 }
 
-/** A persisted turn whose completed write tool produced one markdown file. */
+/** A persisted turn whose completed write tool created one external document. */
 function writeTurn(path: string, finishedAt: number): Turn {
   return persistedTurn({
+    turn_id: `turn-${path}`,
     finished_at: finishedAt,
     tool_calls: [
       {
@@ -82,7 +83,7 @@ function writeTurn(path: string, finishedAt: number): Turn {
         blob_sha256: null,
         category: "file_change",
         finished_at: finishedAt,
-        metadata: { files: [{ path }], todos: [] },
+        metadata: { files: [{ path, is_new: true }], todos: [] },
       },
     ],
   });
@@ -2464,7 +2465,7 @@ describe("artifacts", () => {
     ).toBeNull();
   });
 
-  it("lists the written markdown files collapsed, newest first once expanded", async () => {
+  it("lists newly created external documents collapsed, newest first once expanded", async () => {
     const user = userEvent.setup();
     const client = createFakeClient();
     client.store.setHostDescriptor(client.hostId, hostDescriptor());
@@ -2472,8 +2473,8 @@ describe("artifacts", () => {
     seedOpenThread(client, {
       // The older write leads the turns, so only the write time can order them.
       turns: [
-        writeTurn("docs/a.md", now - 3 * 60_000),
-        writeTurn("docs/b.md", now - 2 * 60_000),
+        writeTurn("/Users/me/Documents/a.md", now - 3 * 60_000),
+        writeTurn("/Users/me/Documents/b.md", now - 2 * 60_000),
       ],
     });
     renderApp(client);
@@ -2507,30 +2508,36 @@ describe("artifacts", () => {
     );
     expect(
       rows.map((row) => row.getAttribute("data-session-context-artifact")),
-    ).toEqual(["docs/b.md", "docs/a.md"]);
+    ).toEqual(["/Users/me/Documents/b.md", "/Users/me/Documents/a.md"]);
 
     const older = list.querySelector(
-      '[data-session-context-artifact="docs/a.md"]',
+      '[data-session-context-artifact="/Users/me/Documents/a.md"]',
     ) as HTMLElement | null;
     expect(older).not.toBeNull();
-    expect(older).toHaveAttribute("title", "docs/a.md");
+    expect(older).toHaveAttribute("title", "/Users/me/Documents/a.md");
     expect(within(older as HTMLElement).getByText("a.md")).toBeInTheDocument();
-    expect(within(older as HTMLElement).getByText("docs")).toBeInTheDocument();
+    expect(
+      within(older as HTMLElement).getByText("/Users/me/Documents"),
+    ).toBeInTheDocument();
     expect(
       within(rows[0] as HTMLElement).getByText("2m"),
       "the newest write carries a relative time",
     ).toBeInTheDocument();
   });
 
-  it("opens a clicked artifact in the right-hand workbench file tab", async () => {
+  it("opens a clicked external artifact in the right-hand workbench file tab", async () => {
     const user = userEvent.setup();
     const client = createFakeClient();
     client.store.setHostDescriptor(client.hostId, hostDescriptor());
+    const getFsFile = vi.fn(
+      async () => new Blob(["# report"], { type: "text/plain" }),
+    );
+    Object.assign(client.http, { getFsFile });
     const now = Date.now();
     seedOpenThread(client, {
       turns: [
-        writeTurn("docs/a.md", now - 3 * 60_000),
-        writeTurn("docs/b.md", now - 2 * 60_000),
+        writeTurn("/Users/me/Documents/a.md", now - 3 * 60_000),
+        writeTurn("/Users/me/Documents/b.md", now - 2 * 60_000),
       ],
     });
     renderApp(client);
@@ -2545,7 +2552,7 @@ describe("artifacts", () => {
       within(contextPanel()).getByTestId("session-context-artifacts-toggle"),
     );
     const row = contextPanel().querySelector(
-      '[data-session-context-artifact="docs/a.md"]',
+      '[data-session-context-artifact="/Users/me/Documents/a.md"]',
     );
     expect(row).not.toBeNull();
     await user.click(row as HTMLElement);
@@ -2553,15 +2560,91 @@ describe("artifacts", () => {
     await waitFor(() =>
       expect(
         document.querySelector(
-          '[data-workbench-tab-id="file:workspace:ws-1:docs/a.md"]',
+          '[data-workbench-tab-id="file:workspace:ws-1:/Users/me/Documents/a.md"]',
         ),
         "the clicked artifact opens its own file tab",
       ).not.toBeNull(),
     );
     expect(
       document.querySelector(
-        '[data-workbench-tab-id="file:workspace:ws-1:docs/a.md"]',
+        '[data-workbench-tab-id="file:workspace:ws-1:/Users/me/Documents/a.md"]',
       ),
     ).toHaveAttribute("data-workbench-tab-kind", "file");
+    await waitFor(() =>
+      expect(getFsFile).toHaveBeenCalledWith("/Users/me/Documents/a.md"),
+    );
+  });
+
+  it("focuses the existing right-hand dynamic tab on re-click and reopens it after close", async () => {
+    const user = userEvent.setup();
+    const client = createFakeClient();
+    client.store.setHostDescriptor(client.hostId, hostDescriptor());
+    Object.assign(client.http, {
+      getFsFile: vi.fn(
+        async () => new Blob(["# report"], { type: "text/plain" }),
+      ),
+    });
+    const now = Date.now();
+    seedOpenThread(client, {
+      turns: [
+        writeTurn("/Users/me/Documents/a.md", now - 3 * 60_000),
+        writeTurn("/Users/me/Documents/b.md", now - 2 * 60_000),
+      ],
+    });
+    renderApp(client);
+    await openThread("Auth refactor");
+
+    await user.click(
+      within(contextPanel()).getByTestId("session-context-artifacts-toggle"),
+    );
+    const clickArtifact = async (path: string) => {
+      const row = contextPanel().querySelector(
+        `[data-session-context-artifact="${path}"]`,
+      );
+      expect(row).not.toBeNull();
+      await user.click(row as HTMLElement);
+    };
+    const tab = (path: string) =>
+      document.querySelector(
+        `[data-workbench-tab-id="file:workspace:ws-1:${path}"] [role="tab"]`,
+      );
+
+    await clickArtifact("/Users/me/Documents/a.md");
+    await waitFor(() => expect(tab("/Users/me/Documents/a.md")).not.toBeNull());
+    expect(tab("/Users/me/Documents/a.md")).toHaveAttribute(
+      "aria-selected",
+      "true",
+    );
+
+    await clickArtifact("/Users/me/Documents/b.md");
+    await waitFor(() => expect(tab("/Users/me/Documents/b.md")).not.toBeNull());
+    expect(tab("/Users/me/Documents/b.md")).toHaveAttribute(
+      "aria-selected",
+      "true",
+    );
+    expect(tab("/Users/me/Documents/a.md")).toHaveAttribute(
+      "aria-selected",
+      "false",
+    );
+
+    // Re-clicking an already open artifact focuses its existing tab instead of duplicating it.
+    await clickArtifact("/Users/me/Documents/a.md");
+    expect(
+      document.querySelectorAll('[data-workbench-tab-id^="file:"]'),
+    ).toHaveLength(2);
+    expect(tab("/Users/me/Documents/a.md")).toHaveAttribute(
+      "aria-selected",
+      "true",
+    );
+
+    // Closing the dynamic tab and clicking the artifact again reopens it as the active tab.
+    await user.click(screen.getByRole("button", { name: "Close a.md" }));
+    await waitFor(() => expect(tab("/Users/me/Documents/a.md")).toBeNull());
+    await clickArtifact("/Users/me/Documents/a.md");
+    await waitFor(() => expect(tab("/Users/me/Documents/a.md")).not.toBeNull());
+    expect(tab("/Users/me/Documents/a.md")).toHaveAttribute(
+      "aria-selected",
+      "true",
+    );
   });
 });

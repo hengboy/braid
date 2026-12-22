@@ -577,6 +577,7 @@ fn build_router_with_browser(state: Arc<ServerState>) -> (Router, Arc<BrowserGat
             post(api_hosts::host_credentials),
         )
         .route("/fs/list", get(api_fs::list))
+        .route("/fs/file", get(api_files::preview_absolute))
         .route("/diagnostics", get(api_diagnostics::export))
         .route("/recent-threads", get(api_projects::list_recent_threads))
         .route(

@@ -323,7 +323,7 @@ export function CodeBlock({
       </div>
       <pre
         className={cn(
-          "chat-code-scroll bg-transparent px-3.5 py-3 font-mono text-[length:var(--font-size-code)] leading-[1.6] text-foreground/92 overscroll-x-contain overscroll-y-none",
+          "chat-code-scroll bg-transparent px-3.5 py-3 font-mono text-[length:var(--font-size-code)] leading-[1.6] text-foreground/92 overscroll-x-contain",
           wrap
             ? "break-words whitespace-pre-wrap"
             : "overflow-x-auto whitespace-pre",

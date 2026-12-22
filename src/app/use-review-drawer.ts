@@ -387,6 +387,7 @@ type DrawerClient = {
     listFs?: (path?: string) => Promise<FsListResponse>;
     getProjectFile?: (projectId: string, path: string) => Promise<Blob>;
     getWorkspaceFile?: (workspaceId: string, path: string) => Promise<Blob>;
+    getFsFile?: (path: string) => Promise<Blob>;
     searchWorkspaceFiles?: (
       workspaceId: string,
       query: string,
@@ -575,6 +576,7 @@ export function useReviewDrawer(input: {
   const listFs = client.http.listFs;
   const projectFileRead = client.http.getProjectFile;
   const workspaceFileRead = client.http.getWorkspaceFile;
+  const fsFileRead = client.http.getFsFile;
   const workspaceSearch = client.http.searchWorkspaceFiles;
   const projectSearch = client.http.searchProjectFiles;
   const openFilePreview = client.http.openFilePreview;
@@ -590,6 +592,11 @@ export function useReviewDrawer(input: {
       list: (path?: string) => listFs(path),
       read: (path: string) => {
         const target = relativePath(path);
+        const absolute = target.startsWith("/") || /^[A-Za-z]:\//.test(target);
+        const insideRoot = target === root || target.startsWith(`${root}/`);
+        if (fsFileRead && absolute && !insideRoot) {
+          return fsFileRead(target);
+        }
         if (drawerWorkspaceId && workspaceFileRead) {
           return workspaceFileRead(drawerWorkspaceId, target);
         }
@@ -627,6 +634,7 @@ export function useReviewDrawer(input: {
     drawerFilesRoot,
     drawerProjectId,
     drawerWorkspaceId,
+    fsFileRead,
     hasRealProject,
     listFs,
     openFilePreview,

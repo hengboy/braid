@@ -7,10 +7,13 @@ import type {
 import { describe, expect, it } from "vitest";
 import { latestSessionArtifacts } from "../features/thread/session-artifacts";
 
+const ROOT = "/Users/me/worktree";
+
 function writeTool(
   id: string,
   paths: string[],
   overrides: Partial<ToolCallProgress> = {},
+  isNew: boolean | null = true,
 ): ToolCallProgress {
   return {
     tool_call_id: id,
@@ -19,7 +22,13 @@ function writeTool(
     output_preview: null,
     blob_sha256: null,
     category: "file_change",
-    metadata: { files: paths.map((path) => ({ path })), todos: [] },
+    metadata: {
+      files: paths.map((path) => ({
+        path,
+        ...(isNew === null ? {} : { is_new: isNew }),
+      })),
+      todos: [],
+    },
     ...overrides,
   };
 }
@@ -61,16 +70,16 @@ function hot(activeTools: ToolCallProgress[]): TurnHotSnapshot {
 }
 
 describe("latestSessionArtifacts", () => {
-  it("reports nothing before a markdown write completes", () => {
-    expect(latestSessionArtifacts([])).toEqual([]);
-    expect(latestSessionArtifacts([turn()], hot([]))).toEqual([]);
+  it("reports nothing before a new document write completes", () => {
+    expect(latestSessionArtifacts([], null, ROOT)).toEqual([]);
+    expect(latestSessionArtifacts([turn()], hot([]), ROOT)).toEqual([]);
   });
 
-  it("orders writes newest first and keeps the latest write per path", () => {
+  it("orders created documents newest first and keeps the latest write per path", () => {
     const turns = [
       turn({
         tool_calls: [
-          writeTool("tool-1", ["notes/old.md"], { finished_at: 10 }),
+          writeTool("tool-1", ["/tmp/notes/old.md"], { finished_at: 10 }),
         ],
       }),
       turn({
@@ -78,44 +87,138 @@ describe("latestSessionArtifacts", () => {
         ordinal: 2,
         finished_at: 20,
         tool_calls: [
-          writeTool("tool-2", ["notes/new.md", "notes/old.md"], {
+          writeTool("tool-2", ["/tmp/notes/new.md", "/tmp/notes/old.md"], {
             finished_at: 30,
           }),
         ],
       }),
     ];
-    expect(latestSessionArtifacts(turns)).toEqual([
-      { path: "notes/new.md", updatedAt: 30 },
-      { path: "notes/old.md", updatedAt: 30 },
+    expect(latestSessionArtifacts(turns, null, ROOT)).toEqual([
+      { path: "/tmp/notes/new.md", updatedAt: 30 },
+      { path: "/tmp/notes/old.md", updatedAt: 30 },
     ]);
   });
 
-  it("keeps the greatest timestamp when a path is written twice", () => {
+  it("keeps the greatest timestamp when a path is created twice", () => {
     const turns = [
       turn({
         tool_calls: [
-          writeTool("tool-1", ["plan.md"], { finished_at: 40 }),
-          writeTool("tool-2", ["plan.md"], { finished_at: 25 }),
+          writeTool("tool-1", ["/tmp/plan.md"], { finished_at: 40 }),
+          writeTool("tool-2", ["/tmp/plan.md"], { finished_at: 25 }),
         ],
       }),
     ];
-    expect(latestSessionArtifacts(turns)).toEqual([
-      { path: "plan.md", updatedAt: 40 },
+    expect(latestSessionArtifacts(turns, null, ROOT)).toEqual([
+      { path: "/tmp/plan.md", updatedAt: 40 },
     ]);
   });
 
-  it("accepts .mdx and rejects .txt and README.md.bak", () => {
+  it("accepts common document formats and rejects source files and backups", () => {
     const turns = [
       turn({
         tool_calls: [
-          writeTool("tool-1", ["guide.mdx", "notes.txt", "README.md.bak"], {
-            finished_at: 5,
-          }),
+          writeTool(
+            "tool-1",
+            [
+              "/tmp/guide.mdx",
+              "/tmp/report.HTML",
+              "/tmp/plan.pdf",
+              "/tmp/budget.xlsx",
+              "/tmp/deck.pptx",
+              "/tmp/code.ts",
+              "/tmp/README.md.bak",
+            ],
+            { finished_at: 5 },
+          ),
         ],
       }),
     ];
-    expect(latestSessionArtifacts(turns)).toEqual([
-      { path: "guide.mdx", updatedAt: 5 },
+    expect(latestSessionArtifacts(turns, null, ROOT)).toEqual([
+      { path: "/tmp/budget.xlsx", updatedAt: 5 },
+      { path: "/tmp/deck.pptx", updatedAt: 5 },
+      { path: "/tmp/guide.mdx", updatedAt: 5 },
+      { path: "/tmp/plan.pdf", updatedAt: 5 },
+      { path: "/tmp/report.HTML", updatedAt: 5 },
+    ]);
+  });
+
+  it("lists only newly created files, not edited or overwritten ones", () => {
+    const turns = [
+      turn({
+        tool_calls: [
+          writeTool("tool-1", ["/tmp/edited.md"], { finished_at: 3 }, false),
+          writeTool(
+            "tool-2",
+            ["/tmp/overwritten.md"],
+            {
+              finished_at: 4,
+              output_preview: "Wrote file successfully: /tmp/overwritten.md",
+            },
+            null,
+          ),
+          writeTool(
+            "tool-3",
+            ["/tmp/plain.md"],
+            { finished_at: 5, output_preview: "Edited /tmp/plain.md" },
+            null,
+          ),
+          writeTool(
+            "tool-4",
+            ["/tmp/created-by-flag.md"],
+            { finished_at: 6 },
+            true,
+          ),
+        ],
+      }),
+    ];
+    expect(latestSessionArtifacts(turns, null, ROOT)).toEqual([
+      { path: "/tmp/created-by-flag.md", updatedAt: 6 },
+    ]);
+  });
+
+  it("recognizes provider creation output when metadata omits paths or is_new", () => {
+    const turns = [
+      turn({
+        tool_calls: [
+          {
+            tool_call_id: "opencode-write",
+            name: "write",
+            status: "completed",
+            output_preview: "Created file successfully: /tmp/方案 草稿.md",
+            blob_sha256: null,
+            category: "file_change",
+            finished_at: 8,
+            metadata: { files: [], todos: [] },
+          },
+          {
+            tool_call_id: "claude-write",
+            name: "Write",
+            status: "completed",
+            output_preview: "File created successfully at: /tmp/report.html",
+            blob_sha256: null,
+            category: "file_change",
+            finished_at: 7,
+            metadata: {
+              files: [{ path: "/tmp/report.html" }],
+              todos: [],
+            },
+          },
+          {
+            tool_call_id: "opencode-overwrite",
+            name: "write",
+            status: "completed",
+            output_preview: "Wrote file successfully: /tmp/existing.md",
+            blob_sha256: null,
+            category: "file_change",
+            finished_at: 9,
+            metadata: { files: [], todos: [] },
+          },
+        ],
+      }),
+    ];
+    expect(latestSessionArtifacts(turns, null, ROOT)).toEqual([
+      { path: "/tmp/方案 草稿.md", updatedAt: 8 },
+      { path: "/tmp/report.html", updatedAt: 7 },
     ]);
   });
 
@@ -124,51 +227,68 @@ describe("latestSessionArtifacts", () => {
       turn({
         finished_at: 50,
         tool_calls: [
-          writeTool("tool-1", ["running.md"], { status: "running" }),
-          writeTool("tool-2", ["failed.md"], { status: "failed" }),
-          writeTool("tool-3", ["read.md"], { category: "file_read" }),
-          writeTool("tool-4", ["command.md"], { category: "command" }),
-          writeTool("tool-5", ["ok.md"], { finished_at: 7 }),
+          writeTool("tool-1", ["/tmp/running.md"], { status: "running" }),
+          writeTool("tool-2", ["/tmp/failed.md"], { status: "failed" }),
+          writeTool("tool-3", ["/tmp/read.md"], { category: "file_read" }),
+          writeTool("tool-4", ["/tmp/command.md"], { category: "command" }),
+          writeTool("tool-5", ["/tmp/ok.md"], { finished_at: 7 }),
         ],
       }),
     ];
-    expect(latestSessionArtifacts(turns)).toEqual([
-      { path: "ok.md", updatedAt: 7 },
+    expect(latestSessionArtifacts(turns, null, ROOT)).toEqual([
+      { path: "/tmp/ok.md", updatedAt: 7 },
     ]);
   });
 
-  it("drops a rolled-back turn's files", () => {
+  it("drops a rolled-back turn's created documents", () => {
     const turns = [
       turn({
-        tool_calls: [writeTool("tool-1", ["kept.md"], { finished_at: 3 })],
+        tool_calls: [writeTool("tool-1", ["/tmp/kept.md"], { finished_at: 3 })],
       }),
       turn({
         turn_id: "turn-2",
         ordinal: 2,
         rolled_back_at: 9,
-        tool_calls: [writeTool("tool-2", ["dropped.md"], { finished_at: 8 })],
+        tool_calls: [
+          writeTool("tool-2", ["/tmp/dropped.md"], { finished_at: 8 }),
+        ],
       }),
     ];
-    expect(latestSessionArtifacts(turns)).toEqual([
-      { path: "kept.md", updatedAt: 3 },
+    expect(latestSessionArtifacts(turns, null, ROOT)).toEqual([
+      { path: "/tmp/kept.md", updatedAt: 3 },
     ]);
   });
 
-  it("strips the workspace root and drops paths outside it", () => {
+  it("drops files inside the session working directory and resolves outside relative paths", () => {
     const turns = [
       turn({
         tool_calls: [
           writeTool(
             "tool-1",
-            ["/repo/docs/setup.md", "../outside.md", "/elsewhere/note.md"],
+            [
+              "/Users/me/worktree/docs/setup.md",
+              "docs/local.md",
+              "../shared/report.md",
+              "/tmp/outside.md",
+            ],
             { finished_at: 6 },
           ),
         ],
       }),
     ];
-    expect(latestSessionArtifacts(turns, null, "/repo")).toEqual([
-      { path: "docs/setup.md", updatedAt: 6 },
+    expect(latestSessionArtifacts(turns, null, ROOT)).toEqual([
+      { path: "/Users/me/shared/report.md", updatedAt: 6 },
+      { path: "/tmp/outside.md", updatedAt: 6 },
     ]);
+  });
+
+  it("reports nothing when the session working directory is unknown", () => {
+    const turns = [
+      turn({
+        tool_calls: [writeTool("tool-1", ["/tmp/plan.md"], { finished_at: 1 })],
+      }),
+    ];
+    expect(latestSessionArtifacts(turns, null, null)).toEqual([]);
   });
 
   it("falls back to the owning turn's timestamps", () => {
@@ -177,11 +297,11 @@ describe("latestSessionArtifacts", () => {
         finished_at: null,
         started_at: 12,
         created_at: 9,
-        tool_calls: [writeTool("tool-1", ["fallback.md"])],
+        tool_calls: [writeTool("tool-1", ["/tmp/fallback.md"])],
       }),
     ];
-    expect(latestSessionArtifacts(turns)).toEqual([
-      { path: "fallback.md", updatedAt: 12 },
+    expect(latestSessionArtifacts(turns, null, ROOT)).toEqual([
+      { path: "/tmp/fallback.md", updatedAt: 12 },
     ]);
   });
 
@@ -189,7 +309,7 @@ describe("latestSessionArtifacts", () => {
     const turns = [
       turn({
         tool_calls: [
-          writeTool("tool-1", ["committed.md"], { finished_at: 11 }),
+          writeTool("tool-1", ["/tmp/committed.md"], { finished_at: 11 }),
         ],
       }),
     ];
@@ -197,14 +317,15 @@ describe("latestSessionArtifacts", () => {
       latestSessionArtifacts(
         turns,
         hot([
-          writeTool("tool-live", ["live.md"], { finished_at: 20 }),
-          writeTool("tool-untimed", ["untimed.md"]),
+          writeTool("tool-live", ["/tmp/live.md"], { finished_at: 20 }),
+          writeTool("tool-untimed", ["/tmp/untimed.md"]),
         ]),
+        ROOT,
       ),
     ).toEqual([
-      { path: "live.md", updatedAt: 20 },
-      { path: "committed.md", updatedAt: 11 },
-      { path: "untimed.md", updatedAt: 0 },
+      { path: "/tmp/live.md", updatedAt: 20 },
+      { path: "/tmp/committed.md", updatedAt: 11 },
+      { path: "/tmp/untimed.md", updatedAt: 0 },
     ]);
   });
 
@@ -212,22 +333,28 @@ describe("latestSessionArtifacts", () => {
     const turns = [
       turn({
         tool_calls: [
-          writeTool("tool-1", ["zebra.md", "alpha.md"], { finished_at: 15 }),
+          writeTool("tool-1", ["/tmp/zebra.md", "/tmp/alpha.md"], {
+            finished_at: 15,
+          }),
         ],
       }),
     ];
-    expect(latestSessionArtifacts(turns)).toEqual([
-      { path: "alpha.md", updatedAt: 15 },
-      { path: "zebra.md", updatedAt: 15 },
+    expect(latestSessionArtifacts(turns, null, ROOT)).toEqual([
+      { path: "/tmp/alpha.md", updatedAt: 15 },
+      { path: "/tmp/zebra.md", updatedAt: 15 },
     ]);
   });
 
   it("does not mutate its inputs", () => {
     const tools = [
-      writeTool("tool-1", ["one.md", "two.md"], { finished_at: 4 }),
+      writeTool("tool-1", ["/tmp/one.md", "/tmp/two.md"], { finished_at: 4 }),
     ];
     const turns = [turn({ tool_calls: tools })];
-    latestSessionArtifacts(turns, hot([writeTool("tool-live", ["live.md"])]));
+    latestSessionArtifacts(
+      turns,
+      hot([writeTool("tool-live", ["/tmp/live.md"])]),
+      ROOT,
+    );
     expect(turns[0]?.tool_calls).toHaveLength(1);
     expect(tools[0]?.metadata?.files).toHaveLength(2);
   });
@@ -263,35 +390,48 @@ function subagent(overrides: Partial<SubagentSummary> = {}): SubagentSummary {
 }
 
 describe("latestSessionArtifacts subagent deliverables", () => {
-  it("includes markdown a subagent wrote, newest first and deduplicated", () => {
+  it("includes documents a subagent newly created outside the working directory", () => {
     const turns = [
       turn({
         tool_calls: [
-          writeTool("tool-1", ["/project/docs/main.md"], { finished_at: 4 }),
+          writeTool("tool-1", ["/tmp/report/main.md"], { finished_at: 4 }),
         ],
       }),
     ];
     const agents = [
       subagent({
         changed_files: [
-          { path: "/project/docs/child.md", additions: 3, deletions: 0 },
-          { path: "/project/docs/main.md", additions: 1, deletions: 0 },
-          { path: "/project/src/child.ts", additions: 1, deletions: 0 },
-          { path: "/outside/leak.md", additions: 1, deletions: 0 },
+          {
+            path: "/Users/me/shared/child.html",
+            additions: 3,
+            deletions: 0,
+            is_new: true,
+          },
+          {
+            path: "/Users/me/shared/main.md",
+            additions: 1,
+            deletions: 0,
+            is_new: false,
+          },
+          {
+            path: "/tmp/src/child.ts",
+            additions: 1,
+            deletions: 0,
+            is_new: true,
+          },
+          {
+            path: "/Users/me/worktree/docs/inside.md",
+            additions: 1,
+            deletions: 0,
+            is_new: true,
+          },
         ],
       }),
     ];
 
-    expect(
-      latestSessionArtifacts(
-        turns,
-        null,
-        ["/stale-worktree", "/project"],
-        agents,
-      ),
-    ).toEqual([
-      { path: "docs/child.md", updatedAt: 9 },
-      { path: "docs/main.md", updatedAt: 9 },
+    expect(latestSessionArtifacts(turns, null, ROOT, agents)).toEqual([
+      { path: "/Users/me/shared/child.html", updatedAt: 9 },
+      { path: "/tmp/report/main.md", updatedAt: 4 },
     ]);
   });
 });

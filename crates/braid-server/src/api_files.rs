@@ -240,6 +240,82 @@ fn requested_path(query: &HashMap<String, String>) -> Result<&str, ApiError> {
         .ok_or_else(|| ApiError::bad_request(ErrorCode::ValidationFailed, "path is required"))
 }
 
+/// Serve one file by absolute path, outside any workspace or project boundary.
+///
+/// Used by session artifacts that were created outside the conversation's
+/// working directory. The same regular-file ceiling, safe typing and attachment
+/// disposition as confined previews apply, and the host data directory stays
+/// unreadable.
+pub(crate) async fn preview_absolute(
+    State(state): State<Arc<ServerState>>,
+    Extension(context): Extension<AuthContext>,
+    Extension(limiter): Extension<Arc<RateLimiter>>,
+    Query(query): Query<HashMap<String, String>>,
+) -> Result<Response, ApiError> {
+    limiter.check(RateLimitClass::FilePreview, &context)?;
+    let requested = requested_path(&query)?;
+    if requested.contains('\0') {
+        return Err(ApiError::bad_request(
+            ErrorCode::ValidationFailed,
+            "path contains a NUL byte",
+        ));
+    }
+    let requested_path = Path::new(requested);
+    if !requested_path.is_absolute()
+        || requested_path
+            .components()
+            .any(|component| matches!(component, Component::ParentDir))
+    {
+        return Err(forbidden("path must be an absolute path without `..`"));
+    }
+    let canonical = tokio::fs::canonicalize(requested_path)
+        .await
+        .map_err(map_unconfined_io_error)?;
+    let data_dir = tokio::fs::canonicalize(&state.data_dir)
+        .await
+        .map_err(|_| {
+            ApiError::new(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                ErrorCode::Internal,
+                "host data directory is unavailable",
+            )
+        })?;
+    if canonical.starts_with(&data_dir) {
+        return Err(forbidden(
+            "the requested path is inside the host data directory",
+        ));
+    }
+    let metadata = tokio::fs::metadata(&canonical)
+        .await
+        .map_err(map_unconfined_io_error)?;
+    if !metadata.is_file() {
+        return Err(forbidden("only a regular file can be previewed"));
+    }
+    if metadata.len() > PREVIEW_CEILING_BYTES {
+        return Err(preview_too_large());
+    }
+    let bytes = tokio::fs::read(&canonical)
+        .await
+        .map_err(map_unconfined_io_error)?;
+    if bytes.len() as u64 > PREVIEW_CEILING_BYTES {
+        return Err(preview_too_large());
+    }
+    Ok(preview_response(&canonical, bytes))
+}
+
+/// Map a filesystem failure on an absolute-path preview onto the canonical HTTP failures.
+fn map_unconfined_io_error(error: io::Error) -> ApiError {
+    match error.kind() {
+        io::ErrorKind::NotFound => ApiError::not_found("file not found"),
+        io::ErrorKind::PermissionDenied => forbidden("file access is not permitted"),
+        _ => ApiError::new(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            ErrorCode::Internal,
+            "file could not be read",
+        ),
+    }
+}
+
 /// Serve one file confined to `root`, an already canonical directory that bounds the request.
 async fn preview_in_root(
     state: &ServerState,

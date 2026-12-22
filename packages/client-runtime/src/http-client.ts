@@ -249,6 +249,15 @@ export class HttpClient {
     );
   }
 
+  /**
+   * Reads one regular file by absolute path, used for session artifacts created
+   * outside the conversation's workspace. The host applies the same safe
+   * preview and attachment typing as workspace and project file reads.
+   */
+  getFsFile(path: string): Promise<Blob> {
+    return this.download(`/api/fs/file${queryString({ path })}`);
+  }
+
   async listProjects(): Promise<Project[]> {
     const response = await this.send<{ projects: Project[] }>(
       "GET",

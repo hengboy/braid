@@ -447,6 +447,7 @@ type FakeClient = {
     getAttachment: ReturnType<typeof vi.fn>;
     getWorkspaceFile: ReturnType<typeof vi.fn>;
     getProjectFile: ReturnType<typeof vi.fn>;
+    getFsFile: ReturnType<typeof vi.fn>;
     listFs: ReturnType<typeof vi.fn>;
     getBlob: ReturnType<typeof vi.fn>;
     pair: ReturnType<typeof vi.fn>;
@@ -711,6 +712,12 @@ function createFakeClient(): FakeClient {
       getProjectFile: vi.fn(
         async (_projectId: string, _path: string) =>
           new Blob(["project preview"], { type: "text/plain; charset=utf-8" }),
+      ),
+      getFsFile: vi.fn(
+        async (_path: string) =>
+          new Blob(["artifact preview"], {
+            type: "text/plain; charset=utf-8",
+          }),
       ),
       listFs: vi.fn(async (_path?: string) => ({
         current_path: "/work/braid",
