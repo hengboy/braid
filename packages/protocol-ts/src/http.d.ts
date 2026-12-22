@@ -611,6 +611,26 @@ export type UsageSummary = { days: number, totals: TurnUsage, providers: Array<U
 export type WorktreeConfigResponse = { project_id: string, copy: Array<string>, shared_directories: Array<string>, setup_startup: WorktreeSetupStartup, setup_actions: Array<QuickActionSummary>, archive_actions: Array<QuickActionSummary>, warnings: Array<TrustWarning>, editable: boolean, };
 
 /**
+ * Host-wide automatic archived-session cleanup rule state.
+ */
+export type ArchivedSessionCleanupRules = { enabled: boolean, retention_days: number, updated_at: number, };
+
+/**
+ * One archived session inspected or removed by archived-session cleanup.
+ */
+export type ArchivedSessionCleanupItem = { thread_id: string, title: string, provider: string, provider_session_id?: string | null, provider_status: string, provider_detail?: string | null, worktree_status: string, worktree_detail?: string | null, thread_deleted: boolean, error?: string | null, };
+
+/**
+ * Result of one archived-session cleanup run.
+ */
+export type ArchivedSessionCleanupResponse = { items: Array<ArchivedSessionCleanupItem>, deleted_threads: number, failed_threads: number, };
+
+/**
+ * Request body for updating the host-wide archived-session cleanup rules.
+ */
+export type UpdateArchivedSessionCleanupRulesRequest = { enabled: boolean, retention_days: number, };
+
+/**
  * Host-wide automatic cleanup rule state.
  */
 export type WorktreeCleanupRules = { enabled: boolean, idle_days: number, updated_at: number, };

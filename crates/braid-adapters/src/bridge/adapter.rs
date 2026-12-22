@@ -11,15 +11,15 @@
 //! frames, and a reader task dispatches each notification to the channel of its own turn.
 
 use std::collections::{HashMap, HashSet};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use async_trait::async_trait;
 use braid_core::ports::{
-    AdapterError, NormalizedAgentEvent, ProviderAdapter, SteerAck, SteerInput, TurnContext,
-    TurnHandle, UserInputAnswers,
+    AdapterError, NormalizedAgentEvent, ProviderAdapter, ProviderSessionCleanup, SteerAck,
+    SteerInput, TurnContext, TurnHandle, UserInputAnswers,
 };
 use braid_protocol::domain::{
     ApprovalDecision, ApprovalKind, ApprovalOutcome, ApprovalRequest, BackgroundTaskStatus,
@@ -33,6 +33,7 @@ use serde_json::{Map, Value, json};
 use tokio::sync::{Mutex as AsyncMutex, mpsc, oneshot};
 
 use crate::acp::browser_mcp::{self, BrowserMcpBinding};
+use crate::agent_session_cleanup;
 use crate::executable;
 use crate::process::{self, ActivityMonitor, ManagedProcess, WatchdogTimeouts};
 
@@ -1199,6 +1200,15 @@ impl ProviderAdapter for ClaudeSdkBridgeAdapter {
                 .await;
         }
         Ok(())
+    }
+
+    async fn delete_session_records(
+        &self,
+        home: &Path,
+        session_id: &str,
+    ) -> Result<ProviderSessionCleanup, AdapterError> {
+        agent_session_cleanup::delete_claude_session_records(home, session_id)
+            .map_err(AdapterError::Internal)
     }
 
     /// Terminates the shared sidecar once it has had no registered turns for the idle budget.

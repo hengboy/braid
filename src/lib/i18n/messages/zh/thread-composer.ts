@@ -210,4 +210,35 @@ export const zhThreadComposer: Record<string, string> = {
   "{minutes}m": "{minutes}分钟",
   "{months} mo ago": "{months} 个月前",
   "{provider} Default": "{provider} 默认",
+  "Clean up archived sessions": "清理已归档会话",
+  "Automatically remove archived sessions after a retention period, or clean them up manually now.":
+    "按保留期自动清理已归档会话，或立即手动清理。",
+  "Loading cleanup rules…": "正在加载清理规则…",
+  "Loading archived sessions…": "正在加载已归档会话…",
+  "This host does not expose archived session cleanup.":
+    "此主机不支持已归档会话清理。",
+  "Enable automatic cleanup": "启用自动清理",
+  "Runs hourly in the background, deleting archived sessions with their agent tool sessions and worktrees past the retention period.":
+    "每小时在后台运行，删除超过保留期的已归档会话及其智能体工具会话和工作树。",
+  "Retention period (days)": "保留期（天）",
+  "Save rules": "保存规则",
+  "Saving…": "正在保存…",
+  "{count} archived sessions on this host are past the retention period.":
+    "此主机上有 {count} 个已归档会话超过保留期。",
+  "Clean up expired archived sessions?": "清理超期的已归档会话？",
+  "Cleaning up permanently deletes archived Braid sessions, their matching agent tool sessions and subagent sessions, and their Braid worktrees. This cannot be undone.":
+    "清理会永久删除已归档的 Braid 会话、对应的智能体工具会话和子代理会话，以及 Braid 工作树。此操作无法撤销。",
+  "Cleaning up…": "正在清理…",
+  "Confirm cleanup": "确认清理",
+  "Clean up expired": "清理超期会话",
+  "Deleted {deleted} archived sessions, {failed} failed.":
+    "已删除 {deleted} 个已归档会话，失败 {failed} 个。",
+  "Items that were not fully cleaned up": "未完全清理的项目",
+  "Agent session: {status}": "智能体会话：{status}",
+  "Worktree: {status}": "工作树：{status}",
+  "Braid session was not deleted.": "Braid 会话未被删除。",
+  "Clean up archived session": "清理已归档会话",
+  'Permanently delete "{title}" from Braid, its matching agent tool session and subagent sessions, and its Braid worktree? This cannot be undone.':
+    "要从 Braid 中永久删除“{title}”、其对应的智能体工具会话和子代理会话，以及其 Braid 工作树吗？此操作无法撤销。",
+  "Clean up now": "立即清理",
 };

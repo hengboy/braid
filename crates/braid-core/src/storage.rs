@@ -16,8 +16,8 @@ use braid_protocol::domain::{
     WorkspaceStatus,
 };
 use braid_protocol::http::{
-    AttachmentInfo, ThreadMatchKind, ThreadSearchResponse, ThreadSearchResult, UsageBucket,
-    UsageCost, UsageGroup, UsageSummary, WorktreeCleanupRules,
+    ArchivedSessionCleanupRules, AttachmentInfo, ThreadMatchKind, ThreadSearchResponse,
+    ThreadSearchResult, UsageBucket, UsageCost, UsageGroup, UsageSummary, WorktreeCleanupRules,
 };
 use braid_protocol::rpc::EventEnvelope;
 use sqlx::query::Query;
@@ -820,6 +820,55 @@ impl Storage {
             enabled,
             idle_days: idle as u32,
             updated_at: now,
+        })
+    }
+
+    /// Read the host-wide archived-session cleanup rules; a missing row means enabled with thirty days.
+    pub async fn get_archived_session_cleanup_rules(
+        &self,
+    ) -> Result<ArchivedSessionCleanupRules, CoreError> {
+        let row = sqlx::query(
+            "SELECT enabled, retention_days, updated_at FROM host_archived_session_cleanup_rules WHERE id = 1",
+        )
+        .fetch_optional(self.read_pool())
+        .await?;
+        match row {
+            Some(row) => Ok(ArchivedSessionCleanupRules {
+                enabled: row.try_get::<i64, _>("enabled")? != 0,
+                retention_days: row.try_get::<i64, _>("retention_days")?.max(1) as u32,
+                updated_at: row.try_get("updated_at")?,
+            }),
+            None => Ok(ArchivedSessionCleanupRules {
+                enabled: true,
+                retention_days: 30,
+                updated_at: 0,
+            }),
+        }
+    }
+
+    /// Persist the host-wide archived-session cleanup rules and return the stored row.
+    pub async fn set_archived_session_cleanup_rules(
+        &self,
+        enabled: bool,
+        retention_days: u32,
+        updated_at: i64,
+    ) -> Result<ArchivedSessionCleanupRules, CoreError> {
+        let retention = i64::from(retention_days.clamp(1, 3650));
+        sqlx::query(
+            "INSERT INTO host_archived_session_cleanup_rules (id, enabled, retention_days, updated_at) \
+             VALUES (1, ?, ?, ?) \
+             ON CONFLICT(id) DO UPDATE SET enabled = excluded.enabled, \
+             retention_days = excluded.retention_days, updated_at = excluded.updated_at",
+        )
+        .bind(if enabled { 1_i64 } else { 0_i64 })
+        .bind(retention)
+        .bind(updated_at)
+        .execute(self.write_pool())
+        .await?;
+        Ok(ArchivedSessionCleanupRules {
+            enabled,
+            retention_days: retention as u32,
+            updated_at,
         })
     }
 

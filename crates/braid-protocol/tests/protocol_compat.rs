@@ -13,9 +13,11 @@ use braid_protocol::host::{
     ProviderSummary,
 };
 use braid_protocol::http::{
+    ArchivedSessionCleanupItem, ArchivedSessionCleanupResponse, ArchivedSessionCleanupRules,
     ErrorBody, FileSearchEntry, FileSearchResponse, InitProjectRequest, IssueSummary,
     ProjectDefaultsResponse, ProjectIssues, ProjectPullRequests, PullRequestSummary,
-    ThreadSearchResponse, ThreadSearchResult, UsageGroup, UsageSummary,
+    ThreadSearchResponse, ThreadSearchResult, UpdateArchivedSessionCleanupRulesRequest, UsageGroup,
+    UsageSummary,
 };
 use braid_protocol::rpc::{
     Command, CommandEnvelope, CommandResponse, CommandStatus, MessageSubmitParams,
@@ -1417,6 +1419,7 @@ fn additive_commands_are_recognized_instead_of_falling_back_to_unknown() {
         "thread_archive",
         "thread_unarchive",
         "thread_delete",
+        "thread_cleanup",
         "subagent_history",
     ] {
         assert!(command_method_is_known(method), "{method} must be known");
@@ -2243,6 +2246,49 @@ fn thread_delete_event_and_lifecycle_commands_round_trip_on_the_wire() {
         assert_eq!(value["method"], json!(method));
         assert_eq!(value["thread_id"], json!("t-lifecycle"));
     }
+}
+
+#[test]
+fn thread_cleanup_command_accepts_optional_archived_before_cutoff() {
+    let manual: Command = serde_json::from_value(json!({
+        "method": "thread_cleanup",
+        "thread_id": "t-cleanup"
+    }))
+    .expect("thread_cleanup must accept a thread_id without a cutoff");
+    match &manual {
+        Command::ThreadCleanup {
+            thread_id,
+            archived_before,
+        } => {
+            assert_eq!(thread_id, "t-cleanup");
+            assert!(archived_before.is_none());
+        }
+        other => panic!("expected thread_cleanup, got {other:?}"),
+    }
+    let value = serde_json::to_value(&manual).unwrap();
+    assert_eq!(value["method"], json!("thread_cleanup"));
+    assert_eq!(value["archived_before"], json!(null));
+
+    let expired: Command = serde_json::from_value(json!({
+        "method": "thread_cleanup",
+        "thread_id": "t-cleanup",
+        "archived_before": 1_700_000_000_000i64,
+        "future_flag": true
+    }))
+    .expect("thread_cleanup must accept an archived_before cutoff");
+    match &expired {
+        Command::ThreadCleanup {
+            thread_id,
+            archived_before,
+        } => {
+            assert_eq!(thread_id, "t-cleanup");
+            assert_eq!(*archived_before, Some(1_700_000_000_000i64));
+        }
+        other => panic!("expected thread_cleanup, got {other:?}"),
+    }
+    let value = serde_json::to_value(&expired).unwrap();
+    assert_eq!(value["archived_before"], json!(1_700_000_000_000i64));
+    assert!(value.get("future_flag").is_none());
 }
 
 #[test]
@@ -3513,4 +3559,106 @@ fn project_flow_dtos_round_trip_and_tolerate_missing_or_unknown_fields() {
     assert_eq!(value["entries"][0]["name"], json!("README.md"));
     assert_eq!(value["truncated"], json!(true));
     assert!(value.get("future_field").is_none());
+}
+
+#[test]
+fn archived_session_cleanup_types_round_trip() {
+    let empty_rules: ArchivedSessionCleanupRules =
+        serde_json::from_value(json!({})).expect("empty cleanup rules must decode");
+    assert!(!empty_rules.enabled);
+    assert_eq!(empty_rules.retention_days, 0);
+    assert_eq!(empty_rules.updated_at, 0);
+
+    let rules: ArchivedSessionCleanupRules = serde_json::from_value(json!({
+        "enabled": true,
+        "retention_days": 30,
+        "updated_at": 1234,
+        "future_field": 1
+    }))
+    .expect("cleanup rules with an unknown field must decode");
+    assert_eq!(
+        rules,
+        ArchivedSessionCleanupRules {
+            enabled: true,
+            retention_days: 30,
+            updated_at: 1234,
+        }
+    );
+    let value = serde_json::to_value(&rules).expect("cleanup rules must serialize");
+    assert_eq!(value["enabled"], json!(true));
+    assert_eq!(value["retention_days"], json!(30));
+    assert_eq!(value["updated_at"], json!(1234));
+    assert!(value.get("future_field").is_none());
+
+    let update: UpdateArchivedSessionCleanupRulesRequest = serde_json::from_value(json!({
+        "enabled": false,
+        "retention_days": 7,
+        "future_field": true
+    }))
+    .expect("update request with an unknown field must decode");
+    assert_eq!(
+        update,
+        UpdateArchivedSessionCleanupRulesRequest {
+            enabled: false,
+            retention_days: 7,
+        }
+    );
+    let value = serde_json::to_value(&update).expect("update request must serialize");
+    assert_eq!(value["enabled"], json!(false));
+    assert_eq!(value["retention_days"], json!(7));
+    assert!(value.get("future_field").is_none());
+
+    let empty_response: ArchivedSessionCleanupResponse =
+        serde_json::from_value(json!({})).expect("empty cleanup response must decode");
+    assert!(empty_response.items.is_empty());
+    assert_eq!(empty_response.deleted_threads, 0);
+    assert_eq!(empty_response.failed_threads, 0);
+
+    let item: ArchivedSessionCleanupItem = serde_json::from_value(json!({
+        "thread_id": "thread-1",
+        "title": "Old session",
+        "provider": "codex",
+        "provider_status": "deleted",
+        "worktree_status": "none",
+        "thread_deleted": true,
+        "future_field": "ignored"
+    }))
+    .expect("cleanup item with unknown field and omitted optionals must decode");
+    assert!(item.provider_session_id.is_none());
+    assert!(item.provider_detail.is_none());
+    assert!(item.worktree_detail.is_none());
+    assert!(item.error.is_none());
+    assert!(item.thread_deleted);
+
+    let response: ArchivedSessionCleanupResponse = serde_json::from_value(json!({
+        "items": [{
+            "thread_id": "thread-1",
+            "title": "Old session",
+            "provider": "codex",
+            "provider_session_id": "sess-1",
+            "provider_status": "deleted",
+            "provider_detail": "gone",
+            "worktree_status": "removed",
+            "worktree_detail": "pruned",
+            "thread_deleted": true,
+            "error": "partial",
+            "future_field": 1
+        }],
+        "deleted_threads": 1,
+        "failed_threads": 0,
+        "future_field": 1
+    }))
+    .expect("cleanup response with an unknown field must decode");
+    assert_eq!(response.items.len(), 1);
+    assert_eq!(
+        response.items[0].provider_session_id.as_deref(),
+        Some("sess-1")
+    );
+    assert_eq!(response.deleted_threads, 1);
+    let value = serde_json::to_value(&response).expect("cleanup response must serialize");
+    assert_eq!(value["items"][0]["thread_id"], json!("thread-1"));
+    assert_eq!(value["items"][0]["error"], json!("partial"));
+    assert_eq!(value["deleted_threads"], json!(1));
+    assert!(value.get("future_field").is_none());
+    assert!(value["items"][0].get("future_field").is_none());
 }

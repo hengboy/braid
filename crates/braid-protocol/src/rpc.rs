@@ -281,6 +281,13 @@ pub enum Command {
     ThreadDelete {
         thread_id: String,
     },
+    /// Delete an archived thread only when it is still archived (and optionally past a cutoff).
+    ThreadCleanup {
+        thread_id: String,
+        #[serde(default)]
+        #[ts(optional = nullable)]
+        archived_before: Option<i64>,
+    },
     ProjectDelete {
         project_id: String,
     },
@@ -390,6 +397,7 @@ const KNOWN_COMMAND_METHODS: &[&str] = &[
     "thread_pin",
     "thread_unpin",
     "thread_delete",
+    "thread_cleanup",
     "thread_fork",
     "thread_isolate",
     "project_delete",
@@ -544,6 +552,11 @@ enum KnownCommand {
     },
     ThreadDelete {
         thread_id: String,
+    },
+    ThreadCleanup {
+        thread_id: String,
+        #[serde(default)]
+        archived_before: Option<i64>,
     },
     ProjectDelete {
         project_id: String,
@@ -751,6 +764,13 @@ impl From<KnownCommand> for Command {
             KnownCommand::ThreadFork { thread_id } => Self::ThreadFork { thread_id },
             KnownCommand::ThreadIsolate { thread_id } => Self::ThreadIsolate { thread_id },
             KnownCommand::ThreadDelete { thread_id } => Self::ThreadDelete { thread_id },
+            KnownCommand::ThreadCleanup {
+                thread_id,
+                archived_before,
+            } => Self::ThreadCleanup {
+                thread_id,
+                archived_before,
+            },
             KnownCommand::ProjectDelete { project_id } => Self::ProjectDelete { project_id },
             KnownCommand::SubagentHistory {
                 thread_id,

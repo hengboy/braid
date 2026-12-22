@@ -19,7 +19,7 @@ use tokio::sync::{Notify, mpsc};
 
 use crate::ports::{
     AdapterError, LightweightRequest, NormalizedAgentEvent, ProviderAdapter, ProviderRegistry,
-    SteerAck, SteerInput, TurnContext, TurnHandle, UserInputAnswers,
+    ProviderSessionCleanup, SteerAck, SteerInput, TurnContext, TurnHandle, UserInputAnswers,
 };
 
 /// Answer every normal mock completion streams, keeping the double a valid provider.
@@ -76,6 +76,8 @@ struct MockState {
     cancelled: HashSet<String>,
     closed_sessions: Vec<String>,
     forked_sessions: Vec<String>,
+    session_cleanups: Vec<(std::path::PathBuf, String)>,
+    session_cleanup_outcome: Option<ProviderSessionCleanup>,
     background_task_cancels: Vec<String>,
     rewinds: Vec<(String, u64)>,
     lightweights: VecDeque<Result<String, String>>,
@@ -204,6 +206,17 @@ impl MockProvider {
     /// Provider sessions forked, in arrival order.
     pub fn fork_calls(&self) -> Vec<String> {
         lock(&self.shared.state).forked_sessions.clone()
+    }
+
+    /// Configures the outcome returned by [`ProviderAdapter::delete_session_records`].
+    pub fn with_session_cleanup(self, outcome: ProviderSessionCleanup) -> Self {
+        self.state().session_cleanup_outcome = Some(outcome);
+        self
+    }
+
+    /// Session cleanup requests received as `(home, session_id)`, in arrival order.
+    pub fn session_cleanup_calls(&self) -> Vec<(std::path::PathBuf, String)> {
+        lock(&self.shared.state).session_cleanups.clone()
     }
 
     /// Rewind requests received as `(session_id, num_turns)`, in arrival order.
@@ -400,6 +413,21 @@ impl ProviderAdapter for MockProvider {
         let mut state = self.state();
         state.rewinds.push((session_id.to_owned(), num_turns));
         Ok(())
+    }
+
+    async fn delete_session_records(
+        &self,
+        home: &std::path::Path,
+        session_id: &str,
+    ) -> Result<ProviderSessionCleanup, AdapterError> {
+        let mut state = self.state();
+        state
+            .session_cleanups
+            .push((home.to_path_buf(), session_id.to_owned()));
+        Ok(state
+            .session_cleanup_outcome
+            .clone()
+            .unwrap_or(ProviderSessionCleanup::Deleted { removed: 1 }))
     }
 
     async fn generate_lightweight(

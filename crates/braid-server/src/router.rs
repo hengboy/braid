@@ -31,6 +31,7 @@ use tower_http::cors::{AllowOrigin, CorsLayer};
 use tower_http::services::{ServeDir, ServeFile};
 use tower_http::trace::TraceLayer;
 
+use crate::api_archived_session_cleanup;
 use crate::api_attachments;
 use crate::api_auth;
 use crate::api_blobs;
@@ -70,7 +71,7 @@ const MAX_BODY_BYTES: usize = 16 * 1024 * 1024;
 const MULTIPART_OVERHEAD_BYTES: u64 = 1024 * 1024;
 
 /// An HTTP failure rendered as the canonical [`ErrorBody`].
-pub(crate) struct ApiError {
+pub struct ApiError {
     status: StatusCode,
     body: ErrorBody,
 }
@@ -469,6 +470,19 @@ fn build_router_with_browser(state: Arc<ServerState>) -> (Router, Arc<BrowserGat
             "/worktree-cleanup-rules",
             get(api_worktree_resources::get_worktree_cleanup_rules)
                 .patch(api_worktree_resources::update_worktree_cleanup_rules),
+        )
+        .route(
+            "/archived-session-cleanup-rules",
+            get(api_archived_session_cleanup::get_archived_session_cleanup_rules)
+                .patch(api_archived_session_cleanup::update_archived_session_cleanup_rules),
+        )
+        .route(
+            "/archived-sessions/cleanup-expired",
+            post(api_archived_session_cleanup::cleanup_expired_archived_sessions),
+        )
+        .route(
+            "/archived-sessions/{thread_id}/cleanup",
+            post(api_archived_session_cleanup::cleanup_archived_session),
         )
         .route(
             "/workspaces/{workspace_id}/review-notes",

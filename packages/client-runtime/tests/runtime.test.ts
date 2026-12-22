@@ -4559,6 +4559,56 @@ describe("no project registration", () => {
   });
 });
 
+describe("archived session cleanup http bindings", () => {
+  it("http_client_archived_session_cleanup_uses_rules_and_cleanup_routes", async () => {
+    const rules = { enabled: true, retention_days: 30, updated_at: 100 };
+    const read = captureHttp(rules);
+    await expect(read.client.getArchivedSessionCleanupRules()).resolves.toEqual(
+      rules,
+    );
+    expect(pathOf(read.calls[0]?.url)).toBe(
+      "/api/archived-session-cleanup-rules",
+    );
+    expect(read.calls[0]?.init.method).toBe("GET");
+
+    const updateBody = { enabled: false, retention_days: 45 };
+    const updated = { ...updateBody, updated_at: 200 };
+    const update = captureHttp(updated);
+    await expect(
+      update.client.updateArchivedSessionCleanupRules(updateBody),
+    ).resolves.toEqual(updated);
+    expect(pathOf(update.calls[0]?.url)).toBe(
+      "/api/archived-session-cleanup-rules",
+    );
+    expect(update.calls[0]?.init.method).toBe("PATCH");
+    expect(JSON.parse(String(update.calls[0]?.init.body))).toEqual(updateBody);
+
+    const response = {
+      items: [],
+      deleted_threads: 0,
+      failed_threads: 0,
+    };
+    const expired = captureHttp(response);
+    await expect(
+      expired.client.cleanupExpiredArchivedSessions(),
+    ).resolves.toEqual(response);
+    expect(pathOf(expired.calls[0]?.url)).toBe(
+      "/api/archived-sessions/cleanup-expired",
+    );
+    expect(expired.calls[0]?.init.method).toBe("POST");
+    expect(expired.calls[0]?.init.body).toBeUndefined();
+
+    const single = captureHttp(response);
+    await expect(
+      single.client.cleanupArchivedSession("thread/one two"),
+    ).resolves.toEqual(response);
+    expect(pathOf(single.calls[0]?.url)).toBe(
+      "/api/archived-sessions/thread%2Fone%20two/cleanup",
+    );
+    expect(single.calls[0]?.init.method).toBe("POST");
+  });
+});
+
 // --- Step 5 additive reads, query keys and compatibility -------------------
 
 type AdditiveHttp = {

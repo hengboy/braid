@@ -30,6 +30,8 @@ import type {
   AgentSessionsHistoryScanResult,
   Approval,
   ApprovalDecision,
+  ArchivedSessionCleanupResponse,
+  ArchivedSessionCleanupRules,
   AttachmentInfo,
   AuthTokenInfo,
   BackgroundTaskSummary,
@@ -71,6 +73,7 @@ import type {
   ThreadSearchResult,
   ThreadSubscribeResult,
   Turn,
+  UpdateArchivedSessionCleanupRulesRequest,
   UpdateNetworkProxyRequest,
   UpdateProjectRequest,
   UpdateRemoteHostRequest,
@@ -233,6 +236,18 @@ export type AppHttp = {
   listThreads: (projectId: string) => Promise<Thread[]>;
   /** Archived threads across every project, including the hidden scratch space. */
   listArchivedThreads?: () => Promise<Thread[]>;
+  /** Host-wide automatic archived-session cleanup rules. */
+  getArchivedSessionCleanupRules?: () => Promise<ArchivedSessionCleanupRules>;
+  /** Updates the automatic archived-session cleanup rules. */
+  updateArchivedSessionCleanupRules?: (
+    rules: UpdateArchivedSessionCleanupRulesRequest,
+  ) => Promise<ArchivedSessionCleanupRules>;
+  /** Deletes every archived session past the retention period. */
+  cleanupExpiredArchivedSessions?: () => Promise<ArchivedSessionCleanupResponse>;
+  /** Deletes one archived session with its agent state and worktree. */
+  cleanupArchivedSession?: (
+    threadId: string,
+  ) => Promise<ArchivedSessionCleanupResponse>;
   /** Most recent threads across every project of this host, newest first. */
   listRecentThreads?: (limit?: number) => Promise<Thread[]>;
   /** Bounded title and message search across every project of this host. */
@@ -3966,6 +3981,7 @@ function AppContent({
             }
             noProjectProject={noProjectProject}
             archivedThreads={sidebarArchivedThreads}
+            archivedCleanupHttp={client.http}
             storedArchivedThreads={sidebarStoredArchivedThreads}
             doneThreadTimes={hostCompletionMarks}
             backgroundRunningThreadIds={backgroundRunningThreadIds}

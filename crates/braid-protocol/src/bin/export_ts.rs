@@ -60,6 +60,7 @@ use braid_protocol::host::{
 };
 use braid_protocol::http::{
     AgentExtensionEntry, AgentExtensionKind, AgentExtensionList, AgentExtensionSource,
+    ArchivedSessionCleanupItem, ArchivedSessionCleanupResponse, ArchivedSessionCleanupRules,
     AttachmentInfo, AttachmentsResponse, AuthTokenInfo, AuthTokensResponse, BraidSkillTarget,
     CheckpointsResponse, CliControlStatus, CommitMessageRequest, CommitMessageResponse,
     CreateProjectRequest, CreateRemoteHostRequest, DiagnosticsBundle, DiagnosticsRuntimeSummary,
@@ -76,11 +77,11 @@ use braid_protocol::http::{
     PushPreviewResponse, QuickActionsResponse, RemoteHostCredentialsResponse, RemoteHostSummary,
     RemoteHostsResponse, ResearchRequest, ResearchResponse, ResearchResult, ReviewNotesResponse,
     RunningBackgroundTasksResponse, TextGenerationSource, ThreadMatchKind, ThreadSearchResponse,
-    ThreadSearchResult, ThreadsResponse, TurnsResponse, UpdateCliControlRequest,
-    UpdateNetworkProxyRequest, UpdateProjectRequest, UpdateRemoteHostRequest,
-    UpdateWorktreeCleanupRulesRequest, UpdateWorktreeConfigRequest, UsageBucket, UsageCost,
-    UsageGroup, UsageSummary, WorkspacesResponse, WorktreeCleanupRules, WorktreeConfigResponse,
-    WorktreeResource, WorktreeResourcesResponse,
+    ThreadSearchResult, ThreadsResponse, TurnsResponse, UpdateArchivedSessionCleanupRulesRequest,
+    UpdateCliControlRequest, UpdateNetworkProxyRequest, UpdateProjectRequest,
+    UpdateRemoteHostRequest, UpdateWorktreeCleanupRulesRequest, UpdateWorktreeConfigRequest,
+    UsageBucket, UsageCost, UsageGroup, UsageSummary, WorkspacesResponse, WorktreeCleanupRules,
+    WorktreeConfigResponse, WorktreeResource, WorktreeResourcesResponse,
 };
 use braid_protocol::rpc::{
     AgentSessionCandidate, AgentSessionPreviewMessage, AgentSessionProjectCandidate,
@@ -482,6 +483,10 @@ fn http_module(cfg: &Config) -> String {
         chunk::<UsageGroup>(cfg),
         chunk::<UsageSummary>(cfg),
         chunk::<WorktreeConfigResponse>(cfg),
+        chunk::<ArchivedSessionCleanupRules>(cfg),
+        chunk::<ArchivedSessionCleanupItem>(cfg),
+        chunk::<ArchivedSessionCleanupResponse>(cfg),
+        chunk::<UpdateArchivedSessionCleanupRulesRequest>(cfg),
         chunk::<WorktreeCleanupRules>(cfg),
         chunk::<WorktreeResource>(cfg),
         chunk::<WorktreeResourcesResponse>(cfg),

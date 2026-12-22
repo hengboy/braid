@@ -23,8 +23,8 @@ use std::time::{Duration, Instant};
 use async_trait::async_trait;
 use braid_core::config::OpenCodeMcpPolicy;
 use braid_core::ports::{
-    AdapterError, NormalizedAgentEvent, ProviderAdapter, SteerAck, SteerInput, TurnContext,
-    TurnHandle, UserInputAnswers,
+    AdapterError, NormalizedAgentEvent, ProviderAdapter, ProviderSessionCleanup, SteerAck,
+    SteerInput, TurnContext, TurnHandle, UserInputAnswers,
 };
 use braid_core::redaction::redact;
 use braid_protocol::domain::{
@@ -44,6 +44,7 @@ use tokio::sync::{Notify, mpsc, watch};
 use tokio::task::AbortHandle;
 
 use crate::acp::browser_mcp::{self, BrowserMcpAccess, BrowserMcpBinding};
+use crate::agent_session_cleanup;
 use crate::executable;
 use crate::extensions::list_agent_extensions;
 use crate::process::{self, ActivityMonitor, ActivityStage, ManagedProcess, WatchdogTimeouts};
@@ -2831,6 +2832,49 @@ impl ProviderAdapter for OpenCodeAdapter {
         // session only releases its tracking state; `reap_idle_processes` stops the server once it
         // is unused and `Drop` terminates it immediately.
         Ok(())
+    }
+
+    async fn delete_session_records(
+        &self,
+        home: &Path,
+        session_id: &str,
+    ) -> Result<ProviderSessionCleanup, AdapterError> {
+        agent_session_cleanup::validate_session_id(session_id).map_err(AdapterError::Internal)?;
+        if let Some(attached_url) = self.attached_url.as_ref() {
+            let endpoint = ServerEndpoint {
+                base_url: attached_url.clone(),
+                password: self.password.clone(),
+            };
+            let response = authorized(
+                &self.client,
+                &endpoint,
+                reqwest::Method::DELETE,
+                &format!("/api/session/{session_id}"),
+            )
+            .send()
+            .await
+            .map_err(|error| {
+                AdapterError::Io(format!("opencode delete session failed: {error}"))
+            })?;
+            if response.status() == reqwest::StatusCode::NOT_FOUND {
+                return Ok(ProviderSessionCleanup::NotFound);
+            }
+            ensure_success(response, "delete session").await?;
+            return Ok(ProviderSessionCleanup::Deleted { removed: 1 });
+        }
+        let Some(program) = self.executable_program.as_ref() else {
+            return Err(AdapterError::Unsupported(
+                "opencode executable not found".to_owned(),
+            ));
+        };
+        let program = program.to_string_lossy().into_owned();
+        let args = vec![
+            "session".to_owned(),
+            "delete".to_owned(),
+            session_id.to_owned(),
+        ];
+        agent_session_cleanup::run_cleanup_command(&program, &args, &[], home).await?;
+        Ok(ProviderSessionCleanup::Deleted { removed: 1 })
     }
 
     /// Forgets the managed servers and session tracking that belonged to one archived thread.
