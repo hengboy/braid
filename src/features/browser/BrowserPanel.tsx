@@ -10,6 +10,7 @@ import type {
   BrowserApproval,
   BrowserSession,
   BrowserSubagentRun,
+  BrowserVisitEntry,
   HostToClient,
 } from "@braid/protocol-ts";
 import { AlertTriangle, ExternalLink, Globe, RefreshCw } from "lucide-react";
@@ -24,6 +25,7 @@ import {
 } from "react";
 import { Button } from "@/components/ui/button";
 import { Card, CardContent, CardHeader, CardTitle } from "@/components/ui/card";
+import { useEscapeDismiss } from "@/components/ui/escape-layer";
 import { Spinner } from "@/components/ui/spinner";
 import { getPlatform } from "@/platform";
 import {
@@ -45,6 +47,7 @@ import {
   BrowserToolbar,
   browserSessionLabel,
 } from "./BrowserToolbar";
+import { BrowserHistoryDialog } from "./history/BrowserHistoryDialog";
 import {
   type HumanSessionCandidate,
   pickHumanBrowserSession,
@@ -108,6 +111,14 @@ type SessionHistoryCache = {
   canGoForward: boolean;
   zoomPercent: number;
 };
+
+type ClosedBrowserTab = {
+  url: string;
+  title: string;
+  threadId: string | null;
+};
+
+const MAX_CLOSED_TABS = 10;
 
 const DEFAULT_HISTORY: SessionHistoryCache = {
   canGoBack: false,
@@ -176,6 +187,8 @@ export function BrowserPanel({
   const [runtimeBusy, setRuntimeBusy] = useState(false);
   const [downloadsOpen, setDownloadsOpen] = useState(false);
   const [auditOpen, setAuditOpen] = useState(false);
+  const [historyOpen, setHistoryOpen] = useState(false);
+  const [closedTabs, setClosedTabs] = useState<ClosedBrowserTab[]>([]);
   const [approvalBusyId, setApprovalBusyId] = useState<string | null>(null);
   const [approvalError, setApprovalError] = useState<{
     id: string;
@@ -239,6 +252,7 @@ export function BrowserPanel({
   const lastReportedActiveSessionRef = useRef<string | null | undefined>(
     undefined,
   );
+  const closedTabsRef = useRef<ClosedBrowserTab[]>([]);
 
   openUrlRequestRef.current = openUrlRequest ?? null;
   onOpenUrlHandledRef.current = onOpenUrlHandled;
@@ -246,6 +260,7 @@ export function BrowserPanel({
   onActiveSessionChangeRef.current = onActiveSessionChange;
   activeSessionIdRef.current = activeSessionId;
   focusSessionIdRef.current = focusSessionId;
+  closedTabsRef.current = closedTabs;
 
   const pendingOpenRequest =
     openUrlRequest && !consumedRequestIdsRef.current.has(openUrlRequest.id)
@@ -1037,10 +1052,23 @@ export function BrowserPanel({
     if (!browser) {
       return;
     }
+    const closing =
+      spaceSessions.find((session) => session.session_id === sessionId) ??
+      browserState.sessions.find((session) => session.session_id === sessionId);
     setActionError(null);
     try {
       await browser.closeSession(sessionId);
       store.removeBrowserSession(hostId, sessionId);
+      if (closing && !isBlankBrowserUrl(closing.url)) {
+        const entry: ClosedBrowserTab = {
+          url: closing.url,
+          title: closing.title,
+          threadId: closing.thread_id ?? null,
+        };
+        setClosedTabs((current) =>
+          [entry, ...current].slice(0, MAX_CLOSED_TABS),
+        );
+      }
       const remaining = visibleSessions.filter(
         (session) => session.session_id !== sessionId,
       );
@@ -1061,6 +1089,68 @@ export function BrowserPanel({
     } catch (error) {
       setActionError(errorMessage(error));
     }
+  };
+
+  const reopenClosedTab = async () => {
+    const entry = closedTabsRef.current[0];
+    if (!entry || !browser || !activeSpace) {
+      return;
+    }
+    const nextStack = closedTabsRef.current.slice(1);
+    closedTabsRef.current = nextStack;
+    setClosedTabs(nextStack);
+    setActionError(null);
+    const targetThreadId = entry.threadId ?? threadId ?? null;
+    if (targetThreadId !== (threadId ?? null)) {
+      setTabScope("project");
+    }
+    try {
+      const opened = await browser.openSession({
+        space_id: activeSpace.space_id,
+        thread_id: targetThreadId,
+        url: "about:blank",
+      });
+      store.upsertBrowserSession(hostId, opened);
+      clearLinkErrors();
+      selectSession(opened.session_id);
+      setLoading(true);
+      try {
+        const navigated = await browser.navigate(opened.session_id, {
+          url: entry.url,
+        });
+        store.upsertBrowserSession(hostId, navigated.session);
+        void refreshHistory(navigated.session.session_id);
+      } finally {
+        setLoading(false);
+      }
+    } catch (error) {
+      setClosedTabs((current) => [entry, ...current].slice(0, MAX_CLOSED_TABS));
+      setActionError(errorMessage(error));
+    }
+  };
+
+  const toggleMute = async (sessionId: string, nextMuted: boolean) => {
+    if (!browser || typeof browser.setMuted !== "function") {
+      return;
+    }
+    setActionError(null);
+    try {
+      const updated = await browser.setMuted(sessionId, nextMuted);
+      store.upsertBrowserSession(hostId, updated);
+    } catch (error) {
+      setActionError(errorMessage(error));
+    }
+  };
+
+  const reloadSession = (ignoreCache = false) => {
+    void navigateHistory((id) => {
+      if (!browser) {
+        return Promise.reject(new Error("browser unavailable"));
+      }
+      return ignoreCache
+        ? browser.reload(id, { ignoreCache: true })
+        : browser.reload(id);
+    });
   };
 
   const toggleTabScope = () => {
@@ -1334,14 +1424,17 @@ export function BrowserPanel({
     }
   };
 
-  const clearFindHighlights = (sessionId: string) => {
-    if (!browser || typeof browser.findInPage !== "function") {
-      return;
-    }
-    void browser
-      .findInPage(sessionId, { text: "", forward: true, find_next: false })
-      .catch(() => {});
-  };
+  const clearFindHighlights = useCallback(
+    (sessionId: string) => {
+      if (!browser || typeof browser.findInPage !== "function") {
+        return;
+      }
+      void browser
+        .findInPage(sessionId, { text: "", forward: true, find_next: false })
+        .catch(() => {});
+    },
+    [browser],
+  );
 
   const openFind = () => {
     if (!effectiveSessionId) {
@@ -1351,7 +1444,7 @@ export function BrowserPanel({
     setFindFocusSignal((signal) => signal + 1);
   };
 
-  const closeFind = () => {
+  const closeFind = useCallback(() => {
     findSeqRef.current += 1;
     setFindOpen(false);
     setFindQuery("");
@@ -1359,7 +1452,9 @@ export function BrowserPanel({
     if (effectiveSessionId) {
       clearFindHighlights(effectiveSessionId);
     }
-  };
+  }, [clearFindHighlights, effectiveSessionId]);
+
+  useEscapeDismiss(findOpen, closeFind);
 
   const requestFind = (
     sessionId: string,
@@ -1459,7 +1554,81 @@ export function BrowserPanel({
     }
   };
 
-  const handleOpenQuickLink = (sessionId: string) => {
+  const activeSpaceId = activeSpace?.space_id ?? null;
+
+  const listSpaceVisits = useCallback(
+    async (
+      spaceId: string,
+      options?: { query?: string; limit?: number },
+    ): Promise<BrowserVisitEntry[]> => {
+      if (!browser || typeof browser.listVisits !== "function") {
+        return [];
+      }
+      return browser.listVisits(spaceId, options);
+    },
+    [browser],
+  );
+
+  const deleteSpaceVisit = useCallback(
+    async (spaceId: string, visitId: string): Promise<void> => {
+      if (!browser || typeof browser.deleteVisit !== "function") {
+        return;
+      }
+      await browser.deleteVisit(spaceId, visitId);
+    },
+    [browser],
+  );
+
+  const clearSpaceVisits = useCallback(
+    async (
+      spaceId: string,
+      sinceMs?: number | null,
+    ): Promise<BrowserVisitEntry[]> => {
+      if (!browser || typeof browser.clearVisits !== "function") {
+        return [];
+      }
+      return browser.clearVisits(spaceId, sinceMs);
+    },
+    [browser],
+  );
+
+  const restoreSpaceVisits = useCallback(
+    async (
+      spaceId: string,
+      visits: BrowserVisitEntry[],
+    ): Promise<BrowserVisitEntry[]> => {
+      if (!browser || typeof browser.restoreVisits !== "function") {
+        return [];
+      }
+      return browser.restoreVisits(spaceId, visits);
+    },
+    [browser],
+  );
+
+  const handleOmniboxListVisits = useCallback(
+    async (query: string, limit: number): Promise<BrowserVisitEntry[]> => {
+      if (!activeSpaceId) {
+        return [];
+      }
+      return listSpaceVisits(activeSpaceId, {
+        query: query.length > 0 ? query : undefined,
+        limit,
+      });
+    },
+    [activeSpaceId, listSpaceVisits],
+  );
+
+  const handleOmniboxDeleteVisit = useCallback(
+    async (visitId: string): Promise<void> => {
+      if (!activeSpaceId) {
+        return;
+      }
+      await deleteSpaceVisit(activeSpaceId, visitId);
+    },
+    [activeSpaceId, deleteSpaceVisit],
+  );
+
+  const handleActivateSession = (sessionId: string) => {
     const target = spaceSessions.find(
       (session) => session.session_id === sessionId,
     );
@@ -1470,19 +1639,26 @@ export function BrowserPanel({
     selectSession(sessionId);
   };
 
+  const handleOpenQuickLink = (sessionId: string) => {
+    handleActivateSession(sessionId);
+  };
+
   const handleRootKeyDown = (event: ReactKeyboardEvent<HTMLDivElement>) => {
     if (event.defaultPrevented) {
       return;
     }
+    if (!(event.metaKey || event.ctrlKey) || event.altKey) {
+      return;
+    }
     const key = event.key.toLowerCase();
-    if ((event.metaKey || event.ctrlKey) && !event.altKey && key === "l") {
+    if (!event.shiftKey && key === "l") {
       event.preventDefault();
       event.stopPropagation();
       addressInputRef.current?.focus();
       addressInputRef.current?.select();
       return;
     }
-    if ((event.metaKey || event.ctrlKey) && !event.altKey && key === "f") {
+    if (!event.shiftKey && key === "f") {
       if (!effectiveSessionId) {
         return;
       }
@@ -1491,12 +1667,76 @@ export function BrowserPanel({
       openFind();
       return;
     }
-    if (event.key === "Escape" && findOpen) {
+    if (key === "r") {
+      if (!effectiveSessionId) {
+        return;
+      }
       event.preventDefault();
       event.stopPropagation();
-      closeFind();
+      reloadSession(event.shiftKey);
+      return;
+    }
+    if (!event.shiftKey && event.key === "[") {
+      if (!effectiveSessionId || !activeHistory.canGoBack) {
+        return;
+      }
+      event.preventDefault();
+      event.stopPropagation();
+      void navigateHistory((id) => {
+        if (!browser) {
+          return Promise.reject(new Error("browser unavailable"));
+        }
+        return browser.back(id);
+      });
+      return;
+    }
+    if (!event.shiftKey && event.key === "]") {
+      if (!effectiveSessionId || !activeHistory.canGoForward) {
+        return;
+      }
+      event.preventDefault();
+      event.stopPropagation();
+      void navigateHistory((id) => {
+        if (!browser) {
+          return Promise.reject(new Error("browser unavailable"));
+        }
+        return browser.forward(id);
+      });
+      return;
+    }
+    if (!event.shiftKey && key === "y") {
+      if (!activeSpace) {
+        return;
+      }
+      event.preventDefault();
+      event.stopPropagation();
+      setHistoryOpen((open) => !open);
+      return;
+    }
+    if (event.shiftKey && key === "t") {
+      if (closedTabsRef.current.length === 0) {
+        return;
+      }
+      event.preventDefault();
+      event.stopPropagation();
+      void reopenClosedTab();
     }
   };
+
+  const attentionSessionIds = useMemo(() => {
+    const ids = new Set<string>();
+    for (const approval of Object.values(browserState.approvalsById)) {
+      if (approval.status === "pending") {
+        ids.add(approval.session_id);
+      }
+    }
+    for (const session of spaceSessions) {
+      if (session.status === "waiting_human") {
+        ids.add(session.session_id);
+      }
+    }
+    return ids;
+  }, [browserState.approvalsById, spaceSessions]);
 
   const downloads = effectiveSessionId
     ? (browserState.downloadsBySessionId[effectiveSessionId] ?? [])
@@ -1591,7 +1831,7 @@ export function BrowserPanel({
           sessionUrl={activeSession.url}
           canGoBack={activeHistory.canGoBack}
           canGoForward={activeHistory.canGoForward}
-          loading={loading}
+          loading={loading || Boolean(activeSession.loading)}
           onBack={() =>
             void navigateHistory((id) => {
               if (!browser) {
@@ -1608,29 +1848,30 @@ export function BrowserPanel({
               return browser.forward(id);
             })
           }
-          onReload={() =>
-            void navigateHistory((id) => {
-              if (!browser) {
-                return Promise.reject(new Error("browser unavailable"));
-              }
-              return browser.reload(id);
-            })
-          }
+          onReload={() => reloadSession(false)}
+          onHardReload={() => reloadSession(true)}
           onStop={stopLoading}
           onNavigate={(url) => void navigate(url)}
           addressInputRef={addressInputRef}
           spaceName={activeSpace.name || projectName || "Browser"}
           sessions={visibleSessions}
+          allSpaceSessions={spaceSessions}
           activeSessionId={effectiveSessionId}
-          onActivateSession={(sessionId) => {
-            clearLinkErrors();
-            selectSession(sessionId);
-          }}
+          onActivateSession={handleActivateSession}
           onCloseSession={(sessionId) => void closeTab(sessionId)}
           onNewSession={() => void openNewTab()}
+          onToggleMute={(sessionId, nextMuted) =>
+            void toggleMute(sessionId, nextMuted)
+          }
           tabScope={tabScope}
           onToggleTabScope={toggleTabScope}
           agentSessionIds={agentSessionIds}
+          attentionSessionIds={attentionSessionIds}
+          onListVisits={handleOmniboxListVisits}
+          onDeleteVisit={handleOmniboxDeleteVisit}
+          onOpenHistory={() => setHistoryOpen(true)}
+          canReopenClosedTab={closedTabs.length > 0}
+          onReopenClosedTab={() => void reopenClosedTab()}
           nativeWindowSupported={nativeWindowSupported}
           onOpenNativeWindow={() => void openNativeWindow()}
           downloads={downloads}
@@ -1926,6 +2167,16 @@ export function BrowserPanel({
           </>
         )}
 
+        <BrowserHistoryDialog
+          open={historyOpen}
+          spaceId={activeSpaceId}
+          onClose={() => setHistoryOpen(false)}
+          onNavigate={(url) => void navigate(url)}
+          onListVisits={listSpaceVisits}
+          onDeleteVisit={deleteSpaceVisit}
+          onClearVisits={clearSpaceVisits}
+          onRestoreVisits={restoreSpaceVisits}
+        />
         <BrowserDownloadsDrawer
           open={downloadsOpen}
           onClose={() => setDownloadsOpen(false)}

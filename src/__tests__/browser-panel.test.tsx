@@ -17,6 +17,7 @@ import type {
   BrowserSubagentHostFacts,
   BrowserSubagentRun,
   BrowserSubagentStep,
+  BrowserVisitEntry,
   ControlLease,
   SubagentSummary,
 } from "@braid/protocol-ts";
@@ -48,6 +49,7 @@ import {
   BrowserApprovalCard,
   type BrowserOpenUrlRequest,
   BrowserPanel,
+  formatUnfocusedUrl,
   normalizeBrowserAddress,
   pickHumanBrowserSession,
   splitBrowserUrl,
@@ -319,6 +321,7 @@ type HostFixture = {
   network: BrowserNetworkResponse;
   subagents: BrowserSubagentRun[];
   subagentStepsByRun: Record<string, BrowserSubagentStep[]>;
+  visits?: BrowserVisitEntry[];
   prepareResponse?: BrowserRuntimeStatusResponse;
   takeoverLease?: ControlLease | null;
   releaseLease?: ControlLease | null;
@@ -350,6 +353,7 @@ function createHostFixture(overrides: Partial<HostFixture> = {}): HostFixture {
     network: { entries: [], console: [] },
     subagents: [],
     subagentStepsByRun: {},
+    visits: [],
     takeoverLease: leaseFixture({ owner_kind: "human", fencing_token: 6 }),
     releaseLease: null,
     ...overrides,
@@ -460,6 +464,94 @@ function installFetch(host: HostFixture): {
         session.session_id === sessionId ? updated : session,
       );
       return jsonResponse({ session: updated, snapshot: null });
+    }
+    const muteMatch = /^\/api\/browser\/sessions\/([^/]+)\/mute$/.exec(path);
+    if (method === "POST" && muteMatch) {
+      const sessionId = decodeURIComponent(muteMatch[1] ?? "");
+      const request = body as { muted?: boolean };
+      const current =
+        host.sessions.find((session) => session.session_id === sessionId) ??
+        sessionFixture({ session_id: sessionId });
+      const updated: BrowserSession = {
+        ...current,
+        muted: Boolean(request?.muted),
+        updated_at: current.updated_at + 1,
+      };
+      host.sessions = host.sessions.map((session) =>
+        session.session_id === sessionId ? updated : session,
+      );
+      return jsonResponse({ session: updated });
+    }
+    const visitsListMatch = /^\/api\/browser\/spaces\/([^/]+)\/visits$/.exec(
+      path,
+    );
+    if (method === "GET" && visitsListMatch) {
+      const spaceId = decodeURIComponent(visitsListMatch[1] ?? "");
+      const q = (parsed.searchParams.get("q") ?? "").trim().toLowerCase();
+      const limitRaw = parsed.searchParams.get("limit");
+      const limit = limitRaw ? Number.parseInt(limitRaw, 10) : 50;
+      let rows = (host.visits ?? []).filter(
+        (visit) => visit.space_id === spaceId,
+      );
+      if (q.length > 0) {
+        rows = rows.filter(
+          (visit) =>
+            visit.title.toLowerCase().includes(q) ||
+            visit.url.toLowerCase().includes(q),
+        );
+      }
+      rows = [...rows]
+        .sort((left, right) => right.last_visited_at - left.last_visited_at)
+        .slice(0, Number.isFinite(limit) && limit > 0 ? limit : 50);
+      return jsonResponse({ visits: rows });
+    }
+    const visitDeleteMatch =
+      /^\/api\/browser\/spaces\/([^/]+)\/visits\/([^/]+)$/.exec(path);
+    if (method === "DELETE" && visitDeleteMatch) {
+      const spaceId = decodeURIComponent(visitDeleteMatch[1] ?? "");
+      const visitId = decodeURIComponent(visitDeleteMatch[2] ?? "");
+      const existing = (host.visits ?? []).find(
+        (visit) => visit.space_id === spaceId && visit.visit_id === visitId,
+      );
+      if (!existing) {
+        return jsonResponse({ code: "not_found", message: visitId }, 404);
+      }
+      host.visits = (host.visits ?? []).filter(
+        (visit) => !(visit.space_id === spaceId && visit.visit_id === visitId),
+      );
+      return jsonResponse(existing);
+    }
+    const visitsClearMatch =
+      /^\/api\/browser\/spaces\/([^/]+)\/visits\/clear$/.exec(path);
+    if (method === "POST" && visitsClearMatch) {
+      const spaceId = decodeURIComponent(visitsClearMatch[1] ?? "");
+      const request = (body ?? {}) as { since_ms?: number | null };
+      const sinceMs =
+        typeof request.since_ms === "number" ? request.since_ms : null;
+      const all = host.visits ?? [];
+      const removed = all.filter(
+        (visit) =>
+          visit.space_id === spaceId &&
+          (sinceMs === null || visit.last_visited_at >= sinceMs),
+      );
+      const removedIds = new Set(removed.map((visit) => visit.visit_id));
+      host.visits = all.filter((visit) => !removedIds.has(visit.visit_id));
+      return jsonResponse({ visits: removed });
+    }
+    const visitsRestoreMatch =
+      /^\/api\/browser\/spaces\/([^/]+)\/visits\/restore$/.exec(path);
+    if (method === "POST" && visitsRestoreMatch) {
+      const request = (body ?? {}) as { visits?: BrowserVisitEntry[] };
+      const toRestore = Array.isArray(request.visits) ? request.visits : [];
+      const existingIds = new Set(
+        (host.visits ?? []).map((visit) => visit.visit_id),
+      );
+      const merged = [
+        ...(host.visits ?? []),
+        ...toRestore.filter((visit) => !existingIds.has(visit.visit_id)),
+      ];
+      host.visits = merged;
+      return jsonResponse({ visits: toRestore });
     }
     const leaseReadMatch = /^\/api\/browser\/sessions\/([^/]+)\/lease$/.exec(
       path,
@@ -828,6 +920,47 @@ describe("BrowserToolbar helpers", () => {
       origin: "http://localhost:3000",
       rest: "/",
       secure: false,
+      scheme: "http",
+    });
+
+    expect(formatUnfocusedUrl("https://example.com/docs?q=1")).toEqual({
+      origin: "example.com",
+      rest: "/docs?q=1",
+      secure: true,
+      insecure: false,
+      loopback: false,
+      scheme: "https",
+    });
+    expect(formatUnfocusedUrl("http://localhost:3000/app")).toEqual({
+      origin: "localhost:3000",
+      rest: "/app",
+      secure: false,
+      insecure: false,
+      loopback: true,
+      scheme: "http",
+    });
+    expect(formatUnfocusedUrl("http://127.0.0.1:8080/")).toEqual({
+      origin: "127.0.0.1:8080",
+      rest: "",
+      secure: false,
+      insecure: false,
+      loopback: true,
+      scheme: "http",
+    });
+    expect(formatUnfocusedUrl("http://[::1]:5173/test")).toEqual({
+      origin: "[::1]:5173",
+      rest: "/test",
+      secure: false,
+      insecure: false,
+      loopback: true,
+      scheme: "http",
+    });
+    expect(formatUnfocusedUrl("http://insecure.example.com/login")).toEqual({
+      origin: "http://insecure.example.com",
+      rest: "/login",
+      secure: false,
+      insecure: true,
+      loopback: false,
       scheme: "http",
     });
   });
@@ -3517,6 +3650,317 @@ describe("BrowserPanel", () => {
     expect(screen.queryByText("Idle")).not.toBeInTheDocument();
     expect(screen.getByRole("tablist", { name: "Browser tabs" })).toHaveClass(
       "overflow-x-auto",
+    );
+  });
+
+  it("shows history visits and Switch to tab suggestions in Omnibox and switches without opening duplicates", async () => {
+    const user = userEvent.setup();
+    const now = Date.now();
+    const host = createHostFixture({
+      sessions: [
+        sessionFixture({
+          session_id: "session-1",
+          thread_id: "thread-1",
+          title: "Home",
+          url: "https://home.example.com",
+        }),
+        sessionFixture({
+          session_id: "session-2",
+          thread_id: "thread-1",
+          title: "API Reference",
+          url: "https://docs.example.com/api",
+        }),
+      ],
+      visits: [
+        {
+          visit_id: "visit-1",
+          space_id: "space-1",
+          url: "https://docs.example.com/guide",
+          title: "Developer Guide",
+          favicon_url: null,
+          visit_count: 3,
+          last_visited_at: now - 10_000,
+          created_at: now - 20_000,
+        },
+      ],
+    });
+    const view = renderPanel(host);
+    const address = await screen.findByRole("textbox", {
+      name: "Address bar",
+    });
+    await waitFor(() =>
+      expect(address).toHaveValue("https://home.example.com"),
+    );
+
+    await user.click(address);
+    await user.clear(address);
+    await user.type(address, "docs.example.com");
+
+    const listbox = await screen.findByRole("listbox", {
+      name: "Address suggestions",
+    });
+    expect(
+      await within(listbox).findByText("Developer Guide"),
+    ).toBeInTheDocument();
+    expect(within(listbox).getByText("API Reference")).toBeInTheDocument();
+    expect(within(listbox).getByText("Switch to tab")).toBeInTheDocument();
+
+    await user.click(
+      within(listbox).getByRole("button", { name: /Remove from history/ }),
+    );
+    await waitFor(() =>
+      expect(
+        view.calls.some(
+          (call) =>
+            call.method === "DELETE" &&
+            call.path === "/api/browser/spaces/space-1/visits/visit-1",
+        ),
+      ).toBe(true),
+    );
+    await waitFor(() =>
+      expect(
+        within(listbox).queryByText("Developer Guide"),
+      ).not.toBeInTheDocument(),
+    );
+
+    const openCallsBefore = view.calls.filter(
+      (call) => call.method === "POST" && call.path === "/api/browser/sessions",
+    ).length;
+    await user.click(within(listbox).getByText("API Reference"));
+    await waitFor(() =>
+      expect(
+        view.container.querySelector("[data-browser-panel]"),
+      ).toHaveAttribute("data-browser-session-id", "session-2"),
+    );
+    expect(
+      view.calls.filter(
+        (call) =>
+          call.method === "POST" && call.path === "/api/browser/sessions",
+      ),
+    ).toHaveLength(openCallsBefore);
+  });
+
+  it("opens the history dialog via Cmd+Y, clears by range and restores via Undo", async () => {
+    const user = userEvent.setup();
+    const now = Date.now();
+    const host = createHostFixture({
+      visits: [
+        {
+          visit_id: "visit-recent",
+          space_id: "space-1",
+          url: "https://recent.example.com/page",
+          title: "Recent Page",
+          favicon_url: null,
+          visit_count: 1,
+          last_visited_at: now - 5 * 60 * 1000,
+          created_at: now - 5 * 60 * 1000,
+        },
+        {
+          visit_id: "visit-old",
+          space_id: "space-1",
+          url: "https://archive.example.com/old",
+          title: "Older Archive",
+          favicon_url: null,
+          visit_count: 2,
+          last_visited_at: now - 48 * 60 * 60 * 1000,
+          created_at: now - 48 * 60 * 60 * 1000,
+        },
+      ],
+    });
+    const view = renderPanel(host);
+    await waitFor(() =>
+      expect(screen.getByRole("textbox", { name: "Address bar" })).toHaveValue(
+        "https://example.com",
+      ),
+    );
+
+    const panel = view.container.querySelector(
+      "[data-browser-panel]",
+    ) as HTMLElement;
+    fireEvent.keyDown(panel, { key: "y", metaKey: true });
+
+    const dialog = await screen.findByTestId("browser-history-dialog");
+    expect(await within(dialog).findByText("Recent Page")).toBeInTheDocument();
+    expect(within(dialog).getByText("Older Archive")).toBeInTheDocument();
+
+    await user.click(within(dialog).getByRole("button", { name: "Last hour" }));
+    await waitFor(() =>
+      expect(
+        view.calls.some(
+          (call) =>
+            call.method === "POST" &&
+            call.path === "/api/browser/spaces/space-1/visits/clear" &&
+            typeof (call.body as { since_ms?: unknown } | undefined)
+              ?.since_ms === "number",
+        ),
+      ).toBe(true),
+    );
+    await waitFor(() =>
+      expect(within(dialog).queryByText("Recent Page")).not.toBeInTheDocument(),
+    );
+    expect(within(dialog).getByText("Older Archive")).toBeInTheDocument();
+
+    const undoBar = await within(dialog).findByTestId("browser-history-undo");
+    expect(undoBar).toHaveTextContent("Cleared 1 history items");
+    await user.click(within(undoBar).getByRole("button", { name: "Undo" }));
+
+    await waitFor(() =>
+      expect(
+        view.calls.some(
+          (call) =>
+            call.method === "POST" &&
+            call.path === "/api/browser/spaces/space-1/visits/restore",
+        ),
+      ).toBe(true),
+    );
+    expect(await within(dialog).findByText("Recent Page")).toBeInTheDocument();
+
+    fireEvent.keyDown(document, { key: "Escape" });
+    await waitFor(() =>
+      expect(
+        screen.queryByTestId("browser-history-dialog"),
+      ).not.toBeInTheDocument(),
+    );
+  });
+
+  it("renders tab favicons, toggles mute via /mute, closes on middle click and reopens via Cmd+Shift+T", async () => {
+    const user = userEvent.setup();
+    const host = createHostFixture({
+      sessions: [
+        sessionFixture({
+          session_id: "session-1",
+          thread_id: "thread-1",
+          title: "Primary Tab",
+          url: "https://primary.example.com",
+          favicon_url: "https://primary.example.com/favicon.ico",
+          muted: false,
+        }),
+        sessionFixture({
+          session_id: "session-2",
+          thread_id: "thread-1",
+          title: "Docs Tab",
+          url: "https://docs.example.com/start",
+          favicon_url: "https://docs.example.com/favicon.ico",
+          muted: false,
+        }),
+      ],
+    });
+    const view = renderPanel(host);
+    const primaryTab = await screen.findByRole("tab", { name: "Primary Tab" });
+    const favicon = within(primaryTab).getByTestId("browser-tab-favicon");
+    expect(favicon).toHaveAttribute(
+      "src",
+      "https://primary.example.com/favicon.ico",
+    );
+
+    const muteBtn = screen.getByRole("button", {
+      name: "Mute tab Primary Tab",
+    });
+    await user.click(muteBtn);
+    await waitFor(() =>
+      expect(
+        view.calls.some(
+          (call) =>
+            call.method === "POST" &&
+            call.path === "/api/browser/sessions/session-1/mute" &&
+            JSON.stringify(call.body) === JSON.stringify({ muted: true }),
+        ),
+      ).toBe(true),
+    );
+    expect(
+      await screen.findByRole("button", { name: "Unmute tab Primary Tab" }),
+    ).toHaveAttribute("aria-pressed", "true");
+
+    // Middle-click closes non-sole tab ("Docs Tab")
+    const docsTab = screen.getByRole("tab", { name: "Docs Tab" });
+    fireEvent.mouseDown(docsTab, { button: 1 });
+    await waitFor(() =>
+      expect(
+        view.calls.some(
+          (call) =>
+            call.method === "DELETE" &&
+            call.path === "/api/browser/sessions/session-2",
+        ),
+      ).toBe(true),
+    );
+    await waitFor(() =>
+      expect(
+        screen.queryByRole("tab", { name: "Docs Tab" }),
+      ).not.toBeInTheDocument(),
+    );
+
+    // Middle-click on sole remaining tab must NOT close it
+    fireEvent.mouseDown(primaryTab, { button: 1 });
+    expect(
+      view.calls.some(
+        (call) =>
+          call.method === "DELETE" &&
+          call.path === "/api/browser/sessions/session-1",
+      ),
+    ).toBe(false);
+
+    // Cmd+Shift+T reopens the closed tab and navigates to its original URL
+    const panel = view.container.querySelector(
+      "[data-browser-panel]",
+    ) as HTMLElement;
+    fireEvent.keyDown(panel, { key: "t", metaKey: true, shiftKey: true });
+    await waitFor(() =>
+      expect(
+        view.calls.some(
+          (call) =>
+            call.method === "POST" &&
+            /^\/api\/browser\/sessions\/[^/]+\/navigate$/.test(call.path) &&
+            JSON.stringify(call.body) ===
+              JSON.stringify({ url: "https://docs.example.com/start" }),
+        ),
+      ).toBe(true),
+    );
+  });
+
+  it("triggers Hard Reload with ignore_cache=true from context menu and Cmd+Shift+R", async () => {
+    const user = userEvent.setup();
+    const host = createHostFixture();
+    const view = renderPanel(host);
+    await waitFor(() =>
+      expect(screen.getByRole("textbox", { name: "Address bar" })).toHaveValue(
+        "https://example.com",
+      ),
+    );
+
+    const reloadButton = screen.getByRole("button", { name: "Reload" });
+    fireEvent.contextMenu(reloadButton);
+    const reloadMenu = await screen.findByRole("menu", {
+      name: "Reload options",
+    });
+    await user.click(
+      within(reloadMenu).getByRole("menuitem", { name: "Hard reload" }),
+    );
+    await waitFor(() =>
+      expect(
+        view.calls.filter(
+          (call) =>
+            call.method === "POST" &&
+            call.path === "/api/browser/sessions/session-1/reload" &&
+            JSON.stringify(call.body) ===
+              JSON.stringify({ ignore_cache: true }),
+        ),
+      ).toHaveLength(1),
+    );
+
+    const panel = view.container.querySelector(
+      "[data-browser-panel]",
+    ) as HTMLElement;
+    fireEvent.keyDown(panel, { key: "r", metaKey: true, shiftKey: true });
+    await waitFor(() =>
+      expect(
+        view.calls.filter(
+          (call) =>
+            call.method === "POST" &&
+            call.path === "/api/browser/sessions/session-1/reload" &&
+            JSON.stringify(call.body) ===
+              JSON.stringify({ ignore_cache: true }),
+        ),
+      ).toHaveLength(2),
     );
   });
 });

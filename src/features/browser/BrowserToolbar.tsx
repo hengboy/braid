@@ -1,39 +1,53 @@
-import type { BrowserDownload, BrowserSession } from "@braid/protocol-ts";
+import type {
+  BrowserDownload,
+  BrowserSession,
+  BrowserVisitEntry,
+} from "@braid/protocol-ts";
 import {
   ArrowLeft,
   ArrowRight,
   Bot,
   ChevronDown,
   ChevronUp,
+  Clock,
   Download,
   Ellipsis,
   ExternalLink,
-  Globe,
-  Layers,
-  Lock,
   MonitorUp,
-  Plus,
   RefreshCw,
+  RotateCcw,
   ScrollText,
   Search,
-  ShieldAlert,
-  ShieldCheck,
   Square,
   X,
 } from "lucide-react";
 import {
-  type FormEvent,
   type KeyboardEvent as ReactKeyboardEvent,
   type RefObject,
   useEffect,
   useRef,
   useState,
 } from "react";
-import { Badge } from "@/components/ui/badge";
 import { useEscapeDismiss } from "@/components/ui/escape-layer";
 import { Spinner } from "@/components/ui/spinner";
 import { useT } from "@/lib/i18n";
 import { cn } from "@/lib/utils";
+import {
+  BrowserOmnibox,
+  type FormattedUnfocusedUrl,
+  formatUnfocusedUrl,
+  isDirectUrlInput,
+  normalizeBrowserAddress,
+} from "./omnibox/BrowserOmnibox";
+import { BrowserTabStrip, browserSessionLabel } from "./tabs/BrowserTabStrip";
+
+export type { FormattedUnfocusedUrl };
+export {
+  browserSessionLabel,
+  formatUnfocusedUrl,
+  isDirectUrlInput,
+  normalizeBrowserAddress,
+};
 
 /** Who currently drives the hosted page. */
 export type BrowserControlMode = "agent" | "human" | "waiting_human" | "idle";
@@ -57,18 +71,27 @@ export type BrowserToolbarProps = {
   onBack: () => void;
   onForward: () => void;
   onReload: () => void;
+  onHardReload?: () => void;
   onStop: () => void;
   onNavigate: (url: string) => void;
   addressInputRef: RefObject<HTMLInputElement | null>;
   spaceName: string;
   sessions: BrowserSession[];
+  allSpaceSessions?: BrowserSession[];
   activeSessionId: string | null;
   onActivateSession: (sessionId: string) => void;
   onCloseSession: (sessionId: string) => void;
   onNewSession: () => void;
+  onToggleMute?: (sessionId: string, nextMuted: boolean) => void;
   tabScope: BrowserTabScope;
   onToggleTabScope: () => void;
   agentSessionIds?: ReadonlySet<string>;
+  attentionSessionIds?: ReadonlySet<string>;
+  onListVisits?: (query: string, limit: number) => Promise<BrowserVisitEntry[]>;
+  onDeleteVisit?: (visitId: string) => Promise<void>;
+  onOpenHistory?: () => void;
+  canReopenClosedTab?: boolean;
+  onReopenClosedTab?: () => void;
   nativeWindowSupported?: boolean;
   onOpenNativeWindow: () => void;
   downloads: BrowserDownload[];
@@ -133,53 +156,15 @@ export function splitBrowserUrl(url: string): {
   };
 }
 
-/** Normalizes address-bar input into a navigable http/https URL. */
-export function normalizeBrowserAddress(raw: string): string | null {
-  const trimmed = raw.trim();
-  if (!trimmed) {
-    return null;
-  }
-  if (
-    /^(https?|about|file|chrome|data|view-source):/i.test(trimmed) ||
-    /^[a-zA-Z][a-zA-Z0-9+.-]*:\/\//.test(trimmed)
-  ) {
-    return trimmed;
-  }
-  if (
-    /^(localhost|127\.0\.0\.1|\[::1\]|0\.0\.0\.0)(:\d+)?(\/.*)?$/i.test(trimmed)
-  ) {
-    return `http://${trimmed}`;
-  }
-  if (!/\s/.test(trimmed) && (trimmed.includes(".") || trimmed.includes(":"))) {
-    return `https://${trimmed}`;
-  }
-  return `https://www.google.com/search?q=${encodeURIComponent(trimmed)}`;
-}
-
-/** Human-readable tab label derived from the page title or URL host. */
-export function browserSessionLabel(session: BrowserSession): string {
-  const title = session.title?.trim();
-  if (title && title.toLowerCase() !== "about:blank") {
-    return title;
-  }
-  try {
-    const parsed = new URL(session.url);
-    return parsed.hostname || "New Tab";
-  } catch {
-    return "New Tab";
-  }
-}
-
 function isHttpUrl(url: string): boolean {
   return /^https?:\/\//i.test(url.trim());
 }
 
 /**
  * Browser chrome above the screencast canvas: single primary navigation row
- * with an origin-highlighting address bar, optional zoom chip and a `...`
- * overflow menu; a second row holds the Space chip, tab scope toggle and
- * horizontally scrollable session tabs; the find bar appears below only while
- * open.
+ * with an Orca-style omnibox, optional zoom chip and a `...` overflow menu;
+ * a second row holds the Space chip, tab scope toggle and horizontally
+ * scrollable session tabs; the find bar appears below only while open.
  */
 export function BrowserToolbar({
   sessionUrl,
@@ -189,18 +174,27 @@ export function BrowserToolbar({
   onBack,
   onForward,
   onReload,
+  onHardReload,
   onStop,
   onNavigate,
   addressInputRef,
   spaceName,
   sessions,
+  allSpaceSessions,
   activeSessionId,
   onActivateSession,
   onCloseSession,
   onNewSession,
+  onToggleMute,
   tabScope,
   onToggleTabScope,
   agentSessionIds,
+  attentionSessionIds,
+  onListVisits,
+  onDeleteVisit,
+  onOpenHistory,
+  canReopenClosedTab = false,
+  onReopenClosedTab,
   nativeWindowSupported = true,
   onOpenNativeWindow,
   downloads,
@@ -225,29 +219,12 @@ export function BrowserToolbar({
   onFindPrevious,
 }: BrowserToolbarProps) {
   const t = useT();
-  const [address, setAddress] = useState(sessionUrl ?? "");
-  const [editing, setEditing] = useState(false);
   const [overflowOpen, setOverflowOpen] = useState(false);
-  const localInputRef = useRef<HTMLInputElement | null>(null);
+  const [reloadMenuOpen, setReloadMenuOpen] = useState(false);
   const findInputRef = useRef<HTMLInputElement | null>(null);
-  const selectTimerRef = useRef<number | null>(null);
 
   useEscapeDismiss(overflowOpen, () => setOverflowOpen(false));
-
-  useEffect(() => {
-    if (!editing) {
-      setAddress(sessionUrl ?? "");
-    }
-  }, [editing, sessionUrl]);
-
-  useEffect(() => {
-    return () => {
-      if (selectTimerRef.current !== null) {
-        window.clearTimeout(selectTimerRef.current);
-        selectTimerRef.current = null;
-      }
-    };
-  }, []);
+  useEscapeDismiss(reloadMenuOpen, () => setReloadMenuOpen(false));
 
   useEffect(() => {
     if (!findOpen) {
@@ -260,22 +237,6 @@ export function BrowserToolbar({
     }
   }, [findOpen, findFocusSignal]);
 
-  const setInputRef = (node: HTMLInputElement | null) => {
-    localInputRef.current = node;
-    addressInputRef.current = node;
-  };
-
-  const submitAddress = (event: FormEvent<HTMLFormElement>) => {
-    event.preventDefault();
-    const target = normalizeBrowserAddress(address);
-    if (!target) {
-      return;
-    }
-    onNavigate(target);
-    setEditing(false);
-    localInputRef.current?.blur();
-  };
-
   const handleFindKeyDown = (event: ReactKeyboardEvent<HTMLInputElement>) => {
     if (event.key === "Enter") {
       event.preventDefault();
@@ -287,7 +248,6 @@ export function BrowserToolbar({
     }
   };
 
-  const parts = splitBrowserUrl(sessionUrl ?? "");
   const pendingDownloads = downloads.filter(
     (download) =>
       download.status === "downloading" ||
@@ -312,7 +272,7 @@ export function BrowserToolbar({
       data-browser-toolbar=""
       className="relative z-50 flex shrink-0 flex-col gap-1.5 border-b border-border bg-surface/90 px-2 py-1.5 backdrop-blur"
     >
-      <div className="flex min-w-0 items-center gap-1">
+      <div className="relative flex min-w-0 items-center gap-1">
         <button
           type="button"
           aria-label={t("Back")}
@@ -333,19 +293,74 @@ export function BrowserToolbar({
         >
           <ArrowRight aria-hidden="true" className="size-4" />
         </button>
-        <button
-          type="button"
-          aria-label={t("Reload")}
-          title={t("Reload")}
-          onClick={onReload}
-          className={iconButtonClass}
-        >
-          {loading ? (
-            <Spinner size="md" />
-          ) : (
-            <RefreshCw aria-hidden="true" className="size-3.5" />
-          )}
-        </button>
+
+        <div className="relative shrink-0">
+          {reloadMenuOpen ? (
+            <div
+              aria-hidden="true"
+              className="fixed inset-0 z-40"
+              onClick={() => setReloadMenuOpen(false)}
+            />
+          ) : null}
+          <button
+            type="button"
+            aria-label={t("Reload")}
+            title={t("Reload")}
+            onClick={onReload}
+            onContextMenu={(event) => {
+              if (!onHardReload) {
+                return;
+              }
+              event.preventDefault();
+              setOverflowOpen(false);
+              setReloadMenuOpen(true);
+            }}
+            className={cn(
+              iconButtonClass,
+              reloadMenuOpen &&
+                "relative z-50 bg-surface-muted text-foreground",
+            )}
+          >
+            {loading ? (
+              <Spinner size="md" />
+            ) : (
+              <RefreshCw aria-hidden="true" className="size-3.5" />
+            )}
+          </button>
+          {reloadMenuOpen && onHardReload ? (
+            <div
+              role="menu"
+              aria-label={t("Reload options")}
+              className="absolute top-full left-0 z-50 mt-1 flex w-52 flex-col gap-0.5 rounded-card border border-border-strong bg-surface-raised p-1 text-xs text-foreground shadow-2xl"
+            >
+              <button
+                type="button"
+                role="menuitem"
+                className={menuItemClass}
+                onClick={() => {
+                  setReloadMenuOpen(false);
+                  onReload();
+                }}
+              >
+                <RefreshCw aria-hidden="true" className="size-3.5 shrink-0" />
+                <span className="truncate">{t("Reload")}</span>
+              </button>
+              <button
+                type="button"
+                role="menuitem"
+                className={menuItemClass}
+                onClick={() => {
+                  setReloadMenuOpen(false);
+                  onHardReload();
+                }}
+              >
+                <RotateCcw aria-hidden="true" className="size-3.5 shrink-0" />
+                <span className="truncate">{t("Hard reload")}</span>
+              </button>
+            </div>
+          ) : null}
+        </div>
+
         <button
           type="button"
           aria-label={t("Stop loading")}
@@ -357,76 +372,17 @@ export function BrowserToolbar({
           <Square aria-hidden="true" className="size-3 fill-current" />
         </button>
 
-        <form
-          onSubmit={submitAddress}
-          className="flex min-w-0 flex-1 items-center gap-1.5 rounded-full border border-border bg-surface-raised/80 py-1 pr-2 pl-2 shadow-xs transition-colors focus-within:border-accent/70 focus-within:ring-2 focus-within:ring-accent/15"
-        >
-          {parts.scheme === "https" ? (
-            <Lock
-              aria-label="Secure connection"
-              className="size-3.5 shrink-0 text-success"
-            />
-          ) : parts.scheme === "http" ? (
-            <ShieldAlert
-              aria-label="Not secure"
-              className="size-3.5 shrink-0 text-warning"
-            />
-          ) : (
-            <Globe
-              aria-hidden="true"
-              className="size-3.5 shrink-0 text-muted-foreground"
-            />
-          )}
-          <div className="relative min-w-0 flex-1">
-            {!editing ? (
-              <div
-                aria-hidden="true"
-                className="pointer-events-none absolute inset-0 flex items-center truncate text-xs"
-              >
-                <span className="shrink-0 font-medium text-foreground">
-                  {parts.origin}
-                </span>
-                <span className="truncate text-muted-foreground">
-                  {parts.rest}
-                </span>
-              </div>
-            ) : null}
-            <input
-              ref={setInputRef}
-              aria-label="Address bar"
-              placeholder={t("Search or enter URL")}
-              value={address}
-              spellCheck={false}
-              autoComplete="off"
-              className={cn(
-                "h-5 w-full min-w-0 bg-transparent font-mono text-xs text-foreground outline-none placeholder:text-muted-foreground",
-                !editing && "text-transparent caret-transparent",
-              )}
-              onChange={(event) => setAddress(event.target.value)}
-              onFocus={(event) => {
-                setEditing(true);
-                const node = event.currentTarget;
-                if (selectTimerRef.current !== null) {
-                  window.clearTimeout(selectTimerRef.current);
-                }
-                selectTimerRef.current = window.setTimeout(() => {
-                  selectTimerRef.current = null;
-                  if (document.activeElement === node) {
-                    node.select();
-                  }
-                }, 0);
-              }}
-              onBlur={() => {
-                if (selectTimerRef.current !== null) {
-                  window.clearTimeout(selectTimerRef.current);
-                  selectTimerRef.current = null;
-                }
-                setEditing(false);
-                setAddress(sessionUrl ?? "");
-              }}
-            />
-          </div>
-        </form>
+        <BrowserOmnibox
+          sessionUrl={sessionUrl}
+          loading={loading}
+          addressInputRef={addressInputRef}
+          sessions={allSpaceSessions ?? sessions}
+          activeSessionId={activeSessionId}
+          onNavigate={onNavigate}
+          onActivateSession={onActivateSession}
+          onListVisits={onListVisits}
+          onDeleteVisit={onDeleteVisit}
+        />
 
         {showZoomChip ? (
           <button
@@ -455,7 +411,10 @@ export function BrowserToolbar({
             title={t("More browser actions")}
             aria-haspopup="menu"
             aria-expanded={overflowOpen}
-            onClick={() => setOverflowOpen((open) => !open)}
+            onClick={() => {
+              setReloadMenuOpen(false);
+              setOverflowOpen((open) => !open);
+            }}
             className={cn(
               iconButtonClass,
               "relative z-50",
@@ -482,6 +441,52 @@ export function BrowserToolbar({
                 <Search aria-hidden="true" className="size-3.5 shrink-0" />
                 <span className="truncate">{t("Find in page")}</span>
               </button>
+
+              {onHardReload ? (
+                <button
+                  type="button"
+                  role="menuitem"
+                  className={menuItemClass}
+                  onClick={() => {
+                    setOverflowOpen(false);
+                    onHardReload();
+                  }}
+                >
+                  <RotateCcw aria-hidden="true" className="size-3.5 shrink-0" />
+                  <span className="truncate">{t("Hard reload")}</span>
+                </button>
+              ) : null}
+
+              {onOpenHistory ? (
+                <button
+                  type="button"
+                  role="menuitem"
+                  className={menuItemClass}
+                  onClick={() => {
+                    setOverflowOpen(false);
+                    onOpenHistory();
+                  }}
+                >
+                  <Clock aria-hidden="true" className="size-3.5 shrink-0" />
+                  <span className="truncate">{t("History")}</span>
+                </button>
+              ) : null}
+
+              {onReopenClosedTab ? (
+                <button
+                  type="button"
+                  role="menuitem"
+                  disabled={!canReopenClosedTab}
+                  className={menuItemClass}
+                  onClick={() => {
+                    setOverflowOpen(false);
+                    onReopenClosedTab();
+                  }}
+                >
+                  <RotateCcw aria-hidden="true" className="size-3.5 shrink-0" />
+                  <span className="truncate">{t("Reopen closed tab")}</span>
+                </button>
+              ) : null}
 
               <fieldset
                 aria-label={t("Zoom")}
@@ -680,136 +685,20 @@ export function BrowserToolbar({
         </div>
       ) : null}
 
-      <div className="flex min-w-0 items-center gap-1.5">
-        <div
-          className="flex min-w-0 max-w-44 shrink-0 items-center gap-1 rounded-md border border-success/25 bg-success-surface/50 px-1.5 py-0.5 text-[11px]"
-          title={`项目隔离 Space：${spaceName}（独立 Profile，登录态不跨项目共享）`}
-        >
-          <ShieldCheck
-            aria-hidden="true"
-            className="size-3.5 shrink-0 text-success"
-          />
-          <span className="truncate font-medium text-foreground">
-            {spaceName}
-          </span>
-          <Badge
-            tone="success"
-            className="shrink-0 px-1.5 py-0 text-[10px] leading-4"
-          >
-            隔离
-          </Badge>
-        </div>
-
-        <button
-          type="button"
-          data-testid="browser-tab-scope"
-          aria-label={
-            tabScope === "thread"
-              ? t("Show all project tabs")
-              : t("Show current thread tabs")
-          }
-          title={
-            tabScope === "thread"
-              ? t("Show all project tabs")
-              : t("Show current thread tabs")
-          }
-          aria-pressed={tabScope === "project"}
-          onClick={onToggleTabScope}
-          className={cn(
-            iconButtonClass,
-            tabScope === "project" && "bg-surface-muted text-foreground",
-          )}
-        >
-          <Layers aria-hidden="true" className="size-4" />
-        </button>
-
-        <div
-          role="tablist"
-          aria-label="Browser tabs"
-          className="chat-code-scroll flex min-w-0 flex-1 items-center gap-1 overflow-x-auto"
-        >
-          {sessions.map((session) => {
-            const active = session.session_id === activeSessionId;
-            const label = browserSessionLabel(session);
-            const ownerIsAgent =
-              agentSessionIds?.has(session.session_id) ?? false;
-            return (
-              <div
-                key={session.session_id}
-                className={cn(
-                  "group/tab flex max-w-48 shrink-0 items-center gap-0.5 rounded-md border transition-colors",
-                  active
-                    ? "border-border-strong bg-surface-raised text-foreground shadow-xs"
-                    : "border-transparent text-muted-foreground hover:bg-surface-muted/70 hover:text-foreground",
-                )}
-              >
-                <button
-                  type="button"
-                  role="tab"
-                  aria-selected={active}
-                  title={session.url || label}
-                  className={cn(
-                    "flex min-w-0 items-center gap-1 rounded-l-md py-0.5 pr-1 pl-1.5 text-[11px]",
-                    "focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-accent",
-                    active && "font-medium",
-                  )}
-                  onClick={() => onActivateSession(session.session_id)}
-                >
-                  {active && loading ? (
-                    <Spinner size="sm" className="shrink-0" />
-                  ) : (
-                    <Globe
-                      aria-hidden="true"
-                      className="size-3 shrink-0 opacity-70"
-                    />
-                  )}
-                  <span className="max-w-28 truncate">
-                    {label === "New Tab" ? t("New Tab") : label}
-                  </span>
-                  <span
-                    aria-hidden="true"
-                    className={cn(
-                      "shrink-0 rounded-sm px-1 text-[9px] leading-4 font-medium",
-                      ownerIsAgent
-                        ? "bg-accent/15 text-accent"
-                        : "bg-surface-muted text-muted-foreground",
-                    )}
-                  >
-                    {ownerIsAgent ? t("Agent") : t("You")}
-                  </span>
-                </button>
-                <button
-                  type="button"
-                  aria-label={`Close tab ${label === "New Tab" ? t("New Tab") : label}`}
-                  title={`Close tab ${label === "New Tab" ? t("New Tab") : label}`}
-                  className={cn(
-                    "mr-0.5 flex size-4 shrink-0 items-center justify-center rounded-sm text-muted-foreground transition-colors",
-                    "hover:bg-surface-muted hover:text-foreground focus-visible:outline-2 focus-visible:outline-offset-1 focus-visible:outline-accent",
-                    active
-                      ? "opacity-80"
-                      : "opacity-55 group-hover/tab:opacity-100",
-                  )}
-                  onClick={(event) => {
-                    event.stopPropagation();
-                    onCloseSession(session.session_id);
-                  }}
-                >
-                  <X aria-hidden="true" className="size-3" />
-                </button>
-              </div>
-            );
-          })}
-          <button
-            type="button"
-            aria-label={t("New tab")}
-            title={t("New tab")}
-            onClick={onNewSession}
-            className="inline-flex size-6 shrink-0 items-center justify-center rounded-md text-muted-foreground transition-colors hover:bg-surface-muted hover:text-foreground focus-visible:outline-2 focus-visible:outline-offset-1 focus-visible:outline-focus"
-          >
-            <Plus aria-hidden="true" className="size-3.5" />
-          </button>
-        </div>
-      </div>
+      <BrowserTabStrip
+        spaceName={spaceName}
+        sessions={sessions}
+        activeSessionId={activeSessionId}
+        activeLoading={loading}
+        tabScope={tabScope}
+        onToggleTabScope={onToggleTabScope}
+        onActivateSession={onActivateSession}
+        onCloseSession={onCloseSession}
+        onNewSession={onNewSession}
+        onToggleMute={onToggleMute}
+        agentSessionIds={agentSessionIds}
+        attentionSessionIds={attentionSessionIds}
+      />
     </div>
   );
 }

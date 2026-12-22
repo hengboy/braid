@@ -25,14 +25,26 @@ export {
 } from "./BrowserSubagentStrip";
 export type {
   BrowserControlMode,
+  BrowserFindResult,
+  BrowserTabScope,
   BrowserToolbarProps,
+  FormattedUnfocusedUrl,
 } from "./BrowserToolbar";
 export {
   BrowserToolbar,
+  browserSessionLabel,
+  formatUnfocusedUrl,
+  isDirectUrlInput,
   normalizeBrowserAddress,
   splitBrowserUrl,
 } from "./BrowserToolbar";
+export type { BrowserHistoryDialogProps } from "./history/BrowserHistoryDialog";
+export { BrowserHistoryDialog } from "./history/BrowserHistoryDialog";
 export type { HumanSessionCandidate } from "./human-session";
 export { pickHumanBrowserSession } from "./human-session";
+export type { BrowserOmniboxProps } from "./omnibox/BrowserOmnibox";
+export { BrowserOmnibox } from "./omnibox/BrowserOmnibox";
+export type { BrowserTabStripProps } from "./tabs/BrowserTabStrip";
+export { BrowserTabStrip } from "./tabs/BrowserTabStrip";
 export type { BrowserActivityBannerProps } from "./viewport/BrowserActivityBanner";
 export { BrowserActivityBanner } from "./viewport/BrowserActivityBanner";
