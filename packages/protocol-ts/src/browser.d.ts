@@ -3,7 +3,7 @@
 /**
  * Request body for executing one browser action against a snapshot reference.
  */
-export type BrowserActRequest = { fencing_token: number, snapshot_id: string, ref: string, kind: BrowserActionKind, text?: string | null, url?: string | null, x?: number | null, y?: number | null, delta_x?: number | null, delta_y?: number | null, key?: string | null, select_values: Array<string>, wait_ms?: number | null, };
+export type BrowserActRequest = { fencing_token: number, snapshot_id: string, ref: string, kind: BrowserActionKind, text?: string | null, url?: string | null, x?: number | null, y?: number | null, delta_x?: number | null, delta_y?: number | null, key?: string | null, select_values: Array<string>, wait_ms?: number | null, button?: string | null, modifiers?: Array<string>, };
 
 /**
  * Browser action result carrying the audited action and optional follow-up snapshot.

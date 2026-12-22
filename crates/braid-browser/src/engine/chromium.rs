@@ -150,22 +150,32 @@ fn push_png_chunk(out: &mut Vec<u8>, kind: &[u8; 4], data: &[u8]) {
     out.extend_from_slice(&(!crc).to_be_bytes());
 }
 
-/// Build a solid-color masked screenshot response for a sensitive identity or payment page.
-pub fn masked_screenshot_response(
+/// Build a solid-color masked screenshot response together with its PNG bytes.
+pub fn masked_screenshot_capture(
     width: u32,
     height: u32,
     _full_page: bool,
-) -> BrowserScreenshotResponse {
+) -> (BrowserScreenshotResponse, Vec<u8>) {
     let width = width.max(1);
     let height = height.max(1);
     let bytes = solid_color_png(width, height, MASKED_SCREENSHOT_COLOR);
-    BrowserScreenshotResponse {
+    let response = BrowserScreenshotResponse {
         blob_sha256: hex::encode(Sha256::digest(&bytes)),
         mime: "image/png".to_owned(),
         width,
         height,
         action: None,
-    }
+    };
+    (response, bytes)
+}
+
+/// Build a solid-color masked screenshot response for a sensitive identity or payment page.
+pub fn masked_screenshot_response(
+    width: u32,
+    height: u32,
+    full_page: bool,
+) -> BrowserScreenshotResponse {
+    masked_screenshot_capture(width, height, full_page).0
 }
 
 /// Build the wire-aligned header for one screencast frame.
@@ -259,10 +269,26 @@ impl CdpTransport for EngineTransport {
 
 type EngineClient = CdpClient<EngineTransport>;
 
+#[derive(Debug, Clone, Copy)]
+struct StoredRef {
+    /// Center X coordinate in viewport CSS pixels, used for pointer actions.
+    x: f64,
+    /// Center Y coordinate in viewport CSS pixels, used for pointer actions.
+    y: f64,
+    /// Left edge X coordinate in page CSS pixels, used for `Page.captureScreenshot` clips.
+    clip_x: f64,
+    /// Top edge Y coordinate in page CSS pixels, used for `Page.captureScreenshot` clips.
+    clip_y: f64,
+    /// Bounding box width in CSS pixels.
+    width: f64,
+    /// Bounding box height in CSS pixels.
+    height: f64,
+}
+
 #[derive(Debug, Clone)]
 struct StoredSnapshot {
     snapshot_id: String,
-    refs: HashMap<String, (f64, f64)>,
+    refs: HashMap<String, StoredRef>,
 }
 
 #[derive(Debug, Clone)]
@@ -1659,6 +1685,8 @@ impl BrowserEngine for ChromiumEngine {
                         url: typeof element.href === 'string' ? element.href : null,
                         x: rect.left + rect.width / 2,
                         y: rect.top + rect.height / 2,
+                        clip_x: Math.max(0, rect.left + (window.scrollX || 0)),
+                        clip_y: Math.max(0, rect.top + (window.scrollY || 0)),
                         width: rect.width,
                         height: rect.height,
                         disabled: !!element.disabled,
@@ -1709,7 +1737,27 @@ impl BrowserEngine for ChromiumEngine {
                 .to_owned();
             let x = item.get("x").and_then(Value::as_f64).unwrap_or(0.0);
             let y = item.get("y").and_then(Value::as_f64).unwrap_or(0.0);
-            refs.insert(node_ref.clone(), (x, y));
+            let width = item.get("width").and_then(Value::as_f64).unwrap_or(0.0);
+            let height = item.get("height").and_then(Value::as_f64).unwrap_or(0.0);
+            let clip_x = item
+                .get("clip_x")
+                .and_then(Value::as_f64)
+                .unwrap_or_else(|| (x - width / 2.0).max(0.0));
+            let clip_y = item
+                .get("clip_y")
+                .and_then(Value::as_f64)
+                .unwrap_or_else(|| (y - height / 2.0).max(0.0));
+            refs.insert(
+                node_ref.clone(),
+                StoredRef {
+                    x,
+                    y,
+                    clip_x,
+                    clip_y,
+                    width,
+                    height,
+                },
+            );
             nodes.push(BrowserSnapshotNode {
                 node_ref,
                 frame_id: session.cdp_session_id.clone(),
@@ -1728,8 +1776,8 @@ impl BrowserEngine for ChromiumEngine {
                 url: item.get("url").and_then(Value::as_str).map(str::to_owned),
                 x,
                 y,
-                width: item.get("width").and_then(Value::as_f64).unwrap_or(0.0),
-                height: item.get("height").and_then(Value::as_f64).unwrap_or(0.0),
+                width,
+                height,
                 visible: true,
                 interactive: true,
                 disabled: item
@@ -1816,9 +1864,10 @@ impl BrowserEngine for ChromiumEngine {
                 .snapshot
                 .as_ref()
                 .and_then(|snapshot| snapshot.refs.get(&request.node_ref))
-                .copied()
+                .map(|stored| (stored.x, stored.y))
                 .ok_or(BrowserError::StaleSnapshot)
         };
+        let mut action_facts = vec!["executed via CDP".to_owned()];
         let cdp_session = Some(session.cdp_session_id.as_str());
         match request.kind {
             BrowserActionKind::Back => {
@@ -1928,6 +1977,7 @@ impl BrowserEngine for ChromiumEngine {
                         } else {
                             1
                         };
+                        let (button, buttons) = cdp_mouse_button(request.button.as_deref());
                         space
                             .client
                             .send_command(
@@ -1945,7 +1995,8 @@ impl BrowserEngine for ChromiumEngine {
                                         "type": "mousePressed",
                                         "x": x,
                                         "y": y,
-                                        "button": "left",
+                                        "button": button,
+                                        "buttons": buttons,
                                         "clickCount": click_count,
                                     }),
                                     cdp_session,
@@ -1959,7 +2010,8 @@ impl BrowserEngine for ChromiumEngine {
                                         "type": "mouseReleased",
                                         "x": x,
                                         "y": y,
-                                        "button": "left",
+                                        "button": button,
+                                        "buttons": 0,
                                         "clickCount": click_count,
                                     }),
                                     cdp_session,
@@ -1978,6 +2030,12 @@ impl BrowserEngine for ChromiumEngine {
                         let key = request.key.clone().ok_or_else(|| {
                             BrowserError::InvalidRequest("press action requires a key".to_owned())
                         })?;
+                        let modifiers = cdp_key_modifiers(&request.modifiers);
+                        let text = if modifiers & (1 | 2 | 4) == 0 && key.chars().count() == 1 {
+                            key.clone()
+                        } else {
+                            String::new()
+                        };
                         space
                             .client
                             .send_command(
@@ -1985,7 +2043,8 @@ impl BrowserEngine for ChromiumEngine {
                                 json!({
                                     "type": "keyDown",
                                     "key": key,
-                                    "text": if key.chars().count() == 1 { key.clone() } else { String::new() },
+                                    "modifiers": modifiers,
+                                    "text": text,
                                 }),
                                 cdp_session,
                             )
@@ -1994,7 +2053,11 @@ impl BrowserEngine for ChromiumEngine {
                             .client
                             .send_command(
                                 "Input.dispatchKeyEvent",
-                                json!({ "type": "keyUp", "key": key }),
+                                json!({
+                                    "type": "keyUp",
+                                    "key": key,
+                                    "modifiers": modifiers,
+                                }),
                                 cdp_session,
                             )
                             .await?;
@@ -2216,6 +2279,56 @@ impl BrowserEngine for ChromiumEngine {
                     .await;
                 upload_result?;
             }
+            BrowserActionKind::Select => {
+                let (x, y) = resolve_point()?;
+                let script = select_element_script(x, y, &request.select_values);
+                let eval = space
+                    .client
+                    .send_command(
+                        "Runtime.evaluate",
+                        json!({
+                            "expression": script,
+                            "returnByValue": true,
+                            "awaitPromise": false,
+                        }),
+                        cdp_session,
+                    )
+                    .await?;
+                let raw = eval
+                    .pointer("/result/value")
+                    .and_then(Value::as_str)
+                    .ok_or_else(|| {
+                        BrowserError::Cdp("select script returned no serialized result".to_owned())
+                    })?;
+                let selected = parse_select_result(raw)?;
+                action_facts.push(format!("selected: {}", selected.join(", ")));
+            }
+            BrowserActionKind::ScriptEvaluate => {
+                let expression = request
+                    .text
+                    .as_deref()
+                    .filter(|text| !text.trim().is_empty())
+                    .ok_or_else(|| {
+                        BrowserError::InvalidRequest(
+                            "script_evaluate action requires a script expression in `text`"
+                                .to_owned(),
+                        )
+                    })?;
+                let eval = space
+                    .client
+                    .send_command(
+                        "Runtime.evaluate",
+                        json!({
+                            "expression": expression,
+                            "returnByValue": true,
+                            "awaitPromise": true,
+                        }),
+                        cdp_session,
+                    )
+                    .await?;
+                let summary = format_script_evaluate_result(&eval)?;
+                action_facts.push(format!("script_result: {summary}"));
+            }
             other => {
                 return Err(BrowserError::Unsupported(format!(
                     "action kind {other:?} is not supported by the Chromium act primitive"
@@ -2242,7 +2355,7 @@ impl BrowserEngine for ChromiumEngine {
             input_digest,
             result_status: BrowserActionResult::Ok,
             host_facts: BrowserHostFacts {
-                facts: vec!["executed via CDP".to_owned()],
+                facts: action_facts,
                 final_url: Some(session.url.clone()),
                 origin: (!origin.is_empty()).then_some(origin),
                 navigation_hops: Vec::new(),
@@ -2268,24 +2381,54 @@ impl BrowserEngine for ChromiumEngine {
         session_id: &str,
         request: &BrowserScreenshotRequest,
     ) -> BrowserResult<BrowserScreenshotResponse> {
+        self.screenshot_bytes(session_id, request)
+            .await
+            .map(|(response, _)| response)
+    }
+
+    async fn screenshot_bytes(
+        &self,
+        session_id: &str,
+        request: &BrowserScreenshotRequest,
+    ) -> BrowserResult<(BrowserScreenshotResponse, Option<Vec<u8>>)> {
         let (space, session) = self.active_session(session_id).await?;
         if PolicyEngine::new().is_sensitive_host(&session.url) {
             let (width, height) = viewport_dimensions(&space.client, &session.cdp_session_id).await;
-            return Ok(masked_screenshot_response(
+            let (response, bytes) = masked_screenshot_capture(
                 width.unwrap_or(1280),
                 height.unwrap_or(800),
                 request.full_page,
-            ));
+            );
+            return Ok((response, Some(bytes)));
         }
+        let clip = match request
+            .node_ref
+            .as_deref()
+            .map(str::trim)
+            .filter(|value| !value.is_empty())
+        {
+            Some(node_ref) => {
+                let stored = session
+                    .snapshot
+                    .as_ref()
+                    .and_then(|snapshot| snapshot.refs.get(node_ref))
+                    .copied()
+                    .ok_or(BrowserError::StaleSnapshot)?;
+                Some(ScreenshotClip {
+                    x: stored.clip_x.max(0.0),
+                    y: stored.clip_y.max(0.0),
+                    width: stored.width.max(1.0),
+                    height: stored.height.max(1.0),
+                })
+            }
+            None => None,
+        };
+        let params = build_screenshot_params(request.full_page, clip);
         let result = space
             .client
             .send_command(
                 "Page.captureScreenshot",
-                json!({
-                    "format": "png",
-                    "fromSurface": true,
-                    "captureBeyondViewport": request.full_page,
-                }),
+                params,
                 Some(&session.cdp_session_id),
             )
             .await?;
@@ -2294,40 +2437,88 @@ impl BrowserEngine for ChromiumEngine {
         })?;
         let bytes = base64_decode(encoded).map_err(BrowserError::Cdp)?;
         let blob_sha256 = hex::encode(Sha256::digest(&bytes));
-        let mut width = 0u32;
-        let mut height = 0u32;
-        if let Ok(metrics) = space
+        let (width, height) = if let Some(clip) = clip {
+            (
+                clip.width.round().max(1.0) as u32,
+                clip.height.round().max(1.0) as u32,
+            )
+        } else {
+            let mut width = 0u32;
+            let mut height = 0u32;
+            if let Ok(metrics) = space
+                .client
+                .send_command(
+                    "Page.getLayoutMetrics",
+                    json!({}),
+                    Some(&session.cdp_session_id),
+                )
+                .await
+            {
+                let viewport = metrics
+                    .get("cssVisualViewport")
+                    .or_else(|| metrics.get("cssLayoutViewport"));
+                if let Some(viewport) = viewport {
+                    width = viewport
+                        .get("clientWidth")
+                        .and_then(Value::as_f64)
+                        .unwrap_or(0.0)
+                        .round() as u32;
+                    height = viewport
+                        .get("clientHeight")
+                        .and_then(Value::as_f64)
+                        .unwrap_or(0.0)
+                        .round() as u32;
+                }
+            }
+            (width, height)
+        };
+        Ok((
+            BrowserScreenshotResponse {
+                blob_sha256,
+                mime: "image/png".to_owned(),
+                width,
+                height,
+                action: None,
+            },
+            Some(bytes),
+        ))
+    }
+
+    async fn set_viewport(
+        &self,
+        session_id: &str,
+        width: u32,
+        height: u32,
+        dpr_x100: Option<u32>,
+        mobile: bool,
+    ) -> BrowserResult<()> {
+        let (space, session) = self.active_session(session_id).await?;
+        let width = width.clamp(160, 4096);
+        let height = height.clamp(160, 4096);
+        let device_scale_factor = f64::from(dpr_x100.unwrap_or(100).max(1)) / 100.0;
+        space
             .client
             .send_command(
-                "Page.getLayoutMetrics",
-                json!({}),
+                "Emulation.setDeviceMetricsOverride",
+                json!({
+                    "width": width,
+                    "height": height,
+                    "deviceScaleFactor": device_scale_factor,
+                    "mobile": mobile,
+                }),
                 Some(&session.cdp_session_id),
             )
-            .await
-        {
-            let viewport = metrics
-                .get("cssVisualViewport")
-                .or_else(|| metrics.get("cssLayoutViewport"));
-            if let Some(viewport) = viewport {
-                width = viewport
-                    .get("clientWidth")
-                    .and_then(Value::as_f64)
-                    .unwrap_or(0.0)
-                    .round() as u32;
-                height = viewport
-                    .get("clientHeight")
-                    .and_then(Value::as_f64)
-                    .unwrap_or(0.0)
-                    .round() as u32;
-            }
-        }
-        Ok(BrowserScreenshotResponse {
-            blob_sha256,
-            mime: "image/png".to_owned(),
-            width,
-            height,
-            action: None,
-        })
+            .await?;
+        Ok(())
+    }
+
+    async fn stop_loading(&self, session_id: &str) -> BrowserResult<()> {
+        let (space, session) = self.active_session(session_id).await?;
+        space
+            .client
+            .send_command("Page.stopLoading", json!({}), Some(&session.cdp_session_id))
+            .await?;
+        Ok(())
     }
 
     async fn set_download_behavior(&self, space_id: &str, directory: &Path) -> BrowserResult<()> {
@@ -2373,35 +2564,30 @@ impl BrowserEngine for ChromiumEngine {
                 )
                 .await;
         }
-        // An explicit Retina DPR treats max_width/max_height as CSS viewport dimensions: scale
-        // the emulated device metrics and the capture cap so header and JPEG match physical
-        // pixels. The default dpr_x100=100 keeps the existing UI streaming path unchanged.
+        // Always apply device metrics override so the emulated viewport matches the client
+        // panel dimensions regardless of whether DPR is 1x or Retina.
         let dpr_scale = f64::from(config.dpr_x100) / 100.0;
-        let (capture_width, capture_height) = if config.dpr_x100 > 100 {
-            let _ = space
-                .client
-                .send_command(
-                    "Emulation.setDeviceMetricsOverride",
-                    json!({
-                        "width": config.max_width,
-                        "height": config.max_height,
-                        "deviceScaleFactor": dpr_scale,
-                        "mobile": false,
-                    }),
-                    Some(&session.cdp_session_id),
-                )
-                .await;
-            (
-                (f64::from(config.max_width) * dpr_scale)
-                    .round()
-                    .clamp(1.0, f64::from(u32::MAX)) as u32,
-                (f64::from(config.max_height) * dpr_scale)
-                    .round()
-                    .clamp(1.0, f64::from(u32::MAX)) as u32,
+        let _ = space
+            .client
+            .send_command(
+                "Emulation.setDeviceMetricsOverride",
+                json!({
+                    "width": config.max_width,
+                    "height": config.max_height,
+                    "deviceScaleFactor": dpr_scale,
+                    "mobile": false,
+                }),
+                Some(&session.cdp_session_id),
             )
-        } else {
-            (config.max_width, config.max_height)
-        };
+            .await;
+        let (capture_width, capture_height) = (
+            (f64::from(config.max_width) * dpr_scale)
+                .round()
+                .clamp(1.0, f64::from(u32::MAX)) as u32,
+            (f64::from(config.max_height) * dpr_scale)
+                .round()
+                .clamp(1.0, f64::from(u32::MAX)) as u32,
+        );
         let every_nth_frame = (60 / config.max_fps).max(1);
         let result = space
             .client
@@ -3383,5 +3569,296 @@ mod find_and_zoom_script_tests {
         assert!(persist.contains("setProperty('zoom', '1.25')"));
         assert!(persist.contains("DOMContentLoaded"));
         assert!(persist.contains("apply();"));
+    }
+}
+
+/// Maximum serialized byte length retained for one `ScriptEvaluate` result.
+const MAX_SCRIPT_RESULT_BYTES: usize = 8192;
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+struct ScreenshotClip {
+    x: f64,
+    y: f64,
+    width: f64,
+    height: f64,
+}
+
+/// Map a wire mouse button name to CDP `(button, buttons)` values.
+pub(crate) fn cdp_mouse_button(button: Option<&str>) -> (&'static str, u32) {
+    match button
+        .map(|value| value.trim().to_ascii_lowercase())
+        .as_deref()
+    {
+        Some("right") => ("right", 2),
+        Some("middle") => ("middle", 4),
+        _ => ("left", 1),
+    }
+}
+
+/// Map wire keyboard modifier names into the CDP `Input.dispatchKeyEvent.modifiers` bitmask.
+pub(crate) fn cdp_key_modifiers(modifiers: &[String]) -> u32 {
+    let mut mask = 0u32;
+    for modifier in modifiers {
+        match modifier.trim().to_ascii_lowercase().as_str() {
+            "alt" | "option" => mask |= 1,
+            "ctrl" | "control" => mask |= 2,
+            "meta" | "cmd" | "command" => mask |= 4,
+            "shift" => mask |= 8,
+            _ => {}
+        }
+    }
+    mask
+}
+
+/// Build the parameter object for `Page.captureScreenshot`.
+fn build_screenshot_params(full_page: bool, clip: Option<ScreenshotClip>) -> Value {
+    let mut params = json!({
+        "format": "png",
+        "fromSurface": true,
+        "captureBeyondViewport": full_page,
+    });
+    if let Some(clip) = clip
+        && let Some(object) = params.as_object_mut()
+    {
+        object.insert(
+            "clip".to_owned(),
+            json!({
+                "x": clip.x,
+                "y": clip.y,
+                "width": clip.width,
+                "height": clip.height,
+                "scale": 1,
+            }),
+        );
+    }
+    params
+}
+
+/// Build the JS evaluated to select matching options on a `<select>` element at `(x, y)`.
+fn select_element_script(x: f64, y: f64, values: &[String]) -> String {
+    let values_json = serde_json::to_string(values).unwrap_or_else(|_| "[]".to_owned());
+    format!(
+        r#"(() => {{
+            const x = {x};
+            const y = {y};
+            const values = {values_json};
+            const target = document.elementFromPoint(x, y);
+            const select = target && (target.tagName === 'SELECT' ? target : target.closest('select'));
+            if (!select) {{
+                return JSON.stringify({{ ok: false, error: 'no <select> element at target point' }});
+            }}
+            const wanted = new Set(values);
+            let matched = 0;
+            for (const option of Array.from(select.options)) {{
+                const hit = wanted.has(option.value) || wanted.has(option.text);
+                if (select.multiple) {{
+                    option.selected = hit;
+                    if (hit) matched += 1;
+                }} else if (hit && matched === 0) {{
+                    option.selected = true;
+                    matched += 1;
+                }} else {{
+                    option.selected = false;
+                }}
+            }}
+            if (matched === 0 && values.length > 0) {{
+                return JSON.stringify({{ ok: false, error: 'no matching <option> found' }});
+            }}
+            select.dispatchEvent(new Event('input', {{ bubbles: true }}));
+            select.dispatchEvent(new Event('change', {{ bubbles: true }}));
+            const selected = Array.from(select.selectedOptions).map(o => o.value);
+            return JSON.stringify({{ ok: true, selected }});
+        }})()"#
+    )
+}
+
+fn parse_select_result(raw: &str) -> BrowserResult<Vec<String>> {
+    let parsed: Value = serde_json::from_str(raw).map_err(|error| {
+        BrowserError::Cdp(format!("select script returned invalid JSON: {error}"))
+    })?;
+    if !parsed.get("ok").and_then(Value::as_bool).unwrap_or(false) {
+        let message = parsed
+            .get("error")
+            .and_then(Value::as_str)
+            .unwrap_or("select action failed");
+        return Err(BrowserError::InvalidRequest(message.to_owned()));
+    }
+    let selected = parsed
+        .get("selected")
+        .and_then(Value::as_array)
+        .map(|items| {
+            items
+                .iter()
+                .filter_map(Value::as_str)
+                .map(str::to_owned)
+                .collect()
+        })
+        .unwrap_or_default();
+    Ok(selected)
+}
+
+fn truncate_utf8_bytes(text: &str, max_bytes: usize) -> String {
+    if text.len() <= max_bytes {
+        return text.to_owned();
+    }
+    let mut end = max_bytes;
+    while end > 0 && !text.is_char_boundary(end) {
+        end -= 1;
+    }
+    text[..end].to_owned()
+}
+
+/// Format a CDP `Runtime.evaluate` payload into a bounded string, surfacing JS exceptions as errors.
+fn format_script_evaluate_result(eval: &Value) -> BrowserResult<String> {
+    if let Some(exception) = eval.get("exceptionDetails") {
+        let detail = exception
+            .pointer("/exception/description")
+            .and_then(Value::as_str)
+            .or_else(|| exception.get("text").and_then(Value::as_str))
+            .unwrap_or("uncaught script exception");
+        return Err(BrowserError::Cdp(format!(
+            "script evaluation failed: {}",
+            truncate_utf8_bytes(detail, 1024)
+        )));
+    }
+    let serialized = if let Some(value) = eval.pointer("/result/value") {
+        serde_json::to_string(value).unwrap_or_else(|_| "null".to_owned())
+    } else if let Some(description) = eval.pointer("/result/description").and_then(Value::as_str) {
+        description.to_owned()
+    } else if let Some(kind) = eval.pointer("/result/type").and_then(Value::as_str) {
+        kind.to_owned()
+    } else {
+        "undefined".to_owned()
+    };
+    Ok(truncate_utf8_bytes(&serialized, MAX_SCRIPT_RESULT_BYTES))
+}
+
+#[cfg(test)]
+mod input_and_action_helper_tests {
+    use super::*;
+
+    #[test]
+    fn mouse_button_mapping_covers_left_right_middle_and_defaults() {
+        let cases = [
+            (None, ("left", 1)),
+            (Some(""), ("left", 1)),
+            (Some("left"), ("left", 1)),
+            (Some("LEFT"), ("left", 1)),
+            (Some("right"), ("right", 2)),
+            (Some(" Right "), ("right", 2)),
+            (Some("middle"), ("middle", 4)),
+            (Some("MIDDLE"), ("middle", 4)),
+            (Some("unknown"), ("left", 1)),
+        ];
+        for (input, expected) in cases {
+            assert_eq!(cdp_mouse_button(input), expected, "input={input:?}");
+        }
+    }
+
+    #[test]
+    fn key_modifiers_bitmask_covers_single_combined_and_aliases() {
+        let cases: &[(&[&str], u32)] = &[
+            (&[], 0),
+            (&["alt"], 1),
+            (&["Option"], 1),
+            (&["ctrl"], 2),
+            (&["Control"], 2),
+            (&["meta"], 4),
+            (&["cmd"], 4),
+            (&["Command"], 4),
+            (&["shift"], 8),
+            (&["ctrl", "shift"], 2 | 8),
+            (&["Meta", "Alt", "Shift", "Control"], 1 | 2 | 4 | 8),
+            (&["CMD", "cmd", "unknown", " Shift "], 4 | 8),
+        ];
+        for (input, expected) in cases {
+            let owned: Vec<String> = input.iter().map(|s| (*s).to_owned()).collect();
+            assert_eq!(cdp_key_modifiers(&owned), *expected, "input={input:?}");
+        }
+    }
+
+    #[test]
+    fn screenshot_params_include_clip_when_element_bounds_supplied() {
+        let viewport = build_screenshot_params(false, None);
+        assert_eq!(viewport["format"], json!("png"));
+        assert_eq!(viewport["captureBeyondViewport"], json!(false));
+        assert!(viewport.get("clip").is_none());
+
+        let clipped = build_screenshot_params(
+            true,
+            Some(ScreenshotClip {
+                x: 12.0,
+                y: 24.0,
+                width: 120.0,
+                height: 40.0,
+            }),
+        );
+        assert_eq!(clipped["captureBeyondViewport"], json!(true));
+        assert_eq!(
+            clipped["clip"],
+            json!({
+                "x": 12.0,
+                "y": 24.0,
+                "width": 120.0,
+                "height": 40.0,
+                "scale": 1,
+            })
+        );
+    }
+
+    #[test]
+    fn select_script_and_result_parser_handle_success_and_errors() {
+        let script = select_element_script(50.0, 80.0, &["us".to_owned(), "cn".to_owned()]);
+        assert!(script.contains(r#"const values = ["us","cn"];"#));
+        assert!(script.contains("new Event('input'"));
+        assert!(script.contains("new Event('change'"));
+
+        assert_eq!(
+            parse_select_result(r#"{"ok":true,"selected":["us"]}"#).unwrap(),
+            vec!["us".to_owned()]
+        );
+        assert!(matches!(
+            parse_select_result(r#"{"ok":false,"error":"no <select> element at target point"}"#),
+            Err(BrowserError::InvalidRequest(_))
+        ));
+        assert!(matches!(
+            parse_select_result("not-json"),
+            Err(BrowserError::Cdp(_))
+        ));
+    }
+
+    #[test]
+    fn script_evaluate_formatter_serializes_truncates_and_surfaces_exceptions() {
+        assert_eq!(
+            format_script_evaluate_result(&json!({
+                "result": { "type": "object", "value": { "sum": 42 } }
+            }))
+            .unwrap(),
+            r#"{"sum":42}"#
+        );
+        assert_eq!(
+            format_script_evaluate_result(&json!({ "result": { "type": "undefined" } })).unwrap(),
+            "undefined"
+        );
+        let err = format_script_evaluate_result(&json!({
+            "exceptionDetails": {
+                "text": "Uncaught",
+                "exception": { "description": "ReferenceError: boom is not defined" }
+            }
+        }))
+        .unwrap_err();
+        assert!(
+            matches!(err, BrowserError::Cdp(ref msg) if msg.contains("ReferenceError")),
+            "unexpected error: {err:?}"
+        );
+
+        // Multi-byte UTF-8 truncation must never panic or exceed 8192 bytes.
+        let huge = "你".repeat(4000);
+        let truncated = format_script_evaluate_result(&json!({
+            "result": { "type": "string", "value": huge }
+        }))
+        .unwrap();
+        assert!(truncated.len() <= MAX_SCRIPT_RESULT_BYTES);
+        assert!(truncated.is_char_boundary(truncated.len()));
     }
 }

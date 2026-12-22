@@ -902,6 +902,18 @@ async fn call_tool(
                 key: optional_string(&arguments, "key"),
                 select_values,
                 wait_ms: optional_u64(&arguments, "wait_ms"),
+                button: optional_string(&arguments, "button"),
+                modifiers: arguments
+                    .get("modifiers")
+                    .and_then(Value::as_array)
+                    .map(|values| {
+                        values
+                            .iter()
+                            .filter_map(Value::as_str)
+                            .map(str::to_owned)
+                            .collect()
+                    })
+                    .unwrap_or_default(),
             };
             let response = service
                 .act_as(session_id, &request, &token.actor, "mcp.browser_act")

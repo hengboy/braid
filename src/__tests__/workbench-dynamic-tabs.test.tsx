@@ -11,6 +11,7 @@ import userEvent from "@testing-library/user-event";
 import { useState } from "react";
 import { beforeEach, describe, expect, it, vi } from "vitest";
 import {
+  MAX_BROWSER_TAB_TITLE_LENGTH,
   MAX_WORKBENCH_TAB_SCOPES,
   MAX_WORKBENCH_TABS_PER_SCOPE,
   MAX_WORKBENCH_TABS_STORAGE_BYTES,
@@ -1427,6 +1428,222 @@ describe("dynamic multi-tab right workbench integration", () => {
           },
         ],
         activeTabId: "files:workspace:ws-1",
+      });
+    });
+  });
+
+  it("persists browser tabs in localStorage and restores their fields after reload", async () => {
+    const user = userEvent.setup();
+    const client = createFakeClient();
+    client.store.setHostDescriptor(client.hostId, hostDescriptor());
+    const proj = project();
+    const currentThread = thread({
+      thread_id: "thread-1",
+      project_id: proj.project_id,
+      title: "Auth refactor",
+    });
+    const scope = `thread:${client.hostId}:thread-1`;
+    const browserId = `browser:${scope}`;
+    client.http.listProjects.mockResolvedValue([proj]);
+    client.http.listThreads.mockResolvedValue([currentThread]);
+    setupFilesClient(client);
+    seedThread(client, currentThread, { turns: [persistedTurn()] });
+
+    const firstRender = renderApp(client);
+    await openThread("Auth refactor");
+
+    await user.click(screen.getByTestId("session-context-shortcut-browser"));
+    const panel = await screen.findByRole("region", {
+      name: "Workbench panel",
+    });
+    expect(
+      within(panel).getByRole("tab", { name: "Browser · braid" }),
+    ).toHaveAttribute("aria-selected", "true");
+
+    await waitFor(() => {
+      expect(storedScopes()[scope]).toEqual({
+        tabs: [
+          {
+            id: browserId,
+            kind: "browser",
+            title: "Browser · braid",
+            projectId: "proj-1",
+            threadId: "thread-1",
+          },
+        ],
+        activeTabId: browserId,
+      });
+    });
+
+    // Simulate reload (unmount + remount): the browser tab restores with all fields intact.
+    firstRender.unmount();
+    renderApp(client);
+    await openThread("Auth refactor");
+
+    const restoredPanel = await screen.findByRole("region", {
+      name: "Workbench panel",
+    });
+    expect(within(restoredPanel).getAllByRole("tab")).toHaveLength(1);
+    expect(
+      within(restoredPanel).getByRole("tab", { name: "Browser · braid" }),
+    ).toHaveAttribute("aria-selected", "true");
+    expect(
+      restoredPanel.querySelector(`[data-workbench-tab-id="${browserId}"]`),
+    ).toHaveAttribute("data-workbench-tab-kind", "browser");
+
+    await waitFor(() => {
+      expect(storedScopes()[scope]).toEqual({
+        tabs: [
+          {
+            id: browserId,
+            kind: "browser",
+            title: "Browser · braid",
+            projectId: "proj-1",
+            threadId: "thread-1",
+          },
+        ],
+        activeTabId: browserId,
+      });
+    });
+  });
+
+  it("sanitizes stored browser tabs by truncating long titles, stripping unknown fields, and dropping malformed entries", async () => {
+    const client = createFakeClient();
+    client.store.setHostDescriptor(client.hostId, hostDescriptor());
+    client.http.listProjects.mockResolvedValue([project()]);
+    client.http.listThreads.mockResolvedValue([thread()]);
+    setupFilesClient(client);
+    seedThread(client, {}, { turns: [persistedTurn()] });
+    const scope = `thread:${client.hostId}:thread-1`;
+    const primaryId = `browser:${scope}`;
+    const secondaryId = `browser:${scope}:null-scope`;
+    const truncatedTitle = "B".repeat(MAX_BROWSER_TAB_TITLE_LENGTH);
+
+    localStorage.setItem(
+      WORKBENCH_TABS_STORAGE_KEY,
+      JSON.stringify({
+        [scope]: {
+          tabs: [
+            {
+              id: primaryId,
+              kind: "browser",
+              title: `  ${"B".repeat(MAX_BROWSER_TAB_TITLE_LENGTH + 30)}  `,
+              projectId: "proj-1",
+              threadId: "thread-1",
+              token: "secret-browser-token",
+              cookies: [{ name: "sid", value: "leak" }],
+              payload: { raw: "should-not-persist" },
+            },
+            {
+              id: secondaryId,
+              kind: "browser",
+              title: "Docs",
+              projectId: null,
+              threadId: 12345,
+              extra: "dirty-extra",
+            },
+            {
+              kind: "browser",
+              title: "Missing id",
+              projectId: "proj-1",
+              threadId: "thread-1",
+            },
+            {
+              id: "",
+              kind: "browser",
+              title: "Empty id",
+              projectId: "proj-1",
+              threadId: "thread-1",
+            },
+            {
+              id: "browser:missing-title",
+              kind: "browser",
+              projectId: "proj-1",
+              threadId: "thread-1",
+            },
+            {
+              id: "browser:blank-title",
+              kind: "browser",
+              title: "   \t\n  ",
+              projectId: "proj-1",
+              threadId: "thread-1",
+            },
+            {
+              id: "browser:bad-title",
+              kind: "browser",
+              title: 42,
+              projectId: "proj-1",
+              threadId: "thread-1",
+            },
+            {
+              id: filesTabId("workspace", "ws-1"),
+              kind: "files",
+              scope: "workspace",
+              scopeId: "ws-1",
+              title: "Files",
+            },
+          ],
+          activeTabId: "browser:missing",
+        },
+      }),
+    );
+
+    renderApp(client);
+    await openThread("Auth refactor");
+
+    const restored = await screen.findByRole("region", {
+      name: "Workbench panel",
+    });
+    expect(within(restored).getAllByRole("tab")).toHaveLength(3);
+    expect(
+      within(restored).getByRole("tab", { name: truncatedTitle }),
+    ).toBeVisible();
+    expect(within(restored).getByRole("tab", { name: "Docs" })).toBeVisible();
+    expect(
+      within(restored).getByRole("tab", { name: "Files" }),
+    ).toHaveAttribute("aria-selected", "true");
+    expect(
+      within(restored).queryByRole("tab", { name: "Missing id" }),
+    ).toBeNull();
+    expect(
+      within(restored).queryByRole("tab", { name: "Empty id" }),
+    ).toBeNull();
+
+    await waitFor(() => {
+      const raw = localStorage.getItem(WORKBENCH_TABS_STORAGE_KEY) ?? "";
+      expect(raw).not.toContain("secret-browser-token");
+      expect(raw).not.toContain("leak");
+      expect(raw).not.toContain("should-not-persist");
+      expect(raw).not.toContain("dirty-extra");
+      expect(raw).not.toContain("Missing id");
+      expect(raw).not.toContain("Empty id");
+      expect(raw).not.toContain("browser:missing-title");
+      expect(raw).not.toContain("browser:blank-title");
+      expect(raw).not.toContain("browser:bad-title");
+      expect(storedScopes()[scope]).toEqual({
+        tabs: [
+          {
+            id: primaryId,
+            kind: "browser",
+            title: truncatedTitle,
+            projectId: "proj-1",
+            threadId: "thread-1",
+          },
+          {
+            id: secondaryId,
+            kind: "browser",
+            title: "Docs",
+            projectId: null,
+          },
+          {
+            id: filesTabId("workspace", "ws-1"),
+            kind: "files",
+            scope: "workspace",
+            scopeId: "ws-1",
+            title: "Files",
+          },
+        ],
+        activeTabId: filesTabId("workspace", "ws-1"),
       });
     });
   });

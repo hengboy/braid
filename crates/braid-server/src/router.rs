@@ -341,6 +341,10 @@ fn build_router_with_browser(state: Arc<ServerState>) -> (Router, Arc<BrowserGat
             post(api_browser::screenshot),
         )
         .route(
+            "/browser/screenshots/{sha256}",
+            get(api_browser::screenshot_blob),
+        )
+        .route(
             "/browser/sessions/{session_id}/network",
             get(api_browser::network),
         )

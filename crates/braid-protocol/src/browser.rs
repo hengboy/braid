@@ -1027,6 +1027,11 @@ pub struct BrowserActRequest {
     #[serde(default)]
     #[ts(optional = nullable)]
     pub wait_ms: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional = nullable)]
+    pub button: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub modifiers: Vec<String>,
 }
 
 /// Browser action result carrying the audited action and optional follow-up snapshot.
@@ -1687,6 +1692,25 @@ mod tests {
             serde_json::from_value(json!({ "ref": "n-1", "kind": "click" })).unwrap();
         assert_eq!(act.node_ref, "n-1");
         assert_eq!(act.kind, BrowserActionKind::Click);
+        assert_eq!(act.button, None);
+        assert!(act.modifiers.is_empty());
+
+        let act_json = serde_json::to_value(&act).unwrap();
+        assert!(act_json.get("button").is_none());
+        assert!(act_json.get("modifiers").is_none());
+
+        let act_with_inputs = BrowserActRequest {
+            kind: BrowserActionKind::Press,
+            key: Some("c".to_owned()),
+            button: Some("right".to_owned()),
+            modifiers: vec!["Meta".to_owned(), "Shift".to_owned()],
+            ..Default::default()
+        };
+        let encoded = serde_json::to_value(&act_with_inputs).unwrap();
+        assert_eq!(encoded["button"], json!("right"));
+        assert_eq!(encoded["modifiers"], json!(["Meta", "Shift"]));
+        let decoded: BrowserActRequest = serde_json::from_value(encoded).unwrap();
+        assert_eq!(decoded, act_with_inputs);
     }
 
     #[test]

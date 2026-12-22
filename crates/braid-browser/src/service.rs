@@ -1,6 +1,6 @@
 //! Unified browser service facade shared by REST, WebSocket, MCP and stdio callers.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -117,6 +117,7 @@ pub struct BrowserService {
     config: BrowserServiceConfig,
     proxy: Option<Arc<braid_core::proxy::ProxyRuntime>>,
     approvals: BrowserApprovalRouter,
+    session_allowlist: Arc<std::sync::Mutex<HashSet<(String, String, BrowserApprovalActionKind)>>>,
     last_snapshots: std::sync::Mutex<HashMap<String, BrowserSnapshot>>,
     event_bus: Option<EventBus>,
 }
@@ -136,11 +137,15 @@ impl BrowserService {
         let snapshots = Mutex::new(SnapshotEngine::new(config.snapshot));
         let sandbox = BrowserSandbox::new(config.sandbox.clone());
         let audit = Arc::new(BrowserAudit::new(storage.clone()));
+        let session_allowlist: Arc<
+            std::sync::Mutex<HashSet<(String, String, BrowserApprovalActionKind)>>,
+        > = Arc::new(std::sync::Mutex::new(HashSet::new()));
         if let Some(mut events) = engine.subscribe_events()
             && let Ok(handle) = tokio::runtime::Handle::try_current()
         {
             let audit_events = Arc::clone(&audit);
             let download_storage = storage.clone();
+            let allowlist_events = Arc::clone(&session_allowlist);
             handle.spawn(async move {
                 loop {
                     match events.recv().await {
@@ -149,6 +154,16 @@ impl BrowserService {
                         }
                         Ok(EngineEvent::DownloadDenied { download }) => {
                             let _ = download_storage.insert_browser_download(&download).await;
+                        }
+                        Ok(EngineEvent::SessionClosed { session_id, .. })
+                        | Ok(EngineEvent::TargetDestroyed {
+                            session_id: Some(session_id),
+                            ..
+                        }) => {
+                            allowlist_events
+                                .lock()
+                                .unwrap_or_else(|poison| poison.into_inner())
+                                .retain(|(sid, _, _)| sid != &session_id);
                         }
                         Ok(_) => {}
                         Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => continue,
@@ -171,6 +186,7 @@ impl BrowserService {
             config,
             proxy: None,
             approvals: BrowserApprovalRouter::default(),
+            session_allowlist,
             last_snapshots: std::sync::Mutex::new(HashMap::new()),
             event_bus: None,
         }
@@ -185,6 +201,7 @@ impl BrowserService {
     /// Attach the host event bus so browser events reach connected clients.
     pub fn with_event_bus(mut self, bus: EventBus) -> Self {
         self.event_bus = Some(bus.clone());
+        self.sessions.set_event_bus(bus.clone());
         let mut changes = self.leases.subscribe();
         tokio::spawn(async move {
             loop {
@@ -453,6 +470,7 @@ impl BrowserService {
             .lock()
             .unwrap_or_else(|poison| poison.into_inner())
             .remove(session_id);
+        self.clear_session_allowlist(session_id);
         if let Ok(Some(session)) = self.storage.get_browser_session(session_id).await {
             self.publish(ServerEvent::BrowserSessionUpdated { session });
         }
@@ -705,10 +723,10 @@ impl BrowserService {
         })
     }
 
-    /// Stop an in-flight page load; the host records the operator intent when no load is active.
+    /// Stop an in-flight page load through the active browser engine.
     pub async fn stop_loading(&self, session_id: &str) -> BrowserResult<()> {
         self.sessions.get_session(session_id).await?;
-        Ok(())
+        self.sessions.stop_loading(session_id).await
     }
 
     /// Search the current page as a human-only ephemeral UI control (no lease or audit gate).
@@ -943,7 +961,13 @@ impl BrowserService {
                 .trusted_dev_origins
                 .iter()
                 .any(|allowed| origin_matches(&origin, allowed));
-            if trusted {
+            if trusted
+                || self.is_session_allowed(
+                    &session.session_id,
+                    &origin,
+                    BrowserApprovalActionKind::ScriptEvaluation,
+                )
+            {
                 None
             } else {
                 let approval = self
@@ -1040,11 +1064,13 @@ impl BrowserService {
         ) {
             return Err(BrowserError::SessionClosed);
         }
+        let is_move = matches!(event, BrowserInputEvent::Move { .. });
         let request = match event {
-            BrowserInputEvent::Click { x, y, .. } => BrowserActRequest {
+            BrowserInputEvent::Click { x, y, button } => BrowserActRequest {
                 kind: BrowserActionKind::Click,
                 x: Some(*x),
                 y: Some(*y),
+                button: button.clone(),
                 ..BrowserActRequest::default()
             },
             BrowserInputEvent::DblClick { x, y } => BrowserActRequest {
@@ -1072,9 +1098,10 @@ impl BrowserService {
                 delta_y: Some(*delta_y),
                 ..BrowserActRequest::default()
             },
-            BrowserInputEvent::Key { key, .. } => BrowserActRequest {
+            BrowserInputEvent::Key { key, modifiers } => BrowserActRequest {
                 kind: BrowserActionKind::Press,
                 key: Some(key.clone()),
+                modifiers: modifiers.clone(),
                 ..BrowserActRequest::default()
             },
             BrowserInputEvent::Paste { text } => BrowserActRequest {
@@ -1082,7 +1109,14 @@ impl BrowserService {
                 text: Some(text.clone()),
                 ..BrowserActRequest::default()
             },
-            BrowserInputEvent::Resize { .. } => return Ok(None),
+            BrowserInputEvent::Resize { width, height } => {
+                let width = (*width).clamp(160, 4096);
+                let height = (*height).clamp(160, 4096);
+                self.sessions
+                    .set_viewport(session_id, width, height, None, false)
+                    .await?;
+                return Ok(None);
+            }
             BrowserInputEvent::Unknown => {
                 return Err(BrowserError::InvalidRequest(
                     "unknown browser input event".to_owned(),
@@ -1090,6 +1124,9 @@ impl BrowserService {
             }
         };
         let response = self.sessions.act(session_id, &request).await?;
+        if is_move {
+            return Ok(Some(response));
+        }
         let origin = origin_of(&session.url);
         let kind = request.kind;
         let _ = self
@@ -1154,11 +1191,16 @@ impl BrowserService {
             )
             .await?;
         let sensitive = self.policy.is_sensitive_host(&session.url);
-        let mut response = if sensitive && actor != "human" {
-            crate::engine::chromium::masked_screenshot_response(1280, 800, request.full_page)
+        let (mut response, png_bytes) = if sensitive && actor != "human" {
+            let (resp, bytes) =
+                crate::engine::chromium::masked_screenshot_capture(1280, 800, request.full_page);
+            (resp, Some(bytes))
         } else {
-            self.sessions.screenshot(session_id, request).await?
+            self.sessions.screenshot_bytes(session_id, request).await?
         };
+        if let Some(bytes) = png_bytes {
+            response.blob_sha256 = self.storage.blob_store().put(&bytes).await?;
+        }
         let facts = BrowserHostFacts {
             facts: if sensitive {
                 vec!["captured a solid-color masked screenshot for a sensitive page".to_owned()]
@@ -1517,6 +1559,13 @@ impl BrowserService {
                 braid_core::now_ms(),
             )
             .await?;
+        if request.approved && request.decided_by.as_deref() == Some("human:session") {
+            self.allow_for_session(
+                &approval.session_id,
+                &approval.target_origin,
+                approval.action_kind,
+            );
+        }
         self.approvals.resolve(approval_id, status);
         self.publish(ServerEvent::BrowserApprovalResolved {
             approval: approval.clone(),
@@ -1741,13 +1790,19 @@ impl BrowserService {
                 let action_kind = evaluation
                     .approval_kind
                     .unwrap_or(BrowserApprovalActionKind::RequestHuman);
+                let target_origin = origin_of(url);
+                if !self.policy.is_sensitive_host(url)
+                    && self.is_session_allowed(&session.session_id, &target_origin, action_kind)
+                {
+                    return Ok(None);
+                }
                 let approval = self
                     .await_approval(
                         session.session_id.clone(),
                         session.thread_id.clone(),
                         None,
                         action_kind,
-                        origin_of(url),
+                        target_origin,
                         json!({
                             "actor": actor,
                             "tool": tool,
@@ -1991,6 +2046,10 @@ impl BrowserService {
                 }
             }
         }
+        self.session_allowlist
+            .lock()
+            .unwrap_or_else(|poison| poison.into_inner())
+            .clear();
         if let Ok(pending) = self.storage.list_pending_browser_approvals().await {
             for approval in pending {
                 if let Ok(resolved) = self
@@ -2010,6 +2069,48 @@ impl BrowserService {
             }
         }
     }
+    fn allow_for_session(
+        &self,
+        session_id: &str,
+        target_origin: &str,
+        action_kind: BrowserApprovalActionKind,
+    ) {
+        let origin = normalize_origin(target_origin);
+        if origin.is_empty() {
+            return;
+        }
+        self.session_allowlist
+            .lock()
+            .unwrap_or_else(|poison| poison.into_inner())
+            .insert((session_id.to_owned(), origin, action_kind));
+    }
+
+    fn is_session_allowed(
+        &self,
+        session_id: &str,
+        target_origin: &str,
+        action_kind: BrowserApprovalActionKind,
+    ) -> bool {
+        let origin = normalize_origin(target_origin);
+        if origin.is_empty() {
+            return false;
+        }
+        self.session_allowlist
+            .lock()
+            .unwrap_or_else(|poison| poison.into_inner())
+            .contains(&(session_id.to_owned(), origin, action_kind))
+    }
+
+    fn clear_session_allowlist(&self, session_id: &str) {
+        self.session_allowlist
+            .lock()
+            .unwrap_or_else(|poison| poison.into_inner())
+            .retain(|(sid, _, _)| sid != session_id);
+    }
+}
+
+fn normalize_origin(origin: &str) -> String {
+    origin.trim().trim_end_matches('/').to_ascii_lowercase()
 }
 
 fn publish_envelope(bus: &EventBus, event: ServerEvent) {

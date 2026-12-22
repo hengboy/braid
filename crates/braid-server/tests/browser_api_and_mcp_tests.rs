@@ -221,13 +221,29 @@ impl BrowserEngine for FakeBrowserEngine {
         _session_id: &str,
         _request: &BrowserScreenshotRequest,
     ) -> braid_browser::BrowserResult<BrowserScreenshotResponse> {
-        Ok(BrowserScreenshotResponse {
-            blob_sha256: "fake-screenshot-sha".to_owned(),
-            mime: "image/png".to_owned(),
-            width: 10,
-            height: 10,
-            action: None,
-        })
+        let bytes = braid_browser::engine::chromium::solid_color_png(10, 10, [12, 34, 56]);
+        let (response, _) =
+            braid_browser::engine::chromium::masked_screenshot_capture(10, 10, false);
+        let _ = bytes;
+        Ok(response)
+    }
+
+    async fn screenshot_bytes(
+        &self,
+        _session_id: &str,
+        _request: &BrowserScreenshotRequest,
+    ) -> braid_browser::BrowserResult<(BrowserScreenshotResponse, Option<Vec<u8>>)> {
+        let bytes = braid_browser::engine::chromium::solid_color_png(10, 10, [12, 34, 56]);
+        Ok((
+            BrowserScreenshotResponse {
+                blob_sha256: String::new(),
+                mime: "image/png".to_owned(),
+                width: 10,
+                height: 10,
+                action: None,
+            },
+            Some(bytes),
+        ))
     }
 
     async fn set_download_behavior(
@@ -1682,4 +1698,123 @@ async fn restricted_token_is_fenced_by_human_takeover_and_space_scope_is_enforce
         json!(space_b),
         "a space-scoped token must not fall back to the project's default space"
     );
+}
+
+#[tokio::test]
+async fn browser_screenshot_blob_route_requires_auth_and_serves_png_with_headers() {
+    let rig = rig().await;
+    let space_id = create_browser_subagent_space(&rig).await;
+    let (status, opened) = send(
+        &rig,
+        RequestSpec::post(
+            "/api/browser/sessions",
+            json!({
+                "space_id": space_id,
+                "url": format!("{BROWSER_ORIGIN}/shot")
+            }),
+        )
+        .bearer(DEVICE_TOKEN),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "open session: {opened}");
+    let session_id = opened["session"]["session_id"]
+        .as_str()
+        .expect("session_id")
+        .to_owned();
+
+    let (status, shot) = send(
+        &rig,
+        RequestSpec::post(
+            &format!("/api/browser/sessions/{session_id}/screenshot"),
+            json!({ "full_page": false }),
+        )
+        .bearer(DEVICE_TOKEN),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "capture screenshot: {shot}");
+    let sha256 = shot["blob_sha256"].as_str().expect("blob_sha256");
+    assert_eq!(sha256.len(), 64);
+
+    // Unauthenticated request must be rejected.
+    let unauth_req = Request::builder()
+        .method("GET")
+        .uri(format!("/api/browser/screenshots/{sha256}"))
+        .header(header::HOST, "127.0.0.1:7420")
+        .extension(ConnectInfo(SocketAddr::from(([127, 0, 0, 1], 40000))))
+        .body(Body::empty())
+        .expect("unauth request");
+    let unauth_resp = rig
+        .router
+        .clone()
+        .oneshot(unauth_req)
+        .await
+        .expect("oneshot");
+    assert_eq!(unauth_resp.status(), StatusCode::UNAUTHORIZED);
+
+    // Invalid hash returns 400.
+    let bad_req = Request::builder()
+        .method("GET")
+        .uri("/api/browser/screenshots/not-a-sha256")
+        .header(header::HOST, "127.0.0.1:7420")
+        .header(header::AUTHORIZATION, format!("Bearer {DEVICE_TOKEN}"))
+        .extension(ConnectInfo(SocketAddr::from(([127, 0, 0, 1], 40000))))
+        .body(Body::empty())
+        .expect("bad hash request");
+    let bad_resp = rig.router.clone().oneshot(bad_req).await.expect("oneshot");
+    assert_eq!(bad_resp.status(), StatusCode::BAD_REQUEST);
+
+    // Missing valid sha256 returns 404.
+    let missing_req = Request::builder()
+        .method("GET")
+        .uri(format!("/api/browser/screenshots/{}", "0".repeat(64)))
+        .header(header::HOST, "127.0.0.1:7420")
+        .header(header::AUTHORIZATION, format!("Bearer {DEVICE_TOKEN}"))
+        .extension(ConnectInfo(SocketAddr::from(([127, 0, 0, 1], 40000))))
+        .body(Body::empty())
+        .expect("missing request");
+    let missing_resp = rig
+        .router
+        .clone()
+        .oneshot(missing_req)
+        .await
+        .expect("oneshot");
+    assert_eq!(missing_resp.status(), StatusCode::NOT_FOUND);
+
+    // Authenticated request for the persisted screenshot returns PNG with security & cache headers.
+    let ok_req = Request::builder()
+        .method("GET")
+        .uri(format!("/api/browser/screenshots/{sha256}"))
+        .header(header::HOST, "127.0.0.1:7420")
+        .header(header::AUTHORIZATION, format!("Bearer {DEVICE_TOKEN}"))
+        .extension(ConnectInfo(SocketAddr::from(([127, 0, 0, 1], 40000))))
+        .body(Body::empty())
+        .expect("ok request");
+    let ok_resp = rig.router.clone().oneshot(ok_req).await.expect("oneshot");
+    assert_eq!(ok_resp.status(), StatusCode::OK);
+    assert_eq!(
+        ok_resp
+            .headers()
+            .get(header::CONTENT_TYPE)
+            .and_then(|v| v.to_str().ok()),
+        Some("image/png")
+    );
+    assert_eq!(
+        ok_resp
+            .headers()
+            .get(header::CACHE_CONTROL)
+            .and_then(|v| v.to_str().ok()),
+        Some("private, max-age=3600")
+    );
+    assert_eq!(
+        ok_resp
+            .headers()
+            .get(header::X_CONTENT_TYPE_OPTIONS)
+            .and_then(|v| v.to_str().ok()),
+        Some("nosniff")
+    );
+    let body = to_bytes(ok_resp.into_body(), 1024 * 1024)
+        .await
+        .expect("read body");
+    let expected = braid_browser::engine::chromium::solid_color_png(10, 10, [12, 34, 56]);
+    assert_eq!(body.as_ref(), expected.as_slice());
 }

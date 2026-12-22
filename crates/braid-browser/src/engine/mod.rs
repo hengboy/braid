@@ -180,6 +180,32 @@ pub trait BrowserEngine: Send + Sync {
         request: &BrowserScreenshotRequest,
     ) -> BrowserResult<BrowserScreenshotResponse>;
 
+    /// Capture a screenshot artifact together with its PNG bytes when produced by the engine.
+    async fn screenshot_bytes(
+        &self,
+        session_id: &str,
+        request: &BrowserScreenshotRequest,
+    ) -> BrowserResult<(BrowserScreenshotResponse, Option<Vec<u8>>)> {
+        Ok((self.screenshot(session_id, request).await?, None))
+    }
+
+    /// Update the emulated viewport size and device metrics for one session.
+    async fn set_viewport(
+        &self,
+        _session_id: &str,
+        _width: u32,
+        _height: u32,
+        _dpr_x100: Option<u32>,
+        _mobile: bool,
+    ) -> BrowserResult<()> {
+        Ok(())
+    }
+
+    /// Stop an in-flight navigation or page load for one session.
+    async fn stop_loading(&self, _session_id: &str) -> BrowserResult<()> {
+        Ok(())
+    }
+
     /// Route Chromium downloads into a per-session sandbox directory.
     async fn set_download_behavior(&self, space_id: &str, directory: &Path) -> BrowserResult<()>;
 

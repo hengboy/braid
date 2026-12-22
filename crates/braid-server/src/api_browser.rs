@@ -12,7 +12,8 @@ use axum::Json;
 use axum::body::Bytes;
 use axum::extract::rejection::JsonRejection;
 use axum::extract::{Path, Query, State};
-use axum::http::StatusCode;
+use axum::http::{HeaderValue, StatusCode, header};
+use axum::response::{IntoResponse, Response};
 use braid_browser::{BrowserError, SnapshotRequest};
 use braid_core::error::CoreError;
 use braid_protocol::browser::{
@@ -365,6 +366,34 @@ pub(crate) async fn screenshot(
     Ok(Json(
         gateway.service().screenshot(&session_id, &request).await?,
     ))
+}
+
+pub(crate) async fn screenshot_blob(
+    State(state): State<Arc<ServerState>>,
+    Path(sha256): Path<String>,
+) -> Response {
+    match state.blobs.get(&sha256).await {
+        Ok(bytes) => {
+            let mut response = (StatusCode::OK, bytes).into_response();
+            let headers = response.headers_mut();
+            headers.insert(header::CONTENT_TYPE, HeaderValue::from_static("image/png"));
+            headers.insert(
+                header::CACHE_CONTROL,
+                HeaderValue::from_static("private, max-age=3600"),
+            );
+            headers.insert(
+                header::X_CONTENT_TYPE_OPTIONS,
+                HeaderValue::from_static("nosniff"),
+            );
+            response
+        }
+        Err(CoreError::InvalidHash) => {
+            ApiError::bad_request(ErrorCode::BlobInvalidHash, "invalid screenshot hash")
+                .into_response()
+        }
+        Err(CoreError::NotFound) => ApiError::not_found("screenshot not found").into_response(),
+        Err(error) => ApiError::from(error).into_response(),
+    }
 }
 
 pub(crate) async fn network(

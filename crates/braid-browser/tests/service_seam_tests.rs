@@ -10,7 +10,7 @@ use std::time::Duration;
 use async_trait::async_trait;
 use braid_browser::engine::{
     BrowserDiscovery, BrowserDiscoveryConfig, BrowserEngine, BrowserLaunchConfig,
-    BrowserSpaceRuntime, NavigationOutcome, ScreencastConfig,
+    BrowserSpaceRuntime, EngineEvent, NavigationOutcome, ScreencastConfig,
 };
 use braid_browser::{
     BrowserError, BrowserSandboxConfig, BrowserService, BrowserServiceConfig, BrowserSpaceConfig,
@@ -19,19 +19,21 @@ use braid_browser::{
 use braid_core::runtime::EventBus;
 use braid_core::storage::{Storage, StorageConfig};
 use braid_protocol::browser::{
-    BrowserActRequest, BrowserActResponse, BrowserAction, BrowserActionResult, BrowserCapabilities,
-    BrowserDisplayMode, BrowserFindRequest, BrowserHistoryResponse, BrowserHostFacts,
-    BrowserPolicy, BrowserScreenshotRequest, BrowserScreenshotResponse, BrowserSession,
-    BrowserSessionStatus, BrowserSnapshot, BrowserSnapshotFormat, BrowserSnapshotNode,
-    BrowserUploadStageRequest, BrowserUploadSubmitRequest, BrowserZoomRequest,
-    CreateBrowserSpaceRequest, NavigateBrowserRequest, OpenBrowserSessionRequest, PolicyDecision,
-    StartBrowserSubagentRequest,
+    BrowserActRequest, BrowserActResponse, BrowserAction, BrowserActionKind, BrowserActionResult,
+    BrowserApprovalRespondRequest, BrowserCapabilities, BrowserDisplayMode, BrowserFindRequest,
+    BrowserHistoryResponse, BrowserHostFacts, BrowserInputEvent, BrowserPolicy,
+    BrowserScreenshotRequest, BrowserScreenshotResponse, BrowserSession, BrowserSessionStatus,
+    BrowserSnapshot, BrowserSnapshotFormat, BrowserSnapshotNode, BrowserUploadStageRequest,
+    BrowserUploadSubmitRequest, BrowserZoomRequest, CreateBrowserSpaceRequest,
+    NavigateBrowserRequest, OpenBrowserSessionRequest, PolicyDecision, StartBrowserSubagentRequest,
 };
 use braid_protocol::domain::ServerEvent;
 use serde_json::json;
 use tempfile::TempDir;
+use tokio::sync::broadcast;
 
-#[derive(Default)]
+type ViewportCall = (String, u32, u32, Option<u32>, bool);
+
 struct FakeEngine {
     sessions: Mutex<HashMap<String, BrowserSession>>,
     uploads: Mutex<Vec<String>>,
@@ -41,7 +43,34 @@ struct FakeEngine {
     find_calls: Mutex<Vec<(String, bool, bool)>>,
     zoom_values: Mutex<Vec<u32>>,
     zoom_percent: AtomicUsize,
+    viewport_calls: Mutex<Vec<ViewportCall>>,
+    stop_loading_calls: Mutex<Vec<String>>,
+    act_requests: Mutex<Vec<BrowserActRequest>>,
+    screenshot_png: Mutex<Option<Vec<u8>>>,
+    events_tx: broadcast::Sender<EngineEvent>,
     counter: AtomicUsize,
+}
+
+impl Default for FakeEngine {
+    fn default() -> Self {
+        let (events_tx, _) = broadcast::channel(64);
+        Self {
+            sessions: Mutex::new(HashMap::new()),
+            uploads: Mutex::new(Vec::new()),
+            stopped_spaces: Mutex::new(Vec::new()),
+            screenshot_calls: AtomicUsize::new(0),
+            snapshot_calls: AtomicUsize::new(0),
+            find_calls: Mutex::new(Vec::new()),
+            zoom_values: Mutex::new(Vec::new()),
+            zoom_percent: AtomicUsize::new(0),
+            viewport_calls: Mutex::new(Vec::new()),
+            stop_loading_calls: Mutex::new(Vec::new()),
+            act_requests: Mutex::new(Vec::new()),
+            screenshot_png: Mutex::new(None),
+            events_tx,
+            counter: AtomicUsize::new(0),
+        }
+    }
 }
 
 #[async_trait]
@@ -187,6 +216,10 @@ impl BrowserEngine for FakeEngine {
         session_id: &str,
         request: &BrowserActRequest,
     ) -> braid_browser::BrowserResult<BrowserActResponse> {
+        self.act_requests
+            .lock()
+            .unwrap_or_else(|poison| poison.into_inner())
+            .push(request.clone());
         if let Some(text) = &request.text {
             self.uploads
                 .lock()
@@ -224,6 +257,47 @@ impl BrowserEngine for FakeEngine {
             height: 10,
             action: None,
         })
+    }
+
+    async fn screenshot_bytes(
+        &self,
+        session_id: &str,
+        request: &BrowserScreenshotRequest,
+    ) -> braid_browser::BrowserResult<(BrowserScreenshotResponse, Option<Vec<u8>>)> {
+        let png = self
+            .screenshot_png
+            .lock()
+            .unwrap_or_else(|poison| poison.into_inner())
+            .clone();
+        let response = self.screenshot(session_id, request).await?;
+        Ok((response, png))
+    }
+
+    async fn set_viewport(
+        &self,
+        session_id: &str,
+        width: u32,
+        height: u32,
+        dpr_x100: Option<u32>,
+        mobile: bool,
+    ) -> braid_browser::BrowserResult<()> {
+        self.viewport_calls
+            .lock()
+            .unwrap_or_else(|poison| poison.into_inner())
+            .push((session_id.to_owned(), width, height, dpr_x100, mobile));
+        Ok(())
+    }
+
+    async fn stop_loading(&self, session_id: &str) -> braid_browser::BrowserResult<()> {
+        self.stop_loading_calls
+            .lock()
+            .unwrap_or_else(|poison| poison.into_inner())
+            .push(session_id.to_owned());
+        Ok(())
+    }
+
+    fn subscribe_events(&self) -> Option<broadcast::Receiver<EngineEvent>> {
+        Some(self.events_tx.subscribe())
     }
 
     async fn set_download_behavior(
@@ -974,4 +1048,519 @@ async fn agent_start_subagent_emits_agent_opened_signal_with_space_project_id() 
         opened.expect("agent subagent start must publish BrowserSessionOpenedByAgent");
     assert_eq!(opened_session.session_id, run.session_id);
     assert_eq!(project_id.as_deref(), Some("project-agent-subagent"));
+}
+
+#[tokio::test]
+async fn input_resize_updates_viewport_clamped_without_audit_noise() {
+    let (_dir, service, engine, _storage) = service_rig().await;
+    let session = open_session(&service).await;
+
+    let result = service
+        .input_event(
+            &session.session_id,
+            &BrowserInputEvent::Resize {
+                width: 1440,
+                height: 900,
+            },
+            "human",
+        )
+        .await
+        .expect("resize succeeds");
+    assert!(result.is_none());
+
+    let result = service
+        .input_event(
+            &session.session_id,
+            &BrowserInputEvent::Resize {
+                width: 0,
+                height: 99999,
+            },
+            "human",
+        )
+        .await
+        .expect("clamped resize succeeds");
+    assert!(result.is_none());
+
+    let calls = engine
+        .viewport_calls
+        .lock()
+        .unwrap_or_else(|poison| poison.into_inner())
+        .clone();
+    assert_eq!(
+        calls,
+        vec![
+            (session.session_id.clone(), 1440, 900, None, false),
+            (session.session_id.clone(), 160, 4096, None, false),
+        ]
+    );
+    let actions = service
+        .audit_actions(&session.session_id, 50)
+        .await
+        .expect("audit actions")
+        .actions;
+    assert!(
+        actions.is_empty(),
+        "Resize must never write to browser_actions: {actions:?}"
+    );
+}
+
+#[tokio::test]
+async fn input_move_skips_audit_while_click_and_key_forward_button_and_modifiers() {
+    let (_dir, service, engine, _storage) = service_rig().await;
+    let session = open_session(&service).await;
+
+    for step in 0..3 {
+        service
+            .input_event(
+                &session.session_id,
+                &BrowserInputEvent::Move {
+                    x: 10.0 + step as f64,
+                    y: 20.0 + step as f64,
+                },
+                "human",
+            )
+            .await
+            .expect("move succeeds");
+    }
+    let actions_after_moves = service
+        .audit_actions(&session.session_id, 50)
+        .await
+        .expect("audit actions")
+        .actions;
+    assert!(
+        actions_after_moves.is_empty(),
+        "Move must still reach the engine without inflating browser_actions: {actions_after_moves:?}"
+    );
+
+    service
+        .input_event(
+            &session.session_id,
+            &BrowserInputEvent::Click {
+                x: 42.0,
+                y: 84.0,
+                button: Some("right".to_owned()),
+            },
+            "human",
+        )
+        .await
+        .expect("right click succeeds");
+    service
+        .input_event(
+            &session.session_id,
+            &BrowserInputEvent::Key {
+                key: "c".to_owned(),
+                modifiers: vec!["Meta".to_owned(), "Shift".to_owned()],
+            },
+            "human",
+        )
+        .await
+        .expect("modified key succeeds");
+
+    let recorded = engine
+        .act_requests
+        .lock()
+        .unwrap_or_else(|poison| poison.into_inner())
+        .clone();
+    assert_eq!(recorded.len(), 5, "3 moves + 1 click + 1 key");
+    assert!(
+        recorded[0..3]
+            .iter()
+            .all(|req| req.kind == BrowserActionKind::Hover)
+    );
+    assert_eq!(recorded[3].kind, BrowserActionKind::Click);
+    assert_eq!(recorded[3].button.as_deref(), Some("right"));
+    assert_eq!(recorded[4].kind, BrowserActionKind::Press);
+    assert_eq!(recorded[4].key.as_deref(), Some("c"));
+    assert_eq!(
+        recorded[4].modifiers,
+        vec!["Meta".to_owned(), "Shift".to_owned()]
+    );
+
+    let actions = service
+        .audit_actions(&session.session_id, 50)
+        .await
+        .expect("audit actions")
+        .actions;
+    assert_eq!(
+        actions.len(),
+        2,
+        "only Click and Key must be audited, never Move"
+    );
+}
+
+#[tokio::test]
+async fn stop_loading_forwards_to_engine_and_validates_session() {
+    let (_dir, service, engine, _storage) = service_rig().await;
+    let session = open_session(&service).await;
+
+    service
+        .stop_loading(&session.session_id)
+        .await
+        .expect("stop_loading succeeds");
+    assert_eq!(
+        engine
+            .stop_loading_calls
+            .lock()
+            .unwrap_or_else(|poison| poison.into_inner())
+            .as_slice(),
+        std::slice::from_ref(&session.session_id)
+    );
+
+    let err = service
+        .stop_loading("missing-session")
+        .await
+        .expect_err("missing session must fail");
+    assert!(matches!(err, BrowserError::NotFound(_)));
+}
+
+#[tokio::test]
+async fn screenshots_persist_real_and_masked_png_bytes_into_blob_store() {
+    let (_dir, service, engine, storage) = service_rig().await;
+    let session = open_session(&service).await;
+    let sample_png = braid_browser::engine::chromium::solid_color_png(8, 8, [12, 34, 56]);
+    *engine
+        .screenshot_png
+        .lock()
+        .unwrap_or_else(|poison| poison.into_inner()) = Some(sample_png.clone());
+
+    let shot = service
+        .screenshot(
+            &session.session_id,
+            &BrowserScreenshotRequest {
+                node_ref: None,
+                full_page: false,
+            },
+        )
+        .await
+        .expect("normal screenshot");
+    let stored = storage
+        .blob_store()
+        .get(&shot.blob_sha256)
+        .await
+        .expect("normal screenshot bytes must exist in BlobStore");
+    assert_eq!(stored, sample_png);
+
+    let mut stored_session = storage
+        .get_browser_session(&session.session_id)
+        .await
+        .expect("session read")
+        .expect("session exists");
+    stored_session.url = "https://checkout.stripe.com/pay/cs_test".to_owned();
+    storage
+        .upsert_browser_session(&stored_session)
+        .await
+        .expect("session updated");
+
+    let masked = service
+        .screenshot_as(
+            &session.session_id,
+            &BrowserScreenshotRequest {
+                node_ref: None,
+                full_page: false,
+            },
+            "agent",
+        )
+        .await
+        .expect("masked screenshot");
+    let masked_bytes = storage
+        .blob_store()
+        .get(&masked.blob_sha256)
+        .await
+        .expect("masked screenshot bytes must also exist in BlobStore");
+    assert!(masked_bytes.starts_with(b"\x89PNG\r\n\x1a\n"));
+}
+
+#[tokio::test]
+async fn engine_session_updated_persists_and_broadcasts_without_duplicates() {
+    let (_dir, service, engine, storage, bus) = service_rig_with_bus().await;
+    let session = open_session(&service).await;
+    let mut events = bus.subscribe_raw();
+
+    engine
+        .events_tx
+        .send(EngineEvent::SessionUpdated {
+            session_id: session.session_id.clone(),
+            space_id: session.space_id.clone(),
+            url: "https://app.example.com/spa-route".to_owned(),
+            title: "SPA Route Title".to_owned(),
+        })
+        .expect("send engine update");
+
+    let updated = tokio::time::timeout(Duration::from_secs(2), async {
+        loop {
+            let envelope = events.recv().await.expect("event bus open");
+            if let ServerEvent::BrowserSessionUpdated { session: updated } = envelope.event
+                && updated.session_id == session.session_id
+                && updated.url == "https://app.example.com/spa-route"
+            {
+                return updated;
+            }
+        }
+    })
+    .await
+    .expect("must receive BrowserSessionUpdated promptly");
+    assert_eq!(updated.title, "SPA Route Title");
+
+    let persisted = storage
+        .get_browser_session(&session.session_id)
+        .await
+        .expect("read persisted session")
+        .expect("session exists");
+    assert_eq!(persisted.url, "https://app.example.com/spa-route");
+    assert_eq!(persisted.title, "SPA Route Title");
+
+    // Re-emitting identical URL + title must neither re-persist nor re-broadcast.
+    engine
+        .events_tx
+        .send(EngineEvent::SessionUpdated {
+            session_id: session.session_id.clone(),
+            space_id: session.space_id.clone(),
+            url: "https://app.example.com/spa-route".to_owned(),
+            title: "SPA Route Title".to_owned(),
+        })
+        .expect("send duplicate engine update");
+    let duplicate = tokio::time::timeout(Duration::from_millis(120), async {
+        loop {
+            let envelope = events.recv().await.expect("event bus open");
+            if let ServerEvent::BrowserSessionUpdated { session: updated } = envelope.event
+                && updated.session_id == session.session_id
+            {
+                return updated;
+            }
+        }
+    })
+    .await;
+    assert!(
+        duplicate.is_err(),
+        "identical EngineEvent::SessionUpdated must not trigger a duplicate broadcast: {duplicate:?}"
+    );
+}
+
+#[tokio::test]
+async fn session_approval_allowlist_scopes_to_session_and_never_bypasses_hard_blocks() {
+    let (_dir, service, _engine, storage) = service_rig().await;
+    let policy = BrowserPolicy {
+        default_read: PolicyDecision::Allow,
+        default_execute: PolicyDecision::Ask,
+        allow_script_evaluation: true,
+        ..Default::default()
+    };
+    let space = service
+        .create_space(&CreateBrowserSpaceRequest {
+            project_id: Some("project-session-allow".to_owned()),
+            name: "Session Allowlist".to_owned(),
+            display_mode: BrowserDisplayMode::Headless,
+            policy: Some(policy),
+        })
+        .await
+        .expect("space created")
+        .space;
+
+    let s1 = service
+        .open_session(&OpenBrowserSessionRequest {
+            space_id: space.space_id.clone(),
+            thread_id: None,
+            url: Some("https://app.example.com/start".to_owned()),
+        })
+        .await
+        .expect("session 1 opened");
+    let s2 = service
+        .open_session(&OpenBrowserSessionRequest {
+            space_id: space.space_id.clone(),
+            thread_id: None,
+            url: Some("https://app.example.com/start".to_owned()),
+        })
+        .await
+        .expect("session 2 opened");
+
+    // 1. First agent navigation on s1 asks for approval; human approves for this session only.
+    let service_for_responder = service.clone();
+    let s1_id = s1.session_id.clone();
+    let responder = async move {
+        for _ in 0..200 {
+            let pending = service_for_responder
+                .approvals()
+                .await
+                .expect("approvals")
+                .approvals;
+            if let Some(approval) = pending.iter().find(|a| a.session_id == s1_id) {
+                service_for_responder
+                    .respond_approval(
+                        &approval.approval_id,
+                        &BrowserApprovalRespondRequest {
+                            approved: true,
+                            decided_by: Some("human:session".to_owned()),
+                        },
+                    )
+                    .await
+                    .expect("approve session");
+                return;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        panic!("expected approval request for s1 navigation");
+    };
+    let nav1_req = NavigateBrowserRequest {
+        url: "https://app.example.com/first".to_owned(),
+    };
+    let nav1 = service.navigate_agent(&s1.session_id, &nav1_req, "agent");
+    let (nav1_res, ()) = tokio::join!(nav1, responder);
+    nav1_res.expect("first navigation succeeds after human:session approval");
+
+    // 2. Second navigation on the same session + origin + action_kind bypasses approval immediately.
+    let nav2 = tokio::time::timeout(
+        Duration::from_secs(2),
+        service.navigate_agent(
+            &s1.session_id,
+            &NavigateBrowserRequest {
+                url: "https://app.example.com/second".to_owned(),
+            },
+            "agent",
+        ),
+    )
+    .await
+    .expect("second navigation on s1 must not block waiting for approval")
+    .expect("second navigation on s1 succeeds");
+    assert_eq!(nav2.session.url, "https://app.example.com/second");
+    assert!(
+        service
+            .approvals()
+            .await
+            .expect("approvals")
+            .approvals
+            .is_empty()
+    );
+
+    // 3. Another session in the SAME space still requires approval for the same origin.
+    let service_for_s2 = service.clone();
+    let s2_id = s2.session_id.clone();
+    let s2_responder = async move {
+        for _ in 0..200 {
+            let pending = service_for_s2
+                .approvals()
+                .await
+                .expect("approvals")
+                .approvals;
+            if let Some(approval) = pending.iter().find(|a| a.session_id == s2_id) {
+                service_for_s2
+                    .respond_approval(
+                        &approval.approval_id,
+                        &BrowserApprovalRespondRequest {
+                            approved: false,
+                            decided_by: Some("human".to_owned()),
+                        },
+                    )
+                    .await
+                    .expect("deny s2");
+                return true;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        false
+    };
+    let nav_s2_req = NavigateBrowserRequest {
+        url: "https://app.example.com/second".to_owned(),
+    };
+    let nav_s2 = service.navigate_agent(&s2.session_id, &nav_s2_req, "agent");
+    let (nav_s2_res, saw_s2_prompt) = tokio::join!(nav_s2, s2_responder);
+    assert!(
+        saw_s2_prompt,
+        "sibling session s2 in the same space must still prompt for approval"
+    );
+    assert!(matches!(nav_s2_res, Err(BrowserError::ApprovalRequired(_))));
+
+    // 4. ScriptEvaluate also honors human:session per session and does not leak to s2.
+    let lease1 = service
+        .acquire_control(&s1.session_id, "agent", false, Some(60_000))
+        .await
+        .expect("lease s1")
+        .lease
+        .expect("lease present");
+    let eval_req = BrowserActRequest {
+        fencing_token: lease1.fencing_token,
+        kind: BrowserActionKind::ScriptEvaluate,
+        text: Some("1 + 1".to_owned()),
+        ..Default::default()
+    };
+    let service_for_eval = service.clone();
+    let s1_eval_id = s1.session_id.clone();
+    let eval_responder = async move {
+        for _ in 0..200 {
+            let pending = service_for_eval
+                .approvals()
+                .await
+                .expect("approvals")
+                .approvals;
+            if let Some(approval) = pending.iter().find(|a| a.session_id == s1_eval_id) {
+                service_for_eval
+                    .respond_approval(
+                        &approval.approval_id,
+                        &BrowserApprovalRespondRequest {
+                            approved: true,
+                            decided_by: Some("human:session".to_owned()),
+                        },
+                    )
+                    .await
+                    .expect("approve eval for session");
+                return;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        panic!("expected approval prompt for first ScriptEvaluate");
+    };
+    let (eval1, ()) = tokio::join!(service.act(&s1.session_id, &eval_req), eval_responder);
+    eval1.expect("first ScriptEvaluate succeeds");
+
+    tokio::time::timeout(
+        Duration::from_secs(2),
+        service.act(&s1.session_id, &eval_req),
+    )
+    .await
+    .expect("second ScriptEvaluate on s1 must not block for approval")
+    .expect("second ScriptEvaluate succeeds");
+
+    // 5. Sensitive sites (stripe.com) and hard-blocked URLs are NEVER bypassable.
+    let stripe_nav = service
+        .navigate_agent(
+            &s1.session_id,
+            &NavigateBrowserRequest {
+                url: "https://checkout.stripe.com/c/pay".to_owned(),
+            },
+            "agent",
+        )
+        .await;
+    assert!(
+        matches!(stripe_nav, Err(BrowserError::PolicyDenied(_))),
+        "sensitive site must stay hard-blocked: {stripe_nav:?}"
+    );
+    let metadata_nav = service
+        .navigate_agent(
+            &s1.session_id,
+            &NavigateBrowserRequest {
+                url: "http://169.254.169.254/latest/meta-data/".to_owned(),
+            },
+            "agent",
+        )
+        .await;
+    assert!(
+        matches!(metadata_nav, Err(BrowserError::PolicyDenied(_))),
+        "cloud metadata must stay hard-blocked: {metadata_nav:?}"
+    );
+
+    // Even if the session URL is switched to stripe.com, ScriptEvaluate must require human handoff.
+    let mut sensitive_session = storage
+        .get_browser_session(&s1.session_id)
+        .await
+        .expect("read s1")
+        .expect("s1 exists");
+    sensitive_session.url = "https://checkout.stripe.com/c/pay".to_owned();
+    storage
+        .upsert_browser_session(&sensitive_session)
+        .await
+        .expect("update s1 to sensitive url");
+    let sensitive_eval = service.act(&s1.session_id, &eval_req).await;
+    assert!(
+        matches!(sensitive_eval, Err(BrowserError::HumanHandoffRequired(_))),
+        "sensitive host must never allow ScriptEvaluate via session allowlist: {sensitive_eval:?}"
+    );
 }
